@@ -5,29 +5,15 @@ docs/experiments/
 docs/research/
 .agents/
 
-# Python
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-*.egg-info/
+# 本机数据与运行态
 .talaria/
-
-# Node / 前端构建产物
-node_modules/
-dist/
-*.tsbuildinfo
-
-# 本地任务产物（截图、临时数据）
 .DS_Store
 
-# DSH 客户端插件构建产物（talaria dsh-install 会先构建）
-dsh/packages/talaria-dsh-plugin/client/index.js
-dsh/packages/talaria-dsh-plugin/.client-build/
-
-# Rust 引擎与独立工作台构建产物
-engine/target/
-workbench/node_modules/
-workbench/**/dist/
-workbench/src-tauri/target/
-workbench/src-tauri/gen/
+# Node / TypeScript / Electron 构建产物
+node_modules/
+dist/
+out/
+release/
+coverage/
+*.tsbuildinfo
+*.log

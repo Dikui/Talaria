@@ -18,8 +18,14 @@
 
 ### Testing
 
-开发中只运行受影响的测试，按 `/local-test` 做：`pytest <path>`（或 `pytest -k <expr>`）。全量测试 `pytest` 由 pre-push 钩子在版本号（`VERSION`）前两位变化时运行。
+开发中只运行受影响的测试，按 `/local-test` 做：`pnpm --filter <pkg> test`（或 `pnpm vitest run <path>`）。全量测试 `pnpm test` 由 pre-push 钩子在版本号（`VERSION`）前两位变化时运行。
 
 ### Commit rules
 
 禁止 `--no-verify`、`git add -A` / `git add .` 和强推。
+
+## 偏好
+
+### 设计取向
+
+- 同一概念不因来源（人、静态策略、智能体）另起名词，用“标明来源”区分（2026-11-29，来源：链路 4 协同方式讨论）

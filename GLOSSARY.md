@@ -1,219 +1,103 @@
 # Talaria
 
-面向多资产日内与波段交易的智能体研究与交易系统上下文：在严格时点数据纪律下融合智能体认知推理与确定性资金风险控制，首发覆盖加密永续合约与美股，并支持跨市场扩展。
+面向多资产日内与波段分析的确定性交易研究工作台上下文（v2：Electron + TypeScript 单语言六模块架构），首发覆盖币安永续合约并预留跨市场及交易执行边界。
 
-## 产品形态与交易方案
+## 系统模块与边界
 
-**Resident Service（常驻服务）**:
-由独立桌面工作台托管启停或手动独立运行的本机后台进程。它是行情、冷库、快照与工作台状态的唯一写者，工作台、Notebook、账户进程与可选协同客户端都是它的使用方。
-_Avoid_: Daemon, backend, server
+**Data Foundation（数据底座）**:
+全系统行情、衍生品与快照的唯一数据入口，统一负责实时流接入、本地冷库追加存储、防前视快照查询与证据快照固化。
+_Avoid_: Data cache, backend DB, multi-source reader
 
-**Account Process（账户进程）**:
-承载一个或一组虚拟子账户、按交易方案装配插件并运行回测或模拟盘的独立进程；模拟盘时持有这些子账户的排他锁，是其账本的唯一写者。
-_Avoid_: Strategy process, bot, worker
+**Deterministic Core（确定性核心）**:
+在相同输入快照与参数下产生唯一确定结果的业务内核，承载插件化的指标、市场结构与信号求值，并预留风控、执行与外部对账标准边界。
+_Avoid_: Strategy bot, AI engine
 
-**Trading Scheme（交易方案）**:
-为账户进程的每个插槽选定插件及参数的一份配置；不同交易方式只换方案，不改框架。
-_Avoid_: Strategy config, setup, profile
+**Permission Gateway（权限与接口层）**:
+所有在线交互（界面、外部智能体与在线脚本）访问系统的唯一门禁层，统一负责身份识别、权限判定、系统状态管控与不可篡改的调用审计。
+_Avoid_: Bridge script, raw RPC, unguarded endpoint
 
-**Plugin Slot（插槽）**:
-账户进程中可替换的一个环节（数据入口、策略、定仓、风控、成交、工具），插件按带版本号的接口填入。
-_Avoid_: Hook, extension point, layer
+**Workbench（界面）**:
+面向交易员的桌面交互终端，用于看盘、管理插件图层、审阅与确认提议草稿以及接收预警通知。
+_Avoid_: Admin console, chatbot window
 
-**Component（组件）**:
-指标、信号或策略三类可复用计算单元的统称，带输入、参数范围、输出类型与版本元数据，上一类可以引用下一类。
-_Avoid_: Script, study, module
+**Research Tool（研究工具）**:
+复用数据底座与核心插件开展离线历史扫描、市场结构反应统计与信号评估的只读分析工具集。
+_Avoid_: Separate backtest codebase, ad-hoc scraper
 
-**Runtime Context（运行时上下文 `ctx`）**:
-组件取数的唯一入口，按当前时刻截断、只暴露已收盘的柱和已收盘的大周期柱，使防前视不依赖组件写法。
-_Avoid_: Data handle, environment
-
-**Rule（规则）**:
-只调用已注册算子、带版本号的 JSON 表达式树写法的组件，可以安全地在常驻服务中求值，用于图表规则、预警与扫描；分收盘求值与事件驱动两种求值时机。
-_Avoid_: Script, Pine code, formula
+**External Agent（外部智能体）**:
+运行在系统边界之外、仅经权限与接口层受控接入的智能体客户端，权限严格限定为只读、提交提议草稿与预留的单向停止。
+_Avoid_: Built-in trading bot, autonomous order sender
 
 ## 数据与时点语义
 
-**Evidence Snapshot（证据快照）**:
-在指定决策截止时刻冻结的、当时真实可获取的市场行情、衍生品状态指标与事件文本的不可变数据集合。
-_Avoid_: Data cache, latest view, market dump
-
-**Event Time（事件时间）**:
-某笔市场成交、K 线闭合或财务报告期在客观世界实际发生或截止的时刻。
-_Avoid_: Timestamp, record time
-
-**Available Time（可获取时间）**:
-某条信息的具体修订版本首次通过指定外部渠道可被市场参与者合法读取的时刻及其精度证明。
-_Avoid_: Publish date, report period
-
-**Committed Time（入库可见时间）**:
-本系统实际完成某批次数据的接收、校验并向内部模块正式公开的时刻，用于系统实际观察回放。
-_Avoid_: Fetch time, update time
-
-**Revision（数据修订）**:
-同一业务事实在不同时间发布的独立内容版本，新修订追加保留而不覆盖旧版本。
-_Avoid_: Overwrite, hotfix row
-
-## 标的、看盘与事件感知
-
 **Instrument（交易标的）**:
-在特定交易场所挂牌、具有唯一身份及精确价格与数量步长规格的可交易金融合约或证券。
-_Avoid_: Ticker, coin, stock symbol
+在特定交易场所挂牌、具有唯一标准身份及精确价格与数量步长规格的可交易合约或证券。
+_Avoid_: Ticker, coin, symbol string
 
-**Market Pack（市场规则包）**:
-封装某一特定市场与资产类别的交易时段、保证金计量、持仓成本结算、指令约束及领域分析技能的可插拔扩展单元。
-_Avoid_: Exchange script, market branch
+**Event Time（事件发生时间）**:
+某笔市场成交、K 线闭合、衍生品采样或外部事件在客观市场实际发生或截止的时刻。
+_Avoid_: Fetch time, local timestamp
 
-**Watchlist（自选观察池）**:
-由交易员手工维护或由扫描器动态归集的重点跟踪标的分组集合。
-_Avoid_: Favorites, ticker list
+**Available Time（本机可读时间）**:
+某条记录或其后续信息更新首次被本系统合法接收并确认可供下游读取的时刻，是防前视截断的唯一时间依据。
+_Avoid_: Claimed publish time, five-timestamp tuple
 
-**Alert（盘面预警）**:
-预设在交易标的上的价格、量能、技术指标或资金费率阈值条件，触发时同时面向人工工作台提示与智能体上下文注入。
-_Avoid_: Alarm, push message
+**Revision（信息更新）**:
+同一客观事件在后续时刻收到的补充或修正记录，以新的本机可读时间追加保留而不覆盖历史旧记录。
+_Avoid_: In-place overwrite, silent mutation
 
-**Catalyst Calendar（事件日历）**:
-带有预期发生时刻与实际公布时刻的宏观数据发布、公司财报披露及重大市场事件时间表。
-_Avoid_: News stream, cron schedule
+**Point-in-Time Snapshot（防前视快照）**:
+按指定截止时刻过滤“本机可读时间不晚于截止时刻”并取各事件最新可见记录所形成的逻辑只读数据视图，确保实时求值与历史回放绝不读取未来信息。
+_Avoid_: Latest table dump, unclipped query
 
-**Chart Overlay（图表画线标注）**:
-附着在特定交易标的时间-价格坐标系上的结构化几何图元（如支撑阻力线、趋势通道、区间标注），严格区分人工手绘标注与经价格范围校验的智能体建议标注。
-_Avoid_: Canvas shape, raw drawing JSON
+**Evidence Snapshot（证据快照）**:
+在盘面预警触发、外部智能体分析或生成提议草稿时，将当时的防前视快照输入固化并附带内容摘要保存的不可变数据包，供事后审计与复盘核验。
+_Avoid_: Mutable cache, screenshot only
+
+## 插件、看盘与人机协同
+
+**Plugin（插件）**:
+遵循统一无副作用纯计算契约与可选图表渲染描述、可独立增删与动态启停的扩展单元，涵盖指标、市场结构与信号三类，供界面、确定性核心与研究工具同源共用。
+_Avoid_: Dual-language operator, hardcoded study
+
+**Output Source（产出来源）**:
+标识任一图表标记、预警、简报或草稿由谁直接产出的四类互斥标签：人工操作（`HUMAN`）、确定性插件产生（`DETERMINISTIC`）、智能体自主产生（`AGENT`）、人工交互驱动智能体产生（`CO_PILOT`）；同一领域概念不按来源另起名称。
+_Avoid_: AI level, AI trendline, author string
+
+**Chart Overlay（图表标记）**:
+附着在交易标的时间-价格坐标系上的结构化图元集合（含市场结构与注释），处于单一图层并按“产出来源 × 类型”筛选；人工编辑非本人来源的标记时生成来源为人的新版本并保留原来源链。
+_Avoid_: Separate AI layer, raw canvas shape
 
 **Market Structure（市场结构）**:
-由确定性结构检测器仅基于截止时刻前已可见数据识别出的结构化时间-价格几何对象（涵盖水平关键位、斜向趋势线、通道与多源共振带），以统一几何原语与稳定 `structure_id` 供看盘、预警、策略与智能体同源引用。
-_Avoid_: AI structure, guessed pattern, canvas shape
+图表标记中具有明确市场几何语义的对象（水平关键位、水平区间、斜向趋势线、通道与共振带），任一产出来源均可产出并标明来源。
+_Avoid_: Guessed pattern, static-only level
 
 **Key Level（关键位）**:
-`Market Structure` 中由确定性算法仅基于截止时刻前已可见数据识别出的水平重要价格或水平价格区间（如确认后的摆动高低点、时段参考位、成交量分布价位、缺口与整数关口、多源共振带），具有跨快照稳定的身份、强度评分与有效状态，人与智能体共享引用。
-_Avoid_: AI level, guessed support, drawn line
+图表上具有支撑、阻力或参考意义的水平价格或水平价格区间，按 `Output Source` 标明来源。
+_Avoid_: AI support line
 
 **Trendline（趋势线）**:
-`Market Structure` 中由确定性算法在严格无前视纪律下生成的斜向支撑/阻力射线或线段（支持线性与对数坐标），具有稳定身份、锚点、斜率投影与触及/突破状态，人与智能体共享引用。
-_Avoid_: AI trendline, guessed line, repainted ray
+连接价格锚点形成的斜向支撑或阻力线段与射线（支持线性与对数坐标），按 `Output Source` 标明来源。
+_Avoid_: AI trendline, repainted ray
 
-**Structure Detector（结构检测器）**:
-L0 中无 I/O、无状态的纯函数检测插件，按统一检测上下文与注册表协议产出带 `ts_available` 的 `Market Structure`。
-_Avoid_: ad-hoc indicator, stateful scanner
+**Alert（盘面预警）**:
+绑定在交易标的、指标或市场结构上的确定性触发条件，触发时固化证据快照并向界面发送通知。
+_Avoid_: Cron poll
 
-**Mark Price（标记价格）**:
-衍生品场所综合现货指数与基差计算的公允参考价格，专门用于核算未实现盈亏与判定维持保证金强平，防止单所异常插针误触发强平。
-_Avoid_: Last trade price, mid price
+**Proposal Draft（提议草稿）**:
+外部智能体经权限与接口层提交的待人工审阅产物（如图表标记草稿、异动解读简报，或预留的交易计划草稿），未经人工在界面确认不得升格为正式指令。
+_Avoid_: Direct agent write, auto-executed order
 
-**Funding Settlement（资金费率结算）**:
-永续合约在固定结算时点由多空持仓方之间按标记价格名义价值与当期资金费率直接收付的周期性持仓现金流。
-_Avoid_: Interest fee, commission
+**Audit Record（审计记录）**:
+权限与接口层对每一次访问请求自动追加记录的不可变留痕，包含调用方身份、动作、目标资源、关联证据快照、判定结果与时间戳。
+_Avoid_: Debug log
 
-**Trading Session（交易时段）**:
-标的允许接收特定订单类型并撮合成交的时间窗口定义（如加密市场连续时段，或美股盘前、常规、盘后与夜盘分段时段）。
-_Avoid_: Business hours
+## 预留的交易与安全边界
 
-## 双轨认知、触发与信号
+**Latching Stop（单向停止）**:
+允许外部智能体或风控模块单向触发系统进入停止保护态并锁死、但仅允许人工身份核实后手动解锁恢复的单向安全开关。
+_Avoid_: Auto-recovery toggle
 
-**Co-Pilot Analysis（人机协同分析）**:
-交易员与智能体共享同一套时点数据、图表关键位标注与风险视图，既可各自独立发起分析，也可互相审阅、补充和修正交易计划的协作机制。
-_Avoid_: Chatbot Q&A, manual override
-
-**Trigger（唤醒触发事件）**:
-由确定性数值扫描器或盘面预警在标的上捕获到的结构性异动事件，是触发智能体或提醒人工介入分析的前置信号。
-_Avoid_: Cron poll, chat prompt
-
-**Trigger Routing Policy（触发路由策略）**:
-决定一条 `Trigger` 只做本地提醒、还是进入协同简报等慢通道的规则；v1 默认本地，协同路由受单标的冷却、全局并发与令牌桶约束，超限即降级为纯数值卡，不排队、不轮询模型。
-_Avoid_: Notification rule, auto-prompt
-
-**Briefing（扫描简报）**:
-由扫描器 `Trigger` 触发、绑定触发时冻结的 `Evidence Snapshot`、经协同宿主生成的只读解读卡与收件箱项；不是定时报告，也不是交易指令。
-_Avoid_: Scan report, alert summary, cron digest
-
-**AGENT_ANNOTATION（智能体标注层）**:
-图表上经硬门控校验的只读标注图层，必须引用同一冻结快照的 `level_id` 或具体 K 线时刻，并与人工画线 `HUMAN_DRAWING` 分离；禁止拖拽，采纳后才进入人工图层。
-_Avoid_: AI drawing, overlay guess
-
-**Setup Insight（战术交易洞察）**:
-认知层或策略基于单一证据快照产出的结构化方向观点，包含入场价格带、逻辑证伪止损价、止盈目标、持仓时间上限、洞察有效期与证据引用，本身不是订单。
-_Avoid_: Trade order, buy/sell call, raw signal
-
-**Controller Patch（控制器参数补丁）**:
-慢层认知模块根据市场状态（Regime）签发的、严格限定在预设安全上下界内的快层确定性策略参数更新包。
-_Avoid_: Hot code injection, free prompt rule
-
-**Abstain（显式弃权）**:
-当证据缺失、数据陈旧、逻辑冲突或推理超时时，信号提供方明确声明不产生方向性交易观点的合法输出状态。
-_Avoid_: Default hold, silent fallback
-
-**Staged Plan Draft（暂存交易草案）**:
-智能体在人机协同模式下产出的待审阅交易方案草稿，保存在常驻服务中可反复编辑；只有交易员确认后的不可变版本才会提交给账户进程，经定仓与风控审批。
-_Avoid_: Pending order, unverified execution
-
-**Decision Origin（决策来源归因）**:
-标识每笔获批执行计划决策形成路径的互斥分类标签，严格区分为纯人工独立发起（`HUMAN`）、人机协同审阅共创（`CO_PILOT`）与智能体自治生成（`AGENT`）。
-_Avoid_: User tag, strategy name
-
-## 组合、风控与执行
-
-**Sub-Account（虚拟子账户）**:
-在同一套行情底座上初始本金、保证金核算、风险单元配额与系统交易状态彼此物理隔离的独立账户核算单元。
-_Avoid_: User profile, strategy folder
-
-**Risk Unit（风险单元 `R`）**:
-单笔交易计划在触及逻辑证伪止损价时允许承受的最大账户净值亏损额度，是跨品种统一反推建仓数量的基准单位。
-_Avoid_: Fixed lot, arbitrary weight
-
-**Approved Execution Plan（获批执行计划）**:
-通过组合定仓与确定性硬风控校验、具备唯一身份且自包含入场规则与退出保护屏障的完整交易计划，是进入执行模块新建或扩大仓位的唯一合法输入。
-_Avoid_: Raw order, LLM JSON command
-
-**Position Round（仓位闭合回合）**:
-同一虚拟子账户在同一交易标的上从零建仓、同向合并加仓直至全部平仓或强平归零的单一方向完整持仓生命周期。
-_Avoid_: Overlapping ticket, hedge leg
-
-**Exit Barrier Set（四重保护屏障）**:
-绑定在单一仓位回合上的本地自治退出边界集合，包含硬止损、止盈目标、最长持仓时间垂直边界以及可选的激活式移动止损规则；同向加仓沿用回合现有屏障。
-_Avoid_: Triple Barrier, manual stop, next-turn LLM exit
-
-**Position Executor（仓位生命周期执行器）**:
-在确定性执行层内独立托管单一仓位回合从挂单建仓、部分成交、同向加仓合并到触发保护屏障平仓全过程的有限状态机。
-_Avoid_: Order wrapper, stateless webhook
-
-**Risk Reservation（风险预留）**:
-已通过组合风控放行、但尚未在权威账本中可见的风险单元、保证金与仓位回合占用，在对应执行事件入账或计划撤销后释放，用于防止并发计划基于过期账户状态重复放行。
-_Avoid_: Pending cache, soft lock
-
-**Trading State（系统交易状态）**:
-控制执行出口放行范围的三态全局或账户级开关，严格区分为正常交易（`ACTIVE`）、仅允许合规减仓（`REDUCING`）与停发新单（`HALTED`）。
-_Avoid_: Kill switch, pause button
-
-**Paper Intervention Command（模拟盘干预命令）**:
-交易员在模拟盘持仓或挂单期间发出的非草案类直接操控指令，按只减风险直达执行层或放宽风险先过风控分流，且具备幂等性与过期校验。
-_Avoid_: Manual override, ad-hoc order, direct ledger edit
-
-## 账本、延迟与评测
-
-**Ledger（权威资金账本）**:
-以精确十进制记录现金、保证金占用、持仓、成交、手续费与资金费率收支的唯一账户事实源，严格独立于智能体对话历史与经验记忆。
-_Avoid_: Agent memory, portfolio cache
-
-**Paper Account Projection（账户状态投影）**:
-模拟盘账户进程在账本提交后原子写出的只读状态与心跳快照，供常驻服务与工作台展示持仓、权益、屏障与存活状态而不直接读取账本。
-_Avoid_: Ledger cache, account dump, lock probe
-
-**Decision Latency（决策延迟 `Δt`）**:
-从计划提交时冻结的证据快照时刻到执行计划最终抵达执行层之间的真实或模拟耗时，模拟器必须越过该时间偏移后的盘口方可判定成交；人工审阅草案的时长不计入其中。
-_Avoid_: Zero-delay fill, bar-close fill
-
-**Shadow Run（实时影子模拟）**:
-接入真实实时市场行情流与人机完整分析链路、但在执行接口后由本地高保真模拟器撮合记账而不向外部场所发送真实订单的验证运行态。
-_Avoid_: Toy backtest, dry-run print
-
-**Evaluation Evidence Tier（评估证据等级）**:
-按所用模型训练数据截止日对智能体评估结果划分的可信等级，严格区分实时前向（`SHADOW_FORWARD`）、截止日之后回放（`POST_CUTOFF_REPLAY`）与仅供诊断的截止日之前回放（`DIAGNOSTIC`），只有前两类可作晋升依据。
-_Avoid_: Backtest score, contamination-free claim
-
-**Trade Journal（交易复盘日志）**:
-将已执行计划、当时盘面与图表快照、人工主观笔记、智能体推理轨迹及全成本归因结果绑定在一起的结构化复盘档案。
-_Avoid_: Trading diary, session transcript
-
-**Co-Pilot Lift（人机协同净增值）**:
-人机协同计划的实际全成本净收益，减去同一智能体原始暂存草案在隔离反事实沙箱中模拟得出的基准净收益后的边际贡献差值。
-_Avoid_: Win rate diff, manual PnL
+**Execution Seam（执行边界）**:
+确定性核心内部为后续接入风控、订单执行、两阶段账本与外部场所对账预留的标准隔离接口，首期以空实现占位而不引入下单逻辑。
+_Avoid_: Ad-hoc exchange order call

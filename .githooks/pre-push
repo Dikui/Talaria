@@ -4,7 +4,7 @@
 # 由 setup-dikui-skills 生成：按项目修改下面几行。
 DEFAULT_BRANCH='main'
 VERSION_FILE='VERSION'
-FULL_TEST='if [ -d tests ] || [ -f pyproject.toml ] || [ -f core/pyproject.toml ]; then uv run pytest; else echo "pre-push：当前尚无测试目录，跳过全量测试" >&2; fi'
+FULL_TEST='if [ -f package.json ]; then pnpm test; else echo "pre-push：当前尚无 package.json，跳过全量测试" >&2; fi'
 # safe-push 的 scan.sh；留空时依次在 Claude、Codex、Grok 的插件目录里找最新版。
 SAFE_PUSH_SCAN=''
 
