@@ -1,0 +1,13 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "plugins/*/*"
+
+allowBuilds:
+  electron: true
+  esbuild: true
+  "@duckdb/node-bindings": true
+  bufferutil: false
+  ccxt: false
+
+minimumReleaseAge: 0

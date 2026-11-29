@@ -1,0 +1,21 @@
+export type BoundaryViolationRule =
+  | "DAG_VIOLATION"
+  | "BANNED_PACKAGE"
+  | "ZERO_IO_VIOLATION"
+  | "WALL_CLOCK_VIOLATION"
+  | "PRECISION_VIOLATION";
+
+export interface BoundaryViolation {
+  readonly rule: BoundaryViolationRule;
+  readonly file: string;
+  readonly line: number;
+  readonly message: string;
+}
+
+export interface BoundaryCheckReport {
+  readonly checkedPackages: number;
+  readonly checkedFiles: number;
+  readonly violations: readonly BoundaryViolation[];
+}
+
+export function checkBoundaries(workspaceRoot: string): BoundaryCheckReport;

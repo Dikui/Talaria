@@ -1,0 +1,28 @@
+{
+  "name": "@talaria/research",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@talaria/core": "workspace:*",
+    "@talaria/data-foundation": "workspace:*",
+    "@talaria/plugin-sdk": "workspace:*",
+    "@talaria/types": "workspace:*",
+    "decimal.js": "^10.6.0"
+  }
+}
