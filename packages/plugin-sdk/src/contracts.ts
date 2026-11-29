@@ -1,0 +1,108 @@
+import type {
+  BarRecord,
+  ChartOverlayGeometry,
+  ChartOverlayKind,
+  DecimalStr,
+  DerivativeKind,
+  DerivativeRecord,
+  Instrument,
+  Timeframe,
+} from "@talaria/types";
+
+export type PluginKind = "indicator" | "structure" | "signal";
+
+export type ParamFieldSpec =
+  | {
+      readonly type: "integer";
+      readonly label: string;
+      readonly description?: string;
+      readonly defaultValue: number;
+      readonly min?: number;
+      readonly max?: number;
+      readonly required?: boolean;
+    }
+  | {
+      readonly type: "decimal";
+      readonly label: string;
+      readonly description?: string;
+      readonly defaultValue: DecimalStr;
+      readonly min?: DecimalStr;
+      readonly max?: DecimalStr;
+      readonly required?: boolean;
+    }
+  | {
+      readonly type: "boolean";
+      readonly label: string;
+      readonly description?: string;
+      readonly defaultValue: boolean;
+      readonly required?: boolean;
+    }
+  | {
+      readonly type: "string";
+      readonly label: string;
+      readonly description?: string;
+      readonly defaultValue: string;
+      readonly required?: boolean;
+    }
+  | {
+      readonly type: "enum";
+      readonly label: string;
+      readonly description?: string;
+      readonly defaultValue: string;
+      readonly options: readonly string[];
+      readonly required?: boolean;
+    };
+
+export interface PluginManifest {
+  readonly id: string;
+  readonly version: string;
+  readonly kind: PluginKind;
+  readonly displayName: string;
+  readonly description?: string;
+  readonly paramsSchema: Readonly<Record<string, ParamFieldSpec>>;
+}
+
+export interface PluginReadonlyContext {
+  readonly instrument: Instrument;
+  readonly timeframe: Timeframe;
+  readonly cutoffTs: number;
+  readonly bars: readonly BarRecord[];
+  readonly derivatives: readonly DerivativeRecord[];
+  getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
+}
+
+export interface ChartOverlayPrimitive {
+  readonly key: string;
+  readonly kind: ChartOverlayKind;
+  readonly title: string;
+  readonly geometry: ChartOverlayGeometry;
+  readonly timeframe?: Timeframe;
+}
+
+export interface PluginSeriesPoint {
+  readonly tsEvent: number;
+  readonly value: DecimalStr | null;
+}
+
+export interface PluginSignalEmission {
+  readonly signalName: string;
+  readonly tsEvent: number;
+  readonly price: DecimalStr;
+  readonly direction: "bullish" | "bearish" | "neutral";
+  readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
+}
+
+export interface PluginComputedResult {
+  readonly series?: Readonly<Record<string, readonly PluginSeriesPoint[]>>;
+  readonly overlays?: readonly ChartOverlayPrimitive[];
+  readonly signals?: readonly PluginSignalEmission[];
+}
+
+export interface TalariaPlugin<
+  TParams = Record<string, unknown>,
+  TOutput extends PluginComputedResult = PluginComputedResult,
+> {
+  readonly manifest: PluginManifest;
+  compute(ctx: PluginReadonlyContext, params: TParams): TOutput;
+  describeChartOverlays?(output: TOutput): readonly ChartOverlayPrimitive[];
+}

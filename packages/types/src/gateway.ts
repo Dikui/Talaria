@@ -1,0 +1,85 @@
+import { z } from "zod";
+import { ChartOverlayGeometrySchema, OutputSourceSchema } from "./overlay.js";
+
+export const PRINCIPALS = ["HUMAN", "EXTERNAL_AGENT", "RESEARCH_SCRIPT"] as const;
+export const PrincipalSchema = z.enum(PRINCIPALS);
+export type Principal = z.infer<typeof PrincipalSchema>;
+
+export const AUDIT_DECISIONS = ["ALLOW", "DENY"] as const;
+export const AuditDecisionSchema = z.enum(AUDIT_DECISIONS);
+export type AuditDecision = z.infer<typeof AuditDecisionSchema>;
+
+export const AuditRecordSchema = z.object({
+  requestId: z.string().min(1),
+  tsUtc: z.number().int().nonnegative(),
+  principal: PrincipalSchema,
+  actorId: z.string().min(1),
+  action: z.string().min(1),
+  resource: z.string().min(1),
+  snapshotId: z.string().min(1).nullable(),
+  decision: AuditDecisionSchema,
+  reason: z.string().min(1),
+});
+
+export type AuditRecord = z.infer<typeof AuditRecordSchema>;
+
+export const PROPOSAL_DRAFT_KINDS = ["chart_overlay", "market_brief", "trade_plan"] as const;
+export const ProposalDraftKindSchema = z.enum(PROPOSAL_DRAFT_KINDS);
+export type ProposalDraftKind = z.infer<typeof ProposalDraftKindSchema>;
+
+export const PROPOSAL_DRAFT_STATUSES = [
+  "PENDING_REVIEW",
+  "APPROVED",
+  "REJECTED",
+  "EXPIRED",
+] as const;
+export const ProposalDraftStatusSchema = z.enum(PROPOSAL_DRAFT_STATUSES);
+export type ProposalDraftStatus = z.infer<typeof ProposalDraftStatusSchema>;
+
+export const ProposalDraftPayloadSchema = z.union([
+  ChartOverlayGeometrySchema,
+  z.object({
+    summary: z.string().min(1),
+    keyFindings: z.array(z.string().min(1)),
+  }),
+  z.record(z.string(), z.unknown()),
+]);
+
+export const ProposalDraftSchema = z.object({
+  draftId: z.string().min(1),
+  source: OutputSourceSchema,
+  principal: PrincipalSchema,
+  instrumentId: z.string().min(1),
+  snapshotId: z.string().min(1),
+  kind: ProposalDraftKindSchema,
+  title: z.string().min(1),
+  rationale: z.string().min(1),
+  evidenceRefs: z.array(z.string().min(1)).min(1),
+  payload: ProposalDraftPayloadSchema,
+  status: ProposalDraftStatusSchema,
+  createdTs: z.number().int().nonnegative(),
+  reviewedTs: z.number().int().nonnegative().optional(),
+  reviewedBy: z.string().min(1).optional(),
+  reviewNote: z.string().optional(),
+});
+
+export type ProposalDraft = z.infer<typeof ProposalDraftSchema>;
+
+export const SYSTEM_TRADING_MODES = [
+  "ANALYSIS_ONLY",
+  "ACTIVE",
+  "REDUCING",
+  "LATCHED_STOP",
+] as const;
+export const SystemTradingModeSchema = z.enum(SYSTEM_TRADING_MODES);
+export type SystemTradingMode = z.infer<typeof SystemTradingModeSchema>;
+
+export type GatewayAction =
+  | "snapshot.read"
+  | "core.read"
+  | "overlay.write"
+  | "draft.submit"
+  | "draft.review"
+  | "research.scan"
+  | "stop.latch"
+  | "stop.release";
