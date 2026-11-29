@@ -7,6 +7,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  TIMEFRAMES,
   assertDecimalStr,
   type AlertRule,
   type AlertTriggerEvent,
@@ -705,5 +706,51 @@ describe("Workbench UI", () => {
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
     expect(screen.getByText("K 线看盘")).toBeTruthy();
     expect(screen.getByText("插件与图表标记")).toBeTruthy();
+  });
+
+  it("exposes all 15 K-line timeframes in ChartPane and header select and queries core/data cleanly", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+    const computeStateSpy = vi.spyOn(client, "computeChartState");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-timeframe-bar")).toBeTruthy();
+    });
+
+    const chartTfBar = screen.getByTestId("chart-timeframe-bar");
+    for (const tf of TIMEFRAMES) {
+      expect(within(chartTfBar).getByRole("button", { name: tf })).toBeTruthy();
+    }
+
+    const tfSelect = screen.getByTestId("timeframe-select") as HTMLSelectElement;
+    expect(tfSelect.value).toBe("1m");
+    expect(tfSelect.options.length).toBe(TIMEFRAMES.length);
+
+    fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
+    await waitFor(() => {
+      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "4h", expect.any(Number), 200);
+      expect(computeStateSpy).toHaveBeenCalledWith(
+        "BTC-USDT-PERP",
+        "4h",
+        expect.any(Number),
+        200,
+      );
+      expect(tfSelect.value).toBe("4h");
+    });
+
+    fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
+    await waitFor(() => {
+      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "1M", expect.any(Number), 200);
+      expect(computeStateSpy).toHaveBeenCalledWith(
+        "BTC-USDT-PERP",
+        "1M",
+        expect.any(Number),
+        200,
+      );
+      expect(tfSelect.value).toBe("1M");
+    });
   });
 });

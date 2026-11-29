@@ -10,6 +10,7 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type EvidenceSnapshot,
+  type Instrument,
   type MarketTickEvent,
   type PitQueryOptions,
   type PointInTimeView,
@@ -29,6 +30,7 @@ export interface TalariaDataFoundationOptions {
   readonly dataDir: string;
   readonly feed?: MarketFeed;
   readonly flushThreshold?: number;
+  readonly autoBackfillOnEmpty?: boolean;
   readonly now?: () => number;
   readonly initialInstruments?: readonly InstrumentInput[];
 }
@@ -69,6 +71,7 @@ export class TalariaDataFoundation implements DataFoundation {
 
   private readonly feed: MarketFeed;
   private readonly flushThreshold: number;
+  private readonly autoBackfillOnEmpty: boolean;
   private readonly now: () => number;
   private readonly hotStore: HotStore;
   private readonly manifestStore: ManifestStore;
@@ -76,6 +79,8 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly coldStore: ColdStore;
   private readonly snapshotStore: SnapshotStore;
   private readonly channels = new Map<string, ChannelState>();
+  private readonly autoBackfilledKeys = new Set<string>();
+  private readonly autoBackfillInFlight = new Map<string, Promise<void>>();
   private flushQueue: Promise<FlushResult> = Promise.resolve({
     flushedBars: 0,
     flushedDerivatives: 0,
@@ -94,6 +99,7 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     this.feed = options.feed ?? new CcxtBinanceUsdmFeed();
     this.flushThreshold = options.flushThreshold ?? DEFAULT_FLUSH_THRESHOLD;
+    this.autoBackfillOnEmpty = options.autoBackfillOnEmpty ?? false;
     this.now = options.now ?? (() => Date.now());
     this.hotStore = new HotStore(this.dataDir);
     this.manifestStore = new ManifestStore(this.dataDir);
@@ -436,14 +442,10 @@ export class TalariaDataFoundation implements DataFoundation {
     };
   }
 
-  async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
-    this.assertOpen();
-    const parsed = PitQueryOptionsSchema.parse(options);
-    const instrument = this.instruments.get(parsed.instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
-    }
-
+  private async readPitView(
+    parsed: PitQueryOptions,
+    instrument: Instrument,
+  ): Promise<PointInTimeView> {
     const barPartitions = this.manifestStore.listActivePartitions({
       dataKind: "bars",
       instrumentId: parsed.instrumentId,
@@ -475,6 +477,45 @@ export class TalariaDataFoundation implements DataFoundation {
       hotBars,
       hotDerivs,
     );
+  }
+
+  async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+    this.assertOpen();
+    const parsed = PitQueryOptionsSchema.parse(options);
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+
+    const view = await this.readPitView(parsed, instrument);
+    if (this.autoBackfillOnEmpty && view.bars.length === 0) {
+      const key = `${parsed.instrumentId}|${parsed.timeframe}`;
+      if (!this.autoBackfilledKeys.has(key)) {
+        let inflight = this.autoBackfillInFlight.get(key);
+        if (!inflight) {
+          inflight = (async () => {
+            this.autoBackfilledKeys.add(key);
+            try {
+              await this.backfill({
+                instrumentId: parsed.instrumentId,
+                timeframe: parsed.timeframe,
+                untilTs: parsed.cutoffTs,
+                limit: parsed.limitBars ?? 200,
+              });
+            } catch {
+              // Keep graceful empty PIT view if offline/unreachable
+            } finally {
+              this.autoBackfillInFlight.delete(key);
+            }
+          })();
+          this.autoBackfillInFlight.set(key, inflight);
+        }
+        await inflight;
+        return this.readPitView(parsed, instrument);
+      }
+    }
+
+    return view;
   }
 
   async freezeEvidenceSnapshot(

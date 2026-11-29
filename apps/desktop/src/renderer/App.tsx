@@ -9,6 +9,7 @@ import {
 } from "dockview-react";
 import {
   OUTPUT_SOURCES,
+  TIMEFRAMES,
   assertDecimalStr,
   type AlertRule,
   type AlertTriggerEvent,
@@ -50,7 +51,7 @@ import {
 } from "./lib/i18n.js";
 
 const DEFAULT_INSTRUMENTS = ["BTC-USDT-PERP", "ETH-USDT-PERP"] as const;
-const TIMEFRAME_OPTIONS: readonly Timeframe[] = ["1m", "5m", "15m", "1h"];
+const HEADER_QUICK_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
 const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
   "KEY_LEVEL",
   "MARKET_STRUCTURE",
@@ -636,17 +637,32 @@ export function App({
             </label>
 
             <div className="timeframe-group" role="group" aria-label={messages.timeframeAria}>
-              {TIMEFRAME_OPTIONS.map((tf) => (
+              {HEADER_QUICK_TIMEFRAMES.map((tf) => (
                 <button
                   key={tf}
                   type="button"
                   className={`tf-btn ${timeframe === tf ? "is-active" : ""}`}
+                  title={messages.timeframeTooltip(tf)}
                   onClick={() => setTimeframe(tf)}
                 >
                   {tf}
                 </button>
               ))}
             </div>
+
+            <select
+              className="compact-input header-tf-select"
+              data-testid="timeframe-select"
+              aria-label={messages.timeframeSelectAria}
+              value={timeframe}
+              onChange={(e) => setTimeframe(e.target.value as Timeframe)}
+            >
+              {TIMEFRAMES.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="header-status">

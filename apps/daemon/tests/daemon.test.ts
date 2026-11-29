@@ -180,6 +180,27 @@ describe("TalariaDaemon", () => {
     expect(report.instrumentId).toBe("BTC-USDT-PERP");
     expect(report.barsScanned).toBeGreaterThanOrEqual(10);
     expect(typeof report.summary.totalEvents).toBe("number");
+
+    // On-demand backfill populates higher timeframes (4h, 1d, 1w, 1M) with 60 closed bars + EMA
+    for (const tf of ["4h", "1d", "1w", "1M"] as const) {
+      const tfBarsRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=${tf}&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(tfBarsRes.status).toBe(200);
+      const tfBars = (await tfBarsRes.json()) as { bars: Array<{ tsEvent: number }> };
+      expect(tfBars.bars).toHaveLength(60);
+
+      const tfStateRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=${tf}&cutoffTs=${daemon.demoCutoffTs}`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(tfStateRes.status).toBe(200);
+      const tfState = (await tfStateRes.json()) as {
+        seriesByPlugin: Record<string, Array<{ value: string | null }>>;
+      };
+      expect((tfState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
+    }
   });
 
   it("parses CLI flags cleanly and rejects invalid combinations", () => {

@@ -1,10 +1,12 @@
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  TIMEFRAMES,
   addDec,
   assertDecimalStr,
   maxDec,
   minDec,
+  mulDec,
   roundToTick,
   subDec,
   type BarRecord,
@@ -13,9 +15,28 @@ import {
   type MarketTickEvent,
   type Timeframe,
 } from "@talaria/types";
-import type { FixtureFeedPayload } from "@talaria/data-foundation";
+import { timeframeToMs, type FixtureFeedPayload } from "@talaria/data-foundation";
 
 export const DEMO_BASE_TS = 1_700_000_000_000;
+const DEMO_BAR_COUNT = 60;
+
+const TIMEFRAME_SCALE: Readonly<Record<Timeframe, DecimalStr>> = {
+  "1m": assertDecimalStr("1"),
+  "3m": assertDecimalStr("1.4"),
+  "5m": assertDecimalStr("1.8"),
+  "15m": assertDecimalStr("2.6"),
+  "30m": assertDecimalStr("3.4"),
+  "1h": assertDecimalStr("4.5"),
+  "2h": assertDecimalStr("6"),
+  "4h": assertDecimalStr("8.5"),
+  "6h": assertDecimalStr("10"),
+  "8h": assertDecimalStr("11.5"),
+  "12h": assertDecimalStr("14"),
+  "1d": assertDecimalStr("18"),
+  "3d": assertDecimalStr("26"),
+  "1w": assertDecimalStr("38"),
+  "1M": assertDecimalStr("60"),
+};
 
 export interface DemoFixturesBundle {
   readonly payload: FixtureFeedPayload;
@@ -60,86 +81,107 @@ const BTC_OFFSETS = [
 function generateBarSeries(params: {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
-  readonly intervalMs: number;
-  readonly baseTs: number;
+  readonly cutoffTs: number;
   readonly basePrice: DecimalStr;
   readonly priceTick: DecimalStr;
-  readonly spread: DecimalStr;
+  readonly baseSpread: DecimalStr;
+  readonly offsetMultiplier?: DecimalStr;
+  readonly volume: DecimalStr;
   readonly count: number;
 }): { readonly bars: readonly BarRecord[]; readonly lastClose: DecimalStr; readonly lastTs: number } {
+  const intervalMs = timeframeToMs(params.timeframe);
+  const startTs = params.cutoffTs - params.count * intervalMs;
+  const scale = TIMEFRAME_SCALE[params.timeframe];
+  const spread = mulDec(params.baseSpread, scale);
   const bars: BarRecord[] = [];
   let prevClose = params.basePrice;
 
   for (let i = 0; i < params.count; i += 1) {
-    const tsEvent = params.baseTs + i * params.intervalMs;
-    const tsAvailable = tsEvent + params.intervalMs;
-    const offset = assertDecimalStr(BTC_OFFSETS[i % BTC_OFFSETS.length]!);
-    const close = roundToTick(addDec(params.basePrice, offset), params.priceTick, "nearest");
+    const tsEvent = startTs + i * intervalMs;
+    const tsAvailable = tsEvent + intervalMs;
+    const rawOffset = assertDecimalStr(BTC_OFFSETS[i % BTC_OFFSETS.length]!);
+    const unitOffset = params.offsetMultiplier
+      ? mulDec(rawOffset, params.offsetMultiplier)
+      : rawOffset;
+    const scaledOffset = mulDec(unitOffset, scale);
+    const close = roundToTick(addDec(params.basePrice, scaledOffset), params.priceTick, "nearest");
     const open = prevClose;
-    const high = roundToTick(addDec(maxDec(open, close), params.spread), params.priceTick, "ceil");
-    const low = roundToTick(subDec(minDec(open, close), params.spread), params.priceTick, "floor");
+    const high = roundToTick(addDec(maxDec(open, close), spread), params.priceTick, "ceil");
+    const low = roundToTick(subDec(minDec(open, close), spread), params.priceTick, "floor");
 
-    bars.push(
-      BarRecordSchema.parse({
-        instrumentId: params.instrumentId,
-        timeframe: params.timeframe,
-        tsEvent,
-        tsAvailable,
-        open,
-        high,
-        low,
-        close,
-        volume: assertDecimalStr("12.500"),
-        isClosed: true,
-      }),
-    );
+    bars.push({
+      instrumentId: params.instrumentId,
+      timeframe: params.timeframe,
+      tsEvent,
+      tsAvailable,
+      open,
+      high,
+      low,
+      close,
+      volume: params.volume,
+      isClosed: true,
+    });
     prevClose = close;
   }
 
   return {
     bars,
     lastClose: prevClose,
-    lastTs: params.baseTs + (params.count - 1) * params.intervalMs,
+    lastTs: startTs + (params.count - 1) * intervalMs,
   };
 }
 
 /**
- * Generates deterministic offline bar & derivative fixtures for `--demo-fixtures` mode.
+ * Generates deterministic offline bar & derivative fixtures across all 15 `TIMEFRAMES`
+ * for `--demo-fixtures` mode.
  */
 export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFixturesBundle {
-  const btc1m = generateBarSeries({
-    instrumentId: "BTC-USDT-PERP",
-    timeframe: "1m",
-    intervalMs: 60_000,
-    baseTs,
-    basePrice: assertDecimalStr("50000.0"),
-    priceTick: assertDecimalStr("0.1"),
-    spread: assertDecimalStr("25.0"),
-    count: 30,
-  });
+  const cutoffTs = baseTs + 30 * 60_000;
+  const allBars: BarRecord[] = [];
+  let btc1m: { readonly bars: readonly BarRecord[]; readonly lastClose: DecimalStr; readonly lastTs: number } | null = null;
 
-  const btc15m = generateBarSeries({
-    instrumentId: "BTC-USDT-PERP",
-    timeframe: "15m",
-    intervalMs: 15 * 60_000,
-    baseTs,
-    basePrice: assertDecimalStr("49800.0"),
-    priceTick: assertDecimalStr("0.1"),
-    spread: assertDecimalStr("80.0"),
-    count: 10,
-  });
+  const btcBasePrice = assertDecimalStr("50000.0");
+  const btcTick = assertDecimalStr("0.1");
+  const btcSpread = assertDecimalStr("25.0");
+  const btcVolume = assertDecimalStr("12.500");
 
-  const eth1m = generateBarSeries({
-    instrumentId: "ETH-USDT-PERP",
-    timeframe: "1m",
-    intervalMs: 60_000,
-    baseTs,
-    basePrice: assertDecimalStr("3000.00"),
-    priceTick: assertDecimalStr("0.01"),
-    spread: assertDecimalStr("4.50"),
-    count: 30,
-  });
+  const ethBasePrice = assertDecimalStr("3000.00");
+  const ethTick = assertDecimalStr("0.01");
+  const ethSpread = assertDecimalStr("1.50");
+  const ethOffsetMult = assertDecimalStr("0.06");
+  const ethVolume = assertDecimalStr("85.000");
 
+  for (const tf of TIMEFRAMES) {
+    const btcSeries = generateBarSeries({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: tf,
+      cutoffTs,
+      basePrice: btcBasePrice,
+      priceTick: btcTick,
+      baseSpread: btcSpread,
+      volume: btcVolume,
+      count: DEMO_BAR_COUNT,
+    });
+    allBars.push(...btcSeries.bars);
+    if (tf === "1m") {
+      btc1m = btcSeries;
+    }
+
+    const ethSeries = generateBarSeries({
+      instrumentId: "ETH-USDT-PERP",
+      timeframe: tf,
+      cutoffTs,
+      basePrice: ethBasePrice,
+      priceTick: ethTick,
+      baseSpread: ethSpread,
+      offsetMultiplier: ethOffsetMult,
+      volume: ethVolume,
+      count: DEMO_BAR_COUNT,
+    });
+    allBars.push(...ethSeries.bars);
+  }
+
+  const btc1mSeries = btc1m!;
   const derivatives: DerivativeRecord[] = [];
   for (let i = 0; i < 6; i += 1) {
     const tsEvent = baseTs + i * 5 * 60_000;
@@ -150,7 +192,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
         kind: "mark_price",
         tsEvent,
         tsAvailable,
-        value: assertDecimalStr(btc1m.bars[i * 5]?.close ?? "50000.0"),
+        value: assertDecimalStr(btc1mSeries.bars[i * 5]?.close ?? "50000.0"),
       }),
       DerivativeRecordSchema.parse({
         instrumentId: "BTC-USDT-PERP",
@@ -170,15 +212,14 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     );
   }
 
-  const cutoffTs = btc1m.lastTs + 60_000;
   return {
     payload: {
-      bars: [...btc1m.bars, ...btc15m.bars, ...eth1m.bars],
+      bars: allBars,
       derivatives,
     },
     cutoffTs,
-    lastBtcBarTs: btc1m.lastTs,
-    lastBtcClose: btc1m.lastClose,
+    lastBtcBarTs: btc1mSeries.lastTs,
+    lastBtcClose: btc1mSeries.lastClose,
   };
 }
 

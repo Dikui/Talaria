@@ -6,6 +6,7 @@ import type {
   ProposalDraft,
   ProposalDraftKind,
   SystemTradingMode,
+  Timeframe,
 } from "@talaria/types";
 
 export type WorkbenchLocale = "zh-CN" | "en";
@@ -28,6 +29,9 @@ export interface WorkbenchMessages {
   readonly instrumentLabel: string;
   readonly instrumentAria: string;
   readonly timeframeAria: string;
+  readonly timeframeSelectAria: string;
+  readonly chartTimeframesAria: string;
+  timeframeTooltip(tf: Timeframe): string;
   readonly wsLive: string;
   readonly wsConnecting: string;
   readonly wsHttp: string;
@@ -148,7 +152,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   brandSub: "确定性交易研究工作台",
   instrumentLabel: "交易标的",
   instrumentAria: "切换交易标的",
-  timeframeAria: "切换周期",
+  timeframeAria: "快捷周期切换",
+  timeframeSelectAria: "全部 K 线级别",
+  chartTimeframesAria: "图表 K 线级别切换",
+  timeframeTooltip: (tf) => TIMEFRAME_TOOLTIPS_ZH[tf],
   wsLive: "实时连接",
   wsConnecting: "连接中",
   wsHttp: "HTTP 快照",
@@ -312,7 +319,10 @@ const EN_MESSAGES: WorkbenchMessages = {
   brandSub: "Deterministic Workbench",
   instrumentLabel: "Instrument",
   instrumentAria: "Instrument switcher",
-  timeframeAria: "Timeframe switcher",
+  timeframeAria: "Quick timeframe switcher",
+  timeframeSelectAria: "All timeframes",
+  chartTimeframesAria: "Chart timeframe selector",
+  timeframeTooltip: (tf) => TIMEFRAME_TOOLTIPS_EN[tf],
   wsLive: "WS LIVE",
   wsConnecting: "WS CONNECTING",
   wsHttp: "HTTP",
@@ -453,6 +463,42 @@ const EN_MESSAGES: WorkbenchMessages = {
     DENY: "DENY",
   },
   localizeAuditPrincipal: (principal) => principal,
+};
+
+const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {
+  "1m": "1 分钟 (1m)",
+  "3m": "3 分钟 (3m)",
+  "5m": "5 分钟 (5m)",
+  "15m": "15 分钟 (15m)",
+  "30m": "30 分钟 (30m)",
+  "1h": "1 小时 (1h)",
+  "2h": "2 小时 (2h)",
+  "4h": "4 小时 (4h)",
+  "6h": "6 小时 (6h)",
+  "8h": "8 小时 (8h)",
+  "12h": "12 小时 (12h)",
+  "1d": "1 日 (1d)",
+  "3d": "3 日 (3d)",
+  "1w": "1 周 (1w)",
+  "1M": "1 月 (1M)",
+};
+
+const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
+  "1m": "1 minute (1m)",
+  "3m": "3 minutes (3m)",
+  "5m": "5 minutes (5m)",
+  "15m": "15 minutes (15m)",
+  "30m": "30 minutes (30m)",
+  "1h": "1 hour (1h)",
+  "2h": "2 hours (2h)",
+  "4h": "4 hours (4h)",
+  "6h": "6 hours (6h)",
+  "8h": "8 hours (8h)",
+  "12h": "12 hours (12h)",
+  "1d": "1 day (1d)",
+  "3d": "3 days (3d)",
+  "1w": "1 week (1w)",
+  "1M": "1 month (1M)",
 };
 
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {

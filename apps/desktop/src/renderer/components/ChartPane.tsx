@@ -1,11 +1,19 @@
 import { useEffect, useRef } from "react";
+import type { Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
+
+const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
+  ["1m", "3m", "5m", "15m", "30m"],
+  ["1h", "2h", "4h", "6h", "8h", "12h"],
+  ["1d", "3d", "1w", "1M"],
+];
 
 export function ChartPane() {
   const {
     instrumentId,
     timeframe,
+    setTimeframe,
     bars,
     seriesByPlugin,
     filteredOverlays,
@@ -76,6 +84,30 @@ export function ChartPane() {
             {loading ? t.loadingBars : t.noBars}
           </span>
         )}
+      </div>
+      <div
+        className="chart-timeframe-bar"
+        data-testid="chart-timeframe-bar"
+        role="group"
+        aria-label={t.chartTimeframesAria}
+      >
+        {TIMEFRAME_GROUPS.map((group, groupIndex) => (
+          <span className="chart-tf-cluster" key={group[0]}>
+            {groupIndex > 0 && <span className="chart-tf-divider" aria-hidden="true" />}
+            {group.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                className={`chart-tf-btn ${timeframe === tf ? "is-active" : ""}`}
+                aria-pressed={timeframe === tf}
+                title={t.timeframeTooltip(tf)}
+                onClick={() => setTimeframe(tf)}
+              >
+                {tf}
+              </button>
+            ))}
+          </span>
+        ))}
       </div>
       <div className="chart-surface-container" ref={containerRef} />
     </div>

@@ -113,6 +113,8 @@ export async function startTalariaDaemon(
   const dataFoundation = new TalariaDataFoundation({
     dataDir,
     feed,
+    flushThreshold: options.demoFixtures ? 5_000 : undefined,
+    autoBackfillOnEmpty: Boolean(options.demoFixtures || options.live),
     now,
   });
 
