@@ -17,10 +17,14 @@ export {
 export {
   alignPriceToTick,
   alignQtyToStep,
+  barCloseTs,
+  barQuoteScale,
+  derivativeScaleForKind,
   normalizeExchangeDecimal,
   timeframeToMs,
   utcMonthKey,
 } from "./decimal-normalize.js";
+export { DuckDbSession } from "./duckdb-session.js";
 export { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 export {
   ManifestStore,

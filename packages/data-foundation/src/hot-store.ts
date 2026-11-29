@@ -9,6 +9,8 @@ import {
   type DerivativeRecord,
   type Timeframe,
 } from "@talaria/types";
+import { sqlStringLiteral } from "./duckdb-session.js";
+import type { ColdPartitionEntry } from "./manifest-store.js";
 
 export interface HotBarRow {
   readonly rowId: number;
@@ -227,6 +229,73 @@ export class HotStore {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  /**
+   * Atomically records newly flushed cold partitions into `data_manifest.sqlite`
+   * AND prunes the corresponding flushed hot rows in one SQLite transaction.
+   */
+  commitFlushWithManifest(
+    manifestDbPath: string,
+    partitions: readonly ColdPartitionEntry[],
+    barRowIds: readonly number[],
+    derivRowIds: readonly number[],
+  ): void {
+    if (partitions.length === 0 && barRowIds.length === 0 && derivRowIds.length === 0) {
+      return;
+    }
+    this.db.exec(`ATTACH DATABASE ${sqlStringLiteral(manifestDbPath)} AS manifest_db`);
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (partitions.length > 0) {
+          const insertPart = this.db.prepare(`
+            INSERT INTO manifest_db.cold_partitions (
+              partition_id, data_kind, venue, instrument_id, sub_key, month_key,
+              file_path, row_count, min_ts_event, max_ts_event,
+              min_ts_available, max_ts_available, sha256, created_ts, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const p of partitions) {
+            insertPart.run(
+              p.partitionId,
+              p.dataKind,
+              p.venue,
+              p.instrumentId,
+              p.subKey,
+              p.monthKey,
+              p.filePath,
+              p.rowCount,
+              p.minTsEvent,
+              p.maxTsEvent,
+              p.minTsAvailable,
+              p.maxTsAvailable,
+              p.sha256,
+              p.createdTs,
+              p.active ? 1 : 0,
+            );
+          }
+        }
+        if (barRowIds.length > 0) {
+          const delBar = this.db.prepare("DELETE FROM main.hot_bars WHERE row_id = ?");
+          for (const rowId of barRowIds) {
+            delBar.run(rowId);
+          }
+        }
+        if (derivRowIds.length > 0) {
+          const delDeriv = this.db.prepare("DELETE FROM main.hot_derivatives WHERE row_id = ?");
+          for (const rowId of derivRowIds) {
+            delDeriv.run(rowId);
+          }
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } finally {
+      this.db.exec("DETACH DATABASE manifest_db");
     }
   }
 

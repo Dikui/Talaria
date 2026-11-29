@@ -273,4 +273,44 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
 
     await foundation.close();
   });
+
+  it("keeps pre-flush hot and post-flush cold queryPit output identical even for sub-scale derivative inputs", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar(makeBar({ tsEvent: t0, tsAvailable: cutoff }));
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "open_interest", tsEvent: t0, tsAvailable: t0 + 1_000, value: "100.123456" }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: t0, tsAvailable: t0 + 1_000, value: "0.000123456" }),
+    );
+
+    const beforeFlush = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    await foundation.flushColdStore();
+    const afterFlush = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+
+    expect(JSON.stringify(afterFlush)).toBe(JSON.stringify(beforeFlush));
+
+    await foundation.close();
+  });
 });

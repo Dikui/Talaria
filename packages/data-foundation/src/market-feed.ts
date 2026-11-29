@@ -13,8 +13,8 @@ import {
 import {
   alignPriceToTick,
   alignQtyToStep,
+  barCloseTs,
   normalizeExchangeDecimal,
-  timeframeToMs,
 } from "./decimal-normalize.js";
 
 export interface HistoricalQueryOptions {
@@ -184,7 +184,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       options.sinceTs,
       options.limit,
     );
-    const barDurationMs = timeframeToMs(timeframe);
     const fetchTs = this.now();
     const closedBars: BarRecord[] = [];
 
@@ -196,7 +195,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (options.untilTs !== undefined && tsOpen > options.untilTs) {
         continue;
       }
-      if (tsOpen + barDurationMs > fetchTs) {
+      if (barCloseTs(tsOpen, timeframe) > fetchTs) {
         continue;
       }
       closedBars.push(normalizeOhlcvTuple(instrument, timeframe, tuple, fetchTs, true));
@@ -324,36 +323,50 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   ): AsyncIterable<MarketTickEvent> {
     const ws = this.getWs();
     let currentOpenBar: BarRecord | null = null;
+    let lastClosedTsEvent = -1;
 
     while (!signal?.aborted) {
       const batch = await ws.watchOHLCV(instrument.symbol, timeframe);
-      if (signal?.aborted) {
-        break;
-      }
-      if (batch.length === 0) {
+      if (signal?.aborted || batch.length === 0) {
         break;
       }
       const tsAvailable = this.now();
-      const sorted = [...batch].sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+      const sorted = [...batch]
+        .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
+        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
 
       for (let i = 0; i < sorted.length; i += 1) {
         const tuple = sorted[i];
         if (!tuple) continue;
+        const tsOpen = tuple[0]!;
         const isLastInBatch = i === sorted.length - 1;
-        const tsOpen = tuple[0];
-        if (typeof tsOpen !== "number") continue;
 
-        if (currentOpenBar && tsOpen > currentOpenBar.tsEvent) {
-          // Emit the closed state of the previous bar if we did not already finalize it
+        if (
+          currentOpenBar &&
+          tsOpen > currentOpenBar.tsEvent &&
+          currentOpenBar.tsEvent > lastClosedTsEvent
+        ) {
           const finalizedPrev = sorted.find((row) => row[0] === currentOpenBar?.tsEvent);
-          if (finalizedPrev) {
-            const closedBar = normalizeOhlcvTuple(
-              instrument,
-              timeframe,
-              finalizedPrev,
-              tsAvailable,
-              true,
-            );
+          const closedPrev = finalizedPrev
+            ? normalizeOhlcvTuple(instrument, timeframe, finalizedPrev, tsAvailable, true)
+            : { ...currentOpenBar, isClosed: true, tsAvailable };
+          lastClosedTsEvent = closedPrev.tsEvent;
+          currentOpenBar = null;
+          yield {
+            instrumentId: instrument.instrumentId,
+            timeframe,
+            tsEvent: closedPrev.tsEvent,
+            tsAvailable,
+            bar: closedPrev,
+            isBarClosed: true,
+          };
+        }
+
+        if (!isLastInBatch) {
+          if (tsOpen > lastClosedTsEvent) {
+            const closedBar = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, true);
+            lastClosedTsEvent = closedBar.tsEvent;
+            currentOpenBar = null;
             yield {
               instrumentId: instrument.instrumentId,
               timeframe,
@@ -362,24 +375,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               bar: closedBar,
               isBarClosed: true,
             };
-          } else {
-            const closedPrev: BarRecord = { ...currentOpenBar, isClosed: true, tsAvailable };
-            yield {
-              instrumentId: instrument.instrumentId,
-              timeframe,
-              tsEvent: closedPrev.tsEvent,
-              tsAvailable,
-              bar: closedPrev,
-              isBarClosed: true,
-            };
           }
-          currentOpenBar = null;
-        }
-
-        if (!isLastInBatch) {
           continue;
         }
 
+        if (tsOpen <= lastClosedTsEvent) {
+          continue;
+        }
         const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, false);
         if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
           currentOpenBar = candidate;
@@ -580,50 +582,11 @@ export class FixtureMarketFeed implements MarketFeed {
       }
     }
 
-    if (this.completed || signal?.aborted) {
-      return;
-    }
-
-    const queue: MarketTickEvent[] = [];
-    let notify: (() => void) | null = null;
-
-    const listener = (tick: MarketTickEvent) => {
-      if (tick.instrumentId === instrument.instrumentId && tick.timeframe === timeframe) {
-        queue.push(tick);
-        notify?.();
-        notify = null;
-      }
-    };
-    const wake = () => {
-      notify?.();
-      notify = null;
-    };
-    this.liveListeners.add(listener);
-    this.completeListeners.add(wake);
-
-    signal?.addEventListener("abort", wake, { once: true });
-
-    try {
-      while (!signal?.aborted) {
-        while (queue.length > 0) {
-          const next = queue.shift();
-          if (next) {
-            yield next;
-          }
-          if (signal?.aborted) return;
-        }
-        if (this.completed) {
-          return;
-        }
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-      }
-    } finally {
-      this.liveListeners.delete(listener);
-      this.completeListeners.delete(wake);
-      signal?.removeEventListener("abort", wake);
-    }
+    yield* this.createAsyncPushStream(
+      this.liveListeners,
+      (tick) => tick.instrumentId === instrument.instrumentId && tick.timeframe === timeframe,
+      signal,
+    );
   }
 
   async *streamDerivatives(
@@ -632,16 +595,28 @@ export class FixtureMarketFeed implements MarketFeed {
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
     const want = new Set(kinds);
+    yield* this.createAsyncPushStream(
+      this.liveDerivListeners,
+      (record) => record.instrumentId === instrument.instrumentId && want.has(record.kind),
+      signal,
+    );
+  }
+
+  private async *createAsyncPushStream<T>(
+    listeners: Set<(item: T) => void>,
+    matches: (item: T) => boolean,
+    signal?: AbortSignal,
+  ): AsyncIterable<T> {
     if (this.completed || signal?.aborted) {
       return;
     }
 
-    const queue: DerivativeRecord[] = [];
+    const queue: T[] = [];
     let notify: (() => void) | null = null;
 
-    const listener = (record: DerivativeRecord) => {
-      if (record.instrumentId === instrument.instrumentId && want.has(record.kind)) {
-        queue.push(record);
+    const listener = (item: T) => {
+      if (matches(item)) {
+        queue.push(item);
         notify?.();
         notify = null;
       }
@@ -650,7 +625,7 @@ export class FixtureMarketFeed implements MarketFeed {
       notify?.();
       notify = null;
     };
-    this.liveDerivListeners.add(listener);
+    listeners.add(listener);
     this.completeListeners.add(wake);
     signal?.addEventListener("abort", wake, { once: true });
 
@@ -671,7 +646,7 @@ export class FixtureMarketFeed implements MarketFeed {
         });
       }
     } finally {
-      this.liveDerivListeners.delete(listener);
+      listeners.delete(listener);
       this.completeListeners.delete(wake);
       signal?.removeEventListener("abort", wake);
     }

@@ -300,4 +300,79 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
 
     await foundation.close();
   });
+
+  it("emits all intermediate closed bars when watchOHLCV returns a multi-bar batch", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const t1 = 1_700_000_900_000;
+    const t2 = 1_700_001_800_000;
+    let step = 0;
+
+    const mockWs: CcxtWsLike = {
+      async watchOHLCV() {
+        step += 1;
+        if (step === 1) {
+          return [[t0, 50000, 50010, 49990, 50005, 1]];
+        }
+        if (step === 2) {
+          return [
+            [t0, 50000, 50020, 49990, 50015, 2],
+            [t1, 50015, 50030, 50010, 50025, 3],
+            [t2, 50025, 50040, 50020, 50035, 1],
+          ];
+        }
+        return [];
+      },
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      wsClient: mockWs,
+      now: () => 1_700_001_900_000,
+    });
+    const foundation = new TalariaDataFoundation({ dataDir, feed });
+    const received: MarketTickEvent[] = [];
+
+    for await (const evt of foundation.subscribeRealtime("BTC-USDT-PERP", "15m")) {
+      received.push(evt);
+      if (received.length >= 4) {
+        break;
+      }
+    }
+
+    expect(received.map((e) => [e.tsEvent, e.isBarClosed, e.bar.close])).toEqual([
+      [t0, false, "50005"],
+      [t0, true, "50015"],
+      [t1, true, "50025"],
+      [t2, false, "50035"],
+    ]);
+    expect(foundation.getHotStats().hotBarCount).toBe(2);
+
+    await foundation.close();
+  });
+
+  it("does not mark a 31-day January 1M candle as closed before February 1 UTC", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BTC-USDT-PERP")!;
+    const decOpen = Date.UTC(2023, 11, 1); // 2023-12-01
+    const janOpen = Date.UTC(2024, 0, 1); // 2024-01-01 (31 days)
+    const jan31Fetch = Date.UTC(2024, 0, 31, 12, 0, 0);
+
+    const mockRest: CcxtRestLike = {
+      async fetchOHLCV() {
+        return [
+          [decOpen, 40000, 44000, 39000, 42000, 100],
+          [janOpen, 42000, 45000, 41000, 43000, 50],
+        ];
+      },
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      restClient: mockRest,
+      now: () => jan31Fetch,
+    });
+
+    const bars = await feed.fetchHistoricalBars(btc, "1M");
+    expect(bars.map((b) => b.tsEvent)).toEqual([decOpen]);
+  });
 });

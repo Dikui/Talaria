@@ -19,6 +19,7 @@ import {
 import { FileInstrumentCatalog, type InstrumentInput } from "./catalog.js";
 import { ColdStore } from "./cold-store.js";
 import { utcMonthKey } from "./decimal-normalize.js";
+import { DuckDbSession } from "./duckdb-session.js";
 import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { CcxtBinanceUsdmFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
@@ -71,6 +72,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly now: () => number;
   private readonly hotStore: HotStore;
   private readonly manifestStore: ManifestStore;
+  private readonly duckSession: DuckDbSession;
   private readonly coldStore: ColdStore;
   private readonly snapshotStore: SnapshotStore;
   private readonly channels = new Map<string, ChannelState>();
@@ -95,8 +97,9 @@ export class TalariaDataFoundation implements DataFoundation {
     this.now = options.now ?? (() => Date.now());
     this.hotStore = new HotStore(this.dataDir);
     this.manifestStore = new ManifestStore(this.dataDir);
-    this.coldStore = new ColdStore(this.dataDir);
-    this.snapshotStore = new SnapshotStore(this.dataDir, this.coldStore);
+    this.duckSession = new DuckDbSession();
+    this.coldStore = new ColdStore(this.dataDir, this.duckSession);
+    this.snapshotStore = new SnapshotStore(this.dataDir, this.duckSession);
   }
 
   private assertOpen(): void {
@@ -342,64 +345,89 @@ export class TalariaDataFoundation implements DataFoundation {
     const flushedBarRowIds: number[] = [];
     const flushedDerivRowIds: number[] = [];
 
-    const barGroups = new Map<string, HotBarRow[]>();
+    interface FlushBucket<TRow, TSubKey> {
+      readonly instrumentId: string;
+      readonly subKey: TSubKey;
+      readonly monthKey: string;
+      readonly rows: TRow[];
+    }
+
+    const barBuckets = new Map<string, FlushBucket<HotBarRow, Timeframe>>();
     for (const row of hotBars) {
       const monthKey = utcMonthKey(row.bar.tsEvent);
       const groupKey = `${row.bar.instrumentId}|${row.bar.timeframe}|${monthKey}`;
-      const bucket = barGroups.get(groupKey) ?? [];
-      bucket.push(row);
-      barGroups.set(groupKey, bucket);
+      let bucket = barBuckets.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          instrumentId: row.bar.instrumentId,
+          subKey: row.bar.timeframe,
+          monthKey,
+          rows: [],
+        };
+        barBuckets.set(groupKey, bucket);
+      }
+      bucket.rows.push(row);
     }
 
-    for (const [, rows] of barGroups) {
-      const sample = rows[0]!.bar;
-      const instrument = this.instruments.get(sample.instrumentId);
+    for (const bucket of barBuckets.values()) {
+      const instrument = this.instruments.get(bucket.instrumentId);
       if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${sample.instrumentId}`);
+        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
       }
       const partition = await this.coldStore.exportBarsPartition(
         instrument,
-        sample.timeframe,
-        utcMonthKey(sample.tsEvent),
-        rows,
+        bucket.subKey,
+        bucket.monthKey,
+        bucket.rows,
         createdTs,
       );
       createdPartitions.push(partition);
-      for (const r of rows) {
+      for (const r of bucket.rows) {
         flushedBarRowIds.push(r.rowId);
       }
     }
 
-    const derivGroups = new Map<string, HotDerivativeRow[]>();
+    const derivBuckets = new Map<string, FlushBucket<HotDerivativeRow, DerivativeKind>>();
     for (const row of hotDerivs) {
       const monthKey = utcMonthKey(row.record.tsEvent);
       const groupKey = `${row.record.instrumentId}|${row.record.kind}|${monthKey}`;
-      const bucket = derivGroups.get(groupKey) ?? [];
-      bucket.push(row);
-      derivGroups.set(groupKey, bucket);
+      let bucket = derivBuckets.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          instrumentId: row.record.instrumentId,
+          subKey: row.record.kind,
+          monthKey,
+          rows: [],
+        };
+        derivBuckets.set(groupKey, bucket);
+      }
+      bucket.rows.push(row);
     }
 
-    for (const [, rows] of derivGroups) {
-      const sample = rows[0]!.record;
-      const instrument = this.instruments.get(sample.instrumentId);
+    for (const bucket of derivBuckets.values()) {
+      const instrument = this.instruments.get(bucket.instrumentId);
       if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${sample.instrumentId}`);
+        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
       }
       const partition = await this.coldStore.exportDerivativesPartition(
         instrument,
-        sample.kind,
-        utcMonthKey(sample.tsEvent),
-        rows,
+        bucket.subKey,
+        bucket.monthKey,
+        bucket.rows,
         createdTs,
       );
       createdPartitions.push(partition);
-      for (const r of rows) {
+      for (const r of bucket.rows) {
         flushedDerivRowIds.push(r.rowId);
       }
     }
 
-    this.manifestStore.recordPartitions(createdPartitions);
-    this.hotStore.pruneFlushedRows(flushedBarRowIds, flushedDerivRowIds);
+    this.hotStore.commitFlushWithManifest(
+      this.manifestStore.dbPath,
+      createdPartitions,
+      flushedBarRowIds,
+      flushedDerivRowIds,
+    );
 
     return {
       flushedBars: flushedBarRowIds.length,

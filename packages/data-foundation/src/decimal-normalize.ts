@@ -4,6 +4,8 @@ import {
   normalizeDecimalStr,
   roundToTick,
   type DecimalStr,
+  type DerivativeKind,
+  type Instrument,
   type Timeframe,
 } from "@talaria/types";
 
@@ -89,6 +91,34 @@ export function bigintToSafeInt(value: unknown, label: string): number {
 
 export function timeframeToMs(timeframe: Timeframe): number {
   return TIMEFRAME_MS_MAP[timeframe];
+}
+
+/**
+ * Computes the exact UTC bar close timestamp (exclusive upper bound of the candle).
+ * Uses UTC calendar month boundaries for `"1M"` so 31-day months never close early.
+ */
+export function barCloseTs(tsOpen: number, timeframe: Timeframe): number {
+  if (timeframe === "1M") {
+    const d = new Date(tsOpen);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+  }
+  return tsOpen + TIMEFRAME_MS_MAP[timeframe];
+}
+
+export function barQuoteScale(instrument: Instrument): number {
+  return Math.min(6, Math.max(2, instrument.priceScale + instrument.qtyScale));
+}
+
+export function derivativeScaleForKind(instrument: Instrument, kind: DerivativeKind): number {
+  switch (kind) {
+    case "funding_rate":
+      return 8;
+    case "mark_price":
+    case "index_price":
+      return Math.max(instrument.priceScale, 8);
+    case "open_interest":
+      return Math.max(instrument.qtyScale, 4);
+  }
 }
 
 export function utcMonthKey(tsEvent: number): string {

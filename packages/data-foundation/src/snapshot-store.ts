@@ -3,22 +3,24 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
-  BarRecordSchema,
-  DerivativeRecordSchema,
   EvidenceSnapshotSchema,
   InstrumentSchema,
-  normalizeDecimalStr,
   type BarRecord,
-  type DerivativeKind,
   type DerivativeRecord,
   type EvidenceSnapshot,
   type PointInTimeView,
   type SnapshotReason,
   type Timeframe,
 } from "@talaria/types";
-import type { ColdStore } from "./cold-store.js";
-import { bigintToSafeInt } from "./decimal-normalize.js";
-import { barQuoteScale, sha256Buffer, sha256File, sqlStringLiteral } from "./sql-helpers.js";
+import { barQuoteScale } from "./decimal-normalize.js";
+import {
+  DuckDbSession,
+  mapDuckBarRow,
+  mapDuckDerivativeRow,
+  sha256Buffer,
+  sha256File,
+  sqlStringLiteral,
+} from "./duckdb-session.js";
 
 function canonicalPayloadHash(view: PointInTimeView): string {
   const canonicalBars = view.bars.map((b) => ({
@@ -62,11 +64,11 @@ export class SnapshotStore {
   readonly snapshotsDir: string;
   private readonly dataDir: string;
   private readonly db: DatabaseSync;
-  private readonly coldStore: ColdStore;
+  private readonly session: DuckDbSession;
 
-  constructor(dataDir: string, coldStore: ColdStore) {
+  constructor(dataDir: string, session: DuckDbSession = new DuckDbSession()) {
     this.dataDir = dataDir;
-    this.coldStore = coldStore;
+    this.session = session;
     mkdirSync(dataDir, { recursive: true });
     this.snapshotsDir = path.join(dataDir, "snapshots");
     mkdirSync(this.snapshotsDir, { recursive: true });
@@ -114,7 +116,7 @@ export class SnapshotStore {
     const qtyScale = view.instrument.qtyScale;
     const qScale = barQuoteScale(view.instrument);
 
-    await this.coldStore.withConnection(async (conn) => {
+    await this.session.withConnection(async (conn) => {
       await conn.run(`
         CREATE TEMP TABLE snap_rows (
           record_type VARCHAR,
@@ -311,7 +313,7 @@ export class SnapshotStore {
     const timeframe = row.timeframe as Timeframe;
     const cutoffTs = row.cutoff_ts as number;
 
-    const { bars, derivatives } = await this.coldStore.withConnection(async (conn) => {
+    const { bars, derivatives } = await this.session.withConnection(async (conn) => {
       const res = await conn.run(`
         SELECT
           record_type,
@@ -340,43 +342,9 @@ export class SnapshotStore {
 
       for (const item of rows) {
         if (item.record_type === "bar") {
-          loadedBars.push(
-            BarRecordSchema.parse({
-              instrumentId: item.instrument_id as string,
-              timeframe: item.timeframe as Timeframe,
-              tsEvent: bigintToSafeInt(item.ts_event, "snap.bar.ts_event"),
-              tsAvailable: bigintToSafeInt(item.ts_available, "snap.bar.ts_available"),
-              open: normalizeDecimalStr(item.open as string),
-              high: normalizeDecimalStr(item.high as string),
-              low: normalizeDecimalStr(item.low as string),
-              close: normalizeDecimalStr(item.close as string),
-              volume: normalizeDecimalStr(item.volume as string),
-              ...(item.quote_volume !== null && item.quote_volume !== undefined
-                ? { quoteVolume: normalizeDecimalStr(item.quote_volume as string) }
-                : {}),
-              isClosed: Boolean(item.is_closed),
-              revision: bigintToSafeInt(item.revision, "snap.bar.revision"),
-            }),
-          );
+          loadedBars.push(mapDuckBarRow(item, "snap.bar"));
         } else if (item.record_type === "derivative") {
-          loadedDerivs.push(
-            DerivativeRecordSchema.parse({
-              instrumentId: item.instrument_id as string,
-              kind: item.kind as DerivativeKind,
-              tsEvent: bigintToSafeInt(item.ts_event, "snap.deriv.ts_event"),
-              tsAvailable: bigintToSafeInt(item.ts_available, "snap.deriv.ts_available"),
-              value: normalizeDecimalStr(item.deriv_value as string),
-              ...(item.next_funding_ts !== null && item.next_funding_ts !== undefined
-                ? {
-                    nextFundingTs: bigintToSafeInt(
-                      item.next_funding_ts,
-                      "snap.deriv.next_funding_ts",
-                    ),
-                  }
-                : {}),
-              revision: bigintToSafeInt(item.revision, "snap.deriv.revision"),
-            }),
-          );
+          loadedDerivs.push(mapDuckDerivativeRow(item, "deriv_value", "snap.deriv"));
         }
       }
       return { bars: loadedBars, derivatives: loadedDerivs };
