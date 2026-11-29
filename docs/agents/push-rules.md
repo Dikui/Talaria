@@ -4,4 +4,10 @@
 
 ```safe-push-allow
 docs/agents/push-rules.md  ^.*$
+packages/gateway/src/http-server.ts  const token = this\.extractBearerFromHeader\(req\)( \?\? url\.searchParams\.get\("token"\))?;$
+apps/desktop/src/electron/daemon-manager.ts  humanToken: (descriptor|daemon\.descriptor)\.tokens\.HUMAN,$
+apps/desktop/src/electron/main.ts  token: connection\.humanToken,$
+apps/desktop/src/renderer/lib/connection.ts  (const token = params\.get\("token"\) \?\? params\.get\("humanToken"\);|humanToken: json\.humanToken,)$
+apps/desktop/tests/five-part-e2e.test.ts  const agentToken = daemon\.descriptor\.tokens\.EXTERNAL_AGENT;$
+apps/desktop/vite.config.ts  humanToken: (envToken|raw\.tokens\.HUMAN),$
 ```
