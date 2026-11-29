@@ -27,13 +27,7 @@ export function ChartPane() {
   } = useWorkbench();
 
   const venueDesc = venues.find((v) => v.venue === activeVenue);
-  const shortVenueLabel = venueDesc
-    ? locale === "zh-CN"
-      ? venueDesc.shortNameZh
-      : venueDesc.shortNameEn
-    : locale === "zh-CN"
-      ? "币安"
-      : "Binance";
+  const shortVenueLabel = venueDesc?.shortName ?? "Binance";
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
   const pairLabel = activeInstrument

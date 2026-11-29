@@ -48,10 +48,8 @@ export type VenueCategory = z.infer<typeof VenueCategorySchema>;
 
 export const VenueDescriptorSchema = z.object({
   venue: z.string().min(1),
-  displayNameZh: z.string().min(1),
-  displayNameEn: z.string().min(1),
-  shortNameZh: z.string().min(1),
-  shortNameEn: z.string().min(1),
+  displayName: z.string().min(1),
+  shortName: z.string().min(1),
   category: VenueCategorySchema,
   supportedContractTypes: z.array(ContractTypeSchema).min(1),
   status: VenueStatusSchema,

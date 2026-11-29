@@ -307,10 +307,8 @@ export class PermissionGateway {
     return [
       {
         venue: "binance",
-        displayNameZh: "币安",
-        displayNameEn: "Binance",
-        shortNameZh: "币安",
-        shortNameEn: "Binance",
+        displayName: "Binance",
+        shortName: "Binance",
         category: "crypto",
         supportedContractTypes: ["perpetual", "spot"],
         status: "ACTIVE",

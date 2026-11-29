@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ContractType, Instrument, VenueDescriptor } from "@talaria/types";
+import type { ContractType, Instrument } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
 export interface InstrumentPickerModalProps {
@@ -9,13 +9,8 @@ export interface InstrumentPickerModalProps {
 
 type ContractFilter = "ALL" | ContractType;
 
-function venueDisplayName(venue: VenueDescriptor, locale: "zh-CN" | "en"): string {
-  return locale === "zh-CN" ? venue.displayNameZh : venue.displayNameEn;
-}
-
 export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalProps) {
   const {
-    locale,
     messages: t,
     venues,
     activeVenue,
@@ -189,7 +184,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                     onClick={() => setSelectedVenue(v.venue)}
                   >
                     <span className="picker-venue-name">
-                      {venueDisplayName(v, locale)}
+                      {v.displayName}
                     </span>
                     <span
                       className={`picker-status-badge ${isActive ? "is-active-venue" : "is-reserved-venue"}`}
@@ -205,7 +200,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
           <section className="picker-markets-pane" aria-label={t.pickerMarketsHeading}>
             {selectedVenueDesc && selectedVenueDesc.status === "RESERVED" ? (
               <div className="picker-reserved-state" data-testid="reserved-venue-notice">
-                <p>{t.reservedVenueNotice(venueDisplayName(selectedVenueDesc, locale))}</p>
+                <p>{t.reservedVenueNotice(selectedVenueDesc.displayName)}</p>
                 <button
                   type="button"
                   className="btn-primary btn-xs"

@@ -199,20 +199,16 @@ function makeFakeGatewayClient(overrides?: {
   const venues: VenueDescriptor[] = [
     {
       venue: "binance",
-      displayNameZh: "币安",
-      displayNameEn: "Binance",
-      shortNameZh: "币安",
-      shortNameEn: "Binance",
+      displayName: "Binance",
+      shortName: "Binance",
       category: "crypto",
       supportedContractTypes: ["perpetual", "spot"],
       status: "ACTIVE",
     },
     {
       venue: "okx",
-      displayNameZh: "OKX",
-      displayNameEn: "OKX",
-      shortNameZh: "OKX",
-      shortNameEn: "OKX",
+      displayName: "OKX",
+      shortName: "OKX",
       category: "crypto",
       supportedContractTypes: ["perpetual", "spot"],
       status: "RESERVED",
@@ -839,13 +835,17 @@ describe("Workbench UI", () => {
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("instrument-picker-trigger")).toBeTruthy();
+      const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
+      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("永续");
+      expect(triggerText).not.toContain("币安");
     });
 
     fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
 
     await waitFor(() => {
       expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
+      expect(screen.getByTestId("venue-option-binance").textContent).toContain("Binance");
       expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
       expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
     });
@@ -855,7 +855,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "切换至币安" }));
+    fireEvent.click(screen.getByRole("button", { name: "切换至 Binance" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
@@ -873,8 +873,10 @@ describe("Workbench UI", () => {
       expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
       expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-SPOT", "1m", expect.any(Number), 200);
-      expect(screen.getByTestId("instrument-picker-trigger").textContent).toContain("现货");
-      expect(screen.getByTestId("instrument-picker-trigger").textContent).toContain("SOL/USDT");
+      const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
+      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("现货");
+      expect(triggerText).toContain("SOL/USDT");
     });
   });
 });

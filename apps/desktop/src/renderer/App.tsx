@@ -528,12 +528,8 @@ export function App({
   }, [activeInstrument, venues]);
 
   const activeVenueShortLabel = useMemo(() => {
-    const desc = venues.find((v) => v.venue === activeVenue);
-    if (desc) {
-      return locale === "zh-CN" ? desc.shortNameZh : desc.shortNameEn;
-    }
-    return locale === "zh-CN" ? "币安" : "Binance";
-  }, [venues, activeVenue, locale]);
+    return venues.find((v) => v.venue === activeVenue)?.shortName ?? "Binance";
+  }, [venues, activeVenue]);
 
   const activeContractType: ContractType = useMemo(() => {
     if (activeInstrument) return activeInstrument.contractType;

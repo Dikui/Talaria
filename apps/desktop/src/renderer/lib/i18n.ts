@@ -199,8 +199,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "当前看盘",
   selectInstrumentBtn: "选用",
   reservedVenueNotice: (venueName) =>
-    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用币安（binance）。`,
-  switchToBinanceBtn: "切换至币安",
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用 Binance。`,
+  switchToBinanceBtn: "切换至 Binance",
   emptyMarketsMatch: "未找到匹配的交易标的。",
   tickAndStepMeta: (tick, step) => `最小跳动 ${tick} · 最小步长 ${step}`,
   timeframeAria: "快捷周期切换",
@@ -394,7 +394,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "Current",
   selectInstrumentBtn: "Select",
   reservedVenueNotice: (venueName) =>
-    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance (binance).`,
+    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance.`,
   switchToBinanceBtn: "Switch to Binance",
   emptyMarketsMatch: "No matching instruments found.",
   tickAndStepMeta: (tick, step) => `Tick ${tick} · Lot ${step}`,
