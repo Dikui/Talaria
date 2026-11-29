@@ -1,0 +1,428 @@
+/**
+ * Contract tests for DeterministicCore online plugin calculation, real-time tick/bar-close
+ * evaluation, AlertRule triggering with EvidenceSnapshot freezing, and CoreEventStream.
+ * Provenance: Ticket 03, docs/architecture.md §4.2, ADR-0004, ADR-0005.
+ * Scale: medium | Kind: spec
+ */
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type ChartOverlay,
+  type CoreEvent,
+  type DataFoundationPort,
+  type DeterministicCorePort,
+  type EvidenceSnapshot,
+  type Instrument,
+  type MarketTickEvent,
+  type PitQueryOptions,
+  type PointInTimeView,
+  type SnapshotReason,
+  type Timeframe,
+} from "@talaria/types";
+import { DeterministicCore } from "../src/deterministic-core.js";
+import { PluginRegistry } from "../src/plugin-registry.js";
+
+function makeInstrument(): Instrument {
+  return {
+    instrumentId: "binance_usdm:BTC/USDT:USDT",
+    venue: "binance_usdm",
+    symbol: "BTC/USDT:USDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  };
+}
+
+function makeBar(
+  idx: number,
+  open: string,
+  high: string,
+  low: string,
+  close: string,
+  isClosed = true,
+): BarRecord {
+  return {
+    instrumentId: "binance_usdm:BTC/USDT:USDT",
+    timeframe: "15m",
+    tsEvent: 1_700_000_000_000 + idx * 900_000,
+    tsAvailable: 1_700_000_900_000 + idx * 900_000,
+    open: assertDecimalStr(open),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("100"),
+    isClosed,
+  };
+}
+
+/**
+ * In-memory DataFoundationPort fake replacing DuckDB/Parquet/ccxt DataFoundation for core unit tests.
+ */
+class FakeDataFoundation implements DataFoundationPort {
+  private readonly inst = makeInstrument();
+  readonly bars: BarRecord[];
+  readonly frozenRequests: Array<{ options: PitQueryOptions; reason: SnapshotReason }> = [];
+  readonly snapshots = new Map<string, EvidenceSnapshot>();
+  private readonly streamTicks: MarketTickEvent[] = [];
+
+  readonly instruments = {
+    get: (id: string) => (id === this.inst.instrumentId ? this.inst : null),
+    list: () => [this.inst],
+    findBySymbol: (venue: string, symbol: string) =>
+      venue === this.inst.venue && symbol === this.inst.symbol ? this.inst : null,
+  };
+
+  constructor(initialBars: BarRecord[], streamTicks: MarketTickEvent[] = []) {
+    this.bars = [...initialBars];
+    this.streamTicks = streamTicks;
+  }
+
+  async *subscribeRealtime(
+    _instrumentId: string,
+    _timeframe: Timeframe,
+  ): AsyncIterable<MarketTickEvent> {
+    for (const tick of this.streamTicks) {
+      yield tick;
+    }
+  }
+
+  async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+    const visible = this.bars
+      .filter((b) => b.tsAvailable <= options.cutoffTs)
+      .slice(-options.limitBars);
+    return {
+      instrument: this.inst,
+      timeframe: options.timeframe,
+      cutoffTs: options.cutoffTs,
+      bars: visible,
+      derivatives: [],
+    };
+  }
+
+  async freezeEvidenceSnapshot(
+    options: PitQueryOptions,
+    reason: SnapshotReason,
+  ): Promise<EvidenceSnapshot> {
+    this.frozenRequests.push({ options, reason });
+    const view = await this.queryPit(options);
+    const snapshotId = `snap-${this.frozenRequests.length}`;
+    const snap: EvidenceSnapshot = {
+      snapshotId,
+      instrumentId: options.instrumentId,
+      timeframe: options.timeframe,
+      cutoffTs: options.cutoffTs,
+      reason,
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      createdTs: options.cutoffTs,
+      barCount: view.bars.length,
+      derivativeCount: 0,
+      view,
+    };
+    this.snapshots.set(snapshotId, snap);
+    return snap;
+  }
+
+  async getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {
+    return this.snapshots.get(snapshotId) ?? null;
+  }
+}
+
+describe("DeterministicCore", () => {
+  it("computes active plugin series and overlays via computeChartState and allows runtime param updates", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const dataFoundation = new FakeDataFoundation([
+      makeBar(0, "10", "12", "9", "10"),
+      makeBar(1, "10", "15", "10", "20"),
+      makeBar(2, "20", "32", "19", "30"),
+      makeBar(3, "30", "52", "29", "50"),
+    ]);
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_005_000_000,
+    });
+
+    // Verify structural conformance to DeterministicCorePort
+    const port: DeterministicCorePort = core;
+    expect(port.executionSeam.mode).toBe("ANALYSIS_ONLY");
+
+    await core.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: true,
+      params: { period: 3 },
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "structure.swing-key-level",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "structure.fvg",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "signal.structure-touch",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_000_000_000,
+    });
+
+    const state = await core.computeChartState(
+      "binance_usdm:BTC/USDT:USDT",
+      "15m",
+      1_700_003_600_000,
+    );
+    expect(state.seriesByPlugin["indicator.ema"]?.map((p) => p.values.ema)).toEqual([
+      null,
+      null,
+      "20",
+      "35",
+    ]);
+
+    // Update EMA period at runtime to 2 -> immediately reflected without core code changes
+    await core.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: true,
+      params: { period: 2 },
+      updatedTs: 1_700_004_000_000,
+    });
+    const updatedState = await core.computeChartState(
+      "binance_usdm:BTC/USDT:USDT",
+      "15m",
+      1_700_003_600_000,
+    );
+    // SMA(10, 20) = 15; alpha = 2/3; idx 2: (2/3)*30 + (1/3)*15 = 25; idx 3: (2/3)*50 + (1/3)*25 = 41.666...
+    expect(updatedState.seriesByPlugin["indicator.ema"]?.[2]?.values.ema).toBe("25");
+    core.close();
+  });
+
+  it("evaluates alerts on ticks and closed bars, freezes EvidenceSnapshot on trigger, and broadcasts CoreEventStream", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    // Bars 0..2 form confirmed swing high at idx 1 (120) with confirmBars=1
+    const bars = [
+      makeBar(0, "98", "100", "95", "99"),
+      makeBar(1, "99", "120", "98", "110"),
+      makeBar(2, "110", "112", "105", "108"),
+    ];
+    const bar3 = makeBar(3, "108", "126", "107", "125", true);
+    const dataFoundation = new FakeDataFoundation(bars);
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_005_000_000,
+    });
+
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((e) => events.push(e));
+
+    await core.setPluginConfig({
+      pluginId: "signal.structure-touch",
+      enabled: true,
+      params: { confirmBars: 1, tolerancePct: "0", minGapPct: "0" },
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "structure.swing-key-level",
+      enabled: true,
+      params: { confirmBars: 1, maxLevels: 12 },
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "structure.fvg",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_000_000_000,
+    });
+
+    const humanLevel: ChartOverlay = {
+      overlayId: "ov-key-120",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Key Resistance 120",
+      geometry: { kind: "key_level", price: assertDecimalStr("120"), startTs: 1_700_000_000_000 },
+      lineage: [],
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+    await core.upsertOverlay(humanLevel);
+
+    await core.upsertAlertRule({
+      alertId: "rule-price-above",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Price > 120",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("120") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.upsertAlertRule({
+      alertId: "rule-overlay-touch",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Touch key 120",
+      condition: { kind: "overlay_touch", overlayId: "ov-key-120", toleranceTicks: 0 },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+    await core.upsertAlertRule({
+      alertId: "rule-signal-break",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Signal break up",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "signal.structure-touch",
+        signalName: "structure_break_up",
+      },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+
+    // Tick 1 (unclosed bar at 108) establishes prior price below 120 without triggering
+    const unclosedTick: MarketTickEvent = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: bar3.tsEvent,
+      tsAvailable: bar3.tsAvailable - 10_000,
+      bar: makeBar(3, "108", "110", "107", "108", false),
+      isBarClosed: false,
+    };
+    expect(await core.processMarketTick(unclosedTick)).toEqual([]);
+
+    // Append closed bar3 to dataFoundation and process bar-close tick
+    dataFoundation.bars.push(bar3);
+    const triggers = await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: bar3.tsEvent,
+      tsAvailable: bar3.tsAvailable,
+      bar: bar3,
+      isBarClosed: true,
+    });
+
+    expect(triggers).toHaveLength(3);
+    expect(dataFoundation.frozenRequests).toHaveLength(3);
+    expect(dataFoundation.frozenRequests.every((r) => r.reason === "ALERT_TRIGGER")).toBe(true);
+    expect(triggers.map((t) => t.alertId).sort()).toEqual([
+      "rule-overlay-touch",
+      "rule-price-above",
+      "rule-signal-break",
+    ]);
+    expect(await core.listAlertTriggers(10)).toHaveLength(3);
+    expect(events.some((e) => e.type === "alert.triggered")).toBe(true);
+    expect(events.some((e) => e.type === "plugin.evaluated")).toBe(true);
+
+    core.close();
+  });
+
+  it("consumes subscribeRealtime stream and preserves human override over re-evaluated deterministic overlays", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const bars = [
+      makeBar(0, "98", "100", "95", "99"),
+      makeBar(1, "99", "120", "98", "110"),
+      makeBar(2, "110", "112", "105", "108"),
+    ];
+    const bar3 = makeBar(3, "108", "115", "107", "112", true);
+    const dataFoundation = new FakeDataFoundation(
+      [...bars, bar3],
+      [
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          timeframe: "15m",
+          tsEvent: bar3.tsEvent,
+          tsAvailable: bar3.tsAvailable,
+          bar: bar3,
+          isBarClosed: true,
+        },
+      ],
+    );
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_005_000_000,
+    });
+
+    await core.setPluginConfig({
+      pluginId: "structure.swing-key-level",
+      enabled: true,
+      params: { confirmBars: 1, maxLevels: 12 },
+      updatedTs: 1_700_000_000_000,
+    });
+    for (const id of ["indicator.ema", "structure.fvg", "signal.structure-touch"]) {
+      await core.setPluginConfig({
+        pluginId: id,
+        enabled: false,
+        params: {},
+        updatedTs: 1_700_000_000_000,
+      });
+    }
+
+    // First compute persists the deterministic swing high overlay
+    await core.computeChartState("binance_usdm:BTC/USDT:USDT", "15m", bars[2]!.tsAvailable, {
+      persistOverlays: true,
+    });
+    const detOverlays = await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
+    expect(detOverlays).toHaveLength(1);
+    const detId = detOverlays[0]!.overlayId;
+
+    // Human edits the deterministic overlay
+    const humanVersion = await core.editOverlayAsHuman(detId, {
+      geometry: { kind: "key_level", price: assertDecimalStr("121"), startTs: bars[1]!.tsEvent },
+      editedBy: "trader-1",
+      editedTs: 1_700_003_000_000,
+    });
+
+    // Running realtime stream processes bar3 and re-computes swing-key-level,
+    // which must NOT reactivate or overwrite the hidden deterministic overlay.
+    await core.consumeRealtimeOnce("binance_usdm:BTC/USDT:USDT", "15m");
+
+    const activeAfter = await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
+    expect(activeAfter).toHaveLength(1);
+    expect(activeAfter[0]?.overlayId).toBe(humanVersion.overlayId);
+    expect(activeAfter[0]?.source).toBe("HUMAN");
+
+    core.close();
+  });
+});

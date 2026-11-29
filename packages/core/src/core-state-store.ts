@@ -1,0 +1,543 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  AlertRuleSchema,
+  AlertTriggerEventSchema,
+  ChartOverlaySchema,
+  PluginConfigSchema,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type ChartOverlay,
+  type ChartOverlayGeometry,
+  type ChartOverlayKind,
+  type OutputSource,
+  type OverlayLineage,
+  type PluginConfig,
+  type Timeframe,
+} from "@talaria/types";
+
+export interface CoreStateStoreOptions {
+  readonly dbPath?: string;
+}
+
+export interface OverlayListFilter {
+  readonly sources?: readonly OutputSource[];
+  readonly outputSources?: readonly OutputSource[];
+  readonly kinds?: readonly ChartOverlayKind[];
+  readonly includeInactive?: boolean;
+}
+
+export interface HumanOverlayEditPatch {
+  readonly title?: string;
+  readonly geometry?: ChartOverlayGeometry;
+  readonly editedBy: string;
+  readonly editedTs: number;
+  readonly newOverlayId?: string;
+}
+
+interface OverlayRow {
+  readonly overlay_id: string;
+  readonly instrument_id: string;
+  readonly timeframe: string | null;
+  readonly kind: string;
+  readonly source: string;
+  readonly title: string;
+  readonly geometry_json: string;
+  readonly lineage_json: string;
+  readonly plugin_id: string | null;
+  readonly snapshot_id: string | null;
+  readonly created_ts: number;
+  readonly updated_ts: number;
+  readonly active: number;
+}
+
+function rowToOverlay(row: OverlayRow): ChartOverlay {
+  return ChartOverlaySchema.parse({
+    overlayId: row.overlay_id,
+    instrumentId: row.instrument_id,
+    ...(row.timeframe !== null ? { timeframe: row.timeframe } : {}),
+    kind: row.kind,
+    source: row.source,
+    title: row.title,
+    geometry: JSON.parse(row.geometry_json),
+    lineage: JSON.parse(row.lineage_json),
+    ...(row.plugin_id !== null ? { pluginId: row.plugin_id } : {}),
+    ...(row.snapshot_id !== null ? { snapshotId: row.snapshot_id } : {}),
+    createdTs: row.created_ts,
+    updatedTs: row.updated_ts,
+    active: row.active === 1,
+  });
+}
+
+export class CoreStateStore {
+  private readonly db: DatabaseSync;
+  readonly journalMode: string;
+
+  constructor(options: CoreStateStoreOptions = {}) {
+    const dbPath = options.dbPath ?? ":memory:";
+    if (dbPath !== ":memory:") {
+      mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    const modeRow = this.db.prepare("PRAGMA journal_mode = WAL").get() as
+      | { journal_mode?: string }
+      | undefined;
+    this.journalMode = modeRow?.journal_mode ?? "memory";
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS plugin_configs (
+        plugin_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        params_json TEXT NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS chart_overlays (
+        overlay_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        geometry_json TEXT NOT NULL,
+        lineage_json TEXT NOT NULL,
+        plugin_id TEXT,
+        snapshot_id TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        active INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chart_overlays_lookup
+        ON chart_overlays (instrument_id, active, source, kind);
+
+      CREATE TABLE IF NOT EXISTS alert_rules (
+        alert_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        name TEXT NOT NULL,
+        condition_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        cooldown_ms INTEGER NOT NULL,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_alert_rules_instrument
+        ON alert_rules (instrument_id, timeframe, enabled);
+
+      CREATE TABLE IF NOT EXISTS alert_triggers (
+        trigger_id TEXT PRIMARY KEY,
+        alert_id TEXT NOT NULL,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        snapshot_id TEXT NOT NULL,
+        trigger_price TEXT NOT NULL,
+        ts_triggered INTEGER NOT NULL,
+        message TEXT NOT NULL,
+        overlay_id TEXT,
+        plugin_id TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_alert_triggers_ts
+        ON alert_triggers (ts_triggered DESC);
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listPluginConfigs(): readonly PluginConfig[] {
+    const rows = this.db
+      .prepare(
+        "SELECT plugin_id, enabled, params_json, updated_ts FROM plugin_configs ORDER BY plugin_id ASC",
+      )
+      .all() as Array<{
+      plugin_id: string;
+      enabled: number;
+      params_json: string;
+      updated_ts: number;
+    }>;
+
+    return rows.map((row) =>
+      PluginConfigSchema.parse({
+        pluginId: row.plugin_id,
+        enabled: row.enabled === 1,
+        params: JSON.parse(row.params_json),
+        updatedTs: row.updated_ts,
+      }),
+    );
+  }
+
+  getPluginConfig(pluginId: string): PluginConfig | null {
+    const row = this.db
+      .prepare(
+        "SELECT plugin_id, enabled, params_json, updated_ts FROM plugin_configs WHERE plugin_id = ?",
+      )
+      .get(pluginId) as
+      | {
+          plugin_id: string;
+          enabled: number;
+          params_json: string;
+          updated_ts: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return PluginConfigSchema.parse({
+      pluginId: row.plugin_id,
+      enabled: row.enabled === 1,
+      params: JSON.parse(row.params_json),
+      updatedTs: row.updated_ts,
+    });
+  }
+
+  setPluginConfig(config: PluginConfig): void {
+    const parsed = PluginConfigSchema.parse(config);
+    this.db
+      .prepare(
+        `INSERT INTO plugin_configs (plugin_id, enabled, params_json, updated_ts)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(plugin_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           params_json = excluded.params_json,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(
+        parsed.pluginId,
+        parsed.enabled ? 1 : 0,
+        JSON.stringify(parsed.params),
+        parsed.updatedTs,
+      );
+  }
+
+  getOverlay(overlayId: string): ChartOverlay | null {
+    const row = this.db
+      .prepare("SELECT * FROM chart_overlays WHERE overlay_id = ?")
+      .get(overlayId) as OverlayRow | undefined;
+    return row ? rowToOverlay(row) : null;
+  }
+
+  hasHumanDerivative(parentOverlayId: string): boolean {
+    const rows = this.db
+      .prepare("SELECT lineage_json FROM chart_overlays WHERE source = 'HUMAN' AND active = 1")
+      .all() as Array<{ lineage_json: string }>;
+    for (const row of rows) {
+      const lineage = JSON.parse(row.lineage_json) as OverlayLineage[];
+      if (lineage.some((entry) => entry.parentOverlayId === parentOverlayId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  listOverlays(
+    instrumentId: string,
+    timeframe?: Timeframe,
+    filter: OverlayListFilter = {},
+  ): readonly ChartOverlay[] {
+    const conditions: string[] = ["instrument_id = ?"];
+    const params: Array<string | number> = [instrumentId];
+
+    if (timeframe !== undefined) {
+      conditions.push("(timeframe = ? OR timeframe IS NULL)");
+      params.push(timeframe);
+    }
+
+    if (!filter.includeInactive) {
+      conditions.push("active = 1");
+    }
+
+    const sources = filter.sources ?? filter.outputSources;
+    if (sources && sources.length > 0) {
+      const placeholders = sources.map(() => "?").join(", ");
+      conditions.push(`source IN (${placeholders})`);
+      params.push(...sources);
+    }
+
+    if (filter.kinds && filter.kinds.length > 0) {
+      const placeholders = filter.kinds.map(() => "?").join(", ");
+      conditions.push(`kind IN (${placeholders})`);
+      params.push(...filter.kinds);
+    }
+
+    const sql = `SELECT * FROM chart_overlays WHERE ${conditions.join(" AND ")} ORDER BY created_ts ASC, overlay_id ASC`;
+    const rows = this.db.prepare(sql).all(...params) as unknown as OverlayRow[];
+    return rows.map(rowToOverlay);
+  }
+
+  private writeOverlayRow(overlay: ChartOverlay): void {
+    this.db
+      .prepare(
+        `INSERT INTO chart_overlays (
+           overlay_id, instrument_id, timeframe, kind, source, title,
+           geometry_json, lineage_json, plugin_id, snapshot_id,
+           created_ts, updated_ts, active
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(overlay_id) DO UPDATE SET
+           instrument_id = excluded.instrument_id,
+           timeframe = excluded.timeframe,
+           kind = excluded.kind,
+           source = excluded.source,
+           title = excluded.title,
+           geometry_json = excluded.geometry_json,
+           lineage_json = excluded.lineage_json,
+           plugin_id = excluded.plugin_id,
+           snapshot_id = excluded.snapshot_id,
+           updated_ts = excluded.updated_ts,
+           active = excluded.active`,
+      )
+      .run(
+        overlay.overlayId,
+        overlay.instrumentId,
+        overlay.timeframe ?? null,
+        overlay.kind,
+        overlay.source,
+        overlay.title,
+        JSON.stringify(overlay.geometry),
+        JSON.stringify(overlay.lineage),
+        overlay.pluginId ?? null,
+        overlay.snapshotId ?? null,
+        overlay.createdTs,
+        overlay.updatedTs,
+        overlay.active ? 1 : 0,
+      );
+  }
+
+  editOverlayAsHuman(targetOverlayId: string, patch: HumanOverlayEditPatch): ChartOverlay {
+    return this.runInTransaction(() => {
+      const existing = this.getOverlay(targetOverlayId);
+      if (!existing) {
+        throw new Error(`Overlay not found: ${targetOverlayId}`);
+      }
+
+      if (existing.source === "HUMAN") {
+        const updated = ChartOverlaySchema.parse({
+          ...existing,
+          title: patch.title ?? existing.title,
+          geometry: patch.geometry ?? existing.geometry,
+          updatedTs: patch.editedTs,
+          active: true,
+        });
+        this.writeOverlayRow(updated);
+        return updated;
+      }
+
+      return this.editOverlayAsHumanInternal(existing, patch);
+    });
+  }
+
+  upsertOverlay(overlay: ChartOverlay, editedBy = "human"): ChartOverlay {
+    const parsed = ChartOverlaySchema.parse(overlay);
+    return this.runInTransaction(() => {
+      const existing = this.getOverlay(parsed.overlayId);
+
+      // Single-layer rule: replacing a non-HUMAN overlay with a HUMAN version hides the original
+      // and appends lineage pointing back to the original overlay ID.
+      if (existing && existing.source !== "HUMAN" && parsed.source === "HUMAN") {
+        return this.editOverlayAsHumanInternal(existing, {
+          title: parsed.title,
+          geometry: parsed.geometry,
+          editedBy,
+          editedTs: parsed.updatedTs,
+        });
+      }
+
+      // If caller already built the HUMAN child overlay with lineage referencing a non-HUMAN parent,
+      // automatically mark that parent hidden if still active.
+      if (parsed.source === "HUMAN" && parsed.lineage.length > 0) {
+        const lastParentId = parsed.lineage[parsed.lineage.length - 1]!.parentOverlayId;
+        const parent = this.getOverlay(lastParentId);
+        if (parent && parent.source !== "HUMAN" && parent.active) {
+          this.writeOverlayRow({
+            ...parent,
+            active: false,
+            updatedTs: parsed.updatedTs,
+          });
+        }
+      }
+
+      this.writeOverlayRow(parsed);
+      return parsed;
+    });
+  }
+
+  private editOverlayAsHumanInternal(
+    existing: ChartOverlay,
+    patch: HumanOverlayEditPatch,
+  ): ChartOverlay {
+    const hiddenOriginal = ChartOverlaySchema.parse({
+      ...existing,
+      active: false,
+      updatedTs: patch.editedTs,
+    });
+    this.writeOverlayRow(hiddenOriginal);
+
+    const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+    const nextOverlay = ChartOverlaySchema.parse({
+      ...existing,
+      overlayId: patch.newOverlayId ?? `ov-human-${randomUUID()}`,
+      source: "HUMAN",
+      title: patch.title ?? existing.title,
+      geometry: patch.geometry ?? existing.geometry,
+      lineage: [
+        ...existing.lineage,
+        {
+          parentOverlayId: existing.overlayId,
+          rootOverlayId,
+          previousSource: existing.source,
+          editedBy: patch.editedBy,
+          editedTs: patch.editedTs,
+        },
+      ],
+      createdTs: patch.editedTs,
+      updatedTs: patch.editedTs,
+      active: true,
+    });
+    this.writeOverlayRow(nextOverlay);
+    return nextOverlay;
+  }
+
+  listAlertRules(instrumentId?: string): readonly AlertRule[] {
+    const rows = (
+      instrumentId !== undefined
+        ? this.db
+            .prepare("SELECT * FROM alert_rules WHERE instrument_id = ? ORDER BY created_ts ASC")
+            .all(instrumentId)
+        : this.db.prepare("SELECT * FROM alert_rules ORDER BY created_ts ASC").all()
+    ) as Array<{
+      alert_id: string;
+      instrument_id: string;
+      timeframe: string;
+      name: string;
+      condition_json: string;
+      enabled: number;
+      cooldown_ms: number;
+      created_ts: number;
+      updated_ts: number;
+    }>;
+
+    return rows.map((row) =>
+      AlertRuleSchema.parse({
+        alertId: row.alert_id,
+        instrumentId: row.instrument_id,
+        timeframe: row.timeframe,
+        name: row.name,
+        condition: JSON.parse(row.condition_json),
+        enabled: row.enabled === 1,
+        cooldownMs: row.cooldown_ms,
+        createdTs: row.created_ts,
+        updatedTs: row.updated_ts,
+      }),
+    );
+  }
+
+  upsertAlertRule(rule: AlertRule): AlertRule {
+    const parsed = AlertRuleSchema.parse(rule);
+    this.db
+      .prepare(
+        `INSERT INTO alert_rules (
+           alert_id, instrument_id, timeframe, name, condition_json,
+           enabled, cooldown_ms, created_ts, updated_ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(alert_id) DO UPDATE SET
+           instrument_id = excluded.instrument_id,
+           timeframe = excluded.timeframe,
+           name = excluded.name,
+           condition_json = excluded.condition_json,
+           enabled = excluded.enabled,
+           cooldown_ms = excluded.cooldown_ms,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(
+        parsed.alertId,
+        parsed.instrumentId,
+        parsed.timeframe,
+        parsed.name,
+        JSON.stringify(parsed.condition),
+        parsed.enabled ? 1 : 0,
+        parsed.cooldownMs,
+        parsed.createdTs,
+        parsed.updatedTs,
+      );
+    return parsed;
+  }
+
+  recordAlertTrigger(trigger: AlertTriggerEvent): AlertTriggerEvent {
+    const parsed = AlertTriggerEventSchema.parse(trigger);
+    this.db
+      .prepare(
+        `INSERT INTO alert_triggers (
+           trigger_id, alert_id, instrument_id, timeframe, snapshot_id,
+           trigger_price, ts_triggered, message, overlay_id, plugin_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.triggerId,
+        parsed.alertId,
+        parsed.instrumentId,
+        parsed.timeframe,
+        parsed.snapshotId,
+        parsed.triggerPrice,
+        parsed.tsTriggered,
+        parsed.message,
+        parsed.overlayId ?? null,
+        parsed.pluginId ?? null,
+      );
+    return parsed;
+  }
+
+  listAlertTriggers(limit = 100): readonly AlertTriggerEvent[] {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`limit must be a positive integer, got: ${limit}`);
+    }
+    const rows = this.db
+      .prepare("SELECT * FROM alert_triggers ORDER BY ts_triggered DESC, rowid DESC LIMIT ?")
+      .all(limit) as Array<{
+      trigger_id: string;
+      alert_id: string;
+      instrument_id: string;
+      timeframe: string;
+      snapshot_id: string;
+      trigger_price: string;
+      ts_triggered: number;
+      message: string;
+      overlay_id: string | null;
+      plugin_id: string | null;
+    }>;
+
+    return rows.map((row) =>
+      AlertTriggerEventSchema.parse({
+        triggerId: row.trigger_id,
+        alertId: row.alert_id,
+        instrumentId: row.instrument_id,
+        timeframe: row.timeframe,
+        snapshotId: row.snapshot_id,
+        triggerPrice: row.trigger_price,
+        tsTriggered: row.ts_triggered,
+        message: row.message,
+        ...(row.overlay_id !== null ? { overlayId: row.overlay_id } : {}),
+        ...(row.plugin_id !== null ? { pluginId: row.plugin_id } : {}),
+      }),
+    );
+  }
+}

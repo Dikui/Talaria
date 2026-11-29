@@ -1,0 +1,227 @@
+/**
+ * Contract tests for CoreStateStore (node:sqlite WAL) persistence and single-layer ChartOverlay lineage.
+ * Provenance: Ticket 03, GLOSSARY.md (Chart Overlay, Output Source), docs/architecture.md §5.1.
+ * Scale: medium | Kind: spec
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type ChartOverlay,
+} from "@talaria/types";
+import { CoreStateStore } from "../src/core-state-store.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDbPath(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-core-db-"));
+  tempDirs.push(dir);
+  return path.join(dir, "core_state.sqlite");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("CoreStateStore", () => {
+  it("persists plugin configs, alert rules, trigger history, and overlays in WAL sqlite across restarts", () => {
+    const dbPath = makeTempDbPath();
+    const store1 = new CoreStateStore({ dbPath });
+    expect(store1.journalMode.toLowerCase()).toBe("wal");
+
+    store1.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: true,
+      params: { period: 21 },
+      updatedTs: 1_700_000_000_000,
+    });
+
+    const rule: AlertRule = {
+      alertId: "alert-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "BTC > 50k",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50000") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    };
+    store1.upsertAlertRule(rule);
+
+    const trigger: AlertTriggerEvent = {
+      triggerId: "trig-1",
+      alertId: "alert-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      snapshotId: "snap-001",
+      triggerPrice: assertDecimalStr("50100"),
+      tsTriggered: 1_700_000_900_000,
+      message: "Crossed 50000",
+    };
+    store1.recordAlertTrigger(trigger);
+    store1.close();
+
+    const store2 = new CoreStateStore({ dbPath });
+    expect(store2.listPluginConfigs()).toEqual([
+      {
+        pluginId: "indicator.ema",
+        enabled: true,
+        params: { period: 21 },
+        updatedTs: 1_700_000_000_000,
+      },
+    ]);
+    expect(store2.listAlertRules("binance_usdm:BTC/USDT:USDT")).toEqual([rule]);
+    expect(store2.listAlertTriggers(10)).toEqual([trigger]);
+    store2.close();
+  });
+
+  it("filters single-layer overlays by OutputSource and ChartOverlayKind", () => {
+    const store = new CoreStateStore({ dbPath: ":memory:" });
+    const base = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m" as const,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+      lineage: [],
+    };
+
+    const detLevel: ChartOverlay = {
+      ...base,
+      overlayId: "ov-det",
+      kind: "key_level",
+      source: "DETERMINISTIC",
+      title: "Swing High",
+      geometry: { kind: "key_level", price: assertDecimalStr("50100"), startTs: 1_700_000_000_000 },
+    };
+    const agentZone: ChartOverlay = {
+      ...base,
+      overlayId: "ov-agent",
+      kind: "zone",
+      source: "AGENT",
+      title: "Agent Liquidity Zone",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("49500"),
+        upperPrice: assertDecimalStr("49800"),
+        startTs: 1_700_000_000_000,
+      },
+    };
+    const humanNote: ChartOverlay = {
+      ...base,
+      overlayId: "ov-human",
+      kind: "annotation",
+      source: "HUMAN",
+      title: "Watch reaction",
+      geometry: {
+        kind: "annotation",
+        anchor: { ts: 1_700_000_000_000, price: assertDecimalStr("50000") },
+        text: "Watch",
+      },
+    };
+
+    store.upsertOverlay(detLevel);
+    store.upsertOverlay(agentZone);
+    store.upsertOverlay(humanNote);
+
+    expect(
+      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { sources: ["AGENT"] }),
+    ).toHaveLength(1);
+    expect(
+      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
+        sources: ["DETERMINISTIC", "HUMAN"],
+        kinds: ["key_level"],
+      }),
+    ).toEqual([detLevel]);
+    store.close();
+  });
+
+  it("hides original non-HUMAN overlay and preserves lineage when edited into a HUMAN version", () => {
+    const store = new CoreStateStore({ dbPath: ":memory:" });
+    const original: ChartOverlay = {
+      overlayId: "ov-det-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      kind: "key_level",
+      source: "DETERMINISTIC",
+      title: "Swing High (50100)",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50100"),
+        startTs: 1_700_000_000_000,
+      },
+      lineage: [],
+      pluginId: "structure.swing-key-level",
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+    store.upsertOverlay(original);
+
+    const edited = store.editOverlayAsHuman("ov-det-1", {
+      title: "Adjusted Resistance",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50150"),
+        startTs: 1_700_000_000_000,
+      },
+      editedBy: "trader-1",
+      editedTs: 1_700_000_900_000,
+      newOverlayId: "ov-human-1",
+    });
+
+    expect(edited.overlayId).toBe("ov-human-1");
+    expect(edited.source).toBe("HUMAN");
+    expect(edited.active).toBe(true);
+    expect(edited.lineage).toEqual([
+      {
+        parentOverlayId: "ov-det-1",
+        rootOverlayId: "ov-det-1",
+        previousSource: "DETERMINISTIC",
+        editedBy: "trader-1",
+        editedTs: 1_700_000_900_000,
+      },
+    ]);
+
+    // Active single-layer list only includes the new HUMAN version
+    const activeOverlays = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
+    expect(activeOverlays).toHaveLength(1);
+    expect(activeOverlays[0]?.overlayId).toBe("ov-human-1");
+
+    // Original remains preserved in store as inactive
+    const allIncludingHidden = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
+      includeInactive: true,
+    });
+    expect(allIncludingHidden).toHaveLength(2);
+    const hiddenOriginal = allIncludingHidden.find((o) => o.overlayId === "ov-det-1");
+    expect(hiddenOriginal?.active).toBe(false);
+
+    // Editing via upsertOverlay with source: "HUMAN" on an AGENT overlay ID also creates a HUMAN child and hides the AGENT original
+    const agentOverlay: ChartOverlay = {
+      ...original,
+      overlayId: "ov-agent-1",
+      source: "AGENT",
+      pluginId: undefined,
+    };
+    store.upsertOverlay(agentOverlay);
+    const viaUpsert = store.upsertOverlay({
+      ...agentOverlay,
+      source: "HUMAN",
+      title: "Trader confirmed agent level",
+      updatedTs: 1_700_001_000_000,
+    });
+    expect(viaUpsert.overlayId).not.toBe("ov-agent-1");
+    expect(viaUpsert.source).toBe("HUMAN");
+    expect(viaUpsert.lineage[0]?.parentOverlayId).toBe("ov-agent-1");
+    expect(viaUpsert.lineage[0]?.previousSource).toBe("AGENT");
+    expect(store.getOverlay("ov-agent-1")?.active).toBe(false);
+    store.close();
+  });
+});
