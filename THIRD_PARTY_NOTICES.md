@@ -62,9 +62,9 @@ form, must include a readable copy of these attribution notices.
 - 许可证：MIT
 - 项目主页：<https://duckdb.org/>
 
-## better-sqlite3 & CCXT & `@modelcontextprotocol/sdk` & `decimal.js`
+## Node.js 内置 `node:sqlite` & CCXT & `@modelcontextprotocol/sdk` & `decimal.js`
 
-- `better-sqlite3`：MIT（本地同步 ACID 热缓冲、审计与草稿状态库）
+- `node:sqlite`（`DatabaseSync`）：MIT（随 Node.js 24+ 内置，负责本地同步 ACID 热缓冲、核心状态与网关审计/草稿存储）
 - `ccxt`：MIT（标准加密货币行情与场所规格接入）
 - `@modelcontextprotocol/sdk`：MIT（标准 MCP 协议服务接口）
 - `decimal.js`：MIT（精确十进制金融运算）

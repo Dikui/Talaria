@@ -35,10 +35,10 @@ flowchart TB
 | 模块 | 首期实做职责 | 预留接口槽位（暂不实现业务逻辑） | 禁止越界红线 |
 |---|---|---|---|
 | `Data Foundation` | 币安 USDT 永续实时 WS 与历史回填、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` Parquet 冷库、`(ts_event, ts_available)` 双时间防前视查询、唯一 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、其他加密所） | 不感知图表状态、不感知风控或智能体会话 |
-| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号）、确定性 `Alert` 求值、单线程事件循环与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number` |
-| `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单 |
-| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心 | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | 不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
-| `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，提供离线历史扫描、结构反应胜率与参数对比 CLI/Notebook 入口 | 带全成本撮合与两阶段账本的策略回测编排 | 离线扫描严格只读，绝不回写实时核心或冷库状态 |
+| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），承担在线看盘的指标与市场结构唯一计算及实时盯盘 `Alert` 求值、单线程事件循环与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
+| `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
+| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、纯渲染核心推来的插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心 | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算指标或市场结构**，不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
+| `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，承担过去历史区间的离线批量扫描、结构反应胜率与参数对比统计 | 带全成本撮合与两阶段账本的策略回测编排 | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
 | `External Agent` | 外部独立运行（任意支持标准 MCP 的宿主），只读快照与核心状态、提交带证据引用的 `Proposal Draft`（图表标记草稿、解读简报） | 触发 `Latching Stop`（锁死停新单，不可自行解锁） | 不内置于 Talaria 进程内，无旁路文件或私有接口 |
 
 ---
@@ -51,7 +51,7 @@ flowchart TB
 | 精确数值 | `decimal.js`（配合品牌类型 `DecimalStr` / `DecimalValue`） | MIT | 核心计算、标的步长与冷库边界严禁使用原生浮点 `number` |
 | 行情接入 | `ccxt`（原生 TypeScript，首发仅启用币安 USDT 永续） | MIT | 入口处立即转换为规范 `Instrument` 与 `decimal.js` 定点数，隔离场所差异 |
 | 列存与防前视查询 | `@duckdb/node-api` + Apache Parquet | MIT | 内嵌 C++ 列存查询引擎，使用原生 `ASOF JOIN` 实现精确 `DECIMAL(18, s)` 与双时间防前视查询（[ADR-0003](./adr/0003-duckdb-parquet-bitemporal-data-foundation.md)） |
-| 事务状态与审计 | `better-sqlite3`（WAL 模式） | MIT | 同步 ACID 事务承接热数据内联缓冲、`Audit Record`、`Proposal Draft` 与界面持久化状态 |
+| 事务状态与审计 | Node 内置 `node:sqlite`（`DatabaseSync`，WAL 模式） | MIT（随 Node.js 运行时） | 零原生编译同步 ACID 事务，承接热数据内联缓冲、核心业务状态与网关审计/草稿库 |
 | 外部 Agent 协议 | `@modelcontextprotocol/sdk` | MIT | 官方 TypeScript MCP SDK，替换所有自研桥接脚本与本地临时文件 |
 | 桌面布局与图表 | `dockview-react`（MIT）+ `@luxalgo/vela`（Apache-2.0） | MIT / Apache-2.0 | 严格仅引入核心包与 `@luxalgo/vela/plugin`（[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)），严禁引入任何强传染协议扩展 |
 
@@ -88,7 +88,7 @@ Talaria/
 
 ### 3.2 静态依赖门禁（由 CI 与本地检查强制）
 
-1. **`types` 与 `plugin-sdk` 绝对纯净**：严禁引入任何磁盘、网络、进程或墙钟副作用模块（`node:fs`、`node:net`、`node:http`、`better-sqlite3`、`@duckdb/node-api`、`ccxt`）。
+1. **`types` 与 `plugin-sdk` 绝对纯净**：严禁引入任何磁盘、网络、进程或墙钟副作用模块（`node:fs`、`node:net`、`node:http`、`node:sqlite`、`@duckdb/node-api`、`ccxt`）。
 2. **`plugins/` 只依赖 `types` 与 `plugin-sdk`**：插件不得引入内部核心、网关或数据库包，不得调用 `Date.now()` 或发起网络请求，确保相同输入快照下逐字符确定。
 3. **严格单向层级**：`data-foundation` 不依赖 `core` / `gateway` / `desktop`；`research` 不依赖 `core` 的在线状态或 `gateway` 写入接口；`desktop` 渲染进程只通过 `gateway` 暴露的受控接口通信，绝不直连冷库或核心内部对象。
 4. **零原生浮点**：`packages/core`、`packages/data-foundation`、`packages/plugin-sdk` 与 `plugins/` 内由静态检查禁止使用原生 `number` 表达价格、数量或保证金。
@@ -154,8 +154,10 @@ export interface TalariaPlugin<TParams = Record<string, unknown>, TOutput = unkn
 - **无前视上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列及对齐的衍生品数据，插件代码无法看到当前未收盘柱之后的数据。
 
 2. **确定性核心事件循环与预留 `Execution Seam`**：
-- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估 `Alert` 条件，触发时调用 `DataFoundation.freezeEvidenceSnapshot` 绑定证据；
-- 所有内部状态变化（最新结构集合、预警触发事件、系统保护态）通过单向只读 **`CoreEventStream`** 向 `Permission Gateway` 与界面广播，绝不阻塞热路径；
+- **`Deterministic Core` 唯一计算与实时盯盘**：在线看盘时的技术指标序列与市场结构图元均由 `Deterministic Core` 统一计算并向界面推送，`Workbench` 只负责渲染与人工交互，绝不在前端重复计算；
+- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估实时盯盘 `Alert` 条件，触发时调用 `DataFoundation.freezeEvidenceSnapshot` 绑定证据；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
+- 正式生效的 `Chart Overlay`、插件启用/参数配置以及 `Alert` 规则与触发历史持久化于核心独享的 `core_state.sqlite`；
+- 所有内部状态变化（最新指标/结构集合、预警触发事件、系统保护态）通过单向只读 **`CoreEventStream`** 向 `Permission Gateway` 与界面广播，绝不阻塞热路径；
 - **`Execution Seam`（首期空接口占位，[ADR-0005](./adr/0005-phase1-non-execution-scope-and-execution-seam.md)）**：
 
 ```ts
@@ -183,16 +185,16 @@ export interface ExecutionSeam {
 | `EXTERNAL_AGENT`（MCP） | 允许 | **拒绝** | 允许（强制标记来源并校验 `snapshotId`） | 允许（只读队列） | 预留允许（锁死） | **绝对拒绝** |
 | `RESEARCH_SCRIPT` | 允许 | **拒绝** | **拒绝** | 允许 | **拒绝** | **拒绝** |
 
-- **提议草稿（`Proposal Draft`）门禁**：外部智能体通过 MCP 提交图表标记或解读简报草稿时，网关强制校验 ① 关联的 `snapshotId` 真实存在于 `Data Foundation`；② 引用证据非空且价格坐标落在合理范围内（含 `tickSize` 校验）；③ 未决草稿数量不超过每标的配额上限。草稿以 `PENDING_REVIEW` 状态存入 `gateway.sqlite`，唯有 `HUMAN` 身份在界面确认后才写入正式 `Chart Overlay`。
-- **不可变审计流**：每一次请求无论放行还是拒绝，均在返回前同步写入 `audit_records` 表（只允许 `INSERT`，包含 `request_id`、`ts_utc`、`principal`、`action`、`resource`、`snapshot_id`、`decision: ALLOW | DENY`、`reason`）。
+- **提议草稿（`Proposal Draft`）门禁**：外部智能体通过 MCP 提交图表标记或解读简报草稿时，网关强制校验 ① 关联的 `snapshotId` 真实存在于 `Data Foundation`；② 引用证据非空且价格坐标落在合理范围内（含 `tickSize` 校验）；③ 未决草稿数量不超过每标的配额上限。草稿以 `PENDING_REVIEW` 状态存入 `gateway.sqlite`；唯有 `HUMAN` 身份在界面确认后，才转发 `Deterministic Core` 写入 `core_state.sqlite` 的正式 `Chart Overlay`。
+- **不可变审计流**：每一次请求无论放行还是拒绝，均在返回前同步写入 `gateway.sqlite` 的 `audit_records` 表（只允许 `INSERT`，包含 `request_id`、`ts_utc`、`principal`、`action`、`resource`、`snapshot_id`、`decision: ALLOW | DENY`、`reason`）。网关库 100% 仅存身份权限、待审 `Proposal Draft` 与不可变 `Audit Record`。
 
 ### 4.4 界面（`Workbench`）与研究工具（`Research Tool`）
 
 - **`Workbench`**：Electron 主进程负责启动与健康监控后台 `daemon`（支持配置“关窗保留后台运行”以持续采集行情与触发预警）。渲染进程使用 `dockview-react` 组织多图联动网格，通过窄接口 `ChartSurfaceAdapter` 隔离 `@luxalgo/vela`：
-  - 所有图表标注统一在单一图层管理，支持按 `Output Source`（`HUMAN` / `DETERMINISTIC` / `AGENT` / `CO_PILOT`）× 几何类型（关键位、水平区间、趋势线、通道、注释）自由过滤；
+  - 前端只渲染来自 `Deterministic Core` 的指标与结构图元，不自行计算指标或市场结构；所有图表标注统一在单一图层管理，支持按 `Output Source`（`HUMAN` / `DETERMINISTIC` / `AGENT` / `CO_PILOT`）× 几何类型（关键位、水平区间、趋势线、通道、注释）自由过滤；
   - 人工拖拽编辑一条来自 `DETERMINISTIC` 或 `AGENT` 的标记时，保留原来源链并生成一条标记为 `HUMAN` 的新版本；
   - 独立的“草稿审阅抽屉”与“预警通知栏”实时展示待确认的智能体提议及其绑定的证据快照视图。
-- **`Research Tool`**：提供离线 CLI 与库接口，直接挂载本地数据目录与 `plugins/` 目录执行跨时间段历史扫描、结构触及/突破后收益分布统计、以及无前视一致性比对测试；离线运行时无需拉起守护进程或网关。
+- **`Research Tool`**：提供离线 CLI 与库接口，直接挂载本地数据目录与 `plugins/` 目录执行过去历史区间的批量扫描、结构触及/突破后收益分布统计、以及无前视一致性比对测试；离线运行时无需拉起守护进程或网关，绝不向核心或冷库回写状态。
 
 ---
 
@@ -207,7 +209,8 @@ export interface ExecutionSeam {
 | `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片与清单索引 |
 | `data_hot.sqlite` | `Data Foundation` | 已收盘增量热缓冲（刷盘后清理） |
 | `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据与数据体 |
-| `gateway.sqlite` | `Permission Gateway` | 不可变 `Audit Record`、`Proposal Draft`、正式 `Chart Overlay` 与 `Alert` 规则 |
+| `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录 |
+| `gateway.sqlite` | `Permission Gateway` | 不可变 `Audit Record`、身份权限策略与待审 `Proposal Draft` 队列 |
 
 ### 5.2 首期核心验收与回归门禁
 
