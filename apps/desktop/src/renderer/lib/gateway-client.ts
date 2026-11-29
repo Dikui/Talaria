@@ -18,14 +18,42 @@ import type {
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
 
-export interface PluginParamField {
-  readonly type: string;
-  readonly label?: string;
-  readonly description?: string;
-  readonly defaultValue?: unknown;
-  readonly min?: number;
-  readonly max?: number;
-}
+export type PluginParamField =
+  | {
+      readonly type: "integer";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: number;
+      readonly min?: number;
+      readonly max?: number;
+    }
+  | {
+      readonly type: "decimal";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+      readonly min?: string;
+      readonly max?: string;
+    }
+  | {
+      readonly type: "boolean";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: boolean;
+    }
+  | {
+      readonly type: "string";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+    }
+  | {
+      readonly type: "enum";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+      readonly options: readonly string[];
+    };
 
 export interface PluginDescriptor {
   readonly manifest: {
@@ -105,7 +133,7 @@ export interface TalariaGatewayClient {
   ): Promise<ReviewDraftResponse>;
   listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
-  disableAlertRule(alertId: string): Promise<AlertRule>;
+  disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
   listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
@@ -292,7 +320,9 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     });
   }
 
-  disableAlertRule(alertId: string): Promise<AlertRule> {
+  disableAlertRule(
+    alertId: string,
+  ): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }> {
     return this.requestJson(`/api/alerts/${encodeURIComponent(alertId)}`, {
       method: "DELETE",
     });

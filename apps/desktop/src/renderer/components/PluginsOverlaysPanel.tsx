@@ -51,10 +51,12 @@ export function PluginsOverlaysPanel() {
   } = useWorkbench();
 
   const [paramDrafts, setParamDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [paramError, setParamError] = useState<string | null>(null);
   const [newLevelTitle, setNewLevelTitle] = useState("");
   const [newLevelPrice, setNewLevelPrice] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [editTitleDrafts, setEditTitleDrafts] = useState<Record<string, string>>({});
+  const [editPriceDrafts, setEditPriceDrafts] = useState<Record<string, string>>({});
 
   const getParamValue = (
     pluginId: string,
@@ -148,12 +150,36 @@ export function PluginsOverlaysPanel() {
                           </label>
                         );
                       }
+                      if (spec.type === "enum") {
+                        return (
+                          <label className="param-field" key={key}>
+                            <span>{spec.label ?? key}</span>
+                            <select
+                              className="compact-input"
+                              value={val}
+                              onChange={(e) =>
+                                setParamDrafts((prev) => ({
+                                  ...prev,
+                                  [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
+                                }))
+                              }
+                            >
+                              {spec.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        );
+                      }
                       return (
                         <label className="param-field" key={key}>
                           <span>{spec.label ?? key}</span>
                           <input
-                            type="number"
+                            type={spec.type === "integer" ? "number" : "text"}
                             className="compact-input"
+                            aria-label={`${id} ${key}`}
                             value={val}
                             onChange={(e) =>
                               setParamDrafts((prev) => ({
@@ -169,20 +195,30 @@ export function PluginsOverlaysPanel() {
                       type="button"
                       className="btn-secondary btn-xs"
                       onClick={() => {
-                        const nextParams: Record<string, unknown> = { ...currentParams };
-                        for (const [key, spec] of paramEntries) {
-                          const raw = paramDrafts[id]?.[key];
-                          if (raw !== undefined && raw !== "") {
+                        setParamError(null);
+                        try {
+                          const nextParams: Record<string, unknown> = { ...currentParams };
+                          for (const [key, spec] of paramEntries) {
+                            const raw = paramDrafts[id]?.[key];
+                            if (raw === undefined || raw === "") continue;
                             if (spec.type === "boolean") {
                               nextParams[key] = raw === "true";
                             } else if (spec.type === "integer") {
-                              nextParams[key] = Number.parseInt(raw, 10);
+                              const parsed = Number.parseInt(raw, 10);
+                              if (!Number.isSafeInteger(parsed)) {
+                                throw new TypeError(`${spec.label ?? key} must be an integer`);
+                              }
+                              nextParams[key] = parsed;
+                            } else if (spec.type === "decimal") {
+                              nextParams[key] = assertDecimalStr(raw.trim());
                             } else {
-                              nextParams[key] = Number(raw);
+                              nextParams[key] = raw;
                             }
                           }
+                          void togglePlugin(id, enabled, nextParams);
+                        } catch (error) {
+                          setParamError(error instanceof Error ? error.message : String(error));
                         }
-                        void togglePlugin(id, enabled, nextParams);
                       }}
                     >
                       Apply
@@ -193,6 +229,7 @@ export function PluginsOverlaysPanel() {
             );
           })}
         </div>
+        {paramError && <div className="form-error">{paramError}</div>}
       </section>
 
       <section className="panel-section">
@@ -305,13 +342,35 @@ export function PluginsOverlaysPanel() {
                           }))
                         }
                       />
+                      {ov.geometry.kind === "key_level" && (
+                        <input
+                          type="text"
+                          className="compact-input price-input"
+                          placeholder={ov.geometry.price}
+                          aria-label={`Edit price for ${ov.overlayId}`}
+                          value={editPriceDrafts[ov.overlayId] ?? ""}
+                          onChange={(e) =>
+                            setEditPriceDrafts((prev) => ({
+                              ...prev,
+                              [ov.overlayId]: e.target.value,
+                            }))
+                          }
+                        />
+                      )}
                       <button
                         type="button"
                         className="btn-secondary btn-xs"
                         onClick={() => {
+                          setFormError(null);
                           const nextTitle =
                             editTitleDrafts[ov.overlayId]?.trim() || `${ov.title} (Human)`;
-                          void editOverlayAsHuman(ov.overlayId, nextTitle);
+                          const rawPrice = editPriceDrafts[ov.overlayId]?.trim();
+                          try {
+                            const nextPrice = rawPrice ? assertDecimalStr(rawPrice) : undefined;
+                            void editOverlayAsHuman(ov.overlayId, nextTitle, nextPrice);
+                          } catch (error) {
+                            setFormError(error instanceof Error ? error.message : String(error));
+                          }
                         }}
                       >
                         Edit as Human

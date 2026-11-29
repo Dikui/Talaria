@@ -1,7 +1,38 @@
+import type { ProposalDraft } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
+function formatDraftPayloadSummary(draft: ProposalDraft): string {
+  const payload = draft.payload as Record<string, unknown>;
+  if (draft.kind === "chart_overlay" && typeof payload.kind === "string") {
+    if (payload.kind === "key_level" && typeof payload.price === "string") {
+      return `Geometry: key_level @ ${payload.price}`;
+    }
+    if (
+      (payload.kind === "zone" || payload.kind === "confluence_band") &&
+      typeof payload.lowerPrice === "string" &&
+      typeof payload.upperPrice === "string"
+    ) {
+      return `Geometry: ${payload.kind} [${payload.lowerPrice} – ${payload.upperPrice}]`;
+    }
+    return `Geometry: ${payload.kind}`;
+  }
+  if (draft.kind === "market_brief" && typeof payload.summary === "string") {
+    const findings = Array.isArray(payload.keyFindings)
+      ? ` (${payload.keyFindings.length} findings)`
+      : "";
+    return `Brief${findings}: ${payload.summary}`;
+  }
+  return JSON.stringify(payload);
+}
+
 export function ProposalDraftInboxPanel() {
-  const { drafts, reviewDraft, inspectSnapshot } = useWorkbench();
+  const {
+    drafts,
+    inspectedSnapshot,
+    reviewDraft,
+    inspectSnapshot,
+    clearInspectedSnapshot,
+  } = useWorkbench();
 
   const pendingDrafts = drafts.filter((d) => d.status === "PENDING_REVIEW");
 
@@ -32,6 +63,7 @@ export function ProposalDraftInboxPanel() {
 
               <h4 className="item-title wrap-anywhere">{draft.title}</h4>
               <p className="draft-rationale wrap-anywhere">{draft.rationale}</p>
+              <div className="mono-small wrap-anywhere">{formatDraftPayloadSummary(draft)}</div>
 
               <div className="draft-meta">
                 <button
@@ -68,6 +100,33 @@ export function ProposalDraftInboxPanel() {
               </div>
             </article>
           ))}
+        </div>
+      )}
+
+      {inspectedSnapshot && (
+        <div className="snapshot-drawer" data-testid="draft-snapshot-inspector">
+          <div className="item-row">
+            <strong>EvidenceSnapshot: {inspectedSnapshot.snapshotId}</strong>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              onClick={clearInspectedSnapshot}
+            >
+              Close
+            </button>
+          </div>
+          <div className="snapshot-details mono-small">
+            <div>
+              {inspectedSnapshot.instrumentId} ({inspectedSnapshot.timeframe}) ·{" "}
+              {inspectedSnapshot.reason}
+            </div>
+            <div>
+              Bars: {inspectedSnapshot.barCount} · Derivatives:{" "}
+              {inspectedSnapshot.derivativeCount} · Cutoff:{" "}
+              {new Date(inspectedSnapshot.cutoffTs).toISOString()}
+            </div>
+            <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>
+          </div>
         </div>
       )}
     </div>

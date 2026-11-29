@@ -3,6 +3,7 @@ import {
   DockviewReact,
   themeDark,
   themeLight,
+  type DockviewApi,
   type DockviewReadyEvent,
   type IDockviewPanelProps,
 } from "dockview-react";
@@ -60,6 +61,22 @@ const PANEL_COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelPro
   "alerts-audit": AlertsAuditPanel,
 };
 
+function mergeOverlays(
+  persisted: readonly ChartOverlay[],
+  projected: readonly ChartOverlay[],
+): ChartOverlay[] {
+  const byId = new Map<string, ChartOverlay>();
+  for (const ov of persisted) {
+    byId.set(ov.overlayId, ov);
+  }
+  for (const ov of projected) {
+    if (!byId.has(ov.overlayId)) {
+      byId.set(ov.overlayId, ov);
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
@@ -101,6 +118,8 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
   );
   const [dockviewEpoch, setDockviewEpoch] = useState<number>(0);
   const prevMobileRef = useRef<boolean>(isMobile);
+  const dockviewApiRef = useRef<DockviewApi | null>(null);
+  const extraChartSeqRef = useRef<number>(1);
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
   useEffect(() => {
@@ -149,7 +168,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
       setInstruments(instrumentList);
       setBars(barsView.bars);
       setSeriesByPlugin(chartState.seriesByPlugin);
-      setOverlays(overlayList);
+      setOverlays(mergeOverlays(overlayList, chartState.overlays));
       setPlugins(pluginList);
       setDrafts(draftList);
       setAlerts(alertList);
@@ -187,13 +206,16 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
           }
         } else if (event.type === "plugin.evaluated") {
           if (event.instrumentId === instrumentId && event.timeframe === timeframe) {
-            void gatewayClient
-              .computeChartState(instrumentId, timeframe, Date.now(), 200)
-              .then((state) => {
-                setSeriesByPlugin(state.seriesByPlugin);
-                setOverlays(state.overlays);
-              })
-              .catch(() => {});
+            setSeriesByPlugin((prev) => ({
+              ...prev,
+              [event.pluginId]: event.series,
+            }));
+            setOverlays((prev) => {
+              const others = prev.filter(
+                (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
+              );
+              return mergeOverlays(others, event.overlays);
+            });
           }
         } else if (event.type === "overlay.updated") {
           if (event.overlay.instrumentId === instrumentId) {
@@ -246,88 +268,105 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
     );
   }, []);
 
+  const runMutation = useCallback(async (action: () => Promise<void>) => {
+    setErrorBanner(null);
+    try {
+      await action();
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
   const togglePlugin = useCallback(
     async (pluginId: string, enabled: boolean, params: Record<string, unknown>) => {
-      await gatewayClient.setPluginConfig(pluginId, { enabled, params });
-      const [pluginList, chartState, overlayList, auditList] = await Promise.all([
-        gatewayClient.listPlugins(),
-        gatewayClient.computeChartState(instrumentId, timeframe, Date.now(), 200),
-        gatewayClient.listOverlays(instrumentId, timeframe),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setPlugins(pluginList);
-      setSeriesByPlugin(chartState.seriesByPlugin);
-      setOverlays(overlayList);
-      setAudits(auditList);
+      await runMutation(async () => {
+        await gatewayClient.setPluginConfig(pluginId, { enabled, params });
+        const [pluginList, chartState, overlayList, auditList] = await Promise.all([
+          gatewayClient.listPlugins(),
+          gatewayClient.computeChartState(instrumentId, timeframe, Date.now(), 200),
+          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setPlugins(pluginList);
+        setSeriesByPlugin(chartState.seriesByPlugin);
+        setOverlays(mergeOverlays(overlayList, chartState.overlays));
+        setAudits(auditList);
+      });
     },
-    [gatewayClient, instrumentId, timeframe],
+    [gatewayClient, instrumentId, runMutation, timeframe],
   );
 
   const addHumanKeyLevel = useCallback(
     async (title: string, price: DecimalStr) => {
-      const nowTs = Date.now();
-      const startTs = bars[0]?.tsEvent ?? nowTs;
-      const overlay: ChartOverlay = {
-        overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
-        instrumentId,
-        timeframe,
-        kind: "key_level",
-        source: "HUMAN",
-        title,
-        geometry: {
+      await runMutation(async () => {
+        const nowTs = Date.now();
+        const startTs = bars[0]?.tsEvent ?? nowTs;
+        const overlay: ChartOverlay = {
+          overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+          instrumentId,
+          timeframe,
           kind: "key_level",
-          price: assertDecimalStr(price),
-          startTs,
-        },
-        lineage: [],
-        createdTs: nowTs,
-        updatedTs: nowTs,
-        active: true,
-      };
-      await gatewayClient.upsertOverlay(overlay);
-      const [overlayList, auditList] = await Promise.all([
-        gatewayClient.listOverlays(instrumentId, timeframe),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setOverlays(overlayList);
-      setAudits(auditList);
+          source: "HUMAN",
+          title,
+          geometry: {
+            kind: "key_level",
+            price: assertDecimalStr(price),
+            startTs,
+          },
+          lineage: [],
+          createdTs: nowTs,
+          updatedTs: nowTs,
+          active: true,
+        };
+        await gatewayClient.upsertOverlay(overlay);
+        const [overlayList, auditList] = await Promise.all([
+          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setOverlays((prev) => mergeOverlays(overlayList, prev.filter((o) => o.source === "DETERMINISTIC")));
+        setAudits(auditList);
+      });
     },
-    [bars, gatewayClient, instrumentId, timeframe],
+    [bars, gatewayClient, instrumentId, runMutation, timeframe],
   );
 
   const editOverlayAsHuman = useCallback(
     async (overlayId: string, title: string, price?: DecimalStr) => {
-      const existing = overlays.find((o) => o.overlayId === overlayId);
-      const patch = {
-        title,
-        ...(price && existing?.geometry.kind === "key_level"
-          ? { geometry: { ...existing.geometry, price } }
-          : {}),
-      };
-      await gatewayClient.editOverlayAsHuman(overlayId, patch);
-      const [overlayList, auditList] = await Promise.all([
-        gatewayClient.listOverlays(instrumentId, timeframe),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setOverlays(overlayList);
-      setAudits(auditList);
+      await runMutation(async () => {
+        const existing = overlays.find((o) => o.overlayId === overlayId);
+        const patch = {
+          title,
+          ...(price && existing?.geometry.kind === "key_level"
+            ? { geometry: { ...existing.geometry, price } }
+            : {}),
+        };
+        await gatewayClient.editOverlayAsHuman(overlayId, patch);
+        const [overlayList, auditList] = await Promise.all([
+          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setOverlays(overlayList);
+        setAudits(auditList);
+      });
     },
-    [gatewayClient, instrumentId, overlays, timeframe],
+    [gatewayClient, instrumentId, overlays, runMutation, timeframe],
   );
 
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED") => {
-      await gatewayClient.reviewDraft(draftId, decision);
-      const [draftList, overlayList, auditList] = await Promise.all([
-        gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
-        gatewayClient.listOverlays(instrumentId, timeframe),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setDrafts(draftList);
-      setOverlays(overlayList);
-      setAudits(auditList);
+      await runMutation(async () => {
+        await gatewayClient.reviewDraft(draftId, decision);
+        const [draftList, overlayList, auditList] = await Promise.all([
+          gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
+          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setDrafts(draftList);
+        setOverlays(overlayList);
+        setAudits(auditList);
+      });
     },
-    [gatewayClient, instrumentId, timeframe],
+    [gatewayClient, instrumentId, runMutation, timeframe],
   );
 
   const createAlertRule = useCallback(
@@ -336,53 +375,59 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
       readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
       readonly value: string;
     }) => {
-      const nowTs = Date.now();
-      const condition: AlertRule["condition"] =
-        input.kind === "overlay_touch"
-          ? { kind: "overlay_touch", overlayId: input.value }
-          : { kind: input.kind, threshold: assertDecimalStr(input.value) };
+      await runMutation(async () => {
+        const nowTs = Date.now();
+        const condition: AlertRule["condition"] =
+          input.kind === "overlay_touch"
+            ? { kind: "overlay_touch", overlayId: input.value }
+            : { kind: input.kind, threshold: assertDecimalStr(input.value) };
 
-      const rule: AlertRule = {
-        alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
-        instrumentId,
-        timeframe,
-        name: input.name,
-        condition,
-        enabled: true,
-        cooldownMs: 60_000,
-        createdTs: nowTs,
-        updatedTs: nowTs,
-      };
-      await gatewayClient.upsertAlertRule(rule);
-      const [alertList, auditList] = await Promise.all([
-        gatewayClient.listAlertRules(instrumentId),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setAlerts(alertList);
-      setAudits(auditList);
+        const rule: AlertRule = {
+          alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+          instrumentId,
+          timeframe,
+          name: input.name,
+          condition,
+          enabled: true,
+          cooldownMs: 60_000,
+          createdTs: nowTs,
+          updatedTs: nowTs,
+        };
+        await gatewayClient.upsertAlertRule(rule);
+        const [alertList, auditList] = await Promise.all([
+          gatewayClient.listAlertRules(instrumentId),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setAlerts(alertList);
+        setAudits(auditList);
+      });
     },
-    [gatewayClient, instrumentId, timeframe],
+    [gatewayClient, instrumentId, runMutation, timeframe],
   );
 
   const disableAlertRule = useCallback(
     async (alertId: string) => {
-      await gatewayClient.disableAlertRule(alertId);
-      const [alertList, auditList] = await Promise.all([
-        gatewayClient.listAlertRules(instrumentId),
-        gatewayClient.listAuditRecords(20),
-      ]);
-      setAlerts(alertList);
-      setAudits(auditList);
+      await runMutation(async () => {
+        await gatewayClient.disableAlertRule(alertId);
+        const [alertList, auditList] = await Promise.all([
+          gatewayClient.listAlertRules(instrumentId),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setAlerts(alertList);
+        setAudits(auditList);
+      });
     },
-    [gatewayClient, instrumentId],
+    [gatewayClient, instrumentId, runMutation],
   );
 
   const inspectSnapshot = useCallback(
     async (snapshotId: string) => {
-      const snapshot = await gatewayClient.getSnapshot(snapshotId);
-      setInspectedSnapshot(snapshot);
+      await runMutation(async () => {
+        const snapshot = await gatewayClient.getSnapshot(snapshotId);
+        setInspectedSnapshot(snapshot);
+      });
     },
-    [gatewayClient],
+    [gatewayClient, runMutation],
   );
 
   const clearInspectedSnapshot = useCallback(() => {
@@ -391,18 +436,22 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
 
   const triggerLatchingStop = useCallback(
     async (reason: string) => {
-      const res = await gatewayClient.triggerLatchingStop(reason);
-      setSystemMode(res.mode);
-      setAudits(await gatewayClient.listAuditRecords(20));
+      await runMutation(async () => {
+        const res = await gatewayClient.triggerLatchingStop(reason);
+        setSystemMode(res.mode);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
     },
-    [gatewayClient],
+    [gatewayClient, runMutation],
   );
 
   const releaseLatchingStop = useCallback(async () => {
-    const res = await gatewayClient.releaseLatchingStop();
-    setSystemMode(res.mode);
-    setAudits(await gatewayClient.listAuditRecords(20));
-  }, [gatewayClient]);
+    await runMutation(async () => {
+      const res = await gatewayClient.releaseLatchingStop();
+      setSystemMode(res.mode);
+      setAudits(await gatewayClient.listAuditRecords(20));
+    });
+  }, [gatewayClient, runMutation]);
 
   const instrumentChoices = useMemo(() => {
     const ids = new Set<string>(DEFAULT_INSTRUMENTS);
@@ -455,6 +504,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
 
   const handleDockviewReady = useCallback((event: DockviewReadyEvent) => {
     const api = event.api;
+    dockviewApiRef.current = api;
     if (api.panels.length > 0) return;
 
     api.addPanel({
@@ -479,6 +529,19 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
       component: "draft-inbox",
       title: "Proposal Draft Inbox",
       position: { referencePanel: "plugins-overlays", direction: "below" },
+    });
+  }, []);
+
+  const addExtraChartPane = useCallback(() => {
+    const api = dockviewApiRef.current;
+    if (!api) return;
+    extraChartSeqRef.current += 1;
+    const seq = extraChartSeqRef.current;
+    api.addPanel({
+      id: `chart-${seq}`,
+      component: "chart",
+      title: `Chart Pane ${seq}`,
+      position: { referencePanel: "chart", direction: "within" },
     });
   }, []);
 
@@ -540,6 +603,16 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
               />
               <span>Keep Daemon</span>
             </label>
+
+            {!isMobile && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={addExtraChartPane}
+              >
+                + Chart
+              </button>
+            )}
 
             <button
               type="button"

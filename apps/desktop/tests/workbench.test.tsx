@@ -374,7 +374,10 @@ function makeFakeGatewayClient(overrides?: {
     },
     disableAlertRule: async (alertId) => {
       alerts = alerts.map((a) => (a.alertId === alertId ? { ...a, enabled: false } : a));
-      return alerts.find((a) => a.alertId === alertId)!;
+      return {
+        deleted: true,
+        alert: alerts.find((a) => a.alertId === alertId)!,
+      };
     },
     listAlertTriggers: async () => triggers,
     getSnapshot: async (snapshotId): Promise<EvidenceSnapshot | null> => {
@@ -585,7 +588,8 @@ describe("Workbench UI", () => {
     fireEvent.click(snapBtn);
     await waitFor(() => {
       expect(calls.getSnapshot).toHaveBeenCalledWith("snap-1234");
-      expect(screen.getByText(/a{12}/i)).toBeTruthy();
+      expect(within(screen.getByTestId("snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
+      expect(within(screen.getByTestId("draft-snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
     });
 
     // Unlock System releases LATCHED_STOP

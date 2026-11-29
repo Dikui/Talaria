@@ -144,6 +144,15 @@ export class DaemonManager {
     return path.join(this.dataDir, "runtime", "service-descriptor.json");
   }
 
+  private toConnectionConfig(baseUrl: string, wsUrl: string, humanToken: string): TalariaConnectionConfig {
+    return {
+      baseUrl,
+      wsUrl,
+      humanToken,
+      keepDaemonOnClose: this.keepDaemonOnClose,
+    };
+  }
+
   async ensureDaemon(): Promise<TalariaConnectionConfig> {
     if (this.activeConfig && (await isHealthOk(this.activeConfig.baseUrl))) {
       return {
@@ -154,12 +163,11 @@ export class DaemonManager {
 
     const descriptor = readDescriptorFile(this.getDescriptorPath());
     if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
-      this.activeConfig = {
-        baseUrl: descriptor.baseUrl,
-        wsUrl: descriptor.wsUrl,
-        humanToken: descriptor.tokens.HUMAN,
-        keepDaemonOnClose: this.keepDaemonOnClose,
-      };
+      this.activeConfig = this.toConnectionConfig(
+        descriptor.baseUrl,
+        descriptor.wsUrl,
+        descriptor.tokens.HUMAN,
+      );
       return this.activeConfig;
     }
 
@@ -173,12 +181,11 @@ export class DaemonManager {
         demoTickIntervalMs: this.mode === "demo" ? 1_000 : 0,
       });
       this.ownedInProcess = daemon;
-      this.activeConfig = {
-        baseUrl: daemon.descriptor.baseUrl,
-        wsUrl: daemon.descriptor.wsUrl,
-        humanToken: daemon.descriptor.tokens.HUMAN,
-        keepDaemonOnClose: this.keepDaemonOnClose,
-      };
+      this.activeConfig = this.toConnectionConfig(
+        daemon.descriptor.baseUrl,
+        daemon.descriptor.wsUrl,
+        daemon.descriptor.tokens.HUMAN,
+      );
       return this.activeConfig;
     }
 
@@ -200,9 +207,10 @@ export class DaemonManager {
 
     const child = spawn(process.execPath, args, {
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
       env: {
         ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
         TALARIA_DATA_DIR: this.dataDir,
       },
     });
@@ -226,12 +234,11 @@ export class DaemonManager {
 
       const descriptor = readDescriptorFile(descriptorPath);
       if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
-        this.activeConfig = {
-          baseUrl: descriptor.baseUrl,
-          wsUrl: descriptor.wsUrl,
-          humanToken: descriptor.tokens.HUMAN,
-          keepDaemonOnClose: this.keepDaemonOnClose,
-        };
+        this.activeConfig = this.toConnectionConfig(
+          descriptor.baseUrl,
+          descriptor.wsUrl,
+          descriptor.tokens.HUMAN,
+        );
         return this.activeConfig;
       }
 

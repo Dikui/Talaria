@@ -122,15 +122,30 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     const baseUrl = daemon.descriptor.baseUrl;
 
     // -----------------------------------------------------------------------
-    // Part 1: Data Foundation (PIT bars + freeze EvidenceSnapshot via REST)
+    // Part 1: Data Foundation (PIT bitemporal non-lookahead + freeze snapshot)
     // -----------------------------------------------------------------------
     const barsRes = await fetch(
       `${baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(barsRes.status).toBe(200);
-    const barsView = (await barsRes.json()) as { bars: Array<{ tsEvent: number; close: string }> };
+    const barsView = (await barsRes.json()) as {
+      bars: Array<{ tsEvent: number; tsAvailable: number; close: string }>;
+    };
     expect(barsView.bars.length).toBeGreaterThanOrEqual(20);
+
+    // Bitemporal PIT check: querying an earlier cutoff excludes later tsAvailable bars
+    const earlyCutoffTs = barsView.bars[9]!.tsAvailable;
+    const earlyBarsRes = await fetch(
+      `${baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${earlyCutoffTs}&limitBars=100`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(earlyBarsRes.status).toBe(200);
+    const earlyBarsView = (await earlyBarsRes.json()) as {
+      bars: Array<{ tsEvent: number; tsAvailable: number }>;
+    };
+    expect(earlyBarsView.bars.length).toBeLessThan(barsView.bars.length);
+    expect(earlyBarsView.bars.every((b) => b.tsAvailable <= earlyCutoffTs)).toBe(true);
 
     const freezeRes = await fetch(`${baseUrl}/api/snapshots`, {
       method: "POST",
