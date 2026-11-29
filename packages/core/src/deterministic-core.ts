@@ -1,0 +1,666 @@
+import { randomUUID } from "node:crypto";
+import { Decimal } from "decimal.js";
+import {
+  addDec,
+  assertDecimalStr,
+  cmpDec,
+  mulDec,
+  subDec,
+  type AlertCondition,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type ChartOverlay,
+  type ChartOverlayGeometry,
+  type CoreEventStream,
+  type CoreIndicatorPoint,
+  type DataFoundationPort,
+  type DecimalStr,
+  type DeterministicCorePort,
+  type MarketTickEvent,
+  type PluginConfig,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  createPluginReadonlyContext,
+  type PluginComputedResult,
+  type PluginSignalEmission,
+} from "@talaria/plugin-sdk";
+import {
+  CoreStateStore,
+  type HumanOverlayEditPatch,
+  type OverlayListFilter,
+} from "./core-state-store.js";
+import { CoreEventStreamImpl } from "./event-stream.js";
+import { DisabledExecutionSeam } from "./execution-seam.js";
+import { PluginRegistry } from "./plugin-registry.js";
+
+const FinDecimal = Decimal.clone({
+  precision: 34,
+  rounding: Decimal.ROUND_HALF_UP,
+});
+
+export interface DeterministicCoreOptions {
+  readonly dataFoundation: DataFoundationPort;
+  readonly registry?: PluginRegistry;
+  readonly pluginsDir?: string;
+  readonly dbPath?: string;
+  readonly defaultLimitBars?: number;
+  readonly defaultPluginEnabled?: boolean;
+  readonly now?: () => number;
+}
+
+export interface ChartStateOptions {
+  readonly limitBars?: number;
+  readonly includeDerivatives?: boolean;
+  readonly persistOverlays?: boolean;
+}
+
+export interface EmittedPluginSignal {
+  readonly pluginId: string;
+  readonly signal: PluginSignalEmission;
+}
+
+export interface ChartStateProjection {
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly cutoffTs: number;
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly overlays: readonly ChartOverlay[];
+  readonly signals: readonly EmittedPluginSignal[];
+}
+
+function buildCoreSeriesPoints(result: PluginComputedResult): readonly CoreIndicatorPoint[] {
+  const seriesMap = result.series;
+  if (!seriesMap) {
+    return [];
+  }
+  const byTs = new Map<number, Record<string, DecimalStr | null>>();
+  for (const [seriesName, points] of Object.entries(seriesMap)) {
+    for (const pt of points) {
+      let row = byTs.get(pt.tsEvent);
+      if (!row) {
+        row = {};
+        byTs.set(pt.tsEvent, row);
+      }
+      row[seriesName] = pt.value;
+    }
+  }
+  return Array.from(byTs.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([tsEvent, values]) => ({ tsEvent, values }));
+}
+
+function interpolateLinePrice(
+  startTs: number,
+  startPrice: DecimalStr,
+  endTs: number,
+  endPrice: DecimalStr,
+  targetTs: number,
+  extendRight: boolean,
+  priceScaleMode: "linear" | "log" = "linear",
+): DecimalStr | null {
+  if (targetTs < startTs) return null;
+  if (!extendRight && targetTs > endTs) return null;
+  if (endTs === startTs) {
+    return targetTs === startTs || extendRight ? startPrice : null;
+  }
+
+  const pStart = new FinDecimal(assertDecimalStr(startPrice));
+  const pEnd = new FinDecimal(assertDecimalStr(endPrice));
+  const dx = new FinDecimal(String(endTs - startTs));
+  const dt = new FinDecimal(String(targetTs - startTs));
+
+  let price: InstanceType<typeof FinDecimal>;
+  if (priceScaleMode === "log" && pStart.gt("0") && pEnd.gt("0")) {
+    const lnStart = pStart.ln();
+    const lnEnd = pEnd.ln();
+    price = lnStart.plus(lnEnd.minus(lnStart).times(dt).dividedBy(dx)).exp();
+  } else {
+    price = pStart.plus(pEnd.minus(pStart).times(dt).dividedBy(dx));
+  }
+  return assertDecimalStr(price.isZero() ? "0" : price.toFixed());
+}
+
+function isTsInRange(ts: number, startTs: number, endTs?: number): boolean {
+  return ts >= startTs && (endTs === undefined || ts <= endTs);
+}
+
+function doesBarTouchBand(
+  barLow: DecimalStr,
+  barHigh: DecimalStr,
+  bandLow: DecimalStr,
+  bandHigh: DecimalStr,
+  tolerance: DecimalStr,
+): boolean {
+  const lower = subDec(bandLow, tolerance);
+  const upper = addDec(bandHigh, tolerance);
+  return cmpDec(barLow, upper) <= 0 && cmpDec(barHigh, lower) >= 0;
+}
+
+function doesBarTouchOverlay(
+  tick: MarketTickEvent,
+  geometry: ChartOverlayGeometry,
+  tolerance: DecimalStr,
+): boolean {
+  const barLow = assertDecimalStr(tick.bar.low);
+  const barHigh = assertDecimalStr(tick.bar.high);
+
+  switch (geometry.kind) {
+    case "key_level":
+      if (!isTsInRange(tick.tsEvent, geometry.startTs, geometry.endTs)) return false;
+      return doesBarTouchBand(barLow, barHigh, geometry.price, geometry.price, tolerance);
+    case "zone":
+    case "confluence_band":
+      if (!isTsInRange(tick.tsEvent, geometry.startTs, geometry.endTs)) return false;
+      return doesBarTouchBand(barLow, barHigh, geometry.lowerPrice, geometry.upperPrice, tolerance);
+    case "annotation":
+      if (tick.tsEvent < geometry.anchor.ts) return false;
+      return doesBarTouchBand(
+        barLow,
+        barHigh,
+        geometry.anchor.price,
+        geometry.anchor.price,
+        tolerance,
+      );
+    case "trendline": {
+      const projected = interpolateLinePrice(
+        geometry.start.ts,
+        geometry.start.price,
+        geometry.end.ts,
+        geometry.end.price,
+        tick.tsEvent,
+        geometry.extendRight ?? false,
+        geometry.priceScaleMode ?? "linear",
+      );
+      if (projected === null) return false;
+      return doesBarTouchBand(barLow, barHigh, projected, projected, tolerance);
+    }
+    case "channel": {
+      const mode = geometry.priceScaleMode ?? "linear";
+      const extend = geometry.extendRight ?? false;
+      const upper = interpolateLinePrice(
+        geometry.upperStart.ts,
+        geometry.upperStart.price,
+        geometry.upperEnd.ts,
+        geometry.upperEnd.price,
+        tick.tsEvent,
+        extend,
+        mode,
+      );
+      const lower = interpolateLinePrice(
+        geometry.lowerStart.ts,
+        geometry.lowerStart.price,
+        geometry.lowerEnd.ts,
+        geometry.lowerEnd.price,
+        tick.tsEvent,
+        extend,
+        mode,
+      );
+      if (upper === null || lower === null) return false;
+      const bandLow = cmpDec(lower, upper) <= 0 ? lower : upper;
+      const bandHigh = cmpDec(lower, upper) <= 0 ? upper : lower;
+      return doesBarTouchBand(barLow, barHigh, bandLow, bandHigh, tolerance);
+    }
+  }
+}
+
+export class DeterministicCore implements DeterministicCorePort {
+  private readonly dataFoundation: DataFoundationPort;
+  readonly registry: PluginRegistry;
+  private readonly store: CoreStateStore;
+  private readonly eventStreamImpl: CoreEventStreamImpl;
+  readonly eventStream: CoreEventStream;
+  readonly executionSeam: DisabledExecutionSeam;
+  private readonly defaultLimitBars: number;
+  private readonly defaultPluginEnabled: boolean;
+  private readonly now: () => number;
+
+  private queueTail: Promise<void> = Promise.resolve();
+  private readonly lastCloseByStream = new Map<string, DecimalStr>();
+  private readonly lastTriggerTsByAlert: Map<string, number>;
+  private readonly trackedViews = new Map<
+    string,
+    { readonly instrumentId: string; readonly timeframe: Timeframe; readonly cutoffTs: number }
+  >();
+  private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
+
+  constructor(options: DeterministicCoreOptions) {
+    this.dataFoundation = options.dataFoundation;
+    this.registry =
+      options.registry ?? new PluginRegistry({ pluginsDir: options.pluginsDir });
+    this.store = new CoreStateStore({ dbPath: options.dbPath });
+    this.eventStreamImpl = new CoreEventStreamImpl();
+    this.eventStream = this.eventStreamImpl;
+    this.now = options.now ?? (() => Date.now());
+    this.executionSeam = new DisabledExecutionSeam({
+      eventStream: this.eventStreamImpl,
+      now: this.now,
+    });
+    this.defaultLimitBars = options.defaultLimitBars ?? 500;
+    this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
+    this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queueTail.then(task);
+    this.queueTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  close(): void {
+    for (const stream of this.activeStreams) {
+      stream.abort();
+    }
+    this.activeStreams.clear();
+    this.store.close();
+  }
+
+  async initialize(): Promise<void> {
+    if (this.registry.getPluginsDir()) {
+      await this.registry.reload();
+    }
+  }
+
+  async listPluginConfigs(): Promise<readonly PluginConfig[]> {
+    return this.store.listPluginConfigs();
+  }
+
+  async setPluginConfig(config: PluginConfig): Promise<void> {
+    const plugin = this.registry.get(config.pluginId);
+    const validatedParams = plugin
+      ? this.registry.validateParams(config.pluginId, config.params)
+      : config.params;
+    this.store.setPluginConfig({
+      ...config,
+      params: validatedParams,
+    });
+
+    if (this.trackedViews.size > 0) {
+      for (const view of this.trackedViews.values()) {
+        await this.enqueue(() =>
+          this.computeChartStateInternal(view.instrumentId, view.timeframe, view.cutoffTs, {
+            persistOverlays: true,
+          }),
+        );
+      }
+    }
+  }
+
+  async listOverlays(
+    instrumentId: string,
+    timeframe?: Timeframe,
+    filter?: OverlayListFilter,
+  ): Promise<readonly ChartOverlay[]> {
+    return this.store.listOverlays(instrumentId, timeframe, filter);
+  }
+
+  async upsertOverlay(overlay: ChartOverlay, editedBy = "human"): Promise<ChartOverlay> {
+    const saved = this.store.upsertOverlay(overlay, editedBy);
+    this.eventStreamImpl.emit({
+      type: "overlay.updated",
+      tsUtc: this.now(),
+      overlay: saved,
+    });
+    return saved;
+  }
+
+  async editOverlayAsHuman(
+    targetOverlayId: string,
+    patch: HumanOverlayEditPatch,
+  ): Promise<ChartOverlay> {
+    const saved = this.store.editOverlayAsHuman(targetOverlayId, patch);
+    this.eventStreamImpl.emit({
+      type: "overlay.updated",
+      tsUtc: this.now(),
+      overlay: saved,
+    });
+    return saved;
+  }
+
+  async listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
+    return this.store.listAlertRules(instrumentId);
+  }
+
+  async upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
+    return this.store.upsertAlertRule(rule);
+  }
+
+  async listAlertTriggers(limit = 100): Promise<readonly AlertTriggerEvent[]> {
+    return this.store.listAlertTriggers(limit);
+  }
+
+  async computeChartState(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs: number,
+    options: ChartStateOptions = {},
+  ): Promise<ChartStateProjection> {
+    return this.enqueue(() =>
+      this.computeChartStateInternal(instrumentId, timeframe, cutoffTs, options),
+    );
+  }
+
+  private async computeChartStateInternal(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs: number,
+    options: ChartStateOptions = {},
+  ): Promise<ChartStateProjection> {
+    this.trackedViews.set(`${instrumentId}:${timeframe}`, {
+      instrumentId,
+      timeframe,
+      cutoffTs,
+    });
+
+    const view = await this.dataFoundation.queryPit({
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      limitBars: options.limitBars ?? this.defaultLimitBars,
+      includeDerivatives: options.includeDerivatives ?? true,
+    });
+    const ctx = createPluginReadonlyContext(view);
+
+    const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
+    const allOverlays: ChartOverlay[] = [];
+    const allSignals: EmittedPluginSignal[] = [];
+
+    for (const plugin of this.registry.list()) {
+      const config = this.store.getPluginConfig(plugin.manifest.id);
+      const enabled = config ? config.enabled : this.defaultPluginEnabled;
+      if (!enabled) {
+        if (options.persistOverlays) {
+          this.store.deactivatePluginOverlays(
+            instrumentId,
+            timeframe,
+            plugin.manifest.id,
+            cutoffTs,
+          );
+        }
+        continue;
+      }
+
+      const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+      const result = plugin.compute(ctx, params);
+      const series = buildCoreSeriesPoints(result);
+      seriesByPlugin[plugin.manifest.id] = series;
+
+      const primitives = plugin.describeChartOverlays
+        ? plugin.describeChartOverlays(result)
+        : (result.overlays ?? []);
+
+      const candidateOverlays: ChartOverlay[] = primitives.map((primitive) => ({
+        overlayId: `${plugin.manifest.id}:${instrumentId}:${timeframe}:${primitive.key}`,
+        instrumentId,
+        timeframe: primitive.timeframe ?? timeframe,
+        kind: primitive.kind,
+        source: "DETERMINISTIC",
+        title: primitive.title,
+        geometry: primitive.geometry,
+        lineage: [],
+        pluginId: plugin.manifest.id,
+        createdTs: cutoffTs,
+        updatedTs: cutoffTs,
+        active: true,
+      }));
+
+      const activeProjected = this.store.syncDeterministicOverlays(
+        instrumentId,
+        timeframe,
+        plugin.manifest.id,
+        candidateOverlays,
+        cutoffTs,
+        options.persistOverlays ?? false,
+      );
+
+      allOverlays.push(...activeProjected);
+
+      for (const signal of result.signals ?? []) {
+        allSignals.push({ pluginId: plugin.manifest.id, signal });
+      }
+
+      this.eventStreamImpl.emit({
+        type: "plugin.evaluated",
+        tsUtc: this.now(),
+        instrumentId,
+        timeframe,
+        pluginId: plugin.manifest.id,
+        cutoffTs,
+        overlays: activeProjected,
+        series,
+      });
+    }
+
+    return {
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      seriesByPlugin,
+      overlays: allOverlays,
+      signals: allSignals,
+    };
+  }
+
+  async processMarketTick(tick: MarketTickEvent): Promise<readonly AlertTriggerEvent[]> {
+    return this.enqueue(async () => {
+      this.eventStreamImpl.emit({
+        type: "market.tick",
+        tsUtc: this.now(),
+        tick,
+      });
+
+      let projection: ChartStateProjection | null = null;
+      if (tick.isBarClosed) {
+        projection = await this.computeChartStateInternal(
+          tick.instrumentId,
+          tick.timeframe,
+          tick.tsAvailable,
+          { persistOverlays: true },
+        );
+      }
+
+      const triggered = await this.evaluateAlertsForTick(tick, projection);
+      const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+      this.lastCloseByStream.set(streamKey, assertDecimalStr(tick.bar.close));
+      return triggered;
+    });
+  }
+
+  private async evaluateAlertsForTick(
+    tick: MarketTickEvent,
+    projection: ChartStateProjection | null,
+  ): Promise<readonly AlertTriggerEvent[]> {
+    const rules = this.store
+      .listAlertRules(tick.instrumentId)
+      .filter((r) => r.enabled && r.timeframe === tick.timeframe);
+
+    if (rules.length === 0) {
+      return [];
+    }
+
+    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+    const prevClose = this.lastCloseByStream.get(streamKey);
+    const activeOverlays = this.store.listOverlays(tick.instrumentId, tick.timeframe);
+    const overlayById = new Map<string, ChartOverlay>();
+    for (const ov of activeOverlays) {
+      overlayById.set(ov.overlayId, ov);
+    }
+    if (projection) {
+      for (const ov of projection.overlays) {
+        if (!overlayById.has(ov.overlayId)) {
+          overlayById.set(ov.overlayId, ov);
+        }
+      }
+    }
+
+    const instrument = this.dataFoundation.instruments.get(tick.instrumentId);
+    const priceTick = instrument?.priceTick ?? assertDecimalStr("0");
+
+    const triggered: AlertTriggerEvent[] = [];
+
+    for (const rule of rules) {
+      const lastTriggered = this.lastTriggerTsByAlert.get(rule.alertId);
+      if (lastTriggered !== undefined && tick.tsAvailable - lastTriggered < rule.cooldownMs) {
+        continue;
+      }
+
+      const match = this.matchAlertCondition(
+        rule.condition,
+        tick,
+        prevClose,
+        overlayById,
+        priceTick,
+        projection?.signals ?? [],
+      );
+      if (!match.matched) {
+        continue;
+      }
+
+      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+        {
+          instrumentId: tick.instrumentId,
+          timeframe: tick.timeframe,
+          cutoffTs: tick.tsAvailable,
+          limitBars: this.defaultLimitBars,
+          includeDerivatives: true,
+        },
+        "ALERT_TRIGGER",
+      );
+
+      const triggerEvent = this.store.recordAlertTrigger({
+        triggerId: `trig-${randomUUID()}`,
+        alertId: rule.alertId,
+        instrumentId: tick.instrumentId,
+        timeframe: tick.timeframe,
+        snapshotId: snapshot.snapshotId,
+        triggerPrice: assertDecimalStr(tick.bar.close),
+        tsTriggered: tick.tsAvailable,
+        message: match.message,
+        ...(match.overlayId ? { overlayId: match.overlayId } : {}),
+        ...(match.pluginId ? { pluginId: match.pluginId } : {}),
+      });
+
+      this.lastTriggerTsByAlert.set(rule.alertId, tick.tsAvailable);
+      triggered.push(triggerEvent);
+
+      this.eventStreamImpl.emit({
+        type: "alert.triggered",
+        tsUtc: this.now(),
+        trigger: triggerEvent,
+      });
+    }
+
+    return triggered;
+  }
+
+  private matchAlertCondition(
+    condition: AlertCondition,
+    tick: MarketTickEvent,
+    prevClose: DecimalStr | undefined,
+    overlayById: ReadonlyMap<string, ChartOverlay>,
+    priceTick: DecimalStr,
+    signals: readonly EmittedPluginSignal[],
+  ): { matched: boolean; message: string; overlayId?: string; pluginId?: string } {
+    const barOpen = assertDecimalStr(tick.bar.open);
+    const barHigh = assertDecimalStr(tick.bar.high);
+    const barLow = assertDecimalStr(tick.bar.low);
+    const barClose = assertDecimalStr(tick.bar.close);
+
+    switch (condition.kind) {
+      case "price_cross_above": {
+        const crossed =
+          prevClose !== undefined
+            ? cmpDec(prevClose, condition.threshold) < 0 &&
+              (cmpDec(barClose, condition.threshold) >= 0 ||
+                cmpDec(barHigh, condition.threshold) >= 0)
+            : cmpDec(barOpen, condition.threshold) < 0 &&
+              (cmpDec(barClose, condition.threshold) >= 0 ||
+                cmpDec(barHigh, condition.threshold) >= 0);
+        return {
+          matched: crossed,
+          message: `Price crossed above ${condition.threshold} (close=${barClose})`,
+        };
+      }
+      case "price_cross_below": {
+        const crossed =
+          prevClose !== undefined
+            ? cmpDec(prevClose, condition.threshold) > 0 &&
+              (cmpDec(barClose, condition.threshold) <= 0 ||
+                cmpDec(barLow, condition.threshold) <= 0)
+            : cmpDec(barOpen, condition.threshold) > 0 &&
+              (cmpDec(barClose, condition.threshold) <= 0 ||
+                cmpDec(barLow, condition.threshold) <= 0);
+        return {
+          matched: crossed,
+          message: `Price crossed below ${condition.threshold} (close=${barClose})`,
+        };
+      }
+      case "overlay_touch": {
+        const overlay = overlayById.get(condition.overlayId);
+        if (!overlay || !overlay.active) {
+          return { matched: false, message: "" };
+        }
+        const tolerance = mulDec(
+          priceTick,
+          assertDecimalStr(String(condition.toleranceTicks ?? 0)),
+        );
+        const touched = doesBarTouchOverlay(tick, overlay.geometry, tolerance);
+        return {
+          matched: touched,
+          overlayId: overlay.overlayId,
+          message: touched ? `Price touched overlay '${overlay.title}'` : "",
+        };
+      }
+      case "plugin_signal": {
+        if (!tick.isBarClosed) {
+          return { matched: false, message: "" };
+        }
+        const matchedSignal = signals.find(
+          (item) =>
+            item.pluginId === condition.pluginId &&
+            (condition.signalName === "*" || item.signal.signalName === condition.signalName),
+        );
+        if (!matchedSignal) {
+          return { matched: false, message: "" };
+        }
+        return {
+          matched: true,
+          pluginId: condition.pluginId,
+          message: `Plugin ${condition.pluginId} emitted ${matchedSignal.signal.signalName} (${matchedSignal.signal.direction})`,
+        };
+      }
+    }
+  }
+
+  async consumeRealtimeOnce(instrumentId: string, timeframe: Timeframe): Promise<void> {
+    for await (const tick of this.dataFoundation.subscribeRealtime(instrumentId, timeframe)) {
+      await this.processMarketTick(tick);
+    }
+  }
+
+  startRealtimeStream(instrumentId: string, timeframe: Timeframe): () => void {
+    let aborted = false;
+    const handle = {
+      abort: () => {
+        aborted = true;
+      },
+      done: Promise.resolve(),
+    };
+
+    handle.done = (async () => {
+      for await (const tick of this.dataFoundation.subscribeRealtime(instrumentId, timeframe)) {
+        if (aborted) break;
+        await this.processMarketTick(tick);
+      }
+    })();
+
+    this.activeStreams.add(handle);
+    return () => {
+      aborted = true;
+      this.activeStreams.delete(handle);
+    };
+  }
+}
