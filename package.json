@@ -10,7 +10,10 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
-    "check:boundaries": "node scripts/check-boundaries.mjs"
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "daemon:demo": "node apps/daemon/dist/cli.js --demo-fixtures",
+    "desktop:dev": "pnpm --filter @talaria/desktop dev",
+    "research": "node packages/research/dist/cli.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

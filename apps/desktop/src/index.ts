@@ -1,4 +1,34 @@
-/**
- * Placeholder shell for @talaria/desktop (implemented in later tickets).
- */
 export const DESKTOP_PACKAGE = "@talaria/desktop" as const;
+
+export {
+  ChartSurfaceAdapter,
+  type ChartRenderedSnapshot,
+  type ChartSurfaceData,
+} from "./chart/ChartSurfaceAdapter.js";
+export {
+  DaemonManager,
+  type DaemonManagerOptions,
+  type DaemonRunMode,
+} from "./electron/daemon-manager.js";
+export {
+  resolveConnectionConfig,
+  type ConnectionSource,
+  type ResolveConnectionOptions,
+  type ResolvedConnectionConfig,
+} from "./renderer/lib/connection.js";
+export {
+  GatewayHttpError,
+  HttpGatewayClient,
+  type ChartStateResponse,
+  type HumanOverlayEditInput,
+  type OverlayFilterInput,
+  type PluginDescriptor,
+  type ReviewDraftResponse,
+  type TalariaGatewayClient,
+  type WsConnectionStatus,
+} from "./renderer/lib/gateway-client.js";
+export {
+  TALARIA_IPC_CHANNELS,
+  type TalariaBridge,
+  type TalariaConnectionConfig,
+} from "./shared/bridge.js";
