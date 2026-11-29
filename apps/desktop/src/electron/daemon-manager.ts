@@ -1,0 +1,285 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  resolveDefaultDataDir,
+  startTalariaDaemon,
+  type TalariaDaemon,
+} from "@talaria/daemon";
+import type { TalariaConnectionConfig } from "../shared/bridge.js";
+
+export type DaemonRunMode = "demo" | "live";
+
+export interface DaemonManagerOptions {
+  readonly dataDir?: string;
+  readonly pluginsDir?: string;
+  readonly mode?: DaemonRunMode;
+  readonly keepDaemonOnClose?: boolean;
+  readonly inProcess?: boolean;
+  readonly daemonCliPath?: string;
+  readonly startupTimeoutMs?: number;
+}
+
+interface RawServiceDescriptor {
+  readonly pid: number;
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly tokens: {
+    readonly HUMAN: string;
+  };
+}
+
+function resolveDefaultPluginsDir(): string | undefined {
+  const cwdCandidate = path.resolve(process.cwd(), "plugins");
+  if (existsSync(cwdCandidate)) {
+    return cwdCandidate;
+  }
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoCandidate = path.resolve(moduleDir, "../../../../plugins");
+  if (existsSync(repoCandidate)) {
+    return repoCandidate;
+  }
+  return undefined;
+}
+
+function resolveDaemonCliPath(explicitPath?: string): string {
+  if (explicitPath) {
+    return path.resolve(explicitPath);
+  }
+  try {
+    const require = createRequire(import.meta.url);
+    const daemonPkg = require.resolve("@talaria/daemon/package.json");
+    const candidate = path.resolve(path.dirname(daemonPkg), "dist", "cli.js");
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // Fallback to relative monorepo path
+  }
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(moduleDir, "../../../daemon/dist/cli.js");
+}
+
+async function isHealthOk(baseUrl: string): Promise<boolean> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1_200);
+    try {
+      const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
+      return res.ok;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function readDescriptorFile(descriptorPath: string): RawServiceDescriptor | null {
+  if (!existsSync(descriptorPath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(descriptorPath, "utf8")) as Partial<RawServiceDescriptor>;
+    if (
+      typeof parsed.baseUrl === "string" &&
+      typeof parsed.wsUrl === "string" &&
+      parsed.tokens &&
+      typeof parsed.tokens.HUMAN === "string"
+    ) {
+      return parsed as RawServiceDescriptor;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Discovers an active Talaria daemon via `<data-dir>/runtime/service-descriptor.json`
+ * or starts one (`--demo-fixtures` by default, or `--live`), managing lifecycle
+ * according to the `keepDaemonOnClose` preference.
+ */
+export class DaemonManager {
+  readonly dataDir: string;
+  readonly pluginsDir: string | undefined;
+  readonly mode: DaemonRunMode;
+  private keepDaemonOnClose: boolean;
+  private readonly inProcess: boolean;
+  private readonly daemonCliPath: string;
+  private readonly startupTimeoutMs: number;
+
+  private ownedProcess: ChildProcess | null = null;
+  private ownedInProcess: TalariaDaemon | null = null;
+  private activeConfig: TalariaConnectionConfig | null = null;
+
+  constructor(options: DaemonManagerOptions = {}) {
+    this.dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDefaultDataDir();
+    this.pluginsDir = options.pluginsDir
+      ? path.resolve(options.pluginsDir)
+      : resolveDefaultPluginsDir();
+    this.mode = options.mode ?? "demo";
+    this.keepDaemonOnClose = options.keepDaemonOnClose ?? false;
+    this.inProcess = options.inProcess ?? false;
+    this.daemonCliPath = resolveDaemonCliPath(options.daemonCliPath);
+    this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
+  }
+
+  getKeepDaemonOnClose(): boolean {
+    return this.keepDaemonOnClose;
+  }
+
+  setKeepDaemonOnClose(keep: boolean): void {
+    this.keepDaemonOnClose = keep;
+  }
+
+  isOwnedProcess(): boolean {
+    return this.ownedProcess !== null || this.ownedInProcess !== null;
+  }
+
+  getDescriptorPath(): string {
+    return path.join(this.dataDir, "runtime", "service-descriptor.json");
+  }
+
+  async ensureDaemon(): Promise<TalariaConnectionConfig> {
+    if (this.activeConfig && (await isHealthOk(this.activeConfig.baseUrl))) {
+      return {
+        ...this.activeConfig,
+        keepDaemonOnClose: this.keepDaemonOnClose,
+      };
+    }
+
+    const descriptor = readDescriptorFile(this.getDescriptorPath());
+    if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
+      this.activeConfig = {
+        baseUrl: descriptor.baseUrl,
+        wsUrl: descriptor.wsUrl,
+        humanToken: descriptor.tokens.HUMAN,
+        keepDaemonOnClose: this.keepDaemonOnClose,
+      };
+      return this.activeConfig;
+    }
+
+    if (this.inProcess || !existsSync(this.daemonCliPath)) {
+      const daemon = await startTalariaDaemon({
+        dataDir: this.dataDir,
+        pluginsDir: this.pluginsDir,
+        port: 0,
+        demoFixtures: this.mode === "demo",
+        live: this.mode === "live",
+        demoTickIntervalMs: this.mode === "demo" ? 1_000 : 0,
+      });
+      this.ownedInProcess = daemon;
+      this.activeConfig = {
+        baseUrl: daemon.descriptor.baseUrl,
+        wsUrl: daemon.descriptor.wsUrl,
+        humanToken: daemon.descriptor.tokens.HUMAN,
+        keepDaemonOnClose: this.keepDaemonOnClose,
+      };
+      return this.activeConfig;
+    }
+
+    return this.spawnDaemonChild();
+  }
+
+  private async spawnDaemonChild(): Promise<TalariaConnectionConfig> {
+    const args = [
+      this.daemonCliPath,
+      "--data-dir",
+      this.dataDir,
+      "--port",
+      "0",
+      this.mode === "live" ? "--live" : "--demo-fixtures",
+    ];
+    if (this.pluginsDir) {
+      args.push("--plugins-dir", this.pluginsDir);
+    }
+
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        TALARIA_DATA_DIR: this.dataDir,
+      },
+    });
+    this.ownedProcess = child;
+
+    let stderrBuf = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+
+    const deadline = Date.now() + this.startupTimeoutMs;
+    const descriptorPath = this.getDescriptorPath();
+
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        this.ownedProcess = null;
+        throw new Error(
+          `Daemon process exited early with code ${child.exitCode}: ${stderrBuf.trim()}`,
+        );
+      }
+
+      const descriptor = readDescriptorFile(descriptorPath);
+      if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
+        this.activeConfig = {
+          baseUrl: descriptor.baseUrl,
+          wsUrl: descriptor.wsUrl,
+          humanToken: descriptor.tokens.HUMAN,
+          keepDaemonOnClose: this.keepDaemonOnClose,
+        };
+        return this.activeConfig;
+      }
+
+      await delay(100);
+    }
+
+    await this.forceStop();
+    throw new Error(`Timed out waiting for Talaria daemon descriptor at ${descriptorPath}`);
+  }
+
+  async handleAppQuit(): Promise<void> {
+    if (this.keepDaemonOnClose) {
+      if (this.ownedProcess) {
+        this.ownedProcess.stdout?.destroy();
+        this.ownedProcess.stderr?.destroy();
+        this.ownedProcess.unref();
+        this.ownedProcess = null;
+      }
+      return;
+    }
+    await this.forceStop();
+  }
+
+  async forceStop(): Promise<void> {
+    if (this.ownedInProcess) {
+      const daemon = this.ownedInProcess;
+      this.ownedInProcess = null;
+      await daemon.stop();
+    }
+
+    if (this.ownedProcess) {
+      const child = this.ownedProcess;
+      this.ownedProcess = null;
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            child.once("exit", () => resolve());
+          }),
+          delay(4_000).then(() => {
+            if (child.exitCode === null) {
+              child.kill("SIGKILL");
+            }
+          }),
+        ]);
+      }
+    }
+
+    this.activeConfig = null;
+  }
+}
