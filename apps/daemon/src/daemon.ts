@@ -10,6 +10,7 @@ import {
   type MarketFeed,
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
+import { createResearchScanner } from "@talaria/research";
 import {
   GatewayServer,
   PermissionGateway,
@@ -124,11 +125,17 @@ export async function startTalariaDaemon(
   });
   await core.initialize();
 
+  const defaultResearchScanner = options.researchScanner
+    ? undefined
+    : createResearchScanner({ dataFoundation, registry });
+
   const gateway = new PermissionGateway({
     dataFoundation,
     core,
     dbPath: path.join(dataDir, "gateway.sqlite"),
-    researchScanner: options.researchScanner,
+    researchScanner:
+      options.researchScanner ??
+      ((request) => defaultResearchScanner!.scan(request)),
     maxPendingDraftsPerInstrument: options.maxPendingDraftsPerInstrument,
     now,
   });

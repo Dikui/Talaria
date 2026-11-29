@@ -145,6 +145,43 @@ describe("TalariaDaemon", () => {
     expect(existsSync(descriptorPath)).toBe(false);
   });
 
+  it("wires default ResearchScanner automatically when options.researchScanner is omitted", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.stop());
+
+    const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: 1_700_000_000_000,
+        endTs: daemon.demoCutoffTs,
+        warmupBars: 5,
+        horizonBars: 5,
+      }),
+    });
+    expect(scanRes.status).toBe(200);
+    const report = (await scanRes.json()) as {
+      instrumentId: string;
+      barsScanned: number;
+      summary: { totalEvents: number };
+    };
+    expect(report.instrumentId).toBe("BTC-USDT-PERP");
+    expect(report.barsScanned).toBeGreaterThanOrEqual(10);
+    expect(typeof report.summary.totalEvents).toBe("number");
+  });
+
   it("parses CLI flags cleanly and rejects invalid combinations", () => {
     expect(
       parseDaemonCliArgs([

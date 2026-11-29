@@ -54,6 +54,11 @@ interface McpHttpSession {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+const LOOPBACK_ORIGIN_PATTERN = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/;
+
+function isAllowedLoopbackOrigin(origin: string): boolean {
+  return origin === "null" || LOOPBACK_ORIGIN_PATTERN.test(origin);
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -505,6 +510,30 @@ export class GatewayServer {
     const method = req.method ?? "GET";
 
     try {
+      const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+      if (originHeader !== undefined) {
+        if (!isAllowedLoopbackOrigin(originHeader)) {
+          sendJson(res, 403, {
+            error: `Cross-origin request rejected for origin: ${originHeader}`,
+            code: "FORBIDDEN_ORIGIN",
+          });
+          return;
+        }
+        res.setHeader("access-control-allow-origin", originHeader);
+        res.setHeader("vary", "Origin");
+        res.setHeader(
+          "access-control-allow-headers",
+          "Authorization, Content-Type, Mcp-Session-Id",
+        );
+        res.setHeader("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      }
+
+      if (method === "OPTIONS") {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+
       let url: URL;
       try {
         url = new URL(req.url ?? "/", "http://127.0.0.1");

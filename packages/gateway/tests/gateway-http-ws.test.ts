@@ -430,4 +430,30 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(persistByAgent.status).toBe(403);
   });
+
+  it("allows loopback and null-origin CORS preflight while rejecting external origins", async () => {
+    const { descriptor } = await setupServer();
+
+    const loopbackPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
+      method: "OPTIONS",
+      headers: { origin: "http://127.0.0.1:5173" },
+    });
+    expect(loopbackPreflight.status).toBe(204);
+    expect(loopbackPreflight.headers.get("access-control-allow-origin")).toBe(
+      "http://127.0.0.1:5173",
+    );
+
+    const electronPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
+      method: "OPTIONS",
+      headers: { origin: "null" },
+    });
+    expect(electronPreflight.status).toBe(204);
+    expect(electronPreflight.headers.get("access-control-allow-origin")).toBe("null");
+
+    const evilPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
+      method: "OPTIONS",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(evilPreflight.status).toBe(403);
+  });
 });
