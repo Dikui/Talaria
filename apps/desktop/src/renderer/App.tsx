@@ -676,7 +676,7 @@ export function App({
             {!isMobile && (
               <button
                 type="button"
-                className="btn-secondary btn-xs"
+                className="btn-secondary btn-xs header-add-chart-btn"
                 onClick={addExtraChartPane}
               >
                 {messages.addChart}
@@ -685,31 +685,31 @@ export function App({
 
             <button
               type="button"
-              className="btn-secondary btn-xs"
+              className="btn-secondary btn-xs header-theme-btn"
               onClick={toggleTheme}
             >
               {theme === "dark" ? messages.lightMode : messages.darkMode}
             </button>
 
+            {systemMode !== "LATCHED_STOP" && (
+              <button
+                type="button"
+                className="btn-danger-outline btn-xs header-stop-btn"
+                onClick={() => void triggerLatchingStop(messages.manualStopReason)}
+              >
+                {messages.triggerLatchingStop}
+              </button>
+            )}
+
             <button
               type="button"
-              className="btn-secondary btn-xs"
+              className="btn-secondary btn-xs header-locale-btn"
               data-testid="locale-toggle"
               aria-label={messages.localeButtonAria}
               onClick={toggleLocale}
             >
               {messages.localeButtonText}
             </button>
-
-            {systemMode !== "LATCHED_STOP" && (
-              <button
-                type="button"
-                className="btn-danger-outline btn-xs"
-                onClick={() => void triggerLatchingStop(messages.manualStopReason)}
-              >
-                {messages.triggerLatchingStop}
-              </button>
-            )}
           </div>
         </header>
 

@@ -675,6 +675,10 @@ describe("Workbench UI", () => {
 
     const localeToggle = screen.getByTestId("locale-toggle");
     expect(localeToggle.textContent).toBe("中文 → EN");
+    expect(localeToggle.classList.contains("header-locale-btn")).toBe(true);
+    const headerStatusEl = localeToggle.closest(".header-status");
+    const statusButtons = headerStatusEl?.querySelectorAll("button") ?? [];
+    expect(statusButtons[statusButtons.length - 1]).toBe(localeToggle);
 
     fireEvent.click(localeToggle);
 

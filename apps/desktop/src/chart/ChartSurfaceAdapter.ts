@@ -337,8 +337,11 @@ export class ChartSurfaceAdapter {
     this.attributionEl.style.display = "flex";
     this.attributionEl.style.alignItems = "center";
     this.attributionEl.style.justifyContent = "space-between";
-    this.attributionEl.style.padding = "4px 10px";
+    this.attributionEl.style.height = "26px";
+    this.attributionEl.style.minHeight = "26px";
+    this.attributionEl.style.padding = "0 10px";
     this.attributionEl.style.fontSize = "11px";
+    this.attributionEl.style.whiteSpace = "nowrap";
     this.attributionEl.style.borderTop = "1px solid var(--talaria-border, rgba(148, 163, 184, 0.25))";
 
     const leftSpan = document.createElement("span");
