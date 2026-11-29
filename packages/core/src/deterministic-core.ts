@@ -97,17 +97,32 @@ function interpolateLinePrice(
   endPrice: DecimalStr,
   targetTs: number,
   extendRight: boolean,
+  priceScaleMode: "linear" | "log" = "linear",
 ): DecimalStr | null {
   if (targetTs < startTs) return null;
   if (!extendRight && targetTs > endTs) return null;
   if (endTs === startTs) {
     return targetTs === startTs || extendRight ? startPrice : null;
   }
+
+  const pStart = new FinDecimal(assertDecimalStr(startPrice));
+  const pEnd = new FinDecimal(assertDecimalStr(endPrice));
   const dx = new FinDecimal(String(endTs - startTs));
-  const dy = new FinDecimal(assertDecimalStr(endPrice)).minus(assertDecimalStr(startPrice));
   const dt = new FinDecimal(String(targetTs - startTs));
-  const price = new FinDecimal(assertDecimalStr(startPrice)).plus(dy.times(dt).dividedBy(dx));
+
+  let price: InstanceType<typeof FinDecimal>;
+  if (priceScaleMode === "log" && pStart.gt("0") && pEnd.gt("0")) {
+    const lnStart = pStart.ln();
+    const lnEnd = pEnd.ln();
+    price = lnStart.plus(lnEnd.minus(lnStart).times(dt).dividedBy(dx)).exp();
+  } else {
+    price = pStart.plus(pEnd.minus(pStart).times(dt).dividedBy(dx));
+  }
   return assertDecimalStr(price.isZero() ? "0" : price.toFixed());
+}
+
+function isTsInRange(ts: number, startTs: number, endTs?: number): boolean {
+  return ts >= startTs && (endTs === undefined || ts <= endTs);
 }
 
 function doesBarTouchBand(
@@ -132,11 +147,14 @@ function doesBarTouchOverlay(
 
   switch (geometry.kind) {
     case "key_level":
+      if (!isTsInRange(tick.tsEvent, geometry.startTs, geometry.endTs)) return false;
       return doesBarTouchBand(barLow, barHigh, geometry.price, geometry.price, tolerance);
     case "zone":
     case "confluence_band":
+      if (!isTsInRange(tick.tsEvent, geometry.startTs, geometry.endTs)) return false;
       return doesBarTouchBand(barLow, barHigh, geometry.lowerPrice, geometry.upperPrice, tolerance);
     case "annotation":
+      if (tick.tsEvent < geometry.anchor.ts) return false;
       return doesBarTouchBand(
         barLow,
         barHigh,
@@ -152,18 +170,22 @@ function doesBarTouchOverlay(
         geometry.end.price,
         tick.tsEvent,
         geometry.extendRight ?? false,
+        geometry.priceScaleMode ?? "linear",
       );
       if (projected === null) return false;
       return doesBarTouchBand(barLow, barHigh, projected, projected, tolerance);
     }
     case "channel": {
+      const mode = geometry.priceScaleMode ?? "linear";
+      const extend = geometry.extendRight ?? false;
       const upper = interpolateLinePrice(
         geometry.upperStart.ts,
         geometry.upperStart.price,
         geometry.upperEnd.ts,
         geometry.upperEnd.price,
         tick.tsEvent,
-        geometry.extendRight ?? false,
+        extend,
+        mode,
       );
       const lower = interpolateLinePrice(
         geometry.lowerStart.ts,
@@ -171,7 +193,8 @@ function doesBarTouchOverlay(
         geometry.lowerEnd.ts,
         geometry.lowerEnd.price,
         tick.tsEvent,
-        geometry.extendRight ?? false,
+        extend,
+        mode,
       );
       if (upper === null || lower === null) return false;
       const bandLow = cmpDec(lower, upper) <= 0 ? lower : upper;
@@ -194,7 +217,11 @@ export class DeterministicCore implements DeterministicCorePort {
 
   private queueTail: Promise<void> = Promise.resolve();
   private readonly lastCloseByStream = new Map<string, DecimalStr>();
-  private readonly lastTriggerTsByAlert = new Map<string, number>();
+  private readonly lastTriggerTsByAlert: Map<string, number>;
+  private readonly trackedViews = new Map<
+    string,
+    { readonly instrumentId: string; readonly timeframe: Timeframe; readonly cutoffTs: number }
+  >();
   private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
 
   constructor(options: DeterministicCoreOptions) {
@@ -211,6 +238,7 @@ export class DeterministicCore implements DeterministicCorePort {
     });
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
     this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
+    this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -249,6 +277,16 @@ export class DeterministicCore implements DeterministicCorePort {
       ...config,
       params: validatedParams,
     });
+
+    if (this.trackedViews.size > 0) {
+      for (const view of this.trackedViews.values()) {
+        await this.enqueue(() =>
+          this.computeChartStateInternal(view.instrumentId, view.timeframe, view.cutoffTs, {
+            persistOverlays: true,
+          }),
+        );
+      }
+    }
   }
 
   async listOverlays(
@@ -311,6 +349,12 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     options: ChartStateOptions = {},
   ): Promise<ChartStateProjection> {
+    this.trackedViews.set(`${instrumentId}:${timeframe}`, {
+      instrumentId,
+      timeframe,
+      cutoffTs,
+    });
+
     const view = await this.dataFoundation.queryPit({
       instrumentId,
       timeframe,
@@ -328,6 +372,14 @@ export class DeterministicCore implements DeterministicCorePort {
       const config = this.store.getPluginConfig(plugin.manifest.id);
       const enabled = config ? config.enabled : this.defaultPluginEnabled;
       if (!enabled) {
+        if (options.persistOverlays) {
+          this.store.deactivatePluginOverlays(
+            instrumentId,
+            timeframe,
+            plugin.manifest.id,
+            cutoffTs,
+          );
+        }
         continue;
       }
 
@@ -340,39 +392,31 @@ export class DeterministicCore implements DeterministicCorePort {
         ? plugin.describeChartOverlays(result)
         : (result.overlays ?? []);
 
-      const projectedOverlays: ChartOverlay[] = primitives.map((primitive) => {
-        const overlayId = `${plugin.manifest.id}:${instrumentId}:${timeframe}:${primitive.key}`;
-        const existing = this.store.getOverlay(overlayId);
-        return {
-          overlayId,
-          instrumentId,
-          timeframe: primitive.timeframe ?? timeframe,
-          kind: primitive.kind,
-          source: "DETERMINISTIC",
-          title: primitive.title,
-          geometry: primitive.geometry,
-          lineage: existing?.lineage ?? [],
-          pluginId: plugin.manifest.id,
-          createdTs: existing?.createdTs ?? cutoffTs,
-          updatedTs: cutoffTs,
-          active: true,
-        };
-      });
+      const candidateOverlays: ChartOverlay[] = primitives.map((primitive) => ({
+        overlayId: `${plugin.manifest.id}:${instrumentId}:${timeframe}:${primitive.key}`,
+        instrumentId,
+        timeframe: primitive.timeframe ?? timeframe,
+        kind: primitive.kind,
+        source: "DETERMINISTIC",
+        title: primitive.title,
+        geometry: primitive.geometry,
+        lineage: [],
+        pluginId: plugin.manifest.id,
+        createdTs: cutoffTs,
+        updatedTs: cutoffTs,
+        active: true,
+      }));
 
-      if (options.persistOverlays) {
-        for (const overlay of projectedOverlays) {
-          if (this.store.hasHumanDerivative(overlay.overlayId)) {
-            continue;
-          }
-          const existing = this.store.getOverlay(overlay.overlayId);
-          if (existing && existing.source === "HUMAN") {
-            continue;
-          }
-          this.store.upsertOverlay(overlay);
-        }
-      }
+      const activeProjected = this.store.syncDeterministicOverlays(
+        instrumentId,
+        timeframe,
+        plugin.manifest.id,
+        candidateOverlays,
+        cutoffTs,
+        options.persistOverlays ?? false,
+      );
 
-      allOverlays.push(...projectedOverlays);
+      allOverlays.push(...activeProjected);
 
       for (const signal of result.signals ?? []) {
         allSignals.push({ pluginId: plugin.manifest.id, signal });
@@ -385,7 +429,7 @@ export class DeterministicCore implements DeterministicCorePort {
         timeframe,
         pluginId: plugin.manifest.id,
         cutoffTs,
-        overlays: projectedOverlays,
+        overlays: activeProjected,
         series,
       });
     }
@@ -446,7 +490,7 @@ export class DeterministicCore implements DeterministicCorePort {
     }
     if (projection) {
       for (const ov of projection.overlays) {
-        if (!overlayById.has(ov.overlayId) && !this.store.hasHumanDerivative(ov.overlayId)) {
+        if (!overlayById.has(ov.overlayId)) {
           overlayById.set(ov.overlayId, ov);
         }
       }
@@ -532,8 +576,8 @@ export class DeterministicCore implements DeterministicCorePort {
             ? cmpDec(prevClose, condition.threshold) < 0 &&
               (cmpDec(barClose, condition.threshold) >= 0 ||
                 cmpDec(barHigh, condition.threshold) >= 0)
-            : cmpDec(barClose, condition.threshold) >= 0 ||
-              (cmpDec(barOpen, condition.threshold) < 0 &&
+            : cmpDec(barOpen, condition.threshold) < 0 &&
+              (cmpDec(barClose, condition.threshold) >= 0 ||
                 cmpDec(barHigh, condition.threshold) >= 0);
         return {
           matched: crossed,
@@ -546,8 +590,8 @@ export class DeterministicCore implements DeterministicCorePort {
             ? cmpDec(prevClose, condition.threshold) > 0 &&
               (cmpDec(barClose, condition.threshold) <= 0 ||
                 cmpDec(barLow, condition.threshold) <= 0)
-            : cmpDec(barClose, condition.threshold) <= 0 ||
-              (cmpDec(barOpen, condition.threshold) > 0 &&
+            : cmpDec(barOpen, condition.threshold) > 0 &&
+              (cmpDec(barClose, condition.threshold) <= 0 ||
                 cmpDec(barLow, condition.threshold) <= 0);
         return {
           matched: crossed,

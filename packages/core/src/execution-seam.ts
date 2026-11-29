@@ -12,8 +12,7 @@ export interface DisabledExecutionSeamOptions {
   readonly now?: () => number;
 }
 
-const NON_HUMAN_ACTOR_PATTERN =
-  /^(?:external[_-]?agent|agent|research[_-]?script|risk|system|bot)(?:[:_-]|$)/i;
+const HUMAN_ACTOR_PATTERN = /^human(?:[:_-]|$)/i;
 
 export class DisabledExecutionSeam implements ExecutionSeam {
   private currentMode: SystemTradingMode;
@@ -69,19 +68,14 @@ export class DisabledExecutionSeam implements ExecutionSeam {
     if (!actorId.trim()) {
       throw new TypeError("releaseLatchingStop requires a non-empty actorId");
     }
-    if (principal !== undefined) {
-      if (principal !== "HUMAN") {
-        throw new Error(
-          `LATCHING_STOP_HUMAN_ONLY: principal '${principal}' cannot release latching stop; only HUMAN is permitted`,
-        );
-      }
-    } else if (
-      actorId === "EXTERNAL_AGENT" ||
-      actorId === "RESEARCH_SCRIPT" ||
-      NON_HUMAN_ACTOR_PATTERN.test(actorId)
-    ) {
+    const isAuthorizedHuman =
+      principal !== undefined
+        ? principal === "HUMAN"
+        : actorId === "HUMAN" || HUMAN_ACTOR_PATTERN.test(actorId);
+
+    if (!isAuthorizedHuman) {
       throw new Error(
-        `LATCHING_STOP_HUMAN_ONLY: non-HUMAN actor '${actorId}' cannot release latching stop`,
+        `LATCHING_STOP_HUMAN_ONLY: actor '${actorId}' (${principal ?? "unverified"}) cannot release latching stop; only HUMAN is permitted`,
       );
     }
 

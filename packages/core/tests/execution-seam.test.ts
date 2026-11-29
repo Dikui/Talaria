@@ -85,6 +85,7 @@ describe("DisabledExecutionSeam", () => {
     await expect(seam.releaseLatchingStop("research-cli", "RESEARCH_SCRIPT")).rejects.toThrow(
       /HUMAN/,
     );
+    await expect(seam.releaseLatchingStop("claude-mcp")).rejects.toThrow(/HUMAN/);
     await expect(seam.releaseLatchingStop("EXTERNAL_AGENT")).rejects.toThrow(/HUMAN/);
     expect(seam.mode).toBe("LATCHED_STOP");
 

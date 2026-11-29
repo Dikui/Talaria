@@ -8,7 +8,6 @@ import {
   type DecimalStr,
 } from "@talaria/types";
 import type {
-  ChartOverlayPrimitive,
   PluginComputedResult,
   PluginManifest,
   PluginReadonlyContext,
@@ -394,10 +393,6 @@ export const structureTouchPlugin: TalariaPlugin<StructureTouchParams, PluginCom
     }
 
     return { signals };
-  },
-
-  describeChartOverlays(output: PluginComputedResult): readonly ChartOverlayPrimitive[] {
-    return output.overlays ?? [];
   },
 };
 

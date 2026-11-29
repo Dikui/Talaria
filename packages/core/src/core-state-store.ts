@@ -23,7 +23,6 @@ export interface CoreStateStoreOptions {
 }
 
 export interface OverlayListFilter {
-  readonly sources?: readonly OutputSource[];
   readonly outputSources?: readonly OutputSource[];
   readonly kinds?: readonly ChartOverlayKind[];
   readonly includeInactive?: boolean;
@@ -237,17 +236,20 @@ export class CoreStateStore {
     return row ? rowToOverlay(row) : null;
   }
 
-  hasHumanDerivative(parentOverlayId: string): boolean {
+  getSupersededParentIds(instrumentId: string): Set<string> {
     const rows = this.db
-      .prepare("SELECT lineage_json FROM chart_overlays WHERE source = 'HUMAN' AND active = 1")
-      .all() as Array<{ lineage_json: string }>;
+      .prepare(
+        "SELECT lineage_json FROM chart_overlays WHERE instrument_id = ? AND source = 'HUMAN' AND active = 1",
+      )
+      .all(instrumentId) as Array<{ lineage_json: string }>;
+    const parentIds = new Set<string>();
     for (const row of rows) {
       const lineage = JSON.parse(row.lineage_json) as OverlayLineage[];
-      if (lineage.some((entry) => entry.parentOverlayId === parentOverlayId)) {
-        return true;
+      for (const entry of lineage) {
+        parentIds.add(entry.parentOverlayId);
       }
     }
-    return false;
+    return parentIds;
   }
 
   listOverlays(
@@ -267,7 +269,7 @@ export class CoreStateStore {
       conditions.push("active = 1");
     }
 
-    const sources = filter.sources ?? filter.outputSources;
+    const sources = filter.outputSources;
     if (sources && sources.length > 0) {
       const placeholders = sources.map(() => "?").join(", ");
       conditions.push(`source IN (${placeholders})`);
@@ -323,6 +325,75 @@ export class CoreStateStore {
       );
   }
 
+  syncDeterministicOverlays(
+    instrumentId: string,
+    timeframe: Timeframe,
+    pluginId: string,
+    projected: readonly ChartOverlay[],
+    updatedTs: number,
+    persist: boolean,
+  ): readonly ChartOverlay[] {
+    return this.runInTransaction(() => {
+      const supersededIds = this.getSupersededParentIds(instrumentId);
+      const visibleProjected: ChartOverlay[] = [];
+      const activeIds = new Set<string>();
+
+      for (const candidate of projected) {
+        if (supersededIds.has(candidate.overlayId)) {
+          continue;
+        }
+        const existing = this.getOverlay(candidate.overlayId);
+        if (existing && existing.source === "HUMAN") {
+          continue;
+        }
+        const resolved = ChartOverlaySchema.parse({
+          ...candidate,
+          createdTs: existing?.createdTs ?? candidate.createdTs,
+          lineage: existing?.lineage ?? candidate.lineage,
+        });
+        visibleProjected.push(resolved);
+        activeIds.add(resolved.overlayId);
+        if (persist) {
+          this.writeOverlayRow(resolved);
+        }
+      }
+
+      if (persist) {
+        const existingDetRows = this.db
+          .prepare(
+            `SELECT * FROM chart_overlays
+             WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'DETERMINISTIC' AND active = 1`,
+          )
+          .all(instrumentId, timeframe, pluginId) as unknown as OverlayRow[];
+
+        for (const row of existingDetRows) {
+          if (!activeIds.has(row.overlay_id)) {
+            this.db
+              .prepare("UPDATE chart_overlays SET active = 0, updated_ts = ? WHERE overlay_id = ?")
+              .run(updatedTs, row.overlay_id);
+          }
+        }
+      }
+
+      return visibleProjected;
+    });
+  }
+
+  deactivatePluginOverlays(
+    instrumentId: string,
+    timeframe: Timeframe,
+    pluginId: string,
+    updatedTs: number,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE chart_overlays
+         SET active = 0, updated_ts = ?
+         WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'DETERMINISTIC' AND active = 1`,
+      )
+      .run(updatedTs, instrumentId, timeframe, pluginId);
+  }
+
   editOverlayAsHuman(targetOverlayId: string, patch: HumanOverlayEditPatch): ChartOverlay {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(targetOverlayId);
@@ -351,8 +422,6 @@ export class CoreStateStore {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(parsed.overlayId);
 
-      // Single-layer rule: replacing a non-HUMAN overlay with a HUMAN version hides the original
-      // and appends lineage pointing back to the original overlay ID.
       if (existing && existing.source !== "HUMAN" && parsed.source === "HUMAN") {
         return this.editOverlayAsHumanInternal(existing, {
           title: parsed.title,
@@ -362,8 +431,6 @@ export class CoreStateStore {
         });
       }
 
-      // If caller already built the HUMAN child overlay with lineage referencing a non-HUMAN parent,
-      // automatically mark that parent hidden if still active.
       if (parsed.source === "HUMAN" && parsed.lineage.length > 0) {
         const lastParentId = parsed.lineage[parsed.lineage.length - 1]!.parentOverlayId;
         const parent = this.getOverlay(lastParentId);
@@ -504,6 +571,19 @@ export class CoreStateStore {
         parsed.pluginId ?? null,
       );
     return parsed;
+  }
+
+  getLatestTriggerTsByAlert(): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        "SELECT alert_id, MAX(ts_triggered) AS last_ts FROM alert_triggers GROUP BY alert_id",
+      )
+      .all() as Array<{ alert_id: string; last_ts: number }>;
+    const map = new Map<string, number>();
+    for (const row of rows) {
+      map.set(row.alert_id, row.last_ts);
+    }
+    return map;
   }
 
   listAlertTriggers(limit = 100): readonly AlertTriggerEvent[] {

@@ -132,11 +132,11 @@ describe("CoreStateStore", () => {
     store.upsertOverlay(humanNote);
 
     expect(
-      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { sources: ["AGENT"] }),
+      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { outputSources: ["AGENT"] }),
     ).toHaveLength(1);
     expect(
       store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
-        sources: ["DETERMINISTIC", "HUMAN"],
+        outputSources: ["DETERMINISTIC", "HUMAN"],
         kinds: ["key_level"],
       }),
     ).toEqual([detLevel]);

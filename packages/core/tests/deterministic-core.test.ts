@@ -415,7 +415,10 @@ describe("DeterministicCore", () => {
     });
 
     // Running realtime stream processes bar3 and re-computes swing-key-level,
-    // which must NOT reactivate or overwrite the hidden deterministic overlay.
+    // which must NOT reactivate or overwrite the hidden deterministic overlay,
+    // AND computeChartState / plugin.evaluated must not leak the superseded deterministic overlay.
+    const eventsAfterHuman: CoreEvent[] = [];
+    core.eventStream.subscribe((e) => eventsAfterHuman.push(e));
     await core.consumeRealtimeOnce("binance_usdm:BTC/USDT:USDT", "15m");
 
     const activeAfter = await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
@@ -423,6 +426,101 @@ describe("DeterministicCore", () => {
     expect(activeAfter[0]?.overlayId).toBe(humanVersion.overlayId);
     expect(activeAfter[0]?.source).toBe("HUMAN");
 
+    const evaluatedEvt = eventsAfterHuman.find(
+      (e) => e.type === "plugin.evaluated" && e.pluginId === "structure.swing-key-level",
+    );
+    expect(evaluatedEvt?.type === "plugin.evaluated" && evaluatedEvt.overlays).toEqual([]);
+
+    // Disabling the plugin triggers recompute of tracked view and clears stale deterministic overlays
+    await core.setPluginConfig({
+      pluginId: "structure.swing-key-level",
+      enabled: false,
+      params: {},
+      updatedTs: 1_700_004_000_000,
+    });
+    expect(await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).toHaveLength(1);
+
+    core.close();
+  });
+
+  it("evaluates log-scale trendline overlay_touch and prevents first-tick false cross without bar crossing", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const dataFoundation = new FakeDataFoundation([makeBar(0, "100", "105", "95", "102")]);
+    const core = new DeterministicCore({
+      dataFoundation,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_005_000_000,
+    });
+    for (const id of registry.list().map((p) => p.manifest.id)) {
+      await core.setPluginConfig({
+        pluginId: id,
+        enabled: false,
+        params: {},
+        updatedTs: 1_700_000_000_000,
+      });
+    }
+
+    // Log trendline from (t=0, price=100) to (t=2*900_000, price=400); midpoint at t=900_000 is sqrt(100*400) = 200
+    const t0 = 1_700_000_000_000;
+    await core.upsertOverlay({
+      overlayId: "ov-log-line",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      kind: "trendline",
+      source: "HUMAN",
+      title: "Log Trendline",
+      geometry: {
+        kind: "trendline",
+        start: { ts: t0, price: assertDecimalStr("100") },
+        end: { ts: t0 + 2 * 900_000, price: assertDecimalStr("400") },
+        priceScaleMode: "log",
+      },
+      lineage: [],
+      createdTs: t0,
+      updatedTs: t0,
+      active: true,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-log-touch",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Log touch",
+      condition: { kind: "overlay_touch", overlayId: "ov-log-line", toleranceTicks: 1 },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-no-false-cross",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Cross above 150",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("150") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+
+    // Bar 1 opens at 195 (> 150 already, so NOT a cross_above 150), touches log-interpolated 200
+    const bar1 = makeBar(1, "195", "200.05", "194", "199", false);
+    const triggers = await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: bar1.tsEvent,
+      tsAvailable: bar1.tsAvailable,
+      bar: bar1,
+      isBarClosed: false,
+    });
+
+    expect(triggers.map((t) => t.alertId)).toEqual(["rule-log-touch"]);
     core.close();
   });
 });
