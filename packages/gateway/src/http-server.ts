@@ -6,6 +6,11 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  AuditDecisionSchema,
+  ChartOverlayKindSchema,
+  OutputSourceSchema,
+  PrincipalSchema,
+  ProposalDraftStatusSchema,
   TimeframeSchema,
   type AuditDecision,
   type ChartOverlayKind,
@@ -89,6 +94,38 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   }
 }
 
+async function readJsonObject(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  const parsed = await readJsonBody(req, maxBytes);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new GatewayError("BAD_REQUEST", 400, "Request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new GatewayError("BAD_REQUEST", 400, "Malformed URL path encoding");
+  }
+}
+
+function parseRequiredStringParam(url: URL, name: string): string {
+  const value = url.searchParams.get(name);
+  if (!value || value.trim().length === 0) {
+    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' is required`);
+  }
+  return value;
+}
+
+function parseOptionalPositiveInt(raw: string | null, name: string): number | undefined {
+  const value = parseOptionalInt(raw, name);
+  if (value !== undefined && value < 1) {
+    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' must be >= 1`);
+  }
+  return value;
+}
+
 function parseOptionalInt(raw: string | null, name: string): number | undefined {
   if (raw === null || raw === "") return undefined;
   const parsed = Number(raw);
@@ -98,13 +135,21 @@ function parseOptionalInt(raw: string | null, name: string): number | undefined 
   return parsed;
 }
 
-function parseOptionalTimeframe(raw: string | null): Timeframe | undefined {
+function parseOptionalEnum<T extends string>(
+  raw: string | null,
+  name: string,
+  schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } },
+): T | undefined {
   if (raw === null || raw === "") return undefined;
-  const parsed = TimeframeSchema.safeParse(raw);
+  const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    throw new GatewayError("BAD_REQUEST", 400, `Invalid timeframe: ${raw}`);
+    throw new GatewayError("BAD_REQUEST", 400, `Invalid query parameter '${name}': ${raw}`);
   }
   return parsed.data;
+}
+
+function parseOptionalTimeframe(raw: string | null): Timeframe | undefined {
+  return parseOptionalEnum(raw, "timeframe", TimeframeSchema);
 }
 
 function parseRequiredTimeframe(raw: string | null): Timeframe {
@@ -115,13 +160,26 @@ function parseRequiredTimeframe(raw: string | null): Timeframe {
   return tf;
 }
 
-function parseListParam<T extends string>(raw: string | null): readonly T[] | undefined {
+function parseListParam<T extends string>(
+  raw: string | null,
+  name: string,
+  schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } },
+): readonly T[] | undefined {
   if (!raw) return undefined;
   const items = raw
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  return items.length > 0 ? (items as T[]) : undefined;
+  if (items.length === 0) return undefined;
+  const validated: T[] = [];
+  for (const item of items) {
+    const parsed = schema.safeParse(item);
+    if (!parsed.success) {
+      throw new GatewayError("BAD_REQUEST", 400, `Invalid value '${item}' in '${name}'`);
+    }
+    validated.push(parsed.data);
+  }
+  return validated;
 }
 
 /**
@@ -223,7 +281,14 @@ export class GatewayServer {
     });
 
     server.on("upgrade", (req, socket, head) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== "/ws/events") {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
@@ -352,15 +417,15 @@ export class GatewayServer {
     res: ServerResponse,
     ctx: GatewayCallerContext,
   ): Promise<void> {
-    if (ctx.principal === "RESEARCH_SCRIPT") {
+    if (ctx.principal !== "EXTERNAL_AGENT") {
       this.gateway.recordExternalDenial(
         ctx.principal,
         ctx.actorId,
         "mcp.connect",
         "http:/mcp",
-        "RESEARCH_SCRIPT is not permitted to use MCP endpoint",
+        `${ctx.principal} is not permitted to use EXTERNAL_AGENT MCP endpoint`,
       );
-      sendJson(res, 403, { error: "RESEARCH_SCRIPT cannot access /mcp", code: "FORBIDDEN" });
+      sendJson(res, 403, { error: "Only EXTERNAL_AGENT may access /mcp", code: "FORBIDDEN" });
       return;
     }
 
@@ -437,11 +502,17 @@ export class GatewayServer {
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const pathname = url.pathname;
     const method = req.method ?? "GET";
 
     try {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        throw new GatewayError("BAD_REQUEST", 400, "Malformed request URL");
+      }
+      const pathname = url.pathname;
+
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           ok: true,
@@ -483,13 +554,10 @@ export class GatewayServer {
       }
 
       if (method === "GET" && pathname === "/api/bars") {
-        const instrumentId = url.searchParams.get("instrumentId");
-        if (!instrumentId) {
-          throw new GatewayError("BAD_REQUEST", 400, "Query parameter 'instrumentId' is required");
-        }
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
         const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
         const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
-        const limitBars = parseOptionalInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
         const includeDerivatives = url.searchParams.get("includeDerivatives") === "true";
         const view = await this.gateway.queryBars(ctx, {
           instrumentId,
@@ -503,11 +571,11 @@ export class GatewayServer {
       }
 
       if (method === "POST" && pathname === "/api/snapshots") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as Record<string, unknown>;
+        const body = await readJsonObject(req, this.maxBodyBytes);
         const snapshot = await this.gateway.freezeSnapshot(
           ctx,
           {
-            instrumentId: String(body.instrumentId ?? ""),
+            instrumentId: typeof body.instrumentId === "string" ? body.instrumentId : "",
             timeframe: body.timeframe as Timeframe,
             cutoffTs: typeof body.cutoffTs === "number" ? body.cutoffTs : this.now(),
             limitBars: typeof body.limitBars === "number" ? body.limitBars : 200,
@@ -522,7 +590,7 @@ export class GatewayServer {
       }
 
       if (method === "GET" && pathname.startsWith("/api/snapshots/")) {
-        const snapshotId = decodeURIComponent(pathname.slice("/api/snapshots/".length));
+        const snapshotId = decodePathParam(pathname.slice("/api/snapshots/".length));
         const snapshot = await this.gateway.getSnapshot(ctx, snapshotId);
         if (!snapshot) {
           sendJson(res, 404, { error: `Snapshot not found: ${snapshotId}`, code: "NOT_FOUND" });
@@ -533,13 +601,10 @@ export class GatewayServer {
       }
 
       if (method === "GET" && pathname === "/api/chart-state") {
-        const instrumentId = url.searchParams.get("instrumentId");
-        if (!instrumentId) {
-          throw new GatewayError("BAD_REQUEST", 400, "Query parameter 'instrumentId' is required");
-        }
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
         const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
         const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
-        const limitBars = parseOptionalInt(url.searchParams.get("limitBars"), "limitBars");
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
         const includeDerivatives = url.searchParams.get("includeDerivatives");
         const persistOverlays = url.searchParams.get("persistOverlays");
         const state = await this.gateway.computeChartState(ctx, {
@@ -565,8 +630,8 @@ export class GatewayServer {
       }
 
       if (method === "PUT" && pathname.startsWith("/api/plugins/")) {
-        const pluginId = decodeURIComponent(pathname.slice("/api/plugins/".length));
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as Record<string, unknown>;
+        const pluginId = decodePathParam(pathname.slice("/api/plugins/".length));
+        const body = await readJsonObject(req, this.maxBodyBytes);
         const updated = await this.gateway.setPluginConfig(ctx, {
           pluginId,
           enabled: Boolean(body.enabled),
@@ -581,13 +646,18 @@ export class GatewayServer {
       }
 
       if (method === "GET" && pathname === "/api/overlays") {
-        const instrumentId = url.searchParams.get("instrumentId");
-        if (!instrumentId) {
-          throw new GatewayError("BAD_REQUEST", 400, "Query parameter 'instrumentId' is required");
-        }
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
         const timeframe = parseOptionalTimeframe(url.searchParams.get("timeframe"));
-        const outputSources = parseListParam<OutputSource>(url.searchParams.get("outputSources"));
-        const kinds = parseListParam<ChartOverlayKind>(url.searchParams.get("kinds"));
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const kinds = parseListParam<ChartOverlayKind>(
+          url.searchParams.get("kinds"),
+          "kinds",
+          ChartOverlayKindSchema,
+        );
         const includeInactive = url.searchParams.get("includeInactive") === "true";
         const overlays = await this.gateway.listOverlays(ctx, instrumentId, timeframe, {
           ...(outputSources ? { outputSources } : {}),
@@ -599,7 +669,7 @@ export class GatewayServer {
       }
 
       if (method === "POST" && pathname === "/api/overlays") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as Parameters<
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
           PermissionGateway["upsertOverlay"]
         >[1];
         const saved = await this.gateway.upsertOverlay(ctx, body);
@@ -608,8 +678,8 @@ export class GatewayServer {
       }
 
       if (method === "PATCH" && pathname.startsWith("/api/overlays/")) {
-        const overlayId = decodeURIComponent(pathname.slice("/api/overlays/".length));
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as Parameters<
+        const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
           PermissionGateway["editOverlayAsHuman"]
         >[2];
         const updated = await this.gateway.editOverlayAsHuman(ctx, overlayId, body);
@@ -625,7 +695,7 @@ export class GatewayServer {
       }
 
       if (method === "POST" && pathname === "/api/alerts") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as Parameters<
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
           PermissionGateway["upsertAlertRule"]
         >[1];
         const saved = await this.gateway.upsertAlertRule(ctx, body);
@@ -634,14 +704,14 @@ export class GatewayServer {
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/alerts/")) {
-        const alertId = decodeURIComponent(pathname.slice("/api/alerts/".length));
+        const alertId = decodePathParam(pathname.slice("/api/alerts/".length));
         const updated = await this.gateway.disableAlertRule(ctx, alertId);
         sendJson(res, 200, { deleted: true, alert: updated });
         return;
       }
 
       if (method === "GET" && pathname === "/api/alert-triggers") {
-        const limit = parseOptionalInt(url.searchParams.get("limit"), "limit") ?? 100;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
         const triggers = await this.gateway.listAlertTriggers(ctx, limit);
         sendJson(res, 200, triggers);
         return;
@@ -649,15 +719,19 @@ export class GatewayServer {
 
       if (method === "GET" && pathname === "/api/drafts") {
         const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
-        const status = (url.searchParams.get("status") as ProposalDraftStatus | null) ?? undefined;
-        const limit = parseOptionalInt(url.searchParams.get("limit"), "limit");
+        const status = parseOptionalEnum<ProposalDraftStatus>(
+          url.searchParams.get("status"),
+          "status",
+          ProposalDraftStatusSchema,
+        );
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
         const drafts = await this.gateway.listDrafts(ctx, { instrumentId, status, limit });
         sendJson(res, 200, drafts);
         return;
       }
 
       if (method === "POST" && pathname === "/api/drafts") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as SubmitDraftInput;
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SubmitDraftInput;
         const draft = await this.gateway.submitDraft(ctx, body);
         sendJson(res, 201, draft);
         return;
@@ -665,24 +739,32 @@ export class GatewayServer {
 
       const reviewMatch = /^\/api\/drafts\/([^/]+)\/review$/.exec(pathname);
       if (method === "POST" && reviewMatch) {
-        const draftId = decodeURIComponent(reviewMatch[1]!);
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as ReviewDraftInput;
+        const draftId = decodePathParam(reviewMatch[1]!);
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as ReviewDraftInput;
         const result = await this.gateway.reviewDraft(ctx, draftId, body);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "POST" && pathname === "/api/research/scan") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as GatewayHistoricalScanRequest;
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as GatewayHistoricalScanRequest;
         const result = await this.gateway.runHistoricalScan(ctx, body);
         sendJson(res, 200, result);
         return;
       }
 
       if (method === "GET" && pathname === "/api/audit") {
-        const limit = parseOptionalInt(url.searchParams.get("limit"), "limit");
-        const principal = (url.searchParams.get("principal") as Principal | null) ?? undefined;
-        const decision = (url.searchParams.get("decision") as AuditDecision | null) ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const principal = parseOptionalEnum<Principal>(
+          url.searchParams.get("principal"),
+          "principal",
+          PrincipalSchema,
+        );
+        const decision = parseOptionalEnum<AuditDecision>(
+          url.searchParams.get("decision"),
+          "decision",
+          AuditDecisionSchema,
+        );
         const records = await this.gateway.listAuditRecords(ctx, { limit, principal, decision });
         sendJson(res, 200, records);
         return;
@@ -695,7 +777,7 @@ export class GatewayServer {
       }
 
       if (method === "POST" && pathname === "/api/system/latching-stop") {
-        const body = (await readJsonBody(req, this.maxBodyBytes)) as { reason?: unknown };
+        const body = await readJsonObject(req, this.maxBodyBytes);
         const result = await this.gateway.triggerLatchingStop(
           ctx,
           typeof body.reason === "string" ? body.reason : "",

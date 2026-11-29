@@ -15,6 +15,7 @@ import { PRINCIPAL_ALLOWED_ACTIONS } from "./authz.js";
 
 export interface GatewayStoreOptions {
   readonly dbPath?: string;
+  readonly now?: () => number;
 }
 
 export interface AuditListFilter {
@@ -107,9 +108,11 @@ function rowToProposalDraft(row: DraftRow): ProposalDraft {
  */
 export class GatewayStore {
   private readonly db: DatabaseSync;
+  private readonly now: () => number;
   readonly journalMode: string;
 
   constructor(options: GatewayStoreOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
     const dbPath = options.dbPath ?? ":memory:";
     if (dbPath !== ":memory:") {
       mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
@@ -194,7 +197,7 @@ export class GatewayStore {
          allowed_actions_json = excluded.allowed_actions_json,
          updated_ts = excluded.updated_ts`,
     );
-    const ts = Date.now();
+    const ts = this.now();
     for (const principal of PRINCIPALS) {
       const actions = Array.from(PRINCIPAL_ALLOWED_ACTIONS[principal]).sort();
       stmt.run(principal, JSON.stringify(actions), ts);

@@ -405,4 +405,29 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(res.isError).toBeFalsy();
   });
+
+  it("returns 400 BAD_REQUEST for malformed bodies/query params and 403 for non-HUMAN persistOverlays=true", async () => {
+    const { descriptor, baseTs } = await setupServer();
+
+    const nullBodyRes = await fetch(`${descriptor.baseUrl}/api/drafts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: "null",
+    });
+    expect(nullBodyRes.status).toBe(400);
+
+    const badAuditLimit = await fetch(`${descriptor.baseUrl}/api/audit?limit=0`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(badAuditLimit.status).toBe(400);
+
+    const persistByAgent = await fetch(
+      `${descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${baseTs + 180_000}&persistOverlays=true`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(persistByAgent.status).toBe(403);
+  });
 });

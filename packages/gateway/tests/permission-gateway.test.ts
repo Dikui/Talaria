@@ -382,4 +382,46 @@ describe("PermissionGateway", () => {
     await configured.gateway.releaseLatchingStop(HUMAN_CTX);
     expect((await configured.gateway.getSystemState(HUMAN_CTX)).mode).toBe("ANALYSIS_ONLY");
   });
+
+  it("denies non-HUMAN persistOverlays=true on computeChartState and rejects chart_overlay drafts on empty snapshots", async () => {
+    const { gateway, baseTs } = await setupGateway();
+
+    await expect(
+      gateway.computeChartState(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 120_000,
+        options: { persistOverlays: true },
+      }),
+    ).rejects.toThrow(GatewayError);
+
+    const emptySnap = await gateway.freezeSnapshot(
+      AGENT_CTX,
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs - 1_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "AGENT_PROPOSAL",
+    );
+    expect(emptySnap.barCount).toBe(0);
+
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: emptySnap.snapshotId,
+        kind: "chart_overlay",
+        title: "Unbounded",
+        rationale: "Empty snapshot",
+        evidenceRefs: ["snap#empty"],
+        payload: {
+          kind: "key_level",
+          price: assertDecimalStr("999999999.0"),
+          startTs: baseTs,
+        },
+      }),
+    ).rejects.toThrow(/empty snapshot/i);
+  });
 });

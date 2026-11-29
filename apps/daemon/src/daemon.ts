@@ -164,6 +164,12 @@ export async function startTalariaDaemon(
   };
 
   try {
+    const startStreams = (targets: readonly StreamTarget[]): void => {
+      for (const target of targets) {
+        streamStops.push(core.startRealtimeStream(target.instrumentId, target.timeframe));
+      }
+    };
+
     if (options.demoFixtures) {
       await dataFoundation.backfill({
         instrumentId: "BTC-USDT-PERP",
@@ -184,10 +190,7 @@ export async function startTalariaDaemon(
         persistOverlays: true,
       });
 
-      const targets = options.streamInstruments ?? DEFAULT_STREAM_TARGETS;
-      for (const target of targets) {
-        streamStops.push(core.startRealtimeStream(target.instrumentId, target.timeframe));
-      }
+      startStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
 
       const tickIntervalMs = options.demoTickIntervalMs ?? 0;
       if (fixtureFeed && tickIntervalMs > 0 && demoBundle) {
@@ -204,10 +207,7 @@ export async function startTalariaDaemon(
         demoTimer.unref();
       }
     } else if (options.live) {
-      const targets = options.streamInstruments ?? DEFAULT_STREAM_TARGETS;
-      for (const target of targets) {
-        streamStops.push(core.startRealtimeStream(target.instrumentId, target.timeframe));
-      }
+      startStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
     }
 
     const descriptor = await server.start();
