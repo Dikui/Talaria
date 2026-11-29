@@ -10,13 +10,18 @@ import {
   useWorkbench,
   type OverlayKindFilterGroup,
 } from "../context/WorkbenchContext.js";
+import {
+  localizePluginDisplayName,
+  localizePluginKind,
+  localizePluginParamLabel,
+} from "../lib/i18n.js";
 
-const KIND_GROUPS: ReadonlyArray<{ readonly id: OverlayKindFilterGroup; readonly label: string }> = [
-  { id: "KEY_LEVEL", label: "KEY_LEVEL" },
-  { id: "MARKET_STRUCTURE", label: "MARKET_STRUCTURE" },
-  { id: "TRENDLINE", label: "TRENDLINE" },
-  { id: "CHANNEL", label: "CHANNEL" },
-  { id: "ANNOTATION", label: "ANNOTATION" },
+const KIND_GROUP_IDS: readonly OverlayKindFilterGroup[] = [
+  "KEY_LEVEL",
+  "MARKET_STRUCTURE",
+  "TRENDLINE",
+  "CHANNEL",
+  "ANNOTATION",
 ];
 
 function formatGeometrySummary(overlay: ChartOverlay): string {
@@ -38,6 +43,8 @@ function formatGeometrySummary(overlay: ChartOverlay): string {
 
 export function PluginsOverlaysPanel() {
   const {
+    locale,
+    messages: t,
     plugins,
     overlays,
     filteredOverlays,
@@ -76,7 +83,7 @@ export function PluginsOverlaysPanel() {
     const trimmedTitle = newLevelTitle.trim();
     const trimmedPrice = newLevelPrice.trim();
     if (!trimmedTitle) {
-      setFormError("Key level title is required.");
+      setFormError(t.keyLevelTitleRequired);
       return;
     }
     try {
@@ -93,8 +100,8 @@ export function PluginsOverlaysPanel() {
     <div className="panel-body" data-testid="panel-plugins-overlays">
       <section className="panel-section">
         <div className="section-header">
-          <h3>Deterministic Plugins</h3>
-          <span className="muted-count">{plugins.length} loaded</span>
+          <h3>{t.pluginsTitle}</h3>
+          <span className="muted-count">{t.pluginsLoadedCount(plugins.length)}</span>
         </div>
         <div className="card-stack">
           {plugins.map((plugin) => {
@@ -107,21 +114,23 @@ export function PluginsOverlaysPanel() {
               <div className="item-card" key={id}>
                 <div className="item-row">
                   <div>
-                    <div className="item-title">{plugin.manifest.displayName}</div>
+                    <div className="item-title">
+                      {localizePluginDisplayName(locale, id, plugin.manifest.displayName)}
+                    </div>
                     <div className="item-subtitle">
-                      {id} · {plugin.manifest.kind}
+                      {id} · {localizePluginKind(locale, plugin.manifest.kind)}
                     </div>
                   </div>
                   <label className="switch-label">
                     <input
                       type="checkbox"
-                      aria-label={`Toggle ${id}`}
+                      aria-label={t.pluginToggleAria(id)}
                       checked={enabled}
                       onChange={(e) => {
                         void togglePlugin(id, e.target.checked, currentParams);
                       }}
                     />
-                    <span>{enabled ? "On" : "Off"}</span>
+                    <span>{enabled ? t.pluginOn : t.pluginOff}</span>
                   </label>
                 </div>
 
@@ -129,6 +138,7 @@ export function PluginsOverlaysPanel() {
                   <div className="param-row">
                     {paramEntries.map(([key, spec]) => {
                       const val = getParamValue(id, key, currentParams, spec.defaultValue);
+                      const paramLabel = localizePluginParamLabel(locale, key, spec.label);
                       if (spec.type === "boolean") {
                         const checked =
                           typeof paramDrafts[id]?.[key] === "string"
@@ -146,14 +156,14 @@ export function PluginsOverlaysPanel() {
                                 }))
                               }
                             />
-                            <span>{spec.label ?? key}</span>
+                            <span>{paramLabel}</span>
                           </label>
                         );
                       }
                       if (spec.type === "enum") {
                         return (
                           <label className="param-field" key={key}>
-                            <span>{spec.label ?? key}</span>
+                            <span>{paramLabel}</span>
                             <select
                               className="compact-input"
                               value={val}
@@ -175,7 +185,7 @@ export function PluginsOverlaysPanel() {
                       }
                       return (
                         <label className="param-field" key={key}>
-                          <span>{spec.label ?? key}</span>
+                          <span>{paramLabel}</span>
                           <input
                             type={spec.type === "integer" ? "number" : "text"}
                             className="compact-input"
@@ -206,7 +216,11 @@ export function PluginsOverlaysPanel() {
                             } else if (spec.type === "integer") {
                               const parsed = Number.parseInt(raw, 10);
                               if (!Number.isSafeInteger(parsed)) {
-                                throw new TypeError(`${spec.label ?? key} must be an integer`);
+                                throw new TypeError(
+                                  t.mustBeInteger(
+                                    localizePluginParamLabel(locale, key, spec.label),
+                                  ),
+                                );
                               }
                               nextParams[key] = parsed;
                             } else if (spec.type === "decimal") {
@@ -221,7 +235,7 @@ export function PluginsOverlaysPanel() {
                         }
                       }}
                     >
-                      Apply
+                      {t.applyBtn}
                     </button>
                   </div>
                 )}
@@ -234,14 +248,14 @@ export function PluginsOverlaysPanel() {
 
       <section className="panel-section">
         <div className="section-header">
-          <h3>Single-Layer Chart Overlays</h3>
+          <h3>{t.overlaysTitle}</h3>
           <span className="muted-count">
-            {filteredOverlays.length}/{overlays.length} shown
+            {t.overlaysShownCount(filteredOverlays.length, overlays.length)}
           </span>
         </div>
 
         <div className="filter-group">
-          <span className="filter-label">Source</span>
+          <span className="filter-label">{t.sourceFilterLabel}</span>
           <div className="chip-row">
             {OUTPUT_SOURCES.map((source: OutputSource) => {
               const active = activeSources.includes(source);
@@ -253,7 +267,7 @@ export function PluginsOverlaysPanel() {
                   aria-pressed={active}
                   onClick={() => toggleSourceFilter(source)}
                 >
-                  {source}
+                  {t.outputSources[source]}
                 </button>
               );
             })}
@@ -261,20 +275,22 @@ export function PluginsOverlaysPanel() {
         </div>
 
         <div className="filter-group">
-          <span className="filter-label">Kind</span>
+          <span className="filter-label">{t.kindFilterLabel}</span>
           <div className="chip-row">
-            {KIND_GROUPS.map((group) => {
-              const active = activeKindGroups.includes(group.id);
+            {KIND_GROUP_IDS.map((groupId) => {
+              const active = activeKindGroups.includes(groupId);
               return (
                 <button
-                  key={group.id}
+                  key={groupId}
                   type="button"
                   className={`filter-chip ${active ? "is-active" : ""}`}
                   aria-pressed={active}
-                  title={OVERLAY_KIND_GROUP_MAP[group.id].join(", ")}
-                  onClick={() => toggleKindGroupFilter(group.id)}
+                  title={OVERLAY_KIND_GROUP_MAP[groupId]
+                    .map((k) => t.overlayKinds[k])
+                    .join(", ")}
+                  onClick={() => toggleKindGroupFilter(groupId)}
                 >
-                  {group.label}
+                  {t.kindGroups[groupId]}
                 </button>
               );
             })}
@@ -285,28 +301,28 @@ export function PluginsOverlaysPanel() {
           <input
             type="text"
             className="compact-input"
-            placeholder="Human key level title"
-            aria-label="Key level title"
+            placeholder={t.keyLevelTitlePlaceholder}
+            aria-label={t.keyLevelTitleAria}
             value={newLevelTitle}
             onChange={(e) => setNewLevelTitle(e.target.value)}
           />
           <input
             type="text"
             className="compact-input price-input"
-            placeholder="Price (e.g. 50150.0)"
-            aria-label="Key level price"
+            placeholder={t.keyLevelPricePlaceholder}
+            aria-label={t.keyLevelPriceAria}
             value={newLevelPrice}
             onChange={(e) => setNewLevelPrice(e.target.value)}
           />
           <button type="submit" className="btn-primary btn-xs">
-            Add Human Level
+            {t.addHumanLevelBtn}
           </button>
         </form>
         {formError && <div className="form-error">{formError}</div>}
 
         <div className="card-stack">
           {filteredOverlays.length === 0 ? (
-            <div className="empty-state">No overlays match the current filters.</div>
+            <div className="empty-state">{t.emptyOverlays}</div>
           ) : (
             filteredOverlays.map((ov) => {
               const lastLineage = ov.lineage[ov.lineage.length - 1];
@@ -315,16 +331,23 @@ export function PluginsOverlaysPanel() {
                   <div className="item-row">
                     <div className="badge-row">
                       <span className={`source-badge source-${ov.source.toLowerCase()}`}>
-                        {ov.source}
+                        {t.outputSources[ov.source]}
                       </span>
-                      <span className="kind-badge">{ov.kind}</span>
+                      <span className="kind-badge">{t.overlayKinds[ov.kind]}</span>
                     </div>
                     <span className="mono-small">{formatGeometrySummary(ov)}</span>
                   </div>
                   <div className="item-title wrap-anywhere">{ov.title}</div>
                   {lastLineage && (
-                    <div className="lineage-badge" title={`Root: ${lastLineage.rootOverlayId}`}>
-                      Lineage: {lastLineage.previousSource} → {ov.source} ({lastLineage.parentOverlayId})
+                    <div
+                      className="lineage-badge"
+                      title={t.lineageRootTitle(lastLineage.rootOverlayId)}
+                    >
+                      {t.lineageSummary(
+                        t.outputSources[lastLineage.previousSource],
+                        t.outputSources[ov.source],
+                        lastLineage.parentOverlayId,
+                      )}
                     </div>
                   )}
                   {ov.source !== "HUMAN" && (
@@ -332,8 +355,8 @@ export function PluginsOverlaysPanel() {
                       <input
                         type="text"
                         className="compact-input"
-                        placeholder={`${ov.title} (Human)`}
-                        aria-label={`Edit title for ${ov.overlayId}`}
+                        placeholder={`${ov.title} ${t.humanSuffix}`}
+                        aria-label={t.editTitleAria(ov.overlayId)}
                         value={editTitleDrafts[ov.overlayId] ?? ""}
                         onChange={(e) =>
                           setEditTitleDrafts((prev) => ({
@@ -347,7 +370,7 @@ export function PluginsOverlaysPanel() {
                           type="text"
                           className="compact-input price-input"
                           placeholder={ov.geometry.price}
-                          aria-label={`Edit price for ${ov.overlayId}`}
+                          aria-label={t.editPriceAria(ov.overlayId)}
                           value={editPriceDrafts[ov.overlayId] ?? ""}
                           onChange={(e) =>
                             setEditPriceDrafts((prev) => ({
@@ -363,7 +386,8 @@ export function PluginsOverlaysPanel() {
                         onClick={() => {
                           setFormError(null);
                           const nextTitle =
-                            editTitleDrafts[ov.overlayId]?.trim() || `${ov.title} (Human)`;
+                            editTitleDrafts[ov.overlayId]?.trim() ||
+                            `${ov.title} ${t.humanSuffix}`;
                           const rawPrice = editPriceDrafts[ov.overlayId]?.trim();
                           try {
                             const nextPrice = rawPrice ? assertDecimalStr(rawPrice) : undefined;
@@ -373,7 +397,7 @@ export function PluginsOverlaysPanel() {
                           }
                         }}
                       >
-                        Edit as Human
+                        {t.editAsHumanBtn}
                       </button>
                     </div>
                   )}

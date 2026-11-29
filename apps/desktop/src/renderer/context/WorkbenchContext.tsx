@@ -19,6 +19,7 @@ import type {
   PluginDescriptor,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
+import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
 
 export type WorkbenchTheme = "dark" | "light";
 
@@ -42,6 +43,8 @@ export interface WorkbenchContextValue {
   readonly timeframe: Timeframe;
   readonly instruments: readonly Instrument[];
   readonly theme: WorkbenchTheme;
+  readonly locale: WorkbenchLocale;
+  readonly messages: WorkbenchMessages;
   readonly wsStatus: WsConnectionStatus;
   readonly systemMode: SystemTradingMode;
   readonly keepDaemonOnClose: boolean;
@@ -62,6 +65,8 @@ export interface WorkbenchContextValue {
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
+  setLocale(locale: WorkbenchLocale): void;
+  toggleLocale(): void;
   toggleTheme(): void;
   toggleKeepDaemonOnClose(): Promise<void>;
   toggleSourceFilter(source: OutputSource): void;

@@ -41,6 +41,13 @@ import type {
   TalariaGatewayClient,
   WsConnectionStatus,
 } from "./lib/gateway-client.js";
+import {
+  getWorkbenchMessages,
+  persistLocalePreference,
+  resolveInitialLocale,
+  syncDocumentLocale,
+  type WorkbenchLocale,
+} from "./lib/i18n.js";
 
 const DEFAULT_INSTRUMENTS = ["BTC-USDT-PERP", "ETH-USDT-PERP"] as const;
 const TIMEFRAME_OPTIONS: readonly Timeframe[] = ["1m", "5m", "15m", "1h"];
@@ -80,13 +87,22 @@ function mergeOverlays(
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
+  readonly initialLocale?: WorkbenchLocale;
 }
 
-export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProps) {
+export function App({
+  gatewayClient,
+  initialKeepDaemonOnClose = false,
+  initialLocale,
+}: AppProps) {
   const [instrumentId, setInstrumentId] = useState<string>("BTC-USDT-PERP");
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
   const [instruments, setInstruments] = useState<readonly Instrument[]>([]);
   const [theme, setTheme] = useState<WorkbenchTheme>("dark");
+  const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
+    resolveInitialLocale(initialLocale),
+  );
+  const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
@@ -120,6 +136,8 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
   const prevMobileRef = useRef<boolean>(isMobile);
   const dockviewApiRef = useRef<DockviewApi | null>(null);
   const extraChartSeqRef = useRef<number>(1);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
   useEffect(() => {
@@ -243,6 +261,44 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
       (ov) => ov.active && activeSources.includes(ov.source) && allowedKinds.has(ov.kind),
     );
   }, [overlays, activeSources, activeKindGroups]);
+
+  const setLocale = useCallback((next: WorkbenchLocale) => {
+    setLocaleState(next);
+    persistLocalePreference(next);
+  }, []);
+
+  const toggleLocale = useCallback(() => {
+    setLocaleState((prev) => {
+      const next: WorkbenchLocale = prev === "zh-CN" ? "en" : "zh-CN";
+      persistLocalePreference(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    syncDocumentLocale(locale, messages.documentTitle);
+  }, [locale, messages.documentTitle]);
+
+  useEffect(() => {
+    const api = dockviewApiRef.current;
+    if (!api) return;
+    for (const panel of api.panels) {
+      if (panel.id === "chart") {
+        panel.api.setTitle(messages.panelChart);
+      } else if (panel.id === "plugins-overlays") {
+        panel.api.setTitle(messages.panelPluginsOverlays);
+      } else if (panel.id === "alerts-audit") {
+        panel.api.setTitle(messages.panelAlertsAudit);
+      } else if (panel.id === "draft-inbox") {
+        panel.api.setTitle(messages.panelDraftInbox);
+      } else {
+        const extraMatch = /^chart-(\d+)$/.exec(panel.id);
+        if (extraMatch) {
+          panel.api.setTitle(messages.panelChartExtra(Number(extraMatch[1])));
+        }
+      }
+    }
+  }, [messages]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
@@ -466,6 +522,8 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
     timeframe,
     instruments,
     theme,
+    locale,
+    messages,
     wsStatus,
     systemMode,
     keepDaemonOnClose,
@@ -485,6 +543,8 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
     inspectedSnapshot,
     setInstrumentId,
     setTimeframe,
+    setLocale,
+    toggleLocale,
     toggleTheme,
     toggleKeepDaemonOnClose,
     toggleSourceFilter,
@@ -507,27 +567,28 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
     dockviewApiRef.current = api;
     if (api.panels.length > 0) return;
 
+    const t = messagesRef.current;
     api.addPanel({
       id: "chart",
       component: "chart",
-      title: "Chart Pane",
+      title: t.panelChart,
     });
     api.addPanel({
       id: "plugins-overlays",
       component: "plugins-overlays",
-      title: "Plugins & Overlays",
+      title: t.panelPluginsOverlays,
       position: { referencePanel: "chart", direction: "right" },
     });
     api.addPanel({
       id: "alerts-audit",
       component: "alerts-audit",
-      title: "Alerts & Audit",
+      title: t.panelAlertsAudit,
       position: { referencePanel: "chart", direction: "below" },
     });
     api.addPanel({
       id: "draft-inbox",
       component: "draft-inbox",
-      title: "Proposal Draft Inbox",
+      title: t.panelDraftInbox,
       position: { referencePanel: "plugins-overlays", direction: "below" },
     });
   }, []);
@@ -540,25 +601,29 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
     api.addPanel({
       id: `chart-${seq}`,
       component: "chart",
-      title: `Chart Pane ${seq}`,
+      title: messagesRef.current.panelChartExtra(seq),
       position: { referencePanel: "chart", direction: "within" },
     });
   }, []);
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
-      <div className={`workbench-shell theme-${theme}`} data-workbench-theme={theme}>
+      <div
+        className={`workbench-shell theme-${theme}`}
+        data-workbench-theme={theme}
+        data-workbench-locale={locale}
+      >
         <header className="workbench-header">
           <div className="header-brand">
             <span className="brand-mark">TALARIA</span>
-            <span className="brand-sub">Deterministic Workbench</span>
+            <span className="brand-sub">{messages.brandSub}</span>
           </div>
 
           <div className="header-controls">
             <label className="header-select-label">
-              <span>Instrument</span>
+              <span>{messages.instrumentLabel}</span>
               <select
-                aria-label="Instrument switcher"
+                aria-label={messages.instrumentAria}
                 value={instrumentId}
                 onChange={(e) => setInstrumentId(e.target.value)}
               >
@@ -570,7 +635,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
               </select>
             </label>
 
-            <div className="timeframe-group" role="group" aria-label="Timeframe switcher">
+            <div className="timeframe-group" role="group" aria-label={messages.timeframeAria}>
               {TIMEFRAME_OPTIONS.map((tf) => (
                 <button
                   key={tf}
@@ -586,13 +651,17 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
 
           <div className="header-status">
             <span className={`ws-pill ws-${wsStatus}`}>
-              {wsStatus === "connected" ? "WS LIVE" : wsStatus === "connecting" ? "WS CONNECTING" : "HTTP"}
+              {wsStatus === "connected"
+                ? messages.wsLive
+                : wsStatus === "connecting"
+                  ? messages.wsConnecting
+                  : messages.wsHttp}
             </span>
             <span
               className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
               data-testid="system-mode-badge"
             >
-              {systemMode}
+              {messages.systemMode[systemMode]}
             </span>
 
             <label className="keep-daemon-toggle">
@@ -601,7 +670,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                 checked={keepDaemonOnClose}
                 onChange={() => void toggleKeepDaemonOnClose()}
               />
-              <span>Keep Daemon</span>
+              <span>{messages.keepDaemon}</span>
             </label>
 
             {!isMobile && (
@@ -610,7 +679,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                 className="btn-secondary btn-xs"
                 onClick={addExtraChartPane}
               >
-                + Chart
+                {messages.addChart}
               </button>
             )}
 
@@ -619,16 +688,26 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
               className="btn-secondary btn-xs"
               onClick={toggleTheme}
             >
-              {theme === "dark" ? "Light Mode" : "Dark Mode"}
+              {theme === "dark" ? messages.lightMode : messages.darkMode}
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="locale-toggle"
+              aria-label={messages.localeButtonAria}
+              onClick={toggleLocale}
+            >
+              {messages.localeButtonText}
             </button>
 
             {systemMode !== "LATCHED_STOP" && (
               <button
                 type="button"
                 className="btn-danger-outline btn-xs"
-                onClick={() => void triggerLatchingStop("Manual workbench stop")}
+                onClick={() => void triggerLatchingStop(messages.manualStopReason)}
               >
-                Trigger Latching Stop
+                {messages.triggerLatchingStop}
               </button>
             )}
           </div>
@@ -637,23 +716,27 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
         {systemMode === "LATCHED_STOP" && (
           <div className="latching-stop-banner" role="alert" data-testid="latching-stop-banner">
             <div className="latching-stop-copy">
-              <strong>LATCHED_STOP ACTIVE</strong> — System execution seam is locked. Only an authenticated HUMAN operator can release this stop.
+              <strong>{messages.latchedStopTitle}</strong>
+              {messages.latchedStopBody}
             </div>
             <button
               type="button"
               className="btn-unlock-stop"
               onClick={() => void releaseLatchingStop()}
             >
-              Unlock System
+              {messages.unlockSystem}
             </button>
           </div>
         )}
 
         {errorBanner && (
           <div className="error-banner" role="status">
-            <span>Gateway error: {errorBanner}</span>
+            <span>
+              {messages.gatewayErrorPrefix}
+              {errorBanner}
+            </span>
             <button type="button" className="btn-secondary btn-xs" onClick={() => void refreshAll()}>
-              Retry
+              {messages.retry}
             </button>
           </div>
         )}
@@ -661,7 +744,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
         <main className="workbench-main">
           {isMobile ? (
             <div className="mobile-workbench">
-              <div className="mobile-tabs" role="tablist" aria-label="Workbench panels">
+              <div className="mobile-tabs" role="tablist" aria-label={messages.mobileTabsAria}>
                 <button
                   type="button"
                   role="tab"
@@ -669,7 +752,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                   className={`mobile-tab-btn ${mobileTab === "chart" ? "is-active" : ""}`}
                   onClick={() => setMobileTab("chart")}
                 >
-                  Chart
+                  {messages.mobileChart}
                 </button>
                 <button
                   type="button"
@@ -678,7 +761,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                   className={`mobile-tab-btn ${mobileTab === "plugins-overlays" ? "is-active" : ""}`}
                   onClick={() => setMobileTab("plugins-overlays")}
                 >
-                  Plugins
+                  {messages.mobilePlugins}
                 </button>
                 <button
                   type="button"
@@ -687,7 +770,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                   className={`mobile-tab-btn ${mobileTab === "draft-inbox" ? "is-active" : ""}`}
                   onClick={() => setMobileTab("draft-inbox")}
                 >
-                  Drafts ({drafts.length})
+                  {messages.mobileDrafts(drafts.length)}
                 </button>
                 <button
                   type="button"
@@ -696,7 +779,7 @@ export function App({ gatewayClient, initialKeepDaemonOnClose = false }: AppProp
                   className={`mobile-tab-btn ${mobileTab === "alerts-audit" ? "is-active" : ""}`}
                   onClick={() => setMobileTab("alerts-audit")}
                 >
-                  Alerts
+                  {messages.mobileAlerts}
                 </button>
               </div>
               <div className="mobile-panel-host">

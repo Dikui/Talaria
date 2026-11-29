@@ -1,32 +1,10 @@
-import type { ProposalDraft } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-
-function formatDraftPayloadSummary(draft: ProposalDraft): string {
-  const payload = draft.payload as Record<string, unknown>;
-  if (draft.kind === "chart_overlay" && typeof payload.kind === "string") {
-    if (payload.kind === "key_level" && typeof payload.price === "string") {
-      return `Geometry: key_level @ ${payload.price}`;
-    }
-    if (
-      (payload.kind === "zone" || payload.kind === "confluence_band") &&
-      typeof payload.lowerPrice === "string" &&
-      typeof payload.upperPrice === "string"
-    ) {
-      return `Geometry: ${payload.kind} [${payload.lowerPrice} – ${payload.upperPrice}]`;
-    }
-    return `Geometry: ${payload.kind}`;
-  }
-  if (draft.kind === "market_brief" && typeof payload.summary === "string") {
-    const findings = Array.isArray(payload.keyFindings)
-      ? ` (${payload.keyFindings.length} findings)`
-      : "";
-    return `Brief${findings}: ${payload.summary}`;
-  }
-  return JSON.stringify(payload);
-}
+import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
 
 export function ProposalDraftInboxPanel() {
   const {
+    locale,
+    messages: t,
     drafts,
     inspectedSnapshot,
     reviewDraft,
@@ -39,13 +17,13 @@ export function ProposalDraftInboxPanel() {
   return (
     <div className="panel-body" data-testid="panel-draft-inbox">
       <div className="section-header">
-        <h3>Proposal Draft Inbox</h3>
-        <span className="muted-count">{pendingDrafts.length} pending</span>
+        <h3>{t.draftInboxTitle}</h3>
+        <span className="muted-count">{t.pendingDraftsCount(pendingDrafts.length)}</span>
       </div>
 
       {pendingDrafts.length === 0 ? (
         <div className="empty-state" data-testid="empty-drafts">
-          No pending proposal drafts. External agent submissions bound to an EvidenceSnapshot will appear here for human review.
+          {t.emptyDrafts}
         </div>
       ) : (
         <div className="card-stack">
@@ -54,16 +32,18 @@ export function ProposalDraftInboxPanel() {
               <div className="item-row">
                 <div className="badge-row">
                   <span className={`source-badge source-${draft.source.toLowerCase()}`}>
-                    {draft.source}
+                    {t.outputSources[draft.source]}
                   </span>
-                  <span className="kind-badge">{draft.kind}</span>
+                  <span className="kind-badge">{t.draftKinds[draft.kind]}</span>
                 </div>
                 <span className="mono-small">{draft.instrumentId}</span>
               </div>
 
               <h4 className="item-title wrap-anywhere">{draft.title}</h4>
               <p className="draft-rationale wrap-anywhere">{draft.rationale}</p>
-              <div className="mono-small wrap-anywhere">{formatDraftPayloadSummary(draft)}</div>
+              <div className="mono-small wrap-anywhere">
+                {formatLocalizedDraftPayloadSummary(draft, locale)}
+              </div>
 
               <div className="draft-meta">
                 <button
@@ -71,7 +51,7 @@ export function ProposalDraftInboxPanel() {
                   className="snapshot-link-btn"
                   onClick={() => void inspectSnapshot(draft.snapshotId)}
                 >
-                  Snapshot: {draft.snapshotId}
+                  {t.snapshotBtn(draft.snapshotId)}
                 </button>
                 <div className="chip-row">
                   {draft.evidenceRefs.map((ref) => (
@@ -88,14 +68,14 @@ export function ProposalDraftInboxPanel() {
                   className="btn-primary btn-xs"
                   onClick={() => void reviewDraft(draft.draftId, "APPROVED")}
                 >
-                  Confirm & Promote
+                  {t.confirmPromoteBtn}
                 </button>
                 <button
                   type="button"
                   className="btn-danger-outline btn-xs"
                   onClick={() => void reviewDraft(draft.draftId, "REJECTED")}
                 >
-                  Discard
+                  {t.discardBtn}
                 </button>
               </div>
             </article>
@@ -106,24 +86,26 @@ export function ProposalDraftInboxPanel() {
       {inspectedSnapshot && (
         <div className="snapshot-drawer" data-testid="draft-snapshot-inspector">
           <div className="item-row">
-            <strong>EvidenceSnapshot: {inspectedSnapshot.snapshotId}</strong>
+            <strong>{t.snapshotInspectorTitle(inspectedSnapshot.snapshotId)}</strong>
             <button
               type="button"
               className="btn-secondary btn-xs"
               onClick={clearInspectedSnapshot}
             >
-              Close
+              {t.closeBtn}
             </button>
           </div>
           <div className="snapshot-details mono-small">
             <div>
               {inspectedSnapshot.instrumentId} ({inspectedSnapshot.timeframe}) ·{" "}
-              {inspectedSnapshot.reason}
+              {t.localizeSnapshotReason(inspectedSnapshot.reason)}
             </div>
             <div>
-              Bars: {inspectedSnapshot.barCount} · Derivatives:{" "}
-              {inspectedSnapshot.derivativeCount} · Cutoff:{" "}
-              {new Date(inspectedSnapshot.cutoffTs).toISOString()}
+              {t.snapshotStats(
+                inspectedSnapshot.barCount,
+                inspectedSnapshot.derivativeCount,
+                new Date(inspectedSnapshot.cutoffTs).toISOString(),
+              )}
             </div>
             <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>
           </div>

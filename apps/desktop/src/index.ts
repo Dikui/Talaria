@@ -28,6 +28,12 @@ export {
   type WsConnectionStatus,
 } from "./renderer/lib/gateway-client.js";
 export {
+  LOCALE_STORAGE_KEY,
+  getWorkbenchMessages,
+  resolveInitialLocale,
+  type WorkbenchLocale,
+} from "./renderer/lib/i18n.js";
+export {
   TALARIA_IPC_CHANNELS,
   type TalariaBridge,
   type TalariaConnectionConfig,

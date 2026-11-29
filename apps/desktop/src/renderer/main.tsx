@@ -5,11 +5,13 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { resolveConnectionConfig } from "./lib/connection.js";
 import { HttpGatewayClient, type TalariaGatewayClient } from "./lib/gateway-client.js";
+import { getWorkbenchMessages, resolveInitialLocale } from "./lib/i18n.js";
 
 function BootstrapRoot() {
   const [client, setClient] = useState<TalariaGatewayClient | null>(null);
   const [keepDaemon, setKeepDaemon] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const t = getWorkbenchMessages(resolveInitialLocale());
 
   useEffect(() => {
     void resolveConnectionConfig()
@@ -25,7 +27,7 @@ function BootstrapRoot() {
   if (error) {
     return (
       <div className="workbench-shell theme-dark" style={{ padding: 24 }}>
-        <h2>Unable to connect to Talaria Gateway</h2>
+        <h2>{t.unableToConnectTitle}</h2>
         <p>{error}</p>
       </div>
     );
@@ -34,7 +36,7 @@ function BootstrapRoot() {
   if (!client) {
     return (
       <div className="workbench-shell theme-dark" style={{ padding: 24 }}>
-        <p>Connecting to Talaria daemon...</p>
+        <p>{t.connectingDaemon}</p>
       </div>
     );
   }

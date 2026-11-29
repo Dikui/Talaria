@@ -39,6 +39,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
 });
 
 function makeSampleBars(): BarRecord[] {
@@ -468,7 +469,7 @@ describe("Workbench UI", () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
 
-    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
       expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
@@ -548,7 +549,7 @@ describe("Workbench UI", () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
 
-    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
       expect(
@@ -573,7 +574,7 @@ describe("Workbench UI", () => {
       alerts: [],
     });
 
-    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
@@ -604,7 +605,7 @@ describe("Workbench UI", () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 390 });
     const { client } = makeFakeGatewayClient();
 
-    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
       expect(screen.getByRole("tablist")).toBeTruthy();
@@ -620,5 +621,85 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /confirm & promote/i })).toBeTruthy();
     });
+  });
+
+  it("defaults to zh-CN aligned with domain glossary and preserves Vela attribution", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.querySelector('[data-workbench-locale="zh-CN"]')).not.toBeNull();
+
+    // Chinese Dockview tab titles
+    expect(screen.getByText("K 线看盘")).toBeTruthy();
+    expect(screen.getByText("插件与图表标记")).toBeTruthy();
+    expect(screen.getAllByText("提议草稿箱").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("盘面预警与审计")).toBeTruthy();
+
+    // Chinese plugin parameter label & OutputSource chips
+    expect(screen.getByText("周期")).toBeTruthy();
+    const pluginsPanel = screen.getByTestId("panel-plugins-overlays");
+    expect(within(pluginsPanel).getByRole("button", { name: "人工" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "确定性插件" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "智能体" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "人机协同" })).toBeTruthy();
+
+    // Chinese ChartSurfaceAdapter attribution + preserved Vela link
+    const attribution = screen.getByTestId("vela-attribution");
+    expect(attribution.textContent).toContain("图表引擎：");
+    const velaLink = attribution.querySelector('a[href="https://velacharts.dev"]');
+    expect(velaLink?.textContent).toContain("Vela");
+
+    // Chinese Drafts, Alerts & Gateway Audit labels
+    expect(screen.getByRole("button", { name: "确认并升格" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "新建预警" })).toBeTruthy();
+    expect(screen.getByText("权限与接口层审计记录")).toBeTruthy();
+    expect(screen.getByText("放行")).toBeTruthy();
+  });
+
+  it("switches live between zh-CN and en across Dockview panels and persists preference", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+
+    const localeToggle = screen.getByTestId("locale-toggle");
+    expect(localeToggle.textContent).toBe("中文 → EN");
+
+    fireEvent.click(localeToggle);
+
+    await waitFor(() => {
+      expect(document.documentElement.lang).toBe("en");
+      expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
+    });
+
+    expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
+    expect(window.localStorage.getItem("talaria.locale")).toBe("en");
+    expect(screen.getByText("Chart Pane")).toBeTruthy();
+    expect(screen.getByText("Plugins & Overlays")).toBeTruthy();
+    expect(screen.getAllByText("Proposal Draft Inbox").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Alerts & Audit")).toBeTruthy();
+    expect(screen.getByTestId("vela-attribution").textContent).toContain("Chart engine:");
+
+    // Switch back to zh-CN without losing layout/state
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+
+    await waitFor(() => {
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+    expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
+    expect(screen.getByText("K 线看盘")).toBeTruthy();
+    expect(screen.getByText("插件与图表标记")).toBeTruthy();
   });
 });

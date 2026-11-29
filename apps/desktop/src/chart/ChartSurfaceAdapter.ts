@@ -17,6 +17,7 @@ import type {
   OutputSource,
   Timeframe,
 } from "@talaria/types";
+import { getWorkbenchMessages, type WorkbenchLocale } from "../renderer/lib/i18n.js";
 
 export interface ChartSurfaceData {
   readonly instrumentId: string;
@@ -25,6 +26,7 @@ export interface ChartSurfaceData {
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly overlays: readonly ChartOverlay[];
   readonly theme: "dark" | "light";
+  readonly locale?: WorkbenchLocale;
 }
 
 export interface ChartRenderedSnapshot {
@@ -121,9 +123,12 @@ function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
   const boxes: DrawingBox[] = [];
   const labels: DrawingLabel[] = [];
 
+  const t = getWorkbenchMessages(data.locale ?? "en");
+
   for (const overlay of data.overlays) {
     if (!overlay.active) continue;
     const color = SOURCE_COLORS[overlay.source];
+    const sourceLabel = t.outputSources[overlay.source];
     const g = overlay.geometry;
     switch (g.kind) {
       case "key_level": {
@@ -134,7 +139,7 @@ function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
           color,
           lineStyle: overlay.source === "HUMAN" ? "solid" : "dashed",
           width: overlay.source === "HUMAN" ? 2 : 1,
-          title: `[${overlay.source}] ${overlay.title}`,
+          title: `[${sourceLabel}] ${overlay.title}`,
         });
         break;
       }
@@ -295,6 +300,7 @@ export class ChartSurfaceAdapter {
   private readonly wrapperEl: HTMLDivElement;
   private readonly hostEl: HTMLDivElement;
   private readonly attributionEl: HTMLDivElement;
+  private readonly enginePrefixEl: HTMLSpanElement;
 
   private data: ChartSurfaceData;
   private mode: "vela" | "fallback" = "fallback";
@@ -306,6 +312,7 @@ export class ChartSurfaceAdapter {
   constructor(container: HTMLElement, initialData: ChartSurfaceData) {
     this.root = container;
     this.data = initialData;
+    const t = getWorkbenchMessages(initialData.locale ?? "en");
 
     this.wrapperEl = document.createElement("div");
     this.wrapperEl.className = "talaria-chart-surface";
@@ -337,7 +344,9 @@ export class ChartSurfaceAdapter {
     const leftSpan = document.createElement("span");
     leftSpan.className = "talaria-chart-meta";
     const rightSpan = document.createElement("span");
-    rightSpan.textContent = "Chart engine: ";
+    this.enginePrefixEl = document.createElement("span");
+    this.enginePrefixEl.className = "talaria-chart-engine-prefix";
+    this.enginePrefixEl.textContent = t.chartEnginePrefix;
     const velaLink = document.createElement("a");
     velaLink.href = "https://velacharts.dev";
     velaLink.target = "_blank";
@@ -345,7 +354,7 @@ export class ChartSurfaceAdapter {
     velaLink.textContent = "Vela";
     velaLink.style.fontWeight = "600";
     velaLink.style.textDecoration = "underline";
-    rightSpan.appendChild(velaLink);
+    rightSpan.append(this.enginePrefixEl, velaLink);
 
     this.attributionEl.append(leftSpan, rightSpan);
     this.wrapperEl.append(this.hostEl, this.attributionEl);
@@ -435,19 +444,35 @@ export class ChartSurfaceAdapter {
     this.updateMetaLabel();
   }
 
+  private updateAttributionLocale(): void {
+    const t = getWorkbenchMessages(this.data.locale ?? "en");
+    this.enginePrefixEl.textContent = t.chartEnginePrefix;
+  }
+
   private updateMetaLabel(): void {
     const meta = this.attributionEl.querySelector(".talaria-chart-meta");
     if (meta) {
       const activeCount = this.data.overlays.filter((o) => o.active).length;
-      meta.textContent = `${this.data.instrumentId} · ${this.data.timeframe} · ${this.data.bars.length} bars · ${activeCount} overlays`;
+      const t = getWorkbenchMessages(this.data.locale ?? "en");
+      meta.textContent = t.chartMetaSummary(
+        this.data.instrumentId,
+        this.data.timeframe,
+        this.data.bars.length,
+        activeCount,
+      );
     }
   }
 
   update(nextData: ChartSurfaceData): void {
     if (this.destroyed) return;
     const prevTheme = this.data.theme;
+    const prevLocale = this.data.locale ?? "en";
+    const nextLocale = nextData.locale ?? "en";
     this.data = nextData;
     this.wrapperEl.dataset.theme = nextData.theme;
+    if (prevLocale !== nextLocale) {
+      this.updateAttributionLocale();
+    }
 
     if (this.mode === "vela" && this.velaChart) {
       if (prevTheme !== nextData.theme) {
@@ -687,12 +712,13 @@ export class ChartSurfaceAdapter {
       list.style.gap = "6px";
       list.style.padding = "4px 10px";
       list.style.fontSize = "11px";
+      const t = getWorkbenchMessages(this.data.locale ?? "en");
       for (const ov of activeOverlays) {
         const chip = document.createElement("span");
         chip.style.border = `1px solid ${SOURCE_COLORS[ov.source]}`;
         chip.style.borderRadius = "4px";
         chip.style.padding = "1px 6px";
-        chip.textContent = `[${ov.source}] ${ov.title}`;
+        chip.textContent = `[${t.outputSources[ov.source]}] ${ov.title}`;
         list.appendChild(chip);
       }
       container.appendChild(list);

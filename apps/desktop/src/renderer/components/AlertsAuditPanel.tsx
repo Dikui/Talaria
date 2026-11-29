@@ -3,6 +3,7 @@ import { useWorkbench } from "../context/WorkbenchContext.js";
 
 export function AlertsAuditPanel() {
   const {
+    messages: t,
     alerts,
     triggers,
     audits,
@@ -26,7 +27,7 @@ export function AlertsAuditPanel() {
     event.preventDefault();
     setAlertError(null);
     if (!alertName.trim() || !alertValue.trim()) {
-      setAlertError("Alert name and target value are required.");
+      setAlertError(t.alertRequiredError);
       return;
     }
     try {
@@ -46,22 +47,22 @@ export function AlertsAuditPanel() {
     <div className="panel-body" data-testid="panel-alerts-audit">
       <section className="panel-section">
         <div className="section-header">
-          <h3>Alerts</h3>
-          <span className="muted-count">{activeAlerts.length} active</span>
+          <h3>{t.alertsTitle}</h3>
+          <span className="muted-count">{t.activeAlertsCount(activeAlerts.length)}</span>
         </div>
 
         <form className="inline-form" onSubmit={(e) => void handleCreateAlert(e)}>
           <input
             type="text"
             className="compact-input"
-            placeholder="Alert name"
-            aria-label="Alert name"
+            placeholder={t.alertNamePlaceholder}
+            aria-label={t.alertNameAria}
             value={alertName}
             onChange={(e) => setAlertName(e.target.value)}
           />
           <select
             className="compact-input"
-            aria-label="Alert condition kind"
+            aria-label={t.alertKindAria}
             value={alertKind}
             onChange={(e) =>
               setAlertKind(
@@ -69,27 +70,31 @@ export function AlertsAuditPanel() {
               )
             }
           >
-            <option value="price_cross_above">Cross Above</option>
-            <option value="price_cross_below">Cross Below</option>
-            <option value="overlay_touch">Overlay Touch</option>
+            <option value="price_cross_above">{t.alertConditions.price_cross_above}</option>
+            <option value="price_cross_below">{t.alertConditions.price_cross_below}</option>
+            <option value="overlay_touch">{t.alertConditions.overlay_touch}</option>
           </select>
           <input
             type="text"
             className="compact-input price-input"
-            placeholder={alertKind === "overlay_touch" ? "Overlay ID" : "Price"}
-            aria-label="Alert target"
+            placeholder={
+              alertKind === "overlay_touch"
+                ? t.alertTargetOverlayPlaceholder
+                : t.alertTargetPricePlaceholder
+            }
+            aria-label={t.alertTargetAria}
             value={alertValue}
             onChange={(e) => setAlertValue(e.target.value)}
           />
           <button type="submit" className="btn-primary btn-xs">
-            Create Alert
+            {t.createAlertBtn}
           </button>
         </form>
         {alertError && <div className="form-error">{alertError}</div>}
 
         {activeAlerts.length === 0 ? (
           <div className="empty-state" data-testid="empty-alerts">
-            No active alerts configured.
+            {t.emptyAlerts}
           </div>
         ) : (
           <div className="card-stack">
@@ -99,7 +104,7 @@ export function AlertsAuditPanel() {
                   <div>
                     <div className="item-title wrap-anywhere">{rule.name}</div>
                     <div className="item-subtitle mono-small">
-                      {rule.instrumentId} ({rule.timeframe}) · {rule.condition.kind}
+                      {rule.instrumentId} ({rule.timeframe}) · {t.alertConditions[rule.condition.kind]}
                       {"threshold" in rule.condition ? ` ${rule.condition.threshold}` : ""}
                       {"overlayId" in rule.condition ? ` ${rule.condition.overlayId}` : ""}
                     </div>
@@ -109,7 +114,7 @@ export function AlertsAuditPanel() {
                     className="btn-secondary btn-xs"
                     onClick={() => void disableAlertRule(rule.alertId)}
                   >
-                    Disable
+                    {t.disableBtn}
                   </button>
                 </div>
               </div>
@@ -120,12 +125,12 @@ export function AlertsAuditPanel() {
 
       <section className="panel-section">
         <div className="section-header">
-          <h3>Alert Triggers & EvidenceSnapshots</h3>
+          <h3>{t.triggersTitle}</h3>
           <span className="muted-count">{triggers.length}</span>
         </div>
 
         {triggers.length === 0 ? (
-          <div className="empty-state">No alert triggers recorded yet.</div>
+          <div className="empty-state">{t.emptyTriggers}</div>
         ) : (
           <div className="card-stack">
             {triggers.slice(0, 10).map((trig) => (
@@ -154,24 +159,26 @@ export function AlertsAuditPanel() {
         {inspectedSnapshot && (
           <div className="snapshot-drawer" data-testid="snapshot-inspector">
             <div className="item-row">
-              <strong>EvidenceSnapshot: {inspectedSnapshot.snapshotId}</strong>
+              <strong>{t.snapshotInspectorTitle(inspectedSnapshot.snapshotId)}</strong>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
                 onClick={clearInspectedSnapshot}
               >
-                Close
+                {t.closeBtn}
               </button>
             </div>
             <div className="snapshot-details mono-small">
               <div>
                 {inspectedSnapshot.instrumentId} ({inspectedSnapshot.timeframe}) ·{" "}
-                {inspectedSnapshot.reason}
+                {t.localizeSnapshotReason(inspectedSnapshot.reason)}
               </div>
               <div>
-                Bars: {inspectedSnapshot.barCount} · Derivatives:{" "}
-                {inspectedSnapshot.derivativeCount} · Cutoff:{" "}
-                {new Date(inspectedSnapshot.cutoffTs).toISOString()}
+                {t.snapshotStats(
+                  inspectedSnapshot.barCount,
+                  inspectedSnapshot.derivativeCount,
+                  new Date(inspectedSnapshot.cutoffTs).toISOString(),
+                )}
               </div>
               <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>
             </div>
@@ -181,19 +188,19 @@ export function AlertsAuditPanel() {
 
       <section className="panel-section">
         <div className="section-header">
-          <h3>Gateway Audit Log</h3>
-          <span className="muted-count">{audits.length} recent</span>
+          <h3>{t.auditTitle}</h3>
+          <span className="muted-count">{t.recentAuditsCount(audits.length)}</span>
         </div>
         {audits.length === 0 ? (
-          <div className="empty-state">No audit records yet.</div>
+          <div className="empty-state">{t.emptyAudits}</div>
         ) : (
           <div className="audit-list">
             {audits.slice(0, 12).map((rec) => (
               <div className="audit-row" key={rec.requestId}>
                 <span className={`audit-decision decision-${rec.decision.toLowerCase()}`}>
-                  {rec.decision}
+                  {t.auditDecisions[rec.decision]}
                 </span>
-                <span className="mono-small">{rec.principal}</span>
+                <span className="mono-small">{t.localizeAuditPrincipal(rec.principal)}</span>
                 <span className="mono-small">{rec.action}</span>
                 <span className="audit-reason wrap-anywhere">{rec.reason}</span>
               </div>

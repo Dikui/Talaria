@@ -10,6 +10,8 @@ export function ChartPane() {
     seriesByPlugin,
     filteredOverlays,
     theme,
+    locale,
+    messages: t,
     loading,
   } = useWorkbench();
 
@@ -27,6 +29,7 @@ export function ChartPane() {
       seriesByPlugin,
       overlays: filteredOverlays,
       theme,
+      locale,
     });
     adapterRef.current = adapter;
 
@@ -51,8 +54,9 @@ export function ChartPane() {
       seriesByPlugin,
       overlays: filteredOverlays,
       theme,
+      locale,
     });
-  }, [instrumentId, timeframe, bars, seriesByPlugin, filteredOverlays, theme]);
+  }, [instrumentId, timeframe, bars, seriesByPlugin, filteredOverlays, theme, locale]);
 
   const latestBar = bars[bars.length - 1];
 
@@ -64,11 +68,12 @@ export function ChartPane() {
         </span>
         {latestBar ? (
           <span className="chart-ohlc-readout">
-            O {latestBar.open} · H {latestBar.high} · L {latestBar.low} · C {latestBar.close}
+            {t.ohlc.open} {latestBar.open} · {t.ohlc.high} {latestBar.high} · {t.ohlc.low}{" "}
+            {latestBar.low} · {t.ohlc.close} {latestBar.close}
           </span>
         ) : (
           <span className="chart-ohlc-readout">
-            {loading ? "Loading market bars..." : "No bars loaded"}
+            {loading ? t.loadingBars : t.noBars}
           </span>
         )}
       </div>
