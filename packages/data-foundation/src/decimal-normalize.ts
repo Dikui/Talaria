@@ -1,0 +1,99 @@
+import { Decimal } from "decimal.js";
+import {
+  assertDecimalStr,
+  normalizeDecimalStr,
+  roundToTick,
+  type DecimalStr,
+  type Timeframe,
+} from "@talaria/types";
+
+const SafeDecimal = Decimal.clone({
+  precision: 34,
+  rounding: Decimal.ROUND_HALF_UP,
+});
+
+const TIMEFRAME_MS_MAP: Record<Timeframe, number> = {
+  "1m": 60_000,
+  "3m": 180_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "30m": 1_800_000,
+  "1h": 3_600_000,
+  "2h": 7_200_000,
+  "4h": 14_400_000,
+  "6h": 21_600_000,
+  "8h": 28_800_000,
+  "12h": 43_200_000,
+  "1d": 86_400_000,
+  "3d": 259_200_000,
+  "1w": 604_800_000,
+  "1M": 2_592_000_000,
+};
+
+/**
+ * Converts a raw exchange scalar (string or finite number, including scientific notation)
+ * into a canonical base-10 DecimalStr without IEEE-754 coercion helpers.
+ */
+export function normalizeExchangeDecimal(raw: unknown): DecimalStr {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      throw new RangeError(`Non-finite exchange numeric value: ${String(raw)}`);
+    }
+    const fixed = new SafeDecimal(raw.toString()).toFixed();
+    return normalizeDecimalStr(assertDecimalStr(fixed));
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      throw new TypeError("Empty string cannot be converted to DecimalStr");
+    }
+    const parsed = new SafeDecimal(trimmed);
+    if (!parsed.isFinite()) {
+      throw new RangeError(`Non-finite exchange string value: ${raw}`);
+    }
+    return normalizeDecimalStr(assertDecimalStr(parsed.toFixed()));
+  }
+  throw new TypeError(`Unsupported exchange decimal value: ${typeof raw}`);
+}
+
+export function alignPriceToTick(raw: unknown, priceTick: DecimalStr): DecimalStr {
+  return roundToTick(normalizeExchangeDecimal(raw), priceTick, "nearest");
+}
+
+export function alignQtyToStep(raw: unknown, qtyStep: DecimalStr): DecimalStr {
+  return roundToTick(normalizeExchangeDecimal(raw), qtyStep, "nearest");
+}
+
+export function bigintToSafeInt(value: unknown, label: string): number {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError(`Unsafe integer for ${label}: ${String(value)}`);
+    }
+    return value;
+  }
+  if (typeof value === "bigint") {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new RangeError(`Out-of-range bigint for ${label}: ${value.toString()}`);
+    }
+    return Number.parseInt(value.toString(), 10);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number.parseInt(value, 10);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new RangeError(`Unsafe integer string for ${label}: ${value}`);
+    }
+    return parsed;
+  }
+  throw new TypeError(`Invalid integer value for ${label}: ${String(value)}`);
+}
+
+export function timeframeToMs(timeframe: Timeframe): number {
+  return TIMEFRAME_MS_MAP[timeframe];
+}
+
+export function utcMonthKey(tsEvent: number): string {
+  const date = new Date(tsEvent);
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `${year}-${month}`;
+}
