@@ -1,0 +1,274 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import {
+  ChartOverlayGeometrySchema,
+  SnapshotReasonSchema,
+  TimeframeSchema,
+} from "@talaria/types";
+import {
+  GatewayError,
+  type GatewayCallerContext,
+  type PermissionGateway,
+} from "./permission-gateway.js";
+
+export const MCP_TOOL_NAMES = [
+  "list_instruments",
+  "freeze_or_get_snapshot",
+  "get_active_overlays_and_alerts",
+  "run_historical_scan",
+  "propose_chart_overlay",
+  "propose_briefing",
+  "trigger_latching_stop",
+] as const;
+
+export interface CreateMcpServerOptions {
+  readonly actorId?: string;
+  readonly name?: string;
+  readonly version?: string;
+}
+
+function toToolSuccess(payload: unknown): CallToolResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload),
+      },
+    ],
+  };
+}
+
+function toToolError(error: unknown): CallToolResult {
+  const payload =
+    error instanceof GatewayError
+      ? { error: error.message, code: error.code, statusCode: error.statusCode }
+      : { error: error instanceof Error ? error.message : String(error), code: "INTERNAL_ERROR" };
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload),
+      },
+    ],
+  };
+}
+
+async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
+  try {
+    return toToolSuccess(await fn());
+  } catch (error) {
+    return toToolError(error);
+  }
+}
+
+/**
+ * Creates the official `@modelcontextprotocol/sdk` MCP Server exposing ONLY the 7
+ * controlled read / proposal / latching-stop tools routed through PermissionGateway
+ * as `EXTERNAL_AGENT`.
+ */
+export function createMcpServer(
+  gateway: PermissionGateway,
+  options: CreateMcpServerOptions = {},
+): McpServer {
+  const defaultActorId = options.actorId ?? "external-mcp-agent";
+  const ctxFor = (actorOverride?: string): GatewayCallerContext => ({
+    principal: "EXTERNAL_AGENT",
+    actorId: actorOverride && actorOverride.trim().length > 0 ? actorOverride.trim() : defaultActorId,
+  });
+
+  const server = new McpServer({
+    name: options.name ?? "talaria-gateway-mcp",
+    version: options.version ?? "0.1.0",
+  });
+
+  server.registerTool(
+    "list_instruments",
+    {
+      description: "List tradable instruments registered in Talaria DataFoundation.",
+      inputSchema: {
+        venue: z.string().min(1).optional(),
+        activeOnly: z.boolean().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listInstruments(ctxFor(), {
+          ...(args.venue !== undefined ? { venue: args.venue } : {}),
+          ...(args.activeOnly !== undefined ? { activeOnly: args.activeOnly } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "freeze_or_get_snapshot",
+    {
+      description:
+        "Retrieve an existing EvidenceSnapshot by snapshotId or freeze a new Point-in-Time EvidenceSnapshot.",
+      inputSchema: {
+        snapshotId: z.string().min(1).optional(),
+        instrumentId: z.string().min(1).optional(),
+        timeframe: TimeframeSchema.optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        limitBars: z.number().int().positive().optional(),
+        includeDerivatives: z.boolean().optional(),
+        reason: SnapshotReasonSchema.optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        if (args.snapshotId) {
+          const snapshot = await gateway.getSnapshot(ctx, args.snapshotId);
+          if (!snapshot) {
+            throw new GatewayError(
+              "SNAPSHOT_NOT_FOUND",
+              404,
+              `EvidenceSnapshot not found: ${args.snapshotId}`,
+            );
+          }
+          return snapshot;
+        }
+        if (!args.instrumentId || !args.timeframe || args.cutoffTs === undefined) {
+          throw new GatewayError(
+            "BAD_REQUEST",
+            400,
+            "Provide either snapshotId or (instrumentId, timeframe, cutoffTs)",
+          );
+        }
+        return gateway.freezeSnapshot(
+          ctx,
+          {
+            instrumentId: args.instrumentId,
+            timeframe: args.timeframe,
+            cutoffTs: args.cutoffTs,
+            limitBars: args.limitBars ?? 200,
+            includeDerivatives: args.includeDerivatives ?? true,
+          },
+          args.reason ?? "AGENT_PROPOSAL",
+        );
+      }),
+  );
+
+  server.registerTool(
+    "get_active_overlays_and_alerts",
+    {
+      description: "Read active official ChartOverlays and AlertRules for an instrument.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema.optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.getActiveOverlaysAndAlerts(ctxFor(), args.instrumentId, args.timeframe),
+      ),
+  );
+
+  server.registerTool(
+    "run_historical_scan",
+    {
+      description: "Execute a read-only historical scan via the configured ResearchTool scanner.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        startTs: z.number().int().nonnegative(),
+        endTs: z.number().int().nonnegative(),
+        pluginIds: z.array(z.string().min(1)).optional(),
+        horizonBars: z.number().int().positive().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.runHistoricalScan(ctxFor(), {
+          instrumentId: args.instrumentId,
+          timeframe: args.timeframe,
+          startTs: args.startTs,
+          endTs: args.endTs,
+          ...(args.pluginIds !== undefined ? { pluginIds: args.pluginIds } : {}),
+          ...(args.horizonBars !== undefined ? { horizonBars: args.horizonBars } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "propose_chart_overlay",
+    {
+      description:
+        "Submit a chart_overlay ProposalDraft bound to an existing EvidenceSnapshot for human review.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        snapshotId: z.string().min(1),
+        title: z.string().min(1),
+        rationale: z.string().min(1),
+        evidenceRefs: z.array(z.string().min(1)).min(1),
+        geometry: ChartOverlayGeometrySchema,
+        source: z.enum(["AGENT", "CO_PILOT"]).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.submitDraft(ctxFor(), {
+          instrumentId: args.instrumentId,
+          snapshotId: args.snapshotId,
+          kind: "chart_overlay",
+          title: args.title,
+          rationale: args.rationale,
+          evidenceRefs: args.evidenceRefs,
+          payload: args.geometry,
+          source: args.source ?? "AGENT",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "propose_briefing",
+    {
+      description:
+        "Submit a market_brief ProposalDraft bound to an existing EvidenceSnapshot for human review.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        snapshotId: z.string().min(1),
+        title: z.string().min(1),
+        rationale: z.string().min(1),
+        evidenceRefs: z.array(z.string().min(1)).min(1),
+        summary: z.string().min(1),
+        keyFindings: z.array(z.string().min(1)),
+        source: z.enum(["AGENT", "CO_PILOT"]).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.submitDraft(ctxFor(), {
+          instrumentId: args.instrumentId,
+          snapshotId: args.snapshotId,
+          kind: "market_brief",
+          title: args.title,
+          rationale: args.rationale,
+          evidenceRefs: args.evidenceRefs,
+          payload: {
+            summary: args.summary,
+            keyFindings: args.keyFindings,
+          },
+          source: args.source ?? "AGENT",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "trigger_latching_stop",
+    {
+      description:
+        "Trigger the unidirectional Latching Stop to lock the system in LATCHED_STOP mode (human-only release).",
+      inputSchema: {
+        reason: z.string().min(1),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() => gateway.triggerLatchingStop(ctxFor(args.actorId), args.reason)),
+  );
+
+  return server;
+}

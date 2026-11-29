@@ -1,0 +1,297 @@
+/**
+ * Contract tests for the official @modelcontextprotocol/sdk MCP Server.
+ * Provenance: Ticket 04, docs/architecture.md §4.3, ADR-0002, ADR-0005.
+ * Scale: medium | Kind: spec
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { assertDecimalStr, type AlertRule, type BarRecord } from "@talaria/types";
+import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import { DeterministicCore } from "@talaria/core";
+import { PermissionGateway } from "../src/permission-gateway.js";
+import { createMcpServer, MCP_TOOL_NAMES } from "../src/mcp-server.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-mcp-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeBar(tsEvent: number, low: string, high: string, close: string): BarRecord {
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    tsEvent,
+    tsAvailable: tsEvent + 60_000,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("12.000"),
+    isClosed: true,
+  };
+}
+
+async function setupMcpTest() {
+  const dir = makeTempDir();
+  const baseTs = 1_700_000_000_000;
+  const feed = new FixtureMarketFeed({
+    bars: [
+      makeBar(baseTs, "49900.0", "50200.0", "50100.0"),
+      makeBar(baseTs + 60_000, "50000.0", "50400.0", "50300.0"),
+    ],
+  });
+  let clock = baseTs + 200_000;
+  const now = () => {
+    clock += 1_000;
+    return clock;
+  };
+
+  const dataFoundation = new TalariaDataFoundation({
+    dataDir: dir,
+    feed,
+    now,
+  });
+  await dataFoundation.backfill({
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+  });
+
+  const core = new DeterministicCore({
+    dataFoundation,
+    dbPath: path.join(dir, "core_state.sqlite"),
+    now,
+  });
+
+  const alertRule: AlertRule = {
+    alertId: "alert-1",
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    name: "Break 50500",
+    condition: { kind: "price_cross_above", threshold: assertDecimalStr("50500.0") },
+    enabled: true,
+    cooldownMs: 60_000,
+    createdTs: baseTs,
+    updatedTs: baseTs,
+  };
+  await core.upsertAlertRule(alertRule);
+  await core.upsertOverlay({
+    overlayId: "ov-human-1",
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    kind: "key_level",
+    source: "HUMAN",
+    title: "Human Level",
+    geometry: {
+      kind: "key_level",
+      price: assertDecimalStr("50000.0"),
+      startTs: baseTs,
+    },
+    lineage: [],
+    createdTs: baseTs,
+    updatedTs: baseTs,
+    active: true,
+  });
+
+  const gateway = new PermissionGateway({
+    dataFoundation,
+    core,
+    dbPath: path.join(dir, "gateway.sqlite"),
+    now,
+    researchScanner: {
+      async runHistoricalScan(req) {
+        return { scanned: true, instrumentId: req.instrumentId, timeframe: req.timeframe };
+      },
+    },
+  });
+
+  const mcpServer = createMcpServer(gateway, { actorId: "test-mcp-agent" });
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  cleanups.push(async () => {
+    await client.close();
+    await mcpServer.close();
+    gateway.close();
+    core.close();
+    await dataFoundation.close();
+  });
+
+  return { client, gateway, core, baseTs };
+}
+
+function parseTextContent(result: { content: Array<{ type: string; text?: string }> }): unknown {
+  const first = result.content[0];
+  if (!first || first.type !== "text" || typeof first.text !== "string") {
+    throw new Error("Expected text content in MCP tool result");
+  }
+  return JSON.parse(first.text);
+}
+
+describe("Talaria MCP Server", () => {
+  it("exposes ONLY the 7 controlled tools and no forbidden mutation/execution tools", async () => {
+    const { client } = await setupMcpTest();
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+
+    expect(names).toEqual([...MCP_TOOL_NAMES].sort());
+    expect(names).toHaveLength(7);
+  });
+
+  it("executes all 7 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
+    const { client, gateway, core, baseTs } = await setupMcpTest();
+
+    // 1. list_instruments
+    const instrumentsRes = await client.callTool({
+      name: "list_instruments",
+      arguments: { activeOnly: true },
+    });
+    expect(instrumentsRes.isError).toBeFalsy();
+    const instruments = parseTextContent(instrumentsRes as never) as Array<{ instrumentId: string }>;
+    expect(instruments.some((i) => i.instrumentId === "BTC-USDT-PERP")).toBe(true);
+
+    // 2. freeze_or_get_snapshot (freeze then get)
+    const freezeRes = await client.callTool({
+      name: "freeze_or_get_snapshot",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+      },
+    });
+    expect(freezeRes.isError).toBeFalsy();
+    const frozen = parseTextContent(freezeRes as never) as { snapshotId: string };
+    expect(frozen.snapshotId).toBeTruthy();
+
+    const getRes = await client.callTool({
+      name: "freeze_or_get_snapshot",
+      arguments: { snapshotId: frozen.snapshotId },
+    });
+    expect(getRes.isError).toBeFalsy();
+    const fetched = parseTextContent(getRes as never) as { snapshotId: string };
+    expect(fetched.snapshotId).toBe(frozen.snapshotId);
+
+    // 3. get_active_overlays_and_alerts
+    const stateRes = await client.callTool({
+      name: "get_active_overlays_and_alerts",
+      arguments: { instrumentId: "BTC-USDT-PERP", timeframe: "1m" },
+    });
+    expect(stateRes.isError).toBeFalsy();
+    const activeState = parseTextContent(stateRes as never) as {
+      overlays: Array<{ overlayId: string }>;
+      alerts: Array<{ alertId: string }>;
+    };
+    expect(activeState.overlays.some((o) => o.overlayId === "ov-human-1")).toBe(true);
+    expect(activeState.alerts.some((a) => a.alertId === "alert-1")).toBe(true);
+
+    // 4. run_historical_scan
+    const scanRes = await client.callTool({
+      name: "run_historical_scan",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 120_000,
+      },
+    });
+    expect(scanRes.isError).toBeFalsy();
+    expect(parseTextContent(scanRes as never)).toEqual({
+      scanned: true,
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+    });
+
+    // 5. propose_chart_overlay (valid and invalid)
+    const proposeOvRes = await client.callTool({
+      name: "propose_chart_overlay",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: frozen.snapshotId,
+        title: "MCP Key Level",
+        rationale: "Confluence",
+        evidenceRefs: [`${frozen.snapshotId}#bar-1`],
+        geometry: {
+          kind: "key_level",
+          price: "50200.0",
+          startTs: baseTs,
+        },
+      },
+    });
+    expect(proposeOvRes.isError).toBeFalsy();
+    const ovDraft = parseTextContent(proposeOvRes as never) as {
+      draftId: string;
+      status: string;
+      source: string;
+    };
+    expect(ovDraft.status).toBe("PENDING_REVIEW");
+    expect(ovDraft.source).toBe("AGENT");
+
+    const badOvRes = await client.callTool({
+      name: "propose_chart_overlay",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: "non-existent-snap",
+        title: "Invalid",
+        rationale: "No snap",
+        evidenceRefs: ["ref:1"],
+        geometry: {
+          kind: "key_level",
+          price: "50200.0",
+          startTs: baseTs,
+        },
+      },
+    });
+    expect(badOvRes.isError).toBe(true);
+
+    // 6. propose_briefing
+    const briefRes = await client.callTool({
+      name: "propose_briefing",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: frozen.snapshotId,
+        title: "1m Summary",
+        rationale: "Higher highs",
+        evidenceRefs: [`${frozen.snapshotId}#bar-2`],
+        summary: "Uptrend intact",
+        keyFindings: ["Closed at 50300.0"],
+      },
+    });
+    expect(briefRes.isError).toBeFalsy();
+
+    // 7. trigger_latching_stop
+    const stopRes = await client.callTool({
+      name: "trigger_latching_stop",
+      arguments: { reason: "MCP risk guard" },
+    });
+    expect(stopRes.isError).toBeFalsy();
+    expect(core.executionSeam.mode).toBe("LATCHED_STOP");
+
+    // Verify audit records exist for EXTERNAL_AGENT (both ALLOW and DENY)
+    const audits = await gateway.listAuditRecords({ principal: "HUMAN", actorId: "auditor" });
+    expect(audits.some((a) => a.principal === "EXTERNAL_AGENT" && a.decision === "ALLOW")).toBe(true);
+    expect(audits.some((a) => a.principal === "EXTERNAL_AGENT" && a.decision === "DENY")).toBe(true);
+  });
+});

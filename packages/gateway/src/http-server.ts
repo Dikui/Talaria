@@ -1,0 +1,816 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  AuditDecisionSchema,
+  ChartOverlayKindSchema,
+  OutputSourceSchema,
+  PrincipalSchema,
+  ProposalDraftStatusSchema,
+  TimeframeSchema,
+  type AuditDecision,
+  type ChartOverlayKind,
+  type OutputSource,
+  type Principal,
+  type ProposalDraftStatus,
+  type Timeframe,
+} from "@talaria/types";
+import { createMcpServer } from "./mcp-server.js";
+import {
+  GatewayError,
+  type GatewayCallerContext,
+  type GatewayHistoricalScanRequest,
+  type PermissionGateway,
+  type ReviewDraftInput,
+  type SubmitDraftInput,
+} from "./permission-gateway.js";
+
+export interface ServiceDescriptor {
+  readonly pid: number;
+  readonly host: "127.0.0.1";
+  readonly port: number;
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly mcpUrl: string;
+  readonly startedTs: number;
+  readonly tokens: Readonly<Record<Principal, string>>;
+}
+
+export interface GatewayServerOptions {
+  readonly gateway: PermissionGateway;
+  readonly dataDir?: string;
+  readonly port?: number;
+  readonly maxBodyBytes?: number;
+  readonly now?: () => number;
+}
+
+interface McpHttpSession {
+  readonly transport: StreamableHTTPServerTransport;
+  readonly close: () => Promise<void>;
+}
+
+const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const json = JSON.stringify(body);
+  res.statusCode = statusCode;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(json);
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new GatewayError("PAYLOAD_TOO_LARGE", 413, `Request body exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    return {};
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new GatewayError("BAD_REQUEST", 400, "Invalid JSON request body");
+  }
+}
+
+async function readJsonObject(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  const parsed = await readJsonBody(req, maxBytes);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new GatewayError("BAD_REQUEST", 400, "Request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new GatewayError("BAD_REQUEST", 400, "Malformed URL path encoding");
+  }
+}
+
+function parseRequiredStringParam(url: URL, name: string): string {
+  const value = url.searchParams.get(name);
+  if (!value || value.trim().length === 0) {
+    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' is required`);
+  }
+  return value;
+}
+
+function parseOptionalPositiveInt(raw: string | null, name: string): number | undefined {
+  const value = parseOptionalInt(raw, name);
+  if (value !== undefined && value < 1) {
+    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' must be >= 1`);
+  }
+  return value;
+}
+
+function parseOptionalInt(raw: string | null, name: string): number | undefined {
+  if (raw === null || raw === "") return undefined;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' must be an integer`);
+  }
+  return parsed;
+}
+
+function parseOptionalEnum<T extends string>(
+  raw: string | null,
+  name: string,
+  schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } },
+): T | undefined {
+  if (raw === null || raw === "") return undefined;
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new GatewayError("BAD_REQUEST", 400, `Invalid query parameter '${name}': ${raw}`);
+  }
+  return parsed.data;
+}
+
+function parseOptionalTimeframe(raw: string | null): Timeframe | undefined {
+  return parseOptionalEnum(raw, "timeframe", TimeframeSchema);
+}
+
+function parseRequiredTimeframe(raw: string | null): Timeframe {
+  const tf = parseOptionalTimeframe(raw);
+  if (!tf) {
+    throw new GatewayError("BAD_REQUEST", 400, "Query parameter 'timeframe' is required");
+  }
+  return tf;
+}
+
+function parseListParam<T extends string>(
+  raw: string | null,
+  name: string,
+  schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } },
+): readonly T[] | undefined {
+  if (!raw) return undefined;
+  const items = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (items.length === 0) return undefined;
+  const validated: T[] = [];
+  for (const item of items) {
+    const parsed = schema.safeParse(item);
+    if (!parsed.success) {
+      throw new GatewayError("BAD_REQUEST", 400, `Invalid value '${item}' in '${name}'`);
+    }
+    validated.push(parsed.data);
+  }
+  return validated;
+}
+
+/**
+ * Loopback `127.0.0.1` HTTP, WebSocket (`/ws/events`), and StreamableHTTP MCP (`/mcp`) server
+ * fronting PermissionGateway.
+ */
+export class GatewayServer {
+  private readonly gateway: PermissionGateway;
+  private readonly dataDir: string | undefined;
+  private readonly requestedPort: number;
+  private readonly maxBodyBytes: number;
+  private readonly now: () => number;
+
+  private readonly tokens: Record<Principal, string>;
+  private readonly descriptorPath: string | null;
+  private readonly mcpSessions = new Map<string, McpHttpSession>();
+  private readonly wsClients = new Set<{ ws: WebSocket; unsubscribe: () => void }>();
+
+  private httpServer: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private descriptor: ServiceDescriptor | null = null;
+
+  constructor(options: GatewayServerOptions) {
+    this.gateway = options.gateway;
+    this.dataDir = options.dataDir;
+    this.requestedPort = options.port ?? 0;
+    this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    this.now = options.now ?? (() => Date.now());
+    this.tokens = {
+      HUMAN: randomBytes(24).toString("hex"),
+      EXTERNAL_AGENT: randomBytes(24).toString("hex"),
+      RESEARCH_SCRIPT: randomBytes(24).toString("hex"),
+    };
+    this.descriptorPath = this.dataDir
+      ? path.join(this.dataDir, "runtime", "service-descriptor.json")
+      : null;
+  }
+
+  getDescriptor(): ServiceDescriptor | null {
+    return this.descriptor;
+  }
+
+  private authenticateToken(rawToken: string | null | undefined, actorHeader?: string): GatewayCallerContext | null {
+    if (!rawToken) return null;
+    const entries: Array<[Principal, string]> = [
+      ["HUMAN", this.tokens.HUMAN],
+      ["EXTERNAL_AGENT", this.tokens.EXTERNAL_AGENT],
+      ["RESEARCH_SCRIPT", this.tokens.RESEARCH_SCRIPT],
+    ];
+    for (const [principal, expected] of entries) {
+      if (constantTimeEquals(rawToken, expected)) {
+        const actorId =
+          actorHeader && actorHeader.trim().length > 0
+            ? actorHeader.trim()
+            : principal.toLowerCase();
+        return { principal, actorId };
+      }
+    }
+    return null;
+  }
+
+  private extractBearerFromHeader(req: IncomingMessage): string | null {
+    const header = req.headers.authorization;
+    if (!header) return null;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    return match ? match[1]!.trim() : null;
+  }
+
+  private authenticateHttpRequest(req: IncomingMessage, pathname: string): GatewayCallerContext {
+    const token = this.extractBearerFromHeader(req);
+    const actorHeader =
+      typeof req.headers["x-talaria-actor"] === "string"
+        ? req.headers["x-talaria-actor"]
+        : undefined;
+    const ctx = this.authenticateToken(token, actorHeader);
+    if (!ctx) {
+      this.gateway.recordExternalDenial(
+        "EXTERNAL_AGENT",
+        "unauthenticated",
+        "http.auth",
+        `http:${req.method ?? "GET"}:${pathname}`,
+        "Missing or invalid bearer token",
+      );
+      throw new GatewayError("UNAUTHORIZED", 401, "Missing or invalid bearer token");
+    }
+    return ctx;
+  }
+
+  async start(): Promise<ServiceDescriptor> {
+    if (this.httpServer) {
+      return this.descriptor!;
+    }
+
+    const wss = new WebSocketServer({ noServer: true });
+    this.wss = wss;
+
+    const server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+
+    server.on("upgrade", (req, socket, head) => {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (url.pathname !== "/ws/events") {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const token = this.extractBearerFromHeader(req) ?? url.searchParams.get("token");
+      const actorHeader =
+        typeof req.headers["x-talaria-actor"] === "string"
+          ? req.headers["x-talaria-actor"]
+          : undefined;
+      const ctx = this.authenticateToken(token, actorHeader);
+      if (!ctx) {
+        this.gateway.recordExternalDenial(
+          "EXTERNAL_AGENT",
+          "unauthenticated",
+          "core.read",
+          "ws:/ws/events",
+          "Missing or invalid WebSocket bearer token",
+        );
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      try {
+        this.gateway.authorizeSocketConnection(ctx, "ws:/ws/events");
+      } catch {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const unsubscribe = this.gateway.eventStream.subscribe((event) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(event));
+          }
+        });
+        const clientEntry = { ws, unsubscribe };
+        this.wsClients.add(clientEntry);
+        ws.on("close", () => {
+          unsubscribe();
+          this.wsClients.delete(clientEntry);
+        });
+        ws.on("error", () => {
+          unsubscribe();
+          this.wsClients.delete(clientEntry);
+        });
+      });
+    });
+
+    this.httpServer = server;
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.requestedPort, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Failed to resolve bound loopback address");
+    }
+
+    const descriptor: ServiceDescriptor = {
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: addr.port,
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      wsUrl: `ws://127.0.0.1:${addr.port}/ws/events`,
+      mcpUrl: `http://127.0.0.1:${addr.port}/mcp`,
+      startedTs: this.now(),
+      tokens: { ...this.tokens },
+    };
+    this.descriptor = descriptor;
+
+    if (this.descriptorPath) {
+      mkdirSync(path.dirname(this.descriptorPath), { recursive: true });
+      writeFileSync(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      chmodSync(this.descriptorPath, 0o600);
+    }
+
+    return descriptor;
+  }
+
+  async stop(): Promise<void> {
+    for (const entry of this.wsClients) {
+      entry.unsubscribe();
+      entry.ws.close();
+    }
+    this.wsClients.clear();
+
+    for (const session of this.mcpSessions.values()) {
+      await session.close().catch(() => {});
+    }
+    this.mcpSessions.clear();
+
+    if (this.wss) {
+      await new Promise<void>((resolve) => {
+        this.wss!.close(() => resolve());
+      });
+      this.wss = null;
+    }
+
+    if (this.httpServer) {
+      await new Promise<void>((resolve) => {
+        this.httpServer!.close(() => resolve());
+      });
+      this.httpServer = null;
+    }
+
+    this.descriptor = null;
+    if (this.descriptorPath && existsSync(this.descriptorPath)) {
+      unlinkSync(this.descriptorPath);
+    }
+  }
+
+  private async handleMcpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    ctx: GatewayCallerContext,
+  ): Promise<void> {
+    if (ctx.principal !== "EXTERNAL_AGENT") {
+      this.gateway.recordExternalDenial(
+        ctx.principal,
+        ctx.actorId,
+        "mcp.connect",
+        "http:/mcp",
+        `${ctx.principal} is not permitted to use EXTERNAL_AGENT MCP endpoint`,
+      );
+      sendJson(res, 403, { error: "Only EXTERNAL_AGENT may access /mcp", code: "FORBIDDEN" });
+      return;
+    }
+
+    const sessionIdHeader = req.headers["mcp-session-id"];
+    const sessionId = typeof sessionIdHeader === "string" ? sessionIdHeader : undefined;
+
+    if (req.method === "POST") {
+      const parsedBody = await readJsonBody(req, this.maxBodyBytes);
+      const existing = sessionId ? this.mcpSessions.get(sessionId) : undefined;
+      if (existing) {
+        await existing.transport.handleRequest(req, res, parsedBody);
+        return;
+      }
+      if (!sessionId && isInitializeRequest(parsedBody)) {
+        const mcpServer = createMcpServer(this.gateway, { actorId: ctx.actorId });
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (sid) => {
+            this.mcpSessions.set(sid, {
+              transport,
+              close: async () => {
+                await transport.close();
+                await mcpServer.close();
+              },
+            });
+          },
+          onsessionclosed: (sid) => {
+            this.mcpSessions.delete(sid);
+          },
+        });
+        transport.onclose = () => {
+          const sid = transport.sessionId;
+          if (sid) {
+            this.mcpSessions.delete(sid);
+          }
+        };
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res, parsedBody);
+        return;
+      }
+
+      if (sessionId) {
+        sendJson(res, 404, {
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "MCP session not found" },
+          id: null,
+        });
+        return;
+      }
+
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Bad Request: No valid MCP session ID provided" },
+        id: null,
+      });
+      return;
+    }
+
+    if (req.method === "GET" || req.method === "DELETE") {
+      if (!sessionId) {
+        sendJson(res, 400, { error: "Missing mcp-session-id header", code: "BAD_REQUEST" });
+        return;
+      }
+      const existing = this.mcpSessions.get(sessionId);
+      if (!existing) {
+        sendJson(res, 404, { error: "MCP session not found", code: "NOT_FOUND" });
+        return;
+      }
+      await existing.transport.handleRequest(req, res);
+      return;
+    }
+
+    sendJson(res, 405, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? "GET";
+
+    try {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        throw new GatewayError("BAD_REQUEST", 400, "Malformed request URL");
+      }
+      const pathname = url.pathname;
+
+      if (method === "GET" && pathname === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          mode: this.gateway.core.executionSeam.mode,
+          tsUtc: this.now(),
+        });
+        return;
+      }
+
+      const ctx = this.authenticateHttpRequest(req, pathname);
+
+      if (pathname === "/mcp") {
+        await this.handleMcpRequest(req, res, ctx);
+        return;
+      }
+
+      if (/^\/api\/(?:orders?|trades?|executions?)(?:\/|$)/i.test(pathname)) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "execution.disabled",
+          `http:${method}:${pathname}`,
+          "Order and execution endpoints are disabled in Phase 1 (ADR-0005)",
+        );
+        sendJson(res, 403, {
+          error: "Phase-1 execution endpoints are disabled (ADR-0005)",
+          code: "PHASE1_EXECUTION_DISABLED",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/instruments") {
+        const venue = url.searchParams.get("venue") ?? undefined;
+        const activeOnlyParam = url.searchParams.get("activeOnly");
+        const activeOnly = activeOnlyParam === null ? undefined : activeOnlyParam === "true";
+        const result = await this.gateway.listInstruments(ctx, { venue, activeOnly });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/bars") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
+        const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
+        const includeDerivatives = url.searchParams.get("includeDerivatives") === "true";
+        const view = await this.gateway.queryBars(ctx, {
+          instrumentId,
+          timeframe,
+          cutoffTs,
+          limitBars,
+          includeDerivatives,
+        });
+        sendJson(res, 200, view);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/snapshots") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const snapshot = await this.gateway.freezeSnapshot(
+          ctx,
+          {
+            instrumentId: typeof body.instrumentId === "string" ? body.instrumentId : "",
+            timeframe: body.timeframe as Timeframe,
+            cutoffTs: typeof body.cutoffTs === "number" ? body.cutoffTs : this.now(),
+            limitBars: typeof body.limitBars === "number" ? body.limitBars : 200,
+            includeDerivatives:
+              typeof body.includeDerivatives === "boolean" ? body.includeDerivatives : true,
+          },
+          (body.reason as "MANUAL_VIEW" | "ALERT_TRIGGER" | "AGENT_PROPOSAL" | "RESEARCH_AUDIT") ??
+            "MANUAL_VIEW",
+        );
+        sendJson(res, 201, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/snapshots/")) {
+        const snapshotId = decodePathParam(pathname.slice("/api/snapshots/".length));
+        const snapshot = await this.gateway.getSnapshot(ctx, snapshotId);
+        if (!snapshot) {
+          sendJson(res, 404, { error: `Snapshot not found: ${snapshotId}`, code: "NOT_FOUND" });
+          return;
+        }
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/chart-state") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
+        const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
+        const includeDerivatives = url.searchParams.get("includeDerivatives");
+        const persistOverlays = url.searchParams.get("persistOverlays");
+        const state = await this.gateway.computeChartState(ctx, {
+          instrumentId,
+          timeframe,
+          cutoffTs,
+          options: {
+            ...(limitBars !== undefined ? { limitBars } : {}),
+            ...(includeDerivatives !== null
+              ? { includeDerivatives: includeDerivatives === "true" }
+              : {}),
+            ...(persistOverlays !== null ? { persistOverlays: persistOverlays === "true" } : {}),
+          },
+        });
+        sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/plugins") {
+        const plugins = await this.gateway.listPlugins(ctx);
+        sendJson(res, 200, plugins);
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/plugins/")) {
+        const pluginId = decodePathParam(pathname.slice("/api/plugins/".length));
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const updated = await this.gateway.setPluginConfig(ctx, {
+          pluginId,
+          enabled: Boolean(body.enabled),
+          params:
+            body.params && typeof body.params === "object" && !Array.isArray(body.params)
+              ? (body.params as Record<string, unknown>)
+              : {},
+          updatedTs: typeof body.updatedTs === "number" ? body.updatedTs : this.now(),
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/overlays") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const timeframe = parseOptionalTimeframe(url.searchParams.get("timeframe"));
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const kinds = parseListParam<ChartOverlayKind>(
+          url.searchParams.get("kinds"),
+          "kinds",
+          ChartOverlayKindSchema,
+        );
+        const includeInactive = url.searchParams.get("includeInactive") === "true";
+        const overlays = await this.gateway.listOverlays(ctx, instrumentId, timeframe, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(kinds ? { kinds } : {}),
+          ...(includeInactive ? { includeInactive } : {}),
+        });
+        sendJson(res, 200, overlays);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/overlays") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["upsertOverlay"]
+        >[1];
+        const saved = await this.gateway.upsertOverlay(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/overlays/")) {
+        const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["editOverlayAsHuman"]
+        >[2];
+        const updated = await this.gateway.editOverlayAsHuman(ctx, overlayId, body);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/alerts") {
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const rules = await this.gateway.listAlertRules(ctx, instrumentId);
+        sendJson(res, 200, rules);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/alerts") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["upsertAlertRule"]
+        >[1];
+        const saved = await this.gateway.upsertAlertRule(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/alerts/")) {
+        const alertId = decodePathParam(pathname.slice("/api/alerts/".length));
+        const updated = await this.gateway.disableAlertRule(ctx, alertId);
+        sendJson(res, 200, { deleted: true, alert: updated });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/alert-triggers") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
+        const triggers = await this.gateway.listAlertTriggers(ctx, limit);
+        sendJson(res, 200, triggers);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/drafts") {
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const status = parseOptionalEnum<ProposalDraftStatus>(
+          url.searchParams.get("status"),
+          "status",
+          ProposalDraftStatusSchema,
+        );
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const drafts = await this.gateway.listDrafts(ctx, { instrumentId, status, limit });
+        sendJson(res, 200, drafts);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/drafts") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SubmitDraftInput;
+        const draft = await this.gateway.submitDraft(ctx, body);
+        sendJson(res, 201, draft);
+        return;
+      }
+
+      const reviewMatch = /^\/api\/drafts\/([^/]+)\/review$/.exec(pathname);
+      if (method === "POST" && reviewMatch) {
+        const draftId = decodePathParam(reviewMatch[1]!);
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as ReviewDraftInput;
+        const result = await this.gateway.reviewDraft(ctx, draftId, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/research/scan") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as GatewayHistoricalScanRequest;
+        const result = await this.gateway.runHistoricalScan(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const principal = parseOptionalEnum<Principal>(
+          url.searchParams.get("principal"),
+          "principal",
+          PrincipalSchema,
+        );
+        const decision = parseOptionalEnum<AuditDecision>(
+          url.searchParams.get("decision"),
+          "decision",
+          AuditDecisionSchema,
+        );
+        const records = await this.gateway.listAuditRecords(ctx, { limit, principal, decision });
+        sendJson(res, 200, records);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/system/state") {
+        const state = await this.gateway.getSystemState(ctx);
+        sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/system/latching-stop") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const result = await this.gateway.triggerLatchingStop(
+          ctx,
+          typeof body.reason === "string" ? body.reason : "",
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/system/release-stop") {
+        const result = await this.gateway.releaseLatchingStop(ctx);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      this.gateway.recordExternalDenial(
+        ctx.principal,
+        ctx.actorId,
+        "http.route",
+        `http:${method}:${pathname}`,
+        `Route not found: ${method} ${pathname}`,
+      );
+      sendJson(res, 404, { error: `Not found: ${method} ${pathname}`, code: "NOT_FOUND" });
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        if (!res.headersSent) {
+          sendJson(res, error.statusCode, { error: error.message, code: error.code });
+        }
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: message, code: "INTERNAL_ERROR" });
+      }
+    }
+  }
+}
