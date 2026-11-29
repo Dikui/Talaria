@@ -16,8 +16,14 @@ import {
   type PointInTimeView,
   type SnapshotReason,
   type Timeframe,
+  type VenueDescriptor,
 } from "@talaria/types";
-import { FileInstrumentCatalog, type InstrumentInput } from "./catalog.js";
+import {
+  BINANCE_USDM_EXCHANGE_MARKETS,
+  DEFAULT_VENUES,
+  FileInstrumentCatalog,
+  type InstrumentInput,
+} from "./catalog.js";
 import { ColdStore } from "./cold-store.js";
 import { utcMonthKey } from "./decimal-normalize.js";
 import { DuckDbSession } from "./duckdb-session.js";
@@ -81,6 +87,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly channels = new Map<string, ChannelState>();
   private readonly autoBackfilledKeys = new Set<string>();
   private readonly autoBackfillInFlight = new Map<string, Promise<void>>();
+  private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
   private flushQueue: Promise<FlushResult> = Promise.resolve({
     flushedBars: 0,
     flushedDerivatives: 0,
@@ -112,6 +119,65 @@ export class TalariaDataFoundation implements DataFoundation {
     if (this.closed) {
       throw new Error("TalariaDataFoundation is closed");
     }
+  }
+
+  listVenues(): readonly VenueDescriptor[] {
+    return DEFAULT_VENUES;
+  }
+
+  async discoverVenueInstruments(
+    venue: string,
+    options: { readonly refreshFromExchange?: boolean; readonly search?: string } = {},
+  ): Promise<readonly Instrument[]> {
+    this.assertOpen();
+    const venueEntry = DEFAULT_VENUES.find((v) => v.venue === venue);
+    if (!venueEntry) {
+      throw new Error(`Unknown venue: ${venue}`);
+    }
+    if (venueEntry.status !== "ACTIVE") {
+      return [];
+    }
+
+    let discovered = this.discoveredByVenue.get(venue);
+    if (!discovered || options.refreshFromExchange) {
+      if ((this.autoBackfillOnEmpty || options.refreshFromExchange) && this.feed.discoverInstruments) {
+        try {
+          const live = await this.feed.discoverInstruments(venue);
+          discovered = live.length > 0 ? live : BINANCE_USDM_EXCHANGE_MARKETS;
+        } catch {
+          discovered = BINANCE_USDM_EXCHANGE_MARKETS;
+        }
+      } else {
+        discovered = BINANCE_USDM_EXCHANGE_MARKETS;
+      }
+      this.discoveredByVenue.set(venue, discovered);
+    }
+
+    const merged = new Map<string, Instrument>();
+    for (const item of discovered) {
+      merged.set(item.instrumentId, item);
+    }
+    for (const local of this.instruments.list({ venue })) {
+      merged.set(local.instrumentId, local);
+    }
+
+    const search = options.search?.trim().toLowerCase();
+    const list = Array.from(merged.values());
+    if (!search) {
+      return list;
+    }
+    return list.filter(
+      (inst) =>
+        inst.instrumentId.toLowerCase().includes(search) ||
+        inst.symbol.toLowerCase().includes(search) ||
+        inst.baseAsset.toLowerCase().includes(search) ||
+        inst.quoteAsset.toLowerCase().includes(search),
+    );
+  }
+
+  registerInstrument(instrument: Instrument): Instrument {
+    this.assertOpen();
+    return this.instruments.add(instrument);
   }
 
   private getOrCreateChannel(key: string): ChannelState {

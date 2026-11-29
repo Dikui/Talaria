@@ -15,6 +15,7 @@ import type {
   ProposalDraft,
   SystemTradingMode,
   Timeframe,
+  VenueDescriptor,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
 
@@ -100,6 +101,12 @@ export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
 
 export interface TalariaGatewayClient {
   getConnectionInfo(): TalariaConnectionConfig;
+  listVenues(): Promise<readonly VenueDescriptor[]>;
+  discoverVenueInstruments(
+    venue: string,
+    options?: { readonly search?: string; readonly refresh?: boolean },
+  ): Promise<readonly Instrument[]>;
+  selectVenueInstrument(venue: string, instrumentId: string): Promise<Instrument>;
   listInstruments(): Promise<readonly Instrument[]>;
   queryBars(
     instrumentId: string,
@@ -195,6 +202,34 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     }
 
     return (await res.json()) as T;
+  }
+
+  listVenues(): Promise<readonly VenueDescriptor[]> {
+    return this.requestJson("/api/venues");
+  }
+
+  discoverVenueInstruments(
+    venue: string,
+    options: { readonly search?: string; readonly refresh?: boolean } = {},
+  ): Promise<readonly Instrument[]> {
+    const params = new URLSearchParams();
+    if (options.search?.trim()) {
+      params.set("search", options.search.trim());
+    }
+    if (options.refresh) {
+      params.set("refresh", "true");
+    }
+    const qs = params.toString();
+    return this.requestJson(
+      `/api/venues/${encodeURIComponent(venue)}/markets${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  selectVenueInstrument(venue: string, instrumentId: string): Promise<Instrument> {
+    return this.requestJson("/api/instruments/select", {
+      method: "POST",
+      body: JSON.stringify({ venue, instrumentId }),
+    });
   }
 
   listInstruments(): Promise<readonly Instrument[]> {

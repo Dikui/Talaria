@@ -573,6 +573,35 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/venues") {
+        const venues = await this.gateway.listVenues(ctx);
+        sendJson(res, 200, venues);
+        return;
+      }
+
+      const venueMarketsMatch = /^\/api\/venues\/([^/]+)\/markets$/.exec(pathname);
+      if (method === "GET" && venueMarketsMatch) {
+        const venue = decodePathParam(venueMarketsMatch[1]!);
+        const search = url.searchParams.get("search") ?? undefined;
+        const refreshFromExchange = url.searchParams.get("refresh") === "true";
+        const markets = await this.gateway.discoverVenueInstruments(ctx, venue, {
+          search,
+          refreshFromExchange,
+        });
+        sendJson(res, 200, markets);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/instruments/select") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const selected = await this.gateway.selectVenueInstrument(ctx, {
+          venue: typeof body.venue === "string" ? body.venue : "",
+          instrumentId: typeof body.instrumentId === "string" ? body.instrumentId : "",
+        });
+        sendJson(res, 200, selected);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/instruments") {
         const venue = url.searchParams.get("venue") ?? undefined;
         const activeOnlyParam = url.searchParams.get("activeOnly");

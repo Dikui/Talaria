@@ -14,6 +14,7 @@ import type {
   ProposalDraft,
   SystemTradingMode,
   Timeframe,
+  VenueDescriptor,
 } from "@talaria/types";
 import type {
   PluginDescriptor,
@@ -40,7 +41,9 @@ export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly Cha
 
 export interface WorkbenchContextValue {
   readonly instrumentId: string;
+  readonly activeVenue: string;
   readonly timeframe: Timeframe;
+  readonly venues: readonly VenueDescriptor[];
   readonly instruments: readonly Instrument[];
   readonly theme: WorkbenchTheme;
   readonly locale: WorkbenchLocale;
@@ -65,6 +68,11 @@ export interface WorkbenchContextValue {
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
+  discoverVenueInstruments(
+    venue: string,
+    options?: { readonly search?: string; readonly refresh?: boolean },
+  ): Promise<readonly Instrument[]>;
+  selectInstrumentFromVenue(venue: string, instrumentId: string): Promise<void>;
   setLocale(locale: WorkbenchLocale): void;
   toggleLocale(): void;
   toggleTheme(): void;

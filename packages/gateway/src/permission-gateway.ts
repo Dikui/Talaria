@@ -37,6 +37,7 @@ import {
   type SnapshotReason,
   type SystemTradingMode,
   type Timeframe,
+  type VenueDescriptor,
 } from "@talaria/types";
 import type {
   ChartStateOptions,
@@ -295,6 +296,106 @@ export class PermissionGateway {
   ): never {
     this.recordAudit(ctx, action, resource, "DENY", message, snapshotId);
     throw new GatewayError(code, statusCode, message);
+  }
+
+  async listVenues(ctx: GatewayCallerContext): Promise<readonly VenueDescriptor[]> {
+    this.authorizeOrThrow(ctx, "core.read", "venues:list");
+    if (this.dataFoundation.listVenues) {
+      return this.dataFoundation.listVenues();
+    }
+    return [
+      {
+        venue: "binance_usdm",
+        displayNameZh: "币安 U 本位永续",
+        displayNameEn: "Binance USDT-M",
+        shortNameZh: "币安永续",
+        shortNameEn: "Binance UM",
+        marketCategory: "crypto_perpetual",
+        status: "ACTIVE",
+      },
+    ];
+  }
+
+  async discoverVenueInstruments(
+    ctx: GatewayCallerContext,
+    venue: string,
+    options: { readonly refreshFromExchange?: boolean; readonly search?: string } = {},
+  ): Promise<readonly Instrument[]> {
+    const resource = `venues:markets:${venue}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    try {
+      const result = this.dataFoundation.discoverVenueInstruments
+        ? await this.dataFoundation.discoverVenueInstruments(venue, options)
+        : this.dataFoundation.instruments.list({ venue });
+      this.recordAudit(
+        ctx,
+        "core.read",
+        resource,
+        "ALLOW",
+        `Discovered ${result.length} instrument(s) for ${venue}`,
+      );
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "core.read", resource, "NOT_FOUND", 404, msg);
+    }
+  }
+
+  async selectVenueInstrument(
+    ctx: GatewayCallerContext,
+    input: { readonly venue: string; readonly instrumentId: string },
+  ): Promise<Instrument> {
+    const venue = typeof input.venue === "string" ? input.venue.trim() : "";
+    const instrumentId = typeof input.instrumentId === "string" ? input.instrumentId.trim() : "";
+    const resource = `catalog:select:${venue || "unknown"}:${instrumentId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (!venue || !instrumentId) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "venue and instrumentId are required",
+      );
+    }
+
+    const existing = this.dataFoundation.instruments.get(instrumentId);
+    let target: Instrument | undefined =
+      existing && existing.venue === venue ? existing : undefined;
+
+    if (!target && this.dataFoundation.discoverVenueInstruments) {
+      try {
+        const discovered = await this.dataFoundation.discoverVenueInstruments(venue);
+        target = discovered.find((inst) => inst.instrumentId === instrumentId);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, msg);
+      }
+    }
+
+    if (!target || target.venue !== venue) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Instrument '${instrumentId}' not found on venue '${venue}'`,
+      );
+    }
+
+    const registered = this.dataFoundation.registerInstrument
+      ? this.dataFoundation.registerInstrument(target)
+      : target;
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Selected instrument ${registered.instrumentId} from ${venue}`,
+    );
+    return registered;
   }
 
   async listInstruments(

@@ -12,6 +12,8 @@ const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
 export function ChartPane() {
   const {
     instrumentId,
+    activeVenue,
+    venues,
     timeframe,
     setTimeframe,
     bars,
@@ -22,6 +24,15 @@ export function ChartPane() {
     messages: t,
     loading,
   } = useWorkbench();
+
+  const venueDesc = venues.find((v) => v.venue === activeVenue);
+  const shortVenueLabel = venueDesc
+    ? locale === "zh-CN"
+      ? venueDesc.shortNameZh
+      : venueDesc.shortNameEn
+    : locale === "zh-CN"
+      ? "币安永续"
+      : "Binance UM";
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
@@ -72,7 +83,10 @@ export function ChartPane() {
     <div className="panel-body chart-panel" data-testid="panel-chart">
       <div className="chart-subbar">
         <span className="chart-instrument-badge">
-          {instrumentId} · {timeframe}
+          <span className="chart-venue-tag">{shortVenueLabel}</span>
+          <span>
+            {instrumentId} · {timeframe}
+          </span>
         </span>
         {latestBar ? (
           <span className="chart-ohlc-readout">

@@ -25,9 +25,11 @@ import {
   type ProposalDraft,
   type SystemTradingMode,
   type Timeframe,
+  type VenueDescriptor,
 } from "@talaria/types";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
+import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
 import {
@@ -98,7 +100,9 @@ export function App({
 }: AppProps) {
   const [instrumentId, setInstrumentId] = useState<string>("BTC-USDT-PERP");
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
+  const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [instruments, setInstruments] = useState<readonly Instrument[]>([]);
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
   const [theme, setTheme] = useState<WorkbenchTheme>("dark");
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
     resolveInitialLocale(initialLocale),
@@ -161,6 +165,7 @@ export function App({
     try {
       const cutoffTs = Date.now();
       const [
+        venueList,
         instrumentList,
         barsView,
         chartState,
@@ -172,6 +177,7 @@ export function App({
         auditList,
         sysState,
       ] = await Promise.all([
+        gatewayClient.listVenues(),
         gatewayClient.listInstruments(),
         gatewayClient.queryBars(instrumentId, timeframe, cutoffTs, 200),
         gatewayClient.computeChartState(instrumentId, timeframe, cutoffTs, 200),
@@ -184,6 +190,7 @@ export function App({
         gatewayClient.getSystemState(),
       ]);
 
+      setVenues(venueList);
       setInstruments(instrumentList);
       setBars(barsView.bars);
       setSeriesByPlugin(chartState.seriesByPlugin);
@@ -510,17 +517,48 @@ export function App({
     });
   }, [gatewayClient, runMutation]);
 
-  const instrumentChoices = useMemo(() => {
-    const ids = new Set<string>(DEFAULT_INSTRUMENTS);
-    for (const inst of instruments) {
-      ids.add(inst.instrumentId);
+  const activeVenue = useMemo(() => {
+    const current = instruments.find((i) => i.instrumentId === instrumentId);
+    return current?.venue ?? venues.find((v) => v.status === "ACTIVE")?.venue ?? "binance_usdm";
+  }, [instruments, instrumentId, venues]);
+
+  const activeVenueShortLabel = useMemo(() => {
+    const desc = venues.find((v) => v.venue === activeVenue);
+    if (desc) {
+      return locale === "zh-CN" ? desc.shortNameZh : desc.shortNameEn;
     }
-    return Array.from(ids);
-  }, [instruments]);
+    return locale === "zh-CN" ? "币安永续" : "Binance UM";
+  }, [venues, activeVenue, locale]);
+
+  const discoverVenueInstruments = useCallback(
+    async (
+      venue: string,
+      options?: { readonly search?: string; readonly refresh?: boolean },
+    ) => gatewayClient.discoverVenueInstruments(venue, options),
+    [gatewayClient],
+  );
+
+  const selectInstrumentFromVenue = useCallback(
+    async (venue: string, nextInstrumentId: string) => {
+      await runMutation(async () => {
+        const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
+        const [instrumentList, auditList] = await Promise.all([
+          gatewayClient.listInstruments(),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setInstruments(instrumentList);
+        setAudits(auditList);
+        setInstrumentId(selected.instrumentId);
+      });
+    },
+    [gatewayClient, runMutation],
+  );
 
   const contextValue: WorkbenchContextValue = {
     instrumentId,
+    activeVenue,
     timeframe,
+    venues,
     instruments,
     theme,
     locale,
@@ -544,6 +582,8 @@ export function App({
     inspectedSnapshot,
     setInstrumentId,
     setTimeframe,
+    discoverVenueInstruments,
+    selectInstrumentFromVenue,
     setLocale,
     toggleLocale,
     toggleTheme,
@@ -621,20 +661,18 @@ export function App({
           </div>
 
           <div className="header-controls">
-            <label className="header-select-label">
-              <span>{messages.instrumentLabel}</span>
-              <select
-                aria-label={messages.instrumentAria}
-                value={instrumentId}
-                onChange={(e) => setInstrumentId(e.target.value)}
-              >
-                {instrumentChoices.map((id) => (
-                  <option key={id} value={id}>
-                    {id}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <button
+              type="button"
+              className="instrument-picker-trigger"
+              data-testid="instrument-picker-trigger"
+              aria-label={messages.venuePickerAria}
+              onClick={() => setPickerOpen(true)}
+            >
+              <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
+              <span className="picker-trigger-divider" aria-hidden="true">|</span>
+              <span className="picker-trigger-instrument">{instrumentId}</span>
+              <span className="picker-trigger-caret" aria-hidden="true">▾</span>
+            </button>
 
             <div className="timeframe-group" role="group" aria-label={messages.timeframeAria}>
               {HEADER_QUICK_TIMEFRAMES.map((tf) => (
@@ -815,6 +853,7 @@ export function App({
             />
           )}
         </main>
+        <InstrumentPickerModal open={pickerOpen} onClose={() => setPickerOpen(false)} />
       </div>
     </WorkbenchContext.Provider>
   );

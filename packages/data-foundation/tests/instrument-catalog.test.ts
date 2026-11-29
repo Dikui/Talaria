@@ -8,7 +8,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr } from "@talaria/types";
-import { FileInstrumentCatalog } from "../src/index.js";
+import {
+  BINANCE_USDM_EXCHANGE_MARKETS,
+  DEFAULT_VENUES,
+  FileInstrumentCatalog,
+  TalariaDataFoundation,
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -101,5 +106,29 @@ describe("InstrumentCatalog (Seam 1)", () => {
     });
     expect(offlineCatalog.get("SOL-USDT-PERP")?.priceTick).toBe("0.001");
     expect(() => offlineCatalog.resolveVenueSymbol("UNKNOWN-PERP")).toThrow();
+  });
+
+  it("exposes DEFAULT_VENUES and discovers 20 Binance USDT-M markets without mutating fresh 2-item catalog", async () => {
+    const dataDir = makeTempDataDir();
+    const df = new TalariaDataFoundation({ dataDir });
+    try {
+      const venues = df.listVenues();
+      expect(venues.some((v) => v.venue === "binance_usdm" && v.status === "ACTIVE")).toBe(true);
+      expect(venues.some((v) => v.venue === "okx_swap" && v.status === "RESERVED")).toBe(true);
+
+      const markets = await df.discoverVenueInstruments("binance_usdm");
+      expect(markets).toHaveLength(BINANCE_USDM_EXCHANGE_MARKETS.length);
+      expect(markets).toHaveLength(20);
+      expect(markets.some((m) => m.instrumentId === "SOL-USDT-PERP")).toBe(true);
+
+      const solFiltered = await df.discoverVenueInstruments("binance_usdm", { search: "sol" });
+      expect(solFiltered.map((m) => m.instrumentId)).toEqual(["SOL-USDT-PERP"]);
+
+      const reservedMarkets = await df.discoverVenueInstruments("okx_swap");
+      expect(reservedMarkets).toEqual([]);
+      expect(DEFAULT_VENUES.length).toBeGreaterThanOrEqual(5);
+    } finally {
+      await df.close();
+    }
   });
 });

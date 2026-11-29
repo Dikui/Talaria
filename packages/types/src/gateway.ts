@@ -78,6 +78,7 @@ export type GatewayAction =
   | "snapshot.read"
   | "core.read"
   | "overlay.write"
+  | "catalog.write"
   | "draft.submit"
   | "draft.review"
   | "research.scan"

@@ -19,6 +19,7 @@ import {
   type Instrument,
   type ProposalDraft,
   type SystemTradingMode,
+  type VenueDescriptor,
 } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
 import { App } from "../src/renderer/App.js";
@@ -195,11 +196,31 @@ function makeFakeGatewayClient(overrides?: {
       },
     },
   ];
-  const instruments: Instrument[] = [
+  const venues: VenueDescriptor[] = [
+    {
+      venue: "binance_usdm",
+      displayNameZh: "币安 U 本位永续",
+      displayNameEn: "Binance USDT-M",
+      shortNameZh: "币安永续",
+      shortNameEn: "Binance UM",
+      marketCategory: "crypto_perpetual",
+      status: "ACTIVE",
+    },
+    {
+      venue: "okx_swap",
+      displayNameZh: "OKX U 本位永续",
+      displayNameEn: "OKX USDT Swap",
+      shortNameZh: "OKX永续",
+      shortNameEn: "OKX Swap",
+      marketCategory: "crypto_perpetual",
+      status: "RESERVED",
+    },
+  ];
+  let instruments: Instrument[] = [
     {
       instrumentId: "BTC-USDT-PERP",
-      venue: "binance",
-      symbol: "BTCUSDT",
+      venue: "binance_usdm",
+      symbol: "BTC/USDT:USDT",
       baseAsset: "BTC",
       quoteAsset: "USDT",
       contractType: "perpetual",
@@ -211,8 +232,8 @@ function makeFakeGatewayClient(overrides?: {
     },
     {
       instrumentId: "ETH-USDT-PERP",
-      venue: "binance",
-      symbol: "ETHUSDT",
+      venue: "binance_usdm",
+      symbol: "ETH/USDT:USDT",
       baseAsset: "ETH",
       quoteAsset: "USDT",
       contractType: "perpetual",
@@ -220,6 +241,22 @@ function makeFakeGatewayClient(overrides?: {
       qtyStep: assertDecimalStr("0.001"),
       priceScale: 2,
       qtyScale: 3,
+      active: true,
+    },
+  ];
+  const discoverableMarkets: Instrument[] = [
+    ...instruments,
+    {
+      instrumentId: "SOL-USDT-PERP",
+      venue: "binance_usdm",
+      symbol: "SOL/USDT:USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.01"),
+      priceScale: 2,
+      qtyScale: 2,
       active: true,
     },
   ];
@@ -253,6 +290,7 @@ function makeFakeGatewayClient(overrides?: {
     releaseLatchingStop: vi.fn(),
     triggerLatchingStop: vi.fn(),
     getSnapshot: vi.fn(),
+    selectVenueInstrument: vi.fn(),
   };
 
   const client: TalariaGatewayClient = {
@@ -261,6 +299,29 @@ function makeFakeGatewayClient(overrides?: {
       wsUrl: "ws://127.0.0.1:4999/ws/events",
       humanToken: "h-tok",
     }),
+    listVenues: async () => venues,
+    discoverVenueInstruments: async (venue, options) => {
+      const q = options?.search?.trim().toLowerCase();
+      return discoverableMarkets.filter((m) => {
+        if (m.venue !== venue) return false;
+        if (!q) return true;
+        return (
+          m.instrumentId.toLowerCase().includes(q) ||
+          m.symbol.toLowerCase().includes(q) ||
+          m.baseAsset.toLowerCase().includes(q)
+        );
+      });
+    },
+    selectVenueInstrument: async (venue, instrumentId) => {
+      calls.selectVenueInstrument(venue, instrumentId);
+      const found = discoverableMarkets.find(
+        (m) => m.venue === venue && m.instrumentId === instrumentId,
+      )!;
+      if (!instruments.some((i) => i.instrumentId === found.instrumentId)) {
+        instruments = [...instruments, found];
+      }
+      return found;
+    },
     listInstruments: async () => instruments,
     queryBars: async (instrumentId, timeframe) => ({
       instrument: instruments.find((i) => i.instrumentId === instrumentId) ?? instruments[0]!,
@@ -751,6 +812,52 @@ describe("Workbench UI", () => {
         200,
       );
       expect(tfSelect.value).toBe("1M");
+    });
+  });
+
+  it("opens Exchange & Instrument Picker, browses active and reserved venues, searches, and selects SOL-USDT-PERP", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("instrument-picker-trigger")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
+      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+    });
+
+    // Check reserved venue shows reserved notice and switch back button
+    fireEvent.click(screen.getByTestId("venue-option-okx_swap"));
+    await waitFor(() => {
+      expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "切换至币安 U 本位永续" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+    });
+
+    // Filter by SOL and select SOL-USDT-PERP
+    fireEvent.change(screen.getByTestId("instrument-search-input"), {
+      target: { value: "SOL" },
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("market-row-BTC-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("market-row-SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance_usdm", "SOL-USDT-PERP");
+      expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
+      expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-PERP", "1m", expect.any(Number), 200);
     });
   });
 });

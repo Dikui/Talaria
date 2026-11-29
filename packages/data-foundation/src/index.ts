@@ -1,6 +1,8 @@
 export {
+  BINANCE_USDM_EXCHANGE_MARKETS,
   BINANCE_USDM_VENUE,
   DEFAULT_INSTRUMENTS,
+  DEFAULT_VENUES,
   FileInstrumentCatalog,
   type InstrumentInput,
   type VenueSymbolResolution,

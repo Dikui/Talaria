@@ -4,6 +4,7 @@ import {
   TIMEFRAMES,
   addDec,
   assertDecimalStr,
+  divDec,
   maxDec,
   minDec,
   mulDec,
@@ -12,13 +13,41 @@ import {
   type BarRecord,
   type DecimalStr,
   type DerivativeRecord,
+  type Instrument,
   type MarketTickEvent,
   type Timeframe,
 } from "@talaria/types";
-import { timeframeToMs, type FixtureFeedPayload } from "@talaria/data-foundation";
+import {
+  BINANCE_USDM_EXCHANGE_MARKETS,
+  timeframeToMs,
+  type FixtureFeedPayload,
+} from "@talaria/data-foundation";
 
 export const DEMO_BASE_TS = 1_700_000_000_000;
 const DEMO_BAR_COUNT = 60;
+
+const MARKET_BASE_PRICES: Readonly<Record<string, DecimalStr>> = {
+  BTC: assertDecimalStr("50000"),
+  ETH: assertDecimalStr("3000"),
+  SOL: assertDecimalStr("145"),
+  BNB: assertDecimalStr("610"),
+  XRP: assertDecimalStr("1.45"),
+  DOGE: assertDecimalStr("0.185"),
+  ADA: assertDecimalStr("0.72"),
+  AVAX: assertDecimalStr("36.5"),
+  LINK: assertDecimalStr("18.2"),
+  SUI: assertDecimalStr("3.15"),
+  DOT: assertDecimalStr("6.8"),
+  NEAR: assertDecimalStr("5.4"),
+  LTC: assertDecimalStr("88"),
+  APT: assertDecimalStr("9.2"),
+  ARB: assertDecimalStr("0.95"),
+  OP: assertDecimalStr("1.85"),
+  FIL: assertDecimalStr("4.8"),
+  ATOM: assertDecimalStr("7.5"),
+  UNI: assertDecimalStr("10.4"),
+  AAVE: assertDecimalStr("165"),
+};
 
 const TIMEFRAME_SCALE: Readonly<Record<Timeframe, DecimalStr>> = {
   "1m": assertDecimalStr("1"),
@@ -131,9 +160,39 @@ function generateBarSeries(params: {
   };
 }
 
+function generateInstrumentDemoBars(
+  instrument: Instrument,
+  timeframe: Timeframe,
+  cutoffTs: number,
+  count: number = DEMO_BAR_COUNT,
+): readonly BarRecord[] {
+  const basePrice = MARKET_BASE_PRICES[instrument.baseAsset] ?? assertDecimalStr("100");
+  const refBtcPrice = assertDecimalStr("50000");
+  const offsetMultiplier = divDec(basePrice, refBtcPrice);
+  const rawSpread = mulDec(basePrice, assertDecimalStr("0.0005"));
+  const roundedSpread = roundToTick(rawSpread, instrument.priceTick, "ceil");
+  const baseSpread = maxDec(roundedSpread, instrument.priceTick);
+  const volume =
+    instrument.qtyStep === assertDecimalStr("1")
+      ? assertDecimalStr("25000")
+      : assertDecimalStr("120");
+
+  return generateBarSeries({
+    instrumentId: instrument.instrumentId,
+    timeframe,
+    cutoffTs,
+    basePrice,
+    priceTick: instrument.priceTick,
+    baseSpread,
+    offsetMultiplier,
+    volume,
+    count,
+  }).bars;
+}
+
 /**
  * Generates deterministic offline bar & derivative fixtures across all 15 `TIMEFRAMES`
- * for `--demo-fixtures` mode.
+ * plus an on-demand fallback generator for all discoverable exchange markets in `--demo-fixtures` mode.
  */
 export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFixturesBundle {
   const cutoffTs = baseTs + 30 * 60_000;
@@ -216,6 +275,9 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     payload: {
       bars: allBars,
       derivatives,
+      discoverableInstruments: BINANCE_USDM_EXCHANGE_MARKETS,
+      fallbackBarGenerator: (instrument, timeframe) =>
+        generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
     },
     cutoffTs,
     lastBtcBarTs: btc1mSeries.lastTs,

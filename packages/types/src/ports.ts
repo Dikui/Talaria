@@ -1,12 +1,24 @@
 import type { AlertRule, AlertTriggerEvent } from "./alert.js";
 import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
-import type { InstrumentCatalog, MarketTickEvent, Timeframe } from "./market.js";
+import type {
+  Instrument,
+  InstrumentCatalog,
+  MarketTickEvent,
+  Timeframe,
+  VenueDescriptor,
+} from "./market.js";
 import type { ChartOverlay, PluginConfig } from "./overlay.js";
 import type { EvidenceSnapshot, PitQueryOptions, PointInTimeView, SnapshotReason } from "./pit.js";
 
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
+  listVenues?(): readonly VenueDescriptor[];
+  discoverVenueInstruments?(
+    venue: string,
+    options?: { readonly refreshFromExchange?: boolean; readonly search?: string },
+  ): Promise<readonly Instrument[]>;
+  registerInstrument?(instrument: Instrument): Instrument;
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(

@@ -201,6 +201,53 @@ describe("TalariaDaemon", () => {
       };
       expect((tfState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
     }
+
+    // Venue listing, market discovery, and HUMAN-only exchange instrument selection
+    const venuesRes = await fetch(`${daemon.descriptor.baseUrl}/api/venues`, {
+      headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` },
+    });
+    expect(venuesRes.status).toBe(200);
+    const venues = (await venuesRes.json()) as Array<{ venue: string; status: string }>;
+    expect(venues.some((v) => v.venue === "binance_usdm" && v.status === "ACTIVE")).toBe(true);
+    expect(venues.some((v) => v.venue === "okx_swap" && v.status === "RESERVED")).toBe(true);
+
+    const marketsRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/venues/binance_usdm/markets?search=sol`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(marketsRes.status).toBe(200);
+    const markets = (await marketsRes.json()) as Array<{ instrumentId: string }>;
+    expect(markets.map((m) => m.instrumentId)).toEqual(["SOL-USDT-PERP"]);
+
+    // EXTERNAL_AGENT cannot mutate catalog via /api/instruments/select
+    const agentSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ venue: "binance_usdm", instrumentId: "SOL-USDT-PERP" }),
+    });
+    expect(agentSelectRes.status).toBe(403);
+
+    // HUMAN selects SOL-USDT-PERP from binance_usdm and queries 4h demo bars cleanly
+    const humanSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ venue: "binance_usdm", instrumentId: "SOL-USDT-PERP" }),
+    });
+    expect(humanSelectRes.status).toBe(200);
+
+    const solBarsRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/bars?instrumentId=SOL-USDT-PERP&timeframe=4h&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(solBarsRes.status).toBe(200);
+    const solBars = (await solBarsRes.json()) as { bars: Array<{ tsEvent: number }> };
+    expect(solBars.bars).toHaveLength(60);
   });
 
   it("parses CLI flags cleanly and rejects invalid combinations", () => {

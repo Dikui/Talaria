@@ -28,6 +28,24 @@ export interface WorkbenchMessages {
   readonly brandSub: string;
   readonly instrumentLabel: string;
   readonly instrumentAria: string;
+  readonly venuePickerAria: string;
+  readonly pickerDialogTitle: string;
+  readonly pickerExchangeHeading: string;
+  readonly pickerMarketsHeading: string;
+  readonly venueActiveBadge: string;
+  readonly venueReservedBadge: string;
+  readonly searchMarketsPlaceholder: string;
+  readonly syncMarketsBtn: string;
+  readonly syncingMarketsBtn: string;
+  filterAllMarkets(count: number): string;
+  filterCatalogOnly(count: number): string;
+  readonly inCatalogBadge: string;
+  readonly currentInstrumentBadge: string;
+  readonly selectInstrumentBtn: string;
+  reservedVenueNotice(venueName: string): string;
+  readonly switchToBinanceBtn: string;
+  readonly emptyMarketsMatch: string;
+  tickAndStepMeta(priceTick: string, qtyStep: string): string;
   readonly timeframeAria: string;
   readonly timeframeSelectAria: string;
   readonly chartTimeframesAria: string;
@@ -152,6 +170,25 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   brandSub: "确定性交易研究工作台",
   instrumentLabel: "交易标的",
   instrumentAria: "切换交易标的",
+  venuePickerAria: "选择交易所与交易标的",
+  pickerDialogTitle: "选择交易所与交易标的",
+  pickerExchangeHeading: "交易场所",
+  pickerMarketsHeading: "合约与标的列表",
+  venueActiveBadge: "已接入",
+  venueReservedBadge: "预留槽位",
+  searchMarketsPlaceholder: "搜索币种或合约代码（如 SOL、BNB、DOGE）...",
+  syncMarketsBtn: "从交易所同步",
+  syncingMarketsBtn: "同步中...",
+  filterAllMarkets: (count) => `交易所全部 (${count})`,
+  filterCatalogOnly: (count) => `已选入本地目录 (${count})`,
+  inCatalogBadge: "已入库",
+  currentInstrumentBadge: "当前看盘",
+  selectInstrumentBtn: "选用",
+  reservedVenueNotice: (venueName) =>
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用币安 U 本位永续（binance_usdm）。`,
+  switchToBinanceBtn: "切换至币安 U 本位永续",
+  emptyMarketsMatch: "未找到匹配的交易标的。",
+  tickAndStepMeta: (tick, step) => `最小跳动 ${tick} · 最小步长 ${step}`,
   timeframeAria: "快捷周期切换",
   timeframeSelectAria: "全部 K 线级别",
   chartTimeframesAria: "图表 K 线级别切换",
@@ -319,6 +356,25 @@ const EN_MESSAGES: WorkbenchMessages = {
   brandSub: "Deterministic Workbench",
   instrumentLabel: "Instrument",
   instrumentAria: "Instrument switcher",
+  venuePickerAria: "Select exchange and instrument",
+  pickerDialogTitle: "Select Exchange & Instrument",
+  pickerExchangeHeading: "Exchanges & Venues",
+  pickerMarketsHeading: "Exchange Instruments",
+  venueActiveBadge: "Active",
+  venueReservedBadge: "Reserved",
+  searchMarketsPlaceholder: "Search asset or symbol (e.g. SOL, BNB, DOGE)...",
+  syncMarketsBtn: "Sync Exchange",
+  syncingMarketsBtn: "Syncing...",
+  filterAllMarkets: (count) => `All Markets (${count})`,
+  filterCatalogOnly: (count) => `In Catalog (${count})`,
+  inCatalogBadge: "Catalog",
+  currentInstrumentBadge: "Current",
+  selectInstrumentBtn: "Select",
+  reservedVenueNotice: (venueName) =>
+    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance USDT-M Perpetual (binance_usdm).`,
+  switchToBinanceBtn: "Switch to Binance USDT-M",
+  emptyMarketsMatch: "No matching instruments found.",
+  tickAndStepMeta: (tick, step) => `Tick ${tick} · Lot ${step}`,
   timeframeAria: "Quick timeframe switcher",
   timeframeSelectAria: "All timeframes",
   chartTimeframesAria: "Chart timeframe selector",

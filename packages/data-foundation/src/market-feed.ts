@@ -3,13 +3,17 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  assertDecimalStr,
+  cmpDec,
   type BarRecord,
+  type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
   type Instrument,
   type MarketTickEvent,
   type Timeframe,
 } from "@talaria/types";
+import { BINANCE_USDM_EXCHANGE_MARKETS, BINANCE_USDM_VENUE } from "./catalog.js";
 import {
   alignPriceToTick,
   alignQtyToStep,
@@ -44,6 +48,7 @@ export interface MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord>;
+  discoverInstruments?(venue: string): Promise<readonly Instrument[]>;
   close?(): Promise<void>;
 }
 
@@ -92,6 +97,8 @@ export interface CcxtRestLike {
     since?: number,
     limit?: number,
   ): Promise<readonly RawOpenInterestEntry[]>;
+  loadMarkets?(reload?: boolean): Promise<Readonly<Record<string, unknown>>>;
+  precisionMode?: number;
   close?(): Promise<void>;
 }
 
@@ -141,6 +148,36 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
     a.close === b.close &&
     a.volume === b.volume
   );
+}
+
+function decimalStepFromPrecision(
+  rawPrecision: unknown,
+  fallback: DecimalStr,
+  precisionMode?: number,
+): DecimalStr {
+  if (rawPrecision === undefined || rawPrecision === null) {
+    return fallback;
+  }
+  try {
+    const normalized = normalizeExchangeDecimal(rawPrecision);
+    if (cmpDec(normalized, assertDecimalStr("0")) <= 0) {
+      return fallback;
+    }
+    if (precisionMode === 2 && /^\d+$/.test(normalized)) {
+      const places = Number.parseInt(normalized, 10);
+      if (places >= 0 && places <= 12) {
+        return assertDecimalStr(places === 0 ? "1" : `0.${"0".repeat(places - 1)}1`);
+      }
+    }
+    return normalized;
+  } catch {
+    return fallback;
+  }
+}
+
+function scaleFromDecimalStr(step: DecimalStr): number {
+  const dotIdx = step.indexOf(".");
+  return dotIdx === -1 ? 0 : step.length - dotIdx - 1;
 }
 
 /**
@@ -447,6 +484,67 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
+  async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
+    if (venue !== BINANCE_USDM_VENUE) {
+      return [];
+    }
+    const rest = this.getRest();
+    if (typeof rest.loadMarkets !== "function") {
+      return BINANCE_USDM_EXCHANGE_MARKETS;
+    }
+    const rawMarkets = await rest.loadMarkets(true);
+    const precisionMode = typeof rest.precisionMode === "number" ? rest.precisionMode : undefined;
+    const byId = new Map<string, Instrument>();
+
+    for (const entry of Object.values(rawMarkets)) {
+      if (!entry || typeof entry !== "object") continue;
+      const m = entry as {
+        swap?: unknown;
+        linear?: unknown;
+        quote?: unknown;
+        base?: unknown;
+        symbol?: unknown;
+        active?: unknown;
+        precision?: { price?: unknown; amount?: unknown };
+      };
+      if (m.swap !== true || m.linear !== true || m.quote !== "USDT" || m.active === false) {
+        continue;
+      }
+      if (typeof m.base !== "string" || m.base.length === 0 || typeof m.symbol !== "string") {
+        continue;
+      }
+      const instrumentId = `${m.base.toUpperCase()}-USDT-PERP`;
+      const priceTick = decimalStepFromPrecision(
+        m.precision?.price,
+        assertDecimalStr("0.01"),
+        precisionMode,
+      );
+      const qtyStep = decimalStepFromPrecision(
+        m.precision?.amount,
+        assertDecimalStr("0.001"),
+        precisionMode,
+      );
+      byId.set(instrumentId, {
+        instrumentId,
+        venue: BINANCE_USDM_VENUE,
+        symbol: m.symbol,
+        baseAsset: m.base.toUpperCase(),
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick,
+        qtyStep,
+        priceScale: scaleFromDecimalStr(priceTick),
+        qtyScale: scaleFromDecimalStr(qtyStep),
+        active: true,
+      });
+    }
+
+    if (byId.size === 0) {
+      return BINANCE_USDM_EXCHANGE_MARKETS;
+    }
+    return Array.from(byId.values()).sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+  }
+
   async close(): Promise<void> {
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
@@ -457,6 +555,12 @@ export interface FixtureFeedPayload {
   readonly bars?: readonly BarRecord[];
   readonly derivatives?: readonly DerivativeRecord[];
   readonly ticks?: readonly MarketTickEvent[];
+  readonly discoverableInstruments?: readonly Instrument[];
+  readonly fallbackBarGenerator?: (
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ) => readonly BarRecord[];
 }
 
 /**
@@ -466,6 +570,14 @@ export class FixtureMarketFeed implements MarketFeed {
   private readonly historicalBars: BarRecord[] = [];
   private readonly historicalDerivatives: DerivativeRecord[] = [];
   private readonly scriptedTicks: MarketTickEvent[] = [];
+  private readonly discoverableInstruments: readonly Instrument[] | undefined;
+  private readonly fallbackBarGenerator:
+    | ((
+        instrument: Instrument,
+        timeframe: Timeframe,
+        options?: HistoricalQueryOptions,
+      ) => readonly BarRecord[])
+    | undefined;
   private readonly liveListeners = new Set<(tick: MarketTickEvent) => void>();
   private readonly liveDerivListeners = new Set<(record: DerivativeRecord) => void>();
   private readonly completeListeners = new Set<() => void>();
@@ -484,6 +596,8 @@ export class FixtureMarketFeed implements MarketFeed {
         bar: BarRecordSchema.parse(tick.bar),
       });
     }
+    this.discoverableInstruments = payload.discoverableInstruments;
+    this.fallbackBarGenerator = payload.fallbackBarGenerator;
   }
 
   static fromFile(filePath: string): FixtureMarketFeed {
@@ -492,12 +606,27 @@ export class FixtureMarketFeed implements MarketFeed {
     return new FixtureMarketFeed(parsed);
   }
 
+  async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
+    const source = this.discoverableInstruments ?? BINANCE_USDM_EXCHANGE_MARKETS;
+    return source.filter((inst) => inst.venue === venue);
+  }
+
   async fetchHistoricalBars(
     instrument: Instrument,
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<readonly BarRecord[]> {
-    const matching = this.historicalBars.filter((bar) => {
+    const sourceBars = this.historicalBars.filter(
+      (bar) => bar.instrumentId === instrument.instrumentId && bar.timeframe === timeframe && bar.isClosed,
+    );
+    const effectiveBars =
+      sourceBars.length > 0
+        ? sourceBars
+        : this.fallbackBarGenerator
+          ? this.fallbackBarGenerator(instrument, timeframe, options)
+          : [];
+
+    const matching = effectiveBars.filter((bar) => {
       if (bar.instrumentId !== instrument.instrumentId || bar.timeframe !== timeframe) {
         return false;
       }
