@@ -12,6 +12,7 @@ const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
 export function ChartPane() {
   const {
     instrumentId,
+    activeInstrument,
     activeVenue,
     venues,
     timeframe,
@@ -31,8 +32,13 @@ export function ChartPane() {
       ? venueDesc.shortNameZh
       : venueDesc.shortNameEn
     : locale === "zh-CN"
-      ? "币安永续"
-      : "Binance UM";
+      ? "币安"
+      : "Binance";
+  const contractType =
+    activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+  const pairLabel = activeInstrument
+    ? `${activeInstrument.baseAsset}/${activeInstrument.quoteAsset}`
+    : instrumentId.replace(/-(?:PERP|SPOT)$/i, "").replace("-", "/");
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
@@ -82,10 +88,13 @@ export function ChartPane() {
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
       <div className="chart-subbar">
-        <span className="chart-instrument-badge">
+        <span className="chart-instrument-badge" title={instrumentId}>
           <span className="chart-venue-tag">{shortVenueLabel}</span>
+          <span className={`contract-badge contract-${contractType}`}>
+            {t.contractTypes[contractType]}
+          </span>
           <span>
-            {instrumentId} · {timeframe}
+            {pairLabel} · {timeframe}
           </span>
         </span>
         {latestBar ? (

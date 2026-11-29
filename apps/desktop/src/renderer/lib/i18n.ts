@@ -1,6 +1,7 @@
 import type {
   AuditDecision,
   ChartOverlayKind,
+  ContractType,
   OutputSource,
   Principal,
   ProposalDraft,
@@ -39,6 +40,10 @@ export interface WorkbenchMessages {
   readonly syncingMarketsBtn: string;
   filterAllMarkets(count: number): string;
   filterCatalogOnly(count: number): string;
+  contractFilterAll(count: number): string;
+  contractFilterPerpetual(count: number): string;
+  contractFilterSpot(count: number): string;
+  readonly contractTypes: Readonly<Record<ContractType, string>>;
   readonly inCatalogBadge: string;
   readonly currentInstrumentBadge: string;
   readonly selectInstrumentBtn: string;
@@ -181,12 +186,21 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   syncingMarketsBtn: "同步中...",
   filterAllMarkets: (count) => `交易所全部 (${count})`,
   filterCatalogOnly: (count) => `已选入本地目录 (${count})`,
+  contractFilterAll: (count) => `全部 (${count})`,
+  contractFilterPerpetual: (count) => `永续合约 (${count})`,
+  contractFilterSpot: (count) => `现货 (${count})`,
+  contractTypes: {
+    perpetual: "永续",
+    spot: "现货",
+    futures: "交割",
+    equity: "股票",
+  },
   inCatalogBadge: "已入库",
   currentInstrumentBadge: "当前看盘",
   selectInstrumentBtn: "选用",
   reservedVenueNotice: (venueName) =>
-    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用币安 U 本位永续（binance_usdm）。`,
-  switchToBinanceBtn: "切换至币安 U 本位永续",
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用币安（binance）。`,
+  switchToBinanceBtn: "切换至币安",
   emptyMarketsMatch: "未找到匹配的交易标的。",
   tickAndStepMeta: (tick, step) => `最小跳动 ${tick} · 最小步长 ${step}`,
   timeframeAria: "快捷周期切换",
@@ -367,12 +381,21 @@ const EN_MESSAGES: WorkbenchMessages = {
   syncingMarketsBtn: "Syncing...",
   filterAllMarkets: (count) => `All Markets (${count})`,
   filterCatalogOnly: (count) => `In Catalog (${count})`,
+  contractFilterAll: (count) => `All (${count})`,
+  contractFilterPerpetual: (count) => `Perpetual (${count})`,
+  contractFilterSpot: (count) => `Spot (${count})`,
+  contractTypes: {
+    perpetual: "Perp",
+    spot: "Spot",
+    futures: "Futures",
+    equity: "Equity",
+  },
   inCatalogBadge: "Catalog",
   currentInstrumentBadge: "Current",
   selectInstrumentBtn: "Select",
   reservedVenueNotice: (venueName) =>
-    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance USDT-M Perpetual (binance_usdm).`,
-  switchToBinanceBtn: "Switch to Binance USDT-M",
+    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance (binance).`,
+  switchToBinanceBtn: "Switch to Binance",
   emptyMarketsMatch: "No matching instruments found.",
   tickAndStepMeta: (tick, step) => `Tick ${tick} · Lot ${step}`,
   timeframeAria: "Quick timeframe switcher",

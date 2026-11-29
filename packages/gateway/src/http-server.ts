@@ -8,12 +8,14 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   AuditDecisionSchema,
   ChartOverlayKindSchema,
+  ContractTypeSchema,
   OutputSourceSchema,
   PrincipalSchema,
   ProposalDraftStatusSchema,
   TimeframeSchema,
   type AuditDecision,
   type ChartOverlayKind,
+  type ContractType,
   type OutputSource,
   type Principal,
   type ProposalDraftStatus,
@@ -584,9 +586,15 @@ export class GatewayServer {
         const venue = decodePathParam(venueMarketsMatch[1]!);
         const search = url.searchParams.get("search") ?? undefined;
         const refreshFromExchange = url.searchParams.get("refresh") === "true";
+        const contractType = parseOptionalEnum<ContractType>(
+          url.searchParams.get("contractType"),
+          "contractType",
+          ContractTypeSchema,
+        );
         const markets = await this.gateway.discoverVenueInstruments(ctx, venue, {
           search,
           refreshFromExchange,
+          contractType,
         });
         sendJson(res, 200, markets);
         return;

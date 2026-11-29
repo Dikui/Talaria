@@ -6,6 +6,7 @@ import type {
   BarRecord,
   ChartOverlay,
   ChartOverlayKind,
+  ContractType,
   CoreIndicatorPoint,
   DecimalStr,
   EvidenceSnapshot,
@@ -41,6 +42,7 @@ export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly Cha
 
 export interface WorkbenchContextValue {
   readonly instrumentId: string;
+  readonly activeInstrument: Instrument | null;
   readonly activeVenue: string;
   readonly timeframe: Timeframe;
   readonly venues: readonly VenueDescriptor[];
@@ -70,7 +72,11 @@ export interface WorkbenchContextValue {
   setTimeframe(tf: Timeframe): void;
   discoverVenueInstruments(
     venue: string,
-    options?: { readonly search?: string; readonly refresh?: boolean },
+    options?: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    },
   ): Promise<readonly Instrument[]>;
   selectInstrumentFromVenue(venue: string, instrumentId: string): Promise<void>;
   setLocale(locale: WorkbenchLocale): void;

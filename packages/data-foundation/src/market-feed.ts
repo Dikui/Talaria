@@ -13,7 +13,7 @@ import {
   type MarketTickEvent,
   type Timeframe,
 } from "@talaria/types";
-import { BINANCE_USDM_EXCHANGE_MARKETS, BINANCE_USDM_VENUE } from "./catalog.js";
+import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
   alignPriceToTick,
   alignQtyToStep,
@@ -111,6 +111,8 @@ export interface CcxtWsLike {
 export interface CcxtBinanceUsdmFeedOptions {
   readonly restClient?: CcxtRestLike;
   readonly wsClient?: CcxtWsLike;
+  readonly spotRestClient?: CcxtRestLike;
+  readonly spotWsClient?: CcxtWsLike;
   readonly now?: () => number;
 }
 
@@ -187,11 +189,19 @@ function scaleFromDecimalStr(step: DecimalStr): number {
 export class CcxtBinanceUsdmFeed implements MarketFeed {
   private restClient: CcxtRestLike | null;
   private wsClient: CcxtWsLike | null;
+  private spotRestClient: CcxtRestLike | null;
+  private spotWsClient: CcxtWsLike | null;
+  private readonly injectedRestOnly: boolean;
+  private readonly injectedWsOnly: boolean;
   private readonly now: () => number;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
     this.wsClient = options.wsClient ?? null;
+    this.spotRestClient = options.spotRestClient ?? null;
+    this.spotWsClient = options.spotWsClient ?? null;
+    this.injectedRestOnly = Boolean(options.restClient && !options.spotRestClient);
+    this.injectedWsOnly = Boolean(options.wsClient && !options.spotWsClient);
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -202,6 +212,20 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return this.restClient;
   }
 
+  private getSpotRest(): CcxtRestLike {
+    if (!this.spotRestClient) {
+      if (this.injectedRestOnly && this.restClient) {
+        return this.restClient;
+      }
+      this.spotRestClient = new ccxt.binance({ enableRateLimit: true }) as unknown as CcxtRestLike;
+    }
+    return this.spotRestClient;
+  }
+
+  private getRestFor(instrument: Instrument): CcxtRestLike {
+    return instrument.contractType === "spot" ? this.getSpotRest() : this.getRest();
+  }
+
   private getWs(): CcxtWsLike {
     if (!this.wsClient) {
       this.wsClient = new ccxt.pro.binanceusdm({ enableRateLimit: true }) as unknown as CcxtWsLike;
@@ -209,12 +233,25 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return this.wsClient;
   }
 
+  private getWsFor(instrument: Instrument): CcxtWsLike {
+    if (instrument.contractType === "spot") {
+      if (!this.spotWsClient) {
+        if (this.injectedWsOnly && this.wsClient) {
+          return this.wsClient;
+        }
+        this.spotWsClient = new ccxt.pro.binance({ enableRateLimit: true }) as unknown as CcxtWsLike;
+      }
+      return this.spotWsClient;
+    }
+    return this.getWs();
+  }
+
   async fetchHistoricalBars(
     instrument: Instrument,
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<readonly BarRecord[]> {
-    const rest = this.getRest();
+    const rest = this.getRestFor(instrument);
     const rawBars = await rest.fetchOHLCV(
       instrument.symbol,
       timeframe,
@@ -247,6 +284,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     kinds: readonly DerivativeKind[],
     options: HistoricalQueryOptions = {},
   ): Promise<readonly DerivativeRecord[]> {
+    if (instrument.contractType === "spot") {
+      return [];
+    }
     const rest = this.getRest();
     const want = new Set(kinds);
     const fetchTs = this.now();
@@ -358,7 +398,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent> {
-    const ws = this.getWs();
+    const ws = this.getWsFor(instrument);
     let currentOpenBar: BarRecord | null = null;
     let lastClosedTsEvent = -1;
 
@@ -485,69 +525,96 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   }
 
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
-    if (venue !== BINANCE_USDM_VENUE) {
+    if (venue !== BINANCE_VENUE) {
       return [];
     }
-    const rest = this.getRest();
-    if (typeof rest.loadMarkets !== "function") {
-      return BINANCE_USDM_EXCHANGE_MARKETS;
-    }
-    const rawMarkets = await rest.loadMarkets(true);
-    const precisionMode = typeof rest.precisionMode === "number" ? rest.precisionMode : undefined;
     const byId = new Map<string, Instrument>();
 
-    for (const entry of Object.values(rawMarkets)) {
-      if (!entry || typeof entry !== "object") continue;
-      const m = entry as {
-        swap?: unknown;
-        linear?: unknown;
-        quote?: unknown;
-        base?: unknown;
-        symbol?: unknown;
-        active?: unknown;
-        precision?: { price?: unknown; amount?: unknown };
-      };
-      if (m.swap !== true || m.linear !== true || m.quote !== "USDT" || m.active === false) {
-        continue;
+    const loadContractKind = async (
+      rest: CcxtRestLike,
+      kind: "perpetual" | "spot",
+    ): Promise<number> => {
+      if (typeof rest.loadMarkets !== "function") {
+        return 0;
       }
-      if (typeof m.base !== "string" || m.base.length === 0 || typeof m.symbol !== "string") {
-        continue;
+      const rawMarkets = await rest.loadMarkets(true);
+      const precisionMode = typeof rest.precisionMode === "number" ? rest.precisionMode : undefined;
+      let added = 0;
+
+      for (const entry of Object.values(rawMarkets)) {
+        if (!entry || typeof entry !== "object") continue;
+        const m = entry as {
+          swap?: unknown;
+          spot?: unknown;
+          linear?: unknown;
+          quote?: unknown;
+          base?: unknown;
+          symbol?: unknown;
+          active?: unknown;
+          precision?: { price?: unknown; amount?: unknown };
+        };
+        const matchesKind =
+          kind === "perpetual"
+            ? m.swap === true && m.linear === true
+            : m.spot === true && m.swap !== true;
+        if (!matchesKind || m.quote !== "USDT" || m.active === false) {
+          continue;
+        }
+        if (typeof m.base !== "string" || m.base.length === 0 || typeof m.symbol !== "string") {
+          continue;
+        }
+        const suffix = kind === "perpetual" ? "PERP" : "SPOT";
+        const instrumentId = `${m.base.toUpperCase()}-USDT-${suffix}`;
+        const priceTick = decimalStepFromPrecision(
+          m.precision?.price,
+          assertDecimalStr("0.01"),
+          precisionMode,
+        );
+        const qtyStep = decimalStepFromPrecision(
+          m.precision?.amount,
+          assertDecimalStr("0.001"),
+          precisionMode,
+        );
+        byId.set(instrumentId, {
+          instrumentId,
+          venue: BINANCE_VENUE,
+          symbol: m.symbol,
+          baseAsset: m.base.toUpperCase(),
+          quoteAsset: "USDT",
+          contractType: kind,
+          priceTick,
+          qtyStep,
+          priceScale: scaleFromDecimalStr(priceTick),
+          qtyScale: scaleFromDecimalStr(qtyStep),
+          active: true,
+        });
+        added += 1;
       }
-      const instrumentId = `${m.base.toUpperCase()}-USDT-PERP`;
-      const priceTick = decimalStepFromPrecision(
-        m.precision?.price,
-        assertDecimalStr("0.01"),
-        precisionMode,
-      );
-      const qtyStep = decimalStepFromPrecision(
-        m.precision?.amount,
-        assertDecimalStr("0.001"),
-        precisionMode,
-      );
-      byId.set(instrumentId, {
-        instrumentId,
-        venue: BINANCE_USDM_VENUE,
-        symbol: m.symbol,
-        baseAsset: m.base.toUpperCase(),
-        quoteAsset: "USDT",
-        contractType: "perpetual",
-        priceTick,
-        qtyStep,
-        priceScale: scaleFromDecimalStr(priceTick),
-        qtyScale: scaleFromDecimalStr(qtyStep),
-        active: true,
-      });
+      return added;
+    };
+
+    const perpCount = await loadContractKind(this.getRest(), "perpetual").catch(() => 0);
+    const spotCount = await loadContractKind(this.getSpotRest(), "spot").catch(() => 0);
+
+    if (perpCount === 0) {
+      for (const inst of BINANCE_EXCHANGE_MARKETS) {
+        if (inst.contractType === "perpetual") byId.set(inst.instrumentId, inst);
+      }
+    }
+    if (spotCount === 0) {
+      for (const inst of BINANCE_EXCHANGE_MARKETS) {
+        if (inst.contractType === "spot") byId.set(inst.instrumentId, inst);
+      }
     }
 
-    if (byId.size === 0) {
-      return BINANCE_USDM_EXCHANGE_MARKETS;
-    }
     return Array.from(byId.values()).sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
   }
 
   async close(): Promise<void> {
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
+    await this.spotWsClient?.close?.();
+    await this.spotRestClient?.close?.();
   }
 }
 
@@ -607,7 +674,7 @@ export class FixtureMarketFeed implements MarketFeed {
   }
 
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
-    const source = this.discoverableInstruments ?? BINANCE_USDM_EXCHANGE_MARKETS;
+    const source = this.discoverableInstruments ?? BINANCE_EXCHANGE_MARKETS;
     return source.filter((inst) => inst.venue === venue);
   }
 

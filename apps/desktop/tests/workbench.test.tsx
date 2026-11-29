@@ -198,28 +198,30 @@ function makeFakeGatewayClient(overrides?: {
   ];
   const venues: VenueDescriptor[] = [
     {
-      venue: "binance_usdm",
-      displayNameZh: "币安 U 本位永续",
-      displayNameEn: "Binance USDT-M",
-      shortNameZh: "币安永续",
-      shortNameEn: "Binance UM",
-      marketCategory: "crypto_perpetual",
+      venue: "binance",
+      displayNameZh: "币安",
+      displayNameEn: "Binance",
+      shortNameZh: "币安",
+      shortNameEn: "Binance",
+      category: "crypto",
+      supportedContractTypes: ["perpetual", "spot"],
       status: "ACTIVE",
     },
     {
-      venue: "okx_swap",
-      displayNameZh: "OKX U 本位永续",
-      displayNameEn: "OKX USDT Swap",
-      shortNameZh: "OKX永续",
-      shortNameEn: "OKX Swap",
-      marketCategory: "crypto_perpetual",
+      venue: "okx",
+      displayNameZh: "OKX",
+      displayNameEn: "OKX",
+      shortNameZh: "OKX",
+      shortNameEn: "OKX",
+      category: "crypto",
+      supportedContractTypes: ["perpetual", "spot"],
       status: "RESERVED",
     },
   ];
   let instruments: Instrument[] = [
     {
       instrumentId: "BTC-USDT-PERP",
-      venue: "binance_usdm",
+      venue: "binance",
       symbol: "BTC/USDT:USDT",
       baseAsset: "BTC",
       quoteAsset: "USDT",
@@ -232,7 +234,7 @@ function makeFakeGatewayClient(overrides?: {
     },
     {
       instrumentId: "ETH-USDT-PERP",
-      venue: "binance_usdm",
+      venue: "binance",
       symbol: "ETH/USDT:USDT",
       baseAsset: "ETH",
       quoteAsset: "USDT",
@@ -248,7 +250,7 @@ function makeFakeGatewayClient(overrides?: {
     ...instruments,
     {
       instrumentId: "SOL-USDT-PERP",
-      venue: "binance_usdm",
+      venue: "binance",
       symbol: "SOL/USDT:USDT",
       baseAsset: "SOL",
       quoteAsset: "USDT",
@@ -257,6 +259,19 @@ function makeFakeGatewayClient(overrides?: {
       qtyStep: assertDecimalStr("0.01"),
       priceScale: 2,
       qtyScale: 2,
+      active: true,
+    },
+    {
+      instrumentId: "SOL-USDT-SPOT",
+      venue: "binance",
+      symbol: "SOL/USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "spot",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 2,
+      qtyScale: 3,
       active: true,
     },
   ];
@@ -304,6 +319,7 @@ function makeFakeGatewayClient(overrides?: {
       const q = options?.search?.trim().toLowerCase();
       return discoverableMarkets.filter((m) => {
         if (m.venue !== venue) return false;
+        if (options?.contractType && m.contractType !== options.contractType) return false;
         if (!q) return true;
         return (
           m.instrumentId.toLowerCase().includes(q) ||
@@ -815,7 +831,7 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("opens Exchange & Instrument Picker, browses active and reserved venues, searches, and selects SOL-USDT-PERP", async () => {
+  it("opens Exchange & Instrument Picker, separates perp/spot on instruments rather than venues, and selects SOL-USDT-SPOT", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -831,33 +847,34 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
       expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    // Check reserved venue shows reserved notice and switch back button
-    fireEvent.click(screen.getByTestId("venue-option-okx_swap"));
+    // Check reserved exchange shows notice and switch back button
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
     await waitFor(() => {
       expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "切换至币安 U 本位永续" }));
+    fireEvent.click(screen.getByRole("button", { name: "切换至币安" }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    // Filter by SOL and select SOL-USDT-PERP
-    fireEvent.change(screen.getByTestId("instrument-search-input"), {
-      target: { value: "SOL" },
-    });
+    // Filter by Spot vs Perpetual inside Binance
+    fireEvent.click(screen.getByTestId("contract-filter-spot"));
     await waitFor(() => {
-      expect(screen.queryByTestId("market-row-BTC-USDT-PERP")).toBeNull();
-      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.queryByTestId("market-row-SOL-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("market-row-SOL-USDT-PERP"));
+    fireEvent.click(screen.getByTestId("market-row-SOL-USDT-SPOT"));
     await waitFor(() => {
-      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance_usdm", "SOL-USDT-PERP");
+      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
-      expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-PERP", "1m", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-SPOT", "1m", expect.any(Number), 200);
+      expect(screen.getByTestId("instrument-picker-trigger").textContent).toContain("现货");
+      expect(screen.getByTestId("instrument-picker-trigger").textContent).toContain("SOL/USDT");
     });
   });
 });

@@ -5,6 +5,7 @@ import type {
   ChartOverlay,
   ChartOverlayGeometry,
   ChartOverlayKind,
+  ContractType,
   CoreEvent,
   CoreIndicatorPoint,
   EvidenceSnapshot,
@@ -104,7 +105,11 @@ export interface TalariaGatewayClient {
   listVenues(): Promise<readonly VenueDescriptor[]>;
   discoverVenueInstruments(
     venue: string,
-    options?: { readonly search?: string; readonly refresh?: boolean },
+    options?: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    },
   ): Promise<readonly Instrument[]>;
   selectVenueInstrument(venue: string, instrumentId: string): Promise<Instrument>;
   listInstruments(): Promise<readonly Instrument[]>;
@@ -210,7 +215,11 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   discoverVenueInstruments(
     venue: string,
-    options: { readonly search?: string; readonly refresh?: boolean } = {},
+    options: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    } = {},
   ): Promise<readonly Instrument[]> {
     const params = new URLSearchParams();
     if (options.search?.trim()) {
@@ -218,6 +227,9 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     }
     if (options.refresh) {
       params.set("refresh", "true");
+    }
+    if (options.contractType) {
+      params.set("contractType", options.contractType);
     }
     const qs = params.toString();
     return this.requestJson(

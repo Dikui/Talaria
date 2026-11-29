@@ -16,6 +16,7 @@ import {
   type AuditRecord,
   type BarRecord,
   type ChartOverlay,
+  type ContractType,
   type CoreEvent,
   type CoreIndicatorPoint,
   type DecimalStr,
@@ -517,23 +518,43 @@ export function App({
     });
   }, [gatewayClient, runMutation]);
 
+  const activeInstrument = useMemo(
+    () => instruments.find((i) => i.instrumentId === instrumentId) ?? null,
+    [instruments, instrumentId],
+  );
+
   const activeVenue = useMemo(() => {
-    const current = instruments.find((i) => i.instrumentId === instrumentId);
-    return current?.venue ?? venues.find((v) => v.status === "ACTIVE")?.venue ?? "binance_usdm";
-  }, [instruments, instrumentId, venues]);
+    return activeInstrument?.venue ?? venues.find((v) => v.status === "ACTIVE")?.venue ?? "binance";
+  }, [activeInstrument, venues]);
 
   const activeVenueShortLabel = useMemo(() => {
     const desc = venues.find((v) => v.venue === activeVenue);
     if (desc) {
       return locale === "zh-CN" ? desc.shortNameZh : desc.shortNameEn;
     }
-    return locale === "zh-CN" ? "币安永续" : "Binance UM";
+    return locale === "zh-CN" ? "币安" : "Binance";
   }, [venues, activeVenue, locale]);
+
+  const activeContractType: ContractType = useMemo(() => {
+    if (activeInstrument) return activeInstrument.contractType;
+    return instrumentId.endsWith("-SPOT") ? "spot" : "perpetual";
+  }, [activeInstrument, instrumentId]);
+
+  const activePairLabel = useMemo(() => {
+    if (activeInstrument) {
+      return `${activeInstrument.baseAsset}/${activeInstrument.quoteAsset}`;
+    }
+    return instrumentId.replace(/-(?:PERP|SPOT)$/i, "").replace("-", "/");
+  }, [activeInstrument, instrumentId]);
 
   const discoverVenueInstruments = useCallback(
     async (
       venue: string,
-      options?: { readonly search?: string; readonly refresh?: boolean },
+      options?: {
+        readonly search?: string;
+        readonly refresh?: boolean;
+        readonly contractType?: ContractType;
+      },
     ) => gatewayClient.discoverVenueInstruments(venue, options),
     [gatewayClient],
   );
@@ -556,6 +577,7 @@ export function App({
 
   const contextValue: WorkbenchContextValue = {
     instrumentId,
+    activeInstrument,
     activeVenue,
     timeframe,
     venues,
@@ -665,12 +687,16 @@ export function App({
               type="button"
               className="instrument-picker-trigger"
               data-testid="instrument-picker-trigger"
+              title={instrumentId}
               aria-label={messages.venuePickerAria}
               onClick={() => setPickerOpen(true)}
             >
               <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
               <span className="picker-trigger-divider" aria-hidden="true">|</span>
-              <span className="picker-trigger-instrument">{instrumentId}</span>
+              <span className="picker-trigger-instrument">{activePairLabel}</span>
+              <span className={`trigger-contract-tag contract-${activeContractType}`}>
+                {messages.contractTypes[activeContractType]}
+              </span>
               <span className="picker-trigger-caret" aria-hidden="true">▾</span>
             </button>
 

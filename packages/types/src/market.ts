@@ -43,8 +43,8 @@ export type ContractType = z.infer<typeof ContractTypeSchema>;
 export const VenueStatusSchema = z.enum(["ACTIVE", "RESERVED"]);
 export type VenueStatus = z.infer<typeof VenueStatusSchema>;
 
-export const VenueMarketCategorySchema = z.enum(["crypto_perpetual", "crypto_spot", "equity"]);
-export type VenueMarketCategory = z.infer<typeof VenueMarketCategorySchema>;
+export const VenueCategorySchema = z.enum(["crypto", "equity"]);
+export type VenueCategory = z.infer<typeof VenueCategorySchema>;
 
 export const VenueDescriptorSchema = z.object({
   venue: z.string().min(1),
@@ -52,7 +52,8 @@ export const VenueDescriptorSchema = z.object({
   displayNameEn: z.string().min(1),
   shortNameZh: z.string().min(1),
   shortNameEn: z.string().min(1),
-  marketCategory: VenueMarketCategorySchema,
+  category: VenueCategorySchema,
+  supportedContractTypes: z.array(ContractTypeSchema).min(1),
   status: VenueStatusSchema,
 });
 export type VenueDescriptor = z.infer<typeof VenueDescriptorSchema>;

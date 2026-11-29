@@ -21,6 +21,7 @@ import {
   type AuditRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
+  type ContractType,
   type CoreEventStream,
   type DataFoundationPort,
   type DecimalStr,
@@ -305,12 +306,13 @@ export class PermissionGateway {
     }
     return [
       {
-        venue: "binance_usdm",
-        displayNameZh: "币安 U 本位永续",
-        displayNameEn: "Binance USDT-M",
-        shortNameZh: "币安永续",
-        shortNameEn: "Binance UM",
-        marketCategory: "crypto_perpetual",
+        venue: "binance",
+        displayNameZh: "币安",
+        displayNameEn: "Binance",
+        shortNameZh: "币安",
+        shortNameEn: "Binance",
+        category: "crypto",
+        supportedContractTypes: ["perpetual", "spot"],
         status: "ACTIVE",
       },
     ];
@@ -319,14 +321,21 @@ export class PermissionGateway {
   async discoverVenueInstruments(
     ctx: GatewayCallerContext,
     venue: string,
-    options: { readonly refreshFromExchange?: boolean; readonly search?: string } = {},
+    options: {
+      readonly refreshFromExchange?: boolean;
+      readonly search?: string;
+      readonly contractType?: ContractType;
+    } = {},
   ): Promise<readonly Instrument[]> {
     const resource = `venues:markets:${venue}`;
     this.authorizeOrThrow(ctx, "core.read", resource, null, true);
     try {
-      const result = this.dataFoundation.discoverVenueInstruments
+      let result = this.dataFoundation.discoverVenueInstruments
         ? await this.dataFoundation.discoverVenueInstruments(venue, options)
         : this.dataFoundation.instruments.list({ venue });
+      if (!this.dataFoundation.discoverVenueInstruments && options.contractType !== undefined) {
+        result = result.filter((inst) => inst.contractType === options.contractType);
+      }
       this.recordAudit(
         ctx,
         "core.read",

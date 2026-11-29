@@ -104,10 +104,10 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     const barPart = flush.partitions.find((p) => p.dataKind === "bars")!;
     const derivPart = flush.partitions.find((p) => p.dataKind === "derivatives")!;
     expect(barPart.filePath).toMatch(
-      /^cold\/binance_usdm\/BTC-USDT-PERP\/bars\/15m\/2023-11\/part-.*\.parquet$/,
+      /^cold\/binance\/BTC-USDT-PERP\/bars\/15m\/2023-11\/part-.*\.parquet$/,
     );
     expect(derivPart.filePath).toMatch(
-      /^cold\/binance_usdm\/BTC-USDT-PERP\/derivatives\/funding_rate\/2023-11\/part-.*\.parquet$/,
+      /^cold\/binance\/BTC-USDT-PERP\/derivatives\/funding_rate\/2023-11\/part-.*\.parquet$/,
     );
 
     const absBarParquet = path.join(dataDir, barPart.filePath);

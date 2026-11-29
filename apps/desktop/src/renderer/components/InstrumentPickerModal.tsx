@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Instrument, VenueDescriptor } from "@talaria/types";
+import type { ContractType, Instrument, VenueDescriptor } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
 export interface InstrumentPickerModalProps {
   readonly open: boolean;
   readonly onClose: () => void;
 }
+
+type ContractFilter = "ALL" | ContractType;
 
 function venueDisplayName(venue: VenueDescriptor, locale: "zh-CN" | "en"): string {
   return locale === "zh-CN" ? venue.displayNameZh : venue.displayNameEn;
@@ -24,6 +26,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
   } = useWorkbench();
 
   const [selectedVenue, setSelectedVenue] = useState<string>(activeVenue);
+  const [contractFilter, setContractFilter] = useState<ContractFilter>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [catalogOnly, setCatalogOnly] = useState<boolean>(false);
   const [markets, setMarkets] = useState<readonly Instrument[]>([]);
@@ -34,6 +37,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
   useEffect(() => {
     if (open) {
       setSelectedVenue(activeVenue);
+      setContractFilter("ALL");
       setSearchQuery("");
       setCatalogOnly(false);
       setLoadError(null);
@@ -90,9 +94,21 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
     [instruments],
   );
 
+  const perpCount = useMemo(
+    () => markets.filter((m) => m.contractType === "perpetual").length,
+    [markets],
+  );
+  const spotCount = useMemo(
+    () => markets.filter((m) => m.contractType === "spot").length,
+    [markets],
+  );
+
   const visibleMarkets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return markets.filter((inst) => {
+      if (contractFilter !== "ALL" && inst.contractType !== contractFilter) {
+        return false;
+      }
       if (catalogOnly && !catalogIds.has(inst.instrumentId)) {
         return false;
       }
@@ -104,7 +120,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
         inst.quoteAsset.toLowerCase().includes(q)
       );
     });
-  }, [markets, catalogOnly, catalogIds, searchQuery]);
+  }, [markets, contractFilter, catalogOnly, catalogIds, searchQuery]);
 
   if (!open) {
     return null;
@@ -193,7 +209,7 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                 <button
                   type="button"
                   className="btn-primary btn-xs"
-                  onClick={() => setSelectedVenue("binance_usdm")}
+                  onClick={() => setSelectedVenue("binance")}
                 >
                   {t.switchToBinanceBtn}
                 </button>
@@ -224,15 +240,33 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                 <div className="picker-filter-row">
                   <button
                     type="button"
-                    className={`filter-chip ${!catalogOnly ? "is-active" : ""}`}
-                    onClick={() => setCatalogOnly(false)}
+                    data-testid="contract-filter-all"
+                    className={`filter-chip ${contractFilter === "ALL" ? "is-active" : ""}`}
+                    onClick={() => setContractFilter("ALL")}
                   >
-                    {t.filterAllMarkets(markets.length)}
+                    {t.contractFilterAll(markets.length)}
                   </button>
                   <button
                     type="button"
+                    data-testid="contract-filter-perpetual"
+                    className={`filter-chip ${contractFilter === "perpetual" ? "is-active" : ""}`}
+                    onClick={() => setContractFilter("perpetual")}
+                  >
+                    {t.contractFilterPerpetual(perpCount)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="contract-filter-spot"
+                    className={`filter-chip ${contractFilter === "spot" ? "is-active" : ""}`}
+                    onClick={() => setContractFilter("spot")}
+                  >
+                    {t.contractFilterSpot(spotCount)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="catalog-only-filter"
                     className={`filter-chip ${catalogOnly ? "is-active" : ""}`}
-                    onClick={() => setCatalogOnly(true)}
+                    onClick={() => setCatalogOnly((prev) => !prev)}
                   >
                     {t.filterCatalogOnly(markets.filter((m) => catalogIds.has(m.instrumentId)).length)}
                   </button>
@@ -258,8 +292,13 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                           onClick={() => void handleSelectInstrument(inst)}
                         >
                           <div className="picker-market-main">
-                            <span className="picker-market-id">{inst.instrumentId}</span>
-                            <span className="picker-market-symbol">{inst.symbol}</span>
+                            <span className="picker-market-id">
+                              {inst.baseAsset}/{inst.quoteAsset}
+                            </span>
+                            <span className={`contract-badge contract-${inst.contractType}`}>
+                              {t.contractTypes[inst.contractType]}
+                            </span>
+                            <span className="picker-market-symbol">{inst.instrumentId}</span>
                           </div>
                           <div className="picker-market-meta">
                             <span className="mono-small">

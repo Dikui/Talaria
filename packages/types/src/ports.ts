@@ -2,6 +2,7 @@ import type { AlertRule, AlertTriggerEvent } from "./alert.js";
 import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
+  ContractType,
   Instrument,
   InstrumentCatalog,
   MarketTickEvent,
@@ -16,7 +17,11 @@ export interface DataFoundationPort {
   listVenues?(): readonly VenueDescriptor[];
   discoverVenueInstruments?(
     venue: string,
-    options?: { readonly refreshFromExchange?: boolean; readonly search?: string },
+    options?: {
+      readonly refreshFromExchange?: boolean;
+      readonly search?: string;
+      readonly contractType?: ContractType;
+    },
   ): Promise<readonly Instrument[]>;
   registerInstrument?(instrument: Instrument): Instrument;
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;

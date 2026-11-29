@@ -18,7 +18,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import {
-  BINANCE_USDM_EXCHANGE_MARKETS,
+  BINANCE_EXCHANGE_MARKETS,
   timeframeToMs,
   type FixtureFeedPayload,
 } from "@talaria/data-foundation";
@@ -166,7 +166,15 @@ function generateInstrumentDemoBars(
   cutoffTs: number,
   count: number = DEMO_BAR_COUNT,
 ): readonly BarRecord[] {
-  const basePrice = MARKET_BASE_PRICES[instrument.baseAsset] ?? assertDecimalStr("100");
+  const rawBasePrice = MARKET_BASE_PRICES[instrument.baseAsset] ?? assertDecimalStr("100");
+  const basePrice =
+    instrument.contractType === "spot"
+      ? roundToTick(
+          mulDec(rawBasePrice, assertDecimalStr("0.9992")),
+          instrument.priceTick,
+          "nearest",
+        )
+      : rawBasePrice;
   const refBtcPrice = assertDecimalStr("50000");
   const offsetMultiplier = divDec(basePrice, refBtcPrice);
   const rawSpread = mulDec(basePrice, assertDecimalStr("0.0005"));
@@ -275,7 +283,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     payload: {
       bars: allBars,
       derivatives,
-      discoverableInstruments: BINANCE_USDM_EXCHANGE_MARKETS,
+      discoverableInstruments: BINANCE_EXCHANGE_MARKETS,
       fallbackBarGenerator: (instrument, timeframe) =>
         generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
     },

@@ -6,6 +6,7 @@ import {
   PitQueryOptionsSchema,
   SnapshotReasonSchema,
   type BarRecord,
+  type ContractType,
   type DataFoundation,
   type DerivativeKind,
   type DerivativeRecord,
@@ -19,7 +20,7 @@ import {
   type VenueDescriptor,
 } from "@talaria/types";
 import {
-  BINANCE_USDM_EXCHANGE_MARKETS,
+  BINANCE_EXCHANGE_MARKETS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   type InstrumentInput,
@@ -127,7 +128,11 @@ export class TalariaDataFoundation implements DataFoundation {
 
   async discoverVenueInstruments(
     venue: string,
-    options: { readonly refreshFromExchange?: boolean; readonly search?: string } = {},
+    options: {
+      readonly refreshFromExchange?: boolean;
+      readonly search?: string;
+      readonly contractType?: ContractType;
+    } = {},
   ): Promise<readonly Instrument[]> {
     this.assertOpen();
     const venueEntry = DEFAULT_VENUES.find((v) => v.venue === venue);
@@ -143,12 +148,12 @@ export class TalariaDataFoundation implements DataFoundation {
       if ((this.autoBackfillOnEmpty || options.refreshFromExchange) && this.feed.discoverInstruments) {
         try {
           const live = await this.feed.discoverInstruments(venue);
-          discovered = live.length > 0 ? live : BINANCE_USDM_EXCHANGE_MARKETS;
+          discovered = live.length > 0 ? live : BINANCE_EXCHANGE_MARKETS;
         } catch {
-          discovered = BINANCE_USDM_EXCHANGE_MARKETS;
+          discovered = BINANCE_EXCHANGE_MARKETS;
         }
       } else {
-        discovered = BINANCE_USDM_EXCHANGE_MARKETS;
+        discovered = BINANCE_EXCHANGE_MARKETS;
       }
       this.discoveredByVenue.set(venue, discovered);
     }
@@ -162,7 +167,10 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     const search = options.search?.trim().toLowerCase();
-    const list = Array.from(merged.values());
+    let list = Array.from(merged.values());
+    if (options.contractType !== undefined) {
+      list = list.filter((inst) => inst.contractType === options.contractType);
+    }
     if (!search) {
       return list;
     }

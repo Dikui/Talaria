@@ -10,52 +10,58 @@ import {
   type VenueDescriptor,
 } from "@talaria/types";
 
-export const BINANCE_USDM_VENUE = "binance_usdm" as const;
+export const BINANCE_VENUE = "binance" as const;
+export const BINANCE_USDM_VENUE = BINANCE_VENUE;
 
 export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
   {
-    venue: BINANCE_USDM_VENUE,
-    displayNameZh: "币安 U 本位永续",
-    displayNameEn: "Binance USDT-M",
-    shortNameZh: "币安永续",
-    shortNameEn: "Binance UM",
-    marketCategory: "crypto_perpetual",
+    venue: BINANCE_VENUE,
+    displayNameZh: "币安",
+    displayNameEn: "Binance",
+    shortNameZh: "币安",
+    shortNameEn: "Binance",
+    category: "crypto",
+    supportedContractTypes: ["perpetual", "spot"],
     status: "ACTIVE",
   },
   {
-    venue: "binance_spot",
-    displayNameZh: "币安现货",
-    displayNameEn: "Binance Spot",
-    shortNameZh: "币安现货",
-    shortNameEn: "Binance Spot",
-    marketCategory: "crypto_spot",
+    venue: "okx",
+    displayNameZh: "OKX",
+    displayNameEn: "OKX",
+    shortNameZh: "OKX",
+    shortNameEn: "OKX",
+    category: "crypto",
+    supportedContractTypes: ["perpetual", "spot"],
     status: "RESERVED",
   },
   {
-    venue: "okx_swap",
-    displayNameZh: "OKX U 本位永续",
-    displayNameEn: "OKX USDT Swap",
-    shortNameZh: "OKX永续",
-    shortNameEn: "OKX Swap",
-    marketCategory: "crypto_perpetual",
+    venue: "bybit",
+    displayNameZh: "Bybit",
+    displayNameEn: "Bybit",
+    shortNameZh: "Bybit",
+    shortNameEn: "Bybit",
+    category: "crypto",
+    supportedContractTypes: ["perpetual", "spot"],
     status: "RESERVED",
   },
   {
-    venue: "bybit_linear",
-    displayNameZh: "Bybit U 本位永续",
-    displayNameEn: "Bybit USDT Perp",
-    shortNameZh: "Bybit永续",
-    shortNameEn: "Bybit Perp",
-    marketCategory: "crypto_perpetual",
+    venue: "coinbase",
+    displayNameZh: "Coinbase",
+    displayNameEn: "Coinbase",
+    shortNameZh: "Coinbase",
+    shortNameEn: "Coinbase",
+    category: "crypto",
+    supportedContractTypes: ["spot", "perpetual"],
     status: "RESERVED",
   },
   {
     venue: "us_equities",
-    displayNameZh: "美股现货",
+    displayNameZh: "美股市场",
     displayNameEn: "US Equities",
     shortNameZh: "美股",
-    shortNameEn: "US Stock",
-    marketCategory: "equity",
+    shortNameEn: "US Equities",
+    category: "equity",
+    supportedContractTypes: ["equity"],
     status: "RESERVED",
   },
 ];
@@ -63,7 +69,7 @@ export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
 export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
   {
     instrumentId: "BTC-USDT-PERP",
-    venue: BINANCE_USDM_VENUE,
+    venue: BINANCE_VENUE,
     symbol: "BTC/USDT:USDT",
     baseAsset: "BTC",
     quoteAsset: "USDT",
@@ -76,7 +82,7 @@ export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
   },
   {
     instrumentId: "ETH-USDT-PERP",
-    venue: BINANCE_USDM_VENUE,
+    venue: BINANCE_VENUE,
     symbol: "ETH/USDT:USDT",
     baseAsset: "ETH",
     quoteAsset: "USDT",
@@ -89,7 +95,7 @@ export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
   },
 ];
 
-function makeBinanceUsdmPerp(
+function makeBinancePerp(
   baseAsset: string,
   priceTick: string,
   qtyStep: string,
@@ -98,7 +104,7 @@ function makeBinanceUsdmPerp(
 ): Instrument {
   return {
     instrumentId: `${baseAsset}-USDT-PERP`,
-    venue: BINANCE_USDM_VENUE,
+    venue: BINANCE_VENUE,
     symbol: `${baseAsset}/USDT:USDT`,
     baseAsset,
     quoteAsset: "USDT",
@@ -111,27 +117,63 @@ function makeBinanceUsdmPerp(
   };
 }
 
-export const BINANCE_USDM_EXCHANGE_MARKETS: readonly Instrument[] = [
+function makeBinanceSpot(
+  baseAsset: string,
+  priceTick: string,
+  qtyStep: string,
+  priceScale: number,
+  qtyScale: number,
+): Instrument {
+  return {
+    instrumentId: `${baseAsset}-USDT-SPOT`,
+    venue: BINANCE_VENUE,
+    symbol: `${baseAsset}/USDT`,
+    baseAsset,
+    quoteAsset: "USDT",
+    contractType: "spot",
+    priceTick: assertDecimalStr(priceTick),
+    qtyStep: assertDecimalStr(qtyStep),
+    priceScale,
+    qtyScale,
+    active: true,
+  };
+}
+
+export const BINANCE_EXCHANGE_MARKETS: readonly Instrument[] = [
   ...DEFAULT_INSTRUMENTS,
-  makeBinanceUsdmPerp("SOL", "0.01", "0.01", 2, 2),
-  makeBinanceUsdmPerp("BNB", "0.01", "0.01", 2, 2),
-  makeBinanceUsdmPerp("XRP", "0.0001", "0.1", 4, 1),
-  makeBinanceUsdmPerp("DOGE", "0.00001", "1", 5, 0),
-  makeBinanceUsdmPerp("ADA", "0.0001", "1", 4, 0),
-  makeBinanceUsdmPerp("AVAX", "0.001", "0.1", 3, 1),
-  makeBinanceUsdmPerp("LINK", "0.001", "0.01", 3, 2),
-  makeBinanceUsdmPerp("SUI", "0.0001", "0.1", 4, 1),
-  makeBinanceUsdmPerp("DOT", "0.001", "0.1", 3, 1),
-  makeBinanceUsdmPerp("NEAR", "0.0001", "1", 4, 0),
-  makeBinanceUsdmPerp("LTC", "0.01", "0.001", 2, 3),
-  makeBinanceUsdmPerp("APT", "0.0001", "0.1", 4, 1),
-  makeBinanceUsdmPerp("ARB", "0.0001", "0.1", 4, 1),
-  makeBinanceUsdmPerp("OP", "0.0001", "0.1", 4, 1),
-  makeBinanceUsdmPerp("FIL", "0.001", "0.1", 3, 1),
-  makeBinanceUsdmPerp("ATOM", "0.001", "0.01", 3, 2),
-  makeBinanceUsdmPerp("UNI", "0.001", "0.1", 3, 1),
-  makeBinanceUsdmPerp("AAVE", "0.01", "0.01", 2, 2),
+  makeBinancePerp("SOL", "0.01", "0.01", 2, 2),
+  makeBinancePerp("BNB", "0.01", "0.01", 2, 2),
+  makeBinancePerp("XRP", "0.0001", "0.1", 4, 1),
+  makeBinancePerp("DOGE", "0.00001", "1", 5, 0),
+  makeBinancePerp("ADA", "0.0001", "1", 4, 0),
+  makeBinancePerp("AVAX", "0.001", "0.1", 3, 1),
+  makeBinancePerp("LINK", "0.001", "0.01", 3, 2),
+  makeBinancePerp("SUI", "0.0001", "0.1", 4, 1),
+  makeBinancePerp("DOT", "0.001", "0.1", 3, 1),
+  makeBinancePerp("NEAR", "0.0001", "1", 4, 0),
+  makeBinancePerp("LTC", "0.01", "0.001", 2, 3),
+  makeBinancePerp("APT", "0.0001", "0.1", 4, 1),
+  makeBinancePerp("ARB", "0.0001", "0.1", 4, 1),
+  makeBinancePerp("OP", "0.0001", "0.1", 4, 1),
+  makeBinancePerp("FIL", "0.001", "0.1", 3, 1),
+  makeBinancePerp("ATOM", "0.001", "0.01", 3, 2),
+  makeBinancePerp("UNI", "0.001", "0.1", 3, 1),
+  makeBinancePerp("AAVE", "0.01", "0.01", 2, 2),
+  makeBinanceSpot("BTC", "0.01", "0.00001", 2, 5),
+  makeBinanceSpot("ETH", "0.01", "0.0001", 2, 4),
+  makeBinanceSpot("SOL", "0.01", "0.001", 2, 3),
+  makeBinanceSpot("BNB", "0.1", "0.001", 1, 3),
+  makeBinanceSpot("XRP", "0.0001", "0.1", 4, 1),
+  makeBinanceSpot("DOGE", "0.00001", "1", 5, 0),
+  makeBinanceSpot("ADA", "0.0001", "0.1", 4, 1),
+  makeBinanceSpot("AVAX", "0.01", "0.01", 2, 2),
+  makeBinanceSpot("LINK", "0.01", "0.01", 2, 2),
+  makeBinanceSpot("SUI", "0.0001", "0.1", 4, 1),
+  makeBinanceSpot("UNI", "0.001", "0.01", 3, 2),
+  makeBinanceSpot("AAVE", "0.01", "0.001", 2, 3),
 ];
+
+export const BINANCE_USDM_EXCHANGE_MARKETS = BINANCE_EXCHANGE_MARKETS;
 
 export interface InstrumentInput {
   readonly instrumentId: string;
