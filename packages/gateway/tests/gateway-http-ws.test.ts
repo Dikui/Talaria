@@ -1,0 +1,408 @@
+/**
+ * Integration tests for GatewayServer (loopback 127.0.0.1 HTTP, WS /ws/events, /mcp StreamableHTTP, and 0600 descriptor).
+ * Provenance: Ticket 04, docs/architecture.md §4.3 & §5.1, ADR-0002.
+ * Scale: medium | Kind: spec
+ */
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import {
+  assertDecimalStr,
+  type AlertRule,
+  type BarRecord,
+  type CoreEvent,
+  type MarketTickEvent,
+} from "@talaria/types";
+import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import { DeterministicCore } from "@talaria/core";
+import { PermissionGateway } from "../src/permission-gateway.js";
+import { GatewayServer, type ServiceDescriptor } from "../src/http-server.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-http-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeBar(tsEvent: number, low: string, high: string, close: string): BarRecord {
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    tsEvent,
+    tsAvailable: tsEvent + 60_000,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("15.000"),
+    isClosed: true,
+  };
+}
+
+async function setupServer() {
+  const dir = makeTempDir();
+  const baseTs = 1_700_000_000_000;
+  const feed = new FixtureMarketFeed({
+    bars: [
+      makeBar(baseTs, "49900.0", "50200.0", "50100.0"),
+      makeBar(baseTs + 60_000, "50000.0", "50400.0", "50300.0"),
+    ],
+  });
+  let clock = baseTs + 200_000;
+  const now = () => {
+    clock += 1_000;
+    return clock;
+  };
+
+  const dataFoundation = new TalariaDataFoundation({
+    dataDir: dir,
+    feed,
+    now,
+  });
+  await dataFoundation.backfill({
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+  });
+
+  const core = new DeterministicCore({
+    dataFoundation,
+    dbPath: path.join(dir, "core_state.sqlite"),
+    now,
+  });
+
+  const gateway = new PermissionGateway({
+    dataFoundation,
+    core,
+    dbPath: path.join(dir, "gateway.sqlite"),
+    now,
+    researchScanner: {
+      async runHistoricalScan(req) {
+        return { ok: true, instrumentId: req.instrumentId, count: 1 };
+      },
+    },
+  });
+
+  const server = new GatewayServer({
+    gateway,
+    dataDir: dir,
+    port: 0,
+    now,
+  });
+  const descriptor = await server.start();
+
+  cleanups.push(async () => {
+    await server.stop();
+    gateway.close();
+    core.close();
+    await dataFoundation.close();
+  });
+
+  return { dir, server, descriptor, gateway, core, dataFoundation, baseTs };
+}
+
+describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
+  it("binds 127.0.0.1, writes 0600 service-descriptor.json, and deletes it on stop()", async () => {
+    const { dir, server, descriptor } = await setupServer();
+    const descriptorPath = path.join(dir, "runtime", "service-descriptor.json");
+
+    expect(descriptor.host).toBe("127.0.0.1");
+    expect(descriptor.port).toBeGreaterThan(0);
+    expect(existsSync(descriptorPath)).toBe(true);
+
+    const mode = statSync(descriptorPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    const parsed = JSON.parse(readFileSync(descriptorPath, "utf8")) as ServiceDescriptor;
+    expect(parsed.tokens.HUMAN).toBe(descriptor.tokens.HUMAN);
+    expect(parsed.tokens.EXTERNAL_AGENT).toBe(descriptor.tokens.EXTERNAL_AGENT);
+    expect(parsed.tokens.RESEARCH_SCRIPT).toBe(descriptor.tokens.RESEARCH_SCRIPT);
+
+    const healthRes = await fetch(`${descriptor.baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { ok: boolean; mode: string };
+    expect(healthJson.ok).toBe(true);
+    expect(healthJson.mode).toBe("ANALYSIS_ONLY");
+
+    await server.stop();
+    expect(existsSync(descriptorPath)).toBe(false);
+  });
+
+  it("enforces bearer tokens and principal permissions on REST routes and records DENY audits", async () => {
+    const { descriptor, baseTs } = await setupServer();
+    const invalidBearer = randomBytes(16).toString("hex");
+
+    // Unauthenticated & invalid token -> 401
+    const noAuthRes = await fetch(`${descriptor.baseUrl}/api/instruments`);
+    expect(noAuthRes.status).toBe(401);
+
+    const badAuthRes = await fetch(`${descriptor.baseUrl}/api/instruments`, {
+      headers: { authorization: `Bearer ${invalidBearer}` },
+    });
+    expect(badAuthRes.status).toBe(401);
+
+    // HUMAN queries bars, freezes snapshot, creates overlay & edits overlay with lineage, manages alerts
+    const barsRes = await fetch(
+      `${descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${baseTs + 180_000}&limitBars=10`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(barsRes.status).toBe(200);
+    const barsJson = (await barsRes.json()) as { bars: BarRecord[] };
+    expect(barsJson.bars).toHaveLength(2);
+
+    const snapRes = await fetch(`${descriptor.baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        reason: "AGENT_PROPOSAL",
+      }),
+    });
+    expect(snapRes.status).toBe(201);
+    const snapshot = (await snapRes.json()) as { snapshotId: string };
+
+    // EXTERNAL_AGENT submits draft -> 201, tries to review -> 403
+    const draftRes = await fetch(`${descriptor.baseUrl}/api/drafts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Agent Level",
+        rationale: "Support",
+        evidenceRefs: ["bar:0"],
+        payload: { kind: "key_level", price: "50100.0", startTs: baseTs },
+      }),
+    });
+    expect(draftRes.status).toBe(201);
+    const draft = (await draftRes.json()) as { draftId: string };
+
+    const agentReviewRes = await fetch(`${descriptor.baseUrl}/api/drafts/${draft.draftId}/review`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ decision: "APPROVED" }),
+    });
+    expect(agentReviewRes.status).toBe(403);
+
+    // HUMAN approves draft -> promotes overlay -> HUMAN edits overlay via PATCH
+    const humanReviewRes = await fetch(`${descriptor.baseUrl}/api/drafts/${draft.draftId}/review`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ decision: "APPROVED", reviewNote: "Approved" }),
+    });
+    expect(humanReviewRes.status).toBe(200);
+    const reviewBody = (await humanReviewRes.json()) as {
+      promotedOverlay: { overlayId: string };
+    };
+
+    const patchRes = await fetch(
+      `${descriptor.baseUrl}/api/overlays/${reviewBody.promotedOverlay.overlayId}`,
+      {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ title: "Human Adjusted Level" }),
+      },
+    );
+    expect(patchRes.status).toBe(200);
+    const editedOverlay = (await patchRes.json()) as {
+      source: string;
+      lineage: Array<{ parentOverlayId: string }>;
+    };
+    expect(editedOverlay.source).toBe("HUMAN");
+    expect(editedOverlay.lineage[editedOverlay.lineage.length - 1]?.parentOverlayId).toBe(
+      reviewBody.promotedOverlay.overlayId,
+    );
+
+    // RESEARCH_SCRIPT can run scan, cannot submit draft or latch stop
+    const scanRes = await fetch(`${descriptor.baseUrl}/api/research/scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 60_000,
+      }),
+    });
+    expect(scanRes.status).toBe(200);
+
+    const scriptStopRes = await fetch(`${descriptor.baseUrl}/api/system/latching-stop`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "Nope" }),
+    });
+    expect(scriptStopRes.status).toBe(403);
+
+    // HUMAN alert CRUD + chart-state + audit check
+    const alertPayload: AlertRule = {
+      alertId: "alert-http-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Test Alert",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50500.0") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    };
+    const createAlertRes = await fetch(`${descriptor.baseUrl}/api/alerts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(alertPayload),
+    });
+    expect(createAlertRes.status).toBe(201);
+
+    const delAlertRes = await fetch(`${descriptor.baseUrl}/api/alerts/alert-http-1`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(delAlertRes.status).toBe(200);
+
+    const chartStateRes = await fetch(
+      `${descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${baseTs + 180_000}`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(chartStateRes.status).toBe(200);
+
+    const auditRes = await fetch(`${descriptor.baseUrl}/api/audit?decision=DENY`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(auditRes.status).toBe(200);
+    const denials = (await auditRes.json()) as Array<{ decision: string }>;
+    expect(denials.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("authenticates WS /ws/events and forwards CoreEventStream events", async () => {
+    const { descriptor, core, baseTs } = await setupServer();
+    const invalidBearer = randomBytes(16).toString("hex");
+
+    // Unauthenticated WS upgrade rejected
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const badWs = new WebSocket(`${descriptor.wsUrl}?token=${invalidBearer}`);
+        badWs.on("open", () => reject(new Error("Should not connect")));
+        badWs.on("error", () => resolve());
+      }),
+    ).resolves.toBeUndefined();
+
+    // Authenticated WS receives CoreEventStream updates
+    const events: CoreEvent[] = [];
+    const ws = new WebSocket(descriptor.wsUrl, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+
+    const receivedEventPromise = new Promise<CoreEvent>((resolve) => {
+      ws.on("message", (data) => {
+        const evt = JSON.parse(data.toString("utf8")) as CoreEvent;
+        events.push(evt);
+        if (evt.type === "market.tick") {
+          resolve(evt);
+        }
+      });
+    });
+
+    const tick: MarketTickEvent = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 120_000,
+      tsAvailable: baseTs + 150_000,
+      isBarClosed: false,
+      bar: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: baseTs + 120_000,
+        tsAvailable: baseTs + 150_000,
+        open: assertDecimalStr("50300.0"),
+        high: assertDecimalStr("50400.0"),
+        low: assertDecimalStr("50250.0"),
+        close: assertDecimalStr("50350.0"),
+        volume: assertDecimalStr("5.000"),
+        isClosed: false,
+      },
+    };
+    await core.processMarketTick(tick);
+
+    const evt = await receivedEventPromise;
+    expect(evt.type).toBe("market.tick");
+    ws.close();
+  });
+
+  it("exposes /mcp over loopback HTTP via StreamableHTTPServerTransport with bearer auth", async () => {
+    const { descriptor } = await setupServer();
+
+    const transport = new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        },
+      },
+    });
+    const client = new Client({ name: "http-mcp-client", version: "1.0.0" });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      await client.close();
+    });
+
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(7);
+
+    const res = await client.callTool({
+      name: "list_instruments",
+      arguments: { activeOnly: true },
+    });
+    expect(res.isError).toBeFalsy();
+  });
+});

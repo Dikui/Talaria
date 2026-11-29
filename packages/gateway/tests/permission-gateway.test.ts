@@ -1,0 +1,385 @@
+/**
+ * Contract tests for PermissionGateway hard gates, draft promotion, audit logging, and latching stop.
+ * Provenance: Ticket 04, docs/architecture.md §4.3, GLOSSARY.md (Proposal Draft, Audit Record, Latching Stop).
+ * Scale: medium | Kind: spec
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type ChartOverlayGeometry,
+  type MarketTickEvent,
+} from "@talaria/types";
+import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import { DeterministicCore } from "@talaria/core";
+import {
+  GatewayError,
+  PermissionGateway,
+  type GatewayCallerContext,
+  type GatewayHistoricalScanRequest,
+} from "../src/permission-gateway.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-gateway-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeBar(tsEvent: number, low: string, high: string, close: string): BarRecord {
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    tsEvent,
+    tsAvailable: tsEvent + 60_000,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("10.000"),
+    isClosed: true,
+  };
+}
+
+async function setupGateway(options?: {
+  maxPendingDraftsPerInstrument?: number;
+  withScanner?: boolean;
+}) {
+  const dir = makeTempDir();
+  const baseTs = 1_700_000_000_000;
+  const bars: BarRecord[] = [
+    makeBar(baseTs, "49800.0", "50200.0", "50000.0"),
+    makeBar(baseTs + 60_000, "49900.0", "50500.0", "50300.0"),
+    makeBar(baseTs + 120_000, "50100.0", "50800.0", "50600.0"),
+  ];
+  const feed = new FixtureMarketFeed({ bars });
+  let nowTs = baseTs + 300_000;
+  const now = () => {
+    nowTs += 1_000;
+    return nowTs;
+  };
+
+  const dataFoundation = new TalariaDataFoundation({
+    dataDir: dir,
+    feed,
+    now,
+  });
+  await dataFoundation.backfill({
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+  });
+
+  const core = new DeterministicCore({
+    dataFoundation,
+    dbPath: path.join(dir, "core_state.sqlite"),
+    now,
+  });
+
+  const scanRequests: GatewayHistoricalScanRequest[] = [];
+  const gateway = new PermissionGateway({
+    dataFoundation,
+    core,
+    dbPath: path.join(dir, "gateway.sqlite"),
+    maxPendingDraftsPerInstrument: options?.maxPendingDraftsPerInstrument,
+    now,
+    ...(options?.withScanner
+      ? {
+          researchScanner: {
+            async runHistoricalScan(req) {
+              scanRequests.push(req);
+              return { status: "ok", instrumentId: req.instrumentId, matches: 2 };
+            },
+          },
+        }
+      : {}),
+  });
+
+  cleanups.push(async () => {
+    gateway.close();
+    core.close();
+    await dataFoundation.close();
+  });
+
+  const snapshot = await gateway.freezeSnapshot(
+    { principal: "EXTERNAL_AGENT", actorId: "agent-1" },
+    {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: baseTs + 240_000,
+      limitBars: 10,
+      includeDerivatives: false,
+    },
+    "AGENT_PROPOSAL",
+  );
+
+  return { gateway, core, dataFoundation, snapshot, scanRequests, baseTs };
+}
+
+const HUMAN_CTX: GatewayCallerContext = { principal: "HUMAN", actorId: "trader-1" };
+const AGENT_CTX: GatewayCallerContext = { principal: "EXTERNAL_AGENT", actorId: "claude-mcp" };
+const SCRIPT_CTX: GatewayCallerContext = { principal: "RESEARCH_SCRIPT", actorId: "scan-cli" };
+
+describe("PermissionGateway", () => {
+  it("records ALLOW and DENY audit records synchronously for every request", async () => {
+    const { gateway } = await setupGateway();
+
+    await expect(
+      gateway.upsertOverlay(AGENT_CTX, {
+        overlayId: "ov-illegit",
+        instrumentId: "BTC-USDT-PERP",
+        kind: "key_level",
+        source: "AGENT",
+        title: "Illegal direct write",
+        geometry: {
+          kind: "key_level",
+          price: assertDecimalStr("50000.0"),
+          startTs: 1_700_000_000_000,
+        },
+        lineage: [],
+        createdTs: 1_700_000_000_000,
+        updatedTs: 1_700_000_000_000,
+        active: true,
+      }),
+    ).rejects.toThrow(GatewayError);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX);
+    expect(audits.some((r) => r.decision === "DENY" && r.principal === "EXTERNAL_AGENT" && r.action === "overlay.write")).toBe(true);
+    expect(audits.some((r) => r.decision === "ALLOW" && r.principal === "EXTERNAL_AGENT" && r.action === "snapshot.read")).toBe(true);
+  });
+
+  it("enforces ProposalDraft hard gates: snapshot existence, evidenceRefs, tick alignment, plausible bounds, and quota", async () => {
+    const { gateway, snapshot, baseTs } = await setupGateway({ maxPendingDraftsPerInstrument: 2 });
+
+    const validGeometry: ChartOverlayGeometry = {
+      kind: "key_level",
+      price: assertDecimalStr("50200.0"),
+      startTs: baseTs,
+    };
+
+    // 1. Missing snapshotId in DataFoundation
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: "snap-missing",
+        kind: "chart_overlay",
+        title: "Level",
+        rationale: "Test",
+        evidenceRefs: ["bar:1"],
+        payload: validGeometry,
+      }),
+    ).rejects.toThrow(/snapshot/i);
+
+    // 2. Empty evidenceRefs
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Level",
+        rationale: "Test",
+        evidenceRefs: [],
+        payload: validGeometry,
+      }),
+    ).rejects.toThrow(/evidence/i);
+
+    // 3. Unaligned tickSize (BTC-USDT-PERP priceTick is 0.1)
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Bad Tick",
+        rationale: "Unaligned",
+        evidenceRefs: ["snap#1"],
+        payload: {
+          kind: "key_level",
+          price: assertDecimalStr("50200.05"),
+          startTs: baseTs,
+        },
+      }),
+    ).rejects.toThrow(/tick/i);
+
+    // 4. Non-positive or out-of-bounds price ("0" and "999999999")
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Zero",
+        rationale: "Zero price",
+        evidenceRefs: ["snap#1"],
+        payload: {
+          kind: "key_level",
+          price: assertDecimalStr("0"),
+          startTs: baseTs,
+        },
+      }),
+    ).rejects.toThrow(/positive|bounds/i);
+
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Absurd",
+        rationale: "Too high",
+        evidenceRefs: ["snap#1"],
+        payload: {
+          kind: "key_level",
+          price: assertDecimalStr("999999999"),
+          startTs: baseTs,
+        },
+      }),
+    ).rejects.toThrow(/bounds/i);
+
+    // 5. Quota enforcement (maxPendingDraftsPerInstrument = 2)
+    await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      kind: "chart_overlay",
+      title: "Valid 1",
+      rationale: "Swing high",
+      evidenceRefs: ["snap#1"],
+      payload: validGeometry,
+    });
+    await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      kind: "market_brief",
+      title: "Brief 2",
+      rationale: "Momentum",
+      evidenceRefs: ["snap#2"],
+      payload: { summary: "Bullish structure", keyFindings: ["Higher low"] },
+    });
+    await expect(
+      gateway.submitDraft(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        kind: "chart_overlay",
+        title: "Over Quota 3",
+        rationale: "Should fail",
+        evidenceRefs: ["snap#3"],
+        payload: validGeometry,
+      }),
+    ).rejects.toThrow(/quota/i);
+  });
+
+  it("allows ONLY HUMAN to review drafts and promotes approved chart_overlay into DeterministicCore with source and lineage", async () => {
+    const { gateway, core, snapshot, baseTs } = await setupGateway();
+
+    const draft = await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      source: "CO_PILOT",
+      kind: "chart_overlay",
+      title: "Co-pilot Support",
+      rationale: "Confirmed sweep",
+      evidenceRefs: ["snap#0"],
+      payload: {
+        kind: "key_level",
+        price: assertDecimalStr("50100.0"),
+        startTs: baseTs,
+      },
+    });
+
+    await expect(
+      gateway.reviewDraft(AGENT_CTX, draft.draftId, { decision: "APPROVED" }),
+    ).rejects.toThrow(GatewayError);
+
+    await expect(
+      gateway.reviewDraft(SCRIPT_CTX, draft.draftId, { decision: "REJECTED" }),
+    ).rejects.toThrow(GatewayError);
+
+    const reviewed = await gateway.reviewDraft(HUMAN_CTX, draft.draftId, {
+      decision: "APPROVED",
+      reviewNote: "Looks clean",
+    });
+
+    expect(reviewed.draft.status).toBe("APPROVED");
+    expect(reviewed.promotedOverlay).toBeDefined();
+    expect(reviewed.promotedOverlay?.source).toBe("CO_PILOT");
+    expect(reviewed.promotedOverlay?.snapshotId).toBe(snapshot.snapshotId);
+    expect(reviewed.promotedOverlay?.lineage[0]?.parentOverlayId).toBe(draft.draftId);
+    expect(reviewed.promotedOverlay?.lineage[0]?.rootOverlayId).toBe(draft.draftId);
+
+    const coreOverlays = await core.listOverlays("BTC-USDT-PERP");
+    expect(coreOverlays.some((ov) => ov.overlayId === reviewed.promotedOverlay?.overlayId)).toBe(true);
+  });
+
+  it("blocks approving trade_plan drafts in Phase 1", async () => {
+    const { gateway, snapshot } = await setupGateway();
+
+    const tradeDraft = await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      kind: "trade_plan",
+      title: "Long setup",
+      rationale: "Breakout",
+      evidenceRefs: ["snap#1"],
+      payload: { side: "BUY", size: "0.01" },
+    });
+
+    await expect(
+      gateway.reviewDraft(HUMAN_CTX, tradeDraft.draftId, { decision: "APPROVED" }),
+    ).rejects.toThrow(/PHASE1_EXECUTION_DISABLED|disabled/i);
+
+    const stillPending = (await gateway.listDrafts(HUMAN_CTX)).find(
+      (d) => d.draftId === tradeDraft.draftId,
+    );
+    expect(stillPending?.status).toBe("PENDING_REVIEW");
+  });
+
+  it("wires HistoricalScanHandler and rejects when not configured; enforces LatchingStop asymmetry", async () => {
+    const unconfigured = await setupGateway({ withScanner: false });
+    await expect(
+      unconfigured.gateway.runHistoricalScan(SCRIPT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: unconfigured.baseTs,
+        endTs: unconfigured.baseTs + 120_000,
+      }),
+    ).rejects.toThrow(/not configured/i);
+
+    const configured = await setupGateway({ withScanner: true });
+    const scanResult = await configured.gateway.runHistoricalScan(SCRIPT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: configured.baseTs,
+      endTs: configured.baseTs + 120_000,
+    });
+    expect(scanResult).toEqual({ status: "ok", instrumentId: "BTC-USDT-PERP", matches: 2 });
+    expect(configured.scanRequests).toHaveLength(1);
+
+    // SCRIPT cannot latch stop, AGENT can latch stop, ONLY HUMAN can release
+    await expect(
+      configured.gateway.triggerLatchingStop(SCRIPT_CTX, "script stop"),
+    ).rejects.toThrow(GatewayError);
+
+    await configured.gateway.triggerLatchingStop(AGENT_CTX, "volatility spike");
+    expect((await configured.gateway.getSystemState(HUMAN_CTX)).mode).toBe("LATCHED_STOP");
+
+    await expect(configured.gateway.releaseLatchingStop(AGENT_CTX)).rejects.toThrow(GatewayError);
+    expect((await configured.gateway.getSystemState(HUMAN_CTX)).mode).toBe("LATCHED_STOP");
+
+    await configured.gateway.releaseLatchingStop(HUMAN_CTX);
+    expect((await configured.gateway.getSystemState(HUMAN_CTX)).mode).toBe("ANALYSIS_ONLY");
+  });
+});
