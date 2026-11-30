@@ -168,7 +168,7 @@ describe("Liquidations & OrderBookSummary bitemporal storage (Ticket 01)", () =>
       makeOb({
         tsEvent: t0,
         tsAvailable: t0 + 50,
-        bidDepth20Pct: "250000000.5",
+        bidDepth20Pct: assertDecimalStr("250000000.5"),
       }),
     );
 
