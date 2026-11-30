@@ -11,6 +11,7 @@ import {
   OUTPUT_SOURCES,
   TIMEFRAMES,
   assertDecimalStr,
+  liquidationDedupKey,
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
@@ -27,6 +28,9 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type Instrument,
+  type LiquidationRecord,
+  type MicrostructureCoverageNotice,
+  type OrderBookSummaryRecord,
   type OutputSource,
   type PluginSeriesRenderMeta,
   type ProposalDraft,
@@ -137,6 +141,11 @@ export function App({
   const [latestDerivatives, setLatestDerivatives] = useState<
     Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>
   >({});
+  const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
+  const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
+  const [microstructureCoverage, setMicrostructureCoverage] =
+    useState<MicrostructureCoverageNotice | null>(null);
+  const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
@@ -198,6 +207,8 @@ export function App({
         latestDerivMap,
         feedStatusList,
         downloadJobList,
+        microState,
+        pinnedState,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listInstruments(),
@@ -219,6 +230,22 @@ export function App({
         gatewayClient.listDownloadJobs
           ? gatewayClient.listDownloadJobs().catch(() => [])
           : Promise.resolve([] as readonly DownloadJob[]),
+        gatewayClient.getMicrostructureState
+          ? gatewayClient.getMicrostructureState(instrumentId, 50).catch(() => ({
+              instrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [],
+              coverage: null,
+            }))
+          : Promise.resolve({
+              instrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [] as readonly LiquidationRecord[],
+              coverage: null,
+            }),
+        gatewayClient.listPinnedCollectors
+          ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
+          : Promise.resolve({ instrumentIds: [] as readonly string[] }),
       ]);
 
       setVenues(venueList);
@@ -239,6 +266,10 @@ export function App({
       }
       Object.assign(mergedDerivs, latestDerivMap);
       setLatestDerivatives(mergedDerivs);
+      setLatestOrderBook(microState.latestOrderBook);
+      setRecentLiquidations(microState.recentLiquidations);
+      setMicrostructureCoverage(microState.coverage);
+      setPinnedCollectors(pinnedState.instrumentIds);
       setSeriesByPlugin(chartState.seriesByPlugin);
       setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
       setOverlays(mergeOverlays(overlayList, chartState.overlays));
@@ -293,6 +324,67 @@ export function App({
               return prev;
             });
           }
+        } else if (event.type === "market.liquidation") {
+          if (event.record.instrumentId === instrumentId) {
+            setRecentLiquidations((prev) => {
+              const next = [...prev];
+              const key = liquidationDedupKey(event.record);
+              const existingIdx = next.findIndex((item) => liquidationDedupKey(item) === key);
+              if (existingIdx >= 0) {
+                next[existingIdx] = event.record;
+              } else {
+                next.push(event.record);
+              }
+              next.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
+              return next.slice(-50);
+            });
+            setMicrostructureCoverage((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    earliestLiquidationTs:
+                      prev.earliestLiquidationTs !== undefined
+                        ? Math.min(prev.earliestLiquidationTs, event.record.tsEvent)
+                        : event.record.tsEvent,
+                    latestLiquidationTs:
+                      prev.latestLiquidationTs !== undefined
+                        ? Math.max(prev.latestLiquidationTs, event.record.tsEvent)
+                        : event.record.tsEvent,
+                  }
+                : prev,
+            );
+          }
+        } else if (event.type === "market.orderbook_summary") {
+          if (event.record.instrumentId === instrumentId) {
+            setLatestOrderBook((prev) => {
+              if (
+                !prev ||
+                event.record.tsEvent > prev.tsEvent ||
+                (event.record.tsEvent === prev.tsEvent &&
+                  event.record.tsAvailable >= prev.tsAvailable)
+              ) {
+                return event.record;
+              }
+              return prev;
+            });
+            setMicrostructureCoverage((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    earliestOrderBookTs:
+                      prev.earliestOrderBookTs !== undefined
+                        ? Math.min(prev.earliestOrderBookTs, event.record.tsEvent)
+                        : event.record.tsEvent,
+                    latestOrderBookTs:
+                      prev.latestOrderBookTs !== undefined
+                        ? Math.max(prev.latestOrderBookTs, event.record.tsEvent)
+                        : event.record.tsEvent,
+                  }
+                : prev,
+            );
+          }
+        } else if (event.type === "streams.pinned_updated") {
+          setPinnedCollectors(event.instrumentIds);
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -711,6 +803,21 @@ export function App({
     [gatewayClient, runMutation],
   );
 
+  const togglePinnedCollector = useCallback(
+    async (targetInstrumentId: string) => {
+      await runMutation(async () => {
+        if (!gatewayClient.setPinnedCollectors) return;
+        const nextIds = pinnedCollectors.includes(targetInstrumentId)
+          ? pinnedCollectors.filter((id) => id !== targetInstrumentId)
+          : [...pinnedCollectors, targetInstrumentId];
+        const res = await gatewayClient.setPinnedCollectors(nextIds);
+        setPinnedCollectors(res.instrumentIds);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, pinnedCollectors, runMutation],
+  );
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -730,6 +837,10 @@ export function App({
     seriesByPlugin,
     seriesMetaByPlugin,
     latestDerivatives,
+    latestOrderBook,
+    recentLiquidations,
+    microstructureCoverage,
+    pinnedCollectors,
     feedStatuses,
     downloadJobs,
     overlays,
@@ -765,6 +876,7 @@ export function App({
     openDownloadsModal,
     enqueueDownloadJob,
     controlDownloadJob,
+    togglePinnedCollector,
     refreshAll,
   };
 

@@ -17,7 +17,12 @@ import {
   type HistoricalScanInput,
   type ServiceDescriptor,
 } from "@talaria/gateway";
-import { buildDefaultDemoFixtures, buildDemoTick } from "./demo-fixtures.js";
+import {
+  buildDefaultDemoFixtures,
+  buildDemoLiquidation,
+  buildDemoOrderBookSummary,
+  buildDemoTick,
+} from "./demo-fixtures.js";
 
 export interface StreamTarget {
   readonly instrumentId: string;
@@ -174,6 +179,19 @@ export async function startTalariaDaemon(
 
   try {
     if (options.demoFixtures) {
+      if (
+        !options.fixtureFilePath &&
+        !options.fixturePayload &&
+        demoBundle?.payload.orderBookSummaries
+      ) {
+        const sortedSummaries = [...demoBundle.payload.orderBookSummaries].sort(
+          (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
+        );
+        for (const summary of sortedSummaries) {
+          await dataFoundation.ingestOrderBookSummary(summary, { throttleStream: true });
+        }
+      }
+
       await dataFoundation.backfill({
         instrumentId: "OKX:BTC-USDT-PERP",
         timeframe: "1m",
@@ -182,6 +200,11 @@ export async function startTalariaDaemon(
       await dataFoundation.backfill({
         instrumentId: "OKX:BTC-USDT-PERP",
         timeframe: "15m",
+      });
+      await dataFoundation.backfill({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        includeDerivatives: true,
       });
       await dataFoundation.backfill({
         instrumentId: "OKX:ETH-USDT-PERP",
@@ -219,12 +242,31 @@ export async function startTalariaDaemon(
         demoTimer = setInterval(() => {
           const okxTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "OKX:BTC-USDT-PERP");
           const legacyTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "BTC-USDT-PERP");
+          const obSummary = buildDemoOrderBookSummary(
+            step,
+            demoBundle.lastBtcBarTs,
+            okxTick.bar.close,
+            "OKX:BTC-USDT-PERP",
+          );
+          const maybeLiq =
+            step % 3 === 0
+              ? buildDemoLiquidation(
+                  step,
+                  demoBundle.lastBtcBarTs,
+                  okxTick.bar.close,
+                  "OKX:BTC-USDT-PERP",
+                )
+              : null;
           step += 1;
           if (okxTick.isBarClosed) {
             lastAnchor = okxTick.bar.close;
           }
           fixtureFeed?.pushTick(okxTick);
           fixtureFeed?.pushTick(legacyTick);
+          fixtureFeed?.pushOrderBookSummary(obSummary);
+          if (maybeLiq) {
+            fixtureFeed?.pushLiquidation(maybeLiq);
+          }
         }, tickIntervalMs);
         demoTimer.unref();
       }

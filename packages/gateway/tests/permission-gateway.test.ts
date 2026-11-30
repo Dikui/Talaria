@@ -424,4 +424,94 @@ describe("PermissionGateway", () => {
       }),
     ).rejects.toThrow(/empty snapshot/i);
   });
+
+  it("exposes microstructure state and enforces HUMAN-only pinned-collector mutations with AuditRecords", async () => {
+    const { gateway, dataFoundation, baseTs } = await setupGateway();
+
+    await dataFoundation.ingestOrderBookSummary({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_100,
+      bestBid: assertDecimalStr("50000.0"),
+      bestAsk: assertDecimalStr("50002.0"),
+      spreadBps: assertDecimalStr("0.40"),
+      bidDepth05Pct: assertDecimalStr("1200000"),
+      askDepth05Pct: assertDecimalStr("900000"),
+      obi05Pct: assertDecimalStr("0.1429"),
+      bidDepth20Pct: assertDecimalStr("4500000"),
+      askDepth20Pct: assertDecimalStr("4100000"),
+      obi20Pct: assertDecimalStr("0.0465"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49850.0"),
+      bidWallNotional: assertDecimalStr("620000"),
+      askWallPrice: assertDecimalStr("50250.0"),
+      askWallNotional: assertDecimalStr("580000"),
+    });
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 61_000,
+      tsAvailable: baseTs + 61_200,
+      side: "long",
+      price: assertDecimalStr("49950.0"),
+      qty: assertDecimalStr("4.000"),
+      notional: assertDecimalStr("199800"),
+      source: "ws",
+      eventId: "liq-gw-1",
+    });
+
+    const micro = await gateway.getMicrostructureState(AGENT_CTX, "OKX:BTC-USDT-PERP", 10);
+    expect(micro.instrumentId).toBe("OKX:BTC-USDT-PERP");
+    expect(micro.latestOrderBook?.spreadBps).toBe("0.40");
+    expect(micro.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-gw-1"]);
+    expect(micro.coverage?.venue).toBe("okx");
+    expect(micro.coverage?.earliestLiquidationTs).toBe(baseTs + 61_000);
+
+    expect(await gateway.listPinnedCollectors(AGENT_CTX)).toEqual({ instrumentIds: [] });
+
+    await expect(
+      gateway.setPinnedCollectors(AGENT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    ).rejects.toThrow(GatewayError);
+    await expect(
+      gateway.setPinnedCollectors(SCRIPT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    ).rejects.toThrow(GatewayError);
+
+    const saved = await gateway.setPinnedCollectors(HUMAN_CTX, {
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+    expect(saved).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+    expect(await gateway.listPinnedCollectors(SCRIPT_CTX)).toEqual({
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+
+    await expect(
+      gateway.setPinnedCollectors(HUMAN_CTX, {
+        instrumentIds: ["OKX:BTC-USDT-SPOT"],
+      }),
+    ).rejects.toThrow(GatewayError);
+
+    const tooMany = Array.from({ length: 11 }, (_, i) => `INST-${i}`);
+    await expect(
+      gateway.setPinnedCollectors(HUMAN_CTX, { instrumentIds: tooMany }),
+    ).rejects.toThrow(GatewayError);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 20 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "catalog.write" &&
+          a.resource === "streams:pinned" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "catalog.write" &&
+          a.resource === "streams:pinned" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+  });
 });

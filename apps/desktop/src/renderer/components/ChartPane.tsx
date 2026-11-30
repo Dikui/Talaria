@@ -35,6 +35,19 @@ function formatCompactValue(raw: string | undefined): string {
   return num.toFixed(2);
 }
 
+const MAX_PINNED_COLLECTORS = 10;
+
+function formatSignedDecimal(raw: string | undefined, decimals = 4): string {
+  if (!raw) return "—";
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  return `${num >= 0 ? "+" : ""}${num.toFixed(decimals)}`;
+}
+
+function formatUtcMinuteLabel(ts: number): string {
+  return `${new Date(ts).toISOString().slice(5, 16).replace("T", " ")}Z`;
+}
+
 export function ChartPane() {
   const {
     instrumentId,
@@ -47,6 +60,11 @@ export function ChartPane() {
     seriesByPlugin,
     seriesMetaByPlugin,
     latestDerivatives,
+    latestOrderBook,
+    recentLiquidations,
+    microstructureCoverage,
+    pinnedCollectors,
+    togglePinnedCollector,
     feedStatuses,
     wsStatus,
     filteredOverlays,
@@ -137,6 +155,45 @@ export function ChartPane() {
   const topLsRec =
     latestDerivatives.top_long_short_position_ratio ?? latestDerivatives.global_long_short_ratio;
 
+  const isPinned = pinnedCollectors.includes(instrumentId);
+  let longLiqTotal = 0;
+  let shortLiqTotal = 0;
+  for (const liq of recentLiquidations) {
+    const notional = Number(liq.notional);
+    if (!Number.isFinite(notional)) continue;
+    if (liq.side === "long") longLiqTotal += notional;
+    else shortLiqTotal += notional;
+  }
+  const recentLiqText =
+    recentLiquidations.length === 0
+      ? t.microNone
+      : t.microLiqLongShort(
+          `$${formatCompactValue(String(longLiqTotal))}`,
+          `$${formatCompactValue(String(shortLiqTotal))}`,
+          recentLiquidations.length,
+        );
+
+  const earliestMicroCandidates = [
+    microstructureCoverage?.earliestLiquidationTs,
+    microstructureCoverage?.earliestOrderBookTs,
+  ].filter((v): v is number => typeof v === "number");
+  const earliestMicroTs =
+    earliestMicroCandidates.length > 0 ? Math.min(...earliestMicroCandidates) : undefined;
+  const hasMicroHistory = earliestMicroTs !== undefined;
+  const earliestMicroLabel = hasMicroHistory ? formatUtcMinuteLabel(earliestMicroTs) : "";
+  const coverageBadgeText = hasMicroHistory
+    ? t.coverageCollectedBadge(earliestMicroLabel)
+    : t.coverageEmptyBadge;
+  const coverageTooltip = hasMicroHistory
+    ? t.coverageCollectedTooltip(
+        new Date(earliestMicroTs).toISOString(),
+        microstructureCoverage?.liquidationNote ?? "",
+        microstructureCoverage?.orderBookNote ?? "",
+      )
+    : microstructureCoverage
+      ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}`
+      : t.coverageEmptyTooltip;
+
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
       <div className="chart-subbar">
@@ -197,6 +254,47 @@ export function ChartPane() {
           <span className="deriv-metric">
             <span className="deriv-label">{t.derivTopLs}</span>
             <span className="deriv-value">{topLsRec?.value ?? "—"}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microSpread}</span>
+            <span className="deriv-value">
+              {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microObi05}</span>
+            <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microWalls}</span>
+            <span className="deriv-value">
+              {latestOrderBook
+                ? `${t.microBidWallShort} ${latestOrderBook.bidWallPrice} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${latestOrderBook.askWallPrice} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
+                : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microRecentLiqs}</span>
+            <span className="deriv-value">{recentLiqText}</span>
+          </span>
+          <span className="deriv-actions">
+            <button
+              type="button"
+              className={`pin-collector-btn ${isPinned ? "is-pinned" : ""}`}
+              data-testid="pin-collector-btn"
+              title={t.pinCollectorTitle}
+              aria-pressed={isPinned}
+              onClick={() => void togglePinnedCollector(instrumentId)}
+            >
+              {t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}
+            </button>
+            <span
+              className={`micro-coverage-badge ${hasMicroHistory ? "has-history" : "is-empty"}`}
+              data-testid="microstructure-coverage-badge"
+              title={coverageTooltip}
+            >
+              {coverageBadgeText}
+            </span>
           </span>
         </div>
       )}

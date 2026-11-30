@@ -644,9 +644,32 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/microstructure/latest") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
+        const state = await this.gateway.getMicrostructureState(ctx, instrumentId, limit);
+        sendJson(res, 200, state);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/feed/status") {
         const statuses = await this.gateway.getFeedStatuses(ctx);
         sendJson(res, 200, statuses);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/streams/pinned") {
+        const pinned = await this.gateway.listPinnedCollectors(ctx);
+        sendJson(res, 200, pinned);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/streams/pinned") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["setPinnedCollectors"]
+        >[1];
+        const result = await this.gateway.setPinnedCollectors(ctx, body);
+        sendJson(res, 200, result);
         return;
       }
 

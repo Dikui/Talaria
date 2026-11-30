@@ -15,6 +15,9 @@ import type {
   EvidenceSnapshot,
   FeedStreamStatus,
   Instrument,
+  LiquidationRecord,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
   PluginSeriesRenderMeta,
@@ -108,6 +111,17 @@ export interface ReviewDraftResponse {
   readonly promotedOverlay?: ChartOverlay;
 }
 
+export interface MicrostructureStateResponse {
+  readonly instrumentId: string;
+  readonly latestOrderBook: OrderBookSummaryRecord | null;
+  readonly recentLiquidations: readonly LiquidationRecord[];
+  readonly coverage: MicrostructureCoverageNotice | null;
+}
+
+export interface PinnedCollectorsResponse {
+  readonly instrumentIds: readonly string[];
+}
+
 export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
 
 export interface TalariaGatewayClient {
@@ -175,6 +189,12 @@ export interface TalariaGatewayClient {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob>;
+  getMicrostructureState?(
+    instrumentId: string,
+    limit?: number,
+  ): Promise<MicrostructureStateResponse>;
+  listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
+  setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -479,6 +499,28 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/downloads/${encodeURIComponent(jobId)}/control`, {
       method: "POST",
       body: JSON.stringify({ action }),
+    });
+  }
+
+  getMicrostructureState(
+    instrumentId: string,
+    limit = 50,
+  ): Promise<MicrostructureStateResponse> {
+    const params = new URLSearchParams({
+      instrumentId,
+      limit: String(limit),
+    });
+    return this.requestJson(`/api/microstructure/latest?${params.toString()}`);
+  }
+
+  listPinnedCollectors(): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned");
+  }
+
+  setPinnedCollectors(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned", {
+      method: "POST",
+      body: JSON.stringify({ instrumentIds }),
     });
   }
 

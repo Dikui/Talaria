@@ -34,6 +34,9 @@ import {
   type FeedStreamStatus,
   type GatewayAction,
   type Instrument,
+  type LiquidationRecord,
+  type MicrostructureCoverageNotice,
+  type OrderBookSummaryRecord,
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
@@ -124,6 +127,10 @@ const FocusStreamsInputSchema = z.object({
       timeframe: TimeframeSchema,
     }),
   ),
+});
+
+const PinnedCollectorsInputSchema = z.object({
+  instrumentIds: z.array(z.string().min(1)),
 });
 
 const DownloadControlSchema = z.object({
@@ -296,8 +303,14 @@ export class PermissionGateway {
     resource: string,
     snapshotId: string | null = null,
     skipAuditOnAllow = false,
+    requireHuman = false,
   ): void {
     const mode: SystemTradingMode = this.core.executionSeam.mode;
+    if (requireHuman && ctx.principal !== "HUMAN") {
+      const reason = `Human-only operation: principal ${ctx.principal} cannot perform '${action}' on ${resource} (mode=${mode})`;
+      this.recordAudit(ctx, action, resource, "DENY", reason, snapshotId);
+      throw new GatewayError("FORBIDDEN", 403, reason);
+    }
     const verdict = authorizeAction(ctx.principal, action, resource, mode);
     if (verdict.decision === "DENY") {
       this.recordAudit(ctx, action, resource, "DENY", verdict.reason, snapshotId);
@@ -1232,6 +1245,65 @@ export class PermissionGateway {
     return { instrumentId, latest };
   }
 
+  async getMicrostructureState(
+    ctx: GatewayCallerContext,
+    instrumentId: string,
+    limit = 50,
+  ): Promise<{
+    readonly instrumentId: string;
+    readonly latestOrderBook: OrderBookSummaryRecord | null;
+    readonly recentLiquidations: readonly LiquidationRecord[];
+    readonly coverage: MicrostructureCoverageNotice | null;
+  }> {
+    const resource = `microstructure:latest:${instrumentId}`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
+
+    if (!this.dataFoundation.instruments.get(instrumentId)) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${instrumentId}`,
+      );
+    }
+    if (!Number.isInteger(limit) || limit <= 0) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "limit must be a positive integer",
+      );
+    }
+
+    const latestOrderBook = this.dataFoundation.getLatestOrderBookSummary
+      ? this.dataFoundation.getLatestOrderBookSummary(instrumentId)
+      : null;
+    const recentLiquidations = this.dataFoundation.getRecentLiquidations
+      ? this.dataFoundation.getRecentLiquidations(instrumentId, limit)
+      : [];
+    const coverage = this.dataFoundation.getMicrostructureCoverage
+      ? this.dataFoundation.getMicrostructureCoverage(instrumentId)
+      : null;
+
+    this.recordAudit(
+      ctx,
+      "snapshot.read",
+      resource,
+      "ALLOW",
+      `Read microstructure state for ${instrumentId} (liquidations=${recentLiquidations.length})`,
+    );
+    return {
+      instrumentId,
+      latestOrderBook,
+      recentLiquidations,
+      coverage,
+    };
+  }
+
   async getFeedStatuses(
     ctx: GatewayCallerContext,
   ): Promise<{ readonly statuses: readonly FeedStreamStatus[] }> {
@@ -1240,6 +1312,52 @@ export class PermissionGateway {
       ? this.dataFoundation.getFeedStatuses()
       : [];
     return { statuses };
+  }
+
+  async listPinnedCollectors(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    this.authorizeOrThrow(ctx, "core.read", "streams:pinned");
+    const instrumentIds = this.core.listPinnedCollectors
+      ? await this.core.listPinnedCollectors()
+      : [];
+    return { instrumentIds };
+  }
+
+  async setPinnedCollectors(
+    ctx: GatewayCallerContext,
+    input: { readonly instrumentIds: readonly string[] },
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    const resource = "streams:pinned";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true, true);
+    const parsed = PinnedCollectorsInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.core.setPinnedCollectors) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "PINNED_COLLECTORS_UNAVAILABLE",
+        503,
+        "DeterministicCore does not support pinned collectors",
+      );
+    }
+    try {
+      const saved = await this.core.setPinnedCollectors(parsed.data.instrumentIds);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Pinned collectors updated: ${saved.join(", ") || "none"}`,
+      );
+      return { instrumentIds: saved };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+    }
   }
 
   async setFocusedStreams(

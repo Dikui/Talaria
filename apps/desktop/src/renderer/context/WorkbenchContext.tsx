@@ -16,6 +16,9 @@ import type {
   EvidenceSnapshot,
   FeedStreamStatus,
   Instrument,
+  LiquidationRecord,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
   OutputSource,
   PluginSeriesRenderMeta,
   ProposalDraft,
@@ -67,6 +70,10 @@ export interface WorkbenchContextValue {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly latestOrderBook: OrderBookSummaryRecord | null;
+  readonly recentLiquidations: readonly LiquidationRecord[];
+  readonly microstructureCoverage: MicrostructureCoverageNotice | null;
+  readonly pinnedCollectors: readonly string[];
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
   readonly overlays: readonly ChartOverlay[];
@@ -117,6 +124,7 @@ export interface WorkbenchContextValue {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<void>;
+  togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
 }
 
