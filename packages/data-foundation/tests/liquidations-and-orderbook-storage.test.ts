@@ -267,18 +267,41 @@ describe("Liquidations & OrderBookSummary bitemporal storage (Ticket 01)", () =>
     expect(foundation.getHotStats().hotOrderBookSummaryCount).toBe(2);
 
     await foundation.ingestLiquidation(
-      makeLiq({ tsEvent: min0 + 5_000, tsAvailable: min0 + 5_100, eventId: "l-1" }),
+      makeLiq({ tsEvent: min0 + 5_000, tsAvailable: min0 + 5_100, eventId: "l-1", revision: 1 }),
+    );
+    await foundation.ingestLiquidation(
+      makeLiq({
+        tsEvent: min0 + 5_000,
+        tsAvailable: min0 + 5_500,
+        eventId: "l-1",
+        source: "rest",
+        revision: 2,
+      }),
     );
     await foundation.ingestLiquidation(
       makeLiq({ tsEvent: min0 + 15_000, tsAvailable: min0 + 15_100, eventId: "l-2" }),
     );
-    expect(receivedLiq).toHaveLength(2);
+    expect(receivedLiq).toHaveLength(3);
     expect(foundation.getRecentLiquidations(OKX_BTC_PERP.instrumentId, 1)).toHaveLength(1);
     expect(foundation.getRecentLiquidations(OKX_BTC_PERP.instrumentId, 1)[0]?.eventId).toBe("l-2");
 
     unsubOb();
     unsubLiq();
     await foundation.close();
+
+    // Reopen from disk and verify hot-store fallback deduplicates eventId revisions
+    const reopened = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => min1 + 6_000,
+      initialInstruments: [OKX_BTC_PERP],
+    });
+    const recentAfterRestart = reopened.getRecentLiquidations(OKX_BTC_PERP.instrumentId, 10);
+    expect(recentAfterRestart.map((r) => [r.eventId, r.source, r.revision])).toEqual([
+      ["l-1", "rest", 2],
+      ["l-2", "ws", 1],
+    ]);
+    await reopened.close();
   });
 
   it("enforces PIT cutoff, dedup, ASOF JOIN for orderbook summaries, and zero ASOF carry-forward for liquidations identically across hot and cold", async () => {

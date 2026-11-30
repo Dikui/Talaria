@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertDecimalStr, type DecimalStr } from "./decimal.js";
+import { assertDecimalStr, normalizeDecimalStr, type DecimalStr } from "./decimal.js";
 
 /**
  * Zod schema validating and branding finite base-10 decimal strings.
@@ -154,6 +154,22 @@ export const LiquidationRecordSchema = z.object({
 });
 
 export type LiquidationRecord = z.infer<typeof LiquidationRecordSchema>;
+
+/**
+ * Canonical deduplication key for LiquidationRecord revisions (prefers `eventId`,
+ * otherwise normalizes `price` and `qty` so trailing zeros match across hot/cold stores).
+ */
+export function liquidationDedupKey(
+  record: Pick<
+    LiquidationRecord,
+    "instrumentId" | "tsEvent" | "side" | "price" | "qty" | "eventId"
+  >,
+): string {
+  if (record.eventId !== undefined) {
+    return record.eventId;
+  }
+  return `${record.instrumentId}|${record.tsEvent}|${record.side}|${normalizeDecimalStr(record.price)}|${normalizeDecimalStr(record.qty)}`;
+}
 
 export const OrderBookSummaryRecordSchema = z.object({
   instrumentId: z.string().min(1),

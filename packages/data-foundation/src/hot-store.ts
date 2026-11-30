@@ -470,10 +470,23 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
+        WITH dedup AS (
+          SELECT row_id, instrument_id, ts_event, ts_available, side,
+                 price, qty, notional, source, event_id, revision,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(
+                     event_id,
+                     instrument_id || '|' || CAST(ts_event AS TEXT) || '|' || side || '|' || price || '|' || qty
+                   )
+                   ORDER BY ts_available DESC, revision DESC, row_id DESC
+                 ) AS rn
+          FROM hot_liquidations
+          WHERE instrument_id = ?
+        )
         SELECT row_id, instrument_id, ts_event, ts_available, side,
                price, qty, notional, source, event_id, revision
-        FROM hot_liquidations
-        WHERE instrument_id = ?
+        FROM dedup
+        WHERE rn = 1
         ORDER BY ts_event DESC, row_id DESC
         LIMIT ?
       `,

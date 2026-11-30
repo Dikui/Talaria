@@ -8,6 +8,7 @@ import {
   OrderBookSummaryRecordSchema,
   PitQueryOptionsSchema,
   SnapshotReasonSchema,
+  liquidationDedupKey,
   type BarRecord,
   type ContractType,
   type CreateDownloadJobInput,
@@ -31,6 +32,7 @@ import {
 } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  BINANCE_VENUE,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   OKX_EXCHANGE_MARKETS,
@@ -41,14 +43,7 @@ import { ColdStore } from "./cold-store.js";
 import { timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
-import {
-  HotStore,
-  type HotBarRow,
-  type HotDerivativeRow,
-  type HotLiquidationRow,
-  type HotOrderBookSummaryRow,
-  type HotStoreStats,
-} from "./hot-store.js";
+import { HotStore, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
 import { MultiVenueMarketFeed } from "./multi-venue-feed.js";
@@ -403,13 +398,22 @@ export class TalariaDataFoundation implements DataFoundation {
     const earliestOrderBookTs = minDefined(cold.earliestOrderBookTs, hot.earliestOrderBookTs);
     const latestOrderBookTs = maxDefined(cold.latestOrderBookTs, hot.latestOrderBookTs);
 
-    const isOkx = instrument.venue === OKX_VENUE;
-    const liquidationNote = isOkx
-      ? "OKX WS liquidation-orders + recent REST backfill; archived from local collection start."
-      : "Binance WS forceOrder (exchange-throttled 1 msg/sec/symbol, no official historical backfill); archived from local collection start.";
-    const orderBookNote = isOkx
-      ? "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start."
-      : "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
+    let liquidationNote: string;
+    let orderBookNote: string;
+    if (instrument.venue === OKX_VENUE) {
+      liquidationNote =
+        "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.";
+      orderBookNote =
+        "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
+    } else if (instrument.venue === BINANCE_VENUE) {
+      liquidationNote =
+        "Binance WS forceOrder (exchange-throttled 1 msg/sec/symbol, no official historical backfill); archived from local collection start.";
+      orderBookNote =
+        "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
+    } else {
+      liquidationNote = `${instrument.venue} liquidations; archived from local collection start.`;
+      orderBookNote = `${instrument.venue} L2 orderbook summary; persisted at 1m UTC buckets from local collection start.`;
+    }
 
     return MicrostructureCoverageNoticeSchema.parse({
       instrumentId: instrument.instrumentId,
@@ -594,11 +598,9 @@ export class TalariaDataFoundation implements DataFoundation {
   }
 
   private recordRecentLiquidation(record: LiquidationRecord): void {
-    const keyFor = (r: LiquidationRecord) =>
-      r.eventId ?? `${r.instrumentId}|${r.tsEvent}|${r.side}|${r.price}|${r.qty}`;
     const list = this.recentLiquidationsByInstrument.get(record.instrumentId) ?? [];
-    const targetKey = keyFor(record);
-    const existingIdx = list.findIndex((item) => keyFor(item) === targetKey);
+    const targetKey = liquidationDedupKey(record);
+    const existingIdx = list.findIndex((item) => liquidationDedupKey(item) === targetKey);
     if (existingIdx >= 0) {
       const prev = list[existingIdx]!;
       if (
@@ -756,66 +758,18 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
     }
-    if (!this.feed.streamDerivatives) {
+    const streamFn = this.feed.streamDerivatives;
+    if (!streamFn) {
       return;
     }
-
-    const streamKey = `deriv:${instrumentId}`;
-    let reconnectAttempt = 0;
-
-    while (!this.closed && !signal?.aborted) {
-      this.updateFeedStatus(streamKey, {
-        instrumentId,
-        kind: "derivatives",
-        mode: this.feedMode,
-        reconnectAttempt,
-        gapCount: 0,
-      });
-
-      try {
-        for await (const record of this.feed.streamDerivatives(instrument, kinds, signal)) {
-          if (this.closed || signal?.aborted) {
-            return;
-          }
-          reconnectAttempt = 0;
-          await this.ingestDerivative(record, { throttleStream: true });
-          this.updateFeedStatus(streamKey, {
-            instrumentId,
-            kind: "derivatives",
-            mode: this.feedMode,
-            lastEventTs: record.tsEvent,
-            lastAvailableTs: record.tsAvailable,
-            reconnectAttempt: 0,
-            gapCount: 0,
-          });
-          yield record;
-        }
-        // Clean completion (e.g., FixtureMarketFeed.complete() or test stream end)
-        if (this.feed instanceof FixtureMarketFeed || signal?.aborted || this.closed) {
-          return;
-        }
-        return;
-      } catch (error) {
-        if (this.closed || signal?.aborted) {
-          return;
-        }
-        reconnectAttempt += 1;
-        const message = error instanceof Error ? error.message : String(error);
-        this.updateFeedStatus(streamKey, {
-          instrumentId,
-          kind: "derivatives",
-          mode: "RECONNECTING",
-          reconnectAttempt,
-          gapCount: 0,
-          message,
-        });
-        const backoff = Math.min(
-          this.maxBackoffMs,
-          this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
-        );
-        await sleepWithAbort(backoff, signal);
-      }
-    }
+    yield* this.runSupervisedStream(
+      `deriv:${instrumentId}`,
+      instrument,
+      "derivatives",
+      (sig) => streamFn.call(this.feed, instrument, kinds, sig),
+      (record) => this.ingestDerivative(record, { throttleStream: true }),
+      signal,
+    );
   }
 
   private async *runSupervisedStream<T extends { readonly tsEvent: number; readonly tsAvailable: number }>(
@@ -1164,155 +1118,102 @@ export class TalariaDataFoundation implements DataFoundation {
 
     const createdTs = this.now();
     const createdPartitions: ColdPartitionEntry[] = [];
-    const flushedBarRowIds: number[] = [];
-    const flushedDerivRowIds: number[] = [];
-    const flushedLiqRowIds: number[] = [];
-    const flushedObRowIds: number[] = [];
-
     interface FlushBucket<TRow, TSubKey> {
       readonly instrumentId: string;
       readonly subKey: TSubKey;
       readonly monthKey: string;
       readonly rows: TRow[];
     }
+    const flushBucketedRows = async <TRow extends { readonly rowId: number }, TSubKey>(
+      rows: readonly TRow[],
+      getMeta: (row: TRow) => {
+        readonly instrumentId: string;
+        readonly subKey: TSubKey;
+        readonly monthKey: string;
+      },
+      exportFn: (
+        instrument: Instrument,
+        subKey: TSubKey,
+        monthKey: string,
+        bucketRows: readonly TRow[],
+      ) => Promise<ColdPartitionEntry>,
+    ): Promise<number[]> => {
+      const buckets = new Map<string, FlushBucket<TRow, TSubKey>>();
+      for (const row of rows) {
+        const meta = getMeta(row);
+        const groupKey = `${meta.instrumentId}|${String(meta.subKey)}|${meta.monthKey}`;
+        let bucket = buckets.get(groupKey);
+        if (!bucket) {
+          bucket = {
+            instrumentId: meta.instrumentId,
+            subKey: meta.subKey,
+            monthKey: meta.monthKey,
+            rows: [],
+          };
+          buckets.set(groupKey, bucket);
+        }
+        bucket.rows.push(row);
+      }
 
-    const barBuckets = new Map<string, FlushBucket<HotBarRow, Timeframe>>();
-    for (const row of hotBars) {
-      const monthKey = utcMonthKey(row.bar.tsEvent);
-      const groupKey = `${row.bar.instrumentId}|${row.bar.timeframe}|${monthKey}`;
-      let bucket = barBuckets.get(groupKey);
-      if (!bucket) {
-        bucket = {
-          instrumentId: row.bar.instrumentId,
-          subKey: row.bar.timeframe,
-          monthKey,
-          rows: [],
-        };
-        barBuckets.set(groupKey, bucket);
+      const rowIds: number[] = [];
+      for (const bucket of buckets.values()) {
+        const instrument = this.instruments.get(bucket.instrumentId);
+        if (!instrument) {
+          throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
+        }
+        const partition = await exportFn(
+          instrument,
+          bucket.subKey,
+          bucket.monthKey,
+          bucket.rows,
+        );
+        createdPartitions.push(partition);
+        for (const r of bucket.rows) {
+          rowIds.push(r.rowId);
+        }
       }
-      bucket.rows.push(row);
-    }
+      return rowIds;
+    };
 
-    for (const bucket of barBuckets.values()) {
-      const instrument = this.instruments.get(bucket.instrumentId);
-      if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
-      }
-      const partition = await this.coldStore.exportBarsPartition(
-        instrument,
-        bucket.subKey,
-        bucket.monthKey,
-        bucket.rows,
-        createdTs,
-      );
-      createdPartitions.push(partition);
-      for (const r of bucket.rows) {
-        flushedBarRowIds.push(r.rowId);
-      }
-    }
-
-    const derivBuckets = new Map<string, FlushBucket<HotDerivativeRow, DerivativeKind>>();
-    for (const row of hotDerivs) {
-      const monthKey = utcMonthKey(row.record.tsEvent);
-      const groupKey = `${row.record.instrumentId}|${row.record.kind}|${monthKey}`;
-      let bucket = derivBuckets.get(groupKey);
-      if (!bucket) {
-        bucket = {
-          instrumentId: row.record.instrumentId,
-          subKey: row.record.kind,
-          monthKey,
-          rows: [],
-        };
-        derivBuckets.set(groupKey, bucket);
-      }
-      bucket.rows.push(row);
-    }
-
-    for (const bucket of derivBuckets.values()) {
-      const instrument = this.instruments.get(bucket.instrumentId);
-      if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
-      }
-      const partition = await this.coldStore.exportDerivativesPartition(
-        instrument,
-        bucket.subKey,
-        bucket.monthKey,
-        bucket.rows,
-        createdTs,
-      );
-      createdPartitions.push(partition);
-      for (const r of bucket.rows) {
-        flushedDerivRowIds.push(r.rowId);
-      }
-    }
-
-    const liqBuckets = new Map<string, FlushBucket<HotLiquidationRow, "raw">>();
-    for (const row of hotLiqs) {
-      const monthKey = utcMonthKey(row.record.tsEvent);
-      const groupKey = `${row.record.instrumentId}|${monthKey}`;
-      let bucket = liqBuckets.get(groupKey);
-      if (!bucket) {
-        bucket = {
-          instrumentId: row.record.instrumentId,
-          subKey: "raw",
-          monthKey,
-          rows: [],
-        };
-        liqBuckets.set(groupKey, bucket);
-      }
-      bucket.rows.push(row);
-    }
-
-    for (const bucket of liqBuckets.values()) {
-      const instrument = this.instruments.get(bucket.instrumentId);
-      if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
-      }
-      const partition = await this.coldStore.exportLiquidationsPartition(
-        instrument,
-        bucket.monthKey,
-        bucket.rows,
-        createdTs,
-      );
-      createdPartitions.push(partition);
-      for (const r of bucket.rows) {
-        flushedLiqRowIds.push(r.rowId);
-      }
-    }
-
-    const obBuckets = new Map<string, FlushBucket<HotOrderBookSummaryRow, "1m">>();
-    for (const row of hotObs) {
-      const monthKey = utcMonthKey(row.record.tsEvent);
-      const groupKey = `${row.record.instrumentId}|${monthKey}`;
-      let bucket = obBuckets.get(groupKey);
-      if (!bucket) {
-        bucket = {
-          instrumentId: row.record.instrumentId,
-          subKey: "1m",
-          monthKey,
-          rows: [],
-        };
-        obBuckets.set(groupKey, bucket);
-      }
-      bucket.rows.push(row);
-    }
-
-    for (const bucket of obBuckets.values()) {
-      const instrument = this.instruments.get(bucket.instrumentId);
-      if (!instrument) {
-        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
-      }
-      const partition = await this.coldStore.exportOrderBookSummariesPartition(
-        instrument,
-        bucket.monthKey,
-        bucket.rows,
-        createdTs,
-      );
-      createdPartitions.push(partition);
-      for (const r of bucket.rows) {
-        flushedObRowIds.push(r.rowId);
-      }
-    }
+    const flushedBarRowIds = await flushBucketedRows(
+      hotBars,
+      (row) => ({
+        instrumentId: row.bar.instrumentId,
+        subKey: row.bar.timeframe,
+        monthKey: utcMonthKey(row.bar.tsEvent),
+      }),
+      (inst, tf, mk, rows) => this.coldStore.exportBarsPartition(inst, tf, mk, rows, createdTs),
+    );
+    const flushedDerivRowIds = await flushBucketedRows(
+      hotDerivs,
+      (row) => ({
+        instrumentId: row.record.instrumentId,
+        subKey: row.record.kind,
+        monthKey: utcMonthKey(row.record.tsEvent),
+      }),
+      (inst, kind, mk, rows) =>
+        this.coldStore.exportDerivativesPartition(inst, kind, mk, rows, createdTs),
+    );
+    const flushedLiqRowIds = await flushBucketedRows(
+      hotLiqs,
+      (row) => ({
+        instrumentId: row.record.instrumentId,
+        subKey: "raw" as const,
+        monthKey: utcMonthKey(row.record.tsEvent),
+      }),
+      (inst, _subKey, mk, rows) =>
+        this.coldStore.exportLiquidationsPartition(inst, mk, rows, createdTs),
+    );
+    const flushedObRowIds = await flushBucketedRows(
+      hotObs,
+      (row) => ({
+        instrumentId: row.record.instrumentId,
+        subKey: "1m" as const,
+        monthKey: utcMonthKey(row.record.tsEvent),
+      }),
+      (inst, _subKey, mk, rows) =>
+        this.coldStore.exportOrderBookSummariesPartition(inst, mk, rows, createdTs),
+    );
 
     this.hotStore.commitFlushWithManifest(
       this.manifestStore.dbPath,

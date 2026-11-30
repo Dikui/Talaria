@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 import {
   assertDecimalStr,
+  liquidationDedupKey,
   normalizeDecimalStr,
   type BarRecord,
   type DecimalStr,
@@ -125,9 +126,7 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
   const liquidations: readonly LiquidationRecord[] = latestVisibleByKey(
     view.liquidations ?? [],
     view.cutoffTs,
-    (item) =>
-      item.eventId ??
-      `${item.instrumentId}|${item.tsEvent}|${item.side}|${item.price}|${item.qty}`,
+    (item) => liquidationDedupKey(item),
     () => true,
   );
   const orderBookSummaries: readonly OrderBookSummaryRecord[] = latestVisibleByKey(

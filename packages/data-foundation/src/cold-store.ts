@@ -1008,7 +1008,7 @@ export class ColdStore {
         SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
       ),
       bar_closes AS (
-        SELECT ts_event + ${tfMs} AS bar_close_ts FROM pit_bars
+        SELECT ts_event + ${tfMs} - 1 AS bar_close_ts FROM pit_bars
       ),
       aligned AS (
         SELECT
