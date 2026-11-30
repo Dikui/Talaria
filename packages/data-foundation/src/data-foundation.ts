@@ -3,6 +3,9 @@ import {
   BarRecordSchema,
   DERIVATIVE_KINDS,
   DerivativeRecordSchema,
+  LiquidationRecordSchema,
+  MicrostructureCoverageNoticeSchema,
+  OrderBookSummaryRecordSchema,
   PitQueryOptionsSchema,
   SnapshotReasonSchema,
   type BarRecord,
@@ -16,7 +19,10 @@ import {
   type FeedConnectionMode,
   type FeedStreamStatus,
   type Instrument,
+  type LiquidationRecord,
   type MarketTickEvent,
+  type MicrostructureCoverageNotice,
+  type OrderBookSummaryRecord,
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
@@ -35,7 +41,14 @@ import { ColdStore } from "./cold-store.js";
 import { timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
-import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
+import {
+  HotStore,
+  type HotBarRow,
+  type HotDerivativeRow,
+  type HotLiquidationRow,
+  type HotOrderBookSummaryRow,
+  type HotStoreStats,
+} from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
 import { MultiVenueMarketFeed } from "./multi-venue-feed.js";
@@ -57,6 +70,8 @@ export interface TalariaDataFoundationOptions {
 export interface FlushResult {
   readonly flushedBars: number;
   readonly flushedDerivatives: number;
+  readonly flushedLiquidations?: number;
+  readonly flushedOrderBookSummaries?: number;
   readonly partitions: readonly ColdPartitionEntry[];
 }
 
@@ -135,14 +150,21 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
   private readonly latestDerivativesByInstrument = new Map<string, Map<DerivativeKind, DerivativeRecord>>();
   private readonly throttledDerivativeBuckets = new Map<string, ThrottleEntry>();
+  private readonly latestOrderBookByInstrument = new Map<string, OrderBookSummaryRecord>();
+  private readonly recentLiquidationsByInstrument = new Map<string, LiquidationRecord[]>();
+  private readonly throttledOrderBookBuckets = new Map<string, number>();
   private readonly feedStatuses = new Map<string, FeedStreamStatus>();
   private readonly feedStatusListeners = new Set<(status: FeedStreamStatus) => void>();
   private readonly derivativeListeners = new Set<(record: DerivativeRecord) => void>();
+  private readonly liquidationListeners = new Set<(record: LiquidationRecord) => void>();
+  private readonly orderBookListeners = new Set<(record: OrderBookSummaryRecord) => void>();
   private readonly downloadListeners = new Set<(job: DownloadJob) => void>();
 
   private flushQueue: Promise<FlushResult> = Promise.resolve({
     flushedBars: 0,
     flushedDerivatives: 0,
+    flushedLiquidations: 0,
+    flushedOrderBookSummaries: 0,
     partitions: [],
   });
   private closed = false;
@@ -271,6 +293,20 @@ export class TalariaDataFoundation implements DataFoundation {
     };
   }
 
+  onLiquidationTick(listener: (record: LiquidationRecord) => void): () => void {
+    this.liquidationListeners.add(listener);
+    return () => {
+      this.liquidationListeners.delete(listener);
+    };
+  }
+
+  onOrderBookSummaryTick(listener: (record: OrderBookSummaryRecord) => void): () => void {
+    this.orderBookListeners.add(listener);
+    return () => {
+      this.orderBookListeners.delete(listener);
+    };
+  }
+
   onDownloadJobUpdated(listener: (job: DownloadJob) => void): () => void {
     this.downloadListeners.add(listener);
     return () => {
@@ -323,6 +359,68 @@ export class TalariaDataFoundation implements DataFoundation {
       out[k] = v;
     }
     return out;
+  }
+
+  getLatestOrderBookSummary(instrumentId: string): OrderBookSummaryRecord | null {
+    return (
+      this.latestOrderBookByInstrument.get(instrumentId) ??
+      this.hotStore.readLatestOrderBookSummary(instrumentId)
+    );
+  }
+
+  getRecentLiquidations(instrumentId: string, limit = 100): readonly LiquidationRecord[] {
+    if (limit <= 0) {
+      return [];
+    }
+    const cached = this.recentLiquidationsByInstrument.get(instrumentId);
+    if (cached && cached.length > 0) {
+      return cached.slice(-limit);
+    }
+    return this.hotStore.readRecentLiquidations(instrumentId, limit);
+  }
+
+  getMicrostructureCoverage(instrumentId: string): MicrostructureCoverageNotice {
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+    const cold = this.manifestStore.getMicrostructureCoverageSummary(instrumentId);
+    const hot = this.hotStore.getMicrostructureTsBounds(instrumentId);
+
+    const minDefined = (a: number | undefined, b: number | undefined): number | undefined => {
+      if (a === undefined) return b;
+      if (b === undefined) return a;
+      return Math.min(a, b);
+    };
+    const maxDefined = (a: number | undefined, b: number | undefined): number | undefined => {
+      if (a === undefined) return b;
+      if (b === undefined) return a;
+      return Math.max(a, b);
+    };
+
+    const earliestLiquidationTs = minDefined(cold.earliestLiquidationTs, hot.earliestLiquidationTs);
+    const latestLiquidationTs = maxDefined(cold.latestLiquidationTs, hot.latestLiquidationTs);
+    const earliestOrderBookTs = minDefined(cold.earliestOrderBookTs, hot.earliestOrderBookTs);
+    const latestOrderBookTs = maxDefined(cold.latestOrderBookTs, hot.latestOrderBookTs);
+
+    const isOkx = instrument.venue === OKX_VENUE;
+    const liquidationNote = isOkx
+      ? "OKX WS liquidation-orders + recent REST backfill; archived from local collection start."
+      : "Binance WS forceOrder (exchange-throttled 1 msg/sec/symbol, no official historical backfill); archived from local collection start.";
+    const orderBookNote = isOkx
+      ? "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start."
+      : "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
+
+    return MicrostructureCoverageNoticeSchema.parse({
+      instrumentId: instrument.instrumentId,
+      venue: instrument.venue,
+      ...(earliestLiquidationTs !== undefined ? { earliestLiquidationTs } : {}),
+      ...(latestLiquidationTs !== undefined ? { latestLiquidationTs } : {}),
+      ...(earliestOrderBookTs !== undefined ? { earliestOrderBookTs } : {}),
+      ...(latestOrderBookTs !== undefined ? { latestOrderBookTs } : {}),
+      liquidationNote,
+      orderBookNote,
+    });
   }
 
   listVenues(): readonly VenueDescriptor[] {
@@ -495,6 +593,79 @@ export class TalariaDataFoundation implements DataFoundation {
     await this.maybeAutoFlush();
   }
 
+  private recordRecentLiquidation(record: LiquidationRecord): void {
+    const keyFor = (r: LiquidationRecord) =>
+      r.eventId ?? `${r.instrumentId}|${r.tsEvent}|${r.side}|${r.price}|${r.qty}`;
+    const list = this.recentLiquidationsByInstrument.get(record.instrumentId) ?? [];
+    const targetKey = keyFor(record);
+    const existingIdx = list.findIndex((item) => keyFor(item) === targetKey);
+    if (existingIdx >= 0) {
+      const prev = list[existingIdx]!;
+      if (
+        record.tsAvailable > prev.tsAvailable ||
+        (record.tsAvailable === prev.tsAvailable &&
+          (record.revision ?? 1) >= (prev.revision ?? 1))
+      ) {
+        list[existingIdx] = record;
+      }
+    } else {
+      list.push(record);
+    }
+    list.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
+    if (list.length > 500) {
+      list.splice(0, list.length - 500);
+    }
+    this.recentLiquidationsByInstrument.set(record.instrumentId, list);
+  }
+
+  async ingestLiquidation(record: LiquidationRecord): Promise<void> {
+    this.assertOpen();
+    const parsed = LiquidationRecordSchema.parse(record);
+    if (!this.instruments.get(parsed.instrumentId)) {
+      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    this.recordRecentLiquidation(parsed);
+    for (const listener of this.liquidationListeners) {
+      listener(parsed);
+    }
+    this.hotStore.appendLiquidation(parsed);
+    await this.maybeAutoFlush();
+  }
+
+  async ingestOrderBookSummary(
+    record: OrderBookSummaryRecord,
+    options: { readonly throttleStream?: boolean } = {},
+  ): Promise<void> {
+    this.assertOpen();
+    const parsed = OrderBookSummaryRecordSchema.parse(record);
+    if (!this.instruments.get(parsed.instrumentId)) {
+      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    const prevLatest = this.latestOrderBookByInstrument.get(parsed.instrumentId);
+    if (
+      !prevLatest ||
+      parsed.tsEvent > prevLatest.tsEvent ||
+      (parsed.tsEvent === prevLatest.tsEvent && parsed.tsAvailable >= prevLatest.tsAvailable)
+    ) {
+      this.latestOrderBookByInstrument.set(parsed.instrumentId, parsed);
+    }
+    for (const listener of this.orderBookListeners) {
+      listener(parsed);
+    }
+
+    if (options.throttleStream === true) {
+      const bucket = Math.floor(parsed.tsEvent / 60_000);
+      const prevBucket = this.throttledOrderBookBuckets.get(parsed.instrumentId);
+      if (prevBucket !== undefined && bucket <= prevBucket) {
+        return;
+      }
+      this.throttledOrderBookBuckets.set(parsed.instrumentId, bucket);
+    }
+
+    this.hotStore.appendOrderBookSummary(parsed);
+    await this.maybeAutoFlush();
+  }
+
   async backfill(options: BackfillOptions): Promise<BackfillResult> {
     this.assertOpen();
     const instrument = this.instruments.get(options.instrumentId);
@@ -645,6 +816,113 @@ export class TalariaDataFoundation implements DataFoundation {
         await sleepWithAbort(backoff, signal);
       }
     }
+  }
+
+  private async *runSupervisedStream<T extends { readonly tsEvent: number; readonly tsAvailable: number }>(
+    streamKey: string,
+    instrument: Instrument,
+    kind: FeedStreamStatus["kind"],
+    openStream: (sig?: AbortSignal) => AsyncIterable<T>,
+    onRecord: (record: T) => Promise<void>,
+    signal?: AbortSignal,
+  ): AsyncIterable<T> {
+    let reconnectAttempt = 0;
+
+    while (!this.closed && !signal?.aborted) {
+      this.updateFeedStatus(streamKey, {
+        instrumentId: instrument.instrumentId,
+        kind,
+        mode: this.feedMode,
+        reconnectAttempt,
+        gapCount: 0,
+      });
+
+      try {
+        for await (const record of openStream(signal)) {
+          if (this.closed || signal?.aborted) {
+            return;
+          }
+          reconnectAttempt = 0;
+          await onRecord(record);
+          this.updateFeedStatus(streamKey, {
+            instrumentId: instrument.instrumentId,
+            kind,
+            mode: this.feedMode,
+            lastEventTs: record.tsEvent,
+            lastAvailableTs: record.tsAvailable,
+            reconnectAttempt: 0,
+            gapCount: 0,
+          });
+          yield record;
+        }
+        return;
+      } catch (error) {
+        if (this.closed || signal?.aborted) {
+          return;
+        }
+        reconnectAttempt += 1;
+        const message = error instanceof Error ? error.message : String(error);
+        this.updateFeedStatus(streamKey, {
+          instrumentId: instrument.instrumentId,
+          kind,
+          mode: "RECONNECTING",
+          reconnectAttempt,
+          gapCount: 0,
+          message,
+        });
+        const backoff = Math.min(
+          this.maxBackoffMs,
+          this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
+        );
+        await sleepWithAbort(backoff, signal);
+      }
+    }
+  }
+
+  async *subscribeLiquidations(
+    instrumentId: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<LiquidationRecord> {
+    this.assertOpen();
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+    const streamFn = this.feed.streamLiquidations;
+    if (!streamFn) {
+      return;
+    }
+    yield* this.runSupervisedStream(
+      `liq:${instrumentId}`,
+      instrument,
+      "liquidations",
+      (sig) => streamFn.call(this.feed, instrument, sig),
+      (record) => this.ingestLiquidation(record),
+      signal,
+    );
+  }
+
+  async *subscribeOrderBookSummaries(
+    instrumentId: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<OrderBookSummaryRecord> {
+    this.assertOpen();
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+    const streamFn = this.feed.streamOrderBookSummaries;
+    if (!streamFn) {
+      return;
+    }
+    yield* this.runSupervisedStream(
+      `ob:${instrumentId}`,
+      instrument,
+      "orderbook_summary",
+      (sig) => streamFn.call(this.feed, instrument, sig),
+      (record) => this.ingestOrderBookSummary(record, { throttleStream: true }),
+      signal,
+    );
   }
 
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent> {
@@ -856,6 +1134,8 @@ export class TalariaDataFoundation implements DataFoundation {
     this.flushQueue = run.catch(() => ({
       flushedBars: 0,
       flushedDerivatives: 0,
+      flushedLiquidations: 0,
+      flushedOrderBookSummaries: 0,
       partitions: [],
     }));
     return run;
@@ -864,15 +1144,30 @@ export class TalariaDataFoundation implements DataFoundation {
   private async performFlush(): Promise<FlushResult> {
     const hotBars = this.hotStore.readAllBarsForFlush();
     const hotDerivs = this.hotStore.readAllDerivativesForFlush();
+    const hotLiqs = this.hotStore.readAllLiquidationsForFlush();
+    const hotObs = this.hotStore.readAllOrderBookSummariesForFlush();
 
-    if (hotBars.length === 0 && hotDerivs.length === 0) {
-      return { flushedBars: 0, flushedDerivatives: 0, partitions: [] };
+    if (
+      hotBars.length === 0 &&
+      hotDerivs.length === 0 &&
+      hotLiqs.length === 0 &&
+      hotObs.length === 0
+    ) {
+      return {
+        flushedBars: 0,
+        flushedDerivatives: 0,
+        flushedLiquidations: 0,
+        flushedOrderBookSummaries: 0,
+        partitions: [],
+      };
     }
 
     const createdTs = this.now();
     const createdPartitions: ColdPartitionEntry[] = [];
     const flushedBarRowIds: number[] = [];
     const flushedDerivRowIds: number[] = [];
+    const flushedLiqRowIds: number[] = [];
+    const flushedObRowIds: number[] = [];
 
     interface FlushBucket<TRow, TSubKey> {
       readonly instrumentId: string;
@@ -951,16 +1246,88 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
 
+    const liqBuckets = new Map<string, FlushBucket<HotLiquidationRow, "raw">>();
+    for (const row of hotLiqs) {
+      const monthKey = utcMonthKey(row.record.tsEvent);
+      const groupKey = `${row.record.instrumentId}|${monthKey}`;
+      let bucket = liqBuckets.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          instrumentId: row.record.instrumentId,
+          subKey: "raw",
+          monthKey,
+          rows: [],
+        };
+        liqBuckets.set(groupKey, bucket);
+      }
+      bucket.rows.push(row);
+    }
+
+    for (const bucket of liqBuckets.values()) {
+      const instrument = this.instruments.get(bucket.instrumentId);
+      if (!instrument) {
+        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
+      }
+      const partition = await this.coldStore.exportLiquidationsPartition(
+        instrument,
+        bucket.monthKey,
+        bucket.rows,
+        createdTs,
+      );
+      createdPartitions.push(partition);
+      for (const r of bucket.rows) {
+        flushedLiqRowIds.push(r.rowId);
+      }
+    }
+
+    const obBuckets = new Map<string, FlushBucket<HotOrderBookSummaryRow, "1m">>();
+    for (const row of hotObs) {
+      const monthKey = utcMonthKey(row.record.tsEvent);
+      const groupKey = `${row.record.instrumentId}|${monthKey}`;
+      let bucket = obBuckets.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          instrumentId: row.record.instrumentId,
+          subKey: "1m",
+          monthKey,
+          rows: [],
+        };
+        obBuckets.set(groupKey, bucket);
+      }
+      bucket.rows.push(row);
+    }
+
+    for (const bucket of obBuckets.values()) {
+      const instrument = this.instruments.get(bucket.instrumentId);
+      if (!instrument) {
+        throw new Error(`Missing instrument in catalog during flush: ${bucket.instrumentId}`);
+      }
+      const partition = await this.coldStore.exportOrderBookSummariesPartition(
+        instrument,
+        bucket.monthKey,
+        bucket.rows,
+        createdTs,
+      );
+      createdPartitions.push(partition);
+      for (const r of bucket.rows) {
+        flushedObRowIds.push(r.rowId);
+      }
+    }
+
     this.hotStore.commitFlushWithManifest(
       this.manifestStore.dbPath,
       createdPartitions,
       flushedBarRowIds,
       flushedDerivRowIds,
+      flushedLiqRowIds,
+      flushedObRowIds,
     );
 
     return {
       flushedBars: flushedBarRowIds.length,
       flushedDerivatives: flushedDerivRowIds.length,
+      flushedLiquidations: flushedLiqRowIds.length,
+      flushedOrderBookSummaries: flushedObRowIds.length,
       partitions: createdPartitions,
     };
   }
@@ -969,6 +1336,9 @@ export class TalariaDataFoundation implements DataFoundation {
     parsed: PitQueryOptions,
     instrument: Instrument,
   ): Promise<PointInTimeView> {
+    const wantLiq = parsed.includeLiquidations ?? parsed.includeDerivatives;
+    const wantOb = parsed.includeOrderBookSummaries ?? parsed.includeDerivatives;
+
     const barPartitions = this.manifestStore.listActivePartitions({
       dataKind: "bars",
       instrumentId: parsed.instrumentId,
@@ -982,6 +1352,20 @@ export class TalariaDataFoundation implements DataFoundation {
           maxMinTsAvailable: parsed.cutoffTs,
         })
       : [];
+    const liqPartitions = wantLiq
+      ? this.manifestStore.listActivePartitions({
+          dataKind: "liquidations",
+          instrumentId: parsed.instrumentId,
+          maxMinTsAvailable: parsed.cutoffTs,
+        })
+      : [];
+    const obPartitions = wantOb
+      ? this.manifestStore.listActivePartitions({
+          dataKind: "orderbook_summary",
+          instrumentId: parsed.instrumentId,
+          maxMinTsAvailable: parsed.cutoffTs,
+        })
+      : [];
 
     const hotBars = this.hotStore.readBarsForQuery(
       parsed.instrumentId,
@@ -991,6 +1375,12 @@ export class TalariaDataFoundation implements DataFoundation {
     const hotDerivs = parsed.includeDerivatives
       ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
+    const hotLiqs = wantLiq
+      ? this.hotStore.readLiquidationsForQuery(parsed.instrumentId, parsed.cutoffTs)
+      : [];
+    const hotObs = wantOb
+      ? this.hotStore.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
+      : [];
 
     return this.coldStore.queryPit(
       parsed,
@@ -999,6 +1389,10 @@ export class TalariaDataFoundation implements DataFoundation {
       derivPartitions,
       hotBars,
       hotDerivs,
+      liqPartitions,
+      obPartitions,
+      hotLiqs,
+      hotObs,
     );
   }
 

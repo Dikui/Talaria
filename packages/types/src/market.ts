@@ -131,6 +131,66 @@ export const DerivativeRecordSchema = z.object({
 
 export type DerivativeRecord = z.infer<typeof DerivativeRecordSchema>;
 
+export const LIQUIDATION_SIDES = ["long", "short"] as const;
+export const LiquidationSideSchema = z.enum(LIQUIDATION_SIDES);
+/** `"long"` = liquidated long position; `"short"` = liquidated short position. */
+export type LiquidationSide = z.infer<typeof LiquidationSideSchema>;
+
+export const LIQUIDATION_SOURCES = ["ws", "rest"] as const;
+export const LiquidationSourceSchema = z.enum(LIQUIDATION_SOURCES);
+export type LiquidationSource = z.infer<typeof LiquidationSourceSchema>;
+
+export const LiquidationRecordSchema = z.object({
+  instrumentId: z.string().min(1),
+  tsEvent: z.number().int().nonnegative(),
+  tsAvailable: z.number().int().nonnegative(),
+  side: LiquidationSideSchema,
+  price: DecimalStrSchema,
+  qty: DecimalStrSchema,
+  notional: DecimalStrSchema,
+  source: LiquidationSourceSchema,
+  eventId: z.string().min(1).optional(),
+  revision: z.number().int().positive().optional(),
+});
+
+export type LiquidationRecord = z.infer<typeof LiquidationRecordSchema>;
+
+export const OrderBookSummaryRecordSchema = z.object({
+  instrumentId: z.string().min(1),
+  tsEvent: z.number().int().nonnegative(),
+  tsAvailable: z.number().int().nonnegative(),
+  bestBid: DecimalStrSchema,
+  bestAsk: DecimalStrSchema,
+  spreadBps: DecimalStrSchema,
+  bidDepth05Pct: DecimalStrSchema,
+  askDepth05Pct: DecimalStrSchema,
+  obi05Pct: DecimalStrSchema,
+  bidDepth20Pct: DecimalStrSchema,
+  askDepth20Pct: DecimalStrSchema,
+  obi20Pct: DecimalStrSchema,
+  wallBandPct: DecimalStrSchema,
+  bidWallPrice: DecimalStrSchema,
+  bidWallNotional: DecimalStrSchema,
+  askWallPrice: DecimalStrSchema,
+  askWallNotional: DecimalStrSchema,
+  revision: z.number().int().positive().optional(),
+});
+
+export type OrderBookSummaryRecord = z.infer<typeof OrderBookSummaryRecordSchema>;
+
+export const MicrostructureCoverageNoticeSchema = z.object({
+  instrumentId: z.string().min(1),
+  venue: z.string().min(1),
+  earliestLiquidationTs: z.number().int().nonnegative().optional(),
+  latestLiquidationTs: z.number().int().nonnegative().optional(),
+  earliestOrderBookTs: z.number().int().nonnegative().optional(),
+  latestOrderBookTs: z.number().int().nonnegative().optional(),
+  liquidationNote: z.string(),
+  orderBookNote: z.string(),
+});
+
+export type MicrostructureCoverageNotice = z.infer<typeof MicrostructureCoverageNoticeSchema>;
+
 export interface MarketTickEvent {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -155,7 +215,7 @@ export const FeedStreamStatusSchema = z.object({
   streamKey: z.string().min(1),
   instrumentId: z.string().min(1),
   timeframe: TimeframeSchema.optional(),
-  kind: z.enum(["bars", "derivatives"]),
+  kind: z.enum(["bars", "derivatives", "liquidations", "orderbook_summary"]),
   mode: FeedConnectionModeSchema,
   lastEventTs: z.number().int().nonnegative().optional(),
   lastAvailableTs: z.number().int().nonnegative().optional(),

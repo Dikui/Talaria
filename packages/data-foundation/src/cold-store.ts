@@ -7,6 +7,8 @@ import type {
   DerivativeKind,
   DerivativeRecord,
   Instrument,
+  LiquidationRecord,
+  OrderBookSummaryRecord,
   PitQueryOptions,
   PointInTimeView,
   Timeframe,
@@ -17,10 +19,17 @@ import {
   DuckDbSession,
   mapDuckBarRow,
   mapDuckDerivativeRow,
+  mapDuckLiquidationRow,
+  mapDuckOrderBookSummaryRow,
   sha256File,
   sqlStringLiteral,
 } from "./duckdb-session.js";
-import type { HotBarRow, HotDerivativeRow } from "./hot-store.js";
+import type {
+  HotBarRow,
+  HotDerivativeRow,
+  HotLiquidationRow,
+  HotOrderBookSummaryRow,
+} from "./hot-store.js";
 import type { ColdPartitionEntry, PartitionDataKind } from "./manifest-store.js";
 
 function computeTimeBounds<T>(
@@ -157,18 +166,20 @@ export class ColdStore {
     rowCount: number,
     bounds: ReturnType<typeof computeTimeBounds>,
   ): Promise<ColdPartitionEntry> {
-    const prefix = dataKind === "bars" ? "bars" : "deriv";
+    const prefixMap: Record<PartitionDataKind, string> = {
+      bars: "bars",
+      derivatives: "deriv",
+      liquidations: "liq",
+      orderbook_summary: "ob",
+    };
+    const prefix = prefixMap[dataKind];
     const safeId = instrument.instrumentId.replaceAll(":", "-");
     const slug = instrumentStorageSlug(instrument.instrumentId);
     const partitionId = `${prefix}-${safeId}-${subKey}-${monthKey}-${createdTs}-${randomUUID().slice(0, 8)}`;
-    const relDir = path.posix.join(
-      "cold",
-      instrument.venue,
-      slug,
-      dataKind,
-      subKey,
-      monthKey,
-    );
+    const relDir =
+      dataKind === "liquidations" || dataKind === "orderbook_summary"
+        ? path.posix.join("cold", instrument.venue, slug, dataKind, monthKey)
+        : path.posix.join("cold", instrument.venue, slug, dataKind, subKey, monthKey);
     const absDir = path.join(this.dataDir, relDir);
     mkdirSync(absDir, { recursive: true });
 
@@ -301,6 +312,220 @@ export class ColdStore {
         }
         await conn.run(
           `COPY (SELECT * FROM export_derivs ORDER BY ts_event ASC, ts_available ASC, revision ASC) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+        );
+      },
+      rows.length,
+      bounds,
+    );
+  }
+
+  private async stageLiquidationsTable(
+    conn: DuckDBConnection,
+    tableName: string,
+    instrument: Instrument,
+    rows: readonly HotLiquidationRow[],
+    includeSourceRank: boolean,
+  ): Promise<void> {
+    const priceScale = instrument.priceScale;
+    const qtyScale = instrument.qtyScale;
+    const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
+    const rankBind = includeSourceRank ? ", $11" : "";
+
+    await conn.run(`
+      CREATE TEMP TABLE ${tableName} (
+        instrument_id VARCHAR,
+        ts_event BIGINT,
+        ts_available BIGINT,
+        side VARCHAR,
+        price DECIMAL(28, ${priceScale}),
+        qty DECIMAL(28, ${qtyScale}),
+        notional DECIMAL(38, 8),
+        source VARCHAR,
+        event_id VARCHAR,
+        revision INTEGER
+        ${rankCol}
+      )
+    `);
+    const stmt = await conn.prepare(`
+      INSERT INTO ${tableName} VALUES (
+        $1, $2, $3, $4,
+        CAST($5 AS DECIMAL(28, ${priceScale})),
+        CAST($6 AS DECIMAL(28, ${qtyScale})),
+        CAST($7 AS DECIMAL(38, 8)),
+        $8, $9, $10
+        ${rankBind}
+      )
+    `);
+    try {
+      for (const item of rows) {
+        const r = item.record;
+        stmt.bindVarchar(1, r.instrumentId);
+        stmt.bindBigInt(2, BigInt(r.tsEvent));
+        stmt.bindBigInt(3, BigInt(r.tsAvailable));
+        stmt.bindVarchar(4, r.side);
+        stmt.bindVarchar(5, r.price);
+        stmt.bindVarchar(6, r.qty);
+        stmt.bindVarchar(7, r.notional);
+        stmt.bindVarchar(8, r.source);
+        if (r.eventId !== undefined) {
+          stmt.bindVarchar(9, r.eventId);
+        } else {
+          stmt.bindNull(9);
+        }
+        stmt.bindInteger(10, item.revision);
+        if (includeSourceRank) {
+          stmt.bindInteger(11, item.rowId);
+        }
+        await stmt.run();
+        stmt.clearBindings();
+      }
+    } finally {
+      stmt.destroySync();
+    }
+  }
+
+  async exportLiquidationsPartition(
+    instrument: Instrument,
+    monthKey: string,
+    rows: readonly HotLiquidationRow[],
+    createdTs: number,
+  ): Promise<ColdPartitionEntry> {
+    if (rows.length === 0) {
+      throw new Error("Cannot export empty liquidations partition");
+    }
+    const bounds = computeTimeBounds(
+      rows,
+      (r) => r.record.tsEvent,
+      (r) => r.record.tsAvailable,
+    );
+    return this.exportParquetAtomic(
+      "liquidations",
+      instrument,
+      "raw",
+      monthKey,
+      createdTs,
+      async (conn, tmpAbsPath) => {
+        await this.stageLiquidationsTable(conn, "export_liquidations", instrument, rows, false);
+        await conn.run(
+          `COPY (SELECT * FROM export_liquidations ORDER BY ts_event ASC, ts_available ASC, revision ASC) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+        );
+      },
+      rows.length,
+      bounds,
+    );
+  }
+
+  private async stageOrderBookSummariesTable(
+    conn: DuckDBConnection,
+    tableName: string,
+    instrument: Instrument,
+    rows: readonly HotOrderBookSummaryRow[],
+    includeSourceRank: boolean,
+  ): Promise<void> {
+    const priceScale = instrument.priceScale;
+    const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
+    const rankBind = includeSourceRank ? ", $19" : "";
+
+    await conn.run(`
+      CREATE TEMP TABLE ${tableName} (
+        instrument_id VARCHAR,
+        ts_event BIGINT,
+        ts_available BIGINT,
+        best_bid DECIMAL(28, ${priceScale}),
+        best_ask DECIMAL(28, ${priceScale}),
+        spread_bps DECIMAL(38, 8),
+        bid_depth_05_pct DECIMAL(38, 8),
+        ask_depth_05_pct DECIMAL(38, 8),
+        obi_05_pct DECIMAL(38, 8),
+        bid_depth_20_pct DECIMAL(38, 8),
+        ask_depth_20_pct DECIMAL(38, 8),
+        obi_20_pct DECIMAL(38, 8),
+        wall_band_pct DECIMAL(38, 8),
+        bid_wall_price DECIMAL(28, ${priceScale}),
+        bid_wall_notional DECIMAL(38, 8),
+        ask_wall_price DECIMAL(28, ${priceScale}),
+        ask_wall_notional DECIMAL(38, 8),
+        revision INTEGER
+        ${rankCol}
+      )
+    `);
+    const stmt = await conn.prepare(`
+      INSERT INTO ${tableName} VALUES (
+        $1, $2, $3,
+        CAST($4 AS DECIMAL(28, ${priceScale})),
+        CAST($5 AS DECIMAL(28, ${priceScale})),
+        CAST($6 AS DECIMAL(38, 8)),
+        CAST($7 AS DECIMAL(38, 8)),
+        CAST($8 AS DECIMAL(38, 8)),
+        CAST($9 AS DECIMAL(38, 8)),
+        CAST($10 AS DECIMAL(38, 8)),
+        CAST($11 AS DECIMAL(38, 8)),
+        CAST($12 AS DECIMAL(38, 8)),
+        CAST($13 AS DECIMAL(38, 8)),
+        CAST($14 AS DECIMAL(28, ${priceScale})),
+        CAST($15 AS DECIMAL(38, 8)),
+        CAST($16 AS DECIMAL(28, ${priceScale})),
+        CAST($17 AS DECIMAL(38, 8)),
+        $18
+        ${rankBind}
+      )
+    `);
+    try {
+      for (const item of rows) {
+        const r = item.record;
+        stmt.bindVarchar(1, r.instrumentId);
+        stmt.bindBigInt(2, BigInt(r.tsEvent));
+        stmt.bindBigInt(3, BigInt(r.tsAvailable));
+        stmt.bindVarchar(4, r.bestBid);
+        stmt.bindVarchar(5, r.bestAsk);
+        stmt.bindVarchar(6, r.spreadBps);
+        stmt.bindVarchar(7, r.bidDepth05Pct);
+        stmt.bindVarchar(8, r.askDepth05Pct);
+        stmt.bindVarchar(9, r.obi05Pct);
+        stmt.bindVarchar(10, r.bidDepth20Pct);
+        stmt.bindVarchar(11, r.askDepth20Pct);
+        stmt.bindVarchar(12, r.obi20Pct);
+        stmt.bindVarchar(13, r.wallBandPct);
+        stmt.bindVarchar(14, r.bidWallPrice);
+        stmt.bindVarchar(15, r.bidWallNotional);
+        stmt.bindVarchar(16, r.askWallPrice);
+        stmt.bindVarchar(17, r.askWallNotional);
+        stmt.bindInteger(18, item.revision);
+        if (includeSourceRank) {
+          stmt.bindInteger(19, item.rowId);
+        }
+        await stmt.run();
+        stmt.clearBindings();
+      }
+    } finally {
+      stmt.destroySync();
+    }
+  }
+
+  async exportOrderBookSummariesPartition(
+    instrument: Instrument,
+    monthKey: string,
+    rows: readonly HotOrderBookSummaryRow[],
+    createdTs: number,
+  ): Promise<ColdPartitionEntry> {
+    if (rows.length === 0) {
+      throw new Error("Cannot export empty orderbook_summary partition");
+    }
+    const bounds = computeTimeBounds(
+      rows,
+      (r) => r.record.tsEvent,
+      (r) => r.record.tsAvailable,
+    );
+    return this.exportParquetAtomic(
+      "orderbook_summary",
+      instrument,
+      "1m",
+      monthKey,
+      createdTs,
+      async (conn, tmpAbsPath) => {
+        await this.stageOrderBookSummariesTable(conn, "export_ob", instrument, rows, false);
+        await conn.run(
+          `COPY (SELECT * FROM export_ob ORDER BY ts_event ASC, ts_available ASC, revision ASC) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
         );
       },
       rows.length,
@@ -588,6 +813,263 @@ export class ColdStore {
     return rawDerivRows.map((row) => mapDuckDerivativeRow(row, "value", "deriv"));
   }
 
+  private async queryPitLiquidations(
+    conn: DuckDBConnection,
+    options: PitQueryOptions,
+    instrument: Instrument,
+    liqPartitions: readonly ColdPartitionEntry[],
+    hotLiquidations: readonly HotLiquidationRow[],
+  ): Promise<readonly LiquidationRecord[]> {
+    const liqSources: string[] = [];
+    const priceScale = instrument.priceScale;
+    const qtyScale = instrument.qtyScale;
+
+    if (liqPartitions.length > 0) {
+      const filesSql = liqPartitions
+        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .join(", ");
+      await conn.run(`
+        CREATE TEMP TABLE stage_cold_liquidations (
+          instrument_id VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          side VARCHAR,
+          price DECIMAL(28, ${priceScale}),
+          qty DECIMAL(28, ${qtyScale}),
+          notional DECIMAL(38, 8),
+          source VARCHAR,
+          event_id VARCHAR,
+          revision INTEGER,
+          source_rank INTEGER
+        );
+        INSERT INTO stage_cold_liquidations BY NAME
+        SELECT *, 0 AS source_rank
+        FROM read_parquet([${filesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+          AND ts_available <= ${options.cutoffTs};
+      `);
+      liqSources.push(`
+        SELECT
+          instrument_id, ts_event, ts_available, side,
+          price, qty, notional, source, event_id, revision, source_rank
+        FROM stage_cold_liquidations
+      `);
+    }
+
+    if (hotLiquidations.length > 0) {
+      await this.stageLiquidationsTable(
+        conn,
+        "stage_hot_liquidations",
+        instrument,
+        hotLiquidations,
+        true,
+      );
+      liqSources.push(`
+        SELECT
+          instrument_id, ts_event, ts_available, side,
+          price, qty, notional, source, event_id, revision, source_rank
+        FROM stage_hot_liquidations
+        WHERE ts_available <= ${options.cutoffTs}
+      `);
+    }
+
+    const liqRes = await conn.run(`
+      WITH combined_liqs AS (
+        ${liqSources.join("\nUNION ALL\n")}
+      ),
+      dedup_liqs AS (
+        SELECT
+          instrument_id, ts_event, ts_available, side,
+          price, qty, notional, source, event_id, revision
+        FROM combined_liqs
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(
+            event_id,
+            instrument_id || '|' || CAST(ts_event AS VARCHAR) || '|' || side || '|' || CAST(price AS VARCHAR) || '|' || CAST(qty AS VARCHAR)
+          )
+          ORDER BY ts_available DESC, revision DESC, source_rank DESC
+        ) = 1
+      ),
+      bar_bounds AS (
+        SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
+      )
+      SELECT
+        l.instrument_id,
+        l.ts_event,
+        l.ts_available,
+        l.side,
+        CAST(l.price AS VARCHAR) AS price,
+        CAST(l.qty AS VARCHAR) AS qty,
+        CAST(l.notional AS VARCHAR) AS notional,
+        l.source,
+        l.event_id,
+        l.revision
+      FROM dedup_liqs l, bar_bounds bb
+      WHERE l.ts_event >= bb.min_bar_ts AND l.ts_event <= ${options.cutoffTs}
+      ORDER BY l.ts_event ASC, l.ts_available ASC, l.side ASC, l.price ASC, l.qty ASC, COALESCE(l.event_id, '') ASC
+    `);
+
+    const rawLiqRows = await liqRes.getRowObjectsJS();
+    return rawLiqRows.map((row) => mapDuckLiquidationRow(row, "liq"));
+  }
+
+  private async queryAlignedOrderBookSummaries(
+    conn: DuckDBConnection,
+    options: PitQueryOptions,
+    instrument: Instrument,
+    obPartitions: readonly ColdPartitionEntry[],
+    hotOrderBookSummaries: readonly HotOrderBookSummaryRow[],
+  ): Promise<readonly OrderBookSummaryRecord[]> {
+    const obSources: string[] = [];
+    const priceScale = instrument.priceScale;
+
+    if (obPartitions.length > 0) {
+      const filesSql = obPartitions
+        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .join(", ");
+      await conn.run(`
+        CREATE TEMP TABLE stage_cold_ob (
+          instrument_id VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          best_bid DECIMAL(28, ${priceScale}),
+          best_ask DECIMAL(28, ${priceScale}),
+          spread_bps DECIMAL(38, 8),
+          bid_depth_05_pct DECIMAL(38, 8),
+          ask_depth_05_pct DECIMAL(38, 8),
+          obi_05_pct DECIMAL(38, 8),
+          bid_depth_20_pct DECIMAL(38, 8),
+          ask_depth_20_pct DECIMAL(38, 8),
+          obi_20_pct DECIMAL(38, 8),
+          wall_band_pct DECIMAL(38, 8),
+          bid_wall_price DECIMAL(28, ${priceScale}),
+          bid_wall_notional DECIMAL(38, 8),
+          ask_wall_price DECIMAL(28, ${priceScale}),
+          ask_wall_notional DECIMAL(38, 8),
+          revision INTEGER,
+          source_rank INTEGER
+        );
+        INSERT INTO stage_cold_ob BY NAME
+        SELECT *, 0 AS source_rank
+        FROM read_parquet([${filesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+          AND ts_available <= ${options.cutoffTs};
+      `);
+      obSources.push(`
+        SELECT
+          instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+          bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+          bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+          wall_band_pct, bid_wall_price, bid_wall_notional,
+          ask_wall_price, ask_wall_notional, revision, source_rank
+        FROM stage_cold_ob
+      `);
+    }
+
+    if (hotOrderBookSummaries.length > 0) {
+      await this.stageOrderBookSummariesTable(
+        conn,
+        "stage_hot_ob",
+        instrument,
+        hotOrderBookSummaries,
+        true,
+      );
+      obSources.push(`
+        SELECT
+          instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+          bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+          bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+          wall_band_pct, bid_wall_price, bid_wall_notional,
+          ask_wall_price, ask_wall_notional, revision, source_rank
+        FROM stage_hot_ob
+        WHERE ts_available <= ${options.cutoffTs}
+      `);
+    }
+
+    const tfMs = timeframeToMs(options.timeframe);
+    const obRes = await conn.run(`
+      WITH combined_ob AS (
+        ${obSources.join("\nUNION ALL\n")}
+      ),
+      dedup_ob AS (
+        SELECT
+          instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+          bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+          bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+          wall_band_pct, bid_wall_price, bid_wall_notional,
+          ask_wall_price, ask_wall_notional, revision
+        FROM combined_ob
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY ts_event
+          ORDER BY ts_available DESC, revision DESC, source_rank DESC
+        ) = 1
+      ),
+      bar_bounds AS (
+        SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
+      ),
+      bar_closes AS (
+        SELECT ts_event + ${tfMs} AS bar_close_ts FROM pit_bars
+      ),
+      aligned AS (
+        SELECT
+          s.instrument_id,
+          s.ts_event,
+          s.ts_available,
+          CAST(s.best_bid AS VARCHAR) AS best_bid,
+          CAST(s.best_ask AS VARCHAR) AS best_ask,
+          CAST(s.spread_bps AS VARCHAR) AS spread_bps,
+          CAST(s.bid_depth_05_pct AS VARCHAR) AS bid_depth_05_pct,
+          CAST(s.ask_depth_05_pct AS VARCHAR) AS ask_depth_05_pct,
+          CAST(s.obi_05_pct AS VARCHAR) AS obi_05_pct,
+          CAST(s.bid_depth_20_pct AS VARCHAR) AS bid_depth_20_pct,
+          CAST(s.ask_depth_20_pct AS VARCHAR) AS ask_depth_20_pct,
+          CAST(s.obi_20_pct AS VARCHAR) AS obi_20_pct,
+          CAST(s.wall_band_pct AS VARCHAR) AS wall_band_pct,
+          CAST(s.bid_wall_price AS VARCHAR) AS bid_wall_price,
+          CAST(s.bid_wall_notional AS VARCHAR) AS bid_wall_notional,
+          CAST(s.ask_wall_price AS VARCHAR) AS ask_wall_price,
+          CAST(s.ask_wall_notional AS VARCHAR) AS ask_wall_notional,
+          s.revision
+        FROM bar_closes bc
+        ASOF JOIN dedup_ob s
+          ON bc.bar_close_ts >= s.ts_event
+        UNION
+        SELECT
+          s.instrument_id,
+          s.ts_event,
+          s.ts_available,
+          CAST(s.best_bid AS VARCHAR) AS best_bid,
+          CAST(s.best_ask AS VARCHAR) AS best_ask,
+          CAST(s.spread_bps AS VARCHAR) AS spread_bps,
+          CAST(s.bid_depth_05_pct AS VARCHAR) AS bid_depth_05_pct,
+          CAST(s.ask_depth_05_pct AS VARCHAR) AS ask_depth_05_pct,
+          CAST(s.obi_05_pct AS VARCHAR) AS obi_05_pct,
+          CAST(s.bid_depth_20_pct AS VARCHAR) AS bid_depth_20_pct,
+          CAST(s.ask_depth_20_pct AS VARCHAR) AS ask_depth_20_pct,
+          CAST(s.obi_20_pct AS VARCHAR) AS obi_20_pct,
+          CAST(s.wall_band_pct AS VARCHAR) AS wall_band_pct,
+          CAST(s.bid_wall_price AS VARCHAR) AS bid_wall_price,
+          CAST(s.bid_wall_notional AS VARCHAR) AS bid_wall_notional,
+          CAST(s.ask_wall_price AS VARCHAR) AS ask_wall_price,
+          CAST(s.ask_wall_notional AS VARCHAR) AS ask_wall_notional,
+          s.revision
+        FROM dedup_ob s, bar_bounds bb
+        WHERE s.ts_event >= bb.min_bar_ts AND s.ts_event <= ${options.cutoffTs}
+      )
+      SELECT DISTINCT
+        instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+        bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+        bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+        wall_band_pct, bid_wall_price, bid_wall_notional,
+        ask_wall_price, ask_wall_notional, revision
+      FROM aligned
+      ORDER BY ts_event ASC
+    `);
+
+    const rawObRows = await obRes.getRowObjectsJS();
+    return rawObRows.map((row) => mapDuckOrderBookSummaryRow(row, "ob"));
+  }
+
   async queryPit(
     options: PitQueryOptions,
     instrument: Instrument,
@@ -595,6 +1077,10 @@ export class ColdStore {
     derivPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
     hotDerivatives: readonly HotDerivativeRow[],
+    liqPartitions: readonly ColdPartitionEntry[] = [],
+    obPartitions: readonly ColdPartitionEntry[] = [],
+    hotLiquidations: readonly HotLiquidationRow[] = [],
+    hotOrderBookSummaries: readonly HotOrderBookSummaryRow[] = [],
   ): Promise<PointInTimeView> {
     if (barPartitions.length === 0 && hotBars.length === 0) {
       return {
@@ -603,8 +1089,13 @@ export class ColdStore {
         cutoffTs: options.cutoffTs,
         bars: [],
         derivatives: [],
+        liquidations: [],
+        orderBookSummaries: [],
       };
     }
+
+    const wantLiq = options.includeLiquidations ?? options.includeDerivatives;
+    const wantOb = options.includeOrderBookSummaries ?? options.includeDerivatives;
 
     return this.session.withConnection(async (conn) => {
       const bars = await this.queryPitBars(conn, options, instrument, barPartitions, hotBars);
@@ -619,6 +1110,28 @@ export class ColdStore {
               hotDerivatives,
             )
           : [];
+      const hasLiqInputs = liqPartitions.length > 0 || hotLiquidations.length > 0;
+      const liquidations =
+        wantLiq && bars.length > 0 && hasLiqInputs
+          ? await this.queryPitLiquidations(
+              conn,
+              options,
+              instrument,
+              liqPartitions,
+              hotLiquidations,
+            )
+          : [];
+      const hasObInputs = obPartitions.length > 0 || hotOrderBookSummaries.length > 0;
+      const orderBookSummaries =
+        wantOb && bars.length > 0 && hasObInputs
+          ? await this.queryAlignedOrderBookSummaries(
+              conn,
+              options,
+              instrument,
+              obPartitions,
+              hotOrderBookSummaries,
+            )
+          : [];
 
       return {
         instrument,
@@ -626,6 +1139,8 @@ export class ColdStore {
         cutoffTs: options.cutoffTs,
         bars,
         derivatives,
+        liquidations,
+        orderBookSummaries,
       };
     });
   }

@@ -10,7 +10,10 @@ import type {
   FeedStreamStatus,
   Instrument,
   InstrumentCatalog,
+  LiquidationRecord,
   MarketTickEvent,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
   Timeframe,
   VenueDescriptor,
 } from "./market.js";
@@ -41,6 +44,19 @@ export interface DataFoundationPort {
   getFeedStatuses?(): readonly FeedStreamStatus[];
   onFeedStatus?(listener: (status: FeedStreamStatus) => void): () => void;
   onDerivativeTick?(listener: (record: DerivativeRecord) => void): () => void;
+  subscribeLiquidations?(
+    instrumentId: string,
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<LiquidationRecord>;
+  subscribeOrderBookSummaries?(
+    instrumentId: string,
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<OrderBookSummaryRecord>;
+  getLatestOrderBookSummary?(instrumentId: string): OrderBookSummaryRecord | null;
+  getRecentLiquidations?(instrumentId: string, limit?: number): readonly LiquidationRecord[];
+  getMicrostructureCoverage?(instrumentId: string): MicrostructureCoverageNotice;
+  onLiquidationTick?(listener: (record: LiquidationRecord) => void): () => void;
+  onOrderBookSummaryTick?(listener: (record: OrderBookSummaryRecord) => void): () => void;
   enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
   listDownloadJobs?(): readonly DownloadJob[];
   controlDownloadJob?(
@@ -91,4 +107,6 @@ export interface DeterministicCorePort {
   setFocusedStreams?(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void>;
+  listPinnedCollectors?(): Promise<readonly string[]>;
+  setPinnedCollectors?(instrumentIds: readonly string[]): Promise<readonly string[]>;
 }

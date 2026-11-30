@@ -40,7 +40,14 @@ export {
   type DownloadManagerOptions,
 } from "./download-manager.js";
 export { DuckDbSession } from "./duckdb-session.js";
-export { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
+export {
+  HotStore,
+  type HotBarRow,
+  type HotDerivativeRow,
+  type HotLiquidationRow,
+  type HotOrderBookSummaryRow,
+  type HotStoreStats,
+} from "./hot-store.js";
 export {
   ManifestStore,
   type ColdPartitionEntry,
