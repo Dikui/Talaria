@@ -37,7 +37,6 @@ interface ParsedBookLevel {
 }
 
 interface WallBucket {
-  readonly index: InstanceType<typeof SafeDecimal>;
   qty: InstanceType<typeof SafeDecimal>;
   notional: InstanceType<typeof SafeDecimal>;
 }
@@ -65,25 +64,25 @@ function parseBookSide(
     if (!Array.isArray(entry) || entry.length < 2) {
       continue;
     }
-    let rawPriceStr: DecimalStr;
-    let rawQtyStr: DecimalStr;
+    let price: InstanceType<typeof SafeDecimal>;
+    let qty: InstanceType<typeof SafeDecimal>;
     try {
-      rawPriceStr = normalizeExchangeDecimal(entry[0]);
-      rawQtyStr = normalizeExchangeDecimal(entry[1]);
+      const rawPriceStr = normalizeExchangeDecimal(entry[0]);
+      const rawQtyStr = normalizeExchangeDecimal(entry[1]);
+      if (new SafeDecimal(rawPriceStr).lte(ZERO_DEC) || new SafeDecimal(rawQtyStr).lte(ZERO_DEC)) {
+        continue;
+      }
+      const alignedPrice = alignPriceToTick(rawPriceStr, instrument.priceTick);
+      const convertedQty = shouldConvert
+        ? multiplyExchangeDecimal(rawQtyStr, instrument.contractSize!)
+        : rawQtyStr;
+      const alignedQty = alignQtyToStep(convertedQty, instrument.qtyStep);
+      price = new SafeDecimal(alignedPrice);
+      qty = new SafeDecimal(alignedQty);
     } catch {
       continue;
     }
-    if (new SafeDecimal(rawPriceStr).lte(ZERO_DEC) || new SafeDecimal(rawQtyStr).lte(ZERO_DEC)) {
-      continue;
-    }
-    const alignedPrice = alignPriceToTick(rawPriceStr, instrument.priceTick);
-    const convertedQty = shouldConvert
-      ? multiplyExchangeDecimal(rawQtyStr, instrument.contractSize!)
-      : rawQtyStr;
-    const alignedQty = alignQtyToStep(convertedQty, instrument.qtyStep);
 
-    const price = new SafeDecimal(alignedPrice);
-    const qty = new SafeDecimal(alignedQty);
     if (price.lte(ZERO_DEC) || qty.lte(ZERO_DEC)) {
       continue;
     }
@@ -149,7 +148,6 @@ function selectWallForSide(params: {
       existing.notional = existing.notional.plus(levelNotional);
     } else {
       buckets.set(key, {
-        index: bucketIdx,
         qty: level.qty,
         notional: levelNotional,
       });

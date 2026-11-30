@@ -918,4 +918,140 @@ describe("TalariaDataFoundation supervised microstructure streams, backfill & co
 
     await foundation.close();
   });
+
+  it("deduplicates OKX REST backfill against ccxt.pro details[]/contracts WS events without native id", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_700_000_040_000;
+    const feed = new CcxtOkxFeed({
+      now: () => t0 + 5_000,
+      fetchFn: async () =>
+        jsonResponse({
+          code: "0",
+          data: [
+            {
+              instId: "BTC-USDT-SWAP",
+              details: [{ bkPx: "90000", sz: "100", posSide: "long", side: "sell", ts: String(t0) }],
+            },
+          ],
+        }),
+      wsClient: {
+        async watchOHLCV() {
+          return [];
+        },
+        async watchLiquidations() {
+          return [
+            {
+              // ccxt.pro shape with info.details containing two entries (including overlap with REST seed)
+              timestamp: t0,
+              price: 90000,
+              contracts: 100,
+              side: "sell",
+              info: {
+                instId: "BTC-USDT-SWAP",
+                details: [
+                  { bkPx: "90000", sz: "100", posSide: "long", side: "sell", ts: String(t0) },
+                  { bkPx: "90100", sz: "200", posSide: "short", side: "buy", ts: String(t0 + 1_000) },
+                ],
+              },
+            },
+          ];
+        },
+      },
+    });
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      now: () => t0 + 5_000,
+      initialInstruments: [OKX_BTC_PERP],
+    });
+
+    const yielded: LiquidationRecord[] = [];
+    for await (const rec of foundation.subscribeLiquidations(OKX_BTC_PERP.instrumentId)) {
+      yielded.push(rec);
+      if (yielded.length >= 1) break;
+    }
+
+    // Only the second WS detail (90100, short) should yield; 90000 was already seeded via REST
+    expect(yielded).toHaveLength(1);
+    expect(yielded[0]?.price).toBe("90100");
+    expect(yielded[0]?.qty).toBe("2");
+    expect(yielded[0]?.side).toBe("short");
+    expect(foundation.getRecentLiquidations(OKX_BTC_PERP.instrumentId)).toHaveLength(2);
+
+    await foundation.close();
+  });
+
+  it("reconnects Binance @forceOrder on code 1000 close and closes active sockets on feed.close()", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_700_000_040_000;
+    let socketIndex = 0;
+    let closedSockets = 0;
+    const socketListeners: Array<Map<string, Set<(event: unknown) => void>>> = [];
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => t0 + 1_000,
+      forceOrderWsFactory: () => {
+        const listeners = new Map<string, Set<(event: unknown) => void>>();
+        socketListeners.push(listeners);
+        const idx = socketIndex++;
+        queueMicrotask(() => {
+          if (idx === 0) {
+            for (const fn of listeners.get("close") ?? []) {
+              fn({ code: 1000 }); // unexpected 24h rotation close while subscribed -> must reconnect
+            }
+          } else {
+            for (const fn of listeners.get("message") ?? []) {
+              fn({
+                data: JSON.stringify({
+                  e: "forceOrder",
+                  E: t0 + 500,
+                  o: { s: "BTCUSDT", S: "SELL", ap: "90000", z: "1", T: t0 + 500 },
+                }),
+              });
+            }
+          }
+        });
+        return {
+          addEventListener(type, fn) {
+            const set = listeners.get(type) ?? new Set();
+            set.add(fn);
+            listeners.set(type, set);
+          },
+          removeEventListener(type, fn) {
+            listeners.get(type)?.delete(fn);
+          },
+          close() {
+            closedSockets += 1;
+          },
+        };
+      },
+    });
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      now: () => t0 + 1_000,
+      initialInstruments: [BINANCE_BTC_PERP],
+    });
+
+    const statuses: FeedStreamStatus[] = [];
+    foundation.onFeedStatus((s) => statuses.push(s));
+
+    const received: LiquidationRecord[] = [];
+    for await (const rec of foundation.subscribeLiquidations(BINANCE_BTC_PERP.instrumentId)) {
+      received.push(rec);
+      break;
+    }
+
+    expect(socketIndex).toBe(2);
+    expect(received).toHaveLength(1);
+    expect(statuses.some((s) => s.mode === "RECONNECTING")).toBe(true);
+
+    await foundation.close();
+    expect(closedSockets).toBeGreaterThanOrEqual(2);
+  });
 });

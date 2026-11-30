@@ -146,6 +146,7 @@ export class TalariaDataFoundation implements DataFoundation {
     flushedOrderBookSummaries: 0,
     partitions: [],
   });
+  private readonly closeAbortController = new AbortController();
   private closed = false;
 
   constructor(options: TalariaDataFoundationOptions) {
@@ -789,8 +790,11 @@ export class TalariaDataFoundation implements DataFoundation {
     shouldAccept: (record: T) => boolean = () => true,
   ): AsyncIterable<T> {
     let reconnectAttempt = 0;
+    const effectiveSignal = signal
+      ? AbortSignal.any([this.closeAbortController.signal, signal])
+      : this.closeAbortController.signal;
 
-    while (!this.closed && !signal?.aborted) {
+    while (!this.closed && !effectiveSignal.aborted) {
       this.updateFeedStatus(streamKey, {
         instrumentId: instrument.instrumentId,
         kind,
@@ -800,8 +804,8 @@ export class TalariaDataFoundation implements DataFoundation {
       });
 
       try {
-        for await (const record of openStream(signal)) {
-          if (this.closed || signal?.aborted) {
+        for await (const record of openStream(effectiveSignal)) {
+          if (this.closed || effectiveSignal.aborted) {
             return;
           }
           reconnectAttempt = 0;
@@ -822,7 +826,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         return;
       } catch (error) {
-        if (this.closed || signal?.aborted) {
+        if (this.closed || effectiveSignal.aborted) {
           return;
         }
         reconnectAttempt += 1;
@@ -839,7 +843,7 @@ export class TalariaDataFoundation implements DataFoundation {
           this.maxBackoffMs,
           this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
         );
-        await sleepWithAbort(backoff, signal);
+        await sleepWithAbort(backoff, effectiveSignal);
       }
     }
   }
@@ -1423,6 +1427,7 @@ export class TalariaDataFoundation implements DataFoundation {
       return;
     }
     this.closed = true;
+    this.closeAbortController.abort();
     for (const channel of this.channels.values()) {
       channel.abortController.abort();
       for (const wake of channel.closeListeners) {

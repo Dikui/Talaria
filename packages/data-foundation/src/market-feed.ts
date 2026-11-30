@@ -7,7 +7,6 @@ import {
   OrderBookSummaryRecordSchema,
   assertDecimalStr,
   cmpDec,
-  liquidationDedupKey,
   type BarRecord,
   type DecimalStr,
   type DerivativeKind,
@@ -32,6 +31,7 @@ import {
   BoundedDedupSet,
   normalizeRawLiquidationEntry,
   streamOrderBookSummariesWithFallback,
+  streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
 import { extractOrderBookSummary } from "./orderbook-summary.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
@@ -65,9 +65,12 @@ export interface MarketFeed {
   ): AsyncIterable<DerivativeRecord>;
   fetchRecentLiquidations?(
     instrument: Instrument,
-    options?: HistoricalQueryOptions,
+    options?: HistoricalQueryOptions & { readonly signal?: AbortSignal },
   ): Promise<readonly LiquidationRecord[]>;
-  fetchOrderBookSummary?(instrument: Instrument): Promise<OrderBookSummaryRecord | null>;
+  fetchOrderBookSummary?(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): Promise<OrderBookSummaryRecord | null>;
   streamLiquidations?(
     instrument: Instrument,
     signal?: AbortSignal,
@@ -113,7 +116,9 @@ export interface RawLiquidationEntry {
   readonly price?: number | string;
   readonly amount?: number | string;
   readonly qty?: number | string;
+  readonly contracts?: number | string;
   readonly notional?: number | string;
+  readonly info?: unknown;
 }
 
 export interface RawOrderBookSnapshot {
@@ -332,6 +337,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly injectedWsOnly: boolean;
   private readonly fetchFn: BinanceFetchLike;
   private readonly forceOrderWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly activeForceOrderSockets = new Set<WebSocketLike>();
+  private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
@@ -1226,32 +1233,22 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     instrument: Instrument,
     signal?: AbortSignal,
   ): AsyncIterable<LiquidationRecord> {
-    if (instrument.contractType !== "perpetual" || signal?.aborted) {
+    if (instrument.contractType !== "perpetual" || signal?.aborted || this.closed) {
       return;
     }
 
-    const ws = this.forceOrderWsFactory ? null : this.resolveMicrostructureWs(instrument);
-    if (!this.forceOrderWsFactory && ws?.watchLiquidations) {
-      const seen = new BoundedDedupSet(2_000);
-      while (!signal?.aborted) {
-        const entries = await ws.watchLiquidations(instrument.symbol);
-        if (signal?.aborted) break;
-        const tsAvailable = this.now();
-        for (const entry of entries) {
-          const rec = normalizeRawLiquidationEntry({
-            instrument,
-            entry,
-            tsAvailable,
-            source: "ws",
-            convertContractSize: false,
-          });
-          if (!rec) continue;
-          if (seen.add(liquidationDedupKey(rec))) {
-            yield rec;
-            if (signal?.aborted) return;
-          }
-        }
-      }
+    // Use watchLiquidations only when an explicit wsClient with watchLiquidations was injected;
+    // in live production default to Binance's native @forceOrder WS for raw decimal string precision.
+    if (!this.forceOrderWsFactory && this.wsClient?.watchLiquidations) {
+      const watchFn = this.wsClient.watchLiquidations.bind(this.wsClient);
+      yield* streamWatchLiquidations({
+        instrument,
+        signal,
+        watchLiquidations: watchFn,
+        now: this.now,
+        convertContractSize: false,
+        seen: new BoundedDedupSet(2_000),
+      });
       return;
     }
 
@@ -1261,6 +1258,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.forceOrderWsFactory ??
       ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
     const socket = factory(url);
+    this.activeForceOrderSockets.add(socket);
     const queue: LiquidationRecord[] = [];
     let wake: (() => void) | null = null;
     let closed = false;
@@ -1319,7 +1317,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     };
 
     const onError = (event: unknown): void => {
-      if (signal?.aborted) return;
+      if (signal?.aborted || this.closed) return;
       const errObj = event as { message?: unknown; error?: unknown };
       const detail =
         errObj?.error instanceof Error
@@ -1333,11 +1331,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     const onClose = (event: unknown): void => {
       closed = true;
-      if (!signal?.aborted && !streamError && event && typeof event === "object") {
-        const code = (event as { code?: unknown }).code;
-        if (typeof code === "number" && code !== 1000 && code !== 1005) {
-          streamError = new Error(`Binance forceOrder WebSocket closed with code ${code}`);
-        }
+      if (!signal?.aborted && !this.closed && !streamError) {
+        const code =
+          event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
+        streamError = new Error(
+          typeof code === "number"
+            ? `Binance forceOrder WebSocket closed unexpectedly (code ${code})`
+            : "Binance forceOrder WebSocket closed unexpectedly",
+        );
       }
       notifyWake();
     };
@@ -1352,11 +1353,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      while (!signal?.aborted) {
+      while (!signal?.aborted && !this.closed) {
         while (queue.length > 0) {
           const next = queue.shift()!;
           yield next;
-          if (signal?.aborted) return;
+          if (signal?.aborted || this.closed) return;
         }
         if (streamError) {
           throw streamError;
@@ -1369,6 +1370,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         });
       }
     } finally {
+      this.activeForceOrderSockets.delete(socket);
       signal?.removeEventListener("abort", onAbort);
       socket.removeEventListener?.("message", onMessage);
       socket.removeEventListener?.("error", onError);
@@ -1518,6 +1520,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    for (const socket of this.activeForceOrderSockets) {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.activeForceOrderSockets.clear();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
     await this.spotWsClient?.close?.();

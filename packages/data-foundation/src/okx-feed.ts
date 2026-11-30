@@ -2,7 +2,6 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
-  LiquidationRecordSchema,
   assertDecimalStr,
   cmpDec,
   liquidationDedupKey,
@@ -38,11 +37,10 @@ import type {
 import { extractOrderBookSummary } from "./orderbook-summary.js";
 import {
   BoundedDedupSet,
-  computeLiquidationNotional,
-  mapLiquidationPositionSide,
   normalizeRawLiquidationEntry,
   sleepWithAbort,
   streamOrderBookSummariesWithFallback,
+  streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
@@ -1245,7 +1243,7 @@ export class CcxtOkxFeed implements MarketFeed {
 
   async fetchRecentLiquidations(
     instrument: Instrument,
-    options: HistoricalQueryOptions = {},
+    options: HistoricalQueryOptions & { readonly signal?: AbortSignal } = {},
   ): Promise<readonly LiquidationRecord[]> {
     if (instrument.contractType !== "perpetual") {
       return [];
@@ -1254,10 +1252,21 @@ export class CcxtOkxFeed implements MarketFeed {
     const uly = toOkxUnderlying(instrument);
     const data = await this.fetchOkxJson(
       `/api/v5/public/liquidation-orders?instType=SWAP&uly=${encodeURIComponent(uly)}&state=filled`,
+      options.signal,
     );
     const tsAvailable = this.now();
-    const zeroStr = assertDecimalStr("0");
     const records: LiquidationRecord[] = [];
+    const buildOkxEventId = ({
+      tsEvent,
+      side,
+      price,
+      qty,
+    }: {
+      readonly tsEvent: number;
+      readonly side: "long" | "short";
+      readonly price: DecimalStr;
+      readonly qty: DecimalStr;
+    }): string => `okx:${instId}:${tsEvent}:${side}:${price}:${qty}`;
 
     if (!Array.isArray(data)) {
       return [];
@@ -1285,43 +1294,23 @@ export class CcxtOkxFeed implements MarketFeed {
         if (options.sinceTs !== undefined && tsEvent < options.sinceTs) continue;
         if (options.untilTs !== undefined && tsEvent > options.untilTs) continue;
 
-        const side = mapLiquidationPositionSide(detail.posSide, detail.side);
-        if (!side) continue;
-
-        let price: DecimalStr;
-        let qty: DecimalStr;
-        let rawSzNorm: DecimalStr;
-        try {
-          price = alignPriceToTick(detail.bkPx, instrument.priceTick);
-          rawSzNorm = normalizeExchangeDecimal(detail.sz);
-          const baseQty =
-            instrument.contractSize !== undefined
-              ? multiplyExchangeDecimal(detail.sz, instrument.contractSize)
-              : rawSzNorm;
-          qty = alignQtyToStep(baseQty, instrument.qtyStep);
-        } catch {
-          continue;
+        const rec = normalizeRawLiquidationEntry({
+          instrument,
+          entry: {
+            timestamp: tsEvent,
+            ...(detail.side !== undefined ? { side: detail.side } : {}),
+            ...(detail.posSide !== undefined ? { posSide: detail.posSide } : {}),
+            price: detail.bkPx,
+            qty: detail.sz,
+          },
+          tsAvailable,
+          source: "rest",
+          convertContractSize: true,
+          buildEventId: buildOkxEventId,
+        });
+        if (rec) {
+          records.push(rec);
         }
-        if (cmpDec(price, zeroStr) <= 0 || cmpDec(qty, zeroStr) <= 0) {
-          continue;
-        }
-
-        const notional = computeLiquidationNotional(price, qty, instrument);
-        const posLabel = detail.posSide?.trim().toLowerCase() || side;
-        const eventId = `okx:${instId}:${tsEvent}:${posLabel}:${price}:${rawSzNorm}`;
-        records.push(
-          LiquidationRecordSchema.parse({
-            instrumentId: instrument.instrumentId,
-            tsEvent,
-            tsAvailable,
-            side,
-            price,
-            qty,
-            notional,
-            source: "rest",
-            eventId,
-          }),
-        );
       }
     }
 
@@ -1339,34 +1328,37 @@ export class CcxtOkxFeed implements MarketFeed {
     if (instrument.contractType !== "perpetual") {
       return;
     }
+    const instId = toOkxInstId(instrument);
     const seen = new BoundedDedupSet(2_000);
     const ws = this.resolveMicrostructureWs();
+    const buildOkxEventId = ({
+      tsEvent,
+      side,
+      price,
+      qty,
+    }: {
+      readonly tsEvent: number;
+      readonly side: "long" | "short";
+      readonly price: DecimalStr;
+      readonly qty: DecimalStr;
+    }): string => `okx:${instId}:${tsEvent}:${side}:${price}:${qty}`;
 
     if (ws?.watchLiquidations) {
-      while (!signal?.aborted) {
-        const entries = await ws.watchLiquidations(instrument.symbol);
-        if (signal?.aborted) break;
-        const tsAvailable = this.now();
-        for (const entry of entries) {
-          const rec = normalizeRawLiquidationEntry({
-            instrument,
-            entry,
-            tsAvailable,
-            source: "ws",
-            convertContractSize: true,
-          });
-          if (!rec) continue;
-          if (seen.add(liquidationDedupKey(rec))) {
-            yield rec;
-            if (signal?.aborted) return;
-          }
-        }
-      }
+      yield* streamWatchLiquidations({
+        instrument,
+        signal,
+        watchLiquidations: ws.watchLiquidations.bind(ws),
+        now: this.now,
+        convertContractSize: true,
+        seen,
+        expectedOkxInstId: instId,
+        buildEventId: buildOkxEventId,
+      });
       return;
     }
 
     while (!signal?.aborted) {
-      const batch = await this.fetchRecentLiquidations(instrument, { limit: 100 });
+      const batch = await this.fetchRecentLiquidations(instrument, { limit: 100, signal });
       if (signal?.aborted) break;
       for (const rec of batch) {
         if (seen.add(liquidationDedupKey(rec))) {
