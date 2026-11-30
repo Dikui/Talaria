@@ -64,8 +64,11 @@ export {
   type HistoricalQueryOptions,
   type MarketFeed,
   type RawFundingRateEntry,
+  type RawLiquidationEntry,
   type RawOhlcvTuple,
   type RawOpenInterestEntry,
+  type RawOrderBookSnapshot,
+  type WebSocketLike,
 } from "./market-feed.js";
 export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
 export {
@@ -76,5 +79,9 @@ export {
   type CcxtOkxFeedOptions,
   type OkxFetchLike,
 } from "./okx-feed.js";
+export {
+  extractOrderBookSummary,
+  type ExtractOrderBookSummaryParams,
+} from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

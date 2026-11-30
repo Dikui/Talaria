@@ -43,6 +43,7 @@ import { ColdStore } from "./cold-store.js";
 import { timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
+import { BoundedDedupSet, sleepWithAbort } from "./feed-microstructure-helpers.js";
 import { HotStore, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
@@ -100,23 +101,6 @@ interface ThrottleEntry {
   readonly nextFundingTs?: number;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 /**
  * Sole data entry point for Talaria v2 (`@talaria/data-foundation`).
  */
@@ -162,6 +146,7 @@ export class TalariaDataFoundation implements DataFoundation {
     flushedOrderBookSummaries: 0,
     partitions: [],
   });
+  private readonly closeAbortController = new AbortController();
   private closed = false;
 
   constructor(options: TalariaDataFoundationOptions) {
@@ -690,6 +675,29 @@ export class TalariaDataFoundation implements DataFoundation {
         this.hotStore.appendDerivative(deriv);
       }
       derivativesIngested = derivs.length;
+
+      if (instrument.contractType === "perpetual") {
+        if (this.feed.fetchRecentLiquidations) {
+          try {
+            const liqs = await this.feed.fetchRecentLiquidations(instrument, options);
+            for (const liq of liqs) {
+              await this.ingestLiquidation(liq);
+            }
+          } catch {
+            // Non-fatal: liquidation REST backfill may be unavailable
+          }
+        }
+        if (this.feed.fetchOrderBookSummary) {
+          try {
+            const summary = await this.feed.fetchOrderBookSummary(instrument);
+            if (summary) {
+              await this.ingestOrderBookSummary(summary, { throttleStream: true });
+            }
+          } catch {
+            // Non-fatal: orderbook REST snapshot may be unavailable
+          }
+        }
+      }
     }
 
     await this.maybeAutoFlush();
@@ -779,10 +787,14 @@ export class TalariaDataFoundation implements DataFoundation {
     openStream: (sig?: AbortSignal) => AsyncIterable<T>,
     onRecord: (record: T) => Promise<void>,
     signal?: AbortSignal,
+    shouldAccept: (record: T) => boolean = () => true,
   ): AsyncIterable<T> {
     let reconnectAttempt = 0;
+    const effectiveSignal = signal
+      ? AbortSignal.any([this.closeAbortController.signal, signal])
+      : this.closeAbortController.signal;
 
-    while (!this.closed && !signal?.aborted) {
+    while (!this.closed && !effectiveSignal.aborted) {
       this.updateFeedStatus(streamKey, {
         instrumentId: instrument.instrumentId,
         kind,
@@ -792,11 +804,14 @@ export class TalariaDataFoundation implements DataFoundation {
       });
 
       try {
-        for await (const record of openStream(signal)) {
-          if (this.closed || signal?.aborted) {
+        for await (const record of openStream(effectiveSignal)) {
+          if (this.closed || effectiveSignal.aborted) {
             return;
           }
           reconnectAttempt = 0;
+          if (!shouldAccept(record)) {
+            continue;
+          }
           await onRecord(record);
           this.updateFeedStatus(streamKey, {
             instrumentId: instrument.instrumentId,
@@ -811,7 +826,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         return;
       } catch (error) {
-        if (this.closed || signal?.aborted) {
+        if (this.closed || effectiveSignal.aborted) {
           return;
         }
         reconnectAttempt += 1;
@@ -828,7 +843,7 @@ export class TalariaDataFoundation implements DataFoundation {
           this.maxBackoffMs,
           this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
         );
-        await sleepWithAbort(backoff, signal);
+        await sleepWithAbort(backoff, effectiveSignal);
       }
     }
   }
@@ -842,6 +857,27 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
     }
+    if (instrument.contractType === "spot") {
+      return;
+    }
+
+    const seenKeys = new BoundedDedupSet(5_000);
+    if (this.feed.fetchRecentLiquidations) {
+      try {
+        const recent = await this.feed.fetchRecentLiquidations(instrument);
+        for (const rec of recent) {
+          if (signal?.aborted || this.closed) {
+            return;
+          }
+          if (seenKeys.add(liquidationDedupKey(rec))) {
+            await this.ingestLiquidation(rec);
+          }
+        }
+      } catch {
+        // Non-fatal: live stream proceeds even if initial REST seed fails
+      }
+    }
+
     const streamFn = this.feed.streamLiquidations;
     if (!streamFn) {
       return;
@@ -853,6 +889,7 @@ export class TalariaDataFoundation implements DataFoundation {
       (sig) => streamFn.call(this.feed, instrument, sig),
       (record) => this.ingestLiquidation(record),
       signal,
+      (record) => seenKeys.add(liquidationDedupKey(record)),
     );
   }
 
@@ -865,6 +902,18 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
     }
+
+    if (this.feed.fetchOrderBookSummary) {
+      try {
+        const initial = await this.feed.fetchOrderBookSummary(instrument);
+        if (initial && !signal?.aborted && !this.closed) {
+          await this.ingestOrderBookSummary(initial, { throttleStream: true });
+        }
+      } catch {
+        // Non-fatal: live stream proceeds even if initial REST snapshot fails
+      }
+    }
+
     const streamFn = this.feed.streamOrderBookSummaries;
     if (!streamFn) {
       return;
@@ -1378,6 +1427,7 @@ export class TalariaDataFoundation implements DataFoundation {
       return;
     }
     this.closed = true;
+    this.closeAbortController.abort();
     for (const channel of this.channels.values()) {
       channel.abortController.abort();
       for (const wake of channel.closeListeners) {

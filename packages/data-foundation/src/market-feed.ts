@@ -3,6 +3,8 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  LiquidationRecordSchema,
+  OrderBookSummaryRecordSchema,
   assertDecimalStr,
   cmpDec,
   type BarRecord,
@@ -25,6 +27,13 @@ import {
   subtractExchangeDecimal,
   timeframeToMs,
 } from "./decimal-normalize.js";
+import {
+  BoundedDedupSet,
+  normalizeRawLiquidationEntry,
+  streamOrderBookSummariesWithFallback,
+  streamWatchLiquidations,
+} from "./feed-microstructure-helpers.js";
+import { extractOrderBookSummary } from "./orderbook-summary.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 export interface HistoricalQueryOptions {
@@ -54,6 +63,14 @@ export interface MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord>;
+  fetchRecentLiquidations?(
+    instrument: Instrument,
+    options?: HistoricalQueryOptions & { readonly signal?: AbortSignal },
+  ): Promise<readonly LiquidationRecord[]>;
+  fetchOrderBookSummary?(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): Promise<OrderBookSummaryRecord | null>;
   streamLiquidations?(
     instrument: Instrument,
     signal?: AbortSignal,
@@ -91,6 +108,25 @@ export interface RawOpenInterestEntry {
   readonly timestamp?: number;
 }
 
+export interface RawLiquidationEntry {
+  readonly id?: string;
+  readonly timestamp?: number;
+  readonly side?: string;
+  readonly posSide?: string;
+  readonly price?: number | string;
+  readonly amount?: number | string;
+  readonly qty?: number | string;
+  readonly contracts?: number | string;
+  readonly notional?: number | string;
+  readonly info?: unknown;
+}
+
+export interface RawOrderBookSnapshot {
+  readonly bids?: readonly (readonly [unknown, unknown])[];
+  readonly asks?: readonly (readonly [unknown, unknown])[];
+  readonly timestamp?: number;
+}
+
 export interface CcxtRestLike {
   fetchOHLCV(
     symbol: string,
@@ -120,6 +156,8 @@ export interface CcxtWsLike {
   watchOHLCV(symbol: string, timeframe: string): Promise<readonly RawOhlcvTuple[]>;
   watchMarkPrice?(symbol: string): Promise<RawFundingRateEntry>;
   watchFundingRate?(symbol: string): Promise<RawFundingRateEntry>;
+  watchOrderBook?(symbol: string, limit?: number): Promise<RawOrderBookSnapshot>;
+  watchLiquidations?(symbol: string): Promise<readonly RawLiquidationEntry[]>;
   close?(): Promise<void>;
 }
 
@@ -133,22 +171,59 @@ export type BinanceFetchLike = (
   arrayBuffer(): Promise<ArrayBuffer>;
 }>;
 
+export interface WebSocketLike {
+  addEventListener(
+    type: "open" | "message" | "error" | "close",
+    listener: (event: unknown) => void,
+  ): void;
+  removeEventListener?(
+    type: "open" | "message" | "error" | "close",
+    listener: (event: unknown) => void,
+  ): void;
+  close(code?: number, reason?: string): void;
+}
+
 export interface CcxtBinanceUsdmFeedOptions {
   readonly restClient?: CcxtRestLike;
   readonly wsClient?: CcxtWsLike;
   readonly spotRestClient?: CcxtRestLike;
   readonly spotWsClient?: CcxtWsLike;
   readonly fetchFn?: BinanceFetchLike;
+  readonly forceOrderWsFactory?: (url: string) => WebSocketLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
+  readonly orderBookSampleIntervalMs?: number;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
+const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const DAY_MS = 86_400_000;
 const DEFAULT_POLL_MS = 60_000;
+const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
+
+function parseSafeInt(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseWsMessageJson(data: unknown): unknown {
+  if (typeof data === "string") {
+    return JSON.parse(data);
+  }
+  if (data instanceof Uint8Array || Buffer.isBuffer(data)) {
+    return JSON.parse(Buffer.from(data).toString("utf8"));
+  }
+  return data;
+}
 
 function toBinanceRawSymbol(instrument: Instrument): string {
   return `${instrument.baseAsset}${instrument.quoteAsset}`;
@@ -261,8 +336,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly injectedRestOnly: boolean;
   private readonly injectedWsOnly: boolean;
   private readonly fetchFn: BinanceFetchLike;
+  private readonly forceOrderWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly activeForceOrderSockets = new Set<WebSocketLike>();
+  private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
+  private readonly orderBookSampleIntervalMs: number;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -276,8 +355,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       options.fetchFn ??
       ((input, init) =>
         fetch(input, init) as unknown as ReturnType<BinanceFetchLike>);
+    this.forceOrderWsFactory = options.forceOrderWsFactory;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
+    this.orderBookSampleIntervalMs =
+      options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
   }
 
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
@@ -1127,6 +1209,230 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
+  private resolveMicrostructureWs(instrument: Instrument): CcxtWsLike | null {
+    if (instrument.contractType === "spot") {
+      if (this.spotWsClient) return this.spotWsClient;
+      if (this.injectedWsOnly && this.wsClient) return this.wsClient;
+      if (!this.hasCustomFetchFn && !this.injectedRestOnly) return this.getWsFor(instrument);
+      return null;
+    }
+    if (this.wsClient) return this.wsClient;
+    if (!this.hasCustomFetchFn && !this.injectedRestOnly) return this.getWs();
+    return null;
+  }
+
+  async fetchRecentLiquidations(
+    _instrument: Instrument,
+    _options?: HistoricalQueryOptions,
+  ): Promise<readonly LiquidationRecord[]> {
+    // Binance USD-M has no public historical liquidation REST/Vision archive.
+    return [];
+  }
+
+  async *streamLiquidations(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<LiquidationRecord> {
+    if (instrument.contractType !== "perpetual" || signal?.aborted || this.closed) {
+      return;
+    }
+
+    // Use watchLiquidations only when an explicit wsClient with watchLiquidations was injected;
+    // in live production default to Binance's native @forceOrder WS for raw decimal string precision.
+    if (!this.forceOrderWsFactory && this.wsClient?.watchLiquidations) {
+      const watchFn = this.wsClient.watchLiquidations.bind(this.wsClient);
+      yield* streamWatchLiquidations({
+        instrument,
+        signal,
+        watchLiquidations: watchFn,
+        now: this.now,
+        convertContractSize: false,
+        seen: new BoundedDedupSet(2_000),
+      });
+      return;
+    }
+
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@forceOrder`;
+    const factory =
+      this.forceOrderWsFactory ??
+      ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
+    const socket = factory(url);
+    this.activeForceOrderSockets.add(socket);
+    const queue: LiquidationRecord[] = [];
+    let wake: (() => void) | null = null;
+    let closed = false;
+    let streamError: unknown = null;
+
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+
+    const onMessage = (event: unknown): void => {
+      try {
+        const msgEvent = event as { data?: unknown };
+        const parsed = parseWsMessageJson(msgEvent?.data);
+        if (!parsed || typeof parsed !== "object") return;
+        const envelope = parsed as { E?: unknown; o?: unknown };
+        const order =
+          envelope.o && typeof envelope.o === "object"
+            ? (envelope.o as Record<string, unknown>)
+            : (parsed as Record<string, unknown>);
+        if (typeof order.s === "string" && order.s.toUpperCase() !== rawSymbol.toUpperCase()) {
+          return;
+        }
+        const sideStr = typeof order.S === "string" ? order.S.toUpperCase() : "";
+        if (sideStr !== "SELL" && sideStr !== "BUY") {
+          return;
+        }
+        const rawPrice = order.ap ?? order.p;
+        const rawQty = order.z ?? order.q;
+        if (rawPrice === undefined || rawQty === undefined) {
+          return;
+        }
+        const tsAvailable = this.now();
+        const tsEvent = parseSafeInt(order.T) ?? parseSafeInt(envelope.E) ?? tsAvailable;
+        const rec = normalizeRawLiquidationEntry({
+          instrument,
+          entry: {
+            ...(typeof order.i === "string" ? { id: order.i } : {}),
+            timestamp: tsEvent,
+            side: sideStr,
+            price: rawPrice as string | number,
+            qty: rawQty as string | number,
+          },
+          tsAvailable,
+          source: "ws",
+          convertContractSize: false,
+        });
+        if (rec) {
+          queue.push(rec);
+          notifyWake();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const onError = (event: unknown): void => {
+      if (signal?.aborted || this.closed) return;
+      const errObj = event as { message?: unknown; error?: unknown };
+      const detail =
+        errObj?.error instanceof Error
+          ? errObj.error.message
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : "Binance forceOrder WebSocket error";
+      streamError = new Error(detail);
+      notifyWake();
+    };
+
+    const onClose = (event: unknown): void => {
+      closed = true;
+      if (!signal?.aborted && !this.closed && !streamError) {
+        const code =
+          event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
+        streamError = new Error(
+          typeof code === "number"
+            ? `Binance forceOrder WebSocket closed unexpectedly (code ${code})`
+            : "Binance forceOrder WebSocket closed unexpectedly",
+        );
+      }
+      notifyWake();
+    };
+
+    const onAbort = (): void => {
+      notifyWake();
+    };
+
+    socket.addEventListener("message", onMessage);
+    socket.addEventListener("error", onError);
+    socket.addEventListener("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (!signal?.aborted && !this.closed) {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          yield next;
+          if (signal?.aborted || this.closed) return;
+        }
+        if (streamError) {
+          throw streamError;
+        }
+        if (closed) {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    } finally {
+      this.activeForceOrderSockets.delete(socket);
+      signal?.removeEventListener("abort", onAbort);
+      socket.removeEventListener?.("message", onMessage);
+      socket.removeEventListener?.("error", onError);
+      socket.removeEventListener?.("close", onClose);
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+  }
+
+  async fetchOrderBookSummary(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): Promise<OrderBookSummaryRecord | null> {
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const isSpot = instrument.contractType === "spot";
+    const url = isSpot
+      ? `${BINANCE_SPOT_BASE}/api/v3/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`
+      : `${BINANCE_FAPI_BASE}/fapi/v1/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`;
+    const payload = await this.fetchBinanceJson(url, signal);
+    const tsAvailable = this.now();
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    const book = payload as {
+      bids?: readonly (readonly [unknown, unknown])[];
+      asks?: readonly (readonly [unknown, unknown])[];
+      T?: unknown;
+      E?: unknown;
+    };
+    const tsEvent = parseSafeInt(book.T) ?? parseSafeInt(book.E) ?? tsAvailable;
+    return extractOrderBookSummary({
+      instrument,
+      bids: book.bids ?? [],
+      asks: book.asks ?? [],
+      tsEvent,
+      tsAvailable,
+      convertContractSize: false,
+    });
+  }
+
+  async *streamOrderBookSummaries(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<OrderBookSummaryRecord> {
+    const ws = this.resolveMicrostructureWs(instrument);
+    yield* streamOrderBookSummariesWithFallback({
+      instrument,
+      signal,
+      intervalMs: this.orderBookSampleIntervalMs,
+      now: this.now,
+      convertContractSize: false,
+      limit: 500,
+      watchOrderBook: ws?.watchOrderBook
+        ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
+        : undefined,
+      fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
+    });
+  }
+
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
     if (venue !== BINANCE_VENUE) {
       return [];
@@ -1214,6 +1520,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    for (const socket of this.activeForceOrderSockets) {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.activeForceOrderSockets.clear();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
     await this.spotWsClient?.close?.();
@@ -1224,6 +1539,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 export interface FixtureFeedPayload {
   readonly bars?: readonly BarRecord[];
   readonly derivatives?: readonly DerivativeRecord[];
+  readonly liquidations?: readonly LiquidationRecord[];
+  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly ticks?: readonly MarketTickEvent[];
   readonly discoverableInstruments?: readonly Instrument[];
   readonly fallbackBarGenerator?: (
@@ -1239,6 +1556,8 @@ export interface FixtureFeedPayload {
 export class FixtureMarketFeed implements MarketFeed {
   private readonly historicalBars: BarRecord[] = [];
   private readonly historicalDerivatives: DerivativeRecord[] = [];
+  private readonly historicalLiquidations: LiquidationRecord[] = [];
+  private readonly historicalOrderBookSummaries: OrderBookSummaryRecord[] = [];
   private readonly scriptedTicks: MarketTickEvent[] = [];
   private readonly discoverableInstruments: readonly Instrument[] | undefined;
   private readonly fallbackBarGenerator:
@@ -1250,6 +1569,8 @@ export class FixtureMarketFeed implements MarketFeed {
     | undefined;
   private readonly liveListeners = new Set<(tick: MarketTickEvent) => void>();
   private readonly liveDerivListeners = new Set<(record: DerivativeRecord) => void>();
+  private readonly liveLiquidationListeners = new Set<(record: LiquidationRecord) => void>();
+  private readonly liveOrderBookListeners = new Set<(record: OrderBookSummaryRecord) => void>();
   private readonly completeListeners = new Set<() => void>();
   private completed = false;
 
@@ -1259,6 +1580,12 @@ export class FixtureMarketFeed implements MarketFeed {
     }
     for (const deriv of payload.derivatives ?? []) {
       this.historicalDerivatives.push(DerivativeRecordSchema.parse(deriv));
+    }
+    for (const liq of payload.liquidations ?? []) {
+      this.historicalLiquidations.push(LiquidationRecordSchema.parse(liq));
+    }
+    for (const summary of payload.orderBookSummaries ?? []) {
+      this.historicalOrderBookSummaries.push(OrderBookSummaryRecordSchema.parse(summary));
     }
     for (const tick of payload.ticks ?? []) {
       this.scriptedTicks.push({
@@ -1345,6 +1672,46 @@ export class FixtureMarketFeed implements MarketFeed {
     return matching;
   }
 
+  async fetchRecentLiquidations(
+    instrument: Instrument,
+    options: HistoricalQueryOptions = {},
+  ): Promise<readonly LiquidationRecord[]> {
+    const matching = this.historicalLiquidations.filter((record) => {
+      if (record.instrumentId !== instrument.instrumentId) {
+        return false;
+      }
+      if (options.sinceTs !== undefined && record.tsEvent < options.sinceTs) {
+        return false;
+      }
+      if (options.untilTs !== undefined && record.tsEvent > options.untilTs) {
+        return false;
+      }
+      return true;
+    });
+    matching.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
+    if (options.limit !== undefined && matching.length > options.limit) {
+      return matching.slice(matching.length - options.limit);
+    }
+    return matching;
+  }
+
+  async fetchOrderBookSummary(instrument: Instrument): Promise<OrderBookSummaryRecord | null> {
+    let latest: OrderBookSummaryRecord | null = null;
+    for (const record of this.historicalOrderBookSummaries) {
+      if (record.instrumentId !== instrument.instrumentId) {
+        continue;
+      }
+      if (
+        !latest ||
+        record.tsEvent > latest.tsEvent ||
+        (record.tsEvent === latest.tsEvent && record.tsAvailable >= latest.tsAvailable)
+      ) {
+        latest = record;
+      }
+    }
+    return latest;
+  }
+
   pushTick(tick: MarketTickEvent): void {
     const parsedTick: MarketTickEvent = {
       ...tick,
@@ -1358,6 +1725,20 @@ export class FixtureMarketFeed implements MarketFeed {
   pushDerivative(record: DerivativeRecord): void {
     const parsed = DerivativeRecordSchema.parse(record);
     for (const listener of this.liveDerivListeners) {
+      listener(parsed);
+    }
+  }
+
+  pushLiquidation(record: LiquidationRecord): void {
+    const parsed = LiquidationRecordSchema.parse(record);
+    for (const listener of this.liveLiquidationListeners) {
+      listener(parsed);
+    }
+  }
+
+  pushOrderBookSummary(record: OrderBookSummaryRecord): void {
+    const parsed = OrderBookSummaryRecordSchema.parse(record);
+    for (const listener of this.liveOrderBookListeners) {
       listener(parsed);
     }
   }
@@ -1397,6 +1778,28 @@ export class FixtureMarketFeed implements MarketFeed {
     yield* this.createAsyncPushStream(
       this.liveDerivListeners,
       (record) => record.instrumentId === instrument.instrumentId && want.has(record.kind),
+      signal,
+    );
+  }
+
+  async *streamLiquidations(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<LiquidationRecord> {
+    yield* this.createAsyncPushStream(
+      this.liveLiquidationListeners,
+      (record) => record.instrumentId === instrument.instrumentId,
+      signal,
+    );
+  }
+
+  async *streamOrderBookSummaries(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<OrderBookSummaryRecord> {
+    yield* this.createAsyncPushStream(
+      this.liveOrderBookListeners,
+      (record) => record.instrumentId === instrument.instrumentId,
       signal,
     );
   }
