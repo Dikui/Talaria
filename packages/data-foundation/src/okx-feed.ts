@@ -2,14 +2,18 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  LiquidationRecordSchema,
   assertDecimalStr,
   cmpDec,
+  liquidationDedupKey,
   type BarRecord,
   type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
   type Instrument,
+  type LiquidationRecord,
   type MarketTickEvent,
+  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
@@ -31,10 +35,20 @@ import type {
   RawFundingRateEntry,
   RawOhlcvTuple,
 } from "./market-feed.js";
+import { extractOrderBookSummary } from "./orderbook-summary.js";
+import {
+  BoundedDedupSet,
+  computeLiquidationNotional,
+  mapLiquidationPositionSide,
+  normalizeRawLiquidationEntry,
+  sleepWithAbort,
+  streamOrderBookSummariesWithFallback,
+} from "./feed-microstructure-helpers.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 const OKX_API_BASE = "https://www.okx.com";
 const DEFAULT_DERIV_POLL_INTERVAL_MS = 60_000;
+const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
 const FIVE_DAYS_MS = 5 * 86_400_000;
 const SIXTY_DAYS_MS = 60 * 86_400_000;
 const EIGHTY_FIVE_DAYS_MS = 85 * 86_400_000;
@@ -56,6 +70,8 @@ export interface CcxtOkxFeedOptions {
   readonly fetchFn?: OkxFetchLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
+  readonly liqPollIntervalMs?: number;
+  readonly orderBookSampleIntervalMs?: number;
 }
 
 const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
@@ -193,20 +209,27 @@ export class CcxtOkxFeed implements MarketFeed {
   private restClient: CcxtRestLike | null;
   private wsClient: CcxtWsLike | null;
   private readonly injectedRestOnly: boolean;
+  private readonly hasCustomFetchFn: boolean;
   private readonly fetchFn: OkxFetchLike;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
+  private readonly liqPollIntervalMs: number;
+  private readonly orderBookSampleIntervalMs: number;
 
   constructor(options: CcxtOkxFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
     this.wsClient = options.wsClient ?? null;
     this.injectedRestOnly = Boolean(options.restClient && !options.fetchFn);
+    this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.fetchFn =
       options.fetchFn ??
       ((input, init) =>
         fetch(input, init) as unknown as ReturnType<OkxFetchLike>);
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_DERIV_POLL_INTERVAL_MS;
+    this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
+    this.orderBookSampleIntervalMs =
+      options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
   }
 
   private getRest(): CcxtRestLike {
@@ -1208,6 +1231,201 @@ export class CcxtOkxFeed implements MarketFeed {
       notifyDrain();
       await Promise.allSettled(tasks);
     }
+  }
+
+  private resolveMicrostructureWs(): CcxtWsLike | null {
+    if (this.wsClient) {
+      return this.wsClient;
+    }
+    if (!this.hasCustomFetchFn && !this.injectedRestOnly) {
+      return this.getWs();
+    }
+    return null;
+  }
+
+  async fetchRecentLiquidations(
+    instrument: Instrument,
+    options: HistoricalQueryOptions = {},
+  ): Promise<readonly LiquidationRecord[]> {
+    if (instrument.contractType !== "perpetual") {
+      return [];
+    }
+    const instId = toOkxInstId(instrument);
+    const uly = toOkxUnderlying(instrument);
+    const data = await this.fetchOkxJson(
+      `/api/v5/public/liquidation-orders?instType=SWAP&uly=${encodeURIComponent(uly)}&state=filled`,
+    );
+    const tsAvailable = this.now();
+    const zeroStr = assertDecimalStr("0");
+    const records: LiquidationRecord[] = [];
+
+    if (!Array.isArray(data)) {
+      return [];
+    }
+    for (const parent of data) {
+      if (!parent || typeof parent !== "object") continue;
+      const p = parent as { instId?: string; details?: unknown };
+      if (p.instId && p.instId !== instId) continue;
+      if (!Array.isArray(p.details)) continue;
+
+      for (const rawDetail of p.details) {
+        if (!rawDetail || typeof rawDetail !== "object") continue;
+        const detail = rawDetail as {
+          instId?: string;
+          bkPx?: string;
+          sz?: string;
+          side?: string;
+          posSide?: string;
+          ts?: string;
+        };
+        if (detail.instId && detail.instId !== instId) continue;
+        if (detail.bkPx === undefined || detail.sz === undefined) continue;
+
+        const tsEvent = parseSafeInt(detail.ts) ?? tsAvailable;
+        if (options.sinceTs !== undefined && tsEvent < options.sinceTs) continue;
+        if (options.untilTs !== undefined && tsEvent > options.untilTs) continue;
+
+        const side = mapLiquidationPositionSide(detail.posSide, detail.side);
+        if (!side) continue;
+
+        let price: DecimalStr;
+        let qty: DecimalStr;
+        let rawSzNorm: DecimalStr;
+        try {
+          price = alignPriceToTick(detail.bkPx, instrument.priceTick);
+          rawSzNorm = normalizeExchangeDecimal(detail.sz);
+          const baseQty =
+            instrument.contractSize !== undefined
+              ? multiplyExchangeDecimal(detail.sz, instrument.contractSize)
+              : rawSzNorm;
+          qty = alignQtyToStep(baseQty, instrument.qtyStep);
+        } catch {
+          continue;
+        }
+        if (cmpDec(price, zeroStr) <= 0 || cmpDec(qty, zeroStr) <= 0) {
+          continue;
+        }
+
+        const notional = computeLiquidationNotional(price, qty, instrument);
+        const posLabel = detail.posSide?.trim().toLowerCase() || side;
+        const eventId = `okx:${instId}:${tsEvent}:${posLabel}:${price}:${rawSzNorm}`;
+        records.push(
+          LiquidationRecordSchema.parse({
+            instrumentId: instrument.instrumentId,
+            tsEvent,
+            tsAvailable,
+            side,
+            price,
+            qty,
+            notional,
+            source: "rest",
+            eventId,
+          }),
+        );
+      }
+    }
+
+    records.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
+    if (options.limit !== undefined && records.length > options.limit) {
+      return records.slice(records.length - options.limit);
+    }
+    return records;
+  }
+
+  async *streamLiquidations(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<LiquidationRecord> {
+    if (instrument.contractType !== "perpetual") {
+      return;
+    }
+    const seen = new BoundedDedupSet(2_000);
+    const ws = this.resolveMicrostructureWs();
+
+    if (ws?.watchLiquidations) {
+      while (!signal?.aborted) {
+        const entries = await ws.watchLiquidations(instrument.symbol);
+        if (signal?.aborted) break;
+        const tsAvailable = this.now();
+        for (const entry of entries) {
+          const rec = normalizeRawLiquidationEntry({
+            instrument,
+            entry,
+            tsAvailable,
+            source: "ws",
+            convertContractSize: true,
+          });
+          if (!rec) continue;
+          if (seen.add(liquidationDedupKey(rec))) {
+            yield rec;
+            if (signal?.aborted) return;
+          }
+        }
+      }
+      return;
+    }
+
+    while (!signal?.aborted) {
+      const batch = await this.fetchRecentLiquidations(instrument, { limit: 100 });
+      if (signal?.aborted) break;
+      for (const rec of batch) {
+        if (seen.add(liquidationDedupKey(rec))) {
+          yield rec;
+          if (signal?.aborted) return;
+        }
+      }
+      await sleepWithAbort(this.liqPollIntervalMs, signal);
+    }
+  }
+
+  async fetchOrderBookSummary(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): Promise<OrderBookSummaryRecord | null> {
+    const instId = toOkxInstId(instrument);
+    const data = await this.fetchOkxJson(
+      `/api/v5/market/books?instId=${encodeURIComponent(instId)}&sz=400`,
+      signal,
+    );
+    const tsAvailable = this.now();
+    const row = Array.isArray(data) && data[0] && typeof data[0] === "object"
+      ? (data[0] as {
+          bids?: readonly (readonly [unknown, unknown])[];
+          asks?: readonly (readonly [unknown, unknown])[];
+          ts?: string;
+        })
+      : null;
+    if (!row) {
+      return null;
+    }
+    const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
+    return extractOrderBookSummary({
+      instrument,
+      bids: row.bids ?? [],
+      asks: row.asks ?? [],
+      tsEvent,
+      tsAvailable,
+      convertContractSize: true,
+    });
+  }
+
+  async *streamOrderBookSummaries(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<OrderBookSummaryRecord> {
+    const ws = this.resolveMicrostructureWs();
+    yield* streamOrderBookSummariesWithFallback({
+      instrument,
+      signal,
+      intervalMs: this.orderBookSampleIntervalMs,
+      now: this.now,
+      convertContractSize: true,
+      limit: 400,
+      watchOrderBook: ws?.watchOrderBook
+        ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
+        : undefined,
+      fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
+    });
   }
 
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
