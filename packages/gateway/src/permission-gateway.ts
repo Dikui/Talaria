@@ -4,6 +4,7 @@ import {
   AlertRuleSchema,
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
+  CreateDownloadJobInputSchema,
   PitQueryOptionsSchema,
   PluginConfigSchema,
   ProposalDraftKindSchema,
@@ -23,14 +24,20 @@ import {
   type ChartOverlayGeometry,
   type ContractType,
   type CoreEventStream,
+  type CreateDownloadJobInput,
   type DataFoundationPort,
   type DecimalStr,
+  type DerivativeKind,
+  type DerivativeRecord,
+  type DownloadJob,
   type EvidenceSnapshot,
+  type FeedStreamStatus,
   type GatewayAction,
   type Instrument,
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
+  type PluginSeriesRenderMeta,
   type PointInTimeView,
   type Principal,
   type ProposalDraft,
@@ -103,10 +110,25 @@ export interface PluginDescriptor {
     readonly version: string;
     readonly kind: string;
     readonly displayName: string;
+    readonly description?: string;
     readonly paramsSchema: Record<string, unknown>;
+    readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
   };
   readonly config: PluginConfig | null;
 }
+
+const FocusStreamsInputSchema = z.object({
+  targets: z.array(
+    z.object({
+      instrumentId: z.string().min(1),
+      timeframe: TimeframeSchema,
+    }),
+  ),
+});
+
+const DownloadControlSchema = z.object({
+  action: z.enum(["pause", "resume", "cancel"]),
+});
 
 export interface PermissionGatewayOptions {
   readonly dataFoundation: DataFoundationPort;
@@ -1193,6 +1215,143 @@ export class PermissionGateway {
       const msg = error instanceof Error ? error.message : String(error);
       this.denyGate(ctx, "research.scan", resource, "RESEARCH_SCAN_FAILED", 500, msg);
     }
+  }
+
+  async getLatestDerivatives(
+    ctx: GatewayCallerContext,
+    instrumentId: string,
+  ): Promise<{
+    readonly instrumentId: string;
+    readonly latest: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  }> {
+    const resource = `derivatives:latest:${instrumentId}`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource);
+    const latest = this.dataFoundation.getLatestDerivatives
+      ? this.dataFoundation.getLatestDerivatives(instrumentId)
+      : {};
+    return { instrumentId, latest };
+  }
+
+  async getFeedStatuses(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly statuses: readonly FeedStreamStatus[] }> {
+    this.authorizeOrThrow(ctx, "core.read", "feed:status");
+    const statuses = this.dataFoundation.getFeedStatuses
+      ? this.dataFoundation.getFeedStatuses()
+      : [];
+    return { statuses };
+  }
+
+  async setFocusedStreams(
+    ctx: GatewayCallerContext,
+    input: { readonly targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[] },
+  ): Promise<{ readonly targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[] }> {
+    const resource = "streams:focus";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const parsed = FocusStreamsInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (this.dataFoundation.ensureRecentHistory) {
+      for (const target of parsed.data.targets) {
+        await this.dataFoundation.ensureRecentHistory(target.instrumentId, target.timeframe).catch(() => {});
+      }
+    }
+    if (this.core.setFocusedStreams) {
+      await this.core.setFocusedStreams(parsed.data.targets);
+    }
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Focused streams set to ${parsed.data.targets.map((t) => `${t.instrumentId}:${t.timeframe}`).join(", ") || "none"}`,
+    );
+    return parsed.data;
+  }
+
+  async listDownloadJobs(ctx: GatewayCallerContext): Promise<readonly DownloadJob[]> {
+    this.authorizeOrThrow(ctx, "core.read", "downloads:list");
+    return this.dataFoundation.listDownloadJobs ? this.dataFoundation.listDownloadJobs() : [];
+  }
+
+  async enqueueDownloadJob(
+    ctx: GatewayCallerContext,
+    input: CreateDownloadJobInput,
+  ): Promise<DownloadJob> {
+    const raw = (input && typeof input === "object" ? input : {}) as Partial<CreateDownloadJobInput>;
+    const resource = `downloads:enqueue:${String(raw.instrumentId ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const parsed = CreateDownloadJobInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.enqueueDownloadJob) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "DOWNLOAD_UNAVAILABLE",
+        503,
+        "DataFoundation does not support background downloads",
+      );
+    }
+    try {
+      const job = await this.dataFoundation.enqueueDownloadJob(parsed.data);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Enqueued download job ${job.jobId} for ${job.instrumentId} (${job.rangePreset})`,
+      );
+      return job;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+    }
+  }
+
+  async controlDownloadJob(
+    ctx: GatewayCallerContext,
+    jobId: string,
+    body: { readonly action: "pause" | "resume" | "cancel" },
+  ): Promise<DownloadJob> {
+    const resource = `downloads:control:${jobId}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const parsed = DownloadControlSchema.safeParse(body);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.controlDownloadJob) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "DOWNLOAD_UNAVAILABLE",
+        503,
+        "DataFoundation does not support background downloads",
+      );
+    }
+    const updated = await this.dataFoundation.controlDownloadJob(jobId, parsed.data.action);
+    if (!updated) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Download job not found: ${jobId}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Download job ${jobId} action=${parsed.data.action} -> ${updated.state}`,
+    );
+    return updated;
   }
 
   async listAuditRecords(

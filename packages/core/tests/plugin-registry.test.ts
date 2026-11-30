@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 4 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 7 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -35,11 +35,14 @@ describe("PluginRegistry", () => {
 
     expect([...summary.loaded].sort()).toEqual([
       "indicator.ema",
+      "indicator.orderflow-cvd",
+      "indicator.perp-derivatives",
       "signal.structure-touch",
       "structure.fvg",
+      "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(4);
+    expect(registry.list()).toHaveLength(7);
     expect(registry.get("indicator.ema")?.manifest.kind).toBe("indicator");
   });
 

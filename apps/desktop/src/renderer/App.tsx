@@ -19,10 +19,16 @@ import {
   type ContractType,
   type CoreEvent,
   type CoreIndicatorPoint,
+  type CreateDownloadJobInput,
   type DecimalStr,
+  type DerivativeKind,
+  type DerivativeRecord,
+  type DownloadJob,
   type EvidenceSnapshot,
+  type FeedStreamStatus,
   type Instrument,
   type OutputSource,
+  type PluginSeriesRenderMeta,
   type ProposalDraft,
   type SystemTradingMode,
   type Timeframe,
@@ -30,6 +36,7 @@ import {
 } from "@talaria/types";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
+import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
@@ -53,7 +60,6 @@ import {
   type WorkbenchLocale,
 } from "./lib/i18n.js";
 
-const DEFAULT_INSTRUMENTS = ["BTC-USDT-PERP", "ETH-USDT-PERP"] as const;
 const HEADER_QUICK_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
 const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
   "KEY_LEVEL",
@@ -99,11 +105,15 @@ export function App({
   initialKeepDaemonOnClose = false,
   initialLocale,
 }: AppProps) {
-  const [instrumentId, setInstrumentId] = useState<string>("BTC-USDT-PERP");
+  const [instrumentId, setInstrumentId] = useState<string>("OKX:BTC-USDT-PERP");
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [instruments, setInstruments] = useState<readonly Instrument[]>([]);
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+  const [downloadsOpen, setDownloadsOpen] = useState<boolean>(false);
+  const [downloadPreselectInstrument, setDownloadPreselectInstrument] = useState<Instrument | null>(
+    null,
+  );
   const [theme, setTheme] = useState<WorkbenchTheme>("dark");
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
     resolveInitialLocale(initialLocale),
@@ -121,6 +131,14 @@ export function App({
   const [seriesByPlugin, setSeriesByPlugin] = useState<
     Readonly<Record<string, readonly CoreIndicatorPoint[]>>
   >({});
+  const [seriesMetaByPlugin, setSeriesMetaByPlugin] = useState<
+    Readonly<Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>>
+  >({});
+  const [latestDerivatives, setLatestDerivatives] = useState<
+    Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>
+  >({});
+  const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
+  const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
     ...OUTPUT_SOURCES,
@@ -177,6 +195,9 @@ export function App({
         triggerList,
         auditList,
         sysState,
+        latestDerivMap,
+        feedStatusList,
+        downloadJobList,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listInstruments(),
@@ -189,12 +210,37 @@ export function App({
         gatewayClient.listAlertTriggers(50),
         gatewayClient.listAuditRecords(20),
         gatewayClient.getSystemState(),
+        gatewayClient.getLatestDerivatives
+          ? gatewayClient.getLatestDerivatives(instrumentId).catch(() => ({}))
+          : Promise.resolve({} as Partial<Record<DerivativeKind, DerivativeRecord>>),
+        gatewayClient.getFeedStatuses
+          ? gatewayClient.getFeedStatuses().catch(() => [])
+          : Promise.resolve([] as readonly FeedStreamStatus[]),
+        gatewayClient.listDownloadJobs
+          ? gatewayClient.listDownloadJobs().catch(() => [])
+          : Promise.resolve([] as readonly DownloadJob[]),
       ]);
 
       setVenues(venueList);
       setInstruments(instrumentList);
+      if (
+        instrumentList.length > 0 &&
+        !instrumentList.some((item) => item.instrumentId === instrumentId)
+      ) {
+        setInstrumentId(instrumentList[0]!.instrumentId);
+      }
       setBars(barsView.bars);
+      const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
+      for (const rec of barsView.derivatives) {
+        const prev = mergedDerivs[rec.kind];
+        if (!prev || rec.tsEvent >= prev.tsEvent) {
+          mergedDerivs[rec.kind] = rec;
+        }
+      }
+      Object.assign(mergedDerivs, latestDerivMap);
+      setLatestDerivatives(mergedDerivs);
       setSeriesByPlugin(chartState.seriesByPlugin);
+      setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
       setOverlays(mergeOverlays(overlayList, chartState.overlays));
       setPlugins(pluginList);
       setDrafts(draftList);
@@ -202,6 +248,8 @@ export function App({
       setTriggers(triggerList);
       setAudits(auditList);
       setSystemMode(sysState.mode);
+      setFeedStatuses(feedStatusList);
+      setDownloadJobs(downloadJobList);
     } catch (error) {
       setErrorBanner(error instanceof Error ? error.message : String(error));
     } finally {
@@ -212,6 +260,10 @@ export function App({
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    void gatewayClient.setFocusedStreams?.([{ instrumentId, timeframe }])?.catch(() => {});
+  }, [gatewayClient, instrumentId, timeframe]);
 
   useEffect(() => {
     const unsubscribe = gatewayClient.subscribeEvents(
@@ -231,12 +283,48 @@ export function App({
               return [...prev, event.tick.bar];
             });
           }
+        } else if (event.type === "market.derivative") {
+          if (event.record.instrumentId === instrumentId) {
+            setLatestDerivatives((prev) => {
+              const existing = prev[event.record.kind];
+              if (!existing || event.record.tsEvent >= existing.tsEvent) {
+                return { ...prev, [event.record.kind]: event.record };
+              }
+              return prev;
+            });
+          }
+        } else if (event.type === "feed.status") {
+          setFeedStatuses((prev) => {
+            const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = event.status;
+              return next;
+            }
+            return [...prev, event.status];
+          });
+        } else if (event.type === "download.updated") {
+          setDownloadJobs((prev) => {
+            const idx = prev.findIndex((j) => j.jobId === event.job.jobId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = event.job;
+              return next;
+            }
+            return [event.job, ...prev];
+          });
         } else if (event.type === "plugin.evaluated") {
           if (event.instrumentId === instrumentId && event.timeframe === timeframe) {
             setSeriesByPlugin((prev) => ({
               ...prev,
               [event.pluginId]: event.series,
             }));
+            if (event.seriesMeta) {
+              setSeriesMetaByPlugin((prev) => ({
+                ...prev,
+                [event.pluginId]: event.seriesMeta!,
+              }));
+            }
             setOverlays((prev) => {
               const others = prev.filter(
                 (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
@@ -354,6 +442,7 @@ export function App({
         ]);
         setPlugins(pluginList);
         setSeriesByPlugin(chartState.seriesByPlugin);
+        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
         setOverlays(mergeOverlays(overlayList, chartState.overlays));
         setAudits(auditList);
       });
@@ -524,11 +613,15 @@ export function App({
   );
 
   const activeVenue = useMemo(() => {
-    return activeInstrument?.venue ?? venues.find((v) => v.status === "ACTIVE")?.venue ?? "binance";
-  }, [activeInstrument, venues]);
+    if (activeInstrument?.venue) return activeInstrument.venue;
+    if (instrumentId.includes(":")) {
+      return instrumentId.split(":")[0]!.toLowerCase();
+    }
+    return venues.find((v) => v.status === "ACTIVE")?.venue ?? "okx";
+  }, [activeInstrument, instrumentId, venues]);
 
   const activeVenueShortLabel = useMemo(() => {
-    return venues.find((v) => v.venue === activeVenue)?.shortName ?? "Binance";
+    return venues.find((v) => v.venue === activeVenue)?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
   }, [venues, activeVenue]);
 
   const activeContractType: ContractType = useMemo(() => {
@@ -540,7 +633,10 @@ export function App({
     if (activeInstrument) {
       return `${activeInstrument.baseAsset}/${activeInstrument.quoteAsset}`;
     }
-    return instrumentId.replace(/-(?:PERP|SPOT)$/i, "").replace("-", "/");
+    return instrumentId
+      .replace(/^[A-Z0-9_]+:/i, "")
+      .replace(/-(?:PERP|SPOT)$/i, "")
+      .replace("-", "/");
   }, [activeInstrument, instrumentId]);
 
   const discoverVenueInstruments = useCallback(
@@ -571,6 +667,50 @@ export function App({
     [gatewayClient, runMutation],
   );
 
+  const openDownloadsModal = useCallback((preselectedInstrument?: Instrument) => {
+    setDownloadPreselectInstrument(preselectedInstrument ?? null);
+    setDownloadsOpen(true);
+  }, []);
+
+  const enqueueDownloadJob = useCallback(
+    async (input: CreateDownloadJobInput): Promise<DownloadJob> => {
+      if (!gatewayClient.enqueueDownloadJob) {
+        throw new Error("Download API not configured");
+      }
+      const created = await gatewayClient.enqueueDownloadJob(input);
+      setDownloadJobs((prev) => {
+        const idx = prev.findIndex((j) => j.jobId === created.jobId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = created;
+          return next;
+        }
+        return [created, ...prev];
+      });
+      return created;
+    },
+    [gatewayClient],
+  );
+
+  const controlDownloadJob = useCallback(
+    async (jobId: string, action: "pause" | "resume" | "cancel") => {
+      await runMutation(async () => {
+        if (!gatewayClient.controlDownloadJob) return;
+        const updated = await gatewayClient.controlDownloadJob(jobId, action);
+        setDownloadJobs((prev) => {
+          const idx = prev.findIndex((j) => j.jobId === updated.jobId);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = updated;
+            return next;
+          }
+          return [updated, ...prev];
+        });
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -588,6 +728,10 @@ export function App({
     errorBanner,
     bars,
     seriesByPlugin,
+    seriesMetaByPlugin,
+    latestDerivatives,
+    feedStatuses,
+    downloadJobs,
     overlays,
     filteredOverlays,
     activeSources,
@@ -618,6 +762,9 @@ export function App({
     clearInspectedSnapshot,
     triggerLatchingStop,
     releaseLatchingStop,
+    openDownloadsModal,
+    enqueueDownloadJob,
+    controlDownloadJob,
     refreshAll,
   };
 
@@ -761,6 +908,18 @@ export function App({
 
             <button
               type="button"
+              className="btn-secondary btn-xs header-downloads-btn"
+              data-testid="open-downloads-btn"
+              onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+            >
+              {messages.openDownloadsBtn}
+              {downloadJobs.some((j) => j.state === "RUNNING" || j.state === "QUEUED")
+                ? ` (${downloadJobs.filter((j) => j.state === "RUNNING" || j.state === "QUEUED").length})`
+                : ""}
+            </button>
+
+            <button
+              type="button"
               className="btn-secondary btn-xs header-theme-btn"
               onClick={toggleTheme}
             >
@@ -875,7 +1034,16 @@ export function App({
             />
           )}
         </main>
-        <InstrumentPickerModal open={pickerOpen} onClose={() => setPickerOpen(false)} />
+        <InstrumentPickerModal
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          onOpenDownloadForInstrument={(inst) => openDownloadsModal(inst)}
+        />
+        <DataDownloadsModal
+          open={downloadsOpen}
+          onClose={() => setDownloadsOpen(false)}
+          preselectedInstrument={downloadPreselectInstrument}
+        />
       </div>
     </WorkbenchContext.Provider>
   );

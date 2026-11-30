@@ -18,6 +18,7 @@ import {
   type DeterministicCorePort,
   type MarketTickEvent,
   type PluginConfig,
+  type PluginSeriesRenderMeta,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -65,6 +66,9 @@ export interface ChartStateProjection {
   readonly timeframe: Timeframe;
   readonly cutoffTs: number;
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin?: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
   readonly overlays: readonly ChartOverlay[];
   readonly signals: readonly EmittedPluginSignal[];
 }
@@ -223,6 +227,13 @@ export class DeterministicCore implements DeterministicCorePort {
     { readonly instrumentId: string; readonly timeframe: Timeframe; readonly cutoffTs: number }
   >();
   private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
+  private readonly managedBarStreams = new Map<string, () => void>();
+  private readonly managedDerivStreams = new Map<string, AbortController>();
+  private focusedStreamTargets: readonly {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+  }[] = [];
+  private readonly foundationUnsubscribers: Array<() => void> = [];
 
   constructor(options: DeterministicCoreOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -239,6 +250,40 @@ export class DeterministicCore implements DeterministicCorePort {
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
     this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
     this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
+
+    if (this.dataFoundation.onDerivativeTick) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onDerivativeTick((record) => {
+          this.eventStreamImpl.emit({
+            type: "market.derivative",
+            tsUtc: this.now(),
+            record,
+          });
+        }),
+      );
+    }
+    if (this.dataFoundation.onFeedStatus) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onFeedStatus((status) => {
+          this.eventStreamImpl.emit({
+            type: "feed.status",
+            tsUtc: this.now(),
+            status,
+          });
+        }),
+      );
+    }
+    if (this.dataFoundation.onDownloadJobUpdated) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onDownloadJobUpdated((job) => {
+          this.eventStreamImpl.emit({
+            type: "download.updated",
+            tsUtc: this.now(),
+            job,
+          });
+        }),
+      );
+    }
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -251,6 +296,18 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   close(): void {
+    for (const unsub of this.foundationUnsubscribers) {
+      unsub();
+    }
+    this.foundationUnsubscribers.length = 0;
+    for (const stop of this.managedBarStreams.values()) {
+      stop();
+    }
+    this.managedBarStreams.clear();
+    for (const ac of this.managedDerivStreams.values()) {
+      ac.abort();
+    }
+    this.managedDerivStreams.clear();
     for (const stream of this.activeStreams) {
       stream.abort();
     }
@@ -325,7 +382,90 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   async upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
-    return this.store.upsertAlertRule(rule);
+    const saved = this.store.upsertAlertRule(rule);
+    await this.refreshManagedStreams();
+    return saved;
+  }
+
+  getManagedStreamKeys(): readonly string[] {
+    return Array.from(this.managedBarStreams.keys()).sort();
+  }
+
+  async setFocusedStreams(
+    targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
+  ): Promise<void> {
+    this.focusedStreamTargets = [...targets];
+    await this.refreshManagedStreams();
+  }
+
+  async refreshManagedStreams(): Promise<void> {
+    const desiredBars = new Map<string, { readonly instrumentId: string; readonly timeframe: Timeframe }>();
+    for (const t of this.focusedStreamTargets) {
+      if (this.dataFoundation.instruments.get(t.instrumentId)) {
+        desiredBars.set(`${t.instrumentId}:${t.timeframe}`, t);
+      }
+    }
+    for (const rule of this.store.listAlertRules()) {
+      if (rule.enabled && this.dataFoundation.instruments.get(rule.instrumentId)) {
+        desiredBars.set(`${rule.instrumentId}:${rule.timeframe}`, {
+          instrumentId: rule.instrumentId,
+          timeframe: rule.timeframe,
+        });
+      }
+    }
+
+    for (const [key, stop] of this.managedBarStreams.entries()) {
+      if (!desiredBars.has(key)) {
+        stop();
+        this.managedBarStreams.delete(key);
+      }
+    }
+
+    for (const [key, target] of desiredBars.entries()) {
+      if (!this.managedBarStreams.has(key)) {
+        this.managedBarStreams.set(
+          key,
+          this.startRealtimeStream(target.instrumentId, target.timeframe),
+        );
+      }
+    }
+
+    const desiredPerpInstruments = new Set<string>();
+    for (const target of desiredBars.values()) {
+      const inst = this.dataFoundation.instruments.get(target.instrumentId);
+      if (inst && inst.contractType === "perpetual") {
+        desiredPerpInstruments.add(inst.instrumentId);
+      }
+    }
+
+    for (const [instId, ac] of this.managedDerivStreams.entries()) {
+      if (!desiredPerpInstruments.has(instId)) {
+        ac.abort();
+        this.managedDerivStreams.delete(instId);
+      }
+    }
+
+    if (this.dataFoundation.subscribeDerivatives) {
+      for (const instId of desiredPerpInstruments) {
+        if (!this.managedDerivStreams.has(instId)) {
+          const ac = new AbortController();
+          this.managedDerivStreams.set(instId, ac);
+          void (async () => {
+            try {
+              for await (const _rec of this.dataFoundation.subscribeDerivatives!(
+                instId,
+                undefined,
+                ac.signal,
+              )) {
+                if (ac.signal.aborted) break;
+              }
+            } catch {
+              // Supervisor inside DataFoundation handles reconnects; ignore abort errors
+            }
+          })();
+        }
+      }
+    }
   }
 
   async listAlertTriggers(limit = 100): Promise<readonly AlertTriggerEvent[]> {
@@ -365,6 +505,7 @@ export class DeterministicCore implements DeterministicCorePort {
     const ctx = createPluginReadonlyContext(view);
 
     const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
+    const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
     const allOverlays: ChartOverlay[] = [];
     const allSignals: EmittedPluginSignal[] = [];
 
@@ -387,6 +528,9 @@ export class DeterministicCore implements DeterministicCorePort {
       const result = plugin.compute(ctx, params);
       const series = buildCoreSeriesPoints(result);
       seriesByPlugin[plugin.manifest.id] = series;
+      if (plugin.manifest.seriesSchema) {
+        seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
+      }
 
       const primitives = plugin.describeChartOverlays
         ? plugin.describeChartOverlays(result)
@@ -431,6 +575,7 @@ export class DeterministicCore implements DeterministicCorePort {
         cutoffTs,
         overlays: activeProjected,
         series,
+        ...(plugin.manifest.seriesSchema ? { seriesMeta: plugin.manifest.seriesSchema } : {}),
       });
     }
 
@@ -439,6 +584,7 @@ export class DeterministicCore implements DeterministicCorePort {
       timeframe,
       cutoffTs,
       seriesByPlugin,
+      seriesMetaByPlugin,
       overlays: allOverlays,
       signals: allSignals,
     };
@@ -643,23 +789,32 @@ export class DeterministicCore implements DeterministicCorePort {
 
   startRealtimeStream(instrumentId: string, timeframe: Timeframe): () => void {
     let aborted = false;
+    const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe);
+    const iterator = iterable[Symbol.asyncIterator]();
+    const stopIterator = () => {
+      aborted = true;
+      void iterator.return?.().catch(() => {});
+    };
     const handle = {
-      abort: () => {
-        aborted = true;
-      },
+      abort: stopIterator,
       done: Promise.resolve(),
     };
 
     handle.done = (async () => {
-      for await (const tick of this.dataFoundation.subscribeRealtime(instrumentId, timeframe)) {
-        if (aborted) break;
-        await this.processMarketTick(tick);
+      try {
+        while (!aborted) {
+          const step = await iterator.next();
+          if (aborted || step.done) break;
+          await this.processMarketTick(step.value);
+        }
+      } catch {
+        // Ignore stream teardown errors on abort
       }
     })();
 
     this.activeStreams.add(handle);
     return () => {
-      aborted = true;
+      stopIterator();
       this.activeStreams.delete(handle);
     };
   }

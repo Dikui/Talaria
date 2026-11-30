@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { Timeframe } from "@talaria/types";
 
 export type PartitionDataKind = "bars" | "derivatives";
 
@@ -153,6 +154,59 @@ export class ManifestStore {
       createdTs: r.created_ts as number,
       active: r.active === 1,
     }));
+  }
+
+  getMaxBarTsEvent(instrumentId: string, timeframe: Timeframe): number | null {
+    const row = this.db
+      .prepare(
+        `
+        SELECT MAX(max_ts_event) AS max_ts
+        FROM cold_partitions
+        WHERE active = 1 AND data_kind = 'bars' AND instrument_id = ? AND sub_key = ?
+      `,
+      )
+      .get(instrumentId, timeframe) as { max_ts: number | null } | undefined;
+    return typeof row?.max_ts === "number" ? row.max_ts : null;
+  }
+
+  getCoverageSummary(instrumentId: string): {
+    readonly earliestBarTs: number | undefined;
+    readonly latestBarTs: number | undefined;
+    readonly earliestDerivativeTs: number | undefined;
+    readonly latestDerivativeTs: number | undefined;
+    readonly filePaths: readonly string[];
+  } {
+    const barRow = this.db
+      .prepare(
+        `
+        SELECT MIN(min_ts_event) AS min_ts, MAX(max_ts_event) AS max_ts
+        FROM cold_partitions
+        WHERE active = 1 AND data_kind = 'bars' AND instrument_id = ?
+      `,
+      )
+      .get(instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
+    const derivRow = this.db
+      .prepare(
+        `
+        SELECT MIN(min_ts_event) AS min_ts, MAX(max_ts_event) AS max_ts
+        FROM cold_partitions
+        WHERE active = 1 AND data_kind = 'derivatives' AND instrument_id = ?
+      `,
+      )
+      .get(instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
+    const files = this.db
+      .prepare(
+        "SELECT file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ?",
+      )
+      .all(instrumentId) as Array<{ file_path: string }>;
+
+    return {
+      earliestBarTs: typeof barRow?.min_ts === "number" ? barRow.min_ts : undefined,
+      latestBarTs: typeof barRow?.max_ts === "number" ? barRow.max_ts : undefined,
+      earliestDerivativeTs: typeof derivRow?.min_ts === "number" ? derivRow.min_ts : undefined,
+      latestDerivativeTs: typeof derivRow?.max_ts === "number" ? derivRow.max_ts : undefined,
+      filePaths: files.map((f) => f.file_path),
+    };
   }
 
   close(): void {

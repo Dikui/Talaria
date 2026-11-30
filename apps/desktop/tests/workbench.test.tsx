@@ -14,8 +14,13 @@ import {
   type AuditRecord,
   type BarRecord,
   type ChartOverlay,
+  type CoreEvent,
   type CoreIndicatorPoint,
+  type DerivativeKind,
+  type DerivativeRecord,
+  type DownloadJob,
   type EvidenceSnapshot,
+  type FeedStreamStatus,
   type Instrument,
   type ProposalDraft,
   type SystemTradingMode,
@@ -44,10 +49,10 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-function makeSampleBars(): BarRecord[] {
+function makeSampleBars(instrumentId = "OKX:BTC-USDT-PERP"): BarRecord[] {
   const baseTs = 1_700_000_000_000;
   return [0, 1, 2, 3, 4].map((i) => ({
-    instrumentId: "BTC-USDT-PERP",
+    instrumentId,
     timeframe: "1m",
     tsEvent: baseTs + i * 60_000,
     tsAvailable: baseTs + (i + 1) * 60_000,
@@ -56,16 +61,19 @@ function makeSampleBars(): BarRecord[] {
     low: assertDecimalStr(String(49985 + i * 10)),
     close: assertDecimalStr(String(50015 + i * 10)),
     volume: assertDecimalStr("10.0"),
+    quoteVolume: assertDecimalStr("500150"),
+    takerBuyVolume: assertDecimalStr("5.8"),
     isClosed: true,
   }));
 }
 
 function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
   const baseTs = bars[0]!.tsEvent;
+  const instId = bars[0]!.instrumentId;
   return [
     {
       overlayId: "ov-key-1",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: instId,
       timeframe: "1m",
       kind: "key_level",
       source: "HUMAN",
@@ -82,7 +90,7 @@ function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
     },
     {
       overlayId: "ov-zone-1",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: instId,
       timeframe: "1m",
       kind: "zone",
       source: "DETERMINISTIC",
@@ -102,7 +110,7 @@ function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
     },
     {
       overlayId: "ov-trend-1",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: instId,
       timeframe: "1m",
       kind: "trendline",
       source: "AGENT",
@@ -135,7 +143,7 @@ function makeFakeGatewayClient(overrides?: {
       draftId: "draft-long-1",
       source: "AGENT",
       principal: "EXTERNAL_AGENT",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: "OKX:BTC-USDT-PERP",
       snapshotId: "snap-1234",
       kind: "chart_overlay",
       title:
@@ -155,7 +163,7 @@ function makeFakeGatewayClient(overrides?: {
   let alerts: AlertRule[] = overrides?.alerts ?? [
     {
       alertId: "alert-1",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: "OKX:BTC-USDT-PERP",
       timeframe: "1m",
       name: "Breakout above 50100",
       condition: { kind: "price_cross_above", threshold: assertDecimalStr("50100.0") },
@@ -169,7 +177,7 @@ function makeFakeGatewayClient(overrides?: {
     {
       triggerId: "trig-1",
       alertId: "alert-1",
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: "OKX:BTC-USDT-PERP",
       timeframe: "1m",
       snapshotId: "snap-1234",
       triggerPrice: assertDecimalStr("50105.0"),
@@ -187,6 +195,9 @@ function makeFakeGatewayClient(overrides?: {
         paramsSchema: {
           period: { type: "integer", label: "Period", defaultValue: 20, min: 1, max: 500 },
         },
+        seriesSchema: {
+          ema: { label: "EMA", pane: "price", style: "line" },
+        },
       },
       config: {
         pluginId: "indicator.ema",
@@ -195,8 +206,35 @@ function makeFakeGatewayClient(overrides?: {
         updatedTs: 1_700_000_000_000,
       },
     },
+    {
+      manifest: {
+        id: "indicator.orderflow-cvd",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Taker Volume & CVD",
+        paramsSchema: {},
+        seriesSchema: {
+          delta: { label: "Delta", pane: "subpane", style: "histogram" },
+          cvd: { label: "CVD", pane: "subpane", style: "line" },
+        },
+      },
+      config: {
+        pluginId: "indicator.orderflow-cvd",
+        enabled: true,
+        params: {},
+        updatedTs: 1_700_000_000_000,
+      },
+    },
   ];
   const venues: VenueDescriptor[] = [
+    {
+      venue: "okx",
+      displayName: "OKX",
+      shortName: "OKX",
+      category: "crypto",
+      supportedContractTypes: ["perpetual", "spot"],
+      status: "ACTIVE",
+    },
     {
       venue: "binance",
       displayName: "Binance",
@@ -206,9 +244,9 @@ function makeFakeGatewayClient(overrides?: {
       status: "ACTIVE",
     },
     {
-      venue: "okx",
-      displayName: "OKX",
-      shortName: "OKX",
+      venue: "bybit",
+      displayName: "Bybit",
+      shortName: "Bybit",
       category: "crypto",
       supportedContractTypes: ["perpetual", "spot"],
       status: "RESERVED",
@@ -216,8 +254,8 @@ function makeFakeGatewayClient(overrides?: {
   ];
   let instruments: Instrument[] = [
     {
-      instrumentId: "BTC-USDT-PERP",
-      venue: "binance",
+      instrumentId: "OKX:BTC-USDT-PERP",
+      venue: "okx",
       symbol: "BTC/USDT:USDT",
       baseAsset: "BTC",
       quoteAsset: "USDT",
@@ -229,8 +267,8 @@ function makeFakeGatewayClient(overrides?: {
       active: true,
     },
     {
-      instrumentId: "ETH-USDT-PERP",
-      venue: "binance",
+      instrumentId: "OKX:ETH-USDT-PERP",
+      venue: "okx",
       symbol: "ETH/USDT:USDT",
       baseAsset: "ETH",
       quoteAsset: "USDT",
@@ -241,11 +279,50 @@ function makeFakeGatewayClient(overrides?: {
       qtyScale: 3,
       active: true,
     },
+    {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    },
   ];
   const discoverableMarkets: Instrument[] = [
     ...instruments,
     {
-      instrumentId: "SOL-USDT-PERP",
+      instrumentId: "OKX:SOL-USDT-PERP",
+      venue: "okx",
+      symbol: "SOL/USDT:USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.01"),
+      priceScale: 2,
+      qtyScale: 2,
+      active: true,
+    },
+    {
+      instrumentId: "OKX:SOL-USDT-SPOT",
+      venue: "okx",
+      symbol: "SOL/USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "spot",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 2,
+      qtyScale: 3,
+      active: true,
+    },
+    {
+      instrumentId: "BINANCE:SOL-USDT-PERP",
       venue: "binance",
       symbol: "SOL/USDT:USDT",
       baseAsset: "SOL",
@@ -258,7 +335,7 @@ function makeFakeGatewayClient(overrides?: {
       active: true,
     },
     {
-      instrumentId: "SOL-USDT-SPOT",
+      instrumentId: "BINANCE:SOL-USDT-SPOT",
       venue: "binance",
       symbol: "SOL/USDT",
       baseAsset: "SOL",
@@ -278,7 +355,7 @@ function makeFakeGatewayClient(overrides?: {
       principal: "EXTERNAL_AGENT",
       actorId: "agent-1",
       action: "draft.submit",
-      resource: "draft:submit:BTC-USDT-PERP:chart_overlay",
+      resource: "draft:submit:OKX:BTC-USDT-PERP:chart_overlay",
       snapshotId: "snap-1234",
       decision: "ALLOW",
       reason: "Submitted chart_overlay draft",
@@ -290,7 +367,83 @@ function makeFakeGatewayClient(overrides?: {
       tsEvent: bar.tsEvent,
       values: { ema: assertDecimalStr(String(50005 + idx * 8)) },
     })),
+    "indicator.orderflow-cvd": bars.map((bar, idx) => ({
+      tsEvent: bar.tsEvent,
+      values: {
+        delta: assertDecimalStr(idx % 2 === 0 ? "1.6" : "-0.8"),
+        cvd: assertDecimalStr(String(1.6 * (idx + 1))),
+      },
+    })),
   };
+
+  const latestDerivatives: Record<string, Partial<Record<DerivativeKind, DerivativeRecord>>> = {
+    "OKX:BTC-USDT-PERP": {
+      mark_price: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "mark_price",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("50055.2"),
+      },
+      index_price: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "index_price",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("50042.0"),
+      },
+      premium_index: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "premium_index",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("0.00026"),
+      },
+      funding_rate: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "funding_rate",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("0.00015"),
+        fundingIntervalHours: 8,
+      },
+      open_interest: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "open_interest",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("14250"),
+      },
+      open_interest_value: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "open_interest_value",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("713286600"),
+      },
+      top_long_short_position_ratio: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "top_long_short_position_ratio",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_240_000,
+        value: assertDecimalStr("1.28"),
+      },
+    },
+  };
+  const feedStatuses: FeedStreamStatus[] = [
+    {
+      streamKey: "bars:OKX:BTC-USDT-PERP:1m",
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "bars",
+      mode: "LIVE",
+      reconnectAttempt: 0,
+      gapCount: 0,
+      updatedTs: 1_700_000_240_000,
+    },
+  ];
+  let downloadJobs: DownloadJob[] = [];
+  const listeners = new Set<(event: CoreEvent) => void>();
 
   const calls = {
     setPluginConfig: vi.fn(),
@@ -302,6 +455,9 @@ function makeFakeGatewayClient(overrides?: {
     triggerLatchingStop: vi.fn(),
     getSnapshot: vi.fn(),
     selectVenueInstrument: vi.fn(),
+    setFocusedStreams: vi.fn(),
+    enqueueDownloadJob: vi.fn(),
+    controlDownloadJob: vi.fn(),
   };
 
   const client: TalariaGatewayClient = {
@@ -347,6 +503,13 @@ function makeFakeGatewayClient(overrides?: {
       timeframe,
       cutoffTs: bars[bars.length - 1]!.tsAvailable,
       seriesByPlugin,
+      seriesMetaByPlugin: {
+        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "indicator.orderflow-cvd": {
+          delta: { label: "Delta", pane: "subpane", style: "histogram" },
+          cvd: { label: "CVD", pane: "subpane", style: "line" },
+        },
+      },
       overlays: overlays.filter((o) => o.active),
       signals: [],
       activePlugins: plugins,
@@ -481,10 +644,67 @@ function makeFakeGatewayClient(overrides?: {
       mode = "ANALYSIS_ONLY";
       return { mode };
     },
-    subscribeEvents: () => () => {},
+    getLatestDerivatives: async (instrumentId) => latestDerivatives[instrumentId] ?? {},
+    getFeedStatuses: async () => feedStatuses,
+    setFocusedStreams: async (targets) => {
+      calls.setFocusedStreams(targets);
+      return { targets };
+    },
+    listDownloadJobs: async () => downloadJobs,
+    enqueueDownloadJob: async (input) => {
+      calls.enqueueDownloadJob(input);
+      const job: DownloadJob = {
+        jobId: `dl-${downloadJobs.length + 1}`,
+        venue: input.instrumentId.startsWith("BINANCE:") ? "binance" : "okx",
+        instrumentId: input.instrumentId,
+        timeframes: input.timeframes ?? ["1m"],
+        rangePreset: input.rangePreset ?? "30d",
+        includeDerivatives: input.includeDerivatives ?? true,
+        startTs: 1_697_408_240_000,
+        endTs: 1_700_000_240_000,
+        state: "RUNNING",
+        progressPct: 25,
+        currentStep: "Downloading 1m bars",
+        barsDownloaded: 120,
+        derivativesDownloaded: 15,
+        coverage: {
+          earliestBarTs: 1_700_000_000_000,
+          latestBarTs: 1_700_007_200_000,
+          bytesOnDisk: 12_288,
+        },
+        createdTs: 1_700_000_240_000,
+        updatedTs: 1_700_000_245_000,
+      };
+      downloadJobs = [job, ...downloadJobs];
+      return job;
+    },
+    controlDownloadJob: async (jobId, action) => {
+      calls.controlDownloadJob(jobId, action);
+      const existing = downloadJobs.find((j) => j.jobId === jobId)!;
+      const nextState =
+        action === "pause" ? "PAUSED" : action === "resume" ? "RUNNING" : "CANCELLED";
+      const updated: DownloadJob = { ...existing, state: nextState };
+      downloadJobs = downloadJobs.map((j) => (j.jobId === jobId ? updated : j));
+      return updated;
+    },
+    subscribeEvents: (onEvent, onStatus) => {
+      listeners.add(onEvent);
+      onStatus?.("connected");
+      return () => {
+        listeners.delete(onEvent);
+      };
+    },
   };
 
-  return { client, calls };
+  return {
+    client,
+    calls,
+    emitEvent: (event: CoreEvent) => {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    },
+  };
 }
 
 describe("ChartSurfaceAdapter", () => {
@@ -523,7 +743,7 @@ describe("ChartSurfaceAdapter", () => {
     expect(container.textContent).toContain("Bullish FVG");
 
     adapter.update({
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId: "OKX:BTC-USDT-PERP",
       timeframe: "1m",
       bars,
       seriesByPlugin,
@@ -532,6 +752,54 @@ describe("ChartSurfaceAdapter", () => {
     });
     expect(container.querySelector('[data-theme="light"]')).not.toBeNull();
     expect(adapter.getRenderedSnapshot().overlayIds).toEqual(["ov-key-1"]);
+
+    adapter.destroy();
+    container.remove();
+  });
+
+  it("isolates subpane series (CVD / perp-derivatives) into independent SVG strips below price pane", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const bars = makeSampleBars("OKX:BTC-USDT-PERP");
+    const adapter = new ChartSurfaceAdapter(container, {
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {
+        "indicator.ema": bars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          values: { ema: assertDecimalStr(String(50005 + i * 8)) },
+        })),
+        "indicator.orderflow-cvd": bars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          values: {
+            delta: assertDecimalStr(i % 2 === 0 ? "5.2" : "-3.1"),
+            cvd: assertDecimalStr(String(12 + i * 4)),
+          },
+        })),
+      },
+      seriesMetaByPlugin: {
+        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "indicator.orderflow-cvd": {
+          delta: { label: "Delta", pane: "subpane", style: "histogram" },
+          cvd: { label: "CVD", pane: "subpane", style: "line" },
+        },
+      },
+      overlays: [],
+      theme: "dark",
+      locale: "zh-CN",
+    });
+
+    const priceSvg = container.querySelector('[data-testid="chart-price-svg"]');
+    expect(priceSvg).not.toBeNull();
+    expect(priceSvg!.querySelector('[data-series="indicator.ema:ema"]')).not.toBeNull();
+    expect(priceSvg!.querySelector('[data-series="indicator.orderflow-cvd:cvd"]')).toBeNull();
+
+    const cvdSubpane = container.querySelector('[data-testid="chart-subpane-indicator.orderflow-cvd"]');
+    expect(cvdSubpane).not.toBeNull();
+    expect(cvdSubpane!.querySelector('[data-series="indicator.orderflow-cvd:cvd"]')).not.toBeNull();
+    expect(cvdSubpane!.querySelectorAll('[data-series="indicator.orderflow-cvd:delta"]').length).toBe(5);
 
     adapter.destroy();
     container.remove();
@@ -804,9 +1072,9 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "4h", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:BTC-USDT-PERP", "4h", expect.any(Number), 200);
       expect(computeStateSpy).toHaveBeenCalledWith(
-        "BTC-USDT-PERP",
+        "OKX:BTC-USDT-PERP",
         "4h",
         expect.any(Number),
         200,
@@ -816,9 +1084,9 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "1M", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:BTC-USDT-PERP", "1M", expect.any(Number), 200);
       expect(computeStateSpy).toHaveBeenCalledWith(
-        "BTC-USDT-PERP",
+        "OKX:BTC-USDT-PERP",
         "1M",
         expect.any(Number),
         200,
@@ -827,7 +1095,7 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("opens Exchange & Instrument Picker, separates perp/spot on instruments rather than venues, and selects SOL-USDT-SPOT", async () => {
+  it("opens Exchange & Instrument Picker, separates perp/spot, and selects BINANCE:SOL-USDT-SPOT", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -836,47 +1104,144 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
-      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("OKX");
       expect(triggerText).toContain("永续");
-      expect(triggerText).not.toContain("币安");
     });
+
+    // Perpetual chart renders live derivatives strip and feed status badge
+    expect(screen.getByTestId("feed-status-badge").textContent).toBe("实时流");
+    const derivStrip = screen.getByTestId("derivatives-strip");
+    expect(derivStrip.textContent).toContain("50055.2");
+    expect(derivStrip.textContent).toContain("+0.0150%");
 
     fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
 
     await waitFor(() => {
       expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
+      expect(screen.getByTestId("venue-option-okx").textContent).toContain("OKX");
       expect(screen.getByTestId("venue-option-binance").textContent).toContain("Binance");
-      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
-      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    // Check reserved exchange shows notice and switch back button
-    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    // Reserved venue (Bybit) shows notice and switches back to OKX
+    fireEvent.click(screen.getByTestId("venue-option-bybit"));
     await waitFor(() => {
       expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "切换至 Binance" }));
+    fireEvent.click(screen.getByRole("button", { name: "切换至 OKX" }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    // Filter by Spot vs Perpetual inside Binance
+    // Switch to Binance and filter to Spot only
+    fireEvent.click(screen.getByTestId("venue-option-binance"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT")).toBeTruthy();
+    });
+
     fireEvent.click(screen.getByTestId("contract-filter-spot"));
     await waitFor(() => {
-      expect(screen.queryByTestId("market-row-SOL-USDT-PERP")).toBeNull();
-      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+      expect(screen.queryByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("market-row-SOL-USDT-SPOT"));
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT"));
     await waitFor(() => {
-      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "SOL-USDT-SPOT");
+      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "BINANCE:SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
-      expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-SPOT", "1m", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:SOL-USDT-SPOT", "1m", expect.any(Number), 200);
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
       expect(triggerText).toContain("Binance");
       expect(triggerText).toContain("现货");
       expect(triggerText).toContain("SOL/USDT");
+      // Spot market hides perpetual derivatives strip
+      expect(screen.queryByTestId("derivatives-strip")).toBeNull();
+    });
+  });
+
+  it("opens Background Downloads modal, submits a job, reflects WS progress updates, and supports pause/resume/cancel", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls, emitEvent } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("download-preset-90d"));
+    fireEvent.click(screen.getByTestId("submit-download-job-btn"));
+
+    await waitFor(() => {
+      expect(calls.enqueueDownloadJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instrumentId: "OKX:BTC-USDT-PERP",
+          rangePreset: "90d",
+          includeDerivatives: true,
+        }),
+      );
+      expect(screen.getByTestId("download-job-dl-1")).toBeTruthy();
+    });
+
+    // Live market.derivative & download.updated WS updates
+    emitEvent({
+      type: "download.updated",
+      tsUtc: 1_700_000_260_000,
+      job: {
+        jobId: "dl-1",
+        venue: "okx",
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["1m", "15m", "1h"],
+        rangePreset: "90d",
+        includeDerivatives: true,
+        startTs: 1_692_224_000_000,
+        endTs: 1_700_000_240_000,
+        state: "RUNNING",
+        progressPct: 75,
+        currentStep: "Downloading derivatives",
+        barsDownloaded: 129600,
+        derivativesDownloaded: 2400,
+        coverage: {
+          earliestBarTs: 1_692_224_000_000,
+          latestBarTs: 1_700_000_240_000,
+          bytesOnDisk: 2_621_440,
+        },
+        createdTs: 1_700_000_240_000,
+        updatedTs: 1_700_000_260_000,
+      },
+    });
+
+    await waitFor(() => {
+      const card = screen.getByTestId("download-job-dl-1");
+      expect(card.textContent).toContain("75%");
+      expect(card.textContent).toContain("Downloading derivatives");
+      expect(card.textContent).toContain("2.50 MB");
+    });
+
+    fireEvent.click(screen.getByTestId("pause-job-dl-1"));
+    await waitFor(() => {
+      expect(calls.controlDownloadJob).toHaveBeenCalledWith("dl-1", "pause");
+      expect(screen.getByTestId("resume-job-dl-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("resume-job-dl-1"));
+    await waitFor(() => {
+      expect(calls.controlDownloadJob).toHaveBeenCalledWith("dl-1", "resume");
+      expect(screen.getByTestId("cancel-job-dl-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("cancel-job-dl-1"));
+    await waitFor(() => {
+      expect(calls.controlDownloadJob).toHaveBeenCalledWith("dl-1", "cancel");
     });
   });
 });

@@ -38,6 +38,12 @@ export function mapDuckBarRow(row: Record<string, unknown>, labelPrefix: string)
     ...(row.quote_volume !== null && row.quote_volume !== undefined
       ? { quoteVolume: normalizeDecimalStr(row.quote_volume as string) }
       : {}),
+    ...(row.taker_buy_volume !== null && row.taker_buy_volume !== undefined
+      ? { takerBuyVolume: normalizeDecimalStr(row.taker_buy_volume as string) }
+      : {}),
+    ...(row.taker_buy_quote_volume !== null && row.taker_buy_quote_volume !== undefined
+      ? { takerBuyQuoteVolume: normalizeDecimalStr(row.taker_buy_quote_volume as string) }
+      : {}),
     isClosed: Boolean(row.is_closed),
     revision: bigintToSafeInt(row.revision, `${labelPrefix}.revision`),
   });
@@ -57,6 +63,14 @@ export function mapDuckDerivativeRow(
     ...(row.next_funding_ts !== null && row.next_funding_ts !== undefined
       ? {
           nextFundingTs: bigintToSafeInt(row.next_funding_ts, `${labelPrefix}.next_funding_ts`),
+        }
+      : {}),
+    ...(row.funding_interval_hours !== null && row.funding_interval_hours !== undefined
+      ? {
+          fundingIntervalHours: bigintToSafeInt(
+            row.funding_interval_hours,
+            `${labelPrefix}.funding_interval_hours`,
+          ),
         }
       : {}),
     revision: bigintToSafeInt(row.revision, `${labelPrefix}.revision`),

@@ -18,8 +18,12 @@ import {
   alignPriceToTick,
   alignQtyToStep,
   barCloseTs,
+  divideExchangeDecimal,
   normalizeExchangeDecimal,
+  subtractExchangeDecimal,
+  timeframeToMs,
 } from "./decimal-normalize.js";
+import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 export interface HistoricalQueryOptions {
   readonly sinceTs?: number;
@@ -105,21 +109,62 @@ export interface CcxtRestLike {
 export interface CcxtWsLike {
   watchOHLCV(symbol: string, timeframe: string): Promise<readonly RawOhlcvTuple[]>;
   watchMarkPrice?(symbol: string): Promise<RawFundingRateEntry>;
+  watchFundingRate?(symbol: string): Promise<RawFundingRateEntry>;
   close?(): Promise<void>;
 }
+
+export type BinanceFetchLike = (
+  input: string,
+  init?: { readonly signal?: AbortSignal },
+) => Promise<{
+  readonly ok: boolean;
+  readonly status: number;
+  json(): Promise<unknown>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}>;
 
 export interface CcxtBinanceUsdmFeedOptions {
   readonly restClient?: CcxtRestLike;
   readonly wsClient?: CcxtWsLike;
   readonly spotRestClient?: CcxtRestLike;
   readonly spotWsClient?: CcxtWsLike;
+  readonly fetchFn?: BinanceFetchLike;
   readonly now?: () => number;
+  readonly derivPollIntervalMs?: number;
+}
+
+const BINANCE_FAPI_BASE = "https://fapi.binance.com";
+const BINANCE_SPOT_BASE = "https://api.binance.com";
+const BINANCE_VISION_BASE = "https://data.binance.vision";
+const THIRTY_DAYS_MS = 30 * 86_400_000;
+const DAY_MS = 86_400_000;
+const DEFAULT_POLL_MS = 60_000;
+
+function toBinanceRawSymbol(instrument: Instrument): string {
+  return `${instrument.baseAsset}${instrument.quoteAsset}`;
+}
+
+function toBinanceStatsPeriod(timeframe?: Timeframe): string {
+  switch (timeframe) {
+    case "5m":
+    case "15m":
+    case "30m":
+    case "1h":
+    case "2h":
+    case "4h":
+    case "6h":
+    case "12h":
+    case "1d":
+      return timeframe;
+    default:
+      return "5m";
+  }
 }
 
 function normalizeOhlcvTuple(
   instrument: Instrument,
   timeframe: Timeframe,
-  tuple: RawOhlcvTuple,
+  tuple: readonly (number | string | undefined)[],
   tsAvailable: number,
   isClosed: boolean,
 ): BarRecord {
@@ -127,6 +172,9 @@ function normalizeOhlcvTuple(
   if (typeof tsOpen !== "number" || !Number.isSafeInteger(tsOpen) || tsOpen < 0) {
     throw new TypeError(`Invalid OHLCV timestamp from exchange: ${String(tsOpen)}`);
   }
+  const quoteVol = tuple[7];
+  const takerBuyVol = tuple[9];
+  const takerBuyQuoteVol = tuple[10];
   return BarRecordSchema.parse({
     instrumentId: instrument.instrumentId,
     timeframe,
@@ -137,6 +185,15 @@ function normalizeOhlcvTuple(
     low: alignPriceToTick(l, instrument.priceTick),
     close: alignPriceToTick(c, instrument.priceTick),
     volume: alignQtyToStep(v, instrument.qtyStep),
+    ...(quoteVol !== undefined && quoteVol !== "" && quoteVol !== null
+      ? { quoteVolume: normalizeExchangeDecimal(quoteVol) }
+      : {}),
+    ...(takerBuyVol !== undefined && takerBuyVol !== "" && takerBuyVol !== null
+      ? { takerBuyVolume: alignQtyToStep(takerBuyVol, instrument.qtyStep) }
+      : {}),
+    ...(takerBuyQuoteVol !== undefined && takerBuyQuoteVol !== "" && takerBuyQuoteVol !== null
+      ? { takerBuyQuoteVolume: normalizeExchangeDecimal(takerBuyQuoteVol) }
+      : {}),
     isClosed,
   });
 }
@@ -193,7 +250,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private spotWsClient: CcxtWsLike | null;
   private readonly injectedRestOnly: boolean;
   private readonly injectedWsOnly: boolean;
+  private readonly fetchFn: BinanceFetchLike;
   private readonly now: () => number;
+  private readonly derivPollIntervalMs: number;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -202,7 +261,21 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.spotWsClient = options.spotWsClient ?? null;
     this.injectedRestOnly = Boolean(options.restClient && !options.spotRestClient);
     this.injectedWsOnly = Boolean(options.wsClient && !options.spotWsClient);
+    this.hasCustomFetchFn = Boolean(options.fetchFn);
+    this.fetchFn =
+      options.fetchFn ??
+      ((input, init) =>
+        fetch(input, init) as unknown as ReturnType<BinanceFetchLike>);
     this.now = options.now ?? (() => Date.now());
+    this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
+  }
+
+  private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
+    const res = await this.fetchFn(url, { signal });
+    if (!res.ok) {
+      throw new Error(`Binance HTTP ${res.status} for ${url}`);
+    }
+    return res.json();
   }
 
   private getRest(): CcxtRestLike {
@@ -251,32 +324,109 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<readonly BarRecord[]> {
-    const rest = this.getRestFor(instrument);
-    const rawBars = await rest.fetchOHLCV(
-      instrument.symbol,
-      timeframe,
-      options.sinceTs,
-      options.limit,
-    );
     const fetchTs = this.now();
-    const closedBars: BarRecord[] = [];
+    // Preserve pure mock CcxtRestLike path when restClient was injected without fetchFn
+    if (this.restClient && !this.shouldPreferRawHttp()) {
+      const rest = this.getRestFor(instrument);
+      const rawBars = await rest.fetchOHLCV(
+        instrument.symbol,
+        timeframe,
+        options.sinceTs,
+        options.limit,
+      );
+      const closedBars: BarRecord[] = [];
 
-    for (const tuple of rawBars) {
-      const tsOpen = tuple[0];
-      if (typeof tsOpen !== "number" || !Number.isSafeInteger(tsOpen) || tsOpen < 0) {
-        continue;
+      for (const tuple of rawBars) {
+        const tsOpen = tuple[0];
+        if (typeof tsOpen !== "number" || !Number.isSafeInteger(tsOpen) || tsOpen < 0) {
+          continue;
+        }
+        if (options.untilTs !== undefined && tsOpen > options.untilTs) {
+          continue;
+        }
+        if (barCloseTs(tsOpen, timeframe) > fetchTs) {
+          continue;
+        }
+        closedBars.push(normalizeOhlcvTuple(instrument, timeframe, tuple, fetchTs, true));
       }
-      if (options.untilTs !== undefined && tsOpen > options.untilTs) {
-        continue;
-      }
-      if (barCloseTs(tsOpen, timeframe) > fetchTs) {
-        continue;
-      }
-      closedBars.push(normalizeOhlcvTuple(instrument, timeframe, tuple, fetchTs, true));
+
+      closedBars.sort((a, b) => a.tsEvent - b.tsEvent);
+      return closedBars;
     }
 
-    closedBars.sort((a, b) => a.tsEvent - b.tsEvent);
-    return closedBars;
+    // Raw Binance REST klines path (extracts quoteVolume + takerBuyVolume + takerBuyQuoteVolume + multi-page loop)
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const isSpot = instrument.contractType === "spot";
+    const baseUrl = isSpot
+      ? `${BINANCE_SPOT_BASE}/api/v3/klines`
+      : `${BINANCE_FAPI_BASE}/fapi/v1/klines`;
+    const tfMs = timeframeToMs(timeframe);
+    const byTs = new Map<number, BarRecord>();
+    const untilTs = options.untilTs ?? fetchTs;
+    let startCursor = options.sinceTs;
+    const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000)) : 200;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const qs = new URLSearchParams({
+        symbol: rawSymbol,
+        interval: timeframe,
+        limit: String(options.limit && options.limit < 1000 ? options.limit : 1000),
+      });
+      if (startCursor !== undefined) {
+        qs.set("startTime", String(startCursor));
+      }
+      if (options.untilTs !== undefined) {
+        qs.set("endTime", String(untilTs));
+      }
+      let rows: unknown;
+      try {
+        rows = await this.fetchBinanceJson(`${baseUrl}?${qs.toString()}`);
+      } catch {
+        if (page === 0 && !this.restClient) {
+          throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+        }
+        break;
+      }
+      if (!Array.isArray(rows) || rows.length === 0) {
+        break;
+      }
+
+      let maxTsInPage = -1;
+      for (const r of rows) {
+        if (!Array.isArray(r) || typeof r[0] !== "number") continue;
+        const tsOpen = r[0];
+        if (tsOpen > maxTsInPage) maxTsInPage = tsOpen;
+        if (tsOpen > untilTs || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+        byTs.set(
+          tsOpen,
+          normalizeOhlcvTuple(
+            instrument,
+            timeframe,
+            [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]],
+            fetchTs,
+            true,
+          ),
+        );
+      }
+
+      if (maxTsInPage < 0 || rows.length < 1000) break;
+      if (startCursor === undefined) break;
+      startCursor = maxTsInPage + tfMs;
+      if (startCursor > untilTs) break;
+      if (options.limit !== undefined && byTs.size >= options.limit) break;
+    }
+
+    const sorted = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+    if (options.limit !== undefined && sorted.length > options.limit) {
+      return sorted.slice(sorted.length - options.limit);
+    }
+    return sorted;
+  }
+
+  private hasCustomFetchFn = false;
+
+  private shouldPreferRawHttp(): boolean {
+    return this.hasCustomFetchFn || (!this.restClient && !this.wsClient);
   }
 
   async fetchHistoricalDerivatives(
@@ -318,7 +468,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
 
-    if ((want.has("mark_price") || want.has("index_price")) && rest.fetchFundingRate) {
+    if ((want.has("mark_price") || want.has("index_price") || want.has("premium_index")) && !this.shouldPreferRawHttp() && rest.fetchFundingRate) {
       const latest = await rest.fetchFundingRate(instrument.symbol);
       const tsEvent = typeof latest.timestamp === "number" ? latest.timestamp : fetchTs;
       if (want.has("mark_price") && latest.markPrice !== undefined) {
@@ -345,7 +495,105 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
 
-    if (want.has("open_interest")) {
+    if ((want.has("mark_price") || want.has("index_price") || want.has("premium_index")) && this.shouldPreferRawHttp()) {
+      const rawSymbol = toBinanceRawSymbol(instrument);
+      const untilTs = options.untilTs ?? fetchTs;
+      const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
+      const interval = untilTs - sinceTs > THIRTY_DAYS_MS ? "1h" : "5m";
+      const needMark = want.has("mark_price") || want.has("premium_index");
+      const needIndex = want.has("index_price") || want.has("premium_index");
+
+      const fetchSeries = async (pathStr: string, paramKey: "symbol" | "pair"): Promise<Map<number, DecimalStr>> => {
+        const out = new Map<number, DecimalStr>();
+        let cursor = sinceTs;
+        for (let page = 0; page < 40; page += 1) {
+          const qs = new URLSearchParams({
+            [paramKey]: rawSymbol,
+            interval,
+            startTime: String(cursor),
+            endTime: String(untilTs),
+            limit: "1000",
+          });
+          let rows: unknown;
+          try {
+            rows = await this.fetchBinanceJson(`${BINANCE_FAPI_BASE}${pathStr}?${qs.toString()}`);
+          } catch {
+            break;
+          }
+          if (!Array.isArray(rows) || rows.length === 0) break;
+          let maxTs = -1;
+          for (const r of rows) {
+            if (!Array.isArray(r) || typeof r[0] !== "number") continue;
+            if (r[0] > maxTs) maxTs = r[0];
+            if (r[4] !== undefined) {
+              out.set(r[0], normalizeExchangeDecimal(r[4]));
+            }
+          }
+          if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
+          cursor = maxTs + timeframeToMs(interval);
+        }
+        return out;
+      };
+
+      const [markMap, indexMap] = await Promise.all([
+        needMark ? fetchSeries("/fapi/v1/markPriceKlines", "symbol") : Promise.resolve(new Map<number, DecimalStr>()),
+        needIndex ? fetchSeries("/fapi/v1/indexPriceKlines", "pair") : Promise.resolve(new Map<number, DecimalStr>()),
+      ]);
+
+      if (want.has("mark_price")) {
+        for (const [tsEvent, val] of markMap) {
+          records.push(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "mark_price",
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: alignPriceToTick(val, instrument.priceTick),
+            }),
+          );
+        }
+      }
+      if (want.has("index_price")) {
+        for (const [tsEvent, val] of indexMap) {
+          records.push(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "index_price",
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: alignPriceToTick(val, instrument.priceTick),
+            }),
+          );
+        }
+      }
+      if (want.has("premium_index")) {
+        for (const [tsEvent, markVal] of markMap) {
+          const idxVal = indexMap.get(tsEvent);
+          if (!idxVal || cmpDec(idxVal, assertDecimalStr("0")) <= 0) continue;
+          const diff = subtractExchangeDecimal(markVal, idxVal);
+          records.push(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "premium_index",
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: divideExchangeDecimal(diff, idxVal),
+            }),
+          );
+        }
+      }
+    }
+
+    const needStatsFromHttp =
+      want.has("open_interest") ||
+      want.has("open_interest_value") ||
+      want.has("top_long_short_position_ratio") ||
+      want.has("top_long_short_account_ratio") ||
+      want.has("global_long_short_ratio") ||
+      want.has("taker_buy_volume") ||
+      want.has("taker_sell_volume");
+
+    if (want.has("open_interest") && !this.shouldPreferRawHttp()) {
       if (rest.fetchOpenInterestHistory && options.sinceTs !== undefined) {
         const oiList = await rest.fetchOpenInterestHistory(
           instrument.symbol,
@@ -385,6 +633,184 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               value: normalizeExchangeDecimal(rawVal),
             }),
           );
+        }
+      }
+    } else if (needStatsFromHttp && this.shouldPreferRawHttp()) {
+      const rawSymbol = toBinanceRawSymbol(instrument);
+      const untilTs = options.untilTs ?? fetchTs;
+      const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
+      const recentBoundary = Math.max(sinceTs, fetchTs - THIRTY_DAYS_MS + DAY_MS);
+      const period = toBinanceStatsPeriod();
+
+      // 1) Binance Vision daily metrics archives for dates older than 30 days
+      if (sinceTs < fetchTs - THIRTY_DAYS_MS) {
+        const archiveEnd = Math.min(untilTs, fetchTs - THIRTY_DAYS_MS);
+        const startDay = Math.floor(sinceTs / DAY_MS) * DAY_MS;
+        for (let dayTs = startDay; dayTs <= archiveEnd; dayTs += DAY_MS) {
+          const d = new Date(dayTs);
+          const dateStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+          const zipUrl = `${BINANCE_VISION_BASE}/data/futures/um/daily/metrics/${rawSymbol}/${rawSymbol}-metrics-${dateStr}.zip`;
+          try {
+            const zipRes = await this.fetchFn(zipUrl);
+            if (!zipRes.ok) continue;
+            const buf = Buffer.from(await zipRes.arrayBuffer());
+            for (const entry of extractZipTextEntries(buf)) {
+              const csvRows = parseCsvRows(entry.text);
+              for (const cols of csvRows) {
+                if (cols[0] === "create_time" || cols.length < 8) continue;
+                const parsedMs = Date.parse(cols[0]!.includes("T") ? cols[0]! : `${cols[0]!.replace(" ", "T")}Z`);
+                if (!Number.isFinite(parsedMs) || parsedMs < sinceTs || parsedMs > untilTs) continue;
+                // [create_time, symbol, sum_open_interest, sum_open_interest_value, count_toptrader_long_short_ratio, sum_toptrader_long_short_ratio, count_long_short_ratio, sum_taker_long_short_vol_ratio]
+                const pushMetric = (kind: DerivativeKind, rawVal: string | undefined): void => {
+                  if (!want.has(kind) || !rawVal || !/^-?\d/.test(rawVal)) return;
+                  records.push(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind,
+                      tsEvent: parsedMs,
+                      tsAvailable: fetchTs,
+                      value: normalizeExchangeDecimal(rawVal),
+                    }),
+                  );
+                };
+                pushMetric("open_interest", cols[2]);
+                pushMetric("open_interest_value", cols[3]);
+                pushMetric("top_long_short_account_ratio", cols[4]);
+                pushMetric("top_long_short_position_ratio", cols[5]);
+                pushMetric("global_long_short_ratio", cols[6]);
+              }
+            }
+          } catch {
+            // Skip unavailable archive days
+          }
+        }
+      }
+
+      // 2) Live REST stats for recent <= 30 days
+      if (untilTs >= recentBoundary) {
+        const fetchFuturesStats = async (endpoint: string): Promise<readonly Record<string, unknown>[]> => {
+          const qs = new URLSearchParams({
+            symbol: rawSymbol,
+            period,
+            startTime: String(recentBoundary),
+            endTime: String(untilTs),
+            limit: "500",
+          });
+          try {
+            const data = await this.fetchBinanceJson(`${BINANCE_FAPI_BASE}${endpoint}?${qs.toString()}`);
+            return Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+          } catch {
+            return [];
+          }
+        };
+
+        if (want.has("open_interest") || want.has("open_interest_value")) {
+          const rows = await fetchFuturesStats("/futures/data/openInterestHist");
+          for (const r of rows) {
+            if (typeof r.timestamp !== "number") continue;
+            if (want.has("open_interest") && r.sumOpenInterest !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.sumOpenInterest),
+                }),
+              );
+            }
+            if (want.has("open_interest_value") && r.sumOpenInterestValue !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest_value",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.sumOpenInterestValue),
+                }),
+              );
+            }
+          }
+        }
+
+        if (want.has("top_long_short_position_ratio")) {
+          const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio");
+          for (const r of rows) {
+            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "top_long_short_position_ratio",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.longShortRatio),
+                }),
+              );
+            }
+          }
+        }
+
+        if (want.has("top_long_short_account_ratio")) {
+          const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio");
+          for (const r of rows) {
+            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "top_long_short_account_ratio",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.longShortRatio),
+                }),
+              );
+            }
+          }
+        }
+
+        if (want.has("global_long_short_ratio")) {
+          const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio");
+          for (const r of rows) {
+            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "global_long_short_ratio",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.longShortRatio),
+                }),
+              );
+            }
+          }
+        }
+
+        if (want.has("taker_buy_volume") || want.has("taker_sell_volume")) {
+          const rows = await fetchFuturesStats("/futures/data/takerlongshortRatio");
+          for (const r of rows) {
+            if (typeof r.timestamp !== "number") continue;
+            if (want.has("taker_buy_volume") && r.buyVol !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_buy_volume",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.buyVol),
+                }),
+              );
+            }
+            if (want.has("taker_sell_volume") && r.sellVol !== undefined) {
+              records.push(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_sell_volume",
+                  tsEvent: r.timestamp,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(r.sellVol),
+                }),
+              );
+            }
+          }
         }
       }
     }
@@ -480,47 +906,214 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
-    const ws = this.getWs();
-    if (!ws.watchMarkPrice) {
+    if (instrument.contractType === "spot") {
       return;
     }
+    const ws = this.getWs();
     const want = new Set(kinds);
-    while (!signal?.aborted) {
-      const update = await ws.watchMarkPrice(instrument.symbol);
-      if (signal?.aborted) {
-        break;
+    const queue: DerivativeRecord[] = [];
+    let wake: (() => void) | null = null;
+    let drainWake: (() => void) | null = null;
+    let streamError: unknown = null;
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+    const notifyDrain = (): void => {
+      const fn = drainWake;
+      drainWake = null;
+      fn?.();
+    };
+    const waitForDrain = async (): Promise<void> => {
+      while (queue.length > 0 && !signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          drainWake = resolve;
+        });
       }
-      const tsAvailable = this.now();
-      const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
+    };
+    const pushItem = (rec: DerivativeRecord): void => {
+      queue.push(rec);
+      notifyWake();
+    };
 
-      if (want.has("mark_price") && update.markPrice !== undefined) {
-        yield DerivativeRecordSchema.parse({
-          instrumentId: instrument.instrumentId,
-          kind: "mark_price",
-          tsEvent,
-          tsAvailable,
-          value: normalizeExchangeDecimal(update.markPrice),
+    const tasks: Promise<void>[] = [];
+    if (ws.watchMarkPrice) {
+      tasks.push(
+        (async () => {
+          try {
+            while (!signal?.aborted) {
+              const update = await ws.watchMarkPrice!(instrument.symbol);
+              if (signal?.aborted) break;
+              const tsAvailable = this.now();
+              const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
+              let markDec: DecimalStr | null = null;
+              let indexDec: DecimalStr | null = null;
+
+              if (update.markPrice !== undefined) {
+                markDec = normalizeExchangeDecimal(update.markPrice);
+                if (want.has("mark_price")) {
+                  pushItem(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind: "mark_price",
+                      tsEvent,
+                      tsAvailable,
+                      value: markDec,
+                    }),
+                  );
+                }
+              }
+              if (update.indexPrice !== undefined) {
+                indexDec = normalizeExchangeDecimal(update.indexPrice);
+                if (want.has("index_price")) {
+                  pushItem(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind: "index_price",
+                      tsEvent,
+                      tsAvailable,
+                      value: indexDec,
+                    }),
+                  );
+                }
+              }
+              if (
+                want.has("premium_index") &&
+                markDec !== null &&
+                indexDec !== null &&
+                cmpDec(indexDec, assertDecimalStr("0")) > 0
+              ) {
+                const diff = subtractExchangeDecimal(markDec, indexDec);
+                pushItem(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "premium_index",
+                    tsEvent,
+                    tsAvailable,
+                    value: divideExchangeDecimal(diff, indexDec),
+                  }),
+                );
+              }
+              if (want.has("funding_rate") && update.fundingRate !== undefined) {
+                pushItem(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "funding_rate",
+                    tsEvent,
+                    tsAvailable,
+                    value: normalizeExchangeDecimal(update.fundingRate),
+                    nextFundingTs: update.nextFundingTimestamp,
+                  }),
+                );
+              }
+              await waitForDrain();
+            }
+          } catch (err) {
+            if (!signal?.aborted) {
+              streamError = err;
+              notifyWake();
+            }
+          }
+        })(),
+      );
+    }
+
+    if (this.shouldPreferRawHttp()) {
+      tasks.push(
+        (async () => {
+          const rawSymbol = toBinanceRawSymbol(instrument);
+          while (!signal?.aborted) {
+            const tsAvailable = this.now();
+            try {
+              if (want.has("open_interest") || want.has("open_interest_value")) {
+                const oiRes = (await this.fetchBinanceJson(
+                  `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
+                  signal,
+                )) as { openInterest?: string; time?: number };
+                const tsEvent = typeof oiRes.time === "number" ? oiRes.time : tsAvailable;
+                if (want.has("open_interest") && oiRes.openInterest !== undefined) {
+                  pushItem(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind: "open_interest",
+                      tsEvent,
+                      tsAvailable,
+                      value: normalizeExchangeDecimal(oiRes.openInterest),
+                    }),
+                  );
+                }
+              }
+              if (
+                want.has("open_interest_value") ||
+                want.has("top_long_short_position_ratio") ||
+                want.has("top_long_short_account_ratio") ||
+                want.has("global_long_short_ratio")
+              ) {
+                const recent = await this.fetchHistoricalDerivatives(
+                  instrument,
+                  [...want].filter(
+                    (k) =>
+                      k === "open_interest_value" ||
+                      k === "top_long_short_position_ratio" ||
+                      k === "top_long_short_account_ratio" ||
+                      k === "global_long_short_ratio",
+                  ),
+                  { sinceTs: tsAvailable - 15 * 60_000, untilTs: tsAvailable },
+                );
+                for (const item of recent) {
+                  pushItem(item);
+                }
+              }
+            } catch {
+              // Resilient polling
+            }
+            if (signal?.aborted) break;
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, this.derivPollIntervalMs);
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          }
+        })(),
+      );
+    }
+
+    if (tasks.length === 0) {
+      return;
+    }
+
+    const onAbort = () => {
+      notifyWake();
+      notifyDrain();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (!signal?.aborted) {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          yield next;
+          if (signal?.aborted) return;
+        }
+        notifyDrain();
+        if (streamError) {
+          throw streamError;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
         });
       }
-      if (want.has("index_price") && update.indexPrice !== undefined) {
-        yield DerivativeRecordSchema.parse({
-          instrumentId: instrument.instrumentId,
-          kind: "index_price",
-          tsEvent,
-          tsAvailable,
-          value: normalizeExchangeDecimal(update.indexPrice),
-        });
-      }
-      if (want.has("funding_rate") && update.fundingRate !== undefined) {
-        yield DerivativeRecordSchema.parse({
-          instrumentId: instrument.instrumentId,
-          kind: "funding_rate",
-          tsEvent,
-          tsAvailable,
-          value: normalizeExchangeDecimal(update.fundingRate),
-          nextFundingTs: update.nextFundingTimestamp,
-        });
-      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      notifyDrain();
+      await Promise.allSettled(tasks);
     }
   }
 

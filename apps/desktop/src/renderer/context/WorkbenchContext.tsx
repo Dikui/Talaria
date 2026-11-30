@@ -8,10 +8,16 @@ import type {
   ChartOverlayKind,
   ContractType,
   CoreIndicatorPoint,
+  CreateDownloadJobInput,
   DecimalStr,
+  DerivativeKind,
+  DerivativeRecord,
+  DownloadJob,
   EvidenceSnapshot,
+  FeedStreamStatus,
   Instrument,
   OutputSource,
+  PluginSeriesRenderMeta,
   ProposalDraft,
   SystemTradingMode,
   Timeframe,
@@ -57,6 +63,12 @@ export interface WorkbenchContextValue {
   readonly errorBanner: string | null;
   readonly bars: readonly BarRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
+  readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly feedStatuses: readonly FeedStreamStatus[];
+  readonly downloadJobs: readonly DownloadJob[];
   readonly overlays: readonly ChartOverlay[];
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly activeSources: readonly OutputSource[];
@@ -99,6 +111,12 @@ export interface WorkbenchContextValue {
   clearInspectedSnapshot(): void;
   triggerLatchingStop(reason: string): Promise<void>;
   releaseLatchingStop(): Promise<void>;
+  openDownloadsModal(preselectedInstrument?: Instrument): void;
+  enqueueDownloadJob(input: CreateDownloadJobInput): Promise<DownloadJob>;
+  controlDownloadJob(
+    jobId: string,
+    action: "pause" | "resume" | "cancel",
+  ): Promise<void>;
   refreshAll(): Promise<void>;
 }
 

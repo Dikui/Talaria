@@ -53,6 +53,12 @@ export type ParamFieldSpec =
       readonly required?: boolean;
     };
 
+export interface PluginSeriesSpec {
+  readonly label: string;
+  readonly pane: "price" | "subpane";
+  readonly style?: "line" | "histogram";
+}
+
 export interface PluginManifest {
   readonly id: string;
   readonly version: string;
@@ -60,6 +66,7 @@ export interface PluginManifest {
   readonly displayName: string;
   readonly description?: string;
   readonly paramsSchema: Readonly<Record<string, ParamFieldSpec>>;
+  readonly seriesSchema?: Readonly<Record<string, PluginSeriesSpec>>;
 }
 
 export interface PluginReadonlyContext {
@@ -69,6 +76,8 @@ export interface PluginReadonlyContext {
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
   getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
+  getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null;
+  alignDerivativesToBars(kind: DerivativeKind): readonly (DerivativeRecord | null)[];
 }
 
 export interface ChartOverlayPrimitive {

@@ -34,6 +34,10 @@ function canonicalPayloadHash(view: PointInTimeView): string {
     close: b.close,
     volume: b.volume,
     quoteVolume: b.quoteVolume ?? null,
+    ...(b.takerBuyVolume !== undefined ? { takerBuyVolume: b.takerBuyVolume } : {}),
+    ...(b.takerBuyQuoteVolume !== undefined
+      ? { takerBuyQuoteVolume: b.takerBuyQuoteVolume }
+      : {}),
     isClosed: b.isClosed,
     revision: b.revision ?? 1,
   }));
@@ -44,6 +48,9 @@ function canonicalPayloadHash(view: PointInTimeView): string {
     tsAvailable: d.tsAvailable,
     value: d.value,
     nextFundingTs: d.nextFundingTs ?? null,
+    ...(d.fundingIntervalHours !== undefined
+      ? { fundingIntervalHours: d.fundingIntervalHours }
+      : {}),
     revision: d.revision ?? 1,
   }));
   const payload = JSON.stringify({
@@ -132,9 +139,12 @@ export class SnapshotStore {
           close DECIMAL(18, ${priceScale}),
           volume DECIMAL(18, ${qtyScale}),
           quote_volume DECIMAL(18, ${qScale}),
+          taker_buy_volume DECIMAL(18, ${qtyScale}),
+          taker_buy_quote_volume DECIMAL(18, ${qScale}),
           is_closed BOOLEAN,
           deriv_value DECIMAL(38, 12),
           next_funding_ts BIGINT,
+          funding_interval_hours INTEGER,
           revision INTEGER
         )
       `);
@@ -147,9 +157,11 @@ export class SnapshotStore {
           CAST($11 AS DECIMAL(18, ${priceScale})),
           CAST($12 AS DECIMAL(18, ${qtyScale})),
           CAST($13 AS DECIMAL(18, ${qScale})),
-          $14,
-          CAST($15 AS DECIMAL(38, 12)),
-          $16, $17
+          CAST($14 AS DECIMAL(18, ${qtyScale})),
+          CAST($15 AS DECIMAL(18, ${qScale})),
+          $16,
+          CAST($17 AS DECIMAL(38, 12)),
+          $18, $19, $20
         )
       `);
       try {
@@ -173,10 +185,21 @@ export class SnapshotStore {
           } else {
             stmt.bindNull(13);
           }
-          stmt.bindBoolean(14, bar.isClosed);
-          stmt.bindNull(15);
-          stmt.bindNull(16);
-          stmt.bindInteger(17, bar.revision ?? 1);
+          if (bar.takerBuyVolume !== undefined) {
+            stmt.bindVarchar(14, bar.takerBuyVolume);
+          } else {
+            stmt.bindNull(14);
+          }
+          if (bar.takerBuyQuoteVolume !== undefined) {
+            stmt.bindVarchar(15, bar.takerBuyQuoteVolume);
+          } else {
+            stmt.bindNull(15);
+          }
+          stmt.bindBoolean(16, bar.isClosed);
+          stmt.bindNull(17);
+          stmt.bindNull(18);
+          stmt.bindNull(19);
+          stmt.bindInteger(20, bar.revision ?? 1);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -196,13 +219,20 @@ export class SnapshotStore {
           stmt.bindNull(12);
           stmt.bindNull(13);
           stmt.bindNull(14);
-          stmt.bindVarchar(15, deriv.value);
+          stmt.bindNull(15);
+          stmt.bindNull(16);
+          stmt.bindVarchar(17, deriv.value);
           if (deriv.nextFundingTs !== undefined) {
-            stmt.bindBigInt(16, BigInt(deriv.nextFundingTs));
+            stmt.bindBigInt(18, BigInt(deriv.nextFundingTs));
           } else {
-            stmt.bindNull(16);
+            stmt.bindNull(18);
           }
-          stmt.bindInteger(17, deriv.revision ?? 1);
+          if (deriv.fundingIntervalHours !== undefined) {
+            stmt.bindInteger(19, deriv.fundingIntervalHours);
+          } else {
+            stmt.bindNull(19);
+          }
+          stmt.bindInteger(20, deriv.revision ?? 1);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -314,6 +344,32 @@ export class SnapshotStore {
     const cutoffTs = row.cutoff_ts as number;
 
     const { bars, derivatives } = await this.session.withConnection(async (conn) => {
+      await conn.run(`
+        CREATE TEMP TABLE read_snap_rows (
+          record_type VARCHAR,
+          seq INTEGER,
+          instrument_id VARCHAR,
+          timeframe VARCHAR,
+          kind VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          open VARCHAR,
+          high VARCHAR,
+          low VARCHAR,
+          close VARCHAR,
+          volume VARCHAR,
+          quote_volume VARCHAR,
+          taker_buy_volume VARCHAR,
+          taker_buy_quote_volume VARCHAR,
+          is_closed BOOLEAN,
+          deriv_value VARCHAR,
+          next_funding_ts BIGINT,
+          funding_interval_hours INTEGER,
+          revision INTEGER
+        );
+        INSERT INTO read_snap_rows BY NAME
+        SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)});
+      `);
       const res = await conn.run(`
         SELECT
           record_type,
@@ -323,17 +379,20 @@ export class SnapshotStore {
           kind,
           ts_event,
           ts_available,
-          CAST(open AS VARCHAR) AS open,
-          CAST(high AS VARCHAR) AS high,
-          CAST(low AS VARCHAR) AS low,
-          CAST(close AS VARCHAR) AS close,
-          CAST(volume AS VARCHAR) AS volume,
-          CAST(quote_volume AS VARCHAR) AS quote_volume,
+          open,
+          high,
+          low,
+          close,
+          volume,
+          quote_volume,
+          taker_buy_volume,
+          taker_buy_quote_volume,
           is_closed,
-          CAST(deriv_value AS VARCHAR) AS deriv_value,
+          deriv_value,
           next_funding_ts,
+          funding_interval_hours,
           revision
-        FROM read_parquet(${sqlStringLiteral(absParquetPath)})
+        FROM read_snap_rows
         ORDER BY seq ASC
       `);
       const rows = await res.getRowObjectsJS();

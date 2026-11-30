@@ -19,6 +19,7 @@ import {
 } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  OKX_EXCHANGE_MARKETS,
   timeframeToMs,
   type FixtureFeedPayload,
 } from "@talaria/data-foundation";
@@ -137,6 +138,10 @@ function generateBarSeries(params: {
     const open = prevClose;
     const high = roundToTick(addDec(maxDec(open, close), spread), params.priceTick, "ceil");
     const low = roundToTick(subDec(minDec(open, close), spread), params.priceTick, "floor");
+    const buyRatio = assertDecimalStr(i % 3 === 1 ? "0.45" : "0.56");
+    const takerBuyVolume = mulDec(params.volume, buyRatio);
+    const quoteVolume = mulDec(close, params.volume);
+    const takerBuyQuoteVolume = mulDec(close, takerBuyVolume);
 
     bars.push({
       instrumentId: params.instrumentId,
@@ -148,6 +153,9 @@ function generateBarSeries(params: {
       low,
       close,
       volume: params.volume,
+      quoteVolume,
+      takerBuyVolume,
+      takerBuyQuoteVolume,
       isClosed: true,
     });
     prevClose = close;
@@ -219,71 +227,158 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
   const ethVolume = assertDecimalStr("85.000");
 
   for (const tf of TIMEFRAMES) {
-    const btcSeries = generateBarSeries({
-      instrumentId: "BTC-USDT-PERP",
-      timeframe: tf,
-      cutoffTs,
-      basePrice: btcBasePrice,
-      priceTick: btcTick,
-      baseSpread: btcSpread,
-      volume: btcVolume,
-      count: DEMO_BAR_COUNT,
-    });
-    allBars.push(...btcSeries.bars);
-    if (tf === "1m") {
-      btc1m = btcSeries;
+    for (const id of ["OKX:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
+      const btcSeries = generateBarSeries({
+        instrumentId: id,
+        timeframe: tf,
+        cutoffTs,
+        basePrice: btcBasePrice,
+        priceTick: btcTick,
+        baseSpread: btcSpread,
+        volume: btcVolume,
+        count: DEMO_BAR_COUNT,
+      });
+      allBars.push(...btcSeries.bars);
+      if (tf === "1m" && id === "BTC-USDT-PERP") {
+        btc1m = btcSeries;
+      }
     }
 
-    const ethSeries = generateBarSeries({
-      instrumentId: "ETH-USDT-PERP",
-      timeframe: tf,
-      cutoffTs,
-      basePrice: ethBasePrice,
-      priceTick: ethTick,
-      baseSpread: ethSpread,
-      offsetMultiplier: ethOffsetMult,
-      volume: ethVolume,
-      count: DEMO_BAR_COUNT,
-    });
-    allBars.push(...ethSeries.bars);
+    for (const id of ["OKX:ETH-USDT-PERP", "ETH-USDT-PERP"] as const) {
+      const ethSeries = generateBarSeries({
+        instrumentId: id,
+        timeframe: tf,
+        cutoffTs,
+        basePrice: ethBasePrice,
+        priceTick: ethTick,
+        baseSpread: ethSpread,
+        offsetMultiplier: ethOffsetMult,
+        volume: ethVolume,
+        count: DEMO_BAR_COUNT,
+      });
+      allBars.push(...ethSeries.bars);
+    }
   }
 
   const btc1mSeries = btc1m!;
   const derivatives: DerivativeRecord[] = [];
-  for (let i = 0; i < 6; i += 1) {
-    const tsEvent = baseTs + i * 5 * 60_000;
+  const nextFundingTs = baseTs + 8 * 3_600_000;
+  for (let i = 0; i < 12; i += 1) {
+    const barIdx = Math.min(btc1mSeries.bars.length - 1, i * 5 + 4);
+    const sampleBar = btc1mSeries.bars[barIdx]!;
+    const tsEvent = sampleBar.tsEvent;
     const tsAvailable = tsEvent + 60_000;
-    derivatives.push(
-      DerivativeRecordSchema.parse({
-        instrumentId: "BTC-USDT-PERP",
-        kind: "mark_price",
-        tsEvent,
-        tsAvailable,
-        value: assertDecimalStr(btc1mSeries.bars[i * 5]?.close ?? "50000.0"),
-      }),
-      DerivativeRecordSchema.parse({
-        instrumentId: "BTC-USDT-PERP",
-        kind: "funding_rate",
-        tsEvent,
-        tsAvailable,
-        value: assertDecimalStr("0.0001"),
-        nextFundingTs: baseTs + 8 * 3_600_000,
-      }),
-      DerivativeRecordSchema.parse({
-        instrumentId: "BTC-USDT-PERP",
-        kind: "open_interest",
-        tsEvent,
-        tsAvailable,
-        value: assertDecimalStr("12500.000"),
-      }),
-    );
+    const btcMark = sampleBar.close;
+    const btcIndex = roundToTick(subDec(btcMark, assertDecimalStr("12.0")), btcTick, "nearest");
+    const ethMark = roundToTick(mulDec(btcMark, assertDecimalStr("0.06")), ethTick, "nearest");
+    const ethIndex = roundToTick(subDec(ethMark, assertDecimalStr("0.75")), ethTick, "nearest");
+    const oiQty = addDec(assertDecimalStr("12500.000"), assertDecimalStr(String(i * 180)));
+    const oiUsd = mulDec(oiQty, btcMark);
+    const lsRatio = assertDecimalStr((1.12 + (i % 4) * 0.04).toFixed(2));
+    const accRatio = assertDecimalStr((1.05 + (i % 3) * 0.03).toFixed(2));
+    const takerBuy = assertDecimalStr(String(480 + i * 25));
+    const takerSell = assertDecimalStr(String(430 + i * 18));
+
+    for (const target of [
+      { id: "OKX:BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
+      { id: "BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
+      {
+        id: "OKX:ETH-USDT-PERP",
+        mark: ethMark,
+        index: ethIndex,
+        oi: assertDecimalStr("84000.000"),
+        oiVal: mulDec(assertDecimalStr("84000.000"), ethMark),
+      },
+    ] as const) {
+      derivatives.push(
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "mark_price",
+          tsEvent,
+          tsAvailable,
+          value: target.mark,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "index_price",
+          tsEvent,
+          tsAvailable,
+          value: target.index,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "premium_index",
+          tsEvent,
+          tsAvailable,
+          value: assertDecimalStr("0.00024"),
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "funding_rate",
+          tsEvent,
+          tsAvailable,
+          value: assertDecimalStr("0.00012"),
+          nextFundingTs,
+          fundingIntervalHours: 8,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "open_interest",
+          tsEvent,
+          tsAvailable,
+          value: target.oi,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "open_interest_value",
+          tsEvent,
+          tsAvailable,
+          value: target.oiVal,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "taker_buy_volume",
+          tsEvent,
+          tsAvailable,
+          value: takerBuy,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "taker_sell_volume",
+          tsEvent,
+          tsAvailable,
+          value: takerSell,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "top_long_short_position_ratio",
+          tsEvent,
+          tsAvailable,
+          value: lsRatio,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "top_long_short_account_ratio",
+          tsEvent,
+          tsAvailable,
+          value: accRatio,
+        }),
+        DerivativeRecordSchema.parse({
+          instrumentId: target.id,
+          kind: "global_long_short_ratio",
+          tsEvent,
+          tsAvailable,
+          value: assertDecimalStr("1.08"),
+        }),
+      );
+    }
   }
 
   return {
     payload: {
       bars: allBars,
       derivatives,
-      discoverableInstruments: BINANCE_EXCHANGE_MARKETS,
+      discoverableInstruments: [...OKX_EXCHANGE_MARKETS, ...BINANCE_EXCHANGE_MARKETS],
       fallbackBarGenerator: (instrument, timeframe) =>
         generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
     },
@@ -300,6 +395,7 @@ export function buildDemoTick(
   step: number,
   baseBarTs: number,
   anchorClose: DecimalStr,
+  instrumentId = "BTC-USDT-PERP",
 ): MarketTickEvent {
   const barIndex = Math.floor(step / 3) + 1;
   const subStep = step % 3;
@@ -310,15 +406,17 @@ export function buildDemoTick(
   const close = roundToTick(addDec(anchorClose, delta), assertDecimalStr("0.1"), "nearest");
   const high = roundToTick(addDec(close, assertDecimalStr("20.0")), assertDecimalStr("0.1"), "ceil");
   const low = roundToTick(subDec(anchorClose, assertDecimalStr("15.0")), assertDecimalStr("0.1"), "floor");
+  const volume = assertDecimalStr("4.200");
+  const takerBuyVolume = assertDecimalStr("2.450");
 
   return {
-    instrumentId: "BTC-USDT-PERP",
+    instrumentId,
     timeframe: "1m",
     tsEvent,
     tsAvailable,
     isBarClosed: isClosed,
     bar: BarRecordSchema.parse({
-      instrumentId: "BTC-USDT-PERP",
+      instrumentId,
       timeframe: "1m",
       tsEvent,
       tsAvailable,
@@ -326,7 +424,10 @@ export function buildDemoTick(
       high,
       low,
       close,
-      volume: assertDecimalStr("4.200"),
+      volume,
+      quoteVolume: mulDec(close, volume),
+      takerBuyVolume,
+      takerBuyQuoteVolume: mulDec(close, takerBuyVolume),
       isClosed,
     }),
   };

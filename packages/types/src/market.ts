@@ -69,6 +69,8 @@ export const InstrumentSchema = z.object({
   qtyStep: DecimalStrSchema,
   priceScale: z.number().int().nonnegative(),
   qtyScale: z.number().int().nonnegative(),
+  contractSize: DecimalStrSchema.optional(),
+  fundingIntervalHours: z.number().int().positive().optional(),
   active: z.boolean(),
 });
 
@@ -91,6 +93,8 @@ export const BarRecordSchema = z.object({
   close: DecimalStrSchema,
   volume: DecimalStrSchema,
   quoteVolume: DecimalStrSchema.optional(),
+  takerBuyVolume: DecimalStrSchema.optional(),
+  takerBuyQuoteVolume: DecimalStrSchema.optional(),
   isClosed: z.boolean(),
   revision: z.number().int().positive().optional(),
 });
@@ -101,7 +105,14 @@ export const DERIVATIVE_KINDS = [
   "funding_rate",
   "mark_price",
   "index_price",
+  "premium_index",
   "open_interest",
+  "open_interest_value",
+  "taker_buy_volume",
+  "taker_sell_volume",
+  "top_long_short_position_ratio",
+  "top_long_short_account_ratio",
+  "global_long_short_ratio",
 ] as const;
 
 export const DerivativeKindSchema = z.enum(DERIVATIVE_KINDS);
@@ -114,6 +125,7 @@ export const DerivativeRecordSchema = z.object({
   tsAvailable: z.number().int().nonnegative(),
   value: DecimalStrSchema,
   nextFundingTs: z.number().int().nonnegative().optional(),
+  fundingIntervalHours: z.number().int().positive().optional(),
   revision: z.number().int().positive().optional(),
 });
 
@@ -127,3 +139,90 @@ export interface MarketTickEvent {
   readonly bar: BarRecord;
   readonly isBarClosed: boolean;
 }
+
+export const FEED_CONNECTION_MODES = [
+  "LIVE",
+  "DEMO",
+  "RECONNECTING",
+  "BACKFILLING",
+  "OFFLINE",
+] as const;
+
+export const FeedConnectionModeSchema = z.enum(FEED_CONNECTION_MODES);
+export type FeedConnectionMode = z.infer<typeof FeedConnectionModeSchema>;
+
+export const FeedStreamStatusSchema = z.object({
+  streamKey: z.string().min(1),
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema.optional(),
+  kind: z.enum(["bars", "derivatives"]),
+  mode: FeedConnectionModeSchema,
+  lastEventTs: z.number().int().nonnegative().optional(),
+  lastAvailableTs: z.number().int().nonnegative().optional(),
+  reconnectAttempt: z.number().int().nonnegative(),
+  gapCount: z.number().int().nonnegative(),
+  message: z.string().optional(),
+  updatedTs: z.number().int().nonnegative(),
+});
+
+export type FeedStreamStatus = z.infer<typeof FeedStreamStatusSchema>;
+
+export const DOWNLOAD_JOB_STATES = [
+  "QUEUED",
+  "RUNNING",
+  "PAUSED",
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+] as const;
+
+export const DownloadJobStateSchema = z.enum(DOWNLOAD_JOB_STATES);
+export type DownloadJobState = z.infer<typeof DownloadJobStateSchema>;
+
+export const DOWNLOAD_RANGE_PRESETS = ["7d", "30d", "90d", "1y", "all"] as const;
+export const DownloadRangePresetSchema = z.enum(DOWNLOAD_RANGE_PRESETS);
+export type DownloadRangePreset = z.infer<typeof DownloadRangePresetSchema>;
+
+export const DownloadCoverageSummarySchema = z.object({
+  earliestBarTs: z.number().int().nonnegative().optional(),
+  latestBarTs: z.number().int().nonnegative().optional(),
+  earliestDerivativeTs: z.number().int().nonnegative().optional(),
+  latestDerivativeTs: z.number().int().nonnegative().optional(),
+  bytesOnDisk: z.number().int().nonnegative(),
+  note: z.string().optional(),
+});
+
+export type DownloadCoverageSummary = z.infer<typeof DownloadCoverageSummarySchema>;
+
+export const DownloadJobSchema = z.object({
+  jobId: z.string().min(1),
+  venue: z.string().min(1),
+  instrumentId: z.string().min(1),
+  timeframes: z.array(TimeframeSchema).min(1),
+  includeDerivatives: z.boolean(),
+  rangePreset: DownloadRangePresetSchema,
+  startTs: z.number().int().nonnegative(),
+  endTs: z.number().int().nonnegative(),
+  state: DownloadJobStateSchema,
+  progressPct: z.number().int().min(0).max(100),
+  barsDownloaded: z.number().int().nonnegative(),
+  derivativesDownloaded: z.number().int().nonnegative(),
+  currentStep: z.string().optional(),
+  errorMessage: z.string().optional(),
+  coverage: DownloadCoverageSummarySchema,
+  createdTs: z.number().int().nonnegative(),
+  updatedTs: z.number().int().nonnegative(),
+});
+
+export type DownloadJob = z.infer<typeof DownloadJobSchema>;
+
+export const CreateDownloadJobInputSchema = z.object({
+  instrumentId: z.string().min(1),
+  timeframes: z.array(TimeframeSchema).min(1).optional(),
+  includeDerivatives: z.boolean().optional(),
+  rangePreset: DownloadRangePresetSchema.optional(),
+  startTs: z.number().int().nonnegative().optional(),
+  endTs: z.number().int().nonnegative().optional(),
+});
+
+export type CreateDownloadJobInput = z.infer<typeof CreateDownloadJobInputSchema>;

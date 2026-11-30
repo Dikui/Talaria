@@ -10,8 +10,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
+  OKX_EXCHANGE_MARKETS,
   TalariaDataFoundation,
 } from "../src/index.js";
 
@@ -55,6 +57,9 @@ describe("InstrumentCatalog (Seam 1)", () => {
       active: true,
     });
 
+    expect(catalog.get("OKX:BTC-USDT-PERP")?.venue).toBe("okx");
+    expect(catalog.get("OKX:BTC-USDT-PERP")?.contractSize).toBe("0.01");
+
     const eth = catalog.get("ETH-USDT-PERP");
     expect(eth).toEqual({
       instrumentId: "ETH-USDT-PERP",
@@ -74,10 +79,11 @@ describe("InstrumentCatalog (Seam 1)", () => {
       venue: "binance",
       symbol: "BTC/USDT:USDT",
     });
-    expect(catalog.findBySymbol("binance", "ETH/USDT:USDT")?.instrumentId).toBe("ETH-USDT-PERP");
+    expect(catalog.findBySymbol("binance", "ETH/USDT:USDT")?.instrumentId).toBe("BINANCE:ETH-USDT-PERP");
+    expect(catalog.findBySymbol("okx", "BTC/USDT:USDT")?.instrumentId).toBe("OKX:BTC-USDT-PERP");
 
     const rawJson = JSON.parse(readFileSync(instrumentsFile, "utf8")) as unknown[];
-    expect(rawJson).toHaveLength(2);
+    expect(rawJson).toHaveLength(DEFAULT_INSTRUMENTS.length);
   });
 
   it("persists added instruments and shares identical resolution across online and offline callers", () => {
@@ -99,7 +105,7 @@ describe("InstrumentCatalog (Seam 1)", () => {
     });
 
     const offlineCatalog = new FileInstrumentCatalog(dataDir);
-    expect(offlineCatalog.list()).toHaveLength(3);
+    expect(offlineCatalog.list()).toHaveLength(DEFAULT_INSTRUMENTS.length + 1);
     expect(offlineCatalog.resolveVenueSymbol("SOL-USDT-PERP")).toEqual({
       venue: "binance",
       symbol: "SOL/USDT:USDT",
@@ -108,14 +114,20 @@ describe("InstrumentCatalog (Seam 1)", () => {
     expect(() => offlineCatalog.resolveVenueSymbol("UNKNOWN-PERP")).toThrow();
   });
 
-  it("exposes pure exchange venues and discovers 32 Binance Perpetual + Spot markets cleanly", async () => {
+  it("exposes OKX and Binance as active isolated venues and discovers markets per venue", async () => {
     const dataDir = makeTempDataDir();
     const df = new TalariaDataFoundation({ dataDir });
     try {
       const venues = df.listVenues();
+      expect(venues[0]?.venue).toBe("okx");
+      expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
       expect(venues.some((v) => v.venue === "binance" && v.status === "ACTIVE")).toBe(true);
-      expect(venues.some((v) => v.venue === "okx" && v.status === "RESERVED")).toBe(true);
+      expect(venues.some((v) => v.venue === "bybit" && v.status === "RESERVED")).toBe(true);
       expect(venues.some((v) => v.venue === "binance_usdm" || v.venue === "binance_spot")).toBe(false);
+
+      const okxMarkets = await df.discoverVenueInstruments("okx");
+      expect(okxMarkets).toHaveLength(OKX_EXCHANGE_MARKETS.length);
+      expect(okxMarkets.every((m) => m.instrumentId.startsWith("OKX:"))).toBe(true);
 
       const markets = await df.discoverVenueInstruments("binance");
       expect(markets).toHaveLength(BINANCE_EXCHANGE_MARKETS.length);
@@ -123,20 +135,20 @@ describe("InstrumentCatalog (Seam 1)", () => {
 
       const perpMarkets = await df.discoverVenueInstruments("binance", { contractType: "perpetual" });
       expect(perpMarkets).toHaveLength(20);
-      expect(perpMarkets.some((m) => m.instrumentId === "SOL-USDT-PERP")).toBe(true);
+      expect(perpMarkets.some((m) => m.instrumentId === "BINANCE:SOL-USDT-PERP")).toBe(true);
 
       const spotMarkets = await df.discoverVenueInstruments("binance", { contractType: "spot" });
       expect(spotMarkets).toHaveLength(12);
-      expect(spotMarkets.some((m) => m.instrumentId === "BTC-USDT-SPOT")).toBe(true);
-      expect(spotMarkets.some((m) => m.instrumentId === "SOL-USDT-SPOT")).toBe(true);
+      expect(spotMarkets.some((m) => m.instrumentId === "BINANCE:BTC-USDT-SPOT")).toBe(true);
+      expect(spotMarkets.some((m) => m.instrumentId === "BINANCE:SOL-USDT-SPOT")).toBe(true);
 
       const solFiltered = await df.discoverVenueInstruments("binance", { search: "sol" });
       expect(solFiltered.map((m) => m.instrumentId).sort()).toEqual([
-        "SOL-USDT-PERP",
-        "SOL-USDT-SPOT",
+        "BINANCE:SOL-USDT-PERP",
+        "BINANCE:SOL-USDT-SPOT",
       ]);
 
-      const reservedMarkets = await df.discoverVenueInstruments("okx");
+      const reservedMarkets = await df.discoverVenueInstruments("bybit");
       expect(reservedMarkets).toEqual([]);
       expect(DEFAULT_VENUES.length).toBeGreaterThanOrEqual(5);
     } finally {

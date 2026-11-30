@@ -12,7 +12,7 @@ export interface DesktopCliArgs {
 }
 
 export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
-  let mode: DaemonRunMode = "demo";
+  let mode: DaemonRunMode = "live";
   let dataDir: string | undefined;
   let keepDaemonOnClose = false;
 

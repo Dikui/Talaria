@@ -202,14 +202,23 @@ describe("TalariaDaemon", () => {
       expect((tfState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
     }
 
-    // Venue listing, market discovery (perpetual + spot), and HUMAN-only exchange instrument selection
+    // Venue listing (OKX & Binance ACTIVE, Bybit RESERVED), market discovery, and HUMAN-only selection
     const venuesRes = await fetch(`${daemon.descriptor.baseUrl}/api/venues`, {
       headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` },
     });
     expect(venuesRes.status).toBe(200);
     const venues = (await venuesRes.json()) as Array<{ venue: string; status: string }>;
+    expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
     expect(venues.some((v) => v.venue === "binance" && v.status === "ACTIVE")).toBe(true);
-    expect(venues.some((v) => v.venue === "okx" && v.status === "RESERVED")).toBe(true);
+    expect(venues.some((v) => v.venue === "bybit" && v.status === "RESERVED")).toBe(true);
+
+    const okxPerpRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/venues/okx/markets?contractType=perpetual&search=btc`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(okxPerpRes.status).toBe(200);
+    const okxPerps = (await okxPerpRes.json()) as Array<{ instrumentId: string }>;
+    expect(okxPerps.map((m) => m.instrumentId)).toEqual(["OKX:BTC-USDT-PERP"]);
 
     const spotMarketsRes = await fetch(
       `${daemon.descriptor.baseUrl}/api/venues/binance/markets?contractType=spot&search=sol`,
@@ -217,33 +226,59 @@ describe("TalariaDaemon", () => {
     );
     expect(spotMarketsRes.status).toBe(200);
     const spotMarkets = (await spotMarketsRes.json()) as Array<{ instrumentId: string }>;
-    expect(spotMarkets.map((m) => m.instrumentId)).toEqual(["SOL-USDT-SPOT"]);
+    expect(spotMarkets.map((m) => m.instrumentId)).toEqual(["BINANCE:SOL-USDT-SPOT"]);
 
-    // EXTERNAL_AGENT cannot mutate catalog via /api/instruments/select
+    // EXTERNAL_AGENT cannot mutate catalog via /api/instruments/select, focus streams, or enqueue downloads
     const agentSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ venue: "binance", instrumentId: "SOL-USDT-PERP" }),
+      body: JSON.stringify({ venue: "okx", instrumentId: "OKX:SOL-USDT-PERP" }),
     });
     expect(agentSelectRes.status).toBe(403);
 
-    // HUMAN selects SOL-USDT-PERP and SOL-USDT-SPOT from binance and queries 4h demo bars cleanly
-    for (const targetId of ["SOL-USDT-PERP", "SOL-USDT-SPOT"] as const) {
+    const agentFocusRes = await fetch(`${daemon.descriptor.baseUrl}/api/streams/focus`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targets: [{ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }] }),
+    });
+    expect(agentFocusRes.status).toBe(403);
+
+    // HUMAN queries preloaded OKX latest derivatives
+    const latestDerivRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/derivatives/latest?instrumentId=OKX:BTC-USDT-PERP`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(latestDerivRes.status).toBe(200);
+    const latestDeriv = (await latestDerivRes.json()) as {
+      instrumentId: string;
+      latest: Record<string, { value: string }>;
+    };
+    expect(latestDeriv.latest.mark_price?.value).toBeTruthy();
+    expect(latestDeriv.latest.funding_rate?.value).toBeTruthy();
+
+    // HUMAN selects OKX:SOL-USDT-PERP and BINANCE:SOL-USDT-SPOT cleanly without mixing venues
+    for (const entry of [
+      { venue: "okx", instrumentId: "OKX:SOL-USDT-PERP" },
+      { venue: "binance", instrumentId: "BINANCE:SOL-USDT-SPOT" },
+    ] as const) {
       const humanSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ venue: "binance", instrumentId: targetId }),
+        body: JSON.stringify(entry),
       });
       expect(humanSelectRes.status).toBe(200);
 
       const barsResForTarget = await fetch(
-        `${daemon.descriptor.baseUrl}/api/bars?instrumentId=${targetId}&timeframe=4h&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
+        `${daemon.descriptor.baseUrl}/api/bars?instrumentId=${encodeURIComponent(entry.instrumentId)}&timeframe=4h&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
         { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
       );
       expect(barsResForTarget.status).toBe(200);

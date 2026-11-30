@@ -34,7 +34,7 @@ flowchart TB
 
 | 模块 | 首期实做职责 | 预留接口槽位（暂不实现业务逻辑） | 禁止越界红线 |
 |---|---|---|---|
-| `Data Foundation` | 币安 USDT 永续实时 WS 与历史回填、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` Parquet 冷库、`(ts_event, ts_available)` 双时间防前视查询、唯一 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、其他加密所） | 不感知图表状态、不感知风控或智能体会话 |
+| `Data Foundation` | OKX 默认实盘流与币安独立隔离接入（`OKX:...` / `BINANCE:...`）、断线补取与重启追平、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` Parquet 冷库、`(ts_event, ts_available)` 双时间防前视查询、唯一 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
 | `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），承担在线看盘的指标与市场结构唯一计算及实时盯盘 `Alert` 求值、单线程事件循环与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
 | `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
 | `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、纯渲染核心推来的插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心 | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算指标或市场结构**，不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
@@ -49,7 +49,7 @@ flowchart TB
 |---|---|---|---|
 | 运行时与语言 | TypeScript + Node.js（守护进程）+ Electron（桌面壳） | MIT | 单语言全栈消除跨语言契约漂移与双份实现（[ADR-0001](./adr/0001-electron-typescript-single-language-stack.md)） |
 | 精确数值 | `decimal.js`（配合品牌类型 `DecimalStr` / `DecimalValue`） | MIT | 核心计算、标的步长与冷库边界严禁使用原生浮点 `number` |
-| 行情接入 | `ccxt`（原生 TypeScript，首发仅启用币安 USDT 永续） | MIT | 入口处立即转换为规范 `Instrument` 与 `decimal.js` 定点数，隔离场所差异 |
+| 行情接入 | `ccxt`（原生 TypeScript，默认启用 OKX 永续/现货并保留币安独立隔离接入） | MIT | 入口处按 `ctVal` 统一换算为币数/USDT、规范 `Instrument` 与 `decimal.js` 定点数，严格按场所隔离 |
 | 列存与防前视查询 | `@duckdb/node-api` + Apache Parquet | MIT | 内嵌 C++ 列存查询引擎，使用原生 `ASOF JOIN` 实现精确 `DECIMAL(18, s)` 与双时间防前视查询（[ADR-0003](./adr/0003-duckdb-parquet-bitemporal-data-foundation.md)） |
 | 事务状态与审计 | Node 内置 `node:sqlite`（`DatabaseSync`，WAL 模式） | MIT（随 Node.js 运行时） | 零原生编译同步 ACID 事务，承接热数据内联缓冲、核心业务状态与网关审计/草稿库 |
 | 外部 Agent 协议 | `@modelcontextprotocol/sdk` | MIT | 官方 TypeScript MCP SDK，替换所有自研桥接脚本与本地临时文件 |
@@ -103,9 +103,10 @@ Talaria/
 
 - **双时间追加契约**：所有持久化行情与衍生品记录必须携带 `ts_event: number`（UTC 毫秒）与 `ts_available: number`（本机确认可读的 UTC 毫秒）。同一 `ts_event` 出现 `Revision` 时，直接追加带更大 `ts_available` 的新记录，严禁原地覆盖。
 - **冷热两级存储**：
-  - 已收盘的 K 线、资金费率、标记价格与持仓量先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入）；
+  - 已收盘的 K 线（含 `quoteVolume` 与 `takerBuyVolume`）、资金费率、标记价格、指数价格、溢价指数、持仓量与多空比先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入；高频实时标价/指数按每分钟 1 条及费率结算点节流落库）；
   - 达到批阈值或跨周期切分点时，由单一写入循环导出为按 `(venue, symbol, timeframe/kind, partition)` 组织的不可变 `DECIMAL(18, s)` Parquet 文件，并在同一事务中更新 `data_manifest.sqlite` 清单与清理已落盘热行；
-  - 未收盘的实时 K 线仅通过内存事件流向界面推送，不进入持久化冷库。
+  - 后台 `Download Job` 队列状态持久化于 `downloads.sqlite`，实时汇报百分比进度、覆盖区间与磁盘占用；
+  - 未收盘的实时 K 线与秒级衍生品仅通过内存事件流向界面推送，不进入持久化冷库。
 - **防前视与证据快照接口**：
 
 ```ts
@@ -208,6 +209,7 @@ export interface ExecutionSeam {
 |---|---|---|
 | `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片与清单索引 |
 | `data_hot.sqlite` | `Data Foundation` | 已收盘增量热缓冲（刷盘后清理） |
+| `downloads.sqlite` | `Data Foundation` | 后台 `Download Job` 队列状态、覆盖区间与进度 |
 | `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据与数据体 |
 | `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录 |
 | `gateway.sqlite` | `Permission Gateway` | 不可变 `Audit Record`、身份权限策略与待审 `Proposal Draft` 队列 |

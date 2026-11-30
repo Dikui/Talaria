@@ -6,6 +6,9 @@ export {
   DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
+  OKX_EXCHANGE_MARKETS,
+  OKX_VENUE,
+  instrumentStorageSlug,
   type InstrumentInput,
   type VenueSymbolResolution,
 } from "./catalog.js";
@@ -24,10 +27,18 @@ export {
   barCloseTs,
   barQuoteScale,
   derivativeScaleForKind,
+  divideExchangeDecimal,
+  multiplyExchangeDecimal,
   normalizeExchangeDecimal,
+  subtractExchangeDecimal,
   timeframeToMs,
   utcMonthKey,
 } from "./decimal-normalize.js";
+export {
+  DownloadManager,
+  type DownloadBackfillRunner,
+  type DownloadManagerOptions,
+} from "./download-manager.js";
 export { DuckDbSession } from "./duckdb-session.js";
 export { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 export {
@@ -38,6 +49,7 @@ export {
 export {
   CcxtBinanceUsdmFeed,
   FixtureMarketFeed,
+  type BinanceFetchLike,
   type CcxtBinanceUsdmFeedOptions,
   type CcxtRestLike,
   type CcxtWsLike,
@@ -48,4 +60,14 @@ export {
   type RawOhlcvTuple,
   type RawOpenInterestEntry,
 } from "./market-feed.js";
+export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
+export {
+  CcxtOkxFeed,
+  normalizeOkxBarForTest,
+  toOkxInstId,
+  toOkxRubikPeriod,
+  type CcxtOkxFeedOptions,
+  type OkxFetchLike,
+} from "./okx-feed.js";
 export { SnapshotStore } from "./snapshot-store.js";
+export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

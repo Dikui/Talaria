@@ -456,4 +456,73 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(evilPreflight.status).toBe(403);
   });
+
+  it("enforces HUMAN-only mutations for stream focus and download jobs while allowing read endpoints", async () => {
+    const { descriptor, dataFoundation } = await setupServer();
+
+    const latestRes = await fetch(
+      `${descriptor.baseUrl}/api/derivatives/latest?instrumentId=OKX:BTC-USDT-PERP`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(latestRes.status).toBe(200);
+
+    const statusRes = await fetch(`${descriptor.baseUrl}/api/feed/status`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(statusRes.status).toBe(200);
+
+    const agentFocusRes = await fetch(`${descriptor.baseUrl}/api/streams/focus`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targets: [{ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }] }),
+    });
+    expect(agentFocusRes.status).toBe(403);
+
+    const agentDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "OKX:BTC-USDT-PERP", rangePreset: "7d" }),
+    });
+    expect(agentDlRes.status).toBe(403);
+
+    const humanFocusRes = await fetch(`${descriptor.baseUrl}/api/streams/focus`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targets: [{ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }] }),
+    });
+    expect(humanFocusRes.status).toBe(200);
+
+    const humanDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["15m"],
+        rangePreset: "7d",
+        includeDerivatives: false,
+      }),
+    });
+    expect(humanDlRes.status).toBe(201);
+    const createdJob = (await humanDlRes.json()) as { jobId: string };
+    await dataFoundation.waitForDownloadsIdle();
+
+    const listDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(listDlRes.status).toBe(200);
+    const jobs = (await listDlRes.json()) as Array<{ jobId: string; state: string }>;
+    expect(jobs.some((j) => j.jobId === createdJob.jobId)).toBe(true);
+  });
 });

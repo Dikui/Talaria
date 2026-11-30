@@ -390,13 +390,15 @@ describe("DeterministicCore", () => {
       params: { confirmBars: 1, maxLevels: 12 },
       updatedTs: 1_700_000_000_000,
     });
-    for (const id of ["indicator.ema", "structure.fvg", "signal.structure-touch"]) {
-      await core.setPluginConfig({
-        pluginId: id,
-        enabled: false,
-        params: {},
-        updatedTs: 1_700_000_000_000,
-      });
+    for (const p of registry.list()) {
+      if (p.manifest.id !== "structure.swing-key-level") {
+        await core.setPluginConfig({
+          pluginId: p.manifest.id,
+          enabled: false,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        });
+      }
     }
 
     // First compute persists the deterministic swing high overlay

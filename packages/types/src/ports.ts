@@ -3,6 +3,11 @@ import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
   ContractType,
+  CreateDownloadJobInput,
+  DerivativeKind,
+  DerivativeRecord,
+  DownloadJob,
+  FeedStreamStatus,
   Instrument,
   InstrumentCatalog,
   MarketTickEvent,
@@ -25,6 +30,25 @@ export interface DataFoundationPort {
   ): Promise<readonly Instrument[]>;
   registerInstrument?(instrument: Instrument): Instrument;
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;
+  subscribeDerivatives?(
+    instrumentId: string,
+    kinds?: readonly DerivativeKind[],
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<DerivativeRecord>;
+  getLatestDerivatives?(
+    instrumentId: string,
+  ): Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  getFeedStatuses?(): readonly FeedStreamStatus[];
+  onFeedStatus?(listener: (status: FeedStreamStatus) => void): () => void;
+  onDerivativeTick?(listener: (record: DerivativeRecord) => void): () => void;
+  enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
+  listDownloadJobs?(): readonly DownloadJob[];
+  controlDownloadJob?(
+    jobId: string,
+    action: "pause" | "resume" | "cancel",
+  ): Promise<DownloadJob | null>;
+  onDownloadJobUpdated?(listener: (job: DownloadJob) => void): () => void;
+  ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(
     options: PitQueryOptions,
@@ -64,4 +88,7 @@ export interface DeterministicCorePort {
   listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
+  setFocusedStreams?(
+    targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
+  ): Promise<void>;
 }

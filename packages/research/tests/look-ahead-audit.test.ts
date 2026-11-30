@@ -154,8 +154,11 @@ describe("Look-Ahead Parity Audit", () => {
     expect(report.checkedCutoffs).toEqual(cutoffs);
     expect(report.checkedPlugins).toEqual([
       "indicator.ema",
+      "indicator.orderflow-cvd",
+      "indicator.perp-derivatives",
       "signal.structure-touch",
       "structure.fvg",
+      "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
   });

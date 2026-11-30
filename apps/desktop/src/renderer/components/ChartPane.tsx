@@ -9,6 +9,32 @@ const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
   ["1d", "3d", "1w", "1M"],
 ];
 
+function formatFundingPct(raw: string | undefined): string {
+  if (!raw) return "—";
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  const pct = num * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(4)}%`;
+}
+
+function formatBasisBps(raw: string | undefined): string {
+  if (!raw) return "—";
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  const bps = num * 10_000;
+  return `${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps`;
+}
+
+function formatCompactValue(raw: string | undefined): string {
+  if (!raw) return "—";
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  if (Math.abs(num) >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
+  if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return num.toFixed(2);
+}
+
 export function ChartPane() {
   const {
     instrumentId,
@@ -19,6 +45,10 @@ export function ChartPane() {
     setTimeframe,
     bars,
     seriesByPlugin,
+    seriesMetaByPlugin,
+    latestDerivatives,
+    feedStatuses,
+    wsStatus,
     filteredOverlays,
     theme,
     locale,
@@ -27,12 +57,15 @@ export function ChartPane() {
   } = useWorkbench();
 
   const venueDesc = venues.find((v) => v.venue === activeVenue);
-  const shortVenueLabel = venueDesc?.shortName ?? "Binance";
+  const shortVenueLabel = venueDesc?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
   const pairLabel = activeInstrument
     ? `${activeInstrument.baseAsset}/${activeInstrument.quoteAsset}`
-    : instrumentId.replace(/-(?:PERP|SPOT)$/i, "").replace("-", "/");
+    : instrumentId
+        .replace(/^[A-Z0-9_]+:/i, "")
+        .replace(/-(?:PERP|SPOT)$/i, "")
+        .replace("-", "/");
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
@@ -46,6 +79,7 @@ export function ChartPane() {
       timeframe,
       bars,
       seriesByPlugin,
+      seriesMetaByPlugin,
       overlays: filteredOverlays,
       theme,
       locale,
@@ -71,13 +105,37 @@ export function ChartPane() {
       timeframe,
       bars,
       seriesByPlugin,
+      seriesMetaByPlugin,
       overlays: filteredOverlays,
       theme,
       locale,
     });
-  }, [instrumentId, timeframe, bars, seriesByPlugin, filteredOverlays, theme, locale]);
+  }, [
+    instrumentId,
+    timeframe,
+    bars,
+    seriesByPlugin,
+    seriesMetaByPlugin,
+    filteredOverlays,
+    theme,
+    locale,
+  ]);
 
   const latestBar = bars[bars.length - 1];
+  const matchedFeed =
+    feedStatuses.find((s) => s.instrumentId === instrumentId && s.timeframe === timeframe) ??
+    feedStatuses.find((s) => s.instrumentId === instrumentId);
+  const effectiveFeedMode =
+    matchedFeed?.mode ?? (wsStatus === "connected" ? "LIVE" : "OFFLINE");
+
+  const markRec = latestDerivatives.mark_price;
+  const indexRec = latestDerivatives.index_price;
+  const premiumRec = latestDerivatives.premium_index;
+  const fundingRec = latestDerivatives.funding_rate;
+  const oiRec = latestDerivatives.open_interest;
+  const oiUsdRec = latestDerivatives.open_interest_value;
+  const topLsRec =
+    latestDerivatives.top_long_short_position_ratio ?? latestDerivatives.global_long_short_ratio;
 
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
@@ -89,6 +147,12 @@ export function ChartPane() {
           </span>
           <span>
             {pairLabel} · {timeframe}
+          </span>
+          <span
+            className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+            data-testid="feed-status-badge"
+          >
+            {t.feedStatus[effectiveFeedMode]}
           </span>
         </span>
         {latestBar ? (
@@ -102,6 +166,40 @@ export function ChartPane() {
           </span>
         )}
       </div>
+      {contractType === "perpetual" && (
+        <div className="derivatives-strip" data-testid="derivatives-strip">
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivMark}</span>
+            <span className="deriv-value">{markRec?.value ?? "—"}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivIndex}</span>
+            <span className="deriv-value">{indexRec?.value ?? "—"}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivBasis}</span>
+            <span className="deriv-value">{formatBasisBps(premiumRec?.value)}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivFunding}</span>
+            <span className="deriv-value">
+              {formatFundingPct(fundingRec?.value)}
+              {fundingRec?.fundingIntervalHours ? ` · ${fundingRec.fundingIntervalHours}h` : ""}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivOi}</span>
+            <span className="deriv-value">
+              {formatCompactValue(oiRec?.value)}
+              {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.derivTopLs}</span>
+            <span className="deriv-value">{topLsRec?.value ?? "—"}</span>
+          </span>
+        </div>
+      )}
       <div
         className="chart-timeframe-bar"
         data-testid="chart-timeframe-bar"

@@ -48,9 +48,45 @@ export interface WorkbenchMessages {
   readonly currentInstrumentBadge: string;
   readonly selectInstrumentBtn: string;
   reservedVenueNotice(venueName: string): string;
+  readonly switchToOkxBtn: string;
   readonly switchToBinanceBtn: string;
   readonly emptyMarketsMatch: string;
   tickAndStepMeta(priceTick: string, qtyStep: string): string;
+  readonly openDownloadsBtn: string;
+  readonly quickDownloadBtn: string;
+  readonly downloadsDialogTitle: string;
+  readonly downloadVenueLabel: string;
+  readonly downloadInstrumentLabel: string;
+  readonly downloadRangeLabel: string;
+  readonly downloadRangePresets: Readonly<Record<"7d" | "30d" | "90d" | "1y" | "all", string>>;
+  readonly downloadTimeframesLabel: string;
+  readonly downloadIncludeDerivativesLabel: string;
+  readonly okxOiLsCoverageHint: string;
+  readonly startDownloadBtn: string;
+  readonly startingDownloadBtn: string;
+  readonly downloadJobsHeading: string;
+  readonly emptyDownloadJobs: string;
+  readonly downloadStateLabels: Readonly<
+    Record<"QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED", string>
+  >;
+  readonly pauseJobBtn: string;
+  readonly resumeJobBtn: string;
+  readonly cancelJobBtn: string;
+  downloadStatsSummary(bars: number, derivs: number, sizeLabel: string): string;
+  readonly downloadCoveragePrefix: string;
+  readonly feedStatus: Readonly<{
+    readonly LIVE: string;
+    readonly DEMO: string;
+    readonly RECONNECTING: string;
+    readonly BACKFILLING: string;
+    readonly OFFLINE: string;
+  }>;
+  readonly derivMark: string;
+  readonly derivIndex: string;
+  readonly derivBasis: string;
+  readonly derivFunding: string;
+  readonly derivOi: string;
+  readonly derivTopLs: string;
   readonly timeframeAria: string;
   readonly timeframeSelectAria: string;
   readonly chartTimeframesAria: string;
@@ -199,10 +235,59 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "当前看盘",
   selectInstrumentBtn: "选用",
   reservedVenueNotice: (venueName) =>
-    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用 Binance。`,
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；当前默认启用 OKX 与 Binance。`,
+  switchToOkxBtn: "切换至 OKX",
   switchToBinanceBtn: "切换至 Binance",
   emptyMarketsMatch: "未找到匹配的交易标的。",
   tickAndStepMeta: (tick, step) => `最小跳动 ${tick} · 最小步长 ${step}`,
+  openDownloadsBtn: "数据下载",
+  quickDownloadBtn: "下载数据",
+  downloadsDialogTitle: "后台历史数据下载",
+  downloadVenueLabel: "交易所",
+  downloadInstrumentLabel: "交易标的",
+  downloadRangeLabel: "历史范围",
+  downloadRangePresets: {
+    "7d": "近 7 天",
+    "30d": "近 30 天",
+    "90d": "近 90 天",
+    "1y": "近 1 年",
+    all: "全量历史",
+  },
+  downloadTimeframesLabel: "K 线级别",
+  downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
+  okxOiLsCoverageHint:
+    "注：OKX 1m K 线、标记价、指数价与资金费率支持多年全量归档；持仓量与大户多空比受交易所公开接口限制，最长回溯约 90 天〜2 年。",
+  startDownloadBtn: "开始后台下载",
+  startingDownloadBtn: "提交中...",
+  downloadJobsHeading: "下载任务队列",
+  emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
+  downloadStateLabels: {
+    QUEUED: "排队中",
+    RUNNING: "下载中",
+    PAUSED: "已暂停",
+    COMPLETED: "已完成",
+    FAILED: "失败",
+    CANCELLED: "已取消",
+  },
+  pauseJobBtn: "暂停",
+  resumeJobBtn: "继续",
+  cancelJobBtn: "取消",
+  downloadStatsSummary: (bars, derivs, sizeLabel) =>
+    `K 线 ${bars.toLocaleString()} 条 · 衍生品 ${derivs.toLocaleString()} 条 · 磁盘 ${sizeLabel}`,
+  downloadCoveragePrefix: "覆盖区间：",
+  feedStatus: {
+    LIVE: "实时流",
+    DEMO: "演示流",
+    RECONNECTING: "重连中",
+    BACKFILLING: "补齐缺口",
+    OFFLINE: "本地离线",
+  },
+  derivMark: "标记价",
+  derivIndex: "指数价",
+  derivBasis: "基差",
+  derivFunding: "资金费率",
+  derivOi: "持仓量",
+  derivTopLs: "大户多空比",
   timeframeAria: "快捷周期切换",
   timeframeSelectAria: "全部 K 线级别",
   chartTimeframesAria: "图表 K 线级别切换",
@@ -394,10 +479,59 @@ const EN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "Current",
   selectInstrumentBtn: "Select",
   reservedVenueNotice: (venueName) =>
-    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance.`,
+    `"${venueName}" connector slot is reserved in Data Foundation; OKX and Binance are active.`,
+  switchToOkxBtn: "Switch to OKX",
   switchToBinanceBtn: "Switch to Binance",
   emptyMarketsMatch: "No matching instruments found.",
   tickAndStepMeta: (tick, step) => `Tick ${tick} · Lot ${step}`,
+  openDownloadsBtn: "Downloads",
+  quickDownloadBtn: "Download",
+  downloadsDialogTitle: "Background Historical Data Downloads",
+  downloadVenueLabel: "Exchange",
+  downloadInstrumentLabel: "Instrument",
+  downloadRangeLabel: "History Range",
+  downloadRangePresets: {
+    "7d": "Last 7D",
+    "30d": "Last 30D",
+    "90d": "Last 90D",
+    "1y": "Last 1Y",
+    all: "Full History",
+  },
+  downloadTimeframesLabel: "Timeframes",
+  downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
+  okxOiLsCoverageHint:
+    "Note: OKX 1m klines, mark/index price & funding history support multi-year bulk archives; OI & top L/S ratios are bounded by public API retention (~90D–2Y).",
+  startDownloadBtn: "Start Background Download",
+  startingDownloadBtn: "Starting...",
+  downloadJobsHeading: "Download Queue",
+  emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
+  downloadStateLabels: {
+    QUEUED: "QUEUED",
+    RUNNING: "RUNNING",
+    PAUSED: "PAUSED",
+    COMPLETED: "COMPLETED",
+    FAILED: "FAILED",
+    CANCELLED: "CANCELLED",
+  },
+  pauseJobBtn: "Pause",
+  resumeJobBtn: "Resume",
+  cancelJobBtn: "Cancel",
+  downloadStatsSummary: (bars, derivs, sizeLabel) =>
+    `Bars: ${bars.toLocaleString()} · Derivatives: ${derivs.toLocaleString()} · Disk: ${sizeLabel}`,
+  downloadCoveragePrefix: "Coverage: ",
+  feedStatus: {
+    LIVE: "LIVE",
+    DEMO: "DEMO",
+    RECONNECTING: "RECONNECTING",
+    BACKFILLING: "BACKFILLING",
+    OFFLINE: "OFFLINE",
+  },
+  derivMark: "Mark",
+  derivIndex: "Index",
+  derivBasis: "Basis",
+  derivFunding: "Funding",
+  derivOi: "OI",
+  derivTopLs: "Top L/S",
   timeframeAria: "Quick timeframe switcher",
   timeframeSelectAria: "All timeframes",
   chartTimeframesAria: "Chart timeframe selector",
@@ -582,8 +716,11 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.ema": "指数移动平均线 (EMA)",
+  "indicator.orderflow-cvd": "主动买卖量与累计成交量差 (CVD)",
+  "indicator.perp-derivatives": "永续合约衍生品监控 (OI / 费率 / 基差 / 多空比)",
   "structure.swing-key-level": "波段高低关键位",
   "structure.fvg": "公允价值缺口 (FVG)",
+  "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
 };
 
@@ -600,6 +737,16 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   minGapPct: "最小缺口幅度 %",
   onlyUnfilled: "仅显示未回补",
   tolerancePct: "容差幅度 %",
+  anchorBars: "锚定回看窗口",
+  showDelta: "显示单根净主动 Delta",
+  metric: "显示指标维度",
+  lookbackBars: "爆仓参考回看 K 线数",
+  bandWidthPct: "清算带半宽 %",
+  maxClustersPerSide: "每侧最多显示区域",
+  include100x: "包含 100x 杠杆",
+  include50x: "包含 50x 杠杆",
+  include25x: "包含 25x 杠杆",
+  include10x: "包含 10x 杠杆",
 };
 
 export function resolveInitialLocale(explicitLocale?: WorkbenchLocale): WorkbenchLocale {

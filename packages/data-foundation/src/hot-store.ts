@@ -61,6 +61,8 @@ export class HotStore {
         close TEXT NOT NULL,
         volume TEXT NOT NULL,
         quote_volume TEXT,
+        taker_buy_volume TEXT,
+        taker_buy_quote_volume TEXT,
         is_closed INTEGER NOT NULL CHECK (is_closed = 1),
         revision INTEGER NOT NULL DEFAULT 1
       );
@@ -75,11 +77,22 @@ export class HotStore {
         ts_available INTEGER NOT NULL,
         value TEXT NOT NULL,
         next_funding_ts INTEGER,
+        funding_interval_hours INTEGER,
         revision INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_hot_derivs_lookup
         ON hot_derivatives (instrument_id, kind, ts_available, ts_event);
     `);
+    this.ensureColumn("hot_bars", "taker_buy_volume", "TEXT");
+    this.ensureColumn("hot_bars", "taker_buy_quote_volume", "TEXT");
+    this.ensureColumn("hot_derivatives", "funding_interval_hours", "INTEGER");
+  }
+
+  private ensureColumn(table: string, column: string, typeDef: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
+    }
   }
 
   appendBar(bar: BarRecord): number {
@@ -90,8 +103,9 @@ export class HotStore {
     const stmt = this.db.prepare(`
       INSERT INTO hot_bars (
         instrument_id, timeframe, ts_event, ts_available,
-        open, high, low, close, volume, quote_volume, is_closed, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        open, high, low, close, volume, quote_volume,
+        taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
     const result = stmt.run(
       parsed.instrumentId,
@@ -104,6 +118,8 @@ export class HotStore {
       parsed.close,
       parsed.volume,
       parsed.quoteVolume ?? null,
+      parsed.takerBuyVolume ?? null,
+      parsed.takerBuyQuoteVolume ?? null,
       parsed.revision ?? 1,
     );
     return Number.parseInt(String(result.lastInsertRowid), 10);
@@ -114,8 +130,8 @@ export class HotStore {
     const stmt = this.db.prepare(`
       INSERT INTO hot_derivatives (
         instrument_id, kind, ts_event, ts_available,
-        value, next_funding_ts, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        value, next_funding_ts, funding_interval_hours, revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const result = stmt.run(
       parsed.instrumentId,
@@ -124,6 +140,7 @@ export class HotStore {
       parsed.tsAvailable,
       parsed.value,
       parsed.nextFundingTs ?? null,
+      parsed.fundingIntervalHours ?? null,
       parsed.revision ?? 1,
     );
     return Number.parseInt(String(result.lastInsertRowid), 10);
@@ -145,6 +162,24 @@ export class HotStore {
     };
   }
 
+  getMaxBarTsEvent(instrumentId: string, timeframe: Timeframe): number | null {
+    const row = this.db
+      .prepare(
+        "SELECT MAX(ts_event) AS max_ts FROM hot_bars WHERE instrument_id = ? AND timeframe = ?",
+      )
+      .get(instrumentId, timeframe) as { max_ts: number | null } | undefined;
+    return typeof row?.max_ts === "number" ? row.max_ts : null;
+  }
+
+  getLatestDerivativeEventTs(instrumentId: string, kind: DerivativeKind): number | null {
+    const row = this.db
+      .prepare(
+        "SELECT MAX(ts_event) AS max_ts FROM hot_derivatives WHERE instrument_id = ? AND kind = ?",
+      )
+      .get(instrumentId, kind) as { max_ts: number | null } | undefined;
+    return typeof row?.max_ts === "number" ? row.max_ts : null;
+  }
+
   readBarsForQuery(
     instrumentId: string,
     timeframe: Timeframe,
@@ -154,7 +189,8 @@ export class HotStore {
       .prepare(
         `
         SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
-               open, high, low, close, volume, quote_volume, is_closed, revision
+               open, high, low, close, volume, quote_volume,
+               taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM hot_bars
         WHERE instrument_id = ? AND timeframe = ? AND ts_available <= ?
         ORDER BY row_id ASC
@@ -169,7 +205,7 @@ export class HotStore {
       .prepare(
         `
         SELECT row_id, instrument_id, kind, ts_event, ts_available,
-               value, next_funding_ts, revision
+               value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         WHERE instrument_id = ? AND ts_available <= ?
         ORDER BY row_id ASC
@@ -184,7 +220,8 @@ export class HotStore {
       .prepare(
         `
         SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
-               open, high, low, close, volume, quote_volume, is_closed, revision
+               open, high, low, close, volume, quote_volume,
+               taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM hot_bars
         ORDER BY row_id ASC
       `,
@@ -198,7 +235,7 @@ export class HotStore {
       .prepare(
         `
         SELECT row_id, instrument_id, kind, ts_event, ts_available,
-               value, next_funding_ts, revision
+               value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         ORDER BY row_id ASC
       `,
@@ -319,6 +356,12 @@ function mapHotBarRow(row: Record<string, unknown>): HotBarRow {
     ...(row.quote_volume !== null && row.quote_volume !== undefined
       ? { quoteVolume: row.quote_volume }
       : {}),
+    ...(row.taker_buy_volume !== null && row.taker_buy_volume !== undefined
+      ? { takerBuyVolume: row.taker_buy_volume }
+      : {}),
+    ...(row.taker_buy_quote_volume !== null && row.taker_buy_quote_volume !== undefined
+      ? { takerBuyQuoteVolume: row.taker_buy_quote_volume }
+      : {}),
     isClosed: true,
     revision,
   });
@@ -339,6 +382,9 @@ function mapHotDerivativeRow(row: Record<string, unknown>): HotDerivativeRow {
     value: row.value,
     ...(row.next_funding_ts !== null && row.next_funding_ts !== undefined
       ? { nextFundingTs: row.next_funding_ts }
+      : {}),
+    ...(row.funding_interval_hours !== null && row.funding_interval_hours !== undefined
+      ? { fundingIntervalHours: row.funding_interval_hours }
       : {}),
     revision,
   });

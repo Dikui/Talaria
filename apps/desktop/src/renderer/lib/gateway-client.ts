@@ -8,10 +8,16 @@ import type {
   ContractType,
   CoreEvent,
   CoreIndicatorPoint,
+  CreateDownloadJobInput,
+  DerivativeKind,
+  DerivativeRecord,
+  DownloadJob,
   EvidenceSnapshot,
+  FeedStreamStatus,
   Instrument,
   OutputSource,
   PluginConfig,
+  PluginSeriesRenderMeta,
   PointInTimeView,
   ProposalDraft,
   SystemTradingMode,
@@ -65,6 +71,7 @@ export interface PluginDescriptor {
     readonly displayName: string;
     readonly description?: string;
     readonly paramsSchema: Record<string, PluginParamField>;
+    readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
   };
   readonly config: PluginConfig | null;
 }
@@ -74,6 +81,9 @@ export interface ChartStateResponse {
   readonly timeframe: Timeframe;
   readonly cutoffTs: number;
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin?: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
   readonly overlays: readonly ChartOverlay[];
   readonly signals: ReadonlyArray<{
     readonly pluginId: string;
@@ -152,6 +162,19 @@ export interface TalariaGatewayClient {
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
   releaseLatchingStop(): Promise<{ readonly mode: SystemTradingMode }>;
+  getLatestDerivatives?(
+    instrumentId: string,
+  ): Promise<Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>>;
+  getFeedStatuses?(): Promise<readonly FeedStreamStatus[]>;
+  setFocusedStreams?(
+    targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
+  ): Promise<{ readonly targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[] }>;
+  listDownloadJobs?(): Promise<readonly DownloadJob[]>;
+  enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
+  controlDownloadJob?(
+    jobId: string,
+    action: "pause" | "resume" | "cancel",
+  ): Promise<DownloadJob>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -409,6 +432,53 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/system/release-stop", {
       method: "POST",
       body: JSON.stringify({}),
+    });
+  }
+
+  async getLatestDerivatives(
+    instrumentId: string,
+  ): Promise<Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>> {
+    const res = await this.requestJson<{
+      readonly instrumentId?: string;
+      readonly latest?: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+    }>(`/api/derivatives/latest?instrumentId=${encodeURIComponent(instrumentId)}`);
+    return res.latest ?? {};
+  }
+
+  async getFeedStatuses(): Promise<readonly FeedStreamStatus[]> {
+    const res = await this.requestJson<{
+      readonly statuses?: readonly FeedStreamStatus[];
+    }>("/api/feed/status");
+    return res.statuses ?? [];
+  }
+
+  setFocusedStreams(
+    targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
+  ): Promise<{ readonly targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[] }> {
+    return this.requestJson("/api/streams/focus", {
+      method: "POST",
+      body: JSON.stringify({ targets }),
+    });
+  }
+
+  listDownloadJobs(): Promise<readonly DownloadJob[]> {
+    return this.requestJson("/api/downloads");
+  }
+
+  enqueueDownloadJob(input: CreateDownloadJobInput): Promise<DownloadJob> {
+    return this.requestJson("/api/downloads", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  controlDownloadJob(
+    jobId: string,
+    action: "pause" | "resume" | "cancel",
+  ): Promise<DownloadJob> {
+    return this.requestJson(`/api/downloads/${encodeURIComponent(jobId)}/control`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
     });
   }
 

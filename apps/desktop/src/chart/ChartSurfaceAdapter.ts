@@ -4,6 +4,7 @@ import {
   type DrawingLabel,
   type DrawingLine,
   type ExecutionHandlers,
+  type IndicatorHandle,
   type IndicatorModel,
   type LineLikeSeries,
   type OHLCV,
@@ -15,15 +16,23 @@ import type {
   ChartOverlay,
   CoreIndicatorPoint,
   OutputSource,
+  PluginSeriesRenderMeta,
   Timeframe,
 } from "@talaria/types";
-import { getWorkbenchMessages, type WorkbenchLocale } from "../renderer/lib/i18n.js";
+import {
+  getWorkbenchMessages,
+  localizePluginDisplayName,
+  type WorkbenchLocale,
+} from "../renderer/lib/i18n.js";
 
 export interface ChartSurfaceData {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
   readonly bars: readonly BarRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin?: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
   readonly overlays: readonly ChartOverlay[];
   readonly theme: "dark" | "light";
   readonly locale?: WorkbenchLocale;
@@ -77,13 +86,67 @@ function extractSeriesKeys(
   return keys;
 }
 
-function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
-  const sortedBars = [...data.bars].sort((a, b) => a.tsEvent - b.tsEvent);
-  const lastTs = sortedBars[sortedBars.length - 1]?.tsEvent ?? Date.now();
+function resolveSeriesMeta(
+  data: ChartSurfaceData,
+  pluginId: string,
+  field: string,
+): PluginSeriesRenderMeta {
+  const explicit = data.seriesMetaByPlugin?.[pluginId]?.[field];
+  if (explicit) return explicit;
+  if (pluginId === "indicator.orderflow-cvd") {
+    return {
+      label: field,
+      pane: "subpane",
+      style: field === "delta" ? "histogram" : "line",
+    };
+  }
+  if (pluginId === "indicator.perp-derivatives") {
+    return {
+      label: field,
+      pane: "subpane",
+      style: field === "fundingRate" || field === "basisBps" ? "histogram" : "line",
+    };
+  }
+  return {
+    label: field,
+    pane: "price",
+    style: "line",
+  };
+}
+
+function getActiveSubpanePlugins(data: ChartSurfaceData): string[] {
+  const active: string[] = [];
+  for (const [pluginId, points] of Object.entries(data.seriesByPlugin)) {
+    let hasSubpaneField = false;
+    let hasNonNullPoint = false;
+    for (const pt of points) {
+      for (const [field, val] of Object.entries(pt.values)) {
+        if (resolveSeriesMeta(data, pluginId, field).pane === "subpane") {
+          hasSubpaneField = true;
+          if (val !== null && val !== undefined) {
+            hasNonNullPoint = true;
+          }
+        }
+      }
+    }
+    if (hasSubpaneField && hasNonNullPoint) {
+      active.push(pluginId);
+    }
+  }
+  return active;
+}
+
+function buildPluginSeries(
+  data: ChartSurfaceData,
+  sortedBars: readonly BarRecord[],
+  targetPane: "price" | "subpane",
+  filterPluginId?: string,
+): LineLikeSeries[] {
   const series: LineLikeSeries[] = [];
   let colorIndex = 0;
 
   for (const [pluginId, points] of Object.entries(data.seriesByPlugin)) {
+    if (filterPluginId && pluginId !== filterPluginId) continue;
     const byTs = new Map<number, CoreIndicatorPoint>();
     const fieldNames = new Set<string>();
     for (const pt of points) {
@@ -94,29 +157,49 @@ function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
     }
 
     for (const field of fieldNames) {
+      const meta = resolveSeriesMeta(data, pluginId, field);
+      if (meta.pane !== targetPane) {
+        colorIndex += 1;
+        continue;
+      }
+      const mappedPoints = sortedBars.map((bar) => {
+        const raw = byTs.get(bar.tsEvent)?.values[field] ?? null;
+        return {
+          time: bar.tsEvent,
+          value: raw !== null ? Number(raw) : null,
+        };
+      });
+      if (targetPane === "subpane" && !mappedPoints.some((p) => p.value !== null)) {
+        colorIndex += 1;
+        continue;
+      }
       const color = SERIES_PALETTE[colorIndex % SERIES_PALETTE.length]!;
       colorIndex += 1;
+      const isHistogram = meta.style === "histogram";
       series.push({
         id: `core:${pluginId}:${field}`,
-        title: `${pluginId} (${field})`,
-        paneId: "price",
-        overlay: true,
-        kind: "line",
+        title: meta.label ? `${meta.label}` : `${pluginId} (${field})`,
+        paneId: targetPane === "price" ? "price" : "",
+        overlay: targetPane === "price",
+        kind: isHistogram ? "columns" : "line",
         style: {
           color,
           width: 2,
           lineStyle: "solid",
+          ...(isHistogram ? { base: 0 } : {}),
         },
-        points: sortedBars.map((bar) => {
-          const raw = byTs.get(bar.tsEvent)?.values[field] ?? null;
-          return {
-            time: bar.tsEvent,
-            value: raw !== null ? Number(raw) : null,
-          };
-        }),
+        points: mappedPoints,
       });
     }
   }
+
+  return series;
+}
+
+function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "talaria-core-projection"): IndicatorModel {
+  const sortedBars = [...data.bars].sort((a, b) => a.tsEvent - b.tsEvent);
+  const lastTs = sortedBars[sortedBars.length - 1]?.tsEvent ?? Date.now();
+  const series = buildPluginSeries(data, sortedBars, "price");
 
   const priceLines: PriceLine[] = [];
   const lines: DrawingLine[] = [];
@@ -253,7 +336,7 @@ function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
   }
 
   return {
-    id: "talaria-core-projection",
+    id: instanceId,
     title: "Talaria Core",
     shorttitle: "Core",
     overlay: true,
@@ -269,6 +352,34 @@ function buildCoreIndicatorModel(data: ChartSurfaceData): IndicatorModel {
     lines,
     boxes,
     labels,
+  };
+}
+
+function buildCoreSubpaneIndicatorModel(
+  data: ChartSurfaceData,
+  pluginId: string,
+  instanceId: string,
+): IndicatorModel {
+  const sortedBars = [...data.bars].sort((a, b) => a.tsEvent - b.tsEvent);
+  const series = buildPluginSeries(data, sortedBars, "subpane", pluginId);
+  const title = localizePluginDisplayName(data.locale ?? "en", pluginId, pluginId);
+  return {
+    id: instanceId,
+    title,
+    shorttitle: title,
+    overlay: false,
+    legend: true,
+    paneHint: "new",
+    paneId: "",
+    inputs: [],
+    inputValues: {},
+    series,
+    fills: [],
+    backgrounds: [],
+    priceLines: [],
+    lines: [],
+    boxes: [],
+    labels: [],
   };
 }
 
@@ -305,7 +416,11 @@ export class ChartSurfaceAdapter {
   private data: ChartSurfaceData;
   private mode: "vela" | "fallback" = "fallback";
   private velaChart: Vela | null = null;
-  private activeHandlers: ExecutionHandlers | null = null;
+  private readonly sessionBySource = new Map<
+    string,
+    { readonly instanceId: string; readonly handlers: ExecutionHandlers }
+  >();
+  private readonly subpaneHandles = new Map<string, IndicatorHandle>();
   private lastMarketKey = "";
   private destroyed = false;
 
@@ -384,6 +499,15 @@ export class ChartSurfaceAdapter {
           height: "100%",
         });
 
+        const emitForSource = (source: string, instanceId: string, handlers: ExecutionHandlers): void => {
+          if (source === "price" || source === "talaria-core") {
+            handlers.onModel(buildCorePriceIndicatorModel(this.data, instanceId));
+          } else if (source.startsWith("subpane:")) {
+            const pluginId = source.slice("subpane:".length);
+            handlers.onModel(buildCoreSubpaneIndicatorModel(this.data, pluginId, instanceId));
+          }
+        };
+
         const passthroughEngine: ScriptingEngine = {
           language: "talaria-core",
           capabilities: {
@@ -391,44 +515,58 @@ export class ChartSurfaceAdapter {
             visibleRange: false,
             inputs: false,
           },
-          prepare: async (_source, _instanceId) => ({
-            language: "talaria-core",
-            inputs: [],
-            meta: {
-              title: "Talaria Core",
-              overlay: true,
-            },
-            reactsToViewport: false,
-            token: null,
-          }),
-          execute: (_req, handlers) => {
-            this.activeHandlers = handlers;
-            handlers.onModel(buildCoreIndicatorModel(this.data));
+          prepare: async (source, instanceId) => {
+            const isSubpane = source.startsWith("subpane:");
+            const pluginId = isSubpane ? source.slice("subpane:".length) : "";
+            return {
+              language: "talaria-core",
+              inputs: [],
+              meta: {
+                title: isSubpane
+                  ? localizePluginDisplayName(this.data.locale ?? "en", pluginId, pluginId)
+                  : "Talaria Core",
+                overlay: !isSubpane,
+              },
+              reactsToViewport: false,
+              token: { instanceId, source },
+            };
+          },
+          execute: (req, handlers) => {
+            const preparedMeta = req.prepared.token as { instanceId: string; source: string };
+            this.sessionBySource.set(preparedMeta.source, {
+              instanceId: preparedMeta.instanceId,
+              handlers,
+            });
+            emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
             return {
               stop: () => {
-                if (this.activeHandlers === handlers) {
-                  this.activeHandlers = null;
+                const current = this.sessionBySource.get(preparedMeta.source);
+                if (current?.handlers === handlers) {
+                  this.sessionBySource.delete(preparedMeta.source);
                 }
               },
               update: () => {
-                handlers.onModel(buildCoreIndicatorModel(this.data));
+                emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
               },
               setVisibleRange: () => {},
               notifyBars: () => {
-                handlers.onModel(buildCoreIndicatorModel(this.data));
+                emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
               },
             };
           },
         };
 
         chart.registerEngine("talaria-core", passthroughEngine);
-        chart.addIndicator("talaria-core", { language: "talaria-core" });
+        chart.addIndicator("price", { language: "talaria-core" });
         this.velaChart = chart;
+        this.syncSubpaneHandles();
         this.mode = "vela";
         this.hostEl.dataset.renderer = "vela";
         this.updateMetaLabel();
         return;
       } catch {
+        this.subpaneHandles.clear();
+        this.sessionBySource.clear();
         if (this.velaChart) {
           try {
             this.velaChart.destroy();
@@ -466,6 +604,45 @@ export class ChartSurfaceAdapter {
     }
   }
 
+  private syncSubpaneHandles(): void {
+    if (!this.velaChart) return;
+    const activeSubpanes = new Set(getActiveSubpanePlugins(this.data));
+
+    for (const [pluginId, handle] of this.subpaneHandles.entries()) {
+      if (!activeSubpanes.has(pluginId)) {
+        try {
+          handle.remove();
+        } catch {
+          // Ignore removal failure
+        }
+        this.subpaneHandles.delete(pluginId);
+        this.sessionBySource.delete(`subpane:${pluginId}`);
+      }
+    }
+
+    for (const pluginId of activeSubpanes) {
+      if (!this.subpaneHandles.has(pluginId)) {
+        const handle = this.velaChart.addIndicator(`subpane:${pluginId}`, {
+          language: "talaria-core",
+        });
+        this.subpaneHandles.set(pluginId, handle);
+      }
+    }
+  }
+
+  private emitAllVelaModels(): void {
+    for (const [source, session] of this.sessionBySource.entries()) {
+      if (source === "price" || source === "talaria-core") {
+        session.handlers.onModel(buildCorePriceIndicatorModel(this.data, session.instanceId));
+      } else if (source.startsWith("subpane:")) {
+        const pluginId = source.slice("subpane:".length);
+        session.handlers.onModel(
+          buildCoreSubpaneIndicatorModel(this.data, pluginId, session.instanceId),
+        );
+      }
+    }
+  }
+
   update(nextData: ChartSurfaceData): void {
     if (this.destroyed) return;
     const prevTheme = this.data.theme;
@@ -481,6 +658,7 @@ export class ChartSurfaceAdapter {
       if (prevTheme !== nextData.theme) {
         this.velaChart.setTheme(nextData.theme);
       }
+      this.syncSubpaneHandles();
       const ohlcvBars = toVelaBars(nextData.bars);
       const nextMarketKey = `${nextData.instrumentId}:${nextData.timeframe}:${ohlcvBars.length}:${ohlcvBars[ohlcvBars.length - 1]?.time ?? 0}:${ohlcvBars[ohlcvBars.length - 1]?.close ?? 0}`;
       if (nextMarketKey !== this.lastMarketKey) {
@@ -491,8 +669,8 @@ export class ChartSurfaceAdapter {
           data: ohlcvBars,
           force: true,
         });
-      } else if (this.activeHandlers) {
-        this.activeHandlers.onModel(buildCoreIndicatorModel(nextData));
+      } else {
+        this.emitAllVelaModels();
       }
     } else {
       this.renderFallback();
@@ -577,6 +755,7 @@ export class ChartSurfaceAdapter {
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("data-testid", "chart-price-svg");
     svg.style.width = "100%";
     svg.style.flex = "1 1 auto";
 
@@ -623,14 +802,49 @@ export class ChartSurfaceAdapter {
       svg.appendChild(rect);
     });
 
-    // Core-computed series polylines
+    // Core-computed price-pane series polylines (subpane series render in dedicated subpanes below)
     let sIdx = 0;
+    const subpaneEntries: Array<{
+      readonly pluginId: string;
+      readonly seriesList: Array<{
+        readonly field: string;
+        readonly meta: PluginSeriesRenderMeta;
+        readonly color: string;
+        readonly values: ReadonlyArray<{ readonly tsEvent: number; readonly val: number }>;
+      }>;
+    }> = [];
+
     for (const [pluginId, points] of Object.entries(this.data.seriesByPlugin)) {
       const fields = new Set<string>();
       for (const pt of points) {
         for (const f of Object.keys(pt.values)) fields.add(f);
       }
+      const pluginSubSeries: Array<{
+        readonly field: string;
+        readonly meta: PluginSeriesRenderMeta;
+        readonly color: string;
+        readonly values: ReadonlyArray<{ readonly tsEvent: number; readonly val: number }>;
+      }> = [];
+
       for (const field of fields) {
+        const meta = resolveSeriesMeta(this.data, pluginId, field);
+        const color = SERIES_PALETTE[sIdx % SERIES_PALETTE.length]!;
+        sIdx += 1;
+
+        if (meta.pane === "subpane") {
+          const nonNullVals: Array<{ tsEvent: number; val: number }> = [];
+          for (const pt of points) {
+            const v = pt.values[field];
+            if (v !== null && v !== undefined) {
+              nonNullVals.push({ tsEvent: pt.tsEvent, val: Number(v) });
+            }
+          }
+          if (nonNullVals.length > 0) {
+            pluginSubSeries.push({ field, meta, color, values: nonNullVals });
+          }
+          continue;
+        }
+
         const coords: string[] = [];
         for (const pt of points) {
           const v = pt.values[field];
@@ -641,13 +855,16 @@ export class ChartSurfaceAdapter {
         if (coords.length > 0) {
           const poly = document.createElementNS(svgNS, "polyline");
           poly.setAttribute("fill", "none");
-          poly.setAttribute("stroke", SERIES_PALETTE[sIdx % SERIES_PALETTE.length]!);
+          poly.setAttribute("stroke", color);
           poly.setAttribute("stroke-width", "1.8");
           poly.setAttribute("points", coords.join(" "));
           poly.setAttribute("data-series", `${pluginId}:${field}`);
           svg.appendChild(poly);
         }
-        sIdx += 1;
+      }
+
+      if (pluginSubSeries.length > 0) {
+        subpaneEntries.push({ pluginId, seriesList: pluginSubSeries });
       }
     }
 
@@ -707,6 +924,86 @@ export class ChartSurfaceAdapter {
 
     container.appendChild(svg);
 
+    const locale = this.data.locale ?? "en";
+    for (const sub of subpaneEntries) {
+      const subWrap = document.createElement("div");
+      subWrap.className = "talaria-fallback-subpane";
+      subWrap.dataset.testid = `chart-subpane-${sub.pluginId}`;
+
+      const subHeader = document.createElement("div");
+      subHeader.className = "talaria-fallback-subpane-title";
+      subHeader.textContent = localizePluginDisplayName(locale, sub.pluginId, sub.pluginId);
+      subWrap.appendChild(subHeader);
+
+      const subH = 84;
+      const subPadY = 10;
+      const allVals: number[] = [];
+      for (const item of sub.seriesList) {
+        for (const pt of item.values) {
+          allVals.push(pt.val);
+        }
+      }
+      let minSub = Math.min(...allVals);
+      let maxSub = Math.max(...allVals);
+      if (sub.seriesList.some((item) => item.meta.style === "histogram")) {
+        minSub = Math.min(minSub, 0);
+        maxSub = Math.max(maxSub, 0);
+      }
+      const spanSub = maxSub - minSub || 1;
+      const yOfSub = (v: number): number =>
+        subH - subPadY - ((v - minSub) / spanSub) * (subH - subPadY * 2);
+
+      const subSvg = document.createElementNS(svgNS, "svg");
+      subSvg.setAttribute("viewBox", `0 0 ${w} ${subH}`);
+      subSvg.setAttribute("preserveAspectRatio", "none");
+      subSvg.style.width = "100%";
+      subSvg.style.height = "68px";
+
+      if (minSub <= 0 && maxSub >= 0) {
+        const zeroLine = document.createElementNS(svgNS, "line");
+        zeroLine.setAttribute("x1", String(padX));
+        zeroLine.setAttribute("x2", String(w - padX));
+        zeroLine.setAttribute("y1", String(yOfSub(0)));
+        zeroLine.setAttribute("y2", String(yOfSub(0)));
+        zeroLine.setAttribute("stroke", grid);
+        zeroLine.setAttribute("stroke-dasharray", "3 3");
+        subSvg.appendChild(zeroLine);
+      }
+
+      const barW = Math.max(2, Math.min(10, ((w - padX * 2) / Math.max(bars.length, 1)) * 0.55));
+      for (const item of sub.seriesList) {
+        if (item.meta.style === "histogram") {
+          const yZero = yOfSub(0);
+          for (const pt of item.values) {
+            const x = xOfTs(pt.tsEvent);
+            const yVal = yOfSub(pt.val);
+            const rect = document.createElementNS(svgNS, "rect");
+            rect.setAttribute("x", String(x - barW / 2));
+            rect.setAttribute("y", String(Math.min(yZero, yVal)));
+            rect.setAttribute("width", String(barW));
+            rect.setAttribute("height", String(Math.max(1.5, Math.abs(yVal - yZero))));
+            rect.setAttribute("fill", pt.val >= 0 ? "rgba(16,185,129,0.75)" : "rgba(239,68,68,0.75)");
+            rect.setAttribute("data-series", `${sub.pluginId}:${item.field}`);
+            subSvg.appendChild(rect);
+          }
+        } else {
+          const coords = item.values.map(
+            (pt) => `${xOfTs(pt.tsEvent).toFixed(1)},${yOfSub(pt.val).toFixed(1)}`,
+          );
+          const poly = document.createElementNS(svgNS, "polyline");
+          poly.setAttribute("fill", "none");
+          poly.setAttribute("stroke", item.color);
+          poly.setAttribute("stroke-width", "1.6");
+          poly.setAttribute("points", coords.join(" "));
+          poly.setAttribute("data-series", `${sub.pluginId}:${item.field}`);
+          subSvg.appendChild(poly);
+        }
+      }
+
+      subWrap.appendChild(subSvg);
+      container.appendChild(subWrap);
+    }
+
     if (activeOverlays.length > 0) {
       const list = document.createElement("div");
       list.className = "talaria-fallback-overlay-tags";
@@ -733,7 +1030,8 @@ export class ChartSurfaceAdapter {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.activeHandlers = null;
+    this.subpaneHandles.clear();
+    this.sessionBySource.clear();
     if (this.velaChart) {
       try {
         this.velaChart.destroy();

@@ -11,7 +11,8 @@ import type {
   PointInTimeView,
   Timeframe,
 } from "@talaria/types";
-import { barQuoteScale, derivativeScaleForKind } from "./decimal-normalize.js";
+import { instrumentStorageSlug } from "./catalog.js";
+import { barQuoteScale, derivativeScaleForKind, timeframeToMs } from "./decimal-normalize.js";
 import {
   DuckDbSession,
   mapDuckBarRow,
@@ -70,7 +71,7 @@ export class ColdStore {
     const qtyScale = instrument.qtyScale;
     const qScale = barQuoteScale(instrument);
     const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
-    const rankBind = includeSourceRank ? ", $13" : "";
+    const rankBind = includeSourceRank ? ", $15" : "";
 
     await conn.run(`
       CREATE TEMP TABLE ${tableName} (
@@ -84,6 +85,8 @@ export class ColdStore {
         close DECIMAL(18, ${priceScale}),
         volume DECIMAL(18, ${qtyScale}),
         quote_volume DECIMAL(18, ${qScale}),
+        taker_buy_volume DECIMAL(18, ${qtyScale}),
+        taker_buy_quote_volume DECIMAL(18, ${qScale}),
         is_closed BOOLEAN,
         revision INTEGER
         ${rankCol}
@@ -98,7 +101,9 @@ export class ColdStore {
         CAST($8 AS DECIMAL(18, ${priceScale})),
         CAST($9 AS DECIMAL(18, ${qtyScale})),
         CAST($10 AS DECIMAL(18, ${qScale})),
-        $11, $12
+        CAST($11 AS DECIMAL(18, ${qtyScale})),
+        CAST($12 AS DECIMAL(18, ${qScale})),
+        $13, $14
         ${rankBind}
       )
     `);
@@ -119,10 +124,20 @@ export class ColdStore {
         } else {
           stmt.bindNull(10);
         }
-        stmt.bindBoolean(11, b.isClosed);
-        stmt.bindInteger(12, item.revision);
+        if (b.takerBuyVolume !== undefined) {
+          stmt.bindVarchar(11, b.takerBuyVolume);
+        } else {
+          stmt.bindNull(11);
+        }
+        if (b.takerBuyQuoteVolume !== undefined) {
+          stmt.bindVarchar(12, b.takerBuyQuoteVolume);
+        } else {
+          stmt.bindNull(12);
+        }
+        stmt.bindBoolean(13, b.isClosed);
+        stmt.bindInteger(14, item.revision);
         if (includeSourceRank) {
-          stmt.bindInteger(13, item.rowId);
+          stmt.bindInteger(15, item.rowId);
         }
         await stmt.run();
         stmt.clearBindings();
@@ -143,11 +158,13 @@ export class ColdStore {
     bounds: ReturnType<typeof computeTimeBounds>,
   ): Promise<ColdPartitionEntry> {
     const prefix = dataKind === "bars" ? "bars" : "deriv";
-    const partitionId = `${prefix}-${instrument.instrumentId}-${subKey}-${monthKey}-${createdTs}-${randomUUID().slice(0, 8)}`;
+    const safeId = instrument.instrumentId.replaceAll(":", "-");
+    const slug = instrumentStorageSlug(instrument.instrumentId);
+    const partitionId = `${prefix}-${safeId}-${subKey}-${monthKey}-${createdTs}-${randomUUID().slice(0, 8)}`;
     const relDir = path.posix.join(
       "cold",
       instrument.venue,
-      instrument.instrumentId,
+      slug,
       dataKind,
       subKey,
       monthKey,
@@ -246,6 +263,7 @@ export class ColdStore {
             ts_available BIGINT,
             value DECIMAL(18, ${scale}),
             next_funding_ts BIGINT,
+            funding_interval_hours INTEGER,
             revision INTEGER
           )
         `);
@@ -253,7 +271,7 @@ export class ColdStore {
           INSERT INTO export_derivs VALUES (
             $1, $2, $3, $4,
             CAST($5 AS DECIMAL(18, ${scale})),
-            $6, $7
+            $6, $7, $8
           )
         `);
         try {
@@ -269,7 +287,12 @@ export class ColdStore {
             } else {
               stmt.bindNull(6);
             }
-            stmt.bindInteger(7, item.revision);
+            if (r.fundingIntervalHours !== undefined) {
+              stmt.bindInteger(7, r.fundingIntervalHours);
+            } else {
+              stmt.bindNull(7);
+            }
+            stmt.bindInteger(8, item.revision);
             await stmt.run();
             stmt.clearBindings();
           }
@@ -293,19 +316,44 @@ export class ColdStore {
     hotBars: readonly HotBarRow[],
   ): Promise<readonly BarRecord[]> {
     const barSources: string[] = [];
+    const priceScale = instrument.priceScale;
+    const qtyScale = instrument.qtyScale;
+    const qScale = barQuoteScale(instrument);
     if (barPartitions.length > 0) {
       const parquetFilesSql = barPartitions
         .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
         .join(", ");
+      await conn.run(`
+        CREATE TEMP TABLE stage_cold_bars (
+          instrument_id VARCHAR,
+          timeframe VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          open DECIMAL(18, ${priceScale}),
+          high DECIMAL(18, ${priceScale}),
+          low DECIMAL(18, ${priceScale}),
+          close DECIMAL(18, ${priceScale}),
+          volume DECIMAL(18, ${qtyScale}),
+          quote_volume DECIMAL(18, ${qScale}),
+          taker_buy_volume DECIMAL(18, ${qtyScale}),
+          taker_buy_quote_volume DECIMAL(18, ${qScale}),
+          is_closed BOOLEAN,
+          revision INTEGER,
+          source_rank INTEGER
+        );
+        INSERT INTO stage_cold_bars BY NAME
+        SELECT *, 0 AS source_rank
+        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+          AND timeframe = ${sqlStringLiteral(options.timeframe)}
+          AND ts_available <= ${options.cutoffTs};
+      `);
       barSources.push(`
         SELECT
           instrument_id, timeframe, ts_event, ts_available,
-          open, high, low, close, volume, quote_volume, is_closed, revision,
-          0 AS source_rank
-        FROM read_parquet([${parquetFilesSql}])
-        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND timeframe = ${sqlStringLiteral(options.timeframe)}
-          AND ts_available <= ${options.cutoffTs}
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
+        FROM stage_cold_bars
       `);
     }
 
@@ -314,7 +362,8 @@ export class ColdStore {
       barSources.push(`
         SELECT
           instrument_id, timeframe, ts_event, ts_available,
-          open, high, low, close, volume, quote_volume, is_closed, revision, source_rank
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
         FROM stage_hot_bars
         WHERE ts_available <= ${options.cutoffTs}
       `);
@@ -328,7 +377,8 @@ export class ColdStore {
       latest_rev AS (
         SELECT
           instrument_id, timeframe, ts_event, ts_available,
-          open, high, low, close, volume, quote_volume, is_closed, revision
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM combined
         QUALIFY ROW_NUMBER() OVER (
           PARTITION BY ts_event
@@ -350,6 +400,8 @@ export class ColdStore {
         CAST(close AS VARCHAR) AS close,
         CAST(volume AS VARCHAR) AS volume,
         CAST(quote_volume AS VARCHAR) AS quote_volume,
+        CAST(taker_buy_volume AS VARCHAR) AS taker_buy_volume,
+        CAST(taker_buy_quote_volume AS VARCHAR) AS taker_buy_quote_volume,
         is_closed,
         revision
       FROM pit_bars
@@ -374,18 +426,35 @@ export class ColdStore {
       list.push(p);
       byKind.set(p.subKey, list);
     }
-    for (const [, kindParts] of byKind) {
+    for (const [kindKey, kindParts] of byKind) {
       const filesSql = kindParts
         .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
         .join(", ");
+      const safeTableSuffix = kindKey.replace(/[^a-zA-Z0-9_]/g, "_");
+      const coldTable = `stage_cold_derivs_${safeTableSuffix}`;
+      await conn.run(`
+        CREATE TEMP TABLE ${coldTable} (
+          instrument_id VARCHAR,
+          kind VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          value DECIMAL(38, 12),
+          next_funding_ts BIGINT,
+          funding_interval_hours INTEGER,
+          revision INTEGER,
+          source_rank INTEGER
+        );
+        INSERT INTO ${coldTable} BY NAME
+        SELECT *, 0 AS source_rank
+        FROM read_parquet([${filesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+          AND ts_available <= ${options.cutoffTs};
+      `);
       derivSources.push(`
         SELECT
           instrument_id, kind, ts_event, ts_available,
-          CAST(value AS DECIMAL(38, 12)) AS value,
-          next_funding_ts, revision, 0 AS source_rank
-        FROM read_parquet([${filesSql}])
-        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs}
+          value, next_funding_ts, funding_interval_hours, revision, source_rank
+        FROM ${coldTable}
       `);
     }
 
@@ -400,6 +469,7 @@ export class ColdStore {
           ts_available BIGINT,
           value DECIMAL(38, 12),
           next_funding_ts BIGINT,
+          funding_interval_hours INTEGER,
           revision INTEGER,
           source_rank INTEGER
         )
@@ -416,7 +486,7 @@ export class ColdStore {
           INSERT INTO stage_hot_derivs VALUES (
             $1, $2, $3, $4,
             CAST(CAST($5 AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
-            $6, $7, $8
+            $6, $7, $8, $9
           )
         `);
         try {
@@ -432,8 +502,13 @@ export class ColdStore {
             } else {
               dStmt.bindNull(6);
             }
-            dStmt.bindInteger(7, item.revision);
-            dStmt.bindInteger(8, item.rowId);
+            if (r.fundingIntervalHours !== undefined) {
+              dStmt.bindInteger(7, r.fundingIntervalHours);
+            } else {
+              dStmt.bindNull(7);
+            }
+            dStmt.bindInteger(8, item.revision);
+            dStmt.bindInteger(9, item.rowId);
             await dStmt.run();
             dStmt.clearBindings();
           }
@@ -444,12 +519,13 @@ export class ColdStore {
       derivSources.push(`
         SELECT
           instrument_id, kind, ts_event, ts_available,
-          value, next_funding_ts, revision, source_rank
+          value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_hot_derivs
         WHERE ts_available <= ${options.cutoffTs}
       `);
     }
 
+    const tfMs = timeframeToMs(options.timeframe);
     const derivRes = await conn.run(`
       WITH combined_derivs AS (
         ${derivSources.join("\nUNION ALL\n")}
@@ -457,7 +533,7 @@ export class ColdStore {
       dedup_derivs AS (
         SELECT
           instrument_id, kind, ts_event, ts_available,
-          value, next_funding_ts, revision
+          value, next_funding_ts, funding_interval_hours, revision
         FROM combined_derivs
         QUALIFY ROW_NUMBER() OVER (
           PARTITION BY kind, ts_event
@@ -467,8 +543,11 @@ export class ColdStore {
       kinds AS (
         SELECT DISTINCT kind FROM dedup_derivs
       ),
+      bar_bounds AS (
+        SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
+      ),
       bar_kinds AS (
-        SELECT b.ts_event AS bar_ts, k.kind
+        SELECT b.ts_event + ${tfMs} AS bar_close_ts, k.kind
         FROM pit_bars b
         CROSS JOIN kinds k
       ),
@@ -480,14 +559,27 @@ export class ColdStore {
           d.ts_available,
           CAST(d.value AS VARCHAR) AS value,
           d.next_funding_ts,
+          d.funding_interval_hours,
           d.revision
         FROM bar_kinds bk
         ASOF JOIN dedup_derivs d
-          ON bk.kind = d.kind AND bk.bar_ts >= d.ts_event
+          ON bk.kind = d.kind AND bk.bar_close_ts > d.ts_event
+        UNION
+        SELECT
+          d.instrument_id,
+          d.kind,
+          d.ts_event,
+          d.ts_available,
+          CAST(d.value AS VARCHAR) AS value,
+          d.next_funding_ts,
+          d.funding_interval_hours,
+          d.revision
+        FROM dedup_derivs d, bar_bounds bb
+        WHERE d.ts_event >= bb.min_bar_ts AND d.ts_event <= ${options.cutoffTs}
       )
       SELECT DISTINCT
         instrument_id, kind, ts_event, ts_available,
-        value, next_funding_ts, revision
+        value, next_funding_ts, funding_interval_hours, revision
       FROM aligned
       ORDER BY ts_event ASC, kind ASC
     `);

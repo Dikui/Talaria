@@ -10,10 +10,19 @@ import {
   type VenueDescriptor,
 } from "@talaria/types";
 
+export const OKX_VENUE = "okx" as const;
 export const BINANCE_VENUE = "binance" as const;
 export const BINANCE_USDM_VENUE = BINANCE_VENUE;
 
 export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
+  {
+    venue: OKX_VENUE,
+    displayName: "OKX",
+    shortName: "OKX",
+    category: "crypto",
+    supportedContractTypes: ["perpetual", "spot"],
+    status: "ACTIVE",
+  },
   {
     venue: BINANCE_VENUE,
     displayName: "Binance",
@@ -21,14 +30,6 @@ export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
     category: "crypto",
     supportedContractTypes: ["perpetual", "spot"],
     status: "ACTIVE",
-  },
-  {
-    venue: "okx",
-    displayName: "OKX",
-    shortName: "OKX",
-    category: "crypto",
-    supportedContractTypes: ["perpetual", "spot"],
-    status: "RESERVED",
   },
   {
     venue: "bybit",
@@ -56,35 +57,6 @@ export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
   },
 ];
 
-export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
-  {
-    instrumentId: "BTC-USDT-PERP",
-    venue: BINANCE_VENUE,
-    symbol: "BTC/USDT:USDT",
-    baseAsset: "BTC",
-    quoteAsset: "USDT",
-    contractType: "perpetual",
-    priceTick: assertDecimalStr("0.1"),
-    qtyStep: assertDecimalStr("0.001"),
-    priceScale: 1,
-    qtyScale: 3,
-    active: true,
-  },
-  {
-    instrumentId: "ETH-USDT-PERP",
-    venue: BINANCE_VENUE,
-    symbol: "ETH/USDT:USDT",
-    baseAsset: "ETH",
-    quoteAsset: "USDT",
-    contractType: "perpetual",
-    priceTick: assertDecimalStr("0.01"),
-    qtyStep: assertDecimalStr("0.001"),
-    priceScale: 2,
-    qtyScale: 3,
-    active: true,
-  },
-];
-
 function makeBinancePerp(
   baseAsset: string,
   priceTick: string,
@@ -93,7 +65,7 @@ function makeBinancePerp(
   qtyScale: number,
 ): Instrument {
   return {
-    instrumentId: `${baseAsset}-USDT-PERP`,
+    instrumentId: `BINANCE:${baseAsset}-USDT-PERP`,
     venue: BINANCE_VENUE,
     symbol: `${baseAsset}/USDT:USDT`,
     baseAsset,
@@ -115,7 +87,7 @@ function makeBinanceSpot(
   qtyScale: number,
 ): Instrument {
   return {
-    instrumentId: `${baseAsset}-USDT-SPOT`,
+    instrumentId: `BINANCE:${baseAsset}-USDT-SPOT`,
     venue: BINANCE_VENUE,
     symbol: `${baseAsset}/USDT`,
     baseAsset,
@@ -129,8 +101,91 @@ function makeBinanceSpot(
   };
 }
 
+function makeOkxPerp(
+  baseAsset: string,
+  priceTick: string,
+  qtyStep: string,
+  priceScale: number,
+  qtyScale: number,
+  contractSize: string,
+): Instrument {
+  return {
+    instrumentId: `OKX:${baseAsset}-USDT-PERP`,
+    venue: OKX_VENUE,
+    symbol: `${baseAsset}/USDT:USDT`,
+    baseAsset,
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr(priceTick),
+    qtyStep: assertDecimalStr(qtyStep),
+    priceScale,
+    qtyScale,
+    contractSize: assertDecimalStr(contractSize),
+    fundingIntervalHours: 8,
+    active: true,
+  };
+}
+
+function makeOkxSpot(
+  baseAsset: string,
+  priceTick: string,
+  qtyStep: string,
+  priceScale: number,
+  qtyScale: number,
+): Instrument {
+  return {
+    instrumentId: `OKX:${baseAsset}-USDT-SPOT`,
+    venue: OKX_VENUE,
+    symbol: `${baseAsset}/USDT`,
+    baseAsset,
+    quoteAsset: "USDT",
+    contractType: "spot",
+    priceTick: assertDecimalStr(priceTick),
+    qtyStep: assertDecimalStr(qtyStep),
+    priceScale,
+    qtyScale,
+    active: true,
+  };
+}
+
+export const OKX_EXCHANGE_MARKETS: readonly Instrument[] = [
+  makeOkxPerp("BTC", "0.1", "0.0001", 1, 4, "0.01"),
+  makeOkxPerp("ETH", "0.01", "0.001", 2, 3, "0.1"),
+  makeOkxPerp("SOL", "0.01", "0.01", 2, 2, "1"),
+  makeOkxPerp("BNB", "0.01", "0.01", 2, 2, "0.01"),
+  makeOkxPerp("XRP", "0.0001", "1", 4, 0, "100"),
+  makeOkxPerp("DOGE", "0.00001", "10", 5, 0, "1000"),
+  makeOkxPerp("ADA", "0.0001", "1", 4, 0, "100"),
+  makeOkxPerp("AVAX", "0.001", "0.1", 3, 1, "1"),
+  makeOkxPerp("LINK", "0.001", "0.1", 3, 1, "1"),
+  makeOkxPerp("SUI", "0.0001", "1", 4, 0, "10"),
+  makeOkxPerp("DOT", "0.001", "0.1", 3, 1, "1"),
+  makeOkxPerp("NEAR", "0.0001", "1", 4, 0, "10"),
+  makeOkxPerp("LTC", "0.01", "0.01", 2, 2, "1"),
+  makeOkxPerp("APT", "0.0001", "0.1", 4, 1, "1"),
+  makeOkxPerp("ARB", "0.0001", "1", 4, 0, "10"),
+  makeOkxPerp("OP", "0.0001", "0.1", 4, 1, "1"),
+  makeOkxPerp("FIL", "0.001", "0.1", 3, 1, "0.1"),
+  makeOkxPerp("ATOM", "0.001", "0.1", 3, 1, "1"),
+  makeOkxPerp("UNI", "0.001", "0.1", 3, 1, "1"),
+  makeOkxPerp("AAVE", "0.01", "0.01", 2, 2, "0.1"),
+  makeOkxSpot("BTC", "0.1", "0.00001", 1, 5),
+  makeOkxSpot("ETH", "0.01", "0.0001", 2, 4),
+  makeOkxSpot("SOL", "0.01", "0.001", 2, 3),
+  makeOkxSpot("BNB", "0.1", "0.001", 1, 3),
+  makeOkxSpot("XRP", "0.0001", "0.1", 4, 1),
+  makeOkxSpot("DOGE", "0.00001", "1", 5, 0),
+  makeOkxSpot("ADA", "0.0001", "0.1", 4, 1),
+  makeOkxSpot("AVAX", "0.01", "0.01", 2, 2),
+  makeOkxSpot("LINK", "0.01", "0.01", 2, 2),
+  makeOkxSpot("SUI", "0.0001", "0.1", 4, 1),
+  makeOkxSpot("UNI", "0.001", "0.01", 3, 2),
+  makeOkxSpot("AAVE", "0.01", "0.001", 2, 3),
+];
+
 export const BINANCE_EXCHANGE_MARKETS: readonly Instrument[] = [
-  ...DEFAULT_INSTRUMENTS,
+  makeBinancePerp("BTC", "0.1", "0.001", 1, 3),
+  makeBinancePerp("ETH", "0.01", "0.001", 2, 3),
   makeBinancePerp("SOL", "0.01", "0.01", 2, 2),
   makeBinancePerp("BNB", "0.01", "0.01", 2, 2),
   makeBinancePerp("XRP", "0.0001", "0.1", 4, 1),
@@ -165,6 +220,14 @@ export const BINANCE_EXCHANGE_MARKETS: readonly Instrument[] = [
 
 export const BINANCE_USDM_EXCHANGE_MARKETS = BINANCE_EXCHANGE_MARKETS;
 
+export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
+  OKX_EXCHANGE_MARKETS[0]!, // OKX:BTC-USDT-PERP
+  OKX_EXCHANGE_MARKETS[1]!, // OKX:ETH-USDT-PERP
+  OKX_EXCHANGE_MARKETS[2]!, // OKX:SOL-USDT-PERP
+  BINANCE_EXCHANGE_MARKETS[0]!, // BINANCE:BTC-USDT-PERP
+  BINANCE_EXCHANGE_MARKETS[1]!, // BINANCE:ETH-USDT-PERP
+];
+
 export interface InstrumentInput {
   readonly instrumentId: string;
   readonly venue: string;
@@ -178,6 +241,8 @@ export interface InstrumentInput {
   readonly lotSize?: DecimalStr | string;
   readonly priceScale: number;
   readonly qtyScale: number;
+  readonly contractSize?: DecimalStr | string;
+  readonly fundingIntervalHours?: number;
   readonly active: boolean;
 }
 
@@ -187,7 +252,18 @@ export interface VenueSymbolResolution {
 }
 
 /**
+ * Strips any `<VENUE>:` prefix and replaces colons so cold-store paths stay portable.
+ */
+export function instrumentStorageSlug(instrumentId: string): string {
+  const idx = instrumentId.indexOf(":");
+  const local = idx >= 0 ? instrumentId.slice(idx + 1) : instrumentId;
+  return local.replaceAll(":", "-");
+}
+
+/**
  * Persistent JSON-backed InstrumentCatalog shared by online and offline callers.
+ * Supports canonical `<VENUE>:<BASE>-<QUOTE>-<TYPE>` IDs plus non-polluting lookup
+ * for legacy unprefixed IDs (`BTC-USDT-PERP` -> Binance legacy default).
  */
 export class FileInstrumentCatalog implements InstrumentCatalog {
   readonly filePath: string;
@@ -209,7 +285,18 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
   }
 
   get(instrumentId: string): Instrument | null {
-    return this.byId.get(instrumentId) ?? null;
+    const exact = this.byId.get(instrumentId);
+    if (exact) {
+      return exact;
+    }
+    if (!instrumentId.includes(":")) {
+      const legacy =
+        this.byId.get(`BINANCE:${instrumentId}`) ?? this.byId.get(`OKX:${instrumentId}`);
+      if (legacy) {
+        return { ...legacy, instrumentId };
+      }
+    }
+    return null;
   }
 
   list(filter?: { readonly venue?: string; readonly activeOnly?: boolean }): readonly Instrument[] {
@@ -258,6 +345,10 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
       qtyStep: input.qtyStep ?? input.lotSize,
       priceScale: input.priceScale,
       qtyScale: input.qtyScale,
+      ...(input.contractSize !== undefined ? { contractSize: input.contractSize } : {}),
+      ...(input.fundingIntervalHours !== undefined
+        ? { fundingIntervalHours: input.fundingIntervalHours }
+        : {}),
       active: input.active,
     });
     this.byId.set(normalized.instrumentId, normalized);

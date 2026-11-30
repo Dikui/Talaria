@@ -1,6 +1,6 @@
 # Talaria
 
-面向多资产日内与波段分析的确定性交易研究工作台上下文（v2：Electron + TypeScript 单语言六模块架构），首发覆盖币安永续合约并预留跨市场及交易执行边界。
+面向多资产日内与波段分析的确定性交易研究工作台上下文（v2：Electron + TypeScript 单语言六模块架构），首发默认覆盖 OKX 永续合约并保留币安独立多市场接入及交易执行边界。
 
 ## 系统模块与边界
 
@@ -54,6 +54,10 @@ _Avoid_: Latest table dump, unclipped query
 在盘面预警触发、外部智能体分析或生成提议草稿时，将当时的防前视快照输入固化并附带内容摘要保存的不可变数据包，供事后审计与复盘核验。
 _Avoid_: Mutable cache, screenshot only
 
+**Download Job（数据下载任务）**:
+用户指定交易标的与历史时间范围后，由数据底座在后台排队拉取历史 K 线与衍生品并实时汇报进度、已覆盖区间与本地占用体积的异步采集任务。
+_Avoid_: Hidden scraper, blocking fetch
+
 ## 插件、看盘与人机协同
 
 **Plugin（插件）**:
@@ -75,6 +79,10 @@ _Avoid_: Guessed pattern, static-only level
 **Key Level（关键位）**:
 图表上具有支撑、阻力或参考意义的水平价格或水平价格区间，按 `Output Source` 标明来源。
 _Avoid_: AI support line
+
+**Liquidation Cluster（预估爆仓清算区）**:
+基于历史成交量、持仓量变化与常见杠杆倍数确定性推算出的多空强平密集价格区间，属于市场结构的一种并按 `Output Source` 标明来源，价格扫过即核销。
+_Avoid_: Exchange real liquidation book
 
 **Trendline（趋势线）**:
 连接价格锚点形成的斜向支撑或阻力线段与射线（支持线性与对数坐标），按 `Output Source` 标明来源。

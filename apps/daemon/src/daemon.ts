@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import type { Timeframe } from "@talaria/types";
 import {
-  CcxtBinanceUsdmFeed,
   FixtureMarketFeed,
+  MultiVenueMarketFeed,
   TalariaDataFoundation,
   type FixtureFeedPayload,
   type MarketFeed,
@@ -54,7 +54,7 @@ export interface TalariaDaemon {
 }
 
 const DEFAULT_STREAM_TARGETS: readonly StreamTarget[] = [
-  { instrumentId: "BTC-USDT-PERP", timeframe: "1m" },
+  { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" },
 ];
 
 export function resolveDefaultDataDir(): string {
@@ -107,7 +107,7 @@ export async function startTalariaDaemon(
     }
     feed = fixtureFeed;
   } else {
-    feed = new CcxtBinanceUsdmFeed({ now });
+    feed = new MultiVenueMarketFeed({ now });
   }
 
   const dataFoundation = new TalariaDataFoundation({
@@ -173,13 +173,21 @@ export async function startTalariaDaemon(
   };
 
   try {
-    const startStreams = (targets: readonly StreamTarget[]): void => {
-      for (const target of targets) {
-        streamStops.push(core.startRealtimeStream(target.instrumentId, target.timeframe));
-      }
-    };
-
     if (options.demoFixtures) {
+      await dataFoundation.backfill({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "1m",
+        includeDerivatives: true,
+      });
+      await dataFoundation.backfill({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "15m",
+      });
+      await dataFoundation.backfill({
+        instrumentId: "OKX:ETH-USDT-PERP",
+        timeframe: "1m",
+        includeDerivatives: true,
+      });
       await dataFoundation.backfill({
         instrumentId: "BTC-USDT-PERP",
         timeframe: "1m",
@@ -195,28 +203,33 @@ export async function startTalariaDaemon(
       });
 
       demoCutoffTs = demoBundle ? demoBundle.cutoffTs : now();
+      await core.computeChartState("OKX:BTC-USDT-PERP", "1m", demoCutoffTs, {
+        persistOverlays: true,
+      });
       await core.computeChartState("BTC-USDT-PERP", "1m", demoCutoffTs, {
         persistOverlays: true,
       });
 
-      startStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
+      await core.setFocusedStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
 
       const tickIntervalMs = options.demoTickIntervalMs ?? 0;
       if (fixtureFeed && tickIntervalMs > 0 && demoBundle) {
         let step = 0;
         let lastAnchor = demoBundle.lastBtcClose;
         demoTimer = setInterval(() => {
-          const tick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor);
+          const okxTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "OKX:BTC-USDT-PERP");
+          const legacyTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "BTC-USDT-PERP");
           step += 1;
-          if (tick.isBarClosed) {
-            lastAnchor = tick.bar.close;
+          if (okxTick.isBarClosed) {
+            lastAnchor = okxTick.bar.close;
           }
-          fixtureFeed?.pushTick(tick);
+          fixtureFeed?.pushTick(okxTick);
+          fixtureFeed?.pushTick(legacyTick);
         }, tickIntervalMs);
         demoTimer.unref();
       }
     } else if (options.live) {
-      startStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
+      await core.setFocusedStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
     }
 
     const descriptor = await server.start();

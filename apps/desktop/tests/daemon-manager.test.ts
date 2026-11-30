@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DaemonManager } from "../src/electron/daemon-manager.js";
+import { parseDesktopCliArgs } from "../src/electron/main.js";
 import { resolveConnectionConfig } from "../src/renderer/lib/connection.js";
 
 const tempDirs: string[] = [];
@@ -32,6 +33,14 @@ afterEach(async () => {
 });
 
 describe("DaemonManager", () => {
+  it("defaults Desktop CLI and DaemonManager to live mode while supporting --demo-fixtures", () => {
+    const dataDir = makeTempDir();
+    expect(new DaemonManager({ dataDir }).mode).toBe("live");
+    expect(parseDesktopCliArgs([]).mode).toBe("live");
+    expect(parseDesktopCliArgs(["--demo-fixtures"]).mode).toBe("demo");
+    expect(parseDesktopCliArgs(["--demo"]).mode).toBe("demo");
+  });
+
   it("discovers an already-running daemon via service-descriptor.json when /health is live", async () => {
     const dataDir = makeTempDir();
     const server = http.createServer((req, res) => {

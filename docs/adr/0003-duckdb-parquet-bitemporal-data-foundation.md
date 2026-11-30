@@ -8,9 +8,9 @@ status: accepted
 v1 数据层为未来宏观修正预留了五重时间戳与行级修订覆盖逻辑，并每五分钟把尾文件重写进整月 Parquet；同时手动冻结、预警自动冻结与扫描分别实现了不同的数据拼接路径，引发了“衍生品重发覆盖首次可见时间”“整月频繁重写”“预警快照漏掉衍生品”“服务与 SDK 解析不同交易所”等一系列跨模块缺陷。
 
 我们决定由 `Data Foundation` 作为全系统唯一数据入口并做出三项简化与收口：
-1. **首发聚焦单一主力市场**：首期只接币安 USDT 永续合约（通过原生 TypeScript 版 `ccxt` 接入并强制经标的定义校验转换为定点十进制），标的目录随数据目录一并持久化，在线与离线只认同一份标的定义；
-2. **双时间只追加模型 + 借鉴 DuckLake 的两级冷热结构**：每条记录仅保留 `Event Time`（`ts_event`）与 `Available Time`（`ts_available`），同一事件收到更新时以新的 `ts_available` 追加保存 `Revision` 而不覆盖旧记录；新确认的 K 线与衍生品先行内联写入 SQLite 热缓冲表，达阈值后再一次性刷出不可变 `DECIMAL(18, s)` Parquet 分片并清理热表，彻底消除五分钟整月重写；
-3. **单一 `Point-in-Time Snapshot` 与 `Evidence Snapshot` 实现**：基于 `@duckdb/node-api` 的原生 `ASOF JOIN` 与 `ts_available <= cutoff_ts` 过滤提供唯一的防前视查询入口；手动分析、预警触发与外部智能体提议全部调用同一个固化函数生成带内容摘要的不可变 `Evidence Snapshot`。
+1. **默认聚焦 OKX 永续并支持严格隔离的多市场接入**：默认主市场调整为 OKX USDT 永续与现货（`OKX:...`），同时保留币安 USDT 永续与现货（`BINANCE:...`）作为独立可选场所，严禁跨场所混用或互补数据；通过原生 TypeScript `ccxt` 及交易所 V5 REST/WS/官方归档接口接入，并在入口处按合约面值（`ctVal`）与 `Instrument` 精度规格统一换算为币数、USDT 金额与 `DecimalStr`，冷库按 `cold/<venue>/<symbol>/...` 分目录持久化，在线与离线只认同一份标的定义；
+2. **双时间只追加模型 + 借鉴 DuckLake 的两级冷热结构**：每条记录仅保留 `Event Time`（`ts_event`）与 `Available Time`（`ts_available`），同一事件收到更新时以新的 `ts_available` 追加保存 `Revision` 而不覆盖旧记录；新确认的 K 线（含成交额与主动买量）与 `#1 ~ #7` 衍生品先行内联写入 SQLite 热缓冲表（高频实时标价/指数/基差按每分钟 1 条及资金费率结算点节流落库），达阈值后再一次性刷出不可变 `DECIMAL(18, s)` Parquet 分片并清理热表，彻底消除五分钟整月重写；
+3. **韧性流督导、后台下载队列与单一快照入口**：内置断线重连、断流窗口补取、重启前向追平及可观测进度的后台 `Download Job` 队列（持久化于 `downloads.sqlite`）；基于 `@duckdb/node-api` 的原生 `ASOF JOIN` 与 `ts_available <= cutoff_ts` 过滤提供唯一的防前视查询入口；手动分析、预警触发与外部智能体提议全部调用同一个固化函数生成带内容摘要的不可变 `Evidence Snapshot`。
 
 ## 考虑过的备选方案
 - **保留五重时间戳与行级修订合并压缩**：对加密货币与常规行情属于过度设计，持续合并路径复杂度高且易出现边界回归。

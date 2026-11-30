@@ -16,6 +16,7 @@ import {
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
+  type CreateDownloadJobInput,
   type OutputSource,
   type Principal,
   type ProposalDraftStatus,
@@ -624,7 +625,7 @@ export class GatewayServer {
         const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
         const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
-        const includeDerivatives = url.searchParams.get("includeDerivatives") === "true";
+        const includeDerivatives = url.searchParams.get("includeDerivatives") !== "false";
         const view = await this.gateway.queryBars(ctx, {
           instrumentId,
           timeframe,
@@ -633,6 +634,52 @@ export class GatewayServer {
           includeDerivatives,
         });
         sendJson(res, 200, view);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/derivatives/latest") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const latest = await this.gateway.getLatestDerivatives(ctx, instrumentId);
+        sendJson(res, 200, latest);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/feed/status") {
+        const statuses = await this.gateway.getFeedStatuses(ctx);
+        sendJson(res, 200, statuses);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/streams/focus") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["setFocusedStreams"]
+        >[1];
+        const result = await this.gateway.setFocusedStreams(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/downloads") {
+        const jobs = await this.gateway.listDownloadJobs(ctx);
+        sendJson(res, 200, jobs);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/downloads") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as CreateDownloadJobInput;
+        const job = await this.gateway.enqueueDownloadJob(ctx, body);
+        sendJson(res, 201, job);
+        return;
+      }
+
+      const downloadControlMatch = /^\/api\/downloads\/([^/]+)\/control$/.exec(pathname);
+      if (method === "POST" && downloadControlMatch) {
+        const jobId = decodePathParam(downloadControlMatch[1]!);
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as {
+          readonly action: "pause" | "resume" | "cancel";
+        };
+        const updated = await this.gateway.controlDownloadJob(ctx, jobId, body);
+        sendJson(res, 200, updated);
         return;
       }
 

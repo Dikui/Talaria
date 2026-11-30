@@ -100,8 +100,8 @@ function readDescriptorFile(descriptorPath: string): RawServiceDescriptor | null
 
 /**
  * Discovers an active Talaria daemon via `<data-dir>/runtime/service-descriptor.json`
- * or starts one (`--demo-fixtures` by default, or `--live`), managing lifecycle
- * according to the `keepDaemonOnClose` preference.
+ * or starts one (`--live` with OKX default venue by default, or `--demo-fixtures` in demo mode),
+ * managing lifecycle according to the `keepDaemonOnClose` preference.
  */
 export class DaemonManager {
   readonly dataDir: string;
@@ -121,7 +121,7 @@ export class DaemonManager {
     this.pluginsDir = options.pluginsDir
       ? path.resolve(options.pluginsDir)
       : resolveDefaultPluginsDir();
-    this.mode = options.mode ?? "demo";
+    this.mode = options.mode ?? "live";
     this.keepDaemonOnClose = options.keepDaemonOnClose ?? false;
     this.inProcess = options.inProcess ?? false;
     this.daemonCliPath = resolveDaemonCliPath(options.daemonCliPath);

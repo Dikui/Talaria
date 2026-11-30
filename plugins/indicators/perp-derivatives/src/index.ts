@@ -1,0 +1,241 @@
+import { Decimal } from "decimal.js";
+import { assertDecimalStr, type DecimalStr } from "@talaria/types";
+import type {
+  ChartOverlayPrimitive,
+  PluginComputedResult,
+  PluginManifest,
+  PluginReadonlyContext,
+  PluginSeriesPoint,
+  PluginSignalEmission,
+  TalariaPlugin,
+} from "@talaria/plugin-sdk";
+
+export const PLUGIN_PERP_DERIVATIVES_ID = "indicator.perp-derivatives" as const;
+
+export interface PerpDerivativesParams {
+  readonly oiSurgePct?: DecimalStr;
+  readonly fundingExtremeBps?: DecimalStr;
+}
+
+const FinDecimal = Decimal.clone({
+  precision: 34,
+  rounding: Decimal.ROUND_HALF_UP,
+});
+
+function formatDecimal(value: InstanceType<typeof FinDecimal>): DecimalStr {
+  if (!value.isFinite()) {
+    throw new RangeError(`Non-finite perp derivatives result: ${value.toString()}`);
+  }
+  return assertDecimalStr(value.isZero() ? "0" : value.toFixed());
+}
+
+const DEFAULT_OI_SURGE_PCT = assertDecimalStr("2");
+const DEFAULT_FUNDING_EXTREME_BPS = assertDecimalStr("5");
+
+export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
+  id: PLUGIN_PERP_DERIVATIVES_ID,
+  version: "0.1.0",
+  kind: "indicator",
+  displayName: "Perpetual Derivatives & OI Signals",
+  description:
+    "Computes aligned basis (bps), open interest USD, funding rate (bps), top-trader L/S ratio, and OI regime signals.",
+  paramsSchema: {
+    oiSurgePct: {
+      type: "decimal",
+      label: "OI Surge Threshold (%)",
+      description: "Minimum single-step OI expansion % to emit an OI breakout signal.",
+      defaultValue: DEFAULT_OI_SURGE_PCT,
+      min: assertDecimalStr("0.1"),
+      max: assertDecimalStr("100"),
+    },
+    fundingExtremeBps: {
+      type: "decimal",
+      label: "Funding Extreme (bps)",
+      description: "Absolute funding rate in bps triggering crowded_funding_warning.",
+      defaultValue: DEFAULT_FUNDING_EXTREME_BPS,
+      min: assertDecimalStr("0.5"),
+      max: assertDecimalStr("500"),
+    },
+  },
+  seriesSchema: {
+    basisBps: {
+      label: "Basis (bps)",
+      pane: "subpane",
+      style: "histogram",
+    },
+    openInterestUsd: {
+      label: "Open Interest (USDT)",
+      pane: "subpane",
+      style: "line",
+    },
+    fundingBps: {
+      label: "Funding (bps)",
+      pane: "subpane",
+      style: "line",
+    },
+    topTraderLsRatio: {
+      label: "Top L/S Ratio",
+      pane: "subpane",
+      style: "line",
+    },
+  },
+};
+
+export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginComputedResult> = {
+  manifest: PERP_DERIVATIVES_MANIFEST,
+
+  compute(
+    ctx: PluginReadonlyContext,
+    params: PerpDerivativesParams = {},
+  ): PluginComputedResult {
+    if (ctx.instrument.contractType === "spot") {
+      return {
+        series: {
+          basisBps: [],
+          openInterestUsd: [],
+          fundingBps: [],
+          topTraderLsRatio: [],
+        },
+        overlays: [],
+        signals: [],
+      };
+    }
+
+    const oiSurgePct = new FinDecimal(assertDecimalStr(params.oiSurgePct ?? DEFAULT_OI_SURGE_PCT));
+    const fundingExtremeBps = new FinDecimal(
+      assertDecimalStr(params.fundingExtremeBps ?? DEFAULT_FUNDING_EXTREME_BPS),
+    );
+
+    const bars = ctx.bars
+      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .slice()
+      .sort((a, b) => a.tsEvent - b.tsEvent);
+
+    const marks = ctx.alignDerivativesToBars("mark_price");
+    const indices = ctx.alignDerivativesToBars("index_price");
+    const premiums = ctx.alignDerivativesToBars("premium_index");
+    const ois = ctx.alignDerivativesToBars("open_interest");
+    const oiValues = ctx.alignDerivativesToBars("open_interest_value");
+    const fundings = ctx.alignDerivativesToBars("funding_rate");
+    const ratios = ctx.alignDerivativesToBars("top_long_short_position_ratio");
+
+    const basisBpsSeries: PluginSeriesPoint[] = [];
+    const oiUsdSeries: PluginSeriesPoint[] = [];
+    const fundingBpsSeries: PluginSeriesPoint[] = [];
+    const lsRatioSeries: PluginSeriesPoint[] = [];
+    const signals: PluginSignalEmission[] = [];
+
+    let prevOiUsd: InstanceType<typeof FinDecimal> | null = null;
+    let prevOiTs = -1;
+
+    for (let i = 0; i < bars.length; i += 1) {
+      const bar = bars[i]!;
+      const mark = marks[i] ?? null;
+      const idx = indices[i] ?? null;
+      const prem = premiums[i] ?? null;
+      const oi = ois[i] ?? null;
+      const oiVal = oiValues[i] ?? null;
+      const fr = fundings[i] ?? null;
+      const ratio = ratios[i] ?? null;
+
+      let basisVal: InstanceType<typeof FinDecimal> | null = null;
+      if (prem) {
+        basisVal = new FinDecimal(assertDecimalStr(prem.value)).times("10000");
+      } else if (mark && idx) {
+        const idxDec = new FinDecimal(assertDecimalStr(idx.value));
+        if (idxDec.gt("0")) {
+          basisVal = new FinDecimal(assertDecimalStr(mark.value))
+            .minus(idxDec)
+            .dividedBy(idxDec)
+            .times("10000");
+        }
+      }
+      basisBpsSeries.push({
+        tsEvent: bar.tsEvent,
+        value: basisVal ? formatDecimal(basisVal) : null,
+      });
+
+      let oiUsdDec: InstanceType<typeof FinDecimal> | null = null;
+      let oiSourceTs = -1;
+      if (oiVal) {
+        oiUsdDec = new FinDecimal(assertDecimalStr(oiVal.value));
+        oiSourceTs = oiVal.tsEvent;
+      } else if (oi) {
+        oiUsdDec = new FinDecimal(assertDecimalStr(oi.value)).times(
+          new FinDecimal(assertDecimalStr(bar.close)),
+        );
+        oiSourceTs = oi.tsEvent;
+      }
+      oiUsdSeries.push({
+        tsEvent: bar.tsEvent,
+        value: oiUsdDec ? formatDecimal(oiUsdDec) : null,
+      });
+
+      const fundingBpsDec = fr
+        ? new FinDecimal(assertDecimalStr(fr.value)).times("10000")
+        : null;
+      fundingBpsSeries.push({
+        tsEvent: bar.tsEvent,
+        value: fundingBpsDec ? formatDecimal(fundingBpsDec) : null,
+      });
+
+      lsRatioSeries.push({
+        tsEvent: bar.tsEvent,
+        value: ratio ? assertDecimalStr(ratio.value) : null,
+      });
+
+      if (oiUsdDec !== null && prevOiUsd !== null && prevOiUsd.gt("0") && oiSourceTs > prevOiTs) {
+        const pctChange = oiUsdDec.minus(prevOiUsd).dividedBy(prevOiUsd).times("100");
+        if (pctChange.gte(oiSurgePct)) {
+          const barOpen = new FinDecimal(assertDecimalStr(bar.open));
+          const barClose = new FinDecimal(assertDecimalStr(bar.close));
+          const isUp = barClose.gte(barOpen);
+          signals.push({
+            signalName: isUp ? "oi_breakout_long" : "oi_breakout_short",
+            tsEvent: bar.tsEvent,
+            price: assertDecimalStr(bar.close),
+            direction: isUp ? "bullish" : "bearish",
+            metadata: {
+              oiChangePct: formatDecimal(pctChange),
+              openInterestUsd: formatDecimal(oiUsdDec),
+            },
+          });
+        }
+      }
+      if (oiUsdDec !== null && oiSourceTs > prevOiTs) {
+        prevOiUsd = oiUsdDec;
+        prevOiTs = oiSourceTs;
+      }
+
+      if (fundingBpsDec !== null && fundingBpsDec.abs().gte(fundingExtremeBps)) {
+        signals.push({
+          signalName: "crowded_funding_warning",
+          tsEvent: bar.tsEvent,
+          price: assertDecimalStr(bar.close),
+          direction: fundingBpsDec.gt("0") ? "bearish" : "bullish",
+          metadata: {
+            fundingBps: formatDecimal(fundingBpsDec),
+          },
+        });
+      }
+    }
+
+    return {
+      series: {
+        basisBps: basisBpsSeries,
+        openInterestUsd: oiUsdSeries,
+        fundingBps: fundingBpsSeries,
+        topTraderLsRatio: lsRatioSeries,
+      },
+      overlays: [],
+      signals,
+    };
+  },
+
+  describeChartOverlays(output: PluginComputedResult): readonly ChartOverlayPrimitive[] {
+    return output.overlays ?? [];
+  },
+};
+
+export const plugin = perpDerivativesPlugin;
+export default perpDerivativesPlugin;

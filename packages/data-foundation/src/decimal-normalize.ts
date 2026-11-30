@@ -58,6 +58,29 @@ export function normalizeExchangeDecimal(raw: unknown): DecimalStr {
   throw new TypeError(`Unsupported exchange decimal value: ${typeof raw}`);
 }
 
+export function multiplyExchangeDecimal(raw: unknown, factor: DecimalStr): DecimalStr {
+  const base = normalizeExchangeDecimal(raw);
+  const res = new SafeDecimal(base).times(new SafeDecimal(factor));
+  if (!res.isFinite()) {
+    throw new RangeError(`Non-finite multiplied decimal: ${base} * ${factor}`);
+  }
+  return normalizeDecimalStr(assertDecimalStr(res.toFixed()));
+}
+
+export function divideExchangeDecimal(numerator: DecimalStr, denominator: DecimalStr): DecimalStr {
+  const den = new SafeDecimal(denominator);
+  if (den.isZero()) {
+    throw new RangeError("Division by zero in divideExchangeDecimal");
+  }
+  const res = new SafeDecimal(numerator).dividedBy(den);
+  return normalizeDecimalStr(assertDecimalStr(res.toFixed()));
+}
+
+export function subtractExchangeDecimal(a: DecimalStr, b: DecimalStr): DecimalStr {
+  const res = new SafeDecimal(a).minus(new SafeDecimal(b));
+  return normalizeDecimalStr(assertDecimalStr(res.toFixed()));
+}
+
 export function alignPriceToTick(raw: unknown, priceTick: DecimalStr): DecimalStr {
   return roundToTick(normalizeExchangeDecimal(raw), priceTick, "nearest");
 }
@@ -112,12 +135,21 @@ export function barQuoteScale(instrument: Instrument): number {
 export function derivativeScaleForKind(instrument: Instrument, kind: DerivativeKind): number {
   switch (kind) {
     case "funding_rate":
+    case "premium_index":
       return 8;
     case "mark_price":
     case "index_price":
       return Math.max(instrument.priceScale, 8);
     case "open_interest":
+    case "taker_buy_volume":
+    case "taker_sell_volume":
       return Math.max(instrument.qtyScale, 4);
+    case "open_interest_value":
+      return Math.max(barQuoteScale(instrument), 2);
+    case "top_long_short_position_ratio":
+    case "top_long_short_account_ratio":
+    case "global_long_short_ratio":
+      return 6;
   }
 }
 

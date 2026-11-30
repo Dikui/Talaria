@@ -170,7 +170,8 @@ describe("Talaria MCP Server", () => {
     });
     expect(instrumentsRes.isError).toBeFalsy();
     const instruments = parseTextContent(instrumentsRes as never) as Array<{ instrumentId: string }>;
-    expect(instruments.some((i) => i.instrumentId === "BTC-USDT-PERP")).toBe(true);
+    expect(instruments.some((i) => i.instrumentId === "OKX:BTC-USDT-PERP")).toBe(true);
+    expect(instruments.some((i) => i.instrumentId === "BINANCE:BTC-USDT-PERP")).toBe(true);
 
     // 2. freeze_or_get_snapshot (freeze then get)
     const freezeRes = await client.callTool({

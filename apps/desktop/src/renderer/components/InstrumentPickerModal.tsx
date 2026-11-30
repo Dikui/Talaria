@@ -5,11 +5,16 @@ import { useWorkbench } from "../context/WorkbenchContext.js";
 export interface InstrumentPickerModalProps {
   readonly open: boolean;
   readonly onClose: () => void;
+  readonly onOpenDownloadForInstrument?: (instrument: Instrument) => void;
 }
 
 type ContractFilter = "ALL" | ContractType;
 
-export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalProps) {
+export function InstrumentPickerModal({
+  open,
+  onClose,
+  onOpenDownloadForInstrument,
+}: InstrumentPickerModalProps) {
   const {
     messages: t,
     venues,
@@ -204,9 +209,9 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                 <button
                   type="button"
                   className="btn-primary btn-xs"
-                  onClick={() => setSelectedVenue("binance")}
+                  onClick={() => setSelectedVenue("okx")}
                 >
-                  {t.switchToBinanceBtn}
+                  {t.switchToOkxBtn}
                 </button>
               </div>
             ) : (
@@ -279,39 +284,57 @@ export function InstrumentPickerModal({ open, onClose }: InstrumentPickerModalPr
                       const isCurrent = inst.instrumentId === instrumentId;
                       const inCatalog = catalogIds.has(inst.instrumentId);
                       return (
-                        <button
+                        <div
                           key={inst.instrumentId}
-                          type="button"
-                          data-testid={`market-row-${inst.instrumentId}`}
-                          className={`picker-market-row ${isCurrent ? "is-current" : ""}`}
-                          onClick={() => void handleSelectInstrument(inst)}
+                          className={`picker-market-row-wrap ${isCurrent ? "is-current" : ""}`}
                         >
-                          <div className="picker-market-main">
-                            <span className="picker-market-id">
-                              {inst.baseAsset}/{inst.quoteAsset}
-                            </span>
-                            <span className={`contract-badge contract-${inst.contractType}`}>
-                              {t.contractTypes[inst.contractType]}
-                            </span>
-                            <span className="picker-market-symbol">{inst.instrumentId}</span>
-                          </div>
-                          <div className="picker-market-meta">
-                            <span className="mono-small">
-                              {t.tickAndStepMeta(inst.priceTick, inst.qtyStep)}
-                            </span>
-                            {isCurrent ? (
-                              <span className="kind-badge picker-current-badge">
-                                {t.currentInstrumentBadge}
+                          <button
+                            type="button"
+                            data-testid={`market-row-${inst.instrumentId}`}
+                            className={`picker-market-row ${isCurrent ? "is-current" : ""}`}
+                            onClick={() => void handleSelectInstrument(inst)}
+                          >
+                            <div className="picker-market-main">
+                              <span className="picker-market-id">
+                                {inst.baseAsset}/{inst.quoteAsset}
                               </span>
-                            ) : inCatalog ? (
-                              <span className="kind-badge">{t.inCatalogBadge}</span>
-                            ) : (
-                              <span className="picker-select-action">
-                                {t.selectInstrumentBtn}
+                              <span className={`contract-badge contract-${inst.contractType}`}>
+                                {t.contractTypes[inst.contractType]}
                               </span>
-                            )}
-                          </div>
-                        </button>
+                              <span className="picker-market-symbol">{inst.instrumentId}</span>
+                            </div>
+                            <div className="picker-market-meta">
+                              <span className="mono-small">
+                                {t.tickAndStepMeta(inst.priceTick, inst.qtyStep)}
+                              </span>
+                              {isCurrent ? (
+                                <span className="kind-badge picker-current-badge">
+                                  {t.currentInstrumentBadge}
+                                </span>
+                              ) : inCatalog ? (
+                                <span className="kind-badge">{t.inCatalogBadge}</span>
+                              ) : (
+                                <span className="picker-select-action">
+                                  {t.selectInstrumentBtn}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                          {onOpenDownloadForInstrument && (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-xs picker-quick-dl-btn"
+                              data-testid={`quick-download-${inst.instrumentId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onClose();
+                                onOpenDownloadForInstrument(inst);
+                              }}
+                            >
+                              {t.quickDownloadBtn}
+                            </button>
+                          )}
+                        </div>
                       );
                     })
                   )}

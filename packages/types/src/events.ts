@@ -1,7 +1,13 @@
 import type { AlertTriggerEvent } from "./alert.js";
 import type { DecimalStr } from "./decimal.js";
 import type { SystemTradingMode } from "./gateway.js";
-import type { MarketTickEvent, Timeframe } from "./market.js";
+import type {
+  DerivativeRecord,
+  DownloadJob,
+  FeedStreamStatus,
+  MarketTickEvent,
+  Timeframe,
+} from "./market.js";
 import type { ChartOverlay } from "./overlay.js";
 
 export interface CoreIndicatorPoint {
@@ -9,11 +15,32 @@ export interface CoreIndicatorPoint {
   readonly values: Readonly<Record<string, DecimalStr | null>>;
 }
 
+export interface PluginSeriesRenderMeta {
+  readonly label: string;
+  readonly pane: "price" | "subpane";
+  readonly style?: "line" | "histogram";
+}
+
 export type CoreEvent =
   | {
       readonly type: "market.tick";
       readonly tsUtc: number;
       readonly tick: MarketTickEvent;
+    }
+  | {
+      readonly type: "market.derivative";
+      readonly tsUtc: number;
+      readonly record: DerivativeRecord;
+    }
+  | {
+      readonly type: "feed.status";
+      readonly tsUtc: number;
+      readonly status: FeedStreamStatus;
+    }
+  | {
+      readonly type: "download.updated";
+      readonly tsUtc: number;
+      readonly job: DownloadJob;
     }
   | {
       readonly type: "plugin.evaluated";
@@ -24,6 +51,7 @@ export type CoreEvent =
       readonly cutoffTs: number;
       readonly overlays: readonly ChartOverlay[];
       readonly series: readonly CoreIndicatorPoint[];
+      readonly seriesMeta?: Readonly<Record<string, PluginSeriesRenderMeta>>;
     }
   | {
       readonly type: "overlay.updated";
