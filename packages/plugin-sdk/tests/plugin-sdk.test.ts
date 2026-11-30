@@ -4,9 +4,15 @@
  * Scale: small | Kind: spec
  */
 import { describe, expect, it } from "vitest";
-import { assertDecimalStr, type PointInTimeView } from "@talaria/types";
+import {
+  assertDecimalStr,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+  type PointInTimeView,
+} from "@talaria/types";
 import {
   createPluginReadonlyContext,
+  type BarLiquidationSummary,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
   type TalariaPlugin,
@@ -168,5 +174,284 @@ describe("@talaria/plugin-sdk contracts", () => {
     expect(overlays).toHaveLength(1);
     expect(overlays[0]?.kind).toBe("key_level");
     expect(overlays[0]?.geometry.kind === "key_level" && overlays[0].geometry.price).toBe("50100");
+  });
+
+  it("enforces PIT cutoff and deduplication on liquidations and filters via getLiquidations", () => {
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+    const base = makeView();
+    const liquidations: LiquidationRecord[] = [
+      {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + 10_000,
+        tsAvailable: t0 + 10_100,
+        side: "long",
+        price: assertDecimalStr("50000"),
+        qty: assertDecimalStr("1.5"),
+        notional: assertDecimalStr("75000"),
+        source: "ws",
+        eventId: "liq-1",
+        revision: 1,
+      },
+      {
+        // Revised eventId="liq-1" with higher tsAvailable <= cutoff
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + 10_000,
+        tsAvailable: t0 + 12_000,
+        side: "long",
+        price: assertDecimalStr("50000"),
+        qty: assertDecimalStr("2"),
+        notional: assertDecimalStr("100000"),
+        source: "rest",
+        eventId: "liq-1",
+        revision: 2,
+      },
+      {
+        // Same composite key without eventId, duplicate with higher revision
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + 20_000,
+        tsAvailable: t0 + 20_100,
+        side: "short",
+        price: assertDecimalStr("50100"),
+        qty: assertDecimalStr("0.5"),
+        notional: assertDecimalStr("25050"),
+        source: "ws",
+      },
+      {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + 20_000,
+        tsAvailable: t0 + 20_200,
+        side: "short",
+        price: assertDecimalStr("50100"),
+        qty: assertDecimalStr("0.5"),
+        notional: assertDecimalStr("25050"),
+        source: "rest",
+        revision: 2,
+      },
+      {
+        // Future tsAvailable > cutoffTs — must not leak
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + 30_000,
+        tsAvailable: cutoff + 1,
+        side: "long",
+        price: assertDecimalStr("49900"),
+        qty: assertDecimalStr("10"),
+        notional: assertDecimalStr("499000"),
+        source: "ws",
+        eventId: "liq-future",
+      },
+    ];
+
+    const ctx = createPluginReadonlyContext({
+      ...base,
+      cutoffTs: cutoff,
+      liquidations,
+    });
+
+    expect(ctx.liquidations).toHaveLength(2);
+    expect(Object.isFrozen(ctx.liquidations)).toBe(true);
+    expect(Object.isFrozen(ctx.liquidations[0])).toBe(true);
+    expect(ctx.liquidations[0]?.notional).toBe("100000");
+    expect(ctx.liquidations[0]?.source).toBe("rest");
+    expect(ctx.liquidations[1]?.source).toBe("rest");
+
+    expect(ctx.getLiquidations({ side: "long" }).map((l) => l.notional)).toEqual(["100000"]);
+    expect(
+      ctx.getLiquidations({ minNotional: assertDecimalStr("50000") }).map((l) => l.notional),
+    ).toEqual(["100000"]);
+    expect(
+      ctx.getLiquidations({ side: "short", minNotional: assertDecimalStr("50000") }),
+    ).toEqual([]);
+  });
+
+  it("aggregateLiquidationsToBars sums per-bar windows with explicit zero on quiet bars and no carry-forward", () => {
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + 900_000;
+    const t2 = t0 + 1_800_000;
+    const cutoff = t2 + 900_000;
+    const base = makeView();
+
+    const makeBar = (tsEvent: number) => ({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m" as const,
+      tsEvent,
+      tsAvailable: tsEvent + 900_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const ctx = createPluginReadonlyContext({
+      ...base,
+      cutoffTs: cutoff,
+      bars: [makeBar(t0), makeBar(t1), makeBar(t2)],
+      liquidations: [
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          tsEvent: t0,
+          tsAvailable: t0 + 50,
+          side: "long",
+          price: assertDecimalStr("50000"),
+          qty: assertDecimalStr("1.25"),
+          notional: assertDecimalStr("62500"),
+          source: "ws",
+          eventId: "b0-1",
+        },
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          tsEvent: t0 + 600_000,
+          tsAvailable: t0 + 600_050,
+          side: "short",
+          price: assertDecimalStr("50100"),
+          qty: assertDecimalStr("2.5"),
+          notional: assertDecimalStr("125250"),
+          source: "ws",
+          eventId: "b0-2",
+        },
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          tsEvent: t0 + 899_999,
+          tsAvailable: t0 + 900_000,
+          side: "long",
+          price: assertDecimalStr("49900"),
+          qty: assertDecimalStr("0.75"),
+          notional: assertDecimalStr("37425"),
+          source: "ws",
+          eventId: "b0-3",
+        },
+        // t1 has ZERO liquidations!
+        // t2 has one valid inside [t2, t2 + 900_000) and one at exact t2 + 900_000 (excluded)
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          tsEvent: t2 + 120_000,
+          tsAvailable: t2 + 120_100,
+          side: "short",
+          price: assertDecimalStr("50200"),
+          qty: assertDecimalStr("0.5"),
+          notional: assertDecimalStr("25100"),
+          source: "ws",
+          eventId: "b2-1",
+        },
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          tsEvent: t2 + 900_000, // equals bar close (exclusive) -> not in bar t2
+          tsAvailable: t2 + 900_000,
+          side: "long",
+          price: assertDecimalStr("50000"),
+          qty: assertDecimalStr("5"),
+          notional: assertDecimalStr("250000"),
+          source: "ws",
+          eventId: "b2-edge",
+        },
+      ],
+    });
+
+    const agg: readonly BarLiquidationSummary[] = ctx.aggregateLiquidationsToBars();
+    expect(agg).toEqual([
+      {
+        barTsEvent: t0,
+        longNotional: "99925",
+        shortNotional: "125250",
+        longQty: "2",
+        shortQty: "2.5",
+        longCount: 2,
+        shortCount: 1,
+        maxSingleNotional: "125250",
+      },
+      {
+        barTsEvent: t1,
+        longNotional: "0",
+        shortNotional: "0",
+        longQty: "0",
+        shortQty: "0",
+        longCount: 0,
+        shortCount: 0,
+        maxSingleNotional: "0",
+      },
+      {
+        barTsEvent: t2,
+        longNotional: "0",
+        shortNotional: "25100",
+        longQty: "0",
+        shortQty: "0.5",
+        longCount: 0,
+        shortCount: 1,
+        maxSingleNotional: "25100",
+      },
+    ]);
+    expect(Object.isFrozen(agg)).toBe(true);
+    expect(Object.isFrozen(agg[1])).toBe(true);
+  });
+
+  it("alignOrderBookSummariesToBars aligns latest visible summary up to bar close without look-ahead", () => {
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + 900_000;
+    const t2 = t0 + 1_800_000;
+    const cutoff = t2 + 900_000;
+    const base = makeView();
+
+    const makeBar = (tsEvent: number) => ({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m" as const,
+      tsEvent,
+      tsAvailable: tsEvent + 900_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const makeOb = (
+      tsEvent: number,
+      tsAvailable: number,
+      spreadBps: string,
+      revision?: number,
+    ): OrderBookSummaryRecord => ({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      tsEvent,
+      tsAvailable,
+      bestBid: assertDecimalStr("50000"),
+      bestAsk: assertDecimalStr("50001"),
+      spreadBps: assertDecimalStr(spreadBps),
+      bidDepth05Pct: assertDecimalStr("1000000"),
+      askDepth05Pct: assertDecimalStr("900000"),
+      obi05Pct: assertDecimalStr("0.05"),
+      bidDepth20Pct: assertDecimalStr("5000000"),
+      askDepth20Pct: assertDecimalStr("4500000"),
+      obi20Pct: assertDecimalStr("0.05"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49800"),
+      bidWallNotional: assertDecimalStr("2000000"),
+      askWallPrice: assertDecimalStr("50200"),
+      askWallNotional: assertDecimalStr("1800000"),
+      ...(revision !== undefined ? { revision } : {}),
+    });
+
+    const ctx = createPluginReadonlyContext({
+      ...base,
+      cutoffTs: cutoff,
+      bars: [makeBar(t0), makeBar(t1), makeBar(t2)],
+      orderBookSummaries: [
+        // Inside t1 (none before t1!)
+        makeOb(t1 + 300_000, t1 + 300_050, "1.2"),
+        makeOb(t1 + 300_000, t1 + 301_000, "1.1", 2),
+        // Inside t2
+        makeOb(t2 + 600_000, t2 + 600_050, "2.5"),
+        // After cutoffTs -> must not leak
+        makeOb(t2 + 700_000, cutoff + 1, "9.9"),
+      ],
+    });
+
+    expect(ctx.getOrderBookSummaries().map((s) => s.spreadBps)).toEqual(["1.1", "2.5"]);
+    expect(ctx.alignOrderBookSummariesToBars().map((s) => s?.spreadBps ?? null)).toEqual([
+      null,
+      "1.1",
+      "2.5",
+    ]);
   });
 });

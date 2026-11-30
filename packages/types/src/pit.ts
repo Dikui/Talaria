@@ -1,5 +1,12 @@
 import { z } from "zod";
-import { TimeframeSchema, type BarRecord, type DerivativeRecord, type Instrument } from "./market.js";
+import {
+  TimeframeSchema,
+  type BarRecord,
+  type DerivativeRecord,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+} from "./market.js";
 
 export const PitQueryOptionsSchema = z.object({
   instrumentId: z.string().min(1),
@@ -7,6 +14,8 @@ export const PitQueryOptionsSchema = z.object({
   cutoffTs: z.number().int().nonnegative(),
   limitBars: z.number().int().positive(),
   includeDerivatives: z.boolean(),
+  includeLiquidations: z.boolean().optional(),
+  includeOrderBookSummaries: z.boolean().optional(),
 });
 
 export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;
@@ -17,6 +26,8 @@ export interface PointInTimeView {
   readonly cutoffTs: number;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
+  readonly liquidations?: readonly LiquidationRecord[];
+  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
 }
 
 export const SNAPSHOT_REASONS = [
@@ -39,6 +50,8 @@ export const EvidenceSnapshotSchema = z.object({
   createdTs: z.number().int().nonnegative(),
   barCount: z.number().int().nonnegative(),
   derivativeCount: z.number().int().nonnegative(),
+  liquidationCount: z.number().int().nonnegative().optional(),
+  orderBookSummaryCount: z.number().int().nonnegative().optional(),
   parquetPath: z.string().min(1).optional(),
 });
 

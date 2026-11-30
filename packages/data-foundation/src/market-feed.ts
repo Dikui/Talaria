@@ -10,7 +10,9 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type Instrument,
+  type LiquidationRecord,
   type MarketTickEvent,
+  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
@@ -52,6 +54,14 @@ export interface MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord>;
+  streamLiquidations?(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<LiquidationRecord>;
+  streamOrderBookSummaries?(
+    instrument: Instrument,
+    signal?: AbortSignal,
+  ): AsyncIterable<OrderBookSummaryRecord>;
   discoverInstruments?(venue: string): Promise<readonly Instrument[]>;
   close?(): Promise<void>;
 }

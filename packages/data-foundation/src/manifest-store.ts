@@ -3,7 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Timeframe } from "@talaria/types";
 
-export type PartitionDataKind = "bars" | "derivatives";
+export type PartitionDataKind = "bars" | "derivatives" | "liquidations" | "orderbook_summary";
 
 export interface ColdPartitionEntry {
   readonly partitionId: string;
@@ -169,31 +169,55 @@ export class ManifestStore {
     return typeof row?.max_ts === "number" ? row.max_ts : null;
   }
 
+  private getKindTsBounds(
+    instrumentId: string,
+    dataKind: PartitionDataKind,
+  ): { readonly minTs: number | undefined; readonly maxTs: number | undefined } {
+    const row = this.db
+      .prepare(
+        `
+        SELECT MIN(min_ts_event) AS min_ts, MAX(max_ts_event) AS max_ts
+        FROM cold_partitions
+        WHERE active = 1 AND data_kind = ? AND instrument_id = ?
+      `,
+      )
+      .get(dataKind, instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
+    return {
+      minTs: typeof row?.min_ts === "number" ? row.min_ts : undefined,
+      maxTs: typeof row?.max_ts === "number" ? row.max_ts : undefined,
+    };
+  }
+
+  getMicrostructureCoverageSummary(instrumentId: string): {
+    readonly earliestLiquidationTs: number | undefined;
+    readonly latestLiquidationTs: number | undefined;
+    readonly earliestOrderBookTs: number | undefined;
+    readonly latestOrderBookTs: number | undefined;
+  } {
+    const liqBounds = this.getKindTsBounds(instrumentId, "liquidations");
+    const obBounds = this.getKindTsBounds(instrumentId, "orderbook_summary");
+    return {
+      earliestLiquidationTs: liqBounds.minTs,
+      latestLiquidationTs: liqBounds.maxTs,
+      earliestOrderBookTs: obBounds.minTs,
+      latestOrderBookTs: obBounds.maxTs,
+    };
+  }
+
   getCoverageSummary(instrumentId: string): {
     readonly earliestBarTs: number | undefined;
     readonly latestBarTs: number | undefined;
     readonly earliestDerivativeTs: number | undefined;
     readonly latestDerivativeTs: number | undefined;
+    readonly earliestLiquidationTs: number | undefined;
+    readonly latestLiquidationTs: number | undefined;
+    readonly earliestOrderBookTs: number | undefined;
+    readonly latestOrderBookTs: number | undefined;
     readonly filePaths: readonly string[];
   } {
-    const barRow = this.db
-      .prepare(
-        `
-        SELECT MIN(min_ts_event) AS min_ts, MAX(max_ts_event) AS max_ts
-        FROM cold_partitions
-        WHERE active = 1 AND data_kind = 'bars' AND instrument_id = ?
-      `,
-      )
-      .get(instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
-    const derivRow = this.db
-      .prepare(
-        `
-        SELECT MIN(min_ts_event) AS min_ts, MAX(max_ts_event) AS max_ts
-        FROM cold_partitions
-        WHERE active = 1 AND data_kind = 'derivatives' AND instrument_id = ?
-      `,
-      )
-      .get(instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
+    const barBounds = this.getKindTsBounds(instrumentId, "bars");
+    const derivBounds = this.getKindTsBounds(instrumentId, "derivatives");
+    const microBounds = this.getMicrostructureCoverageSummary(instrumentId);
     const files = this.db
       .prepare(
         "SELECT file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ?",
@@ -201,10 +225,11 @@ export class ManifestStore {
       .all(instrumentId) as Array<{ file_path: string }>;
 
     return {
-      earliestBarTs: typeof barRow?.min_ts === "number" ? barRow.min_ts : undefined,
-      latestBarTs: typeof barRow?.max_ts === "number" ? barRow.max_ts : undefined,
-      earliestDerivativeTs: typeof derivRow?.min_ts === "number" ? derivRow.min_ts : undefined,
-      latestDerivativeTs: typeof derivRow?.max_ts === "number" ? derivRow.max_ts : undefined,
+      earliestBarTs: barBounds.minTs,
+      latestBarTs: barBounds.maxTs,
+      earliestDerivativeTs: derivBounds.minTs,
+      latestDerivativeTs: derivBounds.maxTs,
+      ...microBounds,
       filePaths: files.map((f) => f.file_path),
     };
   }
