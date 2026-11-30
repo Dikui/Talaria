@@ -1,0 +1,278 @@
+/**
+ * Integration tests for TalariaDaemon (`startTalariaDaemon`, `--demo-fixtures`, research hook, and CLI args).
+ * Provenance: Ticket 04, docs/architecture.md §5.1, ADR-0002.
+ * Scale: medium | Kind: spec
+ */
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { parseDaemonCliArgs } from "../src/cli.js";
+import { startTalariaDaemon } from "../src/daemon.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-daemon-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const WORKSPACE_PLUGINS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../plugins",
+);
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("TalariaDaemon", () => {
+  it("starts offline in --demo-fixtures mode, loads plugins & bars, serves REST + MCP, and cleans up on stop()", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+      researchScanner: async (req) => ({
+        status: "scanned",
+        instrumentId: req.instrumentId,
+        timeframe: req.timeframe,
+      }),
+    });
+    cleanups.push(() => daemon.stop());
+
+    const descriptorPath = path.join(dataDir, "runtime", "service-descriptor.json");
+    expect(existsSync(descriptorPath)).toBe(true);
+    expect(statSync(descriptorPath).mode & 0o777).toBe(0o600);
+
+    // Query bars loaded from demo fixtures
+    const barsRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(barsRes.status).toBe(200);
+    const barsView = (await barsRes.json()) as { bars: Array<{ tsEvent: number }> };
+    expect(barsView.bars.length).toBeGreaterThanOrEqual(20);
+
+    // Chart state computes plugin series + overlays
+    const stateRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as {
+      seriesByPlugin: Record<string, unknown[]>;
+      activePlugins: Array<{ manifest: { id: string } }>;
+    };
+    expect(state.activePlugins.length).toBeGreaterThanOrEqual(1);
+
+    // Research scan hook wired
+    const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: 1_700_000_000_000,
+        endTs: daemon.demoCutoffTs,
+      }),
+    });
+    expect(scanRes.status).toBe(200);
+    expect(await scanRes.json()).toEqual({
+      status: "scanned",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+    });
+
+    // External MCP client initializes session over /mcp and freezes a snapshot
+    const initRes = await fetch(daemon.descriptor.mcpUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "daemon-mcp-test", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get("mcp-session-id");
+    expect(sessionId).toBeTruthy();
+
+    const toolsRes = await fetch(daemon.descriptor.mcpUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        "mcp-session-id": sessionId!,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    expect(toolsRes.status).toBe(200);
+
+    await daemon.stop();
+    expect(existsSync(descriptorPath)).toBe(false);
+  });
+
+  it("wires default ResearchScanner automatically when options.researchScanner is omitted", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.stop());
+
+    const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: 1_700_000_000_000,
+        endTs: daemon.demoCutoffTs,
+        warmupBars: 5,
+        horizonBars: 5,
+      }),
+    });
+    expect(scanRes.status).toBe(200);
+    const report = (await scanRes.json()) as {
+      instrumentId: string;
+      barsScanned: number;
+      summary: { totalEvents: number };
+    };
+    expect(report.instrumentId).toBe("BTC-USDT-PERP");
+    expect(report.barsScanned).toBeGreaterThanOrEqual(10);
+    expect(typeof report.summary.totalEvents).toBe("number");
+
+    // On-demand backfill populates higher timeframes (4h, 1d, 1w, 1M) with 60 closed bars + EMA
+    for (const tf of ["4h", "1d", "1w", "1M"] as const) {
+      const tfBarsRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=${tf}&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(tfBarsRes.status).toBe(200);
+      const tfBars = (await tfBarsRes.json()) as { bars: Array<{ tsEvent: number }> };
+      expect(tfBars.bars).toHaveLength(60);
+
+      const tfStateRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=${tf}&cutoffTs=${daemon.demoCutoffTs}`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(tfStateRes.status).toBe(200);
+      const tfState = (await tfStateRes.json()) as {
+        seriesByPlugin: Record<string, Array<{ value: string | null }>>;
+      };
+      expect((tfState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
+    }
+
+    // Venue listing, market discovery (perpetual + spot), and HUMAN-only exchange instrument selection
+    const venuesRes = await fetch(`${daemon.descriptor.baseUrl}/api/venues`, {
+      headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` },
+    });
+    expect(venuesRes.status).toBe(200);
+    const venues = (await venuesRes.json()) as Array<{ venue: string; status: string }>;
+    expect(venues.some((v) => v.venue === "binance" && v.status === "ACTIVE")).toBe(true);
+    expect(venues.some((v) => v.venue === "okx" && v.status === "RESERVED")).toBe(true);
+
+    const spotMarketsRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/venues/binance/markets?contractType=spot&search=sol`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(spotMarketsRes.status).toBe(200);
+    const spotMarkets = (await spotMarketsRes.json()) as Array<{ instrumentId: string }>;
+    expect(spotMarkets.map((m) => m.instrumentId)).toEqual(["SOL-USDT-SPOT"]);
+
+    // EXTERNAL_AGENT cannot mutate catalog via /api/instruments/select
+    const agentSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ venue: "binance", instrumentId: "SOL-USDT-PERP" }),
+    });
+    expect(agentSelectRes.status).toBe(403);
+
+    // HUMAN selects SOL-USDT-PERP and SOL-USDT-SPOT from binance and queries 4h demo bars cleanly
+    for (const targetId of ["SOL-USDT-PERP", "SOL-USDT-SPOT"] as const) {
+      const humanSelectRes = await fetch(`${daemon.descriptor.baseUrl}/api/instruments/select`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ venue: "binance", instrumentId: targetId }),
+      });
+      expect(humanSelectRes.status).toBe(200);
+
+      const barsResForTarget = await fetch(
+        `${daemon.descriptor.baseUrl}/api/bars?instrumentId=${targetId}&timeframe=4h&cutoffTs=${daemon.demoCutoffTs}&limitBars=200`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(barsResForTarget.status).toBe(200);
+      const barsPayload = (await barsResForTarget.json()) as { bars: Array<{ tsEvent: number }> };
+      expect(barsPayload.bars).toHaveLength(60);
+    }
+  });
+
+  it("parses CLI flags cleanly and rejects invalid combinations", () => {
+    expect(
+      parseDaemonCliArgs([
+        "--data-dir",
+        "/tmp/talaria-cli-test",
+        "--plugins-dir",
+        "/tmp/plugins",
+        "--port",
+        "9123",
+        "--demo-fixtures",
+      ]),
+    ).toEqual({
+      dataDir: "/tmp/talaria-cli-test",
+      pluginsDir: "/tmp/plugins",
+      port: 9123,
+      demoFixtures: true,
+      live: false,
+      help: false,
+    });
+
+    expect(() => parseDaemonCliArgs(["--demo-fixtures", "--live"])).toThrow(/mutually exclusive/i);
+    expect(() => parseDaemonCliArgs(["--port", "not-a-number"])).toThrow(/port/i);
+  });
+});

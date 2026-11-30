@@ -1,0 +1,412 @@
+import { useState, type FormEvent } from "react";
+import {
+  OUTPUT_SOURCES,
+  assertDecimalStr,
+  type ChartOverlay,
+  type OutputSource,
+} from "@talaria/types";
+import {
+  OVERLAY_KIND_GROUP_MAP,
+  useWorkbench,
+  type OverlayKindFilterGroup,
+} from "../context/WorkbenchContext.js";
+import {
+  localizePluginDisplayName,
+  localizePluginKind,
+  localizePluginParamLabel,
+} from "../lib/i18n.js";
+
+const KIND_GROUP_IDS: readonly OverlayKindFilterGroup[] = [
+  "KEY_LEVEL",
+  "MARKET_STRUCTURE",
+  "TRENDLINE",
+  "CHANNEL",
+  "ANNOTATION",
+];
+
+function formatGeometrySummary(overlay: ChartOverlay): string {
+  const g = overlay.geometry;
+  switch (g.kind) {
+    case "key_level":
+      return `@ ${g.price}`;
+    case "zone":
+    case "confluence_band":
+      return `${g.lowerPrice} – ${g.upperPrice}`;
+    case "trendline":
+      return `${g.start.price} → ${g.end.price}`;
+    case "channel":
+      return `${g.lowerStart.price}..${g.upperStart.price}`;
+    case "annotation":
+      return `${g.anchor.price}: ${g.text}`;
+  }
+}
+
+export function PluginsOverlaysPanel() {
+  const {
+    locale,
+    messages: t,
+    plugins,
+    overlays,
+    filteredOverlays,
+    activeSources,
+    activeKindGroups,
+    togglePlugin,
+    toggleSourceFilter,
+    toggleKindGroupFilter,
+    addHumanKeyLevel,
+    editOverlayAsHuman,
+  } = useWorkbench();
+
+  const [paramDrafts, setParamDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [paramError, setParamError] = useState<string | null>(null);
+  const [newLevelTitle, setNewLevelTitle] = useState("");
+  const [newLevelPrice, setNewLevelPrice] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [editTitleDrafts, setEditTitleDrafts] = useState<Record<string, string>>({});
+  const [editPriceDrafts, setEditPriceDrafts] = useState<Record<string, string>>({});
+
+  const getParamValue = (
+    pluginId: string,
+    key: string,
+    currentParams: Record<string, unknown> | undefined,
+    defaultVal: unknown,
+  ): string => {
+    const draft = paramDrafts[pluginId]?.[key];
+    if (draft !== undefined) return draft;
+    const live = currentParams?.[key] ?? defaultVal;
+    return live !== undefined ? String(live) : "";
+  };
+
+  const handleAddKeyLevel = async (event: FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+    const trimmedTitle = newLevelTitle.trim();
+    const trimmedPrice = newLevelPrice.trim();
+    if (!trimmedTitle) {
+      setFormError(t.keyLevelTitleRequired);
+      return;
+    }
+    try {
+      const price = assertDecimalStr(trimmedPrice);
+      await addHumanKeyLevel(trimmedTitle, price);
+      setNewLevelTitle("");
+      setNewLevelPrice("");
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <div className="panel-body" data-testid="panel-plugins-overlays">
+      <section className="panel-section">
+        <div className="section-header">
+          <h3>{t.pluginsTitle}</h3>
+          <span className="muted-count">{t.pluginsLoadedCount(plugins.length)}</span>
+        </div>
+        <div className="card-stack">
+          {plugins.map((plugin) => {
+            const id = plugin.manifest.id;
+            const enabled = plugin.config?.enabled ?? true;
+            const currentParams = plugin.config?.params ?? {};
+            const paramEntries = Object.entries(plugin.manifest.paramsSchema ?? {});
+
+            return (
+              <div className="item-card" key={id}>
+                <div className="item-row">
+                  <div>
+                    <div className="item-title">
+                      {localizePluginDisplayName(locale, id, plugin.manifest.displayName)}
+                    </div>
+                    <div className="item-subtitle">
+                      {id} · {localizePluginKind(locale, plugin.manifest.kind)}
+                    </div>
+                  </div>
+                  <label className="switch-label">
+                    <input
+                      type="checkbox"
+                      aria-label={t.pluginToggleAria(id)}
+                      checked={enabled}
+                      onChange={(e) => {
+                        void togglePlugin(id, e.target.checked, currentParams);
+                      }}
+                    />
+                    <span>{enabled ? t.pluginOn : t.pluginOff}</span>
+                  </label>
+                </div>
+
+                {paramEntries.length > 0 && (
+                  <div className="param-row">
+                    {paramEntries.map(([key, spec]) => {
+                      const val = getParamValue(id, key, currentParams, spec.defaultValue);
+                      const paramLabel = localizePluginParamLabel(locale, key, spec.label);
+                      if (spec.type === "boolean") {
+                        const checked =
+                          typeof paramDrafts[id]?.[key] === "string"
+                            ? paramDrafts[id][key] === "true"
+                            : Boolean(currentParams[key] ?? spec.defaultValue);
+                        return (
+                          <label className="param-field" key={key}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setParamDrafts((prev) => ({
+                                  ...prev,
+                                  [id]: { ...(prev[id] ?? {}), [key]: String(e.target.checked) },
+                                }))
+                              }
+                            />
+                            <span>{paramLabel}</span>
+                          </label>
+                        );
+                      }
+                      if (spec.type === "enum") {
+                        return (
+                          <label className="param-field" key={key}>
+                            <span>{paramLabel}</span>
+                            <select
+                              className="compact-input"
+                              value={val}
+                              onChange={(e) =>
+                                setParamDrafts((prev) => ({
+                                  ...prev,
+                                  [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
+                                }))
+                              }
+                            >
+                              {spec.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        );
+                      }
+                      return (
+                        <label className="param-field" key={key}>
+                          <span>{paramLabel}</span>
+                          <input
+                            type={spec.type === "integer" ? "number" : "text"}
+                            className="compact-input"
+                            aria-label={`${id} ${key}`}
+                            value={val}
+                            onChange={(e) =>
+                              setParamDrafts((prev) => ({
+                                ...prev,
+                                [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
+                              }))
+                            }
+                          />
+                        </label>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => {
+                        setParamError(null);
+                        try {
+                          const nextParams: Record<string, unknown> = { ...currentParams };
+                          for (const [key, spec] of paramEntries) {
+                            const raw = paramDrafts[id]?.[key];
+                            if (raw === undefined || raw === "") continue;
+                            if (spec.type === "boolean") {
+                              nextParams[key] = raw === "true";
+                            } else if (spec.type === "integer") {
+                              const parsed = Number.parseInt(raw, 10);
+                              if (!Number.isSafeInteger(parsed)) {
+                                throw new TypeError(
+                                  t.mustBeInteger(
+                                    localizePluginParamLabel(locale, key, spec.label),
+                                  ),
+                                );
+                              }
+                              nextParams[key] = parsed;
+                            } else if (spec.type === "decimal") {
+                              nextParams[key] = assertDecimalStr(raw.trim());
+                            } else {
+                              nextParams[key] = raw;
+                            }
+                          }
+                          void togglePlugin(id, enabled, nextParams);
+                        } catch (error) {
+                          setParamError(error instanceof Error ? error.message : String(error));
+                        }
+                      }}
+                    >
+                      {t.applyBtn}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {paramError && <div className="form-error">{paramError}</div>}
+      </section>
+
+      <section className="panel-section">
+        <div className="section-header">
+          <h3>{t.overlaysTitle}</h3>
+          <span className="muted-count">
+            {t.overlaysShownCount(filteredOverlays.length, overlays.length)}
+          </span>
+        </div>
+
+        <div className="filter-group">
+          <span className="filter-label">{t.sourceFilterLabel}</span>
+          <div className="chip-row">
+            {OUTPUT_SOURCES.map((source: OutputSource) => {
+              const active = activeSources.includes(source);
+              return (
+                <button
+                  key={source}
+                  type="button"
+                  className={`filter-chip source-${source.toLowerCase()} ${active ? "is-active" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => toggleSourceFilter(source)}
+                >
+                  {t.outputSources[source]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="filter-group">
+          <span className="filter-label">{t.kindFilterLabel}</span>
+          <div className="chip-row">
+            {KIND_GROUP_IDS.map((groupId) => {
+              const active = activeKindGroups.includes(groupId);
+              return (
+                <button
+                  key={groupId}
+                  type="button"
+                  className={`filter-chip ${active ? "is-active" : ""}`}
+                  aria-pressed={active}
+                  title={OVERLAY_KIND_GROUP_MAP[groupId]
+                    .map((k) => t.overlayKinds[k])
+                    .join(", ")}
+                  onClick={() => toggleKindGroupFilter(groupId)}
+                >
+                  {t.kindGroups[groupId]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <form className="inline-form" onSubmit={(e) => void handleAddKeyLevel(e)}>
+          <input
+            type="text"
+            className="compact-input"
+            placeholder={t.keyLevelTitlePlaceholder}
+            aria-label={t.keyLevelTitleAria}
+            value={newLevelTitle}
+            onChange={(e) => setNewLevelTitle(e.target.value)}
+          />
+          <input
+            type="text"
+            className="compact-input price-input"
+            placeholder={t.keyLevelPricePlaceholder}
+            aria-label={t.keyLevelPriceAria}
+            value={newLevelPrice}
+            onChange={(e) => setNewLevelPrice(e.target.value)}
+          />
+          <button type="submit" className="btn-primary btn-xs">
+            {t.addHumanLevelBtn}
+          </button>
+        </form>
+        {formError && <div className="form-error">{formError}</div>}
+
+        <div className="card-stack">
+          {filteredOverlays.length === 0 ? (
+            <div className="empty-state">{t.emptyOverlays}</div>
+          ) : (
+            filteredOverlays.map((ov) => {
+              const lastLineage = ov.lineage[ov.lineage.length - 1];
+              return (
+                <div className="item-card" key={ov.overlayId}>
+                  <div className="item-row">
+                    <div className="badge-row">
+                      <span className={`source-badge source-${ov.source.toLowerCase()}`}>
+                        {t.outputSources[ov.source]}
+                      </span>
+                      <span className="kind-badge">{t.overlayKinds[ov.kind]}</span>
+                    </div>
+                    <span className="mono-small">{formatGeometrySummary(ov)}</span>
+                  </div>
+                  <div className="item-title wrap-anywhere">{ov.title}</div>
+                  {lastLineage && (
+                    <div
+                      className="lineage-badge"
+                      title={t.lineageRootTitle(lastLineage.rootOverlayId)}
+                    >
+                      {t.lineageSummary(
+                        t.outputSources[lastLineage.previousSource],
+                        t.outputSources[ov.source],
+                        lastLineage.parentOverlayId,
+                      )}
+                    </div>
+                  )}
+                  {ov.source !== "HUMAN" && (
+                    <div className="overlay-edit-row">
+                      <input
+                        type="text"
+                        className="compact-input"
+                        placeholder={`${ov.title} ${t.humanSuffix}`}
+                        aria-label={t.editTitleAria(ov.overlayId)}
+                        value={editTitleDrafts[ov.overlayId] ?? ""}
+                        onChange={(e) =>
+                          setEditTitleDrafts((prev) => ({
+                            ...prev,
+                            [ov.overlayId]: e.target.value,
+                          }))
+                        }
+                      />
+                      {ov.geometry.kind === "key_level" && (
+                        <input
+                          type="text"
+                          className="compact-input price-input"
+                          placeholder={ov.geometry.price}
+                          aria-label={t.editPriceAria(ov.overlayId)}
+                          value={editPriceDrafts[ov.overlayId] ?? ""}
+                          onChange={(e) =>
+                            setEditPriceDrafts((prev) => ({
+                              ...prev,
+                              [ov.overlayId]: e.target.value,
+                            }))
+                          }
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        onClick={() => {
+                          setFormError(null);
+                          const nextTitle =
+                            editTitleDrafts[ov.overlayId]?.trim() ||
+                            `${ov.title} ${t.humanSuffix}`;
+                          const rawPrice = editPriceDrafts[ov.overlayId]?.trim();
+                          try {
+                            const nextPrice = rawPrice ? assertDecimalStr(rawPrice) : undefined;
+                            void editOverlayAsHuman(ov.overlayId, nextTitle, nextPrice);
+                          } catch (error) {
+                            setFormError(error instanceof Error ? error.message : String(error));
+                          }
+                        }}
+                      >
+                        {t.editAsHumanBtn}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,882 @@
+// @vitest-environment jsdom
+/**
+ * Component and adapter tests for ChartSurfaceAdapter and Talaria Workbench UI.
+ * Provenance: Ticket 06, docs/architecture.md §4.4, THIRD_PARTY_NOTICES.md.
+ * Scale: medium | Kind: spec
+ */
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  TIMEFRAMES,
+  assertDecimalStr,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type AuditRecord,
+  type BarRecord,
+  type ChartOverlay,
+  type CoreIndicatorPoint,
+  type EvidenceSnapshot,
+  type Instrument,
+  type ProposalDraft,
+  type SystemTradingMode,
+  type VenueDescriptor,
+} from "@talaria/types";
+import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
+import { App } from "../src/renderer/App.js";
+import type {
+  ChartStateResponse,
+  PluginDescriptor,
+  TalariaGatewayClient,
+} from "../src/renderer/lib/gateway-client.js";
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    globalThis.ResizeObserver = class ResizeObserver {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    };
+  }
+});
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
+
+function makeSampleBars(): BarRecord[] {
+  const baseTs = 1_700_000_000_000;
+  return [0, 1, 2, 3, 4].map((i) => ({
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "1m",
+    tsEvent: baseTs + i * 60_000,
+    tsAvailable: baseTs + (i + 1) * 60_000,
+    open: assertDecimalStr(String(50000 + i * 10)),
+    high: assertDecimalStr(String(50025 + i * 10)),
+    low: assertDecimalStr(String(49985 + i * 10)),
+    close: assertDecimalStr(String(50015 + i * 10)),
+    volume: assertDecimalStr("10.0"),
+    isClosed: true,
+  }));
+}
+
+function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
+  const baseTs = bars[0]!.tsEvent;
+  return [
+    {
+      overlayId: "ov-key-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human Support 50000",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000.0"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    },
+    {
+      overlayId: "ov-zone-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "zone",
+      source: "DETERMINISTIC",
+      title: "Bullish FVG",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("49990.0"),
+        upperPrice: assertDecimalStr("50010.0"),
+        startTs: bars[1]!.tsEvent,
+        endTs: bars[3]!.tsEvent,
+      },
+      lineage: [],
+      pluginId: "structure.fvg",
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    },
+    {
+      overlayId: "ov-trend-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "trendline",
+      source: "AGENT",
+      title: "Agent Ascending Trendline",
+      geometry: {
+        kind: "trendline",
+        start: { ts: baseTs, price: assertDecimalStr("49995.0") },
+        end: { ts: bars[4]!.tsEvent, price: assertDecimalStr("50035.0") },
+        extendRight: true,
+      },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    },
+  ];
+}
+
+function makeFakeGatewayClient(overrides?: {
+  mode?: SystemTradingMode;
+  drafts?: ProposalDraft[];
+  alerts?: AlertRule[];
+  triggers?: AlertTriggerEvent[];
+}) {
+  const bars = makeSampleBars();
+  let overlays = makeSampleOverlays(bars);
+  let mode: SystemTradingMode = overrides?.mode ?? "ANALYSIS_ONLY";
+  let drafts: ProposalDraft[] = overrides?.drafts ?? [
+    {
+      draftId: "draft-long-1",
+      source: "AGENT",
+      principal: "EXTERNAL_AGENT",
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: "snap-1234",
+      kind: "chart_overlay",
+      title:
+        "ExtremelyLongAgentProposalTitleWithoutSpacesToVerifyOverflowWrapAnywhereWorksProperlyInNarrowDockviewCards",
+      rationale:
+        "Multi-sentence agent rationale referencing historical sweep and liquidity absorption across closed bars.",
+      evidenceRefs: ["bar:1700000180000", "scan:ema-retest"],
+      payload: {
+        kind: "key_level",
+        price: assertDecimalStr("50120.0"),
+        startTs: bars[0]!.tsEvent,
+      },
+      status: "PENDING_REVIEW",
+      createdTs: 1_700_000_240_000,
+    },
+  ];
+  let alerts: AlertRule[] = overrides?.alerts ?? [
+    {
+      alertId: "alert-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Breakout above 50100",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50100.0") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    },
+  ];
+  const triggers: AlertTriggerEvent[] = overrides?.triggers ?? [
+    {
+      triggerId: "trig-1",
+      alertId: "alert-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      snapshotId: "snap-1234",
+      triggerPrice: assertDecimalStr("50105.0"),
+      tsTriggered: 1_700_000_240_000,
+      message: "Crossed above 50100.0",
+    },
+  ];
+  const plugins: PluginDescriptor[] = [
+    {
+      manifest: {
+        id: "indicator.ema",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Exponential Moving Average",
+        paramsSchema: {
+          period: { type: "integer", label: "Period", defaultValue: 20, min: 1, max: 500 },
+        },
+      },
+      config: {
+        pluginId: "indicator.ema",
+        enabled: true,
+        params: { period: 20 },
+        updatedTs: 1_700_000_000_000,
+      },
+    },
+  ];
+  const venues: VenueDescriptor[] = [
+    {
+      venue: "binance",
+      displayName: "Binance",
+      shortName: "Binance",
+      category: "crypto",
+      supportedContractTypes: ["perpetual", "spot"],
+      status: "ACTIVE",
+    },
+    {
+      venue: "okx",
+      displayName: "OKX",
+      shortName: "OKX",
+      category: "crypto",
+      supportedContractTypes: ["perpetual", "spot"],
+      status: "RESERVED",
+    },
+  ];
+  let instruments: Instrument[] = [
+    {
+      instrumentId: "BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    },
+    {
+      instrumentId: "ETH-USDT-PERP",
+      venue: "binance",
+      symbol: "ETH/USDT:USDT",
+      baseAsset: "ETH",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 2,
+      qtyScale: 3,
+      active: true,
+    },
+  ];
+  const discoverableMarkets: Instrument[] = [
+    ...instruments,
+    {
+      instrumentId: "SOL-USDT-PERP",
+      venue: "binance",
+      symbol: "SOL/USDT:USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.01"),
+      priceScale: 2,
+      qtyScale: 2,
+      active: true,
+    },
+    {
+      instrumentId: "SOL-USDT-SPOT",
+      venue: "binance",
+      symbol: "SOL/USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "spot",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 2,
+      qtyScale: 3,
+      active: true,
+    },
+  ];
+  const audits: AuditRecord[] = [
+    {
+      requestId: "req-1",
+      tsUtc: 1_700_000_240_000,
+      principal: "EXTERNAL_AGENT",
+      actorId: "agent-1",
+      action: "draft.submit",
+      resource: "draft:submit:BTC-USDT-PERP:chart_overlay",
+      snapshotId: "snap-1234",
+      decision: "ALLOW",
+      reason: "Submitted chart_overlay draft",
+    },
+  ];
+
+  const seriesByPlugin: Record<string, CoreIndicatorPoint[]> = {
+    "indicator.ema": bars.map((bar, idx) => ({
+      tsEvent: bar.tsEvent,
+      values: { ema: assertDecimalStr(String(50005 + idx * 8)) },
+    })),
+  };
+
+  const calls = {
+    setPluginConfig: vi.fn(),
+    upsertOverlay: vi.fn(),
+    editOverlayAsHuman: vi.fn(),
+    reviewDraft: vi.fn(),
+    upsertAlertRule: vi.fn(),
+    releaseLatchingStop: vi.fn(),
+    triggerLatchingStop: vi.fn(),
+    getSnapshot: vi.fn(),
+    selectVenueInstrument: vi.fn(),
+  };
+
+  const client: TalariaGatewayClient = {
+    getConnectionInfo: () => ({
+      baseUrl: "http://127.0.0.1:4999",
+      wsUrl: "ws://127.0.0.1:4999/ws/events",
+      humanToken: "h-tok",
+    }),
+    listVenues: async () => venues,
+    discoverVenueInstruments: async (venue, options) => {
+      const q = options?.search?.trim().toLowerCase();
+      return discoverableMarkets.filter((m) => {
+        if (m.venue !== venue) return false;
+        if (options?.contractType && m.contractType !== options.contractType) return false;
+        if (!q) return true;
+        return (
+          m.instrumentId.toLowerCase().includes(q) ||
+          m.symbol.toLowerCase().includes(q) ||
+          m.baseAsset.toLowerCase().includes(q)
+        );
+      });
+    },
+    selectVenueInstrument: async (venue, instrumentId) => {
+      calls.selectVenueInstrument(venue, instrumentId);
+      const found = discoverableMarkets.find(
+        (m) => m.venue === venue && m.instrumentId === instrumentId,
+      )!;
+      if (!instruments.some((i) => i.instrumentId === found.instrumentId)) {
+        instruments = [...instruments, found];
+      }
+      return found;
+    },
+    listInstruments: async () => instruments,
+    queryBars: async (instrumentId, timeframe) => ({
+      instrument: instruments.find((i) => i.instrumentId === instrumentId) ?? instruments[0]!,
+      timeframe,
+      cutoffTs: bars[bars.length - 1]!.tsAvailable,
+      bars,
+      derivatives: [],
+    }),
+    computeChartState: async (instrumentId, timeframe): Promise<ChartStateResponse> => ({
+      instrumentId,
+      timeframe,
+      cutoffTs: bars[bars.length - 1]!.tsAvailable,
+      seriesByPlugin,
+      overlays: overlays.filter((o) => o.active),
+      signals: [],
+      activePlugins: plugins,
+    }),
+    listPlugins: async () => plugins,
+    setPluginConfig: async (pluginId, input) => {
+      calls.setPluginConfig(pluginId, input);
+      const target = plugins.find((p) => p.manifest.id === pluginId);
+      const next = {
+        pluginId,
+        enabled: input.enabled,
+        params: input.params,
+        updatedTs: Date.now(),
+      };
+      if (target) {
+        (target as { config: typeof next }).config = next;
+      }
+      return next;
+    },
+    listOverlays: async (_instrumentId, _timeframe, filter) =>
+      overlays.filter((o) => {
+        if (!filter?.includeInactive && !o.active) return false;
+        if (filter?.outputSources && !filter.outputSources.includes(o.source)) return false;
+        if (filter?.kinds && !filter.kinds.includes(o.kind)) return false;
+        return true;
+      }),
+    upsertOverlay: async (overlay) => {
+      calls.upsertOverlay(overlay);
+      overlays = [...overlays, overlay];
+      return overlay;
+    },
+    editOverlayAsHuman: async (overlayId, patch) => {
+      calls.editOverlayAsHuman(overlayId, patch);
+      const existing = overlays.find((o) => o.overlayId === overlayId)!;
+      const nextOverlay: ChartOverlay = {
+        ...existing,
+        overlayId: `ov-human-${overlayId}`,
+        source: "HUMAN",
+        title: patch.title ?? existing.title,
+        geometry: patch.geometry ?? existing.geometry,
+        lineage: [
+          ...existing.lineage,
+          {
+            parentOverlayId: existing.overlayId,
+            rootOverlayId: existing.lineage[0]?.rootOverlayId ?? existing.overlayId,
+            previousSource: existing.source,
+            editedBy: "human",
+            editedTs: 1_700_000_300_000,
+          },
+        ],
+        updatedTs: 1_700_000_300_000,
+        active: true,
+      };
+      overlays = overlays.map((o) =>
+        o.overlayId === overlayId ? { ...o, active: false } : o,
+      );
+      overlays = [...overlays, nextOverlay];
+      return nextOverlay;
+    },
+    listDrafts: async (_instrumentId, status) =>
+      status ? drafts.filter((d) => d.status === status) : drafts,
+    reviewDraft: async (draftId, decision) => {
+      calls.reviewDraft(draftId, decision);
+      const target = drafts.find((d) => d.draftId === draftId)!;
+      const updated = { ...target, status: decision };
+      drafts = drafts.map((d) => (d.draftId === draftId ? updated : d));
+      if (decision === "APPROVED" && target.kind === "chart_overlay") {
+        const promoted: ChartOverlay = {
+          overlayId: `ov-${target.draftId}`,
+          instrumentId: target.instrumentId,
+          timeframe: "1m",
+          kind: "key_level",
+          source: target.source,
+          title: target.title,
+          geometry: target.payload as ChartOverlay["geometry"],
+          lineage: [
+            {
+              parentOverlayId: target.draftId,
+              rootOverlayId: target.draftId,
+              previousSource: target.source,
+              editedBy: "human",
+              editedTs: 1_700_000_300_000,
+            },
+          ],
+          snapshotId: target.snapshotId,
+          createdTs: 1_700_000_300_000,
+          updatedTs: 1_700_000_300_000,
+          active: true,
+        };
+        overlays = [...overlays, promoted];
+        return { draft: updated, promotedOverlay: promoted };
+      }
+      return { draft: updated };
+    },
+    listAlertRules: async () => alerts,
+    upsertAlertRule: async (rule) => {
+      calls.upsertAlertRule(rule);
+      alerts = [...alerts, rule];
+      return rule;
+    },
+    disableAlertRule: async (alertId) => {
+      alerts = alerts.map((a) => (a.alertId === alertId ? { ...a, enabled: false } : a));
+      return {
+        deleted: true,
+        alert: alerts.find((a) => a.alertId === alertId)!,
+      };
+    },
+    listAlertTriggers: async () => triggers,
+    getSnapshot: async (snapshotId): Promise<EvidenceSnapshot | null> => {
+      calls.getSnapshot(snapshotId);
+      return {
+        snapshotId,
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: bars[bars.length - 1]!.tsAvailable,
+        reason: "ALERT_TRIGGER",
+        sha256: "a".repeat(64),
+        createdTs: 1_700_000_240_000,
+        barCount: 5,
+        derivativeCount: 0,
+      };
+    },
+    listAuditRecords: async () => audits,
+    getSystemState: async () => ({ mode, tsUtc: 1_700_000_240_000 }),
+    triggerLatchingStop: async (reason) => {
+      calls.triggerLatchingStop(reason);
+      mode = "LATCHED_STOP";
+      return { mode };
+    },
+    releaseLatchingStop: async () => {
+      calls.releaseLatchingStop();
+      mode = "ANALYSIS_ONLY";
+      return { mode };
+    },
+    subscribeEvents: () => () => {},
+  };
+
+  return { client, calls };
+}
+
+describe("ChartSurfaceAdapter", () => {
+  it("falls back gracefully in JSDOM, renders core-computed series and overlays without frontend compute, and shows Vela attribution", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const bars = makeSampleBars();
+    const seriesByPlugin: Record<string, CoreIndicatorPoint[]> = {
+      "indicator.ema": bars.map((bar, idx) => ({
+        tsEvent: bar.tsEvent,
+        values: { ema: assertDecimalStr(String(50005 + idx * 8)) },
+      })),
+    };
+    const overlays = makeSampleOverlays(bars);
+
+    const adapter = new ChartSurfaceAdapter(container, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin,
+      overlays,
+      theme: "dark",
+    });
+
+    expect(adapter.getMode()).toBe("fallback");
+    const attrLink = container.querySelector('a[href="https://velacharts.dev"]');
+    expect(attrLink).not.toBeNull();
+    expect(attrLink?.textContent).toContain("Vela");
+
+    const snapshot = adapter.getRenderedSnapshot();
+    expect(snapshot.barCount).toBe(5);
+    expect(snapshot.seriesKeys).toEqual(["indicator.ema:ema"]);
+    expect(snapshot.overlayIds).toEqual(["ov-key-1", "ov-zone-1", "ov-trend-1"]);
+    expect(container.textContent).toContain("Human Support 50000");
+    expect(container.textContent).toContain("Bullish FVG");
+
+    adapter.update({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin,
+      overlays: overlays.slice(0, 1),
+      theme: "light",
+    });
+    expect(container.querySelector('[data-theme="light"]')).not.toBeNull();
+    expect(adapter.getRenderedSnapshot().overlayIds).toEqual(["ov-key-1"]);
+
+    adapter.destroy();
+    container.remove();
+  });
+});
+
+describe("Workbench UI", () => {
+  it("renders all 4 panels, theme toggle, Vela attribution, and overlay lineage edit-as-human", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
+    });
+
+    // Visible Vela attribution
+    const velaLink = document.querySelector('a[href="https://velacharts.dev"]');
+    expect(velaLink).not.toBeNull();
+
+    // Theme toggle switches dark <-> light
+    const themeBtn = screen.getByRole("button", { name: /light mode|dark mode/i });
+    fireEvent.click(themeBtn);
+    await waitFor(() => {
+      expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
+    });
+
+    // Edit non-HUMAN overlay as Human and verify preserved lineage badge
+    const editButtons = screen.getAllByRole("button", { name: /edit as human/i });
+    fireEvent.click(editButtons[0]!);
+    await waitFor(() => {
+      expect(calls.editOverlayAsHuman).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/lineage:/i)).toBeTruthy();
+    });
+
+    // Plugin toggle triggers core update
+    const pluginSwitch = screen.getByRole("checkbox", { name: /toggle indicator\.ema/i });
+    fireEvent.click(pluginSwitch);
+    await waitFor(() => {
+      expect(calls.setPluginConfig).toHaveBeenCalledWith("indicator.ema", {
+        enabled: false,
+        params: { period: 20 },
+      });
+    });
+
+    // Filter out DETERMINISTIC overlays and verify Bullish FVG is hidden
+    const detChip = screen.getByRole("button", { name: "DETERMINISTIC" });
+    fireEvent.click(detChip);
+    await waitFor(() => {
+      expect(screen.queryByText("Bullish FVG")).toBeNull();
+    });
+
+    // Add a HUMAN horizontal key level
+    fireEvent.change(screen.getByLabelText("Key level title"), {
+      target: { value: "Manual Pivot" },
+    });
+    fireEvent.change(screen.getByLabelText("Key level price"), {
+      target: { value: "50222.0" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add human level/i }));
+    await waitFor(() => {
+      expect(calls.upsertOverlay).toHaveBeenCalledTimes(1);
+    });
+
+    // Create a new price alert
+    fireEvent.change(screen.getByLabelText("Alert name"), {
+      target: { value: "Upper Target" },
+    });
+    fireEvent.change(screen.getByLabelText("Alert target"), {
+      target: { value: "50500.0" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /create alert/i }));
+    await waitFor(() => {
+      expect(calls.upsertAlertRule).toHaveBeenCalledTimes(1);
+    });
+
+    // Disable existing active alert and verify empty alerts state
+    const disableButtons = screen.getAllByRole("button", { name: /^disable$/i });
+    for (const btn of disableButtons) {
+      fireEvent.click(btn);
+    }
+    await waitFor(() => {
+      expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
+    });
+  });
+
+  it("handles Proposal Draft Inbox confirm/discard and empty states", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/ExtremelyLongAgentProposalTitleWithoutSpacesToVerifyOverflowWrapAnywhereWorksProperlyInNarrowDockviewCards/),
+      ).toBeTruthy();
+    });
+
+    const approveBtn = screen.getByRole("button", { name: /confirm & promote/i });
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(calls.reviewDraft).toHaveBeenCalledWith("draft-long-1", "APPROVED");
+      expect(screen.getByText(/no pending proposal drafts/i)).toBeTruthy();
+    });
+  });
+
+  it("renders prominent Latching Stop banner with HUMAN-only Unlock System and snapshot inspection", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "LATCHED_STOP",
+      drafts: [],
+      alerts: [],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
+    });
+
+    // Empty states visible for drafts and alerts
+    expect(screen.getByText(/no pending proposal drafts/i)).toBeTruthy();
+    expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
+
+    // Inspect EvidenceSnapshot from trigger
+    const snapBtn = screen.getByRole("button", { name: /snap-1234/i });
+    fireEvent.click(snapBtn);
+    await waitFor(() => {
+      expect(calls.getSnapshot).toHaveBeenCalledWith("snap-1234");
+      expect(within(screen.getByTestId("snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
+      expect(within(screen.getByTestId("draft-snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
+    });
+
+    // Unlock System releases LATCHED_STOP
+    const unlockBtn = screen.getByRole("button", { name: /unlock system/i });
+    fireEvent.click(unlockBtn);
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("switches to responsive mobile tab layout below 768px", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 390 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("tablist")).toBeTruthy();
+    });
+
+    const tablist = screen.getByRole("tablist");
+    expect(within(tablist).getByRole("tab", { name: /chart/i })).toBeTruthy();
+    expect(within(tablist).getByRole("tab", { name: /plugins/i })).toBeTruthy();
+    expect(within(tablist).getByRole("tab", { name: /drafts/i })).toBeTruthy();
+    expect(within(tablist).getByRole("tab", { name: /alerts/i })).toBeTruthy();
+
+    fireEvent.click(within(tablist).getByRole("tab", { name: /drafts/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /confirm & promote/i })).toBeTruthy();
+    });
+  });
+
+  it("defaults to zh-CN aligned with domain glossary and preserves Vela attribution", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.querySelector('[data-workbench-locale="zh-CN"]')).not.toBeNull();
+
+    // Chinese Dockview tab titles
+    expect(screen.getByText("K 线看盘")).toBeTruthy();
+    expect(screen.getByText("插件与图表标记")).toBeTruthy();
+    expect(screen.getAllByText("提议草稿箱").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("盘面预警与审计")).toBeTruthy();
+
+    // Chinese plugin parameter label & OutputSource chips
+    expect(screen.getByText("周期")).toBeTruthy();
+    const pluginsPanel = screen.getByTestId("panel-plugins-overlays");
+    expect(within(pluginsPanel).getByRole("button", { name: "人工" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "确定性插件" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "智能体" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "人机协同" })).toBeTruthy();
+
+    // Chinese ChartSurfaceAdapter attribution + preserved Vela link
+    const attribution = screen.getByTestId("vela-attribution");
+    expect(attribution.textContent).toContain("图表引擎：");
+    const velaLink = attribution.querySelector('a[href="https://velacharts.dev"]');
+    expect(velaLink?.textContent).toContain("Vela");
+
+    // Chinese Drafts, Alerts & Gateway Audit labels
+    expect(screen.getByRole("button", { name: "确认并升格" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "新建预警" })).toBeTruthy();
+    expect(screen.getByText("权限与接口层审计记录")).toBeTruthy();
+    expect(screen.getByText("放行")).toBeTruthy();
+  });
+
+  it("switches live between zh-CN and en across Dockview panels and persists preference", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+
+    const localeToggle = screen.getByTestId("locale-toggle");
+    expect(localeToggle.textContent).toBe("中文 → EN");
+    expect(localeToggle.classList.contains("header-locale-btn")).toBe(true);
+    const headerStatusEl = localeToggle.closest(".header-status");
+    const statusButtons = headerStatusEl?.querySelectorAll("button") ?? [];
+    expect(statusButtons[statusButtons.length - 1]).toBe(localeToggle);
+
+    fireEvent.click(localeToggle);
+
+    await waitFor(() => {
+      expect(document.documentElement.lang).toBe("en");
+      expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
+    });
+
+    expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
+    expect(window.localStorage.getItem("talaria.locale")).toBe("en");
+    expect(screen.getByText("Chart Pane")).toBeTruthy();
+    expect(screen.getByText("Plugins & Overlays")).toBeTruthy();
+    expect(screen.getAllByText("Proposal Draft Inbox").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Alerts & Audit")).toBeTruthy();
+    expect(screen.getByTestId("vela-attribution").textContent).toContain("Chart engine:");
+
+    // Switch back to zh-CN without losing layout/state
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+
+    await waitFor(() => {
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
+    expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
+    expect(screen.getByText("K 线看盘")).toBeTruthy();
+    expect(screen.getByText("插件与图表标记")).toBeTruthy();
+  });
+
+  it("exposes all 15 K-line timeframes in ChartPane and header select and queries core/data cleanly", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+    const computeStateSpy = vi.spyOn(client, "computeChartState");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-timeframe-bar")).toBeTruthy();
+    });
+
+    const chartTfBar = screen.getByTestId("chart-timeframe-bar");
+    for (const tf of TIMEFRAMES) {
+      expect(within(chartTfBar).getByRole("button", { name: tf })).toBeTruthy();
+    }
+
+    const tfSelect = screen.getByTestId("timeframe-select") as HTMLSelectElement;
+    expect(tfSelect.value).toBe("1m");
+    expect(tfSelect.options.length).toBe(TIMEFRAMES.length);
+
+    fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
+    await waitFor(() => {
+      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "4h", expect.any(Number), 200);
+      expect(computeStateSpy).toHaveBeenCalledWith(
+        "BTC-USDT-PERP",
+        "4h",
+        expect.any(Number),
+        200,
+      );
+      expect(tfSelect.value).toBe("4h");
+    });
+
+    fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
+    await waitFor(() => {
+      expect(queryBarsSpy).toHaveBeenCalledWith("BTC-USDT-PERP", "1M", expect.any(Number), 200);
+      expect(computeStateSpy).toHaveBeenCalledWith(
+        "BTC-USDT-PERP",
+        "1M",
+        expect.any(Number),
+        200,
+      );
+      expect(tfSelect.value).toBe("1M");
+    });
+  });
+
+  it("opens Exchange & Instrument Picker, separates perp/spot on instruments rather than venues, and selects SOL-USDT-SPOT", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
+
+    await waitFor(() => {
+      const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
+      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("永续");
+      expect(triggerText).not.toContain("币安");
+    });
+
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
+      expect(screen.getByTestId("venue-option-binance").textContent).toContain("Binance");
+      expect(screen.getByTestId("market-row-SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+    });
+
+    // Check reserved exchange shows notice and switch back button
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "切换至 Binance" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+    });
+
+    // Filter by Spot vs Perpetual inside Binance
+    fireEvent.click(screen.getByTestId("contract-filter-spot"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("market-row-SOL-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("market-row-SOL-USDT-SPOT")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("market-row-SOL-USDT-SPOT"));
+    await waitFor(() => {
+      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "SOL-USDT-SPOT");
+      expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
+      expect(queryBarsSpy).toHaveBeenCalledWith("SOL-USDT-SPOT", "1m", expect.any(Number), 200);
+      const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
+      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("现货");
+      expect(triggerText).toContain("SOL/USDT");
+    });
+  });
+});

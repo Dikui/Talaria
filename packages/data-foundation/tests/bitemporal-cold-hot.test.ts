@@ -1,0 +1,316 @@
+/**
+ * Spec tests for bitemporal append-only revisions, cold-store Parquet flush,
+ * and DuckDB ASOF JOIN point-in-time queries without look-ahead bias.
+ * Provenance: Ticket 02, GLOSSARY.md, docs/architecture.md §4.1 & §5.2, ADR-0003.
+ * Scale: medium | Kind: spec
+ */
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DuckDBInstance } from "@duckdb/node-api";
+import { afterEach, describe, expect, it } from "vitest";
+import { assertDecimalStr, type BarRecord, type DerivativeRecord } from "@talaria/types";
+import { FixtureMarketFeed, TalariaDataFoundation } from "../src/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDataDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-df-pit-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeBar(overrides: Partial<BarRecord> & { tsEvent: number; tsAvailable: number }): BarRecord {
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "15m",
+    open: assertDecimalStr("50000"),
+    high: assertDecimalStr("50100.5"),
+    low: assertDecimalStr("49950.1"),
+    close: assertDecimalStr("50080.2"),
+    volume: assertDecimalStr("12.345"),
+    isClosed: true,
+    ...overrides,
+  };
+}
+
+function makeDeriv(
+  overrides: Omit<Partial<DerivativeRecord>, "value"> & {
+    kind: DerivativeRecord["kind"];
+    tsEvent: number;
+    tsAvailable: number;
+    value: string;
+  },
+): DerivativeRecord {
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    ...overrides,
+    value: assertDecimalStr(overrides.value),
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", () => {
+  it("appends revisions without overwriting, flushes DECIMAL(18, s) Parquet partitions, and prunes hot store atomically", async () => {
+    const dataDir = makeTempDataDir();
+    // 2023-11-14T22:13:20Z -> 2023-11
+    const ts1 = 1_700_000_000_000;
+    const ts2 = 1_700_000_900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => 1_700_002_000_000,
+    });
+
+    await foundation.ingestBar(makeBar({ tsEvent: ts1, tsAvailable: ts1 + 900_000, close: assertDecimalStr("50010.1") }));
+    // Revision for ts1 with larger tsAvailable
+    await foundation.ingestBar(
+      makeBar({ tsEvent: ts1, tsAvailable: ts1 + 950_000, close: assertDecimalStr("50012.3"), revision: 2 }),
+    );
+    await foundation.ingestBar(makeBar({ tsEvent: ts2, tsAvailable: ts2 + 900_000, close: assertDecimalStr("50090.4") }));
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: ts1, tsAvailable: ts1 + 5_000, value: "0.0001" }),
+    );
+
+    expect(foundation.getHotStats()).toEqual({
+      hotBarCount: 3,
+      hotDerivativeCount: 1,
+      totalHotCount: 4,
+    });
+
+    const flush = await foundation.flushColdStore();
+    expect(flush.flushedBars).toBe(3);
+    expect(flush.flushedDerivatives).toBe(1);
+    expect(flush.partitions).toHaveLength(2);
+
+    // Hot store pruned atomically
+    expect(foundation.getHotStats()).toEqual({
+      hotBarCount: 0,
+      hotDerivativeCount: 0,
+      totalHotCount: 0,
+    });
+
+    const barPart = flush.partitions.find((p) => p.dataKind === "bars")!;
+    const derivPart = flush.partitions.find((p) => p.dataKind === "derivatives")!;
+    expect(barPart.filePath).toMatch(
+      /^cold\/binance\/BTC-USDT-PERP\/bars\/15m\/2023-11\/part-.*\.parquet$/,
+    );
+    expect(derivPart.filePath).toMatch(
+      /^cold\/binance\/BTC-USDT-PERP\/derivatives\/funding_rate\/2023-11\/part-.*\.parquet$/,
+    );
+
+    const absBarParquet = path.join(dataDir, barPart.filePath);
+    expect(existsSync(absBarParquet)).toBe(true);
+    const actualSha = createHash("sha256").update(readFileSync(absBarParquet)).digest("hex");
+    expect(barPart.sha256).toBe(actualSha);
+    expect(barPart.rowCount).toBe(3);
+
+    // Verify manifest sqlite persisted all metadata
+    const manifestDb = new DatabaseSync(path.join(dataDir, "data_manifest.sqlite"), {
+      readOnly: true,
+    });
+    const manifestRows = manifestDb
+      .prepare("SELECT partition_id, row_count, sha256 FROM cold_partitions WHERE active = 1")
+      .all() as { partition_id: string; row_count: number; sha256: string }[];
+    manifestDb.close();
+    expect(manifestRows).toHaveLength(2);
+
+    // Verify Parquet column types are DECIMAL(18, s)
+    const ddb = await DuckDBInstance.create(":memory:");
+    const conn = await ddb.connect();
+    const desc = await conn.run(`DESCRIBE SELECT * FROM read_parquet('${absBarParquet}')`);
+    const cols = await desc.getRowObjectsJS();
+    conn.closeSync();
+    ddb.closeSync();
+
+    const colTypes = Object.fromEntries(cols.map((c) => [c.column_name, c.column_type]));
+    expect(colTypes.open).toBe("DECIMAL(18,1)");
+    expect(colTypes.close).toBe("DECIMAL(18,1)");
+    expect(colTypes.volume).toBe("DECIMAL(18,3)");
+
+    await foundation.close();
+  });
+
+  it("auto-flushes when batch threshold is reached during backfill", async () => {
+    const dataDir = makeTempDataDir();
+    const baseTs = 1_700_000_000_000;
+    const bars: BarRecord[] = [
+      makeBar({ tsEvent: baseTs, tsAvailable: baseTs + 900_000 }),
+      makeBar({ tsEvent: baseTs + 900_000, tsAvailable: baseTs + 1_800_000 }),
+      makeBar({ tsEvent: baseTs + 1_800_000, tsAvailable: baseTs + 2_700_000 }),
+    ];
+    const feed = new FixtureMarketFeed({ bars });
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      flushThreshold: 3,
+      now: () => baseTs + 3_000_000,
+    });
+
+    const result = await foundation.backfill({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+    });
+    expect(result.barsIngested).toBe(3);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getManifestPartitions()).toHaveLength(1);
+
+    await foundation.close();
+  });
+
+  it("combines cold Parquet + hot SQLite with ASOF JOIN and remains byte-for-byte invariant under future bars, late revisions, and flushes", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const t1 = 1_700_000_900_000;
+    const t2 = 1_700_001_800_000;
+    const t3 = 1_700_002_700_000;
+    const cutoff = t2 + 900_000; // 1_700_002_700_000
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => cutoff + 5_000_000,
+    });
+
+    // Cold bars (t0, t1) + pre-window funding_rate before t1
+    await foundation.ingestBar(makeBar({ tsEvent: t0, tsAvailable: t0 + 900_000, close: assertDecimalStr("50000.1") }));
+    await foundation.ingestBar(makeBar({ tsEvent: t1, tsAvailable: t1 + 900_000, close: assertDecimalStr("50100.2") }));
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: t0 - 300_000, tsAvailable: t0 - 295_000, value: "0.0001" }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "mark_price", tsEvent: t1, tsAvailable: t1 + 1_000, value: "50101.25" }),
+    );
+    await foundation.flushColdStore();
+
+    // Hot bar (t2) + hot derivative revision before cutoff
+    await foundation.ingestBar(makeBar({ tsEvent: t2, tsAvailable: cutoff, close: assertDecimalStr("50200.3") }));
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "open_interest", tsEvent: t2, tsAvailable: cutoff - 1_000, value: "90000.5" }),
+    );
+
+    // Query with limitBars = 2 (covers t1, t2; pre-window funding_rate at t0 - 300_000 should still align via ASOF JOIN)
+    const baseline = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 2,
+      includeDerivatives: true,
+    });
+
+    expect(baseline.bars.map((b) => [b.tsEvent, b.close])).toEqual([
+      [t1, "50100.2"],
+      [t2, "50200.3"],
+    ]);
+    expect(baseline.derivatives.map((d) => [d.kind, d.tsEvent, d.value])).toEqual([
+      ["funding_rate", t0 - 300_000, "0.0001"],
+      ["mark_price", t1, "50101.25"],
+      ["open_interest", t2, "90000.5"],
+    ]);
+
+    // Append future bar (tsAvailable > cutoff), late revision for t1 (tsAvailable > cutoff),
+    // and future derivative with tsEvent <= t2 but tsAvailable > cutoff (look-ahead trap!)
+    await foundation.ingestBar(makeBar({ tsEvent: t3, tsAvailable: cutoff + 900_000, close: assertDecimalStr("50999.9") }));
+    await foundation.ingestBar(
+      makeBar({ tsEvent: t1, tsAvailable: cutoff + 1, close: assertDecimalStr("50199.9"), revision: 2 }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({
+        kind: "mark_price",
+        tsEvent: t2,
+        tsAvailable: cutoff + 1,
+        value: "50299.99",
+        revision: 2,
+      }),
+    );
+
+    const afterFutureHot = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 2,
+      includeDerivatives: true,
+    });
+    expect(JSON.stringify(afterFutureHot)).toBe(JSON.stringify(baseline));
+
+    // Now flush everything to cold Parquet and re-query same cutoffTs
+    await foundation.flushColdStore();
+    const afterFlush = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 2,
+      includeDerivatives: true,
+    });
+    expect(JSON.stringify(afterFlush)).toBe(JSON.stringify(baseline));
+
+    // At later cutoffTs, the revision for t1 and future bar t3 become visible
+    const laterView = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff + 1_000_000,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(laterView.bars.map((b) => [b.tsEvent, b.close])).toEqual([
+      [t0, "50000.1"],
+      [t1, "50199.9"],
+      [t2, "50200.3"],
+      [t3, "50999.9"],
+    ]);
+    expect(laterView.derivatives).toEqual([]);
+
+    await foundation.close();
+  });
+
+  it("keeps pre-flush hot and post-flush cold queryPit output identical even for sub-scale derivative inputs", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar(makeBar({ tsEvent: t0, tsAvailable: cutoff }));
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "open_interest", tsEvent: t0, tsAvailable: t0 + 1_000, value: "100.123456" }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: t0, tsAvailable: t0 + 1_000, value: "0.000123456" }),
+    );
+
+    const beforeFlush = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    await foundation.flushColdStore();
+    const afterFlush = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+
+    expect(JSON.stringify(afterFlush)).toBe(JSON.stringify(beforeFlush));
+
+    await foundation.close();
+  });
+});

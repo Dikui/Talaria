@@ -1,0 +1,1263 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  AlertRuleSchema,
+  ChartOverlayGeometrySchema,
+  ChartOverlaySchema,
+  PitQueryOptionsSchema,
+  PluginConfigSchema,
+  ProposalDraftKindSchema,
+  SnapshotReasonSchema,
+  TimeframeSchema,
+  assertDecimalStr,
+  cmpDec,
+  maxDec,
+  minDec,
+  mulDec,
+  roundToTick,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type AuditDecision,
+  type AuditRecord,
+  type ChartOverlay,
+  type ChartOverlayGeometry,
+  type ContractType,
+  type CoreEventStream,
+  type DataFoundationPort,
+  type DecimalStr,
+  type EvidenceSnapshot,
+  type GatewayAction,
+  type Instrument,
+  type OutputSource,
+  type PitQueryOptions,
+  type PluginConfig,
+  type PointInTimeView,
+  type Principal,
+  type ProposalDraft,
+  type ProposalDraftKind,
+  type SnapshotReason,
+  type SystemTradingMode,
+  type Timeframe,
+  type VenueDescriptor,
+} from "@talaria/types";
+import type {
+  ChartStateOptions,
+  ChartStateProjection,
+  DeterministicCore,
+  HumanOverlayEditPatch,
+  OverlayListFilter,
+} from "@talaria/core";
+import { authorizeAction } from "./authz.js";
+import {
+  GatewayStore,
+  type AuditListFilter,
+  type DraftListFilter,
+} from "./gateway-store.js";
+
+export interface GatewayHistoricalScanRequest {
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly startTs: number;
+  readonly endTs: number;
+  readonly pluginIds?: readonly string[];
+  readonly horizonBars?: number;
+}
+
+export interface HistoricalScanHandler {
+  runHistoricalScan(request: GatewayHistoricalScanRequest): Promise<unknown>;
+}
+
+export type HistoricalScanInput =
+  | HistoricalScanHandler
+  | ((request: GatewayHistoricalScanRequest) => Promise<unknown>);
+
+export interface GatewayCallerContext {
+  readonly principal: Principal;
+  readonly actorId: string;
+}
+
+export interface SubmitDraftInput {
+  readonly instrumentId: string;
+  readonly snapshotId: string;
+  readonly kind: ProposalDraftKind;
+  readonly title: string;
+  readonly rationale: string;
+  readonly evidenceRefs: readonly string[];
+  readonly payload: unknown;
+  readonly source?: OutputSource;
+}
+
+export interface ReviewDraftInput {
+  readonly decision: "APPROVED" | "REJECTED";
+  readonly reviewNote?: string;
+}
+
+export interface ReviewDraftResult {
+  readonly draft: ProposalDraft;
+  readonly promotedOverlay?: ChartOverlay;
+}
+
+export interface PluginDescriptor {
+  readonly manifest: {
+    readonly id: string;
+    readonly version: string;
+    readonly kind: string;
+    readonly displayName: string;
+    readonly paramsSchema: Record<string, unknown>;
+  };
+  readonly config: PluginConfig | null;
+}
+
+export interface PermissionGatewayOptions {
+  readonly dataFoundation: DataFoundationPort;
+  readonly core: DeterministicCore;
+  readonly dbPath?: string;
+  readonly researchScanner?: HistoricalScanInput;
+  readonly maxPendingDraftsPerInstrument?: number;
+  readonly now?: () => number;
+}
+
+const DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT = 12;
+
+const MarketBriefPayloadSchema = z.object({
+  summary: z.string().trim().min(1),
+  keyFindings: z.array(z.string().trim().min(1)),
+});
+
+const HistoricalScanRequestSchema = z.object({
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  startTs: z.number().int().nonnegative(),
+  endTs: z.number().int().nonnegative(),
+  pluginIds: z.array(z.string().min(1)).optional(),
+  horizonBars: z.number().int().positive().optional(),
+});
+
+const HumanOverlayPatchSchema = z.object({
+  title: z.string().trim().min(1).optional(),
+  geometry: ChartOverlayGeometrySchema.optional(),
+  newOverlayId: z.string().min(1).optional(),
+  editedTs: z.number().int().nonnegative().optional(),
+});
+
+export class GatewayError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(code: string, statusCode: number, message: string) {
+    super(message);
+    this.name = "GatewayError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+function normalizeScanner(
+  input: HistoricalScanInput | undefined,
+): HistoricalScanHandler | undefined {
+  if (!input) return undefined;
+  if (typeof input === "function") {
+    return { runHistoricalScan: input };
+  }
+  return input;
+}
+
+function extractGeometryPrices(geometry: ChartOverlayGeometry): readonly DecimalStr[] {
+  switch (geometry.kind) {
+    case "key_level":
+      return [geometry.price];
+    case "zone":
+    case "confluence_band":
+      if (cmpDec(geometry.lowerPrice, geometry.upperPrice) > 0) {
+        throw new GatewayError(
+          "INVALID_GEOMETRY",
+          400,
+          `lowerPrice (${geometry.lowerPrice}) cannot exceed upperPrice (${geometry.upperPrice})`,
+        );
+      }
+      return [geometry.lowerPrice, geometry.upperPrice];
+    case "trendline":
+      return [geometry.start.price, geometry.end.price];
+    case "channel":
+      return [
+        geometry.upperStart.price,
+        geometry.upperEnd.price,
+        geometry.lowerStart.price,
+        geometry.lowerEnd.price,
+      ];
+    case "annotation":
+      return [geometry.anchor.price];
+  }
+}
+
+/**
+ * Sole online access gate for Talaria v2 (`@talaria/gateway`).
+ * Evaluates 4-tuple authorization, enforces ProposalDraft hard gates,
+ * and synchronously records every ALLOW and DENY decision to `audit_records`.
+ */
+export class PermissionGateway {
+  readonly dataFoundation: DataFoundationPort;
+  readonly core: DeterministicCore;
+  readonly store: GatewayStore;
+  private researchScanner: HistoricalScanHandler | undefined;
+  private readonly maxPendingDraftsPerInstrument: number;
+  private readonly now: () => number;
+
+  constructor(options: PermissionGatewayOptions) {
+    this.dataFoundation = options.dataFoundation;
+    this.core = options.core;
+    this.now = options.now ?? (() => Date.now());
+    this.store = new GatewayStore({ dbPath: options.dbPath, now: this.now });
+    this.researchScanner = normalizeScanner(options.researchScanner);
+    this.maxPendingDraftsPerInstrument =
+      options.maxPendingDraftsPerInstrument ?? DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT;
+  }
+
+  get eventStream(): CoreEventStream {
+    return this.core.eventStream;
+  }
+
+  setResearchScanner(scanner: HistoricalScanInput | undefined): void {
+    this.researchScanner = normalizeScanner(scanner);
+  }
+
+  close(): void {
+    this.store.close();
+  }
+
+  private recordAudit(
+    ctx: GatewayCallerContext,
+    action: GatewayAction | string,
+    resource: string,
+    decision: AuditDecision,
+    reason: string,
+    snapshotId: string | null = null,
+  ): AuditRecord {
+    return this.store.appendAuditRecord({
+      requestId: `req-${randomUUID()}`,
+      tsUtc: this.now(),
+      principal: ctx.principal,
+      actorId: ctx.actorId || "anonymous",
+      action,
+      resource,
+      snapshotId,
+      decision,
+      reason,
+    });
+  }
+
+  recordExternalDenial(
+    principal: Principal,
+    actorId: string,
+    action: GatewayAction | string,
+    resource: string,
+    reason: string,
+    snapshotId: string | null = null,
+  ): AuditRecord {
+    return this.recordAudit(
+      { principal, actorId },
+      action,
+      resource,
+      "DENY",
+      reason,
+      snapshotId,
+    );
+  }
+
+  authorizeSocketConnection(ctx: GatewayCallerContext, resource: string): void {
+    this.authorizeOrThrow(ctx, "core.read", resource);
+  }
+
+  private authorizeOrThrow(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    snapshotId: string | null = null,
+    skipAuditOnAllow = false,
+  ): void {
+    const mode: SystemTradingMode = this.core.executionSeam.mode;
+    const verdict = authorizeAction(ctx.principal, action, resource, mode);
+    if (verdict.decision === "DENY") {
+      this.recordAudit(ctx, action, resource, "DENY", verdict.reason, snapshotId);
+      throw new GatewayError("FORBIDDEN", 403, verdict.reason);
+    }
+    if (!skipAuditOnAllow) {
+      this.recordAudit(ctx, action, resource, "ALLOW", verdict.reason, snapshotId);
+    }
+  }
+
+  private denyGate(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    code: string,
+    statusCode: number,
+    message: string,
+    snapshotId: string | null = null,
+  ): never {
+    this.recordAudit(ctx, action, resource, "DENY", message, snapshotId);
+    throw new GatewayError(code, statusCode, message);
+  }
+
+  async listVenues(ctx: GatewayCallerContext): Promise<readonly VenueDescriptor[]> {
+    this.authorizeOrThrow(ctx, "core.read", "venues:list");
+    if (this.dataFoundation.listVenues) {
+      return this.dataFoundation.listVenues();
+    }
+    return [
+      {
+        venue: "binance",
+        displayName: "Binance",
+        shortName: "Binance",
+        category: "crypto",
+        supportedContractTypes: ["perpetual", "spot"],
+        status: "ACTIVE",
+      },
+    ];
+  }
+
+  async discoverVenueInstruments(
+    ctx: GatewayCallerContext,
+    venue: string,
+    options: {
+      readonly refreshFromExchange?: boolean;
+      readonly search?: string;
+      readonly contractType?: ContractType;
+    } = {},
+  ): Promise<readonly Instrument[]> {
+    const resource = `venues:markets:${venue}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    try {
+      let result = this.dataFoundation.discoverVenueInstruments
+        ? await this.dataFoundation.discoverVenueInstruments(venue, options)
+        : this.dataFoundation.instruments.list({ venue });
+      if (!this.dataFoundation.discoverVenueInstruments && options.contractType !== undefined) {
+        result = result.filter((inst) => inst.contractType === options.contractType);
+      }
+      this.recordAudit(
+        ctx,
+        "core.read",
+        resource,
+        "ALLOW",
+        `Discovered ${result.length} instrument(s) for ${venue}`,
+      );
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "core.read", resource, "NOT_FOUND", 404, msg);
+    }
+  }
+
+  async selectVenueInstrument(
+    ctx: GatewayCallerContext,
+    input: { readonly venue: string; readonly instrumentId: string },
+  ): Promise<Instrument> {
+    const venue = typeof input.venue === "string" ? input.venue.trim() : "";
+    const instrumentId = typeof input.instrumentId === "string" ? input.instrumentId.trim() : "";
+    const resource = `catalog:select:${venue || "unknown"}:${instrumentId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (!venue || !instrumentId) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "venue and instrumentId are required",
+      );
+    }
+
+    const existing = this.dataFoundation.instruments.get(instrumentId);
+    let target: Instrument | undefined =
+      existing && existing.venue === venue ? existing : undefined;
+
+    if (!target && this.dataFoundation.discoverVenueInstruments) {
+      try {
+        const discovered = await this.dataFoundation.discoverVenueInstruments(venue);
+        target = discovered.find((inst) => inst.instrumentId === instrumentId);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, msg);
+      }
+    }
+
+    if (!target || target.venue !== venue) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Instrument '${instrumentId}' not found on venue '${venue}'`,
+      );
+    }
+
+    const registered = this.dataFoundation.registerInstrument
+      ? this.dataFoundation.registerInstrument(target)
+      : target;
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Selected instrument ${registered.instrumentId} from ${venue}`,
+    );
+    return registered;
+  }
+
+  async listInstruments(
+    ctx: GatewayCallerContext,
+    filter?: { readonly venue?: string; readonly activeOnly?: boolean },
+  ): Promise<readonly Instrument[]> {
+    this.authorizeOrThrow(ctx, "core.read", "instruments:list");
+    return this.dataFoundation.instruments.list(filter);
+  }
+
+  async queryBars(
+    ctx: GatewayCallerContext,
+    options: PitQueryOptions,
+  ): Promise<PointInTimeView> {
+    const rawOpts = (options && typeof options === "object" ? options : {}) as Partial<PitQueryOptions>;
+    const resource = `bars:${String(rawOpts.instrumentId ?? "unknown")}:${String(rawOpts.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
+    const parsed = PitQueryOptionsSchema.safeParse(options);
+    if (!parsed.success) {
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      const view = await this.dataFoundation.queryPit(parsed.data);
+      this.recordAudit(
+        ctx,
+        "snapshot.read",
+        resource,
+        "ALLOW",
+        `Queried ${view.bars.length} PIT bars`,
+      );
+      return view;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "snapshot.read", resource, "NOT_FOUND", 404, msg);
+    }
+  }
+
+  async freezeSnapshot(
+    ctx: GatewayCallerContext,
+    options: PitQueryOptions,
+    reason: SnapshotReason = "MANUAL_VIEW",
+  ): Promise<EvidenceSnapshot> {
+    const rawOpts = (options && typeof options === "object" ? options : {}) as Partial<PitQueryOptions>;
+    const resource = `snapshot:freeze:${String(rawOpts.instrumentId ?? "unknown")}:${String(rawOpts.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
+    const parsedOptions = PitQueryOptionsSchema.safeParse(options);
+    const parsedReason = SnapshotReasonSchema.safeParse(reason);
+    if (!parsedOptions.success) {
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedOptions.error.message);
+    }
+    if (!parsedReason.success) {
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedReason.error.message);
+    }
+    try {
+      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+        parsedOptions.data,
+        parsedReason.data,
+      );
+      this.recordAudit(
+        ctx,
+        "snapshot.read",
+        `snapshot:${snapshot.snapshotId}`,
+        "ALLOW",
+        `Frozen evidence snapshot ${snapshot.snapshotId}`,
+        snapshot.snapshotId,
+      );
+      return snapshot;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, msg);
+    }
+  }
+
+  async getSnapshot(
+    ctx: GatewayCallerContext,
+    snapshotId: string,
+  ): Promise<EvidenceSnapshot | null> {
+    const resource = `snapshot:${snapshotId}`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, snapshotId);
+    return this.dataFoundation.getEvidenceSnapshot(snapshotId);
+  }
+
+  private async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
+    const configs = await this.core.listPluginConfigs();
+    const configById = new Map(configs.map((c) => [c.pluginId, c]));
+    return this.core.registry.list().map((plugin) => ({
+      manifest: plugin.manifest,
+      config: configById.get(plugin.manifest.id) ?? null,
+    }));
+  }
+
+  async computeChartState(
+    ctx: GatewayCallerContext,
+    params: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly cutoffTs: number;
+      readonly options?: ChartStateOptions;
+    },
+  ): Promise<
+    ChartStateProjection & {
+      readonly activePlugins: readonly PluginDescriptor[];
+    }
+  > {
+    const resource = `chart_state:${params.instrumentId}:${params.timeframe}`;
+    if (params.options?.persistOverlays === true) {
+      this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    }
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+
+    if (!this.dataFoundation.instruments.get(params.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${params.instrumentId}`,
+      );
+    }
+    try {
+      const projection = await this.core.computeChartState(
+        params.instrumentId,
+        params.timeframe,
+        params.cutoffTs,
+        params.options,
+      );
+      const activePlugins = await this.buildPluginDescriptors();
+      this.recordAudit(
+        ctx,
+        params.options?.persistOverlays === true ? "overlay.write" : "core.read",
+        resource,
+        "ALLOW",
+        `Computed chart state for ${params.instrumentId} (${params.timeframe})`,
+      );
+      return {
+        ...projection,
+        activePlugins,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, msg);
+    }
+  }
+
+  async listPlugins(ctx: GatewayCallerContext): Promise<readonly PluginDescriptor[]> {
+    this.authorizeOrThrow(ctx, "core.read", "plugins:list");
+    return this.buildPluginDescriptors();
+  }
+
+  async setPluginConfig(ctx: GatewayCallerContext, config: PluginConfig): Promise<PluginConfig> {
+    const raw = (config && typeof config === "object" ? config : {}) as Partial<PluginConfig>;
+    const resource = `plugin:${String(raw.pluginId ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const parsed = PluginConfigSchema.safeParse({
+      ...raw,
+      updatedTs: typeof raw.updatedTs === "number" && raw.updatedTs > 0 ? raw.updatedTs : this.now(),
+    });
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      await this.core.setPluginConfig(parsed.data);
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        resource,
+        "ALLOW",
+        `Updated plugin config ${parsed.data.pluginId}`,
+      );
+      return parsed.data;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg);
+    }
+  }
+
+  async listOverlays(
+    ctx: GatewayCallerContext,
+    instrumentId: string,
+    timeframe?: Timeframe,
+    filter?: OverlayListFilter,
+  ): Promise<readonly ChartOverlay[]> {
+    this.authorizeOrThrow(ctx, "core.read", `overlays:${instrumentId}`);
+    return this.core.listOverlays(instrumentId, timeframe, filter);
+  }
+
+  async getActiveOverlaysAndAlerts(
+    ctx: GatewayCallerContext,
+    instrumentId: string,
+    timeframe?: Timeframe,
+  ): Promise<{
+    readonly overlays: readonly ChartOverlay[];
+    readonly alerts: readonly AlertRule[];
+  }> {
+    this.authorizeOrThrow(ctx, "core.read", `overlays_and_alerts:${instrumentId}`);
+    const overlays = await this.core.listOverlays(instrumentId, timeframe);
+    const alerts = (await this.core.listAlertRules(instrumentId)).filter(
+      (rule) => rule.enabled && (timeframe === undefined || rule.timeframe === timeframe),
+    );
+    return { overlays, alerts };
+  }
+
+  async upsertOverlay(ctx: GatewayCallerContext, overlay: ChartOverlay): Promise<ChartOverlay> {
+    const raw = (overlay && typeof overlay === "object" ? overlay : {}) as Partial<ChartOverlay>;
+    const resource = `overlay:${String(raw.overlayId ?? "unknown")}`;
+    this.authorizeOrThrow(
+      ctx,
+      "overlay.write",
+      resource,
+      typeof raw.snapshotId === "string" ? raw.snapshotId : null,
+      true,
+    );
+    const parsed = ChartOverlaySchema.safeParse(overlay);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      `overlay:${saved.overlayId}`,
+      "ALLOW",
+      `Upserted official overlay ${saved.overlayId}`,
+      saved.snapshotId ?? null,
+    );
+    return saved;
+  }
+
+  async editOverlayAsHuman(
+    ctx: GatewayCallerContext,
+    overlayId: string,
+    patch: Omit<HumanOverlayEditPatch, "editedBy" | "editedTs"> & {
+      readonly editedTs?: number;
+    },
+  ): Promise<ChartOverlay> {
+    const resource = `overlay:${overlayId}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const parsedPatch = HumanOverlayPatchSchema.safeParse(patch);
+    if (!parsedPatch.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsedPatch.error.message);
+    }
+    try {
+      const saved = await this.core.editOverlayAsHuman(overlayId, {
+        ...parsedPatch.data,
+        editedBy: ctx.actorId,
+        editedTs: parsedPatch.data.editedTs ?? this.now(),
+      });
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        `overlay:${saved.overlayId}`,
+        "ALLOW",
+        `Human edited overlay ${overlayId} -> ${saved.overlayId}`,
+        saved.snapshotId ?? null,
+      );
+      return saved;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isNotFound = /Overlay not found/i.test(msg);
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        isNotFound ? "NOT_FOUND" : "BAD_REQUEST",
+        isNotFound ? 404 : 400,
+        msg,
+      );
+    }
+  }
+
+  async listAlertRules(
+    ctx: GatewayCallerContext,
+    instrumentId?: string,
+  ): Promise<readonly AlertRule[]> {
+    this.authorizeOrThrow(ctx, "core.read", `alerts:${instrumentId ?? "*"}`);
+    return this.core.listAlertRules(instrumentId);
+  }
+
+  async upsertAlertRule(ctx: GatewayCallerContext, rule: AlertRule): Promise<AlertRule> {
+    const raw = (rule && typeof rule === "object" ? rule : {}) as Partial<AlertRule>;
+    const resource = `alert:${String(raw.alertId ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const parsed = AlertRuleSchema.safeParse(rule);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    const saved = await this.core.upsertAlertRule(parsed.data);
+    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Upserted alert rule ${saved.alertId}`);
+    return saved;
+  }
+
+  async disableAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    const resource = `alert:${alertId}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const rules = await this.core.listAlertRules();
+    const existing = rules.find((r) => r.alertId === alertId);
+    if (!existing) {
+      this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Alert rule not found: ${alertId}`);
+    }
+    const updated = await this.core.upsertAlertRule({
+      ...existing,
+      enabled: false,
+      updatedTs: this.now(),
+    });
+    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Disabled alert rule ${alertId}`);
+    return updated;
+  }
+
+  async listAlertTriggers(
+    ctx: GatewayCallerContext,
+    limit = 100,
+  ): Promise<readonly AlertTriggerEvent[]> {
+    this.authorizeOrThrow(ctx, "core.read", "alert_triggers:list");
+    return this.core.listAlertTriggers(limit);
+  }
+
+  async listDrafts(
+    ctx: GatewayCallerContext,
+    filter?: DraftListFilter,
+  ): Promise<readonly ProposalDraft[]> {
+    this.authorizeOrThrow(ctx, "core.read", `drafts:${filter?.instrumentId ?? "*"}`);
+    return this.store.listDrafts(filter);
+  }
+
+  private async validateOverlayGeometryPrices(
+    instrument: Instrument,
+    snapshot: EvidenceSnapshot,
+    geometry: ChartOverlayGeometry,
+  ): Promise<void> {
+    const prices = extractGeometryPrices(geometry);
+    const zero = assertDecimalStr("0");
+
+    for (const rawPrice of prices) {
+      const price = assertDecimalStr(rawPrice);
+      if (cmpDec(price, zero) <= 0) {
+        throw new GatewayError(
+          "INVALID_PRICE",
+          400,
+          `Overlay price must be positive, got: ${price}`,
+        );
+      }
+
+      const aligned = roundToTick(price, instrument.priceTick, "nearest");
+      if (cmpDec(price, aligned) !== 0) {
+        throw new GatewayError(
+          "TICK_ALIGNMENT_VIOLATION",
+          400,
+          `Overlay price ${price} is not aligned to ${instrument.instrumentId} priceTick ${instrument.priceTick}`,
+        );
+      }
+    }
+
+    const view =
+      snapshot.view ??
+      (await this.dataFoundation.queryPit({
+        instrumentId: instrument.instrumentId,
+        timeframe: snapshot.timeframe,
+        cutoffTs: snapshot.cutoffTs,
+        limitBars: 500,
+        includeDerivatives: false,
+      }));
+
+    if (view.bars.length === 0) {
+      throw new GatewayError(
+        "EMPTY_SNAPSHOT_PRICE_CONTEXT",
+        400,
+        `Cannot validate overlay price bounds against empty snapshot ${snapshot.snapshotId} with 0 bars`,
+      );
+    }
+
+    const minLow = minDec(view.bars[0]!.low, ...view.bars.slice(1).map((b) => b.low));
+    const maxHigh = maxDec(view.bars[0]!.high, ...view.bars.slice(1).map((b) => b.high));
+    const lowerBound = mulDec(minLow, assertDecimalStr("0.1"));
+    const upperBound = mulDec(maxHigh, assertDecimalStr("10"));
+
+    for (const price of prices) {
+      if (cmpDec(price, lowerBound) < 0 || cmpDec(price, upperBound) > 0) {
+        throw new GatewayError(
+          "PRICE_OUT_OF_BOUNDS",
+          400,
+          `Overlay price ${price} is outside plausible bounds [${lowerBound}, ${upperBound}] for snapshot ${snapshot.snapshotId}`,
+        );
+      }
+    }
+  }
+
+  async submitDraft(
+    ctx: GatewayCallerContext,
+    input: SubmitDraftInput,
+  ): Promise<ProposalDraft> {
+    const raw = (input && typeof input === "object" ? input : {}) as Partial<SubmitDraftInput>;
+    const resource = `draft:submit:${String(raw.instrumentId ?? "unknown")}:${String(raw.kind ?? "unknown")}`;
+    const snapId = typeof raw.snapshotId === "string" && raw.snapshotId ? raw.snapshotId : null;
+    this.authorizeOrThrow(ctx, "draft.submit", resource, snapId, true);
+
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      this.denyGate(ctx, "draft.submit", resource, "BAD_REQUEST", 400, "Draft payload must be an object", snapId);
+    }
+
+    const parsedKind = ProposalDraftKindSchema.safeParse(input.kind);
+    if (!parsedKind.success) {
+      this.denyGate(ctx, "draft.submit", resource, "BAD_REQUEST", 400, parsedKind.error.message, snapId);
+    }
+
+    if (typeof input.title !== "string" || input.title.trim().length === 0) {
+      this.denyGate(ctx, "draft.submit", resource, "BAD_REQUEST", 400, "Draft title must be non-empty", snapId);
+    }
+    if (typeof input.rationale !== "string" || input.rationale.trim().length === 0) {
+      this.denyGate(ctx, "draft.submit", resource, "BAD_REQUEST", 400, "Draft rationale must be non-empty", snapId);
+    }
+
+    const cleanedEvidence = Array.isArray(input.evidenceRefs)
+      ? input.evidenceRefs
+          .filter((ref): ref is string => typeof ref === "string")
+          .map((ref) => ref.trim())
+          .filter((ref) => ref.length > 0)
+      : [];
+    if (cleanedEvidence.length < 1) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "MISSING_EVIDENCE",
+        400,
+        "ProposalDraft requires at least one non-empty evidenceRef",
+        snapId,
+      );
+    }
+
+    const instrument =
+      typeof input.instrumentId === "string"
+        ? this.dataFoundation.instruments.get(input.instrumentId)
+        : null;
+    if (!instrument) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${String(input.instrumentId)}`,
+        snapId,
+      );
+    }
+
+    if (typeof input.snapshotId !== "string" || input.snapshotId.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "MISSING_SNAPSHOT",
+        400,
+        "ProposalDraft requires a valid snapshotId",
+        null,
+      );
+    }
+
+    let snapshot: EvidenceSnapshot | null = null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(input.snapshotId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "SNAPSHOT_INVALID",
+        400,
+        `Failed to load EvidenceSnapshot ${input.snapshotId}: ${msg}`,
+        input.snapshotId,
+      );
+    }
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "SNAPSHOT_NOT_FOUND",
+        400,
+        `Referenced EvidenceSnapshot not found: ${input.snapshotId}`,
+        input.snapshotId,
+      );
+    }
+    if (snapshot.instrumentId !== input.instrumentId) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "SNAPSHOT_MISMATCH",
+        400,
+        `Snapshot ${snapshot.snapshotId} belongs to ${snapshot.instrumentId}, not ${input.instrumentId}`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const resolvedSource: OutputSource =
+      input.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AGENT" : "HUMAN");
+    if (
+      ctx.principal === "EXTERNAL_AGENT" &&
+      resolvedSource !== "AGENT" &&
+      resolvedSource !== "CO_PILOT"
+    ) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `EXTERNAL_AGENT cannot submit draft with source '${resolvedSource}'; must be AGENT or CO_PILOT`,
+        snapshot.snapshotId,
+      );
+    }
+
+    let validatedPayload: ProposalDraft["payload"];
+    if (parsedKind.data === "chart_overlay") {
+      const parsedGeometry = ChartOverlayGeometrySchema.safeParse(input.payload);
+      if (!parsedGeometry.success) {
+        this.denyGate(
+          ctx,
+          "draft.submit",
+          resource,
+          "INVALID_GEOMETRY",
+          400,
+          parsedGeometry.error.message,
+          snapshot.snapshotId,
+        );
+      }
+      try {
+        await this.validateOverlayGeometryPrices(instrument, snapshot, parsedGeometry.data);
+      } catch (error) {
+        if (error instanceof GatewayError) {
+          this.denyGate(
+            ctx,
+            "draft.submit",
+            resource,
+            error.code,
+            error.statusCode,
+            error.message,
+            snapshot.snapshotId,
+          );
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        this.denyGate(ctx, "draft.submit", resource, "INVALID_GEOMETRY", 400, msg, snapshot.snapshotId);
+      }
+      validatedPayload = parsedGeometry.data;
+    } else if (parsedKind.data === "market_brief") {
+      const parsedBrief = MarketBriefPayloadSchema.safeParse(input.payload);
+      if (!parsedBrief.success) {
+        this.denyGate(
+          ctx,
+          "draft.submit",
+          resource,
+          "INVALID_BRIEF",
+          400,
+          parsedBrief.error.message,
+          snapshot.snapshotId,
+        );
+      }
+      validatedPayload = parsedBrief.data;
+    } else {
+      if (input.payload === null || typeof input.payload !== "object" || Array.isArray(input.payload)) {
+        this.denyGate(
+          ctx,
+          "draft.submit",
+          resource,
+          "INVALID_PAYLOAD",
+          400,
+          "trade_plan payload must be an object",
+          snapshot.snapshotId,
+        );
+      }
+      validatedPayload = input.payload as Record<string, unknown>;
+    }
+
+    const pendingCount = this.store.countPendingDrafts(input.instrumentId);
+    if (pendingCount >= this.maxPendingDraftsPerInstrument) {
+      this.denyGate(
+        ctx,
+        "draft.submit",
+        resource,
+        "QUOTA_EXCEEDED",
+        429,
+        `Pending draft quota (${this.maxPendingDraftsPerInstrument}) exceeded for ${input.instrumentId}`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const draft: ProposalDraft = {
+      draftId: `draft-${randomUUID()}`,
+      source: resolvedSource,
+      principal: ctx.principal,
+      instrumentId: input.instrumentId,
+      snapshotId: snapshot.snapshotId,
+      kind: parsedKind.data,
+      title: input.title.trim(),
+      rationale: input.rationale.trim(),
+      evidenceRefs: cleanedEvidence,
+      payload: validatedPayload,
+      status: "PENDING_REVIEW",
+      createdTs: this.now(),
+    };
+
+    const saved = this.store.insertDraft(draft);
+    this.recordAudit(
+      ctx,
+      "draft.submit",
+      `draft:${saved.draftId}`,
+      "ALLOW",
+      `Submitted ${saved.kind} draft ${saved.draftId} (${saved.source})`,
+      saved.snapshotId,
+    );
+    return saved;
+  }
+
+  async reviewDraft(
+    ctx: GatewayCallerContext,
+    draftId: string,
+    review: ReviewDraftInput,
+  ): Promise<ReviewDraftResult> {
+    const resource = `draft:review:${draftId}`;
+    this.authorizeOrThrow(ctx, "draft.review", resource, null, true);
+
+    if (review.decision !== "APPROVED" && review.decision !== "REJECTED") {
+      this.denyGate(
+        ctx,
+        "draft.review",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Invalid review decision: ${String(review.decision)}`,
+      );
+    }
+
+    const existing = this.store.getDraft(draftId);
+    if (!existing) {
+      this.denyGate(ctx, "draft.review", resource, "NOT_FOUND", 404, `ProposalDraft not found: ${draftId}`);
+    }
+
+    if (existing.status !== "PENDING_REVIEW") {
+      this.denyGate(
+        ctx,
+        "draft.review",
+        resource,
+        "CONFLICT",
+        409,
+        `ProposalDraft ${draftId} is already ${existing.status}`,
+        existing.snapshotId,
+      );
+    }
+
+    if (review.decision === "APPROVED" && existing.kind === "trade_plan") {
+      try {
+        await this.core.executionSeam.submitApprovedPlan(existing.payload);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.denyGate(
+          ctx,
+          "draft.review",
+          `draft:trade_plan:execute:${draftId}`,
+          "PHASE1_EXECUTION_DISABLED",
+          403,
+          msg,
+          existing.snapshotId,
+        );
+      }
+      this.denyGate(
+        ctx,
+        "draft.review",
+        `draft:trade_plan:execute:${draftId}`,
+        "PHASE1_EXECUTION_DISABLED",
+        403,
+        "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled in Phase 1 (ADR-0005)",
+        existing.snapshotId,
+      );
+    }
+
+    const reviewedTs = this.now();
+    let promotedOverlay: ChartOverlay | undefined;
+
+    if (review.decision === "APPROVED" && existing.kind === "chart_overlay") {
+      const geometry = ChartOverlayGeometrySchema.parse(existing.payload);
+      const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
+      const overlay: ChartOverlay = {
+        overlayId: `ov-${existing.draftId}`,
+        instrumentId: existing.instrumentId,
+        ...(snapshot ? { timeframe: snapshot.timeframe } : {}),
+        kind: geometry.kind,
+        source: existing.source,
+        title: existing.title,
+        geometry,
+        lineage: [
+          {
+            parentOverlayId: existing.draftId,
+            rootOverlayId: existing.draftId,
+            previousSource: existing.source,
+            editedBy: ctx.actorId,
+            editedTs: reviewedTs,
+          },
+        ],
+        snapshotId: existing.snapshotId,
+        createdTs: reviewedTs,
+        updatedTs: reviewedTs,
+        active: true,
+      };
+      promotedOverlay = await this.core.upsertOverlay(overlay, ctx.actorId);
+    }
+
+    const updatedDraft = this.store.updateDraftReview(draftId, {
+      status: review.decision,
+      reviewedTs,
+      reviewedBy: ctx.actorId,
+      reviewNote: review.reviewNote,
+    });
+
+    this.recordAudit(
+      ctx,
+      "draft.review",
+      `draft:${draftId}`,
+      "ALLOW",
+      `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}`,
+      existing.snapshotId,
+    );
+
+    return promotedOverlay ? { draft: updatedDraft, promotedOverlay } : { draft: updatedDraft };
+  }
+
+  async runHistoricalScan(
+    ctx: GatewayCallerContext,
+    request: GatewayHistoricalScanRequest,
+  ): Promise<unknown> {
+    const raw = (request && typeof request === "object"
+      ? request
+      : {}) as Partial<GatewayHistoricalScanRequest>;
+    const resource = `research:scan:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "research.scan", resource, null, true);
+
+    const parsed = HistoricalScanRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.scan", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+
+    if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+    if (parsed.data.endTs < parsed.data.startTs) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "endTs must be >= startTs",
+      );
+    }
+    if (!this.researchScanner) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "RESEARCH_SCANNER_UNAVAILABLE",
+        503,
+        "Historical scan handler is not configured",
+      );
+    }
+
+    try {
+      const result = await this.researchScanner.runHistoricalScan(parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.scan",
+        resource,
+        "ALLOW",
+        `Executed read-only historical scan on ${parsed.data.instrumentId} (${parsed.data.timeframe})`,
+      );
+      return result;
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        this.denyGate(ctx, "research.scan", resource, error.code, error.statusCode, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.scan", resource, "RESEARCH_SCAN_FAILED", 500, msg);
+    }
+  }
+
+  async listAuditRecords(
+    ctx: GatewayCallerContext,
+    filter?: AuditListFilter,
+  ): Promise<readonly AuditRecord[]> {
+    this.authorizeOrThrow(ctx, "core.read", "audit:list");
+    return this.store.listAuditRecords(filter);
+  }
+
+  async getSystemState(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
+    this.authorizeOrThrow(ctx, "core.read", "system:state");
+    return {
+      mode: this.core.executionSeam.mode,
+      tsUtc: this.now(),
+    };
+  }
+
+  async triggerLatchingStop(
+    ctx: GatewayCallerContext,
+    reason: string,
+  ): Promise<{ readonly mode: SystemTradingMode }> {
+    const resource = "system:latching_stop";
+    this.authorizeOrThrow(ctx, "stop.latch", resource, null, true);
+    if (!reason || reason.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "stop.latch",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "triggerLatchingStop requires a non-empty reason",
+      );
+    }
+    await this.core.executionSeam.triggerLatchingStop(reason.trim(), ctx.actorId);
+    this.recordAudit(
+      ctx,
+      "stop.latch",
+      resource,
+      "ALLOW",
+      `Latched stop: ${reason.trim()}`,
+    );
+    return { mode: this.core.executionSeam.mode };
+  }
+
+  async releaseLatchingStop(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly mode: SystemTradingMode }> {
+    const resource = "system:latching_stop";
+    this.authorizeOrThrow(ctx, "stop.release", resource, null, true);
+    try {
+      await this.core.executionSeam.releaseLatchingStop(ctx.actorId, ctx.principal);
+      this.recordAudit(
+        ctx,
+        "stop.release",
+        resource,
+        "ALLOW",
+        `Human ${ctx.actorId} released latching stop`,
+      );
+      return { mode: this.core.executionSeam.mode };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "stop.release", resource, "FORBIDDEN", 403, msg);
+    }
+  }
+}

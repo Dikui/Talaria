@@ -1,0 +1,113 @@
+import { createContext, useContext } from "react";
+import type {
+  AlertRule,
+  AlertTriggerEvent,
+  AuditRecord,
+  BarRecord,
+  ChartOverlay,
+  ChartOverlayKind,
+  ContractType,
+  CoreIndicatorPoint,
+  DecimalStr,
+  EvidenceSnapshot,
+  Instrument,
+  OutputSource,
+  ProposalDraft,
+  SystemTradingMode,
+  Timeframe,
+  VenueDescriptor,
+} from "@talaria/types";
+import type {
+  PluginDescriptor,
+  WsConnectionStatus,
+} from "../lib/gateway-client.js";
+import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
+
+export type WorkbenchTheme = "dark" | "light";
+
+export type OverlayKindFilterGroup =
+  | "KEY_LEVEL"
+  | "MARKET_STRUCTURE"
+  | "TRENDLINE"
+  | "CHANNEL"
+  | "ANNOTATION";
+
+export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly ChartOverlayKind[]> = {
+  KEY_LEVEL: ["key_level"],
+  MARKET_STRUCTURE: ["zone", "confluence_band"],
+  TRENDLINE: ["trendline"],
+  CHANNEL: ["channel"],
+  ANNOTATION: ["annotation"],
+};
+
+export interface WorkbenchContextValue {
+  readonly instrumentId: string;
+  readonly activeInstrument: Instrument | null;
+  readonly activeVenue: string;
+  readonly timeframe: Timeframe;
+  readonly venues: readonly VenueDescriptor[];
+  readonly instruments: readonly Instrument[];
+  readonly theme: WorkbenchTheme;
+  readonly locale: WorkbenchLocale;
+  readonly messages: WorkbenchMessages;
+  readonly wsStatus: WsConnectionStatus;
+  readonly systemMode: SystemTradingMode;
+  readonly keepDaemonOnClose: boolean;
+  readonly loading: boolean;
+  readonly errorBanner: string | null;
+  readonly bars: readonly BarRecord[];
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly overlays: readonly ChartOverlay[];
+  readonly filteredOverlays: readonly ChartOverlay[];
+  readonly activeSources: readonly OutputSource[];
+  readonly activeKindGroups: readonly OverlayKindFilterGroup[];
+  readonly plugins: readonly PluginDescriptor[];
+  readonly drafts: readonly ProposalDraft[];
+  readonly alerts: readonly AlertRule[];
+  readonly triggers: readonly AlertTriggerEvent[];
+  readonly audits: readonly AuditRecord[];
+  readonly inspectedSnapshot: EvidenceSnapshot | null;
+
+  setInstrumentId(id: string): void;
+  setTimeframe(tf: Timeframe): void;
+  discoverVenueInstruments(
+    venue: string,
+    options?: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    },
+  ): Promise<readonly Instrument[]>;
+  selectInstrumentFromVenue(venue: string, instrumentId: string): Promise<void>;
+  setLocale(locale: WorkbenchLocale): void;
+  toggleLocale(): void;
+  toggleTheme(): void;
+  toggleKeepDaemonOnClose(): Promise<void>;
+  toggleSourceFilter(source: OutputSource): void;
+  toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
+  togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;
+  addHumanKeyLevel(title: string, price: DecimalStr): Promise<void>;
+  editOverlayAsHuman(overlayId: string, title: string, price?: DecimalStr): Promise<void>;
+  reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
+  createAlertRule(input: {
+    readonly name: string;
+    readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
+    readonly value: string;
+  }): Promise<void>;
+  disableAlertRule(alertId: string): Promise<void>;
+  inspectSnapshot(snapshotId: string): Promise<void>;
+  clearInspectedSnapshot(): void;
+  triggerLatchingStop(reason: string): Promise<void>;
+  releaseLatchingStop(): Promise<void>;
+  refreshAll(): Promise<void>;
+}
+
+export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
+
+export function useWorkbench(): WorkbenchContextValue {
+  const ctx = useContext(WorkbenchContext);
+  if (!ctx) {
+    throw new Error("useWorkbench must be used inside WorkbenchContext.Provider");
+  }
+  return ctx;
+}

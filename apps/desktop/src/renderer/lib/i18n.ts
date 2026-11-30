@@ -1,0 +1,702 @@
+import type {
+  AuditDecision,
+  ChartOverlayKind,
+  ContractType,
+  OutputSource,
+  Principal,
+  ProposalDraft,
+  ProposalDraftKind,
+  SystemTradingMode,
+  Timeframe,
+} from "@talaria/types";
+
+export type WorkbenchLocale = "zh-CN" | "en";
+
+export const LOCALE_STORAGE_KEY = "talaria.locale" as const;
+
+export type OverlayKindGroupKey =
+  | "KEY_LEVEL"
+  | "MARKET_STRUCTURE"
+  | "TRENDLINE"
+  | "CHANNEL"
+  | "ANNOTATION";
+
+export interface WorkbenchMessages {
+  readonly documentTitle: string;
+  readonly connectingDaemon: string;
+  readonly unableToConnectTitle: string;
+
+  readonly brandSub: string;
+  readonly instrumentLabel: string;
+  readonly instrumentAria: string;
+  readonly venuePickerAria: string;
+  readonly pickerDialogTitle: string;
+  readonly pickerExchangeHeading: string;
+  readonly pickerMarketsHeading: string;
+  readonly venueActiveBadge: string;
+  readonly venueReservedBadge: string;
+  readonly searchMarketsPlaceholder: string;
+  readonly syncMarketsBtn: string;
+  readonly syncingMarketsBtn: string;
+  filterAllMarkets(count: number): string;
+  filterCatalogOnly(count: number): string;
+  contractFilterAll(count: number): string;
+  contractFilterPerpetual(count: number): string;
+  contractFilterSpot(count: number): string;
+  readonly contractTypes: Readonly<Record<ContractType, string>>;
+  readonly inCatalogBadge: string;
+  readonly currentInstrumentBadge: string;
+  readonly selectInstrumentBtn: string;
+  reservedVenueNotice(venueName: string): string;
+  readonly switchToBinanceBtn: string;
+  readonly emptyMarketsMatch: string;
+  tickAndStepMeta(priceTick: string, qtyStep: string): string;
+  readonly timeframeAria: string;
+  readonly timeframeSelectAria: string;
+  readonly chartTimeframesAria: string;
+  timeframeTooltip(tf: Timeframe): string;
+  readonly wsLive: string;
+  readonly wsConnecting: string;
+  readonly wsHttp: string;
+  readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
+  readonly keepDaemon: string;
+  readonly addChart: string;
+  readonly lightMode: string;
+  readonly darkMode: string;
+  readonly localeButtonText: string;
+  readonly localeButtonAria: string;
+  readonly triggerLatchingStop: string;
+  readonly manualStopReason: string;
+  readonly latchedStopTitle: string;
+  readonly latchedStopBody: string;
+  readonly unlockSystem: string;
+  readonly gatewayErrorPrefix: string;
+  readonly retry: string;
+
+  readonly panelChart: string;
+  panelChartExtra(seq: number): string;
+  readonly panelPluginsOverlays: string;
+  readonly panelAlertsAudit: string;
+  readonly panelDraftInbox: string;
+  readonly mobileTabsAria: string;
+  readonly mobileChart: string;
+  readonly mobilePlugins: string;
+  mobileDrafts(count: number): string;
+  readonly mobileAlerts: string;
+
+  readonly loadingBars: string;
+  readonly noBars: string;
+  readonly ohlc: {
+    readonly open: string;
+    readonly high: string;
+    readonly low: string;
+    readonly close: string;
+  };
+  readonly chartEnginePrefix: string;
+  chartMetaSummary(
+    instrumentId: string,
+    timeframe: string,
+    barCount: number,
+    overlayCount: number,
+  ): string;
+
+  readonly pluginsTitle: string;
+  pluginsLoadedCount(count: number): string;
+  readonly pluginOn: string;
+  readonly pluginOff: string;
+  pluginToggleAria(pluginId: string): string;
+  readonly applyBtn: string;
+  mustBeInteger(label: string): string;
+  readonly overlaysTitle: string;
+  overlaysShownCount(shown: number, total: number): string;
+  readonly sourceFilterLabel: string;
+  readonly kindFilterLabel: string;
+  readonly outputSources: Readonly<Record<OutputSource, string>>;
+  readonly kindGroups: Readonly<Record<OverlayKindGroupKey, string>>;
+  readonly overlayKinds: Readonly<Record<ChartOverlayKind, string>>;
+  readonly keyLevelTitlePlaceholder: string;
+  readonly keyLevelTitleAria: string;
+  readonly keyLevelPricePlaceholder: string;
+  readonly keyLevelPriceAria: string;
+  readonly addHumanLevelBtn: string;
+  readonly keyLevelTitleRequired: string;
+  readonly emptyOverlays: string;
+  lineageSummary(prevSourceLabel: string, curSourceLabel: string, parentId: string): string;
+  lineageRootTitle(rootId: string): string;
+  readonly humanSuffix: string;
+  editTitleAria(overlayId: string): string;
+  editPriceAria(overlayId: string): string;
+  readonly editAsHumanBtn: string;
+
+  readonly draftInboxTitle: string;
+  pendingDraftsCount(count: number): string;
+  readonly emptyDrafts: string;
+  readonly draftKinds: Readonly<Record<ProposalDraftKind, string>>;
+  snapshotBtn(snapshotId: string): string;
+  readonly confirmPromoteBtn: string;
+  readonly discardBtn: string;
+  snapshotInspectorTitle(snapshotId: string): string;
+  readonly closeBtn: string;
+  snapshotStats(bars: number, derivatives: number, cutoffIso: string): string;
+  localizeSnapshotReason(reason: string): string;
+
+  readonly alertsTitle: string;
+  activeAlertsCount(count: number): string;
+  readonly alertNamePlaceholder: string;
+  readonly alertNameAria: string;
+  readonly alertKindAria: string;
+  readonly alertConditions: {
+    readonly price_cross_above: string;
+    readonly price_cross_below: string;
+    readonly overlay_touch: string;
+    readonly plugin_signal: string;
+  };
+  readonly alertTargetOverlayPlaceholder: string;
+  readonly alertTargetPricePlaceholder: string;
+  readonly alertTargetAria: string;
+  readonly createAlertBtn: string;
+  readonly alertRequiredError: string;
+  readonly emptyAlerts: string;
+  readonly disableBtn: string;
+  readonly triggersTitle: string;
+  readonly emptyTriggers: string;
+  readonly auditTitle: string;
+  recentAuditsCount(count: number): string;
+  readonly emptyAudits: string;
+  readonly auditDecisions: Readonly<Record<AuditDecision, string>>;
+  localizeAuditPrincipal(principal: Principal): string;
+}
+
+const ZH_CN_MESSAGES: WorkbenchMessages = {
+  documentTitle: "Talaria 确定性交易研究工作台",
+  connectingDaemon: "正在连接 Talaria 守护进程...",
+  unableToConnectTitle: "无法连接到 Talaria 权限与接口层",
+
+  brandSub: "确定性交易研究工作台",
+  instrumentLabel: "交易标的",
+  instrumentAria: "切换交易标的",
+  venuePickerAria: "选择交易所与交易标的",
+  pickerDialogTitle: "选择交易所与交易标的",
+  pickerExchangeHeading: "交易场所",
+  pickerMarketsHeading: "合约与标的列表",
+  venueActiveBadge: "已接入",
+  venueReservedBadge: "预留槽位",
+  searchMarketsPlaceholder: "搜索币种或合约代码（如 SOL、BNB、DOGE）...",
+  syncMarketsBtn: "从交易所同步",
+  syncingMarketsBtn: "同步中...",
+  filterAllMarkets: (count) => `交易所全部 (${count})`,
+  filterCatalogOnly: (count) => `已选入本地目录 (${count})`,
+  contractFilterAll: (count) => `全部 (${count})`,
+  contractFilterPerpetual: (count) => `永续合约 (${count})`,
+  contractFilterSpot: (count) => `现货 (${count})`,
+  contractTypes: {
+    perpetual: "永续",
+    spot: "现货",
+    futures: "交割",
+    equity: "股票",
+  },
+  inCatalogBadge: "已入库",
+  currentInstrumentBadge: "当前看盘",
+  selectInstrumentBtn: "选用",
+  reservedVenueNotice: (venueName) =>
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；首期已启用 Binance。`,
+  switchToBinanceBtn: "切换至 Binance",
+  emptyMarketsMatch: "未找到匹配的交易标的。",
+  tickAndStepMeta: (tick, step) => `最小跳动 ${tick} · 最小步长 ${step}`,
+  timeframeAria: "快捷周期切换",
+  timeframeSelectAria: "全部 K 线级别",
+  chartTimeframesAria: "图表 K 线级别切换",
+  timeframeTooltip: (tf) => TIMEFRAME_TOOLTIPS_ZH[tf],
+  wsLive: "实时连接",
+  wsConnecting: "连接中",
+  wsHttp: "HTTP 快照",
+  systemMode: {
+    ANALYSIS_ONLY: "仅分析模式",
+    ACTIVE: "运行中",
+    REDUCING: "只减仓模式",
+    LATCHED_STOP: "单向停止已锁死",
+  },
+  keepDaemon: "关窗保留后台",
+  addChart: "+ 图表",
+  lightMode: "浅色模式",
+  darkMode: "深色模式",
+  localeButtonText: "中文 → EN",
+  localeButtonAria: "切换中英文 / Switch language",
+  triggerLatchingStop: "触发单向停止",
+  manualStopReason: "工作台人工触发单向停止",
+  latchedStopTitle: "单向停止保护态已激活",
+  latchedStopBody: " — 执行边界已锁死，仅经身份核实的人工操作员可手动解锁恢复。",
+  unlockSystem: "人工解锁恢复",
+  gatewayErrorPrefix: "网关错误：",
+  retry: "重试",
+
+  panelChart: "K 线看盘",
+  panelChartExtra: (seq) => `K 线看盘 ${seq}`,
+  panelPluginsOverlays: "插件与图表标记",
+  panelAlertsAudit: "盘面预警与审计",
+  panelDraftInbox: "提议草稿箱",
+  mobileTabsAria: "工作台面板",
+  mobileChart: "看盘",
+  mobilePlugins: "插件",
+  mobileDrafts: (count) => `草稿 (${count})`,
+  mobileAlerts: "预警",
+
+  loadingBars: "正在加载行情 K 线...",
+  noBars: "暂无 K 线数据",
+  ohlc: {
+    open: "开",
+    high: "高",
+    low: "低",
+    close: "收",
+  },
+  chartEnginePrefix: "图表引擎：",
+  chartMetaSummary: (inst, tf, barCount, overlayCount) =>
+    `${inst} · ${tf} · ${barCount} 根 K 线 · ${overlayCount} 个图表标记`,
+
+  pluginsTitle: "确定性插件",
+  pluginsLoadedCount: (count) => `已加载 ${count} 个`,
+  pluginOn: "启用",
+  pluginOff: "停用",
+  pluginToggleAria: (id) => `切换插件 ${id}`,
+  applyBtn: "应用",
+  mustBeInteger: (label) => `${label} 必须为整数`,
+  overlaysTitle: "单层图表标记",
+  overlaysShownCount: (shown, total) => `显示 ${shown}/${total}`,
+  sourceFilterLabel: "产出来源",
+  kindFilterLabel: "标记类型",
+  outputSources: {
+    HUMAN: "人工",
+    DETERMINISTIC: "确定性插件",
+    AGENT: "智能体",
+    CO_PILOT: "人机协同",
+  },
+  kindGroups: {
+    KEY_LEVEL: "关键位",
+    MARKET_STRUCTURE: "市场结构",
+    TRENDLINE: "趋势线",
+    CHANNEL: "通道",
+    ANNOTATION: "注释",
+  },
+  overlayKinds: {
+    key_level: "关键位",
+    zone: "价格区间",
+    confluence_band: "共振带",
+    trendline: "趋势线",
+    channel: "通道",
+    annotation: "注释",
+  },
+  keyLevelTitlePlaceholder: "人工关键位标题",
+  keyLevelTitleAria: "关键位标题",
+  keyLevelPricePlaceholder: "价格（如 50150.0）",
+  keyLevelPriceAria: "关键位价格",
+  addHumanLevelBtn: "添加人工关键位",
+  keyLevelTitleRequired: "请输入关键位标题。",
+  emptyOverlays: "当前筛选条件下暂无图表标记。",
+  lineageSummary: (prevSourceLabel, curSourceLabel, parentId) =>
+    `来源链：${prevSourceLabel} → ${curSourceLabel} (${parentId})`,
+  lineageRootTitle: (rootId) => `原始标记：${rootId}`,
+  humanSuffix: "(人工)",
+  editTitleAria: (overlayId) => `编辑标题 ${overlayId}`,
+  editPriceAria: (overlayId) => `编辑价格 ${overlayId}`,
+  editAsHumanBtn: "作为人工版本编辑",
+
+  draftInboxTitle: "提议草稿箱",
+  pendingDraftsCount: (count) => `${count} 条待审阅`,
+  emptyDrafts:
+    "暂无待审阅的提议草稿。外部智能体绑定证据快照提交的产物将在此等待人工确认。",
+  draftKinds: {
+    chart_overlay: "图表标记",
+    market_brief: "异动简报",
+    trade_plan: "交易计划",
+  },
+  snapshotBtn: (id) => `证据快照：${id}`,
+  confirmPromoteBtn: "确认并升格",
+  discardBtn: "驳回丢弃",
+  snapshotInspectorTitle: (id) => `证据快照：${id}`,
+  closeBtn: "关闭",
+  snapshotStats: (bars, derivs, cutoffIso) =>
+    `K 线数：${bars} · 衍生品采样：${derivs} · 截止时刻：${cutoffIso}`,
+  localizeSnapshotReason: (reason) => {
+    const map: Record<string, string> = {
+      ALERT_TRIGGER: "盘面预警触发",
+      AGENT_PROPOSAL: "智能体提议固化",
+      MANUAL_VIEW: "人工查看固化",
+    };
+    return map[reason] ?? reason;
+  },
+
+  alertsTitle: "盘面预警",
+  activeAlertsCount: (count) => `${count} 条生效中`,
+  alertNamePlaceholder: "预警名称",
+  alertNameAria: "预警名称",
+  alertKindAria: "预警触发条件",
+  alertConditions: {
+    price_cross_above: "向上突破价格",
+    price_cross_below: "向下跌破价格",
+    overlay_touch: "触及图表标记",
+    plugin_signal: "插件信号触发",
+  },
+  alertTargetOverlayPlaceholder: "图表标记 ID",
+  alertTargetPricePlaceholder: "目标价格",
+  alertTargetAria: "预警目标值",
+  createAlertBtn: "新建预警",
+  alertRequiredError: "请输入预警名称和目标值。",
+  emptyAlerts: "暂无生效中的盘面预警。",
+  disableBtn: "停用",
+  triggersTitle: "预警触发与证据快照",
+  emptyTriggers: "暂无盘面预警触发记录。",
+  auditTitle: "权限与接口层审计记录",
+  recentAuditsCount: (count) => `最近 ${count} 条`,
+  emptyAudits: "暂无审计记录。",
+  auditDecisions: {
+    ALLOW: "放行",
+    DENY: "拒绝",
+  },
+  localizeAuditPrincipal: (principal) => {
+    const map: Record<Principal, string> = {
+      HUMAN: "人工终端",
+      EXTERNAL_AGENT: "外部智能体",
+      RESEARCH_SCRIPT: "研究工具",
+    };
+    return map[principal] ?? principal;
+  },
+};
+
+const EN_MESSAGES: WorkbenchMessages = {
+  documentTitle: "Talaria Workbench",
+  connectingDaemon: "Connecting to Talaria daemon...",
+  unableToConnectTitle: "Unable to connect to Talaria Gateway",
+
+  brandSub: "Deterministic Workbench",
+  instrumentLabel: "Instrument",
+  instrumentAria: "Instrument switcher",
+  venuePickerAria: "Select exchange and instrument",
+  pickerDialogTitle: "Select Exchange & Instrument",
+  pickerExchangeHeading: "Exchanges & Venues",
+  pickerMarketsHeading: "Exchange Instruments",
+  venueActiveBadge: "Active",
+  venueReservedBadge: "Reserved",
+  searchMarketsPlaceholder: "Search asset or symbol (e.g. SOL, BNB, DOGE)...",
+  syncMarketsBtn: "Sync Exchange",
+  syncingMarketsBtn: "Syncing...",
+  filterAllMarkets: (count) => `All Markets (${count})`,
+  filterCatalogOnly: (count) => `In Catalog (${count})`,
+  contractFilterAll: (count) => `All (${count})`,
+  contractFilterPerpetual: (count) => `Perpetual (${count})`,
+  contractFilterSpot: (count) => `Spot (${count})`,
+  contractTypes: {
+    perpetual: "Perp",
+    spot: "Spot",
+    futures: "Futures",
+    equity: "Equity",
+  },
+  inCatalogBadge: "Catalog",
+  currentInstrumentBadge: "Current",
+  selectInstrumentBtn: "Select",
+  reservedVenueNotice: (venueName) =>
+    `"${venueName}" connector slot is reserved in Data Foundation; Phase 1 enables Binance.`,
+  switchToBinanceBtn: "Switch to Binance",
+  emptyMarketsMatch: "No matching instruments found.",
+  tickAndStepMeta: (tick, step) => `Tick ${tick} · Lot ${step}`,
+  timeframeAria: "Quick timeframe switcher",
+  timeframeSelectAria: "All timeframes",
+  chartTimeframesAria: "Chart timeframe selector",
+  timeframeTooltip: (tf) => TIMEFRAME_TOOLTIPS_EN[tf],
+  wsLive: "WS LIVE",
+  wsConnecting: "WS CONNECTING",
+  wsHttp: "HTTP",
+  systemMode: {
+    ANALYSIS_ONLY: "ANALYSIS_ONLY",
+    ACTIVE: "ACTIVE",
+    REDUCING: "REDUCING",
+    LATCHED_STOP: "LATCHED_STOP",
+  },
+  keepDaemon: "Keep Daemon",
+  addChart: "+ Chart",
+  lightMode: "Light Mode",
+  darkMode: "Dark Mode",
+  localeButtonText: "EN → 中文",
+  localeButtonAria: "切换中英文 / Switch language",
+  triggerLatchingStop: "Trigger Latching Stop",
+  manualStopReason: "Manual workbench stop",
+  latchedStopTitle: "LATCHED_STOP ACTIVE",
+  latchedStopBody:
+    " — System execution seam is locked. Only an authenticated HUMAN operator can release this stop.",
+  unlockSystem: "Unlock System",
+  gatewayErrorPrefix: "Gateway error: ",
+  retry: "Retry",
+
+  panelChart: "Chart Pane",
+  panelChartExtra: (seq) => `Chart Pane ${seq}`,
+  panelPluginsOverlays: "Plugins & Overlays",
+  panelAlertsAudit: "Alerts & Audit",
+  panelDraftInbox: "Proposal Draft Inbox",
+  mobileTabsAria: "Workbench panels",
+  mobileChart: "Chart",
+  mobilePlugins: "Plugins",
+  mobileDrafts: (count) => `Drafts (${count})`,
+  mobileAlerts: "Alerts",
+
+  loadingBars: "Loading market bars...",
+  noBars: "No bars loaded",
+  ohlc: {
+    open: "O",
+    high: "H",
+    low: "L",
+    close: "C",
+  },
+  chartEnginePrefix: "Chart engine: ",
+  chartMetaSummary: (inst, tf, barCount, overlayCount) =>
+    `${inst} · ${tf} · ${barCount} bars · ${overlayCount} overlays`,
+
+  pluginsTitle: "Deterministic Plugins",
+  pluginsLoadedCount: (count) => `${count} loaded`,
+  pluginOn: "On",
+  pluginOff: "Off",
+  pluginToggleAria: (id) => `Toggle ${id}`,
+  applyBtn: "Apply",
+  mustBeInteger: (label) => `${label} must be an integer`,
+  overlaysTitle: "Single-Layer Chart Overlays",
+  overlaysShownCount: (shown, total) => `${shown}/${total} shown`,
+  sourceFilterLabel: "Source",
+  kindFilterLabel: "Kind",
+  outputSources: {
+    HUMAN: "HUMAN",
+    DETERMINISTIC: "DETERMINISTIC",
+    AGENT: "AGENT",
+    CO_PILOT: "CO_PILOT",
+  },
+  kindGroups: {
+    KEY_LEVEL: "KEY_LEVEL",
+    MARKET_STRUCTURE: "MARKET_STRUCTURE",
+    TRENDLINE: "TRENDLINE",
+    CHANNEL: "CHANNEL",
+    ANNOTATION: "ANNOTATION",
+  },
+  overlayKinds: {
+    key_level: "key_level",
+    zone: "zone",
+    confluence_band: "confluence_band",
+    trendline: "trendline",
+    channel: "channel",
+    annotation: "annotation",
+  },
+  keyLevelTitlePlaceholder: "Human key level title",
+  keyLevelTitleAria: "Key level title",
+  keyLevelPricePlaceholder: "Price (e.g. 50150.0)",
+  keyLevelPriceAria: "Key level price",
+  addHumanLevelBtn: "Add Human Level",
+  keyLevelTitleRequired: "Key level title is required.",
+  emptyOverlays: "No overlays match the current filters.",
+  lineageSummary: (prevSourceLabel, curSourceLabel, parentId) =>
+    `Lineage: ${prevSourceLabel} → ${curSourceLabel} (${parentId})`,
+  lineageRootTitle: (rootId) => `Root: ${rootId}`,
+  humanSuffix: "(Human)",
+  editTitleAria: (overlayId) => `Edit title for ${overlayId}`,
+  editPriceAria: (overlayId) => `Edit price for ${overlayId}`,
+  editAsHumanBtn: "Edit as Human",
+
+  draftInboxTitle: "Proposal Draft Inbox",
+  pendingDraftsCount: (count) => `${count} pending`,
+  emptyDrafts:
+    "No pending proposal drafts. External agent submissions bound to an EvidenceSnapshot will appear here for human review.",
+  draftKinds: {
+    chart_overlay: "chart_overlay",
+    market_brief: "market_brief",
+    trade_plan: "trade_plan",
+  },
+  snapshotBtn: (id) => `Snapshot: ${id}`,
+  confirmPromoteBtn: "Confirm & Promote",
+  discardBtn: "Discard",
+  snapshotInspectorTitle: (id) => `EvidenceSnapshot: ${id}`,
+  closeBtn: "Close",
+  snapshotStats: (bars, derivs, cutoffIso) =>
+    `Bars: ${bars} · Derivatives: ${derivs} · Cutoff: ${cutoffIso}`,
+  localizeSnapshotReason: (reason) => reason,
+
+  alertsTitle: "Alerts",
+  activeAlertsCount: (count) => `${count} active`,
+  alertNamePlaceholder: "Alert name",
+  alertNameAria: "Alert name",
+  alertKindAria: "Alert condition kind",
+  alertConditions: {
+    price_cross_above: "Cross Above",
+    price_cross_below: "Cross Below",
+    overlay_touch: "Overlay Touch",
+    plugin_signal: "Plugin Signal",
+  },
+  alertTargetOverlayPlaceholder: "Overlay ID",
+  alertTargetPricePlaceholder: "Price",
+  alertTargetAria: "Alert target",
+  createAlertBtn: "Create Alert",
+  alertRequiredError: "Alert name and target value are required.",
+  emptyAlerts: "No active alerts configured.",
+  disableBtn: "Disable",
+  triggersTitle: "Alert Triggers & EvidenceSnapshots",
+  emptyTriggers: "No alert triggers recorded yet.",
+  auditTitle: "Gateway Audit Log",
+  recentAuditsCount: (count) => `${count} recent`,
+  emptyAudits: "No audit records yet.",
+  auditDecisions: {
+    ALLOW: "ALLOW",
+    DENY: "DENY",
+  },
+  localizeAuditPrincipal: (principal) => principal,
+};
+
+const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {
+  "1m": "1 分钟 (1m)",
+  "3m": "3 分钟 (3m)",
+  "5m": "5 分钟 (5m)",
+  "15m": "15 分钟 (15m)",
+  "30m": "30 分钟 (30m)",
+  "1h": "1 小时 (1h)",
+  "2h": "2 小时 (2h)",
+  "4h": "4 小时 (4h)",
+  "6h": "6 小时 (6h)",
+  "8h": "8 小时 (8h)",
+  "12h": "12 小时 (12h)",
+  "1d": "1 日 (1d)",
+  "3d": "3 日 (3d)",
+  "1w": "1 周 (1w)",
+  "1M": "1 月 (1M)",
+};
+
+const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
+  "1m": "1 minute (1m)",
+  "3m": "3 minutes (3m)",
+  "5m": "5 minutes (5m)",
+  "15m": "15 minutes (15m)",
+  "30m": "30 minutes (30m)",
+  "1h": "1 hour (1h)",
+  "2h": "2 hours (2h)",
+  "4h": "4 hours (4h)",
+  "6h": "6 hours (6h)",
+  "8h": "8 hours (8h)",
+  "12h": "12 hours (12h)",
+  "1d": "1 day (1d)",
+  "3d": "3 days (3d)",
+  "1w": "1 week (1w)",
+  "1M": "1 month (1M)",
+};
+
+const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
+  "indicator.ema": "指数移动平均线 (EMA)",
+  "structure.swing-key-level": "波段高低关键位",
+  "structure.fvg": "公允价值缺口 (FVG)",
+  "signal.structure-touch": "结构触及与突破信号",
+};
+
+const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
+  indicator: "指标",
+  structure: "市场结构",
+  signal: "信号",
+};
+
+const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
+  period: "周期",
+  confirmBars: "两侧确认 K 线数",
+  maxLevels: "最大关键位数",
+  minGapPct: "最小缺口幅度 %",
+  onlyUnfilled: "仅显示未回补",
+  tolerancePct: "容差幅度 %",
+};
+
+export function resolveInitialLocale(explicitLocale?: WorkbenchLocale): WorkbenchLocale {
+  if (explicitLocale === "zh-CN" || explicitLocale === "en") {
+    return explicitLocale;
+  }
+  try {
+    const stored = globalThis.window?.localStorage?.getItem(LOCALE_STORAGE_KEY);
+    if (stored === "zh-CN" || stored === "en") {
+      return stored;
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return "zh-CN";
+}
+
+export function persistLocalePreference(locale: WorkbenchLocale): void {
+  try {
+    globalThis.window?.localStorage?.setItem(LOCALE_STORAGE_KEY, locale);
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+export function syncDocumentLocale(locale: WorkbenchLocale, title: string): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale;
+  document.title = title;
+}
+
+export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages {
+  return locale === "zh-CN" ? ZH_CN_MESSAGES : EN_MESSAGES;
+}
+
+export function localizePluginDisplayName(
+  locale: WorkbenchLocale,
+  pluginId: string,
+  fallbackDisplayName: string,
+): string {
+  if (locale === "en") return fallbackDisplayName;
+  return PLUGIN_NAME_ZH[pluginId] ?? fallbackDisplayName;
+}
+
+export function localizePluginKind(locale: WorkbenchLocale, kind: string): string {
+  if (locale === "en") return kind;
+  return PLUGIN_KIND_ZH[kind] ?? kind;
+}
+
+export function localizePluginParamLabel(
+  locale: WorkbenchLocale,
+  paramKey: string,
+  fallbackLabel?: string,
+): string {
+  if (locale === "en") return fallbackLabel ?? paramKey;
+  return PLUGIN_PARAM_LABEL_ZH[paramKey] ?? fallbackLabel ?? paramKey;
+}
+
+export function formatLocalizedDraftPayloadSummary(
+  draft: ProposalDraft,
+  locale: WorkbenchLocale,
+): string {
+  const payload = draft.payload as Record<string, unknown>;
+  const t = getWorkbenchMessages(locale);
+
+  if (draft.kind === "chart_overlay" && typeof payload.kind === "string") {
+    const kindLabel =
+      (t.overlayKinds as Record<string, string>)[payload.kind] ?? payload.kind;
+    if (payload.kind === "key_level" && typeof payload.price === "string") {
+      return locale === "zh-CN"
+        ? `几何图元：${kindLabel} @ ${payload.price}`
+        : `Geometry: key_level @ ${payload.price}`;
+    }
+    if (
+      (payload.kind === "zone" || payload.kind === "confluence_band") &&
+      typeof payload.lowerPrice === "string" &&
+      typeof payload.upperPrice === "string"
+    ) {
+      return locale === "zh-CN"
+        ? `几何图元：${kindLabel} [${payload.lowerPrice} – ${payload.upperPrice}]`
+        : `Geometry: ${payload.kind} [${payload.lowerPrice} – ${payload.upperPrice}]`;
+    }
+    return locale === "zh-CN" ? `几何图元：${kindLabel}` : `Geometry: ${payload.kind}`;
+  }
+
+  if (draft.kind === "market_brief" && typeof payload.summary === "string") {
+    if (locale === "zh-CN") {
+      const findings = Array.isArray(payload.keyFindings)
+        ? `（${payload.keyFindings.length} 条要点）`
+        : "";
+      return `简报${findings}：${payload.summary}`;
+    }
+    const findings = Array.isArray(payload.keyFindings)
+      ? ` (${payload.keyFindings.length} findings)`
+      : "";
+    return `Brief${findings}: ${payload.summary}`;
+  }
+
+  return JSON.stringify(payload);
+}

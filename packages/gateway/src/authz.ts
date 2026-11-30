@@ -1,0 +1,95 @@
+import {
+  PRINCIPALS,
+  type AuditDecision,
+  type GatewayAction,
+  type Principal,
+  type SystemTradingMode,
+} from "@talaria/types";
+
+export interface AuthorizationResult {
+  readonly decision: AuditDecision;
+  readonly reason: string;
+}
+
+export const GATEWAY_ACTIONS: readonly GatewayAction[] = [
+  "snapshot.read",
+  "core.read",
+  "overlay.write",
+  "catalog.write",
+  "draft.submit",
+  "draft.review",
+  "research.scan",
+  "stop.latch",
+  "stop.release",
+] as const;
+
+const KNOWN_PRINCIPALS = new Set<string>(PRINCIPALS);
+const KNOWN_ACTIONS = new Set<string>(GATEWAY_ACTIONS);
+
+export const PRINCIPAL_ALLOWED_ACTIONS: Readonly<Record<Principal, ReadonlySet<GatewayAction>>> = {
+  HUMAN: new Set<GatewayAction>([
+    "snapshot.read",
+    "core.read",
+    "overlay.write",
+    "catalog.write",
+    "draft.submit",
+    "draft.review",
+    "research.scan",
+    "stop.latch",
+    "stop.release",
+  ]),
+  EXTERNAL_AGENT: new Set<GatewayAction>([
+    "snapshot.read",
+    "core.read",
+    "draft.submit",
+    "research.scan",
+    "stop.latch",
+  ]),
+  RESEARCH_SCRIPT: new Set<GatewayAction>(["snapshot.read", "core.read", "research.scan"]),
+};
+
+const PHASE1_BLOCKED_RESOURCE_PATTERN = /(?:^|:)(?:trade_plan:execute|order|execution)(?::|$)/i;
+
+/**
+ * Deterministic 4-tuple authorization evaluator matching docs/architecture.md §4.3 & ADR-0005.
+ */
+export function authorizeAction(
+  principal: Principal,
+  action: GatewayAction,
+  resource: string,
+  systemState: SystemTradingMode,
+): AuthorizationResult {
+  if (!KNOWN_PRINCIPALS.has(principal)) {
+    return {
+      decision: "DENY",
+      reason: `Unknown principal '${String(principal)}' denied for ${String(action)} on ${resource} (mode=${systemState})`,
+    };
+  }
+
+  if (!KNOWN_ACTIONS.has(action)) {
+    return {
+      decision: "DENY",
+      reason: `Unknown or unpermitted Phase-1 action '${String(action)}' denied for ${principal} on ${resource} (mode=${systemState})`,
+    };
+  }
+
+  if (PHASE1_BLOCKED_RESOURCE_PATTERN.test(resource)) {
+    return {
+      decision: "DENY",
+      reason: `Phase-1 execution is disabled (ADR-0005): ${principal} cannot perform ${action} on ${resource} (mode=${systemState})`,
+    };
+  }
+
+  const allowed = PRINCIPAL_ALLOWED_ACTIONS[principal];
+  if (!allowed.has(action)) {
+    return {
+      decision: "DENY",
+      reason: `Principal ${principal} is not permitted to perform '${action}' on ${resource} (mode=${systemState})`,
+    };
+  }
+
+  return {
+    decision: "ALLOW",
+    reason: `Allowed ${principal} to perform '${action}' on ${resource} (mode=${systemState})`,
+  };
+}

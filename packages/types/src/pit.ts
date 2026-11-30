@@ -1,0 +1,47 @@
+import { z } from "zod";
+import { TimeframeSchema, type BarRecord, type DerivativeRecord, type Instrument } from "./market.js";
+
+export const PitQueryOptionsSchema = z.object({
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  cutoffTs: z.number().int().nonnegative(),
+  limitBars: z.number().int().positive(),
+  includeDerivatives: z.boolean(),
+});
+
+export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;
+
+export interface PointInTimeView {
+  readonly instrument: Instrument;
+  readonly timeframe: PitQueryOptions["timeframe"];
+  readonly cutoffTs: number;
+  readonly bars: readonly BarRecord[];
+  readonly derivatives: readonly DerivativeRecord[];
+}
+
+export const SNAPSHOT_REASONS = [
+  "MANUAL_VIEW",
+  "ALERT_TRIGGER",
+  "AGENT_PROPOSAL",
+  "RESEARCH_AUDIT",
+] as const;
+
+export const SnapshotReasonSchema = z.enum(SNAPSHOT_REASONS);
+export type SnapshotReason = z.infer<typeof SnapshotReasonSchema>;
+
+export const EvidenceSnapshotSchema = z.object({
+  snapshotId: z.string().min(1),
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  cutoffTs: z.number().int().nonnegative(),
+  reason: SnapshotReasonSchema,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  createdTs: z.number().int().nonnegative(),
+  barCount: z.number().int().nonnegative(),
+  derivativeCount: z.number().int().nonnegative(),
+  parquetPath: z.string().min(1).optional(),
+});
+
+export type EvidenceSnapshot = z.infer<typeof EvidenceSnapshotSchema> & {
+  readonly view?: PointInTimeView;
+};

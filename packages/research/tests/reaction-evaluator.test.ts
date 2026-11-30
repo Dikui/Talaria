@@ -1,0 +1,354 @@
+/**
+ * Spec tests for decimal.js forward structure & signal reaction evaluation.
+ * Provenance: Ticket 05, docs/architecture.md §4.4.
+ * Scale: small | Kind: spec
+ */
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type DataFoundationPort,
+  type EvidenceSnapshot,
+  type Instrument,
+  type MarketTickEvent,
+  type PitQueryOptions,
+  type PointInTimeView,
+  type SnapshotReason,
+} from "@talaria/types";
+import type { ChartOverlayPrimitive, PluginSignalEmission } from "@talaria/plugin-sdk";
+import { PluginRegistry } from "@talaria/core";
+import {
+  createResearchScanner,
+  evaluateSignalEmissionReaction,
+  evaluateStructureOverlayReaction,
+  summarizeHits,
+} from "../src/index.js";
+
+const BASE_TS = 1_700_000_000_000;
+const STEP_MS = 900_000;
+
+function bar(
+  idx: number,
+  open: string,
+  high: string,
+  low: string,
+  close: string,
+): BarRecord {
+  const tsEvent = BASE_TS + idx * STEP_MS;
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    timeframe: "15m",
+    tsEvent,
+    tsAvailable: tsEvent + STEP_MS,
+    open: assertDecimalStr(open),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("10"),
+    isClosed: true,
+  };
+}
+
+function createInMemoryPort(bars: readonly BarRecord[]): DataFoundationPort {
+  const inst: Instrument = {
+    instrumentId: "BTC-USDT-PERP",
+    venue: "binance_usdm",
+    symbol: "BTC/USDT:USDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  };
+  return {
+    instruments: {
+      get: (id) => (id === inst.instrumentId ? inst : null),
+      list: () => [inst],
+      findBySymbol: () => inst,
+    },
+    async *subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+      throw new Error("read-only");
+    },
+    async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+      const visible = bars
+        .filter((b) => b.tsAvailable <= options.cutoffTs)
+        .slice(-options.limitBars);
+      return {
+        instrument: inst,
+        timeframe: options.timeframe,
+        cutoffTs: options.cutoffTs,
+        bars: visible,
+        derivatives: [],
+      };
+    },
+    async freezeEvidenceSnapshot(_opts: PitQueryOptions, _reason: SnapshotReason): Promise<EvidenceSnapshot> {
+      throw new Error("read-only");
+    },
+    async getEvidenceSnapshot(): Promise<EvidenceSnapshot | null> {
+      return null;
+    },
+  };
+}
+
+describe("Forward Structure & Signal Reaction Evaluator", () => {
+  it("evaluates key_level support bounce vs break-through with exact decimal.js MFE/MAE", () => {
+    const activationBar = bar(0, "104", "105", "103", "104");
+    const levelOverlay: ChartOverlayPrimitive = {
+      key: "swing-low:100",
+      kind: "key_level",
+      title: "Swing Low (100)",
+      geometry: { kind: "key_level", price: assertDecimalStr("100"), startTs: BASE_TS },
+    };
+
+    // Bounce case: touches 100, closes 105 (+5%), next bar rises to 110 (+10%) with low 99 (-1%)
+    const bounceHit = evaluateStructureOverlayReaction({
+      pluginId: "structure.swing-key-level",
+      pluginKind: "structure",
+      overlay: levelOverlay,
+      activationBar,
+      forwardBars: [
+        bar(1, "104", "104", "100", "105"),
+        bar(2, "105", "110", "99", "108"),
+      ],
+      touchTolerancePct: assertDecimalStr("0.001"),
+    });
+
+    expect(bounceHit.touched).toBe(true);
+    expect(bounceHit.bounced).toBe(true);
+    expect(bounceHit.broken).toBe(false);
+    expect(bounceHit.direction).toBe("bullish");
+    expect(bounceHit.mfePct).toBe("10");
+    expect(bounceHit.maePct).toBe("1");
+
+    // Break-through case: drops through 100 and closes at 95 (-5%), low 94 (-6%)
+    const breakHit = evaluateStructureOverlayReaction({
+      pluginId: "structure.swing-key-level",
+      pluginKind: "structure",
+      overlay: levelOverlay,
+      activationBar,
+      forwardBars: [
+        bar(1, "104", "104", "94", "95"),
+        bar(2, "95", "96", "92", "93"),
+      ],
+      touchTolerancePct: assertDecimalStr("0.001"),
+    });
+
+    expect(breakHit.touched).toBe(true);
+    expect(breakHit.bounced).toBe(false);
+    expect(breakHit.broken).toBe(true);
+    expect(breakHit.mfePct).toBe("0");
+    expect(breakHit.maePct).toBe("8");
+  });
+
+  it("evaluates zone, trendline, and channel structures using decimal.js interpolation", () => {
+    const activationBar = bar(2, "108", "109", "107", "108");
+
+    const zoneOverlay: ChartOverlayPrimitive = {
+      key: "fvg-bullish:100-104",
+      kind: "zone",
+      title: "Bullish FVG (100-104)",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("100"),
+        upperPrice: assertDecimalStr("104"),
+        startTs: BASE_TS,
+      },
+    };
+    const zoneHit = evaluateStructureOverlayReaction({
+      pluginId: "structure.fvg",
+      pluginKind: "structure",
+      overlay: zoneOverlay,
+      activationBar,
+      forwardBars: [
+        bar(3, "108", "108", "102", "106"), // enters zone [100,104], closes back above 104
+        bar(4, "106", "112.2", "105", "111"), // mid=102 -> (112.2-102)/102*100 = 10%
+      ],
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    expect(zoneHit.touched).toBe(true);
+    expect(zoneHit.bounced).toBe(true);
+    expect(zoneHit.broken).toBe(false);
+    expect(zoneHit.referencePrice).toBe("102");
+    expect(zoneHit.mfePct).toBe("10");
+    expect(zoneHit.maePct).toBe("0");
+
+    // Ascending support trendline: (idx 0, 90) -> (idx 2, 100), slope +5 per bar
+    // At idx 4, projected price = 110.
+    const trendlineOverlay: ChartOverlayPrimitive = {
+      key: "trendline:asc",
+      kind: "trendline",
+      title: "Ascending Support",
+      geometry: {
+        kind: "trendline",
+        start: { ts: BASE_TS, price: assertDecimalStr("90") },
+        end: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("100") },
+        extendRight: true,
+        priceScaleMode: "linear",
+      },
+    };
+    const tlActivation = bar(2, "105", "106", "104", "106");
+    const tlHit = evaluateStructureOverlayReaction({
+      pluginId: "structure.trendline",
+      pluginKind: "structure",
+      overlay: trendlineOverlay,
+      activationBar: tlActivation,
+      forwardBars: [
+        bar(3, "106", "112", "107", "112"), // line at 105, no touch (low 107 > 105)
+        bar(4, "112", "115", "110", "114"), // line at 110, touches low=110, bounces close=114
+        bar(5, "114", "121", "113", "120"), // (121 - 110) / 110 * 100 = 10%
+      ],
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    expect(tlHit.touched).toBe(true);
+    expect(tlHit.touchTs).toBe(BASE_TS + 4 * STEP_MS);
+    expect(tlHit.bounced).toBe(true);
+    expect(tlHit.referencePrice).toBe("110");
+    expect(tlHit.mfePct).toBe("10");
+
+    // Horizontal channel [100, 110] approached from inside/above upper boundary at idx 3
+    const channelOverlay: ChartOverlayPrimitive = {
+      key: "channel:flat",
+      kind: "channel",
+      title: "Flat Channel",
+      geometry: {
+        kind: "channel",
+        upperStart: { ts: BASE_TS, price: assertDecimalStr("110") },
+        upperEnd: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("110") },
+        lowerStart: { ts: BASE_TS, price: assertDecimalStr("100") },
+        lowerEnd: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("100") },
+        extendRight: true,
+      },
+    };
+    const chHit = evaluateStructureOverlayReaction({
+      pluginId: "structure.channel",
+      pluginKind: "structure",
+      overlay: channelOverlay,
+      activationBar: bar(2, "112", "114", "112", "113"),
+      forwardBars: [
+        bar(3, "113", "113", "105", "111"), // enters channel [100,110] from above and closes > 110
+      ],
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    expect(chHit.touched).toBe(true);
+    expect(chHit.bounced).toBe(true);
+    expect(chHit.referencePrice).toBe("105");
+  });
+
+  it("evaluates signal emissions and computes exact summary mean/median MFE/MAE & rates", () => {
+    const sig1: PluginSignalEmission = {
+      signalName: "structure_touch_support",
+      tsEvent: BASE_TS + STEP_MS,
+      price: assertDecimalStr("100"),
+      direction: "bullish",
+      metadata: {
+        structureKind: "key_level",
+        structureKey: "swing-low:100",
+        eventKind: "touch",
+        levelPrice: assertDecimalStr("100"),
+      },
+    };
+    const sig2: PluginSignalEmission = {
+      signalName: "structure_touch_resistance",
+      tsEvent: BASE_TS + 2 * STEP_MS,
+      price: assertDecimalStr("200"),
+      direction: "bearish",
+      metadata: {
+        structureKind: "key_level",
+        structureKey: "swing-high:200",
+        eventKind: "touch",
+        levelPrice: assertDecimalStr("200"),
+      },
+    };
+
+    const hit1 = evaluateSignalEmissionReaction({
+      pluginId: "signal.structure-touch",
+      pluginKind: "signal",
+      signal: sig1,
+      activationBar: bar(1, "102", "103", "99.5", "100"),
+      forwardBars: [bar(2, "100", "104", "99", "103")], // MFE = 4%, MAE = 1%, bounced = true
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    const hit2 = evaluateSignalEmissionReaction({
+      pluginId: "signal.structure-touch",
+      pluginKind: "signal",
+      signal: sig2,
+      activationBar: bar(2, "198", "200.5", "197", "200"),
+      forwardBars: [bar(3, "200", "206", "194", "205")], // bearish: MFE = (200-194)/200*100 = 3%, MAE = 3%, broken = true
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+
+    expect(hit1.bounced).toBe(true);
+    expect(hit1.mfePct).toBe("4");
+    expect(hit1.maePct).toBe("1");
+
+    expect(hit2.broken).toBe(true);
+    expect(hit2.mfePct).toBe("3");
+    expect(hit2.maePct).toBe("3");
+
+    const summary = summarizeHits([hit1, hit2]);
+    expect(summary.totalEvents).toBe(2);
+    expect(summary.touches).toBe(2);
+    expect(summary.bounces).toBe(1);
+    expect(summary.breaks).toBe(1);
+    expect(summary.touchRate).toBe("1");
+    expect(summary.bounceRate).toBe("0.5");
+    expect(summary.breakRate).toBe("0.5");
+    expect(summary.meanMfePct).toBe("3.5");
+    expect(summary.medianMfePct).toBe("3.5");
+    expect(summary.meanMaePct).toBe("2");
+    expect(summary.medianMaePct).toBe("2");
+  });
+
+  it("scans multiple built-in plugins (fvg, swing-key-level, structure-touch) and produces byPlugin breakdown", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pluginsDir = path.resolve(here, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir });
+    await registry.reload();
+
+    // Construct bars with both an unfilled bullish FVG (bars 0..2) and swing low/high
+    const bars: BarRecord[] = [
+      bar(0, "100", "102", "99", "101"),
+      bar(1, "101", "108", "101", "107"),
+      bar(2, "107", "110", "105", "109"), // bullish FVG [102, 105]
+      bar(3, "109", "115", "108", "114"), // potential swing high 115
+      bar(4, "114", "114", "107", "108"),
+      bar(5, "108", "109", "103", "106"), // enters FVG [102, 105], triggers fvg_touch_bullish
+      bar(6, "106", "113", "105", "112"), // bounces up
+      bar(7, "112", "114", "110", "113"),
+    ];
+
+    const scanner = createResearchScanner({
+      dataFoundation: createInMemoryPort(bars),
+      registry,
+    });
+    const report = await scanner.scan({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: bars[0]!.tsEvent,
+      endTs: bars[7]!.tsEvent,
+      pluginIds: ["structure.fvg", "structure.swing-key-level", "signal.structure-touch"],
+      pluginParams: {
+        "structure.swing-key-level": { confirmBars: 1, maxLevels: 10 },
+        "signal.structure-touch": { confirmBars: 1, tolerancePct: "0", minGapPct: "0" },
+      },
+      horizonBars: 4,
+      warmupBars: 20,
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+
+    expect(Object.keys(report.byPlugin).sort()).toEqual([
+      "signal.structure-touch",
+      "structure.fvg",
+      "structure.swing-key-level",
+    ]);
+    expect(report.byPlugin["structure.fvg"]!.summary.touches).toBeGreaterThanOrEqual(1);
+    expect(report.byPlugin["structure.fvg"]!.summary.bounces).toBeGreaterThanOrEqual(1);
+    expect(report.byPlugin["signal.structure-touch"]!.summary.totalEvents).toBeGreaterThanOrEqual(1);
+    expect(report.summary.totalEvents).toBe(report.hits.length);
+  });
+});

@@ -1,0 +1,478 @@
+import type {
+  AlertRule,
+  AlertTriggerEvent,
+  AuditRecord,
+  ChartOverlay,
+  ChartOverlayGeometry,
+  ChartOverlayKind,
+  ContractType,
+  CoreEvent,
+  CoreIndicatorPoint,
+  EvidenceSnapshot,
+  Instrument,
+  OutputSource,
+  PluginConfig,
+  PointInTimeView,
+  ProposalDraft,
+  SystemTradingMode,
+  Timeframe,
+  VenueDescriptor,
+} from "@talaria/types";
+import type { TalariaConnectionConfig } from "../../shared/bridge.js";
+
+export type PluginParamField =
+  | {
+      readonly type: "integer";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: number;
+      readonly min?: number;
+      readonly max?: number;
+    }
+  | {
+      readonly type: "decimal";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+      readonly min?: string;
+      readonly max?: string;
+    }
+  | {
+      readonly type: "boolean";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: boolean;
+    }
+  | {
+      readonly type: "string";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+    }
+  | {
+      readonly type: "enum";
+      readonly label?: string;
+      readonly description?: string;
+      readonly defaultValue?: string;
+      readonly options: readonly string[];
+    };
+
+export interface PluginDescriptor {
+  readonly manifest: {
+    readonly id: string;
+    readonly version: string;
+    readonly kind: string;
+    readonly displayName: string;
+    readonly description?: string;
+    readonly paramsSchema: Record<string, PluginParamField>;
+  };
+  readonly config: PluginConfig | null;
+}
+
+export interface ChartStateResponse {
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly cutoffTs: number;
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly overlays: readonly ChartOverlay[];
+  readonly signals: ReadonlyArray<{
+    readonly pluginId: string;
+    readonly signal: unknown;
+  }>;
+  readonly activePlugins: readonly PluginDescriptor[];
+}
+
+export interface OverlayFilterInput {
+  readonly outputSources?: readonly OutputSource[];
+  readonly kinds?: readonly ChartOverlayKind[];
+  readonly includeInactive?: boolean;
+}
+
+export interface HumanOverlayEditInput {
+  readonly title?: string;
+  readonly geometry?: ChartOverlayGeometry;
+}
+
+export interface ReviewDraftResponse {
+  readonly draft: ProposalDraft;
+  readonly promotedOverlay?: ChartOverlay;
+}
+
+export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
+
+export interface TalariaGatewayClient {
+  getConnectionInfo(): TalariaConnectionConfig;
+  listVenues(): Promise<readonly VenueDescriptor[]>;
+  discoverVenueInstruments(
+    venue: string,
+    options?: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    },
+  ): Promise<readonly Instrument[]>;
+  selectVenueInstrument(venue: string, instrumentId: string): Promise<Instrument>;
+  listInstruments(): Promise<readonly Instrument[]>;
+  queryBars(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs?: number,
+    limitBars?: number,
+  ): Promise<PointInTimeView>;
+  computeChartState(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs?: number,
+    limitBars?: number,
+  ): Promise<ChartStateResponse>;
+  listPlugins(): Promise<readonly PluginDescriptor[]>;
+  setPluginConfig(
+    pluginId: string,
+    input: { readonly enabled: boolean; readonly params: Record<string, unknown> },
+  ): Promise<PluginConfig>;
+  listOverlays(
+    instrumentId: string,
+    timeframe?: Timeframe,
+    filter?: OverlayFilterInput,
+  ): Promise<readonly ChartOverlay[]>;
+  upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay>;
+  editOverlayAsHuman(overlayId: string, patch: HumanOverlayEditInput): Promise<ChartOverlay>;
+  listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]>;
+  reviewDraft(
+    draftId: string,
+    decision: "APPROVED" | "REJECTED",
+    reviewNote?: string,
+  ): Promise<ReviewDraftResponse>;
+  listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
+  upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
+  disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
+  listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
+  getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
+  listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
+  getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
+  triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
+  releaseLatchingStop(): Promise<{ readonly mode: SystemTradingMode }>;
+  subscribeEvents(
+    onEvent: (event: CoreEvent) => void,
+    onStatus?: (status: WsConnectionStatus) => void,
+  ): () => void;
+}
+
+export class GatewayHttpError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = "GatewayHttpError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export class HttpGatewayClient implements TalariaGatewayClient {
+  private readonly config: TalariaConnectionConfig;
+
+  constructor(config: TalariaConnectionConfig) {
+    this.config = config;
+  }
+
+  getConnectionInfo(): TalariaConnectionConfig {
+    return this.config;
+  }
+
+  private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${this.config.humanToken}`);
+    if (init.body !== undefined && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+
+    const res = await fetch(`${this.config.baseUrl}${path}`, {
+      ...init,
+      headers,
+    });
+
+    if (!res.ok) {
+      let code = "HTTP_ERROR";
+      let message = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string; code?: string };
+        if (body.code) code = body.code;
+        if (body.error) message = body.error;
+      } catch {
+        // Keep status fallback
+      }
+      throw new GatewayHttpError(res.status, code, message);
+    }
+
+    return (await res.json()) as T;
+  }
+
+  listVenues(): Promise<readonly VenueDescriptor[]> {
+    return this.requestJson("/api/venues");
+  }
+
+  discoverVenueInstruments(
+    venue: string,
+    options: {
+      readonly search?: string;
+      readonly refresh?: boolean;
+      readonly contractType?: ContractType;
+    } = {},
+  ): Promise<readonly Instrument[]> {
+    const params = new URLSearchParams();
+    if (options.search?.trim()) {
+      params.set("search", options.search.trim());
+    }
+    if (options.refresh) {
+      params.set("refresh", "true");
+    }
+    if (options.contractType) {
+      params.set("contractType", options.contractType);
+    }
+    const qs = params.toString();
+    return this.requestJson(
+      `/api/venues/${encodeURIComponent(venue)}/markets${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  selectVenueInstrument(venue: string, instrumentId: string): Promise<Instrument> {
+    return this.requestJson("/api/instruments/select", {
+      method: "POST",
+      body: JSON.stringify({ venue, instrumentId }),
+    });
+  }
+
+  listInstruments(): Promise<readonly Instrument[]> {
+    return this.requestJson("/api/instruments?activeOnly=true");
+  }
+
+  queryBars(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs?: number,
+    limitBars = 200,
+  ): Promise<PointInTimeView> {
+    const params = new URLSearchParams({
+      instrumentId,
+      timeframe,
+      limitBars: String(limitBars),
+      includeDerivatives: "true",
+    });
+    if (cutoffTs !== undefined) {
+      params.set("cutoffTs", String(cutoffTs));
+    }
+    return this.requestJson(`/api/bars?${params.toString()}`);
+  }
+
+  computeChartState(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs?: number,
+    limitBars = 200,
+  ): Promise<ChartStateResponse> {
+    const params = new URLSearchParams({
+      instrumentId,
+      timeframe,
+      limitBars: String(limitBars),
+      includeDerivatives: "true",
+    });
+    if (cutoffTs !== undefined) {
+      params.set("cutoffTs", String(cutoffTs));
+    }
+    return this.requestJson(`/api/chart-state?${params.toString()}`);
+  }
+
+  listPlugins(): Promise<readonly PluginDescriptor[]> {
+    return this.requestJson("/api/plugins");
+  }
+
+  setPluginConfig(
+    pluginId: string,
+    input: { readonly enabled: boolean; readonly params: Record<string, unknown> },
+  ): Promise<PluginConfig> {
+    return this.requestJson(`/api/plugins/${encodeURIComponent(pluginId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  listOverlays(
+    instrumentId: string,
+    timeframe?: Timeframe,
+    filter?: OverlayFilterInput,
+  ): Promise<readonly ChartOverlay[]> {
+    const params = new URLSearchParams({ instrumentId });
+    if (timeframe) params.set("timeframe", timeframe);
+    if (filter?.outputSources && filter.outputSources.length > 0) {
+      params.set("outputSources", filter.outputSources.join(","));
+    }
+    if (filter?.kinds && filter.kinds.length > 0) {
+      params.set("kinds", filter.kinds.join(","));
+    }
+    if (filter?.includeInactive) {
+      params.set("includeInactive", "true");
+    }
+    return this.requestJson(`/api/overlays?${params.toString()}`);
+  }
+
+  upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay> {
+    return this.requestJson("/api/overlays", {
+      method: "POST",
+      body: JSON.stringify(overlay),
+    });
+  }
+
+  editOverlayAsHuman(overlayId: string, patch: HumanOverlayEditInput): Promise<ChartOverlay> {
+    return this.requestJson(`/api/overlays/${encodeURIComponent(overlayId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]> {
+    const params = new URLSearchParams();
+    if (instrumentId) params.set("instrumentId", instrumentId);
+    if (status) params.set("status", status);
+    const qs = params.toString();
+    return this.requestJson(`/api/drafts${qs ? `?${qs}` : ""}`);
+  }
+
+  reviewDraft(
+    draftId: string,
+    decision: "APPROVED" | "REJECTED",
+    reviewNote?: string,
+  ): Promise<ReviewDraftResponse> {
+    return this.requestJson(`/api/drafts/${encodeURIComponent(draftId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({
+        decision,
+        ...(reviewNote ? { reviewNote } : {}),
+      }),
+    });
+  }
+
+  listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
+    const params = new URLSearchParams();
+    if (instrumentId) params.set("instrumentId", instrumentId);
+    const qs = params.toString();
+    return this.requestJson(`/api/alerts${qs ? `?${qs}` : ""}`);
+  }
+
+  upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
+    return this.requestJson("/api/alerts", {
+      method: "POST",
+      body: JSON.stringify(rule),
+    });
+  }
+
+  disableAlertRule(
+    alertId: string,
+  ): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }> {
+    return this.requestJson(`/api/alerts/${encodeURIComponent(alertId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  listAlertTriggers(limit = 50): Promise<readonly AlertTriggerEvent[]> {
+    return this.requestJson(`/api/alert-triggers?limit=${limit}`);
+  }
+
+  async getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {
+    try {
+      return await this.requestJson(`/api/snapshots/${encodeURIComponent(snapshotId)}`);
+    } catch (error) {
+      if (error instanceof GatewayHttpError && error.statusCode === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  listAuditRecords(limit = 20): Promise<readonly AuditRecord[]> {
+    return this.requestJson(`/api/audit?limit=${limit}`);
+  }
+
+  getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
+    return this.requestJson("/api/system/state");
+  }
+
+  triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }> {
+    return this.requestJson("/api/system/latching-stop", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  releaseLatchingStop(): Promise<{ readonly mode: SystemTradingMode }> {
+    return this.requestJson("/api/system/release-stop", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  subscribeEvents(
+    onEvent: (event: CoreEvent) => void,
+    onStatus?: (status: WsConnectionStatus) => void,
+  ): () => void {
+    if (typeof WebSocket === "undefined") {
+      onStatus?.("disconnected");
+      return () => {};
+    }
+
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = (): void => {
+      if (closed) return;
+      onStatus?.("connecting");
+      const url = new URL(this.config.wsUrl);
+      url.searchParams.set("token", this.config.humanToken);
+      ws = new WebSocket(url.toString());
+
+      ws.addEventListener("open", () => {
+        if (!closed) {
+          onStatus?.("connected");
+        }
+      });
+
+      ws.addEventListener("message", (msg) => {
+        if (closed || typeof msg.data !== "string") return;
+        try {
+          const parsed = JSON.parse(msg.data) as CoreEvent;
+          onEvent(parsed);
+        } catch {
+          // Ignore malformed event payloads
+        }
+      });
+
+      ws.addEventListener("close", () => {
+        if (closed) return;
+        onStatus?.("disconnected");
+        reconnectTimer = setTimeout(connect, 2_000);
+      });
+
+      ws.addEventListener("error", () => {
+        if (!closed) {
+          onStatus?.("disconnected");
+        }
+      });
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+      }
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+      onStatus?.("disconnected");
+    };
+  }
+}
