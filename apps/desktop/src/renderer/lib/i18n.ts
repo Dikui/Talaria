@@ -87,6 +87,25 @@ export interface WorkbenchMessages {
   readonly derivFunding: string;
   readonly derivOi: string;
   readonly derivTopLs: string;
+  readonly microBbo: string;
+  readonly microSpread: string;
+  readonly microObi05: string;
+  readonly microWalls: string;
+  readonly microBidWallShort: string;
+  readonly microAskWallShort: string;
+  readonly microRecentLiqs: string;
+  readonly microLiqLongShort: (longLabel: string, shortLabel: string, count: number) => string;
+  readonly microNone: string;
+  pinCollectorBtn(pinned: boolean, count: number, max: number): string;
+  readonly pinCollectorTitle: string;
+  pinnedListToggleTitle: string;
+  pinnedListHeading: string;
+  unpinInstrumentAria(instrumentId: string): string;
+  coverageCollectedBadge(earliestLabel: string, isPartial: boolean): string;
+  readonly coverageEmptyBadge: string;
+  readonly coverageEmptyTooltip: string;
+  coverageCollectedTooltip(earliestLabel: string, liqNote: string, obNote: string): string;
+  readonly coverageGapWarning: string;
   readonly timeframeAria: string;
   readonly timeframeSelectAria: string;
   readonly chartTimeframesAria: string;
@@ -288,6 +307,29 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   derivFunding: "资金费率",
   derivOi: "持仓量",
   derivTopLs: "大户多空比",
+  microBbo: "盘口 BBO",
+  microSpread: "价差",
+  microObi05: "OBI (±0.5%)",
+  microWalls: "挂单墙",
+  microBidWallShort: "买",
+  microAskWallShort: "卖",
+  microRecentLiqs: "近期强平",
+  microLiqLongShort: (longLabel, shortLabel, count) => `${count}笔 · 多${longLabel} / 空${shortLabel}`,
+  microNone: "暂无",
+  pinCollectorBtn: (pinned, count, max) =>
+    pinned ? `已钉选后台 (${count}/${max})` : `钉选后台 (${count}/${max})`,
+  pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线、衍生品、强平与 1m 盘口摘要）",
+  pinnedListToggleTitle: "查看或管理全部已钉选的后台常驻采集标的",
+  pinnedListHeading: "后台常驻采集清单",
+  unpinInstrumentAria: (id) => `取消钉选 ${id}`,
+  coverageCollectedBadge: (earliestLabel, isPartial) =>
+    isPartial ? `微结构起点 ${earliestLabel} (部分缺失)` : `微结构起点 ${earliestLabel}`,
+  coverageEmptyBadge: "实时采集中 · 无历史归档",
+  coverageEmptyTooltip:
+    "强平与盘口摘要仅从本地开启实时采集起留存，无交易所历史归档；更早的 K 线区间无记录不代表市场无活动。",
+  coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
+    `本地最早采集起点：${earliestLabel}\n强平流：${liqNote}\n盘口摘要：${obNote}`,
+  coverageGapWarning: "注意：当前图表包含早于本地采集起点的历史 K 线，早段无记录不代表市场无活动。",
   timeframeAria: "快捷周期切换",
   timeframeSelectAria: "全部 K 线级别",
   chartTimeframesAria: "图表 K 线级别切换",
@@ -532,6 +574,31 @@ const EN_MESSAGES: WorkbenchMessages = {
   derivFunding: "Funding",
   derivOi: "OI",
   derivTopLs: "Top L/S",
+  microBbo: "BBO",
+  microSpread: "Spread",
+  microObi05: "OBI (±0.5%)",
+  microWalls: "Walls",
+  microBidWallShort: "B",
+  microAskWallShort: "A",
+  microRecentLiqs: "Recent Liq",
+  microLiqLongShort: (longLabel, shortLabel, count) => `${count} · L ${longLabel} / S ${shortLabel}`,
+  microNone: "None",
+  pinCollectorBtn: (pinned, count, max) =>
+    pinned ? `Pinned (${count}/${max})` : `Pin Collector (${count}/${max})`,
+  pinCollectorTitle:
+    "Toggle persistent background collection (1m bars, derivatives, liquidations & orderbook summary)",
+  pinnedListToggleTitle: "Inspect or unpin active background collectors",
+  pinnedListHeading: "Pinned Collectors",
+  unpinInstrumentAria: (id) => `Unpin ${id}`,
+  coverageCollectedBadge: (earliestLabel, isPartial) =>
+    isPartial ? `Micro From ${earliestLabel} (Partial)` : `Micro From ${earliestLabel}`,
+  coverageEmptyBadge: "Collecting live · No archive",
+  coverageEmptyTooltip:
+    "Collecting from live stream — no historical archive; earlier bars without microstructure records do not imply zero market activity.",
+  coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
+    `Local collection start: ${earliestLabel}\nLiquidations: ${liqNote}\nOrder Book: ${obNote}`,
+  coverageGapWarning:
+    "Note: Loaded bars predate local collection start; missing earlier records do not imply zero market activity.",
   timeframeAria: "Quick timeframe switcher",
   timeframeSelectAria: "All timeframes",
   chartTimeframesAria: "Chart timeframe selector",
@@ -718,6 +785,8 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.ema": "指数移动平均线 (EMA)",
   "indicator.orderflow-cvd": "主动买卖量与累计成交量差 (CVD)",
   "indicator.perp-derivatives": "永续合约衍生品监控 (OI / 费率 / 基差 / 多空比)",
+  "indicator.orderbook-liquidity": "盘口深度与挂单墙",
+  "indicator.liquidation-flow": "真实强平流与爆仓标记",
   "structure.swing-key-level": "波段高低关键位",
   "structure.fvg": "公允价值缺口 (FVG)",
   "structure.liquidation-clusters": "预估爆仓清算密集区",
@@ -747,6 +816,32 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   include50x: "包含 50x 杠杆",
   include25x: "包含 25x 杠杆",
   include10x: "包含 10x 杠杆",
+  minPersistenceMinutes: "最小持续分钟数",
+  wallMatchTolerancePct: "挂单墙价格容差 %",
+  wallZoneBandPct: "挂单墙区间厚度 %",
+  spreadAlertBps: "价差预警阈值 (bps)",
+  depthDropPct: "深度骤降阈值 %",
+  minMarkerNotional: "主图标记阈值 ($)",
+  cascadeBarNotional: "连环强平K线阈值 ($)",
+  binWidthPct: "分箱宽度 %",
+  mmr: "维持保证金率",
+};
+
+const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "indicator.orderbook-liquidity": {
+    obi05: "失衡度 OBI (±0.5%)",
+    bidDepth05: "买盘深度 ±0.5% ($)",
+    askDepth05: "卖盘深度 ±0.5% ($)",
+    obi20: "失衡度 OBI (±2%)",
+    bidDepth20: "买盘深度 ±2% ($)",
+    askDepth20: "卖盘深度 ±2% ($)",
+    spreadBps: "价差 (bps)",
+  },
+  "indicator.liquidation-flow": {
+    longLiqNotional: "多头强平 ($)",
+    shortLiqNotional: "空头强平 ($)",
+    netLiqDelta: "净强平差 ($)",
+  },
 };
 
 export function resolveInitialLocale(explicitLocale?: WorkbenchLocale): WorkbenchLocale {
@@ -782,12 +877,28 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
   return locale === "zh-CN" ? ZH_CN_MESSAGES : EN_MESSAGES;
 }
 
+const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
+  "indicator.ema": "Exponential Moving Average (EMA)",
+  "indicator.orderflow-cvd": "Taker Volume & CVD",
+  "indicator.perp-derivatives": "Perpetual Derivatives (OI / Funding / Basis / L/S)",
+  "indicator.orderbook-liquidity": "Order Book Depth & Liquidity Walls",
+  "indicator.liquidation-flow": "Real Liquidation Flow & Markers",
+  "structure.swing-key-level": "Swing Key Levels",
+  "structure.fvg": "Fair Value Gap (FVG)",
+  "structure.liquidation-clusters": "Estimated Liquidation Clusters",
+  "signal.structure-touch": "Structure Touch & Breakout Signals",
+};
+
 export function localizePluginDisplayName(
   locale: WorkbenchLocale,
   pluginId: string,
   fallbackDisplayName: string,
 ): string {
-  if (locale === "en") return fallbackDisplayName;
+  if (locale === "en") {
+    return fallbackDisplayName === pluginId
+      ? (PLUGIN_NAME_EN[pluginId] ?? fallbackDisplayName)
+      : fallbackDisplayName;
+  }
   return PLUGIN_NAME_ZH[pluginId] ?? fallbackDisplayName;
 }
 
@@ -803,6 +914,16 @@ export function localizePluginParamLabel(
 ): string {
   if (locale === "en") return fallbackLabel ?? paramKey;
   return PLUGIN_PARAM_LABEL_ZH[paramKey] ?? fallbackLabel ?? paramKey;
+}
+
+export function localizePluginSeriesLabel(
+  locale: WorkbenchLocale,
+  pluginId: string,
+  field: string,
+  fallbackLabel?: string,
+): string {
+  if (locale === "en") return fallbackLabel ?? field;
+  return PLUGIN_SERIES_LABEL_ZH[pluginId]?.[field] ?? fallbackLabel ?? field;
 }
 
 export function formatLocalizedDraftPayloadSummary(

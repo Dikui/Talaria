@@ -110,3 +110,5 @@ export interface DeterministicCorePort {
   listPinnedCollectors?(): Promise<readonly string[]>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<readonly string[]>;
 }
+
+export const MAX_PINNED_COLLECTORS = 10 as const;

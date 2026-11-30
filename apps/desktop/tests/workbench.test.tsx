@@ -22,6 +22,9 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type Instrument,
+  type LiquidationRecord,
+  type MicrostructureCoverageNotice,
+  type OrderBookSummaryRecord,
   type ProposalDraft,
   type SystemTradingMode,
   type VenueDescriptor,
@@ -134,9 +137,58 @@ function makeFakeGatewayClient(overrides?: {
   drafts?: ProposalDraft[];
   alerts?: AlertRule[];
   triggers?: AlertTriggerEvent[];
+  emptyMicrostructureFor?: readonly string[];
 }) {
   const bars = makeSampleBars();
   let overlays = makeSampleOverlays(bars);
+  let pinnedCollectors: string[] = [];
+  const latestOrderBookByInstrument: Record<string, OrderBookSummaryRecord | null> = {
+    "OKX:BTC-USDT-PERP": {
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: 1_700_000_240_000,
+      tsAvailable: 1_700_000_240_100,
+      bestBid: assertDecimalStr("50050.0"),
+      bestAsk: assertDecimalStr("50052.0"),
+      spreadBps: assertDecimalStr("0.40"),
+      bidDepth05Pct: assertDecimalStr("1200000"),
+      askDepth05Pct: assertDecimalStr("950000"),
+      obi05Pct: assertDecimalStr("0.1163"),
+      bidDepth20Pct: assertDecimalStr("4500000"),
+      askDepth20Pct: assertDecimalStr("4100000"),
+      obi20Pct: assertDecimalStr("0.0465"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49950.0"),
+      bidWallNotional: assertDecimalStr("860000"),
+      askWallPrice: assertDecimalStr("50340.0"),
+      askWallNotional: assertDecimalStr("790000"),
+    },
+  };
+  const recentLiquidationsByInstrument: Record<string, LiquidationRecord[]> = {
+    "OKX:BTC-USDT-PERP": [
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        tsEvent: 1_700_000_210_000,
+        tsAvailable: 1_700_000_210_200,
+        side: "long",
+        price: assertDecimalStr("49980.0"),
+        qty: assertDecimalStr("4.400"),
+        notional: assertDecimalStr("219912"),
+        source: "rest",
+        eventId: "wb-liq-1",
+      },
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        tsEvent: 1_700_000_230_000,
+        tsAvailable: 1_700_000_230_200,
+        side: "short",
+        price: assertDecimalStr("50120.0"),
+        qty: assertDecimalStr("2.500"),
+        notional: assertDecimalStr("125300"),
+        source: "ws",
+        eventId: "wb-liq-2",
+      },
+    ],
+  };
   let mode: SystemTradingMode = overrides?.mode ?? "ANALYSIS_ONLY";
   let drafts: ProposalDraft[] = overrides?.drafts ?? [
     {
@@ -458,6 +510,7 @@ function makeFakeGatewayClient(overrides?: {
     setFocusedStreams: vi.fn(),
     enqueueDownloadJob: vi.fn(),
     controlDownloadJob: vi.fn(),
+    setPinnedCollectors: vi.fn(),
   };
 
   const client: TalariaGatewayClient = {
@@ -687,6 +740,54 @@ function makeFakeGatewayClient(overrides?: {
       downloadJobs = downloadJobs.map((j) => (j.jobId === jobId ? updated : j));
       return updated;
     },
+    getMicrostructureState: async (instId) => {
+      if (overrides?.emptyMicrostructureFor?.includes(instId)) {
+        return {
+          instrumentId: instId,
+          latestOrderBook: null,
+          recentLiquidations: [],
+          coverage: {
+            instrumentId: instId,
+            venue: instId.startsWith("BINANCE:") ? "binance" : "okx",
+            liquidationNote: "Binance WS forceOrder (exchange-throttled); archived from local collection start.",
+            orderBookNote: "Binance L2 depth summary; archived from local collection start.",
+          } satisfies MicrostructureCoverageNotice,
+        };
+      }
+      const latestOrderBook = latestOrderBookByInstrument[instId] ?? null;
+      const recentLiquidations = recentLiquidationsByInstrument[instId] ?? [];
+      return {
+        instrumentId: instId,
+        latestOrderBook,
+        recentLiquidations,
+        coverage: {
+          instrumentId: instId,
+          venue: instId.startsWith("BINANCE:") ? "binance" : "okx",
+          ...(recentLiquidations.length > 0
+            ? {
+                earliestLiquidationTs: recentLiquidations[0]!.tsEvent,
+                latestLiquidationTs: recentLiquidations[recentLiquidations.length - 1]!.tsEvent,
+              }
+            : {}),
+          ...(latestOrderBook
+            ? {
+                earliestOrderBookTs: latestOrderBook.tsEvent,
+                latestOrderBookTs: latestOrderBook.tsEvent,
+              }
+            : {}),
+          liquidationNote:
+            "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.",
+          orderBookNote:
+            "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.",
+        },
+      };
+    },
+    listPinnedCollectors: async () => ({ instrumentIds: pinnedCollectors }),
+    setPinnedCollectors: async (instrumentIds) => {
+      calls.setPinnedCollectors(instrumentIds);
+      pinnedCollectors = [...instrumentIds];
+      return { instrumentIds: pinnedCollectors };
+    },
     subscribeEvents: (onEvent, onStatus) => {
       listeners.add(onEvent);
       onStatus?.("connected");
@@ -803,6 +904,86 @@ describe("ChartSurfaceAdapter", () => {
 
     adapter.destroy();
     container.remove();
+  });
+
+  it("renders orderbook-liquidity and liquidation-flow sub-panes plus zone/annotation main-chart linkage in fallback SVG", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const bars = makeSampleBars("OKX:BTC-USDT-PERP");
+    const adapter = new ChartSurfaceAdapter(container, {
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {
+        "indicator.orderbook-liquidity": bars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          values: {
+            obi05: assertDecimalStr(i % 2 === 0 ? "0.12" : "-0.08"),
+            spreadBps: assertDecimalStr("0.45"),
+          },
+        })),
+        "indicator.liquidation-flow": bars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          values: {
+            longLiqNotional: assertDecimalStr(i === 2 ? "220000" : "0"),
+            shortLiqNotional: assertDecimalStr(i === 4 ? "180000" : "0"),
+          },
+        })),
+      },
+      overlays: [
+        {
+          overlayId: "ov-wall-1",
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "1m",
+          kind: "zone",
+          source: "DETERMINISTIC",
+          title: "Bid Wall $860K (5m)",
+          geometry: {
+            kind: "zone",
+            lowerPrice: assertDecimalStr("49940.0"),
+            upperPrice: assertDecimalStr("49960.0"),
+            startTs: bars[0]!.tsEvent,
+          },
+          lineage: [],
+          pluginId: "indicator.orderbook-liquidity",
+          createdTs: bars[0]!.tsEvent,
+          updatedTs: bars[0]!.tsEvent,
+          active: true,
+        },
+        {
+          overlayId: "ov-liq-1",
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "1m",
+          kind: "annotation",
+          source: "DETERMINISTIC",
+          title: "Liq LONG $220K",
+          geometry: {
+            kind: "annotation",
+            anchor: { ts: bars[2]!.tsEvent, price: assertDecimalStr("49990.0") },
+            text: "Liq LONG $220K",
+          },
+          lineage: [],
+          pluginId: "indicator.liquidation-flow",
+          createdTs: bars[2]!.tsEvent,
+          updatedTs: bars[2]!.tsEvent,
+          active: true,
+        },
+      ],
+      theme: "dark",
+      locale: "zh-CN",
+    });
+
+    try {
+      const priceSvg = container.querySelector('[data-testid="chart-price-svg"]');
+      expect(priceSvg).not.toBeNull();
+      expect(priceSvg!.querySelector('[data-overlay-id="ov-liq-1"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="chart-subpane-indicator.orderbook-liquidity"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="chart-subpane-indicator.liquidation-flow"]')).not.toBeNull();
+    } finally {
+      adapter.destroy();
+      container.remove();
+    }
   });
 });
 
@@ -1242,6 +1423,116 @@ describe("Workbench UI", () => {
     fireEvent.click(screen.getByTestId("cancel-job-dl-1"));
     await waitFor(() => {
       expect(calls.controlDownloadJob).toHaveBeenCalledWith("dl-1", "cancel");
+    });
+  });
+
+  it("displays perpetual microstructure readouts, pin collector toggle, live WS updates, coverage notices, and hides on spot", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls, emitEvent } = makeFakeGatewayClient({
+      emptyMicrostructureFor: ["OKX:ETH-USDT-PERP"],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      const strip = screen.getByTestId("derivatives-strip");
+      expect(strip.textContent).toContain("0.40 bps");
+      expect(strip.textContent).toContain("+0.1163");
+      expect(strip.textContent).toContain("49950.0");
+      expect(strip.textContent).toContain("50340.0");
+    });
+
+    const pinBtn = screen.getByTestId("pin-collector-btn");
+    expect(pinBtn.textContent).toContain("(0/10)");
+    fireEvent.click(pinBtn);
+
+    await waitFor(() => {
+      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["OKX:BTC-USDT-PERP"]);
+      expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (1/10)");
+    });
+
+    const coverageBadge = screen.getByTestId("microstructure-coverage-badge");
+    expect(coverageBadge.textContent).not.toContain("Collecting live");
+
+    // WS live microstructure + pinned updates
+    emitEvent({
+      type: "market.orderbook_summary",
+      tsUtc: 1_700_000_250_000,
+      record: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        tsEvent: 1_700_000_250_000,
+        tsAvailable: 1_700_000_250_050,
+        bestBid: assertDecimalStr("50060.0"),
+        bestAsk: assertDecimalStr("50064.0"),
+        spreadBps: assertDecimalStr("0.80"),
+        bidDepth05Pct: assertDecimalStr("1300000"),
+        askDepth05Pct: assertDecimalStr("900000"),
+        obi05Pct: assertDecimalStr("0.1818"),
+        bidDepth20Pct: assertDecimalStr("4600000"),
+        askDepth20Pct: assertDecimalStr("4000000"),
+        obi20Pct: assertDecimalStr("0.0698"),
+        wallBandPct: assertDecimalStr("0.05"),
+        bidWallPrice: assertDecimalStr("49960.0"),
+        bidWallNotional: assertDecimalStr("910000"),
+        askWallPrice: assertDecimalStr("50350.0"),
+        askWallNotional: assertDecimalStr("830000"),
+      },
+    });
+    emitEvent({
+      type: "streams.pinned_updated",
+      tsUtc: 1_700_000_251_000,
+      instrumentIds: ["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP"],
+    });
+
+    await waitFor(() => {
+      const strip = screen.getByTestId("derivatives-strip");
+      expect(strip.textContent).toContain("50060.0 / 50064.0");
+      expect(strip.textContent).toContain("0.80 bps");
+      expect(strip.textContent).toContain("+0.1818");
+      expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (2/10)");
+    });
+
+    // Open pinned collectors list popover and unpin BINANCE:BTC-USDT-PERP remotely
+    fireEvent.click(screen.getByTestId("pinned-list-toggle"));
+    await waitFor(() => {
+      const popover = screen.getByTestId("pinned-collectors-popover");
+      expect(popover.textContent).toContain("BINANCE:BTC-USDT-PERP");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Unpin BINANCE:BTC-USDT-PERP" }));
+    await waitFor(() => {
+      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["OKX:BTC-USDT-PERP"]);
+      expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (1/10)");
+    });
+
+    // Click coverage badge to inspect coverage details popover
+    fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
+    await waitFor(() => {
+      const covPopover = screen.getByTestId("microstructure-coverage-popover");
+      expect(covPopover.textContent).toContain("OKX L2 books depth summary");
+    });
+
+    // Switch to OKX:ETH-USDT-PERP (configured with empty microstructure coverage)
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:ETH-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:ETH-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("microstructure-coverage-badge").textContent).toContain(
+        "Collecting live",
+      );
+    });
+
+    // Switch to spot instrument -> strip, pin button, coverage badge hidden
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("derivatives-strip")).toBeNull();
+      expect(screen.queryByTestId("pin-collector-btn")).toBeNull();
+      expect(screen.queryByTestId("microstructure-coverage-badge")).toBeNull();
     });
   });
 });

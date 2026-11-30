@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import type { Timeframe } from "@talaria/types";
+import { useEffect, useRef, useState } from "react";
+import { MAX_PINNED_COLLECTORS, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
@@ -35,6 +35,17 @@ function formatCompactValue(raw: string | undefined): string {
   return num.toFixed(2);
 }
 
+function formatSignedDecimal(raw: string | undefined, decimals = 4): string {
+  if (!raw) return "—";
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return raw;
+  return `${num >= 0 ? "+" : ""}${num.toFixed(decimals)}`;
+}
+
+function formatUtcMinuteLabel(ts: number): string {
+  return `${new Date(ts).toISOString().slice(5, 16).replace("T", " ")}Z`;
+}
+
 export function ChartPane() {
   const {
     instrumentId,
@@ -47,6 +58,11 @@ export function ChartPane() {
     seriesByPlugin,
     seriesMetaByPlugin,
     latestDerivatives,
+    latestOrderBook,
+    recentLiquidations,
+    microstructureCoverage,
+    pinnedCollectors,
+    togglePinnedCollector,
     feedStatuses,
     wsStatus,
     filteredOverlays,
@@ -69,6 +85,8 @@ export function ChartPane() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
+  const [pinnedListOpen, setPinnedListOpen] = useState(false);
+  const [coverageOpen, setCoverageOpen] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -137,6 +155,47 @@ export function ChartPane() {
   const topLsRec =
     latestDerivatives.top_long_short_position_ratio ?? latestDerivatives.global_long_short_ratio;
 
+  const isPinned = pinnedCollectors.includes(instrumentId);
+  let longLiqTotal = 0;
+  let shortLiqTotal = 0;
+  for (const liq of recentLiquidations) {
+    const notional = Number(liq.notional);
+    if (!Number.isFinite(notional)) continue;
+    if (liq.side === "long") longLiqTotal += notional;
+    else shortLiqTotal += notional;
+  }
+  const recentLiqText =
+    recentLiquidations.length === 0
+      ? t.microNone
+      : t.microLiqLongShort(
+          `$${formatCompactValue(String(longLiqTotal))}`,
+          `$${formatCompactValue(String(shortLiqTotal))}`,
+          recentLiquidations.length,
+        );
+
+  const earliestMicroCandidates = [
+    microstructureCoverage?.earliestLiquidationTs,
+    microstructureCoverage?.earliestOrderBookTs,
+  ].filter((v): v is number => typeof v === "number");
+  const earliestMicroTs =
+    earliestMicroCandidates.length > 0 ? Math.min(...earliestMicroCandidates) : undefined;
+  const hasMicroHistory = earliestMicroTs !== undefined;
+  const hasPartialCoverageGap =
+    hasMicroHistory && bars.length > 0 && bars[0]!.tsEvent < earliestMicroTs;
+  const earliestMicroLabel = hasMicroHistory ? formatUtcMinuteLabel(earliestMicroTs) : "";
+  const coverageBadgeText = hasMicroHistory
+    ? t.coverageCollectedBadge(earliestMicroLabel, hasPartialCoverageGap)
+    : t.coverageEmptyBadge;
+  const coverageTooltip = hasMicroHistory
+    ? t.coverageCollectedTooltip(
+        new Date(earliestMicroTs).toISOString(),
+        microstructureCoverage?.liquidationNote ?? "",
+        microstructureCoverage?.orderBookNote ?? "",
+      )
+    : microstructureCoverage
+      ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}\n${microstructureCoverage.orderBookNote}`
+      : t.coverageEmptyTooltip;
+
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
       <div className="chart-subbar">
@@ -198,6 +257,108 @@ export function ChartPane() {
             <span className="deriv-label">{t.derivTopLs}</span>
             <span className="deriv-value">{topLsRec?.value ?? "—"}</span>
           </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microBbo}</span>
+            <span className="deriv-value">
+              {latestOrderBook
+                ? `${latestOrderBook.bestBid} / ${latestOrderBook.bestAsk}`
+                : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microSpread}</span>
+            <span className="deriv-value">
+              {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microObi05}</span>
+            <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microWalls}</span>
+            <span className="deriv-value">
+              {latestOrderBook
+                ? `${t.microBidWallShort} ${latestOrderBook.bidWallPrice} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${latestOrderBook.askWallPrice} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
+                : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
+            <span className="deriv-label">{t.microRecentLiqs}</span>
+            <span className="deriv-value">{recentLiqText}</span>
+          </span>
+          <span className="deriv-actions">
+            <button
+              type="button"
+              className={`pin-collector-btn ${isPinned ? "is-pinned" : ""}`}
+              data-testid="pin-collector-btn"
+              title={t.pinCollectorTitle}
+              aria-pressed={isPinned}
+              onClick={() => void togglePinnedCollector(instrumentId)}
+            >
+              {t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}
+            </button>
+            {pinnedCollectors.length > 0 && (
+              <button
+                type="button"
+                className="pin-list-toggle-btn"
+                data-testid="pinned-list-toggle"
+                title={t.pinnedListToggleTitle}
+                aria-expanded={pinnedListOpen}
+                onClick={() => {
+                  setPinnedListOpen((v) => !v);
+                  setCoverageOpen(false);
+                }}
+              >
+                {pinnedListOpen ? "▲" : "▾"}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`micro-coverage-badge ${hasMicroHistory ? (hasPartialCoverageGap ? "has-gap" : "has-history") : "is-empty"}`}
+              data-testid="microstructure-coverage-badge"
+              title={coverageTooltip}
+              aria-expanded={coverageOpen}
+              onClick={() => {
+                setCoverageOpen((v) => !v);
+                setPinnedListOpen(false);
+              }}
+            >
+              {coverageBadgeText}
+            </button>
+          </span>
+        </div>
+      )}
+      {contractType === "perpetual" && pinnedListOpen && pinnedCollectors.length > 0 && (
+        <div className="micro-popover-bar" data-testid="pinned-collectors-popover">
+          <span className="micro-popover-title">{t.pinnedListHeading}:</span>
+          <span className="micro-popover-chips">
+            {pinnedCollectors.map((id) => (
+              <span className="pinned-chip" key={id}>
+                <span>{id}</span>
+                <button
+                  type="button"
+                  className="pinned-chip-remove"
+                  aria-label={t.unpinInstrumentAria(id)}
+                  onClick={() => void togglePinnedCollector(id)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
+      {contractType === "perpetual" && coverageOpen && (
+        <div className="micro-popover-bar micro-coverage-details" data-testid="microstructure-coverage-popover">
+          {hasPartialCoverageGap && <div className="coverage-gap-warn">{t.coverageGapWarning}</div>}
+          {!hasMicroHistory && <div>{t.coverageEmptyTooltip}</div>}
+          {microstructureCoverage && (
+            <div className="coverage-notes">
+              <div>{microstructureCoverage.liquidationNote}</div>
+              <div>{microstructureCoverage.orderBookNote}</div>
+            </div>
+          )}
         </div>
       )}
       <div

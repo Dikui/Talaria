@@ -525,4 +525,109 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const jobs = (await listDlRes.json()) as Array<{ jobId: string; state: string }>;
     expect(jobs.some((j) => j.jobId === createdJob.jobId)).toBe(true);
   });
+
+  it("serves microstructure latest + pinned collector REST routes and forwards WS microstructure/pinned events", async () => {
+    const { descriptor, dataFoundation, baseTs } = await setupServer();
+
+    const ws = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.HUMAN}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    const receivedEvents: CoreEvent[] = [];
+    ws.on("message", (raw) => {
+      receivedEvents.push(JSON.parse(raw.toString("utf8")) as CoreEvent);
+    });
+
+    await dataFoundation.ingestOrderBookSummary({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_050,
+      bestBid: assertDecimalStr("50000.0"),
+      bestAsk: assertDecimalStr("50005.0"),
+      spreadBps: assertDecimalStr("1.00"),
+      bidDepth05Pct: assertDecimalStr("800000"),
+      askDepth05Pct: assertDecimalStr("700000"),
+      obi05Pct: assertDecimalStr("0.0667"),
+      bidDepth20Pct: assertDecimalStr("3000000"),
+      askDepth20Pct: assertDecimalStr("2800000"),
+      obi20Pct: assertDecimalStr("0.0345"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49800.0"),
+      bidWallNotional: assertDecimalStr("450000"),
+      askWallPrice: assertDecimalStr("50250.0"),
+      askWallNotional: assertDecimalStr("420000"),
+    });
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 62_000,
+      tsAvailable: baseTs + 62_100,
+      side: "short",
+      price: assertDecimalStr("50200.0"),
+      qty: assertDecimalStr("3.500"),
+      notional: assertDecimalStr("175700"),
+      source: "ws",
+      eventId: "liq-http-1",
+    });
+
+    const microRes = await fetch(
+      `${descriptor.baseUrl}/api/microstructure/latest?instrumentId=OKX:BTC-USDT-PERP&limit=10`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(microRes.status).toBe(200);
+    const microBody = (await microRes.json()) as {
+      instrumentId: string;
+      latestOrderBook: { spreadBps: string } | null;
+      recentLiquidations: Array<{ eventId?: string }>;
+      coverage: { venue: string } | null;
+    };
+    expect(microBody.instrumentId).toBe("OKX:BTC-USDT-PERP");
+    expect(microBody.latestOrderBook?.spreadBps).toBe("1.00");
+    expect(microBody.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-http-1"]);
+    expect(microBody.coverage?.venue).toBe("okx");
+
+    const agentPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(agentPinRes.status).toBe(403);
+
+    const badPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-SPOT"] }),
+    });
+    expect(badPinRes.status).toBe(400);
+
+    const humanPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(humanPinRes.status).toBe(200);
+    expect(await humanPinRes.json()).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+
+    const getPinnedRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(getPinnedRes.status).toBe(200);
+    expect(await getPinnedRes.json()).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+
+    await new Promise((r) => setTimeout(r, 80));
+    ws.close();
+
+    expect(receivedEvents.some((e) => e.type === "market.orderbook_summary")).toBe(true);
+    expect(receivedEvents.some((e) => e.type === "market.liquidation")).toBe(true);
+    expect(receivedEvents.some((e) => e.type === "streams.pinned_updated")).toBe(true);
+  });
 });

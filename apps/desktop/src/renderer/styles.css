@@ -357,15 +357,24 @@ body,
 @media (max-width: 767px) {
   .workbench-header {
     flex-wrap: wrap;
+    overflow-x: hidden;
+    max-width: 100%;
+    box-sizing: border-box;
     height: auto;
     min-height: 44px;
-    padding: 8px 12px;
+    padding: 8px 10px;
   }
 
   .header-controls,
   .header-status {
     flex-wrap: wrap;
     margin-left: 0;
+    max-width: 100%;
+  }
+
+  .instrument-picker-trigger {
+    max-width: 100%;
+    min-width: 0;
   }
 }
 
@@ -433,13 +442,25 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 32px;
   min-height: 32px;
-  padding: 0 12px;
+  padding: 2px 12px;
   overflow: hidden;
   white-space: nowrap;
   border-bottom: 1px solid var(--talaria-border);
   font-size: 12px;
+}
+
+@media (max-width: 767px) {
+  .chart-subbar {
+    flex-wrap: wrap;
+    white-space: normal;
+    padding: 4px 10px;
+    gap: 4px 8px;
+  }
+
+  .chart-ohlc-readout {
+    overflow-wrap: anywhere;
+  }
 }
 
 .chart-instrument-badge {
@@ -1144,21 +1165,26 @@ body,
 
 .derivatives-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
-  padding: 4px 12px;
+  gap: 5px 12px;
+  padding: 5px 12px;
   border-bottom: 1px solid var(--talaria-border);
   background: var(--talaria-bg);
   font-size: 11px;
-  overflow-x: auto;
-  white-space: nowrap;
+  overflow-x: hidden;
+  white-space: normal;
   flex-shrink: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .deriv-metric {
   display: inline-flex;
   align-items: baseline;
   gap: 5px;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .deriv-label {
@@ -1170,6 +1196,148 @@ body,
   color: var(--talaria-fg);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.deriv-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+@media (max-width: 767px) {
+  .deriv-actions {
+    margin-left: 0;
+  }
+}
+
+.pin-collector-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--talaria-border);
+  background: transparent;
+  color: var(--talaria-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pin-collector-btn:hover {
+  border-color: var(--talaria-accent);
+  color: var(--talaria-fg);
+}
+
+.pin-collector-btn.is-pinned {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+}
+
+.micro-coverage-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.micro-coverage-badge.has-history {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--talaria-accent);
+}
+
+.micro-coverage-badge.has-gap,
+.micro-coverage-badge.is-empty {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.pin-list-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--talaria-border);
+  background: transparent;
+  color: var(--talaria-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.micro-popover-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  font-size: 11px;
+  color: var(--talaria-muted);
+}
+
+.micro-popover-title {
+  font-weight: 600;
+  color: var(--talaria-fg);
+}
+
+.micro-popover-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pinned-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #10b981;
+  font-weight: 600;
+}
+
+.pinned-chip-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.micro-coverage-details {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.coverage-gap-warn {
+  color: #f59e0b;
+  font-weight: 600;
+}
+
+.coverage-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .talaria-fallback-subpane {
