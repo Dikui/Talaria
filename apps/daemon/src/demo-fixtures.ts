@@ -394,14 +394,105 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     }
   }
 
+  const { liquidations, orderBookSummaries } = generateMicrostructureFixtures({
+    btcBars: btc1mSeries.bars,
+    ethBars: eth1mSeries.bars,
+    btcTick,
+    ethTick,
+  });
+
+  return {
+    payload: {
+      bars: allBars,
+      derivatives,
+      liquidations,
+      orderBookSummaries,
+      discoverableInstruments: [...OKX_EXCHANGE_MARKETS, ...BINANCE_EXCHANGE_MARKETS],
+      fallbackBarGenerator: (instrument, timeframe) =>
+        generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
+    },
+    cutoffTs,
+    lastBtcBarTs: btc1mSeries.lastTs,
+    lastBtcClose: btc1mSeries.lastClose,
+  };
+}
+
+function buildOrderBookSummaryRecord(params: {
+  readonly instrumentId: string;
+  readonly tsEvent: number;
+  readonly tsAvailable: number;
+  readonly anchorPrice: DecimalStr;
+  readonly priceTick: DecimalStr;
+  readonly spreadStep: DecimalStr;
+  readonly bidDepth05Pct: DecimalStr;
+  readonly askDepth05Pct: DecimalStr;
+  readonly bidWallPrice: DecimalStr;
+  readonly bidWallNotional: DecimalStr;
+  readonly askWallPrice: DecimalStr;
+  readonly askWallNotional: DecimalStr;
+}): OrderBookSummaryRecord {
+  const bestBid = roundToTick(
+    subDec(params.anchorPrice, divDec(params.spreadStep, assertDecimalStr("2"))),
+    params.priceTick,
+    "floor",
+  );
+  const bestAsk = addDec(bestBid, params.spreadStep);
+  const spreadBps = assertDecimalStr(
+    ((Number(params.spreadStep) / Number(params.anchorPrice)) * 10_000).toFixed(2),
+  );
+  const obi05Pct = assertDecimalStr(
+    (
+      (Number(params.bidDepth05Pct) - Number(params.askDepth05Pct)) /
+      (Number(params.bidDepth05Pct) + Number(params.askDepth05Pct))
+    ).toFixed(4),
+  );
+  const bidDepth20Pct = mulDec(params.bidDepth05Pct, assertDecimalStr("3.8"));
+  const askDepth20Pct = mulDec(params.askDepth05Pct, assertDecimalStr("3.6"));
+  const obi20Pct = assertDecimalStr(
+    (
+      (Number(bidDepth20Pct) - Number(askDepth20Pct)) /
+      (Number(bidDepth20Pct) + Number(askDepth20Pct))
+    ).toFixed(4),
+  );
+
+  return OrderBookSummaryRecordSchema.parse({
+    instrumentId: params.instrumentId,
+    tsEvent: params.tsEvent,
+    tsAvailable: params.tsAvailable,
+    bestBid,
+    bestAsk,
+    spreadBps,
+    bidDepth05Pct: params.bidDepth05Pct,
+    askDepth05Pct: params.askDepth05Pct,
+    obi05Pct,
+    bidDepth20Pct,
+    askDepth20Pct,
+    obi20Pct,
+    wallBandPct: assertDecimalStr("0.05"),
+    bidWallPrice: params.bidWallPrice,
+    bidWallNotional: params.bidWallNotional,
+    askWallPrice: params.askWallPrice,
+    askWallNotional: params.askWallNotional,
+  });
+}
+
+function generateMicrostructureFixtures(params: {
+  readonly btcBars: readonly BarRecord[];
+  readonly ethBars: readonly BarRecord[];
+  readonly btcTick: DecimalStr;
+  readonly ethTick: DecimalStr;
+}): {
+  readonly liquidations: readonly LiquidationRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+} {
   const liquidations: LiquidationRecord[] = [];
   const orderBookSummaries: OrderBookSummaryRecord[] = [];
 
   const microTargets = [
     {
       instrumentId: "OKX:BTC-USDT-PERP",
-      bars: btc1mSeries.bars,
-      priceTick: btcTick,
+      bars: params.btcBars,
+      priceTick: params.btcTick,
       spreadStep: assertDecimalStr("2.0"),
       bidWallBase: assertDecimalStr("49950.0"),
       askWallBase: assertDecimalStr("50340.0"),
@@ -410,8 +501,8 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     },
     {
       instrumentId: "BINANCE:BTC-USDT-PERP",
-      bars: btc1mSeries.bars,
-      priceTick: btcTick,
+      bars: params.btcBars,
+      priceTick: params.btcTick,
       spreadStep: assertDecimalStr("2.5"),
       bidWallBase: assertDecimalStr("49940.0"),
       askWallBase: assertDecimalStr("50350.0"),
@@ -420,8 +511,8 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     },
     {
       instrumentId: "OKX:ETH-USDT-PERP",
-      bars: eth1mSeries.bars,
-      priceTick: ethTick,
+      bars: params.ethBars,
+      priceTick: params.ethTick,
       spreadStep: assertDecimalStr("0.15"),
       bidWallBase: assertDecimalStr("2997.00"),
       askWallBase: assertDecimalStr("3020.40"),
@@ -430,8 +521,8 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     },
     {
       instrumentId: "BTC-USDT-PERP",
-      bars: btc1mSeries.bars,
-      priceTick: btcTick,
+      bars: params.btcBars,
+      priceTick: params.btcTick,
       spreadStep: assertDecimalStr("2.0"),
       bidWallBase: assertDecimalStr("49950.0"),
       askWallBase: assertDecimalStr("50340.0"),
@@ -479,15 +570,12 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
       const bar = target.bars[idx]!;
       const isPersistentWindow = idx >= totalBars - 5;
       const isSpoofMinute = idx === totalBars - 8;
-      const bestBid = roundToTick(
+      const bestBidRef = roundToTick(
         subDec(bar.close, divDec(target.spreadStep, assertDecimalStr("2"))),
         target.priceTick,
         "floor",
       );
-      const bestAsk = addDec(bestBid, target.spreadStep);
-      const spreadBps = assertDecimalStr(
-        ((Number(target.spreadStep) / Number(bar.close)) * 10_000).toFixed(2),
-      );
+      const bestAskRef = addDec(bestBidRef, target.spreadStep);
       const wave = Math.sin((idx - 40) * 0.45);
       const bidDepth05 = roundToTick(
         mulDec(assertDecimalStr(String(Math.round(950_000 + wave * 240_000))), target.notionalMult),
@@ -499,21 +587,13 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
         assertDecimalStr("1"),
         "nearest",
       );
-      const obi05Pct = assertDecimalStr(
-        ((Number(bidDepth05) - Number(askDepth05)) / (Number(bidDepth05) + Number(askDepth05))).toFixed(4),
-      );
-      const bidDepth20 = mulDec(bidDepth05, assertDecimalStr("3.8"));
-      const askDepth20 = mulDec(askDepth05, assertDecimalStr("3.6"));
-      const obi20Pct = assertDecimalStr(
-        ((Number(bidDepth20) - Number(askDepth20)) / (Number(bidDepth20) + Number(askDepth20))).toFixed(4),
-      );
 
       const bidWallPrice = isPersistentWindow
         ? target.bidWallBase
         : isSpoofMinute
           ? target.spoofPrice
           : roundToTick(
-              subDec(bestBid, mulDec(target.priceTick, assertDecimalStr(String(40 + (idx % 5) * 35)))),
+              subDec(bestBidRef, mulDec(target.priceTick, assertDecimalStr(String(40 + (idx % 5) * 35)))),
               target.priceTick,
               "floor",
             );
@@ -526,7 +606,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
       const askWallPrice = isPersistentWindow
         ? target.askWallBase
         : roundToTick(
-            addDec(bestAsk, mulDec(target.priceTick, assertDecimalStr(String(50 + (idx % 4) * 40)))),
+            addDec(bestAskRef, mulDec(target.priceTick, assertDecimalStr(String(50 + (idx % 4) * 40)))),
             target.priceTick,
             "ceil",
           );
@@ -535,20 +615,15 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
         : roundToTick(mulDec(assertDecimalStr("295000"), target.notionalMult), assertDecimalStr("1"), "nearest");
 
       orderBookSummaries.push(
-        OrderBookSummaryRecordSchema.parse({
+        buildOrderBookSummaryRecord({
           instrumentId: target.instrumentId,
           tsEvent: bar.tsEvent + 30_000,
           tsAvailable: bar.tsEvent + 30_200,
-          bestBid,
-          bestAsk,
-          spreadBps,
+          anchorPrice: bar.close,
+          priceTick: target.priceTick,
+          spreadStep: target.spreadStep,
           bidDepth05Pct: bidDepth05,
           askDepth05Pct: askDepth05,
-          obi05Pct,
-          bidDepth20Pct: bidDepth20,
-          askDepth20Pct: askDepth20,
-          obi20Pct,
-          wallBandPct: assertDecimalStr("0.05"),
           bidWallPrice,
           bidWallNotional,
           askWallPrice,
@@ -558,20 +633,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     }
   }
 
-  return {
-    payload: {
-      bars: allBars,
-      derivatives,
-      liquidations,
-      orderBookSummaries,
-      discoverableInstruments: [...OKX_EXCHANGE_MARKETS, ...BINANCE_EXCHANGE_MARKETS],
-      fallbackBarGenerator: (instrument, timeframe) =>
-        generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
-    },
-    cutoffTs,
-    lastBtcBarTs: btc1mSeries.lastTs,
-    lastBtcClose: btc1mSeries.lastClose,
-  };
+  return { liquidations, orderBookSummaries };
 }
 
 /**
@@ -629,41 +691,15 @@ export function buildDemoOrderBookSummary(
   const barIndex = Math.floor(step / 3) + 1;
   const subStep = step % 3;
   const tsEvent = baseBarTs + barIndex * 60_000 + subStep * 15_000;
-  const tsAvailable = tsEvent + 250;
-  const bestBid = roundToTick(subDec(anchorClose, assertDecimalStr("1.0")), priceTick, "floor");
-  const bestAsk = addDec(bestBid, assertDecimalStr("2.0"));
-  const spreadBps = assertDecimalStr(((2.0 / Number(anchorClose)) * 10_000).toFixed(2));
-  const bidDepth05Pct = assertDecimalStr(String(960_000 + (step % 5) * 45_000));
-  const askDepth05Pct = assertDecimalStr(String(840_000 + ((step + 2) % 5) * 38_000));
-  const obi05Pct = assertDecimalStr(
-    (
-      (Number(bidDepth05Pct) - Number(askDepth05Pct)) /
-      (Number(bidDepth05Pct) + Number(askDepth05Pct))
-    ).toFixed(4),
-  );
-  const bidDepth20Pct = mulDec(bidDepth05Pct, assertDecimalStr("3.8"));
-  const askDepth20Pct = mulDec(askDepth05Pct, assertDecimalStr("3.6"));
-  const obi20Pct = assertDecimalStr(
-    (
-      (Number(bidDepth20Pct) - Number(askDepth20Pct)) /
-      (Number(bidDepth20Pct) + Number(askDepth20Pct))
-    ).toFixed(4),
-  );
-
-  return OrderBookSummaryRecordSchema.parse({
+  return buildOrderBookSummaryRecord({
     instrumentId,
     tsEvent,
-    tsAvailable,
-    bestBid,
-    bestAsk,
-    spreadBps,
-    bidDepth05Pct,
-    askDepth05Pct,
-    obi05Pct,
-    bidDepth20Pct,
-    askDepth20Pct,
-    obi20Pct,
-    wallBandPct: assertDecimalStr("0.05"),
+    tsAvailable: tsEvent + 250,
+    anchorPrice: anchorClose,
+    priceTick,
+    spreadStep: assertDecimalStr("2.0"),
+    bidDepth05Pct: assertDecimalStr(String(960_000 + (step % 5) * 45_000)),
+    askDepth05Pct: assertDecimalStr(String(840_000 + ((step + 2) % 5) * 38_000)),
     bidWallPrice: assertDecimalStr("49950.0"),
     bidWallNotional: assertDecimalStr("865000"),
     askWallPrice: assertDecimalStr("50340.0"),

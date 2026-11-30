@@ -98,6 +98,17 @@ function mergeOverlays(
   return Array.from(byId.values());
 }
 
+function extendTsBounds(
+  earliest: number | undefined,
+  latest: number | undefined,
+  ts: number,
+): { readonly earliest: number; readonly latest: number } {
+  return {
+    earliest: earliest !== undefined ? Math.min(earliest, ts) : ts,
+    latest: latest !== undefined ? Math.max(latest, ts) : ts,
+  };
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
@@ -338,21 +349,19 @@ export function App({
               next.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
               return next.slice(-50);
             });
-            setMicrostructureCoverage((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    earliestLiquidationTs:
-                      prev.earliestLiquidationTs !== undefined
-                        ? Math.min(prev.earliestLiquidationTs, event.record.tsEvent)
-                        : event.record.tsEvent,
-                    latestLiquidationTs:
-                      prev.latestLiquidationTs !== undefined
-                        ? Math.max(prev.latestLiquidationTs, event.record.tsEvent)
-                        : event.record.tsEvent,
-                  }
-                : prev,
-            );
+            setMicrostructureCoverage((prev) => {
+              if (!prev) return prev;
+              const bounds = extendTsBounds(
+                prev.earliestLiquidationTs,
+                prev.latestLiquidationTs,
+                event.record.tsEvent,
+              );
+              return {
+                ...prev,
+                earliestLiquidationTs: bounds.earliest,
+                latestLiquidationTs: bounds.latest,
+              };
+            });
           }
         } else if (event.type === "market.orderbook_summary") {
           if (event.record.instrumentId === instrumentId) {
@@ -367,21 +376,19 @@ export function App({
               }
               return prev;
             });
-            setMicrostructureCoverage((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    earliestOrderBookTs:
-                      prev.earliestOrderBookTs !== undefined
-                        ? Math.min(prev.earliestOrderBookTs, event.record.tsEvent)
-                        : event.record.tsEvent,
-                    latestOrderBookTs:
-                      prev.latestOrderBookTs !== undefined
-                        ? Math.max(prev.latestOrderBookTs, event.record.tsEvent)
-                        : event.record.tsEvent,
-                  }
-                : prev,
-            );
+            setMicrostructureCoverage((prev) => {
+              if (!prev) return prev;
+              const bounds = extendTsBounds(
+                prev.earliestOrderBookTs,
+                prev.latestOrderBookTs,
+                event.record.tsEvent,
+              );
+              return {
+                ...prev,
+                earliestOrderBookTs: bounds.earliest,
+                latestOrderBookTs: bounds.latest,
+              };
+            });
           }
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);

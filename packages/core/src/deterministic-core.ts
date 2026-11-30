@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 import {
+  MAX_PINNED_COLLECTORS,
   addDec,
   assertDecimalStr,
   cmpDec,
@@ -40,7 +41,7 @@ const FinDecimal = Decimal.clone({
   rounding: Decimal.ROUND_HALF_UP,
 });
 
-export const MAX_PINNED_COLLECTORS = 10;
+export { MAX_PINNED_COLLECTORS };
 
 export interface DeterministicCoreOptions {
   readonly dataFoundation: DataFoundationPort;

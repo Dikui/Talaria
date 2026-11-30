@@ -303,14 +303,8 @@ export class PermissionGateway {
     resource: string,
     snapshotId: string | null = null,
     skipAuditOnAllow = false,
-    requireHuman = false,
   ): void {
     const mode: SystemTradingMode = this.core.executionSeam.mode;
-    if (requireHuman && ctx.principal !== "HUMAN") {
-      const reason = `Human-only operation: principal ${ctx.principal} cannot perform '${action}' on ${resource} (mode=${mode})`;
-      this.recordAudit(ctx, action, resource, "DENY", reason, snapshotId);
-      throw new GatewayError("FORBIDDEN", 403, reason);
-    }
     const verdict = authorizeAction(ctx.principal, action, resource, mode);
     if (verdict.decision === "DENY") {
       this.recordAudit(ctx, action, resource, "DENY", verdict.reason, snapshotId);
@@ -1329,7 +1323,7 @@ export class PermissionGateway {
     input: { readonly instrumentIds: readonly string[] },
   ): Promise<{ readonly instrumentIds: readonly string[] }> {
     const resource = "streams:pinned";
-    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true, true);
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
     const parsed = PinnedCollectorsInputSchema.safeParse(input);
     if (!parsed.success) {
       this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);

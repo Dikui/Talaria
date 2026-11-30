@@ -1486,9 +1486,29 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       const strip = screen.getByTestId("derivatives-strip");
+      expect(strip.textContent).toContain("50060.0 / 50064.0");
       expect(strip.textContent).toContain("0.80 bps");
       expect(strip.textContent).toContain("+0.1818");
       expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (2/10)");
+    });
+
+    // Open pinned collectors list popover and unpin BINANCE:BTC-USDT-PERP remotely
+    fireEvent.click(screen.getByTestId("pinned-list-toggle"));
+    await waitFor(() => {
+      const popover = screen.getByTestId("pinned-collectors-popover");
+      expect(popover.textContent).toContain("BINANCE:BTC-USDT-PERP");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Unpin BINANCE:BTC-USDT-PERP" }));
+    await waitFor(() => {
+      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["OKX:BTC-USDT-PERP"]);
+      expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (1/10)");
+    });
+
+    // Click coverage badge to inspect coverage details popover
+    fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
+    await waitFor(() => {
+      const covPopover = screen.getByTestId("microstructure-coverage-popover");
+      expect(covPopover.textContent).toContain("OKX L2 books depth summary");
     });
 
     // Switch to OKX:ETH-USDT-PERP (configured with empty microstructure coverage)

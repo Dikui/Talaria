@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
-import type { Timeframe } from "@talaria/types";
+import { useEffect, useRef, useState } from "react";
+import { MAX_PINNED_COLLECTORS, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
@@ -34,8 +34,6 @@ function formatCompactValue(raw: string | undefined): string {
   if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
   return num.toFixed(2);
 }
-
-const MAX_PINNED_COLLECTORS = 10;
 
 function formatSignedDecimal(raw: string | undefined, decimals = 4): string {
   if (!raw) return "—";
@@ -87,6 +85,8 @@ export function ChartPane() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
+  const [pinnedListOpen, setPinnedListOpen] = useState(false);
+  const [coverageOpen, setCoverageOpen] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -180,9 +180,11 @@ export function ChartPane() {
   const earliestMicroTs =
     earliestMicroCandidates.length > 0 ? Math.min(...earliestMicroCandidates) : undefined;
   const hasMicroHistory = earliestMicroTs !== undefined;
+  const hasPartialCoverageGap =
+    hasMicroHistory && bars.length > 0 && bars[0]!.tsEvent < earliestMicroTs;
   const earliestMicroLabel = hasMicroHistory ? formatUtcMinuteLabel(earliestMicroTs) : "";
   const coverageBadgeText = hasMicroHistory
-    ? t.coverageCollectedBadge(earliestMicroLabel)
+    ? t.coverageCollectedBadge(earliestMicroLabel, hasPartialCoverageGap)
     : t.coverageEmptyBadge;
   const coverageTooltip = hasMicroHistory
     ? t.coverageCollectedTooltip(
@@ -191,7 +193,7 @@ export function ChartPane() {
         microstructureCoverage?.orderBookNote ?? "",
       )
     : microstructureCoverage
-      ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}`
+      ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}\n${microstructureCoverage.orderBookNote}`
       : t.coverageEmptyTooltip;
 
   return (
@@ -256,6 +258,14 @@ export function ChartPane() {
             <span className="deriv-value">{topLsRec?.value ?? "—"}</span>
           </span>
           <span className="deriv-metric">
+            <span className="deriv-label">{t.microBbo}</span>
+            <span className="deriv-value">
+              {latestOrderBook
+                ? `${latestOrderBook.bestBid} / ${latestOrderBook.bestAsk}`
+                : "—"}
+            </span>
+          </span>
+          <span className="deriv-metric">
             <span className="deriv-label">{t.microSpread}</span>
             <span className="deriv-value">
               {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
@@ -288,14 +298,67 @@ export function ChartPane() {
             >
               {t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}
             </button>
-            <span
-              className={`micro-coverage-badge ${hasMicroHistory ? "has-history" : "is-empty"}`}
+            {pinnedCollectors.length > 0 && (
+              <button
+                type="button"
+                className="pin-list-toggle-btn"
+                data-testid="pinned-list-toggle"
+                title={t.pinnedListToggleTitle}
+                aria-expanded={pinnedListOpen}
+                onClick={() => {
+                  setPinnedListOpen((v) => !v);
+                  setCoverageOpen(false);
+                }}
+              >
+                {pinnedListOpen ? "▲" : "▾"}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`micro-coverage-badge ${hasMicroHistory ? (hasPartialCoverageGap ? "has-gap" : "has-history") : "is-empty"}`}
               data-testid="microstructure-coverage-badge"
               title={coverageTooltip}
+              aria-expanded={coverageOpen}
+              onClick={() => {
+                setCoverageOpen((v) => !v);
+                setPinnedListOpen(false);
+              }}
             >
               {coverageBadgeText}
-            </span>
+            </button>
           </span>
+        </div>
+      )}
+      {contractType === "perpetual" && pinnedListOpen && pinnedCollectors.length > 0 && (
+        <div className="micro-popover-bar" data-testid="pinned-collectors-popover">
+          <span className="micro-popover-title">{t.pinnedListHeading}:</span>
+          <span className="micro-popover-chips">
+            {pinnedCollectors.map((id) => (
+              <span className="pinned-chip" key={id}>
+                <span>{id}</span>
+                <button
+                  type="button"
+                  className="pinned-chip-remove"
+                  aria-label={t.unpinInstrumentAria(id)}
+                  onClick={() => void togglePinnedCollector(id)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
+      {contractType === "perpetual" && coverageOpen && (
+        <div className="micro-popover-bar micro-coverage-details" data-testid="microstructure-coverage-popover">
+          {hasPartialCoverageGap && <div className="coverage-gap-warn">{t.coverageGapWarning}</div>}
+          {!hasMicroHistory && <div>{t.coverageEmptyTooltip}</div>}
+          {microstructureCoverage && (
+            <div className="coverage-notes">
+              <div>{microstructureCoverage.liquidationNote}</div>
+              <div>{microstructureCoverage.orderBookNote}</div>
+            </div>
+          )}
         </div>
       )}
       <div

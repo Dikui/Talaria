@@ -87,6 +87,17 @@ function extractSeriesKeys(
   return keys;
 }
 
+const FALLBACK_SUBPANE_STYLES: Readonly<
+  Record<string, (field: string) => "line" | "histogram">
+> = {
+  "indicator.orderflow-cvd": (field) => (field === "delta" ? "histogram" : "line"),
+  "indicator.perp-derivatives": (field) =>
+    field === "fundingRate" || field === "basisBps" ? "histogram" : "line",
+  "indicator.orderbook-liquidity": (field) =>
+    field === "obi05" || field === "obi20" ? "histogram" : "line",
+  "indicator.liquidation-flow": () => "histogram",
+};
+
 function resolveSeriesMeta(
   data: ChartSurfaceData,
   pluginId: string,
@@ -94,32 +105,12 @@ function resolveSeriesMeta(
 ): PluginSeriesRenderMeta {
   const explicit = data.seriesMetaByPlugin?.[pluginId]?.[field];
   if (explicit) return explicit;
-  if (pluginId === "indicator.orderflow-cvd") {
+  const fallbackStyleFn = FALLBACK_SUBPANE_STYLES[pluginId];
+  if (fallbackStyleFn) {
     return {
       label: field,
       pane: "subpane",
-      style: field === "delta" ? "histogram" : "line",
-    };
-  }
-  if (pluginId === "indicator.perp-derivatives") {
-    return {
-      label: field,
-      pane: "subpane",
-      style: field === "fundingRate" || field === "basisBps" ? "histogram" : "line",
-    };
-  }
-  if (pluginId === "indicator.orderbook-liquidity") {
-    return {
-      label: field,
-      pane: "subpane",
-      style: field === "obi05" || field === "obi20" ? "histogram" : "line",
-    };
-  }
-  if (pluginId === "indicator.liquidation-flow") {
-    return {
-      label: field,
-      pane: "subpane",
-      style: "histogram",
+      style: fallbackStyleFn(field),
     };
   }
   return {
@@ -1022,25 +1013,34 @@ export class ChartSurfaceAdapter {
       }
 
       const barW = Math.max(2, Math.min(10, ((w - padX * 2) / Math.max(bars.length, 1)) * 0.55));
+      const histogramItems = sub.seriesList.filter((item) => item.meta.style === "histogram");
+      const histogramCount = histogramItems.length;
+      const groupedBarW = histogramCount > 1 ? Math.max(1.5, barW / histogramCount) : barW;
+
       for (const item of sub.seriesList) {
         if (item.meta.style === "histogram") {
+          const histIdx = histogramItems.indexOf(item);
+          const xGroupOffset =
+            histogramCount > 1 ? (histIdx - (histogramCount - 1) / 2) * groupedBarW : 0;
           const yZero = yOfSub(0);
           for (const pt of item.values) {
-            const x = xOfTs(pt.tsEvent);
+            const x = xOfTs(pt.tsEvent) + xGroupOffset;
             const yVal = yOfSub(pt.val);
             const diff = Math.abs(yVal - yZero);
             const rect = document.createElementNS(svgNS, "rect");
-            rect.setAttribute("x", String(x - barW / 2));
+            rect.setAttribute("x", String(x - groupedBarW / 2));
             rect.setAttribute("y", String(pt.val === 0 ? yZero - 0.5 : Math.min(yZero, yVal)));
-            rect.setAttribute("width", String(barW));
+            rect.setAttribute("width", String(groupedBarW));
             rect.setAttribute("height", String(pt.val === 0 ? 1 : Math.max(1.5, diff)));
             rect.setAttribute(
               "fill",
               pt.val === 0
                 ? "rgba(148,163,184,0.4)"
-                : pt.val > 0
-                  ? "rgba(16,185,129,0.75)"
-                  : "rgba(239,68,68,0.75)",
+                : histogramCount > 1
+                  ? item.color
+                  : pt.val > 0
+                    ? "rgba(16,185,129,0.75)"
+                    : "rgba(239,68,68,0.75)",
             );
             rect.setAttribute("data-series", `${sub.pluginId}:${item.field}`);
             subSvg.appendChild(rect);

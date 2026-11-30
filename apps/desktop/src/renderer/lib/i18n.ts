@@ -87,6 +87,7 @@ export interface WorkbenchMessages {
   readonly derivFunding: string;
   readonly derivOi: string;
   readonly derivTopLs: string;
+  readonly microBbo: string;
   readonly microSpread: string;
   readonly microObi05: string;
   readonly microWalls: string;
@@ -97,10 +98,14 @@ export interface WorkbenchMessages {
   readonly microNone: string;
   pinCollectorBtn(pinned: boolean, count: number, max: number): string;
   readonly pinCollectorTitle: string;
-  coverageCollectedBadge(earliestLabel: string): string;
+  pinnedListToggleTitle: string;
+  pinnedListHeading: string;
+  unpinInstrumentAria(instrumentId: string): string;
+  coverageCollectedBadge(earliestLabel: string, isPartial: boolean): string;
   readonly coverageEmptyBadge: string;
   readonly coverageEmptyTooltip: string;
   coverageCollectedTooltip(earliestLabel: string, liqNote: string, obNote: string): string;
+  readonly coverageGapWarning: string;
   readonly timeframeAria: string;
   readonly timeframeSelectAria: string;
   readonly chartTimeframesAria: string;
@@ -302,6 +307,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   derivFunding: "资金费率",
   derivOi: "持仓量",
   derivTopLs: "大户多空比",
+  microBbo: "盘口 BBO",
   microSpread: "价差",
   microObi05: "OBI (±0.5%)",
   microWalls: "挂单墙",
@@ -313,12 +319,17 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pinCollectorBtn: (pinned, count, max) =>
     pinned ? `已钉选后台 (${count}/${max})` : `钉选后台 (${count}/${max})`,
   pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线、衍生品、强平与 1m 盘口摘要）",
-  coverageCollectedBadge: (earliestLabel) => `微结构起点 ${earliestLabel}`,
+  pinnedListToggleTitle: "查看或管理全部已钉选的后台常驻采集标的",
+  pinnedListHeading: "后台常驻采集清单",
+  unpinInstrumentAria: (id) => `取消钉选 ${id}`,
+  coverageCollectedBadge: (earliestLabel, isPartial) =>
+    isPartial ? `微结构起点 ${earliestLabel} (部分缺失)` : `微结构起点 ${earliestLabel}`,
   coverageEmptyBadge: "实时采集中 · 无历史归档",
   coverageEmptyTooltip:
     "强平与盘口摘要仅从本地开启实时采集起留存，无交易所历史归档；更早的 K 线区间无记录不代表市场无活动。",
   coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
     `本地最早采集起点：${earliestLabel}\n强平流：${liqNote}\n盘口摘要：${obNote}`,
+  coverageGapWarning: "注意：当前图表包含早于本地采集起点的历史 K 线，早段无记录不代表市场无活动。",
   timeframeAria: "快捷周期切换",
   timeframeSelectAria: "全部 K 线级别",
   chartTimeframesAria: "图表 K 线级别切换",
@@ -563,6 +574,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   derivFunding: "Funding",
   derivOi: "OI",
   derivTopLs: "Top L/S",
+  microBbo: "BBO",
   microSpread: "Spread",
   microObi05: "OBI (±0.5%)",
   microWalls: "Walls",
@@ -575,12 +587,18 @@ const EN_MESSAGES: WorkbenchMessages = {
     pinned ? `Pinned (${count}/${max})` : `Pin Collector (${count}/${max})`,
   pinCollectorTitle:
     "Toggle persistent background collection (1m bars, derivatives, liquidations & orderbook summary)",
-  coverageCollectedBadge: (earliestLabel) => `Micro From ${earliestLabel}`,
+  pinnedListToggleTitle: "Inspect or unpin active background collectors",
+  pinnedListHeading: "Pinned Collectors",
+  unpinInstrumentAria: (id) => `Unpin ${id}`,
+  coverageCollectedBadge: (earliestLabel, isPartial) =>
+    isPartial ? `Micro From ${earliestLabel} (Partial)` : `Micro From ${earliestLabel}`,
   coverageEmptyBadge: "Collecting live · No archive",
   coverageEmptyTooltip:
     "Collecting from live stream — no historical archive; earlier bars without microstructure records do not imply zero market activity.",
   coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
     `Local collection start: ${earliestLabel}\nLiquidations: ${liqNote}\nOrder Book: ${obNote}`,
+  coverageGapWarning:
+    "Note: Loaded bars predate local collection start; missing earlier records do not imply zero market activity.",
   timeframeAria: "Quick timeframe switcher",
   timeframeSelectAria: "All timeframes",
   chartTimeframesAria: "Chart timeframe selector",
