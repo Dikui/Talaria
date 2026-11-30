@@ -92,6 +92,9 @@ describe("indicator.orderbook-liquidity", () => {
         obi05Pct: assertDecimalStr("0.25"),
         bidDepth05Pct: assertDecimalStr("600000"),
         askDepth05Pct: assertDecimalStr("360000"),
+        obi20Pct: assertDecimalStr("0.1"),
+        bidDepth20Pct: assertDecimalStr("1100000"),
+        askDepth20Pct: assertDecimalStr("900000"),
         spreadBps: assertDecimalStr("2.5"),
       }),
     ];
@@ -101,6 +104,9 @@ describe("indicator.orderbook-liquidity", () => {
     expect(res.series?.obi05?.map((p) => p.value)).toEqual([null, "0.25", "0.25"]);
     expect(res.series?.bidDepth05?.map((p) => p.value)).toEqual([null, "600000", "600000"]);
     expect(res.series?.askDepth05?.map((p) => p.value)).toEqual([null, "360000", "360000"]);
+    expect(res.series?.obi20?.map((p) => p.value)).toEqual([null, "0.1", "0.1"]);
+    expect(res.series?.bidDepth20?.map((p) => p.value)).toEqual([null, "1100000", "1100000"]);
+    expect(res.series?.askDepth20?.map((p) => p.value)).toEqual([null, "900000", "900000"]);
     expect(res.series?.spreadBps?.map((p) => p.value)).toEqual([null, "2.5", "2.5"]);
   });
 
@@ -178,5 +184,37 @@ describe("indicator.orderbook-liquidity", () => {
         (s) => s.signalName === "ask_wall_resistance" && s.direction === "bearish",
       ),
     ).toBe(true);
+  });
+
+  it("emits liquidity_depth_drop when ±0.5% depth drops sharply and suppresses stale walls after feed gap", () => {
+    const bars = [
+      makeBar(0, "89950", "90050", "90000"),
+      makeBar(1, "89950", "90050", "90010"),
+      makeBar(2, "89950", "90050", "90020"),
+      makeBar(10, "89780", "90050", "89900"),
+    ];
+    const dropSummaries = [
+      makeSummary(0, {
+        bidDepth05Pct: assertDecimalStr("600000"),
+        askDepth05Pct: assertDecimalStr("400000"),
+      }),
+      makeSummary(1, {
+        bidDepth05Pct: assertDecimalStr("150000"),
+        askDepth05Pct: assertDecimalStr("150000"),
+      }),
+    ];
+    const dropCtx = createPluginReadonlyContext(makeView(bars.slice(0, 2), dropSummaries));
+    const dropRes = orderbookLiquidityPlugin.compute(dropCtx, { depthDropPct: assertDecimalStr("50") });
+    expect(
+      dropRes.signals?.some(
+        (s) => s.signalName === "liquidity_depth_drop" && s.direction === "bearish",
+      ),
+    ).toBe(true);
+
+    // Summaries end at minute 2, while latest closed bar is minute 10 -> stale wall must not emit
+    const staleSummaries = [makeSummary(0), makeSummary(1), makeSummary(2)];
+    const staleCtx = createPluginReadonlyContext(makeView(bars, staleSummaries, T0 + 11 * 60_000));
+    const staleRes = orderbookLiquidityPlugin.compute(staleCtx, { minPersistenceMinutes: 3 });
+    expect(staleRes.overlays).toEqual([]);
   });
 });

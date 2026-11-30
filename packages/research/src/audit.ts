@@ -76,17 +76,17 @@ export function sha256String(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-  export function canonicalizePitView(view: PointInTimeView): string {
-    return canonicalJson({
-      instrumentId: view.instrument.instrumentId,
-      timeframe: view.timeframe,
-      cutoffTs: view.cutoffTs,
-      bars: view.bars,
-      derivatives: view.derivatives,
-      liquidations: view.liquidations ?? [],
-      orderBookSummaries: view.orderBookSummaries ?? [],
-    });
-  }
+export function canonicalizePitView(view: PointInTimeView): string {
+  return canonicalJson({
+    instrumentId: view.instrument.instrumentId,
+    timeframe: view.timeframe,
+    cutoffTs: view.cutoffTs,
+    bars: view.bars,
+    derivatives: view.derivatives,
+    liquidations: view.liquidations ?? [],
+    orderBookSummaries: view.orderBookSummaries ?? [],
+  });
+}
 
 export function canonicalizePluginOutput(
   plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>,

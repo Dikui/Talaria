@@ -117,7 +117,7 @@ describe("indicator.liquidation-flow", () => {
       },
     });
     expect(res.overlays![1]).toEqual({
-      key: `liq-short-${liq2Ts}-1`,
+      key: `liq-short-${liq2Ts}-0`,
       kind: "annotation",
       title: "Liq SHORT $1.5M",
       timeframe: "1m",
@@ -127,6 +127,15 @@ describe("indicator.liquidation-flow", () => {
         text: "Liq SHORT $1.5M",
       },
     });
+
+    // Window-shift invariance: dropping earlier markers must not change liq2's overlay key
+    const shiftedCtx = createPluginReadonlyContext(
+      makeView([bars[1]!], [liquidations[2]!], T0 + 180_000),
+    );
+    const shiftedRes = liquidationFlowPlugin.compute(shiftedCtx, {
+      minMarkerNotional: assertDecimalStr("100000"),
+    });
+    expect(shiftedRes.overlays?.[0]?.key).toBe(`liq-short-${liq2Ts}-0`);
   });
 
   it("emits long_liquidation_cascade and short_liquidation_squeeze signals when bar notional >= cascadeBarNotional", () => {

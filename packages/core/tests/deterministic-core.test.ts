@@ -662,6 +662,19 @@ describe("DeterministicCore", () => {
     expect(snap?.liquidationCount).toBe(1);
     expect(snap?.orderBookSummaryCount).toBe(3);
 
+    // Subsequent quiet bar (after cooldown) must NOT re-trigger historical cascade/wall signals from b2
+    const b4 = make1mBar(4, "50100", "50200", "50150");
+    df.bars.push(b4);
+    const quietTriggers = await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      tsEvent: b4.tsEvent,
+      tsAvailable: b4.tsAvailable,
+      bar: b4,
+      isBarClosed: true,
+    });
+    expect(quietTriggers).toEqual([]);
+
     core.close();
   });
 });

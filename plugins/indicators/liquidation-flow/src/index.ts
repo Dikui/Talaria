@@ -1,20 +1,20 @@
-import { Decimal } from "decimal.js";
 import {
   assertDecimalStr,
   cmpDec,
   roundToTick,
   subDec,
   type DecimalStr,
-  type Timeframe,
 } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  computeBarCloseTs,
+  formatCompactUsd,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_LIQUIDATION_FLOW_ID = "indicator.liquidation-flow" as const;
@@ -24,58 +24,9 @@ export interface LiquidationFlowParams {
   readonly cascadeBarNotional?: DecimalStr;
 }
 
-const FinDecimal = Decimal.clone({
-  precision: 34,
-  rounding: Decimal.ROUND_HALF_UP,
-});
-
 const ONE_DOLLAR = assertDecimalStr("1");
 const DEFAULT_MIN_MARKER_NOTIONAL = assertDecimalStr("100000");
 const DEFAULT_CASCADE_BAR_NOTIONAL = assertDecimalStr("500000");
-
-const TIMEFRAME_MS_MAP: Record<Timeframe, number> = {
-  "1m": 60_000,
-  "3m": 180_000,
-  "5m": 300_000,
-  "15m": 900_000,
-  "30m": 1_800_000,
-  "1h": 3_600_000,
-  "2h": 7_200_000,
-  "4h": 14_400_000,
-  "6h": 21_600_000,
-  "8h": 28_800_000,
-  "12h": 43_200_000,
-  "1d": 86_400_000,
-  "3d": 259_200_000,
-  "1w": 604_800_000,
-  "1M": 2_592_000_000,
-};
-
-function computeBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
-  if (timeframe === "1M") {
-    const d = new Date(tsOpen);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-  }
-  return tsOpen + TIMEFRAME_MS_MAP[timeframe];
-}
-
-function trimFixedZeros(raw: string): string {
-  return raw.includes(".") ? raw.replace(/\.?0+$/, "") : raw;
-}
-
-function formatCompactUsd(valueStr: DecimalStr): string {
-  const val = new FinDecimal(assertDecimalStr(valueStr));
-  if (val.gte("1000000000")) {
-    return `${trimFixedZeros(val.dividedBy("1000000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}B`;
-  }
-  if (val.gte("1000000")) {
-    return `${trimFixedZeros(val.dividedBy("1000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}M`;
-  }
-  if (val.gte("1000")) {
-    return `${trimFixedZeros(val.dividedBy("1000").toDecimalPlaces(1, Decimal.ROUND_HALF_UP).toFixed(1))}K`;
-  }
-  return val.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toFixed(0);
-}
 
 export const LIQUIDATION_FLOW_MANIFEST: PluginManifest = {
   id: PLUGIN_LIQUIDATION_FLOW_ID,
@@ -183,7 +134,7 @@ export const liquidationFlowPlugin: TalariaPlugin<
     if (bars.length > 0) {
       const markerLiqs = ctx.getLiquidations({ minNotional: minMarkerNotional });
       let barIdx = 0;
-      let overlayIdx = 0;
+      const seenPerSlot = new Map<string, number>();
 
       for (const liq of markerLiqs) {
         while (
@@ -200,12 +151,16 @@ export const liquidationFlowPlugin: TalariaPlugin<
           continue;
         }
 
+        const slotKey = `${liq.side}-${liq.tsEvent}`;
+        const occ = seenPerSlot.get(slotKey) ?? 0;
+        seenPerSlot.set(slotKey, occ + 1);
+
         const sideLabel = liq.side === "long" ? "LONG" : "SHORT";
         const title = `Liq ${sideLabel} $${formatCompactUsd(liq.notional)}`;
         const price = roundToTick(assertDecimalStr(liq.price), ctx.instrument.priceTick, "nearest");
 
         overlays.push({
-          key: `liq-${liq.side}-${liq.tsEvent}-${overlayIdx}`,
+          key: `liq-${slotKey}-${occ}`,
           kind: "annotation",
           title,
           timeframe: ctx.timeframe,
@@ -218,7 +173,6 @@ export const liquidationFlowPlugin: TalariaPlugin<
             text: title,
           },
         });
-        overlayIdx += 1;
       }
     }
 

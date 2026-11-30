@@ -886,6 +886,7 @@ export class DeterministicCore implements DeterministicCorePort {
         const matchedSignal = signals.find(
           (item) =>
             item.pluginId === condition.pluginId &&
+            item.signal.tsEvent === tick.tsEvent &&
             (condition.signalName === "*" || item.signal.signalName === condition.signalName),
         );
         if (!matchedSignal) {

@@ -8,14 +8,15 @@ import {
   type DecimalStr,
   type OrderBookSummaryRecord,
 } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  formatCompactUsd,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_ORDERBOOK_LIQUIDITY_ID = "indicator.orderbook-liquidity" as const;
@@ -25,6 +26,7 @@ export interface OrderbookLiquidityParams {
   readonly wallMatchTolerancePct?: DecimalStr;
   readonly wallZoneBandPct?: DecimalStr;
   readonly spreadAlertBps?: DecimalStr;
+  readonly depthDropPct?: DecimalStr;
 }
 
 const FinDecimal = Decimal.clone({
@@ -37,24 +39,7 @@ const DEFAULT_MIN_PERSISTENCE_MINUTES = 3;
 const DEFAULT_WALL_MATCH_TOLERANCE_PCT = assertDecimalStr("0.1");
 const DEFAULT_WALL_ZONE_BAND_PCT = assertDecimalStr("0.05");
 const DEFAULT_SPREAD_ALERT_BPS = assertDecimalStr("10");
-
-function trimFixedZeros(raw: string): string {
-  return raw.includes(".") ? raw.replace(/\.?0+$/, "") : raw;
-}
-
-function formatCompactUsd(valueStr: DecimalStr): string {
-  const val = new FinDecimal(assertDecimalStr(valueStr));
-  if (val.gte("1000000000")) {
-    return `${trimFixedZeros(val.dividedBy("1000000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}B`;
-  }
-  if (val.gte("1000000")) {
-    return `${trimFixedZeros(val.dividedBy("1000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}M`;
-  }
-  if (val.gte("1000")) {
-    return `${trimFixedZeros(val.dividedBy("1000").toDecimalPlaces(1, Decimal.ROUND_HALF_UP).toFixed(1))}K`;
-  }
-  return val.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toFixed(0);
-}
+const DEFAULT_DEPTH_DROP_PCT = assertDecimalStr("50");
 
 interface MinuteSummaryBucket {
   readonly bucket: number;
@@ -123,12 +108,17 @@ function evaluateWallSide(options: {
     return null;
   }
 
+  const latestBar = bars[bars.length - 1]!;
+  const latestBucket = buckets[buckets.length - 1]!;
+  if (latestBucket.summary.tsEvent < latestBar.tsEvent - ONE_MINUTE_MS) {
+    return null;
+  }
+
   const readWall = (summary: OrderBookSummaryRecord) =>
     side === "bid"
       ? { price: summary.bidWallPrice, notional: summary.bidWallNotional }
       : { price: summary.askWallPrice, notional: summary.askWallNotional };
 
-  const latestBucket = buckets[buckets.length - 1]!;
   const latestWall = readWall(latestBucket.summary);
   const latestPriceDec = new FinDecimal(assertDecimalStr(latestWall.price));
   const latestNotionalDec = new FinDecimal(assertDecimalStr(latestWall.notional));
@@ -197,7 +187,6 @@ function evaluateWallSide(options: {
     },
   };
 
-  const latestBar = bars[bars.length - 1]!;
   const overlapsLatestBar =
     cmpDec(assertDecimalStr(latestBar.low), upperPrice) <= 0 &&
     cmpDec(assertDecimalStr(latestBar.high), lowerPrice) >= 0;
@@ -225,7 +214,7 @@ export const ORDERBOOK_LIQUIDITY_MANIFEST: PluginManifest = {
   kind: "indicator",
   displayName: "Order Book Depth & Liquidity Walls",
   description:
-    "Computes aligned OBI, ±0.5% order book depth, spread bps, persistence-filtered resting Bid/Ask Wall zones, and wall/spread signals.",
+    "Computes aligned OBI, ±0.5% and ±2% order book depth, spread bps, persistence-filtered resting Bid/Ask Wall zones, and liquidity signals.",
   paramsSchema: {
     minPersistenceMinutes: {
       type: "integer",
@@ -259,11 +248,22 @@ export const ORDERBOOK_LIQUIDITY_MANIFEST: PluginManifest = {
       min: assertDecimalStr("0.1"),
       max: assertDecimalStr("1000"),
     },
+    depthDropPct: {
+      type: "decimal",
+      label: "Depth Drop Alert (%)",
+      description: "Minimum percentage drop in ±0.5% total depth vs previous bar to emit liquidity_depth_drop.",
+      defaultValue: DEFAULT_DEPTH_DROP_PCT,
+      min: assertDecimalStr("5"),
+      max: assertDecimalStr("99"),
+    },
   },
   seriesSchema: {
     obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
     bidDepth05: { label: "Bid Depth ±0.5% ($)", pane: "subpane", style: "line" },
     askDepth05: { label: "Ask Depth ±0.5% ($)", pane: "subpane", style: "line" },
+    obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
+    bidDepth20: { label: "Bid Depth ±2% ($)", pane: "subpane", style: "line" },
+    askDepth20: { label: "Ask Depth ±2% ($)", pane: "subpane", style: "line" },
     spreadBps: { label: "Spread (bps)", pane: "subpane", style: "line" },
   },
 };
@@ -320,15 +320,22 @@ export const orderbookLiquidityPlugin: TalariaPlugin<
       );
     }
 
-    const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
-      .slice()
-      .sort((a, b) => a.tsEvent - b.tsEvent);
+    const depthDropRaw = assertDecimalStr(params.depthDropPct ?? DEFAULT_DEPTH_DROP_PCT);
+    const depthDropDec = new FinDecimal(depthDropRaw);
+    if (depthDropDec.lt("5") || depthDropDec.gt("99")) {
+      throw new RangeError(
+        `depthDropPct must be between 5 and 99, got: ${depthDropRaw}`,
+      );
+    }
 
+    const bars = ctx.bars;
     const aligned = ctx.alignOrderBookSummariesToBars();
     const obi05: PluginSeriesPoint[] = [];
     const bidDepth05: PluginSeriesPoint[] = [];
     const askDepth05: PluginSeriesPoint[] = [];
+    const obi20: PluginSeriesPoint[] = [];
+    const bidDepth20: PluginSeriesPoint[] = [];
+    const askDepth20: PluginSeriesPoint[] = [];
     const spreadBps: PluginSeriesPoint[] = [];
 
     for (let i = 0; i < bars.length; i += 1) {
@@ -337,6 +344,9 @@ export const orderbookLiquidityPlugin: TalariaPlugin<
       obi05.push({ tsEvent: bar.tsEvent, value: ob ? ob.obi05Pct : null });
       bidDepth05.push({ tsEvent: bar.tsEvent, value: ob ? ob.bidDepth05Pct : null });
       askDepth05.push({ tsEvent: bar.tsEvent, value: ob ? ob.askDepth05Pct : null });
+      obi20.push({ tsEvent: bar.tsEvent, value: ob ? ob.obi20Pct : null });
+      bidDepth20.push({ tsEvent: bar.tsEvent, value: ob ? ob.bidDepth20Pct : null });
+      askDepth20.push({ tsEvent: bar.tsEvent, value: ob ? ob.askDepth20Pct : null });
       spreadBps.push({ tsEvent: bar.tsEvent, value: ob ? ob.spreadBps : null });
     }
 
@@ -357,6 +367,32 @@ export const orderbookLiquidityPlugin: TalariaPlugin<
             spreadAlertBps: spreadAlertRaw,
           },
         });
+      }
+
+      const prevOb = bars.length >= 2 ? (aligned[bars.length - 2] ?? null) : null;
+      if (latestOb && prevOb && prevOb.tsEvent < latestOb.tsEvent) {
+        const prevTotal = new FinDecimal(assertDecimalStr(prevOb.bidDepth05Pct)).plus(
+          assertDecimalStr(prevOb.askDepth05Pct),
+        );
+        const latestTotal = new FinDecimal(assertDecimalStr(latestOb.bidDepth05Pct)).plus(
+          assertDecimalStr(latestOb.askDepth05Pct),
+        );
+        if (prevTotal.gt("0")) {
+          const dropPct = prevTotal.minus(latestTotal).dividedBy(prevTotal).times("100");
+          if (dropPct.gte(depthDropDec)) {
+            signals.push({
+              signalName: "liquidity_depth_drop",
+              tsEvent: latestBar.tsEvent,
+              price: latestBar.close,
+              direction: "bearish",
+              metadata: {
+                dropPct: assertDecimalStr(dropPct.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed()),
+                prevDepth05: assertDecimalStr(prevTotal.toFixed()),
+                latestDepth05: assertDecimalStr(latestTotal.toFixed()),
+              },
+            });
+          }
+        }
       }
 
       const buckets = groupSummariesByUtcMinute(ctx.getOrderBookSummaries());
@@ -385,6 +421,9 @@ export const orderbookLiquidityPlugin: TalariaPlugin<
         obi05,
         bidDepth05,
         askDepth05,
+        obi20,
+        bidDepth20,
+        askDepth20,
         spreadBps,
       },
       overlays,
