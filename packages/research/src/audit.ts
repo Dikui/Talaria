@@ -76,15 +76,17 @@ export function sha256String(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-export function canonicalizePitView(view: PointInTimeView): string {
-  return canonicalJson({
-    instrumentId: view.instrument.instrumentId,
-    timeframe: view.timeframe,
-    cutoffTs: view.cutoffTs,
-    bars: view.bars,
-    derivatives: view.derivatives,
-  });
-}
+  export function canonicalizePitView(view: PointInTimeView): string {
+    return canonicalJson({
+      instrumentId: view.instrument.instrumentId,
+      timeframe: view.timeframe,
+      cutoffTs: view.cutoffTs,
+      bars: view.bars,
+      derivatives: view.derivatives,
+      liquidations: view.liquidations ?? [],
+      orderBookSummaries: view.orderBookSummaries ?? [],
+    });
+  }
 
 export function canonicalizePluginOutput(
   plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>,
@@ -119,6 +121,20 @@ export function findPitViolations(view: PointInTimeView, cutoffTs: number): stri
     if (deriv.tsAvailable > cutoffTs) {
       problems.push(
         `derivative ${deriv.kind} tsEvent=${deriv.tsEvent} has tsAvailable=${deriv.tsAvailable} > ${cutoffTs}`,
+      );
+    }
+  }
+  for (const liq of view.liquidations ?? []) {
+    if (liq.tsAvailable > cutoffTs) {
+      problems.push(
+        `liquidation ${liq.side} tsEvent=${liq.tsEvent} has tsAvailable=${liq.tsAvailable} > ${cutoffTs}`,
+      );
+    }
+  }
+  for (const ob of view.orderBookSummaries ?? []) {
+    if (ob.tsAvailable > cutoffTs) {
+      problems.push(
+        `orderbook_summary tsEvent=${ob.tsEvent} has tsAvailable=${ob.tsAvailable} > ${cutoffTs}`,
       );
     }
   }
@@ -161,6 +177,8 @@ export async function executeLookAheadAudit(options: {
     cutoffTs: Number.MAX_SAFE_INTEGER,
     limitBars: Math.max(warmupBars, 1_000_000),
     includeDerivatives: true,
+    includeLiquidations: true,
+    includeOrderBookSummaries: true,
   });
 
   let cutoffs: number[];
@@ -196,6 +214,8 @@ export async function executeLookAheadAudit(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
     });
 
     const pitViolations = findPitViolations(view, cutoffTs);
@@ -240,6 +260,8 @@ export async function executeLookAheadAudit(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
     });
     const reQueriedJson = canonicalizePitView(reQueriedView);
     if (reQueriedJson !== baseline.viewJson) {
@@ -320,6 +342,8 @@ export async function executeFutureAppendInvariance(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
     });
     const extView = await extendedDataFoundation.queryPit({
       instrumentId,
@@ -327,6 +351,8 @@ export async function executeFutureAppendInvariance(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
     });
 
     const pastPitViolations = findPitViolations(pastView, cutoffTs);
