@@ -47,12 +47,33 @@ const TIMEFRAME_MS_MAP: Record<Timeframe, number> = {
   "1M": 2_592_000_000,
 };
 
-function computeBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
+export function computeBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
   if (timeframe === "1M") {
     const d = new Date(tsOpen);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
   }
   return tsOpen + TIMEFRAME_MS_MAP[timeframe];
+}
+
+function trimFixedZeros(raw: string): string {
+  return raw.includes(".") ? raw.replace(/\.?0+$/, "") : raw;
+}
+
+/**
+ * Formats a positive USD DecimalStr into compact display form (`$1.5M`, `$250K`, `$850`).
+ */
+export function formatCompactUsd(valueStr: DecimalStr): string {
+  const val = new FinDecimal(assertDecimalStr(valueStr));
+  if (val.gte("1000000000")) {
+    return `${trimFixedZeros(val.dividedBy("1000000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}B`;
+  }
+  if (val.gte("1000000")) {
+    return `${trimFixedZeros(val.dividedBy("1000000").toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2))}M`;
+  }
+  if (val.gte("1000")) {
+    return `${trimFixedZeros(val.dividedBy("1000").toDecimalPlaces(1, Decimal.ROUND_HALF_UP).toFixed(1))}K`;
+  }
+  return val.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toFixed(0);
 }
 
 function binarySearchLatestAtOrBefore<T extends { readonly tsEvent: number }>(

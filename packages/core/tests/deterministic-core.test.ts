@@ -16,7 +16,9 @@ import {
   type DeterministicCorePort,
   type EvidenceSnapshot,
   type Instrument,
+  type LiquidationRecord,
   type MarketTickEvent,
+  type OrderBookSummaryRecord,
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
@@ -69,6 +71,8 @@ function makeBar(
 class FakeDataFoundation implements DataFoundationPort {
   private readonly inst = makeInstrument();
   readonly bars: BarRecord[];
+  readonly liquidations: LiquidationRecord[] = [];
+  readonly orderBookSummaries: OrderBookSummaryRecord[] = [];
   readonly frozenRequests: Array<{ options: PitQueryOptions; reason: SnapshotReason }> = [];
   readonly snapshots = new Map<string, EvidenceSnapshot>();
   private readonly streamTicks: MarketTickEvent[] = [];
@@ -104,6 +108,8 @@ class FakeDataFoundation implements DataFoundationPort {
       cutoffTs: options.cutoffTs,
       bars: visible,
       derivatives: [],
+      liquidations: this.liquidations.filter((l) => l.tsAvailable <= options.cutoffTs),
+      orderBookSummaries: this.orderBookSummaries.filter((o) => o.tsAvailable <= options.cutoffTs),
     };
   }
 
@@ -124,6 +130,8 @@ class FakeDataFoundation implements DataFoundationPort {
       createdTs: options.cutoffTs,
       barCount: view.bars.length,
       derivativeCount: 0,
+      liquidationCount: view.liquidations?.length ?? 0,
+      orderBookSummaryCount: view.orderBookSummaries?.length ?? 0,
       view,
     };
     this.snapshots.set(snapshotId, snap);
@@ -523,6 +531,150 @@ describe("DeterministicCore", () => {
     });
 
     expect(triggers.map((t) => t.alertId)).toEqual(["rule-log-touch"]);
+    core.close();
+  });
+
+  it("evaluates alerts bound to indicator.liquidation-flow and indicator.orderbook-liquidity with EvidenceSnapshot freezing", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const t0 = 1_760_000_040_000;
+    const make1mBar = (idx: number, low: string, high: string, close: string): BarRecord => ({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      tsEvent: t0 + idx * 60_000,
+      tsAvailable: t0 + (idx + 1) * 60_000,
+      open: assertDecimalStr(close),
+      high: assertDecimalStr(high),
+      low: assertDecimalStr(low),
+      close: assertDecimalStr(close),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    });
+
+    const b0 = make1mBar(0, "49950", "50050", "50000");
+    const b1 = make1mBar(1, "49950", "50050", "50000");
+    const b2 = make1mBar(2, "49780", "50050", "49850");
+    const df = new FakeDataFoundation([b0, b1]);
+    for (let i = 0; i < 3; i += 1) {
+      df.orderBookSummaries.push({
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        tsEvent: t0 + i * 60_000 + 20_000,
+        tsAvailable: t0 + i * 60_000 + 20_100,
+        bestBid: assertDecimalStr("49990"),
+        bestAsk: assertDecimalStr("50010"),
+        spreadBps: assertDecimalStr(i === 2 ? "15" : "2"),
+        bidDepth05Pct: assertDecimalStr("400000"),
+        askDepth05Pct: assertDecimalStr("350000"),
+        obi05Pct: assertDecimalStr("0.0667"),
+        bidDepth20Pct: assertDecimalStr("1200000"),
+        askDepth20Pct: assertDecimalStr("1100000"),
+        obi20Pct: assertDecimalStr("0.0435"),
+        wallBandPct: assertDecimalStr("0.05"),
+        bidWallPrice: assertDecimalStr("49800"),
+        bidWallNotional: assertDecimalStr("900000"),
+        askWallPrice: assertDecimalStr("50300"),
+        askWallNotional: assertDecimalStr("400000"),
+      });
+    }
+    df.liquidations.push({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      tsEvent: b2.tsEvent + 15_000,
+      tsAvailable: b2.tsEvent + 15_100,
+      side: "long",
+      price: assertDecimalStr("49820"),
+      qty: assertDecimalStr("12"),
+      notional: assertDecimalStr("600000"),
+      source: "ws",
+      eventId: "liq-cascade-1",
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+    });
+    await core.initialize();
+    await core.setPluginConfig({
+      pluginId: "indicator.liquidation-flow",
+      enabled: true,
+      params: {},
+      updatedTs: t0,
+    });
+    await core.setPluginConfig({
+      pluginId: "indicator.orderbook-liquidity",
+      enabled: true,
+      params: { minPersistenceMinutes: 3, spreadAlertBps: "10" },
+      updatedTs: t0,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-liq-cascade",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      name: "Long Liquidation Cascade",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "indicator.liquidation-flow",
+        signalName: "long_liquidation_cascade",
+      },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+    await core.upsertAlertRule({
+      alertId: "rule-ob-wall-support",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      name: "Bid Wall Support",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "indicator.orderbook-liquidity",
+        signalName: "bid_wall_support",
+      },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+
+    df.bars.push(b2);
+    const triggers = await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      tsEvent: b2.tsEvent,
+      tsAvailable: b2.tsAvailable,
+      bar: b2,
+      isBarClosed: true,
+    });
+
+    expect(triggers.map((t) => t.alertId).sort()).toEqual([
+      "rule-liq-cascade",
+      "rule-ob-wall-support",
+    ]);
+    expect(df.frozenRequests).toHaveLength(2);
+    expect(df.frozenRequests[0]?.options.includeLiquidations).toBe(true);
+    expect(df.frozenRequests[0]?.options.includeOrderBookSummaries).toBe(true);
+    const snap = await df.getEvidenceSnapshot(triggers[0]!.snapshotId);
+    expect(snap?.liquidationCount).toBe(1);
+    expect(snap?.orderBookSummaryCount).toBe(3);
+
+    // Subsequent quiet bar (after cooldown) must NOT re-trigger historical cascade/wall signals from b2
+    const b4 = make1mBar(4, "50100", "50200", "50150");
+    df.bars.push(b4);
+    const quietTriggers = await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "1m",
+      tsEvent: b4.tsEvent,
+      tsAvailable: b4.tsAvailable,
+      bar: b4,
+      isBarClosed: true,
+    });
+    expect(quietTriggers).toEqual([]);
+
     core.close();
   });
 });

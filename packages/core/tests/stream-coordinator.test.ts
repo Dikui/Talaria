@@ -4,8 +4,10 @@
  * Provenance: Ticket 04, spec.md, docs/architecture.md §4.2.
  * Scale: medium | Kind: spec
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
   type CoreEvent,
@@ -13,20 +15,31 @@ import {
   type DerivativeRecord,
   type FeedStreamStatus,
   type Instrument,
+  type LiquidationRecord,
   type MarketTickEvent,
+  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
-import { DeterministicCore, PluginRegistry } from "../src/index.js";
+import { DeterministicCore, MAX_PINNED_COLLECTORS, PluginRegistry } from "../src/index.js";
 
-function makeInstrument(instrumentId: string): Instrument {
-  const base = instrumentId.includes("ETH") ? "ETH" : instrumentId.includes("SOL") ? "SOL" : "BTC";
+function makeInstrument(
+  instrumentId: string,
+  contractType: Instrument["contractType"] = "perpetual",
+): Instrument {
+  const base = instrumentId.includes("ETH")
+    ? "ETH"
+    : instrumentId.includes("SOL")
+      ? "SOL"
+      : instrumentId.includes("XRP")
+        ? "XRP"
+        : "BTC";
   return {
     instrumentId,
     venue: "okx",
-    symbol: `${base}/USDT:USDT`,
+    symbol: contractType === "spot" ? `${base}/USDT` : `${base}/USDT:USDT`,
     baseAsset: base,
     quoteAsset: "USDT",
-    contractType: "perpetual",
+    contractType,
     priceTick: assertDecimalStr("0.1"),
     qtyStep: assertDecimalStr("0.01"),
     priceScale: 1,
@@ -37,7 +50,12 @@ function makeInstrument(instrumentId: string): Instrument {
 
 function createStubDataFoundation(t0: number): {
   port: DataFoundationPort;
+  activeLiqStreams: Set<string>;
+  activeObStreams: Set<string>;
+  activeDerivStreams: Set<string>;
   emitDerivative: (rec: DerivativeRecord) => void;
+  emitLiquidation: (rec: LiquidationRecord) => void;
+  emitOrderBookSummary: (rec: OrderBookSummaryRecord) => void;
   emitFeedStatus: (st: FeedStreamStatus) => void;
   cleanup: () => void;
 } {
@@ -45,9 +63,19 @@ function createStubDataFoundation(t0: number): {
     ["OKX:BTC-USDT-PERP", makeInstrument("OKX:BTC-USDT-PERP")],
     ["OKX:ETH-USDT-PERP", makeInstrument("OKX:ETH-USDT-PERP")],
     ["OKX:SOL-USDT-PERP", makeInstrument("OKX:SOL-USDT-PERP")],
+    ["OKX:BTC-USDT-SPOT", makeInstrument("OKX:BTC-USDT-SPOT", "spot")],
   ]);
+  for (let i = 1; i <= 12; i += 1) {
+    const id = `OKX:EXTRA${i}-USDT-PERP`;
+    instruments.set(id, makeInstrument(id));
+  }
   const derivListeners = new Set<(rec: DerivativeRecord) => void>();
+  const liqListeners = new Set<(rec: LiquidationRecord) => void>();
+  const obListeners = new Set<(rec: OrderBookSummaryRecord) => void>();
   const statusListeners = new Set<(st: FeedStreamStatus) => void>();
+  const activeDerivStreams = new Set<string>();
+  const activeLiqStreams = new Set<string>();
+  const activeObStreams = new Set<string>();
   const aborts: Array<() => void> = [];
 
   const port: DataFoundationPort = {
@@ -83,11 +111,44 @@ function createStubDataFoundation(t0: number): {
         },
       };
     },
-    subscribeDerivatives(_instrumentId, _kinds, signal) {
+    subscribeDerivatives(instrumentId, _kinds, signal) {
       return {
         async *[Symbol.asyncIterator](): AsyncIterator<DerivativeRecord> {
-          while (!signal?.aborted) {
-            await new Promise((r) => setTimeout(r, 50));
+          activeDerivStreams.add(instrumentId);
+          try {
+            while (!signal?.aborted) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          } finally {
+            activeDerivStreams.delete(instrumentId);
+          }
+        },
+      };
+    },
+    subscribeLiquidations(instrumentId, signal) {
+      return {
+        async *[Symbol.asyncIterator](): AsyncIterator<LiquidationRecord> {
+          activeLiqStreams.add(instrumentId);
+          try {
+            while (!signal?.aborted) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          } finally {
+            activeLiqStreams.delete(instrumentId);
+          }
+        },
+      };
+    },
+    subscribeOrderBookSummaries(instrumentId, signal) {
+      return {
+        async *[Symbol.asyncIterator](): AsyncIterator<OrderBookSummaryRecord> {
+          activeObStreams.add(instrumentId);
+          try {
+            while (!signal?.aborted) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          } finally {
+            activeObStreams.delete(instrumentId);
           }
         },
       };
@@ -95,6 +156,14 @@ function createStubDataFoundation(t0: number): {
     onDerivativeTick(listener) {
       derivListeners.add(listener);
       return () => derivListeners.delete(listener);
+    },
+    onLiquidationTick(listener) {
+      liqListeners.add(listener);
+      return () => liqListeners.delete(listener);
+    },
+    onOrderBookSummaryTick(listener) {
+      obListeners.add(listener);
+      return () => obListeners.delete(listener);
     },
     onFeedStatus(listener) {
       statusListeners.add(listener);
@@ -144,8 +213,17 @@ function createStubDataFoundation(t0: number): {
 
   return {
     port,
+    activeLiqStreams,
+    activeObStreams,
+    activeDerivStreams,
     emitDerivative: (rec) => {
       for (const l of derivListeners) l(rec);
+    },
+    emitLiquidation: (rec) => {
+      for (const l of liqListeners) l(rec);
+    },
+    emitOrderBookSummary: (rec) => {
+      for (const l of obListeners) l(rec);
     },
     emitFeedStatus: (st) => emitStatus(statusListeners, st),
     cleanup: () => {
@@ -217,5 +295,154 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
 
     stub.cleanup();
     core.close();
+  });
+
+  it("validates, persists, restores pinned perpetual collectors, keeps microstructure streams alive across focus switches, and emits liquidation/orderbook events", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "talaria-pinned-core-"));
+    const dbPath = path.join(tempDir, "core_state.sqlite");
+    const t0 = 1_760_000_000_000;
+    const stub = createStubDataFoundation(t0);
+
+    try {
+      const core1 = new DeterministicCore({
+        dataFoundation: stub.port,
+        dbPath,
+        now: () => t0 + 120_000,
+      });
+      await core1.initialize();
+
+      await expect(core1.setPinnedCollectors(["OKX:UNKNOWN-PERP"])).rejects.toThrow();
+      await expect(core1.setPinnedCollectors(["OKX:BTC-USDT-SPOT"])).rejects.toThrow();
+
+      const tooMany = Array.from(
+        { length: MAX_PINNED_COLLECTORS + 1 },
+        (_, i) => `OKX:EXTRA${i + 1}-USDT-PERP`,
+      );
+      await expect(core1.setPinnedCollectors(tooMany)).rejects.toThrow();
+
+      const events: CoreEvent[] = [];
+      core1.eventStream.subscribe((evt) => events.push(evt));
+
+      const saved = await core1.setPinnedCollectors([
+        "OKX:BTC-USDT-PERP",
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(saved).toEqual(["OKX:BTC-USDT-PERP", "OKX:ETH-USDT-PERP"]);
+      expect(await core1.listPinnedCollectors()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "streams.pinned_updated" &&
+            e.instrumentIds.length === 2 &&
+            e.instrumentIds[0] === "OKX:BTC-USDT-PERP",
+        ),
+      ).toBe(true);
+
+      await core1.setFocusedStreams([{ instrumentId: "OKX:SOL-USDT-PERP", timeframe: "15m" }]);
+      await core1.setFocusedStreams([{ instrumentId: "OKX:BTC-USDT-SPOT", timeframe: "1m" }]);
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(core1.getManagedStreamKeys()).toEqual([
+        "OKX:BTC-USDT-PERP:1m",
+        "OKX:BTC-USDT-SPOT:1m",
+        "OKX:ETH-USDT-PERP:1m",
+      ]);
+      expect(Array.from(stub.activeLiqStreams).sort()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(Array.from(stub.activeObStreams).sort()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(Array.from(stub.activeDerivStreams).sort()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+
+      stub.emitLiquidation({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        tsEvent: t0 + 10_000,
+        tsAvailable: t0 + 10_100,
+        side: "long",
+        price: assertDecimalStr("90000"),
+        qty: assertDecimalStr("2"),
+        notional: assertDecimalStr("180000"),
+        source: "ws",
+      });
+      stub.emitOrderBookSummary({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        tsEvent: t0 + 10_000,
+        tsAvailable: t0 + 10_100,
+        bestBid: assertDecimalStr("89999.9"),
+        bestAsk: assertDecimalStr("90000.1"),
+        spreadBps: assertDecimalStr("0.0222"),
+        bidDepth05Pct: assertDecimalStr("500000"),
+        askDepth05Pct: assertDecimalStr("450000"),
+        obi05Pct: assertDecimalStr("0.0526"),
+        bidDepth20Pct: assertDecimalStr("1500000"),
+        askDepth20Pct: assertDecimalStr("1400000"),
+        obi20Pct: assertDecimalStr("0.0345"),
+        wallBandPct: assertDecimalStr("0.05"),
+        bidWallPrice: assertDecimalStr("89800"),
+        bidWallNotional: assertDecimalStr("350000"),
+        askWallPrice: assertDecimalStr("90200"),
+        askWallNotional: assertDecimalStr("300000"),
+      });
+
+      expect(
+        events.some(
+          (e) => e.type === "market.liquidation" && e.record.instrumentId === "OKX:BTC-USDT-PERP",
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "market.orderbook_summary" &&
+            e.record.instrumentId === "OKX:BTC-USDT-PERP",
+        ),
+      ).toBe(true);
+
+      core1.close();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(stub.activeLiqStreams.size).toBe(0);
+      expect(stub.activeObStreams.size).toBe(0);
+      expect(stub.activeDerivStreams.size).toBe(0);
+
+      // Restart from persisted SQLite: pinned collectors auto-start
+      const core2 = new DeterministicCore({
+        dataFoundation: stub.port,
+        dbPath,
+        now: () => t0 + 180_000,
+      });
+      await core2.initialize();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(await core2.listPinnedCollectors()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(core2.getManagedStreamKeys()).toEqual([
+        "OKX:BTC-USDT-PERP:1m",
+        "OKX:ETH-USDT-PERP:1m",
+      ]);
+      expect(Array.from(stub.activeLiqStreams).sort()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+      expect(Array.from(stub.activeObStreams).sort()).toEqual([
+        "OKX:BTC-USDT-PERP",
+        "OKX:ETH-USDT-PERP",
+      ]);
+
+      core2.close();
+    } finally {
+      stub.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

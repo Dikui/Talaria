@@ -82,6 +82,26 @@ describe("CoreStateStore", () => {
     store2.close();
   });
 
+  it("persists pinned collectors ordered by instrument_id and replaces rows atomically across restarts", () => {
+    const dbPath = makeTempDbPath();
+    const store1 = new CoreStateStore({ dbPath });
+    expect(store1.listPinnedCollectors()).toEqual([]);
+
+    const saved = store1.setPinnedCollectors(
+      ["OKX:SOL-USDT-PERP", "OKX:BTC-USDT-PERP"],
+      1_700_000_000_000,
+    );
+    expect(saved).toEqual(["OKX:BTC-USDT-PERP", "OKX:SOL-USDT-PERP"]);
+    store1.close();
+
+    const store2 = new CoreStateStore({ dbPath });
+    expect(store2.listPinnedCollectors()).toEqual(["OKX:BTC-USDT-PERP", "OKX:SOL-USDT-PERP"]);
+    const replaced = store2.setPinnedCollectors(["OKX:ETH-USDT-PERP"], 1_700_000_100_000);
+    expect(replaced).toEqual(["OKX:ETH-USDT-PERP"]);
+    expect(store2.listPinnedCollectors()).toEqual(["OKX:ETH-USDT-PERP"]);
+    store2.close();
+  });
+
   it("filters single-layer overlays by OutputSource and ChartOverlayKind", () => {
     const store = new CoreStateStore({ dbPath: ":memory:" });
     const base = {

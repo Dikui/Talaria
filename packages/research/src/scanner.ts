@@ -208,6 +208,8 @@ export class ResearchScanner {
         cutoffTs: preBar.tsAvailable,
         limitBars: Math.max(1, warmupBars),
         includeDerivatives: true,
+        includeLiquidations: true,
+        includeOrderBookSummaries: true,
       });
       assertPitViewIntegrity(preView, preBar.tsAvailable);
       const preCtx = createPluginReadonlyContext(preView);
@@ -241,6 +243,8 @@ export class ResearchScanner {
         cutoffTs: bar.tsAvailable,
         limitBars: warmupBars + stepIdx + 1,
         includeDerivatives: true,
+        includeLiquidations: true,
+        includeOrderBookSummaries: true,
       });
       assertPitViewIntegrity(pitView, bar.tsAvailable);
 

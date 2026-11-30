@@ -40,6 +40,8 @@ const FinDecimal = Decimal.clone({
   rounding: Decimal.ROUND_HALF_UP,
 });
 
+export const MAX_PINNED_COLLECTORS = 10;
+
 export interface DeterministicCoreOptions {
   readonly dataFoundation: DataFoundationPort;
   readonly registry?: PluginRegistry;
@@ -229,6 +231,8 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
   private readonly managedBarStreams = new Map<string, () => void>();
   private readonly managedDerivStreams = new Map<string, AbortController>();
+  private readonly managedLiqStreams = new Map<string, AbortController>();
+  private readonly managedOrderBookStreams = new Map<string, AbortController>();
   private focusedStreamTargets: readonly {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
@@ -284,6 +288,28 @@ export class DeterministicCore implements DeterministicCorePort {
         }),
       );
     }
+    if (this.dataFoundation.onLiquidationTick) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onLiquidationTick((record) => {
+          this.eventStreamImpl.emit({
+            type: "market.liquidation",
+            tsUtc: this.now(),
+            record,
+          });
+        }),
+      );
+    }
+    if (this.dataFoundation.onOrderBookSummaryTick) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onOrderBookSummaryTick((record) => {
+          this.eventStreamImpl.emit({
+            type: "market.orderbook_summary",
+            tsUtc: this.now(),
+            record,
+          });
+        }),
+      );
+    }
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -308,6 +334,14 @@ export class DeterministicCore implements DeterministicCorePort {
       ac.abort();
     }
     this.managedDerivStreams.clear();
+    for (const ac of this.managedLiqStreams.values()) {
+      ac.abort();
+    }
+    this.managedLiqStreams.clear();
+    for (const ac of this.managedOrderBookStreams.values()) {
+      ac.abort();
+    }
+    this.managedOrderBookStreams.clear();
     for (const stream of this.activeStreams) {
       stream.abort();
     }
@@ -318,6 +352,9 @@ export class DeterministicCore implements DeterministicCorePort {
   async initialize(): Promise<void> {
     if (this.registry.getPluginsDir()) {
       await this.registry.reload();
+    }
+    if (this.store.listPinnedCollectors().length > 0) {
+      await this.refreshManagedStreams();
     }
   }
 
@@ -398,6 +435,81 @@ export class DeterministicCore implements DeterministicCorePort {
     await this.refreshManagedStreams();
   }
 
+  async listPinnedCollectors(): Promise<readonly string[]> {
+    return this.store.listPinnedCollectors();
+  }
+
+  async setPinnedCollectors(instrumentIds: readonly string[]): Promise<readonly string[]> {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const instrumentId of instrumentIds) {
+      if (!seen.has(instrumentId)) {
+        seen.add(instrumentId);
+        unique.push(instrumentId);
+      }
+    }
+
+    if (unique.length > MAX_PINNED_COLLECTORS) {
+      throw new RangeError(
+        `Pinned collectors limit exceeded: max ${MAX_PINNED_COLLECTORS}, got ${unique.length}`,
+      );
+    }
+
+    for (const instrumentId of unique) {
+      const inst = this.dataFoundation.instruments.get(instrumentId);
+      if (!inst) {
+        throw new Error(`Unknown instrumentId for pinned collector: ${instrumentId}`);
+      }
+      if (inst.contractType !== "perpetual") {
+        throw new Error(
+          `Pinned collector must be a perpetual instrument, got ${inst.contractType} for ${instrumentId}`,
+        );
+      }
+    }
+
+    const saved = this.store.setPinnedCollectors(unique, this.now());
+    this.eventStreamImpl.emit({
+      type: "streams.pinned_updated",
+      tsUtc: this.now(),
+      instrumentIds: saved,
+    });
+    await this.refreshManagedStreams();
+    return saved;
+  }
+
+  private reconcilePerpSubscriptionMap<T>(
+    streamMap: Map<string, AbortController>,
+    desiredPerpInstruments: ReadonlySet<string>,
+    subscribeFn?: (instrumentId: string, signal: AbortSignal) => AsyncIterable<T>,
+  ): void {
+    for (const [instId, ac] of streamMap.entries()) {
+      if (!desiredPerpInstruments.has(instId)) {
+        ac.abort();
+        streamMap.delete(instId);
+      }
+    }
+
+    if (!subscribeFn) {
+      return;
+    }
+
+    for (const instId of desiredPerpInstruments) {
+      if (!streamMap.has(instId)) {
+        const ac = new AbortController();
+        streamMap.set(instId, ac);
+        void (async () => {
+          try {
+            for await (const _rec of subscribeFn(instId, ac.signal)) {
+              if (ac.signal.aborted) break;
+            }
+          } catch {
+            // Supervisor inside DataFoundation handles reconnects; ignore abort errors
+          }
+        })();
+      }
+    }
+  }
+
   async refreshManagedStreams(): Promise<void> {
     const desiredBars = new Map<string, { readonly instrumentId: string; readonly timeframe: Timeframe }>();
     for (const t of this.focusedStreamTargets) {
@@ -410,6 +522,15 @@ export class DeterministicCore implements DeterministicCorePort {
         desiredBars.set(`${rule.instrumentId}:${rule.timeframe}`, {
           instrumentId: rule.instrumentId,
           timeframe: rule.timeframe,
+        });
+      }
+    }
+    for (const instrumentId of this.store.listPinnedCollectors()) {
+      const inst = this.dataFoundation.instruments.get(instrumentId);
+      if (inst && inst.contractType === "perpetual") {
+        desiredBars.set(`${instrumentId}:1m`, {
+          instrumentId,
+          timeframe: "1m",
         });
       }
     }
@@ -438,34 +559,27 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
 
-    for (const [instId, ac] of this.managedDerivStreams.entries()) {
-      if (!desiredPerpInstruments.has(instId)) {
-        ac.abort();
-        this.managedDerivStreams.delete(instId);
-      }
-    }
-
-    if (this.dataFoundation.subscribeDerivatives) {
-      for (const instId of desiredPerpInstruments) {
-        if (!this.managedDerivStreams.has(instId)) {
-          const ac = new AbortController();
-          this.managedDerivStreams.set(instId, ac);
-          void (async () => {
-            try {
-              for await (const _rec of this.dataFoundation.subscribeDerivatives!(
-                instId,
-                undefined,
-                ac.signal,
-              )) {
-                if (ac.signal.aborted) break;
-              }
-            } catch {
-              // Supervisor inside DataFoundation handles reconnects; ignore abort errors
-            }
-          })();
-        }
-      }
-    }
+    this.reconcilePerpSubscriptionMap(
+      this.managedDerivStreams,
+      desiredPerpInstruments,
+      this.dataFoundation.subscribeDerivatives
+        ? (instId, signal) => this.dataFoundation.subscribeDerivatives!(instId, undefined, signal)
+        : undefined,
+    );
+    this.reconcilePerpSubscriptionMap(
+      this.managedLiqStreams,
+      desiredPerpInstruments,
+      this.dataFoundation.subscribeLiquidations
+        ? (instId, signal) => this.dataFoundation.subscribeLiquidations!(instId, signal)
+        : undefined,
+    );
+    this.reconcilePerpSubscriptionMap(
+      this.managedOrderBookStreams,
+      desiredPerpInstruments,
+      this.dataFoundation.subscribeOrderBookSummaries
+        ? (instId, signal) => this.dataFoundation.subscribeOrderBookSummaries!(instId, signal)
+        : undefined,
+    );
   }
 
   async listAlertTriggers(limit = 100): Promise<readonly AlertTriggerEvent[]> {
@@ -495,12 +609,15 @@ export class DeterministicCore implements DeterministicCorePort {
       cutoffTs,
     });
 
+    const includeDerivatives = options.includeDerivatives ?? true;
     const view = await this.dataFoundation.queryPit({
       instrumentId,
       timeframe,
       cutoffTs,
       limitBars: options.limitBars ?? this.defaultLimitBars,
-      includeDerivatives: options.includeDerivatives ?? true,
+      includeDerivatives,
+      includeLiquidations: includeDerivatives,
+      includeOrderBookSummaries: includeDerivatives,
     });
     const ctx = createPluginReadonlyContext(view);
 
@@ -672,6 +789,8 @@ export class DeterministicCore implements DeterministicCorePort {
           cutoffTs: tick.tsAvailable,
           limitBars: this.defaultLimitBars,
           includeDerivatives: true,
+          includeLiquidations: true,
+          includeOrderBookSummaries: true,
         },
         "ALERT_TRIGGER",
       );
@@ -767,6 +886,7 @@ export class DeterministicCore implements DeterministicCorePort {
         const matchedSignal = signals.find(
           (item) =>
             item.pluginId === condition.pluginId &&
+            item.signal.tsEvent === tick.tsEvent &&
             (condition.signalName === "*" || item.signal.signalName === condition.signalName),
         );
         if (!matchedSignal) {
