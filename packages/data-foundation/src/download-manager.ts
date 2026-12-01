@@ -53,31 +53,31 @@ function resolveRangeBounds(
   nowTs: number,
 ): { readonly startTs: number; readonly endTs: number } {
   const endTs = explicitEndTs ?? nowTs;
-  if (explicitStartTs !== undefined) {
-    return {
-      startTs: Math.min(explicitStartTs, endTs),
-      endTs,
-    };
-  }
   let startTs: number;
   switch (preset) {
     case "7d":
-      startTs = endTs - 7 * DAY_MS;
+      startTs = explicitStartTs ?? endTs - 7 * DAY_MS;
       break;
     case "30d":
-      startTs = endTs - 30 * DAY_MS;
+      startTs = explicitStartTs ?? endTs - 30 * DAY_MS;
       break;
     case "90d":
-      startTs = endTs - 90 * DAY_MS;
+      startTs = explicitStartTs ?? endTs - 90 * DAY_MS;
       break;
     case "1y":
-      startTs = endTs - 365 * DAY_MS;
+      startTs = explicitStartTs ?? endTs - 365 * DAY_MS;
       break;
     case "all":
-      startTs = DEFAULT_ALL_START_TS;
+      startTs = explicitStartTs ?? DEFAULT_ALL_START_TS;
+      break;
+    case "incremental":
+      startTs = explicitStartTs ?? Math.max(0, endTs - DAY_MS);
       break;
   }
-  return { startTs: Math.max(0, startTs), endTs };
+  return {
+    startTs: Math.max(0, Math.min(startTs, endTs)),
+    endTs,
+  };
 }
 
 function buildVenueCoverageNote(venue: string, includeDerivatives: boolean): string {
@@ -276,6 +276,34 @@ export class DownloadManager {
     return rows.map((r) => this.rowToJob(r));
   }
 
+  private findCoveringActiveJob(
+    instrumentId: string,
+    timeframes: readonly Timeframe[],
+    startTs: number,
+    endTs: number,
+    includeDerivatives: boolean,
+  ): DownloadJob | null {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM download_jobs
+        WHERE instrument_id = ? AND state IN ('QUEUED', 'RUNNING', 'PAUSED')
+        ORDER BY created_ts ASC
+      `,
+      )
+      .all(instrumentId) as Record<string, unknown>[];
+    for (const row of rows) {
+      const existing = this.rowToJob(row);
+      const coversTimeframes = timeframes.every((tf) => existing.timeframes.includes(tf));
+      const coversRange = existing.startTs <= startTs && existing.endTs >= endTs;
+      const coversDerivatives = !includeDerivatives || existing.includeDerivatives;
+      if (coversTimeframes && coversRange && coversDerivatives) {
+        return existing;
+      }
+    }
+    return null;
+  }
+
   async enqueue(input: CreateDownloadJobInput): Promise<DownloadJob> {
     const parsed = CreateDownloadJobInputSchema.parse(input);
     const instrument = this.runner.resolveInstrument(parsed.instrumentId);
@@ -290,6 +318,17 @@ export class DownloadManager {
     const timeframes: readonly Timeframe[] = parsed.timeframes ?? ["1m", "15m", "1h"];
     const includeDerivatives =
       parsed.includeDerivatives ?? instrument.contractType === "perpetual";
+
+    const existing = this.findCoveringActiveJob(
+      instrument.instrumentId,
+      timeframes,
+      startTs,
+      endTs,
+      includeDerivatives,
+    );
+    if (existing) {
+      return existing;
+    }
 
     const job: DownloadJob = {
       jobId: `dl-${nowTs}-${randomUUID().slice(0, 8)}`,
@@ -400,7 +439,7 @@ export class DownloadManager {
         const tfMs = timeframeToMs(tf);
         const span = Math.max(tfMs, job.endTs - job.startTs);
         const rawChunk = tfMs * 500;
-        const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME);
+        const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
         const chunkSpan = Math.max(rawChunk, minChunkForCap);
         for (let t = job.startTs; t <= job.endTs; t += chunkSpan) {
           tasks.push({

@@ -169,6 +169,33 @@ export class ManifestStore {
     return typeof row?.max_ts === "number" ? row.max_ts : null;
   }
 
+  listStoredInstrumentIds(): readonly string[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT instrument_id
+        FROM cold_partitions
+        WHERE active = 1
+        ORDER BY instrument_id ASC
+      `,
+      )
+      .all() as Array<{ instrument_id: string }>;
+    return rows.map((r) => r.instrument_id);
+  }
+
+  listBarTimeframesForInstrument(instrumentId: string): readonly Timeframe[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT sub_key
+        FROM cold_partitions
+        WHERE active = 1 AND data_kind = 'bars' AND instrument_id = ?
+      `,
+      )
+      .all(instrumentId) as Array<{ sub_key: string }>;
+    return rows.map((r) => r.sub_key as Timeframe);
+  }
+
   private getKindTsBounds(
     instrumentId: string,
     dataKind: PartitionDataKind,

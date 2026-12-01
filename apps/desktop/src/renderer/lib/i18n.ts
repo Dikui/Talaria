@@ -2,6 +2,7 @@ import type {
   AuditDecision,
   ChartOverlayKind,
   ContractType,
+  DownloadRangePreset,
   OutputSource,
   Principal,
   ProposalDraft,
@@ -58,12 +59,23 @@ export interface WorkbenchMessages {
   readonly downloadVenueLabel: string;
   readonly downloadInstrumentLabel: string;
   readonly downloadRangeLabel: string;
-  readonly downloadRangePresets: Readonly<Record<"7d" | "30d" | "90d" | "1y" | "all", string>>;
+  readonly downloadRangePresets: Readonly<Record<DownloadRangePreset, string>>;
   readonly downloadTimeframesLabel: string;
   readonly downloadIncludeDerivativesLabel: string;
   readonly okxOiLsCoverageHint: string;
   readonly startDownloadBtn: string;
   readonly startingDownloadBtn: string;
+  readonly localDatasetsHeading: string;
+  readonly emptyLocalDatasets: string;
+  readonly syncAllDatasetsBtn: string;
+  readonly syncingDatasetsBtn: string;
+  readonly syncDatasetBtn: string;
+  readonly datasetGapBadge: string;
+  syncFeedbackBanner(enqueuedCount: number, upToDateIds: readonly string[]): string;
+  datasetMetaSummary(barsCount: number, sizeLabel: string, hasDerivatives: boolean): string;
+  readonly chartGapSyncingBadge: string;
+  readonly chartGapDetectedBadge: string;
+  chartGapTooltip(gapCount: number): string;
   readonly downloadJobsHeading: string;
   readonly emptyDownloadJobs: string;
   readonly downloadStateLabels: Readonly<
@@ -271,6 +283,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     "90d": "近 90 天",
     "1y": "近 1 年",
     all: "全量历史",
+    incremental: "增量续更",
   },
   downloadTimeframesLabel: "K 线级别",
   downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
@@ -278,6 +291,29 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     "注：OKX 1m K 线、标记价、指数价与资金费率支持多年全量归档；持仓量与大户多空比受交易所公开接口限制，最长回溯约 90 天〜2 年。",
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
+  localDatasetsHeading: "本地已下载数据集",
+  emptyLocalDatasets: "本地尚无归档数据集，可在下方创建下载任务。",
+  syncAllDatasetsBtn: "一键全部续更",
+  syncingDatasetsBtn: "续更提交中...",
+  syncDatasetBtn: "增量续更",
+  datasetGapBadge: "存在断层",
+  syncFeedbackBanner: (enqueuedCount, upToDateIds) => {
+    if (enqueuedCount > 0 && upToDateIds.length > 0) {
+      return `已提交 ${enqueuedCount} 个增量续更任务；${upToDateIds.length} 个标的已是最新（${upToDateIds.join("、")}）。`;
+    }
+    if (enqueuedCount > 0) {
+      return `已提交 ${enqueuedCount} 个增量续更任务，将在下方队列执行。`;
+    }
+    if (upToDateIds.length > 0) {
+      return `已是最新：${upToDateIds.join("、")} 无需续更。`;
+    }
+    return "暂无可续更的本地数据集。";
+  },
+  datasetMetaSummary: (barsCount, sizeLabel, hasDerivatives) =>
+    `K 线 ${barsCount.toLocaleString()} 条 · 磁盘 ${sizeLabel}${hasDerivatives ? " · 含衍生品" : ""}`,
+  chartGapSyncingBadge: "补齐断层中...",
+  chartGapDetectedBadge: "历史断层 · 点击续更",
+  chartGapTooltip: (gapCount) => `检测到 ${gapCount} 处历史 K 线断层，点击立即增量续更`,
   downloadJobsHeading: "下载任务队列",
   emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
   downloadStateLabels: {
@@ -538,6 +574,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     "90d": "Last 90D",
     "1y": "Last 1Y",
     all: "Full History",
+    incremental: "Incremental",
   },
   downloadTimeframesLabel: "Timeframes",
   downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
@@ -545,6 +582,29 @@ const EN_MESSAGES: WorkbenchMessages = {
     "Note: OKX 1m klines, mark/index price & funding history support multi-year bulk archives; OI & top L/S ratios are bounded by public API retention (~90D–2Y).",
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
+  localDatasetsHeading: "Local Datasets",
+  emptyLocalDatasets: "No local archived datasets yet. Start a download below.",
+  syncAllDatasetsBtn: "Sync All to Latest",
+  syncingDatasetsBtn: "Syncing...",
+  syncDatasetBtn: "Sync Latest",
+  datasetGapBadge: "Gap",
+  syncFeedbackBanner: (enqueuedCount, upToDateIds) => {
+    if (enqueuedCount > 0 && upToDateIds.length > 0) {
+      return `Enqueued ${enqueuedCount} incremental sync job(s); ${upToDateIds.length} dataset(s) already up-to-date (${upToDateIds.join(", ")}).`;
+    }
+    if (enqueuedCount > 0) {
+      return `Enqueued ${enqueuedCount} incremental sync job(s) in the queue below.`;
+    }
+    if (upToDateIds.length > 0) {
+      return `Up-to-date: ${upToDateIds.join(", ")} need no sync.`;
+    }
+    return "No local datasets to sync.";
+  },
+  datasetMetaSummary: (barsCount, sizeLabel, hasDerivatives) =>
+    `${barsCount.toLocaleString()} bars · Disk ${sizeLabel}${hasDerivatives ? " · Derivatives" : ""}`,
+  chartGapSyncingBadge: "Syncing gap...",
+  chartGapDetectedBadge: "Gap detected · Sync",
+  chartGapTooltip: (gapCount) => `Detected ${gapCount} bar gap(s). Click to run incremental sync.`,
   downloadJobsHeading: "Download Queue",
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
   downloadStateLabels: {

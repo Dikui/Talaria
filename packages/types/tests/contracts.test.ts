@@ -8,19 +8,26 @@ import { describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
   AuditRecordSchema,
+  BarGapWindowSchema,
   ChartOverlaySchema,
   DecimalStrSchema,
+  DOWNLOAD_RANGE_PRESETS,
+  DownloadRangePresetSchema,
   EvidenceSnapshotSchema,
   FeedStreamStatusSchema,
+  IncrementalSyncResultSchema,
   InstrumentSchema,
   LIQUIDATION_SIDES,
   LIQUIDATION_SOURCES,
   LiquidationRecordSchema,
+  LocalDatasetSummarySchema,
   MicrostructureCoverageNoticeSchema,
   OrderBookSummaryRecordSchema,
   OutputSourceSchema,
   PitQueryOptionsSchema,
   ProposalDraftSchema,
+  SyncLocalDatasetsInputSchema,
+  TimeframeCoverageSummarySchema,
   type CoreEvent,
   type DataFoundationPort,
   type DeterministicCorePort,
@@ -401,5 +408,94 @@ describe("@talaria/types domain contracts and schemas", () => {
       hasSetPinned: core?.setPinnedCollectors,
     });
     expect(checkOptionalPortMethods(null, null).hasListPinned).toBeUndefined();
+  });
+
+  it("validates incremental download preset, LocalDatasetSummary, SyncLocalDatasetsInput, IncrementalSyncResult, and DataFoundationPort sync methods", () => {
+    expect(DOWNLOAD_RANGE_PRESETS).toContain("incremental");
+    expect(DownloadRangePresetSchema.parse("incremental")).toBe("incremental");
+
+    const gapWindow = BarGapWindowSchema.parse({
+      startTs: 1_700_000_060_000,
+      endTs: 1_700_000_180_000,
+    });
+    expect(gapWindow.endTs).toBe(1_700_000_180_000);
+
+    const tfSummary = TimeframeCoverageSummarySchema.parse({
+      timeframe: "1m",
+      earliestBarTs: 1_700_000_000_000,
+      latestBarTs: 1_700_000_300_000,
+      barCount: 3,
+      gapWindows: [gapWindow],
+    });
+    expect(tfSummary.gapWindows).toHaveLength(1);
+
+    const dataset = LocalDatasetSummarySchema.parse({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      venue: "binance_usdm",
+      contractType: "perpetual",
+      timeframes: [tfSummary],
+      hasDerivatives: true,
+      earliestDerivativeTs: 1_700_000_000_000,
+      latestDerivativeTs: 1_700_000_300_000,
+      bytesOnDisk: 4096,
+      hasGaps: true,
+    });
+    expect(dataset.hasGaps).toBe(true);
+    expect(dataset.timeframes[0]?.timeframe).toBe("1m");
+
+    expect(() =>
+      LocalDatasetSummarySchema.parse({
+        instrumentId: "",
+        venue: "binance_usdm",
+        contractType: "perpetual",
+        timeframes: [],
+        hasDerivatives: false,
+        bytesOnDisk: -1,
+        hasGaps: false,
+      }),
+    ).toThrow();
+
+    const syncInputAll = SyncLocalDatasetsInputSchema.parse({});
+    expect(syncInputAll).toEqual({});
+
+    const syncInputOne = SyncLocalDatasetsInputSchema.parse({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      endTs: 1_700_000_600_000,
+    });
+    expect(syncInputOne.instrumentId).toBe("binance_usdm:BTC/USDT:USDT");
+
+    const syncResult = IncrementalSyncResultSchema.parse({
+      enqueuedJobs: [
+        {
+          jobId: "job-inc-1",
+          venue: "binance_usdm",
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          timeframes: ["1m"],
+          includeDerivatives: true,
+          rangePreset: "incremental",
+          startTs: 1_700_000_060_000,
+          endTs: 1_700_000_600_000,
+          state: "QUEUED",
+          progressPct: 0,
+          barsDownloaded: 0,
+          derivativesDownloaded: 0,
+          coverage: {
+            bytesOnDisk: 4096,
+          },
+          createdTs: 1_700_000_600_100,
+          updatedTs: 1_700_000_600_100,
+        },
+      ],
+      skippedUpToDate: ["okx:ETH/USDT:USDT"],
+    });
+    expect(syncResult.enqueuedJobs[0]?.rangePreset).toBe("incremental");
+    expect(syncResult.skippedUpToDate).toEqual(["okx:ETH/USDT:USDT"]);
+
+    const checkSyncPorts = (data: DataFoundationPort | null) => ({
+      listLocalDatasets: data?.listLocalDatasets,
+      syncLocalDatasets: data?.syncLocalDatasets,
+    });
+    expect(checkSyncPorts(null).listLocalDatasets).toBeUndefined();
+    expect(checkSyncPorts(null).syncLocalDatasets).toBeUndefined();
   });
 });

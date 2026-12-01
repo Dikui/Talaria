@@ -65,6 +65,9 @@ export function ChartPane() {
     togglePinnedCollector,
     feedStatuses,
     wsStatus,
+    localDatasets,
+    downloadJobs,
+    syncLocalDatasets,
     filteredOverlays,
     theme,
     locale,
@@ -196,6 +199,19 @@ export function ChartPane() {
       ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}\n${microstructureCoverage.orderBookNote}`
       : t.coverageEmptyTooltip;
 
+  const matchingDataset = localDatasets.find((ds) => ds.instrumentId === instrumentId);
+  const tfSummary = matchingDataset?.timeframes.find((tf) => tf.timeframe === timeframe);
+  const gapCount = tfSummary?.gapWindows.length ?? 0;
+  const hasBarGap = gapCount > 0;
+  const isIncrementalSyncing = downloadJobs.some(
+    (job) =>
+      job.instrumentId === instrumentId &&
+      job.rangePreset === "incremental" &&
+      job.timeframes.includes(timeframe) &&
+      (job.state === "QUEUED" || job.state === "RUNNING"),
+  );
+  const showContinuityBadge = hasBarGap || isIncrementalSyncing;
+
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
       <div className="chart-subbar">
@@ -213,6 +229,22 @@ export function ChartPane() {
           >
             {t.feedStatus[effectiveFeedMode]}
           </span>
+          {showContinuityBadge && (
+            <button
+              type="button"
+              className={`bar-continuity-badge ${isIncrementalSyncing ? "is-syncing" : "has-gap"}`}
+              data-testid="bar-continuity-badge"
+              disabled={isIncrementalSyncing}
+              title={isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapTooltip(gapCount)}
+              onClick={() => {
+                if (hasBarGap && !isIncrementalSyncing) {
+                  void syncLocalDatasets?.(instrumentId).catch(() => {});
+                }
+              }}
+            >
+              {isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapDetectedBadge}
+            </button>
+          )}
         </span>
         {latestBar ? (
           <span className="chart-ohlc-readout">

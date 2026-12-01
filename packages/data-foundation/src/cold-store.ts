@@ -14,7 +14,12 @@ import type {
   Timeframe,
 } from "@talaria/types";
 import { instrumentStorageSlug } from "./catalog.js";
-import { barQuoteScale, derivativeScaleForKind, timeframeToMs } from "./decimal-normalize.js";
+import {
+  barQuoteScale,
+  bigintToSafeInt,
+  derivativeScaleForKind,
+  timeframeToMs,
+} from "./decimal-normalize.js";
 import {
   DuckDbSession,
   mapDuckBarRow,
@@ -1142,6 +1147,59 @@ export class ColdStore {
         liquidations,
         orderBookSummaries,
       };
+    });
+  }
+
+  async listDistinctBarTsEvents(
+    instrumentId: string,
+    timeframe: Timeframe,
+    barPartitions: readonly ColdPartitionEntry[],
+    hotTsEvents: readonly number[],
+  ): Promise<readonly number[]> {
+    if (barPartitions.length === 0 && hotTsEvents.length === 0) {
+      return [];
+    }
+    if (barPartitions.length === 0) {
+      return Array.from(new Set(hotTsEvents)).sort((a, b) => a - b);
+    }
+
+    return this.session.withConnection(async (conn) => {
+      const sources: string[] = [];
+      const parquetFilesSql = barPartitions
+        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .join(", ");
+      sources.push(`
+        SELECT ts_event
+        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+          AND timeframe = ${sqlStringLiteral(timeframe)}
+      `);
+
+      if (hotTsEvents.length > 0) {
+        await conn.run("CREATE TEMP TABLE stage_hot_bar_ts (ts_event BIGINT)");
+        const stmt = await conn.prepare("INSERT INTO stage_hot_bar_ts VALUES ($1)");
+        try {
+          for (const ts of hotTsEvents) {
+            stmt.bindBigInt(1, BigInt(ts));
+            await stmt.run();
+            stmt.clearBindings();
+          }
+        } finally {
+          stmt.destroySync();
+        }
+        sources.push("SELECT ts_event FROM stage_hot_bar_ts");
+      }
+
+      const res = await conn.run(`
+        WITH combined AS (
+          ${sources.join("\nUNION ALL\n")}
+        )
+        SELECT DISTINCT ts_event
+        FROM combined
+        ORDER BY ts_event ASC
+      `);
+      const rows = await res.getRowObjectsJS();
+      return rows.map((row) => bigintToSafeInt(row.ts_event, "bar_ts_event"));
     });
   }
 

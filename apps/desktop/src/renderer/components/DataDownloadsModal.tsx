@@ -41,6 +41,9 @@ export function DataDownloadsModal({
     activeVenue,
     activeInstrument,
     downloadJobs,
+    localDatasets,
+    refreshLocalDatasets,
+    syncLocalDatasets,
     discoverVenueInstruments,
     enqueueDownloadJob,
     controlDownloadJob,
@@ -67,6 +70,17 @@ export function DataDownloadsModal({
   const [includeDerivatives, setIncludeDerivatives] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [syncTarget, setSyncTarget] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSyncTarget(null);
+    setSyncFeedback(null);
+    setSyncError(null);
+    void refreshLocalDatasets?.();
+  }, [open, refreshLocalDatasets]);
 
   useEffect(() => {
     if (!open) return;
@@ -156,6 +170,23 @@ export function DataDownloadsModal({
     }
   };
 
+  const handleSync = async (targetInstrumentId?: string) => {
+    if (!syncLocalDatasets) return;
+    setSyncError(null);
+    setSyncFeedback(null);
+    setSyncTarget(targetInstrumentId ?? "__ALL__");
+    try {
+      const result = await syncLocalDatasets(targetInstrumentId);
+      setSyncFeedback(
+        t.syncFeedbackBanner(result.enqueuedJobs.length, result.skippedUpToDate),
+      );
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSyncTarget(null);
+    }
+  };
+
   const renderJobActions = (job: DownloadJob) => {
     const canPause = job.state === "RUNNING" || job.state === "QUEUED";
     const canResume = job.state === "PAUSED" || job.state === "FAILED";
@@ -221,6 +252,100 @@ export function DataDownloadsModal({
         </div>
 
         <div className="downloads-body">
+          <div className="local-datasets-section" data-testid="local-datasets-section">
+            <div className="section-header local-datasets-header">
+              <div className="local-datasets-heading-group">
+                <h4>{t.localDatasetsHeading}</h4>
+                <span className="muted-count">{localDatasets.length}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="sync-all-datasets-btn"
+                disabled={syncTarget !== null || localDatasets.length === 0}
+                onClick={() => void handleSync()}
+              >
+                {syncTarget === "__ALL__" ? t.syncingDatasetsBtn : t.syncAllDatasetsBtn}
+              </button>
+            </div>
+
+            {syncFeedback && (
+              <div
+                className="downloads-sync-feedback"
+                role="status"
+                data-testid="local-datasets-sync-feedback"
+              >
+                {syncFeedback}
+              </div>
+            )}
+            {syncError && <div className="form-error">{syncError}</div>}
+
+            {localDatasets.length === 0 ? (
+              <div className="empty-state">{t.emptyLocalDatasets}</div>
+            ) : (
+              <div className="local-datasets-list">
+                {localDatasets.map((ds) => {
+                  const totalBars = ds.timeframes.reduce((sum, tf) => sum + tf.barCount, 0);
+                  return (
+                    <div
+                      key={ds.instrumentId}
+                      className="local-dataset-card"
+                      data-testid={`local-dataset-${ds.instrumentId}`}
+                    >
+                      <div className="local-dataset-header">
+                        <div className="local-dataset-title">
+                          <strong>{ds.instrumentId}</strong>
+                          <span className={`contract-badge contract-${ds.contractType}`}>
+                            {t.contractTypes[ds.contractType]}
+                          </span>
+                          {ds.hasGaps && (
+                            <span
+                              className="dataset-gap-badge"
+                              data-testid={`dataset-gap-badge-${ds.instrumentId}`}
+                            >
+                              {t.datasetGapBadge}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          data-testid={`sync-dataset-${ds.instrumentId}`}
+                          disabled={syncTarget !== null}
+                          onClick={() => void handleSync(ds.instrumentId)}
+                        >
+                          {syncTarget === ds.instrumentId ? t.syncingDatasetsBtn : t.syncDatasetBtn}
+                        </button>
+                      </div>
+
+                      <div className="local-dataset-timeframes">
+                        {ds.timeframes.map((tfSummary) => (
+                          <span
+                            key={tfSummary.timeframe}
+                            className={`dataset-tf-chip ${tfSummary.gapWindows.length > 0 ? "has-gap" : ""}`}
+                            data-testid={`dataset-tf-${ds.instrumentId}-${tfSummary.timeframe}`}
+                            title={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount})`}
+                          >
+                            {tfSummary.timeframe}
+                            {tfSummary.gapWindows.length > 0 ? ` · ${t.datasetGapBadge}` : ""}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="local-dataset-meta">
+                        {t.datasetMetaSummary(
+                          totalBars,
+                          formatBytes(ds.bytesOnDisk),
+                          ds.hasDerivatives,
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <div className="downloads-form-card">
             <div className="downloads-form-grid">
               <label className="downloads-field">

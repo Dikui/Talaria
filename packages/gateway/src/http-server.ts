@@ -20,6 +20,7 @@ import {
   type OutputSource,
   type Principal,
   type ProposalDraftStatus,
+  type SyncLocalDatasetsInput,
   type Timeframe,
 } from "@talaria/types";
 import { createMcpServer } from "./mcp-server.js";
@@ -685,6 +686,19 @@ export class GatewayServer {
       if (method === "GET" && pathname === "/api/downloads") {
         const jobs = await this.gateway.listDownloadJobs(ctx);
         sendJson(res, 200, jobs);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/downloads/datasets") {
+        const datasets = await this.gateway.listLocalDatasets(ctx);
+        sendJson(res, 200, datasets);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/downloads/sync") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SyncLocalDatasetsInput;
+        const result = await this.gateway.syncLocalDatasets(ctx, body);
+        sendJson(res, 200, result);
         return;
       }
 

@@ -255,7 +255,7 @@ export const DOWNLOAD_JOB_STATES = [
 export const DownloadJobStateSchema = z.enum(DOWNLOAD_JOB_STATES);
 export type DownloadJobState = z.infer<typeof DownloadJobStateSchema>;
 
-export const DOWNLOAD_RANGE_PRESETS = ["7d", "30d", "90d", "1y", "all"] as const;
+export const DOWNLOAD_RANGE_PRESETS = ["7d", "30d", "90d", "1y", "all", "incremental"] as const;
 export const DownloadRangePresetSchema = z.enum(DOWNLOAD_RANGE_PRESETS);
 export type DownloadRangePreset = z.infer<typeof DownloadRangePresetSchema>;
 
@@ -302,3 +302,43 @@ export const CreateDownloadJobInputSchema = z.object({
 });
 
 export type CreateDownloadJobInput = z.infer<typeof CreateDownloadJobInputSchema>;
+
+export const BarGapWindowSchema = z.object({
+  startTs: z.number().int().nonnegative(),
+  endTs: z.number().int().nonnegative(),
+});
+export type BarGapWindow = z.infer<typeof BarGapWindowSchema>;
+
+export const TimeframeCoverageSummarySchema = z.object({
+  timeframe: TimeframeSchema,
+  earliestBarTs: z.number().int().nonnegative(),
+  latestBarTs: z.number().int().nonnegative(),
+  barCount: z.number().int().nonnegative(),
+  gapWindows: z.array(BarGapWindowSchema),
+});
+export type TimeframeCoverageSummary = z.infer<typeof TimeframeCoverageSummarySchema>;
+
+export const LocalDatasetSummarySchema = z.object({
+  instrumentId: z.string().min(1),
+  venue: z.string().min(1),
+  contractType: ContractTypeSchema,
+  timeframes: z.array(TimeframeCoverageSummarySchema),
+  hasDerivatives: z.boolean(),
+  earliestDerivativeTs: z.number().int().nonnegative().optional(),
+  latestDerivativeTs: z.number().int().nonnegative().optional(),
+  bytesOnDisk: z.number().int().nonnegative(),
+  hasGaps: z.boolean(),
+});
+export type LocalDatasetSummary = z.infer<typeof LocalDatasetSummarySchema>;
+
+export const SyncLocalDatasetsInputSchema = z.object({
+  instrumentId: z.string().min(1).optional(),
+  endTs: z.number().int().nonnegative().optional(),
+});
+export type SyncLocalDatasetsInput = z.infer<typeof SyncLocalDatasetsInputSchema>;
+
+export const IncrementalSyncResultSchema = z.object({
+  enqueuedJobs: z.array(DownloadJobSchema),
+  skippedUpToDate: z.array(z.string().min(1)),
+});
+export type IncrementalSyncResult = z.infer<typeof IncrementalSyncResultSchema>;

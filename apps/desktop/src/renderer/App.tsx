@@ -27,8 +27,10 @@ import {
   type DownloadJob,
   type EvidenceSnapshot,
   type FeedStreamStatus,
+  type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
+  type LocalDatasetSummary,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type OutputSource,
@@ -159,6 +161,8 @@ export function App({
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
+  const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
+  const knownDownloadJobIdsRef = useRef<Set<string>>(new Set());
   const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
     ...OUTPUT_SOURCES,
@@ -198,6 +202,16 @@ export function App({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const refreshLocalDatasets = useCallback(async () => {
+    if (!gatewayClient.listLocalDatasets) return;
+    try {
+      const datasets = await gatewayClient.listLocalDatasets();
+      setLocalDatasets(datasets);
+    } catch {
+      // Keep current snapshot if background refresh fails
+    }
+  }, [gatewayClient]);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setErrorBanner(null);
@@ -218,6 +232,7 @@ export function App({
         latestDerivMap,
         feedStatusList,
         downloadJobList,
+        localDatasetList,
         microState,
         pinnedState,
       ] = await Promise.all([
@@ -241,6 +256,9 @@ export function App({
         gatewayClient.listDownloadJobs
           ? gatewayClient.listDownloadJobs().catch(() => [])
           : Promise.resolve([] as readonly DownloadJob[]),
+        gatewayClient.listLocalDatasets
+          ? gatewayClient.listLocalDatasets().catch(() => [])
+          : Promise.resolve([] as readonly LocalDatasetSummary[]),
         gatewayClient.getMicrostructureState
           ? gatewayClient.getMicrostructureState(instrumentId, 50).catch(() => ({
               instrumentId,
@@ -291,7 +309,9 @@ export function App({
       setAudits(auditList);
       setSystemMode(sysState.mode);
       setFeedStatuses(feedStatusList);
+      knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
+      setLocalDatasets(localDatasetList);
     } catch (error) {
       setErrorBanner(error instanceof Error ? error.message : String(error));
     } finally {
@@ -403,6 +423,8 @@ export function App({
             return [...prev, event.status];
           });
         } else if (event.type === "download.updated") {
+          const isNewJob = !knownDownloadJobIdsRef.current.has(event.job.jobId);
+          knownDownloadJobIdsRef.current.add(event.job.jobId);
           setDownloadJobs((prev) => {
             const idx = prev.findIndex((j) => j.jobId === event.job.jobId);
             if (idx >= 0) {
@@ -412,6 +434,9 @@ export function App({
             }
             return [event.job, ...prev];
           });
+          if (event.job.state === "COMPLETED" || isNewJob) {
+            void refreshLocalDatasets();
+          }
         } else if (event.type === "plugin.evaluated") {
           if (event.instrumentId === instrumentId && event.timeframe === timeframe) {
             setSeriesByPlugin((prev) => ({
@@ -447,7 +472,7 @@ export function App({
       (status) => setWsStatus(status),
     );
     return unsubscribe;
-  }, [gatewayClient, instrumentId, timeframe]);
+  }, [gatewayClient, instrumentId, refreshLocalDatasets, timeframe]);
 
   const filteredOverlays = useMemo(() => {
     const allowedKinds = new Set(
@@ -777,6 +802,7 @@ export function App({
         throw new Error("Download API not configured");
       }
       const created = await gatewayClient.enqueueDownloadJob(input);
+      knownDownloadJobIdsRef.current.add(created.jobId);
       setDownloadJobs((prev) => {
         const idx = prev.findIndex((j) => j.jobId === created.jobId);
         if (idx >= 0) {
@@ -786,9 +812,10 @@ export function App({
         }
         return [created, ...prev];
       });
+      void refreshLocalDatasets();
       return created;
     },
-    [gatewayClient],
+    [gatewayClient, refreshLocalDatasets],
   );
 
   const controlDownloadJob = useCallback(
@@ -808,6 +835,37 @@ export function App({
       });
     },
     [gatewayClient, runMutation],
+  );
+
+  const syncLocalDatasets = useCallback(
+    async (targetInstrumentId?: string): Promise<IncrementalSyncResult> => {
+      if (!gatewayClient.syncLocalDatasets) {
+        throw new Error("Download sync API not configured");
+      }
+      const result = await gatewayClient.syncLocalDatasets(
+        targetInstrumentId ? { instrumentId: targetInstrumentId } : {},
+      );
+      if (result.enqueuedJobs.length > 0) {
+        for (const job of result.enqueuedJobs) {
+          knownDownloadJobIdsRef.current.add(job.jobId);
+        }
+        setDownloadJobs((prev) => {
+          const next = [...prev];
+          for (const job of result.enqueuedJobs) {
+            const idx = next.findIndex((j) => j.jobId === job.jobId);
+            if (idx >= 0) {
+              next[idx] = job;
+            } else {
+              next.unshift(job);
+            }
+          }
+          return next;
+        });
+      }
+      await refreshLocalDatasets();
+      return result;
+    },
+    [gatewayClient, refreshLocalDatasets],
   );
 
   const togglePinnedCollector = useCallback(
@@ -850,6 +908,7 @@ export function App({
     pinnedCollectors,
     feedStatuses,
     downloadJobs,
+    localDatasets,
     overlays,
     filteredOverlays,
     activeSources,
@@ -883,6 +942,8 @@ export function App({
     openDownloadsModal,
     enqueueDownloadJob,
     controlDownloadJob,
+    refreshLocalDatasets,
+    syncLocalDatasets,
     togglePinnedCollector,
     refreshAll,
   };

@@ -8,12 +8,15 @@ import type {
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
+  IncrementalSyncResult,
   Instrument,
   InstrumentCatalog,
   LiquidationRecord,
+  LocalDatasetSummary,
   MarketTickEvent,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
+  SyncLocalDatasetsInput,
   Timeframe,
   VenueDescriptor,
 } from "./market.js";
@@ -64,6 +67,8 @@ export interface DataFoundationPort {
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob | null>;
   onDownloadJobUpdated?(listener: (job: DownloadJob) => void): () => void;
+  listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
   ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(

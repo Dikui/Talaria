@@ -1,4 +1,5 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import path from "node:path";
 import {
   BarRecordSchema,
   DERIVATIVE_KINDS,
@@ -8,7 +9,10 @@ import {
   OrderBookSummaryRecordSchema,
   PitQueryOptionsSchema,
   SnapshotReasonSchema,
+  SyncLocalDatasetsInputSchema,
+  TIMEFRAMES,
   liquidationDedupKey,
+  type BarGapWindow,
   type BarRecord,
   type ContractType,
   type CreateDownloadJobInput,
@@ -19,15 +23,19 @@ import {
   type EvidenceSnapshot,
   type FeedConnectionMode,
   type FeedStreamStatus,
+  type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
+  type LocalDatasetSummary,
   type MarketTickEvent,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
+  type SyncLocalDatasetsInput,
   type Timeframe,
+  type TimeframeCoverageSummary,
   type VenueDescriptor,
 } from "@talaria/types";
 import {
@@ -40,7 +48,7 @@ import {
   type InstrumentInput,
 } from "./catalog.js";
 import { ColdStore } from "./cold-store.js";
-import { timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
+import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
 import { BoundedDedupSet, sleepWithAbort } from "./feed-microstructure-helpers.js";
@@ -313,6 +321,303 @@ export class TalariaDataFoundation implements DataFoundation {
 
   waitForDownloadsIdle(): Promise<void> {
     return this.downloadManager.waitForIdle();
+  }
+
+  private tryResolveInstrument(instrumentId: string): Instrument | null {
+    const existing = this.instruments.get(instrumentId);
+    if (existing) {
+      return existing;
+    }
+    return (
+      OKX_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
+      BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
+      null
+    );
+  }
+
+  private computeGapBridgeBounds(
+    gapStart: number,
+    targetTs: number,
+    timeframe: Timeframe,
+  ): {
+    readonly clampedStart: number;
+    readonly bridgeJobRange: { readonly startTs: number; readonly endTs: number } | null;
+  } {
+    const tfMs = timeframeToMs(timeframe);
+    const rawWindowStart = targetTs - (this.maxGapBars - 1) * tfMs;
+    let maxWindowStart: number;
+    if (timeframe === "1M") {
+      maxWindowStart = rawWindowStart;
+    } else {
+      const offsetBars = Math.ceil((rawWindowStart - gapStart) / tfMs);
+      maxWindowStart = gapStart + offsetBars * tfMs;
+    }
+    if (gapStart < maxWindowStart) {
+      const bridgeEndTs =
+        maxWindowStart - tfMs >= gapStart ? maxWindowStart - tfMs : maxWindowStart - 1;
+      return {
+        clampedStart: maxWindowStart,
+        bridgeJobRange: { startTs: gapStart, endTs: bridgeEndTs },
+      };
+    }
+    return {
+      clampedStart: gapStart,
+      bridgeJobRange: null,
+    };
+  }
+
+  private async enqueueGapBridgeJob(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    startTs: number,
+    endTs: number,
+  ): Promise<void> {
+    if (this.closed || endTs < startTs) {
+      return;
+    }
+    try {
+      await this.downloadManager.enqueue({
+        instrumentId: instrument.instrumentId,
+        timeframes: [timeframe],
+        includeDerivatives: instrument.contractType === "perpetual",
+        rangePreset: "incremental",
+        startTs,
+        endTs,
+      });
+    } catch {
+      // Non-fatal: background gap-bridge enqueue failure must not break foreground query/stream
+    }
+  }
+
+  async listLocalDatasets(): Promise<readonly LocalDatasetSummary[]> {
+    this.assertOpen();
+    const idSet = new Set<string>([
+      ...this.manifestStore.listStoredInstrumentIds(),
+      ...this.hotStore.listStoredInstrumentIds(),
+    ]);
+    const instrumentIds = Array.from(idSet).sort((a, b) => a.localeCompare(b));
+    const datasets: LocalDatasetSummary[] = [];
+
+    const minDefined = (a: number | undefined, b: number | undefined): number | undefined => {
+      if (a === undefined) return b;
+      if (b === undefined) return a;
+      return Math.min(a, b);
+    };
+    const maxDefined = (a: number | undefined, b: number | undefined): number | undefined => {
+      if (a === undefined) return b;
+      if (b === undefined) return a;
+      return Math.max(a, b);
+    };
+
+    for (const instrumentId of instrumentIds) {
+      const instrument = this.tryResolveInstrument(instrumentId);
+      if (!instrument) {
+        continue;
+      }
+
+      const tfSet = new Set<Timeframe>([
+        ...this.manifestStore.listBarTimeframesForInstrument(instrumentId),
+        ...this.hotStore.listBarTimeframesForInstrument(instrumentId),
+      ]);
+      const orderedTfs = TIMEFRAMES.filter((tf) => tfSet.has(tf));
+      const timeframeSummaries: TimeframeCoverageSummary[] = [];
+
+      for (const tf of orderedTfs) {
+        const barPartitions = this.manifestStore.listActivePartitions({
+          dataKind: "bars",
+          instrumentId,
+          subKey: tf,
+        });
+        const hotTsEvents = this.hotStore.readBarTsEvents(instrumentId, tf);
+        const tsEvents = await this.coldStore.listDistinctBarTsEvents(
+          instrumentId,
+          tf,
+          barPartitions,
+          hotTsEvents,
+        );
+        if (tsEvents.length === 0) {
+          continue;
+        }
+        const tfMs = timeframeToMs(tf);
+        const gapWindows: BarGapWindow[] = [];
+        for (let i = 1; i < tsEvents.length; i += 1) {
+          const prevTs = tsEvents[i - 1]!;
+          const nextTs = tsEvents[i]!;
+          const expectedNext = barCloseTs(prevTs, tf);
+          if (nextTs > expectedNext) {
+            gapWindows.push({
+              startTs: expectedNext,
+              endTs: Math.max(expectedNext, nextTs - tfMs),
+            });
+          }
+        }
+        timeframeSummaries.push({
+          timeframe: tf,
+          earliestBarTs: tsEvents[0]!,
+          latestBarTs: tsEvents[tsEvents.length - 1]!,
+          barCount: tsEvents.length,
+          gapWindows,
+        });
+      }
+
+      const coldCoverage = this.manifestStore.getCoverageSummary(instrumentId);
+      const hotDerivBounds = this.hotStore.getDerivativeTsBounds(instrumentId);
+      const earliestDerivativeTs = minDefined(
+        coldCoverage.earliestDerivativeTs,
+        hotDerivBounds.earliestDerivativeTs,
+      );
+      const latestDerivativeTs = maxDefined(
+        coldCoverage.latestDerivativeTs,
+        hotDerivBounds.latestDerivativeTs,
+      );
+      const hasDerivatives = earliestDerivativeTs !== undefined;
+
+      let bytesOnDisk = 0;
+      for (const relPath of coldCoverage.filePaths) {
+        const absPath = path.join(this.dataDir, relPath);
+        if (existsSync(absPath)) {
+          bytesOnDisk += statSync(absPath).size;
+        }
+      }
+
+      datasets.push({
+        instrumentId: instrument.instrumentId,
+        venue: instrument.venue,
+        contractType: instrument.contractType,
+        timeframes: timeframeSummaries,
+        hasDerivatives,
+        ...(earliestDerivativeTs !== undefined ? { earliestDerivativeTs } : {}),
+        ...(latestDerivativeTs !== undefined ? { latestDerivativeTs } : {}),
+        bytesOnDisk,
+        hasGaps: timeframeSummaries.some((tf) => tf.gapWindows.length > 0),
+      });
+    }
+
+    return datasets;
+  }
+
+  private computeLastClosedOpenTs(
+    latestBarTs: number,
+    timeframe: Timeframe,
+    endTs: number,
+  ): number | null {
+    if (timeframe === "1M") {
+      let cursor = barCloseTs(latestBarTs, "1M");
+      let lastClosed: number | null = null;
+      while (barCloseTs(cursor, "1M") <= endTs) {
+        lastClosed = cursor;
+        cursor = barCloseTs(cursor, "1M");
+      }
+      return lastClosed;
+    }
+    const tfMs = timeframeToMs(timeframe);
+    const steps = Math.floor((endTs - latestBarTs) / tfMs) - 1;
+    if (steps < 1) {
+      return null;
+    }
+    return latestBarTs + steps * tfMs;
+  }
+
+  async syncLocalDatasets(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult> {
+    this.assertOpen();
+    const parsed = SyncLocalDatasetsInputSchema.parse(input ?? {});
+    if (parsed.instrumentId !== undefined) {
+      const targetInst = this.instruments.get(parsed.instrumentId);
+      if (!targetInst) {
+        throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+      }
+    }
+
+    const endTs = parsed.endTs ?? this.now();
+    const allDatasets = await this.listLocalDatasets();
+    let targets: readonly LocalDatasetSummary[];
+    if (parsed.instrumentId !== undefined) {
+      const matched = allDatasets.find((d) => d.instrumentId === parsed.instrumentId);
+      if (!matched) {
+        return {
+          enqueuedJobs: [],
+          skippedUpToDate: [parsed.instrumentId],
+        };
+      }
+      targets = [matched];
+    } else {
+      targets = allDatasets;
+    }
+
+    const jobsById = new Map<string, DownloadJob>();
+    const skippedUpToDate: string[] = [];
+
+    for (const ds of targets) {
+      const instrument = this.resolveOrDiscoverInstrument(ds.instrumentId);
+      const missingWindows: Array<{
+        readonly timeframe: Timeframe;
+        readonly startTs: number;
+        readonly endTs: number;
+      }> = [];
+
+      for (const tfSummary of ds.timeframes) {
+        for (const gap of tfSummary.gapWindows) {
+          if (gap.startTs <= endTs) {
+            missingWindows.push({
+              timeframe: tfSummary.timeframe,
+              startTs: gap.startTs,
+              endTs: Math.min(gap.endTs, endTs),
+            });
+          }
+        }
+        const trailingStart = barCloseTs(tfSummary.latestBarTs, tfSummary.timeframe);
+        const lastClosedOpenTs = this.computeLastClosedOpenTs(
+          tfSummary.latestBarTs,
+          tfSummary.timeframe,
+          endTs,
+        );
+        if (lastClosedOpenTs !== null && lastClosedOpenTs >= trailingStart) {
+          missingWindows.push({
+            timeframe: tfSummary.timeframe,
+            startTs: trailingStart,
+            endTs: lastClosedOpenTs,
+          });
+        }
+      }
+
+      if (missingWindows.length === 0) {
+        skippedUpToDate.push(ds.instrumentId);
+        continue;
+      }
+
+      const grouped = new Map<
+        string,
+        { readonly startTs: number; readonly endTs: number; readonly timeframes: Timeframe[] }
+      >();
+      for (const win of missingWindows) {
+        const gKey = `${win.startTs}|${win.endTs}`;
+        let bucket = grouped.get(gKey);
+        if (!bucket) {
+          bucket = { startTs: win.startTs, endTs: win.endTs, timeframes: [] };
+          grouped.set(gKey, bucket);
+        }
+        if (!bucket.timeframes.includes(win.timeframe)) {
+          bucket.timeframes.push(win.timeframe);
+        }
+      }
+
+      for (const bucket of grouped.values()) {
+        const job = await this.enqueueDownloadJob({
+          instrumentId: ds.instrumentId,
+          timeframes: bucket.timeframes,
+          includeDerivatives: instrument.contractType === "perpetual",
+          rangePreset: "incremental",
+          startTs: bucket.startTs,
+          endTs: bucket.endTs,
+        });
+        jobsById.set(job.jobId, job);
+      }
+    }
+
+    return {
+      enqueuedJobs: Array.from(jobsById.values()),
+      skippedUpToDate,
+    };
   }
 
   private recordLatestDerivative(record: DerivativeRecord): void {
@@ -742,9 +1047,12 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     if (nowTs - maxTs >= tfMs * 2) {
-      const gapStart = maxTs + tfMs;
-      const maxWindowStart = nowTs - this.maxGapBars * tfMs;
-      const clampedStart = Math.max(gapStart, maxWindowStart);
+      const gapStart = barCloseTs(maxTs, timeframe);
+      const { clampedStart, bridgeJobRange } = this.computeGapBridgeBounds(
+        gapStart,
+        nowTs,
+        timeframe,
+      );
       await this.backfill({
         instrumentId,
         timeframe,
@@ -753,6 +1061,14 @@ export class TalariaDataFoundation implements DataFoundation {
         limit: this.maxGapBars,
         includeDerivatives,
       });
+      if (bridgeJobRange) {
+        await this.enqueueGapBridgeJob(
+          instrument,
+          timeframe,
+          bridgeJobRange.startTs,
+          bridgeJobRange.endTs,
+        );
+      }
     }
   }
 
@@ -1025,19 +1341,31 @@ export class TalariaDataFoundation implements DataFoundation {
                     if (tick.isBarClosed && tick.bar.isClosed) {
                       if (
                         lastClosedTsEvent >= 0 &&
-                        tick.tsEvent > lastClosedTsEvent + tfMs
+                        tick.tsEvent > barCloseTs(lastClosedTsEvent, timeframe)
                       ) {
-                        const rawStart = lastClosedTsEvent + tfMs;
-                        const maxWindowStart = tick.tsEvent - self.maxGapBars * tfMs;
-                        const clampedStart = Math.max(rawStart, maxWindowStart);
-                        if (clampedStart > rawStart) {
+                        const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
+                        const targetTs = tick.tsEvent - tfMs;
+                        const { clampedStart, bridgeJobRange } = self.computeGapBridgeBounds(
+                          rawStart,
+                          targetTs,
+                          timeframe,
+                        );
+                        if (bridgeJobRange) {
                           gapCount += 1;
                         }
                         pendingGapWindows.push({
                           sinceTs: clampedStart,
-                          untilTs: tick.tsEvent - tfMs,
+                          untilTs: targetTs,
                         });
                         await flushPendingGaps();
+                        if (bridgeJobRange) {
+                          await self.enqueueGapBridgeJob(
+                            instrument,
+                            timeframe,
+                            bridgeJobRange.startTs,
+                            bridgeJobRange.endTs,
+                          );
+                        }
                       } else if (pendingGapWindows.length > 0) {
                         await flushPendingGaps();
                       }
@@ -1371,17 +1699,36 @@ export class TalariaDataFoundation implements DataFoundation {
             inflight = (async () => {
               this.autoBackfilledKeys.add(key);
               try {
+                let sinceTs: number | undefined;
+                let bridgeJobRange: { readonly startTs: number; readonly endTs: number } | null =
+                  null;
+                if (needsForwardCatchup && maxPersisted !== null) {
+                  const gapStart = barCloseTs(maxPersisted, parsed.timeframe);
+                  const bounds = this.computeGapBridgeBounds(
+                    gapStart,
+                    parsed.cutoffTs,
+                    parsed.timeframe,
+                  );
+                  sinceTs = bounds.clampedStart;
+                  bridgeJobRange = bounds.bridgeJobRange;
+                }
                 await this.backfill({
                   instrumentId: parsed.instrumentId,
                   timeframe: parsed.timeframe,
-                  ...(needsForwardCatchup && maxPersisted !== null
-                    ? { sinceTs: maxPersisted + tfMs }
-                    : {}),
+                  ...(sinceTs !== undefined ? { sinceTs } : {}),
                   untilTs: parsed.cutoffTs,
-                  limit: parsed.limitBars ?? 200,
+                  limit: needsForwardCatchup ? this.maxGapBars : (parsed.limitBars ?? 200),
                   includeDerivatives:
                     parsed.includeDerivatives && instrument.contractType === "perpetual",
                 });
+                if (bridgeJobRange) {
+                  await this.enqueueGapBridgeJob(
+                    instrument,
+                    parsed.timeframe,
+                    bridgeJobRange.startTs,
+                    bridgeJobRange.endTs,
+                  );
+                }
               } catch {
                 // Keep graceful PIT view if offline/unreachable
               } finally {

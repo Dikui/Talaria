@@ -9,6 +9,7 @@ import {
   PluginConfigSchema,
   ProposalDraftKindSchema,
   SnapshotReasonSchema,
+  SyncLocalDatasetsInputSchema,
   TimeframeSchema,
   assertDecimalStr,
   cmpDec,
@@ -33,8 +34,10 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type GatewayAction,
+  type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
+  type LocalDatasetSummary,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type OutputSource,
@@ -46,6 +49,7 @@ import {
   type ProposalDraft,
   type ProposalDraftKind,
   type SnapshotReason,
+  type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type Timeframe,
   type VenueDescriptor,
@@ -1464,6 +1468,57 @@ export class PermissionGateway {
       `Download job ${jobId} action=${parsed.data.action} -> ${updated.state}`,
     );
     return updated;
+  }
+
+  async listLocalDatasets(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly datasets: readonly LocalDatasetSummary[] }> {
+    this.authorizeOrThrow(ctx, "core.read", "downloads:datasets");
+    const datasets = this.dataFoundation.listLocalDatasets
+      ? await this.dataFoundation.listLocalDatasets()
+      : [];
+    return { datasets };
+  }
+
+  async syncLocalDatasets(
+    ctx: GatewayCallerContext,
+    input?: SyncLocalDatasetsInput,
+  ): Promise<IncrementalSyncResult> {
+    const raw = (input && typeof input === "object" ? input : {}) as Partial<SyncLocalDatasetsInput>;
+    const rawInstrumentId =
+      typeof raw.instrumentId === "string" && raw.instrumentId.length > 0
+        ? raw.instrumentId
+        : undefined;
+    const resource = `downloads:sync:${rawInstrumentId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const parsed = SyncLocalDatasetsInputSchema.safeParse(input ?? {});
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.syncLocalDatasets) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "DOWNLOAD_UNAVAILABLE",
+        503,
+        "DataFoundation does not support incremental dataset sync",
+      );
+    }
+    try {
+      const result = await this.dataFoundation.syncLocalDatasets(parsed.data);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Incremental dataset sync (${parsed.data.instrumentId ?? "all"}): enqueued=${result.enqueuedJobs.length}, skipped=${result.skippedUpToDate.length}`,
+      );
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+    }
   }
 
   async listAuditRecords(

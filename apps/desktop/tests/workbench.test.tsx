@@ -23,6 +23,7 @@ import {
   type FeedStreamStatus,
   type Instrument,
   type LiquidationRecord,
+  type LocalDatasetSummary,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type ProposalDraft,
@@ -138,6 +139,7 @@ function makeFakeGatewayClient(overrides?: {
   alerts?: AlertRule[];
   triggers?: AlertTriggerEvent[];
   emptyMicrostructureFor?: readonly string[];
+  localDatasets?: LocalDatasetSummary[];
 }) {
   const bars = makeSampleBars();
   let overlays = makeSampleOverlays(bars);
@@ -495,6 +497,7 @@ function makeFakeGatewayClient(overrides?: {
     },
   ];
   let downloadJobs: DownloadJob[] = [];
+  let localDatasets: LocalDatasetSummary[] = overrides?.localDatasets ?? [];
   const listeners = new Set<(event: CoreEvent) => void>();
 
   const calls = {
@@ -510,6 +513,8 @@ function makeFakeGatewayClient(overrides?: {
     setFocusedStreams: vi.fn(),
     enqueueDownloadJob: vi.fn(),
     controlDownloadJob: vi.fn(),
+    listLocalDatasets: vi.fn(),
+    syncLocalDatasets: vi.fn(),
     setPinnedCollectors: vi.fn(),
   };
 
@@ -740,6 +745,49 @@ function makeFakeGatewayClient(overrides?: {
       downloadJobs = downloadJobs.map((j) => (j.jobId === jobId ? updated : j));
       return updated;
     },
+    listLocalDatasets: async () => {
+      calls.listLocalDatasets();
+      return localDatasets;
+    },
+    syncLocalDatasets: async (input) => {
+      calls.syncLocalDatasets(input ?? {});
+      const targets = input?.instrumentId
+        ? localDatasets.filter((ds) => ds.instrumentId === input.instrumentId)
+        : localDatasets;
+      const enqueuedJobs: DownloadJob[] = [];
+      const skippedUpToDate: string[] = [];
+      for (const ds of targets) {
+        if (ds.hasGaps) {
+          const job: DownloadJob = {
+            jobId: `sync-${downloadJobs.length + enqueuedJobs.length + 1}`,
+            venue: ds.venue,
+            instrumentId: ds.instrumentId,
+            timeframes: ds.timeframes.map((tf) => tf.timeframe),
+            includeDerivatives: ds.hasDerivatives,
+            rangePreset: "incremental",
+            startTs: ds.timeframes[0]?.earliestBarTs ?? 1_700_000_000_000,
+            endTs: 1_700_000_240_000,
+            state: "RUNNING",
+            progressPct: 10,
+            currentStep: "Syncing bar gaps",
+            barsDownloaded: 0,
+            derivativesDownloaded: 0,
+            coverage: {
+              bytesOnDisk: ds.bytesOnDisk,
+            },
+            createdTs: 1_700_000_240_000,
+            updatedTs: 1_700_000_240_000,
+          };
+          enqueuedJobs.push(job);
+        } else {
+          skippedUpToDate.push(ds.instrumentId);
+        }
+      }
+      if (enqueuedJobs.length > 0) {
+        downloadJobs = [...enqueuedJobs, ...downloadJobs];
+      }
+      return { enqueuedJobs, skippedUpToDate };
+    },
     getMicrostructureState: async (instId) => {
       if (overrides?.emptyMicrostructureFor?.includes(instId)) {
         return {
@@ -800,6 +848,9 @@ function makeFakeGatewayClient(overrides?: {
   return {
     client,
     calls,
+    setLocalDatasets: (next: LocalDatasetSummary[]) => {
+      localDatasets = next;
+    },
     emitEvent: (event: CoreEvent) => {
       for (const listener of listeners) {
         listener(event);
@@ -1533,6 +1584,183 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("derivatives-strip")).toBeNull();
       expect(screen.queryByTestId("pin-collector-btn")).toBeNull();
       expect(screen.queryByTestId("microstructure-coverage-badge")).toBeNull();
+    });
+  });
+
+  it("renders Local Datasets in DataDownloadsModal, supports Sync All & per-dataset Sync Latest, and shows incremental preset badge", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const initialDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 8,
+            gapWindows: [{ startTs: 1_700_000_180_000, endTs: 1_700_000_300_000 }],
+          },
+          {
+            timeframe: "15m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_001_800_000,
+            barCount: 3,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: true,
+        bytesOnDisk: 3_145_728,
+        hasGaps: true,
+      },
+      {
+        instrumentId: "OKX:ETH-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_240_000,
+            barCount: 5,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 1_048_576,
+        hasGaps: false,
+      },
+    ];
+    const { client, calls } = makeFakeGatewayClient({ localDatasets: initialDatasets });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+      expect(screen.getByTestId("bar-continuity-badge").textContent).toBe("历史断层 · 点击续更");
+    });
+
+    // Switching to 15m (which has no gapWindows) hides the bar-continuity-badge
+    const chartTfBar = screen.getByTestId("chart-timeframe-bar");
+    fireEvent.click(within(chartTfBar).getByRole("button", { name: "15m" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
+    });
+
+    const listCallsBeforeModal = calls.listLocalDatasets.mock.calls.length;
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+      expect(calls.listLocalDatasets.mock.calls.length).toBeGreaterThan(listCallsBeforeModal);
+    });
+
+    const section = screen.getByTestId("local-datasets-section");
+    const btcCard = within(section).getByTestId("local-dataset-OKX:BTC-USDT-PERP");
+    expect(btcCard.textContent).toContain("3.00 MB");
+    expect(within(btcCard).getByTestId("dataset-gap-badge-OKX:BTC-USDT-PERP").textContent).toBe("存在断层");
+    expect(
+      within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-1m").className,
+    ).toContain("has-gap");
+    expect(
+      within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-15m").className,
+    ).not.toContain("has-gap");
+
+    const ethCard = within(section).getByTestId("local-dataset-OKX:ETH-USDT-PERP");
+    expect(ethCard.textContent).toContain("1.00 MB");
+    expect(within(ethCard).queryByTestId("dataset-gap-badge-OKX:ETH-USDT-PERP")).toBeNull();
+
+    // Per-dataset Sync Latest triggers sync for OKX:BTC-USDT-PERP and renders "增量续更" preset badge
+    fireEvent.click(screen.getByTestId("sync-dataset-OKX:BTC-USDT-PERP"));
+    await waitFor(() => {
+      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "OKX:BTC-USDT-PERP" });
+      expect(screen.getByTestId("local-datasets-sync-feedback").textContent).toContain("1");
+      const jobCard = screen.getByTestId("download-job-sync-1");
+      expect(jobCard.textContent).toContain("增量续更");
+    });
+
+    // Sync All triggers sync across all local datasets and reports up-to-date datasets
+    fireEvent.click(screen.getByTestId("sync-all-datasets-btn"));
+    await waitFor(() => {
+      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({});
+      const feedback = screen.getByTestId("local-datasets-sync-feedback").textContent ?? "";
+      expect(feedback).toContain("OKX:ETH-USDT-PERP");
+    });
+  });
+
+  it("shows ChartPane bar-continuity-badge on gap, triggers incremental sync on click, and clears once completed", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 390 });
+    const gappedDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 8,
+            gapWindows: [{ startTs: 1_700_000_180_000, endTs: 1_700_000_300_000 }],
+          },
+        ],
+        hasDerivatives: true,
+        bytesOnDisk: 524_288,
+        hasGaps: true,
+      },
+    ];
+    const { client, calls, setLocalDatasets, emitEvent } = makeFakeGatewayClient({
+      localDatasets: gappedDatasets,
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bar-continuity-badge").textContent).toBe("Gap detected · Sync");
+    });
+
+    fireEvent.click(screen.getByTestId("bar-continuity-badge"));
+
+    await waitFor(() => {
+      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "OKX:BTC-USDT-PERP" });
+      const badge = screen.getByTestId("bar-continuity-badge") as HTMLButtonElement;
+      expect(badge.textContent).toBe("Syncing gap...");
+      expect(badge.disabled).toBe(true);
+    });
+
+    // Clear gap and emit COMPLETED download.updated -> badge disappears after dataset refresh
+    setLocalDatasets([
+      {
+        ...gappedDatasets[0]!,
+        hasGaps: false,
+        timeframes: [{ ...gappedDatasets[0]!.timeframes[0]!, gapWindows: [] }],
+      },
+    ]);
+    emitEvent({
+      type: "download.updated",
+      tsUtc: 1_700_000_300_000,
+      job: {
+        jobId: "sync-1",
+        venue: "okx",
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        includeDerivatives: true,
+        rangePreset: "incremental",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_300_000,
+        state: "COMPLETED",
+        progressPct: 100,
+        barsDownloaded: 2,
+        derivativesDownloaded: 0,
+        coverage: { bytesOnDisk: 524_288 },
+        createdTs: 1_700_000_240_000,
+        updatedTs: 1_700_000_300_000,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
     });
   });
 });

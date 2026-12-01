@@ -458,6 +458,11 @@ body,
     gap: 4px 8px;
   }
 
+  .chart-instrument-badge {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
   .chart-ohlc-readout {
     overflow-wrap: anywhere;
   }
@@ -1555,4 +1560,141 @@ body,
   .downloads-form-grid {
     grid-template-columns: 1fr;
   }
+
+  .local-datasets-header,
+  .local-dataset-header {
+    flex-wrap: wrap;
+  }
+}
+
+.bar-continuity-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.bar-continuity-badge.has-gap {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #f59e0b;
+}
+
+.bar-continuity-badge.has-gap:hover {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+.bar-continuity-badge.is-syncing {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--talaria-accent);
+  cursor: default;
+}
+
+.local-datasets-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.local-datasets-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-datasets-heading-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.downloads-sync-feedback {
+  font-size: 11.5px;
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+
+.local-datasets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.local-dataset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+}
+
+.local-dataset-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-dataset-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dataset-gap-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.local-dataset-timeframes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dataset-tf-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--talaria-border);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--talaria-fg);
+}
+
+.dataset-tf-chip.has-gap {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+}
+
+.local-dataset-meta {
+  font-size: 11.5px;
+  color: var(--talaria-muted);
 }

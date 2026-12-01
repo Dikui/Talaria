@@ -332,6 +332,58 @@ export class HotStore {
     return typeof row?.max_ts === "number" ? row.max_ts : null;
   }
 
+  listStoredInstrumentIds(): readonly string[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT instrument_id FROM hot_bars
+        UNION
+        SELECT instrument_id FROM hot_derivatives
+        UNION
+        SELECT instrument_id FROM hot_liquidations
+        UNION
+        SELECT instrument_id FROM hot_orderbook_summaries
+        ORDER BY instrument_id ASC
+      `,
+      )
+      .all() as Array<{ instrument_id: string }>;
+    return rows.map((r) => r.instrument_id);
+  }
+
+  listBarTimeframesForInstrument(instrumentId: string): readonly Timeframe[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT timeframe FROM hot_bars WHERE instrument_id = ?")
+      .all(instrumentId) as Array<{ timeframe: string }>;
+    return rows.map((r) => r.timeframe as Timeframe);
+  }
+
+  readBarTsEvents(instrumentId: string, timeframe: Timeframe): readonly number[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT ts_event
+        FROM hot_bars
+        WHERE instrument_id = ? AND timeframe = ?
+        ORDER BY ts_event ASC
+      `,
+      )
+      .all(instrumentId, timeframe) as Array<{ ts_event: number }>;
+    return rows.map((r) => r.ts_event);
+  }
+
+  getDerivativeTsBounds(instrumentId: string): {
+    readonly earliestDerivativeTs: number | undefined;
+    readonly latestDerivativeTs: number | undefined;
+  } {
+    const row = this.db
+      .prepare("SELECT MIN(ts_event) AS min_ts, MAX(ts_event) AS max_ts FROM hot_derivatives WHERE instrument_id = ?")
+      .get(instrumentId) as { min_ts: number | null; max_ts: number | null } | undefined;
+    return {
+      earliestDerivativeTs: typeof row?.min_ts === "number" ? row.min_ts : undefined,
+      latestDerivativeTs: typeof row?.max_ts === "number" ? row.max_ts : undefined,
+    };
+  }
+
   readBarsForQuery(
     instrumentId: string,
     timeframe: Timeframe,

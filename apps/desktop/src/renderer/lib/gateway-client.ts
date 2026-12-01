@@ -14,8 +14,10 @@ import type {
   DownloadJob,
   EvidenceSnapshot,
   FeedStreamStatus,
+  IncrementalSyncResult,
   Instrument,
   LiquidationRecord,
+  LocalDatasetSummary,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
   OutputSource,
@@ -23,6 +25,7 @@ import type {
   PluginSeriesRenderMeta,
   PointInTimeView,
   ProposalDraft,
+  SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
   VenueDescriptor,
@@ -189,6 +192,8 @@ export interface TalariaGatewayClient {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob>;
+  listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
   getMicrostructureState?(
     instrumentId: string,
     limit?: number,
@@ -499,6 +504,20 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/downloads/${encodeURIComponent(jobId)}/control`, {
       method: "POST",
       body: JSON.stringify({ action }),
+    });
+  }
+
+  async listLocalDatasets(): Promise<readonly LocalDatasetSummary[]> {
+    const res = await this.requestJson<{
+      readonly datasets?: readonly LocalDatasetSummary[];
+    }>("/api/downloads/datasets");
+    return res.datasets ?? [];
+  }
+
+  syncLocalDatasets(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult> {
+    return this.requestJson("/api/downloads/sync", {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
     });
   }
 
