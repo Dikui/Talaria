@@ -34,8 +34,8 @@ flowchart TB
 
 | 模块 | 首期实做职责 | 预留接口槽位（暂不实现业务逻辑） | 禁止越界红线 |
 |---|---|---|---|
-| `Data Foundation` | OKX 默认实盘流与币安独立隔离接入（`OKX:...` / `BINANCE:...`）、断线补取与重启追平、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` Parquet 冷库、`(ts_event, ts_available)` 双时间防前视查询、唯一 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
-| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），承担在线看盘的指标与市场结构唯一计算及实时盯盘 `Alert` 求值、单线程事件循环与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
+| `Data Foundation` | OKX 默认实盘流与币安独立隔离接入（`OKX:...` / `BINANCE:...`）、断线补取与 `maxGapBars` 零缺口追平（自动入队去重 `"incremental"` `Download Job` 桥接）、`syncLocalDatasets` 增量同步、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` / `DECIMAL(28/38, s)` Parquet 冷库（含 `liquidations` 与 `orderbook_summary` 微结构数据集）、`(ts_event, ts_available)` 双时间防前视查询、唯一向后兼容的 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
+| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），承担在线看盘的指标与市场结构唯一计算及实时盯盘 `Alert` 求值、单线程事件循环、`StreamCoordinator` 订阅调度（看盘焦点 ∪ 启用 `Alert` ∪ `Pinned Collector`，持久化于 `core_state.sqlite`）与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
 | `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
 | `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、纯渲染核心推来的插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心 | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算指标或市场结构**，不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
 | `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，承担过去历史区间的离线批量扫描、结构反应胜率与参数对比统计 | 带全成本撮合与两阶段账本的策略回测编排 | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
@@ -103,10 +103,10 @@ Talaria/
 
 - **双时间追加契约**：所有持久化行情与衍生品记录必须携带 `ts_event: number`（UTC 毫秒）与 `ts_available: number`（本机确认可读的 UTC 毫秒）。同一 `ts_event` 出现 `Revision` 时，直接追加带更大 `ts_available` 的新记录，严禁原地覆盖。
 - **冷热两级存储**：
-  - 已收盘的 K 线（含 `quoteVolume` 与 `takerBuyVolume`）、资金费率、标记价格、指数价格、溢价指数、持仓量与多空比先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入；高频实时标价/指数按每分钟 1 条及费率结算点节流落库）；
-  - 达到批阈值或跨周期切分点时，由单一写入循环导出为按 `(venue, symbol, timeframe/kind, partition)` 组织的不可变 `DECIMAL(18, s)` Parquet 文件，并在同一事务中更新 `data_manifest.sqlite` 清单与清理已落盘热行；
-  - 后台 `Download Job` 队列状态持久化于 `downloads.sqlite`，实时汇报百分比进度、覆盖区间与磁盘占用；
-  - 未收盘的实时 K 线与秒级衍生品仅通过内存事件流向界面推送，不进入持久化冷库。
+  - 已收盘的 K 线（含 `quoteVolume` 与 `takerBuyVolume`）、资金费率、标记价格、指数价格、溢价指数、持仓量与多空比，以及实时强平事件流（`liquidations`）与每分钟 1 行的轻量盘口深度摘要（`orderbook_summary`，含价格带归并 `Order Wall`）先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入；高频实时标价/指数与盘口摘要分别按每分钟 1 条及费率结算点节流落库）；
+  - 达到批阈值或跨周期切分点时，由单一写入循环导出为按 `(venue, symbol, timeframe/kind, partition)` 组织的不可变 Parquet 文件（K 线/衍生品为 `DECIMAL(18, s)`，`liquidations` 与 `orderbook_summary` 为 `DECIMAL(28/38, s)`），并在同一事务中更新 `data_manifest.sqlite` 清单与清理已落盘热行；
+  - 后台 `Download Job` 队列状态持久化于 `downloads.sqlite`，实时汇报百分比进度、覆盖区间与磁盘占用，支持 `listLocalDatasets` 覆盖/缺口盘点与 `syncLocalDatasets` 批量去重 `"incremental"` 同步；
+  - 未收盘的实时 K 线、秒级衍生品与节流盘口快照仅通过内存事件流向界面推送，不进入持久化冷库。
 - **防前视与证据快照接口**：
 
 ```ts
@@ -116,18 +116,22 @@ export interface PitQueryOptions {
   readonly cutoffTs: number;      // 强制截断条件：ts_available <= cutoffTs
   readonly limitBars: number;
   readonly includeDerivatives: boolean;
+  readonly includeLiquidations?: boolean;
+  readonly includeOrderBookSummaries?: boolean;
 }
 
 export interface DataFoundation {
   readonly instruments: InstrumentCatalog;
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;
+  listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(options: PitQueryOptions, reason: SnapshotReason): Promise<EvidenceSnapshot>;
   getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
 }
 ```
 
-`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断及 `ASOF JOIN` 对齐；`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，固化文件与 SHA-256 摘要登记在 `snapshots.sqlite`）。
+`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断：衍生品与 `orderbook_summary` 通过原生 `ASOF JOIN` 实现回望对齐，而 `liquidations` 严格使用 `[min_bar_ts, cutoffTs]` 窗口过滤（**零 `ASOF JOIN` 沿用前值**）；`queryPit` 前向追平、历史补齐与断线恢复将前景拉取限幅在 `maxGapBars` 内，遇超限缺口时自动入队去重的 `"incremental"` `Download Job` 桥接历史空洞。`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，固化文件与向后兼容的 SHA-256 摘要登记在 `snapshots.sqlite`）。
 
 ### 4.2 同构插件（`Plugin`）与确定性核心（`Deterministic Core`）
 
@@ -156,8 +160,8 @@ export interface TalariaPlugin<TParams = Record<string, unknown>, TOutput = unkn
 
 2. **确定性核心事件循环与预留 `Execution Seam`**：
 - **`Deterministic Core` 唯一计算与实时盯盘**：在线看盘时的技术指标序列与市场结构图元均由 `Deterministic Core` 统一计算并向界面推送，`Workbench` 只负责渲染与人工交互，绝不在前端重复计算；
-- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估实时盯盘 `Alert` 条件，触发时调用 `DataFoundation.freezeEvidenceSnapshot` 绑定证据；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
-- 正式生效的 `Chart Overlay`、插件启用/参数配置以及 `Alert` 规则与触发历史持久化于核心独享的 `core_state.sqlite`；
+- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估实时盯盘 `Alert` 条件，触发时调用 `DataFoundation.freezeEvidenceSnapshot` 绑定证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector`（仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表或无预警时仍持续录制 `1m` 基础柱及微结构数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
+- 正式生效的 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发历史以及 `Pinned Collector` 清单持久化于核心独享的 `core_state.sqlite`；
 - 所有内部状态变化（最新指标/结构集合、预警触发事件、系统保护态）通过单向只读 **`CoreEventStream`** 向 `Permission Gateway` 与界面广播，绝不阻塞热路径；
 - **`Execution Seam`（首期空接口占位，[ADR-0005](./adr/0005-phase1-non-execution-scope-and-execution-seam.md)）**：
 
@@ -207,11 +211,11 @@ export interface ExecutionSeam {
 
 | 存储文件 | 唯一写者 | 用途 |
 |---|---|---|
-| `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片与清单索引 |
-| `data_hot.sqlite` | `Data Foundation` | 已收盘增量热缓冲（刷盘后清理） |
-| `downloads.sqlite` | `Data Foundation` | 后台 `Download Job` 队列状态、覆盖区间与进度 |
-| `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据与数据体 |
-| `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录 |
+| `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片（含 `DECIMAL(18, s)` K 线/衍生品与 `DECIMAL(28/38, s)` `liquidations` / `orderbook_summary`）与清单索引 |
+| `data_hot.sqlite` | `Data Foundation` | 已收盘 K 线、衍生品、原始 `liquidations` 与 1m `orderbook_summary` 热缓冲（刷盘后清理） |
+| `downloads.sqlite` | `Data Foundation` | 后台 `Download Job` 队列状态（含 `"incremental"` 增量同步与缺口桥接任务）、覆盖区间与进度 |
+| `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据（含向后兼容哈希与可选微结构计数）及数据体 |
+| `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录、`Pinned Collector` 常驻采集清单 |
 | `gateway.sqlite` | `Permission Gateway` | 不可变 `Audit Record`、身份权限策略与待审 `Proposal Draft` 队列 |
 
 ### 5.2 首期核心验收与回归门禁
