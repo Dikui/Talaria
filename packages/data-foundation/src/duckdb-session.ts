@@ -4,10 +4,16 @@ import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  LiquidationRecordSchema,
+  OrderBookSummaryRecordSchema,
   normalizeDecimalStr,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
+  type LiquidationRecord,
+  type LiquidationSide,
+  type LiquidationSource,
+  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import { bigintToSafeInt } from "./decimal-normalize.js";
@@ -73,6 +79,52 @@ export function mapDuckDerivativeRow(
           ),
         }
       : {}),
+    revision: bigintToSafeInt(row.revision, `${labelPrefix}.revision`),
+  });
+}
+
+export function mapDuckLiquidationRow(
+  row: Record<string, unknown>,
+  labelPrefix: string,
+): LiquidationRecord {
+  return LiquidationRecordSchema.parse({
+    instrumentId: row.instrument_id as string,
+    tsEvent: bigintToSafeInt(row.ts_event, `${labelPrefix}.ts_event`),
+    tsAvailable: bigintToSafeInt(row.ts_available, `${labelPrefix}.ts_available`),
+    side: row.side as LiquidationSide,
+    price: normalizeDecimalStr(row.price as string),
+    qty: normalizeDecimalStr(row.qty as string),
+    notional: normalizeDecimalStr(row.notional as string),
+    source: row.source as LiquidationSource,
+    ...(row.event_id !== null && row.event_id !== undefined
+      ? { eventId: row.event_id as string }
+      : {}),
+    revision: bigintToSafeInt(row.revision, `${labelPrefix}.revision`),
+  });
+}
+
+export function mapDuckOrderBookSummaryRow(
+  row: Record<string, unknown>,
+  labelPrefix: string,
+): OrderBookSummaryRecord {
+  return OrderBookSummaryRecordSchema.parse({
+    instrumentId: row.instrument_id as string,
+    tsEvent: bigintToSafeInt(row.ts_event, `${labelPrefix}.ts_event`),
+    tsAvailable: bigintToSafeInt(row.ts_available, `${labelPrefix}.ts_available`),
+    bestBid: normalizeDecimalStr(row.best_bid as string),
+    bestAsk: normalizeDecimalStr(row.best_ask as string),
+    spreadBps: normalizeDecimalStr(row.spread_bps as string),
+    bidDepth05Pct: normalizeDecimalStr(row.bid_depth_05_pct as string),
+    askDepth05Pct: normalizeDecimalStr(row.ask_depth_05_pct as string),
+    obi05Pct: normalizeDecimalStr(row.obi_05_pct as string),
+    bidDepth20Pct: normalizeDecimalStr(row.bid_depth_20_pct as string),
+    askDepth20Pct: normalizeDecimalStr(row.ask_depth_20_pct as string),
+    obi20Pct: normalizeDecimalStr(row.obi_20_pct as string),
+    wallBandPct: normalizeDecimalStr(row.wall_band_pct as string),
+    bidWallPrice: normalizeDecimalStr(row.bid_wall_price as string),
+    bidWallNotional: normalizeDecimalStr(row.bid_wall_notional as string),
+    askWallPrice: normalizeDecimalStr(row.ask_wall_price as string),
+    askWallNotional: normalizeDecimalStr(row.ask_wall_notional as string),
     revision: bigintToSafeInt(row.revision, `${labelPrefix}.revision`),
   });
 }

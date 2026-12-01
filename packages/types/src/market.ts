@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertDecimalStr, type DecimalStr } from "./decimal.js";
+import { assertDecimalStr, normalizeDecimalStr, type DecimalStr } from "./decimal.js";
 
 /**
  * Zod schema validating and branding finite base-10 decimal strings.
@@ -131,6 +131,82 @@ export const DerivativeRecordSchema = z.object({
 
 export type DerivativeRecord = z.infer<typeof DerivativeRecordSchema>;
 
+export const LIQUIDATION_SIDES = ["long", "short"] as const;
+export const LiquidationSideSchema = z.enum(LIQUIDATION_SIDES);
+/** `"long"` = liquidated long position; `"short"` = liquidated short position. */
+export type LiquidationSide = z.infer<typeof LiquidationSideSchema>;
+
+export const LIQUIDATION_SOURCES = ["ws", "rest"] as const;
+export const LiquidationSourceSchema = z.enum(LIQUIDATION_SOURCES);
+export type LiquidationSource = z.infer<typeof LiquidationSourceSchema>;
+
+export const LiquidationRecordSchema = z.object({
+  instrumentId: z.string().min(1),
+  tsEvent: z.number().int().nonnegative(),
+  tsAvailable: z.number().int().nonnegative(),
+  side: LiquidationSideSchema,
+  price: DecimalStrSchema,
+  qty: DecimalStrSchema,
+  notional: DecimalStrSchema,
+  source: LiquidationSourceSchema,
+  eventId: z.string().min(1).optional(),
+  revision: z.number().int().positive().optional(),
+});
+
+export type LiquidationRecord = z.infer<typeof LiquidationRecordSchema>;
+
+/**
+ * Canonical deduplication key for LiquidationRecord revisions (prefers `eventId`,
+ * otherwise normalizes `price` and `qty` so trailing zeros match across hot/cold stores).
+ */
+export function liquidationDedupKey(
+  record: Pick<
+    LiquidationRecord,
+    "instrumentId" | "tsEvent" | "side" | "price" | "qty" | "eventId"
+  >,
+): string {
+  if (record.eventId !== undefined) {
+    return record.eventId;
+  }
+  return `${record.instrumentId}|${record.tsEvent}|${record.side}|${normalizeDecimalStr(record.price)}|${normalizeDecimalStr(record.qty)}`;
+}
+
+export const OrderBookSummaryRecordSchema = z.object({
+  instrumentId: z.string().min(1),
+  tsEvent: z.number().int().nonnegative(),
+  tsAvailable: z.number().int().nonnegative(),
+  bestBid: DecimalStrSchema,
+  bestAsk: DecimalStrSchema,
+  spreadBps: DecimalStrSchema,
+  bidDepth05Pct: DecimalStrSchema,
+  askDepth05Pct: DecimalStrSchema,
+  obi05Pct: DecimalStrSchema,
+  bidDepth20Pct: DecimalStrSchema,
+  askDepth20Pct: DecimalStrSchema,
+  obi20Pct: DecimalStrSchema,
+  wallBandPct: DecimalStrSchema,
+  bidWallPrice: DecimalStrSchema,
+  bidWallNotional: DecimalStrSchema,
+  askWallPrice: DecimalStrSchema,
+  askWallNotional: DecimalStrSchema,
+  revision: z.number().int().positive().optional(),
+});
+
+export type OrderBookSummaryRecord = z.infer<typeof OrderBookSummaryRecordSchema>;
+
+export const MicrostructureCoverageNoticeSchema = z.object({
+  instrumentId: z.string().min(1),
+  venue: z.string().min(1),
+  earliestLiquidationTs: z.number().int().nonnegative().optional(),
+  latestLiquidationTs: z.number().int().nonnegative().optional(),
+  earliestOrderBookTs: z.number().int().nonnegative().optional(),
+  latestOrderBookTs: z.number().int().nonnegative().optional(),
+  liquidationNote: z.string(),
+  orderBookNote: z.string(),
+});
+
+export type MicrostructureCoverageNotice = z.infer<typeof MicrostructureCoverageNoticeSchema>;
+
 export interface MarketTickEvent {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -155,7 +231,7 @@ export const FeedStreamStatusSchema = z.object({
   streamKey: z.string().min(1),
   instrumentId: z.string().min(1),
   timeframe: TimeframeSchema.optional(),
-  kind: z.enum(["bars", "derivatives"]),
+  kind: z.enum(["bars", "derivatives", "liquidations", "orderbook_summary"]),
   mode: FeedConnectionModeSchema,
   lastEventTs: z.number().int().nonnegative().optional(),
   lastAvailableTs: z.number().int().nonnegative().optional(),
@@ -179,7 +255,7 @@ export const DOWNLOAD_JOB_STATES = [
 export const DownloadJobStateSchema = z.enum(DOWNLOAD_JOB_STATES);
 export type DownloadJobState = z.infer<typeof DownloadJobStateSchema>;
 
-export const DOWNLOAD_RANGE_PRESETS = ["7d", "30d", "90d", "1y", "all"] as const;
+export const DOWNLOAD_RANGE_PRESETS = ["7d", "30d", "90d", "1y", "all", "incremental"] as const;
 export const DownloadRangePresetSchema = z.enum(DOWNLOAD_RANGE_PRESETS);
 export type DownloadRangePreset = z.infer<typeof DownloadRangePresetSchema>;
 
@@ -226,3 +302,43 @@ export const CreateDownloadJobInputSchema = z.object({
 });
 
 export type CreateDownloadJobInput = z.infer<typeof CreateDownloadJobInputSchema>;
+
+export const BarGapWindowSchema = z.object({
+  startTs: z.number().int().nonnegative(),
+  endTs: z.number().int().nonnegative(),
+});
+export type BarGapWindow = z.infer<typeof BarGapWindowSchema>;
+
+export const TimeframeCoverageSummarySchema = z.object({
+  timeframe: TimeframeSchema,
+  earliestBarTs: z.number().int().nonnegative(),
+  latestBarTs: z.number().int().nonnegative(),
+  barCount: z.number().int().nonnegative(),
+  gapWindows: z.array(BarGapWindowSchema),
+});
+export type TimeframeCoverageSummary = z.infer<typeof TimeframeCoverageSummarySchema>;
+
+export const LocalDatasetSummarySchema = z.object({
+  instrumentId: z.string().min(1),
+  venue: z.string().min(1),
+  contractType: ContractTypeSchema,
+  timeframes: z.array(TimeframeCoverageSummarySchema),
+  hasDerivatives: z.boolean(),
+  earliestDerivativeTs: z.number().int().nonnegative().optional(),
+  latestDerivativeTs: z.number().int().nonnegative().optional(),
+  bytesOnDisk: z.number().int().nonnegative(),
+  hasGaps: z.boolean(),
+});
+export type LocalDatasetSummary = z.infer<typeof LocalDatasetSummarySchema>;
+
+export const SyncLocalDatasetsInputSchema = z.object({
+  instrumentId: z.string().min(1).optional(),
+  endTs: z.number().int().nonnegative().optional(),
+});
+export type SyncLocalDatasetsInput = z.infer<typeof SyncLocalDatasetsInputSchema>;
+
+export const IncrementalSyncResultSchema = z.object({
+  enqueuedJobs: z.array(DownloadJobSchema),
+  skippedUpToDate: z.array(z.string().min(1)),
+});
+export type IncrementalSyncResult = z.infer<typeof IncrementalSyncResultSchema>;

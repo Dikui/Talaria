@@ -8,9 +8,15 @@ import type {
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
+  IncrementalSyncResult,
   Instrument,
   InstrumentCatalog,
+  LiquidationRecord,
+  LocalDatasetSummary,
   MarketTickEvent,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
+  SyncLocalDatasetsInput,
   Timeframe,
   VenueDescriptor,
 } from "./market.js";
@@ -41,6 +47,19 @@ export interface DataFoundationPort {
   getFeedStatuses?(): readonly FeedStreamStatus[];
   onFeedStatus?(listener: (status: FeedStreamStatus) => void): () => void;
   onDerivativeTick?(listener: (record: DerivativeRecord) => void): () => void;
+  subscribeLiquidations?(
+    instrumentId: string,
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<LiquidationRecord>;
+  subscribeOrderBookSummaries?(
+    instrumentId: string,
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<OrderBookSummaryRecord>;
+  getLatestOrderBookSummary?(instrumentId: string): OrderBookSummaryRecord | null;
+  getRecentLiquidations?(instrumentId: string, limit?: number): readonly LiquidationRecord[];
+  getMicrostructureCoverage?(instrumentId: string): MicrostructureCoverageNotice;
+  onLiquidationTick?(listener: (record: LiquidationRecord) => void): () => void;
+  onOrderBookSummaryTick?(listener: (record: OrderBookSummaryRecord) => void): () => void;
   enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
   listDownloadJobs?(): readonly DownloadJob[];
   controlDownloadJob?(
@@ -48,6 +67,8 @@ export interface DataFoundationPort {
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob | null>;
   onDownloadJobUpdated?(listener: (job: DownloadJob) => void): () => void;
+  listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
   ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(
@@ -91,4 +112,8 @@ export interface DeterministicCorePort {
   setFocusedStreams?(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void>;
+  listPinnedCollectors?(): Promise<readonly string[]>;
+  setPinnedCollectors?(instrumentIds: readonly string[]): Promise<readonly string[]>;
 }
+
+export const MAX_PINNED_COLLECTORS = 10 as const;

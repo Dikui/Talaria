@@ -14,12 +14,18 @@ import type {
   DownloadJob,
   EvidenceSnapshot,
   FeedStreamStatus,
+  IncrementalSyncResult,
   Instrument,
+  LiquidationRecord,
+  LocalDatasetSummary,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
   PluginSeriesRenderMeta,
   PointInTimeView,
   ProposalDraft,
+  SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
   VenueDescriptor,
@@ -108,6 +114,17 @@ export interface ReviewDraftResponse {
   readonly promotedOverlay?: ChartOverlay;
 }
 
+export interface MicrostructureStateResponse {
+  readonly instrumentId: string;
+  readonly latestOrderBook: OrderBookSummaryRecord | null;
+  readonly recentLiquidations: readonly LiquidationRecord[];
+  readonly coverage: MicrostructureCoverageNotice | null;
+}
+
+export interface PinnedCollectorsResponse {
+  readonly instrumentIds: readonly string[];
+}
+
 export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
 
 export interface TalariaGatewayClient {
@@ -175,6 +192,14 @@ export interface TalariaGatewayClient {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob>;
+  listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
+  getMicrostructureState?(
+    instrumentId: string,
+    limit?: number,
+  ): Promise<MicrostructureStateResponse>;
+  listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
+  setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -479,6 +504,42 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/downloads/${encodeURIComponent(jobId)}/control`, {
       method: "POST",
       body: JSON.stringify({ action }),
+    });
+  }
+
+  async listLocalDatasets(): Promise<readonly LocalDatasetSummary[]> {
+    const res = await this.requestJson<{
+      readonly datasets?: readonly LocalDatasetSummary[];
+    }>("/api/downloads/datasets");
+    return res.datasets ?? [];
+  }
+
+  syncLocalDatasets(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult> {
+    return this.requestJson("/api/downloads/sync", {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    });
+  }
+
+  getMicrostructureState(
+    instrumentId: string,
+    limit = 50,
+  ): Promise<MicrostructureStateResponse> {
+    const params = new URLSearchParams({
+      instrumentId,
+      limit: String(limit),
+    });
+    return this.requestJson(`/api/microstructure/latest?${params.toString()}`);
+  }
+
+  listPinnedCollectors(): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned");
+  }
+
+  setPinnedCollectors(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned", {
+      method: "POST",
+      body: JSON.stringify({ instrumentIds }),
     });
   }
 

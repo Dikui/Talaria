@@ -15,7 +15,12 @@ import type {
   DownloadJob,
   EvidenceSnapshot,
   FeedStreamStatus,
+  IncrementalSyncResult,
   Instrument,
+  LiquidationRecord,
+  LocalDatasetSummary,
+  MicrostructureCoverageNotice,
+  OrderBookSummaryRecord,
   OutputSource,
   PluginSeriesRenderMeta,
   ProposalDraft,
@@ -67,8 +72,13 @@ export interface WorkbenchContextValue {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly latestOrderBook: OrderBookSummaryRecord | null;
+  readonly recentLiquidations: readonly LiquidationRecord[];
+  readonly microstructureCoverage: MicrostructureCoverageNotice | null;
+  readonly pinnedCollectors: readonly string[];
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
+  readonly localDatasets: readonly LocalDatasetSummary[];
   readonly overlays: readonly ChartOverlay[];
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly activeSources: readonly OutputSource[];
@@ -117,6 +127,9 @@ export interface WorkbenchContextValue {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<void>;
+  refreshLocalDatasets(): Promise<void>;
+  syncLocalDatasets(instrumentId?: string): Promise<IncrementalSyncResult>;
+  togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
 }
 

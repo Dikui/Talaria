@@ -22,6 +22,7 @@ import type {
 import {
   getWorkbenchMessages,
   localizePluginDisplayName,
+  localizePluginSeriesLabel,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
 
@@ -86,6 +87,17 @@ function extractSeriesKeys(
   return keys;
 }
 
+const FALLBACK_SUBPANE_STYLES: Readonly<
+  Record<string, (field: string) => "line" | "histogram">
+> = {
+  "indicator.orderflow-cvd": (field) => (field === "delta" ? "histogram" : "line"),
+  "indicator.perp-derivatives": (field) =>
+    field === "fundingRate" || field === "basisBps" ? "histogram" : "line",
+  "indicator.orderbook-liquidity": (field) =>
+    field === "obi05" || field === "obi20" ? "histogram" : "line",
+  "indicator.liquidation-flow": () => "histogram",
+};
+
 function resolveSeriesMeta(
   data: ChartSurfaceData,
   pluginId: string,
@@ -93,18 +105,12 @@ function resolveSeriesMeta(
 ): PluginSeriesRenderMeta {
   const explicit = data.seriesMetaByPlugin?.[pluginId]?.[field];
   if (explicit) return explicit;
-  if (pluginId === "indicator.orderflow-cvd") {
+  const fallbackStyleFn = FALLBACK_SUBPANE_STYLES[pluginId];
+  if (fallbackStyleFn) {
     return {
       label: field,
       pane: "subpane",
-      style: field === "delta" ? "histogram" : "line",
-    };
-  }
-  if (pluginId === "indicator.perp-derivatives") {
-    return {
-      label: field,
-      pane: "subpane",
-      style: field === "fundingRate" || field === "basisBps" ? "histogram" : "line",
+      style: fallbackStyleFn(field),
     };
   }
   return {
@@ -176,9 +182,15 @@ function buildPluginSeries(
       const color = SERIES_PALETTE[colorIndex % SERIES_PALETTE.length]!;
       colorIndex += 1;
       const isHistogram = meta.style === "histogram";
+      const localizedTitle = localizePluginSeriesLabel(
+        data.locale ?? "en",
+        pluginId,
+        field,
+        meta.label || `${pluginId} (${field})`,
+      );
       series.push({
         id: `core:${pluginId}:${field}`,
-        title: meta.label ? `${meta.label}` : `${pluginId} (${field})`,
+        title: localizedTitle,
         paneId: targetPane === "price" ? "price" : "",
         overlay: targetPane === "price",
         kind: isHistogram ? "columns" : "line",
@@ -228,6 +240,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
       }
       case "zone":
       case "confluence_band": {
+        const isWallZone = overlay.pluginId === "indicator.orderbook-liquidity";
         boxes.push({
           id: overlay.overlayId,
           paneId: "price",
@@ -244,7 +257,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
           text: overlay.title,
           textColor: color,
           textSize: "tiny",
-          hAlign: "left",
+          hAlign: isWallZone ? "right" : "left",
           vAlign: "top",
           wrap: false,
           fontFamily: "monospace",
@@ -314,6 +327,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
         break;
       }
       case "annotation": {
+        const isShortAnnotation = /\bSHORT\b/i.test(g.text);
         labels.push({
           id: overlay.overlayId,
           paneId: "price",
@@ -322,10 +336,10 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
           y: Number(g.anchor.price),
           yloc: "price",
           text: g.text,
-          style: "label_up",
+          style: isShortAnnotation ? "label_down" : "label_up",
           color,
           textColor: "#ffffff",
-          size: "small",
+          size: "tiny",
           textAlign: "left",
           fontFamily: "default",
           overlay: true,
@@ -882,6 +896,7 @@ export class ChartSurfaceAdapter {
         line.setAttribute("stroke", color);
         line.setAttribute("stroke-width", "1.5");
         line.setAttribute("stroke-dasharray", ov.source === "HUMAN" ? "" : "4 3");
+        line.setAttribute("data-overlay-id", ov.overlayId);
         svg.appendChild(line);
       } else if (g.kind === "zone" || g.kind === "confluence_band") {
         const x1 = xOfTs(g.startTs);
@@ -895,6 +910,7 @@ export class ChartSurfaceAdapter {
         rect.setAttribute("height", String(Math.max(2, Math.abs(yBot - yTop))));
         rect.setAttribute("fill", `${color}33`);
         rect.setAttribute("stroke", color);
+        rect.setAttribute("data-overlay-id", ov.overlayId);
         svg.appendChild(rect);
       } else if (g.kind === "trendline") {
         const line = document.createElementNS(svgNS, "line");
@@ -904,6 +920,7 @@ export class ChartSurfaceAdapter {
         line.setAttribute("y2", String(yOfPrice(Number(g.end.price))));
         line.setAttribute("stroke", color);
         line.setAttribute("stroke-width", "1.8");
+        line.setAttribute("data-overlay-id", ov.overlayId);
         svg.appendChild(line);
       } else if (g.kind === "channel") {
         for (const seg of [
@@ -917,8 +934,33 @@ export class ChartSurfaceAdapter {
           line.setAttribute("y2", String(yOfPrice(Number(seg[1].price))));
           line.setAttribute("stroke", color);
           line.setAttribute("stroke-width", "1.4");
+          line.setAttribute("data-overlay-id", ov.overlayId);
           svg.appendChild(line);
         }
+      } else if (g.kind === "annotation") {
+        const ax = Math.max(padX, Math.min(w - padX, xOfTs(g.anchor.ts)));
+        const ay = Math.max(padY, Math.min(h - padY, yOfPrice(Number(g.anchor.price))));
+        const group = document.createElementNS(svgNS, "g");
+        group.setAttribute("data-overlay-id", ov.overlayId);
+        const marker = document.createElementNS(svgNS, "polygon");
+        marker.setAttribute(
+          "points",
+          `${ax},${ay - 5} ${ax + 5},${ay} ${ax},${ay + 5} ${ax - 5},${ay}`,
+        );
+        marker.setAttribute("fill", color);
+        marker.setAttribute("stroke", "#ffffff");
+        marker.setAttribute("stroke-width", "1");
+        group.appendChild(marker);
+
+        const label = document.createElementNS(svgNS, "text");
+        label.setAttribute("x", String(Math.min(w - padX - 80, ax + 7)));
+        label.setAttribute("y", String(Math.max(padY + 10, ay - 6)));
+        label.setAttribute("fill", color);
+        label.setAttribute("font-size", "10");
+        label.setAttribute("font-family", "monospace");
+        label.textContent = g.text;
+        group.appendChild(label);
+        svg.appendChild(group);
       }
     }
 
@@ -971,18 +1013,35 @@ export class ChartSurfaceAdapter {
       }
 
       const barW = Math.max(2, Math.min(10, ((w - padX * 2) / Math.max(bars.length, 1)) * 0.55));
+      const histogramItems = sub.seriesList.filter((item) => item.meta.style === "histogram");
+      const histogramCount = histogramItems.length;
+      const groupedBarW = histogramCount > 1 ? Math.max(1.5, barW / histogramCount) : barW;
+
       for (const item of sub.seriesList) {
         if (item.meta.style === "histogram") {
+          const histIdx = histogramItems.indexOf(item);
+          const xGroupOffset =
+            histogramCount > 1 ? (histIdx - (histogramCount - 1) / 2) * groupedBarW : 0;
           const yZero = yOfSub(0);
           for (const pt of item.values) {
-            const x = xOfTs(pt.tsEvent);
+            const x = xOfTs(pt.tsEvent) + xGroupOffset;
             const yVal = yOfSub(pt.val);
+            const diff = Math.abs(yVal - yZero);
             const rect = document.createElementNS(svgNS, "rect");
-            rect.setAttribute("x", String(x - barW / 2));
-            rect.setAttribute("y", String(Math.min(yZero, yVal)));
-            rect.setAttribute("width", String(barW));
-            rect.setAttribute("height", String(Math.max(1.5, Math.abs(yVal - yZero))));
-            rect.setAttribute("fill", pt.val >= 0 ? "rgba(16,185,129,0.75)" : "rgba(239,68,68,0.75)");
+            rect.setAttribute("x", String(x - groupedBarW / 2));
+            rect.setAttribute("y", String(pt.val === 0 ? yZero - 0.5 : Math.min(yZero, yVal)));
+            rect.setAttribute("width", String(groupedBarW));
+            rect.setAttribute("height", String(pt.val === 0 ? 1 : Math.max(1.5, diff)));
+            rect.setAttribute(
+              "fill",
+              pt.val === 0
+                ? "rgba(148,163,184,0.4)"
+                : histogramCount > 1
+                  ? item.color
+                  : pt.val > 0
+                    ? "rgba(16,185,129,0.75)"
+                    : "rgba(239,68,68,0.75)",
+            );
             rect.setAttribute("data-series", `${sub.pluginId}:${item.field}`);
             subSvg.appendChild(rect);
           }

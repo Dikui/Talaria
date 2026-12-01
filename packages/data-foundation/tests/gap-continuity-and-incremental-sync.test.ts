@@ -1,0 +1,463 @@
+/**
+ * Tests for gap continuity (queryPit forward catch-up, >maxGapBars auto-bridging),
+ * DownloadManager incremental preset & overlap deduplication, listLocalDatasets,
+ * and multi-timeframe syncLocalDatasets.
+ * Scale: medium | Kind: spec
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type MarketTickEvent,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  BINANCE_EXCHANGE_MARKETS,
+  TalariaDataFoundation,
+  timeframeToMs,
+  type MarketFeed,
+} from "../src/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-df-gap-sync-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  tsAvailable: number,
+  closeVal = "90000",
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(closeVal),
+    high: assertDecimalStr(closeVal),
+    low: assertDecimalStr(closeVal),
+    close: assertDecimalStr(closeVal),
+    volume: assertDecimalStr("1.5"),
+    isClosed: true,
+  };
+}
+
+function makeRangeFeed(
+  barsByTf: ReadonlyMap<Timeframe, readonly BarRecord[]>,
+  nowRef: () => number,
+  options?: {
+    readonly streamEvents?: readonly MarketTickEvent[];
+  },
+): MarketFeed {
+  return {
+    async fetchHistoricalBars(inst, tf, opts) {
+      const source = (barsByTf.get(tf) ?? []).filter(
+        (b) =>
+          b.instrumentId === inst.instrumentId &&
+          b.timeframe === tf &&
+          b.isClosed &&
+          (opts?.sinceTs === undefined || b.tsEvent >= opts.sinceTs) &&
+          (opts?.untilTs === undefined || b.tsEvent <= opts.untilTs),
+      );
+      const sorted = [...source].sort((a, b) => a.tsEvent - b.tsEvent);
+      const mapped = sorted.map((b) => ({ ...b, tsAvailable: nowRef() }));
+      if (opts?.limit !== undefined && mapped.length > opts.limit) {
+        return mapped.slice(mapped.length - opts.limit);
+      }
+      return mapped;
+    },
+    async fetchHistoricalDerivatives(inst, kinds, opts) {
+      if (inst.contractType === "spot") {
+        return [];
+      }
+      return kinds.slice(0, 1).map((kind) => ({
+        instrumentId: inst.instrumentId,
+        kind,
+        tsEvent: opts?.untilTs ?? nowRef(),
+        tsAvailable: nowRef(),
+        value: assertDecimalStr("0.0001"),
+      }));
+    },
+    async *streamBars() {
+      for (const ev of options?.streamEvents ?? []) {
+        yield ev;
+      }
+    },
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Gap Continuity & Incremental Dataset Sync", () => {
+  it("queryPit catches up >200 bars (600 bars) with limitBars=50 leaving zero sandwich gap", async () => {
+    const dataDir = makeTempDir();
+    const tfMs = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const instrumentId = "OKX:BTC-USDT-PERP";
+    const allBars: BarRecord[] = [];
+    for (let i = 0; i <= 600; i += 1) {
+      const ts = t0 + i * tfMs;
+      allBars.push(makeBar(instrumentId, "1m", ts, ts + tfMs, String(90_000 + i)));
+    }
+    const cutoffTs = t0 + 601 * tfMs;
+    const feed = makeRangeFeed(new Map([["1m", allBars]]), () => cutoffTs);
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      maxGapBars: 5_000,
+      now: () => cutoffTs,
+    });
+
+    await foundation.ingestBar(allBars[0]!);
+
+    const view = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1m",
+      cutoffTs,
+      limitBars: 50,
+      includeDerivatives: false,
+    });
+    expect(view.bars).toHaveLength(50);
+    expect(view.bars[0]!.tsEvent).toBe(t0 + 551 * tfMs);
+    expect(view.bars[49]!.tsEvent).toBe(t0 + 600 * tfMs);
+
+    // Full range query must have ALL 601 contiguous bars (zero sandwich gap!)
+    const fullView = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1m",
+      cutoffTs,
+      limitBars: 1_000,
+      includeDerivatives: false,
+    });
+    expect(fullView.bars).toHaveLength(601);
+    for (let i = 0; i <= 600; i += 1) {
+      expect(fullView.bars[i]!.tsEvent).toBe(t0 + i * tfMs);
+    }
+
+    const datasets = await foundation.listLocalDatasets();
+    expect(datasets).toHaveLength(1);
+    expect(datasets[0]!.hasGaps).toBe(false);
+    expect(datasets[0]!.timeframes[0]!.barCount).toBe(601);
+
+    await foundation.close();
+  });
+
+  it("ensureRecentHistory bridges >maxGapBars gap via immediate recent fill + background incremental job", async () => {
+    const dataDir = makeTempDir();
+    const tfMs = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const instrumentId = "OKX:BTC-USDT-PERP";
+    const allBars: BarRecord[] = [];
+    for (let i = 0; i <= 250; i += 1) {
+      const ts = t0 + i * tfMs;
+      allBars.push(makeBar(instrumentId, "1m", ts, ts + tfMs, String(80_000 + i)));
+    }
+    const nowTs = t0 + 250 * tfMs;
+    const feed = makeRangeFeed(new Map([["1m", allBars]]), () => nowTs);
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      maxGapBars: 100,
+      now: () => nowTs,
+    });
+
+    await foundation.ingestBar(allBars[0]!);
+    await foundation.ensureRecentHistory(instrumentId, "1m", 50);
+
+    // Immediately after ensureRecentHistory, recent 100 bars + bar 0 are present and an incremental job is queued
+    const jobsBeforeIdle = foundation.listDownloadJobs();
+    expect(jobsBeforeIdle).toHaveLength(1);
+    expect(jobsBeforeIdle[0]!.rangePreset).toBe("incremental");
+    expect(jobsBeforeIdle[0]!.timeframes).toEqual(["1m"]);
+    expect(jobsBeforeIdle[0]!.includeDerivatives).toBe(true);
+
+    // Calling ensureRecentHistory again before idle should deduplicate rather than duplicate the active job
+    await foundation.ensureRecentHistory(instrumentId, "1m", 50);
+    expect(foundation.listDownloadJobs()).toHaveLength(1);
+
+    await foundation.waitForDownloadsIdle();
+
+    const completedJob = foundation.listDownloadJobs()[0]!;
+    expect(completedJob.state).toBe("COMPLETED");
+
+    const fullView = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1m",
+      cutoffTs: nowTs + tfMs,
+      limitBars: 500,
+      includeDerivatives: false,
+    });
+    expect(fullView.bars).toHaveLength(251);
+    for (let i = 0; i <= 250; i += 1) {
+      expect(fullView.bars[i]!.tsEvent).toBe(t0 + i * tfMs);
+    }
+
+    const datasets = await foundation.listLocalDatasets();
+    expect(datasets[0]!.hasGaps).toBe(false);
+    expect(datasets[0]!.timeframes[0]!.gapWindows).toEqual([]);
+
+    await foundation.close();
+  });
+
+  it("subscribeRealtime bridges >maxGapBars gap cleanly via immediate backfill + background incremental job", async () => {
+    const dataDir = makeTempDir();
+    const tfMs = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const instrumentId = "BINANCE:ETH-USDT-PERP";
+    const allBars: BarRecord[] = [];
+    for (let i = 0; i <= 30; i += 1) {
+      const ts = t0 + i * tfMs;
+      allBars.push(makeBar(instrumentId, "1m", ts, ts + tfMs, String(3_000 + i)));
+    }
+    const streamEvents: MarketTickEvent[] = [
+      {
+        instrumentId,
+        timeframe: "1m",
+        tsEvent: t0,
+        tsAvailable: t0 + tfMs,
+        bar: allBars[0]!,
+        isBarClosed: true,
+      },
+      {
+        instrumentId,
+        timeframe: "1m",
+        tsEvent: t0 + 30 * tfMs,
+        tsAvailable: t0 + 31 * tfMs,
+        bar: allBars[30]!,
+        isBarClosed: true,
+      },
+    ];
+    const nowTs = t0 + 31 * tfMs;
+    const feed = makeRangeFeed(new Map([["1m", allBars]]), () => nowTs, { streamEvents });
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      maxGapBars: 10,
+      now: () => nowTs,
+    });
+
+    const received: MarketTickEvent[] = [];
+    for await (const tick of foundation.subscribeRealtime(instrumentId, "1m")) {
+      received.push(tick);
+      if (received.length >= 2) {
+        break;
+      }
+    }
+
+    await foundation.waitForDownloadsIdle();
+
+    const jobs = foundation.listDownloadJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.rangePreset).toBe("incremental");
+    expect(jobs[0]!.state).toBe("COMPLETED");
+
+    const fullView = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(fullView.bars).toHaveLength(31);
+    for (let i = 0; i <= 30; i += 1) {
+      expect(fullView.bars[i]!.tsEvent).toBe(t0 + i * tfMs);
+    }
+
+    await foundation.close();
+  });
+
+  it("listLocalDatasets detects interior bar gaps across cold Parquet and hot SQLite", async () => {
+    const dataDir = makeTempDir();
+    const tfMs = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const instrumentId = "OKX:BTC-USDT-PERP";
+    const feed = makeRangeFeed(new Map(), () => t0 + 50 * tfMs);
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      flushThreshold: 1_000,
+      now: () => t0 + 50 * tfMs,
+    });
+
+    // Cold bars: 0..9 and 15..19 (interior gap 10..14)
+    for (let i = 0; i <= 9; i += 1) {
+      await foundation.ingestBar(makeBar(instrumentId, "1m", t0 + i * tfMs, t0 + (i + 1) * tfMs));
+    }
+    for (let i = 15; i <= 19; i += 1) {
+      await foundation.ingestBar(makeBar(instrumentId, "1m", t0 + i * tfMs, t0 + (i + 1) * tfMs));
+    }
+    await foundation.ingestDerivative({
+      instrumentId,
+      kind: "funding_rate",
+      tsEvent: t0,
+      tsAvailable: t0 + tfMs,
+      value: assertDecimalStr("0.0001"),
+    });
+    await foundation.flushColdStore();
+
+    // Hot bars: 23..29 (interior gap 20..22 spanning cold->hot boundary) + duplicate revision of bar 19
+    await foundation.ingestBar({
+      ...makeBar(instrumentId, "1m", t0 + 19 * tfMs, t0 + 25 * tfMs),
+      revision: 2,
+    });
+    for (let i = 23; i <= 29; i += 1) {
+      await foundation.ingestBar(makeBar(instrumentId, "1m", t0 + i * tfMs, t0 + (i + 1) * tfMs));
+    }
+
+    const datasets = await foundation.listLocalDatasets();
+    expect(datasets).toHaveLength(1);
+    const ds = datasets[0]!;
+    expect(ds.instrumentId).toBe(instrumentId);
+    expect(ds.venue).toBe("okx");
+    expect(ds.contractType).toBe("perpetual");
+    expect(ds.hasDerivatives).toBe(true);
+    expect(ds.earliestDerivativeTs).toBe(t0);
+    expect(ds.latestDerivativeTs).toBe(t0);
+    expect(ds.bytesOnDisk).toBeGreaterThan(0);
+    expect(ds.hasGaps).toBe(true);
+    expect(ds.timeframes).toHaveLength(1);
+
+    const tf1m = ds.timeframes[0]!;
+    expect(tf1m.timeframe).toBe("1m");
+    expect(tf1m.earliestBarTs).toBe(t0);
+    expect(tf1m.latestBarTs).toBe(t0 + 29 * tfMs);
+    expect(tf1m.barCount).toBe(22);
+    expect(tf1m.gapWindows).toEqual([
+      { startTs: t0 + 10 * tfMs, endTs: t0 + 14 * tfMs },
+      { startTs: t0 + 20 * tfMs, endTs: t0 + 22 * tfMs },
+    ]);
+
+    await foundation.close();
+  });
+
+  it("syncLocalDatasets syncs all stored timeframes from their respective latestBarTs, fills interior gaps, and skips up-to-date datasets", async () => {
+    const dataDir = makeTempDir();
+    // Align t0 cleanly to 1h boundary
+    const hMs = timeframeToMs("1h");
+    const m15Ms = timeframeToMs("15m");
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Math.floor(1_760_000_000_000 / hMs) * hMs;
+    const endTs = t0 + 4 * hMs; // 4 hours after t0
+
+    const perpId = "OKX:BTC-USDT-PERP";
+    const spotInst = BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === "BINANCE:BTC-USDT-SPOT")!;
+    const spotId = spotInst.instrumentId;
+
+    const perp1m: BarRecord[] = [];
+    for (let i = 0; i < 240; i += 1) {
+      const ts = t0 + i * m1Ms;
+      perp1m.push(makeBar(perpId, "1m", ts, ts + m1Ms, "90000"));
+    }
+    const perp15m: BarRecord[] = [];
+    for (let i = 0; i < 16; i += 1) {
+      const ts = t0 + i * m15Ms;
+      perp15m.push(makeBar(perpId, "15m", ts, ts + m15Ms, "90000"));
+    }
+    const perp1h: BarRecord[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const ts = t0 + i * hMs;
+      perp1h.push(makeBar(perpId, "1h", ts, ts + hMs, "90000"));
+    }
+
+    const spot1h: BarRecord[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const ts = t0 + i * hMs;
+      spot1h.push(makeBar(spotId, "1h", ts, ts + hMs, "90000"));
+    }
+
+    const feed = makeRangeFeed(
+      new Map<Timeframe, readonly BarRecord[]>([
+        ["1m", [...perp1m]],
+        ["15m", [...perp15m]],
+        ["1h", [...perp1h, ...spot1h]],
+      ]),
+      () => endTs,
+    );
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      initialInstruments: [spotInst],
+      now: () => endTs,
+    });
+
+    // Seed perpId:
+    // - 1m: bars 0..9 and 15..199 (interior gap 10..14 + trailing 200..239)
+    for (let i = 0; i <= 9; i += 1) {
+      await foundation.ingestBar(perp1m[i]!);
+    }
+    for (let i = 15; i <= 199; i += 1) {
+      await foundation.ingestBar(perp1m[i]!);
+    }
+    // - 15m: bars 0..11 (trailing 12..15)
+    for (let i = 0; i <= 11; i += 1) {
+      await foundation.ingestBar(perp15m[i]!);
+    }
+    // - 1h: bars 0..1 (trailing 2..3)
+    for (let i = 0; i <= 1; i += 1) {
+      await foundation.ingestBar(perp1h[i]!);
+    }
+
+    // Seed spotId completely up to date (1h: bars 0..3)
+    for (const bar of spot1h) {
+      await foundation.ingestBar(bar);
+    }
+
+    // Unknown instrumentId throws clear error
+    await expect(
+      foundation.syncLocalDatasets({ instrumentId: "UNKNOWN:FOO-USDT" }),
+    ).rejects.toThrow("Unknown instrumentId");
+
+    // Sync all datasets
+    const firstSync = await foundation.syncLocalDatasets({ endTs });
+    expect(firstSync.skippedUpToDate).toEqual([spotId]);
+    expect(firstSync.enqueuedJobs.length).toBeGreaterThanOrEqual(4);
+    for (const job of firstSync.enqueuedJobs) {
+      expect(job.instrumentId).toBe(perpId);
+      expect(job.rangePreset).toBe("incremental");
+      expect(job.includeDerivatives).toBe(true);
+    }
+
+    // Calling syncLocalDatasets again while jobs are active must deduplicate (no extra jobs in DB)
+    const countAfterFirst = foundation.listDownloadJobs().length;
+    await foundation.syncLocalDatasets({ instrumentId: perpId, endTs });
+    expect(foundation.listDownloadJobs()).toHaveLength(countAfterFirst);
+
+    await foundation.waitForDownloadsIdle();
+
+    // Verify all 3 timeframes of perpId are now 100% contiguous up to lastClosedOpenTs
+    const datasetsAfter = await foundation.listLocalDatasets();
+    const perpSummary = datasetsAfter.find((d) => d.instrumentId === perpId)!;
+    expect(perpSummary.hasGaps).toBe(false);
+    expect(perpSummary.timeframes.map((t) => [t.timeframe, t.barCount, t.latestBarTs])).toEqual([
+      ["1m", 240, t0 + 239 * m1Ms],
+      ["15m", 16, t0 + 15 * m15Ms],
+      ["1h", 4, t0 + 3 * hMs],
+    ]);
+
+    // Second sync once complete reports both datasets in skippedUpToDate and enqueues 0 jobs
+    const secondSync = await foundation.syncLocalDatasets({ endTs });
+    expect(secondSync.enqueuedJobs).toEqual([]);
+    expect(secondSync.skippedUpToDate).toEqual([spotId, perpId]);
+
+    await foundation.close();
+  });
+});

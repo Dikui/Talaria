@@ -6,6 +6,9 @@ import type {
   DerivativeKind,
   DerivativeRecord,
   Instrument,
+  LiquidationRecord,
+  LiquidationSide,
+  OrderBookSummaryRecord,
   Timeframe,
 } from "@talaria/types";
 
@@ -69,15 +72,35 @@ export interface PluginManifest {
   readonly seriesSchema?: Readonly<Record<string, PluginSeriesSpec>>;
 }
 
+export interface BarLiquidationSummary {
+  readonly barTsEvent: number;
+  readonly longNotional: DecimalStr;
+  readonly shortNotional: DecimalStr;
+  readonly longQty: DecimalStr;
+  readonly shortQty: DecimalStr;
+  readonly longCount: number;
+  readonly shortCount: number;
+  readonly maxSingleNotional: DecimalStr;
+}
+
 export interface PluginReadonlyContext {
   readonly instrument: Instrument;
   readonly timeframe: Timeframe;
   readonly cutoffTs: number;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
+  readonly liquidations: readonly LiquidationRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
   getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null;
   alignDerivativesToBars(kind: DerivativeKind): readonly (DerivativeRecord | null)[];
+  getLiquidations(filter?: {
+    readonly side?: LiquidationSide;
+    readonly minNotional?: DecimalStr;
+  }): readonly LiquidationRecord[];
+  aggregateLiquidationsToBars(): readonly BarLiquidationSummary[];
+  getOrderBookSummaries(): readonly OrderBookSummaryRecord[];
+  alignOrderBookSummariesToBars(): readonly (OrderBookSummaryRecord | null)[];
 }
 
 export interface ChartOverlayPrimitive {

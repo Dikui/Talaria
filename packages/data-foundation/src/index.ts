@@ -40,7 +40,14 @@ export {
   type DownloadManagerOptions,
 } from "./download-manager.js";
 export { DuckDbSession } from "./duckdb-session.js";
-export { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
+export {
+  HotStore,
+  type HotBarRow,
+  type HotDerivativeRow,
+  type HotLiquidationRow,
+  type HotOrderBookSummaryRow,
+  type HotStoreStats,
+} from "./hot-store.js";
 export {
   ManifestStore,
   type ColdPartitionEntry,
@@ -57,8 +64,11 @@ export {
   type HistoricalQueryOptions,
   type MarketFeed,
   type RawFundingRateEntry,
+  type RawLiquidationEntry,
   type RawOhlcvTuple,
   type RawOpenInterestEntry,
+  type RawOrderBookSnapshot,
+  type WebSocketLike,
 } from "./market-feed.js";
 export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
 export {
@@ -69,5 +79,9 @@ export {
   type CcxtOkxFeedOptions,
   type OkxFetchLike,
 } from "./okx-feed.js";
+export {
+  extractOrderBookSummary,
+  type ExtractOrderBookSummaryParams,
+} from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

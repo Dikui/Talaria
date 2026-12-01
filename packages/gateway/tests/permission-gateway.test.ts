@@ -11,6 +11,9 @@ import {
   assertDecimalStr,
   type BarRecord,
   type ChartOverlayGeometry,
+  type DataFoundationPort,
+  type DownloadJob,
+  type LocalDatasetSummary,
   type MarketTickEvent,
 } from "@talaria/types";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
@@ -62,6 +65,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 async function setupGateway(options?: {
   maxPendingDraftsPerInstrument?: number;
   withScanner?: boolean;
+  dataFoundationOverrides?: Partial<DataFoundationPort>;
 }) {
   const dir = makeTempDir();
   const baseTs = 1_700_000_000_000;
@@ -77,15 +81,18 @@ async function setupGateway(options?: {
     return nowTs;
   };
 
-  const dataFoundation = new TalariaDataFoundation({
+  const baseDataFoundation = new TalariaDataFoundation({
     dataDir: dir,
     feed,
     now,
   });
-  await dataFoundation.backfill({
+  await baseDataFoundation.backfill({
     instrumentId: "BTC-USDT-PERP",
     timeframe: "1m",
   });
+  const dataFoundation: DataFoundationPort = options?.dataFoundationOverrides
+    ? Object.assign(Object.create(baseDataFoundation), options.dataFoundationOverrides)
+    : baseDataFoundation;
 
   const core = new DeterministicCore({
     dataFoundation,
@@ -115,7 +122,7 @@ async function setupGateway(options?: {
   cleanups.push(async () => {
     gateway.close();
     core.close();
-    await dataFoundation.close();
+    await baseDataFoundation.close();
   });
 
   const snapshot = await gateway.freezeSnapshot(
@@ -130,7 +137,7 @@ async function setupGateway(options?: {
     "AGENT_PROPOSAL",
   );
 
-  return { gateway, core, dataFoundation, snapshot, scanRequests, baseTs };
+  return { gateway, core, dataFoundation: baseDataFoundation, snapshot, scanRequests, baseTs };
 }
 
 const HUMAN_CTX: GatewayCallerContext = { principal: "HUMAN", actorId: "trader-1" };
@@ -423,5 +430,240 @@ describe("PermissionGateway", () => {
         },
       }),
     ).rejects.toThrow(/empty snapshot/i);
+  });
+
+  it("exposes microstructure state and enforces HUMAN-only pinned-collector mutations with AuditRecords", async () => {
+    const { gateway, dataFoundation, baseTs } = await setupGateway();
+
+    await dataFoundation.ingestOrderBookSummary({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_100,
+      bestBid: assertDecimalStr("50000.0"),
+      bestAsk: assertDecimalStr("50002.0"),
+      spreadBps: assertDecimalStr("0.40"),
+      bidDepth05Pct: assertDecimalStr("1200000"),
+      askDepth05Pct: assertDecimalStr("900000"),
+      obi05Pct: assertDecimalStr("0.1429"),
+      bidDepth20Pct: assertDecimalStr("4500000"),
+      askDepth20Pct: assertDecimalStr("4100000"),
+      obi20Pct: assertDecimalStr("0.0465"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49850.0"),
+      bidWallNotional: assertDecimalStr("620000"),
+      askWallPrice: assertDecimalStr("50250.0"),
+      askWallNotional: assertDecimalStr("580000"),
+    });
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 61_000,
+      tsAvailable: baseTs + 61_200,
+      side: "long",
+      price: assertDecimalStr("49950.0"),
+      qty: assertDecimalStr("4.000"),
+      notional: assertDecimalStr("199800"),
+      source: "ws",
+      eventId: "liq-gw-1",
+    });
+
+    const micro = await gateway.getMicrostructureState(AGENT_CTX, "OKX:BTC-USDT-PERP", 10);
+    expect(micro.instrumentId).toBe("OKX:BTC-USDT-PERP");
+    expect(micro.latestOrderBook?.spreadBps).toBe("0.40");
+    expect(micro.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-gw-1"]);
+    expect(micro.coverage?.venue).toBe("okx");
+    expect(micro.coverage?.earliestLiquidationTs).toBe(baseTs + 61_000);
+
+    expect(await gateway.listPinnedCollectors(AGENT_CTX)).toEqual({ instrumentIds: [] });
+
+    await expect(
+      gateway.setPinnedCollectors(AGENT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    ).rejects.toThrow(GatewayError);
+    await expect(
+      gateway.setPinnedCollectors(SCRIPT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    ).rejects.toThrow(GatewayError);
+
+    const saved = await gateway.setPinnedCollectors(HUMAN_CTX, {
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+    expect(saved).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+    expect(await gateway.listPinnedCollectors(SCRIPT_CTX)).toEqual({
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+
+    await expect(
+      gateway.setPinnedCollectors(HUMAN_CTX, {
+        instrumentIds: ["OKX:BTC-USDT-SPOT"],
+      }),
+    ).rejects.toThrow(GatewayError);
+
+    const tooMany = Array.from({ length: 11 }, (_, i) => `INST-${i}`);
+    await expect(
+      gateway.setPinnedCollectors(HUMAN_CTX, { instrumentIds: tooMany }),
+    ).rejects.toThrow(GatewayError);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 20 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "catalog.write" &&
+          a.resource === "streams:pinned" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "catalog.write" &&
+          a.resource === "streams:pinned" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+  });
+
+  it("lists local datasets and enforces HUMAN-only incremental sync with validation and AuditRecords", async () => {
+    const sampleDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BTC-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_120_000,
+            barCount: 3,
+            gapWindows: [{ startTs: 1_700_000_060_000, endTs: 1_700_000_120_000 }],
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 4096,
+        hasGaps: true,
+      },
+    ];
+    const sampleJob: DownloadJob = {
+      jobId: "dl-sync-1",
+      venue: "okx",
+      instrumentId: "BTC-USDT-PERP",
+      timeframes: ["1m"],
+      includeDerivatives: false,
+      rangePreset: "incremental",
+      startTs: 1_700_000_060_000,
+      endTs: 1_700_000_300_000,
+      state: "QUEUED",
+      progressPct: 0,
+      barsDownloaded: 0,
+      derivativesDownloaded: 0,
+      coverage: { bytesOnDisk: 4096 },
+      createdTs: 1_700_000_300_000,
+      updatedTs: 1_700_000_300_000,
+    };
+    const receivedInputs: Array<unknown> = [];
+    const { gateway } = await setupGateway({
+      dataFoundationOverrides: {
+        async listLocalDatasets() {
+          return sampleDatasets;
+        },
+        async syncLocalDatasets(input) {
+          receivedInputs.push(input);
+          if (input?.instrumentId === "UNKNOWN:INST") {
+            throw new Error("Unknown instrument: UNKNOWN:INST");
+          }
+          return {
+            enqueuedJobs: input?.instrumentId ? [sampleJob] : [],
+            skippedUpToDate: input?.instrumentId ? [] : ["BTC-USDT-PERP"],
+          };
+        },
+      },
+    });
+
+    expect(await gateway.listLocalDatasets(AGENT_CTX)).toEqual({ datasets: sampleDatasets });
+    expect(await gateway.listLocalDatasets(SCRIPT_CTX)).toEqual({ datasets: sampleDatasets });
+    expect(await gateway.listLocalDatasets(HUMAN_CTX)).toEqual({ datasets: sampleDatasets });
+
+    await expect(gateway.syncLocalDatasets(AGENT_CTX)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(
+      gateway.syncLocalDatasets(SCRIPT_CTX, { instrumentId: "BTC-USDT-PERP" }),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+
+    await expect(
+      gateway.syncLocalDatasets(HUMAN_CTX, { instrumentId: "" }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      statusCode: 400,
+    });
+    await expect(
+      gateway.syncLocalDatasets(HUMAN_CTX, { instrumentId: "UNKNOWN:INST" }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      statusCode: 400,
+    });
+
+    const syncAllResult = await gateway.syncLocalDatasets(HUMAN_CTX);
+    expect(syncAllResult).toEqual({
+      enqueuedJobs: [],
+      skippedUpToDate: ["BTC-USDT-PERP"],
+    });
+    const syncOneResult = await gateway.syncLocalDatasets(HUMAN_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      endTs: 1_700_000_300_000,
+    });
+    expect(syncOneResult).toEqual({
+      enqueuedJobs: [sampleJob],
+      skippedUpToDate: [],
+    });
+    expect(receivedInputs).toEqual([
+      { instrumentId: "UNKNOWN:INST" },
+      {},
+      { instrumentId: "BTC-USDT-PERP", endTs: 1_700_000_300_000 },
+    ]);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 30 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "catalog.write" &&
+          a.resource === "downloads:sync:all" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "RESEARCH_SCRIPT" &&
+          a.action === "catalog.write" &&
+          a.resource === "downloads:sync:BTC-USDT-PERP" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "catalog.write" &&
+          a.resource === "downloads:sync:BTC-USDT-PERP" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+
+    const { gateway: unavailableGateway } = await setupGateway({
+      dataFoundationOverrides: {
+        listLocalDatasets: undefined,
+        syncLocalDatasets: undefined,
+      },
+    });
+    expect(await unavailableGateway.listLocalDatasets(HUMAN_CTX)).toEqual({ datasets: [] });
+    await expect(unavailableGateway.syncLocalDatasets(HUMAN_CTX)).rejects.toMatchObject({
+      code: "DOWNLOAD_UNAVAILABLE",
+      statusCode: 503,
+    });
   });
 });

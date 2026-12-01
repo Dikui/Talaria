@@ -11,6 +11,7 @@ import {
   OUTPUT_SOURCES,
   TIMEFRAMES,
   assertDecimalStr,
+  liquidationDedupKey,
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
@@ -26,7 +27,12 @@ import {
   type DownloadJob,
   type EvidenceSnapshot,
   type FeedStreamStatus,
+  type IncrementalSyncResult,
   type Instrument,
+  type LiquidationRecord,
+  type LocalDatasetSummary,
+  type MicrostructureCoverageNotice,
+  type OrderBookSummaryRecord,
   type OutputSource,
   type PluginSeriesRenderMeta,
   type ProposalDraft,
@@ -94,6 +100,17 @@ function mergeOverlays(
   return Array.from(byId.values());
 }
 
+function extendTsBounds(
+  earliest: number | undefined,
+  latest: number | undefined,
+  ts: number,
+): { readonly earliest: number; readonly latest: number } {
+  return {
+    earliest: earliest !== undefined ? Math.min(earliest, ts) : ts,
+    latest: latest !== undefined ? Math.max(latest, ts) : ts,
+  };
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
@@ -137,8 +154,15 @@ export function App({
   const [latestDerivatives, setLatestDerivatives] = useState<
     Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>
   >({});
+  const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
+  const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
+  const [microstructureCoverage, setMicrostructureCoverage] =
+    useState<MicrostructureCoverageNotice | null>(null);
+  const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
+  const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
+  const knownDownloadJobIdsRef = useRef<Set<string>>(new Set());
   const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
     ...OUTPUT_SOURCES,
@@ -178,6 +202,16 @@ export function App({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const refreshLocalDatasets = useCallback(async () => {
+    if (!gatewayClient.listLocalDatasets) return;
+    try {
+      const datasets = await gatewayClient.listLocalDatasets();
+      setLocalDatasets(datasets);
+    } catch {
+      // Keep current snapshot if background refresh fails
+    }
+  }, [gatewayClient]);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setErrorBanner(null);
@@ -198,6 +232,9 @@ export function App({
         latestDerivMap,
         feedStatusList,
         downloadJobList,
+        localDatasetList,
+        microState,
+        pinnedState,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listInstruments(),
@@ -219,6 +256,25 @@ export function App({
         gatewayClient.listDownloadJobs
           ? gatewayClient.listDownloadJobs().catch(() => [])
           : Promise.resolve([] as readonly DownloadJob[]),
+        gatewayClient.listLocalDatasets
+          ? gatewayClient.listLocalDatasets().catch(() => [])
+          : Promise.resolve([] as readonly LocalDatasetSummary[]),
+        gatewayClient.getMicrostructureState
+          ? gatewayClient.getMicrostructureState(instrumentId, 50).catch(() => ({
+              instrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [],
+              coverage: null,
+            }))
+          : Promise.resolve({
+              instrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [] as readonly LiquidationRecord[],
+              coverage: null,
+            }),
+        gatewayClient.listPinnedCollectors
+          ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
+          : Promise.resolve({ instrumentIds: [] as readonly string[] }),
       ]);
 
       setVenues(venueList);
@@ -239,6 +295,10 @@ export function App({
       }
       Object.assign(mergedDerivs, latestDerivMap);
       setLatestDerivatives(mergedDerivs);
+      setLatestOrderBook(microState.latestOrderBook);
+      setRecentLiquidations(microState.recentLiquidations);
+      setMicrostructureCoverage(microState.coverage);
+      setPinnedCollectors(pinnedState.instrumentIds);
       setSeriesByPlugin(chartState.seriesByPlugin);
       setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
       setOverlays(mergeOverlays(overlayList, chartState.overlays));
@@ -249,7 +309,9 @@ export function App({
       setAudits(auditList);
       setSystemMode(sysState.mode);
       setFeedStatuses(feedStatusList);
+      knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
+      setLocalDatasets(localDatasetList);
     } catch (error) {
       setErrorBanner(error instanceof Error ? error.message : String(error));
     } finally {
@@ -293,6 +355,63 @@ export function App({
               return prev;
             });
           }
+        } else if (event.type === "market.liquidation") {
+          if (event.record.instrumentId === instrumentId) {
+            setRecentLiquidations((prev) => {
+              const next = [...prev];
+              const key = liquidationDedupKey(event.record);
+              const existingIdx = next.findIndex((item) => liquidationDedupKey(item) === key);
+              if (existingIdx >= 0) {
+                next[existingIdx] = event.record;
+              } else {
+                next.push(event.record);
+              }
+              next.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
+              return next.slice(-50);
+            });
+            setMicrostructureCoverage((prev) => {
+              if (!prev) return prev;
+              const bounds = extendTsBounds(
+                prev.earliestLiquidationTs,
+                prev.latestLiquidationTs,
+                event.record.tsEvent,
+              );
+              return {
+                ...prev,
+                earliestLiquidationTs: bounds.earliest,
+                latestLiquidationTs: bounds.latest,
+              };
+            });
+          }
+        } else if (event.type === "market.orderbook_summary") {
+          if (event.record.instrumentId === instrumentId) {
+            setLatestOrderBook((prev) => {
+              if (
+                !prev ||
+                event.record.tsEvent > prev.tsEvent ||
+                (event.record.tsEvent === prev.tsEvent &&
+                  event.record.tsAvailable >= prev.tsAvailable)
+              ) {
+                return event.record;
+              }
+              return prev;
+            });
+            setMicrostructureCoverage((prev) => {
+              if (!prev) return prev;
+              const bounds = extendTsBounds(
+                prev.earliestOrderBookTs,
+                prev.latestOrderBookTs,
+                event.record.tsEvent,
+              );
+              return {
+                ...prev,
+                earliestOrderBookTs: bounds.earliest,
+                latestOrderBookTs: bounds.latest,
+              };
+            });
+          }
+        } else if (event.type === "streams.pinned_updated") {
+          setPinnedCollectors(event.instrumentIds);
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -304,6 +423,8 @@ export function App({
             return [...prev, event.status];
           });
         } else if (event.type === "download.updated") {
+          const isNewJob = !knownDownloadJobIdsRef.current.has(event.job.jobId);
+          knownDownloadJobIdsRef.current.add(event.job.jobId);
           setDownloadJobs((prev) => {
             const idx = prev.findIndex((j) => j.jobId === event.job.jobId);
             if (idx >= 0) {
@@ -313,6 +434,9 @@ export function App({
             }
             return [event.job, ...prev];
           });
+          if (event.job.state === "COMPLETED" || isNewJob) {
+            void refreshLocalDatasets();
+          }
         } else if (event.type === "plugin.evaluated") {
           if (event.instrumentId === instrumentId && event.timeframe === timeframe) {
             setSeriesByPlugin((prev) => ({
@@ -348,7 +472,7 @@ export function App({
       (status) => setWsStatus(status),
     );
     return unsubscribe;
-  }, [gatewayClient, instrumentId, timeframe]);
+  }, [gatewayClient, instrumentId, refreshLocalDatasets, timeframe]);
 
   const filteredOverlays = useMemo(() => {
     const allowedKinds = new Set(
@@ -678,6 +802,7 @@ export function App({
         throw new Error("Download API not configured");
       }
       const created = await gatewayClient.enqueueDownloadJob(input);
+      knownDownloadJobIdsRef.current.add(created.jobId);
       setDownloadJobs((prev) => {
         const idx = prev.findIndex((j) => j.jobId === created.jobId);
         if (idx >= 0) {
@@ -687,9 +812,10 @@ export function App({
         }
         return [created, ...prev];
       });
+      void refreshLocalDatasets();
       return created;
     },
-    [gatewayClient],
+    [gatewayClient, refreshLocalDatasets],
   );
 
   const controlDownloadJob = useCallback(
@@ -711,6 +837,52 @@ export function App({
     [gatewayClient, runMutation],
   );
 
+  const syncLocalDatasets = useCallback(
+    async (targetInstrumentId?: string): Promise<IncrementalSyncResult> => {
+      if (!gatewayClient.syncLocalDatasets) {
+        throw new Error("Download sync API not configured");
+      }
+      const result = await gatewayClient.syncLocalDatasets(
+        targetInstrumentId ? { instrumentId: targetInstrumentId } : {},
+      );
+      if (result.enqueuedJobs.length > 0) {
+        for (const job of result.enqueuedJobs) {
+          knownDownloadJobIdsRef.current.add(job.jobId);
+        }
+        setDownloadJobs((prev) => {
+          const next = [...prev];
+          for (const job of result.enqueuedJobs) {
+            const idx = next.findIndex((j) => j.jobId === job.jobId);
+            if (idx >= 0) {
+              next[idx] = job;
+            } else {
+              next.unshift(job);
+            }
+          }
+          return next;
+        });
+      }
+      await refreshLocalDatasets();
+      return result;
+    },
+    [gatewayClient, refreshLocalDatasets],
+  );
+
+  const togglePinnedCollector = useCallback(
+    async (targetInstrumentId: string) => {
+      await runMutation(async () => {
+        if (!gatewayClient.setPinnedCollectors) return;
+        const nextIds = pinnedCollectors.includes(targetInstrumentId)
+          ? pinnedCollectors.filter((id) => id !== targetInstrumentId)
+          : [...pinnedCollectors, targetInstrumentId];
+        const res = await gatewayClient.setPinnedCollectors(nextIds);
+        setPinnedCollectors(res.instrumentIds);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, pinnedCollectors, runMutation],
+  );
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -730,8 +902,13 @@ export function App({
     seriesByPlugin,
     seriesMetaByPlugin,
     latestDerivatives,
+    latestOrderBook,
+    recentLiquidations,
+    microstructureCoverage,
+    pinnedCollectors,
     feedStatuses,
     downloadJobs,
+    localDatasets,
     overlays,
     filteredOverlays,
     activeSources,
@@ -765,6 +942,9 @@ export function App({
     openDownloadsModal,
     enqueueDownloadJob,
     controlDownloadJob,
+    refreshLocalDatasets,
+    syncLocalDatasets,
+    togglePinnedCollector,
     refreshAll,
   };
 

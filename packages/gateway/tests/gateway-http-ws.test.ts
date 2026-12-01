@@ -16,6 +16,9 @@ import {
   type AlertRule,
   type BarRecord,
   type CoreEvent,
+  type DataFoundationPort,
+  type DownloadJob,
+  type LocalDatasetSummary,
   type MarketTickEvent,
 } from "@talaria/types";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
@@ -60,7 +63,9 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
   };
 }
 
-async function setupServer() {
+async function setupServer(options?: {
+  dataFoundationOverrides?: Partial<DataFoundationPort>;
+}) {
   const dir = makeTempDir();
   const baseTs = 1_700_000_000_000;
   const feed = new FixtureMarketFeed({
@@ -75,15 +80,18 @@ async function setupServer() {
     return clock;
   };
 
-  const dataFoundation = new TalariaDataFoundation({
+  const baseDataFoundation = new TalariaDataFoundation({
     dataDir: dir,
     feed,
     now,
   });
-  await dataFoundation.backfill({
+  await baseDataFoundation.backfill({
     instrumentId: "BTC-USDT-PERP",
     timeframe: "1m",
   });
+  const dataFoundation: DataFoundationPort = options?.dataFoundationOverrides
+    ? Object.assign(Object.create(baseDataFoundation), options.dataFoundationOverrides)
+    : baseDataFoundation;
 
   const core = new DeterministicCore({
     dataFoundation,
@@ -115,10 +123,10 @@ async function setupServer() {
     await server.stop();
     gateway.close();
     core.close();
-    await dataFoundation.close();
+    await baseDataFoundation.close();
   });
 
-  return { dir, server, descriptor, gateway, core, dataFoundation, baseTs };
+  return { dir, server, descriptor, gateway, core, dataFoundation: baseDataFoundation, baseTs };
 }
 
 describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
@@ -524,5 +532,227 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(listDlRes.status).toBe(200);
     const jobs = (await listDlRes.json()) as Array<{ jobId: string; state: string }>;
     expect(jobs.some((j) => j.jobId === createdJob.jobId)).toBe(true);
+  });
+
+  it("serves microstructure latest + pinned collector REST routes and forwards WS microstructure/pinned events", async () => {
+    const { descriptor, dataFoundation, baseTs } = await setupServer();
+
+    const ws = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.HUMAN}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    const receivedEvents: CoreEvent[] = [];
+    ws.on("message", (raw) => {
+      receivedEvents.push(JSON.parse(raw.toString("utf8")) as CoreEvent);
+    });
+
+    await dataFoundation.ingestOrderBookSummary({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_050,
+      bestBid: assertDecimalStr("50000.0"),
+      bestAsk: assertDecimalStr("50005.0"),
+      spreadBps: assertDecimalStr("1.00"),
+      bidDepth05Pct: assertDecimalStr("800000"),
+      askDepth05Pct: assertDecimalStr("700000"),
+      obi05Pct: assertDecimalStr("0.0667"),
+      bidDepth20Pct: assertDecimalStr("3000000"),
+      askDepth20Pct: assertDecimalStr("2800000"),
+      obi20Pct: assertDecimalStr("0.0345"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49800.0"),
+      bidWallNotional: assertDecimalStr("450000"),
+      askWallPrice: assertDecimalStr("50250.0"),
+      askWallNotional: assertDecimalStr("420000"),
+    });
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      tsEvent: baseTs + 62_000,
+      tsAvailable: baseTs + 62_100,
+      side: "short",
+      price: assertDecimalStr("50200.0"),
+      qty: assertDecimalStr("3.500"),
+      notional: assertDecimalStr("175700"),
+      source: "ws",
+      eventId: "liq-http-1",
+    });
+
+    const microRes = await fetch(
+      `${descriptor.baseUrl}/api/microstructure/latest?instrumentId=OKX:BTC-USDT-PERP&limit=10`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(microRes.status).toBe(200);
+    const microBody = (await microRes.json()) as {
+      instrumentId: string;
+      latestOrderBook: { spreadBps: string } | null;
+      recentLiquidations: Array<{ eventId?: string }>;
+      coverage: { venue: string } | null;
+    };
+    expect(microBody.instrumentId).toBe("OKX:BTC-USDT-PERP");
+    expect(microBody.latestOrderBook?.spreadBps).toBe("1.00");
+    expect(microBody.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-http-1"]);
+    expect(microBody.coverage?.venue).toBe("okx");
+
+    const agentPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(agentPinRes.status).toBe(403);
+
+    const badPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-SPOT"] }),
+    });
+    expect(badPinRes.status).toBe(400);
+
+    const humanPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(humanPinRes.status).toBe(200);
+    expect(await humanPinRes.json()).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+
+    const getPinnedRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(getPinnedRes.status).toBe(200);
+    expect(await getPinnedRes.json()).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+
+    await new Promise((r) => setTimeout(r, 80));
+    ws.close();
+
+    expect(receivedEvents.some((e) => e.type === "market.orderbook_summary")).toBe(true);
+    expect(receivedEvents.some((e) => e.type === "market.liquidation")).toBe(true);
+    expect(receivedEvents.some((e) => e.type === "streams.pinned_updated")).toBe(true);
+  });
+
+  it("serves GET /api/downloads/datasets and HUMAN-only POST /api/downloads/sync", async () => {
+    const sampleDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BTC-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_060_000,
+            barCount: 2,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 2048,
+        hasGaps: false,
+      },
+    ];
+    const sampleJob: DownloadJob = {
+      jobId: "dl-http-sync-1",
+      venue: "okx",
+      instrumentId: "BTC-USDT-PERP",
+      timeframes: ["1m"],
+      includeDerivatives: false,
+      rangePreset: "incremental",
+      startTs: 1_700_000_060_000,
+      endTs: 1_700_000_200_000,
+      state: "QUEUED",
+      progressPct: 0,
+      barsDownloaded: 0,
+      derivativesDownloaded: 0,
+      coverage: { bytesOnDisk: 2048 },
+      createdTs: 1_700_000_200_000,
+      updatedTs: 1_700_000_200_000,
+    };
+
+    const { descriptor } = await setupServer({
+      dataFoundationOverrides: {
+        async listLocalDatasets() {
+          return sampleDatasets;
+        },
+        async syncLocalDatasets(input) {
+          if (input?.instrumentId === "UNKNOWN:INST") {
+            throw new Error("Unknown instrument: UNKNOWN:INST");
+          }
+          return input?.instrumentId
+            ? { enqueuedJobs: [sampleJob], skippedUpToDate: [] }
+            : { enqueuedJobs: [], skippedUpToDate: ["BTC-USDT-PERP"] };
+        },
+      },
+    });
+
+    const datasetsRes = await fetch(`${descriptor.baseUrl}/api/downloads/datasets`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(datasetsRes.status).toBe(200);
+    expect(await datasetsRes.json()).toEqual({ datasets: sampleDatasets });
+
+    const agentSyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(agentSyncRes.status).toBe(403);
+
+    const scriptSyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP" }),
+    });
+    expect(scriptSyncRes.status).toBe(403);
+
+    const emptyBodySyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+      },
+    });
+    expect(emptyBodySyncRes.status).toBe(200);
+    expect(await emptyBodySyncRes.json()).toEqual({
+      enqueuedJobs: [],
+      skippedUpToDate: ["BTC-USDT-PERP"],
+    });
+
+    const specificSyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP" }),
+    });
+    expect(specificSyncRes.status).toBe(200);
+    expect(await specificSyncRes.json()).toEqual({
+      enqueuedJobs: [sampleJob],
+      skippedUpToDate: [],
+    });
+
+    const unknownInstSyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "UNKNOWN:INST" }),
+    });
+    expect(unknownInstSyncRes.status).toBe(400);
   });
 });

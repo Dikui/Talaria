@@ -146,6 +146,11 @@ export class CoreStateStore {
 
       CREATE INDEX IF NOT EXISTS idx_alert_triggers_ts
         ON alert_triggers (ts_triggered DESC);
+
+      CREATE TABLE IF NOT EXISTS pinned_collectors (
+        instrument_id TEXT PRIMARY KEY,
+        created_ts INTEGER NOT NULL
+      );
     `);
   }
 
@@ -619,5 +624,26 @@ export class CoreStateStore {
         ...(row.plugin_id !== null ? { pluginId: row.plugin_id } : {}),
       }),
     );
+  }
+
+  listPinnedCollectors(): readonly string[] {
+    const rows = this.db
+      .prepare("SELECT instrument_id FROM pinned_collectors ORDER BY instrument_id ASC")
+      .all() as Array<{ instrument_id: string }>;
+    return rows.map((row) => row.instrument_id);
+  }
+
+  setPinnedCollectors(instrumentIds: readonly string[], updatedTs: number): readonly string[] {
+    const unique = Array.from(new Set(instrumentIds));
+    return this.runInTransaction(() => {
+      this.db.prepare("DELETE FROM pinned_collectors").run();
+      const insert = this.db.prepare(
+        "INSERT INTO pinned_collectors (instrument_id, created_ts) VALUES (?, ?)",
+      );
+      for (const instrumentId of unique) {
+        insert.run(instrumentId, updatedTs);
+      }
+      return this.listPinnedCollectors();
+    });
   }
 }
