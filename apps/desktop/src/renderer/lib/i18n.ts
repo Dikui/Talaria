@@ -63,16 +63,20 @@ export interface WorkbenchMessages {
   readonly downloadRangeLabel: string;
   readonly downloadRangePresets: Readonly<Record<DownloadRangePreset, string>>;
   readonly downloadTimeframesLabel: string;
+  readonly downloadTimeframesCommonBtn: string;
+  readonly downloadTimeframesAllBtn: string;
   readonly downloadIncludeDerivativesLabel: string;
   readonly okxOiLsCoverageHint: string;
   readonly venueCapabilityHeading: string;
   readonly venueCapabilityBarsLabel: string;
   readonly venueCapabilityDerivativesLabel: string;
+  readonly venueCapabilityDerivativesSkippedNote: string;
   readonly venueCapabilityMicrostructureLabel: string;
   readonly venueCapabilityTakerBuyYes: string;
   readonly venueCapabilityTakerBuyNo: string;
   readonly venueCapabilitySpotOnlyNote: string;
   readonly venueCapabilityTiers: Readonly<Record<DerivativeCapabilityTier, string>>;
+  venueCapabilityGranularityLabel(granularity: string): string;
   venueCapabilitySince(dateStr: string): string;
   venueCapabilityLookbackDays(days: number): string;
   venueCapabilityMaxPoints(pts: number): string;
@@ -329,12 +333,15 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     incremental: "增量续更",
   },
   downloadTimeframesLabel: "K 线级别",
+  downloadTimeframesCommonBtn: "常用",
+  downloadTimeframesAllBtn: "全选",
   downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
   okxOiLsCoverageHint:
     "注：OKX 1m K 线、标记/指数/溢价指数与资金费率支持多年全量归档；持仓量与多空比受 1,440 点上限约束，覆盖 5m（5 天）+ 1H（60 天）+ 1D（4 年），主动买卖覆盖 5m（5 天）。",
   venueCapabilityHeading: "平台数据能力",
   venueCapabilityBarsLabel: "K 线支持",
-  venueCapabilityDerivativesLabel: "可下载衍生品边界",
+  venueCapabilityDerivativesLabel: "可下载衍生品与粒度级别",
+  venueCapabilityDerivativesSkippedNote: "（未勾选同时下载衍生品，当前任务仅下载 K 线）",
   venueCapabilityMicrostructureLabel: "实时微结构（不纳入历史下载）",
   venueCapabilityTakerBuyYes: "K 线自带主动买量",
   venueCapabilityTakerBuyNo: "K 线不含主动买量",
@@ -344,6 +351,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     BOUNDED_LOOKBACK: "近端受限",
     UNAVAILABLE: "不可下载",
   },
+  venueCapabilityGranularityLabel: (granularity) =>
+    granularity === "settlement" ? "每期结算 (8h)" : granularity,
   venueCapabilitySince: (dateStr) => `${dateStr} 起`,
   venueCapabilityLookbackDays: (days) => `近 ${days} 天`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} 点`,
@@ -692,12 +701,15 @@ const EN_MESSAGES: WorkbenchMessages = {
     incremental: "Incremental",
   },
   downloadTimeframesLabel: "Timeframes",
+  downloadTimeframesCommonBtn: "Common",
+  downloadTimeframesAllBtn: "All",
   downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
   okxOiLsCoverageHint:
     "Note: OKX 1m klines, mark/index/premium & funding history support multi-year bulk archives; OI & L/S ratios are capped at 1,440 points — 5m (5d) + 1H (60d) + 1D (4y), and taker buy/sell covers 5m (5d).",
   venueCapabilityHeading: "Venue Data Capability",
   venueCapabilityBarsLabel: "Klines",
-  venueCapabilityDerivativesLabel: "Downloadable Derivatives",
+  venueCapabilityDerivativesLabel: "Downloadable Derivatives & Granularities",
+  venueCapabilityDerivativesSkippedNote: "(Derivatives unchecked — this job will download klines only)",
   venueCapabilityMicrostructureLabel: "Realtime Microstructure (Excluded from History)",
   venueCapabilityTakerBuyYes: "Klines include taker buy vol",
   venueCapabilityTakerBuyNo: "Klines exclude taker buy vol",
@@ -708,6 +720,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     BOUNDED_LOOKBACK: "Bounded",
     UNAVAILABLE: "Unavailable",
   },
+  venueCapabilityGranularityLabel: (granularity) =>
+    granularity === "settlement" ? "Per-settlement (8h)" : granularity,
   venueCapabilitySince: (dateStr) => `Since ${dateStr}`,
   venueCapabilityLookbackDays: (days) => `${days}d`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} pts`,

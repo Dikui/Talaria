@@ -335,7 +335,7 @@ function makeFakeGatewayClient(overrides?: {
       status: "ACTIVE",
       supportedContractTypes: ["perpetual", "spot"],
       bars: {
-        supportedTimeframes: ["1m", "5m", "15m", "1h", "4h", "1d"],
+        supportedTimeframes: [...TIMEFRAMES],
         earliestPerpHistoryTs: Date.UTC(2019, 8, 1),
         earliestSpotHistoryTs: Date.UTC(2017, 7, 1),
         supportsTakerBuyInBars: true,
@@ -383,7 +383,7 @@ function makeFakeGatewayClient(overrides?: {
       status: "ACTIVE",
       supportedContractTypes: ["perpetual", "spot"],
       bars: {
-        supportedTimeframes: ["1m", "5m", "15m", "1h", "4h", "1d"],
+        supportedTimeframes: TIMEFRAMES.filter((tf) => tf !== "8h"),
         earliestPerpHistoryTs: Date.UTC(2019, 8, 1),
         earliestSpotHistoryTs: Date.UTC(2018, 0, 1),
         supportsTakerBuyInBars: false,
@@ -1899,12 +1899,34 @@ describe("Workbench UI", () => {
     expect(capCard.textContent).toContain("2020-09-01");
     expect(capCard.textContent).toContain("K 线自带主动买量");
     expect(within(capCard).getByTestId("venue-cap-microstructure").textContent).toContain("仅实时与证据快照");
+    expect(within(capCard).getByTestId("venue-cap-gran-funding_rate").textContent).toContain("每期结算 (8h)");
+    expect(within(capCard).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m");
+
+    // Weekly / Monthly / 8h K-line timeframes are shown per venue capability, with quick presets
+    expect(screen.getByTestId("download-tf-1w")).toBeTruthy();
+    expect(screen.getByTestId("download-tf-1M")).toBeTruthy();
+    expect(screen.getByTestId("download-tf-8h")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("download-tf-preset-all"));
+    expect(screen.getByTestId("download-tf-1w").className).toContain("is-active");
+    expect(screen.getByTestId("download-tf-1M").className).toContain("is-active");
+
+    // Archived dataset rows also display derivative granularity pills
+    expect(
+      within(btcCard).getByTestId("dataset-deriv-gran-BINANCE:BTC-USDT-PERP-funding_rate").textContent,
+    ).toContain("每期结算 (8h)");
 
     fireEvent.change(venueSelect, { target: { value: "okx" } });
     await waitFor(() => {
       const updatedCap = screen.getByTestId("venue-capability-card");
       expect(updatedCap.textContent).toContain("OKX");
       expect(updatedCap.textContent).toContain("1,440");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1h");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1d");
+      // OKX excludes 8h while retaining 1w and 1M
+      expect(screen.queryByTestId("download-tf-8h")).toBeNull();
+      expect(screen.getByTestId("download-tf-1w")).toBeTruthy();
+      expect(screen.getByTestId("download-tf-1M")).toBeTruthy();
     });
 
     const ethCard = within(section).getByTestId("local-dataset-OKX:ETH-USDT-PERP");
