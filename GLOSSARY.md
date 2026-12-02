@@ -1,6 +1,6 @@
 # Talaria
 
-面向多资产日内与波段分析的确定性交易研究工作台上下文（v2：Electron + TypeScript 单语言六模块架构），首发默认覆盖 OKX 永续合约并保留币安独立多市场接入及交易执行边界。
+面向多资产日内与波段分析的确定性交易研究工作台上下文（v2：Electron + TypeScript 单语言六模块架构），默认主市场为币安（Binance）永续与现货并保留欧易（OKX）等多场所独立看盘接入及交易执行边界。
 
 ## 系统模块与边界
 
@@ -61,6 +61,18 @@ _Avoid_: Hidden scraper, blocking fetch
 **Pinned Collector（常驻采集标的）**:
 被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线、衍生品、强平流与盘口摘要。
 _Avoid_: Watchlist only, unbounded background scraper
+
+**Archived Dataset（归档数据集）**:
+用户主动发起历史下载、加入常驻采集或挂设盘面预警的交易标的持久化历史库，进入本地数据集清单并参与断层检测与增量续更。
+_Avoid_: Viewed history, global cache, raw dump
+
+**Viewing Cache（临时看盘缓存）**:
+浏览未归档交易标的时使用的独立滚动磁盘缓存，按时间或条数上限自动淘汰，不进入本地数据集清单，也不触发多天长断层补缺。
+_Avoid_: Cold store, permanent dataset, memory-only buffer
+
+**Venue Data Capability（平台数据能力）**:
+各交易场所对其可直接历史下载的数据项、颗粒度与可回溯边界的显式声明，用于约束后台下载范围、增量续更与覆盖度展示。
+_Avoid_: Hardcoded venue flag, guessed retention
 
 ## 插件、看盘与人机协同
 

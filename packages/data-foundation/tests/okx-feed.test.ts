@@ -372,4 +372,275 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
       "okx:deriv:OKX:BTC-USDT-PERP",
     ]);
   });
+
+  // Scale: medium | Kind: regression | Provenance: binance-raw-http-and-pagination
+  it("keeps Binance raw HTTP active after fetchHistoricalDerivatives and paginates funding, 30d stats, Vision seam, and >29d taker volumes", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binanceBtc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+    const dayMs = 86_400_000;
+    const seamDayTs = Math.floor((nowTs - 29 * dayMs - 12 * 3_600_000) / dayMs) * dayMs;
+    const seamIso = new Date(seamDayTs + 300_000).toISOString().slice(0, 19).replace("T", " ");
+    const veryOldSince = Date.UTC(2020, 7, 25); // before 2020-09-01 Vision start
+
+    const visionZip = buildTestZip(
+      "BTCUSDT-metrics.csv",
+      `create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio\n${seamIso},BTCUSDT,70000.5,6300045000,1.1,1.4,1.2,1.05\n`,
+    );
+
+    const seenUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      seenUrls.push(url);
+
+      if (url.includes("/fapi/v1/premiumIndex")) {
+        return jsonResponse({ nextFundingTime: nowTs + 3_600_000 }) as unknown as Response;
+      }
+      if (url.includes("/fapi/v1/fundingRate")) {
+        const parsed = new URL(url);
+        const startTime = Number.parseInt(parsed.searchParams.get("startTime") ?? "0", 10);
+        if (startTime <= seamDayTs) {
+          const page1 = Array.from({ length: 1000 }, (_, i) => ({
+            fundingTime: seamDayTs + i * 1_000,
+            fundingRate: "0.0001",
+          }));
+          return jsonResponse(page1) as unknown as Response;
+        }
+        return jsonResponse([
+          { fundingTime: seamDayTs + 1_000_000, fundingRate: "0.00015" },
+        ]) as unknown as Response;
+      }
+      if (url.includes("/futures/data/openInterestHist")) {
+        const parsed = new URL(url);
+        const startTime = Number.parseInt(parsed.searchParams.get("startTime") ?? "0", 10);
+        const liveStart = nowTs - 29 * dayMs;
+        if (startTime <= liveStart) {
+          const page1 = Array.from({ length: 500 }, (_, i) => ({
+            timestamp: liveStart + i * 300_000,
+            sumOpenInterest: "80000",
+            sumOpenInterestValue: "7200000000",
+          }));
+          return jsonResponse(page1) as unknown as Response;
+        }
+        return jsonResponse([
+          {
+            timestamp: liveStart + 500 * 300_000,
+            sumOpenInterest: "80500",
+            sumOpenInterestValue: "7245000000",
+          },
+        ]) as unknown as Response;
+      }
+      if (url.includes("data.binance.vision")) {
+        if (url.includes(new Date(seamDayTs).toISOString().slice(0, 10))) {
+          return binaryResponse(visionZip) as unknown as Response;
+        }
+        return { ok: false, status: 404, async json() { return {}; }, async arrayBuffer() { return new ArrayBuffer(0); } } as unknown as Response;
+      }
+      if (url.includes("/fapi/v1/klines")) {
+        const parsed = new URL(url);
+        if (parsed.searchParams.get("interval") === "5m") {
+          return jsonResponse([
+            [seamDayTs + 300_000, "90000", "90100", "89900", "90050", "100", seamDayTs + 599_999, "9000000", 50, "65", "5850000", "0"],
+          ]) as unknown as Response;
+        }
+        return jsonResponse([
+          [nowTs - 60_000, "90000", "90100", "89900", "90050", "10", nowTs - 1, "900500", 10, "6", "540300", "0"],
+        ]) as unknown as Response;
+      }
+      return jsonResponse([]) as unknown as Response;
+    }) as typeof fetch;
+
+    try {
+      // Instantiate without fetchFn or restClient to mirror live production mode
+      const feed = new CcxtBinanceUsdmFeed({ now: () => nowTs });
+
+      const derivs = await feed.fetchHistoricalDerivatives(
+        binanceBtc,
+        ["funding_rate", "open_interest", "taker_buy_volume", "taker_sell_volume"],
+        { sinceTs: veryOldSince, untilTs: nowTs },
+      );
+
+      // Must skip pre-2020-09-01 Vision days
+      expect(seenUrls.some((u) => u.includes("2020-08-25"))).toBe(false);
+      // Funding paginated past 1000 rows
+      expect(derivs.filter((d) => d.kind === "funding_rate")).toHaveLength(1001);
+      // Vision seam day (29.5d ago) + 2-page live OI (500 + 1)
+      const oiRecs = derivs.filter((d) => d.kind === "open_interest");
+      expect(oiRecs).toHaveLength(502);
+      expect(oiRecs.some((d) => d.value === "70000.5")).toBe(true);
+      // >29d taker buy/sell derived from 5m klines
+      expect(derivs.some((d) => d.kind === "taker_buy_volume" && d.value === "65")).toBe(true);
+      expect(derivs.some((d) => d.kind === "taker_sell_volume" && d.value === "35")).toBe(true);
+
+      // Subsequent kline fetch must still use raw HTTP (extracting takerBuyVolume & quoteVolume)
+      const bars = await feed.fetchHistoricalBars(binanceBtc, "1m", {
+        sinceTs: nowTs - 120_000,
+        untilTs: nowTs,
+      });
+      expect(bars).toHaveLength(1);
+      expect(bars[0]?.takerBuyVolume).toBe("6");
+      expect(bars[0]?.quoteVolume).toBe("900500");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  // Scale: medium | Kind: regression | Provenance: okx-rubik-pagination-and-taker-5m
+  it("paginates OKX Rubik open-interest beyond 100 rows and restricts taker volume to 5m", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+    const sinceTs = nowTs - 95 * 86_400_000;
+    const takerPeriods: string[] = [];
+
+    const mockFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/rubik/stat/contracts/open-interest-history")) {
+        const parsed = new URL(`https://www.okx.com${url}`);
+        const period = parsed.searchParams.get("period");
+        const end = Number.parseInt(parsed.searchParams.get("end") ?? "0", 10);
+        if (period === "1H") {
+          if (end > nowTs - 10 * 3_600_000) {
+            const page1 = Array.from({ length: 100 }, (_, i) => [
+              String(nowTs - (i + 1) * 3_600_000),
+              "1000",
+              "100",
+              "9000000",
+            ]);
+            return jsonResponse({ code: "0", data: page1 });
+          }
+          const page2 = Array.from({ length: 20 }, (_, i) => [
+            String(nowTs - (101 + i) * 3_600_000),
+            "1000",
+            "100",
+            "9000000",
+          ]);
+          return jsonResponse({ code: "0", data: page2 });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      }
+      if (url.includes("/api/v5/rubik/stat/taker-volume-contract")) {
+        const parsed = new URL(`https://www.okx.com${url}`);
+        const period = parsed.searchParams.get("period") ?? "";
+        takerPeriods.push(period);
+        const end = Number.parseInt(parsed.searchParams.get("end") ?? "0", 10);
+        if (end > nowTs - 50 * 300_000) {
+          const page1 = Array.from({ length: 100 }, (_, i) => [
+            String(nowTs - (i + 1) * 300_000),
+            "10",
+            "15",
+          ]);
+          return jsonResponse({ code: "0", data: page1 });
+        }
+        return jsonResponse({
+          code: "0",
+          data: [[String(nowTs - 101 * 300_000), "11", "16"]],
+        });
+      }
+      return jsonResponse({ code: "0", data: [] });
+    };
+
+    const feed = new CcxtOkxFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const derivs = await feed.fetchHistoricalDerivatives(
+      okxBtc,
+      ["open_interest", "taker_buy_volume", "taker_sell_volume"],
+      { sinceTs, untilTs: nowTs },
+    );
+
+    expect(derivs.filter((d) => d.kind === "open_interest")).toHaveLength(120);
+    expect(takerPeriods.length).toBeGreaterThan(0);
+    expect(takerPeriods.every((p) => p === "5m")).toBe(true);
+    expect(derivs.filter((d) => d.kind === "taker_buy_volume")).toHaveLength(101);
+  });
+
+  // Scale: medium | Kind: regression | Provenance: okx-1m-archive-cache-and-8h-aggregation
+  it("triggers OKX module=2 1m ZIP archive with URL caching on <30d chunks and aggregates 4h into exact 8h bars", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+    const oldStart = nowTs - 45 * 86_400_000;
+    const oldEnd = oldStart + 10 * 86_400_000; // <30d span, >30d ago
+
+    const zipRows: string[] = [];
+    for (let ts = oldStart; ts <= oldEnd; ts += 60_000) {
+      zipRows.push(`${ts},90000,90100,89900,90050,100,1,90050,1`);
+    }
+    const oneMinZip = buildTestZip("BTC-USDT-SWAP-1m.csv", zipRows.join("\n"));
+
+    let zipDownloads = 0;
+    let historyCandles1mCalls = 0;
+
+    const fourHourMs = 14_400_000;
+    const eightHourMs = 28_800_000;
+    const t8h = Math.floor((nowTs - 2 * eightHourMs) / eightHourMs) * eightHourMs;
+
+    const mockFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/public/market-data-history")) {
+        return jsonResponse({
+          code: "0",
+          data: [{ details: [{ groupDetails: [{ url: "https://static.okx.com/mock/1m.zip" }] }] }],
+        });
+      }
+      if (url === "https://static.okx.com/mock/1m.zip") {
+        zipDownloads += 1;
+        return binaryResponse(oneMinZip);
+      }
+      if (url.includes("/api/v5/market/history-candles")) {
+        const parsed = new URL(`https://www.okx.com${url}`);
+        const barParam = parsed.searchParams.get("bar");
+        if (barParam === "1m") {
+          historyCandles1mCalls += 1;
+          return jsonResponse({ code: "0", data: [] });
+        }
+        if (barParam === "4H") {
+          return jsonResponse({
+            code: "0",
+            data: [
+              // Complete 8h bucket [t8h, t8h + 4h]
+              [String(t8h + fourHourMs), "105", "120", "102", "115", "200", "2", "220", "1"],
+              [String(t8h), "100", "110", "95", "105", "100", "1", "105", "1"],
+              // Incomplete second 8h bucket (only 1 of 2 4h bars) -> must not emit
+              [String(t8h + eightHourMs), "115", "118", "112", "116", "50", "0.5", "58", "1"],
+            ],
+          });
+        }
+      }
+      return jsonResponse({ code: "0", data: [] });
+    };
+
+    const feed = new CcxtOkxFeed({ fetchFn: mockFetch, now: () => nowTs });
+
+    const chunk1 = await feed.fetchHistoricalBars(okxBtc, "1m", {
+      sinceTs: oldStart,
+      untilTs: oldStart + 5 * 86_400_000,
+    });
+    const chunk2 = await feed.fetchHistoricalBars(okxBtc, "1m", {
+      sinceTs: oldStart + 5 * 86_400_000,
+      untilTs: oldEnd,
+    });
+    expect(chunk1.length).toBeGreaterThan(0);
+    expect(chunk2.length).toBeGreaterThan(0);
+    expect(zipDownloads).toBe(1);
+    expect(historyCandles1mCalls).toBe(0);
+
+    const bars8h = await feed.fetchHistoricalBars(okxBtc, "8h", {
+      sinceTs: t8h,
+      untilTs: t8h + eightHourMs,
+    });
+    expect(bars8h).toHaveLength(1);
+    expect(bars8h[0]).toMatchObject({
+      timeframe: "8h",
+      tsEvent: t8h,
+      open: "100",
+      high: "120",
+      low: "95",
+      close: "115",
+      volume: "3",
+      quoteVolume: "325",
+      isClosed: true,
+    });
+  });
 });

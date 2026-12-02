@@ -81,6 +81,11 @@ export function subtractExchangeDecimal(a: DecimalStr, b: DecimalStr): DecimalSt
   return normalizeDecimalStr(assertDecimalStr(res.toFixed()));
 }
 
+export function addExchangeDecimal(a: DecimalStr, b: DecimalStr): DecimalStr {
+  const res = new SafeDecimal(a).plus(new SafeDecimal(b));
+  return normalizeDecimalStr(assertDecimalStr(res.toFixed()));
+}
+
 export function alignPriceToTick(raw: unknown, priceTick: DecimalStr): DecimalStr {
   return roundToTick(normalizeExchangeDecimal(raw), priceTick, "nearest");
 }

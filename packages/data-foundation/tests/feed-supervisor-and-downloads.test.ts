@@ -338,4 +338,117 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     await foundation.close();
   });
+
+  // Scale: medium | Kind: regression | Provenance: download-manager-deriv-chunking-and-resume
+  it("chunks perpetual derivatives into 15-day steps, skips completed chunks on resume, and starts spot 'all' before 2018", async () => {
+    const dataDir = makeTempDir();
+    const nowTs = 1_760_000_000_000;
+    const sixtyDaysMs = 60 * 86_400_000;
+    const recordedCalls: Array<{
+      readonly kind: "bars" | "derivs";
+      readonly instrumentId: string;
+      readonly sinceTs: number | undefined;
+      readonly untilTs: number | undefined;
+    }> = [];
+
+    let resolveFirstBar!: () => void;
+    const firstBarDone = new Promise<void>((resolve) => {
+      resolveFirstBar = resolve;
+    });
+    let allowSecondStep!: () => void;
+    const secondStepGate = new Promise<void>((resolve) => {
+      allowSecondStep = resolve;
+    });
+    let barCallCount = 0;
+
+    const gatedFeed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        recordedCalls.push({
+          kind: "bars",
+          instrumentId: inst.instrumentId,
+          sinceTs: opts?.sinceTs,
+          untilTs: opts?.untilTs,
+        });
+        barCallCount += 1;
+        if (barCallCount === 1) {
+          resolveFirstBar();
+        } else if (barCallCount === 2 && inst.contractType === "perpetual") {
+          await secondStepGate;
+        }
+        return opts?.sinceTs !== undefined
+          ? [{ ...makeClosedBar(inst.instrumentId, opts.sinceTs, nowTs), timeframe: tf }]
+          : [];
+      },
+      async fetchHistoricalDerivatives(inst, _kinds, opts) {
+        recordedCalls.push({
+          kind: "derivs",
+          instrumentId: inst.instrumentId,
+          sinceTs: opts?.sinceTs,
+          untilTs: opts?.untilTs,
+        });
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            tsEvent: opts?.sinceTs ?? nowTs,
+            tsAvailable: nowTs,
+            value: assertDecimalStr("0.0001"),
+          },
+        ];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: gatedFeed,
+      now: () => nowTs,
+    });
+
+    const perpJob = await foundation.enqueueDownloadJob({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframes: ["1h"],
+      rangePreset: "90d",
+      startTs: nowTs - sixtyDaysMs,
+      endTs: nowTs,
+      includeDerivatives: true,
+    });
+
+    await firstBarDone;
+    const paused = await foundation.controlDownloadJob(perpJob.jobId, "pause");
+    expect(paused?.state).toBe("PAUSED");
+    allowSecondStep();
+    await foundation.waitForDownloadsIdle();
+
+    const callsBeforeResume = recordedCalls.length;
+    expect(callsBeforeResume).toBeGreaterThanOrEqual(1);
+
+    const resumed = await foundation.controlDownloadJob(perpJob.jobId, "resume");
+    expect(resumed?.state).toBe("QUEUED");
+    await foundation.waitForDownloadsIdle();
+
+    const finalJob = foundation.listDownloadJobs().find((j) => j.jobId === perpJob.jobId);
+    expect(finalJob?.state).toBe("COMPLETED");
+    expect(finalJob?.progressPct).toBe(100);
+
+    // 60d span chunked into 15-day derivative steps (>= 4 steps), and no [kind, since, until] duplicated
+    const derivCalls = recordedCalls.filter((c) => c.kind === "derivs");
+    expect(derivCalls.length).toBeGreaterThanOrEqual(4);
+    const keySet = new Set(
+      recordedCalls.map((c) => `${c.kind}|${c.instrumentId}|${c.sinceTs}|${c.untilTs}`),
+    );
+    expect(keySet.size).toBe(recordedCalls.length);
+
+    // Spot "all" preset starts in 2017 (before 2018-01-01)
+    const spotJob = await foundation.enqueueDownloadJob({
+      instrumentId: "BINANCE:BTC-USDT-SPOT",
+      timeframes: ["1d"],
+      rangePreset: "all",
+      includeDerivatives: false,
+    });
+    expect(spotJob.startTs).toBeLessThan(Date.UTC(2018, 0, 1));
+    await foundation.waitForDownloadsIdle();
+
+    await foundation.close();
+  });
 });

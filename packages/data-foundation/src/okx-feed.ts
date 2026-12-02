@@ -17,6 +17,7 @@ import {
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
 import {
+  addExchangeDecimal,
   alignPriceToTick,
   alignQtyToStep,
   barCloseTs,
@@ -213,6 +214,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly liqPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
+  private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
 
   constructor(options: CcxtOkxFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -286,12 +288,26 @@ export class CcxtOkxFeed implements MarketFeed {
           for (const g of groupDetails) {
             const url = (g as { url?: unknown })?.url;
             if (typeof url !== "string" || !url.startsWith("http")) continue;
+            const cached = this.zipRowCache.get(url);
+            if (cached) {
+              rows.push(...cached);
+              continue;
+            }
             const zipRes = await this.fetchFn(url);
             if (!zipRes.ok) continue;
             const buf = Buffer.from(await zipRes.arrayBuffer());
+            const parsedRows: (readonly string[])[] = [];
             for (const entry of extractZipTextEntries(buf)) {
-              rows.push(...parseCsvRows(entry.text));
+              parsedRows.push(...parseCsvRows(entry.text));
             }
+            if (this.zipRowCache.size >= 4) {
+              const oldestKey = this.zipRowCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                this.zipRowCache.delete(oldestKey);
+              }
+            }
+            this.zipRowCache.set(url, parsedRows);
+            rows.push(...parsedRows);
           }
         }
       }
@@ -326,6 +342,70 @@ export class CcxtOkxFeed implements MarketFeed {
       return closedBars;
     }
 
+    if (timeframe === "8h") {
+      const eightHourMs = timeframeToMs("8h");
+      const alignedSince =
+        options.sinceTs !== undefined
+          ? Math.floor(options.sinceTs / eightHourMs) * eightHourMs
+          : undefined;
+      const limit4h = options.limit !== undefined ? options.limit * 2 + 2 : undefined;
+      const bars4h = await this.fetchHistoricalBars(instrument, "4h", {
+        ...(alignedSince !== undefined ? { sinceTs: alignedSince } : {}),
+        ...(options.untilTs !== undefined ? { untilTs: options.untilTs } : {}),
+        ...(limit4h !== undefined ? { limit: limit4h } : {}),
+      });
+      const buckets = new Map<number, BarRecord[]>();
+      for (const bar of bars4h) {
+        if (!bar.isClosed) continue;
+        const bucketTs = Math.floor(bar.tsEvent / eightHourMs) * eightHourMs;
+        let list = buckets.get(bucketTs);
+        if (!list) {
+          list = [];
+          buckets.set(bucketTs, list);
+        }
+        list.push(bar);
+      }
+      const out: BarRecord[] = [];
+      const fourHourMs = timeframeToMs("4h");
+      for (const [bucketTs, list] of buckets) {
+        if (barCloseTs(bucketTs, "8h") > fetchTs) continue;
+        if (options.sinceTs !== undefined && bucketTs < options.sinceTs) continue;
+        if (options.untilTs !== undefined && bucketTs > options.untilTs) continue;
+        list.sort((a, b) => a.tsEvent - b.tsEvent);
+        const unique = list.filter(
+          (item, idx, arr) => idx === 0 || item.tsEvent !== arr[idx - 1]!.tsEvent,
+        );
+        if (unique.length !== 2) continue;
+        const b0 = unique[0]!;
+        const b1 = unique[1]!;
+        if (b1.tsEvent !== b0.tsEvent + fourHourMs) continue;
+        const quoteVol =
+          b0.quoteVolume !== undefined && b1.quoteVolume !== undefined
+            ? addExchangeDecimal(b0.quoteVolume, b1.quoteVolume)
+            : undefined;
+        out.push(
+          BarRecordSchema.parse({
+            instrumentId: instrument.instrumentId,
+            timeframe: "8h",
+            tsEvent: bucketTs,
+            tsAvailable: fetchTs,
+            open: b0.open,
+            high: cmpDec(b0.high, b1.high) >= 0 ? b0.high : b1.high,
+            low: cmpDec(b0.low, b1.low) <= 0 ? b0.low : b1.low,
+            close: b1.close,
+            volume: addExchangeDecimal(b0.volume, b1.volume),
+            ...(quoteVol !== undefined ? { quoteVolume: quoteVol } : {}),
+            isClosed: true,
+          }),
+        );
+      }
+      out.sort((a, b) => a.tsEvent - b.tsEvent);
+      if (options.limit !== undefined && out.length > options.limit) {
+        return out.slice(out.length - options.limit);
+      }
+      return out;
+    }
+
     const instId = toOkxInstId(instrument);
     const okxBar = OKX_BAR_PARAM_MAP[timeframe] ?? "1m";
     const untilBound = options.untilTs ?? fetchTs;
@@ -334,87 +414,109 @@ export class CcxtOkxFeed implements MarketFeed {
 
     const byTs = new Map<number, BarRecord>();
 
-    // For deep >30d 1m ranges, ingest OKX official module=2 archives first
+    // For 1m ranges extending older than 30 days ago, ingest OKX official module=2 archives first
+    let minArchiveTs = Number.MAX_SAFE_INTEGER;
+    let maxArchiveTs = -1;
     if (
       timeframe === "1m" &&
       sinceBound !== undefined &&
-      untilBound - sinceBound > THIRTY_DAYS_MS
+      (untilBound - sinceBound > THIRTY_DAYS_MS || fetchTs - sinceBound > THIRTY_DAYS_MS)
     ) {
-      const archiveRows = await this.fetchArchiveRows(
-        "2",
-        instrument.contractType === "perpetual" ? "SWAP" : "SPOT",
-        instId,
-        sinceBound,
-        untilBound,
-        "monthly",
-      );
-      for (const cols of archiveRows) {
-        const tsOpen = parseSafeInt(cols[0]);
-        if (tsOpen === null) continue;
-        if (tsOpen < sinceBound || tsOpen > untilBound) continue;
-        if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
-        byTs.set(
-          tsOpen,
-          normalizeOkxOhlcvRow(
-            instrument,
-            timeframe,
-            [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]],
-            fetchTs,
-            true,
-          ),
+      const archiveUntil = Math.min(untilBound, fetchTs - 86_400_000);
+      if (archiveUntil >= sinceBound) {
+        const archiveRows = await this.fetchArchiveRows(
+          "2",
+          instrument.contractType === "perpetual" ? "SWAP" : "SPOT",
+          instId,
+          sinceBound,
+          archiveUntil,
+          "monthly",
         );
+        for (const cols of archiveRows) {
+          const tsOpen = parseSafeInt(cols[0]);
+          if (tsOpen === null) continue;
+          if (tsOpen < sinceBound || tsOpen > untilBound) continue;
+          if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
+          if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
+          byTs.set(
+            tsOpen,
+            normalizeOkxOhlcvRow(
+              instrument,
+              timeframe,
+              [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]],
+              fetchTs,
+              true,
+            ),
+          );
+        }
       }
     }
 
-    let cursorAfter: number | undefined = untilBound + timeframeToMs(timeframe);
-    for (let page = 0; page < maxPages; page += 1) {
-      const endpoint = page === 0 && options.untilTs === undefined
-        ? "/api/v5/market/candles"
-        : "/api/v5/market/history-candles";
-      const qs = new URLSearchParams({
-        instId,
-        bar: okxBar,
-        limit: "100",
-      });
-      if (cursorAfter !== undefined && !(page === 0 && options.untilTs === undefined)) {
-        qs.set("after", String(cursorAfter));
-      }
-      let rows: unknown;
-      try {
-        rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
-      } catch {
-        if (page === 0) throw new Error(`Failed to fetch OKX candles for ${instId}`);
-        break;
-      }
-      if (!Array.isArray(rows) || rows.length === 0) {
-        break;
-      }
+    const oneMinMs = timeframeToMs("1m");
+    const archiveFullyCovered =
+      byTs.size > 0 &&
+      sinceBound !== undefined &&
+      minArchiveTs <= sinceBound &&
+      maxArchiveTs >= untilBound - oneMinMs;
+    const restSinceBound =
+      byTs.size > 0 && sinceBound !== undefined && minArchiveTs <= sinceBound
+        ? maxArchiveTs + oneMinMs
+        : sinceBound;
 
-      let oldestTsInPage = Number.MAX_SAFE_INTEGER;
-      let addedInPage = 0;
-      for (const rawRow of rows) {
-        if (!Array.isArray(rawRow)) continue;
-        const tsOpen = parseSafeInt(rawRow[0]);
-        if (tsOpen === null) continue;
-        if (tsOpen < oldestTsInPage) oldestTsInPage = tsOpen;
-        if (options.untilTs !== undefined && tsOpen > options.untilTs) continue;
-        if (sinceBound !== undefined && tsOpen < sinceBound) continue;
-        const confirmFlag = rawRow[8];
-        if (confirmFlag === "0" || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
-        if (!byTs.has(tsOpen)) {
-          byTs.set(
-            tsOpen,
-            normalizeOkxOhlcvRow(instrument, timeframe, rawRow, fetchTs, true),
-          );
-          addedInPage += 1;
+    if (!archiveFullyCovered) {
+      let cursorAfter: number | undefined = untilBound + timeframeToMs(timeframe);
+      for (let page = 0; page < maxPages; page += 1) {
+        const endpoint = page === 0 && options.untilTs === undefined
+          ? "/api/v5/market/candles"
+          : "/api/v5/market/history-candles";
+        const qs = new URLSearchParams({
+          instId,
+          bar: okxBar,
+          limit: "100",
+        });
+        if (cursorAfter !== undefined && !(page === 0 && options.untilTs === undefined)) {
+          qs.set("after", String(cursorAfter));
         }
-      }
+        let rows: unknown;
+        try {
+          rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
+        } catch {
+          if (page === 0 && byTs.size === 0) {
+            throw new Error(`Failed to fetch OKX candles for ${instId}`);
+          }
+          break;
+        }
+        if (!Array.isArray(rows) || rows.length === 0) {
+          break;
+        }
 
-      if (oldestTsInPage === Number.MAX_SAFE_INTEGER) break;
-      if (sinceBound !== undefined && oldestTsInPage <= sinceBound) break;
-      if (options.limit !== undefined && byTs.size >= options.limit) break;
-      if (addedInPage === 0 && cursorAfter !== undefined && oldestTsInPage >= cursorAfter) break;
-      cursorAfter = oldestTsInPage;
+        let oldestTsInPage = Number.MAX_SAFE_INTEGER;
+        let addedInPage = 0;
+        for (const rawRow of rows) {
+          if (!Array.isArray(rawRow)) continue;
+          const tsOpen = parseSafeInt(rawRow[0]);
+          if (tsOpen === null) continue;
+          if (tsOpen < oldestTsInPage) oldestTsInPage = tsOpen;
+          if (options.untilTs !== undefined && tsOpen > options.untilTs) continue;
+          if (restSinceBound !== undefined && tsOpen < restSinceBound) continue;
+          const confirmFlag = rawRow[8];
+          if (confirmFlag === "0" || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (!byTs.has(tsOpen)) {
+            byTs.set(
+              tsOpen,
+              normalizeOkxOhlcvRow(instrument, timeframe, rawRow, fetchTs, true),
+            );
+            addedInPage += 1;
+          }
+        }
+
+        if (oldestTsInPage === Number.MAX_SAFE_INTEGER) break;
+        if (restSinceBound !== undefined && oldestTsInPage <= restSinceBound) break;
+        if (options.limit !== undefined && byTs.size >= options.limit) break;
+        if (addedInPage === 0 && cursorAfter !== undefined && oldestTsInPage >= cursorAfter) break;
+        cursorAfter = oldestTsInPage;
+      }
     }
 
     const sorted = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
@@ -430,7 +532,7 @@ export class CcxtOkxFeed implements MarketFeed {
     bar: string,
     sinceTs: number | undefined,
     untilTs: number | undefined,
-    maxPages = 60,
+    maxPages = 500,
   ): Promise<Map<number, DecimalStr>> {
     const out = new Map<number, DecimalStr>();
     let afterCursor: number | undefined = untilTs !== undefined ? untilTs + 60_000 : undefined;
@@ -612,38 +714,40 @@ export class CcxtOkxFeed implements MarketFeed {
         }
       }
 
-      let afterTs: number | undefined = untilTs + 1;
-      for (let page = 0; page < 20; page += 1) {
-        const qs = new URLSearchParams({ instId, limit: "100" });
-        if (afterTs !== undefined) qs.set("after", String(afterTs));
-        let rows: unknown;
-        try {
-          rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
-        } catch {
-          break;
+      if (untilTs >= fetchTs - 90 * 86_400_000) {
+        let afterTs: number | undefined = untilTs + 1;
+        for (let page = 0; page < 30; page += 1) {
+          const qs = new URLSearchParams({ instId, limit: "100" });
+          if (afterTs !== undefined) qs.set("after", String(afterTs));
+          let rows: unknown;
+          try {
+            rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
+          } catch {
+            break;
+          }
+          if (!Array.isArray(rows) || rows.length === 0) break;
+          let oldest = Number.MAX_SAFE_INTEGER;
+          for (const raw of rows) {
+            if (!raw || typeof raw !== "object") continue;
+            const entry = raw as { fundingRate?: string; fundingTime?: string };
+            const tsEvent = parseSafeInt(entry.fundingTime);
+            if (tsEvent === null || entry.fundingRate === undefined) continue;
+            if (tsEvent < oldest) oldest = tsEvent;
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "funding_rate",
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(entry.fundingRate),
+                fundingIntervalHours,
+              }),
+            );
+          }
+          if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
+          if (afterTs !== undefined && oldest >= afterTs) break;
+          afterTs = oldest;
         }
-        if (!Array.isArray(rows) || rows.length === 0) break;
-        let oldest = Number.MAX_SAFE_INTEGER;
-        for (const raw of rows) {
-          if (!raw || typeof raw !== "object") continue;
-          const entry = raw as { fundingRate?: string; fundingTime?: string };
-          const tsEvent = parseSafeInt(entry.fundingTime);
-          if (tsEvent === null || entry.fundingRate === undefined) continue;
-          if (tsEvent < oldest) oldest = tsEvent;
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "funding_rate",
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: normalizeExchangeDecimal(entry.fundingRate),
-              fundingIntervalHours,
-            }),
-          );
-        }
-        if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
-        if (afterTs !== undefined && oldest >= afterTs) break;
-        afterTs = oldest;
       }
     }
 
@@ -651,7 +755,7 @@ export class CcxtOkxFeed implements MarketFeed {
     const needMark = want.has("mark_price") || want.has("premium_index");
     const needIndex = want.has("index_price") || want.has("premium_index");
     const spanMs = Math.max(0, untilTs - sinceTs);
-    const candleBar = spanMs > THIRTY_DAYS_MS ? "1H" : "5m";
+    const candleBar = spanMs > 90 * 86_400_000 ? "1H" : "5m";
 
     const [markMap, indexMap] = await Promise.all([
       needMark
@@ -718,94 +822,56 @@ export class CcxtOkxFeed implements MarketFeed {
       }
     }
 
-    // #5 Taker buy/sell, #6 Open Interest (coin + USD), #7 Long/Short ratios
-    // 3-tier resolution stitching: 1D (>60d) -> 1H (>5d) -> 5m (<=5d)
-    const periods: string[] = [];
-    if (spanMs > SIXTY_DAYS_MS) periods.push("1D");
-    if (spanMs > FIVE_DAYS_MS) periods.push("1H");
-    periods.push("5m");
+    // #5 Taker buy/sell (5m only to avoid 24x/288x interval-sum mixing),
+    // #6 Open Interest (coin + USD), #7 Long/Short ratios (paginated 1D/1H/5m stitching)
+    const statPeriods: string[] = [];
+    if (sinceTs < fetchTs - SIXTY_DAYS_MS && untilTs >= fetchTs - 1500 * 86_400_000) {
+      statPeriods.push("1D");
+    }
+    if (sinceTs < fetchTs - FIVE_DAYS_MS && untilTs >= fetchTs - 62 * 86_400_000) {
+      statPeriods.push("1H");
+    }
+    if (untilTs >= fetchTs - 6 * 86_400_000) {
+      statPeriods.push("5m");
+    }
 
     const needOi = want.has("open_interest") || want.has("open_interest_value");
     const needTaker = want.has("taker_buy_volume") || want.has("taker_sell_volume");
 
-    for (const period of periods) {
+    for (const period of statPeriods) {
       if (needOi) {
-        try {
-          const oiRows = await this.fetchOkxJson(
-            `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}&period=${period}&limit=100`,
-          );
-          if (Array.isArray(oiRows)) {
-            for (const row of oiRows) {
-              if (!Array.isArray(row)) continue;
-              const tsEvent = parseSafeInt(row[0]);
-              if (tsEvent === null) continue;
-              // [ts, oiContracts, oiCoin, oiUsd]
-              if (want.has("open_interest") && row[2] !== undefined) {
-                putRecord(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "open_interest",
-                    tsEvent,
-                    tsAvailable: fetchTs,
-                    value: normalizeExchangeDecimal(row[2]),
-                  }),
-                );
-              }
-              if (want.has("open_interest_value") && row[3] !== undefined) {
-                putRecord(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "open_interest_value",
-                    tsEvent,
-                    tsAvailable: fetchTs,
-                    value: normalizeExchangeDecimal(row[3]),
-                  }),
-                );
-              }
-            }
+        const oiRows = await this.fetchPaginatedRubikRows(
+          `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
+          period,
+          sinceTs,
+          untilTs,
+        );
+        for (const row of oiRows) {
+          const tsEvent = parseSafeInt(row[0]);
+          if (tsEvent === null) continue;
+          // [ts, oiContracts, oiCoin, oiUsd]
+          if (want.has("open_interest") && row[2] !== undefined) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "open_interest",
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(row[2]),
+              }),
+            );
           }
-        } catch {
-          // Non-fatal per tier
-        }
-      }
-
-      if (needTaker) {
-        try {
-          const takerRows = await this.fetchOkxJson(
-            `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&period=${period}&unit=1&limit=100`,
-          );
-          if (Array.isArray(takerRows)) {
-            for (const row of takerRows) {
-              if (!Array.isArray(row)) continue;
-              const tsEvent = parseSafeInt(row[0]);
-              if (tsEvent === null) continue;
-              // [ts, sellVol, buyVol]
-              if (want.has("taker_sell_volume") && row[1] !== undefined) {
-                putRecord(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "taker_sell_volume",
-                    tsEvent,
-                    tsAvailable: fetchTs,
-                    value: normalizeExchangeDecimal(row[1]),
-                  }),
-                );
-              }
-              if (want.has("taker_buy_volume") && row[2] !== undefined) {
-                putRecord(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "taker_buy_volume",
-                    tsEvent,
-                    tsAvailable: fetchTs,
-                    value: normalizeExchangeDecimal(row[2]),
-                  }),
-                );
-              }
-            }
+          if (want.has("open_interest_value") && row[3] !== undefined) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "open_interest_value",
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(row[3]),
+              }),
+            );
           }
-        } catch {
-          // Non-fatal
         }
       }
 
@@ -829,32 +895,64 @@ export class CcxtOkxFeed implements MarketFeed {
 
       for (const spec of ratioEndpoints) {
         if (!want.has(spec.kind)) continue;
-        try {
-          const paramKey =
-            spec.kind === "global_long_short_ratio"
-              ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
-              : `instId=${encodeURIComponent(instId)}`;
-          const ratioRows = await this.fetchOkxJson(
-            `${spec.path}?${paramKey}&period=${period}&limit=100`,
+        const paramKey =
+          spec.kind === "global_long_short_ratio"
+            ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
+            : `instId=${encodeURIComponent(instId)}`;
+        const ratioRows = await this.fetchPaginatedRubikRows(
+          `${spec.path}?${paramKey}`,
+          period,
+          sinceTs,
+          untilTs,
+        );
+        for (const row of ratioRows) {
+          const tsEvent = parseSafeInt(row[0]);
+          if (tsEvent === null || row[1] === undefined) continue;
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: spec.kind,
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: normalizeExchangeDecimal(row[1]),
+            }),
           );
-          if (Array.isArray(ratioRows)) {
-            for (const row of ratioRows) {
-              if (!Array.isArray(row)) continue;
-              const tsEvent = parseSafeInt(row[0]);
-              if (tsEvent === null || row[1] === undefined) continue;
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: spec.kind,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[1]),
-                }),
-              );
-            }
-          }
-        } catch {
-          // Non-fatal
+        }
+      }
+    }
+
+    if (needTaker && untilTs >= fetchTs - 6 * 86_400_000) {
+      const takerRows = await this.fetchPaginatedRubikRows(
+        `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
+        "5m",
+        sinceTs,
+        untilTs,
+      );
+      for (const row of takerRows) {
+        const tsEvent = parseSafeInt(row[0]);
+        if (tsEvent === null) continue;
+        // [ts, sellVol, buyVol]
+        if (want.has("taker_sell_volume") && row[1] !== undefined) {
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "taker_sell_volume",
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: normalizeExchangeDecimal(row[1]),
+            }),
+          );
+        }
+        if (want.has("taker_buy_volume") && row[2] !== undefined) {
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "taker_buy_volume",
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: normalizeExchangeDecimal(row[2]),
+            }),
+          );
         }
       }
     }
@@ -862,6 +960,57 @@ export class CcxtOkxFeed implements MarketFeed {
     return Array.from(dedup.values()).sort(
       (a, b) => a.tsEvent - b.tsEvent || a.kind.localeCompare(b.kind),
     );
+  }
+
+  private async fetchPaginatedRubikRows(
+    basePathWithParam: string,
+    period: string,
+    sinceTs: number,
+    untilTs: number,
+    maxPages = 16,
+  ): Promise<readonly (readonly unknown[])[]> {
+    const collected: (readonly unknown[])[] = [];
+    let endCursor = untilTs + 1;
+    const beginParam = Math.max(0, sinceTs - 1);
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const qs = new URLSearchParams({
+        period,
+        limit: "100",
+        begin: String(beginParam),
+        end: String(endCursor),
+      });
+      const sep = basePathWithParam.includes("?") ? "&" : "?";
+      let rows: unknown;
+      try {
+        rows = await this.fetchOkxJson(`${basePathWithParam}${sep}${qs.toString()}`);
+      } catch {
+        break;
+      }
+      if (!Array.isArray(rows) || rows.length === 0) {
+        break;
+      }
+      let oldestTs = Number.MAX_SAFE_INTEGER;
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        collected.push(row);
+        const ts = parseSafeInt(row[0]);
+        if (ts !== null && ts < oldestTs) {
+          oldestTs = ts;
+        }
+      }
+      if (
+        rows.length < 100 ||
+        oldestTs === Number.MAX_SAFE_INTEGER ||
+        oldestTs <= sinceTs ||
+        oldestTs >= endCursor
+      ) {
+        break;
+      }
+      endCursor = oldestTs;
+    }
+
+    return collected;
   }
 
   async *streamBars(

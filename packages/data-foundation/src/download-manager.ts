@@ -19,7 +19,9 @@ import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
 
 const DAY_MS = 86_400_000;
-const DEFAULT_ALL_START_TS = Date.UTC(2019, 9, 1); // 2019-10-01T00:00:00Z
+const DEFAULT_ALL_PERP_START_TS = Date.UTC(2019, 8, 1); // 2019-09-01T00:00:00Z
+const DEFAULT_ALL_SPOT_START_TS = Date.UTC(2017, 7, 1); // 2017-08-01T00:00:00Z
+const DERIVATIVE_CHUNK_MS = 15 * DAY_MS;
 const MAX_CHUNKS_PER_TIMEFRAME = 240;
 
 export interface DownloadBackfillRunner {
@@ -51,6 +53,7 @@ function resolveRangeBounds(
   explicitStartTs: number | undefined,
   explicitEndTs: number | undefined,
   nowTs: number,
+  contractType?: Instrument["contractType"],
 ): { readonly startTs: number; readonly endTs: number } {
   const endTs = explicitEndTs ?? nowTs;
   let startTs: number;
@@ -68,7 +71,9 @@ function resolveRangeBounds(
       startTs = explicitStartTs ?? endTs - 365 * DAY_MS;
       break;
     case "all":
-      startTs = explicitStartTs ?? DEFAULT_ALL_START_TS;
+      startTs =
+        explicitStartTs ??
+        (contractType === "spot" ? DEFAULT_ALL_SPOT_START_TS : DEFAULT_ALL_PERP_START_TS);
       break;
     case "incremental":
       startTs = explicitStartTs ?? Math.max(0, endTs - DAY_MS);
@@ -87,7 +92,7 @@ function buildVenueCoverageNote(venue: string, includeDerivatives: boolean): str
       : "Binance 历史 K 线";
   }
   if (venue === OKX_VENUE) {
-    return "OKX：K 线/标记价/指数价/资金费率支持多年全量；持仓量/主动买卖/多空比覆盖 5m(5d) + 1H(60d) + 1D(4y)";
+    return "OKX：K 线/标记价/指数价/资金费率支持多年全量；持仓量/多空比覆盖 5m(5d) + 1H(60d) + 1D(4y)，主动买卖覆盖 5m(5d)";
   }
   return "Binance：支持多年全量 K 线及 5m 历史衍生品归档";
 }
@@ -146,10 +151,52 @@ export class DownloadManager {
         ON download_jobs (updated_ts DESC);
     `);
 
+    this.ensureColumn("completed_keys_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("skip_bars", "INTEGER NOT NULL DEFAULT 0");
+
     // Recover interrupted RUNNING jobs on restart
     this.db
       .prepare("UPDATE download_jobs SET state = 'PAUSED', current_step = 'Interrupted on shutdown' WHERE state = 'RUNNING'")
       .run();
+  }
+
+  private ensureColumn(columnName: string, definitionSql: string): void {
+    const cols = this.db
+      .prepare("PRAGMA table_info(download_jobs)")
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === columnName)) {
+      this.db.exec(`ALTER TABLE download_jobs ADD COLUMN ${columnName} ${definitionSql}`);
+    }
+  }
+
+  private getJobInternalMeta(jobId: string): {
+    readonly completedKeys: Set<string>;
+    readonly skipBars: boolean;
+  } {
+    const row = this.db
+      .prepare("SELECT completed_keys_json, skip_bars FROM download_jobs WHERE job_id = ?")
+      .get(jobId) as { completed_keys_json?: string; skip_bars?: number } | undefined;
+    let parsedKeys: string[] = [];
+    if (typeof row?.completed_keys_json === "string") {
+      try {
+        const raw = JSON.parse(row.completed_keys_json);
+        if (Array.isArray(raw)) {
+          parsedKeys = raw.filter((v): v is string => typeof v === "string");
+        }
+      } catch {
+        parsedKeys = [];
+      }
+    }
+    return {
+      completedKeys: new Set(parsedKeys),
+      skipBars: row?.skip_bars === 1,
+    };
+  }
+
+  private saveCompletedKeys(jobId: string, keys: ReadonlySet<string>): void {
+    this.db
+      .prepare("UPDATE download_jobs SET completed_keys_json = ? WHERE job_id = ?")
+      .run(JSON.stringify(Array.from(keys)), jobId);
   }
 
   onUpdated(listener: (job: DownloadJob) => void): () => void {
@@ -192,7 +239,7 @@ export class DownloadManager {
     };
   }
 
-  private saveJob(job: DownloadJob): void {
+  private saveJob(job: DownloadJob, skipBars = false): void {
     const validated = DownloadJobSchema.parse(job);
     this.db
       .prepare(
@@ -201,8 +248,8 @@ export class DownloadManager {
           job_id, venue, instrument_id, timeframes_json, include_derivatives,
           range_preset, start_ts, end_ts, state, progress_pct,
           bars_downloaded, derivatives_downloaded, current_step, error_message,
-          coverage_json, created_ts, updated_ts
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          coverage_json, created_ts, updated_ts, skip_bars
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
           state = excluded.state,
           progress_pct = excluded.progress_pct,
@@ -232,6 +279,7 @@ export class DownloadManager {
         JSON.stringify(validated.coverage),
         validated.createdTs,
         validated.updatedTs,
+        skipBars ? 1 : 0,
       );
     this.emit(validated);
   }
@@ -282,6 +330,7 @@ export class DownloadManager {
     startTs: number,
     endTs: number,
     includeDerivatives: boolean,
+    skipBars: boolean,
   ): DownloadJob | null {
     const rows = this.db
       .prepare(
@@ -294,17 +343,41 @@ export class DownloadManager {
       .all(instrumentId) as Record<string, unknown>[];
     for (const row of rows) {
       const existing = this.rowToJob(row);
-      const coversTimeframes = timeframes.every((tf) => existing.timeframes.includes(tf));
+      const existingSkipBars = row.skip_bars === 1;
+      const coversBars = skipBars
+        ? true
+        : !existingSkipBars && timeframes.every((tf) => existing.timeframes.includes(tf));
       const coversRange = existing.startTs <= startTs && existing.endTs >= endTs;
       const coversDerivatives = !includeDerivatives || existing.includeDerivatives;
-      if (coversTimeframes && coversRange && coversDerivatives) {
+      if (coversBars && coversRange && coversDerivatives) {
         return existing;
       }
     }
     return null;
   }
 
-  async enqueue(input: CreateDownloadJobInput): Promise<DownloadJob> {
+  hasCompletedDerivativeRange(instrumentId: string, startTs: number, endTs: number): boolean {
+    const row = this.db
+      .prepare(
+        `
+        SELECT 1 AS found
+        FROM download_jobs
+        WHERE instrument_id = ?
+          AND state = 'COMPLETED'
+          AND include_derivatives = 1
+          AND start_ts <= ?
+          AND end_ts >= ?
+        LIMIT 1
+      `,
+      )
+      .get(instrumentId, startTs, endTs) as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
+  async enqueue(
+    input: CreateDownloadJobInput,
+    options?: { readonly skipBars?: boolean },
+  ): Promise<DownloadJob> {
     const parsed = CreateDownloadJobInputSchema.parse(input);
     const instrument = this.runner.resolveInstrument(parsed.instrumentId);
     const nowTs = this.now();
@@ -314,10 +387,12 @@ export class DownloadManager {
       parsed.startTs,
       parsed.endTs,
       nowTs,
+      instrument.contractType,
     );
     const timeframes: readonly Timeframe[] = parsed.timeframes ?? ["1m", "15m", "1h"];
     const includeDerivatives =
       parsed.includeDerivatives ?? instrument.contractType === "perpetual";
+    const skipBars = options?.skipBars === true;
 
     const existing = this.findCoveringActiveJob(
       instrument.instrumentId,
@@ -325,6 +400,7 @@ export class DownloadManager {
       startTs,
       endTs,
       includeDerivatives,
+      skipBars,
     );
     if (existing) {
       return existing;
@@ -349,7 +425,7 @@ export class DownloadManager {
       updatedTs: nowTs,
     };
 
-    this.saveJob(job);
+    this.saveJob(job, skipBars);
     this.ensureWorker();
     return job;
   }
@@ -428,38 +504,54 @@ export class DownloadManager {
 
     try {
       interface ChunkTask {
+        readonly key: string;
         readonly kind: "bars" | "derivatives";
         readonly timeframe?: Timeframe;
         readonly sinceTs: number;
         readonly untilTs: number;
       }
 
+      const { completedKeys, skipBars } = this.getJobInternalMeta(job.jobId);
       const tasks: ChunkTask[] = [];
-      for (const tf of job.timeframes) {
-        const tfMs = timeframeToMs(tf);
-        const span = Math.max(tfMs, job.endTs - job.startTs);
-        const rawChunk = tfMs * 500;
-        const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
-        const chunkSpan = Math.max(rawChunk, minChunkForCap);
-        for (let t = job.startTs; t <= job.endTs; t += chunkSpan) {
-          tasks.push({
-            kind: "bars",
-            timeframe: tf,
-            sinceTs: t,
-            untilTs: Math.min(job.endTs, t + chunkSpan - tfMs),
-          });
+      if (!skipBars) {
+        for (const tf of job.timeframes) {
+          const tfMs = timeframeToMs(tf);
+          const span = Math.max(tfMs, job.endTs - job.startTs);
+          const rawChunk = tfMs * 500;
+          const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
+          const chunkSpan = Math.max(rawChunk, minChunkForCap);
+          for (let t = job.startTs; t <= job.endTs; t += chunkSpan) {
+            const untilTs = Math.min(job.endTs, t + chunkSpan - tfMs);
+            tasks.push({
+              key: `bars:${tf}:${t}:${untilTs}`,
+              kind: "bars",
+              timeframe: tf,
+              sinceTs: t,
+              untilTs,
+            });
+          }
         }
       }
       if (job.includeDerivatives && instrument.contractType === "perpetual") {
-        tasks.push({
-          kind: "derivatives",
-          sinceTs: job.startTs,
-          untilTs: job.endTs,
-        });
+        const derivTotalSpan = Math.max(1, job.endTs - job.startTs + 1);
+        const minDerivChunkForCap = Math.ceil(derivTotalSpan / MAX_CHUNKS_PER_TIMEFRAME);
+        const derivChunkSpan = Math.max(DERIVATIVE_CHUNK_MS, minDerivChunkForCap);
+        for (let t = job.startTs; t <= job.endTs; t += derivChunkSpan) {
+          const chunkUntil = Math.min(job.endTs, t + derivChunkSpan - 1);
+          tasks.push({
+            key: `deriv:${t}:${chunkUntil}`,
+            kind: "derivatives",
+            sinceTs: t,
+            untilTs: chunkUntil,
+          });
+        }
       }
 
       const totalSteps = Math.max(1, tasks.length);
-      let completedSteps = 0;
+      let completedSteps = tasks.reduce(
+        (acc, task) => acc + (completedKeys.has(task.key) ? 1 : 0),
+        0,
+      );
 
       job = {
         ...job,
@@ -472,6 +564,9 @@ export class DownloadManager {
       for (const task of tasks) {
         if (isHalted()) {
           return;
+        }
+        if (completedKeys.has(task.key)) {
+          continue;
         }
         if (task.kind === "bars" && task.timeframe) {
           const added = await this.runner.backfillChunk({
@@ -494,12 +589,14 @@ export class DownloadManager {
           job = {
             ...job,
             derivativesDownloaded: job.derivativesDownloaded + added,
-            currentStep: "Derivatives (#1-#7)",
+            currentStep: `Derivatives (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
           };
         }
 
         completedSteps += 1;
         await this.runner.flushColdStore();
+        completedKeys.add(task.key);
+        this.saveCompletedKeys(job.jobId, completedKeys);
 
         if (isHalted()) {
           return;
