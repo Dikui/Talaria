@@ -5,12 +5,17 @@ import {
   type BarRecord,
   type DataFoundationPort,
   type DecimalStr,
+  type DerivativeRecord,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
 import { PluginRegistry } from "@talaria/core";
 import {
   TalariaDataFoundation,
+  getVenueCapability,
   type HistoricalQueryOptions,
   type MarketFeed,
 } from "@talaria/data-foundation";
@@ -23,6 +28,7 @@ import {
   findPitViolations,
   resolveSelectedPlugins,
 } from "./audit.js";
+import { evaluateScanCoverage, resolvePluginDataRequirements } from "./coverage-guard.js";
 import { toFinDecimal } from "./decimal-stats.js";
 import {
   evaluateSignalEmissionReaction,
@@ -76,10 +82,12 @@ export function assertPitViewIntegrity(view: PointInTimeView, cutoffTs: number):
 export class ResearchScanner {
   private readonly dataFoundation: DataFoundationPort;
   private readonly ownsDataFoundation: boolean;
+  private readonly now: () => number;
   readonly registry: PluginRegistry;
   private initialized = false;
 
   constructor(options: ResearchScannerOptions) {
+    this.now = options.now ?? (() => Date.now());
     if (options.dataFoundation) {
       this.dataFoundation = options.dataFoundation;
       this.ownsDataFoundation = false;
@@ -91,6 +99,7 @@ export class ResearchScanner {
       this.dataFoundation = new TalariaDataFoundation({
         dataDir: resolvedDir,
         feed: READONLY_NOOP_FEED,
+        now: options.now,
       });
       this.ownsDataFoundation = true;
     } else {
@@ -123,10 +132,19 @@ export class ResearchScanner {
     }
   }
 
-  private async loadClosedBars(
+  private async loadDiscoveryData(
     instrumentId: string,
     timeframe: Timeframe,
-  ): Promise<readonly BarRecord[]> {
+    includeDerivatives: boolean,
+    includeLiquidations: boolean,
+    includeOrderBookSummaries: boolean,
+  ): Promise<{
+    readonly instrument: Instrument;
+    readonly bars: readonly BarRecord[];
+    readonly derivatives: readonly DerivativeRecord[];
+    readonly liquidations: readonly LiquidationRecord[];
+    readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  }> {
     const instrument = this.dataFoundation.instruments.get(instrumentId);
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
@@ -136,12 +154,20 @@ export class ResearchScanner {
       timeframe,
       cutoffTs: Number.MAX_SAFE_INTEGER,
       limitBars: DISCOVERY_LIMIT_BARS,
-      includeDerivatives: false,
+      includeDerivatives,
+      includeLiquidations,
+      includeOrderBookSummaries,
     });
-    return discoveryView.bars
-      .filter((bar) => bar.isClosed)
-      .slice()
-      .sort((a, b) => a.tsEvent - b.tsEvent);
+    return {
+      instrument,
+      bars: discoveryView.bars
+        .filter((bar) => bar.isClosed)
+        .slice()
+        .sort((a, b) => a.tsEvent - b.tsEvent),
+      derivatives: discoveryView.derivatives,
+      liquidations: discoveryView.liquidations ?? [],
+      orderBookSummaries: discoveryView.orderBookSummaries ?? [],
+    };
   }
 
   async scan(request: HistoricalScanRequest): Promise<HistoricalScanReport> {
@@ -176,15 +202,74 @@ export class ResearchScanner {
       request.pluginIds,
       request.pluginParams,
     );
+    const requirements = resolvePluginDataRequirements(selectedPlugins);
 
-    const allBars = await this.loadClosedBars(request.instrumentId, request.timeframe);
+    const discovery = await this.loadDiscoveryData(
+      request.instrumentId,
+      request.timeframe,
+      requirements.needsDerivatives,
+      requirements.needsLiquidations,
+      requirements.needsOrderBookSummaries,
+    );
+    const allBars = discovery.bars;
     const scanIndices: number[] = [];
+    const scanBars: BarRecord[] = [];
     for (let i = 0; i < allBars.length; i += 1) {
-      const ts = allBars[i]!.tsEvent;
+      const bar = allBars[i]!;
+      const ts = bar.tsEvent;
       if (ts >= request.startTs && ts <= request.endTs) {
         scanIndices.push(i);
+        scanBars.push(bar);
       }
     }
+
+    const venueCapability = this.dataFoundation.getVenueCapability
+      ? this.dataFoundation.getVenueCapability(discovery.instrument.venue)
+      : getVenueCapability(discovery.instrument.venue);
+    const localDatasets = this.dataFoundation.listLocalDatasets
+      ? await this.dataFoundation.listLocalDatasets()
+      : undefined;
+    const localDataset = localDatasets?.find(
+      (d) =>
+        d.instrumentId === discovery.instrument.instrumentId &&
+        d.venue === discovery.instrument.venue,
+    );
+    const isArchived = this.dataFoundation.isArchivedInstrument
+      ? this.dataFoundation.isArchivedInstrument(discovery.instrument.instrumentId)
+      : undefined;
+    const microstructureCoverage = this.dataFoundation.getMicrostructureCoverage
+      ? this.dataFoundation.getMicrostructureCoverage(discovery.instrument.instrumentId)
+      : undefined;
+
+    const latestKnownBarTs =
+      localDataset?.timeframes.find((tf) => tf.timeframe === request.timeframe)?.latestBarTs ??
+      (allBars.length > 0 ? allBars[allBars.length - 1]!.tsEvent : 0);
+    const referenceNowTs =
+      request.referenceTs ??
+      Math.max(
+        this.now(),
+        request.endTs,
+        latestKnownBarTs,
+        localDataset?.latestDerivativeTs ?? 0,
+      );
+
+    const warnings = evaluateScanCoverage({
+      instrument: discovery.instrument,
+      timeframe: request.timeframe,
+      startTs: request.startTs,
+      endTs: request.endTs,
+      allBars,
+      scanBars,
+      discoveryDerivatives: discovery.derivatives,
+      discoveryLiquidations: discovery.liquidations,
+      discoveryOrderBookSummaries: discovery.orderBookSummaries,
+      requirements,
+      venueCapability,
+      localDataset,
+      isArchived,
+      microstructureCoverage,
+      referenceNowTs,
+    });
 
     const seenOverlayKeysByPlugin = new Map<string, Set<string>>();
     const seenSignalKeysByPlugin = new Map<string, Set<string>>();
@@ -334,6 +419,7 @@ export class ResearchScanner {
       summary: summarizeHits(allHits),
       byPlugin,
       hits: allHits,
+      warnings,
     };
   }
 

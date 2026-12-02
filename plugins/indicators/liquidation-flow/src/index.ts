@@ -56,6 +56,10 @@ export const LIQUIDATION_FLOW_MANIFEST: PluginManifest = {
     shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
     netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
   },
+  dataRequirements: {
+    requiresPerpetual: true,
+    microstructureKinds: ["liquidations"],
+  },
 };
 
 export const liquidationFlowPlugin: TalariaPlugin<

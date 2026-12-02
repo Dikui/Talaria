@@ -62,6 +62,13 @@ export interface PluginSeriesSpec {
   readonly style?: "line" | "histogram";
 }
 
+export interface PluginDataRequirements {
+  readonly derivativeKinds?: readonly DerivativeKind[];
+  readonly microstructureKinds?: readonly ("liquidations" | "orderbook_summary")[];
+  readonly prefersBarTakerBuyVolume?: boolean;
+  readonly requiresPerpetual?: boolean;
+}
+
 export interface PluginManifest {
   readonly id: string;
   readonly version: string;
@@ -70,6 +77,7 @@ export interface PluginManifest {
   readonly description?: string;
   readonly paramsSchema: Readonly<Record<string, ParamFieldSpec>>;
   readonly seriesSchema?: Readonly<Record<string, PluginSeriesSpec>>;
+  readonly dataRequirements?: PluginDataRequirements;
 }
 
 export interface BarLiquidationSummary {

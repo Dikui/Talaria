@@ -128,7 +128,13 @@ function formatScanSummary(report: HistoricalScanReport): string {
     `Bars scanned: ${report.barsScanned}, Horizon: ${report.horizonBars}, Total events: ${report.summary.totalEvents}`,
     `Touches: ${report.summary.touches} (rate=${report.summary.touchRate}), Bounces: ${report.summary.bounces} (rate=${report.summary.bounceRate}), Breaks: ${report.summary.breaks} (rate=${report.summary.breakRate})`,
     `MFE%: mean=${report.summary.meanMfePct}, median=${report.summary.medianMfePct} | MAE%: mean=${report.summary.meanMaePct}, median=${report.summary.medianMaePct}`,
+    `Coverage warnings: ${report.warnings.length}`,
   ];
+  for (const warning of report.warnings) {
+    lines.push(
+      `  ! [${warning.code}] (${warning.dataKind}, plugins=${warning.pluginIds.join(",")}): ${warning.message}`,
+    );
+  }
   for (const [pluginId, breakdown] of Object.entries(report.byPlugin)) {
     lines.push(
       `  - ${pluginId} (${breakdown.pluginKind}): events=${breakdown.summary.totalEvents}, touches=${breakdown.summary.touches}, bounces=${breakdown.summary.bounces}, breaks=${breakdown.summary.breaks}, meanMfePct=${breakdown.summary.meanMfePct}`,

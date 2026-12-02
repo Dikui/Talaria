@@ -69,6 +69,10 @@ export const LIQUIDATION_CLUSTERS_MANIFEST: PluginManifest = {
       max: assertDecimalStr("0.05"),
     },
   },
+  dataRequirements: {
+    requiresPerpetual: true,
+    derivativeKinds: ["open_interest"],
+  },
 };
 
 interface ProjectedLevel {

@@ -2,6 +2,7 @@ import type {
   ChartOverlayKind,
   DataFoundationPort,
   DecimalStr,
+  ResearchCoverageWarning,
   Timeframe,
 } from "@talaria/types";
 import type { PluginRegistry } from "@talaria/core";
@@ -12,6 +13,7 @@ export interface ResearchScannerOptions {
   readonly dataFoundation?: DataFoundationPort;
   readonly pluginsDir?: string;
   readonly registry?: PluginRegistry;
+  readonly now?: () => number;
 }
 
 export interface HistoricalScanRequest {
@@ -24,6 +26,7 @@ export interface HistoricalScanRequest {
   readonly horizonBars?: number;
   readonly warmupBars?: number;
   readonly touchTolerancePct?: DecimalStr;
+  readonly referenceTs?: number;
 }
 
 export interface ScanHitRecord {
@@ -82,6 +85,7 @@ export interface HistoricalScanReport {
   readonly summary: ReactionMetricsSummary;
   readonly byPlugin: Readonly<Record<string, PluginScanBreakdown>>;
   readonly hits: readonly ScanHitRecord[];
+  readonly warnings: readonly ResearchCoverageWarning[];
 }
 
 export interface LookAheadAuditRequest {

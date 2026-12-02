@@ -461,3 +461,47 @@ export const DeleteArchivedDatasetResultSchema = z.object({
   removed: z.boolean(),
 });
 export type DeleteArchivedDatasetResult = z.infer<typeof DeleteArchivedDatasetResultSchema>;
+
+export const RESEARCH_COVERAGE_WARNING_SEVERITIES = ["warning", "error"] as const;
+export const ResearchCoverageWarningSeveritySchema = z.enum(RESEARCH_COVERAGE_WARNING_SEVERITIES);
+export type ResearchCoverageWarningSeverity = z.infer<typeof ResearchCoverageWarningSeveritySchema>;
+
+export const ResearchCoverageDataKindSchema = z.enum([
+  "bars",
+  ...DERIVATIVE_KINDS,
+  "liquidations",
+  "orderbook_summary",
+]);
+export type ResearchCoverageDataKind = z.infer<typeof ResearchCoverageDataKindSchema>;
+
+export const RESEARCH_COVERAGE_WARNING_CODES = [
+  "UNARCHIVED_INSTRUMENT",
+  "NO_LOCAL_BARS",
+  "PARTIAL_BAR_COVERAGE",
+  "VENUE_BAR_HISTORY_BOUND",
+  "MISSING_LOCAL_DERIVATIVE",
+  "PARTIAL_DERIVATIVE_COVERAGE",
+  "VENUE_DERIVATIVE_HISTORY_BOUND",
+  "VENUE_DERIVATIVE_LOOKBACK_BOUND",
+  "VENUE_DERIVATIVE_UNAVAILABLE",
+  "REALTIME_ONLY_MICROSTRUCTURE",
+] as const;
+export const ResearchCoverageWarningCodeSchema = z.enum(RESEARCH_COVERAGE_WARNING_CODES);
+export type ResearchCoverageWarningCode = z.infer<typeof ResearchCoverageWarningCodeSchema>;
+
+export const ResearchCoverageWarningSchema = z.object({
+  code: ResearchCoverageWarningCodeSchema,
+  severity: ResearchCoverageWarningSeveritySchema,
+  instrumentId: z.string().min(1),
+  venue: z.string().min(1),
+  dataKind: ResearchCoverageDataKindSchema,
+  pluginIds: z.array(z.string().min(1)).min(1),
+  requestedStartTs: z.number().int().nonnegative(),
+  requestedEndTs: z.number().int().nonnegative(),
+  localEarliestTs: z.number().int().nonnegative().optional(),
+  localLatestTs: z.number().int().nonnegative().optional(),
+  venueEarliestTs: z.number().int().nonnegative().optional(),
+  venueMaxLookbackDays: z.number().int().positive().optional(),
+  message: z.string().min(1),
+});
+export type ResearchCoverageWarning = z.infer<typeof ResearchCoverageWarningSchema>;

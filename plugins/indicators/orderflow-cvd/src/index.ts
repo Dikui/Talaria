@@ -56,6 +56,10 @@ export const ORDERFLOW_CVD_MANIFEST: PluginManifest = {
       style: "line",
     },
   },
+  dataRequirements: {
+    prefersBarTakerBuyVolume: true,
+    derivativeKinds: ["taker_buy_volume", "taker_sell_volume"],
+  },
 };
 
 export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginComputedResult> = {

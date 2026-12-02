@@ -266,6 +266,10 @@ export const ORDERBOOK_LIQUIDITY_MANIFEST: PluginManifest = {
     askDepth20: { label: "Ask Depth ±2% ($)", pane: "subpane", style: "line" },
     spreadBps: { label: "Spread (bps)", pane: "subpane", style: "line" },
   },
+  dataRequirements: {
+    requiresPerpetual: true,
+    microstructureKinds: ["orderbook_summary"],
+  },
 };
 
 export const orderbookLiquidityPlugin: TalariaPlugin<

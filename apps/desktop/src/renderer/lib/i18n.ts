@@ -331,7 +331,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   downloadTimeframesLabel: "K 线级别",
   downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
   okxOiLsCoverageHint:
-    "注：OKX 1m K 线、标记价、指数价与资金费率支持多年全量归档；持仓量与大户多空比受交易所公开接口限制，最长回溯约 90 天〜2 年。",
+    "注：OKX 1m K 线、标记/指数/溢价指数与资金费率支持多年全量归档；持仓量与多空比受 1,440 点上限约束，覆盖 5m（5 天）+ 1H（60 天）+ 1D（4 年），主动买卖覆盖 5m（5 天）。",
   venueCapabilityHeading: "平台数据能力",
   venueCapabilityBarsLabel: "K 线支持",
   venueCapabilityDerivativesLabel: "可下载衍生品边界",
@@ -694,7 +694,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   downloadTimeframesLabel: "Timeframes",
   downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
   okxOiLsCoverageHint:
-    "Note: OKX 1m klines, mark/index price & funding history support multi-year bulk archives; OI & top L/S ratios are bounded by public API retention (~90D–2Y).",
+    "Note: OKX 1m klines, mark/index/premium & funding history support multi-year bulk archives; OI & L/S ratios are capped at 1,440 points — 5m (5d) + 1H (60d) + 1D (4y), and taker buy/sell covers 5m (5d).",
   venueCapabilityHeading: "Venue Data Capability",
   venueCapabilityBarsLabel: "Klines",
   venueCapabilityDerivativesLabel: "Downloadable Derivatives",

@@ -28,6 +28,7 @@ import {
   OutputSourceSchema,
   PitQueryOptionsSchema,
   ProposalDraftSchema,
+  ResearchCoverageWarningSchema,
   SyncLocalDatasetsInputSchema,
   TimeframeCoverageSummarySchema,
   VenueDataCapabilitySchema,
@@ -663,5 +664,24 @@ describe("@talaria/types domain contracts and schemas", () => {
     expect(checkStoragePorts(null).isArchivedInstrument).toBeUndefined();
     expect(checkStoragePorts(null).clearViewingCache).toBeUndefined();
     expect(checkStoragePorts(null).deleteArchivedDataset).toBeUndefined();
+  });
+
+  it("validates ResearchCoverageWarning schema with zero floats", () => {
+    const warning = ResearchCoverageWarningSchema.parse({
+      code: "VENUE_DERIVATIVE_HISTORY_BOUND",
+      severity: "warning",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      dataKind: "open_interest",
+      pluginIds: ["structure.liquidation-clusters", "indicator.perp-derivatives"],
+      requestedStartTs: 1_598_000_000_000,
+      requestedEndTs: 1_600_000_000_000,
+      localEarliestTs: 1_598_918_400_000,
+      localLatestTs: 1_600_000_000_000,
+      venueEarliestTs: 1_598_918_400_000,
+      message: "Binance open_interest starts at 2020-09-01.",
+    });
+    expect(warning.code).toBe("VENUE_DERIVATIVE_HISTORY_BOUND");
+    expect(warning.pluginIds).toHaveLength(2);
   });
 });

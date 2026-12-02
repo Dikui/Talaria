@@ -19,7 +19,19 @@ export {
   type EvaluateSignalReactionInput,
   type EvaluateStructureReactionInput,
 } from "./evaluator.js";
+export {
+  evaluateScanCoverage,
+  resolvePluginDataRequirements,
+  type AggregatedPluginRequirements,
+  type EvaluateScanCoverageParams,
+} from "./coverage-guard.js";
 export { ResearchScanner, createResearchScanner } from "./scanner.js";
+export type {
+  ResearchCoverageDataKind,
+  ResearchCoverageWarning,
+  ResearchCoverageWarningCode,
+  ResearchCoverageWarningSeverity,
+} from "@talaria/types";
 export type {
   FutureAppendInvarianceRequest,
   HistoricalScanReport,

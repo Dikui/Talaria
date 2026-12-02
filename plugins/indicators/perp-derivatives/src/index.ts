@@ -79,6 +79,18 @@ export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
       style: "line",
     },
   },
+  dataRequirements: {
+    requiresPerpetual: true,
+    derivativeKinds: [
+      "mark_price",
+      "index_price",
+      "premium_index",
+      "open_interest",
+      "open_interest_value",
+      "funding_rate",
+      "top_long_short_position_ratio",
+    ],
+  },
 };
 
 export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginComputedResult> = {

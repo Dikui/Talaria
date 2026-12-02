@@ -134,7 +134,7 @@ export async function startTalariaDaemon(
 
   const defaultResearchScanner = options.researchScanner
     ? undefined
-    : createResearchScanner({ dataFoundation, registry });
+    : createResearchScanner({ dataFoundation, registry, now });
 
   const gateway = new PermissionGateway({
     dataFoundation,
