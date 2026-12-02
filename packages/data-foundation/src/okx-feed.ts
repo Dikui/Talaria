@@ -825,13 +825,13 @@ export class CcxtOkxFeed implements MarketFeed {
     // #5 Taker buy/sell (5m only to avoid 24x/288x interval-sum mixing),
     // #6 Open Interest (coin + USD), #7 Long/Short ratios (paginated 1D/1H/5m stitching)
     const statPeriods: string[] = [];
-    if (sinceTs < fetchTs - SIXTY_DAYS_MS && untilTs >= fetchTs - 1500 * 86_400_000) {
+    if (sinceTs < fetchTs - SIXTY_DAYS_MS && untilTs >= fetchTs - 1_460 * 86_400_000) {
       statPeriods.push("1D");
     }
-    if (sinceTs < fetchTs - FIVE_DAYS_MS && untilTs >= fetchTs - 62 * 86_400_000) {
+    if (sinceTs < fetchTs - FIVE_DAYS_MS && untilTs >= fetchTs - SIXTY_DAYS_MS) {
       statPeriods.push("1H");
     }
-    if (untilTs >= fetchTs - 6 * 86_400_000) {
+    if (untilTs >= fetchTs - FIVE_DAYS_MS) {
       statPeriods.push("5m");
     }
 
@@ -921,7 +921,7 @@ export class CcxtOkxFeed implements MarketFeed {
       }
     }
 
-    if (needTaker && untilTs >= fetchTs - 6 * 86_400_000) {
+    if (needTaker && untilTs >= fetchTs - FIVE_DAYS_MS) {
       const takerRows = await this.fetchPaginatedRubikRows(
         `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
         "5m",

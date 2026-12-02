@@ -76,7 +76,8 @@ export function ChartPane() {
   } = useWorkbench();
 
   const venueDesc = venues.find((v) => v.venue === activeVenue);
-  const shortVenueLabel = venueDesc?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
+  const shortVenueLabel =
+    venueDesc?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
   const pairLabel = activeInstrument

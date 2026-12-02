@@ -59,9 +59,11 @@ describe("TalariaDaemon", () => {
     expect(existsSync(descriptorPath)).toBe(true);
     expect(statSync(descriptorPath).mode & 0o777).toBe(0o600);
 
-    // Query bars loaded from demo fixtures
+    expect(daemon.core.getManagedStreamKeys()).toContain("BINANCE:BTC-USDT-PERP:1m");
+
+    // Query bars loaded from demo fixtures (default Binance primary market)
     const barsRes = await fetch(
-      `${daemon.descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
+      `${daemon.descriptor.baseUrl}/api/bars?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(barsRes.status).toBe(200);
@@ -70,7 +72,7 @@ describe("TalariaDaemon", () => {
 
     // Chart state computes plugin series + overlays
     const stateRes = await fetch(
-      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
+      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(stateRes.status).toBe(200);
@@ -208,8 +210,9 @@ describe("TalariaDaemon", () => {
     });
     expect(venuesRes.status).toBe(200);
     const venues = (await venuesRes.json()) as Array<{ venue: string; status: string }>;
-    expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
+    expect(venues[0]?.venue).toBe("binance");
     expect(venues.some((v) => v.venue === "binance" && v.status === "ACTIVE")).toBe(true);
+    expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
     expect(venues.some((v) => v.venue === "bybit" && v.status === "RESERVED")).toBe(true);
 
     const okxPerpRes = await fetch(
@@ -249,18 +252,20 @@ describe("TalariaDaemon", () => {
     });
     expect(agentFocusRes.status).toBe(403);
 
-    // HUMAN queries preloaded OKX latest derivatives
-    const latestDerivRes = await fetch(
-      `${daemon.descriptor.baseUrl}/api/derivatives/latest?instrumentId=OKX:BTC-USDT-PERP`,
-      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
-    );
-    expect(latestDerivRes.status).toBe(200);
-    const latestDeriv = (await latestDerivRes.json()) as {
-      instrumentId: string;
-      latest: Record<string, { value: string }>;
-    };
-    expect(latestDeriv.latest.mark_price?.value).toBeTruthy();
-    expect(latestDeriv.latest.funding_rate?.value).toBeTruthy();
+    // HUMAN queries preloaded Binance & OKX latest derivatives
+    for (const targetId of ["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP"] as const) {
+      const latestDerivRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/derivatives/latest?instrumentId=${encodeURIComponent(targetId)}`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(latestDerivRes.status).toBe(200);
+      const latestDeriv = (await latestDerivRes.json()) as {
+        instrumentId: string;
+        latest: Record<string, { value: string }>;
+      };
+      expect(latestDeriv.latest.mark_price?.value).toBeTruthy();
+      expect(latestDeriv.latest.funding_rate?.value).toBeTruthy();
+    }
 
     // HUMAN selects OKX:SOL-USDT-PERP and BINANCE:SOL-USDT-SPOT cleanly without mixing venues
     for (const entry of [
@@ -300,7 +305,7 @@ describe("TalariaDaemon", () => {
     expect(datasetsPayload.datasets.some((d) => d.instrumentId === "BINANCE:SOL-USDT-SPOT")).toBe(
       false,
     );
-  });
+  }, 15_000);
 
   it("parses CLI flags cleanly and rejects invalid combinations", () => {
     expect(
@@ -338,8 +343,9 @@ describe("TalariaDaemon", () => {
     cleanups.push(() => daemon.stop());
 
     for (const targetId of [
-      "OKX:BTC-USDT-PERP",
       "BINANCE:BTC-USDT-PERP",
+      "OKX:BTC-USDT-PERP",
+      "BINANCE:ETH-USDT-PERP",
       "OKX:ETH-USDT-PERP",
     ] as const) {
       const microRes = await fetch(
@@ -359,7 +365,7 @@ describe("TalariaDaemon", () => {
     }
 
     const stateRes = await fetch(
-      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=OKX:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
+      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(stateRes.status).toBe(200);

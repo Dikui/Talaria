@@ -119,9 +119,10 @@ describe("InstrumentCatalog (Seam 1)", () => {
     const df = new TalariaDataFoundation({ dataDir });
     try {
       const venues = df.listVenues();
-      expect(venues[0]?.venue).toBe("okx");
-      expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
+      expect(venues[0]?.venue).toBe("binance");
+      expect(DEFAULT_INSTRUMENTS[0]?.instrumentId).toBe("BINANCE:BTC-USDT-PERP");
       expect(venues.some((v) => v.venue === "binance" && v.status === "ACTIVE")).toBe(true);
+      expect(venues.some((v) => v.venue === "okx" && v.status === "ACTIVE")).toBe(true);
       expect(venues.some((v) => v.venue === "bybit" && v.status === "RESERVED")).toBe(true);
       expect(venues.some((v) => v.venue === "binance_usdm" || v.venue === "binance_spot")).toBe(false);
 

@@ -97,6 +97,11 @@ export {
   BINANCE_DATA_CAPABILITY,
   OKX_DATA_CAPABILITY,
   getVenueCapability,
+  getVenueDownloadableDerivativeRange,
+  getVenueDownloadableDerivativeWindow,
+  getVenueEarliestBarHistoryTs,
   listVenueCapabilities,
+  type ClippedDerivativeDownloadWindow,
+  type VenueDerivativeRangeBound,
 } from "./venue-capabilities.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

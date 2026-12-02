@@ -59,7 +59,7 @@ export interface TalariaDaemon {
 }
 
 const DEFAULT_STREAM_TARGETS: readonly StreamTarget[] = [
-  { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" },
+  { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
 ];
 
 export function resolveDefaultDataDir(): string {
@@ -193,16 +193,21 @@ export async function startTalariaDaemon(
       }
 
       await dataFoundation.backfill({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        includeDerivatives: true,
+      });
+      await dataFoundation.backfill({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "15m",
+      });
+      await dataFoundation.backfill({
         instrumentId: "OKX:BTC-USDT-PERP",
         timeframe: "1m",
         includeDerivatives: true,
       });
       await dataFoundation.backfill({
-        instrumentId: "OKX:BTC-USDT-PERP",
-        timeframe: "15m",
-      });
-      await dataFoundation.backfill({
-        instrumentId: "BINANCE:BTC-USDT-PERP",
+        instrumentId: "BINANCE:ETH-USDT-PERP",
         timeframe: "1m",
         includeDerivatives: true,
       });
@@ -226,7 +231,7 @@ export async function startTalariaDaemon(
       });
 
       demoCutoffTs = demoBundle ? demoBundle.cutoffTs : now();
-      await core.computeChartState("OKX:BTC-USDT-PERP", "1m", demoCutoffTs, {
+      await core.computeChartState("BINANCE:BTC-USDT-PERP", "1m", demoCutoffTs, {
         persistOverlays: true,
       });
       await core.computeChartState("BTC-USDT-PERP", "1m", demoCutoffTs, {
@@ -240,28 +245,33 @@ export async function startTalariaDaemon(
         let step = 0;
         let lastAnchor = demoBundle.lastBtcClose;
         demoTimer = setInterval(() => {
-          const okxTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "OKX:BTC-USDT-PERP");
+          const binanceTick = buildDemoTick(
+            step,
+            demoBundle.lastBtcBarTs,
+            lastAnchor,
+            "BINANCE:BTC-USDT-PERP",
+          );
           const legacyTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "BTC-USDT-PERP");
           const obSummary = buildDemoOrderBookSummary(
             step,
             demoBundle.lastBtcBarTs,
-            okxTick.bar.close,
-            "OKX:BTC-USDT-PERP",
+            binanceTick.bar.close,
+            "BINANCE:BTC-USDT-PERP",
           );
           const maybeLiq =
             step % 3 === 0
               ? buildDemoLiquidation(
                   step,
                   demoBundle.lastBtcBarTs,
-                  okxTick.bar.close,
-                  "OKX:BTC-USDT-PERP",
+                  binanceTick.bar.close,
+                  "BINANCE:BTC-USDT-PERP",
                 )
               : null;
           step += 1;
-          if (okxTick.isBarClosed) {
-            lastAnchor = okxTick.bar.close;
+          if (binanceTick.isBarClosed) {
+            lastAnchor = binanceTick.bar.close;
           }
-          fixtureFeed?.pushTick(okxTick);
+          fixtureFeed?.pushTick(binanceTick);
           fixtureFeed?.pushTick(legacyTick);
           fixtureFeed?.pushOrderBookSummary(obSummary);
           if (maybeLiq) {

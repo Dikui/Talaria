@@ -64,7 +64,11 @@ import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
 import { MultiVenueMarketFeed } from "./multi-venue-feed.js";
 import { SnapshotStore } from "./snapshot-store.js";
-import { getVenueCapability, listVenueCapabilities } from "./venue-capabilities.js";
+import {
+  getVenueCapability,
+  getVenueDownloadableDerivativeWindow,
+  listVenueCapabilities,
+} from "./venue-capabilities.js";
 import { ViewingCacheStore } from "./viewing-cache-store.js";
 
 export interface TalariaDataFoundationOptions {
@@ -224,13 +228,14 @@ export class TalariaDataFoundation implements DataFoundation {
           }
           return count;
         },
-        backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs }) => {
+        backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds }) => {
           if (instrument.contractType === "spot") {
             return 0;
           }
+          const targetKinds = kinds && kinds.length > 0 ? kinds : DERIVATIVE_KINDS;
           const derivs = await this.feed.fetchHistoricalDerivatives(
             instrument,
-            DERIVATIVE_KINDS,
+            targetKinds,
             { sinceTs, untilTs },
           );
           for (const d of derivs) {
@@ -358,8 +363,8 @@ export class TalariaDataFoundation implements DataFoundation {
       return existing;
     }
     const candidate =
-      OKX_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
-      BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId);
+      BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
+      OKX_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId);
     if (candidate) {
       return this.instruments.add(candidate);
     }
@@ -453,8 +458,8 @@ export class TalariaDataFoundation implements DataFoundation {
       return existing;
     }
     return (
-      OKX_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
       BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
+      OKX_EXCHANGE_MARKETS.find((m) => m.instrumentId === instrumentId) ??
       null
     );
   }
@@ -816,8 +821,21 @@ export class TalariaDataFoundation implements DataFoundation {
           }
         }
 
-        for (const gap of derivGaps) {
-          if (gap.endTs < gap.startTs) continue;
+        for (const rawGap of derivGaps) {
+          if (rawGap.endTs < rawGap.startTs) continue;
+          const clippedWindow = getVenueDownloadableDerivativeWindow(
+            instrument.venue,
+            rawGap.startTs,
+            rawGap.endTs,
+            endTs,
+          );
+          if (!clippedWindow || clippedWindow.eligibleKinds.length === 0) {
+            continue;
+          }
+          const gap = {
+            startTs: clippedWindow.earliestTs,
+            endTs: clippedWindow.latestTs,
+          };
           if (
             this.downloadManager.hasCompletedDerivativeRange(
               ds.instrumentId,
@@ -941,16 +959,16 @@ export class TalariaDataFoundation implements DataFoundation {
 
     let liquidationNote: string;
     let orderBookNote: string;
-    if (instrument.venue === OKX_VENUE) {
-      liquidationNote =
-        "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.";
-      orderBookNote =
-        "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
-    } else if (instrument.venue === BINANCE_VENUE) {
+    if (instrument.venue === BINANCE_VENUE) {
       liquidationNote =
         "Binance WS forceOrder (exchange-throttled 1 msg/sec/symbol, no official historical backfill); archived from local collection start.";
       orderBookNote =
         "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
+    } else if (instrument.venue === OKX_VENUE) {
+      liquidationNote =
+        "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.";
+      orderBookNote =
+        "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
     } else {
       liquidationNote = `${instrument.venue} liquidations; archived from local collection start.`;
       orderBookNote = `${instrument.venue} L2 orderbook summary; persisted at 1m UTC buckets from local collection start.`;
@@ -998,7 +1016,8 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     let discovered = this.discoveredByVenue.get(venue);
-    const defaultFallback = venue === OKX_VENUE ? OKX_EXCHANGE_MARKETS : BINANCE_EXCHANGE_MARKETS;
+    const defaultFallback =
+      venue === BINANCE_VENUE ? BINANCE_EXCHANGE_MARKETS : OKX_EXCHANGE_MARKETS;
     if (!discovered || options.refreshFromExchange) {
       if ((this.autoBackfillOnEmpty || options.refreshFromExchange) && this.feed.discoverInstruments) {
         try {

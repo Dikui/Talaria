@@ -16,10 +16,12 @@ import {
 } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  CcxtOkxFeed,
   FixtureMarketFeed,
   TalariaDataFoundation,
   timeframeToMs,
   type MarketFeed,
+  type OkxFetchLike,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -636,6 +638,196 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     const spotDs = afterSpot.find((d) => d.instrumentId === okxSpot);
     expect(spotDs?.hasDerivatives).toBe(false);
     expect(spotDs?.derivativeCoverages).toEqual([]);
+
+    await foundation.close();
+  });
+
+  // Scale: medium | Kind: regression | Provenance: capability-constrained-downloads-and-sync
+  it("enforces VenueDataCapability in DownloadManager & syncLocalDatasets (clips Binance pre-2020-09 OI/LS, OKX bounded 5m lookback, and never schedules microstructure)", async () => {
+    const dataDir = makeTempDir();
+    const dayMs = 86_400_000;
+    const nowTs = Date.UTC(2025, 0, 15, 0, 0, 0);
+    const binanceStart = Date.UTC(2020, 7, 1); // 2020-08-01 (multi-chunk before 2020-09-01 OI/LS boundary)
+    const binanceEnd = Date.UTC(2020, 8, 10); // 2020-09-10 (straddles 2020-09-01)
+
+    const derivCalls: Array<{
+      readonly instrumentId: string;
+      readonly kinds: readonly string[];
+      readonly sinceTs: number | undefined;
+      readonly untilTs: number | undefined;
+    }> = [];
+    let liqBackfillCalls = 0;
+    let obBackfillCalls = 0;
+
+    const spyFeed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        if (opts?.sinceTs === undefined) return [];
+        return [makeBar(inst.instrumentId, tf, opts.sinceTs, nowTs, "12000")];
+      },
+      async fetchHistoricalDerivatives(inst, kinds, opts) {
+        derivCalls.push({
+          instrumentId: inst.instrumentId,
+          kinds: [...kinds],
+          sinceTs: opts?.sinceTs,
+          untilTs: opts?.untilTs,
+        });
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            tsEvent: opts?.sinceTs ?? nowTs,
+            tsAvailable: nowTs,
+            value: assertDecimalStr("0.0001"),
+          },
+        ];
+      },
+      async fetchRecentLiquidations() {
+        liqBackfillCalls += 1;
+        return [];
+      },
+      async fetchOrderBookSummary() {
+        obBackfillCalls += 1;
+        return null;
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: spyFeed,
+      now: () => nowTs,
+    });
+
+    // 1) Binance straddling 2020-09-01: pre-Sep chunk omits OI/LS; Sep chunk includes OI/LS
+    const binanceJob = await foundation.enqueueDownloadJob({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1d"],
+      rangePreset: "90d",
+      startTs: binanceStart,
+      endTs: binanceEnd,
+      includeDerivatives: true,
+    });
+    expect(binanceJob.state).toBe("QUEUED");
+    await foundation.waitForDownloadsIdle();
+
+    const preSepBinanceCalls = derivCalls.filter(
+      (c) =>
+        c.instrumentId === "BINANCE:BTC-USDT-PERP" &&
+        c.untilTs !== undefined &&
+        c.untilTs < Date.UTC(2020, 8, 1),
+    );
+    expect(preSepBinanceCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of preSepBinanceCalls) {
+      expect(call.kinds).not.toContain("open_interest");
+      expect(call.kinds).not.toContain("global_long_short_ratio");
+      expect(call.kinds).toContain("funding_rate");
+    }
+
+    const postSepBinanceCalls = derivCalls.filter(
+      (c) =>
+        c.instrumentId === "BINANCE:BTC-USDT-PERP" &&
+        c.untilTs !== undefined &&
+        c.untilTs >= Date.UTC(2020, 8, 1),
+    );
+    expect(postSepBinanceCalls.length).toBeGreaterThanOrEqual(1);
+    expect(postSepBinanceCalls[0]!.kinds).toContain("open_interest");
+    expect(postSepBinanceCalls[0]!.kinds).toContain("global_long_short_ratio");
+
+    // 2) OKX range strictly older than 5d ([now - 30d, now - 10d]) omits 5d-bounded taker_buy_volume/taker_sell_volume
+    await foundation.enqueueDownloadJob({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframes: ["1d"],
+      rangePreset: "30d",
+      startTs: nowTs - 30 * dayMs,
+      endTs: nowTs - 10 * dayMs,
+      includeDerivatives: true,
+    });
+    await foundation.waitForDownloadsIdle();
+
+    const okxOldCalls = derivCalls.filter((c) => c.instrumentId === "OKX:BTC-USDT-PERP");
+    expect(okxOldCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of okxOldCalls) {
+      expect(call.kinds).not.toContain("taker_buy_volume");
+      expect(call.kinds).not.toContain("taker_sell_volume");
+      expect(call.kinds).toContain("open_interest");
+      expect(call.kinds).toContain("funding_rate");
+    }
+
+    // 3) OKX range older than 1460d ([2019-10-01 .. 2019-10-10]) omits OI/LS & taker, keeps funding/mark/index/premium
+    const okxVeryOldStart = Date.UTC(2019, 9, 1);
+    const okxVeryOldEnd = Date.UTC(2019, 9, 10);
+    await foundation.enqueueDownloadJob({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframes: ["1d"],
+      rangePreset: "30d",
+      startTs: okxVeryOldStart,
+      endTs: okxVeryOldEnd,
+      includeDerivatives: true,
+    });
+    await foundation.waitForDownloadsIdle();
+
+    const okxVeryOldCalls = derivCalls.filter(
+      (c) =>
+        c.instrumentId === "OKX:BTC-USDT-PERP" &&
+        c.untilTs !== undefined &&
+        c.untilTs <= okxVeryOldEnd,
+    );
+    expect(okxVeryOldCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of okxVeryOldCalls) {
+      expect(call.kinds).not.toContain("open_interest");
+      expect(call.kinds).not.toContain("top_long_short_position_ratio");
+      expect(call.kinds).not.toContain("taker_buy_volume");
+      expect(call.kinds).toEqual(
+        expect.arrayContaining(["funding_rate", "mark_price", "index_price", "premium_index"]),
+      );
+    }
+
+    // 4) Microstructure never scheduled during DownloadManager historical jobs
+    expect(liqBackfillCalls).toBe(0);
+    expect(obBackfillCalls).toBe(0);
+
+    // 5) syncLocalDatasets clips derivative backfill start to venue earliestHistoryTs (2019-09-01)
+    const preHistoryTs = Date.UTC(2018, 5, 1);
+    await foundation.ingestBar(makeBar("OKX:ETH-USDT-PERP", "1d", preHistoryTs, nowTs, "200"));
+    const syncRes = await foundation.syncLocalDatasets({
+      instrumentId: "OKX:ETH-USDT-PERP",
+      endTs: nowTs,
+    });
+    expect(syncRes.enqueuedJobs.length).toBeGreaterThanOrEqual(1);
+    await foundation.waitForDownloadsIdle();
+
+    const ethDerivCalls = derivCalls.filter((c) => c.instrumentId === "OKX:ETH-USDT-PERP");
+    expect(ethDerivCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of ethDerivCalls) {
+      expect(call.sinceTs).toBeGreaterThanOrEqual(Date.UTC(2019, 8, 1));
+    }
+
+    // 6) CcxtOkxFeed skips 5m Rubik OI/LS & taker REST calls when untilTs < fetchTs - 5d
+    const okxUrls: string[] = [];
+    const okxFeed = new CcxtOkxFeed({
+      now: () => nowTs,
+      fetchFn: (async (url) => {
+        okxUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: "0", data: [] };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }) as OkxFetchLike,
+    });
+    await okxFeed.fetchHistoricalDerivatives(
+      foundation.instruments.get("OKX:BTC-USDT-PERP")!,
+      ["open_interest", "taker_buy_volume"],
+      { sinceTs: nowTs - 20 * dayMs, untilTs: nowTs - 6 * dayMs },
+    );
+    expect(okxUrls.some((u) => u.includes("period=5m"))).toBe(false);
+    expect(okxUrls.some((u) => u.includes("taker-volume-contract"))).toBe(false);
+    expect(okxUrls.some((u) => u.includes("period=1H"))).toBe(true);
 
     await foundation.close();
   });

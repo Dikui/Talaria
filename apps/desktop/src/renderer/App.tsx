@@ -126,7 +126,7 @@ export function App({
   initialKeepDaemonOnClose = false,
   initialLocale,
 }: AppProps) {
-  const [instrumentId, setInstrumentId] = useState<string>("OKX:BTC-USDT-PERP");
+  const [instrumentId, setInstrumentId] = useState<string>("BINANCE:BTC-USDT-PERP");
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [venueCapabilities, setVenueCapabilities] = useState<readonly VenueDataCapability[]>([]);
@@ -767,11 +767,14 @@ export function App({
     if (instrumentId.includes(":")) {
       return instrumentId.split(":")[0]!.toLowerCase();
     }
-    return venues.find((v) => v.status === "ACTIVE")?.venue ?? "okx";
+    return venues.find((v) => v.status === "ACTIVE")?.venue ?? "binance";
   }, [activeInstrument, instrumentId, venues]);
 
   const activeVenueShortLabel = useMemo(() => {
-    return venues.find((v) => v.venue === activeVenue)?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
+    return (
+      venues.find((v) => v.venue === activeVenue)?.shortName ??
+      (activeVenue === "okx" ? "OKX" : "Binance")
+    );
   }, [venues, activeVenue]);
 
   const activeContractType: ContractType = useMemo(() => {

@@ -1,6 +1,9 @@
 import {
+  DERIVATIVE_KINDS,
   TIMEFRAMES,
   VenueDataCapabilitySchema,
+  type ContractType,
+  type DerivativeKind,
   type VenueDataCapability,
 } from "@talaria/types";
 import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
@@ -306,4 +309,99 @@ export function getVenueCapability(venue: string): VenueDataCapability | null {
  */
 export function listVenueCapabilities(): readonly VenueDataCapability[] {
   return ACTIVE_VENUE_CAPABILITIES;
+}
+
+const CAPABILITY_DAY_MS = 86_400_000;
+
+export function getVenueEarliestBarHistoryTs(
+  venue: string,
+  contractType: ContractType,
+): number | undefined {
+  const cap = getVenueCapability(venue);
+  if (!cap) {
+    return undefined;
+  }
+  return contractType === "spot" ? cap.bars.earliestSpotHistoryTs : cap.bars.earliestPerpHistoryTs;
+}
+
+export interface VenueDerivativeRangeBound {
+  readonly downloadable: boolean;
+  readonly earliestTs?: number;
+}
+
+export function getVenueDownloadableDerivativeRange(
+  venue: string,
+  kind: DerivativeKind,
+  refNowTs: number,
+): VenueDerivativeRangeBound {
+  const cap = getVenueCapability(venue);
+  if (!cap) {
+    return { downloadable: true };
+  }
+  const rule = cap.derivatives.find((d) => d.kind === kind);
+  if (!rule || !rule.downloadable || rule.tier === "UNAVAILABLE") {
+    return { downloadable: false };
+  }
+  const fromDate = rule.earliestHistoryTs;
+  const fromLookback =
+    rule.maxLookbackDays !== undefined
+      ? Math.max(0, refNowTs - rule.maxLookbackDays * CAPABILITY_DAY_MS)
+      : undefined;
+  const earliestTs =
+    fromDate !== undefined && fromLookback !== undefined
+      ? Math.max(fromDate, fromLookback)
+      : (fromDate ?? fromLookback);
+  return {
+    downloadable: true,
+    ...(earliestTs !== undefined ? { earliestTs } : {}),
+  };
+}
+
+export interface ClippedDerivativeDownloadWindow {
+  readonly earliestTs: number;
+  readonly latestTs: number;
+  readonly eligibleKinds: readonly DerivativeKind[];
+}
+
+/**
+ * Computes the capability-constrained derivative download window and eligible kinds
+ * for `[startTs, endTs]` at reference wall-clock `refNowTs`.
+ * Returns `null` when no derivative kind has valid coverage in that window.
+ */
+export function getVenueDownloadableDerivativeWindow(
+  venue: string,
+  startTs: number,
+  endTs: number,
+  refNowTs: number = endTs,
+): ClippedDerivativeDownloadWindow | null {
+  if (endTs < startTs) {
+    return null;
+  }
+  const eligibleKinds: DerivativeKind[] = [];
+  let minStart = Number.MAX_SAFE_INTEGER;
+
+  for (const kind of DERIVATIVE_KINDS) {
+    const bound = getVenueDownloadableDerivativeRange(venue, kind, refNowTs);
+    if (!bound.downloadable) {
+      continue;
+    }
+    const effectiveStart =
+      bound.earliestTs !== undefined ? Math.max(startTs, bound.earliestTs) : startTs;
+    if (effectiveStart > endTs) {
+      continue;
+    }
+    eligibleKinds.push(kind);
+    if (effectiveStart < minStart) {
+      minStart = effectiveStart;
+    }
+  }
+
+  if (eligibleKinds.length === 0) {
+    return null;
+  }
+  return {
+    earliestTs: minStart,
+    latestTs: endTs,
+    eligibleKinds,
+  };
 }

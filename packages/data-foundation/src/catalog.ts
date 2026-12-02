@@ -16,17 +16,17 @@ export const BINANCE_USDM_VENUE = BINANCE_VENUE;
 
 export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
   {
-    venue: OKX_VENUE,
-    displayName: "OKX",
-    shortName: "OKX",
+    venue: BINANCE_VENUE,
+    displayName: "Binance",
+    shortName: "Binance",
     category: "crypto",
     supportedContractTypes: ["perpetual", "spot"],
     status: "ACTIVE",
   },
   {
-    venue: BINANCE_VENUE,
-    displayName: "Binance",
-    shortName: "Binance",
+    venue: OKX_VENUE,
+    displayName: "OKX",
+    shortName: "OKX",
     category: "crypto",
     supportedContractTypes: ["perpetual", "spot"],
     status: "ACTIVE",
@@ -221,11 +221,11 @@ export const BINANCE_EXCHANGE_MARKETS: readonly Instrument[] = [
 export const BINANCE_USDM_EXCHANGE_MARKETS = BINANCE_EXCHANGE_MARKETS;
 
 export const DEFAULT_INSTRUMENTS: readonly Instrument[] = [
-  OKX_EXCHANGE_MARKETS[0]!, // OKX:BTC-USDT-PERP
-  OKX_EXCHANGE_MARKETS[1]!, // OKX:ETH-USDT-PERP
-  OKX_EXCHANGE_MARKETS[2]!, // OKX:SOL-USDT-PERP
   BINANCE_EXCHANGE_MARKETS[0]!, // BINANCE:BTC-USDT-PERP
   BINANCE_EXCHANGE_MARKETS[1]!, // BINANCE:ETH-USDT-PERP
+  BINANCE_EXCHANGE_MARKETS[2]!, // BINANCE:SOL-USDT-PERP
+  OKX_EXCHANGE_MARKETS[0]!, // OKX:BTC-USDT-PERP
+  OKX_EXCHANGE_MARKETS[1]!, // OKX:ETH-USDT-PERP
 ];
 
 export interface InstrumentInput {

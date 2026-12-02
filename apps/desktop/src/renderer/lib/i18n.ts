@@ -309,7 +309,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "当前看盘",
   selectInstrumentBtn: "选用",
   reservedVenueNotice: (venueName) =>
-    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；当前默认启用 OKX 与 Binance。`,
+    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；当前默认启用 Binance 与 OKX。`,
   switchToOkxBtn: "切换至 OKX",
   switchToBinanceBtn: "切换至 Binance",
   emptyMarketsMatch: "未找到匹配的交易标的。",
@@ -672,7 +672,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "Current",
   selectInstrumentBtn: "Select",
   reservedVenueNotice: (venueName) =>
-    `"${venueName}" connector slot is reserved in Data Foundation; OKX and Binance are active.`,
+    `"${venueName}" connector slot is reserved in Data Foundation; Binance and OKX are active.`,
   switchToOkxBtn: "Switch to OKX",
   switchToBinanceBtn: "Switch to Binance",
   emptyMarketsMatch: "No matching instruments found.",

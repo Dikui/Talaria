@@ -202,6 +202,8 @@ const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const DAY_MS = 86_400_000;
 const MIN_VISION_METRICS_TS = Date.UTC(2020, 8, 1); // 2020-09-01T00:00:00Z
+const MICROSECOND_TS_THRESHOLD = 100_000_000_000_000;
+const BINANCE_ZIP_CACHE_LIMIT = 6;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
 
@@ -214,6 +216,14 @@ function parseSafeInt(raw: unknown): number | null {
     return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
   }
   return null;
+}
+
+function normalizeVisionKlineTs(raw: unknown): number | null {
+  const parsed = parseSafeInt(raw);
+  if (parsed === null) {
+    return null;
+  }
+  return parsed > MICROSECOND_TS_THRESHOLD ? Math.floor(parsed / 1000) : parsed;
 }
 
 function parseWsMessageJson(data: unknown): unknown {
@@ -345,6 +355,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
+  private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -374,6 +385,45 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       throw new Error(`Binance HTTP ${res.status} for ${url}`);
     }
     return res.json();
+  }
+
+  private async fetchBinanceVision1mMonthRows(
+    zipUrl: string,
+  ): Promise<readonly (readonly string[])[]> {
+    const cached = this.zipRowCache.get(zipUrl);
+    if (cached !== undefined) {
+      this.zipRowCache.delete(zipUrl);
+      this.zipRowCache.set(zipUrl, cached);
+      return cached;
+    }
+    try {
+      const res = await this.fetchFn(zipUrl);
+      if (!res.ok) {
+        if (res.status === 404) {
+          this.putZipRowCache(zipUrl, []);
+        }
+        return [];
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      const parsedRows: (readonly string[])[] = [];
+      for (const entry of extractZipTextEntries(buf)) {
+        parsedRows.push(...parseCsvRows(entry.text));
+      }
+      this.putZipRowCache(zipUrl, parsedRows);
+      return parsedRows;
+    } catch {
+      return [];
+    }
+  }
+
+  private putZipRowCache(zipUrl: string, rows: readonly (readonly string[])[]): void {
+    if (this.zipRowCache.size >= BINANCE_ZIP_CACHE_LIMIT) {
+      const oldestKey = this.zipRowCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.zipRowCache.delete(oldestKey);
+      }
+    }
+    this.zipRowCache.set(zipUrl, rows);
   }
 
   private getRest(): CcxtRestLike {
@@ -452,7 +502,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return closedBars;
     }
 
-    // Raw Binance REST klines path (extracts quoteVolume + takerBuyVolume + takerBuyQuoteVolume + multi-page loop)
+    // Raw Binance REST klines + data.binance.vision 1m monthly ZIP archives
     const rawSymbol = toBinanceRawSymbol(instrument);
     const isSpot = instrument.contractType === "spot";
     const baseUrl = isSpot
@@ -461,57 +511,124 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const tfMs = timeframeToMs(timeframe);
     const byTs = new Map<number, BarRecord>();
     const untilTs = options.untilTs ?? fetchTs;
-    let startCursor = options.sinceTs;
+    const sinceBound = options.sinceTs;
+
+    let minArchiveTs = Number.MAX_SAFE_INTEGER;
+    let maxArchiveTs = -1;
+    const nowDate = new Date(fetchTs);
+    const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+    const shouldCheckVisionArchive =
+      timeframe === "1m" &&
+      sinceBound !== undefined &&
+      sinceBound <= untilTs &&
+      (sinceBound < currentMonthStartTs ||
+        fetchTs - sinceBound > THIRTY_DAYS_MS ||
+        untilTs - sinceBound > THIRTY_DAYS_MS);
+
+    if (shouldCheckVisionArchive && sinceBound !== undefined) {
+      const sinceDate = new Date(sinceBound);
+      let year = sinceDate.getUTCFullYear();
+      let month = sinceDate.getUTCMonth();
+      let monthStartTs = Date.UTC(year, month, 1);
+
+      while (monthStartTs < currentMonthStartTs && monthStartTs <= untilTs) {
+        const yyyy = String(year);
+        const mm = String(month + 1).padStart(2, "0");
+        const zipUrl = isSpot
+          ? `${BINANCE_VISION_BASE}/data/spot/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`
+          : `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`;
+        const csvRows = await this.fetchBinanceVision1mMonthRows(zipUrl);
+        for (const cols of csvRows) {
+          if (cols.length < 11) continue;
+          const tsOpen = normalizeVisionKlineTs(cols[0]);
+          if (tsOpen === null) continue;
+          if (tsOpen < sinceBound || tsOpen > untilTs) continue;
+          if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
+          if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
+          byTs.set(
+            tsOpen,
+            normalizeOhlcvTuple(
+              instrument,
+              timeframe,
+              [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10]],
+              fetchTs,
+              true,
+            ),
+          );
+        }
+        month += 1;
+        if (month === 12) {
+          month = 0;
+          year += 1;
+        }
+        monthStartTs = Date.UTC(year, month, 1);
+      }
+    }
+
+    const alignedSince =
+      sinceBound !== undefined ? Math.ceil(sinceBound / tfMs) * tfMs : undefined;
+    const latestClosedOpenTs = Math.floor(Math.min(untilTs, fetchTs - tfMs) / tfMs) * tfMs;
+    const archiveCoversStart =
+      byTs.size > 0 && alignedSince !== undefined && minArchiveTs <= alignedSince;
+    const archiveFullyCovered =
+      archiveCoversStart && maxArchiveTs >= latestClosedOpenTs;
+
+    let startCursor = archiveCoversStart ? maxArchiveTs + tfMs : sinceBound;
     const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000)) : 200;
 
-    for (let page = 0; page < maxPages; page += 1) {
-      const qs = new URLSearchParams({
-        symbol: rawSymbol,
-        interval: timeframe,
-        limit: String(options.limit && options.limit < 1000 ? options.limit : 1000),
-      });
-      if (startCursor !== undefined) {
-        qs.set("startTime", String(startCursor));
-      }
-      if (options.untilTs !== undefined) {
-        qs.set("endTime", String(untilTs));
-      }
-      let rows: unknown;
-      try {
-        rows = await this.fetchBinanceJson(`${baseUrl}?${qs.toString()}`);
-      } catch {
-        if (page === 0 && !this.restClient) {
-          throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+    if (!archiveFullyCovered && (startCursor === undefined || startCursor <= untilTs)) {
+      for (let page = 0; page < maxPages; page += 1) {
+        const qs = new URLSearchParams({
+          symbol: rawSymbol,
+          interval: timeframe,
+          limit: String(options.limit && options.limit < 1000 ? options.limit : 1000),
+        });
+        if (startCursor !== undefined) {
+          qs.set("startTime", String(startCursor));
         }
-        break;
-      }
-      if (!Array.isArray(rows) || rows.length === 0) {
-        break;
-      }
+        if (options.untilTs !== undefined || archiveCoversStart) {
+          qs.set("endTime", String(untilTs));
+        }
+        let rows: unknown;
+        try {
+          rows = await this.fetchBinanceJson(`${baseUrl}?${qs.toString()}`);
+        } catch {
+          if (page === 0 && !this.restClient && byTs.size === 0) {
+            throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+          }
+          break;
+        }
+        if (!Array.isArray(rows) || rows.length === 0) {
+          break;
+        }
 
-      let maxTsInPage = -1;
-      for (const r of rows) {
-        if (!Array.isArray(r) || typeof r[0] !== "number") continue;
-        const tsOpen = r[0];
-        if (tsOpen > maxTsInPage) maxTsInPage = tsOpen;
-        if (tsOpen > untilTs || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
-        byTs.set(
-          tsOpen,
-          normalizeOhlcvTuple(
-            instrument,
-            timeframe,
-            [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]],
-            fetchTs,
-            true,
-          ),
-        );
-      }
+        let maxTsInPage = -1;
+        for (const r of rows) {
+          if (!Array.isArray(r) || typeof r[0] !== "number") continue;
+          const tsOpen = r[0];
+          if (tsOpen > maxTsInPage) maxTsInPage = tsOpen;
+          if (tsOpen > untilTs || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (!byTs.has(tsOpen)) {
+            byTs.set(
+              tsOpen,
+              normalizeOhlcvTuple(
+                instrument,
+                timeframe,
+                [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]],
+                fetchTs,
+                true,
+              ),
+            );
+          }
+        }
 
-      if (maxTsInPage < 0 || rows.length < 1000) break;
-      if (startCursor === undefined) break;
-      startCursor = maxTsInPage + tfMs;
-      if (startCursor > untilTs) break;
-      if (options.limit !== undefined && byTs.size >= options.limit) break;
+        if (maxTsInPage < 0 || rows.length < 1000) break;
+        if (startCursor === undefined) break;
+        startCursor = maxTsInPage + tfMs;
+        if (startCursor > untilTs) break;
+        if (options.limit !== undefined && byTs.size >= options.limit) break;
+      }
     }
 
     const sorted = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
@@ -957,9 +1074,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
       // 3) Live REST stats with pagination for recent <= 29 days
       if (untilTs >= recentBoundary) {
-        const fetchFuturesStats = async (endpoint: string): Promise<readonly Record<string, unknown>[]> => {
+        const fetchFuturesStats = async (
+          endpoint: string,
+          minValidTs = 0,
+        ): Promise<readonly Record<string, unknown>[]> => {
+          const effectiveStart = Math.max(recentBoundary, minValidTs);
+          if (untilTs < effectiveStart) {
+            return [];
+          }
           const out: Record<string, unknown>[] = [];
-          let cursor = recentBoundary;
+          let cursor = effectiveStart;
           for (let page = 0; page < 30; page += 1) {
             const qs = new URLSearchParams({
               symbol: rawSymbol,
@@ -991,7 +1115,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         };
 
         if (want.has("open_interest") || want.has("open_interest_value")) {
-          const rows = await fetchFuturesStats("/futures/data/openInterestHist");
+          const rows = await fetchFuturesStats("/futures/data/openInterestHist", MIN_VISION_METRICS_TS);
           for (const r of rows) {
             if (typeof r.timestamp !== "number") continue;
             if (want.has("open_interest") && r.sumOpenInterest !== undefined) {
@@ -1020,7 +1144,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
 
         if (want.has("top_long_short_position_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio");
+          const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio", MIN_VISION_METRICS_TS);
           for (const r of rows) {
             if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
               putRecord(
@@ -1037,7 +1161,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
 
         if (want.has("top_long_short_account_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio");
+          const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio", MIN_VISION_METRICS_TS);
           for (const r of rows) {
             if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
               putRecord(
@@ -1054,7 +1178,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
 
         if (want.has("global_long_short_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio");
+          const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio", MIN_VISION_METRICS_TS);
           for (const r of rows) {
             if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
               putRecord(

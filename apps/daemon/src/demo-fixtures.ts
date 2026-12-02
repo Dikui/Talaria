@@ -231,7 +231,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
   const ethVolume = assertDecimalStr("85.000");
 
   const eth1mSeries = generateBarSeries({
-    instrumentId: "OKX:ETH-USDT-PERP",
+    instrumentId: "BINANCE:ETH-USDT-PERP",
     timeframe: "1m",
     cutoffTs,
     basePrice: ethBasePrice,
@@ -243,7 +243,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
   });
 
   for (const tf of TIMEFRAMES) {
-    for (const id of ["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
+    for (const id of ["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
       const btcSeries = generateBarSeries({
         instrumentId: id,
         timeframe: tf,
@@ -255,14 +255,14 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
         count: DEMO_BAR_COUNT,
       });
       allBars.push(...btcSeries.bars);
-      if (tf === "1m" && id === "BTC-USDT-PERP") {
+      if (tf === "1m" && id === "BINANCE:BTC-USDT-PERP") {
         btc1m = btcSeries;
       }
     }
 
-    for (const id of ["OKX:ETH-USDT-PERP", "ETH-USDT-PERP"] as const) {
+    for (const id of ["BINANCE:ETH-USDT-PERP", "OKX:ETH-USDT-PERP", "ETH-USDT-PERP"] as const) {
       const ethSeries =
-        tf === "1m" && id === "OKX:ETH-USDT-PERP"
+        tf === "1m" && id === "BINANCE:ETH-USDT-PERP"
           ? eth1mSeries
           : generateBarSeries({
               instrumentId: id,
@@ -299,9 +299,16 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     const takerSell = assertDecimalStr(String(430 + i * 18));
 
     for (const target of [
-      { id: "OKX:BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
       { id: "BINANCE:BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
+      { id: "OKX:BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
       { id: "BTC-USDT-PERP", mark: btcMark, index: btcIndex, oi: oiQty, oiVal: oiUsd },
+      {
+        id: "BINANCE:ETH-USDT-PERP",
+        mark: ethMark,
+        index: ethIndex,
+        oi: assertDecimalStr("84000.000"),
+        oiVal: mulDec(assertDecimalStr("84000.000"), ethMark),
+      },
       {
         id: "OKX:ETH-USDT-PERP",
         mark: ethMark,
@@ -407,7 +414,7 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
       derivatives,
       liquidations,
       orderBookSummaries,
-      discoverableInstruments: [...OKX_EXCHANGE_MARKETS, ...BINANCE_EXCHANGE_MARKETS],
+      discoverableInstruments: [...BINANCE_EXCHANGE_MARKETS, ...OKX_EXCHANGE_MARKETS],
       fallbackBarGenerator: (instrument, timeframe) =>
         generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
     },
@@ -490,6 +497,16 @@ function generateMicrostructureFixtures(params: {
 
   const microTargets = [
     {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      bars: params.btcBars,
+      priceTick: params.btcTick,
+      spreadStep: assertDecimalStr("2.5"),
+      bidWallBase: assertDecimalStr("49940.0"),
+      askWallBase: assertDecimalStr("50350.0"),
+      spoofPrice: assertDecimalStr("49810.0"),
+      notionalMult: assertDecimalStr("0.92"),
+    },
+    {
       instrumentId: "OKX:BTC-USDT-PERP",
       bars: params.btcBars,
       priceTick: params.btcTick,
@@ -500,14 +517,14 @@ function generateMicrostructureFixtures(params: {
       notionalMult: assertDecimalStr("1"),
     },
     {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      bars: params.btcBars,
-      priceTick: params.btcTick,
-      spreadStep: assertDecimalStr("2.5"),
-      bidWallBase: assertDecimalStr("49940.0"),
-      askWallBase: assertDecimalStr("50350.0"),
-      spoofPrice: assertDecimalStr("49810.0"),
-      notionalMult: assertDecimalStr("0.92"),
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      bars: params.ethBars,
+      priceTick: params.ethTick,
+      spreadStep: assertDecimalStr("0.15"),
+      bidWallBase: assertDecimalStr("2997.00"),
+      askWallBase: assertDecimalStr("3020.40"),
+      spoofPrice: assertDecimalStr("2989.00"),
+      notionalMult: assertDecimalStr("0.75"),
     },
     {
       instrumentId: "OKX:ETH-USDT-PERP",
@@ -643,7 +660,7 @@ export function buildDemoTick(
   step: number,
   baseBarTs: number,
   anchorClose: DecimalStr,
-  instrumentId = "BTC-USDT-PERP",
+  instrumentId = "BINANCE:BTC-USDT-PERP",
 ): MarketTickEvent {
   const barIndex = Math.floor(step / 3) + 1;
   const subStep = step % 3;
@@ -685,7 +702,7 @@ export function buildDemoOrderBookSummary(
   step: number,
   baseBarTs: number,
   anchorClose: DecimalStr,
-  instrumentId = "OKX:BTC-USDT-PERP",
+  instrumentId = "BINANCE:BTC-USDT-PERP",
   priceTick = assertDecimalStr("0.1"),
 ): OrderBookSummaryRecord {
   const barIndex = Math.floor(step / 3) + 1;
@@ -711,7 +728,7 @@ export function buildDemoLiquidation(
   step: number,
   baseBarTs: number,
   anchorClose: DecimalStr,
-  instrumentId = "OKX:BTC-USDT-PERP",
+  instrumentId = "BINANCE:BTC-USDT-PERP",
   priceTick = assertDecimalStr("0.1"),
 ): LiquidationRecord {
   const barIndex = Math.floor(step / 3) + 1;

@@ -55,7 +55,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-function makeSampleBars(instrumentId = "OKX:BTC-USDT-PERP"): BarRecord[] {
+function makeSampleBars(instrumentId = "BINANCE:BTC-USDT-PERP"): BarRecord[] {
   const baseTs = 1_700_000_000_000;
   return [0, 1, 2, 3, 4].map((i) => ({
     instrumentId,
@@ -148,6 +148,25 @@ function makeFakeGatewayClient(overrides?: {
   let overlays = makeSampleOverlays(bars);
   let pinnedCollectors: string[] = [];
   const latestOrderBookByInstrument: Record<string, OrderBookSummaryRecord | null> = {
+    "BINANCE:BTC-USDT-PERP": {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      tsEvent: 1_700_000_240_000,
+      tsAvailable: 1_700_000_240_100,
+      bestBid: assertDecimalStr("50050.0"),
+      bestAsk: assertDecimalStr("50052.0"),
+      spreadBps: assertDecimalStr("0.40"),
+      bidDepth05Pct: assertDecimalStr("1200000"),
+      askDepth05Pct: assertDecimalStr("950000"),
+      obi05Pct: assertDecimalStr("0.1163"),
+      bidDepth20Pct: assertDecimalStr("4500000"),
+      askDepth20Pct: assertDecimalStr("4100000"),
+      obi20Pct: assertDecimalStr("0.0465"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49950.0"),
+      bidWallNotional: assertDecimalStr("860000"),
+      askWallPrice: assertDecimalStr("50340.0"),
+      askWallNotional: assertDecimalStr("790000"),
+    },
     "OKX:BTC-USDT-PERP": {
       instrumentId: "OKX:BTC-USDT-PERP",
       tsEvent: 1_700_000_240_000,
@@ -169,20 +188,20 @@ function makeFakeGatewayClient(overrides?: {
     },
   };
   const recentLiquidationsByInstrument: Record<string, LiquidationRecord[]> = {
-    "OKX:BTC-USDT-PERP": [
+    "BINANCE:BTC-USDT-PERP": [
       {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         tsEvent: 1_700_000_210_000,
         tsAvailable: 1_700_000_210_200,
         side: "long",
         price: assertDecimalStr("49980.0"),
         qty: assertDecimalStr("4.400"),
         notional: assertDecimalStr("219912"),
-        source: "rest",
+        source: "ws",
         eventId: "wb-liq-1",
       },
       {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         tsEvent: 1_700_000_230_000,
         tsAvailable: 1_700_000_230_200,
         side: "short",
@@ -200,7 +219,7 @@ function makeFakeGatewayClient(overrides?: {
       draftId: "draft-long-1",
       source: "AGENT",
       principal: "EXTERNAL_AGENT",
-      instrumentId: "OKX:BTC-USDT-PERP",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
       snapshotId: "snap-1234",
       kind: "chart_overlay",
       title:
@@ -220,7 +239,7 @@ function makeFakeGatewayClient(overrides?: {
   let alerts: AlertRule[] = overrides?.alerts ?? [
     {
       alertId: "alert-1",
-      instrumentId: "OKX:BTC-USDT-PERP",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       name: "Breakout above 50100",
       condition: { kind: "price_cross_above", threshold: assertDecimalStr("50100.0") },
@@ -234,7 +253,7 @@ function makeFakeGatewayClient(overrides?: {
     {
       triggerId: "trig-1",
       alertId: "alert-1",
-      instrumentId: "OKX:BTC-USDT-PERP",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       snapshotId: "snap-1234",
       triggerPrice: assertDecimalStr("50105.0"),
@@ -285,17 +304,17 @@ function makeFakeGatewayClient(overrides?: {
   ];
   const venues: VenueDescriptor[] = [
     {
-      venue: "okx",
-      displayName: "OKX",
-      shortName: "OKX",
+      venue: "binance",
+      displayName: "Binance",
+      shortName: "Binance",
       category: "crypto",
       supportedContractTypes: ["perpetual", "spot"],
       status: "ACTIVE",
     },
     {
-      venue: "binance",
-      displayName: "Binance",
-      shortName: "Binance",
+      venue: "okx",
+      displayName: "OKX",
+      shortName: "OKX",
       category: "crypto",
       supportedContractTypes: ["perpetual", "spot"],
       status: "ACTIVE",
@@ -421,6 +440,19 @@ function makeFakeGatewayClient(overrides?: {
   ];
   let instruments: Instrument[] = [
     {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    },
+    {
       instrumentId: "OKX:BTC-USDT-PERP",
       venue: "okx",
       symbol: "BTC/USDT:USDT",
@@ -443,19 +475,6 @@ function makeFakeGatewayClient(overrides?: {
       priceTick: assertDecimalStr("0.01"),
       qtyStep: assertDecimalStr("0.001"),
       priceScale: 2,
-      qtyScale: 3,
-      active: true,
-    },
-    {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      venue: "binance",
-      symbol: "BTC/USDT:USDT",
-      baseAsset: "BTC",
-      quoteAsset: "USDT",
-      contractType: "perpetual",
-      priceTick: assertDecimalStr("0.1"),
-      qtyStep: assertDecimalStr("0.001"),
-      priceScale: 1,
       qtyScale: 3,
       active: true,
     },
@@ -544,30 +563,30 @@ function makeFakeGatewayClient(overrides?: {
   };
 
   const latestDerivatives: Record<string, Partial<Record<DerivativeKind, DerivativeRecord>>> = {
-    "OKX:BTC-USDT-PERP": {
+    "BINANCE:BTC-USDT-PERP": {
       mark_price: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "mark_price",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
         value: assertDecimalStr("50055.2"),
       },
       index_price: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "index_price",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
         value: assertDecimalStr("50042.0"),
       },
       premium_index: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "premium_index",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
         value: assertDecimalStr("0.00026"),
       },
       funding_rate: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "funding_rate",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
@@ -575,21 +594,21 @@ function makeFakeGatewayClient(overrides?: {
         fundingIntervalHours: 8,
       },
       open_interest: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "open_interest",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
         value: assertDecimalStr("14250"),
       },
       open_interest_value: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "open_interest_value",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
         value: assertDecimalStr("713286600"),
       },
       top_long_short_position_ratio: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         kind: "top_long_short_position_ratio",
         tsEvent: 1_700_000_240_000,
         tsAvailable: 1_700_000_240_000,
@@ -599,8 +618,8 @@ function makeFakeGatewayClient(overrides?: {
   };
   const feedStatuses: FeedStreamStatus[] = [
     {
-      streamKey: "bars:OKX:BTC-USDT-PERP:1m",
-      instrumentId: "OKX:BTC-USDT-PERP",
+      streamKey: "bars:BINANCE:BTC-USDT-PERP:1m",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       kind: "bars",
       mode: "LIVE",
@@ -992,10 +1011,12 @@ function makeFakeGatewayClient(overrides?: {
                 latestOrderBookTs: latestOrderBook.tsEvent,
               }
             : {}),
-          liquidationNote:
-            "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.",
-          orderBookNote:
-            "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.",
+          liquidationNote: instId.startsWith("BINANCE:")
+            ? "Binance WS forceOrder (exchange-throttled); archived from local collection start."
+            : "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.",
+          orderBookNote: instId.startsWith("BINANCE:")
+            ? "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start."
+            : "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.",
         },
       };
     },
@@ -1473,9 +1494,9 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:BTC-USDT-PERP", "4h", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "4h", expect.any(Number), 200);
       expect(computeStateSpy).toHaveBeenCalledWith(
-        "OKX:BTC-USDT-PERP",
+        "BINANCE:BTC-USDT-PERP",
         "4h",
         expect.any(Number),
         200,
@@ -1485,9 +1506,9 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:BTC-USDT-PERP", "1M", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "1M", expect.any(Number), 200);
       expect(computeStateSpy).toHaveBeenCalledWith(
-        "OKX:BTC-USDT-PERP",
+        "BINANCE:BTC-USDT-PERP",
         "1M",
         expect.any(Number),
         200,
@@ -1496,7 +1517,7 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("opens Exchange & Instrument Picker, separates perp/spot, and selects BINANCE:SOL-USDT-SPOT", async () => {
+  it("opens Exchange & Instrument Picker, separates perp/spot, and selects OKX:SOL-USDT-SPOT", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -1505,7 +1526,7 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
-      expect(triggerText).toContain("OKX");
+      expect(triggerText).toContain("Binance");
       expect(triggerText).toContain("永续");
     });
 
@@ -1519,34 +1540,34 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
-      expect(screen.getByTestId("venue-option-okx").textContent).toContain("OKX");
       expect(screen.getByTestId("venue-option-binance").textContent).toContain("Binance");
+      expect(screen.getByTestId("venue-option-okx").textContent).toContain("OKX");
       expect(screen.queryByTestId("venue-option-bybit")).toBeNull();
       expect(screen.queryByTestId("reserved-venue-notice")).toBeNull();
-      expect(screen.getByTestId("market-row-OKX:SOL-USDT-PERP")).toBeTruthy();
-      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
-    });
-
-    // Switch to Binance and filter to Spot only
-    fireEvent.click(screen.getByTestId("venue-option-binance"));
-    await waitFor(() => {
       expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
       expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("contract-filter-spot"));
+    // Switch to OKX and filter to Spot only
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
     await waitFor(() => {
-      expect(screen.queryByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeNull();
-      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT")).toBeTruthy();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-SPOT"));
+    fireEvent.click(screen.getByTestId("contract-filter-spot"));
     await waitFor(() => {
-      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("binance", "BINANCE:SOL-USDT-SPOT");
+      expect(screen.queryByTestId("market-row-OKX:SOL-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
+    await waitFor(() => {
+      expect(calls.selectVenueInstrument).toHaveBeenCalledWith("okx", "OKX:SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
-      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:SOL-USDT-SPOT", "1m", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:SOL-USDT-SPOT", "1m", expect.any(Number), 200);
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
-      expect(triggerText).toContain("Binance");
+      expect(triggerText).toContain("OKX");
       expect(triggerText).toContain("现货");
       expect(triggerText).toContain("SOL/USDT");
       // Spot market hides perpetual derivatives strip
@@ -1576,7 +1597,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(calls.enqueueDownloadJob).toHaveBeenCalledWith(
         expect.objectContaining({
-          instrumentId: "OKX:BTC-USDT-PERP",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
           rangePreset: "90d",
           includeDerivatives: true,
         }),
@@ -1590,8 +1611,8 @@ describe("Workbench UI", () => {
       tsUtc: 1_700_000_260_000,
       job: {
         jobId: "dl-1",
-        venue: "okx",
-        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "binance",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframes: ["1m", "15m", "1h"],
         rangePreset: "90d",
         includeDerivatives: true,
@@ -1658,7 +1679,7 @@ describe("Workbench UI", () => {
     fireEvent.click(pinBtn);
 
     await waitFor(() => {
-      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["OKX:BTC-USDT-PERP"]);
+      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["BINANCE:BTC-USDT-PERP"]);
       expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (1/10)");
     });
 
@@ -1670,7 +1691,7 @@ describe("Workbench UI", () => {
       type: "market.orderbook_summary",
       tsUtc: 1_700_000_250_000,
       record: {
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         tsEvent: 1_700_000_250_000,
         tsAvailable: 1_700_000_250_050,
         bestBid: assertDecimalStr("50060.0"),
@@ -1692,7 +1713,7 @@ describe("Workbench UI", () => {
     emitEvent({
       type: "streams.pinned_updated",
       tsUtc: 1_700_000_251_000,
-      instrumentIds: ["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP"],
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP"],
     });
 
     await waitFor(() => {
@@ -1703,15 +1724,15 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (2/10)");
     });
 
-    // Open pinned collectors list popover and unpin BINANCE:BTC-USDT-PERP remotely
+    // Open pinned collectors list popover and unpin OKX:BTC-USDT-PERP remotely
     fireEvent.click(screen.getByTestId("pinned-list-toggle"));
     await waitFor(() => {
       const popover = screen.getByTestId("pinned-collectors-popover");
-      expect(popover.textContent).toContain("BINANCE:BTC-USDT-PERP");
+      expect(popover.textContent).toContain("OKX:BTC-USDT-PERP");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Unpin BINANCE:BTC-USDT-PERP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unpin OKX:BTC-USDT-PERP" }));
     await waitFor(() => {
-      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["OKX:BTC-USDT-PERP"]);
+      expect(calls.setPinnedCollectors).toHaveBeenCalledWith(["BINANCE:BTC-USDT-PERP"]);
       expect(screen.getByTestId("pin-collector-btn").textContent).toContain("Pinned (1/10)");
     });
 
@@ -1719,11 +1740,15 @@ describe("Workbench UI", () => {
     fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
     await waitFor(() => {
       const covPopover = screen.getByTestId("microstructure-coverage-popover");
-      expect(covPopover.textContent).toContain("OKX L2 books depth summary");
+      expect(covPopover.textContent).toContain("Binance L2 depth summary");
     });
 
     // Switch to OKX:ETH-USDT-PERP (configured with empty microstructure coverage)
     fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
     await waitFor(() => {
       expect(screen.getByTestId("market-row-OKX:ETH-USDT-PERP")).toBeTruthy();
     });
@@ -1736,6 +1761,10 @@ describe("Workbench UI", () => {
 
     // Switch to spot instrument -> strip, pin button, coverage badge hidden
     fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
     await waitFor(() => {
       expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
     });
@@ -1751,8 +1780,8 @@ describe("Workbench UI", () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const initialDatasets: LocalDatasetSummary[] = [
       {
-        instrumentId: "OKX:BTC-USDT-PERP",
-        venue: "okx",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
         contractType: "perpetual",
         timeframes: [
           {
@@ -1789,15 +1818,15 @@ describe("Workbench UI", () => {
             latestTs: 1_700_086_400_000,
             recordCount: 288,
             availability: "AVAILABLE",
-            venueTier: "BOUNDED_LOOKBACK",
-            venueMaxLookbackDays: 1_460,
+            venueTier: "FULL_HISTORY",
+            venueEarliestHistoryTs: Date.UTC(2020, 8, 1),
           },
           {
             kind: "taker_buy_volume",
             recordCount: 0,
             availability: "MISSING",
-            venueTier: "BOUNDED_LOOKBACK",
-            venueMaxLookbackDays: 5,
+            venueTier: "FULL_HISTORY",
+            venueEarliestHistoryTs: Date.UTC(2019, 8, 1),
           },
         ],
         bytesOnDisk: 3_145_728,
@@ -1846,45 +1875,46 @@ describe("Workbench UI", () => {
     });
 
     const section = screen.getByTestId("local-datasets-section");
-    const btcCard = within(section).getByTestId("local-dataset-OKX:BTC-USDT-PERP");
+    const btcCard = within(section).getByTestId("local-dataset-BINANCE:BTC-USDT-PERP");
     expect(btcCard.textContent).toContain("3.00 MB");
     expect(btcCard.textContent).not.toContain("含衍生品");
     expect(btcCard.textContent).toContain("衍生品已覆盖 2/3 项");
     expect(btcCard.textContent).toContain("2023-11-14 → 2023-11-15");
-    expect(within(btcCard).getByTestId("dataset-deriv-OKX:BTC-USDT-PERP-taker_buy_volume").textContent).toContain("缺失");
-    expect(within(btcCard).getByTestId("dataset-gap-badge-OKX:BTC-USDT-PERP").textContent).toBe("存在断层");
+    expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-taker_buy_volume").textContent).toContain("缺失");
+    expect(within(btcCard).getByTestId("dataset-gap-badge-BINANCE:BTC-USDT-PERP").textContent).toBe("存在断层");
     expect(
-      within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-1m").className,
+      within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m").className,
     ).toContain("has-gap");
     expect(
-      within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-15m").className,
+      within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-15m").className,
     ).not.toContain("has-gap");
 
-    // DataDownloadsModal hides RESERVED venues and renders VenueDataCapability card
+    // DataDownloadsModal hides RESERVED venues, defaults to Binance, and switches cleanly to OKX capability card
     const venueSelect = screen.getByTestId("download-venue-select") as HTMLSelectElement;
     const optionValues = Array.from(venueSelect.options).map((o) => o.value);
-    expect(optionValues).toEqual(["okx", "binance"]);
+    expect(optionValues).toEqual(["binance", "okx"]);
+    expect(venueSelect.value).toBe("binance");
     const capCard = screen.getByTestId("venue-capability-card");
-    expect(capCard.textContent).toContain("OKX");
-    expect(capCard.textContent).toContain("1,440");
+    expect(capCard.textContent).toContain("Binance");
+    expect(capCard.textContent).toContain("2020-09-01");
+    expect(capCard.textContent).toContain("K 线自带主动买量");
     expect(within(capCard).getByTestId("venue-cap-microstructure").textContent).toContain("仅实时与证据快照");
 
-    fireEvent.change(venueSelect, { target: { value: "binance" } });
+    fireEvent.change(venueSelect, { target: { value: "okx" } });
     await waitFor(() => {
       const updatedCap = screen.getByTestId("venue-capability-card");
-      expect(updatedCap.textContent).toContain("Binance");
-      expect(updatedCap.textContent).toContain("2020-09-01");
-      expect(updatedCap.textContent).toContain("K 线自带主动买量");
+      expect(updatedCap.textContent).toContain("OKX");
+      expect(updatedCap.textContent).toContain("1,440");
     });
 
     const ethCard = within(section).getByTestId("local-dataset-OKX:ETH-USDT-PERP");
     expect(ethCard.textContent).toContain("1.00 MB");
     expect(within(ethCard).queryByTestId("dataset-gap-badge-OKX:ETH-USDT-PERP")).toBeNull();
 
-    // Per-dataset Sync Latest triggers sync for OKX:BTC-USDT-PERP and renders "增量续更" preset badge
-    fireEvent.click(screen.getByTestId("sync-dataset-OKX:BTC-USDT-PERP"));
+    // Per-dataset Sync Latest triggers sync for BINANCE:BTC-USDT-PERP and renders "增量续更" preset badge
+    fireEvent.click(screen.getByTestId("sync-dataset-BINANCE:BTC-USDT-PERP"));
     await waitFor(() => {
-      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "OKX:BTC-USDT-PERP" });
+      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "BINANCE:BTC-USDT-PERP" });
       expect(screen.getByTestId("local-datasets-sync-feedback").textContent).toContain("1");
       const jobCard = screen.getByTestId("download-job-sync-1");
       expect(jobCard.textContent).toContain("增量续更");
@@ -1903,8 +1933,8 @@ describe("Workbench UI", () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 390 });
     const gappedDatasets: LocalDatasetSummary[] = [
       {
-        instrumentId: "OKX:BTC-USDT-PERP",
-        venue: "okx",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
         contractType: "perpetual",
         timeframes: [
           {
@@ -1933,7 +1963,7 @@ describe("Workbench UI", () => {
     fireEvent.click(screen.getByTestId("bar-continuity-badge"));
 
     await waitFor(() => {
-      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "OKX:BTC-USDT-PERP" });
+      expect(calls.syncLocalDatasets).toHaveBeenCalledWith({ instrumentId: "BINANCE:BTC-USDT-PERP" });
       const badge = screen.getByTestId("bar-continuity-badge") as HTMLButtonElement;
       expect(badge.textContent).toBe("Syncing gap...");
       expect(badge.disabled).toBe(true);
@@ -1952,8 +1982,8 @@ describe("Workbench UI", () => {
       tsUtc: 1_700_000_300_000,
       job: {
         jobId: "sync-1",
-        venue: "okx",
-        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "binance",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframes: ["1m"],
         includeDerivatives: true,
         rangePreset: "incremental",

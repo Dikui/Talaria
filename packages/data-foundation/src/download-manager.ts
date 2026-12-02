@@ -6,6 +6,7 @@ import {
   CreateDownloadJobInputSchema,
   DownloadJobSchema,
   type CreateDownloadJobInput,
+  type DerivativeKind,
   type DownloadCoverageSummary,
   type DownloadJob,
   type DownloadJobState,
@@ -13,10 +14,15 @@ import {
   type Instrument,
   type Timeframe,
 } from "@talaria/types";
-import { OKX_VENUE } from "./catalog.js";
+import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
 import { timeframeToMs } from "./decimal-normalize.js";
 import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
+import {
+  getVenueCapability,
+  getVenueDownloadableDerivativeWindow,
+  getVenueEarliestBarHistoryTs,
+} from "./venue-capabilities.js";
 
 const DAY_MS = 86_400_000;
 const DEFAULT_ALL_PERP_START_TS = Date.UTC(2019, 8, 1); // 2019-09-01T00:00:00Z
@@ -36,6 +42,7 @@ export interface DownloadBackfillRunner {
     readonly instrument: Instrument;
     readonly sinceTs: number;
     readonly untilTs: number;
+    readonly kinds?: readonly DerivativeKind[];
   }): Promise<number>;
   flushColdStore(): Promise<void>;
 }
@@ -54,6 +61,7 @@ function resolveRangeBounds(
   explicitEndTs: number | undefined,
   nowTs: number,
   contractType?: Instrument["contractType"],
+  venue?: string,
 ): { readonly startTs: number; readonly endTs: number } {
   const endTs = explicitEndTs ?? nowTs;
   let startTs: number;
@@ -70,11 +78,15 @@ function resolveRangeBounds(
     case "1y":
       startTs = explicitStartTs ?? endTs - 365 * DAY_MS;
       break;
-    case "all":
+    case "all": {
+      const capEarliest =
+        venue && contractType ? getVenueEarliestBarHistoryTs(venue, contractType) : undefined;
       startTs =
         explicitStartTs ??
+        capEarliest ??
         (contractType === "spot" ? DEFAULT_ALL_SPOT_START_TS : DEFAULT_ALL_PERP_START_TS);
       break;
+    }
     case "incremental":
       startTs = explicitStartTs ?? Math.max(0, endTs - DAY_MS);
       break;
@@ -87,14 +99,19 @@ function resolveRangeBounds(
 
 function buildVenueCoverageNote(venue: string, includeDerivatives: boolean): string {
   if (!includeDerivatives) {
-    return venue === OKX_VENUE
-      ? "OKX 历史 K 线（按合约面值折算为币数）"
-      : "Binance 历史 K 线";
+    return venue === BINANCE_VENUE
+      ? "Binance 历史 K 线"
+      : venue === OKX_VENUE
+        ? "OKX 历史 K 线（按合约面值折算为币数）"
+        : `${venue} 历史 K 线`;
+  }
+  if (venue === BINANCE_VENUE) {
+    return "Binance：支持多年全量 K 线及 5m 历史衍生品归档（持仓量/多空比自 2020-09-01 起）";
   }
   if (venue === OKX_VENUE) {
     return "OKX：K 线/标记价/指数价/资金费率支持多年全量；持仓量/多空比覆盖 5m(5d) + 1H(60d) + 1D(4y)，主动买卖覆盖 5m(5d)";
   }
-  return "Binance：支持多年全量 K 线及 5m 历史衍生品归档";
+  return getVenueCapability(venue)?.summaryNote ?? `${venue} 历史数据归档`;
 }
 
 /**
@@ -389,10 +406,17 @@ export class DownloadManager {
       parsed.endTs,
       nowTs,
       instrument.contractType,
+      instrument.venue,
     );
     const timeframes: readonly Timeframe[] = parsed.timeframes ?? ["1m", "15m", "1h"];
+    const venueCap = getVenueCapability(instrument.venue);
+    const hasDownloadableDerivatives = venueCap
+      ? venueCap.derivatives.some((d) => d.downloadable && d.tier !== "UNAVAILABLE")
+      : true;
     const includeDerivatives =
-      parsed.includeDerivatives ?? instrument.contractType === "perpetual";
+      instrument.contractType === "perpetual" &&
+      hasDownloadableDerivatives &&
+      (parsed.includeDerivatives ?? true);
     const skipBars = options?.skipBars === true;
 
     const existing = this.findCoveringActiveJob(
@@ -508,6 +532,7 @@ export class DownloadManager {
         readonly key: string;
         readonly kind: "bars" | "derivatives";
         readonly timeframe?: Timeframe;
+        readonly derivativeKinds?: readonly DerivativeKind[];
         readonly sinceTs: number;
         readonly untilTs: number;
       }
@@ -534,17 +559,36 @@ export class DownloadManager {
         }
       }
       if (job.includeDerivatives && instrument.contractType === "perpetual") {
-        const derivTotalSpan = Math.max(1, job.endTs - job.startTs + 1);
-        const minDerivChunkForCap = Math.ceil(derivTotalSpan / MAX_CHUNKS_PER_TIMEFRAME);
-        const derivChunkSpan = Math.max(DERIVATIVE_CHUNK_MS, minDerivChunkForCap);
-        for (let t = job.startTs; t <= job.endTs; t += derivChunkSpan) {
-          const chunkUntil = Math.min(job.endTs, t + derivChunkSpan - 1);
-          tasks.push({
-            key: `deriv:${t}:${chunkUntil}`,
-            kind: "derivatives",
-            sinceTs: t,
-            untilTs: chunkUntil,
-          });
+        const refNowTs = this.now();
+        const derivWindow = getVenueDownloadableDerivativeWindow(
+          instrument.venue,
+          job.startTs,
+          job.endTs,
+          refNowTs,
+        );
+        if (derivWindow !== null) {
+          const derivTotalSpan = Math.max(1, derivWindow.latestTs - derivWindow.earliestTs + 1);
+          const minDerivChunkForCap = Math.ceil(derivTotalSpan / MAX_CHUNKS_PER_TIMEFRAME);
+          const derivChunkSpan = Math.max(DERIVATIVE_CHUNK_MS, minDerivChunkForCap);
+          for (let t = derivWindow.earliestTs; t <= derivWindow.latestTs; t += derivChunkSpan) {
+            const chunkUntil = Math.min(derivWindow.latestTs, t + derivChunkSpan - 1);
+            const chunkWindow = getVenueDownloadableDerivativeWindow(
+              instrument.venue,
+              t,
+              chunkUntil,
+              refNowTs,
+            );
+            if (!chunkWindow || chunkWindow.eligibleKinds.length === 0) {
+              continue;
+            }
+            tasks.push({
+              key: `deriv:${chunkWindow.earliestTs}:${chunkWindow.latestTs}`,
+              kind: "derivatives",
+              derivativeKinds: chunkWindow.eligibleKinds,
+              sinceTs: chunkWindow.earliestTs,
+              untilTs: chunkWindow.latestTs,
+            });
+          }
         }
       }
 
@@ -586,6 +630,7 @@ export class DownloadManager {
             instrument,
             sinceTs: task.sinceTs,
             untilTs: task.untilTs,
+            ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
           });
           job = {
             ...job,

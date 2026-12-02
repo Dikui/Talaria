@@ -125,7 +125,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     // Part 1: Data Foundation (PIT bitemporal non-lookahead + freeze snapshot)
     // -----------------------------------------------------------------------
     const barsRes = await fetch(
-      `${baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
+      `${baseUrl}/api/bars?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&limitBars=100`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(barsRes.status).toBe(200);
@@ -137,7 +137,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     // Bitemporal PIT check: querying an earlier cutoff excludes later tsAvailable bars
     const earlyCutoffTs = barsView.bars[9]!.tsAvailable;
     const earlyBarsRes = await fetch(
-      `${baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${earlyCutoffTs}&limitBars=100`,
+      `${baseUrl}/api/bars?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${earlyCutoffTs}&limitBars=100`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(earlyBarsRes.status).toBe(200);
@@ -151,7 +151,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       method: "POST",
       headers: humanHeaders,
       body: JSON.stringify({
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         cutoffTs: daemon.demoCutoffTs,
         limitBars: 30,
@@ -168,7 +168,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     // Part 2: Deterministic Core (plugins compute EMA/Swing/FVG + alert trigger)
     // -----------------------------------------------------------------------
     const stateRes = await fetch(
-      `${baseUrl}/api/chart-state?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&persistOverlays=true`,
+      `${baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&persistOverlays=true`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(stateRes.status).toBe(200);
@@ -193,7 +193,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       headers: humanHeaders,
       body: JSON.stringify({
         alertId: "alert-e2e-breakout",
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         name: "E2E Breakout",
         condition: {
@@ -290,7 +290,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       3,
       "freeze_or_get_snapshot",
       {
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         cutoffTs: daemon.demoCutoffTs,
         limitBars: 30,
@@ -306,7 +306,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       4,
       "run_historical_scan",
       {
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         startTs: barsView.bars[0]!.tsEvent,
         endTs: daemon.demoCutoffTs,
@@ -317,7 +317,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       barsScanned: number;
       summary: { totalEvents: number };
     };
-    expect(scanReport.instrumentId).toBe("BTC-USDT-PERP");
+    expect(scanReport.instrumentId).toBe("BINANCE:BTC-USDT-PERP");
     expect(scanReport.barsScanned).toBeGreaterThanOrEqual(20);
     expect(typeof scanReport.summary.totalEvents).toBe("number");
 
@@ -328,7 +328,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       5,
       "propose_chart_overlay",
       {
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         snapshotId: agentSnapshot.snapshotId,
         title: "Agent Resistance 50320",
         rationale: "Swing high confluence aligned to demo tick",
@@ -351,9 +351,9 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       6,
       "propose_briefing",
       {
-        instrumentId: "BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         snapshotId: agentSnapshot.snapshotId,
-        title: "BTC-USDT-PERP 1m Structure Brief",
+        title: "BINANCE:BTC-USDT-PERP 1m Structure Brief",
         rationale: "EMA trend alignment with swing key level support",
         evidenceRefs: [`snapshot:${agentSnapshot.snapshotId}`],
         summary: "Price holding above EMA with higher lows.",
@@ -440,7 +440,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(approveBody.promotedOverlay).toBeDefined();
 
     const overlaysRes = await fetch(
-      `${baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m`,
+      `${baseUrl}/api/overlays?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(overlaysRes.status).toBe(200);
@@ -474,7 +474,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(lastLineage?.previousSource).toBe("AGENT");
 
     const allOverlaysRes = await fetch(
-      `${baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m&includeInactive=true`,
+      `${baseUrl}/api/overlays?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&includeInactive=true`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(allOverlaysRes.status).toBe(200);

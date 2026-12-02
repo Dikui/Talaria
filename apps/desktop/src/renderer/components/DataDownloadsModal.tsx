@@ -100,11 +100,11 @@ export function DataDownloadsModal({
   );
 
   const [selectedVenue, setSelectedVenue] = useState<string>(
-    preselectedInstrument?.venue ?? activeVenue ?? "okx",
+    preselectedInstrument?.venue ?? activeVenue ?? "binance",
   );
   const [markets, setMarkets] = useState<readonly Instrument[]>([]);
   const [selectedInstrumentId, setSelectedInstrumentId] = useState<string>(
-    preselectedInstrument?.instrumentId ?? activeInstrument?.instrumentId ?? "OKX:BTC-USDT-PERP",
+    preselectedInstrument?.instrumentId ?? activeInstrument?.instrumentId ?? "BINANCE:BTC-USDT-PERP",
   );
   const [rangePreset, setRangePreset] = useState<DownloadRangePreset>("30d");
   const [selectedTimeframes, setSelectedTimeframes] = useState<readonly Timeframe[]>([
@@ -145,7 +145,7 @@ export function DataDownloadsModal({
       activeInstrument?.venue ??
       activeVenue ??
       activeVenues[0]?.venue ??
-      "okx";
+      "binance";
     setSelectedVenue(targetVenue);
     const targetInstId =
       preselectedInstrument?.instrumentId ??
@@ -671,8 +671,8 @@ export function DataDownloadsModal({
                   {(activeVenues.length > 0
                     ? activeVenues
                     : [
-                        { venue: "okx", displayName: "OKX" },
                         { venue: "binance", displayName: "Binance" },
+                        { venue: "okx", displayName: "OKX" },
                       ]
                   ).map((v) => (
                     <option key={v.venue} value={v.venue}>
