@@ -254,6 +254,8 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       now: () => nowTs,
     });
 
+    await foundation.promoteToArchivedDataset(instrumentId, "pinned_collector");
+
     const received: MarketTickEvent[] = [];
     for await (const tick of foundation.subscribeRealtime(instrumentId, "1m")) {
       received.push(tick);

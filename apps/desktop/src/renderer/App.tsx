@@ -17,11 +17,13 @@ import {
   type AuditRecord,
   type BarRecord,
   type ChartOverlay,
+  type ClearViewingCacheResult,
   type ContractType,
   type CoreEvent,
   type CoreIndicatorPoint,
   type CreateDownloadJobInput,
   type DecimalStr,
+  type DeleteArchivedDatasetResult,
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
@@ -40,6 +42,7 @@ import {
   type Timeframe,
   type VenueDataCapability,
   type VenueDescriptor,
+  type ViewingCacheStats,
 } from "@talaria/types";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
@@ -164,6 +167,7 @@ export function App({
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
+  const [viewingCacheStats, setViewingCacheStats] = useState<ViewingCacheStats | null>(null);
   const knownDownloadJobIdsRef = useRef<Set<string>>(new Set());
   const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
@@ -214,6 +218,16 @@ export function App({
     }
   }, [gatewayClient]);
 
+  const refreshViewingCacheStats = useCallback(async () => {
+    if (!gatewayClient.getViewingCacheStats) return;
+    try {
+      const stats = await gatewayClient.getViewingCacheStats();
+      setViewingCacheStats(stats);
+    } catch {
+      // Keep current snapshot if background refresh fails
+    }
+  }, [gatewayClient]);
+
   const refreshAll = useCallback(async () => {
     setLoading(true);
     setErrorBanner(null);
@@ -236,6 +250,7 @@ export function App({
         feedStatusList,
         downloadJobList,
         localDatasetList,
+        viewingCacheStatsRes,
         microState,
         pinnedState,
       ] = await Promise.all([
@@ -265,6 +280,9 @@ export function App({
         gatewayClient.listLocalDatasets
           ? gatewayClient.listLocalDatasets().catch(() => [])
           : Promise.resolve([] as readonly LocalDatasetSummary[]),
+        gatewayClient.getViewingCacheStats
+          ? gatewayClient.getViewingCacheStats().catch(() => null)
+          : Promise.resolve(null as ViewingCacheStats | null),
         gatewayClient.getMicrostructureState
           ? gatewayClient.getMicrostructureState(instrumentId, 50).catch(() => ({
               instrumentId,
@@ -319,6 +337,7 @@ export function App({
       knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
       setLocalDatasets(localDatasetList);
+      setViewingCacheStats(viewingCacheStatsRes);
     } catch (error) {
       setErrorBanner(error instanceof Error ? error.message : String(error));
     } finally {
@@ -875,6 +894,32 @@ export function App({
     [gatewayClient, refreshLocalDatasets],
   );
 
+  const clearViewingCache = useCallback(
+    async (targetInstrumentId?: string): Promise<ClearViewingCacheResult> => {
+      if (!gatewayClient.clearViewingCache) {
+        throw new Error("Viewing cache API not configured");
+      }
+      const res = await gatewayClient.clearViewingCache(targetInstrumentId);
+      setViewingCacheStats(res.remainingStats);
+      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      return res;
+    },
+    [gatewayClient],
+  );
+
+  const deleteArchivedDataset = useCallback(
+    async (targetInstrumentId: string): Promise<DeleteArchivedDatasetResult> => {
+      if (!gatewayClient.deleteArchivedDataset) {
+        throw new Error("Archive deletion API not configured");
+      }
+      const res = await gatewayClient.deleteArchivedDataset(targetInstrumentId);
+      await refreshLocalDatasets();
+      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      return res;
+    },
+    [gatewayClient, refreshLocalDatasets],
+  );
+
   const togglePinnedCollector = useCallback(
     async (targetInstrumentId: string) => {
       await runMutation(async () => {
@@ -917,6 +962,7 @@ export function App({
     feedStatuses,
     downloadJobs,
     localDatasets,
+    viewingCacheStats,
     overlays,
     filteredOverlays,
     activeSources,
@@ -952,6 +998,9 @@ export function App({
     controlDownloadJob,
     refreshLocalDatasets,
     syncLocalDatasets,
+    refreshViewingCacheStats,
+    clearViewingCache,
+    deleteArchivedDataset,
     togglePinnedCollector,
     refreshAll,
   };

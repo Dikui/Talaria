@@ -780,4 +780,116 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(reservedCapRes.status).toBe(404);
   });
+
+  it("serves GET /api/viewing-cache/stats and HUMAN-only POST /api/viewing-cache/clear and DELETE /api/downloads/datasets/:instrumentId", async () => {
+    const emptyStats = {
+      instrumentIds: [],
+      instrumentCount: 0,
+      barCount: 0,
+      derivativeCount: 0,
+      liquidationCount: 0,
+      orderBookSummaryCount: 0,
+      totalRowCount: 0,
+      bytesOnDisk: 4096,
+      maxRetentionDays: 7,
+      maxBarsPerInstrument: 1000,
+    };
+    const { descriptor, gateway } = await setupServer({
+      dataFoundationOverrides: {
+        getViewingCacheStats() {
+          return {
+            ...emptyStats,
+            instrumentIds: ["BINANCE:SOL-USDT-PERP"],
+            instrumentCount: 1,
+            barCount: 25,
+            totalRowCount: 25,
+          };
+        },
+        async clearViewingCache() {
+          return {
+            clearedInstrumentIds: ["BINANCE:SOL-USDT-PERP"],
+            clearedRowCount: 25,
+            remainingStats: emptyStats,
+          };
+        },
+        async deleteArchivedDataset(instrumentId) {
+          return {
+            instrumentId,
+            deletedColdPartitions: 1,
+            deletedColdFiles: 1,
+            deletedHotRows: 0,
+            freedBytesOnDisk: 4096,
+            removed: instrumentId === "OKX:BTC-USDT-PERP",
+          };
+        },
+      },
+    });
+
+    const statsRes = await fetch(`${descriptor.baseUrl}/api/viewing-cache/stats`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(statsRes.status).toBe(200);
+    expect(((await statsRes.json()) as { barCount: number }).barCount).toBe(25);
+
+    const agentClearRes = await fetch(`${descriptor.baseUrl}/api/viewing-cache/clear`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(agentClearRes.status).toBe(403);
+
+    const scriptDeleteRes = await fetch(
+      `${descriptor.baseUrl}/api/downloads/datasets/${encodeURIComponent("OKX:BTC-USDT-PERP")}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
+      },
+    );
+    expect(scriptDeleteRes.status).toBe(403);
+
+    const humanClearRes = await fetch(`${descriptor.baseUrl}/api/viewing-cache/clear`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(humanClearRes.status).toBe(200);
+    expect(((await humanClearRes.json()) as { clearedRowCount: number }).clearedRowCount).toBe(25);
+
+    const humanDeleteRes = await fetch(
+      `${descriptor.baseUrl}/api/downloads/datasets/${encodeURIComponent("OKX:BTC-USDT-PERP")}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+      },
+    );
+    expect(humanDeleteRes.status).toBe(200);
+    expect(((await humanDeleteRes.json()) as { removed: boolean }).removed).toBe(true);
+
+    const audits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "test-human" },
+      { limit: 20 },
+    );
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.resource === "viewing_cache:clear:all" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "RESEARCH_SCRIPT" &&
+          a.resource === "archived_dataset:delete:OKX:BTC-USDT-PERP" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+  });
 });

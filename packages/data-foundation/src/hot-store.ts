@@ -6,6 +6,7 @@ import {
   DerivativeRecordSchema,
   LiquidationRecordSchema,
   OrderBookSummaryRecordSchema,
+  type ArchivePromotionReason,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
@@ -64,6 +65,7 @@ export class HotStore {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.initSchema();
   }
 
@@ -719,6 +721,208 @@ export class HotStore {
         throw error;
       }
     } finally {
+      this.db.exec("DETACH DATABASE manifest_db");
+    }
+  }
+
+  deleteInstrumentData(instrumentId: string): number {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const barsDel = this.db
+        .prepare("DELETE FROM hot_bars WHERE instrument_id = ?")
+        .run(instrumentId);
+      const derivsDel = this.db
+        .prepare("DELETE FROM hot_derivatives WHERE instrument_id = ?")
+        .run(instrumentId);
+      const liqsDel = this.db
+        .prepare("DELETE FROM hot_liquidations WHERE instrument_id = ?")
+        .run(instrumentId);
+      const obsDel = this.db
+        .prepare("DELETE FROM hot_orderbook_summaries WHERE instrument_id = ?")
+        .run(instrumentId);
+      this.db.exec("COMMIT");
+      return (
+        Number.parseInt(String(barsDel.changes), 10) +
+        Number.parseInt(String(derivsDel.changes), 10) +
+        Number.parseInt(String(liqsDel.changes), 10) +
+        Number.parseInt(String(obsDel.changes), 10)
+      );
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Atomically promotes an instrument to archived status:
+   * inserts migrated Viewing Cache rows into `data_hot.sqlite`, registers the
+   * instrument in `data_manifest.sqlite`, and removes its rows from `viewing_cache.sqlite`.
+   */
+  commitArchivePromotion(params: {
+    readonly instrumentId: string;
+    readonly reason: ArchivePromotionReason;
+    readonly archivedTs: number;
+    readonly manifestDbPath: string;
+    readonly viewingCacheDbPath: string;
+    readonly bars: readonly BarRecord[];
+    readonly derivatives: readonly DerivativeRecord[];
+    readonly liquidations: readonly LiquidationRecord[];
+    readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  }): boolean {
+    this.db.exec(`ATTACH DATABASE ${sqlStringLiteral(params.manifestDbPath)} AS manifest_db`);
+    this.db.exec(`ATTACH DATABASE ${sqlStringLiteral(params.viewingCacheDbPath)} AS viewing_db`);
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = this.db
+          .prepare(
+            "SELECT 1 AS found FROM manifest_db.archived_instruments WHERE instrument_id = ? LIMIT 1",
+          )
+          .get(params.instrumentId) as { found?: number } | undefined;
+        if (existing?.found === 1) {
+          this.db.exec("ROLLBACK");
+          return false;
+        }
+
+        if (params.bars.length > 0) {
+          const barStmt = this.db.prepare(`
+            INSERT INTO main.hot_bars (
+              instrument_id, timeframe, ts_event, ts_available,
+              open, high, low, close, volume, quote_volume,
+              taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+          `);
+          for (const b of params.bars) {
+            const parsed = BarRecordSchema.parse(b);
+            barStmt.run(
+              parsed.instrumentId,
+              parsed.timeframe,
+              parsed.tsEvent,
+              parsed.tsAvailable,
+              parsed.open,
+              parsed.high,
+              parsed.low,
+              parsed.close,
+              parsed.volume,
+              parsed.quoteVolume ?? null,
+              parsed.takerBuyVolume ?? null,
+              parsed.takerBuyQuoteVolume ?? null,
+              parsed.revision ?? 1,
+            );
+          }
+        }
+
+        if (params.derivatives.length > 0) {
+          const derivStmt = this.db.prepare(`
+            INSERT INTO main.hot_derivatives (
+              instrument_id, kind, ts_event, ts_available,
+              value, next_funding_ts, funding_interval_hours, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const d of params.derivatives) {
+            const parsed = DerivativeRecordSchema.parse(d);
+            derivStmt.run(
+              parsed.instrumentId,
+              parsed.kind,
+              parsed.tsEvent,
+              parsed.tsAvailable,
+              parsed.value,
+              parsed.nextFundingTs ?? null,
+              parsed.fundingIntervalHours ?? null,
+              parsed.revision ?? 1,
+            );
+          }
+        }
+
+        if (params.liquidations.length > 0) {
+          const liqStmt = this.db.prepare(`
+            INSERT INTO main.hot_liquidations (
+              instrument_id, ts_event, ts_available, side,
+              price, qty, notional, source, event_id, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const l of params.liquidations) {
+            const parsed = LiquidationRecordSchema.parse(l);
+            liqStmt.run(
+              parsed.instrumentId,
+              parsed.tsEvent,
+              parsed.tsAvailable,
+              parsed.side,
+              parsed.price,
+              parsed.qty,
+              parsed.notional,
+              parsed.source,
+              parsed.eventId ?? null,
+              parsed.revision ?? 1,
+            );
+          }
+        }
+
+        if (params.orderBookSummaries.length > 0) {
+          const obStmt = this.db.prepare(`
+            INSERT INTO main.hot_orderbook_summaries (
+              instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+              bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+              bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+              wall_band_pct, bid_wall_price, bid_wall_notional,
+              ask_wall_price, ask_wall_notional, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const ob of params.orderBookSummaries) {
+            const parsed = OrderBookSummaryRecordSchema.parse(ob);
+            obStmt.run(
+              parsed.instrumentId,
+              parsed.tsEvent,
+              parsed.tsAvailable,
+              parsed.bestBid,
+              parsed.bestAsk,
+              parsed.spreadBps,
+              parsed.bidDepth05Pct,
+              parsed.askDepth05Pct,
+              parsed.obi05Pct,
+              parsed.bidDepth20Pct,
+              parsed.askDepth20Pct,
+              parsed.obi20Pct,
+              parsed.wallBandPct,
+              parsed.bidWallPrice,
+              parsed.bidWallNotional,
+              parsed.askWallPrice,
+              parsed.askWallNotional,
+              parsed.revision ?? 1,
+            );
+          }
+        }
+
+        this.db
+          .prepare(
+            `
+            INSERT OR IGNORE INTO manifest_db.archived_instruments (instrument_id, reason, archived_ts)
+            VALUES (?, ?, ?)
+          `,
+          )
+          .run(params.instrumentId, params.reason, params.archivedTs);
+
+        this.db
+          .prepare("DELETE FROM viewing_db.viewing_bars WHERE instrument_id = ?")
+          .run(params.instrumentId);
+        this.db
+          .prepare("DELETE FROM viewing_db.viewing_derivatives WHERE instrument_id = ?")
+          .run(params.instrumentId);
+        this.db
+          .prepare("DELETE FROM viewing_db.viewing_liquidations WHERE instrument_id = ?")
+          .run(params.instrumentId);
+        this.db
+          .prepare("DELETE FROM viewing_db.viewing_orderbook_summaries WHERE instrument_id = ?")
+          .run(params.instrumentId);
+
+        this.db.exec("COMMIT");
+        return true;
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } finally {
+      this.db.exec("DETACH DATABASE viewing_db");
       this.db.exec("DETACH DATABASE manifest_db");
     }
   }

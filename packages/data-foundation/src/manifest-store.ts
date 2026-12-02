@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Timeframe } from "@talaria/types";
+import type { ArchivePromotionReason, Timeframe } from "@talaria/types";
 
 export type PartitionDataKind = "bars" | "derivatives" | "liquidations" | "orderbook_summary";
 
@@ -36,6 +36,7 @@ export class ManifestStore {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.initSchema();
   }
 
@@ -60,7 +61,72 @@ export class ManifestStore {
       );
       CREATE INDEX IF NOT EXISTS idx_cold_partitions_lookup
         ON cold_partitions (active, data_kind, instrument_id, sub_key, min_ts_available);
+
+      CREATE TABLE IF NOT EXISTS archived_instruments (
+        instrument_id TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        archived_ts INTEGER NOT NULL
+      );
     `);
+  }
+
+  isArchivedInstrument(instrumentId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM archived_instruments WHERE instrument_id = ? LIMIT 1")
+      .get(instrumentId) as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
+  markArchivedInstrument(
+    instrumentId: string,
+    reason: ArchivePromotionReason,
+    archivedTs: number,
+  ): boolean {
+    const result = this.db
+      .prepare(
+        `
+        INSERT OR IGNORE INTO archived_instruments (instrument_id, reason, archived_ts)
+        VALUES (?, ?, ?)
+      `,
+      )
+      .run(instrumentId, reason, archivedTs);
+    return Number.parseInt(String(result.changes), 10) > 0;
+  }
+
+  listArchivedInstrumentIds(): readonly string[] {
+    const rows = this.db
+      .prepare("SELECT instrument_id FROM archived_instruments ORDER BY instrument_id ASC")
+      .all() as Array<{ instrument_id: string }>;
+    return rows.map((r) => r.instrument_id);
+  }
+
+  deleteArchivedInstrumentData(instrumentId: string): {
+    readonly deletedPartitions: number;
+    readonly filePaths: readonly string[];
+    readonly wasArchived: boolean;
+  } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const wasArchived = this.isArchivedInstrument(instrumentId);
+      const partRows = this.db
+        .prepare("SELECT file_path FROM cold_partitions WHERE instrument_id = ?")
+        .all(instrumentId) as Array<{ file_path: string }>;
+      const delParts = this.db
+        .prepare("DELETE FROM cold_partitions WHERE instrument_id = ?")
+        .run(instrumentId);
+      this.db
+        .prepare("DELETE FROM archived_instruments WHERE instrument_id = ?")
+        .run(instrumentId);
+      this.db.exec("COMMIT");
+      return {
+        deletedPartitions: Number.parseInt(String(delParts.changes), 10),
+        filePaths: partRows.map((r) => r.file_path),
+        wasArchived: wasArchived || partRows.length > 0,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   recordPartitions(partitions: readonly ColdPartitionEntry[]): void {

@@ -120,6 +120,7 @@ export class DownloadManager {
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.manifestStore = options.manifestStore;
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
@@ -653,6 +654,21 @@ export class DownloadManager {
     if (this.activeWorker) {
       await this.activeWorker;
     }
+  }
+
+  async cancelAndClearJobsForInstrument(instrumentId: string): Promise<void> {
+    const activeRows = this.db
+      .prepare(
+        "SELECT job_id FROM download_jobs WHERE instrument_id = ? AND state IN ('QUEUED', 'RUNNING', 'PAUSED')",
+      )
+      .all(instrumentId) as Array<{ job_id: string }>;
+    for (const row of activeRows) {
+      await this.control(row.job_id, "cancel");
+    }
+    if (this.activeWorker) {
+      await this.activeWorker.catch(() => {});
+    }
+    this.db.prepare("DELETE FROM download_jobs WHERE instrument_id = ?").run(instrumentId);
   }
 
   async close(): Promise<void> {

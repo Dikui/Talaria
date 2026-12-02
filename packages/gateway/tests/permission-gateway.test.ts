@@ -16,7 +16,11 @@ import {
   type LocalDatasetSummary,
   type MarketTickEvent,
 } from "@talaria/types";
-import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import {
+  BINANCE_EXCHANGE_MARKETS,
+  FixtureMarketFeed,
+  TalariaDataFoundation,
+} from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import {
   GatewayError,
@@ -711,5 +715,313 @@ describe("PermissionGateway", () => {
           a.decision === "DENY",
       ),
     ).toBe(true);
+  });
+
+  it("enforces HUMAN-only clearViewingCache and deleteArchivedDataset with AuditRecords on ALLOW and DENY", async () => {
+    const emptyStats = {
+      instrumentIds: [],
+      instrumentCount: 0,
+      barCount: 0,
+      derivativeCount: 0,
+      liquidationCount: 0,
+      orderBookSummaryCount: 0,
+      totalRowCount: 0,
+      bytesOnDisk: 4096,
+      maxRetentionDays: 7,
+      maxBarsPerInstrument: 1000,
+    };
+    const populatedStats = {
+      ...emptyStats,
+      instrumentIds: ["BINANCE:SOL-USDT-PERP"],
+      instrumentCount: 1,
+      barCount: 50,
+      totalRowCount: 50,
+      bytesOnDisk: 16384,
+    };
+
+    const { gateway } = await setupGateway({
+      dataFoundationOverrides: {
+        getViewingCacheStats() {
+          return populatedStats;
+        },
+        async clearViewingCache(instrumentId) {
+          return {
+            clearedInstrumentIds: instrumentId ? [instrumentId] : ["BINANCE:SOL-USDT-PERP"],
+            clearedRowCount: 50,
+            remainingStats: emptyStats,
+          };
+        },
+        async deleteArchivedDataset(instrumentId) {
+          if (instrumentId === "UNKNOWN:MISSING") {
+            return {
+              instrumentId,
+              deletedColdPartitions: 0,
+              deletedColdFiles: 0,
+              deletedHotRows: 0,
+              freedBytesOnDisk: 0,
+              removed: false,
+            };
+          }
+          return {
+            instrumentId,
+            deletedColdPartitions: 1,
+            deletedColdFiles: 1,
+            deletedHotRows: 4,
+            freedBytesOnDisk: 8192,
+            removed: true,
+          };
+        },
+      },
+    });
+
+    // Read stats allowed for all principals
+    expect(await gateway.getViewingCacheStats(AGENT_CTX)).toEqual(populatedStats);
+    expect(await gateway.getViewingCacheStats(SCRIPT_CTX)).toEqual(populatedStats);
+
+    // Clear viewing cache & delete archived dataset DENIED for EXTERNAL_AGENT and RESEARCH_SCRIPT
+    await expect(gateway.clearViewingCache(AGENT_CTX)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.clearViewingCache(SCRIPT_CTX)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(
+      gateway.deleteArchivedDataset(AGENT_CTX, "OKX:BTC-USDT-PERP"),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(
+      gateway.deleteArchivedDataset(SCRIPT_CTX, "OKX:BTC-USDT-PERP"),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+
+    // HUMAN succeeds with audit records
+    const cleared = await gateway.clearViewingCache(HUMAN_CTX);
+    expect(cleared.clearedRowCount).toBe(50);
+
+    const deleted = await gateway.deleteArchivedDataset(HUMAN_CTX, "OKX:BTC-USDT-PERP");
+    expect(deleted.removed).toBe(true);
+    expect(deleted.freedBytesOnDisk).toBe(8192);
+
+    await expect(
+      gateway.deleteArchivedDataset(HUMAN_CTX, "UNKNOWN:MISSING"),
+    ).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      statusCode: 404,
+    });
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 30 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "catalog.write" &&
+          a.resource === "viewing_cache:clear:all" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "RESEARCH_SCRIPT" &&
+          a.action === "catalog.write" &&
+          a.resource === "archived_dataset:delete:OKX:BTC-USDT-PERP" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "catalog.write" &&
+          a.resource === "viewing_cache:clear:all" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "catalog.write" &&
+          a.resource === "archived_dataset:delete:OKX:BTC-USDT-PERP" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+  });
+
+  it("integrates DataFoundation + DeterministicCore + PermissionGateway for viewing isolation, overlay non-promotion, snapshot permanence, alert/pin promotion, and deletion", async () => {
+    const dir = makeTempDir();
+    const baseTs = 1_760_000_040_000;
+    const solInst = BINANCE_EXCHANGE_MARKETS.find(
+      (m) => m.instrumentId === "BINANCE:SOL-USDT-PERP",
+    )!;
+    const ethInst = BINANCE_EXCHANGE_MARKETS.find(
+      (m) => m.instrumentId === "BINANCE:ETH-USDT-PERP",
+    )!;
+
+    const feed = new FixtureMarketFeed({
+      bars: [
+        {
+          instrumentId: solInst.instrumentId,
+          timeframe: "1m",
+          tsEvent: baseTs,
+          tsAvailable: baseTs + 60_000,
+          open: assertDecimalStr("180.0"),
+          high: assertDecimalStr("182.0"),
+          low: assertDecimalStr("179.0"),
+          close: assertDecimalStr("181.5"),
+          volume: assertDecimalStr("100"),
+          isClosed: true,
+        },
+        {
+          instrumentId: ethInst.instrumentId,
+          timeframe: "1m",
+          tsEvent: baseTs,
+          tsAvailable: baseTs + 60_000,
+          open: assertDecimalStr("3000.0"),
+          high: assertDecimalStr("3020.0"),
+          low: assertDecimalStr("2990.0"),
+          close: assertDecimalStr("3010.0"),
+          volume: assertDecimalStr("50"),
+          isClosed: true,
+        },
+      ],
+    });
+    const nowTs = baseTs + 120_000;
+    const dataFoundation = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      initialInstruments: [solInst, ethInst],
+      now: () => nowTs,
+    });
+    const core = new DeterministicCore({
+      dataFoundation,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now: () => nowTs,
+    });
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now: () => nowTs,
+    });
+    cleanups.push(async () => {
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    // 1. Casual focus viewing of SOL & ETH writes ONLY to Viewing Cache
+    await gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [
+        { instrumentId: solInst.instrumentId, timeframe: "1m" },
+        { instrumentId: ethInst.instrumentId, timeframe: "1m" },
+      ],
+    });
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(false);
+    expect(dataFoundation.isArchivedInstrument(ethInst.instrumentId)).toBe(false);
+    expect((await gateway.listLocalDatasets(HUMAN_CTX)).datasets).toEqual([]);
+    expect((await gateway.getViewingCacheStats(HUMAN_CTX)).instrumentIds).toEqual([
+      ethInst.instrumentId,
+      solInst.instrumentId,
+    ]);
+
+    // 2. Creating & editing a ChartOverlay on SOL does NOT promote it to Archived Dataset
+    const createdOverlay = await gateway.upsertOverlay(HUMAN_CTX, {
+      overlayId: "ov-sol-1",
+      instrumentId: solInst.instrumentId,
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "SOL Support",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("179.5"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    await gateway.editOverlayAsHuman(HUMAN_CTX, createdOverlay.overlayId, {
+      title: "SOL Support Adjusted",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("179.6"),
+        startTs: baseTs,
+      },
+    });
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(false);
+    expect((await gateway.listLocalDatasets(HUMAN_CTX)).datasets).toEqual([]);
+
+    // 3. Freezing an EvidenceSnapshot on non-archived SOL remains intact after clearViewingCache
+    const snap = await gateway.freezeSnapshot(
+      HUMAN_CTX,
+      {
+        instrumentId: solInst.instrumentId,
+        timeframe: "1m",
+        cutoffTs: nowTs,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+    );
+    expect(snap.barCount).toBe(1);
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(false);
+
+    const cleared = await gateway.clearViewingCache(HUMAN_CTX);
+    expect(cleared.clearedInstrumentIds).toContain(solInst.instrumentId);
+    expect((await gateway.getViewingCacheStats(HUMAN_CTX)).totalRowCount).toBe(0);
+
+    const readBackSnap = await gateway.getSnapshot(HUMAN_CTX, snap.snapshotId);
+    expect(readBackSnap?.sha256).toBe(snap.sha256);
+    expect(readBackSnap?.view?.bars).toHaveLength(1);
+
+    // 4. Re-view SOL & ETH, then promote SOL via AlertRule and ETH via PinnedCollector
+    await gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [
+        { instrumentId: solInst.instrumentId, timeframe: "1m" },
+        { instrumentId: ethInst.instrumentId, timeframe: "1m" },
+      ],
+    });
+    await gateway.upsertAlertRule(HUMAN_CTX, {
+      alertId: "alert-sol-1",
+      instrumentId: solInst.instrumentId,
+      timeframe: "1m",
+      name: "SOL > 185",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("185") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    });
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(true);
+    expect(dataFoundation.isArchivedInstrument(ethInst.instrumentId)).toBe(false);
+
+    await gateway.setPinnedCollectors(HUMAN_CTX, {
+      instrumentIds: [ethInst.instrumentId],
+    });
+    expect(dataFoundation.isArchivedInstrument(ethInst.instrumentId)).toBe(true);
+    expect((await gateway.getViewingCacheStats(HUMAN_CTX)).totalRowCount).toBe(0);
+
+    const archivedList = await gateway.listLocalDatasets(HUMAN_CTX);
+    expect(archivedList.datasets.map((d) => d.instrumentId)).toEqual([
+      ethInst.instrumentId,
+      solInst.instrumentId,
+    ]);
+
+    // 5. Delete archived dataset SOL -> removed from listLocalDatasets
+    const delRes = await gateway.deleteArchivedDataset(HUMAN_CTX, solInst.instrumentId);
+    expect(delRes.removed).toBe(true);
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(false);
+    expect(
+      (await gateway.listLocalDatasets(HUMAN_CTX)).datasets.map((d) => d.instrumentId),
+    ).toEqual([ethInst.instrumentId]);
   });
 });

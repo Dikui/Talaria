@@ -10,6 +10,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
+  type ArchivePromotionReason,
   type CoreEvent,
   type DataFoundationPort,
   type DerivativeRecord,
@@ -53,6 +54,7 @@ function createStubDataFoundation(t0: number): {
   activeLiqStreams: Set<string>;
   activeObStreams: Set<string>;
   activeDerivStreams: Set<string>;
+  promotions: Array<{ readonly instrumentId: string; readonly reason: ArchivePromotionReason }>;
   emitDerivative: (rec: DerivativeRecord) => void;
   emitLiquidation: (rec: LiquidationRecord) => void;
   emitOrderBookSummary: (rec: OrderBookSummaryRecord) => void;
@@ -76,6 +78,8 @@ function createStubDataFoundation(t0: number): {
   const activeDerivStreams = new Set<string>();
   const activeLiqStreams = new Set<string>();
   const activeObStreams = new Set<string>();
+  const promotions: Array<{ readonly instrumentId: string; readonly reason: ArchivePromotionReason }> =
+    [];
   const aborts: Array<() => void> = [];
 
   const port: DataFoundationPort = {
@@ -209,6 +213,10 @@ function createStubDataFoundation(t0: number): {
     async getEvidenceSnapshot() {
       return null;
     },
+    async promoteToArchivedDataset(instrumentId, reason) {
+      promotions.push({ instrumentId, reason });
+      return true;
+    },
   };
 
   return {
@@ -216,6 +224,7 @@ function createStubDataFoundation(t0: number): {
     activeLiqStreams,
     activeObStreams,
     activeDerivStreams,
+    promotions,
     emitDerivative: (rec) => {
       for (const l of derivListeners) l(rec);
     },
@@ -256,6 +265,37 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
 
     await core.setFocusedStreams([{ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }]);
     expect(core.getManagedStreamKeys()).toEqual(["OKX:BTC-USDT-PERP:1m"]);
+    expect(stub.promotions).toEqual([]);
+
+    // Creating/editing overlays must NOT promote to archived dataset
+    await core.upsertOverlay({
+      overlayId: "ov-view-only-1",
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Drawing Only",
+      geometry: { kind: "key_level", price: assertDecimalStr("90000"), startTs: t0 },
+      lineage: [],
+      createdTs: t0,
+      updatedTs: t0,
+      active: true,
+    });
+    expect(stub.promotions).toEqual([]);
+
+    // Disabled alert rule does NOT promote; enabled alert rule promotes
+    await core.upsertAlertRule({
+      alertId: "alert-disabled",
+      instrumentId: "OKX:SOL-USDT-PERP",
+      timeframe: "1m" as Timeframe,
+      name: "Disabled alert",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("200") },
+      enabled: false,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+    expect(stub.promotions).toEqual([]);
 
     await core.upsertAlertRule({
       alertId: "alert-eth-15m",
@@ -268,6 +308,9 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       createdTs: t0,
       updatedTs: t0,
     });
+    expect(stub.promotions).toEqual([
+      { instrumentId: "OKX:ETH-USDT-PERP", reason: "alert_rule" },
+    ]);
     await core.setFocusedStreams([{ instrumentId: "OKX:SOL-USDT-PERP", timeframe: "1m" }]);
 
     expect(core.getManagedStreamKeys()).toEqual([
@@ -329,6 +372,10 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
         "OKX:ETH-USDT-PERP",
       ]);
       expect(saved).toEqual(["OKX:BTC-USDT-PERP", "OKX:ETH-USDT-PERP"]);
+      expect(stub.promotions).toEqual([
+        { instrumentId: "OKX:BTC-USDT-PERP", reason: "pinned_collector" },
+        { instrumentId: "OKX:ETH-USDT-PERP", reason: "pinned_collector" },
+      ]);
       expect(await core1.listPinnedCollectors()).toEqual([
         "OKX:BTC-USDT-PERP",
         "OKX:ETH-USDT-PERP",

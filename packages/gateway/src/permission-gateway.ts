@@ -23,11 +23,13 @@ import {
   type AuditRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
+  type ClearViewingCacheResult,
   type ContractType,
   type CoreEventStream,
   type CreateDownloadJobInput,
   type DataFoundationPort,
   type DecimalStr,
+  type DeleteArchivedDatasetResult,
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
@@ -54,6 +56,7 @@ import {
   type Timeframe,
   type VenueDataCapability,
   type VenueDescriptor,
+  type ViewingCacheStats,
 } from "@talaria/types";
 import type {
   ChartStateOptions,
@@ -1562,6 +1565,116 @@ export class PermissionGateway {
       const msg = error instanceof Error ? error.message : String(error);
       this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
     }
+  }
+
+  async getViewingCacheStats(ctx: GatewayCallerContext): Promise<ViewingCacheStats> {
+    this.authorizeOrThrow(ctx, "core.read", "viewing_cache:stats");
+    if (this.dataFoundation.getViewingCacheStats) {
+      return this.dataFoundation.getViewingCacheStats();
+    }
+    return {
+      instrumentIds: [],
+      instrumentCount: 0,
+      barCount: 0,
+      derivativeCount: 0,
+      liquidationCount: 0,
+      orderBookSummaryCount: 0,
+      totalRowCount: 0,
+      bytesOnDisk: 0,
+      maxRetentionDays: 7,
+      maxBarsPerInstrument: 1_000,
+    };
+  }
+
+  async clearViewingCache(
+    ctx: GatewayCallerContext,
+    input?: { readonly instrumentId?: string },
+  ): Promise<ClearViewingCacheResult> {
+    const rawId =
+      input && typeof input === "object" && typeof input.instrumentId === "string"
+        ? input.instrumentId
+        : undefined;
+    const trimmed = rawId !== undefined ? rawId.trim() : undefined;
+    const resource =
+      trimmed && trimmed.length > 0 ? `viewing_cache:clear:${trimmed}` : "viewing_cache:clear:all";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (rawId !== undefined && trimmed?.length === 0) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "instrumentId must be non-empty when provided",
+      );
+    }
+    if (!this.dataFoundation.clearViewingCache) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "VIEWING_CACHE_UNAVAILABLE",
+        503,
+        "DataFoundation does not support viewing cache management",
+      );
+    }
+    const result = await this.dataFoundation.clearViewingCache(trimmed);
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Cleared viewing cache (${result.clearedRowCount} row(s), instruments=${result.clearedInstrumentIds.length})`,
+    );
+    return result;
+  }
+
+  async deleteArchivedDataset(
+    ctx: GatewayCallerContext,
+    instrumentId: string,
+  ): Promise<DeleteArchivedDatasetResult> {
+    const trimmed = typeof instrumentId === "string" ? instrumentId.trim() : "";
+    const resource = `archived_dataset:delete:${trimmed || "unknown"}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (!trimmed) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "instrumentId is required",
+      );
+    }
+    if (!this.dataFoundation.deleteArchivedDataset) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "ARCHIVE_UNAVAILABLE",
+        503,
+        "DataFoundation does not support archived dataset deletion",
+      );
+    }
+    const result = await this.dataFoundation.deleteArchivedDataset(trimmed);
+    if (!result.removed) {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Archived dataset not found: ${trimmed}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Deleted archived dataset ${trimmed} (partitions=${result.deletedColdPartitions}, files=${result.deletedColdFiles}, hotRows=${result.deletedHotRows}, freedBytes=${result.freedBytesOnDisk})`,
+    );
+    return result;
   }
 
   async listAuditRecords(

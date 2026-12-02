@@ -2,8 +2,11 @@ import type { AlertRule, AlertTriggerEvent } from "./alert.js";
 import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
+  ArchivePromotionReason,
+  ClearViewingCacheResult,
   ContractType,
   CreateDownloadJobInput,
+  DeleteArchivedDatasetResult,
   DerivativeKind,
   DerivativeRecord,
   DownloadJob,
@@ -20,6 +23,7 @@ import type {
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
+  ViewingCacheStats,
 } from "./market.js";
 import type { ChartOverlay, PluginConfig } from "./overlay.js";
 import type { EvidenceSnapshot, PitQueryOptions, PointInTimeView, SnapshotReason } from "./pit.js";
@@ -72,6 +76,14 @@ export interface DataFoundationPort {
   onDownloadJobUpdated?(listener: (job: DownloadJob) => void): () => void;
   listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
   syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
+  isArchivedInstrument?(instrumentId: string): boolean;
+  promoteToArchivedDataset?(
+    instrumentId: string,
+    reason: ArchivePromotionReason,
+  ): Promise<boolean>;
+  getViewingCacheStats?(): ViewingCacheStats;
+  clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
+  deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(

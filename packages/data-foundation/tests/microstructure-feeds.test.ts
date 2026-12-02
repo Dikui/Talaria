@@ -771,7 +771,8 @@ describe("TalariaDataFoundation supervised microstructure streams, backfill & co
       "liq-live-1",
       "liq-live-2",
     ]);
-    expect(foundation.getHotStats().hotLiquidationCount).toBe(3);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getViewingCacheStats().liquidationCount).toBe(3);
     expect(statuses.some((s) => s.streamKey === `liq:${OKX_BTC_PERP.instrumentId}` && s.mode === "RECONNECTING")).toBe(true);
     expect(statuses.some((s) => s.streamKey === `liq:${OKX_BTC_PERP.instrumentId}` && s.mode === "LIVE")).toBe(true);
 
@@ -839,8 +840,9 @@ describe("TalariaDataFoundation supervised microstructure streams, backfill & co
     // seed + 3 live ticks = 4 memory broadcasts
     expect(broadcastSpreads).toEqual(["0.2", "0.4", "0.6", "0.8"]);
     expect(foundation.getLatestOrderBookSummary(BINANCE_BTC_PERP.instrumentId)?.spreadBps).toBe("0.8");
-    // Only 2 rows persisted: min0 bucket (from seed) + min0+60_000 bucket
-    expect(foundation.getHotStats().hotOrderBookSummaryCount).toBe(2);
+    // Only 2 rows persisted in Viewing Cache: min0 bucket (from seed) + min0+60_000 bucket
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getViewingCacheStats().orderBookSummaryCount).toBe(2);
     expect(statuses.some((s) => s.streamKey === `ob:${BINANCE_BTC_PERP.instrumentId}` && s.mode === "RECONNECTING")).toBe(true);
 
     await foundation.close();

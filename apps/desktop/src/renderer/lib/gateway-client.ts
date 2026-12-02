@@ -5,10 +5,12 @@ import type {
   ChartOverlay,
   ChartOverlayGeometry,
   ChartOverlayKind,
+  ClearViewingCacheResult,
   ContractType,
   CoreEvent,
   CoreIndicatorPoint,
   CreateDownloadJobInput,
+  DeleteArchivedDatasetResult,
   DerivativeKind,
   DerivativeRecord,
   DownloadJob,
@@ -30,6 +32,7 @@ import type {
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
+  ViewingCacheStats,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
 
@@ -196,6 +199,9 @@ export interface TalariaGatewayClient {
   ): Promise<DownloadJob>;
   listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
   syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
+  getViewingCacheStats?(): Promise<ViewingCacheStats>;
+  clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
+  deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   getMicrostructureState?(
     instrumentId: string,
     limit?: number,
@@ -525,6 +531,24 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       method: "POST",
       body: JSON.stringify(input ?? {}),
     });
+  }
+
+  getViewingCacheStats(): Promise<ViewingCacheStats> {
+    return this.requestJson("/api/viewing-cache/stats");
+  }
+
+  clearViewingCache(instrumentId?: string): Promise<ClearViewingCacheResult> {
+    return this.requestJson("/api/viewing-cache/clear", {
+      method: "POST",
+      body: JSON.stringify(instrumentId !== undefined ? { instrumentId } : {}),
+    });
+  }
+
+  deleteArchivedDataset(instrumentId: string): Promise<DeleteArchivedDatasetResult> {
+    return this.requestJson(
+      `/api/downloads/datasets/${encodeURIComponent(instrumentId)}`,
+      { method: "DELETE" },
+    );
   }
 
   getMicrostructureState(

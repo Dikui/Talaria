@@ -354,7 +354,18 @@ export class DeterministicCore implements DeterministicCorePort {
     if (this.registry.getPluginsDir()) {
       await this.registry.reload();
     }
-    if (this.store.listPinnedCollectors().length > 0) {
+    const pinned = this.store.listPinnedCollectors();
+    for (const instrumentId of pinned) {
+      if (this.dataFoundation.instruments.get(instrumentId)) {
+        await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "pinned_collector");
+      }
+    }
+    for (const rule of this.store.listAlertRules()) {
+      if (rule.enabled && this.dataFoundation.instruments.get(rule.instrumentId)) {
+        await this.dataFoundation.promoteToArchivedDataset?.(rule.instrumentId, "alert_rule");
+      }
+    }
+    if (pinned.length > 0) {
       await this.refreshManagedStreams();
     }
   }
@@ -421,6 +432,9 @@ export class DeterministicCore implements DeterministicCorePort {
 
   async upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
     const saved = this.store.upsertAlertRule(rule);
+    if (saved.enabled && this.dataFoundation.instruments.get(saved.instrumentId)) {
+      await this.dataFoundation.promoteToArchivedDataset?.(saved.instrumentId, "alert_rule");
+    }
     await this.refreshManagedStreams();
     return saved;
   }
@@ -466,6 +480,10 @@ export class DeterministicCore implements DeterministicCorePort {
           `Pinned collector must be a perpetual instrument, got ${inst.contractType} for ${instrumentId}`,
         );
       }
+    }
+
+    for (const instrumentId of unique) {
+      await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "pinned_collector");
     }
 
     const saved = this.store.setPinnedCollectors(unique, this.now());

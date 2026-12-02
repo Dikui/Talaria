@@ -30,6 +30,7 @@ import {
   type SystemTradingMode,
   type VenueDataCapability,
   type VenueDescriptor,
+  type ViewingCacheStats,
 } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
 import { App } from "../src/renderer/App.js";
@@ -141,6 +142,7 @@ function makeFakeGatewayClient(overrides?: {
   triggers?: AlertTriggerEvent[];
   emptyMicrostructureFor?: readonly string[];
   localDatasets?: LocalDatasetSummary[];
+  viewingCacheStats?: ViewingCacheStats;
 }) {
   const bars = makeSampleBars();
   let overlays = makeSampleOverlays(bars);
@@ -609,6 +611,18 @@ function makeFakeGatewayClient(overrides?: {
   ];
   let downloadJobs: DownloadJob[] = [];
   let localDatasets: LocalDatasetSummary[] = overrides?.localDatasets ?? [];
+  let viewingCacheStats: ViewingCacheStats = overrides?.viewingCacheStats ?? {
+    instrumentIds: [],
+    instrumentCount: 0,
+    barCount: 0,
+    derivativeCount: 0,
+    liquidationCount: 0,
+    orderBookSummaryCount: 0,
+    totalRowCount: 0,
+    bytesOnDisk: 4096,
+    maxRetentionDays: 7,
+    maxBarsPerInstrument: 1000,
+  };
   const listeners = new Set<(event: CoreEvent) => void>();
 
   const calls = {
@@ -626,6 +640,9 @@ function makeFakeGatewayClient(overrides?: {
     controlDownloadJob: vi.fn(),
     listLocalDatasets: vi.fn(),
     syncLocalDatasets: vi.fn(),
+    getViewingCacheStats: vi.fn(),
+    clearViewingCache: vi.fn(),
+    deleteArchivedDataset: vi.fn(),
     setPinnedCollectors: vi.fn(),
   };
 
@@ -899,6 +916,46 @@ function makeFakeGatewayClient(overrides?: {
         downloadJobs = [...enqueuedJobs, ...downloadJobs];
       }
       return { enqueuedJobs, skippedUpToDate };
+    },
+    getViewingCacheStats: async () => {
+      calls.getViewingCacheStats();
+      return viewingCacheStats;
+    },
+    clearViewingCache: async (instId) => {
+      calls.clearViewingCache(instId);
+      const clearedInstrumentIds = instId
+        ? viewingCacheStats.instrumentIds.filter((id) => id === instId)
+        : [...viewingCacheStats.instrumentIds];
+      const clearedRowCount = viewingCacheStats.totalRowCount;
+      viewingCacheStats = {
+        ...viewingCacheStats,
+        instrumentIds: [],
+        instrumentCount: 0,
+        barCount: 0,
+        derivativeCount: 0,
+        liquidationCount: 0,
+        orderBookSummaryCount: 0,
+        totalRowCount: 0,
+        bytesOnDisk: 4096,
+      };
+      return {
+        clearedInstrumentIds,
+        clearedRowCount,
+        remainingStats: viewingCacheStats,
+      };
+    },
+    deleteArchivedDataset: async (instId) => {
+      calls.deleteArchivedDataset(instId);
+      const target = localDatasets.find((d) => d.instrumentId === instId);
+      localDatasets = localDatasets.filter((d) => d.instrumentId !== instId);
+      return {
+        instrumentId: instId,
+        deletedColdPartitions: target ? 1 : 0,
+        deletedColdFiles: target ? 1 : 0,
+        deletedHotRows: 0,
+        freedBytesOnDisk: target?.bytesOnDisk ?? 0,
+        removed: Boolean(target),
+      };
     },
     getMicrostructureState: async (instId) => {
       if (overrides?.emptyMicrostructureFor?.includes(instId)) {
@@ -1914,6 +1971,101 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
+    });
+  });
+
+  it("supports clearing Viewing Cache and deleting an Archived Dataset with confirmation across zh-CN & en", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const initialDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 10,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 2_097_152,
+        hasGaps: false,
+      },
+    ];
+    const { client, calls } = makeFakeGatewayClient({
+      localDatasets: initialDatasets,
+      viewingCacheStats: {
+        instrumentIds: ["BINANCE:SOL-USDT-PERP", "OKX:DOGE-USDT-PERP"],
+        instrumentCount: 2,
+        barCount: 240,
+        derivativeCount: 18,
+        liquidationCount: 4,
+        orderBookSummaryCount: 2,
+        totalRowCount: 264,
+        bytesOnDisk: 65_536,
+        maxRetentionDays: 7,
+        maxBarsPerInstrument: 1000,
+      },
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("viewing-cache-summary").textContent).toContain("264");
+    });
+
+    // Clear Viewing Cache with confirmation bar (cancel first, then confirm)
+    fireEvent.click(screen.getByTestId("clear-viewing-cache-btn"));
+    expect(screen.getByTestId("viewing-cache-confirm-bar")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("cancel-clear-viewing-cache-btn"));
+    expect(screen.queryByTestId("viewing-cache-confirm-bar")).toBeNull();
+    expect(calls.clearViewingCache).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("clear-viewing-cache-btn"));
+    fireEvent.click(screen.getByTestId("confirm-clear-viewing-cache-btn"));
+    await waitFor(() => {
+      expect(calls.clearViewingCache).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("viewing-cache-feedback").textContent).toContain("264");
+      expect(screen.getByTestId("viewing-cache-empty")).toBeTruthy();
+      expect((screen.getByTestId("clear-viewing-cache-btn") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    });
+
+    // Delete Archived Dataset with confirmation bar
+    fireEvent.click(screen.getByTestId("delete-dataset-OKX:BTC-USDT-PERP"));
+    expect(screen.getByTestId("delete-dataset-confirm-OKX:BTC-USDT-PERP")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("cancel-delete-dataset-OKX:BTC-USDT-PERP"));
+    expect(screen.queryByTestId("delete-dataset-confirm-OKX:BTC-USDT-PERP")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("delete-dataset-OKX:BTC-USDT-PERP"));
+    fireEvent.click(screen.getByTestId("confirm-delete-dataset-OKX:BTC-USDT-PERP"));
+    await waitFor(() => {
+      expect(calls.deleteArchivedDataset).toHaveBeenCalledWith("OKX:BTC-USDT-PERP");
+      expect(screen.queryByTestId("local-dataset-OKX:BTC-USDT-PERP")).toBeNull();
+      expect(screen.getByTestId("local-datasets-sync-feedback").textContent).toContain("2.00 MB");
+    });
+
+    // Switch locale to English & verify empty state copy
+    fireEvent.click(
+      within(screen.getByTestId("data-downloads-dialog")).getByRole("button", {
+        name: /关闭|Close/i,
+      }),
+    );
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("viewing-cache-empty").textContent).toContain(
+        "Viewing cache is empty",
+      );
     });
   });
 });

@@ -420,3 +420,44 @@ export const IncrementalSyncResultSchema = z.object({
   skippedUpToDate: z.array(z.string().min(1)),
 });
 export type IncrementalSyncResult = z.infer<typeof IncrementalSyncResultSchema>;
+
+export const ARCHIVE_PROMOTION_REASONS = [
+  "download_job",
+  "alert_rule",
+  "pinned_collector",
+  "legacy_migration",
+  "manual_ingest",
+] as const;
+export const ArchivePromotionReasonSchema = z.enum(ARCHIVE_PROMOTION_REASONS);
+export type ArchivePromotionReason = z.infer<typeof ArchivePromotionReasonSchema>;
+
+export const ViewingCacheStatsSchema = z.object({
+  instrumentIds: z.array(z.string().min(1)),
+  instrumentCount: z.number().int().nonnegative(),
+  barCount: z.number().int().nonnegative(),
+  derivativeCount: z.number().int().nonnegative(),
+  liquidationCount: z.number().int().nonnegative(),
+  orderBookSummaryCount: z.number().int().nonnegative(),
+  totalRowCount: z.number().int().nonnegative(),
+  bytesOnDisk: z.number().int().nonnegative(),
+  maxRetentionDays: z.number().int().positive(),
+  maxBarsPerInstrument: z.number().int().positive(),
+});
+export type ViewingCacheStats = z.infer<typeof ViewingCacheStatsSchema>;
+
+export const ClearViewingCacheResultSchema = z.object({
+  clearedInstrumentIds: z.array(z.string().min(1)),
+  clearedRowCount: z.number().int().nonnegative(),
+  remainingStats: ViewingCacheStatsSchema,
+});
+export type ClearViewingCacheResult = z.infer<typeof ClearViewingCacheResultSchema>;
+
+export const DeleteArchivedDatasetResultSchema = z.object({
+  instrumentId: z.string().min(1),
+  deletedColdPartitions: z.number().int().nonnegative(),
+  deletedColdFiles: z.number().int().nonnegative(),
+  deletedHotRows: z.number().int().nonnegative(),
+  freedBytesOnDisk: z.number().int().nonnegative(),
+  removed: z.boolean(),
+});
+export type DeleteArchivedDatasetResult = z.infer<typeof DeleteArchivedDatasetResultSchema>;

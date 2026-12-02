@@ -283,8 +283,23 @@ describe("TalariaDaemon", () => {
       );
       expect(barsResForTarget.status).toBe(200);
       const barsPayload = (await barsResForTarget.json()) as { bars: Array<{ tsEvent: number }> };
-      expect(barsPayload.bars).toHaveLength(60);
+      // Non-archived casual viewing retains 7 days of 4h bars in Viewing Cache (43 bars)
+      expect(barsPayload.bars).toHaveLength(43);
     }
+
+    const datasetsRes = await fetch(`${daemon.descriptor.baseUrl}/api/downloads/datasets`, {
+      headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` },
+    });
+    expect(datasetsRes.status).toBe(200);
+    const datasetsPayload = (await datasetsRes.json()) as {
+      datasets: Array<{ instrumentId: string }>;
+    };
+    expect(datasetsPayload.datasets.some((d) => d.instrumentId === "OKX:SOL-USDT-PERP")).toBe(
+      false,
+    );
+    expect(datasetsPayload.datasets.some((d) => d.instrumentId === "BINANCE:SOL-USDT-SPOT")).toBe(
+      false,
+    );
   });
 
   it("parses CLI flags cleanly and rejects invalid combinations", () => {

@@ -83,8 +83,12 @@ export function DataDownloadsModal({
     activeInstrument,
     downloadJobs,
     localDatasets,
+    viewingCacheStats,
     refreshLocalDatasets,
     syncLocalDatasets,
+    refreshViewingCacheStats,
+    clearViewingCache,
+    deleteArchivedDataset,
     discoverVenueInstruments,
     enqueueDownloadJob,
     controlDownloadJob,
@@ -114,14 +118,25 @@ export function DataDownloadsModal({
   const [syncTarget, setSyncTarget] = useState<string | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [confirmClearCache, setConfirmClearCache] = useState<boolean>(false);
+  const [clearingCache, setClearingCache] = useState<boolean>(false);
+  const [cacheFeedback, setCacheFeedback] = useState<string | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setSyncTarget(null);
     setSyncFeedback(null);
     setSyncError(null);
+    setConfirmClearCache(false);
+    setCacheFeedback(null);
+    setCacheError(null);
+    setConfirmDeleteId(null);
     void refreshLocalDatasets?.();
-  }, [open, refreshLocalDatasets]);
+    void refreshViewingCacheStats?.();
+  }, [open, refreshLocalDatasets, refreshViewingCacheStats]);
 
   useEffect(() => {
     if (!open) return;
@@ -232,6 +247,42 @@ export function DataDownloadsModal({
     }
   };
 
+  const handleClearViewingCache = async () => {
+    if (!clearViewingCache) return;
+    setCacheError(null);
+    setCacheFeedback(null);
+    setClearingCache(true);
+    try {
+      const res = await clearViewingCache();
+      setConfirmClearCache(false);
+      setCacheFeedback(
+        t.viewingCacheClearedBanner(res.clearedRowCount, res.clearedInstrumentIds.length),
+      );
+    } catch (error) {
+      setCacheError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleDeleteArchivedDataset = async (targetInstrumentId: string) => {
+    if (!deleteArchivedDataset) return;
+    setSyncError(null);
+    setSyncFeedback(null);
+    setDeletingId(targetInstrumentId);
+    try {
+      const res = await deleteArchivedDataset(targetInstrumentId);
+      setConfirmDeleteId(null);
+      setSyncFeedback(
+        t.datasetDeletedBanner(targetInstrumentId, formatBytes(res.freedBytesOnDisk)),
+      );
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const renderJobActions = (job: DownloadJob) => {
     const canPause = job.state === "RUNNING" || job.state === "QUEUED";
     const canResume = job.state === "PAUSED" || job.state === "FAILED";
@@ -297,6 +348,99 @@ export function DataDownloadsModal({
         </div>
 
         <div className="downloads-body">
+          <div className="viewing-cache-section" data-testid="viewing-cache-section">
+            <div className="section-header local-datasets-header">
+              <div className="local-datasets-heading-group">
+                <h4>{t.viewingCacheHeading}</h4>
+                <span className="kind-badge">{t.viewingCachePolicyBadge}</span>
+              </div>
+              {clearViewingCache && (
+                <button
+                  type="button"
+                  className="btn-danger-outline btn-xs"
+                  data-testid="clear-viewing-cache-btn"
+                  disabled={
+                    clearingCache || (viewingCacheStats !== null && viewingCacheStats.totalRowCount === 0)
+                  }
+                  onClick={() => {
+                    setCacheFeedback(null);
+                    setCacheError(null);
+                    setConfirmClearCache(true);
+                  }}
+                >
+                  {clearingCache ? t.clearingViewingCacheBtn : t.clearViewingCacheBtn}
+                </button>
+              )}
+            </div>
+
+            {cacheFeedback && (
+              <div
+                className="downloads-sync-feedback"
+                role="status"
+                data-testid="viewing-cache-feedback"
+              >
+                {cacheFeedback}
+              </div>
+            )}
+            {cacheError && <div className="form-error">{cacheError}</div>}
+
+            {confirmClearCache && (
+              <div
+                className="storage-confirm-bar"
+                role="alertdialog"
+                data-testid="viewing-cache-confirm-bar"
+              >
+                <span className="storage-confirm-text">{t.confirmClearViewingCachePrompt}</span>
+                <div className="storage-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn-danger btn-xs"
+                    data-testid="confirm-clear-viewing-cache-btn"
+                    disabled={clearingCache}
+                    onClick={() => void handleClearViewingCache()}
+                  >
+                    {clearingCache ? t.clearingViewingCacheBtn : t.confirmClearViewingCacheBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    data-testid="cancel-clear-viewing-cache-btn"
+                    disabled={clearingCache}
+                    onClick={() => setConfirmClearCache(false)}
+                  >
+                    {t.cancelBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {viewingCacheStats && viewingCacheStats.totalRowCount > 0 ? (
+              <div className="viewing-cache-meta" data-testid="viewing-cache-summary">
+                <span>
+                  {t.viewingCacheSummary(
+                    viewingCacheStats.instrumentCount,
+                    viewingCacheStats.barCount,
+                    viewingCacheStats.totalRowCount,
+                    formatBytes(viewingCacheStats.bytesOnDisk),
+                  )}
+                </span>
+                {viewingCacheStats.instrumentIds.length > 0 && (
+                  <div className="viewing-cache-chips">
+                    {viewingCacheStats.instrumentIds.map((id) => (
+                      <span key={id} className="kind-badge">
+                        {id}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="empty-state" data-testid="viewing-cache-empty">
+                {t.viewingCacheEmpty}
+              </div>
+            )}
+          </div>
+
           <div className="local-datasets-section" data-testid="local-datasets-section">
             <div className="section-header local-datasets-header">
               <div className="local-datasets-heading-group">
@@ -356,16 +500,68 @@ export function DataDownloadsModal({
                             </span>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className="btn-secondary btn-xs"
-                          data-testid={`sync-dataset-${ds.instrumentId}`}
-                          disabled={syncTarget !== null}
-                          onClick={() => void handleSync(ds.instrumentId)}
-                        >
-                          {syncTarget === ds.instrumentId ? t.syncingDatasetsBtn : t.syncDatasetBtn}
-                        </button>
+                        <div className="local-dataset-actions">
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            data-testid={`sync-dataset-${ds.instrumentId}`}
+                            disabled={syncTarget !== null || deletingId !== null}
+                            onClick={() => void handleSync(ds.instrumentId)}
+                          >
+                            {syncTarget === ds.instrumentId ? t.syncingDatasetsBtn : t.syncDatasetBtn}
+                          </button>
+                          {deleteArchivedDataset && (
+                            <button
+                              type="button"
+                              className="btn-danger-outline btn-xs"
+                              data-testid={`delete-dataset-${ds.instrumentId}`}
+                              disabled={syncTarget !== null || deletingId !== null}
+                              onClick={() => {
+                                setSyncError(null);
+                                setConfirmDeleteId(ds.instrumentId);
+                              }}
+                            >
+                              {deletingId === ds.instrumentId
+                                ? t.deletingDatasetBtn
+                                : t.deleteDatasetBtn}
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {confirmDeleteId === ds.instrumentId && (
+                        <div
+                          className="storage-confirm-bar"
+                          role="alertdialog"
+                          data-testid={`delete-dataset-confirm-${ds.instrumentId}`}
+                        >
+                          <span className="storage-confirm-text">
+                            {t.deleteDatasetConfirmPrompt(ds.instrumentId)}
+                          </span>
+                          <div className="storage-confirm-actions">
+                            <button
+                              type="button"
+                              className="btn-danger btn-xs"
+                              data-testid={`confirm-delete-dataset-${ds.instrumentId}`}
+                              disabled={deletingId !== null}
+                              onClick={() => void handleDeleteArchivedDataset(ds.instrumentId)}
+                            >
+                              {deletingId === ds.instrumentId
+                                ? t.deletingDatasetBtn
+                                : t.confirmDeleteDatasetBtn}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary btn-xs"
+                              data-testid={`cancel-delete-dataset-${ds.instrumentId}`}
+                              disabled={deletingId !== null}
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              {t.cancelBtn}
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       <div className="local-dataset-timeframes">
                         {ds.timeframes.map((tfSummary) => (

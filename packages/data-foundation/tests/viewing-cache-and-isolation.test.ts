@@ -1,0 +1,383 @@
+/**
+ * Spec tests for ADR-0006 Viewing Cache vs Archived Dataset physical isolation,
+ * rolling eviction (7d & 1,000 bars), self-contained Evidence Snapshots,
+ * atomic promotion, legacy migration recognition, and dataset deletion.
+ * Provenance: Ticket 02, ADR-0006, GLOSSARY.md.
+ * Scale: medium | Kind: spec
+ */
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type MarketTickEvent,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  BINANCE_EXCHANGE_MARKETS,
+  TalariaDataFoundation,
+  ViewingCacheStore,
+  timeframeToMs,
+  type MarketFeed,
+} from "../src/index.js";
+
+const SOL_PERP = BINANCE_EXCHANGE_MARKETS.find(
+  (m) => m.instrumentId === "BINANCE:SOL-USDT-PERP",
+)!;
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-df-vc-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeClosedBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  tsAvailable: number,
+  closeVal = "90000",
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(closeVal),
+    high: assertDecimalStr(closeVal),
+    low: assertDecimalStr(closeVal),
+    close: assertDecimalStr(closeVal),
+    volume: assertDecimalStr("2.5"),
+    isClosed: true,
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("ViewingCacheStore rolling eviction", () => {
+  it("evicts bars older than 7 days and bounds per-instrument bar count to 1,000", () => {
+    const dataDir = makeTempDir();
+    const store = new ViewingCacheStore(dataDir);
+    const tfMs = timeframeToMs("1m");
+    const dayMs = 86_400_000;
+    const t0 = 1_760_000_040_000;
+
+    // 1. Insert bars spanning 10 days (day 0, day 2, day 9, day 10)
+    const instrumentA = "BINANCE:SOL-USDT-PERP";
+    store.appendBar(makeClosedBar(instrumentA, "15m", t0, t0 + 1_000, "100"));
+    store.appendBar(makeClosedBar(instrumentA, "15m", t0 + 2 * dayMs, t0 + 2 * dayMs + 1_000, "102"));
+    store.appendBar(makeClosedBar(instrumentA, "15m", t0 + 9 * dayMs, t0 + 9 * dayMs + 1_000, "109"));
+    store.appendBar(makeClosedBar(instrumentA, "15m", t0 + 10 * dayMs, t0 + 10 * dayMs + 1_000, "110"));
+
+    const retainedA = store.readBarsForQuery(instrumentA, "15m", t0 + 11 * dayMs);
+    expect(retainedA.map((r) => r.bar.close)).toEqual(["109", "110"]);
+
+    // 2. Insert 1,200 bars within 7 days for instrumentB -> capped at 1,000 newest bars
+    const instrumentB = "OKX:ETH-USDT-PERP";
+    for (let i = 0; i < 1_200; i += 1) {
+      const ts = t0 + i * tfMs;
+      store.appendBar(makeClosedBar(instrumentB, "1m", ts, ts + tfMs, String(3_000 + i)));
+    }
+    const retainedB = store.readBarsForQuery(instrumentB, "1m", t0 + 2_000 * tfMs);
+    expect(retainedB).toHaveLength(1_000);
+    expect(retainedB[0]!.bar.tsEvent).toBe(t0 + 200 * tfMs);
+    expect(retainedB[999]!.bar.tsEvent).toBe(t0 + 1_199 * tfMs);
+
+    const stats = store.getStats();
+    expect(stats.instrumentIds).toEqual([instrumentA, instrumentB]);
+    expect(stats.barCount).toBe(1_002);
+    expect(stats.maxRetentionDays).toBe(7);
+    expect(stats.maxBarsPerInstrument).toBe(1_000);
+
+    store.close();
+  });
+});
+
+describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () => {
+  it("keeps casual viewing isolated in viewing_cache.sqlite, skips listLocalDatasets/syncLocalDatasets, and avoids multi-day gap-bridge jobs on reopen", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const dayMs = 86_400_000;
+    const t0 = 1_760_000_040_000;
+    let clockTs = t0 + 10 * m1Ms;
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+
+    const streamEvents: MarketTickEvent[] = [
+      {
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: t0 + 10 * m1Ms,
+        tsAvailable: t0 + 11 * m1Ms,
+        bar: makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", t0 + 10 * m1Ms, t0 + 11 * m1Ms, "180"),
+        isBarClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: t0 + 40 * m1Ms,
+        tsAvailable: t0 + 41 * m1Ms,
+        bar: makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", t0 + 40 * m1Ms, t0 + 41 * m1Ms, "185"),
+        isBarClosed: true,
+      },
+    ];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+        const end = opts?.untilTs ?? clockTs;
+        const limit = Math.min(opts?.limit ?? 10, 10);
+        const start = opts?.sinceTs ?? end - (limit - 1) * m1Ms;
+        const out: BarRecord[] = [];
+        for (let ts = start; ts <= end; ts += m1Ms) {
+          out.push(makeClosedBar(inst.instrumentId, tf, ts, end, "181"));
+          if (out.length >= limit) break;
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives(inst, _kinds, opts) {
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            tsEvent: opts?.untilTs ?? clockTs,
+            tsAvailable: clockTs,
+            value: assertDecimalStr("0.0001"),
+          },
+        ];
+      },
+      async *streamBars() {
+        for (const ev of streamEvents) {
+          yield ev;
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      maxGapBars: 10,
+      initialInstruments: [SOL_PERP],
+      now: () => clockTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+
+    await foundation.ensureRecentHistory(targetId, "1m", 5);
+    const received: MarketTickEvent[] = [];
+    for await (const tick of foundation.subscribeRealtime(targetId, "1m")) {
+      received.push(tick);
+      if (received.length >= 2) break;
+    }
+
+    // Must be isolated in viewing_cache.sqlite; HotStore, ColdStore, DownloadJobs, listLocalDatasets remain empty
+    expect(existsSync(path.join(dataDir, "viewing_cache.sqlite"))).toBe(true);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getManifestPartitions()).toHaveLength(0);
+    expect(foundation.listDownloadJobs()).toHaveLength(0);
+    expect(await foundation.listLocalDatasets()).toEqual([]);
+
+    const syncRes = await foundation.syncLocalDatasets();
+    expect(syncRes).toEqual({ enqueuedJobs: [], skippedUpToDate: [] });
+
+    const vcStats = foundation.getViewingCacheStats();
+    expect(vcStats.instrumentIds).toEqual([targetId]);
+    expect(vcStats.barCount).toBeGreaterThan(0);
+
+    // Reopen 12 days later: refreshes ONLY recent window, evicts old bars, enqueues 0 DownloadJobs
+    clockTs = t0 + 12 * dayMs;
+    fetchCalls.length = 0;
+    await foundation.ensureRecentHistory(targetId, "1m", 5);
+    expect(foundation.listDownloadJobs()).toHaveLength(0);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.sinceTs).toBeGreaterThan(t0 + 11 * dayMs);
+
+    const viewAfterReopen = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: clockTs + m1Ms,
+      limitBars: 100,
+      includeDerivatives: true,
+    });
+    expect(viewAfterReopen.bars.length).toBeGreaterThan(0);
+    expect(viewAfterReopen.bars.every((b) => b.tsEvent >= t0 + 5 * dayMs)).toBe(true);
+
+    await foundation.close();
+  });
+
+  it("freezes self-contained EvidenceSnapshots from Viewing Cache that remain SHA-256 verifiable after clearViewingCache", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const nowTs = t0 + 10 * m1Ms;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf) {
+        return [
+          makeClosedBar(inst.instrumentId, tf, t0, t0 + m1Ms, "220.5"),
+          makeClosedBar(inst.instrumentId, tf, t0 + m1Ms, t0 + 2 * m1Ms, "221.0"),
+        ];
+      },
+      async fetchHistoricalDerivatives(inst) {
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            tsEvent: t0,
+            tsAvailable: t0 + m1Ms,
+            value: assertDecimalStr("0.00012"),
+          },
+        ];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    await foundation.ensureRecentHistory(targetId, "1m", 10);
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+    expect(foundation.getViewingCacheStats().barCount).toBe(2);
+
+    const frozen = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: targetId,
+        timeframe: "1m",
+        cutoffTs: nowTs,
+        limitBars: 10,
+        includeDerivatives: true,
+      },
+      "MANUAL_VIEW",
+    );
+    expect(frozen.barCount).toBe(2);
+    expect(frozen.derivativeCount).toBe(1);
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+
+    // Clear Viewing Cache completely
+    const cleared = await foundation.clearViewingCache();
+    expect(cleared.clearedInstrumentIds).toEqual([targetId]);
+    expect(cleared.remainingStats.totalRowCount).toBe(0);
+
+    // EvidenceSnapshot remains 100% intact & SHA-256 verified
+    const loaded = await foundation.getEvidenceSnapshot(frozen.snapshotId);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.sha256).toBe(frozen.sha256);
+    expect(loaded?.view?.bars).toHaveLength(2);
+    expect(loaded?.view?.derivatives).toHaveLength(1);
+
+    await foundation.close();
+  });
+
+  it("atomically promotes Viewing Cache rows on enqueueDownloadJob, recognizes legacy pre-ADR-0006 data, and supports deleteArchivedDataset", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const nowTs = t0 + 10 * m1Ms;
+
+    // 1. Seed a legacy hot row directly in data_hot.sqlite (without archived_instruments entry)
+    {
+      const bootstrap = new TalariaDataFoundation({ dataDir, now: () => nowTs });
+      await bootstrap.close();
+      const hotDb = new DatabaseSync(path.join(dataDir, "data_hot.sqlite"));
+      hotDb
+        .prepare(
+          `
+          INSERT INTO hot_bars (
+            instrument_id, timeframe, ts_event, ts_available,
+            open, high, low, close, volume, is_closed, revision
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+        `,
+        )
+        .run("OKX:BTC-USDT-PERP", "1m", t0, t0 + m1Ms, "80000", "80100", "79900", "80050", "1.5");
+      hotDb.close();
+      const manifestDb = new DatabaseSync(path.join(dataDir, "data_manifest.sqlite"));
+      manifestDb.prepare("DELETE FROM archived_instruments").run();
+      manifestDb.close();
+    }
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const ts = opts?.sinceTs ?? t0;
+        return [makeClosedBar(inst.instrumentId, tf, ts, nowTs, "180.25")];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    // Legacy instrument smoothly recognized as archived
+    expect(foundation.isArchivedInstrument("OKX:BTC-USDT-PERP")).toBe(true);
+    const initialDatasets = await foundation.listLocalDatasets();
+    expect(initialDatasets.map((d) => d.instrumentId)).toEqual(["OKX:BTC-USDT-PERP"]);
+
+    // Casual view BINANCE:SOL-USDT-PERP into Viewing Cache
+    const solId = "BINANCE:SOL-USDT-PERP";
+    await foundation.ensureRecentHistory(solId, "1m", 10);
+    expect(foundation.isArchivedInstrument(solId)).toBe(false);
+    expect(foundation.getViewingCacheStats().barCount).toBe(1);
+
+    // Enqueue DownloadJob -> promotes BINANCE:SOL-USDT-PERP atomically and migrates Viewing Cache rows
+    const job = await foundation.enqueueDownloadJob({
+      instrumentId: solId,
+      timeframes: ["1m"],
+      rangePreset: "7d",
+      includeDerivatives: false,
+    });
+    expect(job.instrumentId).toBe(solId);
+    expect(foundation.isArchivedInstrument(solId)).toBe(true);
+    expect(foundation.getViewingCacheStats().barCount).toBe(0);
+
+    await foundation.waitForDownloadsIdle();
+    const afterPromotion = await foundation.listLocalDatasets();
+    expect(afterPromotion.map((d) => d.instrumentId)).toEqual([solId, "OKX:BTC-USDT-PERP"]);
+
+    // Flush OKX:BTC-USDT-PERP to cold Parquet, then deleteArchivedDataset -> removes Parquet & manifest & hot rows
+    await foundation.flushColdStore();
+    const partitionsBefore = foundation.getManifestPartitions().filter(
+      (p) => p.instrumentId === "OKX:BTC-USDT-PERP",
+    );
+    expect(partitionsBefore.length).toBeGreaterThan(0);
+
+    const delResult = await foundation.deleteArchivedDataset("OKX:BTC-USDT-PERP");
+    expect(delResult.removed).toBe(true);
+    expect(delResult.deletedColdPartitions).toBe(partitionsBefore.length);
+    expect(delResult.deletedColdFiles).toBe(partitionsBefore.length);
+    expect(delResult.freedBytesOnDisk).toBeGreaterThan(0);
+    expect(foundation.isArchivedInstrument("OKX:BTC-USDT-PERP")).toBe(false);
+
+    for (const part of partitionsBefore) {
+      expect(existsSync(path.join(dataDir, part.filePath))).toBe(false);
+    }
+
+    const afterDelete = await foundation.listLocalDatasets();
+    expect(afterDelete.map((d) => d.instrumentId)).toEqual([solId]);
+
+    await foundation.close();
+  });
+});

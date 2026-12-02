@@ -86,6 +86,13 @@ export {
 } from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export {
+  DEFAULT_VIEWING_CACHE_MAX_BARS,
+  DEFAULT_VIEWING_CACHE_MAX_DAYS,
+  ViewingCacheStore,
+  type ViewingCacheMigrationBundle,
+  type ViewingCacheStoreOptions,
+} from "./viewing-cache-store.js";
+export {
   ACTIVE_VENUE_CAPABILITIES,
   BINANCE_DATA_CAPABILITY,
   OKX_DATA_CAPABILITY,

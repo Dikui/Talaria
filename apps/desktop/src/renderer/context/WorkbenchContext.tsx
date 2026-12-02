@@ -6,10 +6,12 @@ import type {
   BarRecord,
   ChartOverlay,
   ChartOverlayKind,
+  ClearViewingCacheResult,
   ContractType,
   CoreIndicatorPoint,
   CreateDownloadJobInput,
   DecimalStr,
+  DeleteArchivedDatasetResult,
   DerivativeKind,
   DerivativeRecord,
   DownloadJob,
@@ -28,6 +30,7 @@ import type {
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
+  ViewingCacheStats,
 } from "@talaria/types";
 import type {
   PluginDescriptor,
@@ -81,6 +84,7 @@ export interface WorkbenchContextValue {
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
   readonly localDatasets: readonly LocalDatasetSummary[];
+  readonly viewingCacheStats: ViewingCacheStats | null;
   readonly overlays: readonly ChartOverlay[];
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly activeSources: readonly OutputSource[];
@@ -131,6 +135,9 @@ export interface WorkbenchContextValue {
   ): Promise<void>;
   refreshLocalDatasets(): Promise<void>;
   syncLocalDatasets(instrumentId?: string): Promise<IncrementalSyncResult>;
+  refreshViewingCacheStats?(): Promise<void>;
+  clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
+  deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
 }

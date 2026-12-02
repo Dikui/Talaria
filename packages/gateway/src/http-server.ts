@@ -709,6 +709,30 @@ export class GatewayServer {
         return;
       }
 
+      const deleteDatasetMatch = /^\/api\/downloads\/datasets\/([^/]+)$/.exec(pathname);
+      if (method === "DELETE" && deleteDatasetMatch) {
+        const instrumentId = decodePathParam(deleteDatasetMatch[1]!);
+        const result = await this.gateway.deleteArchivedDataset(ctx, instrumentId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/viewing-cache/stats") {
+        const stats = await this.gateway.getViewingCacheStats(ctx);
+        sendJson(res, 200, stats);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/viewing-cache/clear") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const result = await this.gateway.clearViewingCache(
+          ctx,
+          typeof body.instrumentId === "string" ? { instrumentId: body.instrumentId } : undefined,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/downloads/sync") {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SyncLocalDatasetsInput;
         const result = await this.gateway.syncLocalDatasets(ctx, body);

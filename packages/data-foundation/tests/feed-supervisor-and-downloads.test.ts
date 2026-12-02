@@ -250,8 +250,10 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     expect(emitted).toHaveLength(7);
     expect(foundation.getLatestDerivatives("OKX:BTC-USDT-PERP").mark_price?.value).toBe("90010");
+    // Non-archived live stream persists into Viewing Cache (not HotStore):
     // 2 mark_price rows (min0 + min1) + 2 funding_rate rows (value changed!) = 4 persisted rows
-    expect(foundation.getHotStats().hotDerivativeCount).toBe(4);
+    expect(foundation.getHotStats().hotDerivativeCount).toBe(0);
+    expect(foundation.getViewingCacheStats().derivativeCount).toBe(4);
 
     await foundation.close();
   });

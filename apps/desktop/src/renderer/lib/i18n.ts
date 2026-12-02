@@ -87,6 +87,21 @@ export interface WorkbenchMessages {
   readonly syncingDatasetsBtn: string;
   readonly syncDatasetBtn: string;
   readonly datasetGapBadge: string;
+  readonly viewingCacheHeading: string;
+  readonly viewingCachePolicyBadge: string;
+  readonly viewingCacheEmpty: string;
+  viewingCacheSummary(instruments: number, bars: number, totalRows: number, sizeLabel: string): string;
+  readonly clearViewingCacheBtn: string;
+  readonly clearingViewingCacheBtn: string;
+  readonly confirmClearViewingCachePrompt: string;
+  readonly confirmClearViewingCacheBtn: string;
+  readonly cancelBtn: string;
+  viewingCacheClearedBanner(rows: number, instruments: number): string;
+  readonly deleteDatasetBtn: string;
+  readonly deletingDatasetBtn: string;
+  deleteDatasetConfirmPrompt(instrumentId: string): string;
+  readonly confirmDeleteDatasetBtn: string;
+  datasetDeletedBanner(instrumentId: string, freedSizeLabel: string): string;
   syncFeedbackBanner(enqueuedCount: number, upToDateIds: readonly string[]): string;
   datasetMetaSummary(
     barsCount: number,
@@ -352,12 +367,31 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
-  localDatasetsHeading: "本地已下载数据集",
+  localDatasetsHeading: "本地归档数据集",
   emptyLocalDatasets: "本地尚无归档数据集，可在下方创建下载任务。",
   syncAllDatasetsBtn: "一键全部续更",
   syncingDatasetsBtn: "续更提交中...",
   syncDatasetBtn: "增量续更",
   datasetGapBadge: "存在断层",
+  viewingCacheHeading: "临时看盘缓存 (Viewing Cache)",
+  viewingCachePolicyBadge: "每标的 ≤ 7 天 · ≤ 1,000 根 K 线",
+  viewingCacheEmpty: "当前临时看盘缓存为空（仅浏览未归档标的时临时写入）。",
+  viewingCacheSummary: (instruments, bars, totalRows, sizeLabel) =>
+    `${instruments} 个未归档标的 · ${bars.toLocaleString()} 根 K 线 · 共 ${totalRows.toLocaleString()} 条记录 · ${sizeLabel}`,
+  clearViewingCacheBtn: "清空看盘缓存",
+  clearingViewingCacheBtn: "清空中...",
+  confirmClearViewingCachePrompt: "确定清空全部临时看盘缓存？已固化的证据快照与归档数据集不受影响。",
+  confirmClearViewingCacheBtn: "确认清空",
+  cancelBtn: "取消",
+  viewingCacheClearedBanner: (rows, instruments) =>
+    `已清空临时看盘缓存（移除 ${instruments} 个标的共 ${rows.toLocaleString()} 条记录）。`,
+  deleteDatasetBtn: "清理归档",
+  deletingDatasetBtn: "清理中...",
+  deleteDatasetConfirmPrompt: (instrumentId) =>
+    `确定删除归档数据集「${instrumentId}」的冷库 Parquet 与热库数据？已固化的证据快照不受影响。`,
+  confirmDeleteDatasetBtn: "确认删除",
+  datasetDeletedBanner: (instrumentId, freedSizeLabel) =>
+    `已清理归档数据集「${instrumentId}」（释放磁盘 ${freedSizeLabel}）。`,
   syncFeedbackBanner: (enqueuedCount, upToDateIds) => {
     if (enqueuedCount > 0 && upToDateIds.length > 0) {
       return `已提交 ${enqueuedCount} 个增量续更任务；${upToDateIds.length} 个标的已是最新（${upToDateIds.join("、")}）。`;
@@ -697,12 +731,32 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
-  localDatasetsHeading: "Local Datasets",
+  localDatasetsHeading: "Archived Datasets",
   emptyLocalDatasets: "No local archived datasets yet. Start a download below.",
   syncAllDatasetsBtn: "Sync All to Latest",
   syncingDatasetsBtn: "Syncing...",
   syncDatasetBtn: "Sync Latest",
   datasetGapBadge: "Gap",
+  viewingCacheHeading: "Viewing Cache",
+  viewingCachePolicyBadge: "Max 7d · 1,000 bars / instrument",
+  viewingCacheEmpty: "Viewing cache is empty (holds temporary browsing for non-archived instruments).",
+  viewingCacheSummary: (instruments, bars, totalRows, sizeLabel) =>
+    `${instruments} unarchived instrument(s) · ${bars.toLocaleString()} bars · ${totalRows.toLocaleString()} total rows · ${sizeLabel}`,
+  clearViewingCacheBtn: "Clear Viewing Cache",
+  clearingViewingCacheBtn: "Clearing...",
+  confirmClearViewingCachePrompt:
+    "Clear all temporary viewing cache? Frozen Evidence Snapshots and Archived Datasets are untouched.",
+  confirmClearViewingCacheBtn: "Confirm Clear",
+  cancelBtn: "Cancel",
+  viewingCacheClearedBanner: (rows, instruments) =>
+    `Cleared viewing cache (${rows.toLocaleString()} row(s) across ${instruments} instrument(s)).`,
+  deleteDatasetBtn: "Delete Archive",
+  deletingDatasetBtn: "Deleting...",
+  deleteDatasetConfirmPrompt: (instrumentId) =>
+    `Delete cold Parquet and hot rows for archived dataset "${instrumentId}"? Frozen Evidence Snapshots remain intact.`,
+  confirmDeleteDatasetBtn: "Confirm Delete",
+  datasetDeletedBanner: (instrumentId, freedSizeLabel) =>
+    `Deleted archived dataset "${instrumentId}" (freed ${freedSizeLabel}).`,
   syncFeedbackBanner: (enqueuedCount, upToDateIds) => {
     if (enqueuedCount > 0 && upToDateIds.length > 0) {
       return `Enqueued ${enqueuedCount} incremental sync job(s); ${upToDateIds.length} dataset(s) already up-to-date (${upToDateIds.join(", ")}).`;

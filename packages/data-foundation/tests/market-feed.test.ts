@@ -296,7 +296,8 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       ["mark_price", "50055.25"],
       ["funding_rate", "0.00015"],
     ]);
-    expect(foundation.getHotStats().hotDerivativeCount).toBe(2);
+    expect(foundation.getHotStats().hotDerivativeCount).toBe(0);
+    expect(foundation.getViewingCacheStats().derivativeCount).toBe(2);
 
     await foundation.close();
   });
@@ -345,7 +346,8 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       [t1, true, "50025"],
       [t2, false, "50035"],
     ]);
-    expect(foundation.getHotStats().hotBarCount).toBe(2);
+    expect(foundation.getHotStats().hotBarCount).toBe(0);
+    expect(foundation.getViewingCacheStats().barCount).toBe(2);
 
     await foundation.close();
   });

@@ -10,7 +10,9 @@ import {
   AuditRecordSchema,
   BarGapWindowSchema,
   ChartOverlaySchema,
+  ClearViewingCacheResultSchema,
   DecimalStrSchema,
+  DeleteArchivedDatasetResultSchema,
   DOWNLOAD_RANGE_PRESETS,
   DownloadRangePresetSchema,
   EvidenceSnapshotSchema,
@@ -29,6 +31,7 @@ import {
   SyncLocalDatasetsInputSchema,
   TimeframeCoverageSummarySchema,
   VenueDataCapabilitySchema,
+  ViewingCacheStatsSchema,
   DerivativeCoverageSummarySchema,
   type CoreEvent,
   type DataFoundationPort,
@@ -603,5 +606,62 @@ describe("@talaria/types domain contracts and schemas", () => {
     });
     expect(dsWithCoverages.derivativeCoverages).toHaveLength(2);
     expect(dsWithCoverages.derivativeCoverages?.[1]?.availability).toBe("MISSING");
+  });
+
+  it("validates ViewingCacheStats, ClearViewingCacheResult, and DeleteArchivedDatasetResult contracts", () => {
+    const stats = ViewingCacheStatsSchema.parse({
+      instrumentIds: ["BINANCE:SOL-USDT-PERP"],
+      instrumentCount: 1,
+      barCount: 200,
+      derivativeCount: 12,
+      liquidationCount: 3,
+      orderBookSummaryCount: 2,
+      totalRowCount: 217,
+      bytesOnDisk: 32768,
+      maxRetentionDays: 7,
+      maxBarsPerInstrument: 1000,
+    });
+    expect(stats.maxRetentionDays).toBe(7);
+    expect(stats.maxBarsPerInstrument).toBe(1000);
+
+    const cleared = ClearViewingCacheResultSchema.parse({
+      clearedInstrumentIds: ["BINANCE:SOL-USDT-PERP"],
+      clearedRowCount: 217,
+      remainingStats: {
+        instrumentIds: [],
+        instrumentCount: 0,
+        barCount: 0,
+        derivativeCount: 0,
+        liquidationCount: 0,
+        orderBookSummaryCount: 0,
+        totalRowCount: 0,
+        bytesOnDisk: 4096,
+        maxRetentionDays: 7,
+        maxBarsPerInstrument: 1000,
+      },
+    });
+    expect(cleared.clearedRowCount).toBe(217);
+
+    const deleted = DeleteArchivedDatasetResultSchema.parse({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      deletedColdPartitions: 2,
+      deletedColdFiles: 2,
+      deletedHotRows: 10,
+      freedBytesOnDisk: 65536,
+      removed: true,
+    });
+    expect(deleted.removed).toBe(true);
+    expect(deleted.freedBytesOnDisk).toBe(65536);
+
+    const checkStoragePorts = (data: DataFoundationPort | null) => ({
+      isArchivedInstrument: data?.isArchivedInstrument,
+      promoteToArchivedDataset: data?.promoteToArchivedDataset,
+      getViewingCacheStats: data?.getViewingCacheStats,
+      clearViewingCache: data?.clearViewingCache,
+      deleteArchivedDataset: data?.deleteArchivedDataset,
+    });
+    expect(checkStoragePorts(null).isArchivedInstrument).toBeUndefined();
+    expect(checkStoragePorts(null).clearViewingCache).toBeUndefined();
+    expect(checkStoragePorts(null).deleteArchivedDataset).toBeUndefined();
   });
 });
