@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import type {
+  DerivativeCoverageSummary,
   DownloadJob,
   DownloadRangePreset,
   Instrument,
   Timeframe,
+  VenueDerivativeKindCapability,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
+import type { WorkbenchMessages } from "../lib/i18n.js";
 
 export interface DataDownloadsModalProps {
   readonly open: boolean;
@@ -30,6 +33,43 @@ function formatDateYmd(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
+function formatGranularityRules(
+  cap: VenueDerivativeKindCapability,
+  t: WorkbenchMessages,
+): string {
+  const parts = cap.granularities.map((g) =>
+    g.maxLookbackDays !== undefined
+      ? `${g.granularity}(${t.venueCapabilityLookbackDays(g.maxLookbackDays)})`
+      : g.granularity,
+  );
+  const maxPts = cap.granularities.find((g) => g.maxPoints !== undefined)?.maxPoints;
+  const extras: string[] = [];
+  if (parts.length > 0) extras.push(parts.join(" · "));
+  if (cap.earliestHistoryTs !== undefined) {
+    extras.push(t.venueCapabilitySince(formatDateYmd(cap.earliestHistoryTs)));
+  } else if (cap.maxLookbackDays !== undefined && cap.granularities.length <= 1) {
+    extras.push(t.venueCapabilityLookbackDays(cap.maxLookbackDays));
+  }
+  if (maxPts !== undefined) {
+    extras.push(t.venueCapabilityMaxPoints(maxPts));
+  }
+  return extras.join(" · ");
+}
+
+function formatCoverageLimitHint(
+  cov: DerivativeCoverageSummary,
+  t: WorkbenchMessages,
+): string | null {
+  const parts: string[] = [];
+  if (cov.venueEarliestHistoryTs !== undefined) {
+    parts.push(t.venueCapabilitySince(formatDateYmd(cov.venueEarliestHistoryTs)));
+  }
+  if (cov.venueMaxLookbackDays !== undefined) {
+    parts.push(t.venueCapabilityLookbackDays(cov.venueMaxLookbackDays));
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function DataDownloadsModal({
   open,
   onClose,
@@ -38,6 +78,7 @@ export function DataDownloadsModal({
   const {
     messages: t,
     venues,
+    venueCapabilities,
     activeVenue,
     activeInstrument,
     downloadJobs,
@@ -139,6 +180,10 @@ export function DataDownloadsModal({
     [markets, selectedInstrumentId],
   );
   const isSpot = currentMarket?.contractType === "spot" || selectedInstrumentId.endsWith("-SPOT");
+  const selectedVenueCapability = useMemo(
+    () => venueCapabilities.find((c) => c.venue === selectedVenue) ?? null,
+    [venueCapabilities, selectedVenue],
+  );
 
   if (!open) {
     return null;
@@ -286,6 +331,10 @@ export function DataDownloadsModal({
               <div className="local-datasets-list">
                 {localDatasets.map((ds) => {
                   const totalBars = ds.timeframes.reduce((sum, tf) => sum + tf.barCount, 0);
+                  const derivCoverages = ds.derivativeCoverages ?? [];
+                  const coveredDerivCount = derivCoverages.filter(
+                    (c) => c.availability === "AVAILABLE",
+                  ).length;
                   return (
                     <div
                       key={ds.instrumentId}
@@ -326,7 +375,14 @@ export function DataDownloadsModal({
                             data-testid={`dataset-tf-${ds.instrumentId}-${tfSummary.timeframe}`}
                             title={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount})`}
                           >
-                            {tfSummary.timeframe}
+                            <span>{tfSummary.timeframe}</span>
+                            <span className="dataset-tf-range">
+                              {formatDateYmd(tfSummary.earliestBarTs)} →{" "}
+                              {formatDateYmd(tfSummary.latestBarTs)}
+                            </span>
+                            <span className="dataset-tf-count">
+                              {t.datasetBarsChipCount(tfSummary.barCount)}
+                            </span>
                             {tfSummary.gapWindows.length > 0 ? ` · ${t.datasetGapBadge}` : ""}
                           </span>
                         ))}
@@ -336,9 +392,69 @@ export function DataDownloadsModal({
                         {t.datasetMetaSummary(
                           totalBars,
                           formatBytes(ds.bytesOnDisk),
+                          coveredDerivCount,
+                          derivCoverages.length > 0 ? derivCoverages.length : undefined,
                           ds.hasDerivatives,
                         )}
                       </div>
+
+                      {derivCoverages.length > 0 ? (
+                        <div
+                          className="dataset-deriv-coverage-grid"
+                          data-testid={`dataset-deriv-coverage-${ds.instrumentId}`}
+                        >
+                          {derivCoverages.map((cov) => {
+                            const limitHint = formatCoverageLimitHint(cov, t);
+                            const isAvailable =
+                              cov.availability === "AVAILABLE" &&
+                              cov.earliestTs !== undefined &&
+                              cov.latestTs !== undefined;
+                            return (
+                              <div
+                                key={cov.kind}
+                                className={`dataset-deriv-row is-${cov.availability.toLowerCase()}`}
+                                data-testid={`dataset-deriv-${ds.instrumentId}-${cov.kind}`}
+                              >
+                                <span className="dataset-deriv-kind">
+                                  {t.derivativeKindLabels[cov.kind]}
+                                </span>
+                                {isAvailable ? (
+                                  <span className="dataset-deriv-range">
+                                    {formatDateYmd(cov.earliestTs!)} →{" "}
+                                    {formatDateYmd(cov.latestTs!)} ·{" "}
+                                    {t.datasetDerivRowCount(cov.recordCount)}
+                                    {limitHint ? ` (${limitHint})` : ""}
+                                  </span>
+                                ) : (
+                                  <span className="dataset-deriv-missing">
+                                    <span className="dataset-deriv-badge">
+                                      {cov.availability === "VENUE_UNAVAILABLE"
+                                        ? t.datasetCoverageUnavailableBadge
+                                        : t.datasetCoverageMissingBadge}
+                                    </span>
+                                    {limitHint && (
+                                      <span className="dataset-deriv-limit">{limitHint}</span>
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : ds.contractType === "spot" ? (
+                        <div className="local-dataset-spot-note">{t.datasetCoverageSpotNote}</div>
+                      ) : (
+                        ds.hasDerivatives &&
+                        ds.earliestDerivativeTs !== undefined &&
+                        ds.latestDerivativeTs !== undefined && (
+                          <div className="local-dataset-spot-note">
+                            {t.datasetCoverageLegacyRange(
+                              formatDateYmd(ds.earliestDerivativeTs),
+                              formatDateYmd(ds.latestDerivativeTs),
+                            )}
+                          </div>
+                        )
+                      )}
                     </div>
                   );
                 })}
@@ -443,8 +559,93 @@ export function DataDownloadsModal({
               <span>{t.downloadIncludeDerivativesLabel}</span>
             </label>
 
-            {selectedVenue === "okx" && !isSpot && includeDerivatives && (
-              <div className="downloads-hint">{t.okxOiLsCoverageHint}</div>
+            {selectedVenueCapability ? (
+              <div className="venue-capability-card" data-testid="venue-capability-card">
+                <div className="venue-capability-header">
+                  <strong>
+                    {t.venueCapabilityHeading} · {selectedVenueCapability.displayName}
+                  </strong>
+                  <span
+                    className={`venue-cap-badge ${selectedVenueCapability.bars.supportsTakerBuyInBars ? "is-full" : "is-bounded"}`}
+                  >
+                    {selectedVenueCapability.bars.supportsTakerBuyInBars
+                      ? t.venueCapabilityTakerBuyYes
+                      : t.venueCapabilityTakerBuyNo}
+                  </span>
+                </div>
+
+                <div className="venue-capability-bars">
+                  <span className="venue-cap-label">{t.venueCapabilityBarsLabel}:</span>
+                  <span className="venue-cap-value">
+                    {selectedVenueCapability.bars.supportedTimeframes.join(", ")}
+                    {isSpot
+                      ? selectedVenueCapability.bars.earliestSpotHistoryTs !== undefined
+                        ? ` · ${t.venueCapabilitySince(formatDateYmd(selectedVenueCapability.bars.earliestSpotHistoryTs))}`
+                        : ""
+                      : selectedVenueCapability.bars.earliestPerpHistoryTs !== undefined
+                        ? ` · ${t.venueCapabilitySince(formatDateYmd(selectedVenueCapability.bars.earliestPerpHistoryTs))}`
+                        : ""}
+                  </span>
+                </div>
+
+                {isSpot ? (
+                  <div className="downloads-hint">{t.venueCapabilitySpotOnlyNote}</div>
+                ) : (
+                  <div className="venue-capability-deriv-section">
+                    <div className="venue-cap-section-title">
+                      {t.venueCapabilityDerivativesLabel}
+                    </div>
+                    <div className="venue-capability-deriv-grid">
+                      {selectedVenueCapability.derivatives.map((derivCap) => (
+                        <div
+                          key={derivCap.kind}
+                          className={`venue-cap-deriv-item tier-${derivCap.tier.toLowerCase()}`}
+                          data-testid={`venue-cap-deriv-${derivCap.kind}`}
+                        >
+                          <div className="venue-cap-deriv-top">
+                            <span className="venue-cap-deriv-name">
+                              {t.derivativeKindLabels[derivCap.kind]}
+                            </span>
+                            <span
+                              className={`venue-cap-tier-badge tier-${derivCap.tier.toLowerCase()}`}
+                            >
+                              {t.venueCapabilityTiers[derivCap.tier]}
+                            </span>
+                          </div>
+                          <div className="venue-cap-deriv-detail">
+                            {formatGranularityRules(derivCap, t)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {selectedVenueCapability.microstructure.length > 0 && (
+                  <div
+                    className="venue-capability-micro"
+                    data-testid="venue-cap-microstructure"
+                  >
+                    <span className="venue-cap-section-title">
+                      {t.venueCapabilityMicrostructureLabel}:
+                    </span>
+                    <div className="venue-cap-micro-chips">
+                      {selectedVenueCapability.microstructure.map((micro) => (
+                        <span key={micro.kind} className="venue-cap-micro-chip">
+                          {t.microstructureKindLabels[micro.kind]} ·{" "}
+                          {t.venueCapabilityRealtimeBadge}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              selectedVenue === "okx" &&
+              !isSpot &&
+              includeDerivatives && (
+                <div className="downloads-hint">{t.okxOiLsCoverageHint}</div>
+              )
             )}
 
             {formError && <div className="form-error">{formError}</div>}

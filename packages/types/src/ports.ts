@@ -18,6 +18,7 @@ import type {
   OrderBookSummaryRecord,
   SyncLocalDatasetsInput,
   Timeframe,
+  VenueDataCapability,
   VenueDescriptor,
 } from "./market.js";
 import type { ChartOverlay, PluginConfig } from "./overlay.js";
@@ -26,6 +27,8 @@ import type { EvidenceSnapshot, PitQueryOptions, PointInTimeView, SnapshotReason
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
   listVenues?(): readonly VenueDescriptor[];
+  listVenueCapabilities?(): readonly VenueDataCapability[];
+  getVenueCapability?(venue: string): VenueDataCapability | null;
   discoverVenueInstruments?(
     venue: string,
     options?: {

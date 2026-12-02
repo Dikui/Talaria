@@ -56,6 +56,39 @@ export const VenueDescriptorSchema = z.object({
 });
 export type VenueDescriptor = z.infer<typeof VenueDescriptorSchema>;
 
+export const DERIVATIVE_CAPABILITY_TIERS = [
+  "FULL_HISTORY",
+  "BOUNDED_LOOKBACK",
+  "UNAVAILABLE",
+] as const;
+export const DerivativeCapabilityTierSchema = z.enum(DERIVATIVE_CAPABILITY_TIERS);
+export type DerivativeCapabilityTier = z.infer<typeof DerivativeCapabilityTierSchema>;
+
+export const DerivativeGranularityRuleSchema = z.object({
+  granularity: z.string().min(1),
+  maxLookbackDays: z.number().int().positive().optional(),
+  maxPoints: z.number().int().positive().optional(),
+});
+export type DerivativeGranularityRule = z.infer<typeof DerivativeGranularityRuleSchema>;
+
+export const VenueBarCapabilitySchema = z.object({
+  supportedTimeframes: z.array(TimeframeSchema).min(1),
+  earliestPerpHistoryTs: z.number().int().nonnegative().optional(),
+  earliestSpotHistoryTs: z.number().int().nonnegative().optional(),
+  supportsTakerBuyInBars: z.boolean(),
+  note: z.string().min(1),
+});
+export type VenueBarCapability = z.infer<typeof VenueBarCapabilitySchema>;
+
+export const MicrostructureHistoryPolicySchema = z.object({
+  kind: z.enum(["liquidations", "orderbook_summary"]),
+  realtimeOnly: z.literal(true),
+  includedInHistoricalDownload: z.literal(false),
+  persistedForEvidenceSnapshot: z.literal(true),
+  note: z.string().min(1),
+});
+export type MicrostructureHistoryPolicy = z.infer<typeof MicrostructureHistoryPolicySchema>;
+
 export type VenueId = string;
 
 export const InstrumentSchema = z.object({
@@ -318,6 +351,50 @@ export const TimeframeCoverageSummarySchema = z.object({
 });
 export type TimeframeCoverageSummary = z.infer<typeof TimeframeCoverageSummarySchema>;
 
+export const DERIVATIVE_COVERAGE_AVAILABILITY = [
+  "AVAILABLE",
+  "MISSING",
+  "VENUE_UNAVAILABLE",
+  "NOT_APPLICABLE",
+] as const;
+export const DerivativeCoverageAvailabilitySchema = z.enum(DERIVATIVE_COVERAGE_AVAILABILITY);
+export type DerivativeCoverageAvailability = z.infer<typeof DerivativeCoverageAvailabilitySchema>;
+
+export const VenueDerivativeKindCapabilitySchema = z.object({
+  kind: DerivativeKindSchema,
+  downloadable: z.boolean(),
+  tier: DerivativeCapabilityTierSchema,
+  granularities: z.array(DerivativeGranularityRuleSchema),
+  earliestHistoryTs: z.number().int().nonnegative().optional(),
+  maxLookbackDays: z.number().int().positive().optional(),
+  summaryNote: z.string().min(1),
+});
+export type VenueDerivativeKindCapability = z.infer<typeof VenueDerivativeKindCapabilitySchema>;
+
+export const VenueDataCapabilitySchema = z.object({
+  venue: z.string().min(1),
+  displayName: z.string().min(1),
+  status: VenueStatusSchema,
+  supportedContractTypes: z.array(ContractTypeSchema).min(1),
+  bars: VenueBarCapabilitySchema,
+  derivatives: z.array(VenueDerivativeKindCapabilitySchema),
+  microstructure: z.array(MicrostructureHistoryPolicySchema),
+  summaryNote: z.string().min(1),
+});
+export type VenueDataCapability = z.infer<typeof VenueDataCapabilitySchema>;
+
+export const DerivativeCoverageSummarySchema = z.object({
+  kind: DerivativeKindSchema,
+  earliestTs: z.number().int().nonnegative().optional(),
+  latestTs: z.number().int().nonnegative().optional(),
+  recordCount: z.number().int().nonnegative(),
+  availability: DerivativeCoverageAvailabilitySchema,
+  venueTier: DerivativeCapabilityTierSchema.optional(),
+  venueEarliestHistoryTs: z.number().int().nonnegative().optional(),
+  venueMaxLookbackDays: z.number().int().positive().optional(),
+});
+export type DerivativeCoverageSummary = z.infer<typeof DerivativeCoverageSummarySchema>;
+
 export const LocalDatasetSummarySchema = z.object({
   instrumentId: z.string().min(1),
   venue: z.string().min(1),
@@ -326,6 +403,7 @@ export const LocalDatasetSummarySchema = z.object({
   hasDerivatives: z.boolean(),
   earliestDerivativeTs: z.number().int().nonnegative().optional(),
   latestDerivativeTs: z.number().int().nonnegative().optional(),
+  derivativeCoverages: z.array(DerivativeCoverageSummarySchema).optional(),
   bytesOnDisk: z.number().int().nonnegative(),
   hasGaps: z.boolean(),
 });

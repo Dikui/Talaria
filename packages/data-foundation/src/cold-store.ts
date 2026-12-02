@@ -1203,6 +1203,104 @@ export class ColdStore {
     });
   }
 
+  async listDerivativeCoverageStatsByKind(
+    instrumentId: string,
+    derivPartitions: readonly ColdPartitionEntry[],
+    hotPairs: ReadonlyArray<{ readonly kind: DerivativeKind; readonly tsEvent: number }>,
+  ): Promise<
+    ReadonlyMap<
+      DerivativeKind,
+      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+    >
+  > {
+    const out = new Map<
+      DerivativeKind,
+      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+    >();
+    if (derivPartitions.length === 0 && hotPairs.length === 0) {
+      return out;
+    }
+    if (derivPartitions.length === 0) {
+      const seenByKind = new Map<DerivativeKind, Set<number>>();
+      for (const pair of hotPairs) {
+        let set = seenByKind.get(pair.kind);
+        if (!set) {
+          set = new Set<number>();
+          seenByKind.set(pair.kind, set);
+        }
+        set.add(pair.tsEvent);
+      }
+      for (const [kind, tsSet] of seenByKind) {
+        let minTs = Infinity;
+        let maxTs = -Infinity;
+        for (const ts of tsSet) {
+          if (ts < minTs) minTs = ts;
+          if (ts > maxTs) maxTs = ts;
+        }
+        if (tsSet.size > 0) {
+          out.set(kind, {
+            earliestTs: minTs,
+            latestTs: maxTs,
+            recordCount: tsSet.size,
+          });
+        }
+      }
+      return out;
+    }
+
+    return this.session.withConnection(async (conn) => {
+      const sources: string[] = [];
+      const parquetFilesSql = derivPartitions
+        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .join(", ");
+      sources.push(`
+        SELECT kind, ts_event
+        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+      `);
+
+      if (hotPairs.length > 0) {
+        await conn.run("CREATE TEMP TABLE stage_hot_deriv_ts (kind VARCHAR, ts_event BIGINT)");
+        const stmt = await conn.prepare("INSERT INTO stage_hot_deriv_ts VALUES ($1, $2)");
+        try {
+          for (const pair of hotPairs) {
+            stmt.bindVarchar(1, pair.kind);
+            stmt.bindBigInt(2, BigInt(pair.tsEvent));
+            await stmt.run();
+            stmt.clearBindings();
+          }
+        } finally {
+          stmt.destroySync();
+        }
+        sources.push("SELECT kind, ts_event FROM stage_hot_deriv_ts");
+      }
+
+      const res = await conn.run(`
+        WITH combined AS (
+          ${sources.join("\nUNION ALL\n")}
+        )
+        SELECT
+          kind,
+          MIN(ts_event) AS min_ts,
+          MAX(ts_event) AS max_ts,
+          COUNT(DISTINCT ts_event) AS cnt
+        FROM combined
+        GROUP BY kind
+      `);
+      const rows = await res.getRowObjectsJS();
+      for (const row of rows) {
+        const kind = row.kind as DerivativeKind;
+        const earliestTs = bigintToSafeInt(row.min_ts, "deriv_min_ts");
+        const latestTs = bigintToSafeInt(row.max_ts, "deriv_max_ts");
+        const recordCount = bigintToSafeInt(row.cnt, "deriv_count");
+        if (recordCount > 0) {
+          out.set(kind, { earliestTs, latestTs, recordCount });
+        }
+      }
+      return out;
+    });
+  }
+
   close(): void {
     this.session.close();
   }

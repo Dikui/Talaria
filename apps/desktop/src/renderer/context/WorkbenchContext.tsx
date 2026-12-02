@@ -26,6 +26,7 @@ import type {
   ProposalDraft,
   SystemTradingMode,
   Timeframe,
+  VenueDataCapability,
   VenueDescriptor,
 } from "@talaria/types";
 import type {
@@ -57,6 +58,7 @@ export interface WorkbenchContextValue {
   readonly activeVenue: string;
   readonly timeframe: Timeframe;
   readonly venues: readonly VenueDescriptor[];
+  readonly venueCapabilities: readonly VenueDataCapability[];
   readonly instruments: readonly Instrument[];
   readonly theme: WorkbenchTheme;
   readonly locale: WorkbenchLocale;

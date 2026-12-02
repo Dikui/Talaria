@@ -666,4 +666,50 @@ describe("PermissionGateway", () => {
       statusCode: 503,
     });
   });
+
+  it("exposes listVenueCapabilities and getVenueCapability across principals with AuditRecords", async () => {
+    const { gateway } = await setupGateway();
+
+    const agentCaps = await gateway.listVenueCapabilities(AGENT_CTX);
+    const humanCaps = await gateway.listVenueCapabilities(HUMAN_CTX);
+    const scriptCaps = await gateway.listVenueCapabilities(SCRIPT_CTX);
+    expect(agentCaps.map((c) => c.venue)).toEqual(["binance", "okx"]);
+    expect(humanCaps).toEqual(agentCaps);
+    expect(scriptCaps).toEqual(agentCaps);
+
+    const okxCap = await gateway.getVenueCapability(AGENT_CTX, "okx");
+    expect(okxCap.venue).toBe("okx");
+    expect(okxCap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
+      true,
+    );
+
+    await expect(gateway.getVenueCapability(HUMAN_CTX, "")).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      statusCode: 400,
+    });
+    await expect(gateway.getVenueCapability(HUMAN_CTX, "bybit")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      statusCode: 404,
+    });
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 30 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "core.read" &&
+          a.resource === "venues:capabilities" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.action === "core.read" &&
+          a.resource === "venues:capability:bybit" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+  });
 });

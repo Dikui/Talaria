@@ -151,6 +151,38 @@ describe("InstrumentCatalog (Seam 1)", () => {
       const reservedMarkets = await df.discoverVenueInstruments("bybit");
       expect(reservedMarkets).toEqual([]);
       expect(DEFAULT_VENUES.length).toBeGreaterThanOrEqual(5);
+
+      const capabilities = df.listVenueCapabilities();
+      expect(capabilities.map((c) => c.venue)).toEqual(["binance", "okx"]);
+
+      const binanceCap = df.getVenueCapability("binance");
+      expect(binanceCap).not.toBeNull();
+      expect(binanceCap?.bars.supportsTakerBuyInBars).toBe(true);
+      expect(binanceCap?.derivatives.find((d) => d.kind === "open_interest")?.earliestHistoryTs).toBe(
+        Date.UTC(2020, 8, 1),
+      );
+      expect(binanceCap?.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
+        true,
+      );
+
+      const okxCap = df.getVenueCapability("okx");
+      expect(okxCap).not.toBeNull();
+      expect(okxCap?.bars.supportsTakerBuyInBars).toBe(false);
+      const okxOi = okxCap?.derivatives.find((d) => d.kind === "open_interest");
+      expect(okxOi?.tier).toBe("BOUNDED_LOOKBACK");
+      expect(okxOi?.granularities).toEqual([
+        { granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 },
+        { granularity: "1h", maxLookbackDays: 60, maxPoints: 1_440 },
+        { granularity: "1d", maxLookbackDays: 1_460, maxPoints: 1_440 },
+      ]);
+      const okxTakerBuy = okxCap?.derivatives.find((d) => d.kind === "taker_buy_volume");
+      expect(okxTakerBuy?.maxLookbackDays).toBe(5);
+      expect(okxCap?.microstructure.map((m) => m.kind).sort()).toEqual([
+        "liquidations",
+        "orderbook_summary",
+      ]);
+
+      expect(df.getVenueCapability("bybit")).toBeNull();
     } finally {
       await df.close();
     }

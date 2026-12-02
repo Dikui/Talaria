@@ -28,6 +28,7 @@ import {
   type OrderBookSummaryRecord,
   type ProposalDraft,
   type SystemTradingMode,
+  type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
@@ -306,6 +307,116 @@ function makeFakeGatewayClient(overrides?: {
       status: "RESERVED",
     },
   ];
+  const venueCapabilities: VenueDataCapability[] = [
+    {
+      venue: "binance",
+      displayName: "Binance",
+      status: "ACTIVE",
+      supportedContractTypes: ["perpetual", "spot"],
+      bars: {
+        supportedTimeframes: ["1m", "5m", "15m", "1h", "4h", "1d"],
+        earliestPerpHistoryTs: Date.UTC(2019, 8, 1),
+        earliestSpotHistoryTs: Date.UTC(2017, 7, 1),
+        supportsTakerBuyInBars: true,
+        note: "Binance multi-year klines",
+      },
+      derivatives: [
+        {
+          kind: "funding_rate",
+          downloadable: true,
+          tier: "FULL_HISTORY",
+          granularities: [{ granularity: "settlement" }],
+          earliestHistoryTs: Date.UTC(2019, 8, 1),
+          summaryNote: "8h funding",
+        },
+        {
+          kind: "open_interest",
+          downloadable: true,
+          tier: "FULL_HISTORY",
+          granularities: [{ granularity: "5m" }],
+          earliestHistoryTs: Date.UTC(2020, 8, 1),
+          summaryNote: "5m OI since 2020-09-01",
+        },
+      ],
+      microstructure: [
+        {
+          kind: "liquidations",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime only",
+        },
+        {
+          kind: "orderbook_summary",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime 1m snapshots only",
+        },
+      ],
+      summaryNote: "Binance capability",
+    },
+    {
+      venue: "okx",
+      displayName: "OKX",
+      status: "ACTIVE",
+      supportedContractTypes: ["perpetual", "spot"],
+      bars: {
+        supportedTimeframes: ["1m", "5m", "15m", "1h", "4h", "1d"],
+        earliestPerpHistoryTs: Date.UTC(2019, 8, 1),
+        earliestSpotHistoryTs: Date.UTC(2018, 0, 1),
+        supportsTakerBuyInBars: false,
+        note: "OKX multi-year klines",
+      },
+      derivatives: [
+        {
+          kind: "funding_rate",
+          downloadable: true,
+          tier: "FULL_HISTORY",
+          granularities: [{ granularity: "settlement" }],
+          earliestHistoryTs: Date.UTC(2019, 8, 1),
+          summaryNote: "Funding",
+        },
+        {
+          kind: "open_interest",
+          downloadable: true,
+          tier: "BOUNDED_LOOKBACK",
+          granularities: [
+            { granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 },
+            { granularity: "1h", maxLookbackDays: 60, maxPoints: 1_440 },
+            { granularity: "1d", maxLookbackDays: 1_460, maxPoints: 1_440 },
+          ],
+          maxLookbackDays: 1_460,
+          summaryNote: "1,440 pt cap",
+        },
+        {
+          kind: "taker_buy_volume",
+          downloadable: true,
+          tier: "BOUNDED_LOOKBACK",
+          granularities: [{ granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 }],
+          maxLookbackDays: 5,
+          summaryNote: "5m(5d) only",
+        },
+      ],
+      microstructure: [
+        {
+          kind: "liquidations",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime only",
+        },
+        {
+          kind: "orderbook_summary",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime 1m snapshots only",
+        },
+      ],
+      summaryNote: "OKX capability",
+    },
+  ];
   let instruments: Instrument[] = [
     {
       instrumentId: "OKX:BTC-USDT-PERP",
@@ -525,6 +636,7 @@ function makeFakeGatewayClient(overrides?: {
       humanToken: "h-tok",
     }),
     listVenues: async () => venues,
+    listVenueCapabilities: async () => venueCapabilities,
     discoverVenueInstruments: async (venue, options) => {
       const q = options?.search?.trim().toLowerCase();
       return discoverableMarkets.filter((m) => {
@@ -1352,18 +1464,9 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("instrument-picker-dialog")).toBeTruthy();
       expect(screen.getByTestId("venue-option-okx").textContent).toContain("OKX");
       expect(screen.getByTestId("venue-option-binance").textContent).toContain("Binance");
+      expect(screen.queryByTestId("venue-option-bybit")).toBeNull();
+      expect(screen.queryByTestId("reserved-venue-notice")).toBeNull();
       expect(screen.getByTestId("market-row-OKX:SOL-USDT-PERP")).toBeTruthy();
-      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
-    });
-
-    // Reserved venue (Bybit) shows notice and switches back to OKX
-    fireEvent.click(screen.getByTestId("venue-option-bybit"));
-    await waitFor(() => {
-      expect(screen.getByTestId("reserved-venue-notice")).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "切换至 OKX" }));
-
-    await waitFor(() => {
       expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
     });
 
@@ -1611,6 +1714,35 @@ describe("Workbench UI", () => {
           },
         ],
         hasDerivatives: true,
+        earliestDerivativeTs: 1_700_000_000_000,
+        latestDerivativeTs: 1_700_086_400_000,
+        derivativeCoverages: [
+          {
+            kind: "funding_rate",
+            earliestTs: 1_700_000_000_000,
+            latestTs: 1_700_086_400_000,
+            recordCount: 4,
+            availability: "AVAILABLE",
+            venueTier: "FULL_HISTORY",
+            venueEarliestHistoryTs: Date.UTC(2019, 8, 1),
+          },
+          {
+            kind: "open_interest",
+            earliestTs: 1_700_000_000_000,
+            latestTs: 1_700_086_400_000,
+            recordCount: 288,
+            availability: "AVAILABLE",
+            venueTier: "BOUNDED_LOOKBACK",
+            venueMaxLookbackDays: 1_460,
+          },
+          {
+            kind: "taker_buy_volume",
+            recordCount: 0,
+            availability: "MISSING",
+            venueTier: "BOUNDED_LOOKBACK",
+            venueMaxLookbackDays: 5,
+          },
+        ],
         bytesOnDisk: 3_145_728,
         hasGaps: true,
       },
@@ -1659,6 +1791,10 @@ describe("Workbench UI", () => {
     const section = screen.getByTestId("local-datasets-section");
     const btcCard = within(section).getByTestId("local-dataset-OKX:BTC-USDT-PERP");
     expect(btcCard.textContent).toContain("3.00 MB");
+    expect(btcCard.textContent).not.toContain("含衍生品");
+    expect(btcCard.textContent).toContain("衍生品已覆盖 2/3 项");
+    expect(btcCard.textContent).toContain("2023-11-14 → 2023-11-15");
+    expect(within(btcCard).getByTestId("dataset-deriv-OKX:BTC-USDT-PERP-taker_buy_volume").textContent).toContain("缺失");
     expect(within(btcCard).getByTestId("dataset-gap-badge-OKX:BTC-USDT-PERP").textContent).toBe("存在断层");
     expect(
       within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-1m").className,
@@ -1666,6 +1802,23 @@ describe("Workbench UI", () => {
     expect(
       within(btcCard).getByTestId("dataset-tf-OKX:BTC-USDT-PERP-15m").className,
     ).not.toContain("has-gap");
+
+    // DataDownloadsModal hides RESERVED venues and renders VenueDataCapability card
+    const venueSelect = screen.getByTestId("download-venue-select") as HTMLSelectElement;
+    const optionValues = Array.from(venueSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual(["okx", "binance"]);
+    const capCard = screen.getByTestId("venue-capability-card");
+    expect(capCard.textContent).toContain("OKX");
+    expect(capCard.textContent).toContain("1,440");
+    expect(within(capCard).getByTestId("venue-cap-microstructure").textContent).toContain("仅实时与证据快照");
+
+    fireEvent.change(venueSelect, { target: { value: "binance" } });
+    await waitFor(() => {
+      const updatedCap = screen.getByTestId("venue-capability-card");
+      expect(updatedCap.textContent).toContain("Binance");
+      expect(updatedCap.textContent).toContain("2020-09-01");
+      expect(updatedCap.textContent).toContain("K 线自带主动买量");
+    });
 
     const ethCard = within(section).getByTestId("local-dataset-OKX:ETH-USDT-PERP");
     expect(ethCard.textContent).toContain("1.00 MB");

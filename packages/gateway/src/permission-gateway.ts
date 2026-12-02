@@ -52,6 +52,7 @@ import {
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type Timeframe,
+  type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
 import type {
@@ -347,6 +348,48 @@ export class PermissionGateway {
         status: "ACTIVE",
       },
     ];
+  }
+
+  async listVenueCapabilities(ctx: GatewayCallerContext): Promise<readonly VenueDataCapability[]> {
+    this.authorizeOrThrow(ctx, "core.read", "venues:capabilities");
+    if (this.dataFoundation.listVenueCapabilities) {
+      return this.dataFoundation.listVenueCapabilities();
+    }
+    return [];
+  }
+
+  async getVenueCapability(
+    ctx: GatewayCallerContext,
+    venue: string,
+  ): Promise<VenueDataCapability> {
+    const normalized = typeof venue === "string" ? venue.trim() : "";
+    const resource = `venues:capability:${normalized || "unknown"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    if (!normalized) {
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, "venue is required");
+    }
+    const capability =
+      this.dataFoundation.getVenueCapability?.(normalized) ??
+      this.dataFoundation.listVenueCapabilities?.().find((c) => c.venue === normalized) ??
+      null;
+    if (!capability) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Venue data capability not found: ${normalized}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "core.read",
+      resource,
+      "ALLOW",
+      `Retrieved data capability for venue ${normalized}`,
+    );
+    return capability;
   }
 
   async discoverVenueInstruments(

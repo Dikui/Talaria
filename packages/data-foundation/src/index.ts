@@ -22,6 +22,7 @@ export {
   type TalariaDataFoundationOptions,
 } from "./data-foundation.js";
 export {
+  addExchangeDecimal,
   alignPriceToTick,
   alignQtyToStep,
   barCloseTs,
@@ -84,4 +85,11 @@ export {
   type ExtractOrderBookSummaryParams,
 } from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
+export {
+  ACTIVE_VENUE_CAPABILITIES,
+  BINANCE_DATA_CAPABILITY,
+  OKX_DATA_CAPABILITY,
+  getVenueCapability,
+  listVenueCapabilities,
+} from "./venue-capabilities.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

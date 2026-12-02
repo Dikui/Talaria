@@ -14,6 +14,8 @@ import {
 
 export const MCP_TOOL_NAMES = [
   "list_instruments",
+  "list_venue_capabilities",
+  "list_local_datasets",
   "freeze_or_get_snapshot",
   "get_active_overlays_and_alerts",
   "run_historical_scan",
@@ -64,9 +66,8 @@ async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
 }
 
 /**
- * Creates the official `@modelcontextprotocol/sdk` MCP Server exposing ONLY the 7
- * controlled read / proposal / latching-stop tools routed through PermissionGateway
- * as `EXTERNAL_AGENT`.
+ * Creates the official `@modelcontextprotocol/sdk` MCP Server exposing ONLY the controlled
+ * read / proposal / latching-stop tools routed through PermissionGateway as `EXTERNAL_AGENT`.
  */
 export function createMcpServer(
   gateway: PermissionGateway,
@@ -99,6 +100,46 @@ export function createMcpServer(
           ...(args.activeOnly !== undefined ? { activeOnly: args.activeOnly } : {}),
         }),
       ),
+  );
+
+  server.registerTool(
+    "list_venue_capabilities",
+    {
+      description:
+        "Inspect active VenueDataCapability declarations (supported timeframes, derivative granularities & lookback limits, and realtime-only microstructure exclusions).",
+      inputSchema: {
+        venue: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        if (args.venue !== undefined) {
+          return gateway.getVenueCapability(ctx, args.venue);
+        }
+        return gateway.listVenueCapabilities(ctx);
+      }),
+  );
+
+  server.registerTool(
+    "list_local_datasets",
+    {
+      description:
+        "List local archived datasets with per-timeframe bar coverage and per-derivative-kind earliest/latest bounds.",
+      inputSchema: {
+        instrumentId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const res = await gateway.listLocalDatasets(ctxFor());
+        if (args.instrumentId !== undefined) {
+          return {
+            datasets: res.datasets.filter((d) => d.instrumentId === args.instrumentId),
+          };
+        }
+        return res;
+      }),
   );
 
   server.registerTool(

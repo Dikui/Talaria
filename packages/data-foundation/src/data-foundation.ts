@@ -17,6 +17,7 @@ import {
   type ContractType,
   type CreateDownloadJobInput,
   type DataFoundation,
+  type DerivativeCoverageSummary,
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
@@ -36,6 +37,7 @@ import {
   type SyncLocalDatasetsInput,
   type Timeframe,
   type TimeframeCoverageSummary,
+  type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
 import {
@@ -57,6 +59,7 @@ import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
 import { MultiVenueMarketFeed } from "./multi-venue-feed.js";
 import { SnapshotStore } from "./snapshot-store.js";
+import { getVenueCapability, listVenueCapabilities } from "./venue-capabilities.js";
 
 export interface TalariaDataFoundationOptions {
   readonly dataDir: string;
@@ -461,16 +464,61 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       const coldCoverage = this.manifestStore.getCoverageSummary(instrumentId);
+      const derivPartitions = this.manifestStore.listActivePartitions({
+        dataKind: "derivatives",
+        instrumentId,
+      });
+      const derivStatsByKind =
+        derivPartitions.length === 0
+          ? this.hotStore.getHotDerivativeStatsByKind(instrumentId)
+          : await this.coldStore.listDerivativeCoverageStatsByKind(
+              instrumentId,
+              derivPartitions,
+              this.hotStore.readDerivativeKindTsEvents(instrumentId),
+            );
+
       const hotDerivBounds = this.hotStore.getDerivativeTsBounds(instrumentId);
-      const earliestDerivativeTs = minDefined(
+      let earliestDerivativeTs = minDefined(
         coldCoverage.earliestDerivativeTs,
         hotDerivBounds.earliestDerivativeTs,
       );
-      const latestDerivativeTs = maxDefined(
+      let latestDerivativeTs = maxDefined(
         coldCoverage.latestDerivativeTs,
         hotDerivBounds.latestDerivativeTs,
       );
+      for (const stats of derivStatsByKind.values()) {
+        earliestDerivativeTs = minDefined(earliestDerivativeTs, stats.earliestTs);
+        latestDerivativeTs = maxDefined(latestDerivativeTs, stats.latestTs);
+      }
       const hasDerivatives = earliestDerivativeTs !== undefined;
+
+      const venueCap = getVenueCapability(instrument.venue);
+      const derivativeCoverages: DerivativeCoverageSummary[] =
+        instrument.contractType === "perpetual" || instrument.contractType === "futures"
+          ? DERIVATIVE_KINDS.map((kind) => {
+              const capRule = venueCap?.derivatives.find((d) => d.kind === kind);
+              const stats = derivStatsByKind.get(kind);
+              const availability =
+                stats && stats.recordCount > 0
+                  ? ("AVAILABLE" as const)
+                  : capRule && (!capRule.downloadable || capRule.tier === "UNAVAILABLE")
+                    ? ("VENUE_UNAVAILABLE" as const)
+                    : ("MISSING" as const);
+              return {
+                kind,
+                ...(stats ? { earliestTs: stats.earliestTs, latestTs: stats.latestTs } : {}),
+                recordCount: stats?.recordCount ?? 0,
+                availability,
+                ...(capRule ? { venueTier: capRule.tier } : {}),
+                ...(capRule?.earliestHistoryTs !== undefined
+                  ? { venueEarliestHistoryTs: capRule.earliestHistoryTs }
+                  : {}),
+                ...(capRule?.maxLookbackDays !== undefined
+                  ? { venueMaxLookbackDays: capRule.maxLookbackDays }
+                  : {}),
+              };
+            })
+          : [];
 
       let bytesOnDisk = 0;
       for (const relPath of coldCoverage.filePaths) {
@@ -488,6 +536,7 @@ export class TalariaDataFoundation implements DataFoundation {
         hasDerivatives,
         ...(earliestDerivativeTs !== undefined ? { earliestDerivativeTs } : {}),
         ...(latestDerivativeTs !== undefined ? { latestDerivativeTs } : {}),
+        derivativeCoverages,
         bytesOnDisk,
         hasGaps: timeframeSummaries.some((tf) => tf.gapWindows.length > 0),
       });
@@ -580,11 +629,6 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
 
-      if (missingWindows.length === 0) {
-        skippedUpToDate.push(ds.instrumentId);
-        continue;
-      }
-
       const grouped = new Map<
         string,
         { readonly startTs: number; readonly endTs: number; readonly timeframes: Timeframe[] }
@@ -601,6 +645,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
 
+      let enqueuedForDataset = false;
       for (const bucket of grouped.values()) {
         const job = await this.enqueueDownloadJob({
           instrumentId: ds.instrumentId,
@@ -611,6 +656,74 @@ export class TalariaDataFoundation implements DataFoundation {
           endTs: bucket.endTs,
         });
         jobsById.set(job.jobId, job);
+        enqueuedForDataset = true;
+      }
+
+      if (instrument.contractType === "perpetual" && ds.timeframes.length > 0) {
+        const minEarliestBarTs = Math.min(...ds.timeframes.map((t) => t.earliestBarTs));
+        const maxLatestBarTs = Math.max(...ds.timeframes.map((t) => t.latestBarTs));
+        let maxQueuedEndTs = maxLatestBarTs;
+        for (const bucket of grouped.values()) {
+          if (bucket.endTs > maxQueuedEndTs) {
+            maxQueuedEndTs = bucket.endTs;
+          }
+        }
+        const targetDerivEndTs = Math.min(endTs, Math.max(maxLatestBarTs, maxQueuedEndTs));
+        const coarsestTf = ds.timeframes[ds.timeframes.length - 1]!.timeframe;
+        const derivGaps: Array<{ readonly startTs: number; readonly endTs: number }> = [];
+
+        if (!ds.hasDerivatives) {
+          derivGaps.push({ startTs: minEarliestBarTs, endTs: targetDerivEndTs });
+        } else {
+          if (
+            ds.earliestDerivativeTs !== undefined &&
+            ds.earliestDerivativeTs > minEarliestBarTs
+          ) {
+            derivGaps.push({
+              startTs: minEarliestBarTs,
+              endTs: ds.earliestDerivativeTs - 1,
+            });
+          }
+          if (
+            ds.latestDerivativeTs !== undefined &&
+            ds.latestDerivativeTs < maxLatestBarTs
+          ) {
+            derivGaps.push({
+              startTs: ds.latestDerivativeTs + 1,
+              endTs: Math.min(endTs, maxLatestBarTs),
+            });
+          }
+        }
+
+        for (const gap of derivGaps) {
+          if (gap.endTs < gap.startTs) continue;
+          if (
+            this.downloadManager.hasCompletedDerivativeRange(
+              ds.instrumentId,
+              gap.startTs,
+              gap.endTs,
+            )
+          ) {
+            continue;
+          }
+          const derivJob = await this.downloadManager.enqueue(
+            {
+              instrumentId: ds.instrumentId,
+              timeframes: [coarsestTf],
+              includeDerivatives: true,
+              rangePreset: "incremental",
+              startTs: gap.startTs,
+              endTs: gap.endTs,
+            },
+            { skipBars: true },
+          );
+          jobsById.set(derivJob.jobId, derivJob);
+          enqueuedForDataset = true;
+        }
+      }
+
+      if (missingWindows.length === 0 && !enqueuedForDataset) {
+        skippedUpToDate.push(ds.instrumentId);
       }
     }
 
@@ -719,6 +832,14 @@ export class TalariaDataFoundation implements DataFoundation {
 
   listVenues(): readonly VenueDescriptor[] {
     return DEFAULT_VENUES;
+  }
+
+  listVenueCapabilities(): readonly VenueDataCapability[] {
+    return listVenueCapabilities();
+  }
+
+  getVenueCapability(venue: string): VenueDataCapability | null {
+    return getVenueCapability(venue);
   }
 
   async discoverVenueInstruments(

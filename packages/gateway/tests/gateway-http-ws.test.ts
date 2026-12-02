@@ -405,7 +405,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(9);
 
     const res = await client.callTool({
       name: "list_instruments",
@@ -754,5 +754,30 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       body: JSON.stringify({ instrumentId: "UNKNOWN:INST" }),
     });
     expect(unknownInstSyncRes.status).toBe(400);
+
+    const capsRes = await fetch(`${descriptor.baseUrl}/api/venues/capabilities`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(capsRes.status).toBe(200);
+    const capsJson = (await capsRes.json()) as Array<{ venue: string }>;
+    expect(capsJson.map((c) => c.venue)).toEqual(["binance", "okx"]);
+
+    const binanceCapRes = await fetch(`${descriptor.baseUrl}/api/venues/binance/capability`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(binanceCapRes.status).toBe(200);
+    const binanceCapJson = (await binanceCapRes.json()) as {
+      venue: string;
+      derivatives: Array<{ kind: string; earliestHistoryTs?: number }>;
+    };
+    expect(binanceCapJson.venue).toBe("binance");
+    expect(
+      binanceCapJson.derivatives.find((d) => d.kind === "open_interest")?.earliestHistoryTs,
+    ).toBe(Date.UTC(2020, 8, 1));
+
+    const reservedCapRes = await fetch(`${descriptor.baseUrl}/api/venues/bybit/capability`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(reservedCapRes.status).toBe(404);
   });
 });

@@ -583,6 +583,20 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/venues/capabilities") {
+        const capabilities = await this.gateway.listVenueCapabilities(ctx);
+        sendJson(res, 200, capabilities);
+        return;
+      }
+
+      const venueCapabilityMatch = /^\/api\/venues\/([^/]+)\/capability$/.exec(pathname);
+      if (method === "GET" && venueCapabilityMatch) {
+        const venue = decodePathParam(venueCapabilityMatch[1]!);
+        const capability = await this.gateway.getVenueCapability(ctx, venue);
+        sendJson(res, 200, capability);
+        return;
+      }
+
       const venueMarketsMatch = /^\/api\/venues\/([^/]+)\/markets$/.exec(pathname);
       if (method === "GET" && venueMarketsMatch) {
         const venue = decodePathParam(venueMarketsMatch[1]!);

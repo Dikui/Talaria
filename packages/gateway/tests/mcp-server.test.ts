@@ -151,16 +151,16 @@ function parseTextContent(result: { content: Array<{ type: string; text?: string
 }
 
 describe("Talaria MCP Server", () => {
-  it("exposes ONLY the 7 controlled tools and no forbidden mutation/execution tools", async () => {
+  it("exposes ONLY the 9 controlled tools and no forbidden mutation/execution tools", async () => {
     const { client } = await setupMcpTest();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(names).toHaveLength(7);
+    expect(names).toHaveLength(9);
   });
 
-  it("executes all 7 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
+  it("executes all 9 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
     const { client, gateway, core, baseTs } = await setupMcpTest();
 
     // 1. list_instruments
@@ -289,6 +289,44 @@ describe("Talaria MCP Server", () => {
     });
     expect(stopRes.isError).toBeFalsy();
     expect(core.executionSeam.mode).toBe("LATCHED_STOP");
+
+    // 8. list_venue_capabilities
+    const capsRes = await client.callTool({
+      name: "list_venue_capabilities",
+      arguments: {},
+    });
+    expect(capsRes.isError).toBeFalsy();
+    const caps = parseTextContent(capsRes as never) as Array<{ venue: string }>;
+    expect(caps.map((c) => c.venue)).toEqual(["binance", "okx"]);
+
+    const okxCapRes = await client.callTool({
+      name: "list_venue_capabilities",
+      arguments: { venue: "okx" },
+    });
+    expect(okxCapRes.isError).toBeFalsy();
+    const okxCap = parseTextContent(okxCapRes as never) as {
+      venue: string;
+      microstructure: Array<{ kind: string; realtimeOnly: boolean; includedInHistoricalDownload: boolean }>;
+    };
+    expect(okxCap.venue).toBe("okx");
+    expect(okxCap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
+      true,
+    );
+
+    // 9. list_local_datasets
+    const datasetsRes = await client.callTool({
+      name: "list_local_datasets",
+      arguments: {},
+    });
+    expect(datasetsRes.isError).toBeFalsy();
+    const datasetsPayload = parseTextContent(datasetsRes as never) as {
+      datasets: Array<{
+        instrumentId: string;
+        derivativeCoverages?: Array<{ kind: string; availability: string }>;
+      }>;
+    };
+    expect(datasetsPayload.datasets.length).toBeGreaterThanOrEqual(1);
+    expect(datasetsPayload.datasets[0]?.derivativeCoverages?.length).toBeGreaterThan(0);
 
     // Verify audit records exist for EXTERNAL_AGENT (both ALLOW and DENY)
     const audits = await gateway.listAuditRecords({ principal: "HUMAN", actorId: "auditor" });

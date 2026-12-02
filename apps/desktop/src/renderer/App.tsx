@@ -38,6 +38,7 @@ import {
   type ProposalDraft,
   type SystemTradingMode,
   type Timeframe,
+  type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
@@ -125,6 +126,7 @@ export function App({
   const [instrumentId, setInstrumentId] = useState<string>("OKX:BTC-USDT-PERP");
   const [timeframe, setTimeframe] = useState<Timeframe>("1m");
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
+  const [venueCapabilities, setVenueCapabilities] = useState<readonly VenueDataCapability[]>([]);
   const [instruments, setInstruments] = useState<readonly Instrument[]>([]);
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
   const [downloadsOpen, setDownloadsOpen] = useState<boolean>(false);
@@ -219,6 +221,7 @@ export function App({
       const cutoffTs = Date.now();
       const [
         venueList,
+        venueCapabilityList,
         instrumentList,
         barsView,
         chartState,
@@ -237,6 +240,9 @@ export function App({
         pinnedState,
       ] = await Promise.all([
         gatewayClient.listVenues(),
+        gatewayClient.listVenueCapabilities
+          ? gatewayClient.listVenueCapabilities().catch(() => [])
+          : Promise.resolve([] as readonly VenueDataCapability[]),
         gatewayClient.listInstruments(),
         gatewayClient.queryBars(instrumentId, timeframe, cutoffTs, 200),
         gatewayClient.computeChartState(instrumentId, timeframe, cutoffTs, 200),
@@ -278,6 +284,7 @@ export function App({
       ]);
 
       setVenues(venueList);
+      setVenueCapabilities(venueCapabilityList);
       setInstruments(instrumentList);
       if (
         instrumentList.length > 0 &&
@@ -889,6 +896,7 @@ export function App({
     activeVenue,
     timeframe,
     venues,
+    venueCapabilities,
     instruments,
     theme,
     locale,

@@ -2,6 +2,8 @@ import type {
   AuditDecision,
   ChartOverlayKind,
   ContractType,
+  DerivativeCapabilityTier,
+  DerivativeKind,
   DownloadRangePreset,
   OutputSource,
   Principal,
@@ -63,6 +65,20 @@ export interface WorkbenchMessages {
   readonly downloadTimeframesLabel: string;
   readonly downloadIncludeDerivativesLabel: string;
   readonly okxOiLsCoverageHint: string;
+  readonly venueCapabilityHeading: string;
+  readonly venueCapabilityBarsLabel: string;
+  readonly venueCapabilityDerivativesLabel: string;
+  readonly venueCapabilityMicrostructureLabel: string;
+  readonly venueCapabilityTakerBuyYes: string;
+  readonly venueCapabilityTakerBuyNo: string;
+  readonly venueCapabilitySpotOnlyNote: string;
+  readonly venueCapabilityTiers: Readonly<Record<DerivativeCapabilityTier, string>>;
+  venueCapabilitySince(dateStr: string): string;
+  venueCapabilityLookbackDays(days: number): string;
+  venueCapabilityMaxPoints(pts: number): string;
+  readonly venueCapabilityRealtimeBadge: string;
+  readonly derivativeKindLabels: Readonly<Record<DerivativeKind, string>>;
+  readonly microstructureKindLabels: Readonly<Record<"liquidations" | "orderbook_summary", string>>;
   readonly startDownloadBtn: string;
   readonly startingDownloadBtn: string;
   readonly localDatasetsHeading: string;
@@ -72,7 +88,19 @@ export interface WorkbenchMessages {
   readonly syncDatasetBtn: string;
   readonly datasetGapBadge: string;
   syncFeedbackBanner(enqueuedCount: number, upToDateIds: readonly string[]): string;
-  datasetMetaSummary(barsCount: number, sizeLabel: string, hasDerivatives: boolean): string;
+  datasetMetaSummary(
+    barsCount: number,
+    sizeLabel: string,
+    derivCoveredCount?: number,
+    derivTotalCount?: number,
+    legacyHasDerivatives?: boolean,
+  ): string;
+  readonly datasetCoverageMissingBadge: string;
+  readonly datasetCoverageUnavailableBadge: string;
+  readonly datasetCoverageSpotNote: string;
+  datasetCoverageLegacyRange(startYmd: string, endYmd: string): string;
+  datasetBarsChipCount(count: number): string;
+  datasetDerivRowCount(count: number): string;
   readonly chartGapSyncingBadge: string;
   readonly chartGapDetectedBadge: string;
   chartGapTooltip(gapCount: number): string;
@@ -289,6 +317,39 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
   okxOiLsCoverageHint:
     "注：OKX 1m K 线、标记价、指数价与资金费率支持多年全量归档；持仓量与大户多空比受交易所公开接口限制，最长回溯约 90 天〜2 年。",
+  venueCapabilityHeading: "平台数据能力",
+  venueCapabilityBarsLabel: "K 线支持",
+  venueCapabilityDerivativesLabel: "可下载衍生品边界",
+  venueCapabilityMicrostructureLabel: "实时微结构（不纳入历史下载）",
+  venueCapabilityTakerBuyYes: "K 线自带主动买量",
+  venueCapabilityTakerBuyNo: "K 线不含主动买量",
+  venueCapabilitySpotOnlyNote: "现货标的仅支持历史 K 线下载，无永续衍生品。",
+  venueCapabilityTiers: {
+    FULL_HISTORY: "多年全量",
+    BOUNDED_LOOKBACK: "近端受限",
+    UNAVAILABLE: "不可下载",
+  },
+  venueCapabilitySince: (dateStr) => `${dateStr} 起`,
+  venueCapabilityLookbackDays: (days) => `近 ${days} 天`,
+  venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} 点`,
+  venueCapabilityRealtimeBadge: "仅实时与证据快照",
+  derivativeKindLabels: {
+    funding_rate: "资金费率",
+    mark_price: "标记价格",
+    index_price: "指数价格",
+    premium_index: "溢价指数",
+    open_interest: "持仓量 (币)",
+    open_interest_value: "持仓量 (USD)",
+    taker_buy_volume: "主动买量",
+    taker_sell_volume: "主动卖量",
+    top_long_short_position_ratio: "大户多空持仓比",
+    top_long_short_account_ratio: "大户多空账户比",
+    global_long_short_ratio: "全市场多空比",
+  },
+  microstructureKindLabels: {
+    liquidations: "强平流 (liquidations)",
+    orderbook_summary: "盘口摘要 (orderbook_summary)",
+  },
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
   localDatasetsHeading: "本地已下载数据集",
@@ -309,8 +370,28 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     }
     return "暂无可续更的本地数据集。";
   },
-  datasetMetaSummary: (barsCount, sizeLabel, hasDerivatives) =>
-    `K 线 ${barsCount.toLocaleString()} 条 · 磁盘 ${sizeLabel}${hasDerivatives ? " · 含衍生品" : ""}`,
+  datasetMetaSummary: (
+    barsCount,
+    sizeLabel,
+    derivCoveredCount,
+    derivTotalCount,
+    legacyHasDerivatives,
+  ) => {
+    const base = `K 线 ${barsCount.toLocaleString()} 条 · 磁盘 ${sizeLabel}`;
+    if (derivTotalCount !== undefined && derivTotalCount > 0) {
+      return `${base} · 衍生品已覆盖 ${derivCoveredCount ?? 0}/${derivTotalCount} 项`;
+    }
+    if (legacyHasDerivatives) {
+      return `${base} · 衍生品已记录`;
+    }
+    return base;
+  },
+  datasetCoverageMissingBadge: "缺失",
+  datasetCoverageUnavailableBadge: "平台不支持",
+  datasetCoverageSpotNote: "现货标的 · 仅历史 K 线",
+  datasetCoverageLegacyRange: (startYmd, endYmd) => `衍生品区间：${startYmd} → ${endYmd}`,
+  datasetBarsChipCount: (count) => `${count.toLocaleString()} 根`,
+  datasetDerivRowCount: (count) => `${count.toLocaleString()} 条`,
   chartGapSyncingBadge: "补齐断层中...",
   chartGapDetectedBadge: "历史断层 · 点击续更",
   chartGapTooltip: (gapCount) => `检测到 ${gapCount} 处历史 K 线断层，点击立即增量续更`,
@@ -580,6 +661,40 @@ const EN_MESSAGES: WorkbenchMessages = {
   downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
   okxOiLsCoverageHint:
     "Note: OKX 1m klines, mark/index price & funding history support multi-year bulk archives; OI & top L/S ratios are bounded by public API retention (~90D–2Y).",
+  venueCapabilityHeading: "Venue Data Capability",
+  venueCapabilityBarsLabel: "Klines",
+  venueCapabilityDerivativesLabel: "Downloadable Derivatives",
+  venueCapabilityMicrostructureLabel: "Realtime Microstructure (Excluded from History)",
+  venueCapabilityTakerBuyYes: "Klines include taker buy vol",
+  venueCapabilityTakerBuyNo: "Klines exclude taker buy vol",
+  venueCapabilitySpotOnlyNote:
+    "Spot instruments support historical klines only; perpetual derivatives do not apply.",
+  venueCapabilityTiers: {
+    FULL_HISTORY: "Full History",
+    BOUNDED_LOOKBACK: "Bounded",
+    UNAVAILABLE: "Unavailable",
+  },
+  venueCapabilitySince: (dateStr) => `Since ${dateStr}`,
+  venueCapabilityLookbackDays: (days) => `${days}d`,
+  venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} pts`,
+  venueCapabilityRealtimeBadge: "Realtime & Snapshot Only",
+  derivativeKindLabels: {
+    funding_rate: "Funding Rate",
+    mark_price: "Mark Price",
+    index_price: "Index Price",
+    premium_index: "Premium Index",
+    open_interest: "Open Interest (Coin)",
+    open_interest_value: "Open Interest (USD)",
+    taker_buy_volume: "Taker Buy Vol",
+    taker_sell_volume: "Taker Sell Vol",
+    top_long_short_position_ratio: "Top L/S Pos Ratio",
+    top_long_short_account_ratio: "Top L/S Acct Ratio",
+    global_long_short_ratio: "Global L/S Ratio",
+  },
+  microstructureKindLabels: {
+    liquidations: "Liquidations",
+    orderbook_summary: "Orderbook Summary",
+  },
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
   localDatasetsHeading: "Local Datasets",
@@ -600,8 +715,28 @@ const EN_MESSAGES: WorkbenchMessages = {
     }
     return "No local datasets to sync.";
   },
-  datasetMetaSummary: (barsCount, sizeLabel, hasDerivatives) =>
-    `${barsCount.toLocaleString()} bars · Disk ${sizeLabel}${hasDerivatives ? " · Derivatives" : ""}`,
+  datasetMetaSummary: (
+    barsCount,
+    sizeLabel,
+    derivCoveredCount,
+    derivTotalCount,
+    legacyHasDerivatives,
+  ) => {
+    const base = `${barsCount.toLocaleString()} bars · Disk ${sizeLabel}`;
+    if (derivTotalCount !== undefined && derivTotalCount > 0) {
+      return `${base} · Derivatives ${derivCoveredCount ?? 0}/${derivTotalCount} kinds`;
+    }
+    if (legacyHasDerivatives) {
+      return `${base} · Derivatives recorded`;
+    }
+    return base;
+  },
+  datasetCoverageMissingBadge: "Missing",
+  datasetCoverageUnavailableBadge: "Unavailable",
+  datasetCoverageSpotNote: "Spot · Klines only",
+  datasetCoverageLegacyRange: (startYmd, endYmd) => `Derivatives: ${startYmd} → ${endYmd}`,
+  datasetBarsChipCount: (count) => `${count.toLocaleString()} bars`,
+  datasetDerivRowCount: (count) => `${count.toLocaleString()} pts`,
   chartGapSyncingBadge: "Syncing gap...",
   chartGapDetectedBadge: "Gap detected · Sync",
   chartGapTooltip: (gapCount) => `Detected ${gapCount} bar gap(s). Click to run incremental sync.`,

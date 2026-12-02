@@ -28,6 +28,7 @@ import type {
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
+  VenueDataCapability,
   VenueDescriptor,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
@@ -130,6 +131,7 @@ export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
 export interface TalariaGatewayClient {
   getConnectionInfo(): TalariaConnectionConfig;
   listVenues(): Promise<readonly VenueDescriptor[]>;
+  listVenueCapabilities?(): Promise<readonly VenueDataCapability[]>;
   discoverVenueInstruments(
     venue: string,
     options?: {
@@ -259,6 +261,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   listVenues(): Promise<readonly VenueDescriptor[]> {
     return this.requestJson("/api/venues");
+  }
+
+  listVenueCapabilities(): Promise<readonly VenueDataCapability[]> {
+    return this.requestJson("/api/venues/capabilities");
   }
 
   discoverVenueInstruments(

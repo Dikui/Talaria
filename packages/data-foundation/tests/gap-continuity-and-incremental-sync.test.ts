@@ -16,6 +16,7 @@ import {
 } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  FixtureMarketFeed,
   TalariaDataFoundation,
   timeframeToMs,
   type MarketFeed,
@@ -457,6 +458,182 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     const secondSync = await foundation.syncLocalDatasets({ endTs });
     expect(secondSync.enqueuedJobs).toEqual([]);
     expect(secondSync.skippedUpToDate).toEqual([spotId, perpId]);
+
+    await foundation.close();
+  });
+
+  // Scale: medium | Kind: regression | Provenance: sync-local-datasets-derivatives-gap
+  it("syncLocalDatasets enqueues skipBars derivative catch-up when bars are contiguous but derivatives are missing, then skips idempotently", async () => {
+    const dataDir = makeTempDir();
+    const hMs = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / hMs) * hMs;
+    const endTs = t0 + 4 * hMs;
+    const perpId = "OKX:BTC-USDT-PERP";
+
+    let barFetchCount = 0;
+    let derivFetchCount = 0;
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        barFetchCount += 1;
+        return [];
+      },
+      async fetchHistoricalDerivatives(inst, _kinds, opts) {
+        derivFetchCount += 1;
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            tsEvent: opts?.untilTs ?? endTs,
+            tsAvailable: endTs,
+            value: assertDecimalStr("0.0001"),
+          },
+        ];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      now: () => endTs,
+    });
+
+    // Seed contiguous 1h bars [t0 .. t0 + 3*hMs] with zero derivatives
+    for (let i = 0; i < 4; i += 1) {
+      const ts = t0 + i * hMs;
+      await foundation.ingestBar(makeBar(perpId, "1h", ts, ts + hMs, "90000"));
+    }
+
+    const datasetsBefore = await foundation.listLocalDatasets();
+    expect(datasetsBefore[0]?.hasGaps).toBe(false);
+    expect(datasetsBefore[0]?.hasDerivatives).toBe(false);
+
+    const firstSync = await foundation.syncLocalDatasets({ endTs });
+    expect(firstSync.skippedUpToDate).toEqual([]);
+    expect(firstSync.enqueuedJobs).toHaveLength(1);
+    expect(firstSync.enqueuedJobs[0]?.includeDerivatives).toBe(true);
+
+    await foundation.waitForDownloadsIdle();
+
+    expect(barFetchCount).toBe(0);
+    expect(derivFetchCount).toBeGreaterThanOrEqual(1);
+
+    const datasetsAfter = await foundation.listLocalDatasets();
+    expect(datasetsAfter[0]?.hasDerivatives).toBe(true);
+
+    const secondSync = await foundation.syncLocalDatasets({ endTs });
+    expect(secondSync.enqueuedJobs).toEqual([]);
+    expect(secondSync.skippedUpToDate).toEqual([perpId]);
+
+    await foundation.close();
+  });
+
+  it("listLocalDatasets computes per-kind DerivativeCoverageSummary across cold Parquet and hot SQLite with deduplicated revisions", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_700_000_000_000;
+    const hMs = 3_600_000;
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: new FixtureMarketFeed(),
+      flushThreshold: 100,
+    });
+
+    const binancePerp = "BINANCE:BTC-USDT-PERP";
+    await foundation.ingestBar(makeBar(binancePerp, "1m", t0, t0 + 60_000, "50000"));
+    await foundation.ingestDerivative({
+      instrumentId: binancePerp,
+      kind: "funding_rate",
+      tsEvent: t0,
+      tsAvailable: t0 + 1_000,
+      value: assertDecimalStr("0.0001"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: binancePerp,
+      kind: "open_interest",
+      tsEvent: t0,
+      tsAvailable: t0 + 1_000,
+      value: assertDecimalStr("1000"),
+    });
+
+    // Flush to cold Parquet, then add hot rows + a revision at t0 for funding_rate
+    await foundation.flushColdStore();
+
+    await foundation.ingestDerivative({
+      instrumentId: binancePerp,
+      kind: "funding_rate",
+      tsEvent: t0,
+      tsAvailable: t0 + 2_000,
+      value: assertDecimalStr("0.00015"),
+      revision: 2,
+    });
+    await foundation.ingestDerivative({
+      instrumentId: binancePerp,
+      kind: "funding_rate",
+      tsEvent: t0 + 8 * hMs,
+      tsAvailable: t0 + 8 * hMs + 1_000,
+      value: assertDecimalStr("0.0002"),
+    });
+
+    const datasets = await foundation.listLocalDatasets();
+    const binanceDs = datasets.find((d) => d.instrumentId === binancePerp);
+    expect(binanceDs).toBeDefined();
+    expect(binanceDs?.hasDerivatives).toBe(true);
+    expect(binanceDs?.earliestDerivativeTs).toBe(t0);
+    expect(binanceDs?.latestDerivativeTs).toBe(t0 + 8 * hMs);
+
+    const fundingCov = binanceDs?.derivativeCoverages?.find((c) => c.kind === "funding_rate");
+    expect(fundingCov).toEqual({
+      kind: "funding_rate",
+      earliestTs: t0,
+      latestTs: t0 + 8 * hMs,
+      recordCount: 2,
+      availability: "AVAILABLE",
+      venueTier: "FULL_HISTORY",
+      venueEarliestHistoryTs: Date.UTC(2019, 8, 1),
+    });
+
+    const oiCov = binanceDs?.derivativeCoverages?.find((c) => c.kind === "open_interest");
+    expect(oiCov).toEqual({
+      kind: "open_interest",
+      earliestTs: t0,
+      latestTs: t0,
+      recordCount: 1,
+      availability: "AVAILABLE",
+      venueTier: "FULL_HISTORY",
+      venueEarliestHistoryTs: Date.UTC(2020, 8, 1),
+    });
+
+    const missingRatioCov = binanceDs?.derivativeCoverages?.find(
+      (c) => c.kind === "top_long_short_position_ratio",
+    );
+    expect(missingRatioCov).toEqual({
+      kind: "top_long_short_position_ratio",
+      recordCount: 0,
+      availability: "MISSING",
+      venueTier: "FULL_HISTORY",
+      venueEarliestHistoryTs: Date.UTC(2020, 8, 1),
+    });
+
+    // Spot instrument yields empty derivativeCoverages
+    const okxSpot = "OKX:BTC-USDT-SPOT";
+    foundation.instruments.add({
+      instrumentId: okxSpot,
+      venue: "okx",
+      symbol: "BTC/USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "spot",
+      priceTick: "0.1",
+      qtyStep: "0.00001",
+      priceScale: 1,
+      qtyScale: 5,
+      active: true,
+    });
+    await foundation.ingestBar(makeBar(okxSpot, "1m", t0, t0 + 60_000, "50000"));
+    const afterSpot = await foundation.listLocalDatasets();
+    const spotDs = afterSpot.find((d) => d.instrumentId === okxSpot);
+    expect(spotDs?.hasDerivatives).toBe(false);
+    expect(spotDs?.derivativeCoverages).toEqual([]);
 
     await foundation.close();
   });

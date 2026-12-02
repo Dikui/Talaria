@@ -384,6 +384,59 @@ export class HotStore {
     };
   }
 
+  getHotDerivativeStatsByKind(
+    instrumentId: string,
+  ): ReadonlyMap<
+    DerivativeKind,
+    { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+  > {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT kind, MIN(ts_event) AS min_ts, MAX(ts_event) AS max_ts, COUNT(DISTINCT ts_event) AS cnt
+        FROM hot_derivatives
+        WHERE instrument_id = ?
+        GROUP BY kind
+      `,
+      )
+      .all(instrumentId) as Array<{
+      kind: DerivativeKind;
+      min_ts: number | null;
+      max_ts: number | null;
+      cnt: number;
+    }>;
+    const out = new Map<
+      DerivativeKind,
+      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+    >();
+    for (const row of rows) {
+      if (typeof row.min_ts === "number" && typeof row.max_ts === "number" && row.cnt > 0) {
+        out.set(row.kind, {
+          earliestTs: row.min_ts,
+          latestTs: row.max_ts,
+          recordCount: row.cnt,
+        });
+      }
+    }
+    return out;
+  }
+
+  readDerivativeKindTsEvents(
+    instrumentId: string,
+  ): ReadonlyArray<{ readonly kind: DerivativeKind; readonly tsEvent: number }> {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT kind, ts_event
+        FROM hot_derivatives
+        WHERE instrument_id = ?
+        ORDER BY kind ASC, ts_event ASC
+      `,
+      )
+      .all(instrumentId) as Array<{ kind: DerivativeKind; ts_event: number }>;
+    return rows.map((r) => ({ kind: r.kind, tsEvent: r.ts_event }));
+  }
+
   readBarsForQuery(
     instrumentId: string,
     timeframe: Timeframe,

@@ -28,6 +28,8 @@ import {
   ProposalDraftSchema,
   SyncLocalDatasetsInputSchema,
   TimeframeCoverageSummarySchema,
+  VenueDataCapabilitySchema,
+  DerivativeCoverageSummarySchema,
   type CoreEvent,
   type DataFoundationPort,
   type DeterministicCorePort,
@@ -494,8 +496,112 @@ describe("@talaria/types domain contracts and schemas", () => {
     const checkSyncPorts = (data: DataFoundationPort | null) => ({
       listLocalDatasets: data?.listLocalDatasets,
       syncLocalDatasets: data?.syncLocalDatasets,
+      listVenueCapabilities: data?.listVenueCapabilities,
+      getVenueCapability: data?.getVenueCapability,
     });
     expect(checkSyncPorts(null).listLocalDatasets).toBeUndefined();
     expect(checkSyncPorts(null).syncLocalDatasets).toBeUndefined();
+    expect(checkSyncPorts(null).listVenueCapabilities).toBeUndefined();
+    expect(checkSyncPorts(null).getVenueCapability).toBeUndefined();
+  });
+
+  it("validates VenueDataCapability and LocalDatasetSummary per-kind DerivativeCoverageSummary", () => {
+    const cap = VenueDataCapabilitySchema.parse({
+      venue: "okx",
+      displayName: "OKX",
+      status: "ACTIVE",
+      supportedContractTypes: ["perpetual", "spot"],
+      bars: {
+        supportedTimeframes: ["1m", "5m", "15m", "1h", "4h", "1d"],
+        earliestPerpHistoryTs: 1_567_296_000_000,
+        earliestSpotHistoryTs: 1_514_764_800_000,
+        supportsTakerBuyInBars: false,
+        note: "Multi-year native klines",
+      },
+      derivatives: [
+        {
+          kind: "funding_rate",
+          downloadable: true,
+          tier: "FULL_HISTORY",
+          granularities: [{ granularity: "settlement" }],
+          earliestHistoryTs: 1_567_296_000_000,
+          summaryNote: "Multi-year settlement funding",
+        },
+        {
+          kind: "open_interest",
+          downloadable: true,
+          tier: "BOUNDED_LOOKBACK",
+          granularities: [
+            { granularity: "5m", maxLookbackDays: 5, maxPoints: 1440 },
+            { granularity: "1h", maxLookbackDays: 60, maxPoints: 1440 },
+            { granularity: "1d", maxLookbackDays: 1460, maxPoints: 1440 },
+          ],
+          maxLookbackDays: 1460,
+          summaryNote: "1,440-point Rubik cap",
+        },
+      ],
+      microstructure: [
+        {
+          kind: "liquidations",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime only",
+        },
+        {
+          kind: "orderbook_summary",
+          realtimeOnly: true,
+          includedInHistoricalDownload: false,
+          persistedForEvidenceSnapshot: true,
+          note: "Realtime 1m snapshots only",
+        },
+      ],
+      summaryNote: "OKX venue capability",
+    });
+    expect(cap.venue).toBe("okx");
+    expect(cap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(true);
+
+    const cov = DerivativeCoverageSummarySchema.parse({
+      kind: "open_interest",
+      earliestTs: 1_700_000_000_000,
+      latestTs: 1_700_086_400_000,
+      recordCount: 288,
+      availability: "AVAILABLE",
+      venueTier: "BOUNDED_LOOKBACK",
+      venueMaxLookbackDays: 1460,
+    });
+    expect(cov.availability).toBe("AVAILABLE");
+
+    const dsWithCoverages = LocalDatasetSummarySchema.parse({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      venue: "okx",
+      contractType: "perpetual",
+      timeframes: [
+        {
+          timeframe: "1m",
+          earliestBarTs: 1_700_000_000_000,
+          latestBarTs: 1_700_000_060_000,
+          barCount: 2,
+          gapWindows: [],
+        },
+      ],
+      hasDerivatives: true,
+      earliestDerivativeTs: 1_700_000_000_000,
+      latestDerivativeTs: 1_700_086_400_000,
+      derivativeCoverages: [
+        cov,
+        {
+          kind: "taker_buy_volume",
+          recordCount: 0,
+          availability: "MISSING",
+          venueTier: "BOUNDED_LOOKBACK",
+          venueMaxLookbackDays: 5,
+        },
+      ],
+      bytesOnDisk: 2048,
+      hasGaps: false,
+    });
+    expect(dsWithCoverages.derivativeCoverages).toHaveLength(2);
+    expect(dsWithCoverages.derivativeCoverages?.[1]?.availability).toBe("MISSING");
   });
 });

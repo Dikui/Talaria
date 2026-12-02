@@ -34,15 +34,23 @@ export function InstrumentPickerModal({
   const [syncing, setSyncing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const activeVenues = useMemo(
+    () => venues.filter((v) => v.status === "ACTIVE"),
+    [venues],
+  );
+
   useEffect(() => {
     if (open) {
-      setSelectedVenue(activeVenue);
+      const nextVenue = activeVenues.some((v) => v.venue === activeVenue)
+        ? activeVenue
+        : (activeVenues[0]?.venue ?? activeVenue);
+      setSelectedVenue(nextVenue);
       setContractFilter("ALL");
       setSearchQuery("");
       setCatalogOnly(false);
       setLoadError(null);
     }
-  }, [open, activeVenue]);
+  }, [open, activeVenue, activeVenues]);
 
   useEffect(() => {
     if (!open) return;
@@ -56,8 +64,8 @@ export function InstrumentPickerModal({
   }, [open, onClose]);
 
   const selectedVenueDesc = useMemo(
-    () => venues.find((v) => v.venue === selectedVenue) ?? venues[0] ?? null,
-    [venues, selectedVenue],
+    () => activeVenues.find((v) => v.venue === selectedVenue) ?? activeVenues[0] ?? null,
+    [activeVenues, selectedVenue],
   );
 
   useEffect(() => {
@@ -177,9 +185,8 @@ export function InstrumentPickerModal({
           <aside className="picker-venue-sidebar" aria-label={t.pickerExchangeHeading}>
             <div className="picker-sidebar-heading">{t.pickerExchangeHeading}</div>
             <div className="picker-venue-list">
-              {venues.map((v) => {
-                const isSelected = v.venue === selectedVenue;
-                const isActive = v.status === "ACTIVE";
+              {activeVenues.map((v) => {
+                const isSelected = v.venue === selectedVenueDesc?.venue;
                 return (
                   <button
                     key={v.venue}
@@ -191,10 +198,8 @@ export function InstrumentPickerModal({
                     <span className="picker-venue-name">
                       {v.displayName}
                     </span>
-                    <span
-                      className={`picker-status-badge ${isActive ? "is-active-venue" : "is-reserved-venue"}`}
-                    >
-                      {isActive ? t.venueActiveBadge : t.venueReservedBadge}
+                    <span className="picker-status-badge is-active-venue">
+                      {t.venueActiveBadge}
                     </span>
                   </button>
                 );
@@ -203,19 +208,7 @@ export function InstrumentPickerModal({
           </aside>
 
           <section className="picker-markets-pane" aria-label={t.pickerMarketsHeading}>
-            {selectedVenueDesc && selectedVenueDesc.status === "RESERVED" ? (
-              <div className="picker-reserved-state" data-testid="reserved-venue-notice">
-                <p>{t.reservedVenueNotice(selectedVenueDesc.displayName)}</p>
-                <button
-                  type="button"
-                  className="btn-primary btn-xs"
-                  onClick={() => setSelectedVenue("okx")}
-                >
-                  {t.switchToOkxBtn}
-                </button>
-              </div>
-            ) : (
-              <>
+            <>
                 <div className="picker-toolbar">
                   <input
                     type="search"
@@ -340,7 +333,6 @@ export function InstrumentPickerModal({
                   )}
                 </div>
               </>
-            )}
           </section>
         </div>
       </div>
