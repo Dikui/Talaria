@@ -4,6 +4,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { TALARIA_IPC_CHANNELS } from "../shared/bridge.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
+import { acquireGlobalSingleInstance } from "./single-instance.js";
+
+export function configureElectronSingleInstanceIdentity(): void {
+  app.setName("Talaria");
+  const customUserData = process.env.TALARIA_USER_DATA_DIR?.trim();
+  const userDataDir =
+    customUserData && customUserData.length > 0
+      ? path.resolve(customUserData)
+      : path.join(app.getPath("appData"), "Talaria");
+  app.setPath("userData", userDataDir);
+}
 
 export interface DesktopCliArgs {
   readonly mode: DaemonRunMode;
@@ -43,9 +54,21 @@ export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
 export async function startElectronWorkbench(
   argv: readonly string[] = process.argv.slice(1),
 ): Promise<void> {
+  configureElectronSingleInstanceIdentity();
   const hasLock = app.requestSingleInstanceLock();
   if (!hasLock) {
-    app.quit();
+    app.exit(0);
+    return;
+  }
+
+  let focusHandler: (() => void) | null = null;
+  const instanceGuard = await acquireGlobalSingleInstance({
+    onFocusRequest: () => {
+      focusHandler?.();
+    },
+  });
+  if (!instanceGuard) {
+    app.exit(0);
     return;
   }
 
@@ -128,15 +151,21 @@ export async function startElectronWorkbench(
     }
   }
 
-  app.on("second-instance", () => {
+  focusHandler = () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
       }
+      mainWindow.show();
+      app.focus({ steal: true });
       mainWindow.focus();
     } else {
       void openWorkbenchWindow();
     }
+  };
+
+  app.on("second-instance", () => {
+    focusHandler?.();
   });
 
   app.on("activate", () => {
@@ -152,7 +181,7 @@ export async function startElectronWorkbench(
     if (quitting) return;
     quitting = true;
     event.preventDefault();
-    void manager.handleAppQuit().finally(() => {
+    void Promise.allSettled([manager.handleAppQuit(), instanceGuard.release()]).finally(() => {
       app.exit(0);
     });
   });
@@ -169,11 +198,16 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
-  void app.whenReady().then(() =>
-    startElectronWorkbench().catch((error: unknown) => {
-      const msg = error instanceof Error ? (error.stack ?? error.message) : String(error);
-      dialog.showErrorBox("Talaria 启动失败", msg);
-      app.quit();
-    }),
-  );
+  configureElectronSingleInstanceIdentity();
+  if (!app.requestSingleInstanceLock()) {
+    app.exit(0);
+  } else {
+    void app.whenReady().then(() =>
+      startElectronWorkbench().catch((error: unknown) => {
+        const msg = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        dialog.showErrorBox("Talaria 启动失败", msg);
+        app.quit();
+      }),
+    );
+  }
 }

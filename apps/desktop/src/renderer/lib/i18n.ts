@@ -283,6 +283,38 @@ export interface WorkbenchMessages {
   readonly emptyAudits: string;
   readonly auditDecisions: Readonly<Record<AuditDecision, string>>;
   localizeAuditPrincipal(principal: Principal): string;
+
+  readonly railChart: string;
+  readonly railPlugins: string;
+  readonly railOverlays: string;
+  readonly railDrafts: string;
+  readonly railAlerts: string;
+  readonly railAudit: string;
+  readonly railData: string;
+  readonly railDaemon: string;
+
+  readonly inspectorPluginsTab: string;
+  readonly inspectorOverlaysTab: string;
+  readonly inspectorDraftsTab: string;
+  readonly inspectorOrderBookTab: string;
+  readonly closeInspectorAria: string;
+  pluginConfigBtnAria(pluginId: string): string;
+
+  bottomAlertsTab(count: number): string;
+  bottomTriggersTab(count: number): string;
+  bottomAuditTab(count: number): string;
+  readonly toggleBottomConsoleAria: string;
+
+  readonly toolbarIndicatorsBtn: string;
+  readonly toolbarOverlaysBtn: string;
+  readonly toolbarDepthBtn: string;
+  readonly quickPluginsLabel: string;
+  readonly quickSourcesLabel: string;
+  readonly settingsBtnAria: string;
+  daemonStatusLabel(on: boolean): string;
+  readonly spotDepthEmpty: string;
+  readonly orderBookDepthTitle: string;
+  readonly obi20Label: string;
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -660,6 +692,38 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     };
     return map[principal] ?? principal;
   },
+
+  railChart: "看盘",
+  railPlugins: "指标",
+  railOverlays: "标记",
+  railDrafts: "草稿",
+  railAlerts: "预警",
+  railAudit: "审计",
+  railData: "数据",
+  railDaemon: "后台",
+
+  inspectorPluginsTab: "插件",
+  inspectorOverlaysTab: "标记",
+  inspectorDraftsTab: "草稿",
+  inspectorOrderBookTab: "盘口",
+  closeInspectorAria: "收起右侧面板",
+  pluginConfigBtnAria: (pluginId) => `展开参数配置 ${pluginId}`,
+
+  bottomAlertsTab: (count) => `盘面预警 (${count})`,
+  bottomTriggersTab: (count) => `触发与证据快照 (${count})`,
+  bottomAuditTab: (count) => `权限与接口层审计记录 (${count})`,
+  toggleBottomConsoleAria: "切换底部监控面板",
+
+  toolbarIndicatorsBtn: "指标",
+  toolbarOverlaysBtn: "标记",
+  toolbarDepthBtn: "盘口明细",
+  quickPluginsLabel: "图层",
+  quickSourcesLabel: "来源",
+  settingsBtnAria: "工作台设置",
+  daemonStatusLabel: (on) => (on ? "后台常驻: 开" : "后台常驻: 关"),
+  spotDepthEmpty: "当前为现货标的，永续衍生品与盘口微结构仅在永续合约下采集。",
+  orderBookDepthTitle: "盘口深度与微结构",
+  obi20Label: "OBI (±2.0%)",
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -1028,6 +1092,39 @@ const EN_MESSAGES: WorkbenchMessages = {
     DENY: "DENY",
   },
   localizeAuditPrincipal: (principal) => principal,
+
+  railChart: "Chart",
+  railPlugins: "Plugins",
+  railOverlays: "Overlays",
+  railDrafts: "Drafts",
+  railAlerts: "Alerts",
+  railAudit: "Audit",
+  railData: "Data",
+  railDaemon: "Daemon",
+
+  inspectorPluginsTab: "Plugins",
+  inspectorOverlaysTab: "Overlays",
+  inspectorDraftsTab: "Drafts",
+  inspectorOrderBookTab: "Depth",
+  closeInspectorAria: "Close right inspector",
+  pluginConfigBtnAria: (pluginId) => `Configure ${pluginId}`,
+
+  bottomAlertsTab: (count) => `Alerts (${count})`,
+  bottomTriggersTab: (count) => `Triggers & Snapshots (${count})`,
+  bottomAuditTab: (count) => `Gateway Audit (${count})`,
+  toggleBottomConsoleAria: "Toggle bottom console",
+
+  toolbarIndicatorsBtn: "Indicators",
+  toolbarOverlaysBtn: "Overlays",
+  toolbarDepthBtn: "Depth",
+  quickPluginsLabel: "Plugins",
+  quickSourcesLabel: "Source",
+  settingsBtnAria: "Workbench settings",
+  daemonStatusLabel: (on) => (on ? "Daemon: Keep" : "Daemon: Auto-exit"),
+  spotDepthEmpty:
+    "Perpetual derivatives and order book microstructure are only collected on perpetual contracts.",
+  orderBookDepthTitle: "Order Book & Microstructure",
+  obi20Label: "OBI (±2.0%)",
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {

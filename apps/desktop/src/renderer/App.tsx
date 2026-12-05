@@ -8,8 +8,27 @@ import {
   type IDockviewPanelProps,
 } from "dockview-react";
 import {
+  Bell,
+  BookOpen,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Database,
+  Languages,
+  Layers,
+  Moon,
+  OctagonAlert,
+  PanelRightClose,
+  Plus,
+  ScrollText,
+  Search,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+} from "lucide-react";
+import {
   OUTPUT_SOURCES,
-  TIMEFRAMES,
   assertDecimalStr,
   liquidationDedupKey,
   type AlertRule,
@@ -48,15 +67,19 @@ import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
+import { PerpMicrostructurePanel } from "./components/PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
 import {
   OVERLAY_KIND_GROUP_MAP,
   WorkbenchContext,
+  type BottomConsoleTab,
   type OverlayKindFilterGroup,
+  type RightInspectorTab,
   type WorkbenchContextValue,
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
+import { formatDisplayPrice } from "./lib/format.js";
 import type {
   PluginDescriptor,
   TalariaGatewayClient,
@@ -70,7 +93,6 @@ import {
   type WorkbenchLocale,
 } from "./lib/i18n.js";
 
-const HEADER_QUICK_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
 const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
   "KEY_LEVEL",
   "MARKET_STRUCTURE",
@@ -83,9 +105,6 @@ type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit"
 
 const PANEL_COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   chart: ChartPane,
-  "plugins-overlays": PluginsOverlaysPanel,
-  "draft-inbox": ProposalDraftInboxPanel,
-  "alerts-audit": AlertsAuditPanel,
 };
 
 function mergeOverlays(
@@ -194,6 +213,37 @@ export function App({
   messagesRef.current = messages;
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
+  const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab | null>(null);
+  const [bottomConsoleTab, setBottomConsoleTab] = useState<BottomConsoleTab | null>(null);
+  const [focusedPluginId, setFocusedPluginId] = useState<string | null>(null);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
+  const [chartPanelCount, setChartPanelCount] = useState<number>(1);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
+  const marketRequestSeqRef = useRef<number>(0);
+  const bootstrappedRef = useRef<boolean>(false);
+  const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
+  const loadedMarketRef = useRef<{ instrumentId: string; timeframe: Timeframe } | null>(null);
+
+  useEffect(() => {
+    if (!settingsMenuOpen || typeof document === "undefined") return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (settingsRef.current && !settingsRef.current.contains(event.target as Node)) {
+        setSettingsMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSettingsMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [settingsMenuOpen]);
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onResize = () => {
@@ -229,6 +279,9 @@ export function App({
   }, [gatewayClient]);
 
   const refreshAll = useCallback(async () => {
+    const reqSeq = ++marketRequestSeqRef.current;
+    const targetInstrumentId = instrumentId;
+    const targetTimeframe = timeframe;
     setLoading(true);
     setErrorBanner(null);
     try {
@@ -259,17 +312,17 @@ export function App({
           ? gatewayClient.listVenueCapabilities().catch(() => [])
           : Promise.resolve([] as readonly VenueDataCapability[]),
         gatewayClient.listInstruments(),
-        gatewayClient.queryBars(instrumentId, timeframe, cutoffTs, 200),
-        gatewayClient.computeChartState(instrumentId, timeframe, cutoffTs, 200),
+        gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200),
+        gatewayClient.computeChartState(targetInstrumentId, targetTimeframe, cutoffTs, 200),
         gatewayClient.listPlugins(),
-        gatewayClient.listOverlays(instrumentId, timeframe),
+        gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
-        gatewayClient.listAlertRules(instrumentId),
+        gatewayClient.listAlertRules(targetInstrumentId),
         gatewayClient.listAlertTriggers(50),
         gatewayClient.listAuditRecords(20),
         gatewayClient.getSystemState(),
         gatewayClient.getLatestDerivatives
-          ? gatewayClient.getLatestDerivatives(instrumentId).catch(() => ({}))
+          ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
           : Promise.resolve({} as Partial<Record<DerivativeKind, DerivativeRecord>>),
         gatewayClient.getFeedStatuses
           ? gatewayClient.getFeedStatuses().catch(() => [])
@@ -284,14 +337,14 @@ export function App({
           ? gatewayClient.getViewingCacheStats().catch(() => null)
           : Promise.resolve(null as ViewingCacheStats | null),
         gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(instrumentId, 50).catch(() => ({
-              instrumentId,
+          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
+              instrumentId: targetInstrumentId,
               latestOrderBook: null,
               recentLiquidations: [],
               coverage: null,
             }))
           : Promise.resolve({
-              instrumentId,
+              instrumentId: targetInstrumentId,
               latestOrderBook: null,
               recentLiquidations: [] as readonly LiquidationRecord[],
               coverage: null,
@@ -300,13 +353,16 @@ export function App({
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
       ]);
+      if (reqSeq !== marketRequestSeqRef.current) {
+        return;
+      }
 
       setVenues(venueList);
       setVenueCapabilities(venueCapabilityList);
       setInstruments(instrumentList);
       if (
         instrumentList.length > 0 &&
-        !instrumentList.some((item) => item.instrumentId === instrumentId)
+        !instrumentList.some((item) => item.instrumentId === targetInstrumentId)
       ) {
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
@@ -338,20 +394,144 @@ export function App({
       setDownloadJobs(downloadJobList);
       setLocalDatasets(localDatasetList);
       setViewingCacheStats(viewingCacheStatsRes);
+      bootstrappedRef.current = true;
+      loadedMarketRef.current = {
+        instrumentId: targetInstrumentId,
+        timeframe: targetTimeframe,
+      };
+      void gatewayClient
+        .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
+        ?.catch(() => {});
     } catch (error) {
-      setErrorBanner(error instanceof Error ? error.message : String(error));
+      if (reqSeq === marketRequestSeqRef.current) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setLoading(false);
+      if (reqSeq === marketRequestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [gatewayClient, instrumentId, timeframe]);
 
-  useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+  const refreshMarket = useCallback(
+    async (
+      targetInstrumentId: string,
+      targetTimeframe: Timeframe,
+      instrumentChanged: boolean,
+    ) => {
+      const reqSeq = ++marketRequestSeqRef.current;
+      setBars([]);
+      setSeriesByPlugin({});
+      setOverlays([]);
+      if (instrumentChanged) {
+        setLatestDerivatives({});
+        setLatestOrderBook(null);
+        setRecentLiquidations([]);
+        setMicrostructureCoverage(null);
+      }
+      setLoading(true);
+      setErrorBanner(null);
+      try {
+        const cutoffTs = Date.now();
+        const [
+          barsView,
+          chartState,
+          overlayList,
+          alertList,
+          latestDerivMap,
+          microState,
+          feedStatusList,
+        ] = await Promise.all([
+          gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200),
+          gatewayClient.computeChartState(targetInstrumentId, targetTimeframe, cutoffTs, 200),
+          gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
+          instrumentChanged
+            ? gatewayClient.listAlertRules(targetInstrumentId)
+            : Promise.resolve(null),
+          instrumentChanged && gatewayClient.getLatestDerivatives
+            ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
+            : Promise.resolve(null),
+          instrumentChanged && gatewayClient.getMicrostructureState
+            ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
+                instrumentId: targetInstrumentId,
+                latestOrderBook: null,
+                recentLiquidations: [] as readonly LiquidationRecord[],
+                coverage: null,
+              }))
+            : Promise.resolve(null),
+          gatewayClient.getFeedStatuses
+            ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
+            : Promise.resolve(null),
+        ]);
+        if (reqSeq !== marketRequestSeqRef.current) {
+          return;
+        }
+        setBars(barsView.bars);
+        setSeriesByPlugin(chartState.seriesByPlugin);
+        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
+        setOverlays(mergeOverlays(overlayList, chartState.overlays));
+        if (alertList !== null) {
+          setAlerts(alertList);
+        }
+        if (latestDerivMap !== null) {
+          const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
+          for (const rec of barsView.derivatives) {
+            const prev = mergedDerivs[rec.kind];
+            if (!prev || rec.tsEvent >= prev.tsEvent) {
+              mergedDerivs[rec.kind] = rec;
+            }
+          }
+          Object.assign(mergedDerivs, latestDerivMap);
+          setLatestDerivatives(mergedDerivs);
+        }
+        if (microState !== null) {
+          setLatestOrderBook(microState.latestOrderBook);
+          setRecentLiquidations(microState.recentLiquidations);
+          setMicrostructureCoverage(microState.coverage);
+        }
+        if (feedStatusList !== null) {
+          setFeedStatuses(feedStatusList);
+        }
+        loadedMarketRef.current = {
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        };
+        void gatewayClient
+          .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
+          ?.catch(() => {});
+      } catch (error) {
+        if (reqSeq === marketRequestSeqRef.current) {
+          setErrorBanner(error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        if (reqSeq === marketRequestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [gatewayClient],
+  );
 
   useEffect(() => {
-    void gatewayClient.setFocusedStreams?.([{ instrumentId, timeframe }])?.catch(() => {});
-  }, [gatewayClient, instrumentId, timeframe]);
+    if (bootstrappedClientRef.current !== gatewayClient) {
+      bootstrappedClientRef.current = gatewayClient;
+      bootstrappedRef.current = false;
+      loadedMarketRef.current = null;
+    }
+    if (!bootstrappedRef.current) {
+      void refreshAll();
+      return;
+    }
+    const prevLoaded = loadedMarketRef.current;
+    if (
+      !prevLoaded ||
+      prevLoaded.instrumentId !== instrumentId ||
+      prevLoaded.timeframe !== timeframe
+    ) {
+      const instrumentChanged = prevLoaded?.instrumentId !== instrumentId;
+      void refreshMarket(instrumentId, timeframe, instrumentChanged);
+    }
+  }, [gatewayClient, instrumentId, refreshAll, refreshMarket, timeframe]);
 
   useEffect(() => {
     const unsubscribe = gatewayClient.subscribeEvents(
@@ -359,7 +539,9 @@ export function App({
         if (event.type === "market.tick") {
           if (
             event.tick.instrumentId === instrumentId &&
-            event.tick.timeframe === timeframe
+            event.tick.timeframe === timeframe &&
+            event.tick.bar.instrumentId === instrumentId &&
+            event.tick.bar.timeframe === timeframe
           ) {
             setBars((prev) => {
               const idx = prev.findIndex((b) => b.tsEvent === event.tick.bar.tsEvent);
@@ -938,6 +1120,27 @@ export function App({
     [gatewayClient, pinnedCollectors, runMutation],
   );
 
+  const openRightInspector = useCallback(
+    (tab: RightInspectorTab, focusPluginId?: string) => {
+      setRightInspectorTab(tab);
+      setFocusedPluginId(focusPluginId ?? null);
+    },
+    [],
+  );
+
+  const toggleRightInspector = useCallback((tab: RightInspectorTab) => {
+    setRightInspectorTab((prev) => (prev === tab ? null : tab));
+    setFocusedPluginId(null);
+  }, []);
+
+  const openBottomConsole = useCallback((tab: BottomConsoleTab) => {
+    setBottomConsoleTab(tab);
+  }, []);
+
+  const toggleBottomConsole = useCallback((tab: BottomConsoleTab) => {
+    setBottomConsoleTab((prev) => (prev === tab ? null : tab));
+  }, []);
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -976,6 +1179,9 @@ export function App({
     triggers,
     audits,
     inspectedSnapshot,
+    rightInspectorTab,
+    bottomConsoleTab,
+    focusedPluginId,
     setInstrumentId,
     setTimeframe,
     discoverVenueInstruments,
@@ -1006,12 +1212,25 @@ export function App({
     deleteArchivedDataset,
     togglePinnedCollector,
     refreshAll,
+    openRightInspector,
+    toggleRightInspector,
+    openBottomConsole,
+    toggleBottomConsole,
   };
 
   const handleDockviewReady = useCallback((event: DockviewReadyEvent) => {
     const api = event.api;
     dockviewApiRef.current = api;
-    if (api.panels.length > 0) return;
+    api.onDidAddPanel(() => {
+      setChartPanelCount(api.panels.length);
+    });
+    api.onDidRemovePanel(() => {
+      setChartPanelCount(api.panels.length);
+    });
+    if (api.panels.length > 0) {
+      setChartPanelCount(api.panels.length);
+      return;
+    }
 
     const t = messagesRef.current;
     api.addPanel({
@@ -1019,24 +1238,7 @@ export function App({
       component: "chart",
       title: t.panelChart,
     });
-    api.addPanel({
-      id: "plugins-overlays",
-      component: "plugins-overlays",
-      title: t.panelPluginsOverlays,
-      position: { referencePanel: "chart", direction: "right" },
-    });
-    api.addPanel({
-      id: "alerts-audit",
-      component: "alerts-audit",
-      title: t.panelAlertsAudit,
-      position: { referencePanel: "chart", direction: "below" },
-    });
-    api.addPanel({
-      id: "draft-inbox",
-      component: "draft-inbox",
-      title: t.panelDraftInbox,
-      position: { referencePanel: "plugins-overlays", direction: "below" },
-    });
+    setChartPanelCount(api.panels.length);
   }, []);
 
   const addExtraChartPane = useCallback(() => {
@@ -1052,6 +1254,17 @@ export function App({
     });
   }, []);
 
+  const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
+  const activeAlertCount = alerts.filter((a) => a.enabled).length;
+  const activeDownloadCount = downloadJobs.filter(
+    (j) => j.state === "RUNNING" || j.state === "QUEUED",
+  ).length;
+  const enabledPluginCount = plugins.filter((p) => p.config?.enabled ?? true).length;
+  const liveHeaderPrice = formatDisplayPrice(
+    latestDerivatives.mark_price?.value ?? bars[bars.length - 1]?.close,
+    activeInstrument?.priceScale,
+  );
+
   return (
     <WorkbenchContext.Provider value={contextValue}>
       <div
@@ -1062,7 +1275,6 @@ export function App({
         <header className="workbench-header">
           <div className="header-brand">
             <span className="brand-mark">TALARIA</span>
-            <span className="brand-sub">{messages.brandSub}</span>
           </div>
 
           <div className="header-controls">
@@ -1074,97 +1286,90 @@ export function App({
               aria-label={messages.venuePickerAria}
               onClick={() => setPickerOpen(true)}
             >
+              <Search size={12} className="picker-trigger-search" aria-hidden="true" />
               <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
               <span className="picker-trigger-divider" aria-hidden="true">|</span>
               <span className="picker-trigger-instrument">{activePairLabel}</span>
               <span className={`trigger-contract-tag contract-${activeContractType}`}>
                 {messages.contractTypes[activeContractType]}
               </span>
+              {liveHeaderPrice !== "—" && (
+                <span className="picker-trigger-price">{liveHeaderPrice}</span>
+              )}
               <span className="picker-trigger-caret" aria-hidden="true">▾</span>
             </button>
-
-            <div className="timeframe-group" role="group" aria-label={messages.timeframeAria}>
-              {HEADER_QUICK_TIMEFRAMES.map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  className={`tf-btn ${timeframe === tf ? "is-active" : ""}`}
-                  title={messages.timeframeTooltip(tf)}
-                  onClick={() => setTimeframe(tf)}
-                >
-                  {tf}
-                </button>
-              ))}
-            </div>
-
-            <select
-              className="compact-input header-tf-select"
-              data-testid="timeframe-select"
-              aria-label={messages.timeframeSelectAria}
-              value={timeframe}
-              onChange={(e) => setTimeframe(e.target.value as Timeframe)}
-            >
-              {TIMEFRAMES.map((tf) => (
-                <option key={tf} value={tf}>
-                  {tf}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="header-status">
-            <span className={`ws-pill ws-${wsStatus}`}>
-              {wsStatus === "connected"
-                ? messages.wsLive
-                : wsStatus === "connecting"
-                  ? messages.wsConnecting
-                  : messages.wsHttp}
-            </span>
-            <span
-              className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
-              data-testid="system-mode-badge"
-            >
-              {messages.systemMode[systemMode]}
-            </span>
-
-            <label className="keep-daemon-toggle">
-              <input
-                type="checkbox"
-                checked={keepDaemonOnClose}
-                onChange={() => void toggleKeepDaemonOnClose()}
-              />
-              <span>{messages.keepDaemon}</span>
-            </label>
 
             {!isMobile && (
               <button
                 type="button"
-                className="btn-secondary btn-xs header-add-chart-btn"
+                className="btn-icon header-add-chart-btn"
+                aria-label={messages.addChart}
+                title={messages.addChart}
                 onClick={addExtraChartPane}
               >
-                {messages.addChart}
+                <Plus size={14} aria-hidden="true" />
               </button>
             )}
+          </div>
 
+          <div className="header-status">
             <button
               type="button"
               className="btn-secondary btn-xs header-downloads-btn"
               data-testid="open-downloads-btn"
               onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
             >
-              {messages.openDownloadsBtn}
-              {downloadJobs.some((j) => j.state === "RUNNING" || j.state === "QUEUED")
-                ? ` (${downloadJobs.filter((j) => j.state === "RUNNING" || j.state === "QUEUED").length})`
-                : ""}
+              <Database size={12} aria-hidden="true" />
+              <span>{messages.openDownloadsBtn}</span>
+              {activeDownloadCount > 0 && (
+                <span className="header-count-badge">{activeDownloadCount}</span>
+              )}
             </button>
 
             <button
               type="button"
-              className="btn-secondary btn-xs header-theme-btn"
+              className="btn-icon header-theme-btn"
+              aria-label={theme === "dark" ? messages.lightMode : messages.darkMode}
+              title={theme === "dark" ? messages.lightMode : messages.darkMode}
               onClick={toggleTheme}
             >
-              {theme === "dark" ? messages.lightMode : messages.darkMode}
+              {theme === "dark" ? (
+                <Sun size={14} aria-hidden="true" />
+              ) : (
+                <Moon size={14} aria-hidden="true" />
+              )}
             </button>
+
+            <div className="header-settings-wrap" ref={settingsRef}>
+              <button
+                type="button"
+                className={`btn-icon header-settings-btn ${settingsMenuOpen ? "is-active" : ""}`}
+                data-testid="header-settings-btn"
+                aria-label={messages.settingsBtnAria}
+                aria-expanded={settingsMenuOpen}
+                title={messages.settingsBtnAria}
+                onClick={() => setSettingsMenuOpen((v) => !v)}
+              >
+                <Settings size={14} aria-hidden="true" />
+              </button>
+              {settingsMenuOpen && (
+                <div
+                  className="settings-popover"
+                  data-testid="header-settings-popover"
+                  role="dialog"
+                  aria-label={messages.settingsBtnAria}
+                >
+                  <label className="keep-daemon-toggle">
+                    <input
+                      type="checkbox"
+                      checked={keepDaemonOnClose}
+                      onChange={() => void toggleKeepDaemonOnClose()}
+                    />
+                    <span>{messages.keepDaemon}</span>
+                  </label>
+                </div>
+              )}
+            </div>
 
             {systemMode !== "LATCHED_STOP" && (
               <button
@@ -1172,7 +1377,8 @@ export function App({
                 className="btn-danger-outline btn-xs header-stop-btn"
                 onClick={() => void triggerLatchingStop(messages.manualStopReason)}
               >
-                {messages.triggerLatchingStop}
+                <OctagonAlert size={12} aria-hidden="true" />
+                <span>{messages.triggerLatchingStop}</span>
               </button>
             )}
 
@@ -1183,7 +1389,8 @@ export function App({
               aria-label={messages.localeButtonAria}
               onClick={toggleLocale}
             >
-              {messages.localeButtonText}
+              <Languages size={12} aria-hidden="true" />
+              <span>{messages.localeButtonText}</span>
             </button>
           </div>
         </header>
@@ -1265,15 +1472,230 @@ export function App({
               </div>
             </div>
           ) : (
-            <DockviewReact
-              key={dockviewEpoch}
-              className="workbench-dockview"
-              theme={theme === "dark" ? themeDark : themeLight}
-              components={PANEL_COMPONENTS}
-              onReady={handleDockviewReady}
-            />
+            <div className="workbench-desktop-layout">
+              <div className="workbench-center-col">
+                <div className="workbench-upper-row">
+                  <div
+                    className={
+                      chartPanelCount <= 1
+                        ? "workbench-chart-stage dockview-single-chart"
+                        : "workbench-chart-stage"
+                    }
+                  >
+                    <DockviewReact
+                      key={dockviewEpoch}
+                      className="workbench-dockview"
+                      theme={theme === "dark" ? themeDark : themeLight}
+                      components={PANEL_COMPONENTS}
+                      onReady={handleDockviewReady}
+                    />
+                  </div>
+
+                  {rightInspectorTab !== null && (
+                    <aside
+                      className="right-inspector-drawer"
+                      data-testid="right-inspector-drawer"
+                    >
+                      <div className="inspector-tabs-header">
+                        <div className="inspector-header-title">
+                          <strong>
+                            {rightInspectorTab === "plugins"
+                              ? messages.pluginsTitle
+                              : rightInspectorTab === "overlays"
+                                ? messages.overlaysTitle
+                                : rightInspectorTab === "drafts"
+                                  ? messages.draftInboxTitle
+                                  : messages.orderBookDepthTitle}
+                          </strong>
+                          <span className="muted-count">
+                            {rightInspectorTab === "plugins"
+                              ? messages.pluginsLoadedCount(plugins.length)
+                              : rightInspectorTab === "overlays"
+                                ? messages.overlaysShownCount(
+                                    filteredOverlays.length,
+                                    overlays.length,
+                                  )
+                                : rightInspectorTab === "drafts"
+                                  ? messages.pendingDraftsCount(pendingDraftCount)
+                                  : instrumentId}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-icon-xs"
+                          data-testid="close-right-inspector"
+                          aria-label={messages.closeInspectorAria}
+                          title={messages.closeInspectorAria}
+                          onClick={() => {
+                            setRightInspectorTab(null);
+                            setFocusedPluginId(null);
+                          }}
+                        >
+                          <PanelRightClose size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      <div className="inspector-drawer-body">
+                        {rightInspectorTab === "plugins" && (
+                          <PluginsOverlaysPanel section="plugins" compactHeader />
+                        )}
+                        {rightInspectorTab === "overlays" && (
+                          <PluginsOverlaysPanel section="overlays" compactHeader />
+                        )}
+                        {rightInspectorTab === "drafts" && (
+                          <ProposalDraftInboxPanel compactHeader />
+                        )}
+                        {rightInspectorTab === "orderbook" && (
+                          <PerpMicrostructurePanel compactHeader />
+                        )}
+                      </div>
+                    </aside>
+                  )}
+                </div>
+
+                <div className="bottom-console-shell">
+                  <div className="bottom-console-bar" data-testid="bottom-console-bar">
+                    <div className="bottom-console-tabs">
+                      <button
+                        type="button"
+                        className={`bottom-tab-btn ${bottomConsoleTab === "alerts" ? "is-active" : ""}`}
+                        data-testid="bottom-tab-alerts"
+                        onClick={() => toggleBottomConsole("alerts")}
+                      >
+                        <Bell size={12} aria-hidden="true" />
+                        <span>{messages.bottomAlertsTab(activeAlertCount)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`bottom-tab-btn ${bottomConsoleTab === "triggers" ? "is-active" : ""}`}
+                        data-testid="bottom-tab-triggers"
+                        onClick={() => toggleBottomConsole("triggers")}
+                      >
+                        <ScrollText size={12} aria-hidden="true" />
+                        <span>{messages.bottomTriggersTab(triggers.length)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`bottom-tab-btn ${bottomConsoleTab === "audit" ? "is-active" : ""}`}
+                        data-testid="bottom-tab-audit"
+                        onClick={() => toggleBottomConsole("audit")}
+                      >
+                        <ShieldCheck size={12} aria-hidden="true" />
+                        <span>{messages.bottomAuditTab(audits.length)}</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-icon-xs bottom-toggle-btn"
+                      data-testid="toggle-bottom-console"
+                      aria-label={messages.toggleBottomConsoleAria}
+                      aria-expanded={bottomConsoleTab !== null}
+                      onClick={() =>
+                        setBottomConsoleTab((prev) => (prev === null ? "alerts" : null))
+                      }
+                    >
+                      {bottomConsoleTab !== null ? (
+                        <ChevronDown size={14} aria-hidden="true" />
+                      ) : (
+                        <ChevronUp size={14} aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+
+                  {bottomConsoleTab !== null && (
+                    <section
+                      className="bottom-console-drawer"
+                      data-testid="bottom-console-drawer"
+                    >
+                      <AlertsAuditPanel section={bottomConsoleTab} />
+                    </section>
+                  )}
+                </div>
+              </div>
+
+              <aside className="workbench-right-rail" data-testid="workbench-right-rail">
+                <button
+                  type="button"
+                  className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : ""}`}
+                  data-testid="right-rail-plugins"
+                  aria-label={messages.pluginsTitle}
+                  title={messages.pluginsTitle}
+                  onClick={() => toggleRightInspector("plugins")}
+                >
+                  <SlidersHorizontal size={16} aria-hidden="true" />
+                  <span className="rail-label">{messages.inspectorPluginsTab}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : ""}`}
+                  data-testid="right-rail-overlays"
+                  aria-label={messages.overlaysTitle}
+                  title={messages.overlaysTitle}
+                  onClick={() => toggleRightInspector("overlays")}
+                >
+                  <Layers size={16} aria-hidden="true" />
+                  <span className="rail-label">{messages.inspectorOverlaysTab}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : ""}`}
+                  data-testid="right-rail-drafts"
+                  aria-label={messages.panelDraftInbox}
+                  title={messages.panelDraftInbox}
+                  onClick={() => toggleRightInspector("drafts")}
+                >
+                  <Bot size={16} aria-hidden="true" />
+                  {pendingDraftCount > 0 && (
+                    <span className="rail-badge">{pendingDraftCount}</span>
+                  )}
+                  <span className="rail-label">{messages.inspectorDraftsTab}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : ""}`}
+                  data-testid="right-rail-orderbook"
+                  aria-label={messages.orderBookDepthTitle}
+                  title={messages.orderBookDepthTitle}
+                  onClick={() => toggleRightInspector("orderbook")}
+                >
+                  <BookOpen size={16} aria-hidden="true" />
+                  <span className="rail-label">{messages.inspectorOrderBookTab}</span>
+                </button>
+              </aside>
+            </div>
           )}
         </main>
+
+        <footer className="workbench-statusbar" data-testid="workbench-statusbar">
+          <div className="statusbar-left">
+            <span className={`ws-pill ws-${wsStatus}`}>
+              {wsStatus === "connected"
+                ? messages.wsLive
+                : wsStatus === "connecting"
+                  ? messages.wsConnecting
+                  : messages.wsHttp}
+            </span>
+            <span
+              className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
+              data-testid="system-mode-badge"
+            >
+              {messages.systemMode[systemMode]}
+            </span>
+          </div>
+          <div className="statusbar-right">
+            <span className="statusbar-meta mono-small">{instrumentId}</span>
+            {activeInstrument && (
+              <span className="statusbar-meta mono-small">
+                tick {activeInstrument.priceTick}
+              </span>
+            )}
+            <span className="statusbar-meta">
+              {enabledPluginCount}/{plugins.length} {messages.railPlugins} ·{" "}
+              {filteredOverlays.length} {messages.railOverlays}
+            </span>
+          </div>
+        </footer>
+
         <InstrumentPickerModal
           open={pickerOpen}
           onClose={() => setPickerOpen(false)}

@@ -20,6 +20,7 @@ import {
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
+  addExchangeDecimal,
   alignPriceToTick,
   alignQtyToStep,
   barCloseTs,
@@ -169,8 +170,10 @@ export type BinanceFetchLike = (
 ) => Promise<{
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: { get?(name: string): string | null };
   json(): Promise<unknown>;
   arrayBuffer(): Promise<ArrayBuffer>;
+  text?(): Promise<string>;
 }>;
 
 export interface WebSocketLike {
@@ -199,15 +202,34 @@ export interface CcxtBinanceUsdmFeedOptions {
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
+const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
 const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const DAY_MS = 86_400_000;
+const THREE_DAYS_MS = 259_200_000;
+const WEEK_MS = 604_800_000;
+const BINANCE_3D_EPOCH_OFFSET_MS = 86_400_000;
+const BINANCE_1W_EPOCH_OFFSET_MS = 345_600_000;
 const MIN_VISION_METRICS_TS = Date.UTC(2020, 8, 1); // 2020-09-01T00:00:00Z
 const MICROSECOND_TS_THRESHOLD = 100_000_000_000_000;
-const BINANCE_ZIP_CACHE_LIMIT = 6;
+const BINANCE_ZIP_CACHE_LIMIT = 24;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
+const BINANCE_VISION_DIRECT_TIMEFRAMES = new Set<Timeframe>([
+  "1m",
+  "3m",
+  "5m",
+  "15m",
+  "30m",
+  "1h",
+  "2h",
+  "4h",
+  "6h",
+  "8h",
+  "12h",
+  "1d",
+]);
 
 function parseSafeInt(raw: unknown): number | null {
   if (typeof raw === "number") {
@@ -364,6 +386,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
+  private fapiRateLimitedUntilTs = 0;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -388,8 +411,45 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   }
 
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
+    const isFapi = url.startsWith(BINANCE_FAPI_BASE);
+    if (isFapi && this.now() < this.fapiRateLimitedUntilTs) {
+      throw new Error(`Binance FAPI rate-limited until ${this.fapiRateLimitedUntilTs} for ${url}`);
+    }
     const res = await this.fetchFn(url, { signal });
     if (!res.ok) {
+      if (isFapi && (res.status === 418 || res.status === 429)) {
+        const nowTs = this.now();
+        let bodyText = "";
+        if (typeof res.text === "function") {
+          bodyText = await res.text().catch(() => "");
+        }
+        if (!bodyText) {
+          const parsedBody = await res.json().catch(() => null);
+          if (parsedBody && typeof parsedBody === "object") {
+            const msgVal = (parsedBody as { msg?: unknown }).msg;
+            if (typeof msgVal === "string") {
+              bodyText = msgVal;
+            }
+          }
+        }
+        let untilTs = 0;
+        const banMatch = /banned until (\d+)/.exec(bodyText);
+        const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
+        if (parsedBanTs !== null && parsedBanTs > nowTs) {
+          untilTs = parsedBanTs;
+        } else {
+          const retryAfterRaw = res.headers?.get?.("retry-after") ?? undefined;
+          const retryAfterSec = parseSafeInt(retryAfterRaw);
+          untilTs =
+            retryAfterSec !== null && retryAfterSec > 0
+              ? nowTs + retryAfterSec * 1_000
+              : nowTs + 60_000;
+        }
+        this.fapiRateLimitedUntilTs = Math.max(
+          this.fapiRateLimitedUntilTs,
+          Math.max(untilTs, nowTs + 5_000),
+        );
+      }
       throw new Error(`Binance HTTP ${res.status} for ${url}`);
     }
     return res.json();
@@ -602,10 +662,34 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         try {
           rows = await this.fetchBinanceJson(`${baseUrl}?${qs.toString()}`);
         } catch {
-          if (page === 0 && !this.restClient && byTs.size === 0) {
-            throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+          if (isSpot) {
+            try {
+              rows = await this.fetchBinanceJson(
+                `${BINANCE_SPOT_VISION_API_BASE}/api/v3/klines?${qs.toString()}`,
+              );
+            } catch {
+              rows = undefined;
+            }
           }
-          break;
+          if (rows === undefined) {
+            const fallbackBars = await this.fetchBinanceVisionFallbackBars(
+              instrument,
+              timeframe,
+              startCursor ?? sinceBound,
+              untilTs,
+              fetchTs,
+              options.limit,
+            );
+            for (const bar of fallbackBars) {
+              if (!byTs.has(bar.tsEvent)) {
+                byTs.set(bar.tsEvent, bar);
+              }
+            }
+            if (page === 0 && !this.restClient && byTs.size === 0) {
+              throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+            }
+            break;
+          }
         }
         if (!Array.isArray(rows) || rows.length === 0) {
           break;
@@ -644,6 +728,222 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return sorted.slice(sorted.length - options.limit);
     }
     return sorted;
+  }
+
+  private async fetchBinanceVisionFallbackBars(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    sinceBound: number | undefined,
+    untilTs: number,
+    fetchTs: number,
+    limit: number | undefined,
+  ): Promise<readonly BarRecord[]> {
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const marketPath = instrument.contractType === "spot" ? "spot" : "futures/um";
+    const nowDate = new Date(fetchTs);
+    const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+    const currentUtcDayStartTs = Date.UTC(
+      nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate(),
+    );
+    const minMonthScanStart = Date.UTC(nowDate.getUTCFullYear() - 2, nowDate.getUTCMonth(), 1);
+
+    const loadDirectVisionBars = async (
+      tf: Timeframe,
+      windowStart: number,
+      windowEnd: number,
+    ): Promise<BarRecord[]> => {
+      if (windowEnd < windowStart) {
+        return [];
+      }
+      const urls: string[] = [];
+      const monthScanStart = Math.max(windowStart, minMonthScanStart);
+      const startDate = new Date(monthScanStart);
+      let year = startDate.getUTCFullYear();
+      let month = startDate.getUTCMonth();
+      let monthCursor = Date.UTC(year, month, 1);
+
+      while (monthCursor < currentMonthStartTs && monthCursor <= windowEnd) {
+        const yyyy = String(year);
+        const mm = String(month + 1).padStart(2, "0");
+        urls.push(
+          `${BINANCE_VISION_BASE}/data/${marketPath}/monthly/klines/${rawSymbol}/${tf}/${rawSymbol}-${tf}-${yyyy}-${mm}.zip`,
+        );
+        month += 1;
+        if (month === 12) {
+          month = 0;
+          year += 1;
+        }
+        monthCursor = Date.UTC(year, month, 1);
+      }
+
+      const alignedDayStart = Math.floor(windowStart / DAY_MS) * DAY_MS;
+      let dayCursor = Math.max(currentMonthStartTs, alignedDayStart);
+      while (dayCursor < currentUtcDayStartTs && dayCursor <= windowEnd) {
+        const d = new Date(dayCursor);
+        const yyyy = String(d.getUTCFullYear());
+        const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const dd = String(d.getUTCDate()).padStart(2, "0");
+        urls.push(
+          `${BINANCE_VISION_BASE}/data/${marketPath}/daily/klines/${rawSymbol}/${tf}/${rawSymbol}-${tf}-${yyyy}-${mm}-${dd}.zip`,
+        );
+        dayCursor += DAY_MS;
+      }
+
+      const outByTs = new Map<number, BarRecord>();
+      const batchSize = 8;
+      for (let i = 0; i < urls.length; i += batchSize) {
+        const batch = urls.slice(i, i + batchSize);
+        const chunkResults = await Promise.all(
+          batch.map((zipUrl) => this.fetchBinanceVision1mMonthRows(zipUrl)),
+        );
+        for (const csvRows of chunkResults) {
+          for (const cols of csvRows) {
+            if (cols.length < 11) continue;
+            const tsOpen = normalizeVisionKlineTs(cols[0]);
+            if (tsOpen === null) continue;
+            if (tsOpen < windowStart || tsOpen > windowEnd) continue;
+            if (barCloseTs(tsOpen, tf) > fetchTs) continue;
+            outByTs.set(
+              tsOpen,
+              normalizeOhlcvTuple(
+                instrument,
+                tf,
+                [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10]],
+                fetchTs,
+                true,
+              ),
+            );
+          }
+        }
+      }
+
+      return Array.from(outByTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+    };
+
+    if (instrument.contractType === "spot" || BINANCE_VISION_DIRECT_TIMEFRAMES.has(timeframe)) {
+      const effectiveLimit = limit ?? 200;
+      const tfMs = timeframeToMs(timeframe);
+      let windowStart: number;
+      if (limit !== undefined) {
+        const latestCompletedAnchor = Math.max(
+          0,
+          Math.min(untilTs, currentUtcDayStartTs - DAY_MS),
+        );
+        const visionTailStart = Math.max(0, latestCompletedAnchor - (effectiveLimit + 8) * tfMs);
+        windowStart =
+          sinceBound !== undefined ? Math.min(sinceBound, visionTailStart) : visionTailStart;
+      } else {
+        windowStart = sinceBound ?? Math.max(0, untilTs - (effectiveLimit + 8) * tfMs);
+      }
+      return loadDirectVisionBars(timeframe, windowStart, untilTs);
+    }
+
+    const bucketOpenForDaily = (dayTs: number): number => {
+      if (timeframe === "3d") {
+        return (
+          Math.floor((dayTs - BINANCE_3D_EPOCH_OFFSET_MS) / THREE_DAYS_MS) * THREE_DAYS_MS +
+          BINANCE_3D_EPOCH_OFFSET_MS
+        );
+      }
+      if (timeframe === "1w") {
+        return (
+          Math.floor((dayTs - BINANCE_1W_EPOCH_OFFSET_MS) / WEEK_MS) * WEEK_MS +
+          BINANCE_1W_EPOCH_OFFSET_MS
+        );
+      }
+      const d = new Date(dayTs);
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+    };
+
+    const maxBars = Math.min(limit ?? 200, 72);
+    const daysPerBar = timeframe === "3d" ? 3 : timeframe === "1w" ? 7 : 31;
+    const defaultStart = Math.max(0, untilTs - (maxBars + 2) * daysPerBar * DAY_MS);
+    const rawStart =
+      limit !== undefined && sinceBound !== undefined
+        ? Math.min(sinceBound, defaultStart)
+        : (sinceBound ?? defaultStart);
+    const alignedStart = bucketOpenForDaily(rawStart);
+    const dailyBars = await loadDirectVisionBars("1d", alignedStart, untilTs);
+    if (dailyBars.length === 0) {
+      return [];
+    }
+
+    const grouped = new Map<number, BarRecord[]>();
+    for (const bar of dailyBars) {
+      const bOpen = bucketOpenForDaily(bar.tsEvent);
+      let bucket = grouped.get(bOpen);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(bOpen, bucket);
+      }
+      bucket.push(bar);
+    }
+
+    const rolledUp: BarRecord[] = [];
+    const sortedBucketKeys = Array.from(grouped.keys()).sort((a, b) => a - b);
+    for (const bucketOpen of sortedBucketKeys) {
+      if (limit === undefined && sinceBound !== undefined && bucketOpen < sinceBound) continue;
+      if (bucketOpen > untilTs) continue;
+      const closeTs = barCloseTs(bucketOpen, timeframe);
+      if (closeTs > fetchTs) continue;
+      const group = grouped.get(bucketOpen)!;
+      group.sort((a, b) => a.tsEvent - b.tsEvent);
+      const expectedDays = Math.floor((closeTs - bucketOpen) / DAY_MS);
+      if (group.length < expectedDays) continue;
+
+      let high = group[0]!.high;
+      let low = group[0]!.low;
+      let volume = assertDecimalStr("0");
+      let quoteVolume: DecimalStr | undefined;
+      let takerBuyVolume: DecimalStr | undefined;
+      let takerBuyQuoteVolume: DecimalStr | undefined;
+
+      for (const b of group) {
+        if (cmpDec(b.high, high) > 0) high = b.high;
+        if (cmpDec(b.low, low) < 0) low = b.low;
+        volume = addExchangeDecimal(volume, b.volume);
+        if (b.quoteVolume !== undefined) {
+          quoteVolume =
+            quoteVolume === undefined
+              ? b.quoteVolume
+              : addExchangeDecimal(quoteVolume, b.quoteVolume);
+        }
+        if (b.takerBuyVolume !== undefined) {
+          takerBuyVolume =
+            takerBuyVolume === undefined
+              ? b.takerBuyVolume
+              : addExchangeDecimal(takerBuyVolume, b.takerBuyVolume);
+        }
+        if (b.takerBuyQuoteVolume !== undefined) {
+          takerBuyQuoteVolume =
+            takerBuyQuoteVolume === undefined
+              ? b.takerBuyQuoteVolume
+              : addExchangeDecimal(takerBuyQuoteVolume, b.takerBuyQuoteVolume);
+        }
+      }
+
+      rolledUp.push(
+        BarRecordSchema.parse({
+          instrumentId: instrument.instrumentId,
+          timeframe,
+          tsEvent: bucketOpen,
+          tsAvailable: fetchTs,
+          open: group[0]!.open,
+          high,
+          low,
+          close: group[group.length - 1]!.close,
+          volume,
+          ...(quoteVolume !== undefined ? { quoteVolume } : {}),
+          ...(takerBuyVolume !== undefined ? { takerBuyVolume } : {}),
+          ...(takerBuyQuoteVolume !== undefined ? { takerBuyQuoteVolume } : {}),
+          isClosed: true,
+        }),
+      );
+    }
+
+    return rolledUp;
   }
 
   private shouldPreferRawHttp(): boolean {
@@ -1491,48 +1791,50 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const rawSymbol = toBinanceRawSymbol(instrument);
           while (!signal?.aborted) {
             const tsAvailable = this.now();
-            try {
-              if (want.has("open_interest") || want.has("open_interest_value")) {
-                const oiRes = (await this.fetchBinanceJson(
-                  `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
-                  signal,
-                )) as { openInterest?: string; time?: number };
-                const tsEvent = typeof oiRes.time === "number" ? oiRes.time : tsAvailable;
-                if (want.has("open_interest") && oiRes.openInterest !== undefined) {
-                  pushItem(
-                    DerivativeRecordSchema.parse({
-                      instrumentId: instrument.instrumentId,
-                      kind: "open_interest",
-                      tsEvent,
-                      tsAvailable,
-                      value: normalizeExchangeDecimal(oiRes.openInterest),
-                    }),
+            if (tsAvailable >= this.fapiRateLimitedUntilTs) {
+              try {
+                if (want.has("open_interest") || want.has("open_interest_value")) {
+                  const oiRes = (await this.fetchBinanceJson(
+                    `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
+                    signal,
+                  )) as { openInterest?: string; time?: number };
+                  const tsEvent = typeof oiRes.time === "number" ? oiRes.time : tsAvailable;
+                  if (want.has("open_interest") && oiRes.openInterest !== undefined) {
+                    pushItem(
+                      DerivativeRecordSchema.parse({
+                        instrumentId: instrument.instrumentId,
+                        kind: "open_interest",
+                        tsEvent,
+                        tsAvailable,
+                        value: normalizeExchangeDecimal(oiRes.openInterest),
+                      }),
+                    );
+                  }
+                }
+                if (
+                  want.has("open_interest_value") ||
+                  want.has("top_long_short_position_ratio") ||
+                  want.has("top_long_short_account_ratio") ||
+                  want.has("global_long_short_ratio")
+                ) {
+                  const recent = await this.fetchHistoricalDerivatives(
+                    instrument,
+                    [...want].filter(
+                      (k) =>
+                        k === "open_interest_value" ||
+                        k === "top_long_short_position_ratio" ||
+                        k === "top_long_short_account_ratio" ||
+                        k === "global_long_short_ratio",
+                    ),
+                    { sinceTs: tsAvailable - 15 * 60_000, untilTs: tsAvailable },
                   );
+                  for (const item of recent) {
+                    pushItem(item);
+                  }
                 }
+              } catch {
+                // Resilient polling
               }
-              if (
-                want.has("open_interest_value") ||
-                want.has("top_long_short_position_ratio") ||
-                want.has("top_long_short_account_ratio") ||
-                want.has("global_long_short_ratio")
-              ) {
-                const recent = await this.fetchHistoricalDerivatives(
-                  instrument,
-                  [...want].filter(
-                    (k) =>
-                      k === "open_interest_value" ||
-                      k === "top_long_short_position_ratio" ||
-                      k === "top_long_short_account_ratio" ||
-                      k === "global_long_short_ratio",
-                  ),
-                  { sinceTs: tsAvailable - 15 * 60_000, untilTs: tsAvailable },
-                );
-                for (const item of recent) {
-                  pushItem(item);
-                }
-              }
-            } catch {
-              // Resilient polling
             }
             if (signal?.aborted) break;
             await new Promise<void>((resolve) => {
@@ -1763,6 +2065,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   ): Promise<OrderBookSummaryRecord | null> {
     const rawSymbol = toBinanceRawSymbol(instrument);
     const isSpot = instrument.contractType === "spot";
+    if (!isSpot && this.now() < this.fapiRateLimitedUntilTs) {
+      return null;
+    }
     const url = isSpot
       ? `${BINANCE_SPOT_BASE}/api/v3/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`
       : `${BINANCE_FAPI_BASE}/fapi/v1/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`;

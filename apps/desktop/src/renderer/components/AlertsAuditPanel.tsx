@@ -1,7 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 
-export function AlertsAuditPanel() {
+export interface AlertsAuditPanelProps {
+  readonly section?: "all" | "alerts" | "triggers" | "audit";
+}
+
+export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}) {
   const {
     messages: t,
     alerts,
@@ -43,13 +47,20 @@ export function AlertsAuditPanel() {
     }
   };
 
+  const showAlerts = section === "all" || section === "alerts";
+  const showTriggers = section === "all" || section === "triggers";
+  const showAudit = section === "all" || section === "audit";
+
   return (
     <div className="panel-body" data-testid="panel-alerts-audit">
+      {showAlerts && (
       <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.alertsTitle}</h3>
-          <span className="muted-count">{t.activeAlertsCount(activeAlerts.length)}</span>
-        </div>
+        {section === "all" && (
+          <div className="section-header">
+            <h3>{t.alertsTitle}</h3>
+            <span className="muted-count">{t.activeAlertsCount(activeAlerts.length)}</span>
+          </div>
+        )}
 
         <form className="inline-form" onSubmit={(e) => void handleCreateAlert(e)}>
           <input
@@ -122,12 +133,16 @@ export function AlertsAuditPanel() {
           </div>
         )}
       </section>
+      )}
 
+      {showTriggers && (
       <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.triggersTitle}</h3>
-          <span className="muted-count">{triggers.length}</span>
-        </div>
+        {section === "all" && (
+          <div className="section-header">
+            <h3>{t.triggersTitle}</h3>
+            <span className="muted-count">{triggers.length}</span>
+          </div>
+        )}
 
         {triggers.length === 0 ? (
           <div className="empty-state">{t.emptyTriggers}</div>
@@ -185,12 +200,16 @@ export function AlertsAuditPanel() {
           </div>
         )}
       </section>
+      )}
 
+      {showAudit && (
       <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.auditTitle}</h3>
-          <span className="muted-count">{t.recentAuditsCount(audits.length)}</span>
-        </div>
+        {section === "all" && (
+          <div className="section-header">
+            <h3>{t.auditTitle}</h3>
+            <span className="muted-count">{t.recentAuditsCount(audits.length)}</span>
+          </div>
+        )}
         {audits.length === 0 ? (
           <div className="empty-state">{t.emptyAudits}</div>
         ) : (
@@ -208,6 +227,7 @@ export function AlertsAuditPanel() {
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

@@ -150,6 +150,7 @@ export interface TalariaGatewayClient {
     timeframe: Timeframe,
     cutoffTs?: number,
     limitBars?: number,
+    includeDerivatives?: boolean,
   ): Promise<PointInTimeView>;
   computeChartState(
     instrumentId: string,
@@ -313,12 +314,13 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     timeframe: Timeframe,
     cutoffTs?: number,
     limitBars = 200,
+    includeDerivatives = false,
   ): Promise<PointInTimeView> {
     const params = new URLSearchParams({
       instrumentId,
       timeframe,
       limitBars: String(limitBars),
-      includeDerivatives: "true",
+      includeDerivatives: includeDerivatives ? "true" : "false",
     });
     if (cutoffTs !== undefined) {
       params.set("cutoffTs", String(cutoffTs));

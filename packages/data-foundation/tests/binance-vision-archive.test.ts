@@ -260,4 +260,210 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     expect(bars[0]?.quoteVolume).toBe("318535");
     expect(bars[4]?.close).toBe("91070");
   });
+
+  it("falls back to data.binance.vision monthly + daily ZIPs and trips FAPI cooldown circuit breaker when fapi returns HTTP 418", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    // Current time: 2025-11-02T12:30:00Z -> closed 4h bars through 2025-11-02T08:00:00Z (daily ZIPs up to 2025-11-01)
+    const octEnd4h = Date.UTC(2025, 9, 31, 20, 0, 0);
+    const nov01Open = Date.UTC(2025, 10, 1, 0, 0, 0);
+    const nowTs = Date.UTC(2025, 10, 2, 12, 30, 0);
+
+    const octCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${octEnd4h},90000.0,90100.0,89900.0,90050.0,25.0,${octEnd4h + 14_399_999},2251250.0,200,14.0,1260700.0,0`,
+    ].join("\n");
+    const nov01Csv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${nov01Open},90050.0,90200.0,90000.0,90150.0,30.0,${nov01Open + 14_399_999},2704500.0,250,16.0,1442400.0,0`,
+    ].join("\n");
+
+    const octZip = buildTestZip("BTCUSDT-4h-2025-10.csv", octCsv);
+    const nov01Zip = buildTestZip("BTCUSDT-4h-2025-11-01.csv", nov01Csv);
+
+    let fapiCalls = 0;
+    const visionCalls: string[] = [];
+
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        fapiCalls += 1;
+        return {
+          ok: false,
+          status: 418,
+          async text() {
+            return JSON.stringify({
+              code: -1003,
+              msg: `Way too many requests; IP(1.2.3.4) banned until ${nowTs + 300_000}.`,
+            });
+          },
+          async json() {
+            return {
+              code: -1003,
+              msg: `Way too many requests; IP(1.2.3.4) banned until ${nowTs + 300_000}.`,
+            };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url.startsWith("https://data.binance.vision/")) {
+        visionCalls.push(url);
+        if (url === "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2025-10.zip") {
+          return binaryResponse(octZip);
+        }
+        if (url === "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/4h/BTCUSDT-4h-2025-11-01.zip") {
+          return binaryResponse(nov01Zip);
+        }
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+
+    const bars = await feed.fetchHistoricalBars(binancePerp, "4h", {
+      sinceTs: octEnd4h,
+      untilTs: nowTs,
+    });
+    expect(fapiCalls).toBe(1);
+    expect(bars.map((b) => b.tsEvent)).toEqual([octEnd4h, nov01Open]);
+    expect(bars[0]!.close).toBe("90050");
+    expect(bars[1]!.close).toBe("90150");
+    expect(
+      visionCalls.some((u) => u.endsWith("/4h/BTCUSDT-4h-2025-10.zip")),
+    ).toBe(true);
+    expect(
+      visionCalls.some((u) => u.endsWith("/4h/BTCUSDT-4h-2025-11-01.zip")),
+    ).toBe(true);
+
+    // Second query within FAPI ban window should NOT call fapi.binance.com again
+    const secondBars = await feed.fetchHistoricalBars(binancePerp, "4h", {
+      sinceTs: octEnd4h,
+      untilTs: nowTs,
+    });
+    expect(fapiCalls).toBe(1);
+    expect(secondBars).toHaveLength(2);
+  });
+
+  it("rolls up complete Monday-anchored 1w and 3d bars from data.binance.vision 1d ZIPs when fapi is rate-limited", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    // Monday 2025-10-20 through Sunday 2025-10-26 (complete 1w) + partial Mon 2025-10-27..Wed 2025-10-29
+    // Also includes complete 3d buckets inside those days (epoch-aligned 1970-01-02 + 3d*k)
+    const header =
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore";
+    const lines = [header];
+    const monStart = Date.UTC(2025, 9, 20, 0, 0, 0);
+    for (let i = 0; i < 10; i += 1) {
+      const dayTs = monStart + i * 86_400_000;
+      const open = String(80_000 + i * 100);
+      const high = String(80_500 + i * 100);
+      const low = String(79_500 + i * 100);
+      const close = String(80_050 + i * 100);
+      lines.push(
+        `${dayTs},${open},${high},${low},${close},10.0,${dayTs + 86_399_999},800000.0,100,6.0,480000.0,0`,
+      );
+    }
+    const oct1dZip = buildTestZip("BTCUSDT-1d-2025-10.csv", lines.join("\n"));
+    // Nov 2, 2025 -> Oct 2025 is a completed previous month covered by monthly ZIPs
+    const nowTs = Date.UTC(2025, 10, 2, 12, 0, 0);
+
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        return {
+          ok: false,
+          status: 418,
+          async json() {
+            return { code: -1003, msg: `banned until ${nowTs + 60_000}` };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url === "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2025-10.zip") {
+        return binaryResponse(oct1dZip);
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const weekly = await feed.fetchHistoricalBars(binancePerp, "1w", {
+      sinceTs: monStart,
+      untilTs: nowTs,
+    });
+    expect(weekly).toHaveLength(1);
+    expect(weekly[0]!.tsEvent).toBe(monStart);
+    expect(weekly[0]!.open).toBe("80000");
+    expect(weekly[0]!.high).toBe("81100");
+    expect(weekly[0]!.low).toBe("79500");
+    expect(weekly[0]!.close).toBe("80650");
+    expect(weekly[0]!.volume).toBe("70");
+    expect(weekly[0]!.quoteVolume).toBe("5600000");
+    expect(weekly[0]!.takerBuyVolume).toBe("42");
+
+    const threeDay = await feed.fetchHistoricalBars(binancePerp, "3d", {
+      sinceTs: monStart,
+      untilTs: nowTs,
+    });
+    expect(threeDay.length).toBeGreaterThanOrEqual(2);
+    for (const bar of threeDay) {
+      expect(bar.timeframe).toBe("3d");
+      expect(bar.volume).toBe("30");
+    }
+  });
+
+  it("widens tail-limited Vision fallback behind today's unpublished UTC day for intraday 1m queries", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    // Mid-day on 2025-11-02 -> today's 1m daily ZIP doesn't exist yet; yesterday 2025-11-01 has 240 closed 1m bars
+    const nov01Start = Date.UTC(2025, 10, 1, 20, 0, 0);
+    const nowTs = Date.UTC(2025, 10, 2, 12, 30, 0);
+    const header =
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore";
+    const lines = [header];
+    for (let i = 0; i < 240; i += 1) {
+      const ts = nov01Start + i * 60_000;
+      lines.push(
+        `${ts},90000.0,90020.0,89980.0,${(90000 + i).toFixed(1)},5.0,${ts + 59_999},450000.0,50,2.5,225000.0,0`,
+      );
+    }
+    const nov01Zip = buildTestZip("BTCUSDT-1m-2025-11-01.csv", lines.join("\n"));
+
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        return {
+          ok: false,
+          status: 418,
+          async json() {
+            return { code: -1003, msg: `banned until ${nowTs + 60_000}` };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url === "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2025-11-01.zip") {
+        return binaryResponse(nov01Zip);
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const bars = await feed.fetchHistoricalBars(binancePerp, "1m", {
+      sinceTs: nowTs - 204 * 60_000,
+      untilTs: nowTs,
+      limit: 200,
+    });
+
+    expect(bars).toHaveLength(200);
+    expect(bars[0]!.tsEvent).toBe(nov01Start + 40 * 60_000);
+    expect(bars[199]!.tsEvent).toBe(nov01Start + 239 * 60_000);
+  });
 });

@@ -40,6 +40,10 @@ import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
 
 export type WorkbenchTheme = "dark" | "light";
 
+export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
+
+export type BottomConsoleTab = "alerts" | "triggers" | "audit";
+
 export type OverlayKindFilterGroup =
   | "KEY_LEVEL"
   | "MARKET_STRUCTURE"
@@ -95,6 +99,9 @@ export interface WorkbenchContextValue {
   readonly triggers: readonly AlertTriggerEvent[];
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
+  readonly rightInspectorTab?: RightInspectorTab | null;
+  readonly bottomConsoleTab?: BottomConsoleTab | null;
+  readonly focusedPluginId?: string | null;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -140,6 +147,10 @@ export interface WorkbenchContextValue {
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
+  openRightInspector?(tab: RightInspectorTab, focusPluginId?: string): void;
+  toggleRightInspector?(tab: RightInspectorTab): void;
+  openBottomConsole?(tab: BottomConsoleTab): void;
+  toggleBottomConsole?(tab: BottomConsoleTab): void;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

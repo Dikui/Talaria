@@ -114,6 +114,11 @@ function logLauncherError(message) {
 }
 
 app.setName("Talaria");
+app.setPath("userData", path.join(app.getPath("appData"), "Talaria"));
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+  process.exit(0);
+}
 
 void app.whenReady().then(async () => {
   if (!existsSync(MAIN_ENTRY) || !existsSync(RENDERER_HTML)) {

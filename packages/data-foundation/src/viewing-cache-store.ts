@@ -23,6 +23,7 @@ import type {
   HotLiquidationRow,
   HotOrderBookSummaryRow,
 } from "./hot-store.js";
+import { timeframeToMs } from "./decimal-normalize.js";
 
 export const DEFAULT_VIEWING_CACHE_MAX_DAYS = 7;
 export const DEFAULT_VIEWING_CACHE_MAX_BARS = 1_000;
@@ -102,6 +103,8 @@ export class ViewingCacheStore {
         ON viewing_bars (instrument_id, timeframe, ts_available, ts_event);
       CREATE INDEX IF NOT EXISTS idx_viewing_bars_evict
         ON viewing_bars (instrument_id, ts_event DESC, ts_available DESC, revision DESC, row_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_viewing_bars_tf_evict
+        ON viewing_bars (instrument_id, timeframe, ts_event DESC, ts_available DESC, revision DESC, row_id DESC);
 
       CREATE TABLE IF NOT EXISTS viewing_derivatives (
         row_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,13 +192,50 @@ export class ViewingCacheStore {
     return typeof row?.max_ts === "number" ? row.max_ts : null;
   }
 
-  private evictForInstrument(instrumentId: string): void {
-    const anchorMaxTs = this.getAnchorMaxTsEvent(instrumentId);
+  private getBarRetentionSpanMs(timeframe: Timeframe): number {
+    const baseMs = this.maxRetentionDays * DAY_MS;
+    if (timeframe === "1M") {
+      return Math.max(baseMs, 28 * 31 * DAY_MS);
+    }
+    if (timeframe === "1w") {
+      return Math.max(baseMs, 80 * 7 * DAY_MS);
+    }
+    return Math.max(baseMs, 220 * timeframeToMs(timeframe));
+  }
+
+  private evictBarsForTimeframe(
+    instrumentId: string,
+    timeframe: Timeframe,
+    anchorMaxTs?: number | null,
+  ): void {
+    const resolvedAnchor =
+      anchorMaxTs === undefined ? this.getAnchorMaxTsEvent(instrumentId) : anchorMaxTs;
+    if (resolvedAnchor !== null) {
+      const minKeepTs = resolvedAnchor - this.getBarRetentionSpanMs(timeframe);
+      this.db
+        .prepare("DELETE FROM viewing_bars WHERE instrument_id = ? AND timeframe = ? AND ts_event < ?")
+        .run(instrumentId, timeframe, minKeepTs);
+    }
+
+    this.db
+      .prepare(
+        `
+        DELETE FROM viewing_bars
+        WHERE instrument_id = ? AND timeframe = ?
+          AND row_id NOT IN (
+            SELECT row_id FROM viewing_bars
+            WHERE instrument_id = ? AND timeframe = ?
+            ORDER BY ts_event DESC, ts_available DESC, revision DESC, row_id DESC
+            LIMIT ?
+          )
+      `,
+      )
+      .run(instrumentId, timeframe, instrumentId, timeframe, this.maxBarsPerInstrument);
+  }
+
+  private evictNonBarsForInstrument(instrumentId: string, anchorMaxTs: number | null): void {
     if (anchorMaxTs !== null) {
       const minKeepTs = anchorMaxTs - this.maxRetentionDays * DAY_MS;
-      this.db
-        .prepare("DELETE FROM viewing_bars WHERE instrument_id = ? AND ts_event < ?")
-        .run(instrumentId, minKeepTs);
       this.db
         .prepare("DELETE FROM viewing_derivatives WHERE instrument_id = ? AND ts_event < ?")
         .run(instrumentId, minKeepTs);
@@ -208,21 +248,6 @@ export class ViewingCacheStore {
         )
         .run(instrumentId, minKeepTs);
     }
-
-    this.db
-      .prepare(
-        `
-        DELETE FROM viewing_bars
-        WHERE instrument_id = ?
-          AND row_id NOT IN (
-            SELECT row_id FROM viewing_bars
-            WHERE instrument_id = ?
-            ORDER BY ts_event DESC, ts_available DESC, revision DESC, row_id DESC
-            LIMIT ?
-          )
-      `,
-      )
-      .run(instrumentId, instrumentId, this.maxBarsPerInstrument);
 
     const derivKinds = this.db
       .prepare("SELECT DISTINCT kind FROM viewing_derivatives WHERE instrument_id = ?")
@@ -275,6 +300,17 @@ export class ViewingCacheStore {
       .run(instrumentId, instrumentId, this.maxOrderBookSummariesPerInstrument);
   }
 
+  private evictForInstrument(instrumentId: string): void {
+    const anchorMaxTs = this.getAnchorMaxTsEvent(instrumentId);
+    const tfs = this.db
+      .prepare("SELECT DISTINCT timeframe FROM viewing_bars WHERE instrument_id = ?")
+      .all(instrumentId) as Array<{ timeframe: string }>;
+    for (const { timeframe } of tfs) {
+      this.evictBarsForTimeframe(instrumentId, timeframe as Timeframe, anchorMaxTs);
+    }
+    this.evictNonBarsForInstrument(instrumentId, anchorMaxTs);
+  }
+
   private runInTransaction(fn: () => void): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -319,9 +355,64 @@ export class ViewingCacheStore {
           parsed.revision ?? 1,
         );
       insertedId = Number.parseInt(String(result.lastInsertRowid), 10);
-      this.evictForInstrument(parsed.instrumentId);
+      this.evictBarsForTimeframe(parsed.instrumentId, parsed.timeframe);
     });
     return insertedId;
+  }
+
+  appendBars(bars: readonly BarRecord[]): number {
+    if (bars.length === 0) {
+      return 0;
+    }
+    const parsedBars = bars.map((bar) => {
+      const parsed = BarRecordSchema.parse(bar);
+      if (!parsed.isClosed) {
+        throw new Error("ViewingCacheStore only accepts closed bars (isClosed = true)");
+      }
+      return parsed;
+    });
+    const touched = new Map<string, Set<Timeframe>>();
+    this.runInTransaction(() => {
+      const stmt = this.db.prepare(
+        `
+        INSERT INTO viewing_bars (
+          instrument_id, timeframe, ts_event, ts_available,
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `,
+      );
+      for (const parsed of parsedBars) {
+        stmt.run(
+          parsed.instrumentId,
+          parsed.timeframe,
+          parsed.tsEvent,
+          parsed.tsAvailable,
+          parsed.open,
+          parsed.high,
+          parsed.low,
+          parsed.close,
+          parsed.volume,
+          parsed.quoteVolume ?? null,
+          parsed.takerBuyVolume ?? null,
+          parsed.takerBuyQuoteVolume ?? null,
+          parsed.revision ?? 1,
+        );
+        let tfSet = touched.get(parsed.instrumentId);
+        if (!tfSet) {
+          tfSet = new Set<Timeframe>();
+          touched.set(parsed.instrumentId, tfSet);
+        }
+        tfSet.add(parsed.timeframe);
+      }
+      for (const [instrumentId, tfSet] of touched.entries()) {
+        const anchorMaxTs = this.getAnchorMaxTsEvent(instrumentId);
+        for (const tf of tfSet) {
+          this.evictBarsForTimeframe(instrumentId, tf, anchorMaxTs);
+        }
+      }
+    });
+    return parsedBars.length;
   }
 
   appendDerivative(record: DerivativeRecord): number {
@@ -352,6 +443,42 @@ export class ViewingCacheStore {
       this.evictForInstrument(parsed.instrumentId);
     });
     return insertedId;
+  }
+
+  appendDerivatives(records: readonly DerivativeRecord[]): number {
+    if (records.length === 0) {
+      return 0;
+    }
+    const parsedRecords = records.map((record) => DerivativeRecordSchema.parse(record));
+    const touched = new Set<string>();
+    this.runInTransaction(() => {
+      const stmt = this.db.prepare(
+        `
+        INSERT INTO viewing_derivatives (
+          instrument_id, kind, granularity, ts_event, ts_available,
+          value, next_funding_ts, funding_interval_hours, revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      );
+      for (const parsed of parsedRecords) {
+        stmt.run(
+          parsed.instrumentId,
+          parsed.kind,
+          parsed.granularity ?? null,
+          parsed.tsEvent,
+          parsed.tsAvailable,
+          parsed.value,
+          parsed.nextFundingTs ?? null,
+          parsed.fundingIntervalHours ?? null,
+          parsed.revision ?? 1,
+        );
+        touched.add(parsed.instrumentId);
+      }
+      for (const instrumentId of touched) {
+        this.evictForInstrument(instrumentId);
+      }
+    });
+    return parsedRecords.length;
   }
 
   appendLiquidation(record: LiquidationRecord): number {

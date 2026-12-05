@@ -3,13 +3,14 @@
  * Provenance: Ticket 06, docs/architecture.md §4.4, ADR-0001.
  * Scale: medium | Kind: spec
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonManager } from "../src/electron/daemon-manager.js";
 import { parseDesktopCliArgs } from "../src/electron/main.js";
+import { acquireGlobalSingleInstance } from "../src/electron/single-instance.js";
 import { resolveConnectionConfig } from "../src/renderer/lib/connection.js";
 
 const tempDirs: string[] = [];
@@ -172,5 +173,49 @@ describe("resolveConnectionConfig", () => {
       humanToken: "tok-d",
       source: "dev-endpoint",
     });
+  });
+});
+
+describe("acquireGlobalSingleInstance", () => {
+  function makeShortSockPath(): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tlk-"));
+    tempDirs.push(dir);
+    return path.join(dir, "s.sock");
+  }
+
+  it("grants lock to primary, rejects secondary, and forwards focus signal", async () => {
+    const lockPath = makeShortSockPath();
+    const onFocusRequest = vi.fn();
+
+    const primary = await acquireGlobalSingleInstance({ lockPath, onFocusRequest });
+    expect(primary).not.toBeNull();
+    cleanups.push(() => primary!.release());
+
+    const secondary = await acquireGlobalSingleInstance({ lockPath });
+    expect(secondary).toBeNull();
+    expect(onFocusRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("cleans up a stale socket file and acquires lock for new primary", async () => {
+    const lockPath = makeShortSockPath();
+    writeFileSync(lockPath, "stale", "utf8");
+    expect(existsSync(lockPath)).toBe(true);
+
+    const guard = await acquireGlobalSingleInstance({ lockPath });
+    expect(guard).not.toBeNull();
+    cleanups.push(() => guard!.release());
+  });
+
+  it("releases lock cleanly so a subsequent launch can acquire primary ownership", async () => {
+    const lockPath = makeShortSockPath();
+
+    const first = await acquireGlobalSingleInstance({ lockPath });
+    expect(first).not.toBeNull();
+    await first!.release();
+    expect(existsSync(lockPath)).toBe(false);
+
+    const second = await acquireGlobalSingleInstance({ lockPath });
+    expect(second).not.toBeNull();
+    cleanups.push(() => second!.release());
   });
 });

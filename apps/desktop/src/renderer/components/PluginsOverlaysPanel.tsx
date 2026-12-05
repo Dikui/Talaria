@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+import { SlidersHorizontal } from "lucide-react";
 import {
   OUTPUT_SOURCES,
   assertDecimalStr,
@@ -10,6 +11,7 @@ import {
   useWorkbench,
   type OverlayKindFilterGroup,
 } from "../context/WorkbenchContext.js";
+import { summarizePluginParams } from "../lib/format.js";
 import {
   localizePluginDisplayName,
   localizePluginKind,
@@ -41,7 +43,15 @@ function formatGeometrySummary(overlay: ChartOverlay): string {
   }
 }
 
-export function PluginsOverlaysPanel() {
+export interface PluginsOverlaysPanelProps {
+  readonly section?: "all" | "plugins" | "overlays";
+  readonly compactHeader?: boolean;
+}
+
+export function PluginsOverlaysPanel({
+  section = "all",
+  compactHeader = false,
+}: PluginsOverlaysPanelProps = {}) {
   const {
     locale,
     messages: t,
@@ -50,6 +60,7 @@ export function PluginsOverlaysPanel() {
     filteredOverlays,
     activeSources,
     activeKindGroups,
+    focusedPluginId,
     togglePlugin,
     toggleSourceFilter,
     toggleKindGroupFilter,
@@ -57,6 +68,7 @@ export function PluginsOverlaysPanel() {
     editOverlayAsHuman,
   } = useWorkbench();
 
+  const [expandedPlugins, setExpandedPlugins] = useState<Record<string, boolean>>({});
   const [paramDrafts, setParamDrafts] = useState<Record<string, Record<string, string>>>({});
   const [paramError, setParamError] = useState<string | null>(null);
   const [newLevelTitle, setNewLevelTitle] = useState("");
@@ -64,6 +76,11 @@ export function PluginsOverlaysPanel() {
   const [formError, setFormError] = useState<string | null>(null);
   const [editTitleDrafts, setEditTitleDrafts] = useState<Record<string, string>>({});
   const [editPriceDrafts, setEditPriceDrafts] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!focusedPluginId) return;
+    setExpandedPlugins((prev) => ({ ...prev, [focusedPluginId]: true }));
+  }, [focusedPluginId]);
 
   const getParamValue = (
     pluginId: string,
@@ -96,76 +113,133 @@ export function PluginsOverlaysPanel() {
     }
   };
 
+  const showPlugins = section === "all" || section === "plugins";
+  const showOverlays = section === "all" || section === "overlays";
+
   return (
     <div className="panel-body" data-testid="panel-plugins-overlays">
-      <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.pluginsTitle}</h3>
-          <span className="muted-count">{t.pluginsLoadedCount(plugins.length)}</span>
-        </div>
-        <div className="card-stack">
-          {plugins.map((plugin) => {
-            const id = plugin.manifest.id;
-            const enabled = plugin.config?.enabled ?? true;
-            const currentParams = plugin.config?.params ?? {};
-            const paramEntries = Object.entries(plugin.manifest.paramsSchema ?? {});
+      {showPlugins && (
+        <section className="panel-section">
+          {!(compactHeader && section !== "all") && (
+            <div className="section-header">
+              <h3>{t.pluginsTitle}</h3>
+              <span className="muted-count">{t.pluginsLoadedCount(plugins.length)}</span>
+            </div>
+          )}
+          <div className="card-stack compact-stack">
+            {plugins.map((plugin) => {
+              const id = plugin.manifest.id;
+              const enabled = plugin.config?.enabled ?? true;
+              const currentParams = plugin.config?.params ?? {};
+              const paramEntries = Object.entries(plugin.manifest.paramsSchema ?? {});
+              const paramSummary = summarizePluginParams(
+                plugin.manifest.paramsSchema,
+                currentParams,
+              );
+              const isExpanded = Boolean(expandedPlugins[id]);
 
-            return (
-              <div className="item-card" key={id}>
-                <div className="item-row">
-                  <div>
-                    <div className="item-title">
-                      {localizePluginDisplayName(locale, id, plugin.manifest.displayName)}
-                    </div>
-                    <div className="item-subtitle">
-                      {id} · {localizePluginKind(locale, plugin.manifest.kind)}
+              return (
+                <div
+                  className={`item-card plugin-compact-card ${enabled ? "is-enabled" : "is-disabled"}`}
+                  key={id}
+                >
+                  <div className="plugin-compact-header">
+                    <label className="plugin-compact-main">
+                      <input
+                        type="checkbox"
+                        aria-label={t.pluginToggleAria(id)}
+                        checked={enabled}
+                        onChange={(e) => {
+                          void togglePlugin(id, e.target.checked, currentParams);
+                        }}
+                      />
+                      <span className="plugin-compact-title">
+                        {localizePluginDisplayName(locale, id, plugin.manifest.displayName)}
+                      </span>
+                      <span className="plugin-kind-tag">
+                        {localizePluginKind(locale, plugin.manifest.kind)}
+                      </span>
+                    </label>
+                    <div className="plugin-compact-actions">
+                      {paramSummary && (
+                        <span className="plugin-param-summary">{paramSummary}</span>
+                      )}
+                      {paramEntries.length > 0 && (
+                        <button
+                          type="button"
+                          className={`btn-icon-xs ${isExpanded ? "is-active" : ""}`}
+                          data-testid={`plugin-params-btn-${id}`}
+                          aria-label={t.pluginConfigBtnAria(id)}
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedPlugins((prev) => ({
+                              ...prev,
+                              [id]: !prev[id],
+                            }))
+                          }
+                        >
+                          <SlidersHorizontal size={13} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <label className="switch-label">
-                    <input
-                      type="checkbox"
-                      aria-label={t.pluginToggleAria(id)}
-                      checked={enabled}
-                      onChange={(e) => {
-                        void togglePlugin(id, e.target.checked, currentParams);
-                      }}
-                    />
-                    <span>{enabled ? t.pluginOn : t.pluginOff}</span>
-                  </label>
-                </div>
 
-                {paramEntries.length > 0 && (
-                  <div className="param-row">
-                    {paramEntries.map(([key, spec]) => {
-                      const val = getParamValue(id, key, currentParams, spec.defaultValue);
-                      const paramLabel = localizePluginParamLabel(locale, key, spec.label);
-                      if (spec.type === "boolean") {
-                        const checked =
-                          typeof paramDrafts[id]?.[key] === "string"
-                            ? paramDrafts[id][key] === "true"
-                            : Boolean(currentParams[key] ?? spec.defaultValue);
+                  {paramEntries.length > 0 && isExpanded && (
+                    <div className="param-row plugin-compact-params">
+                      {paramEntries.map(([key, spec]) => {
+                        const val = getParamValue(id, key, currentParams, spec.defaultValue);
+                        const paramLabel = localizePluginParamLabel(locale, key, spec.label);
+                        if (spec.type === "boolean") {
+                          const checked =
+                            typeof paramDrafts[id]?.[key] === "string"
+                              ? paramDrafts[id][key] === "true"
+                              : Boolean(currentParams[key] ?? spec.defaultValue);
+                          return (
+                            <label className="param-field" key={key}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setParamDrafts((prev) => ({
+                                    ...prev,
+                                    [id]: { ...(prev[id] ?? {}), [key]: String(e.target.checked) },
+                                  }))
+                                }
+                              />
+                              <span>{paramLabel}</span>
+                            </label>
+                          );
+                        }
+                        if (spec.type === "enum") {
+                          return (
+                            <label className="param-field" key={key}>
+                              <span>{paramLabel}</span>
+                              <select
+                                className="compact-input"
+                                value={val}
+                                onChange={(e) =>
+                                  setParamDrafts((prev) => ({
+                                    ...prev,
+                                    [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
+                                  }))
+                                }
+                              >
+                                {spec.options.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          );
+                        }
                         return (
                           <label className="param-field" key={key}>
+                            <span>{paramLabel}</span>
                             <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) =>
-                                setParamDrafts((prev) => ({
-                                  ...prev,
-                                  [id]: { ...(prev[id] ?? {}), [key]: String(e.target.checked) },
-                                }))
-                              }
-                            />
-                            <span>{paramLabel}</span>
-                          </label>
-                        );
-                      }
-                      if (spec.type === "enum") {
-                        return (
-                          <label className="param-field" key={key}>
-                            <span>{paramLabel}</span>
-                            <select
+                              type={spec.type === "integer" ? "number" : "text"}
                               className="compact-input"
+                              aria-label={`${id} ${key}`}
                               value={val}
                               onChange={(e) =>
                                 setParamDrafts((prev) => ({
@@ -173,86 +247,66 @@ export function PluginsOverlaysPanel() {
                                   [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
                                 }))
                               }
-                            >
-                              {spec.options.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                            </select>
+                            />
                           </label>
                         );
-                      }
-                      return (
-                        <label className="param-field" key={key}>
-                          <span>{paramLabel}</span>
-                          <input
-                            type={spec.type === "integer" ? "number" : "text"}
-                            className="compact-input"
-                            aria-label={`${id} ${key}`}
-                            value={val}
-                            onChange={(e) =>
-                              setParamDrafts((prev) => ({
-                                ...prev,
-                                [id]: { ...(prev[id] ?? {}), [key]: e.target.value },
-                              }))
-                            }
-                          />
-                        </label>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      onClick={() => {
-                        setParamError(null);
-                        try {
-                          const nextParams: Record<string, unknown> = { ...currentParams };
-                          for (const [key, spec] of paramEntries) {
-                            const raw = paramDrafts[id]?.[key];
-                            if (raw === undefined || raw === "") continue;
-                            if (spec.type === "boolean") {
-                              nextParams[key] = raw === "true";
-                            } else if (spec.type === "integer") {
-                              const parsed = Number.parseInt(raw, 10);
-                              if (!Number.isSafeInteger(parsed)) {
-                                throw new TypeError(
-                                  t.mustBeInteger(
-                                    localizePluginParamLabel(locale, key, spec.label),
-                                  ),
-                                );
+                      })}
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        onClick={() => {
+                          setParamError(null);
+                          try {
+                            const nextParams: Record<string, unknown> = { ...currentParams };
+                            for (const [key, spec] of paramEntries) {
+                              const raw = paramDrafts[id]?.[key];
+                              if (raw === undefined || raw === "") continue;
+                              if (spec.type === "boolean") {
+                                nextParams[key] = raw === "true";
+                              } else if (spec.type === "integer") {
+                                const parsed = Number.parseInt(raw, 10);
+                                if (!Number.isSafeInteger(parsed)) {
+                                  throw new TypeError(
+                                    t.mustBeInteger(
+                                      localizePluginParamLabel(locale, key, spec.label),
+                                    ),
+                                  );
+                                }
+                                nextParams[key] = parsed;
+                              } else if (spec.type === "decimal") {
+                                nextParams[key] = assertDecimalStr(raw.trim());
+                              } else {
+                                nextParams[key] = raw;
                               }
-                              nextParams[key] = parsed;
-                            } else if (spec.type === "decimal") {
-                              nextParams[key] = assertDecimalStr(raw.trim());
-                            } else {
-                              nextParams[key] = raw;
                             }
+                            void togglePlugin(id, enabled, nextParams);
+                          } catch (error) {
+                            setParamError(error instanceof Error ? error.message : String(error));
                           }
-                          void togglePlugin(id, enabled, nextParams);
-                        } catch (error) {
-                          setParamError(error instanceof Error ? error.message : String(error));
-                        }
-                      }}
-                    >
-                      {t.applyBtn}
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        {paramError && <div className="form-error">{paramError}</div>}
-      </section>
+                        }}
+                      >
+                        {t.applyBtn}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {paramError && <div className="form-error">{paramError}</div>}
+        </section>
+      )}
 
-      <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.overlaysTitle}</h3>
-          <span className="muted-count">
-            {t.overlaysShownCount(filteredOverlays.length, overlays.length)}
-          </span>
-        </div>
+      {showOverlays && (
+        <section className="panel-section">
+        {!(compactHeader && section !== "all") && (
+          <div className="section-header">
+            <h3>{t.overlaysTitle}</h3>
+            <span className="muted-count">
+              {t.overlaysShownCount(filteredOverlays.length, overlays.length)}
+            </span>
+          </div>
+        )}
 
         <div className="filter-group">
           <span className="filter-label">{t.sourceFilterLabel}</span>
@@ -406,7 +460,8 @@ export function PluginsOverlaysPanel() {
             })
           )}
         </div>
-      </section>
+        </section>
+      )}
     </div>
   );
 }

@@ -1,7 +1,14 @@
+import { Bot } from "lucide-react";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
 
-export function ProposalDraftInboxPanel() {
+export interface ProposalDraftInboxPanelProps {
+  readonly compactHeader?: boolean;
+}
+
+export function ProposalDraftInboxPanel({
+  compactHeader = false,
+}: ProposalDraftInboxPanelProps = {}) {
   const {
     locale,
     messages: t,
@@ -17,13 +24,14 @@ export function ProposalDraftInboxPanel() {
   return (
     <div className="panel-body" data-testid="panel-draft-inbox">
       <div className="section-header">
-        <h3>{t.draftInboxTitle}</h3>
+        {!compactHeader && <h3>{t.draftInboxTitle}</h3>}
         <span className="muted-count">{t.pendingDraftsCount(pendingDrafts.length)}</span>
       </div>
 
       {pendingDrafts.length === 0 ? (
-        <div className="empty-state" data-testid="empty-drafts">
-          {t.emptyDrafts}
+        <div className="empty-state empty-state-compact" data-testid="empty-drafts">
+          <Bot size={18} className="empty-state-icon" aria-hidden="true" />
+          <span>{t.emptyDrafts}</span>
         </div>
       ) : (
         <div className="card-stack">

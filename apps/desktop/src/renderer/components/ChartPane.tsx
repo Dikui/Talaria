@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from "react";
+import { Pin } from "lucide-react";
 import { MAX_PINNED_COLLECTORS, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
+import {
+  formatBasisBps,
+  formatCompactValue,
+  formatDisplayPrice,
+  formatFundingPct,
+  formatRatioValue,
+  formatSignedDecimal,
+  formatUtcMinuteLabel,
+} from "../lib/format.js";
 
 const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
   ["1m", "3m", "5m", "15m", "30m"],
@@ -9,49 +19,10 @@ const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
   ["1d", "3d", "1w", "1M"],
 ];
 
-function formatFundingPct(raw: string | undefined): string {
-  if (!raw) return "—";
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return raw;
-  const pct = num * 100;
-  return `${pct >= 0 ? "+" : ""}${pct.toFixed(4)}%`;
-}
-
-function formatBasisBps(raw: string | undefined): string {
-  if (!raw) return "—";
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return raw;
-  const bps = num * 10_000;
-  return `${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps`;
-}
-
-function formatCompactValue(raw: string | undefined): string {
-  if (!raw) return "—";
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return raw;
-  if (Math.abs(num) >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
-  if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
-  if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
-  return num.toFixed(2);
-}
-
-function formatSignedDecimal(raw: string | undefined, decimals = 4): string {
-  if (!raw) return "—";
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return raw;
-  return `${num >= 0 ? "+" : ""}${num.toFixed(decimals)}`;
-}
-
-function formatUtcMinuteLabel(ts: number): string {
-  return `${new Date(ts).toISOString().slice(5, 16).replace("T", " ")}Z`;
-}
-
 export function ChartPane() {
   const {
     instrumentId,
     activeInstrument,
-    activeVenue,
-    venues,
     timeframe,
     setTimeframe,
     bars,
@@ -75,17 +46,9 @@ export function ChartPane() {
     loading,
   } = useWorkbench();
 
-  const venueDesc = venues.find((v) => v.venue === activeVenue);
-  const shortVenueLabel =
-    venueDesc?.shortName ?? (activeVenue === "okx" ? "OKX" : "Binance");
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
-  const pairLabel = activeInstrument
-    ? `${activeInstrument.baseAsset}/${activeInstrument.quoteAsset}`
-    : instrumentId
-        .replace(/^[A-Z0-9_]+:/i, "")
-        .replace(/-(?:PERP|SPOT)$/i, "")
-        .replace("-", "/");
+  const priceScale = activeInstrument?.priceScale;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
@@ -213,23 +176,40 @@ export function ChartPane() {
   );
   const showContinuityBadge = hasBarGap || isIncrementalSyncing;
 
+  const isBarUp =
+    latestBar !== undefined && Number(latestBar.close) >= Number(latestBar.open);
+
   return (
     <div className="panel-body chart-panel" data-testid="panel-chart">
-      <div className="chart-subbar">
-        <span className="chart-instrument-badge" title={instrumentId}>
-          <span className="chart-venue-tag">{shortVenueLabel}</span>
-          <span className={`contract-badge contract-${contractType}`}>
-            {t.contractTypes[contractType]}
-          </span>
-          <span>
-            {pairLabel} · {timeframe}
-          </span>
-          <span
-            className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
-            data-testid="feed-status-badge"
+      <div className="chart-toolbar">
+        <div className="chart-toolbar-left">
+          <div
+            className="chart-timeframe-bar"
+            data-testid="chart-timeframe-bar"
+            role="group"
+            aria-label={t.chartTimeframesAria}
           >
-            {t.feedStatus[effectiveFeedMode]}
-          </span>
+            {TIMEFRAME_GROUPS.map((group, groupIndex) => (
+              <span className="chart-tf-cluster" key={group[0]}>
+                {groupIndex > 0 && <span className="chart-tf-divider" aria-hidden="true" />}
+                {group.map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    className={`chart-tf-btn ${timeframe === tf ? "is-active" : ""}`}
+                    aria-pressed={timeframe === tf}
+                    title={t.timeframeTooltip(tf)}
+                    onClick={() => setTimeframe(tf)}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="chart-toolbar-right">
           {showContinuityBadge && (
             <button
               type="button"
@@ -246,122 +226,150 @@ export function ChartPane() {
               {isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapDetectedBadge}
             </button>
           )}
-        </span>
+          <span
+            className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+            data-testid="feed-status-badge"
+          >
+            {t.feedStatus[effectiveFeedMode]}
+          </span>
+          {contractType === "perpetual" && (
+            <span className="deriv-actions">
+              <button
+                type="button"
+                className={`pin-collector-btn ${isPinned ? "is-pinned" : ""}`}
+                data-testid="pin-collector-btn"
+                title={t.pinCollectorTitle}
+                aria-pressed={isPinned}
+                onClick={() => void togglePinnedCollector(instrumentId)}
+              >
+                <Pin size={11} aria-hidden="true" />
+                <span>{t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}</span>
+              </button>
+              {pinnedCollectors.length > 0 && (
+                <button
+                  type="button"
+                  className="pin-list-toggle-btn"
+                  data-testid="pinned-list-toggle"
+                  title={t.pinnedListToggleTitle}
+                  aria-expanded={pinnedListOpen}
+                  onClick={() => {
+                    setPinnedListOpen((v) => !v);
+                    setCoverageOpen(false);
+                  }}
+                >
+                  {pinnedListOpen ? "▲" : "▾"}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`micro-coverage-badge ${hasMicroHistory ? (hasPartialCoverageGap ? "has-gap" : "has-history") : "is-empty"}`}
+                data-testid="microstructure-coverage-badge"
+                title={coverageTooltip}
+                aria-expanded={coverageOpen}
+                onClick={() => {
+                  setCoverageOpen((v) => !v);
+                  setPinnedListOpen(false);
+                }}
+              >
+                {coverageBadgeText}
+              </button>
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="chart-telemetry-bar">
         {latestBar ? (
-          <span className="chart-ohlc-readout">
-            {t.ohlc.open} {latestBar.open} · {t.ohlc.high} {latestBar.high} · {t.ohlc.low}{" "}
-            {latestBar.low} · {t.ohlc.close} {latestBar.close}
+          <span className={`chart-ohlc-readout ${isBarUp ? "is-up" : "is-down"}`}>
+            <span>
+              {t.ohlc.open} {formatDisplayPrice(latestBar.open, priceScale)}
+            </span>
+            <span>
+              {t.ohlc.high} {formatDisplayPrice(latestBar.high, priceScale)}
+            </span>
+            <span>
+              {t.ohlc.low} {formatDisplayPrice(latestBar.low, priceScale)}
+            </span>
+            <span>
+              {t.ohlc.close} {formatDisplayPrice(latestBar.close, priceScale)}
+            </span>
           </span>
         ) : (
           <span className="chart-ohlc-readout">
             {loading ? t.loadingBars : t.noBars}
           </span>
         )}
+
+        {contractType === "perpetual" && (
+          <div className="derivatives-strip" data-testid="derivatives-strip">
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivMark}</span>
+              <span className="deriv-value">
+                {formatDisplayPrice(markRec?.value, priceScale)}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivIndex}</span>
+              <span className="deriv-value">
+                {formatDisplayPrice(indexRec?.value, priceScale)}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivBasis}</span>
+              <span className="deriv-value">{formatBasisBps(premiumRec?.value)}</span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivFunding}</span>
+              <span className="deriv-value">
+                {formatFundingPct(fundingRec?.value)}
+                {fundingRec?.fundingIntervalHours ? `·${fundingRec.fundingIntervalHours}h` : ""}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivOi}</span>
+              <span className="deriv-value">
+                {formatCompactValue(oiRec?.value)}
+                {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.derivTopLs}</span>
+              <span className="deriv-value">{formatRatioValue(topLsRec?.value)}</span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.microBbo}</span>
+              <span className="deriv-value">
+                {latestOrderBook
+                  ? `${formatDisplayPrice(latestOrderBook.bestBid, priceScale)} / ${formatDisplayPrice(latestOrderBook.bestAsk, priceScale)}`
+                  : "—"}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.microSpread}</span>
+              <span className="deriv-value">
+                {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.microObi05}</span>
+              <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.microWalls}</span>
+              <span className="deriv-value">
+                {latestOrderBook
+                  ? `${t.microBidWallShort} ${formatDisplayPrice(latestOrderBook.bidWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${formatDisplayPrice(latestOrderBook.askWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
+                  : "—"}
+              </span>
+            </span>
+            <span className="deriv-metric">
+              <span className="deriv-label">{t.microRecentLiqs}</span>
+              <span className="deriv-value">{recentLiqText}</span>
+            </span>
+          </div>
+        )}
       </div>
-      {contractType === "perpetual" && (
-        <div className="derivatives-strip" data-testid="derivatives-strip">
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivMark}</span>
-            <span className="deriv-value">{markRec?.value ?? "—"}</span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivIndex}</span>
-            <span className="deriv-value">{indexRec?.value ?? "—"}</span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivBasis}</span>
-            <span className="deriv-value">{formatBasisBps(premiumRec?.value)}</span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivFunding}</span>
-            <span className="deriv-value">
-              {formatFundingPct(fundingRec?.value)}
-              {fundingRec?.fundingIntervalHours ? ` · ${fundingRec.fundingIntervalHours}h` : ""}
-            </span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivOi}</span>
-            <span className="deriv-value">
-              {formatCompactValue(oiRec?.value)}
-              {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
-            </span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.derivTopLs}</span>
-            <span className="deriv-value">{topLsRec?.value ?? "—"}</span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.microBbo}</span>
-            <span className="deriv-value">
-              {latestOrderBook
-                ? `${latestOrderBook.bestBid} / ${latestOrderBook.bestAsk}`
-                : "—"}
-            </span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.microSpread}</span>
-            <span className="deriv-value">
-              {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
-            </span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.microObi05}</span>
-            <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.microWalls}</span>
-            <span className="deriv-value">
-              {latestOrderBook
-                ? `${t.microBidWallShort} ${latestOrderBook.bidWallPrice} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${latestOrderBook.askWallPrice} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
-                : "—"}
-            </span>
-          </span>
-          <span className="deriv-metric">
-            <span className="deriv-label">{t.microRecentLiqs}</span>
-            <span className="deriv-value">{recentLiqText}</span>
-          </span>
-          <span className="deriv-actions">
-            <button
-              type="button"
-              className={`pin-collector-btn ${isPinned ? "is-pinned" : ""}`}
-              data-testid="pin-collector-btn"
-              title={t.pinCollectorTitle}
-              aria-pressed={isPinned}
-              onClick={() => void togglePinnedCollector(instrumentId)}
-            >
-              {t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}
-            </button>
-            {pinnedCollectors.length > 0 && (
-              <button
-                type="button"
-                className="pin-list-toggle-btn"
-                data-testid="pinned-list-toggle"
-                title={t.pinnedListToggleTitle}
-                aria-expanded={pinnedListOpen}
-                onClick={() => {
-                  setPinnedListOpen((v) => !v);
-                  setCoverageOpen(false);
-                }}
-              >
-                {pinnedListOpen ? "▲" : "▾"}
-              </button>
-            )}
-            <button
-              type="button"
-              className={`micro-coverage-badge ${hasMicroHistory ? (hasPartialCoverageGap ? "has-gap" : "has-history") : "is-empty"}`}
-              data-testid="microstructure-coverage-badge"
-              title={coverageTooltip}
-              aria-expanded={coverageOpen}
-              onClick={() => {
-                setCoverageOpen((v) => !v);
-                setPinnedListOpen(false);
-              }}
-            >
-              {coverageBadgeText}
-            </button>
-          </span>
-        </div>
-      )}
+
       {contractType === "perpetual" && pinnedListOpen && pinnedCollectors.length > 0 && (
         <div className="micro-popover-bar" data-testid="pinned-collectors-popover">
           <span className="micro-popover-title">{t.pinnedListHeading}:</span>
@@ -394,30 +402,7 @@ export function ChartPane() {
           )}
         </div>
       )}
-      <div
-        className="chart-timeframe-bar"
-        data-testid="chart-timeframe-bar"
-        role="group"
-        aria-label={t.chartTimeframesAria}
-      >
-        {TIMEFRAME_GROUPS.map((group, groupIndex) => (
-          <span className="chart-tf-cluster" key={group[0]}>
-            {groupIndex > 0 && <span className="chart-tf-divider" aria-hidden="true" />}
-            {group.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                className={`chart-tf-btn ${timeframe === tf ? "is-active" : ""}`}
-                aria-pressed={timeframe === tf}
-                title={t.timeframeTooltip(tf)}
-                onClick={() => setTimeframe(tf)}
-              >
-                {tf}
-              </button>
-            ))}
-          </span>
-        ))}
-      </div>
+
       <div className="chart-surface-container" ref={containerRef} />
     </div>
   );

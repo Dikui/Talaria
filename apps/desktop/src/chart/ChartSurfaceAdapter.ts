@@ -495,16 +495,55 @@ export class ChartSurfaceAdapter {
     this.initializeChart();
   }
 
+  private buildMarketKey(
+    instrumentId: string,
+    timeframe: Timeframe,
+    ohlcvBars: readonly OHLCV[],
+  ): string {
+    const firstTime = ohlcvBars[0]?.time ?? 0;
+    const lastBar = ohlcvBars[ohlcvBars.length - 1];
+    return `${instrumentId}:${timeframe}:${ohlcvBars.length}:${firstTime}:${lastBar?.time ?? 0}:${lastBar?.close ?? 0}`;
+  }
+
+  private teardownVelaInstance(): void {
+    for (const handle of this.subpaneHandles.values()) {
+      try {
+        handle.remove();
+      } catch {
+        // Ignore removal failure during teardown
+      }
+    }
+    this.subpaneHandles.clear();
+    this.sessionBySource.clear();
+    if (this.velaChart) {
+      try {
+        this.velaChart.destroy();
+      } catch {
+        // Ignore cleanup failure during teardown
+      }
+      this.velaChart = null;
+    }
+    this.hostEl.innerHTML = "";
+  }
+
   private initializeChart(): void {
     const ohlcvBars = toVelaBars(this.data.bars);
-    this.lastMarketKey = `${this.data.instrumentId}:${this.data.timeframe}:${ohlcvBars.length}:${ohlcvBars[ohlcvBars.length - 1]?.time ?? 0}:${ohlcvBars[ohlcvBars.length - 1]?.close ?? 0}`;
+    this.lastMarketKey = this.buildMarketKey(
+      this.data.instrumentId,
+      this.data.timeframe,
+      ohlcvBars,
+    );
 
-    if (canMountVela()) {
+    // Vela treats `data: []` as an unresolved remote market and blocks in `whenResolvable()`.
+    // Defer mounting Vela until at least one bar is present, and render the clean empty fallback meanwhile.
+    if (canMountVela() && ohlcvBars.length > 0) {
       try {
+        this.hostEl.innerHTML = "";
         const chart = new Vela(this.hostEl, {
           symbol: this.data.instrumentId,
           timeframe: this.data.timeframe,
           data: ohlcvBars,
+          live: false,
           theme: this.data.theme,
           volume: false,
           drawings: { toolbar: false },
@@ -668,13 +707,38 @@ export class ChartSurfaceAdapter {
       this.updateAttributionLocale();
     }
 
+    const ohlcvBars = toVelaBars(nextData.bars);
+    if (ohlcvBars.length === 0) {
+      if (this.velaChart) {
+        this.teardownVelaInstance();
+      }
+      this.mode = "fallback";
+      this.hostEl.dataset.renderer = "fallback";
+      this.lastMarketKey = this.buildMarketKey(
+        nextData.instrumentId,
+        nextData.timeframe,
+        ohlcvBars,
+      );
+      this.renderFallback();
+      this.updateMetaLabel();
+      return;
+    }
+
+    if (!this.velaChart && canMountVela()) {
+      this.initializeChart();
+      return;
+    }
+
     if (this.mode === "vela" && this.velaChart) {
       if (prevTheme !== nextData.theme) {
         this.velaChart.setTheme(nextData.theme);
       }
       this.syncSubpaneHandles();
-      const ohlcvBars = toVelaBars(nextData.bars);
-      const nextMarketKey = `${nextData.instrumentId}:${nextData.timeframe}:${ohlcvBars.length}:${ohlcvBars[ohlcvBars.length - 1]?.time ?? 0}:${ohlcvBars[ohlcvBars.length - 1]?.close ?? 0}`;
+      const nextMarketKey = this.buildMarketKey(
+        nextData.instrumentId,
+        nextData.timeframe,
+        ohlcvBars,
+      );
       if (nextMarketKey !== this.lastMarketKey) {
         this.lastMarketKey = nextMarketKey;
         void this.velaChart.setMarket({
@@ -683,6 +747,7 @@ export class ChartSurfaceAdapter {
           data: ohlcvBars,
           force: true,
         });
+        this.emitAllVelaModels();
       } else {
         this.emitAllVelaModels();
       }

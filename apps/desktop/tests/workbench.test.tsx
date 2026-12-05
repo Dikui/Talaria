@@ -26,6 +26,7 @@ import {
   type LocalDatasetSummary,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
+  type PointInTimeView,
   type ProposalDraft,
   type SystemTradingMode,
   type VenueDataCapability,
@@ -1254,15 +1255,22 @@ describe("ChartSurfaceAdapter", () => {
 });
 
 describe("Workbench UI", () => {
-  it("renders all 4 panels, theme toggle, Vela attribution, and overlay lineage edit-as-human", async () => {
+  it("renders main chart only by default on desktop, supports single-home perimeter drawers, theme toggle, Vela attribution, and overlay lineage edit-as-human", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
+      expect(screen.getByTestId("chart-timeframe-bar")).toBeTruthy();
+      expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
     });
+
+    // Default desktop state: only main chart is expanded; right & bottom drawers are collapsed
+    expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+    expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
+    expect(screen.queryByTestId("workbench-left-rail")).toBeNull();
+    expect(screen.getByTestId("bottom-console-bar")).toBeTruthy();
 
     // Visible Vela attribution
     const velaLink = document.querySelector('a[href="https://velacharts.dev"]');
@@ -1275,22 +1283,17 @@ describe("Workbench UI", () => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
     });
 
-    // Edit non-HUMAN overlay as Human and verify preserved lineage badge
+    // Open Overlays drawer via right rail and edit non-HUMAN overlay as Human
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    await waitFor(() => {
+      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+    });
+
     const editButtons = screen.getAllByRole("button", { name: /edit as human/i });
     fireEvent.click(editButtons[0]!);
     await waitFor(() => {
       expect(calls.editOverlayAsHuman).toHaveBeenCalledTimes(1);
       expect(screen.getByText(/lineage:/i)).toBeTruthy();
-    });
-
-    // Plugin toggle triggers core update
-    const pluginSwitch = screen.getByRole("checkbox", { name: /toggle indicator\.ema/i });
-    fireEvent.click(pluginSwitch);
-    await waitFor(() => {
-      expect(calls.setPluginConfig).toHaveBeenCalledWith("indicator.ema", {
-        enabled: false,
-        params: { period: 20 },
-      });
     });
 
     // Filter out DETERMINISTIC overlays and verify Bullish FVG is hidden
@@ -1312,7 +1315,31 @@ describe("Workbench UI", () => {
       expect(calls.upsertOverlay).toHaveBeenCalledTimes(1);
     });
 
-    // Create a new price alert
+    // Switch to Plugins drawer via right rail: params are collapsed by default until gear/sliders icon is clicked
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i })).toBeTruthy();
+    });
+    expect(screen.queryByLabelText("indicator.ema period")).toBeNull();
+    fireEvent.click(screen.getByTestId("plugin-params-btn-indicator.ema"));
+    expect(screen.getByLabelText("indicator.ema period")).toBeTruthy();
+
+    // Plugin toggle triggers core update
+    const pluginSwitch = screen.getByRole("checkbox", { name: /toggle indicator\.ema/i });
+    fireEvent.click(pluginSwitch);
+    await waitFor(() => {
+      expect(calls.setPluginConfig).toHaveBeenCalledWith("indicator.ema", {
+        enabled: false,
+        params: { period: 20 },
+      });
+    });
+
+    // Open Bottom Console Alerts tab, create a new price alert, then disable all active alerts
+    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bottom-console-drawer")).toBeTruthy();
+    });
+
     fireEvent.change(screen.getByLabelText("Alert name"), {
       target: { value: "Upper Target" },
     });
@@ -1324,13 +1351,20 @@ describe("Workbench UI", () => {
       expect(calls.upsertAlertRule).toHaveBeenCalledTimes(1);
     });
 
-    // Disable existing active alert and verify empty alerts state
     const disableButtons = screen.getAllByRole("button", { name: /^disable$/i });
     for (const btn of disableButtons) {
       fireEvent.click(btn);
     }
     await waitFor(() => {
       expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
+    });
+
+    // Collapse right inspector and bottom console back to full-screen main chart
+    fireEvent.click(screen.getByTestId("close-right-inspector"));
+    fireEvent.click(screen.getByTestId("toggle-bottom-console"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+      expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
     });
   });
 
@@ -1339,6 +1373,12 @@ describe("Workbench UI", () => {
     const { client, calls } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("right-rail-drafts")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
 
     await waitFor(() => {
       expect(
@@ -1369,12 +1409,17 @@ describe("Workbench UI", () => {
       expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
     });
 
-    // Empty states visible for drafts and alerts
-    expect(screen.getByText(/no pending proposal drafts/i)).toBeTruthy();
-    expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
+    // Open Drafts & Alerts drawers to verify empty states
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
+    await waitFor(() => {
+      expect(screen.getByText(/no pending proposal drafts/i)).toBeTruthy();
+      expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
+    });
 
-    // Inspect EvidenceSnapshot from trigger
-    const snapBtn = screen.getByRole("button", { name: /snap-1234/i });
+    // Switch bottom console to Triggers & inspect EvidenceSnapshot
+    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    const snapBtn = await screen.findByRole("button", { name: /snap-1234/i });
     fireEvent.click(snapBtn);
     await waitFor(() => {
       expect(calls.getSnapshot).toHaveBeenCalledWith("snap-1234");
@@ -1419,25 +1464,23 @@ describe("Workbench UI", () => {
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
 
     await waitFor(() => {
-      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
     });
 
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(document.querySelector('[data-workbench-locale="zh-CN"]')).not.toBeNull();
 
-    // Chinese Dockview tab titles
-    expect(screen.getByText("K 线看盘")).toBeTruthy();
-    expect(screen.getByText("插件与图表标记")).toBeTruthy();
-    expect(screen.getAllByText("提议草稿箱").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("盘面预警与审计")).toBeTruthy();
+    // Chinese right rail & bottom console labels
+    const rightRail = screen.getByTestId("workbench-right-rail");
+    expect(within(rightRail).getByText("插件")).toBeTruthy();
+    expect(within(rightRail).getByText("标记")).toBeTruthy();
+    expect(within(rightRail).getByText("草稿")).toBeTruthy();
+    expect(within(rightRail).getByText("盘口")).toBeTruthy();
 
-    // Chinese plugin parameter label & OutputSource chips
-    expect(screen.getByText("周期")).toBeTruthy();
-    const pluginsPanel = screen.getByTestId("panel-plugins-overlays");
-    expect(within(pluginsPanel).getByRole("button", { name: "人工" })).toBeTruthy();
-    expect(within(pluginsPanel).getByRole("button", { name: "确定性插件" })).toBeTruthy();
-    expect(within(pluginsPanel).getByRole("button", { name: "智能体" })).toBeTruthy();
-    expect(within(pluginsPanel).getByRole("button", { name: "人机协同" })).toBeTruthy();
+    const bottomBar = screen.getByTestId("bottom-console-bar");
+    expect(bottomBar.textContent).toContain("盘面预警");
+    expect(bottomBar.textContent).toContain("触发与证据快照");
+    expect(bottomBar.textContent).toContain("权限与接口层审计记录");
 
     // Chinese ChartSurfaceAdapter attribution + preserved Vela link
     const attribution = screen.getByTestId("vela-attribution");
@@ -1445,21 +1488,42 @@ describe("Workbench UI", () => {
     const velaLink = attribution.querySelector('a[href="https://velacharts.dev"]');
     expect(velaLink?.textContent).toContain("Vela");
 
-    // Chinese Drafts, Alerts & Gateway Audit labels
+    // Open Plugins drawer and expand EMA params -> verify Chinese plugin & param label
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      expect(screen.getByTestId("plugin-params-btn-indicator.ema")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("plugin-params-btn-indicator.ema"));
+    expect(screen.getByText("周期")).toBeTruthy();
+
+    // Switch to Overlays drawer -> verify OutputSource chips
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    const pluginsPanel = screen.getByTestId("panel-plugins-overlays");
+    expect(within(pluginsPanel).getByRole("button", { name: "人工" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "确定性插件" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "智能体" })).toBeTruthy();
+    expect(within(pluginsPanel).getByRole("button", { name: "人机协同" })).toBeTruthy();
+
+    // Switch to Drafts drawer -> verify Chinese Draft action
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
     expect(screen.getByRole("button", { name: "确认并升格" })).toBeTruthy();
+
+    // Bottom console Alerts & Audit labels
+    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
     expect(screen.getByRole("button", { name: "新建预警" })).toBeTruthy();
-    expect(screen.getByText("权限与接口层审计记录")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("bottom-tab-audit"));
     expect(screen.getByText("放行")).toBeTruthy();
   });
 
-  it("switches live between zh-CN and en across Dockview panels and persists preference", async () => {
+  it("switches live between zh-CN and en across perimeter rails/drawers and persists preference", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} />);
 
     await waitFor(() => {
-      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
     });
 
     const localeToggle = screen.getByTestId("locale-toggle");
@@ -1469,6 +1533,10 @@ describe("Workbench UI", () => {
     const statusButtons = headerStatusEl?.querySelectorAll("button") ?? [];
     expect(statusButtons[statusButtons.length - 1]).toBe(localeToggle);
 
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+    });
     fireEvent.click(localeToggle);
 
     await waitFor(() => {
@@ -1478,13 +1546,14 @@ describe("Workbench UI", () => {
 
     expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
     expect(window.localStorage.getItem("talaria.locale")).toBe("en");
-    expect(screen.getByText("Chart Pane")).toBeTruthy();
-    expect(screen.getByText("Plugins & Overlays")).toBeTruthy();
-    expect(screen.getAllByText("Proposal Draft Inbox").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("Alerts & Audit")).toBeTruthy();
+    const rightRail = screen.getByTestId("workbench-right-rail");
+    expect(within(rightRail).getByText("Plugins")).toBeTruthy();
+    expect(within(rightRail).getByText("Overlays")).toBeTruthy();
+    expect(within(rightRail).getByText("Drafts")).toBeTruthy();
+    expect(within(rightRail).getByText("Depth")).toBeTruthy();
     expect(screen.getByTestId("vela-attribution").textContent).toContain("Chart engine:");
 
-    // Switch back to zh-CN without losing layout/state
+    // Switch back to zh-CN without losing open drawer/state
     fireEvent.click(screen.getByTestId("locale-toggle"));
 
     await waitFor(() => {
@@ -1492,11 +1561,12 @@ describe("Workbench UI", () => {
       expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
-    expect(screen.getByText("K 线看盘")).toBeTruthy();
-    expect(screen.getByText("插件与图表标记")).toBeTruthy();
+    expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+    expect(within(rightRail).getByText("插件")).toBeTruthy();
+    expect(within(rightRail).getByText("标记")).toBeTruthy();
   });
 
-  it("exposes all 15 K-line timeframes in ChartPane and header select and queries core/data cleanly", async () => {
+  it("exposes all 15 K-line timeframes in a single ChartPane timeframe bar without duplicate select", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -1508,14 +1578,12 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("chart-timeframe-bar")).toBeTruthy();
     });
 
+    expect(screen.queryByTestId("timeframe-select")).toBeNull();
+
     const chartTfBar = screen.getByTestId("chart-timeframe-bar");
     for (const tf of TIMEFRAMES) {
       expect(within(chartTfBar).getByRole("button", { name: tf })).toBeTruthy();
     }
-
-    const tfSelect = screen.getByTestId("timeframe-select") as HTMLSelectElement;
-    expect(tfSelect.value).toBe("1m");
-    expect(tfSelect.options.length).toBe(TIMEFRAMES.length);
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
@@ -1526,7 +1594,7 @@ describe("Workbench UI", () => {
         expect.any(Number),
         200,
       );
-      expect(tfSelect.value).toBe("4h");
+      expect(within(chartTfBar).getByRole("button", { name: "4h" }).getAttribute("aria-pressed")).toBe("true");
     });
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
@@ -1538,7 +1606,7 @@ describe("Workbench UI", () => {
         expect.any(Number),
         200,
       );
-      expect(tfSelect.value).toBe("1M");
+      expect(within(chartTfBar).getByRole("button", { name: "1M" }).getAttribute("aria-pressed")).toBe("true");
     });
   });
 
@@ -2171,6 +2239,169 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("viewing-cache-empty").textContent).toContain(
         "Viewing cache is empty",
       );
+    });
+  });
+
+  it("enforces single-home controls with zero duplicate entrypoints", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
+    });
+
+    // No redundant left rail, top-bar draft/alert buttons, chart toolbar drawer buttons, quick strip, or right-rail alert/trigger buttons
+    expect(screen.queryByTestId("workbench-left-rail")).toBeNull();
+    expect(screen.queryByTestId("header-drafts-btn")).toBeNull();
+    expect(screen.queryByTestId("header-alerts-btn")).toBeNull();
+    expect(screen.queryByTestId("chart-open-plugins-btn")).toBeNull();
+    expect(screen.queryByTestId("chart-open-overlays-btn")).toBeNull();
+    expect(screen.queryByTestId("open-orderbook-inspector-btn")).toBeNull();
+    expect(screen.queryByTestId("chart-quick-strip")).toBeNull();
+    expect(screen.queryByTestId("right-rail-alerts")).toBeNull();
+    expect(screen.queryByTestId("right-rail-triggers")).toBeNull();
+
+    // Right rail is the sole switcher for the right inspector (no inner tab strip)
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+      expect(screen.queryByTestId("inspector-tab-plugins")).toBeNull();
+    });
+
+    // Open Depth inspector and confirm pin-collector-btn appears only once (in chart toolbar)
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      expect(screen.getByTestId("panel-orderbook-inspector")).toBeTruthy();
+    });
+    expect(screen.getAllByTestId("pin-collector-btn")).toHaveLength(1);
+  });
+
+  it("formats high-precision derivative prices by priceScale and opens PerpMicrostructurePanel from right rail", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, emitEvent } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("derivatives-strip")).toBeTruthy();
+    });
+
+    emitEvent({
+      type: "market.derivative",
+      tsUtc: 1_700_000_260_000,
+      record: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "mark_price",
+        tsEvent: 1_700_000_260_000,
+        tsAvailable: 1_700_000_260_050,
+        value: assertDecimalStr("43046.30621739"),
+      },
+    });
+
+    await waitFor(() => {
+      const strip = screen.getByTestId("derivatives-strip");
+      expect(strip.textContent).toContain("43046.3");
+      expect(strip.textContent).not.toContain("43046.30621739");
+    });
+
+    // Open PerpMicrostructurePanel from right edge icon rail
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      const orderbookPanel = screen.getByTestId("panel-orderbook-inspector");
+      expect(orderbookPanel.textContent).toContain("43046.3");
+      expect(orderbookPanel.textContent).toContain("49950.0");
+      expect(orderbookPanel.textContent).toContain("50340.0");
+    });
+  });
+
+  it("clears stale candles immediately on timeframe switch and discards out-of-order responses", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    let resolveLate4h: ((view: PointInTimeView) => void) | null = null;
+    const late4hBars: BarRecord[] = Array.from({ length: 4 }, (_, i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "4h" as const,
+      tsEvent: 1_700_000_000_000 + i * 14_400_000,
+      tsAvailable: 1_700_000_000_000 + (i + 1) * 14_400_000,
+      open: assertDecimalStr(String(41_000 + i * 100)),
+      high: assertDecimalStr(String(41_200 + i * 100)),
+      low: assertDecimalStr(String(40_900 + i * 100)),
+      close: assertDecimalStr(String(41_150 + i * 100)),
+      volume: assertDecimalStr("25"),
+      isClosed: true,
+    }));
+    const bars15m: BarRecord[] = Array.from({ length: 3 }, (_, i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      tsEvent: 1_700_000_000_000 + i * 900_000,
+      tsAvailable: 1_700_000_000_000 + (i + 1) * 900_000,
+      open: assertDecimalStr(String(42_000 + i * 50)),
+      high: assertDecimalStr(String(42_100 + i * 50)),
+      low: assertDecimalStr(String(41_950 + i * 50)),
+      close: assertDecimalStr(String(42_080 + i * 50)),
+      volume: assertDecimalStr("12"),
+      isClosed: true,
+    }));
+
+    const instruments = await client.listInstruments();
+    const defaultInstrument = instruments[0]!;
+    const baseQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives) => {
+      if (tf === "4h") {
+        return new Promise<PointInTimeView>((resolve) => {
+          resolveLate4h = resolve;
+        });
+      }
+      if (tf === "15m") {
+        return {
+          instrument: defaultInstrument,
+          timeframe: "15m",
+          cutoffTs: bars15m[bars15m.length - 1]!.tsAvailable,
+          bars: bars15m,
+          derivatives: [],
+        };
+      }
+      return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives);
+    };
+
+    const { container } = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    // Initial load: 1m · 5 bars
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+    });
+
+    const tfBar = screen.getByTestId("chart-timeframe-bar");
+
+    // Switch to 4h while request stays pending: stale 1m bars must clear to 0 immediately
+    fireEvent.click(within(tfBar).getByRole("button", { name: "4h" }));
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("4h · 0 bars");
+    });
+
+    // Rapidly switch to 15m before 4h resolves: 15m · 3 bars should render
+    fireEvent.click(within(tfBar).getByRole("button", { name: "15m" }));
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("15m · 3 bars");
+    });
+
+    // Resolve the stale 4h request late: must NOT overwrite active 15m bars!
+    expect(resolveLate4h).not.toBeNull();
+    resolveLate4h!({
+      instrument: defaultInstrument,
+      timeframe: "4h",
+      cutoffTs: late4hBars[late4hBars.length - 1]!.tsAvailable,
+      bars: late4hBars,
+      derivatives: [],
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("15m · 3 bars");
     });
   });
 });

@@ -103,6 +103,50 @@ describe("ViewingCacheStore rolling eviction", () => {
 
     store.close();
   });
+
+  it("isolates rolling retention and bar caps per timeframe so 1m bars never evict 4h/1d/1w/1M bars", () => {
+    const dataDir = makeTempDir();
+    const store = new ViewingCacheStore(dataDir);
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const dayMs = 86_400_000;
+    const tNow = Date.UTC(2026, 11, 5, 16, 0, 0);
+
+    const bars1m = Array.from({ length: 1_000 }, (_, i) => {
+      const ts = tNow - (1_000 - i) * 60_000;
+      return makeClosedBar(instrumentId, "1m", ts, ts + 60_000, "95000");
+    });
+    expect(store.appendBars(bars1m)).toBe(1_000);
+
+    const bars4h = Array.from({ length: 200 }, (_, i) => {
+      const ts = tNow - dayMs - (200 - i) * 14_400_000;
+      return makeClosedBar(instrumentId, "4h", ts, ts + 14_400_000, "94000");
+    });
+    const bars1d = Array.from({ length: 200 }, (_, i) => {
+      const ts = tNow - (200 - i) * dayMs;
+      return makeClosedBar(instrumentId, "1d", ts, ts + dayMs, "93000");
+    });
+    const bars1w = Array.from({ length: 52 }, (_, i) => {
+      const ts = tNow - (52 - i) * 7 * dayMs;
+      return makeClosedBar(instrumentId, "1w", ts, ts + 7 * dayMs, "92000");
+    });
+    const bars1M = Array.from({ length: 12 }, (_, i) => {
+      const ts = tNow - (12 - i) * 31 * dayMs;
+      return makeClosedBar(instrumentId, "1M", ts, ts + 31 * dayMs, "91000");
+    });
+
+    expect(store.appendBars(bars4h)).toBe(200);
+    expect(store.appendBars(bars1d)).toBe(200);
+    expect(store.appendBars(bars1w)).toBe(52);
+    expect(store.appendBars(bars1M)).toBe(12);
+
+    expect(store.readBarsForQuery(instrumentId, "1m", tNow)).toHaveLength(1_000);
+    expect(store.readBarsForQuery(instrumentId, "4h", tNow)).toHaveLength(200);
+    expect(store.readBarsForQuery(instrumentId, "1d", tNow)).toHaveLength(200);
+    expect(store.readBarsForQuery(instrumentId, "1w", tNow)).toHaveLength(52);
+    expect(store.readBarsForQuery(instrumentId, "1M", tNow)).toHaveLength(12);
+
+    store.close();
+  });
 });
 
 describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () => {
@@ -377,6 +421,54 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
     const afterDelete = await foundation.listLocalDatasets();
     expect(afterDelete.map((d) => d.instrumentId)).toEqual([solId]);
+
+    await foundation.close();
+  });
+
+  it("clamps already-closed backfilled bars to cutoffTs on live auto-backfill clock skew", async () => {
+    const dataDir = makeTempDir();
+    const h4Ms = timeframeToMs("4h");
+    const t0 = 1_760_003_200_000;
+    const cutoffTs = t0 + 3 * h4Ms + 100;
+    let clockTs = cutoffTs;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf) {
+        // Simulate +25ms wall-clock skew elapsing before feed stamps fetchTs
+        clockTs = cutoffTs + 25;
+        return [
+          makeClosedBar(inst.instrumentId, tf, t0, clockTs, "90100"),
+          makeClosedBar(inst.instrumentId, tf, t0 + h4Ms, clockTs, "90200"),
+          // Bar closing after cutoffTs must NOT be leaked before its close time
+          makeClosedBar(inst.instrumentId, tf, t0 + 3 * h4Ms, clockTs, "99999"),
+        ];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => clockTs,
+    });
+
+    const firstView = await foundation.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "4h",
+      cutoffTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+
+    expect(firstView.bars.map((b) => [b.tsEvent, b.tsAvailable, b.close])).toEqual([
+      [t0, cutoffTs, "90100"],
+      [t0 + h4Ms, cutoffTs, "90200"],
+    ]);
 
     await foundation.close();
   });
