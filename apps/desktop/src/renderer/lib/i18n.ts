@@ -204,6 +204,16 @@ export interface WorkbenchMessages {
   readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
   readonly keepDaemon: string;
   readonly addChart: string;
+  readonly chartLayoutAria: string;
+  readonly layoutSingle: string;
+  readonly layoutSplitV: string;
+  readonly layoutSplitH: string;
+  readonly layoutGrid4: string;
+  readonly linkSymbolLabel: string;
+  readonly linkSymbolTitle: string;
+  readonly paneFocusedBadge: string;
+  readonly paneSwitchSymbolAria: string;
+  readonly paneCloseAria: string;
   readonly lightMode: string;
   readonly darkMode: string;
   readonly localeButtonText: string;
@@ -607,6 +617,16 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   keepDaemon: "关窗保留后台",
   addChart: "+ 图表",
+  chartLayoutAria: "分屏布局",
+  layoutSingle: "单图",
+  layoutSplitV: "左右双图",
+  layoutSplitH: "上下双图",
+  layoutGrid4: "四宫格",
+  linkSymbolLabel: "同币联动",
+  linkSymbolTitle: "开启后切换任一窗格标的，所有分屏同步切换标的并保留各自周期",
+  paneFocusedBadge: "焦点",
+  paneSwitchSymbolAria: "切换此窗格标的",
+  paneCloseAria: "关闭此分屏窗格",
   lightMode: "浅色模式",
   darkMode: "深色模式",
   localeButtonText: "中文 → EN",
@@ -1053,6 +1073,16 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   keepDaemon: "Keep Daemon",
   addChart: "+ Chart",
+  chartLayoutAria: "Chart layout",
+  layoutSingle: "Single chart",
+  layoutSplitV: "Split left/right",
+  layoutSplitH: "Split top/bottom",
+  layoutGrid4: "2×2 grid",
+  linkSymbolLabel: "Sync symbol",
+  linkSymbolTitle: "Sync symbol across all panes while keeping each pane's timeframe",
+  paneFocusedBadge: "Active",
+  paneSwitchSymbolAria: "Switch pane symbol",
+  paneCloseAria: "Close pane",
   lightMode: "Light Mode",
   darkMode: "Dark Mode",
   localeButtonText: "EN → 中文",

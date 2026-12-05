@@ -1,4 +1,3 @@
-import "dockview-react/dist/styles/dockview.css";
 import "./styles.css";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";

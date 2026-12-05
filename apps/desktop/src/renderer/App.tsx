@@ -1,30 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  DockviewReact,
-  themeDark,
-  themeLight,
-  type DockviewApi,
-  type DockviewReadyEvent,
-  type IDockviewPanelProps,
-} from "dockview-react";
-import {
   Bell,
   BookOpen,
   Bot,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Database,
   Languages,
   Layers,
+  LayoutGrid,
+  Link2,
   Moon,
   OctagonAlert,
   PanelRightClose,
-  Plus,
+  Rows2,
   ScrollText,
   Search,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Square,
   Sun,
 } from "lucide-react";
 import {
@@ -74,6 +70,9 @@ import {
   OVERLAY_KIND_GROUP_MAP,
   WorkbenchContext,
   type BottomConsoleTab,
+  type ChartLayoutMode,
+  type ChartPaneBinding,
+  type ChartPaneSlot,
   type OverlayKindFilterGroup,
   type RightInspectorTab,
   type WorkbenchContextValue,
@@ -107,9 +106,57 @@ const MAX_COMPUTE_STATE_BARS = 2000;
 
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
 
-const PANEL_COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
-  chart: ChartPane,
+const DEFAULT_PANE_SLOTS: readonly ChartPaneSlot[] = [
+  { id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+  { id: "pane-1", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+  { id: "pane-2", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+  { id: "pane-3", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+];
+
+function getVisiblePaneCount(layout: ChartLayoutMode): number {
+  if (layout === "single") return 1;
+  if (layout === "split-v" || layout === "split-h") return 2;
+  return 4;
+}
+
+interface PaneRuntimeState {
+  readonly loading: boolean;
+  readonly loadingMoreHistory: boolean;
+  readonly hasMoreHistory: boolean;
+  readonly loadedMarket: { readonly instrumentId: string; readonly timeframe: Timeframe } | null;
+  readonly bars: readonly BarRecord[];
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
+  readonly overlays: readonly ChartOverlay[];
+  readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+}
+
+const EMPTY_PANE_RUNTIME_STATE: PaneRuntimeState = {
+  loading: true,
+  loadingMoreHistory: false,
+  hasMoreHistory: true,
+  loadedMarket: null,
+  bars: [],
+  seriesByPlugin: {},
+  seriesMetaByPlugin: {},
+  overlays: [],
+  latestDerivatives: {},
 };
+
+function filterOverlays(
+  overlays: readonly ChartOverlay[],
+  activeSources: readonly OutputSource[],
+  activeKindGroups: readonly OverlayKindFilterGroup[],
+): ChartOverlay[] {
+  const allowedKinds = new Set(
+    activeKindGroups.flatMap((group) => OVERLAY_KIND_GROUP_MAP[group]),
+  );
+  return overlays.filter(
+    (ov) => ov.active && activeSources.includes(ov.source) && allowedKinds.has(ov.kind),
+  );
+}
 
 function mergeOverlays(
   persisted: readonly ChartOverlay[],
@@ -149,8 +196,13 @@ export function App({
   initialKeepDaemonOnClose = false,
   initialLocale,
 }: AppProps) {
-  const [instrumentId, setInstrumentId] = useState<string>("BINANCE:BTC-USDT-PERP");
-  const [timeframe, setTimeframe] = useState<Timeframe>("1m");
+  const [chartLayout, setChartLayout] = useState<ChartLayoutMode>("single");
+  const [linkSymbol, setLinkSymbol] = useState<boolean>(false);
+  const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(DEFAULT_PANE_SLOTS);
+  const [focusedPaneId, setFocusedPaneId] = useState<string>("pane-0");
+  const [paneDataById, setPaneDataById] = useState<Readonly<Record<string, PaneRuntimeState>>>(
+    () => ({ "pane-0": EMPTY_PANE_RUNTIME_STATE }),
+  );
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [venueCapabilities, setVenueCapabilities] = useState<readonly VenueDataCapability[]>([]);
   const [instruments, setInstruments] = useState<readonly Instrument[]>([]);
@@ -169,25 +221,8 @@ export function App({
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
-  const [loading, setLoading] = useState<boolean>(true);
-  const [loadingMoreHistory, setLoadingMoreHistory] = useState<boolean>(false);
-  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(true);
-  const [loadedMarket, setLoadedMarket] = useState<{
-    readonly instrumentId: string;
-    readonly timeframe: Timeframe;
-  }>({ instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" });
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [bars, setBars] = useState<readonly BarRecord[]>([]);
-  const [seriesByPlugin, setSeriesByPlugin] = useState<
-    Readonly<Record<string, readonly CoreIndicatorPoint[]>>
-  >({});
-  const [seriesMetaByPlugin, setSeriesMetaByPlugin] = useState<
-    Readonly<Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>>
-  >({});
-  const [latestDerivatives, setLatestDerivatives] = useState<
-    Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>
-  >({});
   const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
   const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
   const [microstructureCoverage, setMicrostructureCoverage] =
@@ -198,7 +233,6 @@ export function App({
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
   const [viewingCacheStats, setViewingCacheStats] = useState<ViewingCacheStats | null>(null);
   const knownDownloadJobIdsRef = useRef<Set<string>>(new Set());
-  const [overlays, setOverlays] = useState<readonly ChartOverlay[]>([]);
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
     ...OUTPUT_SOURCES,
   ]);
@@ -215,57 +249,108 @@ export function App({
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false,
   );
-  const [dockviewEpoch, setDockviewEpoch] = useState<number>(0);
-  const prevMobileRef = useRef<boolean>(isMobile);
-  const dockviewApiRef = useRef<DockviewApi | null>(null);
-  const extraChartSeqRef = useRef<number>(1);
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
   const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab | null>(null);
   const [bottomConsoleTab, setBottomConsoleTab] = useState<BottomConsoleTab | null>(null);
   const [focusedPluginId, setFocusedPluginId] = useState<string | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
-  const [chartPanelCount, setChartPanelCount] = useState<number>(1);
   const settingsRef = useRef<HTMLDivElement | null>(null);
-  const marketRequestSeqRef = useRef<number>(0);
+
+  const visiblePanes = useMemo(
+    () => paneSlots.slice(0, getVisiblePaneCount(chartLayout)),
+    [paneSlots, chartLayout],
+  );
+  const isMultiPane = visiblePanes.length > 1;
+  const focusedPane = useMemo(
+    () => visiblePanes.find((p) => p.id === focusedPaneId) ?? visiblePanes[0]!,
+    [visiblePanes, focusedPaneId],
+  );
+  const instrumentId = focusedPane.instrumentId;
+  const timeframe = focusedPane.timeframe;
+  const focusedData = paneDataById[focusedPane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+  const {
+    loading,
+    loadingMoreHistory,
+    hasMoreHistory,
+    bars,
+    seriesByPlugin,
+    seriesMetaByPlugin,
+    overlays,
+    latestDerivatives,
+  } = focusedData;
+  const loadedMarket = focusedData.loadedMarket ?? { instrumentId, timeframe };
+
+  const paneReqSeqRef = useRef<Record<string, number>>({});
+  const paneLoadedMarketRef = useRef<
+    Record<string, { instrumentId: string; timeframe: Timeframe } | undefined>
+  >({});
+  const paneLoadingRef = useRef<Record<string, boolean>>({});
+  const paneLoadingMoreRef = useRef<Record<string, boolean>>({});
+  const paneBarsRef = useRef<Record<string, readonly BarRecord[]>>({});
+  const paneHistoryTimerRef = useRef<
+    Record<string, ReturnType<typeof setTimeout> | undefined>
+  >({});
+  const focusMetaSeqRef = useRef<number>(0);
+  const pickerTargetPaneIdRef = useRef<string | null>(null);
   const bootstrappedRef = useRef<boolean>(false);
   const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
-  const loadedMarketRef = useRef<{ instrumentId: string; timeframe: Timeframe } | null>(null);
-  const loadingRef = useRef<boolean>(loading);
-  loadingRef.current = loading;
-  const loadingMoreHistoryRef = useRef<boolean>(false);
-  const barsRef = useRef<readonly BarRecord[]>([]);
-  barsRef.current = bars;
-  const historyComputeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const visiblePanesRef = useRef(visiblePanes);
+  visiblePanesRef.current = visiblePanes;
+  const focusedPaneRef = useRef(focusedPane);
+  focusedPaneRef.current = focusedPane;
+  const paneSlotsRef = useRef(paneSlots);
+  paneSlotsRef.current = paneSlots;
+  const linkSymbolRef = useRef(linkSymbol);
+  linkSymbolRef.current = linkSymbol;
+
+  for (const pane of visiblePanes) {
+    const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+    paneLoadingRef.current[pane.id] = data.loading;
+    paneBarsRef.current[pane.id] = data.bars;
+  }
+
+  const updatePaneData = useCallback(
+    (paneId: string, updater: (prev: PaneRuntimeState) => PaneRuntimeState) => {
+      setPaneDataById((prev) => ({
+        ...prev,
+        [paneId]: updater(prev[paneId] ?? EMPTY_PANE_RUNTIME_STATE),
+      }));
+    },
+    [],
+  );
 
   useEffect(() => {
     return () => {
-      if (historyComputeTimerRef.current !== null) {
-        clearTimeout(historyComputeTimerRef.current);
-        historyComputeTimerRef.current = null;
+      for (const timer of Object.values(paneHistoryTimerRef.current)) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
       }
+      paneHistoryTimerRef.current = {};
     };
   }, []);
 
-  const scheduleChartStateRefresh = useCallback(
+  const schedulePaneChartStateRefresh = useCallback(
     (
+      paneId: string,
       targetInstrumentId: string,
       targetTimeframe: Timeframe,
       estimatedBarCount: number,
       reqSeq: number,
     ) => {
-      if (historyComputeTimerRef.current !== null) {
-        clearTimeout(historyComputeTimerRef.current);
+      const prevTimer = paneHistoryTimerRef.current[paneId];
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
       }
-      historyComputeTimerRef.current = setTimeout(() => {
-        historyComputeTimerRef.current = null;
-        if (reqSeq !== marketRequestSeqRef.current) {
+      paneHistoryTimerRef.current[paneId] = setTimeout(() => {
+        delete paneHistoryTimerRef.current[paneId];
+        if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
           return;
         }
         const computeLimit = Math.min(
-          Math.max(barsRef.current.length, estimatedBarCount, INITIAL_CHART_BARS),
+          Math.max((paneBarsRef.current[paneId] ?? []).length, estimatedBarCount, INITIAL_CHART_BARS),
           MAX_COMPUTE_STATE_BARS,
         );
         const nowTs = Date.now();
@@ -279,17 +364,20 @@ export function App({
           gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         ])
           .then(([chartState, overlayList]) => {
-            if (reqSeq !== marketRequestSeqRef.current) {
+            if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
               return;
             }
-            setSeriesByPlugin(chartState.seriesByPlugin);
-            setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
-            setOverlays(mergeOverlays(overlayList, chartState.overlays));
+            updatePaneData(paneId, (cur) => ({
+              ...cur,
+              seriesByPlugin: chartState.seriesByPlugin,
+              seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+              overlays: mergeOverlays(overlayList, chartState.overlays),
+            }));
           })
           .catch(() => {});
       }, 250);
     },
-    [gatewayClient],
+    [gatewayClient, updatePaneData],
   );
 
   useEffect(() => {
@@ -315,12 +403,7 @@ export function App({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onResize = () => {
-      const nextMobile = window.innerWidth < 768;
-      if (prevMobileRef.current && !nextMobile) {
-        setDockviewEpoch((n) => n + 1);
-      }
-      prevMobileRef.current = nextMobile;
-      setIsMobile(nextMobile);
+      setIsMobile(window.innerWidth < 768);
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
@@ -346,18 +429,269 @@ export function App({
     }
   }, [gatewayClient]);
 
-  const refreshAll = useCallback(async () => {
-    const reqSeq = ++marketRequestSeqRef.current;
-    const targetInstrumentId = instrumentId;
-    const targetTimeframe = timeframe;
-    if (historyComputeTimerRef.current !== null) {
-      clearTimeout(historyComputeTimerRef.current);
-      historyComputeTimerRef.current = null;
+  const syncFocusedStreams = useCallback(() => {
+    const targets: Array<{ readonly instrumentId: string; readonly timeframe: Timeframe }> = [];
+    const seen = new Set<string>();
+    for (const pane of visiblePanesRef.current) {
+      const loaded = paneLoadedMarketRef.current[pane.id];
+      if (
+        !loaded ||
+        loaded.instrumentId !== pane.instrumentId ||
+        loaded.timeframe !== pane.timeframe
+      ) {
+        continue;
+      }
+      const key = `${loaded.instrumentId}|${loaded.timeframe}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({ instrumentId: loaded.instrumentId, timeframe: loaded.timeframe });
     }
-    loadingMoreHistoryRef.current = false;
-    setLoadingMoreHistory(false);
-    setHasMoreHistory(true);
-    setLoading(true);
+    if (targets.length === 0) return;
+    void gatewayClient.setFocusedStreams?.(targets)?.catch(() => {});
+  }, [gatewayClient]);
+
+  const setPaneInstrument = useCallback((paneId: string, nextInstrumentId: string) => {
+    setPaneSlots((prev) => {
+      const next = linkSymbolRef.current
+        ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
+        : prev.map((slot) =>
+            slot.id === paneId ? { ...slot, instrumentId: nextInstrumentId } : slot,
+          );
+      paneSlotsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setInstrumentId = useCallback(
+    (nextInstrumentId: string) => {
+      const targetId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
+      setPaneInstrument(targetId, nextInstrumentId);
+    },
+    [setPaneInstrument],
+  );
+
+  const setPaneTimeframe = useCallback((paneId: string, nextTimeframe: Timeframe) => {
+    setPaneSlots((prev) => {
+      const next = prev.map((slot) =>
+        slot.id === paneId ? { ...slot, timeframe: nextTimeframe } : slot,
+      );
+      paneSlotsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setTimeframe = useCallback(
+    (nextTimeframe: Timeframe) => {
+      setPaneTimeframe(focusedPaneRef.current.id, nextTimeframe);
+    },
+    [setPaneTimeframe],
+  );
+
+  const syncFocusedInstrumentMeta = useCallback(
+    async (targetInstrumentId: string) => {
+      const seq = ++focusMetaSeqRef.current;
+      try {
+        const [alertList, microState] = await Promise.all([
+          gatewayClient.listAlertRules(targetInstrumentId),
+          gatewayClient.getMicrostructureState
+            ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
+                instrumentId: targetInstrumentId,
+                latestOrderBook: null,
+                recentLiquidations: [] as readonly LiquidationRecord[],
+                coverage: null,
+              }))
+            : Promise.resolve({
+                instrumentId: targetInstrumentId,
+                latestOrderBook: null,
+                recentLiquidations: [] as readonly LiquidationRecord[],
+                coverage: null,
+              }),
+        ]);
+        if (seq !== focusMetaSeqRef.current) return;
+        setAlerts(alertList);
+        setLatestOrderBook(microState.latestOrderBook);
+        setRecentLiquidations(microState.recentLiquidations);
+        setMicrostructureCoverage(microState.coverage);
+      } catch {
+        // Keep existing snapshot on transient metadata error
+      }
+    },
+    [gatewayClient],
+  );
+
+  const refreshPaneMarket = useCallback(
+    async (
+      paneId: string,
+      targetInstrumentId: string,
+      targetTimeframe: Timeframe,
+      instrumentChanged: boolean,
+      isFocusedPane: boolean,
+    ) => {
+      const reqSeq = (paneReqSeqRef.current[paneId] ?? 0) + 1;
+      paneReqSeqRef.current[paneId] = reqSeq;
+      const prevTimer = paneHistoryTimerRef.current[paneId];
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+        delete paneHistoryTimerRef.current[paneId];
+      }
+      paneLoadingMoreRef.current[paneId] = false;
+      paneLoadingRef.current[paneId] = true;
+      updatePaneData(paneId, (cur) => ({
+        ...cur,
+        loading: true,
+        loadingMoreHistory: false,
+        hasMoreHistory: true,
+        ...(instrumentChanged ? { latestDerivatives: {} } : {}),
+      }));
+      if (isFocusedPane && instrumentChanged) {
+        setLatestOrderBook(null);
+        setRecentLiquidations([]);
+        setMicrostructureCoverage(null);
+      }
+      setErrorBanner(null);
+
+      const cutoffTs = Date.now();
+      const barsPromise = gatewayClient.queryBars(
+        targetInstrumentId,
+        targetTimeframe,
+        cutoffTs,
+        INITIAL_CHART_BARS,
+      );
+      const secondaryPromise = Promise.all([
+        gatewayClient.computeChartState(
+          targetInstrumentId,
+          targetTimeframe,
+          cutoffTs,
+          INITIAL_CHART_BARS,
+        ),
+        gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
+        isFocusedPane && instrumentChanged
+          ? gatewayClient.listAlertRules(targetInstrumentId)
+          : Promise.resolve(null),
+        instrumentChanged && gatewayClient.getLatestDerivatives
+          ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
+          : Promise.resolve(null),
+        isFocusedPane && instrumentChanged && gatewayClient.getMicrostructureState
+          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
+              instrumentId: targetInstrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [] as readonly LiquidationRecord[],
+              coverage: null,
+            }))
+          : Promise.resolve(null),
+        isFocusedPane && gatewayClient.getFeedStatuses
+          ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
+          : Promise.resolve(null),
+      ]);
+
+      try {
+        const barsView = await barsPromise;
+        if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
+          return;
+        }
+        const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
+        if (instrumentChanged) {
+          for (const rec of barsView.derivatives) {
+            const prev = mergedDerivs[rec.kind];
+            if (!prev || rec.tsEvent >= prev.tsEvent) {
+              mergedDerivs[rec.kind] = rec;
+            }
+          }
+        }
+        paneBarsRef.current[paneId] = barsView.bars;
+        paneLoadingRef.current[paneId] = false;
+        paneLoadedMarketRef.current[paneId] = {
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        };
+        updatePaneData(paneId, (cur) => ({
+          ...cur,
+          bars: barsView.bars,
+          loadedMarket: {
+            instrumentId: targetInstrumentId,
+            timeframe: targetTimeframe,
+          },
+          seriesByPlugin: {},
+          overlays: [],
+          loading: false,
+          ...(instrumentChanged
+            ? { latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives } }
+            : {}),
+        }));
+        syncFocusedStreams();
+      } catch (error) {
+        if (reqSeq === (paneReqSeqRef.current[paneId] ?? 0)) {
+          paneLoadingRef.current[paneId] = false;
+          setErrorBanner(error instanceof Error ? error.message : String(error));
+          updatePaneData(paneId, (cur) => ({ ...cur, loading: false }));
+        }
+        void secondaryPromise.catch(() => {});
+        return;
+      }
+
+      try {
+        const [
+          chartState,
+          overlayList,
+          alertList,
+          latestDerivMap,
+          microState,
+          feedStatusList,
+        ] = await secondaryPromise;
+        if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
+          return;
+        }
+        updatePaneData(paneId, (cur) => ({
+          ...cur,
+          seriesByPlugin: chartState.seriesByPlugin,
+          seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+          overlays: mergeOverlays(overlayList, chartState.overlays),
+          ...(latestDerivMap !== null
+            ? { latestDerivatives: { ...cur.latestDerivatives, ...latestDerivMap } }
+            : {}),
+        }));
+        if (focusedPaneRef.current.id === paneId) {
+          if (alertList !== null) {
+            setAlerts(alertList);
+          }
+          if (microState !== null) {
+            setLatestOrderBook(microState.latestOrderBook);
+            setRecentLiquidations(microState.recentLiquidations);
+            setMicrostructureCoverage(microState.coverage);
+          }
+        }
+        if (feedStatusList !== null) {
+          setFeedStatuses(feedStatusList);
+        }
+      } catch (error) {
+        if (reqSeq === (paneReqSeqRef.current[paneId] ?? 0)) {
+          setErrorBanner(error instanceof Error ? error.message : String(error));
+        }
+      }
+    },
+    [gatewayClient, syncFocusedStreams, updatePaneData],
+  );
+
+  const refreshAll = useCallback(async () => {
+    const targetPane = focusedPaneRef.current;
+    const paneId = targetPane.id;
+    const reqSeq = (paneReqSeqRef.current[paneId] ?? 0) + 1;
+    paneReqSeqRef.current[paneId] = reqSeq;
+    const targetInstrumentId = targetPane.instrumentId;
+    const targetTimeframe = targetPane.timeframe;
+    const prevTimer = paneHistoryTimerRef.current[paneId];
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      delete paneHistoryTimerRef.current[paneId];
+    }
+    paneLoadingMoreRef.current[paneId] = false;
+    paneLoadingRef.current[paneId] = true;
+    updatePaneData(paneId, (cur) => ({
+      ...cur,
+      loading: true,
+      loadingMoreHistory: false,
+      hasMoreHistory: true,
+    }));
     setErrorBanner(null);
     try {
       const cutoffTs = Date.now();
@@ -428,7 +762,7 @@ export function App({
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
       ]);
-      if (reqSeq !== marketRequestSeqRef.current) {
+      if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
         return;
       }
 
@@ -439,13 +773,8 @@ export function App({
         instrumentList.length > 0 &&
         !instrumentList.some((item) => item.instrumentId === targetInstrumentId)
       ) {
-        setInstrumentId(instrumentList[0]!.instrumentId);
+        setPaneInstrument(paneId, instrumentList[0]!.instrumentId);
       }
-      setBars(barsView.bars);
-      setLoadedMarket({
-        instrumentId: targetInstrumentId,
-        timeframe: targetTimeframe,
-      });
       const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
       for (const rec of barsView.derivatives) {
         const prev = mergedDerivs[rec.kind];
@@ -454,14 +783,29 @@ export function App({
         }
       }
       Object.assign(mergedDerivs, latestDerivMap);
-      setLatestDerivatives(mergedDerivs);
+      paneBarsRef.current[paneId] = barsView.bars;
+      paneLoadingRef.current[paneId] = false;
+      paneLoadedMarketRef.current[paneId] = {
+        instrumentId: targetInstrumentId,
+        timeframe: targetTimeframe,
+      };
+      updatePaneData(paneId, (cur) => ({
+        ...cur,
+        loading: false,
+        bars: barsView.bars,
+        loadedMarket: {
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        },
+        latestDerivatives: mergedDerivs,
+        seriesByPlugin: chartState.seriesByPlugin,
+        seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+        overlays: mergeOverlays(overlayList, chartState.overlays),
+      }));
       setLatestOrderBook(microState.latestOrderBook);
       setRecentLiquidations(microState.recentLiquidations);
       setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
-      setSeriesByPlugin(chartState.seriesByPlugin);
-      setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
-      setOverlays(mergeOverlays(overlayList, chartState.overlays));
       setPlugins(pluginList);
       setDrafts(draftList);
       setAlerts(alertList);
@@ -474,246 +818,146 @@ export function App({
       setLocalDatasets(localDatasetList);
       setViewingCacheStats(viewingCacheStatsRes);
       bootstrappedRef.current = true;
-      loadedMarketRef.current = {
-        instrumentId: targetInstrumentId,
-        timeframe: targetTimeframe,
-      };
-      void gatewayClient
-        .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
-        ?.catch(() => {});
-    } catch (error) {
-      if (reqSeq === marketRequestSeqRef.current) {
-        setErrorBanner(error instanceof Error ? error.message : String(error));
+      syncFocusedStreams();
+
+      for (const otherPane of visiblePanesRef.current) {
+        if (otherPane.id !== paneId) {
+          void refreshPaneMarket(
+            otherPane.id,
+            otherPane.instrumentId,
+            otherPane.timeframe,
+            false,
+            false,
+          );
+        }
       }
-    } finally {
-      if (reqSeq === marketRequestSeqRef.current) {
-        setLoading(false);
+    } catch (error) {
+      if (reqSeq === (paneReqSeqRef.current[paneId] ?? 0)) {
+        paneLoadingRef.current[paneId] = false;
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        updatePaneData(paneId, (cur) => ({ ...cur, loading: false }));
       }
     }
-  }, [gatewayClient, instrumentId, timeframe]);
-
-  const refreshMarket = useCallback(
-    async (
-      targetInstrumentId: string,
-      targetTimeframe: Timeframe,
-      instrumentChanged: boolean,
-    ) => {
-      const reqSeq = ++marketRequestSeqRef.current;
-      if (historyComputeTimerRef.current !== null) {
-        clearTimeout(historyComputeTimerRef.current);
-        historyComputeTimerRef.current = null;
-      }
-      loadingMoreHistoryRef.current = false;
-      setLoadingMoreHistory(false);
-      setHasMoreHistory(true);
-      if (instrumentChanged) {
-        setLatestDerivatives({});
-        setLatestOrderBook(null);
-        setRecentLiquidations([]);
-        setMicrostructureCoverage(null);
-      }
-      setLoading(true);
-      setErrorBanner(null);
-
-      const cutoffTs = Date.now();
-      const barsPromise = gatewayClient.queryBars(
-        targetInstrumentId,
-        targetTimeframe,
-        cutoffTs,
-        INITIAL_CHART_BARS,
-      );
-      const secondaryPromise = Promise.all([
-        gatewayClient.computeChartState(
-          targetInstrumentId,
-          targetTimeframe,
-          cutoffTs,
-          INITIAL_CHART_BARS,
-        ),
-        gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
-        instrumentChanged
-          ? gatewayClient.listAlertRules(targetInstrumentId)
-          : Promise.resolve(null),
-        instrumentChanged && gatewayClient.getLatestDerivatives
-          ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
-          : Promise.resolve(null),
-        instrumentChanged && gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [] as readonly LiquidationRecord[],
-              coverage: null,
-            }))
-          : Promise.resolve(null),
-        gatewayClient.getFeedStatuses
-          ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
-          : Promise.resolve(null),
-      ]);
-
-      try {
-        const barsView = await barsPromise;
-        if (reqSeq !== marketRequestSeqRef.current) {
-          return;
-        }
-        setBars(barsView.bars);
-        setLoadedMarket({
-          instrumentId: targetInstrumentId,
-          timeframe: targetTimeframe,
-        });
-        setSeriesByPlugin({});
-        setOverlays([]);
-        loadedMarketRef.current = {
-          instrumentId: targetInstrumentId,
-          timeframe: targetTimeframe,
-        };
-        setLoading(false);
-        void gatewayClient
-          .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
-          ?.catch(() => {});
-
-        if (instrumentChanged) {
-          const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
-          for (const rec of barsView.derivatives) {
-            const prev = mergedDerivs[rec.kind];
-            if (!prev || rec.tsEvent >= prev.tsEvent) {
-              mergedDerivs[rec.kind] = rec;
-            }
-          }
-          setLatestDerivatives((prev) => ({ ...mergedDerivs, ...prev }));
-        }
-      } catch (error) {
-        if (reqSeq === marketRequestSeqRef.current) {
-          setErrorBanner(error instanceof Error ? error.message : String(error));
-          setLoading(false);
-        }
-        void secondaryPromise.catch(() => {});
-        return;
-      }
-
-      try {
-        const [
-          chartState,
-          overlayList,
-          alertList,
-          latestDerivMap,
-          microState,
-          feedStatusList,
-        ] = await secondaryPromise;
-        if (reqSeq !== marketRequestSeqRef.current) {
-          return;
-        }
-        setSeriesByPlugin(chartState.seriesByPlugin);
-        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
-        setOverlays(mergeOverlays(overlayList, chartState.overlays));
-        if (alertList !== null) {
-          setAlerts(alertList);
-        }
-        if (latestDerivMap !== null) {
-          setLatestDerivatives((prev) => ({ ...prev, ...latestDerivMap }));
-        }
-        if (microState !== null) {
-          setLatestOrderBook(microState.latestOrderBook);
-          setRecentLiquidations(microState.recentLiquidations);
-          setMicrostructureCoverage(microState.coverage);
-        }
-        if (feedStatusList !== null) {
-          setFeedStatuses(feedStatusList);
-        }
-      } catch (error) {
-        if (reqSeq === marketRequestSeqRef.current) {
-          setErrorBanner(error instanceof Error ? error.message : String(error));
-        }
-      }
-    },
-    [gatewayClient],
-  );
+  }, [gatewayClient, refreshPaneMarket, setPaneInstrument, syncFocusedStreams, updatePaneData]);
 
   useEffect(() => {
     if (bootstrappedClientRef.current !== gatewayClient) {
       bootstrappedClientRef.current = gatewayClient;
       bootstrappedRef.current = false;
-      loadedMarketRef.current = null;
+      paneLoadedMarketRef.current = {};
     }
     if (!bootstrappedRef.current) {
       void refreshAll();
       return;
     }
-    const prevLoaded = loadedMarketRef.current;
-    if (
-      !prevLoaded ||
-      prevLoaded.instrumentId !== instrumentId ||
-      prevLoaded.timeframe !== timeframe
-    ) {
-      const instrumentChanged = prevLoaded?.instrumentId !== instrumentId;
-      void refreshMarket(instrumentId, timeframe, instrumentChanged);
+    for (const pane of visiblePanes) {
+      const prevLoaded = paneLoadedMarketRef.current[pane.id];
+      if (
+        !prevLoaded ||
+        prevLoaded.instrumentId !== pane.instrumentId ||
+        prevLoaded.timeframe !== pane.timeframe
+      ) {
+        const instrumentChanged = prevLoaded?.instrumentId !== pane.instrumentId;
+        void refreshPaneMarket(
+          pane.id,
+          pane.instrumentId,
+          pane.timeframe,
+          instrumentChanged,
+          pane.id === focusedPane.id,
+        );
+      }
     }
-  }, [gatewayClient, instrumentId, refreshAll, refreshMarket, timeframe]);
+  }, [focusedPane.id, gatewayClient, refreshAll, refreshPaneMarket, visiblePanes]);
 
   useEffect(() => {
     const unsubscribe = gatewayClient.subscribeEvents(
       (event: CoreEvent) => {
+        const currentVisible = visiblePanesRef.current;
+        const currentFocused = focusedPaneRef.current;
+
         if (event.type === "market.tick") {
-          const loaded = loadedMarketRef.current;
-          if (
-            loaded?.instrumentId === instrumentId &&
-            loaded?.timeframe === timeframe &&
-            event.tick.instrumentId === instrumentId &&
-            event.tick.timeframe === timeframe &&
-            event.tick.bar.instrumentId === instrumentId &&
-            event.tick.bar.timeframe === timeframe
-          ) {
-            setBars((prev) => {
-              const idx = prev.findIndex((b) => b.tsEvent === event.tick.bar.tsEvent);
-              if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = event.tick.bar;
-                return next;
-              }
-              return [...prev, event.tick.bar];
-            });
+          for (const pane of currentVisible) {
+            const loaded = paneLoadedMarketRef.current[pane.id];
+            if (
+              loaded?.instrumentId === pane.instrumentId &&
+              loaded?.timeframe === pane.timeframe &&
+              event.tick.instrumentId === pane.instrumentId &&
+              event.tick.timeframe === pane.timeframe &&
+              event.tick.bar.instrumentId === pane.instrumentId &&
+              event.tick.bar.timeframe === pane.timeframe
+            ) {
+              updatePaneData(pane.id, (cur) => {
+                const idx = cur.bars.findIndex((b) => b.tsEvent === event.tick.bar.tsEvent);
+                const nextBars =
+                  idx >= 0
+                    ? cur.bars.map((b, i) => (i === idx ? event.tick.bar : b))
+                    : [...cur.bars, event.tick.bar];
+                paneBarsRef.current[pane.id] = nextBars;
+                return { ...cur, bars: nextBars };
+              });
+            }
           }
         } else if (event.type === "market.bars_backfilled") {
-          const loaded = loadedMarketRef.current;
-          if (
-            loaded?.instrumentId === event.instrumentId &&
-            loaded?.timeframe === event.timeframe &&
-            event.instrumentId === instrumentId &&
-            event.timeframe === timeframe &&
-            event.bars.length > 0
-          ) {
-            const validBars = event.bars.filter(
-              (b) => b.instrumentId === instrumentId && b.timeframe === timeframe,
-            );
-            if (validBars.length > 0) {
-              const reqSeq = marketRequestSeqRef.current;
-              const estimatedCount = barsRef.current.length + validBars.length;
-              setBars((prev) => {
-                const byTs = new Map<number, BarRecord>();
-                for (const b of prev) {
-                  byTs.set(b.tsEvent, b);
-                }
-                for (const b of validBars) {
-                  const existing = byTs.get(b.tsEvent);
-                  if (!existing || (b.revision ?? 1) >= (existing.revision ?? 1)) {
+          for (const pane of currentVisible) {
+            const loaded = paneLoadedMarketRef.current[pane.id];
+            if (
+              loaded?.instrumentId === event.instrumentId &&
+              loaded?.timeframe === event.timeframe &&
+              event.instrumentId === pane.instrumentId &&
+              event.timeframe === pane.timeframe &&
+              event.bars.length > 0
+            ) {
+              const validBars = event.bars.filter(
+                (b) => b.instrumentId === pane.instrumentId && b.timeframe === pane.timeframe,
+              );
+              if (validBars.length > 0) {
+                const reqSeq = paneReqSeqRef.current[pane.id] ?? 0;
+                const estimatedCount = (paneBarsRef.current[pane.id] ?? []).length + validBars.length;
+                updatePaneData(pane.id, (cur) => {
+                  const byTs = new Map<number, BarRecord>();
+                  for (const b of cur.bars) {
                     byTs.set(b.tsEvent, b);
                   }
-                }
-                return Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
-              });
-              scheduleChartStateRefresh(event.instrumentId, event.timeframe, estimatedCount, reqSeq);
+                  for (const b of validBars) {
+                    const existing = byTs.get(b.tsEvent);
+                    if (!existing || (b.revision ?? 1) >= (existing.revision ?? 1)) {
+                      byTs.set(b.tsEvent, b);
+                    }
+                  }
+                  const nextBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+                  paneBarsRef.current[pane.id] = nextBars;
+                  return { ...cur, bars: nextBars };
+                });
+                schedulePaneChartStateRefresh(
+                  pane.id,
+                  event.instrumentId,
+                  event.timeframe,
+                  estimatedCount,
+                  reqSeq,
+                );
+              }
             }
           }
         } else if (event.type === "market.derivative") {
-          if (event.record.instrumentId === instrumentId) {
-            setLatestDerivatives((prev) => {
-              const existing = prev[event.record.kind];
-              if (!existing || event.record.tsEvent >= existing.tsEvent) {
-                return { ...prev, [event.record.kind]: event.record };
-              }
-              return prev;
-            });
+          for (const pane of currentVisible) {
+            if (event.record.instrumentId === pane.instrumentId) {
+              updatePaneData(pane.id, (cur) => {
+                const existing = cur.latestDerivatives[event.record.kind];
+                if (!existing || event.record.tsEvent >= existing.tsEvent) {
+                  return {
+                    ...cur,
+                    latestDerivatives: {
+                      ...cur.latestDerivatives,
+                      [event.record.kind]: event.record,
+                    },
+                  };
+                }
+                return cur;
+              });
+            }
           }
         } else if (event.type === "market.liquidation") {
-          if (event.record.instrumentId === instrumentId) {
+          if (event.record.instrumentId === currentFocused.instrumentId) {
             setRecentLiquidations((prev) => {
               const next = [...prev];
               const key = liquidationDedupKey(event.record);
@@ -741,7 +985,7 @@ export function App({
             });
           }
         } else if (event.type === "market.orderbook_summary") {
-          if (event.record.instrumentId === instrumentId) {
+          if (event.record.instrumentId === currentFocused.instrumentId) {
             setLatestOrderBook((prev) => {
               if (
                 !prev ||
@@ -795,29 +1039,41 @@ export function App({
             void refreshLocalDatasets();
           }
         } else if (event.type === "plugin.evaluated") {
-          if (event.instrumentId === instrumentId && event.timeframe === timeframe) {
-            setSeriesByPlugin((prev) => ({
-              ...prev,
-              [event.pluginId]: event.series,
-            }));
-            if (event.seriesMeta) {
-              setSeriesMetaByPlugin((prev) => ({
-                ...prev,
-                [event.pluginId]: event.seriesMeta!,
-              }));
+          for (const pane of currentVisible) {
+            if (event.instrumentId === pane.instrumentId && event.timeframe === pane.timeframe) {
+              updatePaneData(pane.id, (cur) => {
+                const others = cur.overlays.filter(
+                  (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
+                );
+                return {
+                  ...cur,
+                  seriesByPlugin: {
+                    ...cur.seriesByPlugin,
+                    [event.pluginId]: event.series,
+                  },
+                  ...(event.seriesMeta
+                    ? {
+                        seriesMetaByPlugin: {
+                          ...cur.seriesMetaByPlugin,
+                          [event.pluginId]: event.seriesMeta,
+                        },
+                      }
+                    : {}),
+                  overlays: mergeOverlays(others, event.overlays),
+                };
+              });
             }
-            setOverlays((prev) => {
-              const others = prev.filter(
-                (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
-              );
-              return mergeOverlays(others, event.overlays);
-            });
           }
         } else if (event.type === "overlay.updated") {
-          if (event.overlay.instrumentId === instrumentId) {
+          const matchedPanes = currentVisible.filter(
+            (p) => p.instrumentId === event.overlay.instrumentId,
+          );
+          for (const pane of matchedPanes) {
             void gatewayClient
-              .listOverlays(instrumentId, timeframe)
-              .then(setOverlays)
+              .listOverlays(pane.instrumentId, pane.timeframe)
+              .then((overlayList) => {
+                updatePaneData(pane.id, (cur) => ({ ...cur, overlays: overlayList }));
+              })
               .catch(() => {});
           }
         } else if (event.type === "alert.triggered") {
@@ -829,16 +1085,12 @@ export function App({
       (status) => setWsStatus(status),
     );
     return unsubscribe;
-  }, [gatewayClient, instrumentId, refreshLocalDatasets, scheduleChartStateRefresh, timeframe]);
+  }, [gatewayClient, refreshLocalDatasets, schedulePaneChartStateRefresh, updatePaneData]);
 
-  const filteredOverlays = useMemo(() => {
-    const allowedKinds = new Set(
-      activeKindGroups.flatMap((group) => OVERLAY_KIND_GROUP_MAP[group]),
-    );
-    return overlays.filter(
-      (ov) => ov.active && activeSources.includes(ov.source) && allowedKinds.has(ov.kind),
-    );
-  }, [overlays, activeSources, activeKindGroups]);
+  const filteredOverlays = useMemo(
+    () => filterOverlays(overlays, activeSources, activeKindGroups),
+    [overlays, activeSources, activeKindGroups],
+  );
 
   const setLocale = useCallback((next: WorkbenchLocale) => {
     setLocaleState(next);
@@ -856,27 +1108,6 @@ export function App({
   useEffect(() => {
     syncDocumentLocale(locale, messages.documentTitle);
   }, [locale, messages.documentTitle]);
-
-  useEffect(() => {
-    const api = dockviewApiRef.current;
-    if (!api) return;
-    for (const panel of api.panels) {
-      if (panel.id === "chart") {
-        panel.api.setTitle(messages.panelChart);
-      } else if (panel.id === "plugins-overlays") {
-        panel.api.setTitle(messages.panelPluginsOverlays);
-      } else if (panel.id === "alerts-audit") {
-        panel.api.setTitle(messages.panelAlertsAudit);
-      } else if (panel.id === "draft-inbox") {
-        panel.api.setTitle(messages.panelDraftInbox);
-      } else {
-        const extraMatch = /^chart-(\d+)$/.exec(panel.id);
-        if (extraMatch) {
-          panel.api.setTitle(messages.panelChartExtra(Number(extraMatch[1])));
-        }
-      }
-    }
-  }, [messages]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
@@ -915,31 +1146,49 @@ export function App({
     async (pluginId: string, enabled: boolean, params: Record<string, unknown>) => {
       await runMutation(async () => {
         await gatewayClient.setPluginConfig(pluginId, { enabled, params });
-        const [pluginList, chartState, overlayList, auditList] = await Promise.all([
+        const targets = visiblePanesRef.current;
+        const [pluginList, auditList, ...paneResults] = await Promise.all([
           gatewayClient.listPlugins(),
-          gatewayClient.computeChartState(instrumentId, timeframe, Date.now(), 200),
-          gatewayClient.listOverlays(instrumentId, timeframe),
           gatewayClient.listAuditRecords(20),
+          ...targets.map(async (pane) => {
+            const [chartState, overlayList] = await Promise.all([
+              gatewayClient.computeChartState(pane.instrumentId, pane.timeframe, Date.now(), 200),
+              gatewayClient.listOverlays(pane.instrumentId, pane.timeframe),
+            ]);
+            return { paneId: pane.id, chartState, overlayList };
+          }),
         ]);
         setPlugins(pluginList);
-        setSeriesByPlugin(chartState.seriesByPlugin);
-        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
-        setOverlays(mergeOverlays(overlayList, chartState.overlays));
         setAudits(auditList);
+        setPaneDataById((prev) => {
+          const next = { ...prev };
+          for (const res of paneResults) {
+            const cur = next[res.paneId] ?? EMPTY_PANE_RUNTIME_STATE;
+            next[res.paneId] = {
+              ...cur,
+              seriesByPlugin: res.chartState.seriesByPlugin,
+              seriesMetaByPlugin: res.chartState.seriesMetaByPlugin ?? {},
+              overlays: mergeOverlays(res.overlayList, res.chartState.overlays),
+            };
+          }
+          return next;
+        });
       });
     },
-    [gatewayClient, instrumentId, runMutation, timeframe],
+    [gatewayClient, runMutation],
   );
 
   const addHumanKeyLevel = useCallback(
     async (title: string, price: DecimalStr) => {
       await runMutation(async () => {
+        const targetPane = focusedPaneRef.current;
+        const targetBars = paneBarsRef.current[targetPane.id] ?? [];
         const nowTs = Date.now();
-        const startTs = bars[0]?.tsEvent ?? nowTs;
+        const startTs = targetBars[0]?.tsEvent ?? nowTs;
         const overlay: ChartOverlay = {
           overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
-          instrumentId,
-          timeframe,
+          instrumentId: targetPane.instrumentId,
+          timeframe: targetPane.timeframe,
           kind: "key_level",
           source: "HUMAN",
           title,
@@ -955,19 +1204,40 @@ export function App({
         };
         await gatewayClient.upsertOverlay(overlay);
         const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
           gatewayClient.listAuditRecords(20),
         ]);
-        setOverlays((prev) => mergeOverlays(overlayList, prev.filter((o) => o.source === "DETERMINISTIC")));
+        const matchingIds = visiblePanesRef.current
+          .filter(
+            (p) =>
+              p.instrumentId === targetPane.instrumentId &&
+              p.timeframe === targetPane.timeframe,
+          )
+          .map((p) => p.id);
+        setPaneDataById((prev) => {
+          const next = { ...prev };
+          for (const id of matchingIds) {
+            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
+            next[id] = {
+              ...cur,
+              overlays: mergeOverlays(
+                overlayList,
+                cur.overlays.filter((o) => o.source === "DETERMINISTIC"),
+              ),
+            };
+          }
+          return next;
+        });
         setAudits(auditList);
       });
     },
-    [bars, gatewayClient, instrumentId, runMutation, timeframe],
+    [gatewayClient, runMutation],
   );
 
   const editOverlayAsHuman = useCallback(
     async (overlayId: string, title: string, price?: DecimalStr) => {
       await runMutation(async () => {
+        const targetPane = focusedPaneRef.current;
         const existing = overlays.find((o) => o.overlayId === overlayId);
         const patch = {
           title,
@@ -977,31 +1247,67 @@ export function App({
         };
         await gatewayClient.editOverlayAsHuman(overlayId, patch);
         const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(instrumentId, timeframe),
+          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
           gatewayClient.listAuditRecords(20),
         ]);
-        setOverlays(overlayList);
+        const matchingIds = visiblePanesRef.current
+          .filter(
+            (p) =>
+              p.instrumentId === targetPane.instrumentId &&
+              p.timeframe === targetPane.timeframe,
+          )
+          .map((p) => p.id);
+        setPaneDataById((prev) => {
+          const next = { ...prev };
+          for (const id of matchingIds) {
+            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
+            next[id] = { ...cur, overlays: overlayList };
+          }
+          return next;
+        });
         setAudits(auditList);
       });
     },
-    [gatewayClient, instrumentId, overlays, runMutation, timeframe],
+    [gatewayClient, overlays, runMutation],
   );
 
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED") => {
       await runMutation(async () => {
         await gatewayClient.reviewDraft(draftId, decision);
-        const [draftList, overlayList, auditList] = await Promise.all([
+        const uniqueMarkets = new Map<string, { instrumentId: string; timeframe: Timeframe }>();
+        for (const p of visiblePanesRef.current) {
+          uniqueMarkets.set(`${p.instrumentId}|${p.timeframe}`, {
+            instrumentId: p.instrumentId,
+            timeframe: p.timeframe,
+          });
+        }
+        const marketEntries = Array.from(uniqueMarkets.entries());
+        const [draftList, auditList, ...overlayResults] = await Promise.all([
           gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
-          gatewayClient.listOverlays(instrumentId, timeframe),
           gatewayClient.listAuditRecords(20),
+          ...marketEntries.map(async ([key, m]) => ({
+            key,
+            overlays: await gatewayClient.listOverlays(m.instrumentId, m.timeframe),
+          })),
         ]);
+        const overlaysByMarket = new Map(overlayResults.map((r) => [r.key, r.overlays]));
         setDrafts(draftList);
-        setOverlays(overlayList);
         setAudits(auditList);
+        setPaneDataById((prev) => {
+          const next = { ...prev };
+          for (const pane of visiblePanesRef.current) {
+            const list = overlaysByMarket.get(`${pane.instrumentId}|${pane.timeframe}`);
+            if (list) {
+              const cur = next[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+              next[pane.id] = { ...cur, overlays: list };
+            }
+          }
+          return next;
+        });
       });
     },
-    [gatewayClient, instrumentId, runMutation, timeframe],
+    [gatewayClient, runMutation],
   );
 
   const createAlertRule = useCallback(
@@ -1137,6 +1443,7 @@ export function App({
 
   const selectInstrumentFromVenue = useCallback(
     async (venue: string, nextInstrumentId: string) => {
+      const targetPaneId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
       await runMutation(async () => {
         const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
         const [instrumentList, auditList] = await Promise.all([
@@ -1145,10 +1452,10 @@ export function App({
         ]);
         setInstruments(instrumentList);
         setAudits(auditList);
-        setInstrumentId(selected.instrumentId);
+        setPaneInstrument(targetPaneId, selected.instrumentId);
       });
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, runMutation, setPaneInstrument],
   );
 
   const openDownloadsModal = useCallback((preselectedInstrument?: Instrument) => {
@@ -1269,21 +1576,28 @@ export function App({
     [gatewayClient, pinnedCollectors, runMutation],
   );
 
-  const loadMoreHistory = useCallback(
-    async (explicitBeforeTs?: number) => {
-      if (loadingRef.current || loadingMoreHistoryRef.current || !hasMoreHistory) {
+  const loadMoreHistoryForPane = useCallback(
+    async (paneId: string, explicitBeforeTs?: number) => {
+      const pane = paneSlotsRef.current.find((p) => p.id === paneId);
+      if (!pane) return;
+      const curState = paneDataById[paneId] ?? EMPTY_PANE_RUNTIME_STATE;
+      if (
+        paneLoadingRef.current[paneId] ||
+        paneLoadingMoreRef.current[paneId] ||
+        !curState.hasMoreHistory
+      ) {
         return;
       }
-      const currentBars = barsRef.current;
+      const currentBars = paneBarsRef.current[paneId] ?? [];
       const oldestTs = explicitBeforeTs ?? currentBars[0]?.tsEvent;
       if (oldestTs === undefined) {
         return;
       }
-      const reqSeq = marketRequestSeqRef.current;
-      const targetInstrumentId = instrumentId;
-      const targetTimeframe = timeframe;
-      loadingMoreHistoryRef.current = true;
-      setLoadingMoreHistory(true);
+      const reqSeq = paneReqSeqRef.current[paneId] ?? 0;
+      const targetInstrumentId = pane.instrumentId;
+      const targetTimeframe = pane.timeframe;
+      paneLoadingMoreRef.current[paneId] = true;
+      updatePaneData(paneId, (cur) => ({ ...cur, loadingMoreHistory: true }));
       try {
         const olderView = await gatewayClient.queryBars(
           targetInstrumentId,
@@ -1293,42 +1607,56 @@ export function App({
           false,
           oldestTs,
         );
-        if (reqSeq !== marketRequestSeqRef.current) {
+        if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
           return;
         }
         const olderBars = olderView.bars.filter((b) => b.tsEvent < oldestTs);
         if (olderBars.length === 0) {
-          setHasMoreHistory(false);
+          updatePaneData(paneId, (cur) => ({ ...cur, hasMoreHistory: false }));
           return;
         }
 
         let mergedCount = currentBars.length + olderBars.length;
-        setBars((prev) => {
+        updatePaneData(paneId, (cur) => {
           const byTs = new Map<number, BarRecord>();
           for (const b of olderBars) {
             byTs.set(b.tsEvent, b);
           }
-          for (const b of prev) {
+          for (const b of cur.bars) {
             byTs.set(b.tsEvent, b);
           }
           const merged = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
           mergedCount = merged.length;
-          return merged;
+          paneBarsRef.current[paneId] = merged;
+          return { ...cur, bars: merged };
         });
 
-        scheduleChartStateRefresh(targetInstrumentId, targetTimeframe, mergedCount, reqSeq);
+        schedulePaneChartStateRefresh(
+          paneId,
+          targetInstrumentId,
+          targetTimeframe,
+          mergedCount,
+          reqSeq,
+        );
       } catch (error) {
-        if (reqSeq === marketRequestSeqRef.current) {
+        if (reqSeq === (paneReqSeqRef.current[paneId] ?? 0)) {
           setErrorBanner(error instanceof Error ? error.message : String(error));
         }
       } finally {
-        if (reqSeq === marketRequestSeqRef.current) {
-          loadingMoreHistoryRef.current = false;
-          setLoadingMoreHistory(false);
+        if (reqSeq === (paneReqSeqRef.current[paneId] ?? 0)) {
+          paneLoadingMoreRef.current[paneId] = false;
+          updatePaneData(paneId, (cur) => ({ ...cur, loadingMoreHistory: false }));
         }
       }
     },
-    [gatewayClient, hasMoreHistory, instrumentId, scheduleChartStateRefresh, timeframe],
+    [gatewayClient, paneDataById, schedulePaneChartStateRefresh, updatePaneData],
+  );
+
+  const loadMoreHistory = useCallback(
+    async (explicitBeforeTs?: number) => {
+      await loadMoreHistoryForPane(focusedPaneRef.current.id, explicitBeforeTs);
+    },
+    [loadMoreHistoryForPane],
   );
 
   const openRightInspector = useCallback(
@@ -1433,41 +1761,135 @@ export function App({
     toggleBottomConsole,
   };
 
-  const handleDockviewReady = useCallback((event: DockviewReadyEvent) => {
-    const api = event.api;
-    dockviewApiRef.current = api;
-    api.onDidAddPanel(() => {
-      setChartPanelCount(api.panels.length);
-    });
-    api.onDidRemovePanel(() => {
-      setChartPanelCount(api.panels.length);
-    });
-    if (api.panels.length > 0) {
-      setChartPanelCount(api.panels.length);
-      return;
+  const focusPane = useCallback(
+    (nextPaneId: string) => {
+      const prevFocused = focusedPaneRef.current;
+      if (prevFocused.id === nextPaneId) return;
+      const nextPane = visiblePanesRef.current.find((p) => p.id === nextPaneId);
+      if (!nextPane) return;
+      focusedPaneRef.current = nextPane;
+      setFocusedPaneId(nextPaneId);
+      if (nextPane.instrumentId !== prevFocused.instrumentId) {
+        void syncFocusedInstrumentMeta(nextPane.instrumentId);
+      }
+    },
+    [syncFocusedInstrumentMeta],
+  );
+
+  const setChartLayoutMode = useCallback(
+    (nextLayout: ChartLayoutMode) => {
+      const prevVisible = visiblePanesRef.current;
+      const nextVisible = paneSlotsRef.current.slice(0, getVisiblePaneCount(nextLayout));
+      const prevFocused = focusedPaneRef.current;
+      if (!nextVisible.some((p) => p.id === prevFocused.id)) {
+        const nextFocused = nextVisible[0]!;
+        focusedPaneRef.current = nextFocused;
+        setFocusedPaneId(nextFocused.id);
+        if (nextFocused.instrumentId !== prevFocused.instrumentId) {
+          void syncFocusedInstrumentMeta(nextFocused.instrumentId);
+        }
+      }
+      visiblePanesRef.current = nextVisible;
+      setChartLayout(nextLayout);
+      if (nextVisible.length < prevVisible.length) {
+        syncFocusedStreams();
+      }
+    },
+    [syncFocusedInstrumentMeta, syncFocusedStreams],
+  );
+
+  const closePane = useCallback(
+    (paneId: string) => {
+      const curSlots = paneSlotsRef.current;
+      const curVisible = visiblePanesRef.current;
+      if (curVisible.length <= 1) return;
+      const closingIdx = curSlots.findIndex((p) => p.id === paneId);
+      if (closingIdx < 0 || closingIdx >= curVisible.length) return;
+
+      let nextLayout: ChartLayoutMode = "single";
+      let nextSlots: readonly ChartPaneSlot[];
+      if (curVisible.length === 4) {
+        const closed = curSlots[closingIdx]!;
+        const remaining = curSlots.filter((p) => p.id !== paneId);
+        nextSlots = [...remaining, closed];
+        nextLayout = "split-v";
+      } else {
+        const survivingIdx = closingIdx === 0 ? 1 : 0;
+        const surviving = curSlots[survivingIdx]!;
+        const closed = curSlots[closingIdx]!;
+        nextSlots = [surviving, closed, ...curSlots.slice(2)];
+        nextLayout = "single";
+      }
+
+      const nextVisible = nextSlots.slice(0, getVisiblePaneCount(nextLayout));
+      const prevFocused = focusedPaneRef.current;
+      const existingFocused = nextVisible.find((p) => p.id === prevFocused.id);
+      if (!existingFocused) {
+        const nextFocused = nextVisible[0]!;
+        focusedPaneRef.current = nextFocused;
+        setFocusedPaneId(nextFocused.id);
+        if (nextFocused.instrumentId !== prevFocused.instrumentId) {
+          void syncFocusedInstrumentMeta(nextFocused.instrumentId);
+        }
+      }
+
+      paneSlotsRef.current = nextSlots;
+      visiblePanesRef.current = nextVisible;
+      setPaneSlots(nextSlots);
+      setChartLayout(nextLayout);
+      syncFocusedStreams();
+    },
+    [syncFocusedInstrumentMeta, syncFocusedStreams],
+  );
+
+  const toggleLinkSymbol = useCallback(() => {
+    const next = !linkSymbolRef.current;
+    linkSymbolRef.current = next;
+    setLinkSymbol(next);
+    if (next) {
+      const targetInstrumentId = focusedPaneRef.current.instrumentId;
+      setPaneSlots((prev) => {
+        const updated = prev.map((slot) => ({
+          ...slot,
+          instrumentId: targetInstrumentId,
+        }));
+        paneSlotsRef.current = updated;
+        return updated;
+      });
     }
-
-    const t = messagesRef.current;
-    api.addPanel({
-      id: "chart",
-      component: "chart",
-      title: t.panelChart,
-    });
-    setChartPanelCount(api.panels.length);
   }, []);
 
-  const addExtraChartPane = useCallback(() => {
-    const api = dockviewApiRef.current;
-    if (!api) return;
-    extraChartSeqRef.current += 1;
-    const seq = extraChartSeqRef.current;
-    api.addPanel({
-      id: `chart-${seq}`,
-      component: "chart",
-      title: messagesRef.current.panelChartExtra(seq),
-      position: { referencePanel: "chart", direction: "within" },
-    });
-  }, []);
+  const paneBindings: readonly ChartPaneBinding[] = visiblePanes.map((pane) => {
+    const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+    const isFocused = pane.id === focusedPane.id;
+    return {
+      paneId: pane.id,
+      instrumentId: pane.instrumentId,
+      timeframe: pane.timeframe,
+      isFocused,
+      isMultiPane,
+      loading: data.loading,
+      loadingMoreHistory: data.loadingMoreHistory,
+      hasMoreHistory: data.hasMoreHistory,
+      loadedMarket: data.loadedMarket,
+      bars: data.bars,
+      seriesByPlugin: data.seriesByPlugin,
+      seriesMetaByPlugin: data.seriesMetaByPlugin,
+      filteredOverlays: filterOverlays(data.overlays, activeSources, activeKindGroups),
+      latestDerivatives: data.latestDerivatives,
+      onFocus: () => focusPane(pane.id),
+      onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
+      onOpenSymbolPicker: () => {
+        focusPane(pane.id);
+        pickerTargetPaneIdRef.current = pane.id;
+        setPickerOpen(true);
+      },
+      onLoadMoreHistory: (beforeTs) => loadMoreHistoryForPane(pane.id, beforeTs),
+      onRefreshPane: () =>
+        refreshPaneMarket(pane.id, pane.instrumentId, pane.timeframe, false, isFocused),
+      onClosePane: isMultiPane ? () => closePane(pane.id) : undefined,
+    };
+  });
 
   const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
   const activeAlertCount = alerts.filter((a) => a.enabled).length;
@@ -1499,7 +1921,10 @@ export function App({
               data-testid="instrument-picker-trigger"
               title={instrumentId}
               aria-label={messages.venuePickerAria}
-              onClick={() => setPickerOpen(true)}
+              onClick={() => {
+                pickerTargetPaneIdRef.current = null;
+                setPickerOpen(true);
+              }}
             >
               <Search size={12} className="picker-trigger-search" aria-hidden="true" />
               <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
@@ -1515,15 +1940,73 @@ export function App({
             </button>
 
             {!isMobile && (
-              <button
-                type="button"
-                className="btn-icon header-add-chart-btn"
-                aria-label={messages.addChart}
-                title={messages.addChart}
-                onClick={addExtraChartPane}
-              >
-                <Plus size={14} aria-hidden="true" />
-              </button>
+              <>
+                <div
+                  className="header-layout-switcher"
+                  data-testid="chart-layout-switcher"
+                  role="group"
+                  aria-label={messages.chartLayoutAria}
+                >
+                  <button
+                    type="button"
+                    className={`layout-mode-btn ${chartLayout === "single" ? "is-active" : ""}`}
+                    data-testid="layout-btn-single"
+                    aria-label={messages.layoutSingle}
+                    title={messages.layoutSingle}
+                    aria-pressed={chartLayout === "single"}
+                    onClick={() => setChartLayoutMode("single")}
+                  >
+                    <Square size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`layout-mode-btn ${chartLayout === "split-v" ? "is-active" : ""}`}
+                    data-testid="layout-btn-split-v"
+                    aria-label={messages.layoutSplitV}
+                    title={messages.layoutSplitV}
+                    aria-pressed={chartLayout === "split-v"}
+                    onClick={() => setChartLayoutMode("split-v")}
+                  >
+                    <Columns2 size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`layout-mode-btn ${chartLayout === "split-h" ? "is-active" : ""}`}
+                    data-testid="layout-btn-split-h"
+                    aria-label={messages.layoutSplitH}
+                    title={messages.layoutSplitH}
+                    aria-pressed={chartLayout === "split-h"}
+                    onClick={() => setChartLayoutMode("split-h")}
+                  >
+                    <Rows2 size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`layout-mode-btn ${chartLayout === "grid-4" ? "is-active" : ""}`}
+                    data-testid="layout-btn-grid-4"
+                    aria-label={messages.layoutGrid4}
+                    title={messages.layoutGrid4}
+                    aria-pressed={chartLayout === "grid-4"}
+                    onClick={() => setChartLayoutMode("grid-4")}
+                  >
+                    <LayoutGrid size={13} aria-hidden="true" />
+                  </button>
+                </div>
+
+                {chartLayout !== "single" && (
+                  <button
+                    type="button"
+                    className={`header-link-symbol-btn ${linkSymbol ? "is-active" : ""}`}
+                    data-testid="chart-link-symbol-btn"
+                    aria-pressed={linkSymbol}
+                    title={messages.linkSymbolTitle}
+                    onClick={toggleLinkSymbol}
+                  >
+                    <Link2 size={12} aria-hidden="true" />
+                    <span>{messages.linkSymbolLabel}</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
 
@@ -1690,20 +2173,25 @@ export function App({
             <div className="workbench-desktop-layout">
               <div className="workbench-center-col">
                 <div className="workbench-upper-row">
-                  <div
-                    className={
-                      chartPanelCount <= 1
-                        ? "workbench-chart-stage dockview-single-chart"
-                        : "workbench-chart-stage"
-                    }
-                  >
-                    <DockviewReact
-                      key={dockviewEpoch}
-                      className="workbench-dockview"
-                      theme={theme === "dark" ? themeDark : themeLight}
-                      components={PANEL_COMPONENTS}
-                      onReady={handleDockviewReady}
-                    />
+                  <div className="workbench-chart-stage">
+                    <div
+                      className={`workbench-chart-grid layout-${chartLayout}`}
+                      data-testid="workbench-chart-grid"
+                      data-chart-layout={chartLayout}
+                    >
+                      {paneBindings.map((binding) => (
+                        <div
+                          key={binding.paneId}
+                          className={`chart-grid-cell${binding.isMultiPane ? " is-multi-pane" : ""}${binding.isMultiPane && binding.isFocused ? " is-focused" : ""}`}
+                          data-testid={`chart-grid-cell-${binding.paneId}`}
+                          data-pane-focused={binding.isFocused ? "true" : "false"}
+                          onMouseDown={binding.isMultiPane ? binding.onFocus : undefined}
+                          onClick={binding.isMultiPane ? binding.onFocus : undefined}
+                        >
+                          <ChartPane pane={binding} />
+                        </div>
+                      ))}
+                    </div>
                   </div>
 
                   {rightInspectorTab !== null && (
@@ -1913,7 +2401,10 @@ export function App({
 
         <InstrumentPickerModal
           open={pickerOpen}
-          onClose={() => setPickerOpen(false)}
+          onClose={() => {
+            pickerTargetPaneIdRef.current = null;
+            setPickerOpen(false);
+          }}
           onOpenDownloadForInstrument={(inst) => openDownloadsModal(inst)}
         />
         <DataDownloadsModal

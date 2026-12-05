@@ -44,6 +44,39 @@ export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
 
+export type ChartLayoutMode = "single" | "split-v" | "split-h" | "grid-4";
+
+export interface ChartPaneSlot {
+  readonly id: string;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+}
+
+export interface ChartPaneBinding {
+  readonly paneId: string;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly isFocused: boolean;
+  readonly isMultiPane: boolean;
+  readonly loading: boolean;
+  readonly loadingMoreHistory: boolean;
+  readonly hasMoreHistory: boolean;
+  readonly loadedMarket: { readonly instrumentId: string; readonly timeframe: Timeframe } | null;
+  readonly bars: readonly BarRecord[];
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
+  readonly filteredOverlays: readonly ChartOverlay[];
+  readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly onFocus: () => void;
+  readonly onSetTimeframe: (tf: Timeframe) => void;
+  readonly onOpenSymbolPicker: () => void;
+  readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
+  readonly onRefreshPane: () => Promise<void>;
+  readonly onClosePane?: () => void;
+}
+
 export type OverlayKindFilterGroup =
   | "KEY_LEVEL"
   | "MARKET_STRUCTURE"

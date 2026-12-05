@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Pin } from "lucide-react";
+import { Pin, X } from "lucide-react";
 import { MAX_PINNED_COLLECTORS, type BarRecord, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
-import { useWorkbench } from "../context/WorkbenchContext.js";
+import { type ChartPaneBinding, useWorkbench } from "../context/WorkbenchContext.js";
 import {
   formatBasisBps,
   formatCompactValue,
@@ -64,19 +64,15 @@ function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe):
   return gaps;
 }
 
-export function ChartPane() {
+export interface ChartPaneProps {
+  readonly pane?: ChartPaneBinding;
+}
+
+export function ChartPane({ pane }: ChartPaneProps = {}) {
+  const ctx = useWorkbench();
   const {
-    instrumentId,
-    activeInstrument,
-    timeframe,
-    setTimeframe,
-    bars,
-    seriesByPlugin,
-    seriesMetaByPlugin,
-    latestDerivatives,
-    latestOrderBook,
-    recentLiquidations,
-    microstructureCoverage,
+    venues,
+    instruments,
     pinnedCollectors,
     togglePinnedCollector,
     feedStatuses,
@@ -87,23 +83,55 @@ export function ChartPane() {
     refreshAll,
     openDownloadsModal,
     venueCapabilities,
-    filteredOverlays,
     theme,
     locale,
     messages: t,
-    loading,
-    loadingMoreHistory = false,
-    hasMoreHistory = true,
-    loadedMarket,
-    loadMoreHistory,
-  } = useWorkbench();
+  } = ctx;
+
+  const instrumentId = pane?.instrumentId ?? ctx.instrumentId;
+  const timeframe = pane?.timeframe ?? ctx.timeframe;
+  const setTimeframe = pane?.onSetTimeframe ?? ctx.setTimeframe;
+  const bars = pane?.bars ?? ctx.bars;
+  const seriesByPlugin = pane?.seriesByPlugin ?? ctx.seriesByPlugin;
+  const seriesMetaByPlugin = pane?.seriesMetaByPlugin ?? ctx.seriesMetaByPlugin;
+  const latestDerivatives = pane?.latestDerivatives ?? ctx.latestDerivatives;
+  const filteredOverlays = pane?.filteredOverlays ?? ctx.filteredOverlays;
+  const loading = pane?.loading ?? ctx.loading;
+  const loadingMoreHistory = pane?.loadingMoreHistory ?? ctx.loadingMoreHistory ?? false;
+  const hasMoreHistory = pane?.hasMoreHistory ?? ctx.hasMoreHistory ?? true;
+  const loadedMarket = pane?.loadedMarket ?? ctx.loadedMarket;
+  const loadMoreHistory = pane?.onLoadMoreHistory ?? ctx.loadMoreHistory;
+  const onRefreshPane = pane?.onRefreshPane ?? refreshAll;
+  const isFocused = pane?.isFocused ?? true;
+  const isMultiPane = pane?.isMultiPane ?? false;
+  const isFocusedInstrument = instrumentId === ctx.instrumentId;
+  const latestOrderBook = isFocusedInstrument ? ctx.latestOrderBook : null;
+  const recentLiquidations = isFocusedInstrument ? ctx.recentLiquidations : [];
+  const microstructureCoverage = isFocusedInstrument ? ctx.microstructureCoverage : null;
+  const paneInstrument = instruments.find((i) => i.instrumentId === instrumentId) ?? null;
 
   const surfaceInstrumentId = loadedMarket?.instrumentId ?? instrumentId;
   const surfaceTimeframe = loadedMarket?.timeframe ?? timeframe;
 
   const contractType =
-    activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
-  const priceScale = activeInstrument?.priceScale;
+    paneInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+  const priceScale = paneInstrument?.priceScale;
+  const paneVenue =
+    paneInstrument?.venue ??
+    (instrumentId.includes(":") ? instrumentId.split(":")[0]!.toLowerCase() : "binance");
+  const paneVenueShortLabel =
+    venues.find((v) => v.venue === paneVenue)?.shortName ??
+    (paneVenue === "okx" ? "OKX" : "Binance");
+  const panePairLabel = paneInstrument
+    ? `${paneInstrument.baseAsset}/${paneInstrument.quoteAsset}`
+    : instrumentId
+        .replace(/^[A-Z0-9_]+:/i, "")
+        .replace(/-(?:PERP|SPOT)$/i, "")
+        .replace("-", "/");
+  const headerPrice = formatDisplayPrice(
+    latestDerivatives.mark_price?.value ?? bars[bars.length - 1]?.close,
+    priceScale,
+  );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
@@ -278,7 +306,7 @@ export function ChartPane() {
       (!matchingDataset && bars[bars.length - 1]!.tsEvent - bars[0]!.tsEvent > SevenDaysMs));
 
   const instrumentVenue =
-    activeInstrument?.venue ??
+    paneInstrument?.venue ??
     (instrumentId.includes(":") ? instrumentId.split(":")[0]!.toLowerCase() : undefined);
   const venueCap = venueCapabilities.find((v) => v.venue === instrumentVenue) ?? null;
   const downloadableDerivs = venueCap?.derivatives.filter((d) => d.downloadable) ?? [];
@@ -329,7 +357,73 @@ export function ChartPane() {
     latestBar !== undefined && Number(latestBar.close) >= Number(latestBar.open);
 
   return (
-    <div className="panel-body chart-panel" data-testid="panel-chart">
+    <div
+      className={`panel-body chart-panel${isMultiPane ? " is-multi-pane" : ""}${isMultiPane && isFocused ? " is-focused" : ""}`}
+      data-testid={isMultiPane && pane ? `panel-chart-${pane.paneId}` : "panel-chart"}
+    >
+      {isMultiPane && pane && (
+        <div
+          className="chart-pane-header"
+          data-testid={`chart-pane-header-${pane.paneId}`}
+        >
+          <div className="pane-header-left">
+            <span
+              className={`pane-focus-dot ${isFocused ? "is-focused" : ""}`}
+              aria-hidden="true"
+            />
+            {isFocused && (
+              <span className="pane-focus-badge">{t.paneFocusedBadge}</span>
+            )}
+            <button
+              type="button"
+              className="pane-symbol-trigger"
+              data-testid={`pane-symbol-btn-${pane.paneId}`}
+              aria-label={t.paneSwitchSymbolAria}
+              title={instrumentId}
+              onClick={(e) => {
+                e.stopPropagation();
+                pane.onOpenSymbolPicker();
+              }}
+            >
+              <span className="pane-symbol-venue">{paneVenueShortLabel}</span>
+              <span className="pane-symbol-pair">{panePairLabel}</span>
+              <span className={`trigger-contract-tag contract-${contractType}`}>
+                {t.contractTypes[contractType]}
+              </span>
+              <span className="picker-trigger-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+          <div className="pane-header-right">
+            {headerPrice !== "—" && (
+              <span className={`pane-header-price ${isBarUp ? "is-up" : "is-down"}`}>
+                {headerPrice}
+              </span>
+            )}
+            <span
+              className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+              data-testid={`feed-status-badge-${pane.paneId}`}
+            >
+              {t.feedStatus[effectiveFeedMode]}
+            </span>
+            {pane.onClosePane && (
+              <button
+                type="button"
+                className="pane-close-btn"
+                data-testid={`pane-close-btn-${pane.paneId}`}
+                aria-label={t.paneCloseAria}
+                title={t.paneCloseAria}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  pane.onClosePane?.();
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="chart-toolbar">
         <div className="chart-toolbar-left">
           <div
@@ -404,7 +498,7 @@ export function ChartPane() {
                 if (matchingDataset) {
                   void syncLocalDatasets?.(instrumentId).catch(() => {});
                 } else {
-                  void refreshAll().catch(() => {});
+                  void onRefreshPane().catch(() => {});
                 }
               }}
             >
@@ -420,17 +514,19 @@ export function ChartPane() {
             className={`storage-tier-badge ${matchingDataset ? "is-archived" : "is-viewing-cache"}`}
             data-testid="storage-tier-badge"
             title={matchingDataset ? t.storageTierArchivedTooltip : t.storageTierViewingCacheTooltip}
-            onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+            onClick={() => openDownloadsModal(paneInstrument ?? undefined)}
           >
             {matchingDataset ? t.storageTierArchivedBadge : t.storageTierViewingCacheBadge}
           </button>
-          <span
-            className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
-            data-testid="feed-status-badge"
-          >
-            {t.feedStatus[effectiveFeedMode]}
-          </span>
-          {contractType !== "perpetual" && (
+          {!isMultiPane && (
+            <span
+              className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+              data-testid="feed-status-badge"
+            >
+              {t.feedStatus[effectiveFeedMode]}
+            </span>
+          )}
+          {(!isMultiPane || isFocused) && contractType !== "perpetual" && (
             <button
               type="button"
               className="micro-coverage-badge has-history"
@@ -445,7 +541,7 @@ export function ChartPane() {
               {t.coverageSpotBadge(bars.length)}
             </button>
           )}
-          {contractType === "perpetual" && (
+          {(!isMultiPane || isFocused) && contractType === "perpetual" && (
             <span className="deriv-actions">
               <button
                 type="button"
@@ -640,7 +736,7 @@ export function ChartPane() {
               type="button"
               className="coverage-download-btn"
               data-testid="coverage-download-history-btn"
-              onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+              onClick={() => openDownloadsModal(paneInstrument ?? undefined)}
             >
               {t.coverageDownloadHistoryBtn}
             </button>

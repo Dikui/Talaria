@@ -357,11 +357,74 @@ body,
   cursor: pointer;
 }
 
-.header-add-chart-btn,
 .header-theme-btn,
 .header-settings-btn,
 .header-badge-btn {
   flex-shrink: 0;
+}
+
+.header-layout-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--talaria-card);
+  border: 1px solid var(--talaria-border);
+  flex-shrink: 0;
+}
+
+.layout-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+}
+
+.layout-mode-btn:hover {
+  background: var(--talaria-hover);
+  color: var(--talaria-fg);
+}
+
+.layout-mode-btn.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--talaria-accent);
+}
+
+.header-link-symbol-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  color: var(--talaria-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.header-link-symbol-btn:hover {
+  background: var(--talaria-hover);
+  color: var(--talaria-fg);
+}
+
+.header-link-symbol-btn.is-active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.5);
+  color: var(--talaria-up);
 }
 
 .header-downloads-btn {
@@ -449,9 +512,51 @@ body,
   overflow: hidden;
 }
 
-.workbench-dockview {
+.workbench-chart-grid {
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  gap: 1px;
+  background: var(--talaria-border);
+}
+
+.workbench-chart-grid.layout-single {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.workbench-chart-grid.layout-split-v {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.workbench-chart-grid.layout-split-h {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.workbench-chart-grid.layout-grid-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.chart-grid-cell {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--talaria-bg);
+  position: relative;
+}
+
+.chart-grid-cell.is-multi-pane {
+  box-shadow: inset 0 0 0 1px transparent;
+}
+
+.chart-grid-cell.is-multi-pane.is-focused {
+  box-shadow: inset 0 0 0 1px var(--talaria-accent);
 }
 
 .panel-body {
@@ -2464,10 +2569,6 @@ body,
   flex-direction: column;
 }
 
-.dockview-single-chart .dv-tabs-and-actions-container {
-  display: none;
-}
-
 .right-inspector-drawer {
   width: 336px;
   min-width: 300px;
@@ -2966,4 +3067,133 @@ body,
     padding: 4px 8px;
     flex-wrap: wrap;
   }
+}
+
+/* Multi-Pane Split Header */
+.chart-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  background: var(--talaria-rail);
+  border-bottom: 1px solid var(--talaria-border);
+  flex-shrink: 0;
+}
+
+.pane-header-left,
+.pane-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pane-header-right {
+  flex-shrink: 0;
+}
+
+.pane-focus-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--talaria-border);
+  flex-shrink: 0;
+}
+
+.pane-focus-dot.is-focused {
+  background: var(--talaria-accent);
+}
+
+.pane-focus-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--talaria-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pane-symbol-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  color: var(--talaria-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.pane-symbol-trigger:hover {
+  border-color: var(--talaria-accent);
+}
+
+.pane-symbol-venue {
+  color: var(--talaria-accent);
+}
+
+.pane-symbol-pair {
+  font-weight: 700;
+}
+
+.pane-header-price {
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pane-header-price.is-up {
+  color: var(--talaria-up);
+}
+
+.pane-header-price.is-down {
+  color: var(--talaria-down);
+}
+
+.pane-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+}
+
+.pane-close-btn:hover {
+  background: var(--talaria-hover);
+  color: var(--talaria-danger);
+}
+
+.chart-panel.is-multi-pane .chart-toolbar {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 6px;
+}
+
+.chart-panel.is-multi-pane .chart-telemetry-bar {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  gap: 10px;
 }

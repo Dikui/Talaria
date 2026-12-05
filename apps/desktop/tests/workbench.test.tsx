@@ -2999,4 +2999,258 @@ describe("Workbench UI", () => {
     });
     expect(calls.syncLocalDatasets).not.toHaveBeenCalled();
   });
+
+  it("defaults to single layout without + button or pane headers and exposes layout switcher", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid")).toBeTruthy();
+    });
+
+    const grid = screen.getByTestId("workbench-chart-grid");
+    expect(grid.getAttribute("data-chart-layout")).toBe("single");
+    expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+    expect(screen.queryByTestId("chart-grid-cell-pane-1")).toBeNull();
+    expect(screen.queryByTestId("chart-pane-header-pane-0")).toBeNull();
+    expect(document.querySelector(".header-add-chart-btn")).toBeNull();
+    expect(screen.queryByTestId("chart-link-symbol-btn")).toBeNull();
+    expect(screen.getByTestId("chart-layout-switcher")).toBeTruthy();
+  });
+
+  it("switches between split-v, split-h, and grid-4 layouts and focuses all visible streams", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(calls.setFocusedStreams).toHaveBeenCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+      ]);
+    });
+
+    calls.setFocusedStreams.mockClear();
+    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
+        "split-v",
+      );
+      expect(screen.getByTestId("chart-pane-header-pane-0")).toBeTruthy();
+      expect(screen.getByTestId("chart-pane-header-pane-1")).toBeTruthy();
+      expect(queryBarsSpy).toHaveBeenCalledWith(
+        "BINANCE:BTC-USDT-PERP",
+        "15m",
+        expect.any(Number),
+        200,
+      );
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+      ]);
+    });
+
+    fireEvent.click(screen.getByTestId("layout-btn-split-h"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
+        "split-h",
+      );
+      expect(screen.queryByTestId("chart-grid-cell-pane-2")).toBeNull();
+    });
+
+    calls.setFocusedStreams.mockClear();
+    fireEvent.click(screen.getByTestId("layout-btn-grid-4"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
+        "grid-4",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
+      expect(screen.getByTestId("chart-grid-cell-pane-3")).toBeTruthy();
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+      ]);
+    });
+  });
+
+  it("supports click-to-focus perimeter sync and independent per-pane timeframe & symbol switching", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const queryBarsSpy = vi.spyOn(client, "queryBars");
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("layout-btn-split-v")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+      ]);
+    });
+
+    const queryCountBeforeFocus = queryBarsSpy.mock.calls.length;
+    fireEvent.click(screen.getByTestId("chart-grid-cell-pane-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-0").getAttribute("data-pane-focused")).toBe(
+        "false",
+      );
+    });
+    expect(queryBarsSpy.mock.calls.length).toBe(queryCountBeforeFocus);
+
+    // Change timeframe on pane-1 only; pane-0 stays at 1m
+    const pane1El = screen.getByTestId("chart-grid-cell-pane-1");
+    const pane0El = screen.getByTestId("chart-grid-cell-pane-0");
+    fireEvent.click(within(pane1El).getByRole("button", { name: "30m" }));
+
+    await waitFor(() => {
+      expect(
+        within(pane1El).getByRole("button", { name: "30m" }).getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(
+        within(pane0El).getByRole("button", { name: "1m" }).getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "30m" },
+      ]);
+    });
+
+    // Switch symbol on pane-1 only via pane header symbol trigger
+    fireEvent.click(screen.getByTestId("pane-symbol-btn-pane-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
+      expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
+      expect(screen.getByTestId("workbench-statusbar").textContent).toContain(
+        "BINANCE:SOL-USDT-PERP",
+      );
+    });
+  });
+
+  it("syncs symbols across all panes while preserving per-pane timeframes when link-symbol is enabled", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("layout-btn-split-v")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-symbol-btn")).toBeTruthy();
+    });
+
+    // Change pane-1 to SOL/USDT first while unlinked
+    fireEvent.click(screen.getByTestId("pane-symbol-btn-pane-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
+      expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
+    });
+
+    // Enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1m/15m
+    fireEvent.click(screen.getByTestId("chart-link-symbol-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-symbol-btn").getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("SOL/USDT");
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "15m" },
+      ]);
+    });
+
+    // Switching symbol in pane-0 while linked updates both panes together
+    fireEvent.click(screen.getByTestId("pane-symbol-btn-pane-0"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("OKX");
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("OKX");
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "1m" },
+        { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "15m" },
+      ]);
+    });
+  });
+
+  it("closes individual split panes cleanly and shrinks focused streams", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("layout-btn-grid-4")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("layout-btn-grid-4"));
+    await waitFor(() => {
+      expect(screen.getByTestId("pane-close-btn-pane-3")).toBeTruthy();
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+      ]);
+    });
+
+    // Closing a pane in grid-4 collapses to split-v
+    fireEvent.click(screen.getByTestId("pane-close-btn-pane-0"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
+        "split-v",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+      expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
+      expect(screen.queryByTestId("chart-grid-cell-pane-0")).toBeNull();
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+      ]);
+    });
+
+    // Closing pane-1 in split-v collapses to single keeping pane-2
+    fireEvent.click(screen.getByTestId("pane-close-btn-pane-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
+        "single",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
+      expect(screen.queryByTestId("chart-pane-header-pane-2")).toBeNull();
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+      ]);
+    });
+  });
 });
