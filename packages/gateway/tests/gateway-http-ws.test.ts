@@ -892,4 +892,30 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       ),
     ).toBe(true);
   });
+
+  it("supports GET /api/bars backward pagination via beforeTs query parameter", async () => {
+    const { dataFoundation, descriptor, baseTs } = await setupServer();
+    for (const i of [2, 3, 4]) {
+      await dataFoundation.ingestBar({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: baseTs + i * 60_000,
+        tsAvailable: baseTs + (i + 1) * 60_000,
+        open: assertDecimalStr(String(50_000 + i * 10)),
+        high: assertDecimalStr(String(50_020 + i * 10)),
+        low: assertDecimalStr(String(49_990 + i * 10)),
+        close: assertDecimalStr(String(50_010 + i * 10)),
+        volume: assertDecimalStr("5"),
+        isClosed: true,
+      });
+    }
+
+    const res = await fetch(
+      `${descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${baseTs + 600_000}&limitBars=2&beforeTs=${baseTs + 180_000}`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { bars: BarRecord[] };
+    expect(body.bars.map((b) => b.tsEvent)).toEqual([baseTs + 60_000, baseTs + 120_000]);
+  });
 });

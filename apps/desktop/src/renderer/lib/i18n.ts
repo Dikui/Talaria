@@ -169,6 +169,29 @@ export interface WorkbenchMessages {
   readonly coverageEmptyTooltip: string;
   coverageCollectedTooltip(earliestLabel: string, liqNote: string, obNote: string): string;
   readonly coverageGapWarning: string;
+  readonly coverageBarsTitle: string;
+  coverageBarsRangeText(earliestLabel: string, latestLabel: string, count: number): string;
+  readonly coverageBarsEmpty: string;
+  readonly coverageDerivativesTitle: string;
+  coverageDerivativesArchivedText(
+    earliestLabel: string,
+    latestLabel: string,
+    coveredCount: number,
+    totalCount: number,
+  ): string;
+  coverageDerivativesArchivedLegacyText(earliestLabel: string, latestLabel: string): string;
+  coverageDerivativesViewingCacheText(windowSummary: string): string;
+  coverageDerivativesVenueWindow(venueLabel: string, detail: string): string;
+  readonly coverageDerivativesGenericWindow: string;
+  readonly coverageDerivativesGapNote: string;
+  readonly coverageMicroTitle: string;
+  readonly coverageDownloadHistoryBtn: string;
+  coverageSpotBadge(count: number): string;
+  readonly coverageSpotBadgeTooltip: string;
+  readonly storageTierArchivedBadge: string;
+  readonly storageTierArchivedTooltip: string;
+  readonly storageTierViewingCacheBadge: string;
+  readonly storageTierViewingCacheTooltip: string;
   readonly timeframeAria: string;
   readonly timeframeSelectAria: string;
   readonly chartTimeframesAria: string;
@@ -204,6 +227,12 @@ export interface WorkbenchMessages {
 
   readonly loadingBars: string;
   readonly noBars: string;
+  readonly loadMoreHistoryBtn: string;
+  readonly loadingMoreHistoryBtn: string;
+  readonly historyEarliestBtn: string;
+  readonly loadMoreHistoryTitle: string;
+  readonly historyEarliestTitle: string;
+  readonly switchingTimeframeBadge: string;
   readonly ohlc: {
     readonly open: string;
     readonly high: string;
@@ -535,6 +564,30 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
     `本地最早采集起点：${earliestLabel}\n强平流：${liqNote}\n盘口摘要：${obNote}`,
   coverageGapWarning: "注意：当前图表包含早于本地采集起点的历史 K 线，早段无记录不代表市场无活动。",
+  coverageBarsTitle: "已加载 K 线",
+  coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
+    `${earliestLabel} ~ ${latestLabel}（${count.toLocaleString()} 根）`,
+  coverageBarsEmpty: "暂无已加载 K 线",
+  coverageDerivativesTitle: "衍生品覆盖",
+  coverageDerivativesArchivedText: (earliestLabel, latestLabel, coveredCount, totalCount) =>
+    `已归档 ${earliestLabel} ~ ${latestLabel}（${coveredCount}/${totalCount} 项）`,
+  coverageDerivativesArchivedLegacyText: (earliestLabel, latestLabel) =>
+    `已归档 ${earliestLabel} ~ ${latestLabel}`,
+  coverageDerivativesViewingCacheText: (windowSummary) => `临时看盘缓存（${windowSummary}）`,
+  coverageDerivativesVenueWindow: (venueLabel, detail) => `${venueLabel} REST ${detail}`,
+  coverageDerivativesGenericWindow: "近 7 天或交易所最近窗口",
+  coverageDerivativesGapNote:
+    "注意：更早左滑 K 线仅包含 OHLCV 价格数据；如需更早衍生品指标，请先执行历史下载归档。",
+  coverageMicroTitle: "盘口微结构",
+  coverageDownloadHistoryBtn: "下载 / 管理历史归档",
+  coverageSpotBadge: (count) => `K 线区间 (${count})`,
+  coverageSpotBadgeTooltip: "查看当前已加载 K 线时间覆盖边界与本地归档状态",
+  storageTierArchivedBadge: "已归档",
+  storageTierArchivedTooltip:
+    "已归档数据集：Cold Parquet + HotStore 本地持久化，支持断层检测与增量续更（点击管理/下载）",
+  storageTierViewingCacheBadge: "临时缓存",
+  storageTierViewingCacheTooltip:
+    "临时看盘缓存：滚动保留近 7 天 / 1,000 根与当前会话左滑数据，尚未持久化归档（点击下载归档）",
   timeframeAria: "快捷周期切换",
   timeframeSelectAria: "全部 K 线级别",
   chartTimeframesAria: "图表 K 线级别切换",
@@ -575,6 +628,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
 
   loadingBars: "正在加载行情 K 线...",
   noBars: "暂无 K 线数据",
+  loadMoreHistoryBtn: "« 更早K线",
+  loadingMoreHistoryBtn: "加载历史中...",
+  historyEarliestBtn: "已到最早",
+  loadMoreHistoryTitle: "向左加载更多历史 K 线（也可直接左拖图表）",
+  historyEarliestTitle: "已加载至当前接口可获取的最早历史 K 线",
+  switchingTimeframeBadge: "切换周期中...",
   ohlc: {
     open: "开",
     high: "高",
@@ -948,6 +1007,30 @@ const EN_MESSAGES: WorkbenchMessages = {
     `Local collection start: ${earliestLabel}\nLiquidations: ${liqNote}\nOrder Book: ${obNote}`,
   coverageGapWarning:
     "Note: Loaded bars predate local collection start; missing earlier records do not imply zero market activity.",
+  coverageBarsTitle: "Loaded K-Lines",
+  coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
+    `${earliestLabel} ~ ${latestLabel} (${count.toLocaleString()} bars)`,
+  coverageBarsEmpty: "No bars loaded",
+  coverageDerivativesTitle: "Derivatives Coverage",
+  coverageDerivativesArchivedText: (earliestLabel, latestLabel, coveredCount, totalCount) =>
+    `Archived ${earliestLabel} ~ ${latestLabel} (${coveredCount}/${totalCount} kinds)`,
+  coverageDerivativesArchivedLegacyText: (earliestLabel, latestLabel) =>
+    `Archived ${earliestLabel} ~ ${latestLabel}`,
+  coverageDerivativesViewingCacheText: (windowSummary) => `Viewing Cache (${windowSummary})`,
+  coverageDerivativesVenueWindow: (venueLabel, detail) => `${venueLabel} REST ${detail}`,
+  coverageDerivativesGenericWindow: "rolling 7d / recent REST window",
+  coverageDerivativesGapNote:
+    "Note: Earlier scrolled candles only carry OHLCV price data until you download historical derivatives.",
+  coverageMicroTitle: "Microstructure",
+  coverageDownloadHistoryBtn: "Download / Manage History",
+  coverageSpotBadge: (count) => `Kline Range (${count})`,
+  coverageSpotBadgeTooltip: "Inspect loaded K-line coverage bounds and archive status",
+  storageTierArchivedBadge: "Archived",
+  storageTierArchivedTooltip:
+    "Archived Dataset: persisted in Cold Parquet + HotStore with gap detection and incremental sync (click to manage)",
+  storageTierViewingCacheBadge: "Viewing Cache",
+  storageTierViewingCacheTooltip:
+    "Viewing Cache: rolling 7d / 1,000-bar cache plus session scrollback (click to archive/download)",
   timeframeAria: "Quick timeframe switcher",
   timeframeSelectAria: "All timeframes",
   chartTimeframesAria: "Chart timeframe selector",
@@ -989,6 +1072,12 @@ const EN_MESSAGES: WorkbenchMessages = {
 
   loadingBars: "Loading market bars...",
   noBars: "No bars loaded",
+  loadMoreHistoryBtn: "« Earlier",
+  loadingMoreHistoryBtn: "Loading...",
+  historyEarliestBtn: "Earliest",
+  loadMoreHistoryTitle: "Load older historical bars (or pan chart left)",
+  historyEarliestTitle: "Reached earliest available bars",
+  switchingTimeframeBadge: "Switching...",
   ohlc: {
     open: "O",
     high: "H",

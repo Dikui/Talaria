@@ -311,6 +311,17 @@ export class DeterministicCore implements DeterministicCorePort {
         }),
       );
     }
+    if (this.dataFoundation.onBarsBackfilled) {
+      this.foundationUnsubscribers.push(
+        this.dataFoundation.onBarsBackfilled((payload) => {
+          this.eventStreamImpl.emit({
+            type: "market.bars_backfilled",
+            tsUtc: this.now(),
+            ...payload,
+          });
+        }),
+      );
+    }
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {

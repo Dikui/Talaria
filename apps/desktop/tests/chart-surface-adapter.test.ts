@@ -62,6 +62,8 @@ async function flushVelaReady(): Promise<void> {
 interface SpyRendererState {
   renderer: IChartRenderer;
   visibleRange: VisibleRange | null;
+  readonly viewportListeners: Set<(range: VisibleRange) => void>;
+  emitViewportChange: (range: VisibleRange) => void;
   readonly setBarsCalls: Array<{ bars: OHLCV[]; opts?: { preserveView?: boolean; variableDuration?: boolean } }>;
   readonly updateBarCalls: OHLCV[];
   readonly setVisibleRangeCalls: VisibleRange[];
@@ -70,8 +72,16 @@ interface SpyRendererState {
 }
 
 function createSpyRenderer(): SpyRendererState {
+  const viewportListeners = new Set<(range: VisibleRange) => void>();
   const state: SpyRendererState = {
     visibleRange: null,
+    viewportListeners,
+    emitViewportChange: (range) => {
+      state.visibleRange = { ...range };
+      for (const listener of viewportListeners) {
+        listener(range);
+      }
+    },
     setBarsCalls: [],
     updateBarCalls: [],
     setVisibleRangeCalls: [],
@@ -138,7 +148,12 @@ function createSpyRenderer(): SpyRendererState {
       state.visibleRange = { ...range };
       state.setVisibleRangeCalls.push({ ...range });
     },
-    onViewportChange: () => () => {},
+    onViewportChange: (cb) => {
+      viewportListeners.add(cb);
+      return () => {
+        viewportListeners.delete(cb);
+      };
+    },
   };
 
   state.renderer = renderer;
@@ -188,13 +203,13 @@ describe("diffVelaBars", () => {
     });
   });
 
-  it("returns reload when historical bars are prepended, modified, or array shrinks", () => {
+  it("returns prepend when historical bars are prepended, and reload when modified or shrunk", () => {
     expect(
       diffVelaBars(sample, [
         { time: 500, open: 98, high: 101, low: 97, close: 100, volume: 5 },
         ...sample.map((b) => ({ ...b })),
       ]),
-    ).toEqual({ kind: "reload" });
+    ).toEqual({ kind: "prepend", prependedCount: 1, tailBars: [] });
 
     expect(
       diffVelaBars(sample, [
@@ -419,10 +434,83 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
 
     await flushMicrotasks();
 
+    const emptyResetCalls = spy.setBarsCalls.filter((c) => c.bars.length === 0);
+    expect(emptyResetCalls).toHaveLength(0);
     const nonEmptyCalls = spy.setBarsCalls.filter((c) => c.bars.length > 0);
-    expect(nonEmptyCalls[nonEmptyCalls.length - 1]!.bars).toHaveLength(6);
-    expect(spy.setVisibleRangeCalls).toContainEqual(scrolledHistoryRange);
+    const lastCall = nonEmptyCalls[nonEmptyCalls.length - 1]!;
+    expect(lastCall.bars).toHaveLength(6);
+    expect(lastCall.opts?.preserveView).toBe(true);
     expect(spy.visibleRange).toEqual(scrolledHistoryRange);
+  });
+
+  it("fires onNeedOlderBars once per oldest timestamp when viewport approaches the left edge", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(40);
+    const onNeedOlderBars = vi.fn();
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+        onNeedOlderBars,
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+
+    // Far right viewport: should not trigger history load
+    spy.emitViewportChange({
+      from: bars[30]!.tsEvent,
+      to: bars[39]!.tsEvent,
+    });
+    expect(onNeedOlderBars).not.toHaveBeenCalled();
+
+    // Scroll close to the oldest loaded bar: triggers once
+    spy.emitViewportChange({
+      from: bars[5]!.tsEvent,
+      to: bars[20]!.tsEvent,
+    });
+    expect(onNeedOlderBars).toHaveBeenCalledTimes(1);
+    expect(onNeedOlderBars).toHaveBeenLastCalledWith(bars[0]!.tsEvent);
+
+    // Repeat pan near same oldest bar: deduplicated
+    spy.emitViewportChange({
+      from: bars[2]!.tsEvent,
+      to: bars[15]!.tsEvent,
+    });
+    expect(onNeedOlderBars).toHaveBeenCalledTimes(1);
+
+    // Prepend older bars and pan to new left edge: triggers with new oldest timestamp
+    const olderBars = [-3, -2, -1].map((i) => makeBar(i));
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: [...olderBars, ...bars],
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      onNeedOlderBars,
+    });
+    await flushMicrotasks();
+
+    spy.emitViewportChange({
+      from: olderBars[0]!.tsEvent,
+      to: bars[5]!.tsEvent,
+    });
+    expect(onNeedOlderBars).toHaveBeenCalledTimes(2);
+    expect(onNeedOlderBars).toHaveBeenLastCalledWith(olderBars[0]!.tsEvent);
   });
 
   it("does not carry old visibleRange across a timeframe or instrument switch", async () => {

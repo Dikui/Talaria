@@ -76,6 +76,14 @@ class FakeDataFoundation implements DataFoundationPort {
   readonly frozenRequests: Array<{ options: PitQueryOptions; reason: SnapshotReason }> = [];
   readonly snapshots = new Map<string, EvidenceSnapshot>();
   private readonly streamTicks: MarketTickEvent[] = [];
+  private readonly barsBackfilledListeners = new Set<
+    (event: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly bars: readonly BarRecord[];
+      readonly reason: "gap_heal" | "catchup";
+    }) => void
+  >();
 
   readonly instruments = {
     get: (id: string) => (id === this.inst.instrumentId ? this.inst : null),
@@ -140,6 +148,31 @@ class FakeDataFoundation implements DataFoundationPort {
 
   async getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {
     return this.snapshots.get(snapshotId) ?? null;
+  }
+
+  onBarsBackfilled(
+    listener: (event: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly bars: readonly BarRecord[];
+      readonly reason: "gap_heal" | "catchup";
+    }) => void,
+  ): () => void {
+    this.barsBackfilledListeners.add(listener);
+    return () => {
+      this.barsBackfilledListeners.delete(listener);
+    };
+  }
+
+  emitBarsBackfilled(event: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly bars: readonly BarRecord[];
+    readonly reason: "gap_heal" | "catchup";
+  }): void {
+    for (const listener of this.barsBackfilledListeners) {
+      listener(event);
+    }
   }
 }
 
@@ -676,5 +709,53 @@ describe("DeterministicCore", () => {
     expect(quietTriggers).toEqual([]);
 
     core.close();
+  });
+
+  it("forwards DataFoundation onBarsBackfilled events onto core.eventStream", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_009_000_000,
+    });
+
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((event) => events.push(event));
+
+    const healedBar = makeBar(1, "102", "108", "101", "107");
+    df.emitBarsBackfilled({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      bars: [healedBar],
+      reason: "gap_heal",
+    });
+
+    expect(events).toEqual([
+      {
+        type: "market.bars_backfilled",
+        tsUtc: 1_700_009_000_000,
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "15m",
+        bars: [healedBar],
+        reason: "gap_heal",
+      },
+    ]);
+
+    core.close();
+
+    // Closed core must not emit further backfilled events
+    df.emitBarsBackfilled({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      bars: [healedBar],
+      reason: "catchup",
+    });
+    expect(events).toHaveLength(1);
   });
 });

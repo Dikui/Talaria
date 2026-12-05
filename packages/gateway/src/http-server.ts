@@ -640,12 +640,14 @@ export class GatewayServer {
         const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
         const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs") ?? this.now();
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
+        const beforeTs = parseOptionalInt(url.searchParams.get("beforeTs"), "beforeTs");
         const includeDerivatives = url.searchParams.get("includeDerivatives") !== "false";
         const view = await this.gateway.queryBars(ctx, {
           instrumentId,
           timeframe,
           cutoffTs,
           limitBars,
+          ...(beforeTs !== undefined ? { beforeTs } : {}),
           includeDerivatives,
         });
         sendJson(res, 200, view);

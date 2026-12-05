@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import {
   TIMEFRAMES,
+  normalizeDecimalStr,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
@@ -122,43 +123,54 @@ export class ColdStore {
         ${rankBind}
       )
     `);
-    try {
-      for (const item of rows) {
-        const b = item.bar;
-        stmt.bindVarchar(1, b.instrumentId);
-        stmt.bindVarchar(2, b.timeframe);
-        stmt.bindBigInt(3, BigInt(b.tsEvent));
-        stmt.bindBigInt(4, BigInt(b.tsAvailable));
-        stmt.bindVarchar(5, b.open);
-        stmt.bindVarchar(6, b.high);
-        stmt.bindVarchar(7, b.low);
-        stmt.bindVarchar(8, b.close);
-        stmt.bindVarchar(9, b.volume);
-        if (b.quoteVolume !== undefined) {
-          stmt.bindVarchar(10, b.quoteVolume);
-        } else {
-          stmt.bindNull(10);
-        }
-        if (b.takerBuyVolume !== undefined) {
-          stmt.bindVarchar(11, b.takerBuyVolume);
-        } else {
-          stmt.bindNull(11);
-        }
-        if (b.takerBuyQuoteVolume !== undefined) {
-          stmt.bindVarchar(12, b.takerBuyQuoteVolume);
-        } else {
-          stmt.bindNull(12);
-        }
-        stmt.bindBoolean(13, b.isClosed);
-        stmt.bindInteger(14, item.revision);
-        if (includeSourceRank) {
-          stmt.bindInteger(15, item.rowId);
-        }
-        await stmt.run();
-        stmt.clearBindings();
-      }
-    } finally {
+    if (rows.length === 0) {
       stmt.destroySync();
+      return;
+    }
+    await conn.run("BEGIN TRANSACTION");
+    try {
+      try {
+        for (const item of rows) {
+          const b = item.bar;
+          stmt.bindVarchar(1, b.instrumentId);
+          stmt.bindVarchar(2, b.timeframe);
+          stmt.bindBigInt(3, BigInt(b.tsEvent));
+          stmt.bindBigInt(4, BigInt(b.tsAvailable));
+          stmt.bindVarchar(5, b.open);
+          stmt.bindVarchar(6, b.high);
+          stmt.bindVarchar(7, b.low);
+          stmt.bindVarchar(8, b.close);
+          stmt.bindVarchar(9, b.volume);
+          if (b.quoteVolume !== undefined) {
+            stmt.bindVarchar(10, b.quoteVolume);
+          } else {
+            stmt.bindNull(10);
+          }
+          if (b.takerBuyVolume !== undefined) {
+            stmt.bindVarchar(11, b.takerBuyVolume);
+          } else {
+            stmt.bindNull(11);
+          }
+          if (b.takerBuyQuoteVolume !== undefined) {
+            stmt.bindVarchar(12, b.takerBuyQuoteVolume);
+          } else {
+            stmt.bindNull(12);
+          }
+          stmt.bindBoolean(13, b.isClosed);
+          stmt.bindInteger(14, item.revision);
+          if (includeSourceRank) {
+            stmt.bindInteger(15, item.rowId);
+          }
+          await stmt.run();
+          stmt.clearBindings();
+        }
+      } finally {
+        stmt.destroySync();
+      }
+      await conn.run("COMMIT");
+    } catch (error) {
+      await conn.run("ROLLBACK").catch(() => {});
+      throw error;
     }
   }
 
@@ -370,31 +382,42 @@ export class ColdStore {
         ${rankBind}
       )
     `);
-    try {
-      for (const item of rows) {
-        const r = item.record;
-        stmt.bindVarchar(1, r.instrumentId);
-        stmt.bindBigInt(2, BigInt(r.tsEvent));
-        stmt.bindBigInt(3, BigInt(r.tsAvailable));
-        stmt.bindVarchar(4, r.side);
-        stmt.bindVarchar(5, r.price);
-        stmt.bindVarchar(6, r.qty);
-        stmt.bindVarchar(7, r.notional);
-        stmt.bindVarchar(8, r.source);
-        if (r.eventId !== undefined) {
-          stmt.bindVarchar(9, r.eventId);
-        } else {
-          stmt.bindNull(9);
-        }
-        stmt.bindInteger(10, item.revision);
-        if (includeSourceRank) {
-          stmt.bindInteger(11, item.rowId);
-        }
-        await stmt.run();
-        stmt.clearBindings();
-      }
-    } finally {
+    if (rows.length === 0) {
       stmt.destroySync();
+      return;
+    }
+    await conn.run("BEGIN TRANSACTION");
+    try {
+      try {
+        for (const item of rows) {
+          const r = item.record;
+          stmt.bindVarchar(1, r.instrumentId);
+          stmt.bindBigInt(2, BigInt(r.tsEvent));
+          stmt.bindBigInt(3, BigInt(r.tsAvailable));
+          stmt.bindVarchar(4, r.side);
+          stmt.bindVarchar(5, r.price);
+          stmt.bindVarchar(6, r.qty);
+          stmt.bindVarchar(7, r.notional);
+          stmt.bindVarchar(8, r.source);
+          if (r.eventId !== undefined) {
+            stmt.bindVarchar(9, r.eventId);
+          } else {
+            stmt.bindNull(9);
+          }
+          stmt.bindInteger(10, item.revision);
+          if (includeSourceRank) {
+            stmt.bindInteger(11, item.rowId);
+          }
+          await stmt.run();
+          stmt.clearBindings();
+        }
+      } finally {
+        stmt.destroySync();
+      }
+      await conn.run("COMMIT");
+    } catch (error) {
+      await conn.run("ROLLBACK").catch(() => {});
+      throw error;
     }
   }
 
@@ -484,35 +507,46 @@ export class ColdStore {
         ${rankBind}
       )
     `);
-    try {
-      for (const item of rows) {
-        const r = item.record;
-        stmt.bindVarchar(1, r.instrumentId);
-        stmt.bindBigInt(2, BigInt(r.tsEvent));
-        stmt.bindBigInt(3, BigInt(r.tsAvailable));
-        stmt.bindVarchar(4, r.bestBid);
-        stmt.bindVarchar(5, r.bestAsk);
-        stmt.bindVarchar(6, r.spreadBps);
-        stmt.bindVarchar(7, r.bidDepth05Pct);
-        stmt.bindVarchar(8, r.askDepth05Pct);
-        stmt.bindVarchar(9, r.obi05Pct);
-        stmt.bindVarchar(10, r.bidDepth20Pct);
-        stmt.bindVarchar(11, r.askDepth20Pct);
-        stmt.bindVarchar(12, r.obi20Pct);
-        stmt.bindVarchar(13, r.wallBandPct);
-        stmt.bindVarchar(14, r.bidWallPrice);
-        stmt.bindVarchar(15, r.bidWallNotional);
-        stmt.bindVarchar(16, r.askWallPrice);
-        stmt.bindVarchar(17, r.askWallNotional);
-        stmt.bindInteger(18, item.revision);
-        if (includeSourceRank) {
-          stmt.bindInteger(19, item.rowId);
-        }
-        await stmt.run();
-        stmt.clearBindings();
-      }
-    } finally {
+    if (rows.length === 0) {
       stmt.destroySync();
+      return;
+    }
+    await conn.run("BEGIN TRANSACTION");
+    try {
+      try {
+        for (const item of rows) {
+          const r = item.record;
+          stmt.bindVarchar(1, r.instrumentId);
+          stmt.bindBigInt(2, BigInt(r.tsEvent));
+          stmt.bindBigInt(3, BigInt(r.tsAvailable));
+          stmt.bindVarchar(4, r.bestBid);
+          stmt.bindVarchar(5, r.bestAsk);
+          stmt.bindVarchar(6, r.spreadBps);
+          stmt.bindVarchar(7, r.bidDepth05Pct);
+          stmt.bindVarchar(8, r.askDepth05Pct);
+          stmt.bindVarchar(9, r.obi05Pct);
+          stmt.bindVarchar(10, r.bidDepth20Pct);
+          stmt.bindVarchar(11, r.askDepth20Pct);
+          stmt.bindVarchar(12, r.obi20Pct);
+          stmt.bindVarchar(13, r.wallBandPct);
+          stmt.bindVarchar(14, r.bidWallPrice);
+          stmt.bindVarchar(15, r.bidWallNotional);
+          stmt.bindVarchar(16, r.askWallPrice);
+          stmt.bindVarchar(17, r.askWallNotional);
+          stmt.bindInteger(18, item.revision);
+          if (includeSourceRank) {
+            stmt.bindInteger(19, item.rowId);
+          }
+          await stmt.run();
+          stmt.clearBindings();
+        }
+      } finally {
+        stmt.destroySync();
+      }
+      await conn.run("COMMIT");
+    } catch (error) {
+      await conn.run("ROLLBACK").catch(() => {});
+      throw error;
     }
   }
 
@@ -585,7 +619,8 @@ export class ColdStore {
         FROM read_parquet([${parquetFilesSql}], union_by_name = true)
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
           AND timeframe = ${sqlStringLiteral(options.timeframe)}
-          AND ts_available <= ${options.cutoffTs};
+          AND ts_available <= ${options.cutoffTs}
+          ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""};
       `);
       barSources.push(`
         SELECT
@@ -605,6 +640,7 @@ export class ColdStore {
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
         FROM stage_hot_bars
         WHERE ts_available <= ${options.cutoffTs}
+          ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
       `);
     }
 
@@ -730,36 +766,43 @@ export class ColdStore {
             $7, $8, $9, $10
           )
         `);
+        await conn.run("BEGIN TRANSACTION");
         try {
-          for (const item of items) {
-            const r = item.record;
-            dStmt.bindVarchar(1, r.instrumentId);
-            dStmt.bindVarchar(2, r.kind);
-            if (r.granularity !== undefined) {
-              dStmt.bindVarchar(3, r.granularity);
-            } else {
-              dStmt.bindNull(3);
+          try {
+            for (const item of items) {
+              const r = item.record;
+              dStmt.bindVarchar(1, r.instrumentId);
+              dStmt.bindVarchar(2, r.kind);
+              if (r.granularity !== undefined) {
+                dStmt.bindVarchar(3, r.granularity);
+              } else {
+                dStmt.bindNull(3);
+              }
+              dStmt.bindBigInt(4, BigInt(r.tsEvent));
+              dStmt.bindBigInt(5, BigInt(r.tsAvailable));
+              dStmt.bindVarchar(6, r.value);
+              if (r.nextFundingTs !== undefined) {
+                dStmt.bindBigInt(7, BigInt(r.nextFundingTs));
+              } else {
+                dStmt.bindNull(7);
+              }
+              if (r.fundingIntervalHours !== undefined) {
+                dStmt.bindInteger(8, r.fundingIntervalHours);
+              } else {
+                dStmt.bindNull(8);
+              }
+              dStmt.bindInteger(9, item.revision);
+              dStmt.bindInteger(10, item.rowId);
+              await dStmt.run();
+              dStmt.clearBindings();
             }
-            dStmt.bindBigInt(4, BigInt(r.tsEvent));
-            dStmt.bindBigInt(5, BigInt(r.tsAvailable));
-            dStmt.bindVarchar(6, r.value);
-            if (r.nextFundingTs !== undefined) {
-              dStmt.bindBigInt(7, BigInt(r.nextFundingTs));
-            } else {
-              dStmt.bindNull(7);
-            }
-            if (r.fundingIntervalHours !== undefined) {
-              dStmt.bindInteger(8, r.fundingIntervalHours);
-            } else {
-              dStmt.bindNull(8);
-            }
-            dStmt.bindInteger(9, item.revision);
-            dStmt.bindInteger(10, item.rowId);
-            await dStmt.run();
-            dStmt.clearBindings();
+          } finally {
+            dStmt.destroySync();
           }
-        } finally {
-          dStmt.destroySync();
+          await conn.run("COMMIT");
+        } catch (error) {
+          await conn.run("ROLLBACK").catch(() => {});
+          throw error;
         }
       }
       derivSources.push(`
@@ -1245,6 +1288,65 @@ export class ColdStore {
 
     const wantLiq = options.includeLiquidations ?? options.includeDerivatives;
     const wantOb = options.includeOrderBookSummaries ?? options.includeDerivatives;
+
+    if (barPartitions.length === 0 && !options.includeDerivatives && !wantLiq && !wantOb) {
+      const dedupByTs = new Map<number, HotBarRow>();
+      for (const row of hotBars) {
+        const bar = row.bar;
+        if (bar.instrumentId !== instrument.instrumentId || bar.timeframe !== options.timeframe) {
+          continue;
+        }
+        if (bar.tsAvailable > options.cutoffTs) {
+          continue;
+        }
+        if (options.beforeTs !== undefined && bar.tsEvent >= options.beforeTs) {
+          continue;
+        }
+        const existing = dedupByTs.get(bar.tsEvent);
+        if (
+          !existing ||
+          bar.tsAvailable > existing.bar.tsAvailable ||
+          (bar.tsAvailable === existing.bar.tsAvailable &&
+            (row.revision > existing.revision ||
+              (row.revision === existing.revision && row.rowId > existing.rowId)))
+        ) {
+          dedupByTs.set(bar.tsEvent, row);
+        }
+      }
+      const selected = Array.from(dedupByTs.values())
+        .sort((a, b) => b.bar.tsEvent - a.bar.tsEvent)
+        .slice(0, options.limitBars)
+        .reverse()
+        .map((row) => {
+          const b = row.bar;
+          return {
+            ...b,
+            open: normalizeDecimalStr(b.open),
+            high: normalizeDecimalStr(b.high),
+            low: normalizeDecimalStr(b.low),
+            close: normalizeDecimalStr(b.close),
+            volume: normalizeDecimalStr(b.volume),
+            ...(b.quoteVolume !== undefined
+              ? { quoteVolume: normalizeDecimalStr(b.quoteVolume) }
+              : {}),
+            ...(b.takerBuyVolume !== undefined
+              ? { takerBuyVolume: normalizeDecimalStr(b.takerBuyVolume) }
+              : {}),
+            ...(b.takerBuyQuoteVolume !== undefined
+              ? { takerBuyQuoteVolume: normalizeDecimalStr(b.takerBuyQuoteVolume) }
+              : {}),
+          };
+        });
+      return {
+        instrument,
+        timeframe: options.timeframe,
+        cutoffTs: options.cutoffTs,
+        bars: selected,
+        derivatives: [],
+        liquidations: [],
+        orderBookSummaries: [],
+      };
+    }
 
     return this.session.withConnection(async (conn) => {
       const bars = await this.queryPitBars(conn, options, instrument, barPartitions, hotBars);

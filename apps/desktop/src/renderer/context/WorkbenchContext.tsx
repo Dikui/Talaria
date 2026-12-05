@@ -74,6 +74,9 @@ export interface WorkbenchContextValue {
   readonly systemMode: SystemTradingMode;
   readonly keepDaemonOnClose: boolean;
   readonly loading: boolean;
+  readonly loadingMoreHistory?: boolean;
+  readonly hasMoreHistory?: boolean;
+  readonly loadedMarket?: { readonly instrumentId: string; readonly timeframe: Timeframe };
   readonly errorBanner: string | null;
   readonly bars: readonly BarRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
@@ -147,6 +150,7 @@ export interface WorkbenchContextValue {
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
+  loadMoreHistory?(beforeTs?: number): Promise<void>;
   openRightInspector?(tab: RightInspectorTab, focusPluginId?: string): void;
   toggleRightInspector?(tab: RightInspectorTab): void;
   openBottomConsole?(tab: BottomConsoleTab): void;

@@ -13,6 +13,7 @@ export const PitQueryOptionsSchema = z.object({
   timeframe: TimeframeSchema,
   cutoffTs: z.number().int().nonnegative(),
   limitBars: z.number().int().positive(),
+  beforeTs: z.number().int().nonnegative().optional(),
   includeDerivatives: z.boolean(),
   includeLiquidations: z.boolean().optional(),
   includeOrderBookSummaries: z.boolean().optional(),

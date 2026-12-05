@@ -101,6 +101,10 @@ const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
   "ANNOTATION",
 ];
 
+const INITIAL_CHART_BARS = 200;
+const HISTORY_PAGE_BARS = 300;
+const MAX_COMPUTE_STATE_BARS = 2000;
+
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
 
 const PANEL_COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
@@ -166,6 +170,12 @@ export function App({
     initialKeepDaemonOnClose,
   );
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState<boolean>(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(true);
+  const [loadedMarket, setLoadedMarket] = useState<{
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+  }>({ instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" });
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [bars, setBars] = useState<readonly BarRecord[]>([]);
@@ -223,6 +233,64 @@ export function App({
   const bootstrappedRef = useRef<boolean>(false);
   const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
   const loadedMarketRef = useRef<{ instrumentId: string; timeframe: Timeframe } | null>(null);
+  const loadingRef = useRef<boolean>(loading);
+  loadingRef.current = loading;
+  const loadingMoreHistoryRef = useRef<boolean>(false);
+  const barsRef = useRef<readonly BarRecord[]>([]);
+  barsRef.current = bars;
+  const historyComputeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (historyComputeTimerRef.current !== null) {
+        clearTimeout(historyComputeTimerRef.current);
+        historyComputeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const scheduleChartStateRefresh = useCallback(
+    (
+      targetInstrumentId: string,
+      targetTimeframe: Timeframe,
+      estimatedBarCount: number,
+      reqSeq: number,
+    ) => {
+      if (historyComputeTimerRef.current !== null) {
+        clearTimeout(historyComputeTimerRef.current);
+      }
+      historyComputeTimerRef.current = setTimeout(() => {
+        historyComputeTimerRef.current = null;
+        if (reqSeq !== marketRequestSeqRef.current) {
+          return;
+        }
+        const computeLimit = Math.min(
+          Math.max(barsRef.current.length, estimatedBarCount, INITIAL_CHART_BARS),
+          MAX_COMPUTE_STATE_BARS,
+        );
+        const nowTs = Date.now();
+        void Promise.all([
+          gatewayClient.computeChartState(
+            targetInstrumentId,
+            targetTimeframe,
+            nowTs,
+            computeLimit,
+          ),
+          gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
+        ])
+          .then(([chartState, overlayList]) => {
+            if (reqSeq !== marketRequestSeqRef.current) {
+              return;
+            }
+            setSeriesByPlugin(chartState.seriesByPlugin);
+            setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
+            setOverlays(mergeOverlays(overlayList, chartState.overlays));
+          })
+          .catch(() => {});
+      }, 250);
+    },
+    [gatewayClient],
+  );
 
   useEffect(() => {
     if (!settingsMenuOpen || typeof document === "undefined") return;
@@ -282,8 +350,18 @@ export function App({
     const reqSeq = ++marketRequestSeqRef.current;
     const targetInstrumentId = instrumentId;
     const targetTimeframe = timeframe;
+    if (historyComputeTimerRef.current !== null) {
+      clearTimeout(historyComputeTimerRef.current);
+      historyComputeTimerRef.current = null;
+    }
+    loadingMoreHistoryRef.current = false;
+    setLoadingMoreHistory(false);
+    setHasMoreHistory(true);
     setLoading(true);
     setErrorBanner(null);
+    void gatewayClient
+      .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
+      ?.catch(() => {});
     try {
       const cutoffTs = Date.now();
       const [
@@ -367,6 +445,10 @@ export function App({
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
       setBars(barsView.bars);
+      setLoadedMarket({
+        instrumentId: targetInstrumentId,
+        timeframe: targetTimeframe,
+      });
       const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
       for (const rec of barsView.derivatives) {
         const prev = mergedDerivs[rec.kind];
@@ -420,9 +502,13 @@ export function App({
       instrumentChanged: boolean,
     ) => {
       const reqSeq = ++marketRequestSeqRef.current;
-      setBars([]);
-      setSeriesByPlugin({});
-      setOverlays([]);
+      if (historyComputeTimerRef.current !== null) {
+        clearTimeout(historyComputeTimerRef.current);
+        historyComputeTimerRef.current = null;
+      }
+      loadingMoreHistoryRef.current = false;
+      setLoadingMoreHistory(false);
+      setHasMoreHistory(true);
       if (instrumentChanged) {
         setLatestDerivatives({});
         setLatestOrderBook(null);
@@ -431,49 +517,63 @@ export function App({
       }
       setLoading(true);
       setErrorBanner(null);
+      void gatewayClient
+        .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
+        ?.catch(() => {});
+
+      const cutoffTs = Date.now();
+      const barsPromise = gatewayClient.queryBars(
+        targetInstrumentId,
+        targetTimeframe,
+        cutoffTs,
+        INITIAL_CHART_BARS,
+      );
+      const secondaryPromise = Promise.all([
+        gatewayClient.computeChartState(
+          targetInstrumentId,
+          targetTimeframe,
+          cutoffTs,
+          INITIAL_CHART_BARS,
+        ),
+        gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
+        instrumentChanged
+          ? gatewayClient.listAlertRules(targetInstrumentId)
+          : Promise.resolve(null),
+        instrumentChanged && gatewayClient.getLatestDerivatives
+          ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
+          : Promise.resolve(null),
+        instrumentChanged && gatewayClient.getMicrostructureState
+          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
+              instrumentId: targetInstrumentId,
+              latestOrderBook: null,
+              recentLiquidations: [] as readonly LiquidationRecord[],
+              coverage: null,
+            }))
+          : Promise.resolve(null),
+        gatewayClient.getFeedStatuses
+          ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
+          : Promise.resolve(null),
+      ]);
+
       try {
-        const cutoffTs = Date.now();
-        const [
-          barsView,
-          chartState,
-          overlayList,
-          alertList,
-          latestDerivMap,
-          microState,
-          feedStatusList,
-        ] = await Promise.all([
-          gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200),
-          gatewayClient.computeChartState(targetInstrumentId, targetTimeframe, cutoffTs, 200),
-          gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
-          instrumentChanged
-            ? gatewayClient.listAlertRules(targetInstrumentId)
-            : Promise.resolve(null),
-          instrumentChanged && gatewayClient.getLatestDerivatives
-            ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
-            : Promise.resolve(null),
-          instrumentChanged && gatewayClient.getMicrostructureState
-            ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-                instrumentId: targetInstrumentId,
-                latestOrderBook: null,
-                recentLiquidations: [] as readonly LiquidationRecord[],
-                coverage: null,
-              }))
-            : Promise.resolve(null),
-          gatewayClient.getFeedStatuses
-            ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
-            : Promise.resolve(null),
-        ]);
+        const barsView = await barsPromise;
         if (reqSeq !== marketRequestSeqRef.current) {
           return;
         }
         setBars(barsView.bars);
-        setSeriesByPlugin(chartState.seriesByPlugin);
-        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
-        setOverlays(mergeOverlays(overlayList, chartState.overlays));
-        if (alertList !== null) {
-          setAlerts(alertList);
-        }
-        if (latestDerivMap !== null) {
+        setLoadedMarket({
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        });
+        setSeriesByPlugin({});
+        setOverlays([]);
+        loadedMarketRef.current = {
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        };
+        setLoading(false);
+
+        if (instrumentChanged) {
           const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
           for (const rec of barsView.derivatives) {
             const prev = mergedDerivs[rec.kind];
@@ -481,8 +581,37 @@ export function App({
               mergedDerivs[rec.kind] = rec;
             }
           }
-          Object.assign(mergedDerivs, latestDerivMap);
-          setLatestDerivatives(mergedDerivs);
+          setLatestDerivatives((prev) => ({ ...mergedDerivs, ...prev }));
+        }
+      } catch (error) {
+        if (reqSeq === marketRequestSeqRef.current) {
+          setErrorBanner(error instanceof Error ? error.message : String(error));
+          setLoading(false);
+        }
+        void secondaryPromise.catch(() => {});
+        return;
+      }
+
+      try {
+        const [
+          chartState,
+          overlayList,
+          alertList,
+          latestDerivMap,
+          microState,
+          feedStatusList,
+        ] = await secondaryPromise;
+        if (reqSeq !== marketRequestSeqRef.current) {
+          return;
+        }
+        setSeriesByPlugin(chartState.seriesByPlugin);
+        setSeriesMetaByPlugin(chartState.seriesMetaByPlugin ?? {});
+        setOverlays(mergeOverlays(overlayList, chartState.overlays));
+        if (alertList !== null) {
+          setAlerts(alertList);
+        }
+        if (latestDerivMap !== null) {
+          setLatestDerivatives((prev) => ({ ...prev, ...latestDerivMap }));
         }
         if (microState !== null) {
           setLatestOrderBook(microState.latestOrderBook);
@@ -492,20 +621,9 @@ export function App({
         if (feedStatusList !== null) {
           setFeedStatuses(feedStatusList);
         }
-        loadedMarketRef.current = {
-          instrumentId: targetInstrumentId,
-          timeframe: targetTimeframe,
-        };
-        void gatewayClient
-          .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
-          ?.catch(() => {});
       } catch (error) {
         if (reqSeq === marketRequestSeqRef.current) {
           setErrorBanner(error instanceof Error ? error.message : String(error));
-        }
-      } finally {
-        if (reqSeq === marketRequestSeqRef.current) {
-          setLoading(false);
         }
       }
     },
@@ -537,7 +655,10 @@ export function App({
     const unsubscribe = gatewayClient.subscribeEvents(
       (event: CoreEvent) => {
         if (event.type === "market.tick") {
+          const loaded = loadedMarketRef.current;
           if (
+            loaded?.instrumentId === instrumentId &&
+            loaded?.timeframe === timeframe &&
             event.tick.instrumentId === instrumentId &&
             event.tick.timeframe === timeframe &&
             event.tick.bar.instrumentId === instrumentId &&
@@ -552,6 +673,37 @@ export function App({
               }
               return [...prev, event.tick.bar];
             });
+          }
+        } else if (event.type === "market.bars_backfilled") {
+          const loaded = loadedMarketRef.current;
+          if (
+            loaded?.instrumentId === event.instrumentId &&
+            loaded?.timeframe === event.timeframe &&
+            event.instrumentId === instrumentId &&
+            event.timeframe === timeframe &&
+            event.bars.length > 0
+          ) {
+            const validBars = event.bars.filter(
+              (b) => b.instrumentId === instrumentId && b.timeframe === timeframe,
+            );
+            if (validBars.length > 0) {
+              const reqSeq = marketRequestSeqRef.current;
+              const estimatedCount = barsRef.current.length + validBars.length;
+              setBars((prev) => {
+                const byTs = new Map<number, BarRecord>();
+                for (const b of prev) {
+                  byTs.set(b.tsEvent, b);
+                }
+                for (const b of validBars) {
+                  const existing = byTs.get(b.tsEvent);
+                  if (!existing || (b.revision ?? 1) >= (existing.revision ?? 1)) {
+                    byTs.set(b.tsEvent, b);
+                  }
+                }
+                return Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+              });
+              scheduleChartStateRefresh(event.instrumentId, event.timeframe, estimatedCount, reqSeq);
+            }
           }
         } else if (event.type === "market.derivative") {
           if (event.record.instrumentId === instrumentId) {
@@ -680,7 +832,7 @@ export function App({
       (status) => setWsStatus(status),
     );
     return unsubscribe;
-  }, [gatewayClient, instrumentId, refreshLocalDatasets, timeframe]);
+  }, [gatewayClient, instrumentId, refreshLocalDatasets, scheduleChartStateRefresh, timeframe]);
 
   const filteredOverlays = useMemo(() => {
     const allowedKinds = new Set(
@@ -1120,6 +1272,68 @@ export function App({
     [gatewayClient, pinnedCollectors, runMutation],
   );
 
+  const loadMoreHistory = useCallback(
+    async (explicitBeforeTs?: number) => {
+      if (loadingRef.current || loadingMoreHistoryRef.current || !hasMoreHistory) {
+        return;
+      }
+      const currentBars = barsRef.current;
+      const oldestTs = explicitBeforeTs ?? currentBars[0]?.tsEvent;
+      if (oldestTs === undefined) {
+        return;
+      }
+      const reqSeq = marketRequestSeqRef.current;
+      const targetInstrumentId = instrumentId;
+      const targetTimeframe = timeframe;
+      loadingMoreHistoryRef.current = true;
+      setLoadingMoreHistory(true);
+      try {
+        const olderView = await gatewayClient.queryBars(
+          targetInstrumentId,
+          targetTimeframe,
+          Date.now(),
+          HISTORY_PAGE_BARS,
+          false,
+          oldestTs,
+        );
+        if (reqSeq !== marketRequestSeqRef.current) {
+          return;
+        }
+        const olderBars = olderView.bars.filter((b) => b.tsEvent < oldestTs);
+        if (olderBars.length === 0) {
+          setHasMoreHistory(false);
+          return;
+        }
+
+        let mergedCount = currentBars.length + olderBars.length;
+        setBars((prev) => {
+          const byTs = new Map<number, BarRecord>();
+          for (const b of olderBars) {
+            byTs.set(b.tsEvent, b);
+          }
+          for (const b of prev) {
+            byTs.set(b.tsEvent, b);
+          }
+          const merged = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+          mergedCount = merged.length;
+          return merged;
+        });
+
+        scheduleChartStateRefresh(targetInstrumentId, targetTimeframe, mergedCount, reqSeq);
+      } catch (error) {
+        if (reqSeq === marketRequestSeqRef.current) {
+          setErrorBanner(error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        if (reqSeq === marketRequestSeqRef.current) {
+          loadingMoreHistoryRef.current = false;
+          setLoadingMoreHistory(false);
+        }
+      }
+    },
+    [gatewayClient, hasMoreHistory, instrumentId, scheduleChartStateRefresh, timeframe],
+  );
+
   const openRightInspector = useCallback(
     (tab: RightInspectorTab, focusPluginId?: string) => {
       setRightInspectorTab(tab);
@@ -1156,6 +1370,9 @@ export function App({
     systemMode,
     keepDaemonOnClose,
     loading,
+    loadingMoreHistory,
+    hasMoreHistory,
+    loadedMarket,
     errorBanner,
     bars,
     seriesByPlugin,
@@ -1212,6 +1429,7 @@ export function App({
     deleteArchivedDataset,
     togglePinnedCollector,
     refreshAll,
+    loadMoreHistory,
     openRightInspector,
     toggleRightInspector,
     openBottomConsole,

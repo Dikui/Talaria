@@ -2,6 +2,7 @@ import type { AlertTriggerEvent } from "./alert.js";
 import type { DecimalStr } from "./decimal.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
+  BarRecord,
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
@@ -43,6 +44,14 @@ export type CoreEvent =
       readonly type: "market.orderbook_summary";
       readonly tsUtc: number;
       readonly record: OrderBookSummaryRecord;
+    }
+  | {
+      readonly type: "market.bars_backfilled";
+      readonly tsUtc: number;
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly bars: readonly BarRecord[];
+      readonly reason: "gap_heal" | "catchup";
     }
   | {
       readonly type: "streams.pinned_updated";

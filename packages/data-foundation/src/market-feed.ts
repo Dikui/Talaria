@@ -587,6 +587,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
     const shouldCheckVisionArchive =
       timeframe === "1m" &&
+      !(options.limit !== undefined && options.limit <= 1000) &&
       sinceBound !== undefined &&
       sinceBound <= untilTs &&
       (sinceBound < currentMonthStartTs ||
@@ -1459,121 +1460,124 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           return out;
         };
 
-        if (want.has("open_interest") || want.has("open_interest_value")) {
-          const rows = await fetchFuturesStats("/futures/data/openInterestHist", MIN_VISION_METRICS_TS);
-          for (const r of rows) {
-            if (typeof r.timestamp !== "number") continue;
-            if (want.has("open_interest") && r.sumOpenInterest !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.sumOpenInterest),
-                }),
-              );
+        await Promise.all([
+          (async () => {
+            if (!(want.has("open_interest") || want.has("open_interest_value"))) return;
+            const rows = await fetchFuturesStats("/futures/data/openInterestHist", MIN_VISION_METRICS_TS);
+            for (const r of rows) {
+              if (typeof r.timestamp !== "number") continue;
+              if (want.has("open_interest") && r.sumOpenInterest !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.sumOpenInterest),
+                  }),
+                );
+              }
+              if (want.has("open_interest_value") && r.sumOpenInterestValue !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest_value",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.sumOpenInterestValue),
+                  }),
+                );
+              }
             }
-            if (want.has("open_interest_value") && r.sumOpenInterestValue !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest_value",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.sumOpenInterestValue),
-                }),
-              );
+          })(),
+          (async () => {
+            if (!want.has("top_long_short_position_ratio")) return;
+            const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio", MIN_VISION_METRICS_TS);
+            for (const r of rows) {
+              if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "top_long_short_position_ratio",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.longShortRatio),
+                  }),
+                );
+              }
             }
-          }
-        }
-
-        if (want.has("top_long_short_position_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio", MIN_VISION_METRICS_TS);
-          for (const r of rows) {
-            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "top_long_short_position_ratio",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.longShortRatio),
-                }),
-              );
+          })(),
+          (async () => {
+            if (!want.has("top_long_short_account_ratio")) return;
+            const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio", MIN_VISION_METRICS_TS);
+            for (const r of rows) {
+              if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "top_long_short_account_ratio",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.longShortRatio),
+                  }),
+                );
+              }
             }
-          }
-        }
-
-        if (want.has("top_long_short_account_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio", MIN_VISION_METRICS_TS);
-          for (const r of rows) {
-            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "top_long_short_account_ratio",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.longShortRatio),
-                }),
-              );
+          })(),
+          (async () => {
+            if (!want.has("global_long_short_ratio")) return;
+            const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio", MIN_VISION_METRICS_TS);
+            for (const r of rows) {
+              if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "global_long_short_ratio",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.longShortRatio),
+                  }),
+                );
+              }
             }
-          }
-        }
-
-        if (want.has("global_long_short_ratio")) {
-          const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio", MIN_VISION_METRICS_TS);
-          for (const r of rows) {
-            if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "global_long_short_ratio",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.longShortRatio),
-                }),
-              );
+          })(),
+          (async () => {
+            if (!(want.has("taker_buy_volume") || want.has("taker_sell_volume"))) return;
+            const rows = await fetchFuturesStats("/futures/data/takerlongshortRatio");
+            for (const r of rows) {
+              if (typeof r.timestamp !== "number") continue;
+              if (want.has("taker_buy_volume") && r.buyVol !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "taker_buy_volume",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.buyVol),
+                  }),
+                );
+              }
+              if (want.has("taker_sell_volume") && r.sellVol !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "taker_sell_volume",
+                    granularity: period,
+                    tsEvent: r.timestamp,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(r.sellVol),
+                  }),
+                );
+              }
             }
-          }
-        }
-
-        if (want.has("taker_buy_volume") || want.has("taker_sell_volume")) {
-          const rows = await fetchFuturesStats("/futures/data/takerlongshortRatio");
-          for (const r of rows) {
-            if (typeof r.timestamp !== "number") continue;
-            if (want.has("taker_buy_volume") && r.buyVol !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "taker_buy_volume",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.buyVol),
-                }),
-              );
-            }
-            if (want.has("taker_sell_volume") && r.sellVol !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "taker_sell_volume",
-                  granularity: period,
-                  tsEvent: r.timestamp,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(r.sellVol),
-                }),
-              );
-            }
-          }
-        }
+          })(),
+        ]);
       }
     }
 

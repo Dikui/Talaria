@@ -13,6 +13,7 @@ import {
   type ScriptingEngine,
   type VelaDeps,
   type VelaOptions,
+  type VisibleRange,
 } from "@luxalgo/vela";
 import type {
   BarRecord,
@@ -40,6 +41,7 @@ export interface ChartSurfaceData {
   readonly overlays: readonly ChartOverlay[];
   readonly theme: "dark" | "light";
   readonly locale?: WorkbenchLocale;
+  readonly onNeedOlderBars?: (oldestLoadedTs: number) => void;
 }
 
 export interface ChartSurfaceAdapterOptions {
@@ -54,6 +56,7 @@ export interface ChartSurfaceAdapterOptions {
 export type VelaBarDiff =
   | { readonly kind: "unchanged" }
   | { readonly kind: "tail"; readonly bars: readonly OHLCV[] }
+  | { readonly kind: "prepend"; readonly prependedCount: number; readonly tailBars: readonly OHLCV[] }
   | { readonly kind: "reload" };
 
 export interface ChartRenderedSnapshot {
@@ -74,6 +77,24 @@ const SOURCE_COLORS: Record<OutputSource, string> = {
 };
 
 const SERIES_PALETTE = ["#38bdf8", "#fbbf24", "#34d399", "#f472b6", "#c084fc"];
+
+const TIMEFRAME_MS_MAP: Record<Timeframe, number> = {
+  "1m": 60_000,
+  "3m": 180_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "30m": 1_800_000,
+  "1h": 3_600_000,
+  "2h": 7_200_000,
+  "4h": 14_400_000,
+  "6h": 21_600_000,
+  "8h": 28_800_000,
+  "12h": 43_200_000,
+  "1d": 86_400_000,
+  "3d": 259_200_000,
+  "1w": 604_800_000,
+  "1M": 2_592_000_000,
+};
 
 function toVelaBars(bars: readonly BarRecord[]): OHLCV[] {
   const byTime = new Map<number, OHLCV>();
@@ -107,6 +128,47 @@ function sameOhlcvBar(a: OHLCV, b: OHLCV): boolean {
 
 export function diffVelaBars(prev: readonly OHLCV[], next: readonly OHLCV[]): VelaBarDiff {
   if (prev.length === 0 || next.length === 0 || next.length < prev.length) {
+    return { kind: "reload" };
+  }
+
+  if (next.length > prev.length && next[0]!.time < prev[0]!.time) {
+    const k = next.findIndex((b) => b.time === prev[0]!.time);
+    if (k > 0 && next.length >= k + prev.length) {
+      let monotonicPrefix = true;
+      for (let i = 1; i <= k; i += 1) {
+        if (next[i]!.time <= next[i - 1]!.time) {
+          monotonicPrefix = false;
+          break;
+        }
+      }
+      if (monotonicPrefix) {
+        let prefixMatched = true;
+        for (let i = 0; i < prev.length - 1; i += 1) {
+          if (!sameOhlcvBar(prev[i]!, next[k + i]!)) {
+            prefixMatched = false;
+            break;
+          }
+        }
+        const lastPrevIdx = prev.length - 1;
+        if (prefixMatched && next[k + lastPrevIdx]!.time === prev[lastPrevIdx]!.time) {
+          const tailBars: OHLCV[] = [];
+          if (!sameOhlcvBar(prev[lastPrevIdx]!, next[k + lastPrevIdx]!)) {
+            tailBars.push({ ...next[k + lastPrevIdx]! });
+          }
+          let monotonicTail = true;
+          for (let i = k + prev.length; i < next.length; i += 1) {
+            if (next[i]!.time <= next[i - 1]!.time) {
+              monotonicTail = false;
+              break;
+            }
+            tailBars.push({ ...next[i]! });
+          }
+          if (monotonicTail) {
+            return { kind: "prepend", prependedCount: k, tailBars };
+          }
+        }
+      }
+    }
     return { kind: "reload" };
   }
 
@@ -516,6 +578,9 @@ export class ChartSurfaceAdapter {
   private latestVelaBars: OHLCV[] = [];
   private syncedVelaBars: OHLCV[] = [];
   private liveBarListener: ((bar: OHLCV) => void) | null = null;
+  private viewportUnsub: (() => void) | null = null;
+  private lastRequestedOldestTs: number | null = null;
+  private lastRequestedMarketIdentity = "";
   private destroyed = false;
 
   constructor(
@@ -601,6 +666,12 @@ export class ChartSurfaceAdapter {
     this.liveBarListener = null;
     this.syncedVelaBars = [];
     this.currentMarketIdentity = "";
+    this.lastRequestedOldestTs = null;
+    this.lastRequestedMarketIdentity = "";
+    if (this.viewportUnsub) {
+      this.viewportUnsub();
+      this.viewportUnsub = null;
+    }
     for (const handle of this.subpaneHandles.values()) {
       try {
         handle.remove();
@@ -621,6 +692,28 @@ export class ChartSurfaceAdapter {
     this.hostEl.innerHTML = "";
   }
 
+  private handleViewportChanged(range: VisibleRange): void {
+    if (!this.data.onNeedOlderBars || this.syncedVelaBars.length === 0) {
+      return;
+    }
+    const oldestTs = this.syncedVelaBars[0]!.time;
+    const tfMs = TIMEFRAME_MS_MAP[this.data.timeframe] ?? 60_000;
+    const span = Math.max(range.to - range.from, tfMs);
+    const thresholdTs = oldestTs + Math.max(tfMs * 25, span * 0.25);
+    if (range.from > thresholdTs) {
+      return;
+    }
+    if (
+      this.lastRequestedMarketIdentity === this.currentMarketIdentity &&
+      this.lastRequestedOldestTs === oldestTs
+    ) {
+      return;
+    }
+    this.lastRequestedMarketIdentity = this.currentMarketIdentity;
+    this.lastRequestedOldestTs = oldestTs;
+    this.data.onNeedOlderBars(oldestTs);
+  }
+
   private initializeChart(): void {
     const ohlcvBars = toVelaBars(this.data.bars);
     this.latestVelaBars = ohlcvBars;
@@ -632,16 +725,41 @@ export class ChartSurfaceAdapter {
         this.hostEl.innerHTML = "";
         this.syncedVelaBars = [];
         this.liveBarListener = null;
+        this.lastRequestedOldestTs = null;
         this.currentMarketIdentity = this.buildMarketIdentity(
           this.data.instrumentId,
           this.data.timeframe,
         );
+        this.lastRequestedMarketIdentity = this.currentMarketIdentity;
 
         const dataFeed: MarketDataFeed = {
           load: async () => {
             const snapshot = cloneOhlcvBars(this.latestVelaBars);
             this.syncedVelaBars = cloneOhlcvBars(snapshot);
             return snapshot;
+          },
+          loadRange: async (_cfg, range) => {
+            const toBound = range.to ?? Number.MAX_SAFE_INTEGER;
+            const fromBound = range.from ?? Number.NEGATIVE_INFINITY;
+            const filtered = this.latestVelaBars.filter(
+              (b) => b.time >= fromBound && b.time <= toBound,
+            );
+            const limit = range.limit ?? filtered.length;
+            const chunk =
+              limit < filtered.length ? filtered.slice(filtered.length - limit) : filtered;
+            const currentOldest = this.syncedVelaBars[0]?.time;
+            if (currentOldest === undefined) {
+              this.syncedVelaBars = cloneOhlcvBars(chunk);
+            } else {
+              const older = chunk.filter((b) => b.time < currentOldest);
+              if (older.length > 0) {
+                this.syncedVelaBars = [...cloneOhlcvBars(older), ...this.syncedVelaBars];
+              }
+            }
+            queueMicrotask(() => {
+              this.flushPendingTailBars();
+            });
+            return cloneOhlcvBars(chunk);
           },
           subscribe: (_cfg, onBar) => {
             this.liveBarListener = onBar;
@@ -662,6 +780,7 @@ export class ChartSurfaceAdapter {
           {
             symbol: this.data.instrumentId,
             timeframe: this.data.timeframe,
+            bars: ohlcvBars.length,
             live: true,
             theme: this.data.theme,
             volume: false,
@@ -732,6 +851,9 @@ export class ChartSurfaceAdapter {
 
         chart.registerEngine("talaria-core", passthroughEngine);
         chart.addIndicator("price", { language: "talaria-core" });
+        this.viewportUnsub = chart.on("viewport:changed", (range) => {
+          this.handleViewportChanged(range);
+        });
         this.velaChart = chart;
         this.syncSubpaneHandles();
         this.mode = "vela";
@@ -742,6 +864,12 @@ export class ChartSurfaceAdapter {
         this.liveBarListener = null;
         this.syncedVelaBars = [];
         this.currentMarketIdentity = "";
+        this.lastRequestedOldestTs = null;
+        this.lastRequestedMarketIdentity = "";
+        if (this.viewportUnsub) {
+          this.viewportUnsub();
+          this.viewportUnsub = null;
+        }
         this.subpaneHandles.clear();
         this.sessionBySource.clear();
         if (this.velaChart) {
@@ -864,12 +992,15 @@ export class ChartSurfaceAdapter {
       );
       if (nextMarketIdentity !== this.currentMarketIdentity) {
         this.currentMarketIdentity = nextMarketIdentity;
+        this.lastRequestedOldestTs = null;
+        this.lastRequestedMarketIdentity = nextMarketIdentity;
         this.liveBarListener = null;
         this.syncedVelaBars = [];
         void this.velaChart
           .setMarket({
             symbol: nextData.instrumentId,
             timeframe: nextData.timeframe,
+            bars: ohlcvBars.length,
             force: true,
           })
           .catch(() => {});
@@ -883,6 +1014,12 @@ export class ChartSurfaceAdapter {
           if (this.liveBarListener) {
             this.flushPendingTailBars();
           }
+        } else if (diff.kind === "prepend") {
+          void this.velaChart
+            .setMarket({
+              bars: this.syncedVelaBars.length + diff.prependedCount,
+            })
+            .catch(() => {});
         } else {
           const prevLastTime = this.syncedVelaBars[this.syncedVelaBars.length - 1]?.time;
           const currentRange = this.velaChart.getVisibleRange();
@@ -896,6 +1033,7 @@ export class ChartSurfaceAdapter {
             .setMarket({
               symbol: nextData.instrumentId,
               timeframe: nextData.timeframe,
+              bars: ohlcvBars.length,
               force: true,
               ...(preservedVisibleRange ? { visibleRange: preservedVisibleRange } : {}),
             })
@@ -1308,6 +1446,12 @@ export class ChartSurfaceAdapter {
     this.liveBarListener = null;
     this.syncedVelaBars = [];
     this.currentMarketIdentity = "";
+    this.lastRequestedOldestTs = null;
+    this.lastRequestedMarketIdentity = "";
+    if (this.viewportUnsub) {
+      this.viewportUnsub();
+      this.viewportUnsub = null;
+    }
     this.subpaneHandles.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {

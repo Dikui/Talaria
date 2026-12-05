@@ -472,4 +472,447 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
     await foundation.close();
   });
+
+  it("paginates historical bars on-demand via queryPit(beforeTs) without polluting archived datasets", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const allBars = Array.from({ length: 40 }, (_, i) => {
+      const ts = t0 + i * m1Ms;
+      return makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", ts, ts + m1Ms, String(180 + i));
+    });
+    const nowTs = t0 + 40 * m1Ms + 1_000;
+    let fetchCount = 0;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(_inst, _tf, opts) {
+        fetchCount += 1;
+        const until = opts?.untilTs ?? nowTs;
+        const since = opts?.sinceTs ?? 0;
+        const filtered = allBars.filter((b) => b.tsEvent >= since && b.tsEvent <= until);
+        if (opts?.limit !== undefined && filtered.length > opts.limit) {
+          return filtered.slice(filtered.length - opts.limit);
+        }
+        return filtered;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    const page1 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(page1.bars).toHaveLength(10);
+    expect(page1.bars[0]!.tsEvent).toBe(allBars[30]!.tsEvent);
+    expect(page1.bars[9]!.tsEvent).toBe(allBars[39]!.tsEvent);
+
+    const page2 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      beforeTs: page1.bars[0]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(page2.bars).toHaveLength(10);
+    expect(page2.bars[0]!.tsEvent).toBe(allBars[20]!.tsEvent);
+    expect(page2.bars[9]!.tsEvent).toBe(allBars[29]!.tsEvent);
+
+    const page3 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 25,
+      beforeTs: page2.bars[0]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(page3.bars).toHaveLength(20);
+    expect(page3.bars[0]!.tsEvent).toBe(allBars[0]!.tsEvent);
+    expect(page3.bars[19]!.tsEvent).toBe(allBars[19]!.tsEvent);
+
+    // At genesis: first call returns empty and records genesis; second skips exchange fetch
+    const fetchesBeforeGenesis = fetchCount;
+    const page4 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      beforeTs: page3.bars[0]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(page4.bars).toHaveLength(0);
+    expect(fetchCount).toBe(fetchesBeforeGenesis + 1);
+
+    const page5 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      beforeTs: page3.bars[0]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(page5.bars).toHaveLength(0);
+    expect(fetchCount).toBe(fetchesBeforeGenesis + 1);
+
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getManifestPartitions()).toHaveLength(0);
+    expect(await foundation.listLocalDatasets()).toEqual([]);
+
+    await foundation.close();
+  });
+
+  it("serves archived history locally before falling back to exchange when beforeTs scrolls past local coverage", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const allBars = Array.from({ length: 20 }, (_, i) => {
+      const ts = t0 + i * m1Ms;
+      return makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", ts, ts + m1Ms, String(180 + i));
+    });
+    const nowTs = t0 + 20 * m1Ms + 1_000;
+    let exchangeHits = 0;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(_inst, _tf, opts) {
+        exchangeHits += 1;
+        const until = opts?.untilTs ?? nowTs;
+        const since = opts?.sinceTs ?? 0;
+        const filtered = allBars.filter((b) => b.tsEvent >= since && b.tsEvent <= until);
+        return opts?.limit !== undefined ? filtered.slice(-opts.limit) : filtered;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    await foundation.promoteToArchivedDataset(targetId, "manual_ingest");
+    for (const bar of allBars.slice(10)) {
+      await foundation.ingestBar(bar);
+    }
+
+    // Fully covered by local HotStore -> 0 exchange fetches
+    const localPage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: allBars[15]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(localPage.bars.map((b) => b.tsEvent)).toEqual(
+      allBars.slice(10, 15).map((b) => b.tsEvent),
+    );
+    expect(exchangeHits).toBe(0);
+
+    // Scroll older than local earliest bar -> falls back to exchange into session cache
+    const olderPage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: allBars[10]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(olderPage.bars.map((b) => b.tsEvent)).toEqual(
+      allBars.slice(5, 10).map((b) => b.tsEvent),
+    );
+    expect(exchangeHits).toBe(1);
+    expect(foundation.listDownloadJobs()).toHaveLength(0);
+
+    await foundation.close();
+  });
+
+  it("does not block queryPit bar loading on slow fetchHistoricalDerivatives", async () => {
+    const dataDir = makeTempDir();
+    const h4Ms = timeframeToMs("4h");
+    const t0 = 1_760_003_200_000;
+    const cutoffTs = t0 + 3 * h4Ms + 100;
+    let resolveDerivs!: () => void;
+    const derivGate = new Promise<void>((resolve) => {
+      resolveDerivs = resolve;
+    });
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf) {
+        return [
+          makeClosedBar(inst.instrumentId, tf, t0, cutoffTs, "90100"),
+          makeClosedBar(inst.instrumentId, tf, t0 + h4Ms, cutoffTs, "90200"),
+        ];
+      },
+      async fetchHistoricalDerivatives() {
+        await derivGate;
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => cutoffTs,
+    });
+
+    const view = await foundation.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "4h",
+      cutoffTs,
+      limitBars: 50,
+      includeDerivatives: true,
+    });
+
+    expect(view.bars).toHaveLength(2);
+    resolveDerivs();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await foundation.close();
+  });
+
+  it("heals right-edge and internal gaps on beforeTs queries without polluting archives or repeating downtime fetches", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const nowTs = t0 + 20 * m1Ms;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    // Indices 4, 5, 10 are recoverable from exchange; indices 13, 14 are genuine downtime (missing on exchange)
+    const exchangeMissingIndices = new Set([13, 14]);
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+
+    // Seed Viewing Cache directly (non-archived):
+    // - [0, 1, 2, 3, 6, 7, 8, 9] (missing 4, 5 internally and 10 at right-edge before 11)
+    // - [11, 12, 15, 16, 17, 18] (missing 13, 14 due to genuine exchange downtime)
+    const seedStore = new ViewingCacheStore(dataDir);
+    seedStore.appendBars(
+      [0, 1, 2, 3, 6, 7, 8, 9, 11, 12, 15, 16, 17, 18].map((i) => {
+        const ts = t0 + i * m1Ms;
+        return makeClosedBar(targetId, "1m", ts, ts + m1Ms, String(200 + i));
+      }),
+    );
+    seedStore.close();
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+        const start = opts?.sinceTs ?? t0;
+        const end = opts?.untilTs ?? nowTs;
+        const out: BarRecord[] = [];
+        for (let i = 0; i < 20; i += 1) {
+          if (exchangeMissingIndices.has(i)) continue;
+          const ts = t0 + i * m1Ms;
+          if (ts >= start && ts <= end) {
+            out.push(makeClosedBar(inst.instrumentId, tf, ts, ts + m1Ms, String(200 + i)));
+          }
+        }
+        return opts?.limit !== undefined ? out.slice(-opts.limit) : out;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const healedPage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 6,
+      beforeTs: t0 + 11 * m1Ms,
+      includeDerivatives: false,
+    });
+    // Expect contiguous [5, 6, 7, 8, 9, 10] after healing right-edge (10) and internal (4, 5) gaps
+    expect(healedPage.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([5, 6, 7, 8, 9, 10]);
+    expect(fetchCalls).toHaveLength(2);
+    // Preserves ADR-0006 isolation: session history only, never promotes or writes to HotStore/ColdStore
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    expect(foundation.getManifestPartitions()).toHaveLength(0);
+    expect(await foundation.listLocalDatasets()).toEqual([]);
+
+    // Query window containing genuine exchange downtime [13, 14]
+    fetchCalls.length = 0;
+    const downtimePage1 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 6,
+      beforeTs: t0 + 19 * m1Ms,
+      includeDerivatives: false,
+    });
+    expect(downtimePage1.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([11, 12, 15, 16, 17, 18]);
+    expect(fetchCalls).toHaveLength(1);
+
+    // Repeating the same query must NOT refetch the attempted downtime gap
+    const downtimePage2 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 6,
+      beforeTs: t0 + 19 * m1Ms,
+      includeDerivatives: false,
+    });
+    expect(downtimePage2.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([11, 12, 15, 16, 17, 18]);
+    expect(fetchCalls).toHaveLength(1);
+
+    await foundation.close();
+  });
+
+  it("emits onBarsBackfilled on gap heal and replays latestTick to a second subscribeRealtime subscriber", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const nowTs = t0 + 20 * m1Ms;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+
+    let pushLiveTick!: (tick: MarketTickEvent) => void;
+    let closeLiveStream!: () => void;
+    const pendingTicks: MarketTickEvent[] = [];
+    let liveClosed = false;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const start = opts?.sinceTs ?? t0;
+        const end = opts?.untilTs ?? nowTs;
+        const out: BarRecord[] = [];
+        for (let ts = start; ts <= end; ts += m1Ms) {
+          out.push(makeClosedBar(inst.instrumentId, tf, ts, ts + m1Ms, "190"));
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(_inst, _tf, signal) {
+        while (!liveClosed && !signal?.aborted) {
+          if (pendingTicks.length > 0) {
+            yield pendingTicks.shift()!;
+            continue;
+          }
+          await new Promise<void>((resolve) => {
+            pushLiveTick = (tick) => {
+              pendingTicks.push(tick);
+              resolve();
+            };
+            closeLiveStream = () => {
+              liveClosed = true;
+              resolve();
+            };
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      maxGapBars: 20,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const backfilledEvents: Array<{
+      instrumentId: string;
+      timeframe: Timeframe;
+      bars: readonly BarRecord[];
+      reason: "gap_heal" | "catchup";
+    }> = [];
+    const unsubscribe = foundation.onBarsBackfilled((ev) => backfilledEvents.push(ev));
+
+    const iter1 = foundation.subscribeRealtime(targetId, "1m")[Symbol.asyncIterator]();
+    const firstNext = iter1.next();
+
+    // Yield closed bar at idx 10, then forming tick at idx 11
+    const tick10: MarketTickEvent = {
+      instrumentId: targetId,
+      timeframe: "1m",
+      tsEvent: t0 + 10 * m1Ms,
+      tsAvailable: t0 + 11 * m1Ms,
+      bar: makeClosedBar(targetId, "1m", t0 + 10 * m1Ms, t0 + 11 * m1Ms, "180"),
+      isBarClosed: true,
+    };
+    pushLiveTick(tick10);
+    expect((await firstNext).value).toEqual(tick10);
+
+    const forming11: MarketTickEvent = {
+      instrumentId: targetId,
+      timeframe: "1m",
+      tsEvent: t0 + 11 * m1Ms,
+      tsAvailable: t0 + 11 * m1Ms + 10_000,
+      bar: {
+        ...makeClosedBar(targetId, "1m", t0 + 11 * m1Ms, t0 + 11 * m1Ms + 10_000, "181"),
+        isClosed: false,
+      },
+      isBarClosed: false,
+    };
+    const secondNext1 = iter1.next();
+    pushLiveTick(forming11);
+    expect((await secondNext1).value).toEqual(forming11);
+
+    // Join second subscriber while pump is active -> immediately receives cached forming11
+    const iter2 = foundation.subscribeRealtime(targetId, "1m")[Symbol.asyncIterator]();
+    const replayed = await iter2.next();
+    expect(replayed.done).toBe(false);
+    expect(replayed.value).toEqual(forming11);
+
+    // Emit closed bar at idx 13 (gap at idx 11 & 12) -> triggers gap_heal & onBarsBackfilled
+    const tick13: MarketTickEvent = {
+      instrumentId: targetId,
+      timeframe: "1m",
+      tsEvent: t0 + 13 * m1Ms,
+      tsAvailable: t0 + 14 * m1Ms,
+      bar: makeClosedBar(targetId, "1m", t0 + 13 * m1Ms, t0 + 14 * m1Ms, "185"),
+      isBarClosed: true,
+    };
+    const next1FromSub1 = iter1.next();
+    const next1FromSub2 = iter2.next();
+    pushLiveTick(tick13);
+    expect((await next1FromSub1).value).toEqual(tick13);
+    expect((await next1FromSub2).value).toEqual(tick13);
+
+    expect(backfilledEvents).toHaveLength(1);
+    expect(backfilledEvents[0]!.instrumentId).toBe(targetId);
+    expect(backfilledEvents[0]!.timeframe).toBe("1m");
+    expect(backfilledEvents[0]!.reason).toBe("gap_heal");
+    expect(backfilledEvents[0]!.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([11, 12]);
+
+    unsubscribe();
+    closeLiveStream();
+    await iter1.return?.();
+    await iter2.return?.();
+    await foundation.close();
+  });
 });

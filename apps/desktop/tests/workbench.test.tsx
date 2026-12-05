@@ -2316,7 +2316,7 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("clears stale candles immediately on timeframe switch and discards out-of-order responses", async () => {
+  it("keeps current chart mounted with switching badge on timeframe switch and discards out-of-order responses", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client } = makeFakeGatewayClient();
 
@@ -2349,7 +2349,7 @@ describe("Workbench UI", () => {
     const instruments = await client.listInstruments();
     const defaultInstrument = instruments[0]!;
     const baseQueryBars = client.queryBars.bind(client);
-    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives) => {
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
       if (tf === "4h") {
         return new Promise<PointInTimeView>((resolve) => {
           resolveLate4h = resolve;
@@ -2364,7 +2364,7 @@ describe("Workbench UI", () => {
           derivatives: [],
         };
       }
-      return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives);
+      return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
     };
 
     const { container } = render(
@@ -2378,16 +2378,18 @@ describe("Workbench UI", () => {
 
     const tfBar = screen.getByTestId("chart-timeframe-bar");
 
-    // Switch to 4h while request stays pending: stale 1m bars must clear to 0 immediately
+    // Switch to 4h while request stays pending: chart stays mounted on 1m · 5 bars with loading badge
     fireEvent.click(within(tfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("4h · 0 bars");
+      expect(screen.getByTestId("chart-loading-badge")).toBeTruthy();
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
     });
 
     // Rapidly switch to 15m before 4h resolves: 15m · 3 bars should render
     fireEvent.click(within(tfBar).getByRole("button", { name: "15m" }));
     await waitFor(() => {
       expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("15m · 3 bars");
+      expect(screen.queryByTestId("chart-loading-badge")).toBeNull();
     });
 
     // Resolve the stale 4h request late: must NOT overwrite active 15m bars!
@@ -2402,6 +2404,474 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("15m · 3 bars");
+    });
+  });
+
+  it("loads earlier historical bars via load-more-history-btn using beforeTs and stops at earliest", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInstrument = instruments[0]!;
+    const baseQueryBars = client.queryBars.bind(client);
+    const baseTs = 1_700_000_000_000;
+    const olderBars: BarRecord[] = [-3, -2, -1].map((i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m" as const,
+      tsEvent: baseTs + i * 60_000,
+      tsAvailable: baseTs + (i + 1) * 60_000,
+      open: assertDecimalStr("49950"),
+      high: assertDecimalStr("49980"),
+      low: assertDecimalStr("49920"),
+      close: assertDecimalStr("49960"),
+      volume: assertDecimalStr("8"),
+      isClosed: true,
+    }));
+
+    let historyCalls = 0;
+    const queryBarsSpy = vi.spyOn(client, "queryBars").mockImplementation(
+      async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+        if (beforeTs !== undefined) {
+          historyCalls += 1;
+          return {
+            instrument: defaultInstrument,
+            timeframe: tf,
+            cutoffTs: cutoffTs ?? Date.now(),
+            bars: historyCalls === 1 ? olderBars : [],
+            derivatives: [],
+          };
+        }
+        return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives);
+      },
+    );
+
+    const { container } = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+    });
+
+    const loadMoreBtn = screen.getByTestId("load-more-history-btn") as HTMLButtonElement;
+    expect(loadMoreBtn.disabled).toBe(false);
+    fireEvent.click(loadMoreBtn);
+
+    await waitFor(() => {
+      expect(queryBarsSpy).toHaveBeenCalledWith(
+        "BINANCE:BTC-USDT-PERP",
+        "1m",
+        expect.any(Number),
+        300,
+        false,
+        baseTs,
+      );
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 8 bars");
+    });
+
+    // Click again when exchange has no older bars -> transitions to Earliest (disabled)
+    fireEvent.click(screen.getByTestId("load-more-history-btn"));
+    await waitFor(() => {
+      const btn = screen.getByTestId("load-more-history-btn") as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+      expect(btn.textContent).toBe("Earliest");
+    });
+  });
+
+  it("renders new timeframe bars immediately even while computeChartState is still pending", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInstrument = instruments[0]!;
+    const bars4h: BarRecord[] = Array.from({ length: 4 }, (_, i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "4h" as const,
+      tsEvent: 1_700_000_000_000 + i * 14_400_000,
+      tsAvailable: 1_700_000_000_000 + (i + 1) * 14_400_000,
+      open: assertDecimalStr(String(41_000 + i * 100)),
+      high: assertDecimalStr(String(41_200 + i * 100)),
+      low: assertDecimalStr(String(40_900 + i * 100)),
+      close: assertDecimalStr(String(41_150 + i * 100)),
+      volume: assertDecimalStr("25"),
+      isClosed: true,
+    }));
+
+    let resolve4hState!: (res: ChartStateResponse) => void;
+    const baseQueryBars = client.queryBars.bind(client);
+    const baseComputeState = client.computeChartState.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      if (tf === "4h") {
+        return {
+          instrument: defaultInstrument,
+          timeframe: "4h",
+          cutoffTs: bars4h[bars4h.length - 1]!.tsAvailable,
+          bars: bars4h,
+          derivatives: [],
+        };
+      }
+      return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+    };
+    client.computeChartState = async (instId, tf, cutoffTs, limitBars) => {
+      if (tf === "4h") {
+        return new Promise<ChartStateResponse>((resolve) => {
+          resolve4hState = resolve;
+        });
+      }
+      return baseComputeState(instId, tf, cutoffTs, limitBars);
+    };
+
+    const { container } = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+    });
+
+    fireEvent.click(within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", { name: "4h" }));
+
+    // Bars must appear immediately even before computeChartState resolves
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("4h · 4 bars");
+      expect(screen.queryByTestId("chart-loading-badge")).toBeNull();
+    });
+
+    resolve4hState({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "4h",
+      cutoffTs: Date.now(),
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+      activePlugins: [],
+    });
+  });
+
+  it("merges market.bars_backfilled WS events without duplicates and refreshes chart state", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, emitEvent } = makeFakeGatewayClient();
+    const computeSpy = vi.spyOn(client, "computeChartState");
+    const listOverlaysSpy = vi.spyOn(client, "listOverlays");
+
+    const { container } = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+    });
+
+    const computeCountBefore = computeSpy.mock.calls.length;
+    const overlaysCountBefore = listOverlaysSpy.mock.calls.length;
+    const baseTs = 1_700_000_000_000;
+
+    // Emit backfilled bars: 1 existing bar (updated close/revision 2) + 2 healed bars + 1 wrong-timeframe bar (ignored)
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: baseTs + 420_000,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      reason: "gap_heal",
+      bars: [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: baseTs + 240_000,
+          tsAvailable: baseTs + 300_000,
+          open: assertDecimalStr("50040"),
+          high: assertDecimalStr("50070"),
+          low: assertDecimalStr("50030"),
+          close: assertDecimalStr("50065"),
+          volume: assertDecimalStr("22"),
+          isClosed: true,
+          revision: 2,
+        },
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: baseTs + 300_000,
+          tsAvailable: baseTs + 360_000,
+          open: assertDecimalStr("50065"),
+          high: assertDecimalStr("50090"),
+          low: assertDecimalStr("50055"),
+          close: assertDecimalStr("50085"),
+          volume: assertDecimalStr("19"),
+          isClosed: true,
+          revision: 1,
+        },
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: baseTs + 360_000,
+          tsAvailable: baseTs + 420_000,
+          open: assertDecimalStr("50085"),
+          high: assertDecimalStr("50105"),
+          low: assertDecimalStr("50080"),
+          close: assertDecimalStr("50100"),
+          volume: assertDecimalStr("24"),
+          isClosed: true,
+          revision: 1,
+        },
+      ],
+    });
+
+    // Different timeframe event should be ignored
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: baseTs + 420_000,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      reason: "catchup",
+      bars: [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "15m",
+          tsEvent: baseTs + 900_000,
+          tsAvailable: baseTs + 1_800_000,
+          open: assertDecimalStr("50100"),
+          high: assertDecimalStr("50120"),
+          low: assertDecimalStr("50090"),
+          close: assertDecimalStr("50110"),
+          volume: assertDecimalStr("40"),
+          isClosed: true,
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 7 bars");
+      expect(screen.getByTestId("panel-chart").textContent).toContain("50100");
+    });
+
+    // Debounced computeChartState + listOverlays should fire after ~250ms
+    await waitFor(() => {
+      expect(computeSpy.mock.calls.length).toBeGreaterThan(computeCountBefore);
+      expect(listOverlaysSpy.mock.calls.length).toBeGreaterThan(overlaysCountBefore);
+    });
+  });
+
+  it("renders storage-tier-badge for Viewing Cache vs Archived Dataset across zh-CN/en and opens Downloads modal", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient({
+      localDatasets: [],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      const tierBadge = screen.getByTestId("storage-tier-badge");
+      expect(tierBadge.textContent).toBe("临时缓存");
+      expect(tierBadge.className).toContain("is-viewing-cache");
+    });
+
+    // Switch to English -> Viewing Cache
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    await waitFor(() => {
+      const tierBadge = screen.getByTestId("storage-tier-badge");
+      expect(tierBadge.textContent).toBe("Viewing Cache");
+      expect(tierBadge.className).toContain("is-viewing-cache");
+    });
+
+    // Clicking storage-tier-badge opens DataDownloadsModal
+    fireEvent.click(screen.getByTestId("storage-tier-badge"));
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+    fireEvent.click(within(screen.getByTestId("data-downloads-dialog")).getByRole("button", { name: "Close" }));
+
+    // Now test Archived state with localDatasets containing BINANCE:BTC-USDT-PERP
+    cleanup();
+    const archivedDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_240_000,
+            barCount: 5,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: true,
+        bytesOnDisk: 128_000,
+        hasGaps: false,
+      },
+    ];
+    const archivedSetup = makeFakeGatewayClient({ localDatasets: archivedDatasets });
+    render(
+      <App
+        gatewayClient={archivedSetup.client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+      />,
+    );
+
+    await waitFor(() => {
+      const archivedBadge = screen.getByTestId("storage-tier-badge");
+      expect(archivedBadge.textContent).toBe("已归档");
+      expect(archivedBadge.className).toContain("is-archived");
+    });
+
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    await waitFor(() => {
+      const archivedBadge = screen.getByTestId("storage-tier-badge");
+      expect(archivedBadge.textContent).toBe("Archived");
+      expect(archivedBadge.className).toContain("is-archived");
+    });
+
+    // Switch to spot instrument -> storage-tier-badge remains visible, spot-coverage-badge shows K-line range
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
+    await waitFor(() => {
+      expect(screen.getByTestId("storage-tier-badge").textContent).toBe("Viewing Cache");
+      expect(screen.getByTestId("spot-coverage-badge")).toBeTruthy();
+      expect(screen.queryByTestId("microstructure-coverage-badge")).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId("spot-coverage-badge"));
+    await waitFor(() => {
+      expect(screen.getByTestId("coverage-bars-range")).toBeTruthy();
+      expect(screen.queryByTestId("coverage-derivatives-range")).toBeNull();
+      expect(screen.getByTestId("coverage-download-history-btn")).toBeTruthy();
+    });
+  });
+
+  it("displays multi-dimension coverage boundaries, derivative gap warning, and download CTA in coverage popover", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const barStart = 1_700_000_000_000;
+    const derivStart = 1_700_000_120_000; // later than barStart -> triggers gap warning
+    const derivEnd = 1_700_000_240_000;
+
+    const archivedDatasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: barStart,
+            latestBarTs: derivEnd,
+            barCount: 5,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: true,
+        earliestDerivativeTs: derivStart,
+        latestDerivativeTs: derivEnd,
+        derivativeCoverages: [
+          {
+            kind: "funding_rate",
+            earliestTs: derivStart,
+            latestTs: derivEnd,
+            recordCount: 3,
+            availability: "AVAILABLE",
+            venueTier: "FULL_HISTORY",
+          },
+          {
+            kind: "open_interest",
+            recordCount: 0,
+            availability: "MISSING",
+            venueTier: "FULL_HISTORY",
+          },
+        ],
+        bytesOnDisk: 256_000,
+        hasGaps: false,
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient({ localDatasets: archivedDatasets });
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("microstructure-coverage-badge")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("microstructure-coverage-popover")).toBeTruthy();
+      const barsRange = screen.getByTestId("coverage-bars-range");
+      expect(barsRange.textContent).toContain("5 bars");
+      const derivRange = screen.getByTestId("coverage-derivatives-range");
+      expect(derivRange.textContent).toContain("1/2 kinds");
+      const derivGap = screen.getByTestId("coverage-derivatives-gap-note");
+      expect(derivGap.textContent).toContain("OHLCV price data");
+    });
+
+    fireEvent.click(screen.getByTestId("coverage-download-history-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+
+    // Unarchived viewing-cache dataset spanning > 7d also shows Viewing Cache window & gap note
+    cleanup();
+    const unarchivedSetup = makeFakeGatewayClient({ localDatasets: [] });
+    const instruments = await unarchivedSetup.client.listInstruments();
+    const defaultInst = instruments[0]!;
+    const oldBarStart = 1_700_000_000_000 - 10 * 86_400_000;
+    const wideBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: oldBarStart,
+        tsAvailable: oldBarStart + 60_000,
+        open: assertDecimalStr("48000"),
+        high: assertDecimalStr("48100"),
+        low: assertDecimalStr("47900"),
+        close: assertDecimalStr("48050"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: 1_700_000_240_000,
+        tsAvailable: 1_700_000_300_000,
+        open: assertDecimalStr("50040"),
+        high: assertDecimalStr("50080"),
+        low: assertDecimalStr("50020"),
+        close: assertDecimalStr("50060"),
+        volume: assertDecimalStr("12"),
+        isClosed: true,
+      },
+    ];
+    unarchivedSetup.client.queryBars = async (_inst, tf) => ({
+      instrument: defaultInst,
+      timeframe: tf,
+      cutoffTs: wideBars[1]!.tsAvailable,
+      bars: wideBars,
+      derivatives: [],
+    });
+
+    render(
+      <App
+        gatewayClient={unarchivedSetup.client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("microstructure-coverage-badge")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("coverage-derivatives-range").textContent).toContain("Viewing Cache");
+      expect(screen.getByTestId("coverage-derivatives-gap-note").textContent).toContain(
+        "OHLCV price data",
+      );
     });
   });
 });

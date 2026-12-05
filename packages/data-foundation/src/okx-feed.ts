@@ -461,6 +461,7 @@ export class CcxtOkxFeed implements MarketFeed {
     let maxArchiveTs = -1;
     if (
       timeframe === "1m" &&
+      !(options.limit !== undefined && options.limit <= 1000) &&
       sinceBound !== undefined &&
       (untilBound - sinceBound > THIRTY_DAYS_MS || fetchTs - sinceBound > THIRTY_DAYS_MS)
     ) {

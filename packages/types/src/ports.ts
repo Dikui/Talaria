@@ -3,6 +3,7 @@ import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
   ArchivePromotionReason,
+  BarRecord,
   ClearViewingCacheResult,
   ContractType,
   CreateDownloadJobInput,
@@ -54,6 +55,14 @@ export interface DataFoundationPort {
   getFeedStatuses?(): readonly FeedStreamStatus[];
   onFeedStatus?(listener: (status: FeedStreamStatus) => void): () => void;
   onDerivativeTick?(listener: (record: DerivativeRecord) => void): () => void;
+  onBarsBackfilled?(
+    listener: (event: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly bars: readonly BarRecord[];
+      readonly reason: "gap_heal" | "catchup";
+    }) => void,
+  ): () => void;
   subscribeLiquidations?(
     instrumentId: string,
     signal?: { readonly aborted: boolean },

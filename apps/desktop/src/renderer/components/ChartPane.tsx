@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pin } from "lucide-react";
 import { MAX_PINNED_COLLECTORS, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
@@ -39,12 +39,21 @@ export function ChartPane() {
     localDatasets,
     downloadJobs,
     syncLocalDatasets,
+    openDownloadsModal,
+    venueCapabilities,
     filteredOverlays,
     theme,
     locale,
     messages: t,
     loading,
+    loadingMoreHistory = false,
+    hasMoreHistory = true,
+    loadedMarket,
+    loadMoreHistory,
   } = useWorkbench();
+
+  const surfaceInstrumentId = loadedMarket?.instrumentId ?? instrumentId;
+  const surfaceTimeframe = loadedMarket?.timeframe ?? timeframe;
 
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
@@ -52,6 +61,15 @@ export function ChartPane() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
+  const handleNeedOlderBarsRef = useRef<(oldestTs: number) => void>(() => {});
+  handleNeedOlderBarsRef.current = (oldestTs: number) => {
+    if (!loading) {
+      void loadMoreHistory?.(oldestTs);
+    }
+  };
+  const onNeedOlderBars = useCallback((oldestTs: number) => {
+    handleNeedOlderBarsRef.current(oldestTs);
+  }, []);
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
 
@@ -60,14 +78,15 @@ export function ChartPane() {
     if (!el) return;
 
     const adapter = new ChartSurfaceAdapter(el, {
-      instrumentId,
-      timeframe,
+      instrumentId: surfaceInstrumentId,
+      timeframe: surfaceTimeframe,
       bars,
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
       theme,
       locale,
+      onNeedOlderBars,
     });
     adapterRef.current = adapter;
 
@@ -86,24 +105,26 @@ export function ChartPane() {
 
   useEffect(() => {
     adapterRef.current?.update({
-      instrumentId,
-      timeframe,
+      instrumentId: surfaceInstrumentId,
+      timeframe: surfaceTimeframe,
       bars,
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
       theme,
       locale,
+      onNeedOlderBars,
     });
   }, [
-    instrumentId,
-    timeframe,
+    surfaceInstrumentId,
+    surfaceTimeframe,
     bars,
     seriesByPlugin,
     seriesMetaByPlugin,
     filteredOverlays,
     theme,
     locale,
+    onNeedOlderBars,
   ]);
 
   const latestBar = bars[bars.length - 1];
@@ -176,6 +197,81 @@ export function ChartPane() {
   );
   const showContinuityBadge = hasBarGap || isIncrementalSyncing;
 
+  const derivCoverages = matchingDataset?.derivativeCoverages ?? [];
+  const availableDerivCoverages = derivCoverages.filter(
+    (c) => c.availability === "AVAILABLE" && c.earliestTs !== undefined && c.latestTs !== undefined,
+  );
+  const coveredDerivCount = availableDerivCoverages.length;
+  const totalDerivCount = derivCoverages.length;
+  let earliestDerivTs: number | undefined;
+  let latestDerivTs: number | undefined;
+  if (availableDerivCoverages.length > 0) {
+    earliestDerivTs = Math.min(...availableDerivCoverages.map((c) => c.earliestTs!));
+    latestDerivTs = Math.max(...availableDerivCoverages.map((c) => c.latestTs!));
+  } else if (
+    matchingDataset?.hasDerivatives &&
+    matchingDataset.earliestDerivativeTs !== undefined &&
+    matchingDataset.latestDerivativeTs !== undefined
+  ) {
+    earliestDerivTs = matchingDataset.earliestDerivativeTs;
+    latestDerivTs = matchingDataset.latestDerivativeTs;
+  }
+
+  const SevenDaysMs = 7 * 86_400_000;
+  const hasDerivativesGap =
+    contractType === "perpetual" &&
+    bars.length > 0 &&
+    ((earliestDerivTs !== undefined && bars[0]!.tsEvent < earliestDerivTs) ||
+      (!matchingDataset && bars[bars.length - 1]!.tsEvent - bars[0]!.tsEvent > SevenDaysMs));
+
+  const instrumentVenue =
+    activeInstrument?.venue ??
+    (instrumentId.includes(":") ? instrumentId.split(":")[0]!.toLowerCase() : undefined);
+  const venueCap = venueCapabilities.find((v) => v.venue === instrumentVenue) ?? null;
+  const downloadableDerivs = venueCap?.derivatives.filter((d) => d.downloadable) ?? [];
+  const derivWindowSummary = (() => {
+    if (!venueCap || downloadableDerivs.length === 0) {
+      return t.coverageDerivativesGenericWindow;
+    }
+    const earliestHistList = downloadableDerivs
+      .map((d) => d.earliestHistoryTs)
+      .filter((v): v is number => typeof v === "number");
+    const boundedDays = downloadableDerivs
+      .map((d) => d.maxLookbackDays)
+      .filter((v): v is number => typeof v === "number");
+    const detail =
+      earliestHistList.length > 0
+        ? `${formatUtcMinuteLabel(Math.min(...earliestHistList))}~`
+        : boundedDays.length > 0
+          ? `${Math.max(...boundedDays)}d`
+          : t.coverageDerivativesGenericWindow;
+    return t.coverageDerivativesVenueWindow(venueCap.displayName, detail);
+  })();
+
+  const barsRangeText =
+    bars.length > 0
+      ? t.coverageBarsRangeText(
+          formatUtcMinuteLabel(bars[0]!.tsEvent),
+          formatUtcMinuteLabel(bars[bars.length - 1]!.tsEvent),
+          bars.length,
+        )
+      : t.coverageBarsEmpty;
+
+  const derivativesCoverageText =
+    earliestDerivTs !== undefined && latestDerivTs !== undefined
+      ? totalDerivCount > 0
+        ? t.coverageDerivativesArchivedText(
+            formatUtcMinuteLabel(earliestDerivTs),
+            formatUtcMinuteLabel(latestDerivTs),
+            coveredDerivCount,
+            totalDerivCount,
+          )
+        : t.coverageDerivativesArchivedLegacyText(
+            formatUtcMinuteLabel(earliestDerivTs),
+            formatUtcMinuteLabel(latestDerivTs),
+          )
+      : t.coverageDerivativesViewingCacheText(derivWindowSummary);
+
   const isBarUp =
     latestBar !== undefined && Number(latestBar.close) >= Number(latestBar.open);
 
@@ -207,6 +303,31 @@ export function ChartPane() {
               </span>
             ))}
           </div>
+          <button
+            type="button"
+            className="chart-history-btn"
+            data-testid="load-more-history-btn"
+            disabled={loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
+            title={
+              !hasMoreHistory
+                ? t.historyEarliestTitle
+                : loadingMoreHistory
+                  ? t.loadingMoreHistoryBtn
+                  : t.loadMoreHistoryTitle
+            }
+            onClick={() => void loadMoreHistory?.()}
+          >
+            {loadingMoreHistory
+              ? t.loadingMoreHistoryBtn
+              : !hasMoreHistory
+                ? t.historyEarliestBtn
+                : t.loadMoreHistoryBtn}
+          </button>
+          {loading && bars.length > 0 && (
+            <span className="chart-loading-badge" data-testid="chart-loading-badge">
+              {t.switchingTimeframeBadge}
+            </span>
+          )}
         </div>
 
         <div className="chart-toolbar-right">
@@ -226,12 +347,36 @@ export function ChartPane() {
               {isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapDetectedBadge}
             </button>
           )}
+          <button
+            type="button"
+            className={`storage-tier-badge ${matchingDataset ? "is-archived" : "is-viewing-cache"}`}
+            data-testid="storage-tier-badge"
+            title={matchingDataset ? t.storageTierArchivedTooltip : t.storageTierViewingCacheTooltip}
+            onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+          >
+            {matchingDataset ? t.storageTierArchivedBadge : t.storageTierViewingCacheBadge}
+          </button>
           <span
             className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
             data-testid="feed-status-badge"
           >
             {t.feedStatus[effectiveFeedMode]}
           </span>
+          {contractType !== "perpetual" && (
+            <button
+              type="button"
+              className="micro-coverage-badge has-history"
+              data-testid="spot-coverage-badge"
+              title={t.coverageSpotBadgeTooltip}
+              aria-expanded={coverageOpen}
+              onClick={() => {
+                setCoverageOpen((v) => !v);
+                setPinnedListOpen(false);
+              }}
+            >
+              {t.coverageSpotBadge(bars.length)}
+            </button>
+          )}
           {contractType === "perpetual" && (
             <span className="deriv-actions">
               <button
@@ -390,16 +535,48 @@ export function ChartPane() {
           </span>
         </div>
       )}
-      {contractType === "perpetual" && coverageOpen && (
+      {coverageOpen && (
         <div className="micro-popover-bar micro-coverage-details" data-testid="microstructure-coverage-popover">
-          {hasPartialCoverageGap && <div className="coverage-gap-warn">{t.coverageGapWarning}</div>}
-          {!hasMicroHistory && <div>{t.coverageEmptyTooltip}</div>}
-          {microstructureCoverage && (
-            <div className="coverage-notes">
-              <div>{microstructureCoverage.liquidationNote}</div>
-              <div>{microstructureCoverage.orderBookNote}</div>
-            </div>
+          <div className="coverage-row" data-testid="coverage-bars-range">
+            <span className="coverage-row-label">{t.coverageBarsTitle}:</span>
+            <span>{barsRangeText}</span>
+          </div>
+          {contractType === "perpetual" && (
+            <>
+              <div className="coverage-row" data-testid="coverage-derivatives-range">
+                <span className="coverage-row-label">{t.coverageDerivativesTitle}:</span>
+                <span>{derivativesCoverageText}</span>
+              </div>
+              {hasDerivativesGap && (
+                <div className="coverage-gap-warn" data-testid="coverage-derivatives-gap-note">
+                  {t.coverageDerivativesGapNote}
+                </div>
+              )}
+              <div className="coverage-row coverage-micro-section">
+                <span className="coverage-row-label">{t.coverageMicroTitle}:</span>
+                <div className="coverage-notes">
+                  {hasPartialCoverageGap && <div className="coverage-gap-warn">{t.coverageGapWarning}</div>}
+                  {!hasMicroHistory && <div>{t.coverageEmptyTooltip}</div>}
+                  {microstructureCoverage && (
+                    <>
+                      <div>{microstructureCoverage.liquidationNote}</div>
+                      <div>{microstructureCoverage.orderBookNote}</div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </>
           )}
+          <div className="coverage-actions">
+            <button
+              type="button"
+              className="coverage-download-btn"
+              data-testid="coverage-download-history-btn"
+              onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+            >
+              {t.coverageDownloadHistoryBtn}
+            </button>
+          </div>
         </div>
       )}
 
