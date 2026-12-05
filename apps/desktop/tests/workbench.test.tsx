@@ -346,17 +346,33 @@ function makeFakeGatewayClient(overrides?: {
           kind: "funding_rate",
           downloadable: true,
           tier: "FULL_HISTORY",
-          granularities: [{ granularity: "settlement" }],
+          granularities: [{ granularity: "settlement", earliestHistoryTs: Date.UTC(2019, 8, 1) }],
           earliestHistoryTs: Date.UTC(2019, 8, 1),
-          summaryNote: "8h funding",
+          summaryNote: "Per-settlement funding",
+        },
+        {
+          kind: "mark_price",
+          downloadable: true,
+          tier: "FULL_HISTORY",
+          granularities: ["1m", "5m", "15m", "1h", "1w", "1M"].map((granularity) => ({
+            granularity,
+            earliestHistoryTs: Date.UTC(2019, 8, 1),
+          })),
+          earliestHistoryTs: Date.UTC(2019, 8, 1),
+          summaryNote: "Mark price klines",
         },
         {
           kind: "open_interest",
           downloadable: true,
           tier: "FULL_HISTORY",
-          granularities: [{ granularity: "5m" }],
+          granularities: [
+            { granularity: "5m", earliestHistoryTs: Date.UTC(2020, 8, 1) },
+            { granularity: "15m", maxLookbackDays: 30 },
+            { granularity: "1h", maxLookbackDays: 30 },
+            { granularity: "1d", maxLookbackDays: 30 },
+          ],
           earliestHistoryTs: Date.UTC(2020, 8, 1),
-          summaryNote: "5m OI since 2020-09-01",
+          summaryNote: "5m OI since 2020-09-01; 15m..1d 30d",
         },
       ],
       microstructure: [
@@ -394,7 +410,7 @@ function makeFakeGatewayClient(overrides?: {
           kind: "funding_rate",
           downloadable: true,
           tier: "FULL_HISTORY",
-          granularities: [{ granularity: "settlement" }],
+          granularities: [{ granularity: "settlement", earliestHistoryTs: Date.UTC(2019, 8, 1) }],
           earliestHistoryTs: Date.UTC(2019, 8, 1),
           summaryNote: "Funding",
         },
@@ -404,19 +420,27 @@ function makeFakeGatewayClient(overrides?: {
           tier: "BOUNDED_LOOKBACK",
           granularities: [
             { granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 },
+            { granularity: "15m", maxLookbackDays: 15, maxPoints: 1_440 },
             { granularity: "1h", maxLookbackDays: 60, maxPoints: 1_440 },
-            { granularity: "1d", maxLookbackDays: 1_460, maxPoints: 1_440 },
+            { granularity: "4h", maxLookbackDays: 240, maxPoints: 1_440 },
+            { granularity: "1d", maxLookbackDays: 1_440, maxPoints: 1_440 },
           ],
-          maxLookbackDays: 1_460,
+          maxLookbackDays: 1_440,
           summaryNote: "1,440 pt cap",
         },
         {
           kind: "taker_buy_volume",
           downloadable: true,
           tier: "BOUNDED_LOOKBACK",
-          granularities: [{ granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 }],
-          maxLookbackDays: 5,
-          summaryNote: "5m(5d) only",
+          granularities: [
+            { granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 },
+            { granularity: "15m", maxLookbackDays: 15, maxPoints: 1_440 },
+            { granularity: "1h", maxLookbackDays: 60, maxPoints: 1_440 },
+            { granularity: "4h", maxLookbackDays: 240, maxPoints: 1_440 },
+            { granularity: "1d", maxLookbackDays: 1_440, maxPoints: 1_440 },
+          ],
+          maxLookbackDays: 1_440,
+          summaryNote: "5m..1d (1,440 pt cap)",
         },
       ],
       microstructure: [
@@ -463,6 +487,7 @@ function makeFakeGatewayClient(overrides?: {
       qtyStep: assertDecimalStr("0.001"),
       priceScale: 1,
       qtyScale: 3,
+      fundingIntervalHours: 4,
       active: true,
     },
     {
@@ -1899,30 +1924,40 @@ describe("Workbench UI", () => {
     expect(capCard.textContent).toContain("2020-09-01");
     expect(capCard.textContent).toContain("K 线自带主动买量");
     expect(within(capCard).getByTestId("venue-cap-microstructure").textContent).toContain("仅实时与证据快照");
-    expect(within(capCard).getByTestId("venue-cap-gran-funding_rate").textContent).toContain("每期结算 (8h)");
-    expect(within(capCard).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m");
+    expect(within(capCard).getByTestId("venue-cap-gran-funding_rate").textContent).toContain("每期结算");
+    expect(within(capCard).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m · 多年全量");
+    expect(within(capCard).getByTestId("venue-cap-gran-open_interest").textContent).toContain("15m · 近 30 天");
 
-    // Weekly / Monthly / 8h K-line timeframes are shown per venue capability, with quick presets
+    // Weekly / Monthly / 8h K-line timeframes are shown per venue capability, with dynamic derivative period sync
     expect(screen.getByTestId("download-tf-1w")).toBeTruthy();
     expect(screen.getByTestId("download-tf-1M")).toBeTruthy();
     expect(screen.getByTestId("download-tf-8h")).toBeTruthy();
+    expect(screen.getByTestId("download-deriv-preset-match").className).toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-1m").className).toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-15m").className).toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-1h").className).toContain("is-active");
+
     fireEvent.click(screen.getByTestId("download-tf-preset-all"));
     expect(screen.getByTestId("download-tf-1w").className).toContain("is-active");
     expect(screen.getByTestId("download-tf-1M").className).toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-1w").className).toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-1M").className).toContain("is-active");
 
     // Archived dataset rows also display derivative granularity pills
     expect(
       within(btcCard).getByTestId("dataset-deriv-gran-BINANCE:BTC-USDT-PERP-funding_rate").textContent,
-    ).toContain("每期结算 (8h)");
+    ).toContain("每期结算");
 
     fireEvent.change(venueSelect, { target: { value: "okx" } });
     await waitFor(() => {
       const updatedCap = screen.getByTestId("venue-capability-card");
       expect(updatedCap.textContent).toContain("OKX");
       expect(updatedCap.textContent).toContain("1,440");
-      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m");
-      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1h");
-      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1d");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-funding_rate").textContent).toContain("每期结算 (4h)");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("5m · 近 5 天");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1h · 近 60 天");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("4h · 近 240 天");
+      expect(within(updatedCap).getByTestId("venue-cap-gran-open_interest").textContent).toContain("1d · 近 1440 天");
       // OKX excludes 8h while retaining 1w and 1M
       expect(screen.queryByTestId("download-tf-8h")).toBeNull();
       expect(screen.getByTestId("download-tf-1w")).toBeTruthy();
@@ -1948,6 +1983,24 @@ describe("Workbench UI", () => {
       expect(calls.syncLocalDatasets).toHaveBeenCalledWith({});
       const feedback = screen.getByTestId("local-datasets-sync-feedback").textContent ?? "";
       expect(feedback).toContain("OKX:ETH-USDT-PERP");
+    });
+
+    // Toggling an individual derivative period exits match mode and submits explicit derivativeGranularities
+    expect(screen.getByTestId("download-deriv-tf-4h").className).toContain("is-active");
+    fireEvent.click(screen.getByTestId("download-deriv-tf-4h"));
+    expect(screen.getByTestId("download-deriv-preset-match").className).not.toContain("is-active");
+    expect(screen.getByTestId("download-deriv-tf-4h").className).not.toContain("is-active");
+    fireEvent.click(screen.getByTestId("download-deriv-tf-4h"));
+    expect(screen.getByTestId("download-deriv-tf-4h").className).toContain("is-active");
+    fireEvent.click(screen.getByTestId("submit-download-job-btn"));
+    await waitFor(() => {
+      expect(calls.enqueueDownloadJob).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instrumentId: "OKX:BTC-USDT-PERP",
+          includeDerivatives: true,
+          derivativeGranularities: expect.arrayContaining(["settlement", "4h"]),
+        }),
+      );
     });
   });
 

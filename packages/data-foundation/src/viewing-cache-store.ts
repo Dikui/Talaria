@@ -107,6 +107,7 @@ export class ViewingCacheStore {
         row_id INTEGER PRIMARY KEY AUTOINCREMENT,
         instrument_id TEXT NOT NULL,
         kind TEXT NOT NULL,
+        granularity TEXT,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
         value TEXT NOT NULL,
@@ -157,6 +158,14 @@ export class ViewingCacheStore {
       CREATE INDEX IF NOT EXISTS idx_viewing_ob_lookup
         ON viewing_orderbook_summaries (instrument_id, ts_available, ts_event);
     `);
+    this.ensureColumn("viewing_derivatives", "granularity", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, typeDef: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
+    }
   }
 
   private getAnchorMaxTsEvent(instrumentId: string): number | null {
@@ -323,14 +332,15 @@ export class ViewingCacheStore {
         .prepare(
           `
           INSERT INTO viewing_derivatives (
-            instrument_id, kind, ts_event, ts_available,
+            instrument_id, kind, granularity, ts_event, ts_available,
             value, next_funding_ts, funding_interval_hours, revision
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         )
         .run(
           parsed.instrumentId,
           parsed.kind,
+          parsed.granularity ?? null,
           parsed.tsEvent,
           parsed.tsAvailable,
           parsed.value,
@@ -450,7 +460,7 @@ export class ViewingCacheStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM viewing_derivatives
         WHERE instrument_id = ? AND ts_available <= ?
@@ -609,7 +619,7 @@ export class ViewingCacheStore {
     const derivRows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM viewing_derivatives
         WHERE instrument_id = ?
@@ -781,6 +791,9 @@ function mapViewingDerivativeRow(row: Record<string, unknown>): HotDerivativeRow
   const record = DerivativeRecordSchema.parse({
     instrumentId: row.instrument_id,
     kind: row.kind as DerivativeKind,
+    ...(typeof row.granularity === "string" && row.granularity.length > 0
+      ? { granularity: row.granularity }
+      : {}),
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
     value: row.value,

@@ -159,9 +159,25 @@ describe("InstrumentCatalog (Seam 1)", () => {
       const binanceCap = df.getVenueCapability("binance");
       expect(binanceCap).not.toBeNull();
       expect(binanceCap?.bars.supportsTakerBuyInBars).toBe(true);
-      expect(binanceCap?.derivatives.find((d) => d.kind === "open_interest")?.earliestHistoryTs).toBe(
-        Date.UTC(2020, 8, 1),
-      );
+      const binanceOi = binanceCap?.derivatives.find((d) => d.kind === "open_interest");
+      expect(binanceOi?.earliestHistoryTs).toBe(Date.UTC(2020, 8, 1));
+      expect(binanceOi?.granularities[0]).toEqual({
+        granularity: "5m",
+        earliestHistoryTs: Date.UTC(2020, 8, 1),
+      });
+      expect(binanceOi?.granularities.slice(1).map((g) => g.granularity)).toEqual([
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "12h",
+        "1d",
+      ]);
+      expect(binanceOi?.granularities.slice(1).every((g) => g.maxLookbackDays === 30)).toBe(true);
+      const binanceMark = binanceCap?.derivatives.find((d) => d.kind === "mark_price");
+      expect(binanceMark?.granularities).toHaveLength(15);
       expect(binanceCap?.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
         true,
       );
@@ -173,11 +189,20 @@ describe("InstrumentCatalog (Seam 1)", () => {
       expect(okxOi?.tier).toBe("BOUNDED_LOOKBACK");
       expect(okxOi?.granularities).toEqual([
         { granularity: "5m", maxLookbackDays: 5, maxPoints: 1_440 },
+        { granularity: "15m", maxLookbackDays: 15, maxPoints: 1_440 },
+        { granularity: "30m", maxLookbackDays: 30, maxPoints: 1_440 },
         { granularity: "1h", maxLookbackDays: 60, maxPoints: 1_440 },
-        { granularity: "1d", maxLookbackDays: 1_460, maxPoints: 1_440 },
+        { granularity: "2h", maxLookbackDays: 120, maxPoints: 1_440 },
+        { granularity: "4h", maxLookbackDays: 240, maxPoints: 1_440 },
+        { granularity: "6h", maxLookbackDays: 360, maxPoints: 1_440 },
+        { granularity: "12h", maxLookbackDays: 720, maxPoints: 1_440 },
+        { granularity: "1d", maxLookbackDays: 1_440, maxPoints: 1_440 },
       ]);
       const okxTakerBuy = okxCap?.derivatives.find((d) => d.kind === "taker_buy_volume");
-      expect(okxTakerBuy?.maxLookbackDays).toBe(5);
+      expect(okxTakerBuy?.maxLookbackDays).toBe(1_440);
+      expect(okxTakerBuy?.granularities).toHaveLength(9);
+      const okxGlobalLs = okxCap?.derivatives.find((d) => d.kind === "global_long_short_ratio");
+      expect(okxGlobalLs?.granularities.map((g) => g.granularity)).toEqual(["5m", "1h", "1d"]);
       expect(okxCap?.microstructure.map((m) => m.kind).sort()).toEqual([
         "liquidations",
         "orderbook_summary",

@@ -121,6 +121,12 @@ export function DataDownloadsModal({
     "1h",
   ]);
   const [includeDerivatives, setIncludeDerivatives] = useState<boolean>(true);
+  const [syncDerivWithBars, setSyncDerivWithBars] = useState<boolean>(true);
+  const [customDerivGranularities, setCustomDerivGranularities] = useState<readonly string[]>([
+    "1m",
+    "15m",
+    "1h",
+  ]);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [syncTarget, setSyncTarget] = useState<string | null>(null);
@@ -162,6 +168,7 @@ export function DataDownloadsModal({
     setSelectedInstrumentId(targetInstId);
     const targetType = preselectedInstrument?.contractType ?? activeInstrument?.contractType;
     setIncludeDerivatives(targetType !== "spot");
+    setSyncDerivWithBars(true);
     setFormError(null);
   }, [open, preselectedInstrument, activeInstrument, activeVenue, activeVenues]);
 
@@ -232,6 +239,55 @@ export function DataDownloadsModal({
     });
   }, [availableTimeframes]);
 
+  const availableDerivGranularities = useMemo<readonly string[]>(() => {
+    if (!selectedVenueCapability) {
+      return availableTimeframes;
+    }
+    const present = new Set<string>();
+    for (const d of selectedVenueCapability.derivatives) {
+      if (!d.downloadable || d.tier === "UNAVAILABLE") continue;
+      for (const g of d.granularities) {
+        if (g.granularity !== "settlement") {
+          present.add(g.granularity);
+        }
+      }
+    }
+    if (present.size === 0) {
+      return availableTimeframes;
+    }
+    const ordered: string[] = TIMEFRAMES.filter((tf) => present.has(tf));
+    for (const g of present) {
+      if (!ordered.includes(g)) {
+        ordered.push(g);
+      }
+    }
+    return ordered;
+  }, [selectedVenueCapability, availableTimeframes]);
+
+  const selectedDerivGranularities = useMemo<readonly string[]>(() => {
+    const allowed = new Set(availableDerivGranularities);
+    if (syncDerivWithBars) {
+      const matched = selectedTimeframes.filter((tf) => allowed.has(tf));
+      if (matched.length > 0) {
+        return matched;
+      }
+      return availableDerivGranularities.includes("5m")
+        ? ["5m"]
+        : availableDerivGranularities.length > 0
+          ? [availableDerivGranularities[0]!]
+          : [];
+    }
+    const retained = customDerivGranularities.filter((g) => allowed.has(g));
+    if (retained.length > 0) {
+      return retained;
+    }
+    return availableDerivGranularities.includes("5m")
+      ? ["5m"]
+      : availableDerivGranularities.length > 0
+        ? [availableDerivGranularities[0]!]
+        : [];
+  }, [syncDerivWithBars, selectedTimeframes, customDerivGranularities, availableDerivGranularities]);
+
   if (!open) {
     return null;
   }
@@ -245,15 +301,34 @@ export function DataDownloadsModal({
     });
   };
 
+  const toggleDerivGranularity = (gran: string) => {
+    if (!availableDerivGranularities.includes(gran)) {
+      return;
+    }
+    const base = syncDerivWithBars ? selectedDerivGranularities : customDerivGranularities;
+    const next = base.includes(gran)
+      ? base.length > 1
+        ? base.filter((item) => item !== gran)
+        : base
+      : [...base, gran];
+    setSyncDerivWithBars(false);
+    setCustomDerivGranularities(next);
+  };
+
   const handleSubmit = async () => {
     setFormError(null);
     setSubmitting(true);
     try {
+      const derivGrans =
+        isSpot || !includeDerivatives
+          ? undefined
+          : Array.from(new Set(["settlement", ...selectedDerivGranularities]));
       await enqueueDownloadJob({
         instrumentId: selectedInstrumentId,
         timeframes: [...selectedTimeframes],
         rangePreset,
         includeDerivatives: isSpot ? false : includeDerivatives,
+        ...(derivGrans ? { derivativeGranularities: derivGrans } : {}),
       });
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
@@ -652,18 +727,26 @@ export function DataDownloadsModal({
                                   <span className="dataset-deriv-kind">
                                     {t.derivativeKindLabels[cov.kind]}
                                   </span>
-                                  {derivCap && derivCap.granularities.length > 0 && (
-                                    <div
-                                      className="dataset-deriv-gran-chips"
-                                      data-testid={`dataset-deriv-gran-${ds.instrumentId}-${cov.kind}`}
-                                    >
-                                      {derivCap.granularities.map((g) => (
-                                        <span key={g.granularity} className="dataset-deriv-gran-chip">
-                                          {t.venueCapabilityGranularityLabel(g.granularity)}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
+                                  {(() => {
+                                    const displayedGrans =
+                                      cov.granularities && cov.granularities.length > 0
+                                        ? cov.granularities
+                                        : derivCap?.granularities.map((g) => g.granularity) ?? [];
+                                    return (
+                                      displayedGrans.length > 0 && (
+                                        <div
+                                          className="dataset-deriv-gran-chips"
+                                          data-testid={`dataset-deriv-gran-${ds.instrumentId}-${cov.kind}`}
+                                        >
+                                          {displayedGrans.map((g) => (
+                                            <span key={g} className="dataset-deriv-gran-chip">
+                                              {t.venueCapabilityGranularityLabel(g)}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )
+                                    );
+                                  })()}
                                 </div>
                                 {isAvailable ? (
                                   <span className="dataset-deriv-range">
@@ -830,6 +913,49 @@ export function DataDownloadsModal({
               <span>{t.downloadIncludeDerivativesLabel}</span>
             </label>
 
+            {!isSpot && includeDerivatives && (
+              <div className="downloads-field-row" data-testid="download-deriv-granularities-section">
+                <div className="downloads-field-header">
+                  <span className="downloads-field-label">{t.downloadDerivGranularitiesLabel}</span>
+                  <div className="downloads-tf-quick-actions">
+                    <button
+                      type="button"
+                      className={`downloads-tf-quick-btn ${syncDerivWithBars ? "is-active" : ""}`}
+                      data-testid="download-deriv-preset-match"
+                      onClick={() => setSyncDerivWithBars(true)}
+                    >
+                      {t.downloadDerivMatchBarsBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="downloads-tf-quick-btn"
+                      data-testid="download-deriv-preset-all"
+                      onClick={() => {
+                        setSyncDerivWithBars(false);
+                        setCustomDerivGranularities([...availableDerivGranularities]);
+                      }}
+                    >
+                      {t.downloadDerivAllBtn}
+                    </button>
+                  </div>
+                </div>
+                <div className="chip-row">
+                  {availableDerivGranularities.map((gran) => (
+                    <button
+                      key={gran}
+                      type="button"
+                      data-testid={`download-deriv-tf-${gran}`}
+                      className={`filter-chip ${selectedDerivGranularities.includes(gran) ? "is-active" : ""}`}
+                      onClick={() => toggleDerivGranularity(gran)}
+                    >
+                      {gran}
+                    </button>
+                  ))}
+                </div>
+                <div className="downloads-hint">{t.downloadDerivGranularitiesHint}</div>
+              </div>
+            )}
+
             {selectedVenueCapability ? (
               <div className="venue-capability-card" data-testid="venue-capability-card">
                 <div className="venue-capability-header">
@@ -898,14 +1024,48 @@ export function DataDownloadsModal({
                                 className="venue-cap-gran-chips"
                                 data-testid={`venue-cap-gran-${derivCap.kind}`}
                               >
-                                {derivCap.granularities.map((g) => (
-                                  <span key={g.granularity} className="venue-cap-gran-chip">
-                                    {t.venueCapabilityGranularityLabel(g.granularity)}
-                                    {g.maxLookbackDays !== undefined
+                                {derivCap.granularities.map((g) => {
+                                  const isSettlement = g.granularity === "settlement";
+                                  const isActive =
+                                    includeDerivatives &&
+                                    (isSettlement || selectedDerivGranularities.includes(g.granularity));
+                                  const hasMixedLookback = derivCap.granularities.some(
+                                    (item) => item.maxLookbackDays !== undefined,
+                                  );
+                                  const suffix =
+                                    g.maxLookbackDays !== undefined
                                       ? ` · ${t.venueCapabilityLookbackDays(g.maxLookbackDays)}`
-                                      : ""}
-                                  </span>
-                                ))}
+                                      : g.earliestHistoryTs !== undefined && hasMixedLookback
+                                        ? ` · ${t.venueCapabilityTiers.FULL_HISTORY}`
+                                        : "";
+                                  const chipText = `${t.venueCapabilityGranularityLabel(
+                                    g.granularity,
+                                    derivCap.kind === "funding_rate"
+                                      ? currentMarket?.fundingIntervalHours
+                                      : undefined,
+                                  )}${suffix}`;
+                                  if (isSettlement) {
+                                    return (
+                                      <span
+                                        key={g.granularity}
+                                        className={`venue-cap-gran-chip ${isActive ? "is-active" : ""}`}
+                                      >
+                                        {chipText}
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <button
+                                      key={g.granularity}
+                                      type="button"
+                                      disabled={!includeDerivatives}
+                                      className={`venue-cap-gran-chip is-interactive ${isActive ? "is-active" : ""}`}
+                                      onClick={() => toggleDerivGranularity(g.granularity)}
+                                    >
+                                      {chipText}
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
                             {metaLine && <div className="venue-cap-deriv-detail">{metaLine}</div>}

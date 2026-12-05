@@ -20,8 +20,8 @@ import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
 import {
   getVenueCapability,
-  getVenueDownloadableDerivativeWindow,
   getVenueEarliestBarHistoryTs,
+  resolveVenueDerivativeDownloadPlan,
 } from "./venue-capabilities.js";
 
 const DAY_MS = 86_400_000;
@@ -29,6 +29,35 @@ const DEFAULT_ALL_PERP_START_TS = Date.UTC(2019, 8, 1); // 2019-09-01T00:00:00Z
 const DEFAULT_ALL_SPOT_START_TS = Date.UTC(2017, 7, 1); // 2017-08-01T00:00:00Z
 const DERIVATIVE_CHUNK_MS = 15 * DAY_MS;
 const MAX_CHUNKS_PER_TIMEFRAME = 240;
+
+function resolveDerivativeChunkSpanMs(granularity: string): number {
+  switch (granularity) {
+    case "settlement":
+      return 180 * DAY_MS;
+    case "1m":
+    case "3m":
+      return 7 * DAY_MS;
+    case "5m":
+      return DERIVATIVE_CHUNK_MS;
+    case "15m":
+    case "30m":
+    case "1h":
+      return 30 * DAY_MS;
+    case "2h":
+    case "4h":
+    case "6h":
+    case "8h":
+    case "12h":
+      return 90 * DAY_MS;
+    case "1d":
+    case "3d":
+    case "1w":
+    case "1M":
+      return 365 * DAY_MS;
+    default:
+      return DERIVATIVE_CHUNK_MS;
+  }
+}
 
 export interface DownloadBackfillRunner {
   resolveInstrument(instrumentId: string): Instrument;
@@ -43,6 +72,7 @@ export interface DownloadBackfillRunner {
     readonly sinceTs: number;
     readonly untilTs: number;
     readonly kinds?: readonly DerivativeKind[];
+    readonly granularity?: string;
   }): Promise<number>;
   flushColdStore(): Promise<void>;
 }
@@ -171,6 +201,7 @@ export class DownloadManager {
 
     this.ensureColumn("completed_keys_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("skip_bars", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("derivative_granularities_json", "TEXT");
 
     // Recover interrupted RUNNING jobs on restart
     this.db
@@ -264,10 +295,11 @@ export class DownloadManager {
         `
         INSERT INTO download_jobs (
           job_id, venue, instrument_id, timeframes_json, include_derivatives,
+          derivative_granularities_json,
           range_preset, start_ts, end_ts, state, progress_pct,
           bars_downloaded, derivatives_downloaded, current_step, error_message,
           coverage_json, created_ts, updated_ts, skip_bars
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
           state = excluded.state,
           progress_pct = excluded.progress_pct,
@@ -285,6 +317,9 @@ export class DownloadManager {
         validated.instrumentId,
         JSON.stringify(validated.timeframes),
         validated.includeDerivatives ? 1 : 0,
+        validated.derivativeGranularities
+          ? JSON.stringify(validated.derivativeGranularities)
+          : null,
         validated.rangePreset,
         validated.startTs,
         validated.endTs,
@@ -303,12 +338,26 @@ export class DownloadManager {
   }
 
   private rowToJob(row: Record<string, unknown>): DownloadJob {
+    let parsedDerivGrans: string[] | undefined;
+    if (typeof row.derivative_granularities_json === "string") {
+      try {
+        const raw = JSON.parse(row.derivative_granularities_json);
+        if (Array.isArray(raw) && raw.length > 0) {
+          parsedDerivGrans = raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+        }
+      } catch {
+        parsedDerivGrans = undefined;
+      }
+    }
     return DownloadJobSchema.parse({
       jobId: row.job_id,
       venue: row.venue,
       instrumentId: row.instrument_id,
       timeframes: JSON.parse(row.timeframes_json as string),
       includeDerivatives: row.include_derivatives === 1,
+      ...(parsedDerivGrans && parsedDerivGrans.length > 0
+        ? { derivativeGranularities: parsedDerivGrans }
+        : {}),
       rangePreset: row.range_preset,
       startTs: row.start_ts,
       endTs: row.end_ts,
@@ -349,6 +398,7 @@ export class DownloadManager {
     endTs: number,
     includeDerivatives: boolean,
     skipBars: boolean,
+    derivativeGranularities?: readonly string[],
   ): DownloadJob | null {
     const rows = this.db
       .prepare(
@@ -366,7 +416,13 @@ export class DownloadManager {
         ? true
         : !existingSkipBars && timeframes.every((tf) => existing.timeframes.includes(tf));
       const coversRange = existing.startTs <= startTs && existing.endTs >= endTs;
-      const coversDerivatives = !includeDerivatives || existing.includeDerivatives;
+      const coversDerivGrans =
+        !includeDerivatives ||
+        !derivativeGranularities ||
+        derivativeGranularities.length === 0 ||
+        (existing.derivativeGranularities !== undefined &&
+          derivativeGranularities.every((g) => existing.derivativeGranularities!.includes(g)));
+      const coversDerivatives = !includeDerivatives || (existing.includeDerivatives && coversDerivGrans);
       if (coversBars && coversRange && coversDerivatives) {
         return existing;
       }
@@ -417,6 +473,10 @@ export class DownloadManager {
       instrument.contractType === "perpetual" &&
       hasDownloadableDerivatives &&
       (parsed.includeDerivatives ?? true);
+    const derivativeGranularities =
+      includeDerivatives && parsed.derivativeGranularities && parsed.derivativeGranularities.length > 0
+        ? Array.from(new Set(parsed.derivativeGranularities))
+        : undefined;
     const skipBars = options?.skipBars === true;
 
     const existing = this.findCoveringActiveJob(
@@ -426,6 +486,7 @@ export class DownloadManager {
       endTs,
       includeDerivatives,
       skipBars,
+      derivativeGranularities,
     );
     if (existing) {
       return existing;
@@ -437,6 +498,7 @@ export class DownloadManager {
       instrumentId: instrument.instrumentId,
       timeframes: [...timeframes],
       includeDerivatives,
+      ...(derivativeGranularities ? { derivativeGranularities } : {}),
       rangePreset,
       startTs,
       endTs,
@@ -532,6 +594,7 @@ export class DownloadManager {
         readonly key: string;
         readonly kind: "bars" | "derivatives";
         readonly timeframe?: Timeframe;
+        readonly granularity?: string;
         readonly derivativeKinds?: readonly DerivativeKind[];
         readonly sinceTs: number;
         readonly untilTs: number;
@@ -560,33 +623,38 @@ export class DownloadManager {
       }
       if (job.includeDerivatives && instrument.contractType === "perpetual") {
         const refNowTs = this.now();
-        const derivWindow = getVenueDownloadableDerivativeWindow(
+        const granPlans = resolveVenueDerivativeDownloadPlan(
           instrument.venue,
           job.startTs,
           job.endTs,
+          job.derivativeGranularities,
           refNowTs,
+          job.timeframes,
         );
-        if (derivWindow !== null) {
-          const derivTotalSpan = Math.max(1, derivWindow.latestTs - derivWindow.earliestTs + 1);
-          const minDerivChunkForCap = Math.ceil(derivTotalSpan / MAX_CHUNKS_PER_TIMEFRAME);
-          const derivChunkSpan = Math.max(DERIVATIVE_CHUNK_MS, minDerivChunkForCap);
-          for (let t = derivWindow.earliestTs; t <= derivWindow.latestTs; t += derivChunkSpan) {
-            const chunkUntil = Math.min(derivWindow.latestTs, t + derivChunkSpan - 1);
-            const chunkWindow = getVenueDownloadableDerivativeWindow(
+        for (const granPlan of granPlans) {
+          const totalSpan = Math.max(1, granPlan.latestTs - granPlan.earliestTs + 1);
+          const baseChunkSpan = resolveDerivativeChunkSpanMs(granPlan.granularity);
+          const minChunkForCap = Math.ceil(totalSpan / MAX_CHUNKS_PER_TIMEFRAME);
+          const chunkSpan = Math.max(baseChunkSpan, minChunkForCap);
+          for (let t = granPlan.earliestTs; t <= granPlan.latestTs; t += chunkSpan) {
+            const chunkUntil = Math.min(granPlan.latestTs, t + chunkSpan - 1);
+            const chunkPlan = resolveVenueDerivativeDownloadPlan(
               instrument.venue,
               t,
               chunkUntil,
+              [granPlan.granularity],
               refNowTs,
-            );
-            if (!chunkWindow || chunkWindow.eligibleKinds.length === 0) {
+            ).find((p) => p.granularity === granPlan.granularity);
+            if (!chunkPlan || chunkPlan.eligibleKinds.length === 0) {
               continue;
             }
             tasks.push({
-              key: `deriv:${chunkWindow.earliestTs}:${chunkWindow.latestTs}`,
+              key: `deriv:${granPlan.granularity}:${chunkPlan.earliestTs}:${chunkPlan.latestTs}`,
               kind: "derivatives",
-              derivativeKinds: chunkWindow.eligibleKinds,
-              sinceTs: chunkWindow.earliestTs,
-              untilTs: chunkWindow.latestTs,
+              granularity: granPlan.granularity,
+              derivativeKinds: chunkPlan.eligibleKinds,
+              sinceTs: chunkPlan.earliestTs,
+              untilTs: chunkPlan.latestTs,
             });
           }
         }
@@ -631,11 +699,12 @@ export class DownloadManager {
             sinceTs: task.sinceTs,
             untilTs: task.untilTs,
             ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
+            ...(task.granularity ? { granularity: task.granularity } : {}),
           });
           job = {
             ...job,
             derivativesDownloaded: job.derivativesDownloaded + added,
-            currentStep: `Derivatives (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+            currentStep: `Derivatives ${task.granularity ?? "default"} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
           };
         }
 

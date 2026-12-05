@@ -2,16 +2,17 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync } from "node:fs";
 import path from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
-import type {
-  BarRecord,
-  DerivativeKind,
-  DerivativeRecord,
-  Instrument,
-  LiquidationRecord,
-  OrderBookSummaryRecord,
-  PitQueryOptions,
-  PointInTimeView,
-  Timeframe,
+import {
+  TIMEFRAMES,
+  type BarRecord,
+  type DerivativeKind,
+  type DerivativeRecord,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+  type PitQueryOptions,
+  type PointInTimeView,
+  type Timeframe,
 } from "@talaria/types";
 import { instrumentStorageSlug } from "./catalog.js";
 import {
@@ -254,6 +255,7 @@ export class ColdStore {
     monthKey: string,
     rows: readonly HotDerivativeRow[],
     createdTs: number,
+    granularity?: string,
   ): Promise<ColdPartitionEntry> {
     if (rows.length === 0) {
       throw new Error("Cannot export empty derivative partition");
@@ -264,10 +266,11 @@ export class ColdStore {
       (r) => r.record.tsEvent,
       (r) => r.record.tsAvailable,
     );
+    const subKey = granularity && granularity !== "settlement" ? `${kind}__${granularity}` : kind;
     return this.exportParquetAtomic(
       "derivatives",
       instrument,
-      kind,
+      subKey,
       monthKey,
       createdTs,
       async (conn, tmpAbsPath) => {
@@ -275,6 +278,7 @@ export class ColdStore {
           CREATE TEMP TABLE export_derivs (
             instrument_id VARCHAR,
             kind VARCHAR,
+            granularity VARCHAR,
             ts_event BIGINT,
             ts_available BIGINT,
             value DECIMAL(18, ${scale}),
@@ -285,9 +289,9 @@ export class ColdStore {
         `);
         const stmt = await conn.prepare(`
           INSERT INTO export_derivs VALUES (
-            $1, $2, $3, $4,
-            CAST($5 AS DECIMAL(18, ${scale})),
-            $6, $7, $8
+            $1, $2, $3, $4, $5,
+            CAST($6 AS DECIMAL(18, ${scale})),
+            $7, $8, $9
           )
         `);
         try {
@@ -295,20 +299,25 @@ export class ColdStore {
             const r = item.record;
             stmt.bindVarchar(1, r.instrumentId);
             stmt.bindVarchar(2, r.kind);
-            stmt.bindBigInt(3, BigInt(r.tsEvent));
-            stmt.bindBigInt(4, BigInt(r.tsAvailable));
-            stmt.bindVarchar(5, r.value);
-            if (r.nextFundingTs !== undefined) {
-              stmt.bindBigInt(6, BigInt(r.nextFundingTs));
+            if (r.granularity !== undefined) {
+              stmt.bindVarchar(3, r.granularity);
             } else {
-              stmt.bindNull(6);
+              stmt.bindNull(3);
             }
-            if (r.fundingIntervalHours !== undefined) {
-              stmt.bindInteger(7, r.fundingIntervalHours);
+            stmt.bindBigInt(4, BigInt(r.tsEvent));
+            stmt.bindBigInt(5, BigInt(r.tsAvailable));
+            stmt.bindVarchar(6, r.value);
+            if (r.nextFundingTs !== undefined) {
+              stmt.bindBigInt(7, BigInt(r.nextFundingTs));
             } else {
               stmt.bindNull(7);
             }
-            stmt.bindInteger(8, item.revision);
+            if (r.fundingIntervalHours !== undefined) {
+              stmt.bindInteger(8, r.fundingIntervalHours);
+            } else {
+              stmt.bindNull(8);
+            }
+            stmt.bindInteger(9, item.revision);
             await stmt.run();
             stmt.clearBindings();
           }
@@ -666,6 +675,7 @@ export class ColdStore {
         CREATE TEMP TABLE ${coldTable} (
           instrument_id VARCHAR,
           kind VARCHAR,
+          granularity VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
           value DECIMAL(38, 12),
@@ -682,7 +692,7 @@ export class ColdStore {
       `);
       derivSources.push(`
         SELECT
-          instrument_id, kind, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM ${coldTable}
       `);
@@ -695,6 +705,7 @@ export class ColdStore {
         CREATE TEMP TABLE stage_hot_derivs (
           instrument_id VARCHAR,
           kind VARCHAR,
+          granularity VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
           value DECIMAL(38, 12),
@@ -714,9 +725,9 @@ export class ColdStore {
         const kindScale = derivativeScaleForKind(instrument, kind);
         const dStmt = await conn.prepare(`
           INSERT INTO stage_hot_derivs VALUES (
-            $1, $2, $3, $4,
-            CAST(CAST($5 AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
-            $6, $7, $8, $9
+            $1, $2, $3, $4, $5,
+            CAST(CAST($6 AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
+            $7, $8, $9, $10
           )
         `);
         try {
@@ -724,21 +735,26 @@ export class ColdStore {
             const r = item.record;
             dStmt.bindVarchar(1, r.instrumentId);
             dStmt.bindVarchar(2, r.kind);
-            dStmt.bindBigInt(3, BigInt(r.tsEvent));
-            dStmt.bindBigInt(4, BigInt(r.tsAvailable));
-            dStmt.bindVarchar(5, r.value);
-            if (r.nextFundingTs !== undefined) {
-              dStmt.bindBigInt(6, BigInt(r.nextFundingTs));
+            if (r.granularity !== undefined) {
+              dStmt.bindVarchar(3, r.granularity);
             } else {
-              dStmt.bindNull(6);
+              dStmt.bindNull(3);
             }
-            if (r.fundingIntervalHours !== undefined) {
-              dStmt.bindInteger(7, r.fundingIntervalHours);
+            dStmt.bindBigInt(4, BigInt(r.tsEvent));
+            dStmt.bindBigInt(5, BigInt(r.tsAvailable));
+            dStmt.bindVarchar(6, r.value);
+            if (r.nextFundingTs !== undefined) {
+              dStmt.bindBigInt(7, BigInt(r.nextFundingTs));
             } else {
               dStmt.bindNull(7);
             }
-            dStmt.bindInteger(8, item.revision);
-            dStmt.bindInteger(9, item.rowId);
+            if (r.fundingIntervalHours !== undefined) {
+              dStmt.bindInteger(8, r.fundingIntervalHours);
+            } else {
+              dStmt.bindNull(8);
+            }
+            dStmt.bindInteger(9, item.revision);
+            dStmt.bindInteger(10, item.rowId);
             await dStmt.run();
             dStmt.clearBindings();
           }
@@ -748,7 +764,7 @@ export class ColdStore {
       }
       derivSources.push(`
         SELECT
-          instrument_id, kind, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_hot_derivs
         WHERE ts_available <= ${options.cutoffTs}
@@ -756,25 +772,151 @@ export class ColdStore {
     }
 
     const tfMs = timeframeToMs(options.timeframe);
+    const tfLiteral = sqlStringLiteral(options.timeframe);
+    const granMsSql = `
+      CASE COALESCE(d.granularity, '5m')
+        WHEN '1m' THEN 60000
+        WHEN '3m' THEN 180000
+        WHEN '5m' THEN 300000
+        WHEN '15m' THEN 900000
+        WHEN '30m' THEN 1800000
+        WHEN '1h' THEN 3600000
+        WHEN '2h' THEN 7200000
+        WHEN '4h' THEN 14400000
+        WHEN '6h' THEN 21600000
+        WHEN '8h' THEN 28800000
+        WHEN '12h' THEN 43200000
+        WHEN '1d' THEN 86400000
+        WHEN '3d' THEN 259200000
+        WHEN '1w' THEN 604800000
+        WHEN '1M' THEN 2592000000
+        ELSE 300000
+      END
+    `;
     const derivRes = await conn.run(`
       WITH combined_derivs AS (
         ${derivSources.join("\nUNION ALL\n")}
       ),
-      dedup_derivs AS (
+      dedup_raw_derivs AS (
         SELECT
-          instrument_id, kind, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available,
           value, next_funding_ts, funding_interval_hours, revision
         FROM combined_derivs
         QUALIFY ROW_NUMBER() OVER (
-          PARTITION BY kind, ts_event
+          PARTITION BY kind, COALESCE(granularity, ''), ts_event
           ORDER BY ts_available DESC, revision DESC, source_rank DESC
+        ) = 1
+      ),
+      bar_bounds AS (
+        SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
+      ),
+      exact_bounds AS (
+        SELECT
+          kind,
+          MIN(ts_event) AS exact_min_ts,
+          MAX(ts_event) AS exact_max_ts
+        FROM dedup_raw_derivs
+        WHERE granularity = ${tfLiteral}
+        GROUP BY kind
+      ),
+      flow_fallback_winners AS (
+        SELECT
+          d.kind,
+          COALESCE(d.granularity, '') AS win_gran
+        FROM dedup_raw_derivs d
+        CROSS JOIN bar_bounds bb
+        LEFT JOIN exact_bounds eb ON d.kind = eb.kind
+        WHERE d.kind IN ('taker_buy_volume', 'taker_sell_volume')
+          AND COALESCE(d.granularity, '') != ${tfLiteral}
+          AND d.ts_event >= COALESCE(bb.min_bar_ts, 0) - ${tfMs}
+          AND d.ts_event <= ${options.cutoffTs}
+          AND (
+            eb.exact_min_ts IS NULL
+            OR d.ts_event < eb.exact_min_ts
+            OR d.ts_event >= eb.exact_max_ts + ${tfMs}
+          )
+        GROUP BY d.kind, COALESCE(d.granularity, ''), (${granMsSql})
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY d.kind
+          ORDER BY
+            CASE
+              WHEN (${granMsSql}) <= ${tfMs} THEN 0
+              ELSE 1
+            END ASC,
+            CASE
+              WHEN (${granMsSql}) <= ${tfMs} THEN -(${granMsSql})
+              ELSE (${granMsSql})
+            END ASC,
+            CASE WHEN COALESCE(d.granularity, '') = '' THEN 1 ELSE 0 END ASC
+        ) = 1
+      ),
+      scoped_derivs AS (
+        SELECT d.*
+        FROM dedup_raw_derivs d
+        LEFT JOIN exact_bounds eb ON d.kind = eb.kind
+        LEFT JOIN flow_fallback_winners ffw ON d.kind = ffw.kind
+        WHERE
+          d.kind = 'funding_rate'
+          OR (
+            d.kind IN ('taker_buy_volume', 'taker_sell_volume')
+            AND (
+              (
+                eb.exact_min_ts IS NOT NULL
+                AND d.ts_event >= eb.exact_min_ts
+                AND d.ts_event < eb.exact_max_ts + ${tfMs}
+                AND d.granularity = ${tfLiteral}
+              )
+              OR (
+                (
+                  eb.exact_min_ts IS NULL
+                  OR d.ts_event < eb.exact_min_ts
+                  OR d.ts_event >= eb.exact_max_ts + ${tfMs}
+                )
+                AND COALESCE(d.granularity, '') = ffw.win_gran
+              )
+            )
+          )
+          OR (
+            d.kind NOT IN ('funding_rate', 'taker_buy_volume', 'taker_sell_volume')
+            AND (
+              eb.exact_min_ts IS NULL
+              OR (
+                d.ts_event >= eb.exact_min_ts
+                AND d.ts_event < eb.exact_max_ts + ${tfMs}
+                AND d.granularity = ${tfLiteral}
+              )
+              OR d.ts_event < eb.exact_min_ts
+              OR (
+                d.ts_event >= eb.exact_max_ts + ${tfMs}
+                AND (d.granularity IS NULL OR (${granMsSql}) <= ${tfMs})
+              )
+            )
+          )
+      ),
+      dedup_derivs AS (
+        SELECT
+          d.instrument_id, d.kind, d.granularity, d.ts_event, d.ts_available,
+          d.value, d.next_funding_ts, d.funding_interval_hours, d.revision
+        FROM scoped_derivs d
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY d.kind, d.ts_event
+          ORDER BY
+            CASE
+              WHEN d.granularity = ${tfLiteral} THEN 0
+              WHEN d.granularity IS NULL THEN 1
+              WHEN (${granMsSql}) <= ${tfMs} THEN 2
+              ELSE 3
+            END ASC,
+            CASE
+              WHEN (${granMsSql}) <= ${tfMs} THEN -(${granMsSql})
+              ELSE (${granMsSql})
+            END ASC,
+            d.ts_available DESC,
+            d.revision DESC
         ) = 1
       ),
       kinds AS (
         SELECT DISTINCT kind FROM dedup_derivs
-      ),
-      bar_bounds AS (
-        SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
       ),
       bar_kinds AS (
         SELECT b.ts_event + ${tfMs} AS bar_close_ts, k.kind
@@ -785,6 +927,7 @@ export class ColdStore {
         SELECT
           d.instrument_id,
           d.kind,
+          d.granularity,
           d.ts_event,
           d.ts_available,
           CAST(d.value AS VARCHAR) AS value,
@@ -798,6 +941,7 @@ export class ColdStore {
         SELECT
           d.instrument_id,
           d.kind,
+          d.granularity,
           d.ts_event,
           d.ts_available,
           CAST(d.value AS VARCHAR) AS value,
@@ -808,7 +952,7 @@ export class ColdStore {
         WHERE d.ts_event >= bb.min_bar_ts AND d.ts_event <= ${options.cutoffTs}
       )
       SELECT DISTINCT
-        instrument_id, kind, ts_event, ts_available,
+        instrument_id, kind, granularity, ts_event, ts_available,
         value, next_funding_ts, funding_interval_hours, revision
       FROM aligned
       ORDER BY ts_event ASC, kind ASC
@@ -1206,46 +1350,107 @@ export class ColdStore {
   async listDerivativeCoverageStatsByKind(
     instrumentId: string,
     derivPartitions: readonly ColdPartitionEntry[],
-    hotPairs: ReadonlyArray<{ readonly kind: DerivativeKind; readonly tsEvent: number }>,
+    hotPairs: ReadonlyArray<{
+      readonly kind: DerivativeKind;
+      readonly granularity?: string;
+      readonly tsEvent: number;
+    }>,
   ): Promise<
     ReadonlyMap<
       DerivativeKind,
-      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+      {
+        readonly earliestTs: number;
+        readonly latestTs: number;
+        readonly recordCount: number;
+        readonly granularities: readonly string[];
+      }
     >
   > {
     const out = new Map<
       DerivativeKind,
-      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+      {
+        readonly earliestTs: number;
+        readonly latestTs: number;
+        readonly recordCount: number;
+        readonly granularities: readonly string[];
+      }
     >();
     if (derivPartitions.length === 0 && hotPairs.length === 0) {
       return out;
     }
+
+    const tfOrder = new Map<string, number>(TIMEFRAMES.map((tf, idx) => [tf, idx]));
+    const sortGrans = (grans: Iterable<string>): readonly string[] =>
+      Array.from(new Set(grans))
+        .filter((g) => g.length > 0)
+        .sort((a, b) => {
+          if (a === b) return 0;
+          if (a === "settlement") return -1;
+          if (b === "settlement") return 1;
+          const ia = tfOrder.get(a);
+          const ib = tfOrder.get(b);
+          if (ia !== undefined && ib !== undefined) return ia - ib;
+          if (ia !== undefined) return -1;
+          if (ib !== undefined) return 1;
+          return a.localeCompare(b);
+        });
+
     if (derivPartitions.length === 0) {
-      const seenByKind = new Map<DerivativeKind, Set<number>>();
+      const seenByKind = new Map<DerivativeKind, Set<string>>();
+      const gransByKind = new Map<DerivativeKind, Set<string>>();
+      const boundsByKind = new Map<DerivativeKind, { minTs: number; maxTs: number }>();
       for (const pair of hotPairs) {
-        let set = seenByKind.get(pair.kind);
-        if (!set) {
-          set = new Set<number>();
-          seenByKind.set(pair.kind, set);
+        let keySet = seenByKind.get(pair.kind);
+        if (!keySet) {
+          keySet = new Set<string>();
+          seenByKind.set(pair.kind, keySet);
         }
-        set.add(pair.tsEvent);
+        keySet.add(`${pair.granularity ?? ""}|${pair.tsEvent}`);
+        if (pair.granularity) {
+          let gSet = gransByKind.get(pair.kind);
+          if (!gSet) {
+            gSet = new Set<string>();
+            gransByKind.set(pair.kind, gSet);
+          }
+          gSet.add(pair.granularity);
+        }
+        const cur = boundsByKind.get(pair.kind);
+        if (!cur) {
+          boundsByKind.set(pair.kind, { minTs: pair.tsEvent, maxTs: pair.tsEvent });
+        } else {
+          if (pair.tsEvent < cur.minTs) cur.minTs = pair.tsEvent;
+          if (pair.tsEvent > cur.maxTs) cur.maxTs = pair.tsEvent;
+        }
       }
-      for (const [kind, tsSet] of seenByKind) {
-        let minTs = Infinity;
-        let maxTs = -Infinity;
-        for (const ts of tsSet) {
-          if (ts < minTs) minTs = ts;
-          if (ts > maxTs) maxTs = ts;
-        }
-        if (tsSet.size > 0) {
+      for (const [kind, keySet] of seenByKind) {
+        const bounds = boundsByKind.get(kind);
+        if (bounds && keySet.size > 0) {
           out.set(kind, {
-            earliestTs: minTs,
-            latestTs: maxTs,
-            recordCount: tsSet.size,
+            earliestTs: bounds.minTs,
+            latestTs: bounds.maxTs,
+            recordCount: keySet.size,
+            granularities: sortGrans(gransByKind.get(kind) ?? []),
           });
         }
       }
       return out;
+    }
+
+    const partitionGransByKind = new Map<DerivativeKind, Set<string>>();
+    for (const part of derivPartitions) {
+      const sepIdx = part.subKey.indexOf("__");
+      if (sepIdx > 0) {
+        const kind = part.subKey.slice(0, sepIdx) as DerivativeKind;
+        const gran = part.subKey.slice(sepIdx + 2);
+        if (gran.length > 0) {
+          let gSet = partitionGransByKind.get(kind);
+          if (!gSet) {
+            gSet = new Set<string>();
+            partitionGransByKind.set(kind, gSet);
+          }
+          gSet.add(gran);
+        }
+      }
     }
 
     return this.session.withConnection(async (conn) => {
@@ -1253,26 +1458,46 @@ export class ColdStore {
       const parquetFilesSql = derivPartitions
         .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
         .join(", ");
-      sources.push(`
-        SELECT kind, ts_event
+      await conn.run(`
+        CREATE TEMP TABLE stage_cold_deriv_cov (
+          instrument_id VARCHAR,
+          kind VARCHAR,
+          granularity VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          value DECIMAL(38, 12),
+          next_funding_ts BIGINT,
+          funding_interval_hours INTEGER,
+          revision INTEGER
+        );
+        INSERT INTO stage_cold_deriv_cov BY NAME
+        SELECT *
         FROM read_parquet([${parquetFilesSql}], union_by_name = true)
-        WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+        WHERE instrument_id = ${sqlStringLiteral(instrumentId)};
       `);
+      sources.push("SELECT kind, granularity, ts_event FROM stage_cold_deriv_cov");
 
       if (hotPairs.length > 0) {
-        await conn.run("CREATE TEMP TABLE stage_hot_deriv_ts (kind VARCHAR, ts_event BIGINT)");
-        const stmt = await conn.prepare("INSERT INTO stage_hot_deriv_ts VALUES ($1, $2)");
+        await conn.run(
+          "CREATE TEMP TABLE stage_hot_deriv_ts (kind VARCHAR, granularity VARCHAR, ts_event BIGINT)",
+        );
+        const stmt = await conn.prepare("INSERT INTO stage_hot_deriv_ts VALUES ($1, $2, $3)");
         try {
           for (const pair of hotPairs) {
             stmt.bindVarchar(1, pair.kind);
-            stmt.bindBigInt(2, BigInt(pair.tsEvent));
+            if (pair.granularity) {
+              stmt.bindVarchar(2, pair.granularity);
+            } else {
+              stmt.bindNull(2);
+            }
+            stmt.bindBigInt(3, BigInt(pair.tsEvent));
             await stmt.run();
             stmt.clearBindings();
           }
         } finally {
           stmt.destroySync();
         }
-        sources.push("SELECT kind, ts_event FROM stage_hot_deriv_ts");
+        sources.push("SELECT kind, granularity, ts_event FROM stage_hot_deriv_ts");
       }
 
       const res = await conn.run(`
@@ -1283,10 +1508,34 @@ export class ColdStore {
           kind,
           MIN(ts_event) AS min_ts,
           MAX(ts_event) AS max_ts,
-          COUNT(DISTINCT ts_event) AS cnt
+          COUNT(DISTINCT COALESCE(granularity, '') || '|' || CAST(ts_event AS VARCHAR)) AS cnt
         FROM combined
         GROUP BY kind
       `);
+      const granRes = await conn.run(`
+        WITH combined AS (
+          ${sources.join("\nUNION ALL\n")}
+        )
+        SELECT DISTINCT kind, granularity
+        FROM combined
+        WHERE granularity IS NOT NULL AND granularity != ''
+      `);
+      const granRows = await granRes.getRowObjectsJS();
+      const gransByKind = new Map<DerivativeKind, Set<string>>();
+      for (const [k, set] of partitionGransByKind) {
+        gransByKind.set(k, new Set(set));
+      }
+      for (const grow of granRows) {
+        const k = grow.kind as DerivativeKind;
+        const g = grow.granularity as string;
+        let gSet = gransByKind.get(k);
+        if (!gSet) {
+          gSet = new Set<string>();
+          gransByKind.set(k, gSet);
+        }
+        gSet.add(g);
+      }
+
       const rows = await res.getRowObjectsJS();
       for (const row of rows) {
         const kind = row.kind as DerivativeKind;
@@ -1294,7 +1543,12 @@ export class ColdStore {
         const latestTs = bigintToSafeInt(row.max_ts, "deriv_max_ts");
         const recordCount = bigintToSafeInt(row.cnt, "deriv_count");
         if (recordCount > 0) {
-          out.set(kind, { earliestTs, latestTs, recordCount });
+          out.set(kind, {
+            earliestTs,
+            latestTs,
+            recordCount,
+            granularities: sortGrans(gransByKind.get(kind) ?? []),
+          });
         }
       }
       return out;

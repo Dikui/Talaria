@@ -5,6 +5,7 @@ import {
   DerivativeRecordSchema,
   LiquidationRecordSchema,
   OrderBookSummaryRecordSchema,
+  TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
   type BarRecord,
@@ -40,6 +41,7 @@ export interface HistoricalQueryOptions {
   readonly sinceTs?: number;
   readonly untilTs?: number;
   readonly limit?: number;
+  readonly granularity?: string;
 }
 
 export interface MarketFeed {
@@ -240,21 +242,27 @@ function toBinanceRawSymbol(instrument: Instrument): string {
   return `${instrument.baseAsset}${instrument.quoteAsset}`;
 }
 
-function toBinanceStatsPeriod(timeframe?: Timeframe): Timeframe {
-  switch (timeframe) {
-    case "5m":
-    case "15m":
-    case "30m":
-    case "1h":
-    case "2h":
-    case "4h":
-    case "6h":
-    case "12h":
-    case "1d":
-      return timeframe;
-    default:
-      return "5m";
+const BINANCE_STATS_PERIODS = new Set<Timeframe>([
+  "5m",
+  "15m",
+  "30m",
+  "1h",
+  "2h",
+  "4h",
+  "6h",
+  "12h",
+  "1d",
+]);
+
+function isTimeframeValue(value: string | undefined): value is Timeframe {
+  return value !== undefined && (TIMEFRAMES as readonly string[]).includes(value);
+}
+
+function toBinanceStatsPeriod(timeframe?: Timeframe): Timeframe | null {
+  if (timeframe === undefined) {
+    return "5m";
   }
+  return BINANCE_STATS_PERIODS.has(timeframe) ? timeframe : null;
 }
 
 function normalizeOhlcvTuple(
@@ -656,9 +664,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const putRecord = (rec: DerivativeRecord): void => {
       if (options.sinceTs !== undefined && rec.tsEvent < options.sinceTs) return;
       if (options.untilTs !== undefined && rec.tsEvent > options.untilTs) return;
-      dedup.set(`${rec.kind}|${rec.tsEvent}`, rec);
+      dedup.set(`${rec.kind}|${rec.granularity ?? ""}|${rec.tsEvent}`, rec);
     };
     const preferRawHttp = this.shouldPreferRawHttp();
+    const explicitGran = options.granularity;
+    const explicitTf: Timeframe | undefined = isTimeframeValue(explicitGran)
+      ? explicitGran
+      : undefined;
 
     if (want.has("funding_rate") && !preferRawHttp) {
       const rest = this.getRest();
@@ -676,6 +688,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "funding_rate",
+              granularity: "settlement",
               tsEvent: entry.timestamp,
               tsAvailable: fetchTs,
               value: normalizeExchangeDecimal(entry.fundingRate),
@@ -733,6 +746,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               DerivativeRecordSchema.parse({
                 instrumentId: instrument.instrumentId,
                 kind: "funding_rate",
+                granularity: "settlement",
                 tsEvent,
                 tsAvailable: fetchTs,
                 value: normalizeExchangeDecimal(entry.fundingRate),
@@ -768,6 +782,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "funding_rate",
+                  granularity: "settlement",
                   tsEvent,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(entry.fundingRate),
@@ -814,11 +829,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
 
-    if ((want.has("mark_price") || want.has("index_price") || want.has("premium_index")) && preferRawHttp) {
+    if (
+      (want.has("mark_price") || want.has("index_price") || want.has("premium_index")) &&
+      preferRawHttp &&
+      (explicitGran === undefined || explicitTf !== undefined)
+    ) {
       const rawSymbol = toBinanceRawSymbol(instrument);
       const untilTs = options.untilTs ?? fetchTs;
       const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
-      const interval: Timeframe = untilTs - sinceTs > 90 * DAY_MS ? "1h" : "5m";
+      const interval: Timeframe = explicitTf ?? (untilTs - sinceTs > 90 * DAY_MS ? "1h" : "5m");
       const needMark = want.has("mark_price") || want.has("premium_index");
       const needIndex = want.has("index_price") || want.has("premium_index");
 
@@ -865,6 +884,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "mark_price",
+              granularity: interval,
               tsEvent,
               tsAvailable: fetchTs,
               value: alignPriceToTick(val, instrument.priceTick),
@@ -878,6 +898,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "index_price",
+              granularity: interval,
               tsEvent,
               tsAvailable: fetchTs,
               value: alignPriceToTick(val, instrument.priceTick),
@@ -894,6 +915,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "premium_index",
+              granularity: interval,
               tsEvent,
               tsAvailable: fetchTs,
               value: divideExchangeDecimal(diff, idxVal),
@@ -916,10 +938,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     if (want.has("open_interest") && !preferRawHttp) {
       const rest = this.getRest();
-      if (rest.fetchOpenInterestHistory && options.sinceTs !== undefined) {
+      const restGran = explicitTf ? toBinanceStatsPeriod(explicitTf) : "5m";
+      if (rest.fetchOpenInterestHistory && options.sinceTs !== undefined && restGran !== null) {
         const oiList = await rest.fetchOpenInterestHistory(
           instrument.symbol,
-          "5m",
+          restGran,
           options.sinceTs,
           options.limit,
         );
@@ -932,6 +955,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "open_interest",
+              granularity: restGran,
               tsEvent: item.timestamp,
               tsAvailable: fetchTs,
               value: normalizeExchangeDecimal(rawVal),
@@ -947,6 +971,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "open_interest",
+              ...(restGran !== null ? { granularity: restGran } : {}),
               tsEvent,
               tsAvailable: fetchTs,
               value: normalizeExchangeDecimal(rawVal),
@@ -960,11 +985,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
       const liveWindowStart = fetchTs - (THIRTY_DAYS_MS - DAY_MS);
       const recentBoundary = Math.max(sinceTs, liveWindowStart);
-      const period = toBinanceStatsPeriod();
-      const periodMs = timeframeToMs(period);
+      const statsPeriod: Timeframe | null =
+        explicitGran === undefined
+          ? "5m"
+          : explicitTf !== undefined
+            ? toBinanceStatsPeriod(explicitTf)
+            : null;
+      const takerTf: Timeframe | null =
+        explicitGran === undefined ? "5m" : explicitTf ?? null;
 
-      // 1) Binance Vision daily metrics archives for dates older than live REST window
-      if (needVisionMetrics && sinceTs < liveWindowStart) {
+      // 1) Binance Vision daily metrics archives (5m only) for dates older than live REST window
+      if (needVisionMetrics && statsPeriod === "5m" && sinceTs < liveWindowStart) {
         const archiveEnd = Math.min(untilTs, liveWindowStart);
         const startDay = Math.max(Math.floor(sinceTs / DAY_MS) * DAY_MS, MIN_VISION_METRICS_TS);
         for (let dayTs = startDay; dayTs <= archiveEnd; dayTs += DAY_MS) {
@@ -988,6 +1019,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     DerivativeRecordSchema.parse({
                       instrumentId: instrument.instrumentId,
                       kind,
+                      granularity: "5m",
                       tsEvent: parsedMs,
                       tsAvailable: fetchTs,
                       value: normalizeExchangeDecimal(rawVal),
@@ -1007,15 +1039,20 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
       }
 
-      // 2) Derive 5m taker_buy_volume / taker_sell_volume from historical 5m klines beyond live window
-      if ((want.has("taker_buy_volume") || want.has("taker_sell_volume")) && sinceTs < liveWindowStart) {
-        const takerArchiveEnd = Math.min(untilTs, liveWindowStart);
-        const fiveMinMs = timeframeToMs("5m");
+      // 2) Derive taker_buy_volume / taker_sell_volume from historical klines for takerTf
+      const takerSupportsStatsRest = takerTf !== null && BINANCE_STATS_PERIODS.has(takerTf);
+      if (
+        (want.has("taker_buy_volume") || want.has("taker_sell_volume")) &&
+        takerTf !== null &&
+        (sinceTs < liveWindowStart || !takerSupportsStatsRest)
+      ) {
+        const takerArchiveEnd = takerSupportsStatsRest ? Math.min(untilTs, liveWindowStart) : untilTs;
+        const takerTfMs = timeframeToMs(takerTf);
         let cursor = sinceTs;
         for (let page = 0; page < 300; page += 1) {
           const qs = new URLSearchParams({
             symbol: rawSymbol,
-            interval: "5m",
+            interval: takerTf,
             startTime: String(cursor),
             endTime: String(takerArchiveEnd),
             limit: "1000",
@@ -1035,7 +1072,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             const tsOpen = parseSafeInt(r[0]);
             if (tsOpen === null) continue;
             if (tsOpen > maxTs) maxTs = tsOpen;
-            if (tsOpen < sinceTs || tsOpen > takerArchiveEnd || barCloseTs(tsOpen, "5m") > fetchTs) {
+            if (
+              tsOpen < sinceTs ||
+              tsOpen > takerArchiveEnd ||
+              barCloseTs(tsOpen, takerTf) > fetchTs
+            ) {
               continue;
             }
             if (r[5] === undefined || r[9] === undefined) continue;
@@ -1049,6 +1090,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "taker_buy_volume",
+                  granularity: takerTf,
                   tsEvent: tsOpen,
                   tsAvailable: fetchTs,
                   value: buyVol,
@@ -1060,6 +1102,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "taker_sell_volume",
+                  granularity: takerTf,
                   tsEvent: tsOpen,
                   tsAvailable: fetchTs,
                   value: sellVol,
@@ -1068,12 +1111,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             }
           }
           if (rows.length < 1000 || maxTs < cursor || maxTs >= takerArchiveEnd) break;
-          cursor = maxTs + fiveMinMs;
+          cursor = maxTs + takerTfMs;
         }
       }
 
       // 3) Live REST stats with pagination for recent <= 29 days
-      if (untilTs >= recentBoundary) {
+      if (statsPeriod !== null && untilTs >= recentBoundary) {
+        const period = statsPeriod;
+        const periodMs = timeframeToMs(period);
         const fetchFuturesStats = async (
           endpoint: string,
           minValidTs = 0,
@@ -1123,6 +1168,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "open_interest",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.sumOpenInterest),
@@ -1134,6 +1180,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "open_interest_value",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.sumOpenInterestValue),
@@ -1151,6 +1198,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "top_long_short_position_ratio",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.longShortRatio),
@@ -1168,6 +1216,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "top_long_short_account_ratio",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.longShortRatio),
@@ -1185,6 +1234,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "global_long_short_ratio",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.longShortRatio),
@@ -1203,6 +1253,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "taker_buy_volume",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.buyVol),
@@ -1214,6 +1265,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
                   kind: "taker_sell_volume",
+                  granularity: period,
                   tsEvent: r.timestamp,
                   tsAvailable: fetchTs,
                   value: normalizeExchangeDecimal(r.sellVol),
@@ -1226,7 +1278,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
 
     return Array.from(dedup.values()).sort(
-      (a, b) => a.tsEvent - b.tsEvent || a.kind.localeCompare(b.kind),
+      (a, b) =>
+        a.tsEvent - b.tsEvent ||
+        a.kind.localeCompare(b.kind) ||
+        (a.granularity ?? "").localeCompare(b.granularity ?? ""),
     );
   }
 

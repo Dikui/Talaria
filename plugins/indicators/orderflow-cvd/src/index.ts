@@ -78,6 +78,8 @@ export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginCompute
 
     const alignedBuy = ctx.alignDerivativesToBars("taker_buy_volume");
     const alignedSell = ctx.alignDerivativesToBars("taker_sell_volume");
+    const buyWindows = ctx.getDerivativesInBarWindows("taker_buy_volume");
+    const sellWindows = ctx.getDerivativesInBarWindows("taker_sell_volume");
 
     const deltaPoints: PluginSeriesPoint[] = [];
     const cvdPoints: PluginSeriesPoint[] = [];
@@ -94,18 +96,65 @@ export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginCompute
         const totalVol = new FinDecimal(assertDecimalStr(bar.volume));
         barDelta = buyVol.times("2").minus(totalVol);
       } else {
-        const buyDeriv = alignedBuy[i] ?? null;
-        const sellDeriv = alignedSell[i] ?? null;
-        if (
-          buyDeriv &&
-          sellDeriv &&
-          buyDeriv.tsEvent === sellDeriv.tsEvent &&
-          buyDeriv.tsEvent > prevTakerTsEvent
-        ) {
-          prevTakerTsEvent = buyDeriv.tsEvent;
-          barDelta = new FinDecimal(assertDecimalStr(buyDeriv.value)).minus(
-            new FinDecimal(assertDecimalStr(sellDeriv.value)),
+        const barBuys = buyWindows[i] ?? [];
+        const barSells = sellWindows[i] ?? [];
+        const exactBuy = barBuys.find((b) => b.granularity === ctx.timeframe);
+        const exactSell = exactBuy
+          ? barSells.find(
+              (s) => s.granularity === ctx.timeframe && s.tsEvent === exactBuy.tsEvent,
+            )
+          : undefined;
+        if (exactBuy && exactSell && exactBuy.tsEvent > prevTakerTsEvent) {
+          prevTakerTsEvent = exactBuy.tsEvent;
+          barDelta = new FinDecimal(assertDecimalStr(exactBuy.value)).minus(
+            new FinDecimal(assertDecimalStr(exactSell.value)),
           );
+        } else if (barBuys.length > 0 && barSells.length > 0) {
+          const sellByKey = new Map<string, (typeof barSells)[number]>();
+          for (const s of barSells) {
+            sellByKey.set(`${s.granularity ?? ""}|${s.tsEvent}`, s);
+          }
+          let sumDelta = new FinDecimal("0");
+          let matchedAny = false;
+          let maxMatchedTs = prevTakerTsEvent;
+          for (const b of barBuys) {
+            if (b.tsEvent <= prevTakerTsEvent) {
+              continue;
+            }
+            const s =
+              sellByKey.get(`${b.granularity ?? ""}|${b.tsEvent}`) ??
+              barSells.find((item) => item.tsEvent === b.tsEvent);
+            if (!s) {
+              continue;
+            }
+            sumDelta = sumDelta.plus(
+              new FinDecimal(assertDecimalStr(b.value)).minus(
+                new FinDecimal(assertDecimalStr(s.value)),
+              ),
+            );
+            matchedAny = true;
+            if (b.tsEvent > maxMatchedTs) {
+              maxMatchedTs = b.tsEvent;
+            }
+          }
+          if (matchedAny) {
+            prevTakerTsEvent = maxMatchedTs;
+            barDelta = sumDelta;
+          }
+        } else {
+          const buyDeriv = alignedBuy[i] ?? null;
+          const sellDeriv = alignedSell[i] ?? null;
+          if (
+            buyDeriv &&
+            sellDeriv &&
+            buyDeriv.tsEvent === sellDeriv.tsEvent &&
+            buyDeriv.tsEvent > prevTakerTsEvent
+          ) {
+            prevTakerTsEvent = buyDeriv.tsEvent;
+            barDelta = new FinDecimal(assertDecimalStr(buyDeriv.value)).minus(
+              new FinDecimal(assertDecimalStr(sellDeriv.value)),
+            );
+          }
         }
       }
 

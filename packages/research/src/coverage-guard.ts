@@ -135,6 +135,24 @@ function formatUtcDate(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
+const GRANULARITY_MS_LOOKUP = new Map<string, number>([
+  ["1m", timeframeToMs("1m")],
+  ["3m", timeframeToMs("3m")],
+  ["5m", timeframeToMs("5m")],
+  ["15m", timeframeToMs("15m")],
+  ["30m", timeframeToMs("30m")],
+  ["1h", timeframeToMs("1h")],
+  ["2h", timeframeToMs("2h")],
+  ["4h", timeframeToMs("4h")],
+  ["6h", timeframeToMs("6h")],
+  ["8h", timeframeToMs("8h")],
+  ["12h", timeframeToMs("12h")],
+  ["1d", timeframeToMs("1d")],
+  ["3d", timeframeToMs("3d")],
+  ["1w", timeframeToMs("1w")],
+  ["1M", timeframeToMs("1M")],
+]);
+
 function resolveEffectiveLookbackDays(
   capRule: VenueDerivativeKindCapability | undefined,
   timeframe: Timeframe,
@@ -142,28 +160,39 @@ function resolveEffectiveLookbackDays(
   if (!capRule) {
     return undefined;
   }
+  if (capRule.tier === "FULL_HISTORY" && capRule.maxLookbackDays === undefined) {
+    return undefined;
+  }
   const granularities = capRule.granularities;
   if (granularities.length === 0) {
     return capRule.maxLookbackDays;
   }
 
-  const tfMs = timeframeToMs(timeframe);
-  let targetGranularity: string;
-  if (tfMs >= 86_400_000) {
-    targetGranularity = "1d";
-  } else if (tfMs >= 3_600_000) {
-    targetGranularity = "1h";
-  } else {
-    targetGranularity = "5m";
-  }
-
-  const exactMatch = granularities.find(
-    (g) => g.granularity.toLowerCase() === targetGranularity,
-  );
+  const exactMatch = granularities.find((g) => g.granularity === timeframe);
   if (exactMatch?.maxLookbackDays !== undefined) {
     return exactMatch.maxLookbackDays;
   }
-  return capRule.maxLookbackDays;
+
+  const tfMs = timeframeToMs(timeframe);
+  let bestFiner: { readonly ms: number; readonly days: number } | null = null;
+  let bestCoarser: { readonly ms: number; readonly days: number } | null = null;
+  for (const g of granularities) {
+    if (g.maxLookbackDays === undefined) {
+      continue;
+    }
+    const gMs = GRANULARITY_MS_LOOKUP.get(g.granularity);
+    if (gMs === undefined) {
+      continue;
+    }
+    if (gMs <= tfMs) {
+      if (!bestFiner || gMs > bestFiner.ms) {
+        bestFiner = { ms: gMs, days: g.maxLookbackDays };
+      }
+    } else if (!bestCoarser || gMs < bestCoarser.ms) {
+      bestCoarser = { ms: gMs, days: g.maxLookbackDays };
+    }
+  }
+  return bestFiner?.days ?? bestCoarser?.days ?? capRule.maxLookbackDays;
 }
 
 function resolveDerivativeLocalBounds(

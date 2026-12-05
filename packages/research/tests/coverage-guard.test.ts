@@ -163,37 +163,63 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
     await scanner.close();
   }, 15_000);
 
-  it("warns on OKX taker_buy_volume/taker_sell_volume older than 5 days while Binance bar-level takerBuyVolume needs no warning", async () => {
+  it("warns on OKX 5m taker lookback >5d and 4h taker lookback >240d while Binance bar-level takerBuyVolume needs no warning", async () => {
     const dataDir = makeTempDir();
     const refNowTs = Date.UTC(2026, 11, 10, 0, 0, 0);
-    const startTs = refNowTs - 10 * DAY_MS;
+    const startTs5m = refNowTs - 10 * DAY_MS;
     const fiveDaysAgo = refNowTs - 5 * DAY_MS;
+    const startTs4h = refNowTs - 260 * DAY_MS;
+    const fiveMinMs = 300_000;
 
     const writer = new TalariaDataFoundation({
       dataDir,
-      flushThreshold: 2000,
+      flushThreshold: 5000,
       now: () => refNowTs,
     });
 
-    // Seed 10 days of 4h bars on BOTH OKX (no bar takerBuyVolume) and BINANCE (bar takerBuyVolume present)
-    // and taker_buy_volume/taker_sell_volume on OKX only for the recent 5 days
-    const stepMs = 4 * HOUR_MS;
-    for (let ts = startTs; ts <= refNowTs; ts += stepMs) {
+    // Seed sparse 5m bars for OKX ([now-10d .. now-10d+20*5m] & [now-5d .. now-5d+20*5m] & tip at refNowTs)
+    const fiveMinWindows = [
+      { from: startTs5m, count: 20, withTaker: false },
+      { from: fiveDaysAgo, count: 20, withTaker: true },
+      { from: refNowTs - 10 * fiveMinMs, count: 11, withTaker: true },
+    ];
+    for (const win of fiveMinWindows) {
+      for (let i = 0; i < win.count; i += 1) {
+        const ts = win.from + i * fiveMinMs;
+        await writer.ingestBar({
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "5m",
+          tsEvent: ts,
+          tsAvailable: ts + fiveMinMs,
+          open: assertDecimalStr("95000"),
+          high: assertDecimalStr("95100"),
+          low: assertDecimalStr("94900"),
+          close: assertDecimalStr("95050"),
+          volume: assertDecimalStr("100"),
+          isClosed: true,
+        });
+        if (win.withTaker) {
+          await writer.ingestDerivative(makeDeriv("OKX:BTC-USDT-PERP", "taker_buy_volume", ts, "300"));
+          await writer.ingestDerivative(makeDeriv("OKX:BTC-USDT-PERP", "taker_sell_volume", ts, "250"));
+        }
+      }
+    }
+
+    // Seed 4h bars for OKX ([now-260d .. now-250d]) and BINANCE ([now-10d .. now] with bar takerBuyVolume)
+    const step4hMs = 4 * HOUR_MS;
+    for (let ts = startTs4h; ts <= refNowTs - 250 * DAY_MS; ts += step4hMs) {
       await writer.ingestBar({
         ...makeHourlyBar("OKX:BTC-USDT-PERP", ts, "95000", false),
         timeframe: "4h",
-        tsAvailable: ts + stepMs,
+        tsAvailable: ts + step4hMs,
       });
+    }
+    for (let ts = startTs5m; ts <= refNowTs; ts += step4hMs) {
       await writer.ingestBar({
         ...makeHourlyBar("BINANCE:BTC-USDT-PERP", ts, "95000", true),
         timeframe: "4h",
-        tsAvailable: ts + stepMs,
+        tsAvailable: ts + step4hMs,
       });
-      if (ts >= fiveDaysAgo) {
-        await writer.ingestDerivative(makeDeriv("OKX:BTC-USDT-PERP", "taker_buy_volume", ts, "300"));
-        await writer.ingestDerivative(makeDeriv("OKX:BTC-USDT-PERP", "taker_sell_volume", ts, "250"));
-      }
-      // Seed full 10d taker_buy_volume & taker_sell_volume on BINANCE to verify cross-venue isolation
       await writer.ingestDerivative(
         makeDeriv("BINANCE:BTC-USDT-PERP", "taker_buy_volume", ts, "900"),
       );
@@ -210,12 +236,12 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       now: () => refNowTs,
     });
 
-    // OKX scan across [now - 10d .. now - 6d] with indicator.orderflow-cvd -> must warn, never borrow Binance
-    const okxOldReport = await scanner.scan({
+    // 1) OKX 5m scan across [now - 10d .. now - 10d + 15*5m] -> VENUE_DERIVATIVE_LOOKBACK_BOUND (5d), never borrows Binance
+    const okxOld5mReport = await scanner.scan({
       instrumentId: "OKX:BTC-USDT-PERP",
-      timeframe: "4h",
-      startTs,
-      endTs: refNowTs - 6 * DAY_MS,
+      timeframe: "5m",
+      startTs: startTs5m,
+      endTs: startTs5m + 15 * fiveMinMs,
       pluginIds: ["indicator.orderflow-cvd"],
       warmupBars: 5,
       horizonBars: 2,
@@ -223,7 +249,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
     });
 
     expect(
-      okxOldReport.warnings.some(
+      okxOld5mReport.warnings.some(
         (w) =>
           w.code === "VENUE_DERIVATIVE_LOOKBACK_BOUND" &&
           w.dataKind === "taker_buy_volume" &&
@@ -232,7 +258,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       ),
     ).toBe(true);
     expect(
-      okxOldReport.warnings.some(
+      okxOld5mReport.warnings.some(
         (w) =>
           w.code === "PARTIAL_DERIVATIVE_COVERAGE" &&
           w.dataKind === "taker_buy_volume" &&
@@ -240,7 +266,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       ),
     ).toBe(true);
     expect(
-      okxOldReport.warnings.some(
+      okxOld5mReport.warnings.some(
         (w) =>
           w.code === "VENUE_DERIVATIVE_LOOKBACK_BOUND" &&
           w.dataKind === "taker_sell_volume" &&
@@ -248,24 +274,45 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       ),
     ).toBe(true);
 
-    // OKX scan within recent 5d produces zero warnings
-    const okxRecentReport = await scanner.scan({
+    // 2) OKX 5m scan within recent 5d produces zero warnings
+    const okxRecent5mReport = await scanner.scan({
       instrumentId: "OKX:BTC-USDT-PERP",
-      timeframe: "4h",
+      timeframe: "5m",
       startTs: fiveDaysAgo,
-      endTs: refNowTs,
+      endTs: fiveDaysAgo + 15 * fiveMinMs,
       pluginIds: ["indicator.orderflow-cvd"],
       warmupBars: 5,
       horizonBars: 2,
       referenceTs: refNowTs,
     });
-    expect(okxRecentReport.warnings).toEqual([]);
+    expect(okxRecent5mReport.warnings).toEqual([]);
 
-    // Binance 10d scan with bar-level takerBuyVolume produces zero warnings
+    // 3) OKX 4h scan across [now - 260d .. now - 250d] -> VENUE_DERIVATIVE_LOOKBACK_BOUND (240d)
+    const okxOld4hReport = await scanner.scan({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "4h",
+      startTs: startTs4h,
+      endTs: refNowTs - 250 * DAY_MS,
+      pluginIds: ["indicator.orderflow-cvd"],
+      warmupBars: 5,
+      horizonBars: 2,
+      referenceTs: refNowTs,
+    });
+    expect(
+      okxOld4hReport.warnings.some(
+        (w) =>
+          w.code === "VENUE_DERIVATIVE_LOOKBACK_BOUND" &&
+          w.dataKind === "taker_buy_volume" &&
+          w.venue === "okx" &&
+          w.venueMaxLookbackDays === 240,
+      ),
+    ).toBe(true);
+
+    // 4) Binance 4h 10d scan with bar-level takerBuyVolume produces zero warnings
     const binanceReport = await scanner.scan({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "4h",
-      startTs,
+      startTs: startTs5m,
       endTs: refNowTs,
       pluginIds: ["indicator.orderflow-cvd"],
       warmupBars: 5,
@@ -275,7 +322,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
     expect(binanceReport.warnings).toEqual([]);
 
     await scanner.close();
-  });
+  }, 15_000);
 
   it("never borrows open_interest or other derivatives cross-venue when OKX is missing local OI", async () => {
     const dataDir = makeTempDir();

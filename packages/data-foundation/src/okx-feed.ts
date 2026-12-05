@@ -2,6 +2,7 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
+  TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
   liquidationDedupKey,
@@ -90,6 +91,47 @@ const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
   "1w": "1Wutc",
   "1M": "1Mutc",
 };
+
+const OKX_RUBIK_CONTRACT_PERIODS: Readonly<
+  Record<string, { readonly apiPeriod: string; readonly lookbackDays: number }>
+> = {
+  "5m": { apiPeriod: "5m", lookbackDays: 5 },
+  "15m": { apiPeriod: "15m", lookbackDays: 15 },
+  "30m": { apiPeriod: "30m", lookbackDays: 30 },
+  "1h": { apiPeriod: "1H", lookbackDays: 60 },
+  "2h": { apiPeriod: "2H", lookbackDays: 120 },
+  "4h": { apiPeriod: "4H", lookbackDays: 240 },
+  "6h": { apiPeriod: "6H", lookbackDays: 360 },
+  "12h": { apiPeriod: "12H", lookbackDays: 720 },
+  "1d": { apiPeriod: "1D", lookbackDays: 1_440 },
+};
+
+const OKX_RUBIK_GLOBAL_LS_PERIODS: Readonly<
+  Record<string, { readonly apiPeriod: string; readonly lookbackDays: number }>
+> = {
+  "5m": { apiPeriod: "5m", lookbackDays: 5 },
+  "1h": { apiPeriod: "1H", lookbackDays: 60 },
+  "1d": { apiPeriod: "1D", lookbackDays: 1_440 },
+};
+
+function okxPeriodToCanonicalGranularity(apiPeriod: string): string {
+  switch (apiPeriod) {
+    case "1H":
+      return "1h";
+    case "2H":
+      return "2h";
+    case "4H":
+      return "4h";
+    case "6H":
+      return "6h";
+    case "12H":
+      return "12h";
+    case "1D":
+      return "1d";
+    default:
+      return apiPeriod;
+  }
+}
 
 function toOkxInstId(instrument: Instrument): string {
   if (instrument.contractType === "perpetual") {
@@ -644,10 +686,15 @@ export class CcxtOkxFeed implements MarketFeed {
     const untilTs = options.untilTs ?? fetchTs;
     const sinceTs = options.sinceTs ?? untilTs - FIVE_DAYS_MS;
     const dedup = new Map<string, DerivativeRecord>();
+    const explicitGran = options.granularity;
+    const explicitTf: Timeframe | undefined =
+      explicitGran !== undefined && (TIMEFRAMES as readonly string[]).includes(explicitGran)
+        ? (explicitGran as Timeframe)
+        : undefined;
 
     const putRecord = (rec: DerivativeRecord): void => {
       if (rec.tsEvent < sinceTs || rec.tsEvent > untilTs) return;
-      dedup.set(`${rec.kind}|${rec.tsEvent}`, rec);
+      dedup.set(`${rec.kind}|${rec.granularity ?? ""}|${rec.tsEvent}`, rec);
     };
 
     // #1 Funding rate (REST history up to 90d + module=3 bulk ZIP beyond 85d + current funding interval)
@@ -674,6 +721,7 @@ export class CcxtOkxFeed implements MarketFeed {
               DerivativeRecordSchema.parse({
                 instrumentId: instrument.instrumentId,
                 kind: "funding_rate",
+                granularity: "settlement",
                 tsEvent: ft,
                 tsAvailable: fetchTs,
                 value: normalizeExchangeDecimal(item.fundingRate),
@@ -705,6 +753,7 @@ export class CcxtOkxFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "funding_rate",
+              granularity: "settlement",
               tsEvent,
               tsAvailable: fetchTs,
               value: normalizeExchangeDecimal(rateRaw),
@@ -737,6 +786,7 @@ export class CcxtOkxFeed implements MarketFeed {
               DerivativeRecordSchema.parse({
                 instrumentId: instrument.instrumentId,
                 kind: "funding_rate",
+                granularity: "settlement",
                 tsEvent,
                 tsAvailable: fetchTs,
                 value: normalizeExchangeDecimal(entry.fundingRate),
@@ -755,210 +805,344 @@ export class CcxtOkxFeed implements MarketFeed {
     const needMark = want.has("mark_price") || want.has("premium_index");
     const needIndex = want.has("index_price") || want.has("premium_index");
     const spanMs = Math.max(0, untilTs - sinceTs);
-    const candleBar = spanMs > 90 * 86_400_000 ? "1H" : "5m";
+    const candleTf: Timeframe | null =
+      explicitGran === undefined
+        ? spanMs > 90 * 86_400_000
+          ? "1h"
+          : "5m"
+        : explicitTf !== undefined && explicitTf !== "8h"
+          ? explicitTf
+          : null;
+    const candleBar = candleTf !== null ? OKX_BAR_PARAM_MAP[candleTf] : null;
 
-    const [markMap, indexMap] = await Promise.all([
-      needMark
-        ? this.fetchPaginatedCandlesForSeries(
-            "/api/v5/market/history-mark-price-candles",
-            instId,
-            candleBar,
-            sinceTs,
-            untilTs,
-          )
-        : Promise.resolve(new Map<number, DecimalStr>()),
-      needIndex
-        ? this.fetchPaginatedCandlesForSeries(
-            "/api/v5/market/history-index-candles",
-            uly,
-            candleBar,
-            sinceTs,
-            untilTs,
-          )
-        : Promise.resolve(new Map<number, DecimalStr>()),
-    ]);
+    if ((needMark || needIndex) && candleTf !== null && candleBar !== null) {
+      const [markMap, indexMap] = await Promise.all([
+        needMark
+          ? this.fetchPaginatedCandlesForSeries(
+              "/api/v5/market/history-mark-price-candles",
+              instId,
+              candleBar,
+              sinceTs,
+              untilTs,
+            )
+          : Promise.resolve(new Map<number, DecimalStr>()),
+        needIndex
+          ? this.fetchPaginatedCandlesForSeries(
+              "/api/v5/market/history-index-candles",
+              uly,
+              candleBar,
+              sinceTs,
+              untilTs,
+            )
+          : Promise.resolve(new Map<number, DecimalStr>()),
+      ]);
 
-    if (want.has("mark_price")) {
-      for (const [tsEvent, val] of markMap) {
-        putRecord(
-          DerivativeRecordSchema.parse({
-            instrumentId: instrument.instrumentId,
-            kind: "mark_price",
-            tsEvent,
-            tsAvailable: fetchTs,
-            value: alignPriceToTick(val, instrument.priceTick),
-          }),
-        );
+      if (want.has("mark_price")) {
+        for (const [tsEvent, val] of markMap) {
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "mark_price",
+              granularity: candleTf,
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: alignPriceToTick(val, instrument.priceTick),
+            }),
+          );
+        }
+      }
+      if (want.has("index_price")) {
+        for (const [tsEvent, val] of indexMap) {
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "index_price",
+              granularity: candleTf,
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: alignPriceToTick(val, instrument.priceTick),
+            }),
+          );
+        }
+      }
+      if (want.has("premium_index")) {
+        for (const [tsEvent, markVal] of markMap) {
+          const indexVal = indexMap.get(tsEvent);
+          if (!indexVal || cmpDec(indexVal, assertDecimalStr("0")) <= 0) continue;
+          const diff = subtractExchangeDecimal(markVal, indexVal);
+          const premium = divideExchangeDecimal(diff, indexVal);
+          putRecord(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "premium_index",
+              granularity: candleTf,
+              tsEvent,
+              tsAvailable: fetchTs,
+              value: premium,
+            }),
+          );
+        }
       }
     }
-    if (want.has("index_price")) {
-      for (const [tsEvent, val] of indexMap) {
-        putRecord(
-          DerivativeRecordSchema.parse({
-            instrumentId: instrument.instrumentId,
-            kind: "index_price",
-            tsEvent,
-            tsAvailable: fetchTs,
-            value: alignPriceToTick(val, instrument.priceTick),
-          }),
-        );
-      }
-    }
-    if (want.has("premium_index")) {
-      for (const [tsEvent, markVal] of markMap) {
-        const indexVal = indexMap.get(tsEvent);
-        if (!indexVal || cmpDec(indexVal, assertDecimalStr("0")) <= 0) continue;
-        const diff = subtractExchangeDecimal(markVal, indexVal);
-        const premium = divideExchangeDecimal(diff, indexVal);
-        putRecord(
-          DerivativeRecordSchema.parse({
-            instrumentId: instrument.instrumentId,
-            kind: "premium_index",
-            tsEvent,
-            tsAvailable: fetchTs,
-            value: premium,
-          }),
-        );
-      }
-    }
 
-    // #5 Taker buy/sell (5m only to avoid 24x/288x interval-sum mixing),
-    // #6 Open Interest (coin + USD), #7 Long/Short ratios (paginated 1D/1H/5m stitching)
-    const statPeriods: string[] = [];
-    if (sinceTs < fetchTs - SIXTY_DAYS_MS && untilTs >= fetchTs - 1_460 * 86_400_000) {
-      statPeriods.push("1D");
-    }
-    if (sinceTs < fetchTs - FIVE_DAYS_MS && untilTs >= fetchTs - SIXTY_DAYS_MS) {
-      statPeriods.push("1H");
-    }
-    if (untilTs >= fetchTs - FIVE_DAYS_MS) {
-      statPeriods.push("5m");
-    }
-
+    // #5 Taker buy/sell, #6 Open Interest (coin + USD), #7 Long/Short ratios
     const needOi = want.has("open_interest") || want.has("open_interest_value");
     const needTaker = want.has("taker_buy_volume") || want.has("taker_sell_volume");
+    const ratioEndpoints: Array<{
+      readonly kind: DerivativeKind;
+      readonly path: string;
+    }> = [
+      {
+        kind: "top_long_short_position_ratio",
+        path: "/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader",
+      },
+      {
+        kind: "top_long_short_account_ratio",
+        path: "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader",
+      },
+      {
+        kind: "global_long_short_ratio",
+        path: "/api/v5/rubik/stat/contracts/long-short-account-ratio",
+      },
+    ];
 
-    for (const period of statPeriods) {
-      if (needOi) {
-        const oiRows = await this.fetchPaginatedRubikRows(
-          `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
-          period,
-          sinceTs,
-          untilTs,
-        );
-        for (const row of oiRows) {
-          const tsEvent = parseSafeInt(row[0]);
-          if (tsEvent === null) continue;
-          // [ts, oiContracts, oiCoin, oiUsd]
-          if (want.has("open_interest") && row[2] !== undefined) {
+    if (explicitGran !== undefined) {
+      const contractRule = OKX_RUBIK_CONTRACT_PERIODS[explicitGran];
+      if (contractRule && untilTs >= fetchTs - contractRule.lookbackDays * 86_400_000) {
+        if (needOi) {
+          const oiRows = await this.fetchPaginatedRubikRows(
+            `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
+            contractRule.apiPeriod,
+            sinceTs,
+            untilTs,
+          );
+          for (const row of oiRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null) continue;
+            if (want.has("open_interest") && row[2] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest",
+                  granularity: explicitGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[2]),
+                }),
+              );
+            }
+            if (want.has("open_interest_value") && row[3] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest_value",
+                  granularity: explicitGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[3]),
+                }),
+              );
+            }
+          }
+        }
+
+        for (const spec of ratioEndpoints) {
+          if (!want.has(spec.kind)) continue;
+          if (spec.kind === "global_long_short_ratio") {
+            const globalRule = OKX_RUBIK_GLOBAL_LS_PERIODS[explicitGran];
+            if (!globalRule || untilTs < fetchTs - globalRule.lookbackDays * 86_400_000) {
+              continue;
+            }
+          }
+          const paramKey =
+            spec.kind === "global_long_short_ratio"
+              ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
+              : `instId=${encodeURIComponent(instId)}`;
+          const ratioRows = await this.fetchPaginatedRubikRows(
+            `${spec.path}?${paramKey}`,
+            contractRule.apiPeriod,
+            sinceTs,
+            untilTs,
+          );
+          for (const row of ratioRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null || row[1] === undefined) continue;
             putRecord(
               DerivativeRecordSchema.parse({
                 instrumentId: instrument.instrumentId,
-                kind: "open_interest",
+                kind: spec.kind,
+                granularity: explicitGran,
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(row[1]),
+              }),
+            );
+          }
+        }
+
+        if (needTaker) {
+          const takerRows = await this.fetchPaginatedRubikRows(
+            `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
+            contractRule.apiPeriod,
+            sinceTs,
+            untilTs,
+          );
+          for (const row of takerRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null) continue;
+            if (want.has("taker_sell_volume") && row[1] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_sell_volume",
+                  granularity: explicitGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[1]),
+                }),
+              );
+            }
+            if (want.has("taker_buy_volume") && row[2] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_buy_volume",
+                  granularity: explicitGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[2]),
+                }),
+              );
+            }
+          }
+        }
+      }
+    } else {
+      // Legacy un-scoped stitching (1D/1H/5m for OI & L/S, 5m only for taker volume)
+      const statPeriods: string[] = [];
+      if (sinceTs < fetchTs - SIXTY_DAYS_MS && untilTs >= fetchTs - 1_460 * 86_400_000) {
+        statPeriods.push("1D");
+      }
+      if (sinceTs < fetchTs - FIVE_DAYS_MS && untilTs >= fetchTs - SIXTY_DAYS_MS) {
+        statPeriods.push("1H");
+      }
+      if (untilTs >= fetchTs - FIVE_DAYS_MS) {
+        statPeriods.push("5m");
+      }
+
+      for (const period of statPeriods) {
+        const canonicalGran = okxPeriodToCanonicalGranularity(period);
+        if (needOi) {
+          const oiRows = await this.fetchPaginatedRubikRows(
+            `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
+            period,
+            sinceTs,
+            untilTs,
+          );
+          for (const row of oiRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null) continue;
+            // [ts, oiContracts, oiCoin, oiUsd]
+            if (want.has("open_interest") && row[2] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest",
+                  granularity: canonicalGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[2]),
+                }),
+              );
+            }
+            if (want.has("open_interest_value") && row[3] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "open_interest_value",
+                  granularity: canonicalGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[3]),
+                }),
+              );
+            }
+          }
+        }
+
+        for (const spec of ratioEndpoints) {
+          if (!want.has(spec.kind)) continue;
+          const paramKey =
+            spec.kind === "global_long_short_ratio"
+              ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
+              : `instId=${encodeURIComponent(instId)}`;
+          const ratioRows = await this.fetchPaginatedRubikRows(
+            `${spec.path}?${paramKey}`,
+            period,
+            sinceTs,
+            untilTs,
+          );
+          for (const row of ratioRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null || row[1] === undefined) continue;
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: spec.kind,
+                granularity: canonicalGran,
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(row[1]),
+              }),
+            );
+          }
+        }
+      }
+
+      if (needTaker && untilTs >= fetchTs - FIVE_DAYS_MS) {
+        const takerRows = await this.fetchPaginatedRubikRows(
+          `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
+          "5m",
+          sinceTs,
+          untilTs,
+        );
+        for (const row of takerRows) {
+          const tsEvent = parseSafeInt(row[0]);
+          if (tsEvent === null) continue;
+          // [ts, sellVol, buyVol]
+          if (want.has("taker_sell_volume") && row[1] !== undefined) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "taker_sell_volume",
+                granularity: "5m",
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: normalizeExchangeDecimal(row[1]),
+              }),
+            );
+          }
+          if (want.has("taker_buy_volume") && row[2] !== undefined) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "taker_buy_volume",
+                granularity: "5m",
                 tsEvent,
                 tsAvailable: fetchTs,
                 value: normalizeExchangeDecimal(row[2]),
               }),
             );
           }
-          if (want.has("open_interest_value") && row[3] !== undefined) {
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: "open_interest_value",
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(row[3]),
-              }),
-            );
-          }
-        }
-      }
-
-      const ratioEndpoints: Array<{
-        readonly kind: DerivativeKind;
-        readonly path: string;
-      }> = [
-        {
-          kind: "top_long_short_position_ratio",
-          path: "/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader",
-        },
-        {
-          kind: "top_long_short_account_ratio",
-          path: "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader",
-        },
-        {
-          kind: "global_long_short_ratio",
-          path: "/api/v5/rubik/stat/contracts/long-short-account-ratio",
-        },
-      ];
-
-      for (const spec of ratioEndpoints) {
-        if (!want.has(spec.kind)) continue;
-        const paramKey =
-          spec.kind === "global_long_short_ratio"
-            ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
-            : `instId=${encodeURIComponent(instId)}`;
-        const ratioRows = await this.fetchPaginatedRubikRows(
-          `${spec.path}?${paramKey}`,
-          period,
-          sinceTs,
-          untilTs,
-        );
-        for (const row of ratioRows) {
-          const tsEvent = parseSafeInt(row[0]);
-          if (tsEvent === null || row[1] === undefined) continue;
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: spec.kind,
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: normalizeExchangeDecimal(row[1]),
-            }),
-          );
-        }
-      }
-    }
-
-    if (needTaker && untilTs >= fetchTs - FIVE_DAYS_MS) {
-      const takerRows = await this.fetchPaginatedRubikRows(
-        `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
-        "5m",
-        sinceTs,
-        untilTs,
-      );
-      for (const row of takerRows) {
-        const tsEvent = parseSafeInt(row[0]);
-        if (tsEvent === null) continue;
-        // [ts, sellVol, buyVol]
-        if (want.has("taker_sell_volume") && row[1] !== undefined) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "taker_sell_volume",
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: normalizeExchangeDecimal(row[1]),
-            }),
-          );
-        }
-        if (want.has("taker_buy_volume") && row[2] !== undefined) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "taker_buy_volume",
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: normalizeExchangeDecimal(row[2]),
-            }),
-          );
         }
       }
     }
 
     return Array.from(dedup.values()).sort(
-      (a, b) => a.tsEvent - b.tsEvent || a.kind.localeCompare(b.kind),
+      (a, b) =>
+        a.tsEvent - b.tsEvent ||
+        a.kind.localeCompare(b.kind) ||
+        (a.granularity ?? "").localeCompare(b.granularity ?? ""),
     );
   }
 

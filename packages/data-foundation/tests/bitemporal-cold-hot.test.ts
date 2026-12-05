@@ -313,4 +313,127 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
 
     await foundation.close();
   });
+
+  it("isolates multi-granularity derivative partitions, resolves exact vs fallback without interleaving or flow mixing, and reports archived granularities", async () => {
+    const dataDir = makeTempDataDir();
+    const hourMs = 3_600_000;
+    const fiveMinMs = 300_000;
+    const baseTs = 1_700_000_400_000; // aligned to 1h (not exact 1h? let's align cleanly)
+    const tHour0 = Math.floor(baseTs / hourMs) * hourMs;
+    const tHour1 = tHour0 + hourMs;
+    const cutoff = tHour1 + hourMs;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar(
+      makeBar({ timeframe: "1h", tsEvent: tHour0, tsAvailable: tHour0 + hourMs }),
+    );
+    await foundation.ingestBar(
+      makeBar({ timeframe: "1h", tsEvent: tHour1, tsAvailable: tHour1 + hourMs }),
+    );
+
+    // tHour0: only 5m exists (before exact 1h window starts at tHour1)
+    for (let m = 0; m < 12; m += 1) {
+      const ts = tHour0 + m * fiveMinMs;
+      await foundation.ingestDerivative(
+        makeDeriv({
+          kind: "open_interest",
+          granularity: "5m",
+          tsEvent: ts,
+          tsAvailable: ts + fiveMinMs,
+          value: String(1000 + m),
+        }),
+      );
+      await foundation.ingestDerivative(
+        makeDeriv({
+          kind: "taker_buy_volume",
+          granularity: "5m",
+          tsEvent: ts,
+          tsAvailable: ts + fiveMinMs,
+          value: "10",
+        }),
+      );
+    }
+
+    // tHour1: both 5m and exact 1h exist -> 1h must win cleanly without 5m interleaving or mixing!
+    for (let m = 0; m < 12; m += 1) {
+      const ts = tHour1 + m * fiveMinMs;
+      await foundation.ingestDerivative(
+        makeDeriv({
+          kind: "open_interest",
+          granularity: "5m",
+          tsEvent: ts,
+          tsAvailable: ts + fiveMinMs,
+          value: String(2000 + m),
+        }),
+      );
+      await foundation.ingestDerivative(
+        makeDeriv({
+          kind: "taker_buy_volume",
+          granularity: "5m",
+          tsEvent: ts,
+          tsAvailable: ts + fiveMinMs,
+          value: "99",
+        }),
+      );
+    }
+    await foundation.ingestDerivative(
+      makeDeriv({
+        kind: "open_interest",
+        granularity: "1h",
+        tsEvent: tHour1,
+        tsAvailable: tHour1 + hourMs,
+        value: "5555",
+      }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({
+        kind: "taker_buy_volume",
+        granularity: "1h",
+        tsEvent: tHour1,
+        tsAvailable: tHour1 + hourMs,
+        value: "777",
+      }),
+    );
+
+    await foundation.flushColdStore();
+
+    const view1h = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+
+    const oiHour1 = view1h.derivatives.filter(
+      (d) => d.kind === "open_interest" && d.tsEvent >= tHour1 && d.tsEvent < tHour1 + hourMs,
+    );
+    expect(oiHour1).toEqual([
+      expect.objectContaining({ kind: "open_interest", granularity: "1h", tsEvent: tHour1, value: "5555" }),
+    ]);
+    const oiHour0 = view1h.derivatives.filter(
+      (d) => d.kind === "open_interest" && d.tsEvent >= tHour0 && d.tsEvent < tHour1,
+    );
+    expect(oiHour0).toHaveLength(12);
+    expect(oiHour0.every((d) => d.granularity === "5m")).toBe(true);
+
+    const takerHour1 = view1h.derivatives.filter(
+      (d) => d.kind === "taker_buy_volume" && d.tsEvent >= tHour1 && d.tsEvent < tHour1 + hourMs,
+    );
+    expect(takerHour1).toEqual([
+      expect.objectContaining({ kind: "taker_buy_volume", granularity: "1h", tsEvent: tHour1, value: "777" }),
+    ]);
+
+    const datasets = await foundation.listLocalDatasets();
+    const btcDs = datasets.find((d) => d.instrumentId === "BTC-USDT-PERP");
+    const oiCov = btcDs?.derivativeCoverages?.find((c) => c.kind === "open_interest");
+    expect(oiCov?.granularities).toEqual(["5m", "1h"]);
+
+    await foundation.close();
+  });
 });

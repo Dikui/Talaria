@@ -11,8 +11,11 @@ import {
   BarGapWindowSchema,
   ChartOverlaySchema,
   ClearViewingCacheResultSchema,
+  CreateDownloadJobInputSchema,
   DecimalStrSchema,
   DeleteArchivedDatasetResultSchema,
+  DerivativeCoverageSummarySchema,
+  DerivativeRecordSchema,
   DOWNLOAD_RANGE_PRESETS,
   DownloadRangePresetSchema,
   EvidenceSnapshotSchema,
@@ -33,7 +36,6 @@ import {
   TimeframeCoverageSummarySchema,
   VenueDataCapabilitySchema,
   ViewingCacheStatsSchema,
-  DerivativeCoverageSummarySchema,
   type CoreEvent,
   type DataFoundationPort,
   type DeterministicCorePort,
@@ -536,7 +538,7 @@ describe("@talaria/types domain contracts and schemas", () => {
           downloadable: true,
           tier: "BOUNDED_LOOKBACK",
           granularities: [
-            { granularity: "5m", maxLookbackDays: 5, maxPoints: 1440 },
+            { granularity: "5m", earliestHistoryTs: 1_598_918_400_000, maxLookbackDays: 5, maxPoints: 1440 },
             { granularity: "1h", maxLookbackDays: 60, maxPoints: 1440 },
             { granularity: "1d", maxLookbackDays: 1460, maxPoints: 1440 },
           ],
@@ -571,10 +573,30 @@ describe("@talaria/types domain contracts and schemas", () => {
       latestTs: 1_700_086_400_000,
       recordCount: 288,
       availability: "AVAILABLE",
+      granularities: ["5m", "1h"],
       venueTier: "BOUNDED_LOOKBACK",
       venueMaxLookbackDays: 1460,
     });
     expect(cov.availability).toBe("AVAILABLE");
+    expect(cov.granularities).toEqual(["5m", "1h"]);
+
+    const derivWithGran = DerivativeRecordSchema.parse({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      kind: "open_interest",
+      granularity: "1h",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_000_100,
+      value: "12345.67",
+    });
+    expect(derivWithGran.granularity).toBe("1h");
+
+    const createDl = CreateDownloadJobInputSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["15m", "1h"],
+      includeDerivatives: true,
+      derivativeGranularities: ["settlement", "15m", "1h"],
+    });
+    expect(createDl.derivativeGranularities).toEqual(["settlement", "15m", "1h"]);
 
     const dsWithCoverages = LocalDatasetSummarySchema.parse({
       instrumentId: "OKX:BTC-USDT-PERP",

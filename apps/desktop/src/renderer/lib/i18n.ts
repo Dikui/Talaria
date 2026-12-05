@@ -66,6 +66,10 @@ export interface WorkbenchMessages {
   readonly downloadTimeframesCommonBtn: string;
   readonly downloadTimeframesAllBtn: string;
   readonly downloadIncludeDerivativesLabel: string;
+  readonly downloadDerivGranularitiesLabel: string;
+  readonly downloadDerivMatchBarsBtn: string;
+  readonly downloadDerivAllBtn: string;
+  readonly downloadDerivGranularitiesHint: string;
   readonly okxOiLsCoverageHint: string;
   readonly venueCapabilityHeading: string;
   readonly venueCapabilityBarsLabel: string;
@@ -76,7 +80,7 @@ export interface WorkbenchMessages {
   readonly venueCapabilityTakerBuyNo: string;
   readonly venueCapabilitySpotOnlyNote: string;
   readonly venueCapabilityTiers: Readonly<Record<DerivativeCapabilityTier, string>>;
-  venueCapabilityGranularityLabel(granularity: string): string;
+  venueCapabilityGranularityLabel(granularity: string, fundingIntervalHours?: number): string;
   venueCapabilitySince(dateStr: string): string;
   venueCapabilityLookbackDays(days: number): string;
   venueCapabilityMaxPoints(pts: number): string;
@@ -336,8 +340,13 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   downloadTimeframesCommonBtn: "常用",
   downloadTimeframesAllBtn: "全选",
   downloadIncludeDerivativesLabel: "同时下载衍生品（资金费率 / 标记与指数价 / 持仓量 / 多空比）",
+  downloadDerivGranularitiesLabel: "衍生品周期",
+  downloadDerivMatchBarsBtn: "同 K 线",
+  downloadDerivAllBtn: "全选",
+  downloadDerivGranularitiesHint:
+    "衍生品按各交易所原生周期下载；看盘切至未下载周期时将自动对齐或聚合可用粒度。",
   okxOiLsCoverageHint:
-    "注：OKX 1m K 线、标记/指数/溢价指数与资金费率支持多年全量归档；持仓量与多空比受 1,440 点上限约束，覆盖 5m（5 天）+ 1H（60 天）+ 1D（4 年），主动买卖覆盖 5m（5 天）。",
+    "注：OKX K 线、标记/指数/溢价指数与资金费率支持多年全量归档；持仓量与多空比受 1,440 点上限约束（合约级 5m..1D，全市场 5m/1H/1D），主动买卖覆盖 5m..1D（1,440 点）。",
   venueCapabilityHeading: "平台数据能力",
   venueCapabilityBarsLabel: "K 线支持",
   venueCapabilityDerivativesLabel: "可下载衍生品与粒度级别",
@@ -351,8 +360,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     BOUNDED_LOOKBACK: "近端受限",
     UNAVAILABLE: "不可下载",
   },
-  venueCapabilityGranularityLabel: (granularity) =>
-    granularity === "settlement" ? "每期结算 (8h)" : granularity,
+  venueCapabilityGranularityLabel: (granularity, fundingIntervalHours) =>
+    granularity === "settlement"
+      ? fundingIntervalHours !== undefined
+        ? `每期结算 (${fundingIntervalHours}h)`
+        : "每期结算"
+      : granularity,
   venueCapabilitySince: (dateStr) => `${dateStr} 起`,
   venueCapabilityLookbackDays: (days) => `近 ${days} 天`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} 点`,
@@ -704,8 +717,13 @@ const EN_MESSAGES: WorkbenchMessages = {
   downloadTimeframesCommonBtn: "Common",
   downloadTimeframesAllBtn: "All",
   downloadIncludeDerivativesLabel: "Include derivatives (funding, mark/index, OI, L/S ratios)",
+  downloadDerivGranularitiesLabel: "Derivative Periods",
+  downloadDerivMatchBarsBtn: "Match K-lines",
+  downloadDerivAllBtn: "All",
+  downloadDerivGranularitiesHint:
+    "Derivatives download at exchange-native periods; viewing un-downloaded timeframes aligns or aggregates from available granularities.",
   okxOiLsCoverageHint:
-    "Note: OKX 1m klines, mark/index/premium & funding history support multi-year bulk archives; OI & L/S ratios are capped at 1,440 points — 5m (5d) + 1H (60d) + 1D (4y), and taker buy/sell covers 5m (5d).",
+    "Note: OKX klines, mark/index/premium & funding history support multi-year bulk archives; OI, top L/S & taker volume support 5m..1D capped at 1,440 points per period (global L/S supports 5m/1H/1D).",
   venueCapabilityHeading: "Venue Data Capability",
   venueCapabilityBarsLabel: "Klines",
   venueCapabilityDerivativesLabel: "Downloadable Derivatives & Granularities",
@@ -720,8 +738,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     BOUNDED_LOOKBACK: "Bounded",
     UNAVAILABLE: "Unavailable",
   },
-  venueCapabilityGranularityLabel: (granularity) =>
-    granularity === "settlement" ? "Per-settlement (8h)" : granularity,
+  venueCapabilityGranularityLabel: (granularity, fundingIntervalHours) =>
+    granularity === "settlement"
+      ? fundingIntervalHours !== undefined
+        ? `Per-settlement (${fundingIntervalHours}h)`
+        : "Per-settlement"
+      : granularity,
   venueCapabilitySince: (dateStr) => `Since ${dateStr}`,
   venueCapabilityLookbackDays: (days) => `${days}d`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} pts`,

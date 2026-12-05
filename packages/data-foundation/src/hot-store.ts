@@ -95,6 +95,7 @@ export class HotStore {
         row_id INTEGER PRIMARY KEY AUTOINCREMENT,
         instrument_id TEXT NOT NULL,
         kind TEXT NOT NULL,
+        granularity TEXT,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
         value TEXT NOT NULL,
@@ -147,6 +148,7 @@ export class HotStore {
     `);
     this.ensureColumn("hot_bars", "taker_buy_volume", "TEXT");
     this.ensureColumn("hot_bars", "taker_buy_quote_volume", "TEXT");
+    this.ensureColumn("hot_derivatives", "granularity", "TEXT");
     this.ensureColumn("hot_derivatives", "funding_interval_hours", "INTEGER");
   }
 
@@ -191,13 +193,14 @@ export class HotStore {
     const parsed = DerivativeRecordSchema.parse(record);
     const stmt = this.db.prepare(`
       INSERT INTO hot_derivatives (
-        instrument_id, kind, ts_event, ts_available,
+        instrument_id, kind, granularity, ts_event, ts_available,
         value, next_funding_ts, funding_interval_hours, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const result = stmt.run(
       parsed.instrumentId,
       parsed.kind,
+      parsed.granularity ?? null,
       parsed.tsEvent,
       parsed.tsAvailable,
       parsed.value,
@@ -390,12 +393,18 @@ export class HotStore {
     instrumentId: string,
   ): ReadonlyMap<
     DerivativeKind,
-    { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+    {
+      readonly earliestTs: number;
+      readonly latestTs: number;
+      readonly recordCount: number;
+      readonly granularities: readonly string[];
+    }
   > {
     const rows = this.db
       .prepare(
         `
-        SELECT kind, MIN(ts_event) AS min_ts, MAX(ts_event) AS max_ts, COUNT(DISTINCT ts_event) AS cnt
+        SELECT kind, MIN(ts_event) AS min_ts, MAX(ts_event) AS max_ts,
+               COUNT(DISTINCT COALESCE(granularity, '') || '|' || CAST(ts_event AS TEXT)) AS cnt
         FROM hot_derivatives
         WHERE instrument_id = ?
         GROUP BY kind
@@ -407,9 +416,29 @@ export class HotStore {
       max_ts: number | null;
       cnt: number;
     }>;
+    const granRows = this.db
+      .prepare(
+        `
+        SELECT DISTINCT kind, granularity
+        FROM hot_derivatives
+        WHERE instrument_id = ? AND granularity IS NOT NULL AND granularity != ''
+      `,
+      )
+      .all(instrumentId) as Array<{ kind: DerivativeKind; granularity: string }>;
+    const gransByKind = new Map<DerivativeKind, string[]>();
+    for (const gr of granRows) {
+      const list = gransByKind.get(gr.kind) ?? [];
+      list.push(gr.granularity);
+      gransByKind.set(gr.kind, list);
+    }
     const out = new Map<
       DerivativeKind,
-      { readonly earliestTs: number; readonly latestTs: number; readonly recordCount: number }
+      {
+        readonly earliestTs: number;
+        readonly latestTs: number;
+        readonly recordCount: number;
+        readonly granularities: readonly string[];
+      }
     >();
     for (const row of rows) {
       if (typeof row.min_ts === "number" && typeof row.max_ts === "number" && row.cnt > 0) {
@@ -417,6 +446,7 @@ export class HotStore {
           earliestTs: row.min_ts,
           latestTs: row.max_ts,
           recordCount: row.cnt,
+          granularities: gransByKind.get(row.kind) ?? [],
         });
       }
     }
@@ -425,18 +455,22 @@ export class HotStore {
 
   readDerivativeKindTsEvents(
     instrumentId: string,
-  ): ReadonlyArray<{ readonly kind: DerivativeKind; readonly tsEvent: number }> {
+  ): ReadonlyArray<{ readonly kind: DerivativeKind; readonly granularity?: string; readonly tsEvent: number }> {
     const rows = this.db
       .prepare(
         `
-        SELECT DISTINCT kind, ts_event
+        SELECT DISTINCT kind, granularity, ts_event
         FROM hot_derivatives
         WHERE instrument_id = ?
         ORDER BY kind ASC, ts_event ASC
       `,
       )
-      .all(instrumentId) as Array<{ kind: DerivativeKind; ts_event: number }>;
-    return rows.map((r) => ({ kind: r.kind, tsEvent: r.ts_event }));
+      .all(instrumentId) as Array<{ kind: DerivativeKind; granularity: string | null; ts_event: number }>;
+    return rows.map((r) => ({
+      kind: r.kind,
+      ...(r.granularity ? { granularity: r.granularity } : {}),
+      tsEvent: r.ts_event,
+    }));
   }
 
   readBarsForQuery(
@@ -463,7 +497,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         WHERE instrument_id = ? AND ts_available <= ?
@@ -493,7 +527,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         ORDER BY row_id ASC
@@ -815,15 +849,16 @@ export class HotStore {
         if (params.derivatives.length > 0) {
           const derivStmt = this.db.prepare(`
             INSERT INTO main.hot_derivatives (
-              instrument_id, kind, ts_event, ts_available,
+              instrument_id, kind, granularity, ts_event, ts_available,
               value, next_funding_ts, funding_interval_hours, revision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           for (const d of params.derivatives) {
             const parsed = DerivativeRecordSchema.parse(d);
             derivStmt.run(
               parsed.instrumentId,
               parsed.kind,
+              parsed.granularity ?? null,
               parsed.tsEvent,
               parsed.tsAvailable,
               parsed.value,
@@ -968,6 +1003,9 @@ function mapHotDerivativeRow(row: Record<string, unknown>): HotDerivativeRow {
   const record = DerivativeRecordSchema.parse({
     instrumentId: row.instrument_id,
     kind: row.kind as DerivativeKind,
+    ...(typeof row.granularity === "string" && row.granularity.length > 0
+      ? { granularity: row.granularity }
+      : {}),
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
     value: row.value,

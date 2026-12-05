@@ -141,7 +141,7 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
   const derivatives: readonly DerivativeRecord[] = latestVisibleByKey(
     view.derivatives,
     view.cutoffTs,
-    (item) => `${item.instrumentId}:${item.kind}:${item.tsEvent}`,
+    (item) => `${item.instrumentId}:${item.kind}:${item.granularity ?? ""}:${item.tsEvent}`,
     () => true,
   );
   const liquidations: readonly LiquidationRecord[] = latestVisibleByKey(
@@ -159,6 +159,7 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
 
   const derivativesByKind = new Map<DerivativeKind, readonly DerivativeRecord[]>();
   const alignedByKind = new Map<DerivativeKind, readonly (DerivativeRecord | null)[]>();
+  const barWindowsByKind = new Map<DerivativeKind, readonly (readonly DerivativeRecord[])[]>();
   let cachedBarLiquidations: readonly BarLiquidationSummary[] | null = null;
   let cachedAlignedOrderBooks: readonly (OrderBookSummaryRecord | null)[] | null = null;
 
@@ -204,6 +205,34 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
       const aligned = alignSeriesToBars(getDerivatives(kind));
       alignedByKind.set(kind, aligned);
       return aligned;
+    },
+    getDerivativesInBarWindows(kind: DerivativeKind): readonly (readonly DerivativeRecord[])[] {
+      const cached = barWindowsByKind.get(kind);
+      if (cached) {
+        return cached;
+      }
+      const series = getDerivatives(kind);
+      let cursor = 0;
+      const windows = bars.map((bar) => {
+        const barOpen = bar.tsEvent;
+        const barClose = computeBarCloseTs(barOpen, view.timeframe);
+        const effectiveClose = barClose <= view.cutoffTs + 1 ? barClose : view.cutoffTs + 1;
+        while (cursor < series.length && series[cursor]!.tsEvent < barOpen) {
+          cursor += 1;
+        }
+        const inWindow: DerivativeRecord[] = [];
+        for (let idx = cursor; idx < series.length; idx += 1) {
+          const rec = series[idx]!;
+          if (rec.tsEvent >= effectiveClose) {
+            break;
+          }
+          inWindow.push(rec);
+        }
+        return Object.freeze(inWindow);
+      });
+      const frozen = Object.freeze(windows);
+      barWindowsByKind.set(kind, frozen);
+      return frozen;
     },
     getLiquidations(filter?: {
       readonly side?: LiquidationSide;

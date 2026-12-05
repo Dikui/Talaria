@@ -66,6 +66,7 @@ export type DerivativeCapabilityTier = z.infer<typeof DerivativeCapabilityTierSc
 
 export const DerivativeGranularityRuleSchema = z.object({
   granularity: z.string().min(1),
+  earliestHistoryTs: z.number().int().nonnegative().optional(),
   maxLookbackDays: z.number().int().positive().optional(),
   maxPoints: z.number().int().positive().optional(),
 });
@@ -154,6 +155,7 @@ export type DerivativeKind = z.infer<typeof DerivativeKindSchema>;
 export const DerivativeRecordSchema = z.object({
   instrumentId: z.string().min(1),
   kind: DerivativeKindSchema,
+  granularity: z.string().min(1).optional(),
   tsEvent: z.number().int().nonnegative(),
   tsAvailable: z.number().int().nonnegative(),
   value: DecimalStrSchema,
@@ -309,6 +311,7 @@ export const DownloadJobSchema = z.object({
   instrumentId: z.string().min(1),
   timeframes: z.array(TimeframeSchema).min(1),
   includeDerivatives: z.boolean(),
+  derivativeGranularities: z.array(z.string().min(1)).min(1).optional(),
   rangePreset: DownloadRangePresetSchema,
   startTs: z.number().int().nonnegative(),
   endTs: z.number().int().nonnegative(),
@@ -329,6 +332,7 @@ export const CreateDownloadJobInputSchema = z.object({
   instrumentId: z.string().min(1),
   timeframes: z.array(TimeframeSchema).min(1).optional(),
   includeDerivatives: z.boolean().optional(),
+  derivativeGranularities: z.array(z.string().min(1)).min(1).optional(),
   rangePreset: DownloadRangePresetSchema.optional(),
   startTs: z.number().int().nonnegative().optional(),
   endTs: z.number().int().nonnegative().optional(),
@@ -389,6 +393,7 @@ export const DerivativeCoverageSummarySchema = z.object({
   latestTs: z.number().int().nonnegative().optional(),
   recordCount: z.number().int().nonnegative(),
   availability: DerivativeCoverageAvailabilitySchema,
+  granularities: z.array(z.string().min(1)).optional(),
   venueTier: DerivativeCapabilityTierSchema.optional(),
   venueEarliestHistoryTs: z.number().int().nonnegative().optional(),
   venueMaxLookbackDays: z.number().int().positive().optional(),

@@ -98,4 +98,123 @@ describe("indicator.orderflow-cvd", () => {
     expect(res.series?.delta?.map((p) => p.value)).toEqual(["4", "-4"]);
     expect(res.series?.cvd?.map((p) => p.value)).toEqual(["4", "0"]);
   });
+
+  it("sums multiple finer 5m taker buckets within a 15m bar and prefers exact 15m granularity when present", () => {
+    const t0 = 1_700_000_100_000;
+    const view15m: PointInTimeView = {
+      instrument: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      },
+      timeframe: "15m",
+      cutoffTs: t0 + 1_800_000,
+      bars: [
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "15m",
+          tsEvent: t0,
+          tsAvailable: t0 + 900_000,
+          open: assertDecimalStr("90000"),
+          high: assertDecimalStr("90100"),
+          low: assertDecimalStr("89900"),
+          close: assertDecimalStr("90050"),
+          volume: assertDecimalStr("30"),
+          isClosed: true,
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "15m",
+          tsEvent: t0 + 900_000,
+          tsAvailable: t0 + 1_800_000,
+          open: assertDecimalStr("90050"),
+          high: assertDecimalStr("90200"),
+          low: assertDecimalStr("90000"),
+          close: assertDecimalStr("90150"),
+          volume: assertDecimalStr("20"),
+          isClosed: true,
+        },
+      ],
+      derivatives: [
+        // Bar 0: 3x 5m buckets -> deltas (10-4)=6, (5-8)=-3, (7-2)=5 => sum = 8
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_buy_volume",
+          granularity: "5m",
+          tsEvent: t0,
+          tsAvailable: t0 + 300_000,
+          value: assertDecimalStr("10"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_sell_volume",
+          granularity: "5m",
+          tsEvent: t0,
+          tsAvailable: t0 + 300_000,
+          value: assertDecimalStr("4"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_buy_volume",
+          granularity: "5m",
+          tsEvent: t0 + 300_000,
+          tsAvailable: t0 + 600_000,
+          value: assertDecimalStr("5"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_sell_volume",
+          granularity: "5m",
+          tsEvent: t0 + 300_000,
+          tsAvailable: t0 + 600_000,
+          value: assertDecimalStr("8"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_buy_volume",
+          granularity: "5m",
+          tsEvent: t0 + 600_000,
+          tsAvailable: t0 + 900_000,
+          value: assertDecimalStr("7"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_sell_volume",
+          granularity: "5m",
+          tsEvent: t0 + 600_000,
+          tsAvailable: t0 + 900_000,
+          value: assertDecimalStr("2"),
+        },
+        // Bar 1: exact 15m bucket present (12 - 15 = -3)
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_buy_volume",
+          granularity: "15m",
+          tsEvent: t0 + 900_000,
+          tsAvailable: t0 + 1_800_000,
+          value: assertDecimalStr("12"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_sell_volume",
+          granularity: "15m",
+          tsEvent: t0 + 900_000,
+          tsAvailable: t0 + 1_800_000,
+          value: assertDecimalStr("15"),
+        },
+      ],
+    };
+
+    const res = orderflowCvdPlugin.compute(createPluginReadonlyContext(view15m), {});
+    expect(res.series?.delta?.map((p) => p.value)).toEqual(["8", "-3"]);
+    expect(res.series?.cvd?.map((p) => p.value)).toEqual(["8", "5"]);
+  });
 });

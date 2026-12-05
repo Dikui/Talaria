@@ -48,6 +48,7 @@ function canonicalPayloadHash(view: PointInTimeView): string {
   const canonicalDerivs = view.derivatives.map((d) => ({
     instrumentId: d.instrumentId,
     kind: d.kind,
+    ...(d.granularity !== undefined ? { granularity: d.granularity } : {}),
     tsEvent: d.tsEvent,
     tsAvailable: d.tsAvailable,
     value: d.value,
@@ -219,7 +220,8 @@ export class SnapshotStore {
           ob_bid_wall_price DECIMAL(28, ${priceScale}),
           ob_bid_wall_notional DECIMAL(38, 12),
           ob_ask_wall_price DECIMAL(28, ${priceScale}),
-          ob_ask_wall_notional DECIMAL(38, 12)
+          ob_ask_wall_notional DECIMAL(38, 12),
+          granularity VARCHAR
         )
       `);
       const stmt = await conn.prepare(`
@@ -254,7 +256,8 @@ export class SnapshotStore {
           CAST($37 AS DECIMAL(28, ${priceScale})),
           CAST($38 AS DECIMAL(38, 12)),
           CAST($39 AS DECIMAL(28, ${priceScale})),
-          CAST($40 AS DECIMAL(38, 12))
+          CAST($40 AS DECIMAL(38, 12)),
+          $41
         )
       `);
       const bindNullRange = (fromIdx: number, toIdx: number): void => {
@@ -296,7 +299,7 @@ export class SnapshotStore {
           stmt.bindBoolean(16, bar.isClosed);
           bindNullRange(17, 19);
           stmt.bindInteger(20, bar.revision ?? 1);
-          bindNullRange(21, 40);
+          bindNullRange(21, 41);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -323,6 +326,11 @@ export class SnapshotStore {
           }
           stmt.bindInteger(20, deriv.revision ?? 1);
           bindNullRange(21, 40);
+          if (deriv.granularity !== undefined) {
+            stmt.bindVarchar(41, deriv.granularity);
+          } else {
+            stmt.bindNull(41);
+          }
           await stmt.run();
           stmt.clearBindings();
         }
@@ -347,7 +355,7 @@ export class SnapshotStore {
           } else {
             stmt.bindNull(26);
           }
-          bindNullRange(27, 40);
+          bindNullRange(27, 41);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -377,6 +385,7 @@ export class SnapshotStore {
           stmt.bindVarchar(38, ob.bidWallNotional);
           stmt.bindVarchar(39, ob.askWallPrice);
           stmt.bindVarchar(40, ob.askWallNotional);
+          stmt.bindNull(41);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -538,7 +547,8 @@ export class SnapshotStore {
             ob_bid_wall_price VARCHAR,
             ob_bid_wall_notional VARCHAR,
             ob_ask_wall_price VARCHAR,
-            ob_ask_wall_notional VARCHAR
+            ob_ask_wall_notional VARCHAR,
+            granularity VARCHAR
           );
           INSERT INTO read_snap_rows BY NAME
           SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)});
@@ -550,6 +560,7 @@ export class SnapshotStore {
             instrument_id,
             timeframe,
             kind,
+            granularity,
             ts_event,
             ts_available,
             open,

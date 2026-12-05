@@ -102,6 +102,7 @@ export interface PluginReadonlyContext {
   getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
   getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null;
   alignDerivativesToBars(kind: DerivativeKind): readonly (DerivativeRecord | null)[];
+  getDerivativesInBarWindows(kind: DerivativeKind): readonly (readonly DerivativeRecord[])[];
   getLiquidations(filter?: {
     readonly side?: LiquidationSide;
     readonly minNotional?: DecimalStr;

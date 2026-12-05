@@ -228,7 +228,7 @@ export class TalariaDataFoundation implements DataFoundation {
           }
           return count;
         },
-        backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds }) => {
+        backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds, granularity }) => {
           if (instrument.contractType === "spot") {
             return 0;
           }
@@ -236,7 +236,7 @@ export class TalariaDataFoundation implements DataFoundation {
           const derivs = await this.feed.fetchHistoricalDerivatives(
             instrument,
             targetKinds,
-            { sinceTs, untilTs },
+            { sinceTs, untilTs, ...(granularity ? { granularity } : {}) },
           );
           for (const d of derivs) {
             this.recordLatestDerivative(d);
@@ -635,6 +635,9 @@ export class TalariaDataFoundation implements DataFoundation {
                 ...(stats ? { earliestTs: stats.earliestTs, latestTs: stats.latestTs } : {}),
                 recordCount: stats?.recordCount ?? 0,
                 availability,
+                ...(stats && stats.granularities.length > 0
+                  ? { granularities: [...stats.granularities] }
+                  : {}),
                 ...(capRule ? { venueTier: capRule.tier } : {}),
                 ...(capRule?.earliestHistoryTs !== undefined
                   ? { venueEarliestHistoryTs: capRule.earliestHistoryTs }
@@ -771,12 +774,27 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
 
+      const archivedDerivGrans = new Set<string>();
+      for (const cov of ds.derivativeCoverages ?? []) {
+        for (const g of cov.granularities ?? []) {
+          archivedDerivGrans.add(g);
+        }
+      }
+      for (const tfSummary of ds.timeframes) {
+        archivedDerivGrans.add(tfSummary.timeframe);
+      }
+      const syncDerivativeGranularities =
+        archivedDerivGrans.size > 0 ? Array.from(archivedDerivGrans) : undefined;
+
       let enqueuedForDataset = false;
       for (const bucket of grouped.values()) {
         const job = await this.enqueueDownloadJob({
           instrumentId: ds.instrumentId,
           timeframes: bucket.timeframes,
           includeDerivatives: instrument.contractType === "perpetual",
+          ...(syncDerivativeGranularities
+            ? { derivativeGranularities: syncDerivativeGranularities }
+            : {}),
           rangePreset: "incremental",
           startTs: bucket.startTs,
           endTs: bucket.endTs,
@@ -850,6 +868,9 @@ export class TalariaDataFoundation implements DataFoundation {
               instrumentId: ds.instrumentId,
               timeframes: [coarsestTf],
               includeDerivatives: true,
+              ...(syncDerivativeGranularities
+                ? { derivativeGranularities: syncDerivativeGranularities }
+                : {}),
               rangePreset: "incremental",
               startTs: gap.startTs,
               endTs: gap.endTs,
@@ -2013,13 +2034,23 @@ export class TalariaDataFoundation implements DataFoundation {
     );
     const flushedDerivRowIds = await flushBucketedRows(
       hotDerivs,
-      (row) => ({
-        instrumentId: row.record.instrumentId,
-        subKey: row.record.kind,
-        monthKey: utcMonthKey(row.record.tsEvent),
-      }),
-      (inst, kind, mk, rows) =>
-        this.coldStore.exportDerivativesPartition(inst, kind, mk, rows, createdTs),
+      (row) => {
+        const gran = row.record.granularity;
+        const subKey =
+          gran && gran !== "settlement" ? `${row.record.kind}__${gran}` : row.record.kind;
+        return {
+          instrumentId: row.record.instrumentId,
+          subKey,
+          monthKey: utcMonthKey(row.record.tsEvent),
+        };
+      },
+      (inst, subKey, mk, rows) => {
+        const sepIdx = subKey.indexOf("__");
+        const kind = (sepIdx > 0 ? subKey.slice(0, sepIdx) : subKey) as DerivativeKind;
+        const gran =
+          sepIdx > 0 ? subKey.slice(sepIdx + 2) : rows[0]?.record.granularity;
+        return this.coldStore.exportDerivativesPartition(inst, kind, mk, rows, createdTs, gran);
+      },
     );
     const flushedLiqRowIds = await flushBucketedRows(
       hotLiqs,

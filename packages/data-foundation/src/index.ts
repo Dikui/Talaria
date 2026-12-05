@@ -101,7 +101,9 @@ export {
   getVenueDownloadableDerivativeWindow,
   getVenueEarliestBarHistoryTs,
   listVenueCapabilities,
+  resolveVenueDerivativeDownloadPlan,
   type ClippedDerivativeDownloadWindow,
+  type PlannedDerivativeGranularityDownload,
   type VenueDerivativeRangeBound,
 } from "./venue-capabilities.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

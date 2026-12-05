@@ -2005,10 +2005,37 @@ body,
   border-radius: 4px;
   border: 1px solid rgba(56, 189, 248, 0.28);
   background: rgba(56, 189, 248, 0.08);
-  color: var(--talaria-fg);
+  color: var(--talaria-muted);
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.venue-cap-gran-chip.is-interactive {
+  cursor: pointer;
+}
+
+.venue-cap-gran-chip.is-interactive:disabled {
+  cursor: default;
+}
+
+.venue-cap-gran-chip.is-active {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(56, 189, 248, 0.22);
+  color: var(--talaria-fg);
+}
+
+.theme-light .venue-cap-gran-chip.is-active {
+  border-color: rgba(2, 132, 199, 0.7);
+  background: rgba(14, 165, 233, 0.16);
+  color: #0369a1;
+}
+
+.downloads-tf-quick-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--talaria-fg);
 }
 
 .venue-cap-deriv-detail {

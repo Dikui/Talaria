@@ -653,6 +653,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     const derivCalls: Array<{
       readonly instrumentId: string;
       readonly kinds: readonly string[];
+      readonly granularity: string | undefined;
       readonly sinceTs: number | undefined;
       readonly untilTs: number | undefined;
     }> = [];
@@ -668,6 +669,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
         derivCalls.push({
           instrumentId: inst.instrumentId,
           kinds: [...kinds],
+          granularity: opts?.granularity,
           sinceTs: opts?.sinceTs,
           untilTs: opts?.untilTs,
         });
@@ -710,17 +712,23 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     expect(binanceJob.state).toBe("QUEUED");
     await foundation.waitForDownloadsIdle();
 
-    const preSepBinanceCalls = derivCalls.filter(
-      (c) =>
-        c.instrumentId === "BINANCE:BTC-USDT-PERP" &&
-        c.untilTs !== undefined &&
-        c.untilTs < Date.UTC(2020, 8, 1),
+    const binanceCalls = derivCalls.filter(
+      (c) => c.instrumentId === "BINANCE:BTC-USDT-PERP",
+    );
+    expect(
+      binanceCalls.some(
+        (c) => c.granularity === "settlement" && c.kinds.includes("funding_rate"),
+      ),
+    ).toBe(true);
+
+    const preSepBinanceCalls = binanceCalls.filter(
+      (c) => c.untilTs !== undefined && c.untilTs < Date.UTC(2020, 8, 1),
     );
     expect(preSepBinanceCalls.length).toBeGreaterThanOrEqual(1);
     for (const call of preSepBinanceCalls) {
       expect(call.kinds).not.toContain("open_interest");
       expect(call.kinds).not.toContain("global_long_short_ratio");
-      expect(call.kinds).toContain("funding_rate");
+      expect(call.kinds).toContain("mark_price");
     }
 
     const postSepBinanceCalls = derivCalls.filter(
@@ -730,10 +738,12 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
         c.untilTs >= Date.UTC(2020, 8, 1),
     );
     expect(postSepBinanceCalls.length).toBeGreaterThanOrEqual(1);
-    expect(postSepBinanceCalls[0]!.kinds).toContain("open_interest");
-    expect(postSepBinanceCalls[0]!.kinds).toContain("global_long_short_ratio");
+    const postSep5mCalls = postSepBinanceCalls.filter((c) => c.granularity === "5m");
+    expect(postSep5mCalls.length).toBeGreaterThanOrEqual(1);
+    expect(postSep5mCalls.some((c) => c.kinds.includes("open_interest"))).toBe(true);
+    expect(postSep5mCalls.some((c) => c.kinds.includes("global_long_short_ratio"))).toBe(true);
 
-    // 2) OKX range strictly older than 5d ([now - 30d, now - 10d]) omits 5d-bounded taker_buy_volume/taker_sell_volume
+    // 2) OKX [now - 30d, now - 10d]: 1d downloads 1d taker (within 1440d), while explicit 5m omits 5d-bounded taker
     await foundation.enqueueDownloadJob({
       instrumentId: "OKX:BTC-USDT-PERP",
       timeframes: ["1d"],
@@ -744,13 +754,33 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     });
     await foundation.waitForDownloadsIdle();
 
-    const okxOldCalls = derivCalls.filter((c) => c.instrumentId === "OKX:BTC-USDT-PERP");
-    expect(okxOldCalls.length).toBeGreaterThanOrEqual(1);
-    for (const call of okxOldCalls) {
+    const okx1dCalls = derivCalls.filter(
+      (c) => c.instrumentId === "OKX:BTC-USDT-PERP" && c.granularity === "1d",
+    );
+    expect(okx1dCalls.length).toBeGreaterThanOrEqual(1);
+    expect(okx1dCalls.every((c) => c.kinds.includes("taker_buy_volume"))).toBe(true);
+    expect(okx1dCalls.every((c) => c.kinds.includes("open_interest"))).toBe(true);
+
+    const callsBeforeOkx5m = derivCalls.length;
+    await foundation.enqueueDownloadJob({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframes: ["5m"],
+      derivativeGranularities: ["5m"],
+      rangePreset: "30d",
+      startTs: nowTs - 30 * dayMs,
+      endTs: nowTs - 10 * dayMs,
+      includeDerivatives: true,
+    });
+    await foundation.waitForDownloadsIdle();
+
+    const okxOld5mCalls = derivCalls
+      .slice(callsBeforeOkx5m)
+      .filter((c) => c.instrumentId === "OKX:BTC-USDT-PERP");
+    expect(okxOld5mCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of okxOld5mCalls) {
       expect(call.kinds).not.toContain("taker_buy_volume");
       expect(call.kinds).not.toContain("taker_sell_volume");
-      expect(call.kinds).toContain("open_interest");
-      expect(call.kinds).toContain("funding_rate");
+      expect(call.kinds).not.toContain("open_interest");
     }
 
     // 3) OKX range older than 1460d ([2019-10-01 .. 2019-10-10]) omits OI/LS & taker, keeps funding/mark/index/premium
@@ -772,15 +802,19 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
         c.untilTs !== undefined &&
         c.untilTs <= okxVeryOldEnd,
     );
-    expect(okxVeryOldCalls.length).toBeGreaterThanOrEqual(1);
+    expect(okxVeryOldCalls.length).toBeGreaterThanOrEqual(2);
+    const okxVeryOldKinds = new Set<string>();
     for (const call of okxVeryOldCalls) {
       expect(call.kinds).not.toContain("open_interest");
       expect(call.kinds).not.toContain("top_long_short_position_ratio");
       expect(call.kinds).not.toContain("taker_buy_volume");
-      expect(call.kinds).toEqual(
-        expect.arrayContaining(["funding_rate", "mark_price", "index_price", "premium_index"]),
-      );
+      for (const k of call.kinds) {
+        okxVeryOldKinds.add(k);
+      }
     }
+    expect(Array.from(okxVeryOldKinds)).toEqual(
+      expect.arrayContaining(["funding_rate", "mark_price", "index_price", "premium_index"]),
+    );
 
     // 4) Microstructure never scheduled during DownloadManager historical jobs
     expect(liqBackfillCalls).toBe(0);

@@ -643,4 +643,88 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
       isClosed: true,
     });
   });
+
+  // Scale: medium | Kind: regression | Provenance: explicit-granularity-okx-and-binance-derivatives
+  it("supports explicit native derivative granularity on OKX (4h) and Binance (1h)", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const binanceBtc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+    const dayMs = 86_400_000;
+
+    // 1) OKX explicit granularity="4h": uses period=4H for OI, top L/S, and taker-volume-contract; skips global_long_short_ratio
+    const okxUrls: string[] = [];
+    const okxFeed = new CcxtOkxFeed({
+      now: () => nowTs,
+      fetchFn: (async (url) => {
+        okxUrls.push(url);
+        if (url.includes("/api/v5/rubik/stat/contracts/open-interest-history")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 14_400_000), "500", "50", "4500000"]] });
+        }
+        if (url.includes("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 14_400_000), "1.35"]] });
+        }
+        if (url.includes("/api/v5/rubik/stat/taker-volume-contract")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 14_400_000), "120", "180"]] });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      }) as OkxFetchLike,
+    });
+
+    const okx4h = await okxFeed.fetchHistoricalDerivatives(
+      okxBtc,
+      [
+        "open_interest",
+        "top_long_short_position_ratio",
+        "global_long_short_ratio",
+        "taker_buy_volume",
+        "taker_sell_volume",
+      ],
+      { sinceTs: nowTs - 10 * dayMs, untilTs: nowTs, granularity: "4h" },
+    );
+
+    expect(okxUrls.some((u) => u.includes("open-interest-history") && u.includes("period=4H"))).toBe(true);
+    expect(okxUrls.some((u) => u.includes("taker-volume-contract") && u.includes("period=4H"))).toBe(true);
+    expect(okxUrls.some((u) => u.includes("long-short-account-ratio?"))).toBe(false);
+    expect(okx4h.length).toBe(4);
+    expect(okx4h.every((r) => r.granularity === "4h")).toBe(true);
+
+    // 2) Binance explicit granularity="1h": uses interval=1h for mark/index/klines & period=1h for 30d stats, skips Vision 5m ZIP
+    const binanceUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      binanceUrls.push(url);
+      if (url.includes("/fapi/v1/markPriceKlines")) {
+        return jsonResponse([[nowTs - 3_600_000, "90000", "90100", "89900", "90050", "0"]]);
+      }
+      if (url.includes("/fapi/v1/indexPriceKlines")) {
+        return jsonResponse([[nowTs - 3_600_000, "89950", "90050", "89850", "90000", "0"]]);
+      }
+      if (url.includes("/futures/data/openInterestHist")) {
+        return jsonResponse([{ timestamp: nowTs - 3_600_000, sumOpenInterest: "75000" }]);
+      }
+      if (url.includes("/futures/data/takerlongshortRatio")) {
+        return jsonResponse([{ timestamp: nowTs - 3_600_000, buyVol: "210", sellVol: "190" }]);
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    try {
+      const bnFeed = new CcxtBinanceUsdmFeed({ now: () => nowTs });
+      const bn1h = await bnFeed.fetchHistoricalDerivatives(
+        binanceBtc,
+        ["mark_price", "index_price", "open_interest", "taker_buy_volume", "taker_sell_volume"],
+        { sinceTs: nowTs - 10 * dayMs, untilTs: nowTs, granularity: "1h" },
+      );
+      expect(binanceUrls.some((u) => u.includes("markPriceKlines") && u.includes("interval=1h"))).toBe(true);
+      expect(binanceUrls.some((u) => u.includes("openInterestHist") && u.includes("period=1h"))).toBe(true);
+      expect(binanceUrls.some((u) => u.includes("data.binance.vision"))).toBe(false);
+      expect(bn1h.length).toBe(5);
+      expect(bn1h.every((r) => r.granularity === "1h")).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

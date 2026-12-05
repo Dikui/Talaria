@@ -102,6 +102,9 @@ describe("@talaria/plugin-sdk contracts", () => {
     expect(ctx.getDerivatives("funding_rate")).toHaveLength(1);
     expect(ctx.getDerivatives("funding_rate")[0]?.value).toBe("0.0001");
     expect(ctx.alignDerivativesToBars("funding_rate").map((d) => d?.value ?? null)).toEqual(["0.0001"]);
+    expect(ctx.getDerivativesInBarWindows("funding_rate").map((w) => w.map((d) => d.value))).toEqual([
+      ["0.0001"],
+    ]);
     expect(ctx.getAlignedDerivative("funding_rate", 1_700_000_900_000)?.value).toBe("0.0001");
     expect(Object.isFrozen(ctx.bars)).toBe(true);
     expect(Object.isFrozen(ctx.bars[0])).toBe(true);

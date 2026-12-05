@@ -63,6 +63,9 @@ export function mapDuckDerivativeRow(
   return DerivativeRecordSchema.parse({
     instrumentId: row.instrument_id as string,
     kind: row.kind as DerivativeKind,
+    ...(typeof row.granularity === "string" && row.granularity.length > 0
+      ? { granularity: row.granularity }
+      : {}),
     tsEvent: bigintToSafeInt(row.ts_event, `${labelPrefix}.ts_event`),
     tsAvailable: bigintToSafeInt(row.ts_available, `${labelPrefix}.ts_available`),
     value: normalizeDecimalStr(row[valueField] as string),
