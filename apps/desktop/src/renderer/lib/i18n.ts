@@ -127,6 +127,8 @@ export interface WorkbenchMessages {
   readonly chartGapSyncingBadge: string;
   readonly chartGapDetectedBadge: string;
   chartGapTooltip(gapCount: number): string;
+  readonly chartViewingGapDetectedBadge: string;
+  chartViewingGapTooltip(gapCount: number): string;
   readonly downloadJobsHeading: string;
   readonly emptyDownloadJobs: string;
   readonly downloadStateLabels: Readonly<
@@ -512,6 +514,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartGapSyncingBadge: "补齐断层中...",
   chartGapDetectedBadge: "历史断层 · 点击续更",
   chartGapTooltip: (gapCount) => `检测到 ${gapCount} 处历史 K 线断层，点击立即增量续更`,
+  chartViewingGapDetectedBadge: "存在断层 · 点击重试",
+  chartViewingGapTooltip: (gapCount) => `当前视口检测到 ${gapCount} 处 K 线断层，点击重新拉取补齐`,
   downloadJobsHeading: "下载任务队列",
   emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
   downloadStateLabels: {
@@ -953,6 +957,9 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartGapSyncingBadge: "Syncing gap...",
   chartGapDetectedBadge: "Gap detected · Sync",
   chartGapTooltip: (gapCount) => `Detected ${gapCount} bar gap(s). Click to run incremental sync.`,
+  chartViewingGapDetectedBadge: "Gap detected · Retry",
+  chartViewingGapTooltip: (gapCount) =>
+    `Detected ${gapCount} bar gap(s) in current chart. Click to retry fetch.`,
   downloadJobsHeading: "Download Queue",
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
   downloadStateLabels: {

@@ -940,6 +940,16 @@ export class HotStore {
         this.db
           .prepare("DELETE FROM viewing_db.viewing_bars WHERE instrument_id = ?")
           .run(params.instrumentId);
+        const hasCoverageTable = this.db
+          .prepare(
+            "SELECT 1 AS ok FROM viewing_db.sqlite_master WHERE type = 'table' AND name = 'viewing_bar_coverage' LIMIT 1",
+          )
+          .get() as { ok?: number } | undefined;
+        if (hasCoverageTable?.ok === 1) {
+          this.db
+            .prepare("DELETE FROM viewing_db.viewing_bar_coverage WHERE instrument_id = ?")
+            .run(params.instrumentId);
+        }
         this.db
           .prepare("DELETE FROM viewing_db.viewing_derivatives WHERE instrument_id = ?")
           .run(params.instrumentId);

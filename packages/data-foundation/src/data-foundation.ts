@@ -55,6 +55,18 @@ import {
   type InstrumentInput,
 } from "./catalog.js";
 import { ColdStore } from "./cold-store.js";
+import {
+  alignBarOpenFloor,
+  computeEligibleClosedEndTs,
+  deriveCoverageFromBars,
+  estimateBarsInInterval,
+  findBarGaps,
+  latestClosedBarEndTs,
+  mergeCoverageIntervals,
+  stepBarWindowStart,
+  subtractCoverageIntervals,
+  type BarCoverageInterval,
+} from "./coverage-intervals.js";
 import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
@@ -82,6 +94,7 @@ export interface TalariaDataFoundationOptions {
   readonly maxGapBars?: number;
   readonly viewingCacheMaxDays?: number;
   readonly viewingCacheMaxBars?: number;
+  readonly degradedFetchCooldownMs?: number;
   readonly now?: () => number;
   readonly initialInstruments?: readonly InstrumentInput[];
 }
@@ -112,7 +125,8 @@ const DEFAULT_MAX_BACKOFF_MS = 15_000;
 const DEFAULT_MAX_GAP_BARS = 5_000;
 const DAY_MS = 86_400_000;
 const SESSION_HISTORY_MAX_BARS = 20_000;
-const ATTEMPTED_HISTORY_GAP_MAX_KEYS = 2_000;
+const DEFAULT_DEGRADED_FETCH_COOLDOWN_MS = 15_000;
+const DEGRADED_COOLDOWN_MAX_KEYS = 500;
 const DERIV_WARMUP_COOLDOWN_MS = 60_000;
 
 export interface BarsBackfilledNotification {
@@ -124,6 +138,8 @@ export interface BarsBackfilledNotification {
 
 interface InternalBackfillResult extends BackfillResult {
   readonly closedBars: readonly BarRecord[];
+  readonly coveredRanges: readonly BarCoverageInterval[];
+  readonly degraded: boolean;
 }
 
 interface InFlightBackfillEntry {
@@ -165,6 +181,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly viewingCache: ViewingCacheStore;
   private readonly viewingCacheMaxDays: number;
   private readonly viewingCacheMaxBars: number;
+  private readonly degradedFetchCooldownMs: number;
   private readonly manifestStore: ManifestStore;
   private readonly duckSession: DuckDbSession;
   private readonly coldStore: ColdStore;
@@ -175,8 +192,9 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly autoBackfilledKeys = new Set<string>();
   private readonly autoBackfillInFlight = new Map<string, InFlightBackfillEntry>();
   private readonly sessionHistoryBars = new Map<string, Map<number, BarRecord>>();
+  private readonly sessionHistoryCoverage = new Map<string, BarCoverageInterval[]>();
   private readonly historyGenesisTs = new Map<string, number>();
-  private readonly attemptedHistoryGapKeys = new Set<string>();
+  private readonly degradedGapCooldownUntil = new Map<string, number>();
   private readonly backgroundDerivWarmupInFlight = new Map<string, Promise<void>>();
   private readonly backgroundDerivWarmedAt = new Map<string, number>();
   private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
@@ -231,6 +249,8 @@ export class TalariaDataFoundation implements DataFoundation {
     });
     this.viewingCacheMaxDays = this.viewingCache.maxRetentionDays;
     this.viewingCacheMaxBars = this.viewingCache.maxBarsPerInstrument;
+    this.degradedFetchCooldownMs =
+      options.degradedFetchCooldownMs ?? DEFAULT_DEGRADED_FETCH_COOLDOWN_MS;
     this.manifestStore = new ManifestStore(this.dataDir);
     this.reconcileLegacyArchivedInstruments();
     this.duckSession = new DuckDbSession();
@@ -391,8 +411,10 @@ export class TalariaDataFoundation implements DataFoundation {
   private clearSessionHistoryForInstrument(instrumentId?: string): void {
     if (!instrumentId) {
       this.sessionHistoryBars.clear();
+      this.sessionHistoryCoverage.clear();
       this.historyGenesisTs.clear();
-      this.attemptedHistoryGapKeys.clear();
+      this.degradedGapCooldownUntil.clear();
+      this.autoBackfilledKeys.clear();
       this.backgroundDerivWarmedAt.clear();
       return;
     }
@@ -402,14 +424,24 @@ export class TalariaDataFoundation implements DataFoundation {
         this.sessionHistoryBars.delete(key);
       }
     }
+    for (const key of Array.from(this.sessionHistoryCoverage.keys())) {
+      if (key.startsWith(prefix)) {
+        this.sessionHistoryCoverage.delete(key);
+      }
+    }
     for (const key of Array.from(this.historyGenesisTs.keys())) {
       if (key.startsWith(prefix)) {
         this.historyGenesisTs.delete(key);
       }
     }
-    for (const key of Array.from(this.attemptedHistoryGapKeys)) {
+    for (const key of Array.from(this.degradedGapCooldownUntil.keys())) {
       if (key.startsWith(prefix)) {
-        this.attemptedHistoryGapKeys.delete(key);
+        this.degradedGapCooldownUntil.delete(key);
+      }
+    }
+    for (const key of Array.from(this.autoBackfilledKeys)) {
+      if (key.startsWith(prefix)) {
+        this.autoBackfilledKeys.delete(key);
       }
     }
     for (const key of Array.from(this.backgroundDerivWarmedAt.keys())) {
@@ -419,15 +451,48 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
-  private markAttemptedHistoryGap(gapKey: string): void {
-    this.attemptedHistoryGapKeys.add(gapKey);
-    while (this.attemptedHistoryGapKeys.size > ATTEMPTED_HISTORY_GAP_MAX_KEYS) {
-      const oldest = this.attemptedHistoryGapKeys.values().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      this.attemptedHistoryGapKeys.delete(oldest);
+  private isGapInCooldown(gapKey: string, nowTs: number): boolean {
+    const until = this.degradedGapCooldownUntil.get(gapKey);
+    if (until === undefined) {
+      return false;
     }
+    if (nowTs >= until) {
+      this.degradedGapCooldownUntil.delete(gapKey);
+      return false;
+    }
+    return true;
+  }
+
+  private markGapCooldown(gapKey: string, nowTs: number): void {
+    if (this.degradedFetchCooldownMs <= 0) {
+      return;
+    }
+    this.degradedGapCooldownUntil.set(gapKey, nowTs + this.degradedFetchCooldownMs);
+    if (this.degradedGapCooldownUntil.size > DEGRADED_COOLDOWN_MAX_KEYS) {
+      for (const [k, exp] of this.degradedGapCooldownUntil.entries()) {
+        if (nowTs >= exp) {
+          this.degradedGapCooldownUntil.delete(k);
+        }
+      }
+      while (this.degradedGapCooldownUntil.size > DEGRADED_COOLDOWN_MAX_KEYS) {
+        const oldest = this.degradedGapCooldownUntil.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.degradedGapCooldownUntil.delete(oldest);
+      }
+    }
+  }
+
+  private addSessionHistoryCoverage(
+    streamKey: string,
+    intervals: readonly BarCoverageInterval[],
+  ): void {
+    if (intervals.length === 0) {
+      return;
+    }
+    const existing = this.sessionHistoryCoverage.get(streamKey) ?? [];
+    this.sessionHistoryCoverage.set(streamKey, mergeCoverageIntervals([...existing, ...intervals]));
   }
 
   private addSessionHistoryBars(
@@ -1552,6 +1617,71 @@ export class TalariaDataFoundation implements DataFoundation {
     await this.persistOrderBookSummaryForTier(parsed, options.throttleStream === true, "hot");
   }
 
+  private deriveAuthoritativeCoverageFromBars(
+    timeframe: Timeframe,
+    options: HistoricalQueryOptions,
+    bars: readonly BarRecord[],
+    fetchTs: number,
+  ): readonly BarCoverageInterval[] {
+    const closedSorted = bars.filter((b) => b.isClosed).sort((a, b) => a.tsEvent - b.tsEvent);
+    const untilTs = options.untilTs ?? fetchTs;
+    const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
+    const hitLimit = options.limit !== undefined && bars.length >= options.limit;
+    if (!hitLimit) {
+      if (options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
+        return [{ startTs: options.sinceTs, endTs: coveredEndTs }];
+      }
+      if (closedSorted.length > 0 && closedSorted[0]!.tsEvent < coveredEndTs) {
+        return [{ startTs: closedSorted[0]!.tsEvent, endTs: coveredEndTs }];
+      }
+      return deriveCoverageFromBars(closedSorted);
+    }
+    if (closedSorted.length === 0) {
+      return [];
+    }
+    const firstOpen = closedSorted[0]!.tsEvent;
+    const lastClose = barCloseTs(closedSorted[closedSorted.length - 1]!.tsEvent, timeframe);
+    if (
+      options.sinceTs !== undefined &&
+      firstOpen > alignBarOpenFloor(options.sinceTs, timeframe) &&
+      lastClose <= coveredEndTs
+    ) {
+      return [{ startTs: firstOpen, endTs: coveredEndTs }];
+    }
+    if (options.sinceTs !== undefined && options.sinceTs < lastClose) {
+      return [{ startTs: options.sinceTs, endTs: Math.min(lastClose, coveredEndTs) }];
+    }
+    return deriveCoverageFromBars(closedSorted);
+  }
+
+  private async fetchBarsWithCoverage(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options: HistoricalQueryOptions,
+  ): Promise<{
+    readonly bars: readonly BarRecord[];
+    readonly coveredRanges: readonly BarCoverageInterval[];
+    readonly degraded: boolean;
+  }> {
+    const fetchTs = this.now();
+    if (this.feed.fetchHistoricalBarsWithMeta) {
+      const res = await this.feed.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
+      const degraded = res.degraded === true;
+      const coveredRanges =
+        res.coveredRanges ??
+        (degraded
+          ? deriveCoverageFromBars(res.bars)
+          : this.deriveAuthoritativeCoverageFromBars(timeframe, options, res.bars, fetchTs));
+      return { bars: res.bars, coveredRanges, degraded };
+    }
+    const bars = await this.feed.fetchHistoricalBars(instrument, timeframe, options);
+    return {
+      bars,
+      coveredRanges: this.deriveAuthoritativeCoverageFromBars(timeframe, options, bars, fetchTs),
+      degraded: false,
+    };
+  }
+
   private async backfillIntoTarget(
     options: BackfillOptions,
     target: "hot" | "viewing",
@@ -1561,13 +1691,11 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${options.instrumentId}`);
     }
-    const bars = await this.feed.fetchHistoricalBars(instrument, options.timeframe, options);
+    const fetched = await this.fetchBarsWithCoverage(instrument, options.timeframe, options);
+    const bars = fetched.bars;
     const untilBound = options.untilTs;
     const dynamicBarClamp = getClampUntilTs?.();
-    const effectiveBarClamp =
-      untilBound !== undefined && dynamicBarClamp !== undefined
-        ? Math.min(untilBound, dynamicBarClamp)
-        : (dynamicBarClamp ?? untilBound);
+    const effectiveBarClamp = dynamicBarClamp ?? untilBound;
     const closedBars = bars
       .filter((bar) => bar.isClosed)
       .map((bar) =>
@@ -1581,8 +1709,17 @@ export class TalariaDataFoundation implements DataFoundation {
       for (const bar of closedBars) {
         this.hotStore.appendBar(bar);
       }
-    } else if (closedBars.length > 0) {
-      this.viewingCache.appendBars(closedBars);
+    } else {
+      if (closedBars.length > 0) {
+        this.viewingCache.appendBars(closedBars);
+      }
+      if (!fetched.degraded && fetched.coveredRanges.length > 0) {
+        this.viewingCache.recordBarCoverage(
+          options.instrumentId,
+          options.timeframe,
+          fetched.coveredRanges,
+        );
+      }
     }
 
     let derivativesIngested = 0;
@@ -1590,10 +1727,7 @@ export class TalariaDataFoundation implements DataFoundation {
       const kinds = options.derivativeKinds ?? DERIVATIVE_KINDS;
       const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, kinds, options);
       const dynamicDerivClamp = getClampUntilTs?.();
-      const effectiveDerivClamp =
-        untilBound !== undefined && dynamicDerivClamp !== undefined
-          ? Math.min(untilBound, dynamicDerivClamp)
-          : (dynamicDerivClamp ?? untilBound);
+      const effectiveDerivClamp = dynamicDerivClamp ?? untilBound;
       const derivs = rawDerivs.map((deriv) =>
         effectiveDerivClamp !== undefined &&
         deriv.tsEvent <= effectiveDerivClamp &&
@@ -1645,6 +1779,8 @@ export class TalariaDataFoundation implements DataFoundation {
       barsIngested: bars.length,
       derivativesIngested,
       closedBars,
+      coveredRanges: fetched.coveredRanges,
+      degraded: fetched.degraded,
     };
   }
 
@@ -1746,9 +1882,24 @@ export class TalariaDataFoundation implements DataFoundation {
     const streamKey = `${instrumentId}|${timeframe}`;
 
     if (!archived) {
-      const maxViewingTs = this.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
       const recentLimit = Math.min(limitBars, this.viewingCacheMaxBars);
-      if (maxViewingTs === null) {
+      const targetEndTs = latestClosedBarEndTs(nowTs, timeframe);
+      const targetStartTs = stepBarWindowStart(
+        targetEndTs,
+        timeframe,
+        Math.max(recentLimit, 200),
+      );
+      const covered = this.viewingCache.getBarCoverage(instrumentId, timeframe);
+      const missing = subtractCoverageIntervals(
+        { startTs: targetStartTs, endTs: targetEndTs },
+        covered,
+      );
+      if (missing.length === 0) {
+        return;
+      }
+
+      const maxViewingTs = this.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
+      if (maxViewingTs === null && missing.length === 1) {
         await this.runSingleFlightBackfill(
           streamKey,
           (getClampTs) =>
@@ -1756,8 +1907,8 @@ export class TalariaDataFoundation implements DataFoundation {
               {
                 instrumentId,
                 timeframe,
-                sinceTs: this.computeDefaultBackfillSince(nowTs, timeframe, recentLimit),
-                untilTs: nowTs,
+                sinceTs: missing[0]!.startTs,
+                untilTs: missing[0]!.endTs - 1,
                 limit: recentLimit,
                 granularity: timeframe,
                 includeDerivatives,
@@ -1770,22 +1921,22 @@ export class TalariaDataFoundation implements DataFoundation {
         return;
       }
 
-      if (nowTs - maxViewingTs >= tfMs * 2) {
-        const gapStart = barCloseTs(maxViewingTs, timeframe);
-        const recentSinceTs = this.computeViewingWindowSince(nowTs, timeframe, recentLimit);
-        const clampedSince = Math.max(gapStart, recentSinceTs);
+      for (let i = missing.length - 1; i >= 0; i -= 1) {
+        const gap = missing[i]!;
+        const estBars = estimateBarsInInterval(gap, timeframe);
+        const gapLimit = Math.min(1000, this.viewingCacheMaxBars, Math.max(recentLimit, estBars));
         await this.runSingleFlightBackfill(
-          streamKey,
+          i === missing.length - 1 ? streamKey : `${streamKey}|gap|${gap.startTs}|${gap.endTs}`,
           (getClampTs) =>
             this.backfillIntoTarget(
               {
                 instrumentId,
                 timeframe,
-                sinceTs: clampedSince,
-                untilTs: nowTs,
-                limit: recentLimit,
+                sinceTs: gap.startTs,
+                untilTs: gap.endTs - 1,
+                limit: gapLimit,
                 granularity: timeframe,
-                includeDerivatives,
+                includeDerivatives: includeDerivatives && i === missing.length - 1,
               },
               "viewing",
               getClampTs,
@@ -2129,7 +2280,9 @@ export class TalariaDataFoundation implements DataFoundation {
                     },
                     archived ? "hot" : "viewing",
                   );
-                  pendingGapWindows.shift();
+                  if (!res.degraded) {
+                    pendingGapWindows.shift();
+                  }
                   if (res.closedBars.length > 0) {
                     self.emitBarsBackfilled({
                       instrumentId,
@@ -2137,6 +2290,9 @@ export class TalariaDataFoundation implements DataFoundation {
                       bars: res.closedBars,
                       reason: "gap_heal",
                     });
+                  }
+                  if (res.degraded) {
+                    break;
                   }
                 } catch {
                   break; // Keep in pendingGapWindows for retry on next bar/reconnect
@@ -2585,15 +2741,21 @@ export class TalariaDataFoundation implements DataFoundation {
     untilTs: number,
     limit: number,
     minTsEvent?: number,
-    onFetched?: (closedBars: readonly BarRecord[]) => void,
-  ): Promise<BackfillResult> {
+    onFetched?: (
+      closedBars: readonly BarRecord[],
+      meta: {
+        readonly coveredRanges: readonly BarCoverageInterval[];
+        readonly degraded: boolean;
+      },
+    ) => void,
+  ): Promise<InternalBackfillResult> {
     try {
-      const rawBars = await this.feed.fetchHistoricalBars(instrument, timeframe, {
+      const fetched = await this.fetchBarsWithCoverage(instrument, timeframe, {
         sinceTs,
         untilTs,
         limit,
       });
-      const closedBars = rawBars
+      const closedBars = fetched.bars
         .filter(
           (bar) =>
             bar.isClosed &&
@@ -2605,13 +2767,28 @@ export class TalariaDataFoundation implements DataFoundation {
             ? { ...bar, tsAvailable: cutoffTs }
             : bar,
         );
-      onFetched?.(closedBars);
+      onFetched?.(closedBars, {
+        coveredRanges: fetched.coveredRanges,
+        degraded: fetched.degraded,
+      });
       if (closedBars.length > 0) {
         this.addSessionHistoryBars(instrument.instrumentId, timeframe, closedBars);
       }
-      return { barsIngested: closedBars.length, derivativesIngested: 0 };
+      return {
+        barsIngested: closedBars.length,
+        derivativesIngested: 0,
+        closedBars,
+        coveredRanges: fetched.coveredRanges,
+        degraded: fetched.degraded,
+      };
     } catch {
-      return { barsIngested: 0, derivativesIngested: 0 };
+      return {
+        barsIngested: 0,
+        derivativesIngested: 0,
+        closedBars: [],
+        coveredRanges: [],
+        degraded: true,
+      };
     }
   }
 
@@ -2630,71 +2807,94 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
-      const tfMs = timeframeToMs(parsed.timeframe);
-      let currentView = view;
-
-      const gapWindows: Array<{ readonly sinceTs: number; readonly untilTs: number }> = [];
-      if (currentView.bars.length > 0) {
-        const lastBar = currentView.bars[currentView.bars.length - 1]!;
-        const lastBarClose = barCloseTs(lastBar.tsEvent, parsed.timeframe);
-        const hasRightEdgeGap =
-          parsed.timeframe === "1M"
-            ? parsed.beforeTs >= barCloseTs(lastBarClose, "1M")
-            : parsed.beforeTs - lastBarClose >= tfMs;
-        if (hasRightEdgeGap) {
-          gapWindows.push({
-            sinceTs: lastBarClose,
-            untilTs: parsed.beforeTs - 1,
-          });
-        }
-        for (let i = currentView.bars.length - 2; i >= 0; i -= 1) {
-          const prevClose = barCloseTs(currentView.bars[i]!.tsEvent, parsed.timeframe);
-          const nextOpen = currentView.bars[i + 1]!.tsEvent;
-          if (nextOpen > prevClose) {
-            gapWindows.push({
-              sinceTs: prevClose,
-              untilTs: nextOpen - 1,
-            });
-          }
-        }
+      const archived = this.isArchivedInstrument(parsed.instrumentId);
+      const genesisTs = this.historyGenesisTs.get(streamKey);
+      const targetEndTs = parsed.beforeTs;
+      if (genesisTs !== undefined && targetEndTs - 1 <= genesisTs) {
+        return view;
       }
 
-      const maxSpanMs =
-        parsed.timeframe === "1M"
-          ? parsed.limitBars * 31 * DAY_MS
-          : parsed.limitBars * tfMs;
-      let filledGapCount = 0;
+      let currentView = view;
+      const nowTs = this.now();
+      const rawTargetStartTs = stepBarWindowStart(
+        targetEndTs,
+        parsed.timeframe,
+        parsed.limitBars,
+      );
+      const targetStartTs =
+        genesisTs !== undefined ? Math.max(rawTargetStartTs, genesisTs + 1) : rawTargetStartTs;
+
+      const covered = mergeCoverageIntervals([
+        ...(archived
+          ? deriveCoverageFromBars(currentView.bars)
+          : this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe)),
+        ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
+      ]);
+      const missing = subtractCoverageIntervals(
+        { startTs: targetStartTs, endTs: targetEndTs },
+        covered,
+      );
+
+      const maxSpanLimit = Math.min(1000, parsed.limitBars);
       let didHealGaps = false;
-      for (const gap of gapWindows) {
-        if (filledGapCount >= 2) {
+      let filledCount = 0;
+
+      for (let i = missing.length - 1; i >= 0; i -= 1) {
+        if (filledCount >= 3) {
           break;
         }
-        const effectiveSinceTs = Math.max(gap.sinceTs, gap.untilTs + 1 - maxSpanMs);
-        if (effectiveSinceTs > gap.untilTs) {
+        const gap = missing[i]!;
+        const gapStart = Math.max(
+          gap.startTs,
+          stepBarWindowStart(gap.endTs, parsed.timeframe, maxSpanLimit),
+        );
+        if (gapStart >= gap.endTs) {
           continue;
         }
-        const gapKey = `${streamKey}|${effectiveSinceTs}|${gap.untilTs}`;
-        if (this.attemptedHistoryGapKeys.has(gapKey)) {
+        const gapKey = `${streamKey}|${gapStart}|${gap.endTs}`;
+        if (this.isGapInCooldown(gapKey, nowTs)) {
           continue;
         }
-        filledGapCount += 1;
-        const fetchLimit = Math.min(1000, parsed.limitBars);
-        const { result: res } = await this.runSingleFlightBackfill(
-          `${streamKey}|gap|${effectiveSinceTs}|${gap.untilTs}`,
+        filledCount += 1;
+        const estBars = estimateBarsInInterval({ startTs: gapStart, endTs: gap.endTs }, parsed.timeframe);
+        const fetchLimit = Math.min(1000, Math.max(estBars + 2, parsed.limitBars));
+        const { result: rawRes } = await this.runSingleFlightBackfill(
+          `${streamKey}|before|${gapStart}|${gap.endTs}`,
           () =>
             this.fetchAndStoreSessionHistory(
               instrument,
               parsed.timeframe,
               parsed.cutoffTs,
-              effectiveSinceTs,
-              gap.untilTs,
+              gapStart,
+              gap.endTs - 1,
               fetchLimit,
-              gap.sinceTs,
-              () => {
-                this.markAttemptedHistoryGap(gapKey);
+              gapStart,
+              (closedBars, meta) => {
+                if (meta.degraded) {
+                  this.markGapCooldown(gapKey, this.now());
+                  return;
+                }
+                if (meta.coveredRanges.length > 0) {
+                  this.addSessionHistoryCoverage(streamKey, meta.coveredRanges);
+                } else {
+                  this.addSessionHistoryCoverage(streamKey, [
+                    { startTs: gapStart, endTs: gap.endTs },
+                  ]);
+                }
+                if (
+                  closedBars.length === 0 &&
+                  currentView.bars.length === 0 &&
+                  gap.endTs <= targetEndTs
+                ) {
+                  this.historyGenesisTs.set(streamKey, targetEndTs - 1);
+                }
               },
             ),
         );
+        const res = rawRes as InternalBackfillResult;
+        if (res.degraded) {
+          this.markGapCooldown(gapKey, this.now());
+        }
         if (res.barsIngested > 0) {
           didHealGaps = true;
         }
@@ -2704,30 +2904,43 @@ export class TalariaDataFoundation implements DataFoundation {
         currentView = await this.readPitView(parsed, instrument);
       }
 
-      if (currentView.bars.length < parsed.limitBars) {
-        const targetUntilTs =
-          (currentView.bars.length > 0 ? currentView.bars[0]!.tsEvent : parsed.beforeTs) - 1;
-        const genesisTs = this.historyGenesisTs.get(streamKey);
-        if (targetUntilTs >= 0 && (genesisTs === undefined || targetUntilTs > genesisTs)) {
-          const remaining = parsed.limitBars - currentView.bars.length;
+      // If the window was pre-covered with genuine downtime gaps and bars remain short of limitBars,
+      // reach one step earlier past targetStartTs when not yet at genesis.
+      if (
+        missing.length === 0 &&
+        currentView.bars.length < parsed.limitBars &&
+        (genesisTs === undefined || targetStartTs - 1 > genesisTs)
+      ) {
+        const remaining = parsed.limitBars - currentView.bars.length;
+        const olderEndTs =
+          currentView.bars.length > 0 ? Math.min(targetStartTs, currentView.bars[0]!.tsEvent) : targetStartTs;
+        const olderStartTs = stepBarWindowStart(olderEndTs, parsed.timeframe, remaining + 6);
+        const olderKey = `${streamKey}|${olderStartTs}|${olderEndTs}`;
+        if (olderStartTs < olderEndTs && !this.isGapInCooldown(olderKey, nowTs)) {
           const fetchLimit = Math.min(1000, remaining + 6);
-          const sinceTs = this.computeBackwardHistorySince(
-            targetUntilTs + 1,
-            parsed.timeframe,
-            remaining,
-          );
-          await this.runSingleFlightBackfill(`${streamKey}|before|${targetUntilTs}`, () =>
+          await this.runSingleFlightBackfill(`${streamKey}|before|${olderStartTs}|${olderEndTs}`, () =>
             this.fetchAndStoreSessionHistory(
               instrument,
               parsed.timeframe,
               parsed.cutoffTs,
-              sinceTs,
-              targetUntilTs,
+              olderStartTs,
+              olderEndTs - 1,
               fetchLimit,
               undefined,
-              (closedBars) => {
+              (closedBars, meta) => {
+                if (meta.degraded) {
+                  this.markGapCooldown(olderKey, this.now());
+                  return;
+                }
+                if (meta.coveredRanges.length > 0) {
+                  this.addSessionHistoryCoverage(streamKey, meta.coveredRanges);
+                } else {
+                  this.addSessionHistoryCoverage(streamKey, [
+                    { startTs: olderStartTs, endTs: olderEndTs },
+                  ]);
+                }
                 if (closedBars.length === 0) {
-                  this.historyGenesisTs.set(streamKey, targetUntilTs);
+                  this.historyGenesisTs.set(streamKey, olderEndTs - 1);
                 }
               },
             ),
@@ -2739,12 +2952,173 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     if (this.autoBackfillOnEmpty) {
+      const nowTs = this.now();
       const tfMs = timeframeToMs(parsed.timeframe);
       const archived = this.isArchivedInstrument(parsed.instrumentId);
-      const maxPersisted = archived
-        ? this.getMaxPersistedBarTs(parsed.instrumentId, parsed.timeframe)
-        : this.viewingCache.getMaxBarTsEvent(parsed.instrumentId, parsed.timeframe);
-      const isLiveQuery = Math.abs(this.now() - parsed.cutoffTs) <= tfMs * 4;
+      const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
+      const isLiveQuery = Math.abs(nowTs - parsed.cutoffTs) <= tfMs * 4;
+
+      if (!archived) {
+        const targetEndTs = latestClosedBarEndTs(parsed.cutoffTs, parsed.timeframe);
+        const effectiveLimit = Math.min(parsed.limitBars ?? 200, this.viewingCacheMaxBars);
+        const targetStartTs = stepBarWindowStart(targetEndTs, parsed.timeframe, effectiveLimit);
+        const covered = mergeCoverageIntervals([
+          ...this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe),
+          ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
+        ]);
+        let missing = subtractCoverageIntervals(
+          { startTs: targetStartTs, endTs: targetEndTs },
+          covered,
+        );
+
+        const hasInFlight = this.autoBackfillInFlight.has(streamKey);
+        const forceClampBackfill =
+          missing.length === 0 &&
+          view.bars.length === 0 &&
+          isLiveQuery &&
+          (hasInFlight || this.viewingCache.getMaxBarTsEvent(parsed.instrumentId, parsed.timeframe) !== null);
+        if (forceClampBackfill && targetStartTs < targetEndTs) {
+          missing = [{ startTs: targetStartTs, endTs: targetEndTs }];
+        }
+
+        const shouldWarmDerivatives =
+          parsed.includeDerivatives &&
+          instrument.contractType === "perpetual" &&
+          (view.bars.length === 0 || missing.length > 0 || (isLiveQuery && view.derivatives.length === 0));
+
+        if (missing.length > 0) {
+          const maxPersistedBefore = this.viewingCache.getMaxBarTsEvent(
+            parsed.instrumentId,
+            parsed.timeframe,
+          );
+          let coalescedAny = false;
+          let filledGaps = 0;
+
+          for (let i = missing.length - 1; i >= 0; i -= 1) {
+            if (filledGaps >= 4) {
+              break;
+            }
+            const gap = missing[i]!;
+            const gapKey = `${streamKey}|${gap.startTs}|${gap.endTs}`;
+            if (!forceClampBackfill && this.isGapInCooldown(gapKey, nowTs)) {
+              continue;
+            }
+            filledGaps += 1;
+            const estBars = estimateBarsInInterval(gap, parsed.timeframe);
+            const gapLimit = Math.min(1000, this.viewingCacheMaxBars, Math.max(estBars + 2, 1));
+            const isTailGap =
+              maxPersistedBefore !== null && gap.endTs > barCloseTs(maxPersistedBefore, parsed.timeframe);
+
+            const runGapBackfill = async (
+              getClampTs: () => number | undefined,
+            ): Promise<InternalBackfillResult> => {
+              try {
+                const res = await this.backfillIntoTarget(
+                  {
+                    instrumentId: parsed.instrumentId,
+                    timeframe: parsed.timeframe,
+                    sinceTs: gap.startTs,
+                    untilTs: gap.endTs - 1,
+                    limit: gapLimit,
+                    granularity: parsed.timeframe,
+                    includeDerivatives: false,
+                  },
+                  "viewing",
+                  getClampTs,
+                );
+                if (res.degraded) {
+                  this.markGapCooldown(gapKey, this.now());
+                }
+                if (isTailGap && res.closedBars.length > 0) {
+                  this.emitBarsBackfilled({
+                    instrumentId: parsed.instrumentId,
+                    timeframe: parsed.timeframe,
+                    bars: res.closedBars,
+                    reason: "catchup",
+                  });
+                }
+                return res;
+              } catch {
+                this.markGapCooldown(gapKey, this.now());
+                return {
+                  barsIngested: 0,
+                  derivativesIngested: 0,
+                  closedBars: [],
+                  coveredRanges: [],
+                  degraded: true,
+                };
+              }
+            };
+
+            const flightKey =
+              i === missing.length - 1 ? streamKey : `${streamKey}|gap|${gap.startTs}|${gap.endTs}`;
+            const { coalesced } = await this.runSingleFlightBackfill(
+              flightKey,
+              runGapBackfill,
+              parsed.cutoffTs,
+            );
+            if (coalesced) {
+              coalescedAny = true;
+            }
+          }
+
+          let refreshed = await this.readPitView(parsed, instrument);
+          if (coalescedAny && view.bars.length === 0 && refreshed.bars.length === 0 && targetStartTs < targetEndTs) {
+            await this.runSingleFlightBackfill(
+              streamKey,
+              async (getClampTs) => {
+                try {
+                  return await this.backfillIntoTarget(
+                    {
+                      instrumentId: parsed.instrumentId,
+                      timeframe: parsed.timeframe,
+                      sinceTs: targetStartTs,
+                      untilTs: targetEndTs - 1,
+                      limit: Math.min(1000, effectiveLimit),
+                      granularity: parsed.timeframe,
+                      includeDerivatives: false,
+                    },
+                    "viewing",
+                    getClampTs,
+                  );
+                } catch {
+                  return {
+                    barsIngested: 0,
+                    derivativesIngested: 0,
+                    closedBars: [],
+                    coveredRanges: [],
+                    degraded: true,
+                  };
+                }
+              },
+              parsed.cutoffTs,
+            );
+            refreshed = await this.readPitView(parsed, instrument);
+          }
+
+          if (shouldWarmDerivatives) {
+            this.scheduleBackgroundDerivativeWarmup(
+              instrument,
+              parsed.timeframe,
+              parsed.cutoffTs,
+              parsed.limitBars ?? 200,
+            );
+          }
+          return refreshed;
+        }
+
+        if (shouldWarmDerivatives) {
+          this.scheduleBackgroundDerivativeWarmup(
+            instrument,
+            parsed.timeframe,
+            parsed.cutoffTs,
+            parsed.limitBars ?? 200,
+          );
+        }
+        return view;
+      }
+
+      const maxPersisted = this.getMaxPersistedBarTs(parsed.instrumentId, parsed.timeframe);
       const needsEmptyFill = view.bars.length === 0;
       const needsForwardCatchup =
         isLiveQuery && maxPersisted !== null && parsed.cutoffTs - maxPersisted >= tfMs * 2;
@@ -2753,42 +3127,27 @@ export class TalariaDataFoundation implements DataFoundation {
         instrument.contractType === "perpetual" &&
         (needsEmptyFill || needsForwardCatchup || (isLiveQuery && view.derivatives.length === 0));
 
+      let currentView = view;
       if (needsEmptyFill || needsForwardCatchup) {
         const attemptKey = `${parsed.instrumentId}|${parsed.timeframe}|${needsForwardCatchup ? maxPersisted : "empty"}`;
         if (!this.autoBackfilledKeys.has(attemptKey)) {
-          const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
           const runQueryBackfill = async (
             getClampTs: () => number | undefined,
-          ): Promise<BackfillResult> => {
+          ): Promise<InternalBackfillResult> => {
             try {
-              const stillArchived = this.isArchivedInstrument(parsed.instrumentId);
-              const target = stillArchived ? "hot" : "viewing";
-              const limit = stillArchived
-                ? needsForwardCatchup
-                  ? this.maxGapBars
-                  : (parsed.limitBars ?? 200)
-                : Math.min(parsed.limitBars ?? 200, this.viewingCacheMaxBars);
+              const limit = needsForwardCatchup ? this.maxGapBars : (parsed.limitBars ?? 200);
               let sinceTs: number;
               let bridgeJobRange: { readonly startTs: number; readonly endTs: number } | null =
                 null;
               if (needsForwardCatchup && maxPersisted !== null) {
                 const gapStart = barCloseTs(maxPersisted, parsed.timeframe);
-                if (stillArchived) {
-                  const bounds = this.computeGapBridgeBounds(
-                    gapStart,
-                    parsed.cutoffTs,
-                    parsed.timeframe,
-                  );
-                  sinceTs = bounds.clampedStart;
-                  bridgeJobRange = bounds.bridgeJobRange;
-                } else {
-                  const recentSince = this.computeViewingWindowSince(
-                    parsed.cutoffTs,
-                    parsed.timeframe,
-                    parsed.limitBars ?? 200,
-                  );
-                  sinceTs = Math.max(gapStart, recentSince);
-                }
+                const bounds = this.computeGapBridgeBounds(
+                  gapStart,
+                  parsed.cutoffTs,
+                  parsed.timeframe,
+                );
+                sinceTs = bounds.clampedStart;
+                bridgeJobRange = bounds.bridgeJobRange;
               } else {
                 sinceTs = this.computeDefaultBackfillSince(
                   parsed.cutoffTs,
@@ -2806,10 +3165,10 @@ export class TalariaDataFoundation implements DataFoundation {
                   granularity: parsed.timeframe,
                   includeDerivatives: false,
                 },
-                target,
+                "hot",
                 getClampTs,
               );
-              if (res.barsIngested > 0) {
+              if (!res.degraded && res.barsIngested > 0) {
                 this.autoBackfilledKeys.add(attemptKey);
               }
               if (needsForwardCatchup && res.closedBars.length > 0) {
@@ -2820,7 +3179,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   reason: "catchup",
                 });
               }
-              if (stillArchived && bridgeJobRange) {
+              if (bridgeJobRange) {
                 await this.enqueueGapBridgeJob(
                   instrument,
                   parsed.timeframe,
@@ -2830,8 +3189,13 @@ export class TalariaDataFoundation implements DataFoundation {
               }
               return res;
             } catch {
-              // Keep graceful PIT view if offline/unreachable and allow retry on next query
-              return { barsIngested: 0, derivativesIngested: 0 };
+              return {
+                barsIngested: 0,
+                derivativesIngested: 0,
+                closedBars: [],
+                coveredRanges: [],
+                degraded: true,
+              };
             }
           };
           const { coalesced } = await this.runSingleFlightBackfill(
@@ -2839,25 +3203,77 @@ export class TalariaDataFoundation implements DataFoundation {
             runQueryBackfill,
             parsed.cutoffTs,
           );
-          let refreshed = await this.readPitView(parsed, instrument);
+          currentView = await this.readPitView(parsed, instrument);
           if (
             coalesced &&
             needsEmptyFill &&
-            refreshed.bars.length === 0 &&
+            currentView.bars.length === 0 &&
             !this.autoBackfilledKeys.has(attemptKey)
           ) {
             await this.runSingleFlightBackfill(streamKey, runQueryBackfill, parsed.cutoffTs);
-            refreshed = await this.readPitView(parsed, instrument);
+            currentView = await this.readPitView(parsed, instrument);
           }
-          if (shouldWarmDerivatives) {
-            this.scheduleBackgroundDerivativeWarmup(
-              instrument,
-              parsed.timeframe,
-              parsed.cutoffTs,
-              parsed.limitBars ?? 200,
-            );
+        }
+      }
+
+      if (isLiveQuery && currentView.bars.length > 1) {
+        const internalGaps = findBarGaps(currentView.bars);
+        let healedInternal = false;
+        let count = 0;
+        for (let i = internalGaps.length - 1; i >= 0; i -= 1) {
+          if (count >= 2) {
+            break;
           }
-          return refreshed;
+          const gap = internalGaps[i]!;
+          if (estimateBarsInInterval(gap, parsed.timeframe) > this.maxGapBars) {
+            continue;
+          }
+          const gapKey = `${streamKey}|${gap.startTs}|${gap.endTs}`;
+          if (this.isGapInCooldown(gapKey, nowTs)) {
+            continue;
+          }
+          count += 1;
+          const { result: rawRes } = await this.runSingleFlightBackfill(
+            `${streamKey}|hotgap|${gap.startTs}|${gap.endTs}`,
+            async (getClampTs) => {
+              try {
+                const res = await this.backfillIntoTarget(
+                  {
+                    instrumentId: parsed.instrumentId,
+                    timeframe: parsed.timeframe,
+                    sinceTs: gap.startTs,
+                    untilTs: gap.endTs - 1,
+                    limit: this.maxGapBars,
+                    granularity: parsed.timeframe,
+                    includeDerivatives: false,
+                  },
+                  "hot",
+                  getClampTs,
+                );
+                if (res.degraded || res.closedBars.length === 0) {
+                  this.markGapCooldown(gapKey, this.now());
+                }
+                return res;
+              } catch {
+                this.markGapCooldown(gapKey, this.now());
+                return {
+                  barsIngested: 0,
+                  derivativesIngested: 0,
+                  closedBars: [],
+                  coveredRanges: [],
+                  degraded: true,
+                };
+              }
+            },
+            parsed.cutoffTs,
+          );
+          const res = rawRes as InternalBackfillResult;
+          if (res.barsIngested > 0) {
+            healedInternal = true;
+          }
+        }
+        if (healedInternal) {
+          currentView = await this.readPitView(parsed, instrument);
         }
       }
 
@@ -2869,6 +3285,7 @@ export class TalariaDataFoundation implements DataFoundation {
           parsed.limitBars ?? 200,
         );
       }
+      return currentView;
     }
 
     return view;

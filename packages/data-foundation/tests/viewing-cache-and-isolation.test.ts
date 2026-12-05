@@ -1027,4 +1027,327 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       await foundation.close();
     }
   });
+
+  it("heals degraded Vision fallback + live WS seam gaps on standard queryPit once REST recovers", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const day0End = Date.UTC(2026, 11, 4, 23, 59, 0);
+    const visionStart = Date.UTC(2026, 11, 4, 22, 14, 0);
+    const wsStart = Date.UTC(2026, 11, 5, 16, 29, 0);
+    const nowTs = Date.UTC(2026, 11, 5, 19, 3, 0);
+    const targetId = "BINANCE:BTC-USDT-PERP";
+    const btcPerp = BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === targetId)!;
+
+    let restHealthy = false;
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+
+    const makeRangeBars = (start: number, end: number, avail: number, basePrice = 44_000): BarRecord[] => {
+      const out: BarRecord[] = [];
+      for (let ts = start; ts <= end; ts += m1Ms) {
+        out.push(makeClosedBar(targetId, "1m", ts, avail, String(basePrice)));
+      }
+      return out;
+    };
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const res = await this.fetchHistoricalBarsWithMeta!(inst, tf, opts);
+        return res.bars;
+      },
+      async fetchHistoricalBarsWithMeta(_inst, _tf, opts) {
+        fetchCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+        if (!restHealthy) {
+          // Simulate Binance Vision fallback: only yesterday's bars up to 23:59Z
+          const bars = makeRangeBars(visionStart, day0End, nowTs - 1_000, 45_400);
+          return {
+            bars,
+            coveredRanges: [{ startTs: visionStart, endTs: day0End + m1Ms }],
+            degraded: true,
+          };
+        }
+        const since = opts?.sinceTs ?? visionStart;
+        const until = opts?.untilTs ?? nowTs - m1Ms;
+        const bars = makeRangeBars(
+          Math.max(visionStart, Math.ceil(since / m1Ms) * m1Ms),
+          Math.min(nowTs - m1Ms, Math.floor(until / m1Ms) * m1Ms),
+          nowTs,
+          43_000,
+        );
+        const limited = opts?.limit !== undefined && bars.length > opts.limit ? bars.slice(-opts.limit) : bars;
+        return {
+          bars: limited,
+          coveredRanges:
+            limited.length > 0
+              ? [{ startTs: Math.max(since, limited[0]!.tsEvent), endTs: Math.min(until + 1, nowTs) }]
+              : [{ startTs: since, endTs: until + 1 }],
+          degraded: false,
+        };
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 0,
+      initialInstruments: [btcPerp],
+      now: () => nowTs,
+    });
+
+    // 1. Seed live WS closed bars starting at 16:29Z & repeated degraded fallback queries
+    const seedStore = new ViewingCacheStore(dataDir);
+    seedStore.appendBars(makeRangeBars(wsStart, wsStart + m1Ms, wsStart + 2 * m1Ms, 42_400));
+    seedStore.close();
+
+    // Force a degraded fetch that only returns yesterday's Vision bars repeatedly
+    const degradedView1 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    const degradedView2 = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(degradedView1.bars.length).toBeLessThan(200);
+    expect(degradedView2.bars.length).toBeLessThan(200);
+    // Deduplicated writes: repeated Vision fallback must NOT bloat viewing_bars with 2x identical rows
+    const statsWhileDegraded = foundation.getViewingCacheStats();
+    expect(statsWhileDegraded.barCount).toBeLessThanOrEqual(108);
+
+    // 2. REST recovers: standard queryPit (beforeTs === undefined) detects & heals internal + tail gaps
+    restHealthy = true;
+    const healedLatest = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(healedLatest.bars).toHaveLength(200);
+    for (let i = 1; i < healedLatest.bars.length; i += 1) {
+      expect(healedLatest.bars[i]!.tsEvent - healedLatest.bars[i - 1]!.tsEvent).toBe(m1Ms);
+    }
+    expect(healedLatest.bars[healedLatest.bars.length - 1]!.tsEvent).toBe(nowTs - m1Ms);
+
+    // 3. Scrolling left across the former 00:00Z..16:28Z seam heals seamlessly with zero gaps
+    let cursorTs = healedLatest.bars[0]!.tsEvent;
+    const allCollected: BarRecord[] = [...healedLatest.bars];
+    for (let page = 0; page < 4; page += 1) {
+      const older = await foundation.queryPit({
+        instrumentId: targetId,
+        timeframe: "1m",
+        cutoffTs: nowTs,
+        limitBars: 300,
+        beforeTs: cursorTs,
+        includeDerivatives: false,
+      });
+      if (older.bars.length === 0) break;
+      allCollected.unshift(...older.bars);
+      cursorTs = older.bars[0]!.tsEvent;
+    }
+    const sortedUnique = Array.from(new Map(allCollected.map((b) => [b.tsEvent, b])).values()).sort(
+      (a, b) => a.tsEvent - b.tsEvent,
+    );
+    expect(sortedUnique[0]!.tsEvent).toBe(visionStart);
+    expect(sortedUnique[sortedUnique.length - 1]!.tsEvent).toBe(nowTs - m1Ms);
+    for (let i = 1; i < sortedUnique.length; i += 1) {
+      expect(sortedUnique[i]!.tsEvent - sortedUnique[i - 1]!.tsEvent).toBe(m1Ms);
+    }
+
+    await foundation.close();
+  });
+
+  it("migrates legacy duplicate rows, seeds coverage without bridging gaps, and heals on first queryPit", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const nowTs = t0 + 20 * m1Ms;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+
+    // Simulate a legacy DB with 8x duplicate rows on [0..4], a gap [5..14], and [15..19] with no coverage table
+    const seedStore = new ViewingCacheStore(dataDir);
+    seedStore.close();
+
+    const rawDb = new DatabaseSync(path.join(dataDir, "viewing_cache.sqlite"));
+    rawDb.exec("DROP TABLE IF EXISTS viewing_bar_coverage;");
+    const insertStmt = rawDb.prepare(`
+      INSERT INTO viewing_bars (
+        instrument_id, timeframe, ts_event, ts_available,
+        open, high, low, close, volume, quote_volume,
+        taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+    `);
+    for (let dup = 0; dup < 8; dup += 1) {
+      for (let i = 0; i < 5; i += 1) {
+        const ts = t0 + i * m1Ms;
+        insertStmt.run(targetId, "1m", ts, nowTs + dup, "180", "180", "180", "180", "2.5", null, null, null);
+      }
+    }
+    for (let i = 15; i < 20; i += 1) {
+      const ts = t0 + i * m1Ms;
+      insertStmt.run(targetId, "1m", ts, nowTs, "185", "185", "185", "185", "2.5", null, null, null);
+    }
+    rawDb.close();
+
+    // Reopening ViewingCacheStore triggers migration: 8x duplicates -> 10 distinct bars, 2 disjoint coverage ranges
+    const migratedStore = new ViewingCacheStore(dataDir);
+    expect(migratedStore.getStats().barCount).toBe(10);
+    expect(migratedStore.getBarCoverage(targetId, "1m")).toEqual([
+      { startTs: t0, endTs: t0 + 5 * m1Ms },
+      { startTs: t0 + 15 * m1Ms, endTs: t0 + 20 * m1Ms },
+    ]);
+    migratedStore.close();
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const start = opts?.sinceTs ?? t0;
+        const end = opts?.untilTs ?? nowTs;
+        const out: BarRecord[] = [];
+        for (let ts = start; ts <= end; ts += m1Ms) {
+          out.push(makeClosedBar(inst.instrumentId, tf, ts, nowTs, "182"));
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const view = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 20,
+      includeDerivatives: false,
+    });
+    expect(view.bars).toHaveLength(20);
+    expect(view.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual(
+      Array.from({ length: 20 }, (_, i) => i),
+    );
+    await foundation.close();
+  });
+
+  it("persists genuine exchange downtime coverage across restarts with zero duplicate fetches", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const nowTs = t0 + 10 * m1Ms;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    const downtimeSet = new Set([4, 5, 6]);
+    let fetchCount = 0;
+
+    const makeFeed = (): MarketFeed => ({
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchCount += 1;
+        const start = opts?.sinceTs ?? t0;
+        const end = opts?.untilTs ?? nowTs - m1Ms;
+        const out: BarRecord[] = [];
+        for (let i = 0; i < 10; i += 1) {
+          if (downtimeSet.has(i)) continue;
+          const ts = t0 + i * m1Ms;
+          if (ts >= start && ts <= end) {
+            out.push(makeClosedBar(inst.instrumentId, tf, ts, nowTs, String(200 + i)));
+          }
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    });
+
+    const foundation1 = new TalariaDataFoundation({
+      dataDir,
+      feed: makeFeed(),
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+    const view1 = await foundation1.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(view1.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([0, 1, 2, 3, 7, 8, 9]);
+    expect(fetchCount).toBe(1);
+    await foundation1.close();
+
+    // Reopen a brand new DataFoundation instance against the same disk store -> 0 fetches for [4, 5, 6]
+    fetchCount = 0;
+    const foundation2 = new TalariaDataFoundation({
+      dataDir,
+      feed: makeFeed(),
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+    const view2 = await foundation2.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(view2.bars.map((b) => (b.tsEvent - t0) / m1Ms)).toEqual([0, 1, 2, 3, 7, 8, 9]);
+    expect(fetchCount).toBe(0);
+    await foundation2.close();
+  });
+
+  it("clips coverage intervals upon bar eviction and preserves bitemporal revisions while deduping repeats", () => {
+    const dataDir = makeTempDir();
+    const store = new ViewingCacheStore(dataDir, { maxBarsPerInstrument: 5 });
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const id = "BINANCE:SOL-USDT-PERP";
+
+    const bar0 = makeClosedBar(id, "1m", t0, t0 + 100_000, "100");
+    store.appendBar(bar0);
+    // Identical payload with earlier tsAvailable updates ts_available in place without adding a row
+    store.appendBar({ ...bar0, tsAvailable: t0 + 60_000 });
+    expect(store.getStats().barCount).toBe(1);
+    expect(store.readBarsForQuery(id, "1m", t0 + 70_000)).toHaveLength(1);
+
+    // Different OHLCV payload creates a genuine bitemporal Revision row
+    store.appendBar({ ...bar0, tsAvailable: t0 + 120_000, close: assertDecimalStr("101"), revision: 2 });
+    expect(store.getStats().barCount).toBe(2);
+
+    // Append 5 newer bars -> maxBarsPerInstrument=5 distinct timestamps evicts t0, clipping coverage to >= t0 + m1Ms
+    for (let i = 1; i <= 5; i += 1) {
+      const ts = t0 + i * m1Ms;
+      store.appendBar(makeClosedBar(id, "1m", ts, ts + m1Ms, String(100 + i)));
+    }
+    expect(store.getBarCoverage(id, "1m")).toEqual([
+      { startTs: t0 + m1Ms, endTs: t0 + 6 * m1Ms },
+    ]);
+    expect(store.readBarsForQuery(id, "1m", t0 + 10 * m1Ms).map((r) => r.bar.tsEvent)).toEqual([
+      t0 + m1Ms,
+      t0 + 2 * m1Ms,
+      t0 + 3 * m1Ms,
+      t0 + 4 * m1Ms,
+      t0 + 5 * m1Ms,
+    ]);
+    store.close();
+  });
 });

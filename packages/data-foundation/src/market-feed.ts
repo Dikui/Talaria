@@ -20,6 +20,11 @@ import {
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
+  computeEligibleClosedEndTs,
+  deriveCoverageFromBars,
+  type BarCoverageInterval,
+} from "./coverage-intervals.js";
+import {
   addExchangeDecimal,
   alignPriceToTick,
   alignQtyToStep,
@@ -45,12 +50,23 @@ export interface HistoricalQueryOptions {
   readonly granularity?: string;
 }
 
+export interface HistoricalBarsFetchResult {
+  readonly bars: readonly BarRecord[];
+  readonly coveredRanges?: readonly BarCoverageInterval[];
+  readonly degraded?: boolean;
+}
+
 export interface MarketFeed {
   fetchHistoricalBars(
     instrument: Instrument,
     timeframe: Timeframe,
     options?: HistoricalQueryOptions,
   ): Promise<readonly BarRecord[]>;
+  fetchHistoricalBarsWithMeta?(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<HistoricalBarsFetchResult>;
   fetchHistoricalDerivatives(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],
@@ -540,6 +556,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<readonly BarRecord[]> {
+    const res = await this.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
+    return res.bars;
+  }
+
+  async fetchHistoricalBarsWithMeta(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options: HistoricalQueryOptions = {},
+  ): Promise<HistoricalBarsFetchResult> {
     const fetchTs = this.now();
     // Preserve pure mock CcxtRestLike path when restClient was injected without fetchFn
     if (this.restClient && !this.shouldPreferRawHttp()) {
@@ -567,7 +592,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
 
       closedBars.sort((a, b) => a.tsEvent - b.tsEvent);
-      return closedBars;
+      const untilTs = options.untilTs ?? fetchTs;
+      const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
+      const hitLimit = options.limit !== undefined && rawBars.length >= options.limit;
+      let coveredRanges: readonly BarCoverageInterval[];
+      if (!hitLimit && options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
+        coveredRanges = [{ startTs: options.sinceTs, endTs: coveredEndTs }];
+      } else if (hitLimit && closedBars.length > 0 && options.sinceTs !== undefined) {
+        coveredRanges = [
+          {
+            startTs: options.sinceTs,
+            endTs: barCloseTs(closedBars[closedBars.length - 1]!.tsEvent, timeframe),
+          },
+        ];
+      } else {
+        coveredRanges = deriveCoverageFromBars(closedBars);
+      }
+      return { bars: closedBars, coveredRanges, degraded: false };
     }
 
     // Raw Binance REST klines + data.binance.vision 1m monthly ZIP archives
@@ -580,6 +621,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const byTs = new Map<number, BarRecord>();
     const untilTs = options.untilTs ?? fetchTs;
     const sinceBound = options.sinceTs;
+    let usedVisionFallback = false;
 
     let minArchiveTs = Number.MAX_SAFE_INTEGER;
     let maxArchiveTs = -1;
@@ -693,6 +735,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             }
           }
           if (rows === undefined) {
+            usedVisionFallback = true;
             const fallbackBars = await this.fetchBinanceVisionFallbackBars(
               instrument,
               timeframe,
@@ -756,10 +799,55 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
 
     const sorted = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
-    if (options.limit !== undefined && sorted.length > options.limit) {
-      return sorted.slice(sorted.length - options.limit);
+    const result =
+      options.limit !== undefined && sorted.length > options.limit
+        ? sorted.slice(sorted.length - options.limit)
+        : sorted;
+
+    if (usedVisionFallback) {
+      return {
+        bars: result,
+        coveredRanges: deriveCoverageFromBars(result),
+        degraded: true,
+      };
     }
-    return sorted;
+
+    const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
+    const hitLimit = options.limit !== undefined && sorted.length >= options.limit;
+    let coveredRanges: readonly BarCoverageInterval[];
+    if (!hitLimit) {
+      if (sinceBound !== undefined && sinceBound < coveredEndTs) {
+        coveredRanges = [{ startTs: sinceBound, endTs: coveredEndTs }];
+      } else if (result.length > 0 && result[0]!.tsEvent < coveredEndTs) {
+        coveredRanges = [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }];
+      } else {
+        coveredRanges = deriveCoverageFromBars(result);
+      }
+    } else if (useBackwardTail) {
+      coveredRanges =
+        result.length > 0 && result[0]!.tsEvent < coveredEndTs
+          ? [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }]
+          : deriveCoverageFromBars(result);
+    } else if (sorted.length > result.length) {
+      coveredRanges =
+        result.length > 0 && result[0]!.tsEvent < coveredEndTs
+          ? [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }]
+          : deriveCoverageFromBars(result);
+    } else if (sinceBound !== undefined && result.length > 0) {
+      const lastClose = barCloseTs(result[result.length - 1]!.tsEvent, timeframe);
+      coveredRanges =
+        sinceBound < lastClose
+          ? [{ startTs: sinceBound, endTs: Math.min(lastClose, coveredEndTs) }]
+          : deriveCoverageFromBars(result);
+    } else {
+      coveredRanges = deriveCoverageFromBars(result);
+    }
+
+    return {
+      bars: result,
+      coveredRanges,
+      degraded: false,
+    };
   }
 
   private async fetchBinanceVisionFallbackBars(

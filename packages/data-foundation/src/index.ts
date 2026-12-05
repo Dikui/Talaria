@@ -14,6 +14,19 @@ export {
 } from "./catalog.js";
 export { ColdStore } from "./cold-store.js";
 export {
+  alignBarOpenFloor,
+  clipCoverageIntervalsLower,
+  computeEligibleClosedEndTs,
+  deriveCoverageFromBars,
+  estimateBarsInInterval,
+  findBarGaps,
+  latestClosedBarEndTs,
+  mergeCoverageIntervals,
+  stepBarWindowStart,
+  subtractCoverageIntervals,
+  type BarCoverageInterval,
+} from "./coverage-intervals.js";
+export {
   TalariaDataFoundation,
   createDataFoundation,
   type BackfillOptions,
@@ -62,6 +75,7 @@ export {
   type CcxtRestLike,
   type CcxtWsLike,
   type FixtureFeedPayload,
+  type HistoricalBarsFetchResult,
   type HistoricalQueryOptions,
   type MarketFeed,
   type RawFundingRateEntry,

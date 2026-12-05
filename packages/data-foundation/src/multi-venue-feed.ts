@@ -11,7 +11,11 @@ import type {
 import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
 import { CcxtBinanceUsdmFeed, type CcxtBinanceUsdmFeedOptions } from "./market-feed.js";
 import { CcxtOkxFeed, type CcxtOkxFeedOptions } from "./okx-feed.js";
-import type { HistoricalQueryOptions, MarketFeed } from "./market-feed.js";
+import type {
+  HistoricalBarsFetchResult,
+  HistoricalQueryOptions,
+  MarketFeed,
+} from "./market-feed.js";
 
 export interface MultiVenueMarketFeedOptions {
   readonly okx?: MarketFeed;
@@ -60,6 +64,19 @@ export class MultiVenueMarketFeed implements MarketFeed {
     options?: HistoricalQueryOptions,
   ): Promise<readonly BarRecord[]> {
     return this.feedForVenue(instrument.venue).fetchHistoricalBars(instrument, timeframe, options);
+  }
+
+  async fetchHistoricalBarsWithMeta(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<HistoricalBarsFetchResult> {
+    const target = this.feedForVenue(instrument.venue);
+    if (target.fetchHistoricalBarsWithMeta) {
+      return target.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
+    }
+    const bars = await target.fetchHistoricalBars(instrument, timeframe, options);
+    return { bars };
   }
 
   fetchHistoricalDerivatives(

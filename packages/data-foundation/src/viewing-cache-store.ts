@@ -23,7 +23,13 @@ import type {
   HotLiquidationRow,
   HotOrderBookSummaryRow,
 } from "./hot-store.js";
-import { timeframeToMs } from "./decimal-normalize.js";
+import { barCloseTs, timeframeToMs } from "./decimal-normalize.js";
+import {
+  clipCoverageIntervalsLower,
+  deriveCoverageFromBars,
+  mergeCoverageIntervals,
+  type BarCoverageInterval,
+} from "./coverage-intervals.js";
 
 export const DEFAULT_VIEWING_CACHE_MAX_DAYS = 7;
 export const DEFAULT_VIEWING_CACHE_MAX_BARS = 1_000;
@@ -160,8 +166,241 @@ export class ViewingCacheStore {
       );
       CREATE INDEX IF NOT EXISTS idx_viewing_ob_lookup
         ON viewing_orderbook_summaries (instrument_id, ts_available, ts_event);
+
+      CREATE TABLE IF NOT EXISTS viewing_bar_coverage (
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        PRIMARY KEY (instrument_id, timeframe, start_ts)
+      );
     `);
     this.ensureColumn("viewing_derivatives", "granularity", "TEXT");
+    this.migrateViewingBarsAndCoverage();
+  }
+
+  private migrateViewingBarsAndCoverage(): void {
+    const hasDuplicates = this.db
+      .prepare(
+        `
+        SELECT 1 AS found
+        FROM viewing_bars
+        GROUP BY instrument_id, timeframe, ts_event
+        HAVING COUNT(*) > 1
+        LIMIT 1
+      `,
+      )
+      .get() as { found?: number } | undefined;
+
+    if (hasDuplicates) {
+      const dupGroups = this.db
+        .prepare(
+          `
+          SELECT instrument_id, timeframe, ts_event
+          FROM viewing_bars
+          GROUP BY instrument_id, timeframe, ts_event
+          HAVING COUNT(*) > 1
+        `,
+        )
+        .all() as Array<{ instrument_id: string; timeframe: string; ts_event: number }>;
+
+      this.runInTransaction(() => {
+        const selectGroupStmt = this.db.prepare(
+          `
+          SELECT row_id, open, high, low, close, volume,
+                 quote_volume, taker_buy_volume, taker_buy_quote_volume
+          FROM viewing_bars
+          WHERE instrument_id = ? AND timeframe = ? AND ts_event = ?
+          ORDER BY ts_available ASC, revision ASC, row_id ASC
+        `,
+        );
+        const deleteStmt = this.db.prepare("DELETE FROM viewing_bars WHERE row_id = ?");
+        for (const group of dupGroups) {
+          const rows = selectGroupStmt.all(
+            group.instrument_id,
+            group.timeframe,
+            group.ts_event,
+          ) as Array<{
+            row_id: number;
+            open: string;
+            high: string;
+            low: string;
+            close: string;
+            volume: string;
+            quote_volume: string | null;
+            taker_buy_volume: string | null;
+            taker_buy_quote_volume: string | null;
+          }>;
+          let prevSig: string | null = null;
+          for (const row of rows) {
+            const sig = barPayloadSignatureFromDb(row);
+            if (prevSig === sig) {
+              deleteStmt.run(row.row_id);
+            } else {
+              prevSig = sig;
+            }
+          }
+        }
+      });
+    }
+
+    const unseededStreams = this.db
+      .prepare(
+        `
+        SELECT DISTINCT b.instrument_id, b.timeframe
+        FROM viewing_bars b
+        WHERE NOT EXISTS (
+          SELECT 1 FROM viewing_bar_coverage c
+          WHERE c.instrument_id = b.instrument_id AND c.timeframe = b.timeframe
+        )
+      `,
+      )
+      .all() as Array<{ instrument_id: string; timeframe: Timeframe }>;
+
+    if (unseededStreams.length > 0) {
+      this.runInTransaction(() => {
+        const selectTsStmt = this.db.prepare(
+          `
+          SELECT DISTINCT ts_event
+          FROM viewing_bars
+          WHERE instrument_id = ? AND timeframe = ?
+          ORDER BY ts_event ASC
+        `,
+        );
+        for (const stream of unseededStreams) {
+          const tsRows = selectTsStmt.all(stream.instrument_id, stream.timeframe) as Array<{
+            ts_event: number;
+          }>;
+          const intervals = mergeCoverageIntervals(
+            tsRows.map((r) => ({
+              startTs: r.ts_event,
+              endTs: barCloseTs(r.ts_event, stream.timeframe),
+            })),
+          );
+          this.replaceBarCoverageInTx(stream.instrument_id, stream.timeframe, intervals);
+        }
+      });
+    }
+  }
+
+  private readBarCoverageRaw(instrumentId: string, timeframe: Timeframe): BarCoverageInterval[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT start_ts, end_ts
+        FROM viewing_bar_coverage
+        WHERE instrument_id = ? AND timeframe = ?
+        ORDER BY start_ts ASC
+      `,
+      )
+      .all(instrumentId, timeframe) as Array<{ start_ts: number; end_ts: number }>;
+    return rows.map((r) => ({ startTs: r.start_ts, endTs: r.end_ts }));
+  }
+
+  private replaceBarCoverageInTx(
+    instrumentId: string,
+    timeframe: Timeframe,
+    intervals: readonly BarCoverageInterval[],
+  ): void {
+    this.db
+      .prepare("DELETE FROM viewing_bar_coverage WHERE instrument_id = ? AND timeframe = ?")
+      .run(instrumentId, timeframe);
+    if (intervals.length === 0) {
+      return;
+    }
+    const insertStmt = this.db.prepare(
+      `
+      INSERT INTO viewing_bar_coverage (instrument_id, timeframe, start_ts, end_ts)
+      VALUES (?, ?, ?, ?)
+    `,
+    );
+    for (const interval of intervals) {
+      insertStmt.run(instrumentId, timeframe, interval.startTs, interval.endTs);
+    }
+  }
+
+  private mergeBarCoverageInTx(
+    instrumentId: string,
+    timeframe: Timeframe,
+    additions: readonly BarCoverageInterval[],
+  ): void {
+    if (additions.length === 0) {
+      return;
+    }
+    const merged = mergeCoverageIntervals([
+      ...this.readBarCoverageRaw(instrumentId, timeframe),
+      ...additions,
+    ]);
+    this.replaceBarCoverageInTx(instrumentId, timeframe, merged);
+  }
+
+  private clipBarCoverageInTx(
+    instrumentId: string,
+    timeframe: Timeframe,
+    minKeepTs: number,
+  ): void {
+    if (minKeepTs <= 0) {
+      return;
+    }
+    const existing = this.readBarCoverageRaw(instrumentId, timeframe);
+    if (existing.length === 0) {
+      return;
+    }
+    const clipped = clipCoverageIntervalsLower(existing, minKeepTs);
+    if (
+      clipped.length !== existing.length ||
+      clipped.some(
+        (c, i) => c.startTs !== existing[i]!.startTs || c.endTs !== existing[i]!.endTs,
+      )
+    ) {
+      this.replaceBarCoverageInTx(instrumentId, timeframe, clipped);
+    }
+  }
+
+  getBarCoverage(instrumentId: string, timeframe: Timeframe): readonly BarCoverageInterval[] {
+    return mergeCoverageIntervals(this.readBarCoverageRaw(instrumentId, timeframe));
+  }
+
+  recordBarCoverage(
+    instrumentId: string,
+    timeframe: Timeframe,
+    intervals: readonly BarCoverageInterval[],
+  ): void {
+    const valid = mergeCoverageIntervals(intervals);
+    if (valid.length === 0) {
+      return;
+    }
+    this.runInTransaction(() => {
+      this.mergeBarCoverageInTx(instrumentId, timeframe, valid);
+      const anchorMaxTs = this.getAnchorMaxTsEvent(instrumentId);
+      let clipTs = anchorMaxTs !== null ? anchorMaxTs - this.getBarRetentionSpanMs(timeframe) : 0;
+      const distinctCountRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(DISTINCT ts_event) AS cnt, MIN(ts_event) AS min_ts
+          FROM (
+            SELECT DISTINCT ts_event
+            FROM viewing_bars
+            WHERE instrument_id = ? AND timeframe = ?
+            ORDER BY ts_event DESC
+            LIMIT ?
+          )
+        `,
+        )
+        .get(instrumentId, timeframe, this.maxBarsPerInstrument) as
+        | { cnt: number; min_ts: number | null }
+        | undefined;
+      if (
+        distinctCountRow &&
+        distinctCountRow.cnt >= this.maxBarsPerInstrument &&
+        typeof distinctCountRow.min_ts === "number"
+      ) {
+        clipTs = Math.max(clipTs, distinctCountRow.min_ts);
+      }
+      if (clipTs > 0) {
+        this.clipBarCoverageInTx(instrumentId, timeframe, clipTs);
+      }
+    });
   }
 
   private ensureColumn(table: string, column: string, typeDef: string): void {
@@ -210,27 +449,53 @@ export class ViewingCacheStore {
   ): void {
     const resolvedAnchor =
       anchorMaxTs === undefined ? this.getAnchorMaxTsEvent(instrumentId) : anchorMaxTs;
+    let timeClipTs = 0;
     if (resolvedAnchor !== null) {
       const minKeepTs = resolvedAnchor - this.getBarRetentionSpanMs(timeframe);
+      timeClipTs = Math.max(0, minKeepTs);
       this.db
         .prepare("DELETE FROM viewing_bars WHERE instrument_id = ? AND timeframe = ? AND ts_event < ?")
         .run(instrumentId, timeframe, minKeepTs);
     }
 
-    this.db
+    const evictedRow = this.db
       .prepare(
         `
-        DELETE FROM viewing_bars
+        SELECT MAX(ts_event) AS max_evicted_ts
+        FROM viewing_bars
         WHERE instrument_id = ? AND timeframe = ?
-          AND row_id NOT IN (
-            SELECT row_id FROM viewing_bars
+          AND ts_event NOT IN (
+            SELECT DISTINCT ts_event FROM viewing_bars
             WHERE instrument_id = ? AND timeframe = ?
-            ORDER BY ts_event DESC, ts_available DESC, revision DESC, row_id DESC
+            ORDER BY ts_event DESC
             LIMIT ?
           )
       `,
       )
-      .run(instrumentId, timeframe, instrumentId, timeframe, this.maxBarsPerInstrument);
+      .get(instrumentId, timeframe, instrumentId, timeframe, this.maxBarsPerInstrument) as
+      | { max_evicted_ts: number | null }
+      | undefined;
+
+    const maxEvictedTs =
+      typeof evictedRow?.max_evicted_ts === "number" ? evictedRow.max_evicted_ts : null;
+
+    if (maxEvictedTs !== null) {
+      this.db
+        .prepare(
+          `
+          DELETE FROM viewing_bars
+          WHERE instrument_id = ? AND timeframe = ?
+            AND ts_event <= ?
+        `,
+        )
+        .run(instrumentId, timeframe, maxEvictedTs);
+    }
+
+    const countClipTs = maxEvictedTs !== null ? barCloseTs(maxEvictedTs, timeframe) : 0;
+    const clipTs = Math.max(timeClipTs, countClipTs);
+    if (clipTs > 0) {
+      this.clipBarCoverageInTx(instrumentId, timeframe, clipTs);
+    }
   }
 
   private evictNonBarsForInstrument(instrumentId: string, anchorMaxTs: number | null): void {
@@ -327,37 +592,95 @@ export class ViewingCacheStore {
     if (!parsed.isClosed) {
       throw new Error("ViewingCacheStore only accepts closed bars (isClosed = true)");
     }
-    let insertedId = 0;
+    let rowId = 0;
     this.runInTransaction(() => {
-      const result = this.db
-        .prepare(
-          `
-          INSERT INTO viewing_bars (
-            instrument_id, timeframe, ts_event, ts_available,
-            open, high, low, close, volume, quote_volume,
-            taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-        `,
-        )
-        .run(
-          parsed.instrumentId,
-          parsed.timeframe,
-          parsed.tsEvent,
-          parsed.tsAvailable,
-          parsed.open,
-          parsed.high,
-          parsed.low,
-          parsed.close,
-          parsed.volume,
-          parsed.quoteVolume ?? null,
-          parsed.takerBuyVolume ?? null,
-          parsed.takerBuyQuoteVolume ?? null,
-          parsed.revision ?? 1,
-        );
-      insertedId = Number.parseInt(String(result.lastInsertRowid), 10);
+      const selectLatestStmt = this.db.prepare(
+        `
+        SELECT row_id, ts_available, open, high, low, close, volume,
+               quote_volume, taker_buy_volume, taker_buy_quote_volume
+        FROM viewing_bars
+        WHERE instrument_id = ? AND timeframe = ? AND ts_event = ?
+        ORDER BY ts_available DESC, revision DESC, row_id DESC
+        LIMIT 1
+      `,
+      );
+      const updateAvailStmt = this.db.prepare(
+        "UPDATE viewing_bars SET ts_available = ? WHERE row_id = ?",
+      );
+      const insertStmt = this.db.prepare(
+        `
+        INSERT INTO viewing_bars (
+          instrument_id, timeframe, ts_event, ts_available,
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `,
+      );
+      rowId = this.upsertBarIdempotentInTx(
+        parsed,
+        selectLatestStmt,
+        updateAvailStmt,
+        insertStmt,
+      );
+      this.mergeBarCoverageInTx(parsed.instrumentId, parsed.timeframe, [
+        { startTs: parsed.tsEvent, endTs: barCloseTs(parsed.tsEvent, parsed.timeframe) },
+      ]);
       this.evictBarsForTimeframe(parsed.instrumentId, parsed.timeframe);
     });
-    return insertedId;
+    return rowId;
+  }
+
+  private upsertBarIdempotentInTx(
+    parsed: BarRecord,
+    selectLatestStmt: ReturnType<DatabaseSync["prepare"]>,
+    updateAvailStmt: ReturnType<DatabaseSync["prepare"]>,
+    insertStmt: ReturnType<DatabaseSync["prepare"]>,
+  ): number {
+    const existing = selectLatestStmt.get(
+      parsed.instrumentId,
+      parsed.timeframe,
+      parsed.tsEvent,
+    ) as
+      | {
+          row_id: number;
+          ts_available: number;
+          open: string;
+          high: string;
+          low: string;
+          close: string;
+          volume: string;
+          quote_volume: string | null;
+          taker_buy_volume: string | null;
+          taker_buy_quote_volume: string | null;
+        }
+      | undefined;
+
+    if (
+      existing &&
+      barPayloadSignatureFromDb(existing) === barPayloadSignatureFromRecord(parsed)
+    ) {
+      if (parsed.tsAvailable < existing.ts_available) {
+        updateAvailStmt.run(parsed.tsAvailable, existing.row_id);
+      }
+      return existing.row_id;
+    }
+
+    const result = insertStmt.run(
+      parsed.instrumentId,
+      parsed.timeframe,
+      parsed.tsEvent,
+      parsed.tsAvailable,
+      parsed.open,
+      parsed.high,
+      parsed.low,
+      parsed.close,
+      parsed.volume,
+      parsed.quoteVolume ?? null,
+      parsed.takerBuyVolume ?? null,
+      parsed.takerBuyQuoteVolume ?? null,
+      parsed.revision ?? 1,
+    );
+    return Number.parseInt(String(result.lastInsertRowid), 10);
   }
 
   appendBars(bars: readonly BarRecord[]): number {
@@ -371,9 +694,22 @@ export class ViewingCacheStore {
       }
       return parsed;
     });
-    const touched = new Map<string, Set<Timeframe>>();
+    const touched = new Map<string, Map<Timeframe, BarRecord[]>>();
     this.runInTransaction(() => {
-      const stmt = this.db.prepare(
+      const selectLatestStmt = this.db.prepare(
+        `
+        SELECT row_id, ts_available, open, high, low, close, volume,
+               quote_volume, taker_buy_volume, taker_buy_quote_volume
+        FROM viewing_bars
+        WHERE instrument_id = ? AND timeframe = ? AND ts_event = ?
+        ORDER BY ts_available DESC, revision DESC, row_id DESC
+        LIMIT 1
+      `,
+      );
+      const updateAvailStmt = this.db.prepare(
+        "UPDATE viewing_bars SET ts_available = ? WHERE row_id = ?",
+      );
+      const insertStmt = this.db.prepare(
         `
         INSERT INTO viewing_bars (
           instrument_id, timeframe, ts_event, ts_available,
@@ -383,31 +719,23 @@ export class ViewingCacheStore {
       `,
       );
       for (const parsed of parsedBars) {
-        stmt.run(
-          parsed.instrumentId,
-          parsed.timeframe,
-          parsed.tsEvent,
-          parsed.tsAvailable,
-          parsed.open,
-          parsed.high,
-          parsed.low,
-          parsed.close,
-          parsed.volume,
-          parsed.quoteVolume ?? null,
-          parsed.takerBuyVolume ?? null,
-          parsed.takerBuyQuoteVolume ?? null,
-          parsed.revision ?? 1,
-        );
-        let tfSet = touched.get(parsed.instrumentId);
-        if (!tfSet) {
-          tfSet = new Set<Timeframe>();
-          touched.set(parsed.instrumentId, tfSet);
+        this.upsertBarIdempotentInTx(parsed, selectLatestStmt, updateAvailStmt, insertStmt);
+        let tfMap = touched.get(parsed.instrumentId);
+        if (!tfMap) {
+          tfMap = new Map<Timeframe, BarRecord[]>();
+          touched.set(parsed.instrumentId, tfMap);
         }
-        tfSet.add(parsed.timeframe);
+        let tfBars = tfMap.get(parsed.timeframe);
+        if (!tfBars) {
+          tfBars = [];
+          tfMap.set(parsed.timeframe, tfBars);
+        }
+        tfBars.push(parsed);
       }
-      for (const [instrumentId, tfSet] of touched.entries()) {
+      for (const [instrumentId, tfMap] of touched.entries()) {
         const anchorMaxTs = this.getAnchorMaxTsEvent(instrumentId);
-        for (const tf of tfSet) {
+        for (const [tf, tfBars] of tfMap.entries()) {
+          this.mergeBarCoverageInTx(instrumentId, tf, deriveCoverageFromBars(tfBars));
           this.evictBarsForTimeframe(instrumentId, tf, anchorMaxTs);
         }
       }
@@ -850,6 +1178,9 @@ export class ViewingCacheStore {
       this.runInTransaction(() => {
         this.db.prepare("DELETE FROM viewing_bars WHERE instrument_id = ?").run(instrumentId);
         this.db
+          .prepare("DELETE FROM viewing_bar_coverage WHERE instrument_id = ?")
+          .run(instrumentId);
+        this.db
           .prepare("DELETE FROM viewing_derivatives WHERE instrument_id = ?")
           .run(instrumentId);
         this.db
@@ -864,6 +1195,7 @@ export class ViewingCacheStore {
       clearedRowCount = before.totalRowCount;
       this.runInTransaction(() => {
         this.db.exec("DELETE FROM viewing_bars");
+        this.db.exec("DELETE FROM viewing_bar_coverage");
         this.db.exec("DELETE FROM viewing_derivatives");
         this.db.exec("DELETE FROM viewing_liquidations");
         this.db.exec("DELETE FROM viewing_orderbook_summaries");
@@ -880,6 +1212,41 @@ export class ViewingCacheStore {
   close(): void {
     this.db.close();
   }
+}
+
+function barPayloadSignatureFromDb(row: {
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+  volume: string;
+  quote_volume: string | null;
+  taker_buy_volume: string | null;
+  taker_buy_quote_volume: string | null;
+}): string {
+  return [
+    row.open,
+    row.high,
+    row.low,
+    row.close,
+    row.volume,
+    row.quote_volume ?? "",
+    row.taker_buy_volume ?? "",
+    row.taker_buy_quote_volume ?? "",
+  ].join("|");
+}
+
+function barPayloadSignatureFromRecord(bar: BarRecord): string {
+  return [
+    bar.open,
+    bar.high,
+    bar.low,
+    bar.close,
+    bar.volume,
+    bar.quoteVolume ?? "",
+    bar.takerBuyVolume ?? "",
+    bar.takerBuyQuoteVolume ?? "",
+  ].join("|");
 }
 
 function mapViewingBarRow(row: Record<string, unknown>): HotBarRow {

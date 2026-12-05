@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pin } from "lucide-react";
-import { MAX_PINNED_COLLECTORS, type Timeframe } from "@talaria/types";
+import { MAX_PINNED_COLLECTORS, type BarRecord, type Timeframe } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import {
@@ -18,6 +18,51 @@ const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
   ["1h", "2h", "4h", "6h", "8h", "12h"],
   ["1d", "3d", "1w", "1M"],
 ];
+
+const FIXED_TIMEFRAME_MS: Readonly<Record<Exclude<Timeframe, "1M">, number>> = {
+  "1m": 60_000,
+  "3m": 180_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "30m": 1_800_000,
+  "1h": 3_600_000,
+  "2h": 7_200_000,
+  "4h": 14_400_000,
+  "6h": 21_600_000,
+  "8h": 28_800_000,
+  "12h": 43_200_000,
+  "1d": 86_400_000,
+  "3d": 259_200_000,
+  "1w": 604_800_000,
+};
+
+function expectedBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
+  if (timeframe === "1M") {
+    const d = new Date(tsOpen);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+  }
+  return tsOpen + FIXED_TIMEFRAME_MS[timeframe];
+}
+
+function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe): number {
+  if (bars.length <= 1) {
+    return 0;
+  }
+  const sorted = [...bars].sort((a, b) => a.tsEvent - b.tsEvent);
+  let gaps = 0;
+  for (let i = 0; i < sorted.length - 1; i += 1) {
+    const prev = sorted[i]!;
+    const next = sorted[i + 1]!;
+    if (next.tsEvent === prev.tsEvent) {
+      continue;
+    }
+    const prevClose = expectedBarCloseTs(prev.tsEvent, timeframe);
+    if (next.tsEvent > prevClose) {
+      gaps += 1;
+    }
+  }
+  return gaps;
+}
 
 export function ChartPane() {
   const {
@@ -39,6 +84,7 @@ export function ChartPane() {
     localDatasets,
     downloadJobs,
     syncLocalDatasets,
+    refreshAll,
     openDownloadsModal,
     venueCapabilities,
     filteredOverlays,
@@ -186,7 +232,14 @@ export function ChartPane() {
 
   const matchingDataset = localDatasets.find((ds) => ds.instrumentId === instrumentId);
   const tfSummary = matchingDataset?.timeframes.find((tf) => tf.timeframe === timeframe);
-  const gapCount = tfSummary?.gapWindows.length ?? 0;
+  const archivedGapCount = tfSummary?.gapWindows.length ?? 0;
+  const renderedGapCount =
+    !loading && surfaceInstrumentId === instrumentId && surfaceTimeframe === timeframe
+      ? countRenderedBarGaps(bars, surfaceTimeframe)
+      : 0;
+  const gapCount = matchingDataset
+    ? Math.max(archivedGapCount, renderedGapCount)
+    : renderedGapCount;
   const hasBarGap = gapCount > 0;
   const isIncrementalSyncing = downloadJobs.some(
     (job) =>
@@ -337,14 +390,29 @@ export function ChartPane() {
               className={`bar-continuity-badge ${isIncrementalSyncing ? "is-syncing" : "has-gap"}`}
               data-testid="bar-continuity-badge"
               disabled={isIncrementalSyncing}
-              title={isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapTooltip(gapCount)}
+              title={
+                isIncrementalSyncing
+                  ? t.chartGapSyncingBadge
+                  : matchingDataset
+                    ? t.chartGapTooltip(gapCount)
+                    : t.chartViewingGapTooltip(gapCount)
+              }
               onClick={() => {
-                if (hasBarGap && !isIncrementalSyncing) {
+                if (!hasBarGap || isIncrementalSyncing) {
+                  return;
+                }
+                if (matchingDataset) {
                   void syncLocalDatasets?.(instrumentId).catch(() => {});
+                } else {
+                  void refreshAll().catch(() => {});
                 }
               }}
             >
-              {isIncrementalSyncing ? t.chartGapSyncingBadge : t.chartGapDetectedBadge}
+              {isIncrementalSyncing
+                ? t.chartGapSyncingBadge
+                : matchingDataset
+                  ? t.chartGapDetectedBadge
+                  : t.chartViewingGapDetectedBadge}
             </button>
           )}
           <button

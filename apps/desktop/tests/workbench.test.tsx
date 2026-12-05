@@ -2942,4 +2942,61 @@ describe("Workbench UI", () => {
       callOrder.indexOf("setFocusedStreams:4h"),
     );
   });
+
+  it("shows ChartPane bar-continuity-badge on unarchived Viewing Cache gap and retries via refreshAll on click", async () => {
+    const baseTs = 1_700_000_000_000;
+    const gappedBars: BarRecord[] = [0, 1, 20, 21].map((i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + i * 60_000,
+      tsAvailable: baseTs + (i + 1) * 60_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50010"),
+      low: assertDecimalStr("49990"),
+      close: assertDecimalStr("50005"),
+      volume: assertDecimalStr("10.0"),
+      isClosed: true,
+    }));
+
+    const { client, calls } = makeFakeGatewayClient({ localDatasets: [] });
+    const instruments = await client.listInstruments();
+    const defaultInst = instruments[0]!;
+    let healed = false;
+    client.queryBars = vi.fn(async (instId, tf, cutoffTs) => {
+      if (!healed) {
+        return {
+          instrument: defaultInst,
+          timeframe: tf,
+          cutoffTs,
+          bars: gappedBars,
+          derivatives: [],
+        };
+      }
+      return {
+        instrument: defaultInst,
+        timeframe: tf,
+        cutoffTs,
+        bars: makeSampleBars(instId),
+        derivatives: [],
+      };
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bar-continuity-badge").textContent).toBe("存在断层 · 点击重试");
+    });
+
+    healed = true;
+    const queryCallsBeforeClick = (client.queryBars as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(screen.getByTestId("bar-continuity-badge"));
+
+    await waitFor(() => {
+      expect((client.queryBars as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(
+        queryCallsBeforeClick,
+      );
+      expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
+    });
+    expect(calls.syncLocalDatasets).not.toHaveBeenCalled();
+  });
 });
