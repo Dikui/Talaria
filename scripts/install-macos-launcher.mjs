@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const PLIST_BUDDY = "/usr/libexec/PlistBuddy";
@@ -87,6 +88,83 @@ function cloneAppBundle(srcApp, dstApp) {
   }
 }
 
+function listMatchingGuiPids(execPaths) {
+  let stdout = "";
+  try {
+    stdout = execFileSync("ps", ["-ax", "-o", "pid=,args="], { encoding: "utf8" });
+  } catch {
+    return [];
+  }
+
+  const pids = [];
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+(.*)$/.exec(trimmed);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const cmd = match[2];
+    if (!Number.isInteger(pid) || pid === process.pid) continue;
+    if (cmd.includes("apps/daemon/dist/cli.js")) continue;
+    if (execPaths.some((execPath) => cmd === execPath || cmd.startsWith(`${execPath} `))) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidsExit(pids, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pids.every((pid) => !isPidAlive(pid))) {
+      return;
+    }
+    await delay(100);
+  }
+}
+
+async function stopExistingInstances(target, electronAppPath) {
+  const targetExec = path.join(target, "Contents", "MacOS", "Talaria");
+  const electronExec = path.join(electronAppPath, "Contents", "MacOS", "Electron");
+  const initialPids = listMatchingGuiPids([targetExec, electronExec]);
+  if (initialPids.length === 0) {
+    return 0;
+  }
+
+  const targetPids = listMatchingGuiPids([targetExec]);
+  if (targetPids.length > 0) {
+    try {
+      run("osascript", ["-e", 'tell application id "com.talaria.desktop" to quit']);
+    } catch {
+      // Ignore AppleScript quit error if app is already closing or unresponsive
+    }
+    await waitForPidsExit(targetPids, 2500);
+  }
+
+  const remainingPids = listMatchingGuiPids([targetExec, electronExec]);
+  for (const pid of remainingPids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Ignore if already exited
+    }
+  }
+  if (remainingPids.length > 0) {
+    await waitForPidsExit(remainingPids, 2500);
+  }
+
+  return initialPids.filter((pid) => !isPidAlive(pid)).length;
+}
+
 function buildLauncherSource({ repoRoot, desktopDir, mainEntry, rendererHtml, defaultArgs }) {
   return `"use strict";
 const { existsSync, mkdirSync, appendFileSync } = require("node:fs");
@@ -147,7 +225,7 @@ void app.whenReady().then(async () => {
 `;
 }
 
-function main() {
+async function main() {
   if (process.platform !== "darwin") {
     throw new Error(`This launcher installer only supports macOS (current platform: ${process.platform})`);
   }
@@ -253,28 +331,39 @@ function main() {
 
     run("codesign", ["--force", "--deep", "--sign", "-", tmpAppPath]);
 
+    const stoppedCount = await stopExistingInstances(target, electronAppPath);
+
     rmSync(target, { recursive: true, force: true });
     renameSync(tmpAppPath, target);
+
+    if (existsSync(LSREGISTER)) {
+      try {
+        run(LSREGISTER, ["-u", electronAppPath]);
+      } catch {
+        // Non-fatal LaunchServices unregister warning
+      }
+      try {
+        run(LSREGISTER, ["-f", target]);
+      } catch {
+        // Non-fatal LaunchServices registration warning
+      }
+    }
+
+    process.stdout.write(
+      [
+        `Installed Talaria launcher app: ${target}`,
+        `Mode: ${mode}${keepDaemon ? " (--keep-daemon)" : ""}`,
+        `Repository: ${repoRoot}`,
+        ...(stoppedCount > 0 ? [`Stopped existing instances: ${stoppedCount}`] : []),
+      ].join("\n") + "\n",
+    );
   } catch (error) {
     rmSync(tmpAppPath, { recursive: true, force: true });
     throw error;
   }
-
-  if (existsSync(LSREGISTER)) {
-    try {
-      run(LSREGISTER, ["-f", target]);
-    } catch {
-      // Non-fatal LaunchServices registration warning
-    }
-  }
-
-  process.stdout.write(
-    [
-      `Installed Talaria launcher app: ${target}`,
-      `Mode: ${mode}${keepDaemon ? " (--keep-daemon)" : ""}`,
-      `Repository: ${repoRoot}`,
-    ].join("\n") + "\n",
-  );
 }
 
-main();
+void main().catch((error) => {
+  process.stderr.write(`${error instanceof Error ? error.stack || error.message : String(error)}\n`);
+  process.exit(1);
+});

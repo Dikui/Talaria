@@ -1,0 +1,526 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  Vela,
+  type IChartRenderer,
+  type IndicatorModel,
+  type IndicatorRenderHandle,
+  type OHLCV,
+  type ScenePatch,
+  type VisibleRange,
+} from "@luxalgo/vela";
+import { assertDecimalStr, type BarRecord, type ChartOverlay, type Timeframe } from "@talaria/types";
+import {
+  ChartSurfaceAdapter,
+  diffVelaBars,
+} from "../src/chart/ChartSurfaceAdapter.js";
+
+function makeBar(
+  index: number,
+  overrides: Partial<BarRecord> = {},
+): BarRecord {
+  const baseTs = 1_700_000_000_000;
+  const timeframe: Timeframe = overrides.timeframe ?? "1m";
+  const tsEvent = overrides.tsEvent ?? baseTs + index * 60_000;
+  return {
+    instrumentId: overrides.instrumentId ?? "BINANCE:BTC-USDT-PERP",
+    timeframe,
+    tsEvent,
+    tsAvailable: overrides.tsAvailable ?? tsEvent + 60_000,
+    open: overrides.open ?? assertDecimalStr(String(50000 + index * 10)),
+    high: overrides.high ?? assertDecimalStr(String(50025 + index * 10)),
+    low: overrides.low ?? assertDecimalStr(String(49985 + index * 10)),
+    close: overrides.close ?? assertDecimalStr(String(50015 + index * 10)),
+    volume: overrides.volume ?? assertDecimalStr("10.0"),
+    quoteVolume: overrides.quoteVolume ?? assertDecimalStr("500150"),
+    takerBuyVolume: overrides.takerBuyVolume ?? assertDecimalStr("5.8"),
+    isClosed: overrides.isClosed ?? true,
+  };
+}
+
+function makeBars(count: number, instrumentId = "BINANCE:BTC-USDT-PERP", timeframe: Timeframe = "1m"): BarRecord[] {
+  return Array.from({ length: count }, (_, i) => makeBar(i, { instrumentId, timeframe }));
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+async function flushVelaReady(): Promise<void> {
+  await flushMicrotasks();
+  if (typeof requestAnimationFrame === "function") {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await flushMicrotasks();
+}
+
+interface SpyRendererState {
+  renderer: IChartRenderer;
+  visibleRange: VisibleRange | null;
+  readonly setBarsCalls: Array<{ bars: OHLCV[]; opts?: { preserveView?: boolean; variableDuration?: boolean } }>;
+  readonly updateBarCalls: OHLCV[];
+  readonly setVisibleRangeCalls: VisibleRange[];
+  readonly mountIndicatorCalls: IndicatorModel[];
+  readonly updateIndicatorCalls: Array<{ handle: IndicatorRenderHandle; patch: ScenePatch }>;
+}
+
+function createSpyRenderer(): SpyRendererState {
+  const state: SpyRendererState = {
+    visibleRange: null,
+    setBarsCalls: [],
+    updateBarCalls: [],
+    setVisibleRangeCalls: [],
+    mountIndicatorCalls: [],
+    updateIndicatorCalls: [],
+    renderer: null as unknown as IChartRenderer,
+  };
+
+  const renderer: IChartRenderer = {
+    capabilities: {
+      panes: true,
+      paneManagement: true,
+      fills: "native",
+      bgcolor: "native",
+      hline: "native",
+      markers: true,
+      barcolor: "native",
+      perPointColor: true,
+      drawings: true,
+      userDrawings: false,
+      tables: false,
+      inputsUI: false,
+    },
+    name: "spy",
+    features: [],
+    applyFeature: vi.fn(),
+    readFeature: vi.fn(() => undefined),
+    mount: vi.fn(),
+    setTheme: vi.fn(),
+    resize: vi.fn(),
+    destroy: vi.fn(),
+    setBars: (bars, opts) => {
+      state.setBarsCalls.push({
+        bars: bars.map((b) => ({ ...b })),
+        opts,
+      });
+      if (!opts?.preserveView && bars.length > 0) {
+        state.visibleRange = {
+          from: bars[0]!.time,
+          to: bars[bars.length - 1]!.time,
+        };
+      }
+    },
+    updateBar: (bar) => {
+      state.updateBarCalls.push({ ...bar });
+    },
+    ensurePane: vi.fn(),
+    removePane: vi.fn(),
+    mountIndicator: (model) => {
+      state.mountIndicatorCalls.push(model);
+      return { id: model.id };
+    },
+    updateIndicator: (handle, patch) => {
+      state.updateIndicatorCalls.push({ handle, patch });
+    },
+    removeIndicator: vi.fn(),
+    setIndicatorInputs: vi.fn(),
+    onInputChange: () => () => {},
+    onRemoveIndicator: () => () => {},
+    onCrosshairMove: () => () => {},
+    onClick: () => () => {},
+    getVisibleRange: () => state.visibleRange,
+    setVisibleRange: (range) => {
+      state.visibleRange = { ...range };
+      state.setVisibleRangeCalls.push({ ...range });
+    },
+    onViewportChange: () => () => {},
+  };
+
+  state.renderer = renderer;
+  return state;
+}
+
+const cleanupTargets: Array<{ adapter: ChartSurfaceAdapter; container: HTMLElement }> = [];
+
+afterEach(() => {
+  while (cleanupTargets.length > 0) {
+    const entry = cleanupTargets.pop()!;
+    entry.adapter.destroy();
+    entry.container.remove();
+  }
+});
+
+describe("diffVelaBars", () => {
+  const sample: OHLCV[] = [
+    { time: 1_000, open: 100, high: 105, low: 95, close: 102, volume: 10 },
+    { time: 2_000, open: 102, high: 108, low: 100, close: 106, volume: 12 },
+  ];
+
+  it("returns unchanged for identical arrays", () => {
+    expect(diffVelaBars(sample, sample.map((b) => ({ ...b })))).toEqual({ kind: "unchanged" });
+  });
+
+  it("returns tail with updated forming bar when only the last bar values change", () => {
+    const next = [
+      { ...sample[0]! },
+      { ...sample[1]!, high: 112, close: 110, volume: 18 },
+    ];
+    expect(diffVelaBars(sample, next)).toEqual({
+      kind: "tail",
+      bars: [next[1]],
+    });
+  });
+
+  it("returns tail with forming bar update and newly appended bars", () => {
+    const next = [
+      { ...sample[0]! },
+      { ...sample[1]!, close: 107 },
+      { time: 3_000, open: 107, high: 111, low: 105, close: 109, volume: 8 },
+    ];
+    expect(diffVelaBars(sample, next)).toEqual({
+      kind: "tail",
+      bars: [next[1], next[2]],
+    });
+  });
+
+  it("returns reload when historical bars are prepended, modified, or array shrinks", () => {
+    expect(
+      diffVelaBars(sample, [
+        { time: 500, open: 98, high: 101, low: 97, close: 100, volume: 5 },
+        ...sample.map((b) => ({ ...b })),
+      ]),
+    ).toEqual({ kind: "reload" });
+
+    expect(
+      diffVelaBars(sample, [
+        { ...sample[0]!, close: 103 },
+        { ...sample[1]! },
+      ]),
+    ).toEqual({ kind: "reload" });
+
+    expect(diffVelaBars(sample, [{ ...sample[0]! }])).toEqual({ kind: "reload" });
+  });
+});
+
+describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
+  it("streams live intrabar ticks via updateBar without resetting scrolled historical visibleRange", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+    expect(adapter.getMode()).toBe("vela");
+    expect(spy.setBarsCalls).toHaveLength(1);
+    expect(spy.setBarsCalls[0]!.bars).toHaveLength(5);
+
+    const scrolledHistoryRange: VisibleRange = {
+      from: bars[0]!.tsEvent,
+      to: bars[2]!.tsEvent,
+    };
+    spy.visibleRange = { ...scrolledHistoryRange };
+
+    const updatedBars = [
+      ...bars.slice(0, 4),
+      makeBar(4, {
+        high: assertDecimalStr("50120"),
+        close: assertDecimalStr("50110"),
+        isClosed: false,
+      }),
+    ];
+
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: updatedBars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+
+    expect(spy.setBarsCalls).toHaveLength(1);
+    expect(spy.updateBarCalls).toHaveLength(1);
+    expect(spy.updateBarCalls[0]!.time).toBe(bars[4]!.tsEvent);
+    expect(spy.updateBarCalls[0]!.close).toBe(50110);
+    expect(spy.visibleRange).toEqual(scrolledHistoryRange);
+    expect(spy.setVisibleRangeCalls).toHaveLength(0);
+  });
+
+  it("appends new live candles via updateBar without triggering setMarket reload", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+    const scrolledHistoryRange: VisibleRange = {
+      from: bars[0]!.tsEvent,
+      to: bars[2]!.tsEvent,
+    };
+    spy.visibleRange = { ...scrolledHistoryRange };
+
+    const bar6 = makeBar(5, { isClosed: false });
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: [...bars, bar6],
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+
+    expect(spy.setBarsCalls).toHaveLength(1);
+    expect(spy.updateBarCalls).toHaveLength(1);
+    expect(spy.updateBarCalls[0]!.time).toBe(bar6.tsEvent);
+    expect(spy.visibleRange).toEqual(scrolledHistoryRange);
+  });
+
+  it("does not touch bars or viewport on overlay/series-only updates", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushVelaReady();
+    const scrolledHistoryRange: VisibleRange = {
+      from: bars[0]!.tsEvent,
+      to: bars[2]!.tsEvent,
+    };
+    spy.visibleRange = { ...scrolledHistoryRange };
+
+    const overlay: ChartOverlay = {
+      overlayId: "ov-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Support",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000"),
+        startTs: bars[0]!.tsEvent,
+      },
+      lineage: [],
+      createdTs: bars[0]!.tsEvent,
+      updatedTs: bars[0]!.tsEvent,
+      active: true,
+    };
+
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [overlay],
+      theme: "dark",
+    });
+
+    expect(spy.setBarsCalls).toHaveLength(1);
+    expect(spy.updateBarCalls).toHaveLength(0);
+    expect(spy.visibleRange).toEqual(scrolledHistoryRange);
+    expect(spy.updateIndicatorCalls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("preserves historical visibleRange when non-tail historical bars are prepended on the same market", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+    const scrolledHistoryRange: VisibleRange = {
+      from: bars[0]!.tsEvent,
+      to: bars[2]!.tsEvent,
+    };
+    spy.visibleRange = { ...scrolledHistoryRange };
+
+    const olderBar = makeBar(-1);
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: [olderBar, ...bars],
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+
+    await flushMicrotasks();
+
+    const nonEmptyCalls = spy.setBarsCalls.filter((c) => c.bars.length > 0);
+    expect(nonEmptyCalls[nonEmptyCalls.length - 1]!.bars).toHaveLength(6);
+    expect(spy.setVisibleRangeCalls).toContainEqual(scrolledHistoryRange);
+    expect(spy.visibleRange).toEqual(scrolledHistoryRange);
+  });
+
+  it("does not carry old visibleRange across a timeframe or instrument switch", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars1m = makeBars(5, "BINANCE:BTC-USDT-PERP", "1m");
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars: bars1m,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+    const oldRange: VisibleRange = {
+      from: bars1m[0]!.tsEvent,
+      to: bars1m[2]!.tsEvent,
+    };
+    spy.visibleRange = { ...oldRange };
+
+    const bars5m = makeBars(5, "BINANCE:BTC-USDT-PERP", "5m").map((b, i) => ({
+      ...b,
+      tsEvent: 1_700_000_000_000 + i * 300_000,
+    }));
+
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "5m",
+      bars: bars5m,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+
+    await flushMicrotasks();
+
+    expect(spy.setVisibleRangeCalls).not.toContainEqual(oldRange);
+    expect(spy.visibleRange).toEqual({
+      from: bars5m[0]!.tsEvent,
+      to: bars5m[4]!.tsEvent,
+    });
+  });
+
+  it("flushes live ticks arriving before initial subscribe attaches without losing data", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    const updatedBars = [
+      ...bars.slice(0, 4),
+      makeBar(4, { close: assertDecimalStr("50222"), isClosed: false }),
+    ];
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: updatedBars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+
+    await flushMicrotasks();
+
+    const lastLoaded = spy.setBarsCalls[spy.setBarsCalls.length - 1]!.bars;
+    const latestClose =
+      spy.updateBarCalls.length > 0
+        ? spy.updateBarCalls[spy.updateBarCalls.length - 1]!.close
+        : lastLoaded[lastLoaded.length - 1]!.close;
+    expect(latestClose).toBe(50222);
+  });
+});

@@ -7,9 +7,12 @@ import {
   type IndicatorHandle,
   type IndicatorModel,
   type LineLikeSeries,
+  type MarketDataFeed,
   type OHLCV,
   type PriceLine,
   type ScriptingEngine,
+  type VelaDeps,
+  type VelaOptions,
 } from "@luxalgo/vela";
 import type {
   BarRecord,
@@ -39,6 +42,20 @@ export interface ChartSurfaceData {
   readonly locale?: WorkbenchLocale;
 }
 
+export interface ChartSurfaceAdapterOptions {
+  readonly canMountVela?: () => boolean;
+  readonly createVela?: (
+    container: HTMLElement,
+    options: VelaOptions,
+    deps: VelaDeps,
+  ) => Vela;
+}
+
+export type VelaBarDiff =
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "tail"; readonly bars: readonly OHLCV[] }
+  | { readonly kind: "reload" };
+
 export interface ChartRenderedSnapshot {
   readonly mode: "vela" | "fallback";
   readonly instrumentId: string;
@@ -59,14 +76,67 @@ const SOURCE_COLORS: Record<OutputSource, string> = {
 const SERIES_PALETTE = ["#38bdf8", "#fbbf24", "#34d399", "#f472b6", "#c084fc"];
 
 function toVelaBars(bars: readonly BarRecord[]): OHLCV[] {
-  return bars.map((bar) => ({
-    time: bar.tsEvent,
-    open: Number(bar.open),
-    high: Number(bar.high),
-    low: Number(bar.low),
-    close: Number(bar.close),
-    volume: Number(bar.volume),
-  }));
+  const byTime = new Map<number, OHLCV>();
+  for (const bar of bars) {
+    byTime.set(bar.tsEvent, {
+      time: bar.tsEvent,
+      open: Number(bar.open),
+      high: Number(bar.high),
+      low: Number(bar.low),
+      close: Number(bar.close),
+      volume: Number(bar.volume),
+    });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
+function cloneOhlcvBars(bars: readonly OHLCV[]): OHLCV[] {
+  return bars.map((bar) => ({ ...bar }));
+}
+
+function sameOhlcvBar(a: OHLCV, b: OHLCV): boolean {
+  return (
+    a.time === b.time &&
+    a.open === b.open &&
+    a.high === b.high &&
+    a.low === b.low &&
+    a.close === b.close &&
+    a.volume === b.volume
+  );
+}
+
+export function diffVelaBars(prev: readonly OHLCV[], next: readonly OHLCV[]): VelaBarDiff {
+  if (prev.length === 0 || next.length === 0 || next.length < prev.length) {
+    return { kind: "reload" };
+  }
+
+  for (let i = 0; i < prev.length - 1; i += 1) {
+    if (!sameOhlcvBar(prev[i]!, next[i]!)) {
+      return { kind: "reload" };
+    }
+  }
+
+  const lastPrevIdx = prev.length - 1;
+  if (next[lastPrevIdx]!.time !== prev[lastPrevIdx]!.time) {
+    return { kind: "reload" };
+  }
+
+  const tailBars: OHLCV[] = [];
+  if (!sameOhlcvBar(prev[lastPrevIdx]!, next[lastPrevIdx]!)) {
+    tailBars.push({ ...next[lastPrevIdx]! });
+  }
+
+  for (let i = prev.length; i < next.length; i += 1) {
+    if (next[i]!.time <= next[i - 1]!.time) {
+      return { kind: "reload" };
+    }
+    tailBars.push({ ...next[i]! });
+  }
+
+  if (tailBars.length === 0) {
+    return { kind: "unchanged" };
+  }
+  return { kind: "tail", bars: tailBars };
 }
 
 function extractSeriesKeys(
@@ -427,6 +497,13 @@ export class ChartSurfaceAdapter {
   private readonly attributionEl: HTMLDivElement;
   private readonly enginePrefixEl: HTMLSpanElement;
 
+  private readonly canMountVelaFn: () => boolean;
+  private readonly createVelaFn: (
+    container: HTMLElement,
+    options: VelaOptions,
+    deps: VelaDeps,
+  ) => Vela;
+
   private data: ChartSurfaceData;
   private mode: "vela" | "fallback" = "fallback";
   private velaChart: Vela | null = null;
@@ -435,10 +512,20 @@ export class ChartSurfaceAdapter {
     { readonly instanceId: string; readonly handlers: ExecutionHandlers }
   >();
   private readonly subpaneHandles = new Map<string, IndicatorHandle>();
-  private lastMarketKey = "";
+  private currentMarketIdentity = "";
+  private latestVelaBars: OHLCV[] = [];
+  private syncedVelaBars: OHLCV[] = [];
+  private liveBarListener: ((bar: OHLCV) => void) | null = null;
   private destroyed = false;
 
-  constructor(container: HTMLElement, initialData: ChartSurfaceData) {
+  constructor(
+    container: HTMLElement,
+    initialData: ChartSurfaceData,
+    options?: ChartSurfaceAdapterOptions,
+  ) {
+    this.canMountVelaFn = options?.canMountVela ?? canMountVela;
+    this.createVelaFn =
+      options?.createVela ?? ((el, opts, deps) => new Vela(el, opts, deps));
     this.root = container;
     this.data = initialData;
     const t = getWorkbenchMessages(initialData.locale ?? "en");
@@ -495,17 +582,25 @@ export class ChartSurfaceAdapter {
     this.initializeChart();
   }
 
-  private buildMarketKey(
-    instrumentId: string,
-    timeframe: Timeframe,
-    ohlcvBars: readonly OHLCV[],
-  ): string {
-    const firstTime = ohlcvBars[0]?.time ?? 0;
-    const lastBar = ohlcvBars[ohlcvBars.length - 1];
-    return `${instrumentId}:${timeframe}:${ohlcvBars.length}:${firstTime}:${lastBar?.time ?? 0}:${lastBar?.close ?? 0}`;
+  private buildMarketIdentity(instrumentId: string, timeframe: Timeframe): string {
+    return `${instrumentId}:${timeframe}`;
+  }
+
+  private flushPendingTailBars(): boolean {
+    if (!this.liveBarListener) return false;
+    const diff = diffVelaBars(this.syncedVelaBars, this.latestVelaBars);
+    if (diff.kind !== "tail") return false;
+    this.syncedVelaBars = cloneOhlcvBars(this.latestVelaBars);
+    for (const bar of diff.bars) {
+      this.liveBarListener({ ...bar });
+    }
+    return true;
   }
 
   private teardownVelaInstance(): void {
+    this.liveBarListener = null;
+    this.syncedVelaBars = [];
+    this.currentMarketIdentity = "";
     for (const handle of this.subpaneHandles.values()) {
       try {
         handle.remove();
@@ -528,29 +623,55 @@ export class ChartSurfaceAdapter {
 
   private initializeChart(): void {
     const ohlcvBars = toVelaBars(this.data.bars);
-    this.lastMarketKey = this.buildMarketKey(
-      this.data.instrumentId,
-      this.data.timeframe,
-      ohlcvBars,
-    );
+    this.latestVelaBars = ohlcvBars;
 
     // Vela treats `data: []` as an unresolved remote market and blocks in `whenResolvable()`.
     // Defer mounting Vela until at least one bar is present, and render the clean empty fallback meanwhile.
-    if (canMountVela() && ohlcvBars.length > 0) {
+    if (this.canMountVelaFn() && ohlcvBars.length > 0) {
       try {
         this.hostEl.innerHTML = "";
-        const chart = new Vela(this.hostEl, {
-          symbol: this.data.instrumentId,
-          timeframe: this.data.timeframe,
-          data: ohlcvBars,
-          live: false,
-          theme: this.data.theme,
-          volume: false,
-          drawings: { toolbar: false },
-          animations: false,
-          nativeBackend: "auto",
-          height: "100%",
-        });
+        this.syncedVelaBars = [];
+        this.liveBarListener = null;
+        this.currentMarketIdentity = this.buildMarketIdentity(
+          this.data.instrumentId,
+          this.data.timeframe,
+        );
+
+        const dataFeed: MarketDataFeed = {
+          load: async () => {
+            const snapshot = cloneOhlcvBars(this.latestVelaBars);
+            this.syncedVelaBars = cloneOhlcvBars(snapshot);
+            return snapshot;
+          },
+          subscribe: (_cfg, onBar) => {
+            this.liveBarListener = onBar;
+            this.flushPendingTailBars();
+            return () => {
+              if (this.liveBarListener === onBar) {
+                this.liveBarListener = null;
+              }
+            };
+          },
+          destroy: () => {
+            this.liveBarListener = null;
+          },
+        };
+
+        const chart = this.createVelaFn(
+          this.hostEl,
+          {
+            symbol: this.data.instrumentId,
+            timeframe: this.data.timeframe,
+            live: true,
+            theme: this.data.theme,
+            volume: false,
+            drawings: { toolbar: false },
+            animations: false,
+            nativeBackend: "auto",
+            height: "100%",
+          },
+          { dataFeed },
+        );
 
         const emitForSource = (source: string, instanceId: string, handlers: ExecutionHandlers): void => {
           if (source === "price" || source === "talaria-core") {
@@ -618,6 +739,9 @@ export class ChartSurfaceAdapter {
         this.updateMetaLabel();
         return;
       } catch {
+        this.liveBarListener = null;
+        this.syncedVelaBars = [];
+        this.currentMarketIdentity = "";
         this.subpaneHandles.clear();
         this.sessionBySource.clear();
         if (this.velaChart) {
@@ -708,23 +832,23 @@ export class ChartSurfaceAdapter {
     }
 
     const ohlcvBars = toVelaBars(nextData.bars);
+    this.latestVelaBars = ohlcvBars;
     if (ohlcvBars.length === 0) {
       if (this.velaChart) {
         this.teardownVelaInstance();
+      } else {
+        this.liveBarListener = null;
+        this.syncedVelaBars = [];
+        this.currentMarketIdentity = "";
       }
       this.mode = "fallback";
       this.hostEl.dataset.renderer = "fallback";
-      this.lastMarketKey = this.buildMarketKey(
-        nextData.instrumentId,
-        nextData.timeframe,
-        ohlcvBars,
-      );
       this.renderFallback();
       this.updateMetaLabel();
       return;
     }
 
-    if (!this.velaChart && canMountVela()) {
+    if (!this.velaChart && this.canMountVelaFn()) {
       this.initializeChart();
       return;
     }
@@ -734,22 +858,49 @@ export class ChartSurfaceAdapter {
         this.velaChart.setTheme(nextData.theme);
       }
       this.syncSubpaneHandles();
-      const nextMarketKey = this.buildMarketKey(
+      const nextMarketIdentity = this.buildMarketIdentity(
         nextData.instrumentId,
         nextData.timeframe,
-        ohlcvBars,
       );
-      if (nextMarketKey !== this.lastMarketKey) {
-        this.lastMarketKey = nextMarketKey;
-        void this.velaChart.setMarket({
-          symbol: nextData.instrumentId,
-          timeframe: nextData.timeframe,
-          data: ohlcvBars,
-          force: true,
-        });
-        this.emitAllVelaModels();
+      if (nextMarketIdentity !== this.currentMarketIdentity) {
+        this.currentMarketIdentity = nextMarketIdentity;
+        this.liveBarListener = null;
+        this.syncedVelaBars = [];
+        void this.velaChart
+          .setMarket({
+            symbol: nextData.instrumentId,
+            timeframe: nextData.timeframe,
+            force: true,
+          })
+          .catch(() => {});
+      } else if (this.syncedVelaBars.length === 0 && !this.liveBarListener) {
+        // Initial load or setMarket is still in flight; dataFeed.load() will read latestVelaBars.
       } else {
-        this.emitAllVelaModels();
+        const diff = diffVelaBars(this.syncedVelaBars, ohlcvBars);
+        if (diff.kind === "unchanged") {
+          this.emitAllVelaModels();
+        } else if (diff.kind === "tail") {
+          if (this.liveBarListener) {
+            this.flushPendingTailBars();
+          }
+        } else {
+          const prevLastTime = this.syncedVelaBars[this.syncedVelaBars.length - 1]?.time;
+          const currentRange = this.velaChart.getVisibleRange();
+          const preservedVisibleRange =
+            currentRange !== null && prevLastTime !== undefined && currentRange.to < prevLastTime
+              ? currentRange
+              : undefined;
+          this.liveBarListener = null;
+          this.syncedVelaBars = [];
+          void this.velaChart
+            .setMarket({
+              symbol: nextData.instrumentId,
+              timeframe: nextData.timeframe,
+              force: true,
+              ...(preservedVisibleRange ? { visibleRange: preservedVisibleRange } : {}),
+            })
+            .catch(() => {});
+        }
       }
     } else {
       this.renderFallback();
@@ -1154,6 +1305,9 @@ export class ChartSurfaceAdapter {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.liveBarListener = null;
+    this.syncedVelaBars = [];
+    this.currentMarketIdentity = "";
     this.subpaneHandles.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {
