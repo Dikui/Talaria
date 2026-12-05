@@ -2874,4 +2874,72 @@ describe("Workbench UI", () => {
       );
     });
   });
+
+  it("defers setFocusedStreams until queryBars resolves on timeframe switches and skips superseded timeframes", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInst = instruments[0]!;
+    const callOrder: string[] = [];
+
+    let resolve2hBars!: (view: PointInTimeView) => void;
+    const baseQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      callOrder.push(`queryBars:${tf}`);
+      if (tf === "2h") {
+        return new Promise<PointInTimeView>((resolve) => {
+          resolve2hBars = resolve;
+        });
+      }
+      return baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+    };
+    const baseSetFocused = client.setFocusedStreams!.bind(client);
+    client.setFocusedStreams = async (targets) => {
+      for (const target of targets) {
+        callOrder.push(`setFocusedStreams:${target.timeframe}`);
+      }
+      return baseSetFocused(targets);
+    };
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(calls.setFocusedStreams).toHaveBeenCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+      ]);
+    });
+
+    callOrder.length = 0;
+    calls.setFocusedStreams.mockClear();
+
+    const tfBar = screen.getByTestId("chart-timeframe-bar");
+    fireEvent.click(within(tfBar).getByRole("button", { name: "2h" }));
+
+    await waitFor(() => {
+      expect(callOrder).toContain("queryBars:2h");
+    });
+    // setFocusedStreams must not fire while 2h queryBars is still pending
+    expect(callOrder).not.toContain("setFocusedStreams:2h");
+
+    // Rapidly switch to 4h before 2h queryBars resolves
+    fireEvent.click(within(tfBar).getByRole("button", { name: "4h" }));
+
+    await waitFor(() => {
+      expect(callOrder).toContain("setFocusedStreams:4h");
+    });
+
+    // Resolving stale 2h queryBars must not trigger setFocusedStreams:2h
+    resolve2hBars({
+      instrument: defaultInst,
+      timeframe: "2h",
+      cutoffTs: Date.now(),
+      bars: [],
+      derivatives: [],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(callOrder).not.toContain("setFocusedStreams:2h");
+    expect(callOrder.indexOf("queryBars:4h")).toBeLessThan(
+      callOrder.indexOf("setFocusedStreams:4h"),
+    );
+  });
 });

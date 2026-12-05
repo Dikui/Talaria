@@ -644,20 +644,40 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       archiveCoversStart && maxArchiveTs >= latestClosedOpenTs;
 
     let startCursor = archiveCoversStart ? maxArchiveTs + tfMs : sinceBound;
-    const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000)) : 200;
+    const fitsSingleForwardPage =
+      startCursor !== undefined &&
+      untilTs >= startCursor &&
+      Math.ceil((untilTs - startCursor) / tfMs) <= 900;
+    const useBackwardTail = options.limit !== undefined && !fitsSingleForwardPage;
+    let endCursor = untilTs;
+    const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000) + 1) : 200;
 
     if (!archiveFullyCovered && (startCursor === undefined || startCursor <= untilTs)) {
       for (let page = 0; page < maxPages; page += 1) {
-        const qs = new URLSearchParams({
-          symbol: rawSymbol,
-          interval: timeframe,
-          limit: String(options.limit && options.limit < 1000 ? options.limit : 1000),
-        });
-        if (startCursor !== undefined) {
-          qs.set("startTime", String(startCursor));
-        }
-        if (options.untilTs !== undefined || archiveCoversStart) {
-          qs.set("endTime", String(untilTs));
+        let pageLimit: number;
+        let qs: URLSearchParams;
+        if (useBackwardTail) {
+          const remaining = Math.max(1, options.limit! - byTs.size);
+          pageLimit = Math.min(1000, remaining + 2);
+          qs = new URLSearchParams({
+            symbol: rawSymbol,
+            interval: timeframe,
+            limit: String(pageLimit),
+            endTime: String(endCursor),
+          });
+        } else {
+          pageLimit = 1000;
+          qs = new URLSearchParams({
+            symbol: rawSymbol,
+            interval: timeframe,
+            limit: String(pageLimit),
+          });
+          if (startCursor !== undefined) {
+            qs.set("startTime", String(startCursor));
+          }
+          if (options.untilTs !== undefined || archiveCoversStart) {
+            qs.set("endTime", String(untilTs));
+          }
         }
         let rows: unknown;
         try {
@@ -696,12 +716,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           break;
         }
 
+        let minTsInPage = Number.MAX_SAFE_INTEGER;
         let maxTsInPage = -1;
         for (const r of rows) {
           if (!Array.isArray(r) || typeof r[0] !== "number") continue;
           const tsOpen = r[0];
+          if (tsOpen < minTsInPage) minTsInPage = tsOpen;
           if (tsOpen > maxTsInPage) maxTsInPage = tsOpen;
           if (tsOpen > untilTs || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (useBackwardTail && startCursor !== undefined && tsOpen < startCursor) continue;
           if (!byTs.has(tsOpen)) {
             byTs.set(
               tsOpen,
@@ -716,11 +739,19 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           }
         }
 
-        if (maxTsInPage < 0 || rows.length < 1000) break;
-        if (startCursor === undefined) break;
-        startCursor = maxTsInPage + tfMs;
-        if (startCursor > untilTs) break;
-        if (options.limit !== undefined && byTs.size >= options.limit) break;
+        if (useBackwardTail) {
+          if (minTsInPage === Number.MAX_SAFE_INTEGER || rows.length < pageLimit) break;
+          if (startCursor !== undefined && minTsInPage <= startCursor) break;
+          if (options.limit !== undefined && byTs.size >= options.limit) break;
+          const nextEndCursor = minTsInPage - 1;
+          if (nextEndCursor < 0 || nextEndCursor >= endCursor) break;
+          endCursor = nextEndCursor;
+        } else {
+          if (maxTsInPage < 0 || rows.length < pageLimit) break;
+          if (startCursor === undefined) break;
+          startCursor = maxTsInPage + tfMs;
+          if (startCursor > untilTs) break;
+        }
       }
     }
 

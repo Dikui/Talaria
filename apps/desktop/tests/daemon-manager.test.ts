@@ -9,7 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonManager } from "../src/electron/daemon-manager.js";
-import { parseDesktopCliArgs } from "../src/electron/main.js";
+import {
+  createWorkbenchWindowOptions,
+  parseDesktopCliArgs,
+  suppressNativeWindowTitle,
+} from "../src/electron/main.js";
 import { acquireGlobalSingleInstance } from "../src/electron/single-instance.js";
 import { resolveConnectionConfig } from "../src/renderer/lib/connection.js";
 
@@ -217,5 +221,32 @@ describe("acquireGlobalSingleInstance", () => {
     const second = await acquireGlobalSingleInstance({ lockPath });
     expect(second).not.toBeNull();
     cleanups.push(() => second!.release());
+  });
+});
+
+describe("workbench window title", () => {
+  it("configures an empty window title and prevents page-title-updated overrides", () => {
+    const options = createWorkbenchWindowOptions("/path/to/preload.js");
+    expect(options.title).toBe("");
+    expect(options.webPreferences?.preload).toBe("/path/to/preload.js");
+
+    let pageTitleHandler: ((event: { preventDefault(): void }) => void) | undefined;
+    const setTitle = vi.fn();
+    const on = vi.fn(
+      (event: "page-title-updated", listener: (event: { preventDefault(): void }) => void) => {
+        if (event === "page-title-updated") {
+          pageTitleHandler = listener;
+        }
+      },
+    );
+
+    suppressNativeWindowTitle({ setTitle, on });
+
+    expect(setTitle).toHaveBeenCalledWith("");
+    expect(on).toHaveBeenCalledWith("page-title-updated", expect.any(Function));
+
+    const preventDefault = vi.fn();
+    pageTitleHandler?.({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
   });
 });

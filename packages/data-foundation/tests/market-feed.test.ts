@@ -13,6 +13,8 @@ import {
   FileInstrumentCatalog,
   FixtureMarketFeed,
   TalariaDataFoundation,
+  timeframeToMs,
+  type BinanceFetchLike,
   type CcxtRestLike,
   type CcxtWsLike,
 } from "../src/index.js";
@@ -376,5 +378,115 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
 
     const bars = await feed.fetchHistoricalBars(btc, "1M");
     expect(bars.map((b) => b.tsEvent)).toEqual([decOpen]);
+  });
+
+  it("returns the latest closed bars up to untilTs instead of oldest bars from startTime on Binance REST", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const makeBinanceMockFetch = (tfMs: number, totalClosedBars: number, nowTs: number): {
+      fetchFn: BinanceFetchLike;
+      calls: URL[];
+      closedOpenTimes: number[];
+    } => {
+      const latestClosedOpenTs = Math.floor((nowTs - tfMs) / tfMs) * tfMs;
+      const firstOpenTs = latestClosedOpenTs - (totalClosedBars - 1) * tfMs;
+      // Include 1 currently-forming unclosed bar after latestClosedOpenTs
+      const allRows = Array.from({ length: totalClosedBars + 1 }, (_, i) => {
+        const tsOpen = firstOpenTs + i * tfMs;
+        const price = (90_000 + i).toFixed(1);
+        return [
+          tsOpen,
+          price,
+          (90_010 + i).toFixed(1),
+          (89_990 + i).toFixed(1),
+          price,
+          "10.000",
+          tsOpen + tfMs - 1,
+          "900000.0",
+          50,
+          "5.000",
+          "450000.0",
+          "0",
+        ];
+      });
+      const calls: URL[] = [];
+      const fetchFn: BinanceFetchLike = async (url) => {
+        const parsed = new URL(url);
+        calls.push(parsed);
+        const startParam = parsed.searchParams.get("startTime");
+        const endParam = parsed.searchParams.get("endTime");
+        const limitParam = parsed.searchParams.get("limit");
+        const startTime = startParam !== null ? Number(startParam) : undefined;
+        const endTime = endParam !== null ? Number(endParam) : undefined;
+        const limit = limitParam !== null ? Number(limitParam) : 500;
+
+        let filtered = allRows.filter((row) => {
+          const ts = row[0] as number;
+          if (startTime !== undefined && ts < startTime) return false;
+          if (endTime !== undefined && ts > endTime) return false;
+          return true;
+        });
+        // Real Binance klines behavior:
+        // - With startTime: returns oldest `limit` bars ascending from startTime
+        // - Without startTime (endTime only): returns latest `limit` bars ascending <= endTime
+        filtered = startTime !== undefined ? filtered.slice(0, limit) : filtered.slice(-limit);
+
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return filtered;
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      };
+      return {
+        fetchFn,
+        calls,
+        closedOpenTimes: allRows.slice(0, totalClosedBars).map((r) => r[0] as number),
+      };
+    };
+
+    // Case 1: 2h timeframe, sinceTs = now - 204 * 2h, limit = 200 -> 1 HTTP call, latest 200 closed bars
+    const h2Ms = timeframeToMs("2h");
+    const now2h = Math.floor(1_796_496_180_000 / h2Ms) * h2Ms + 20 * 60_000;
+    const mock2h = makeBinanceMockFetch(h2Ms, 260, now2h);
+    const feed2h = new CcxtBinanceUsdmFeed({ fetchFn: mock2h.fetchFn, now: () => now2h });
+    const bars2h = await feed2h.fetchHistoricalBars(btc, "2h", {
+      sinceTs: now2h - 204 * h2Ms,
+      untilTs: now2h,
+      limit: 200,
+    });
+    expect(mock2h.calls).toHaveLength(1);
+    expect(bars2h.map((b) => b.tsEvent)).toEqual(mock2h.closedOpenTimes.slice(-200));
+
+    // Case 2: Large span (>900 bars) with limit = 200 -> backward endTime tail returns latest 200 closed bars
+    const m1Ms = timeframeToMs("1m");
+    const now1m = Math.floor(1_796_496_180_000 / m1Ms) * m1Ms + 20_000;
+    const mock1mSmall = makeBinanceMockFetch(m1Ms, 2_500, now1m);
+    const feed1mSmall = new CcxtBinanceUsdmFeed({ fetchFn: mock1mSmall.fetchFn, now: () => now1m });
+    const bars1m200 = await feed1mSmall.fetchHistoricalBars(btc, "1m", {
+      sinceTs: now1m - 2_500 * m1Ms,
+      untilTs: now1m,
+      limit: 200,
+    });
+    expect(mock1mSmall.calls).toHaveLength(1);
+    expect(mock1mSmall.calls[0]!.searchParams.has("startTime")).toBe(false);
+    expect(bars1m200.map((b) => b.tsEvent)).toEqual(mock1mSmall.closedOpenTimes.slice(-200));
+
+    // Case 3: Multi-page backward tail (limit = 1200) -> returns latest 1200 closed bars
+    const mock1mMulti = makeBinanceMockFetch(m1Ms, 2_500, now1m);
+    const feed1mMulti = new CcxtBinanceUsdmFeed({ fetchFn: mock1mMulti.fetchFn, now: () => now1m });
+    const bars1m1200 = await feed1mMulti.fetchHistoricalBars(btc, "1m", {
+      sinceTs: now1m - 2_500 * m1Ms,
+      untilTs: now1m,
+      limit: 1_200,
+    });
+    expect(mock1mMulti.calls.length).toBeGreaterThanOrEqual(2);
+    expect(bars1m1200.map((b) => b.tsEvent)).toEqual(mock1mMulti.closedOpenTimes.slice(-1_200));
   });
 });

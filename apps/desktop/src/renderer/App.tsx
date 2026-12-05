@@ -359,9 +359,6 @@ export function App({
     setHasMoreHistory(true);
     setLoading(true);
     setErrorBanner(null);
-    void gatewayClient
-      .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
-      ?.catch(() => {});
     try {
       const cutoffTs = Date.now();
       const [
@@ -517,9 +514,6 @@ export function App({
       }
       setLoading(true);
       setErrorBanner(null);
-      void gatewayClient
-        .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
-        ?.catch(() => {});
 
       const cutoffTs = Date.now();
       const barsPromise = gatewayClient.queryBars(
@@ -572,6 +566,9 @@ export function App({
           timeframe: targetTimeframe,
         };
         setLoading(false);
+        void gatewayClient
+          .setFocusedStreams?.([{ instrumentId: targetInstrumentId, timeframe: targetTimeframe }])
+          ?.catch(() => {});
 
         if (instrumentChanged) {
           const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, type BrowserWindowConstructorOptions } from "electron";
 import { TALARIA_IPC_CHANNELS } from "../shared/bridge.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
@@ -49,6 +49,32 @@ export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
     ...(dataDir !== undefined ? { dataDir } : {}),
     keepDaemonOnClose,
   };
+}
+
+export function createWorkbenchWindowOptions(preloadPath: string): BrowserWindowConstructorOptions {
+  return {
+    width: 1440,
+    height: 900,
+    minWidth: 390,
+    minHeight: 640,
+    title: "",
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      preload: preloadPath,
+    },
+  };
+}
+
+export function suppressNativeWindowTitle(win: {
+  setTitle(title: string): void;
+  on(event: "page-title-updated", listener: (event: { preventDefault(): void }) => void): unknown;
+}): void {
+  win.setTitle("");
+  win.on("page-title-updated", (event) => {
+    event.preventDefault();
+  });
 }
 
 export async function startElectronWorkbench(
@@ -110,19 +136,8 @@ export async function startElectronWorkbench(
       return;
     }
 
-    const win = new BrowserWindow({
-      width: 1440,
-      height: 900,
-      minWidth: 390,
-      minHeight: 640,
-      title: "Talaria Workbench",
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: false,
-        preload: preloadPath,
-      },
-    });
+    const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath));
+    suppressNativeWindowTitle(win);
 
     mainWindow = win;
     win.on("closed", () => {

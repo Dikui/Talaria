@@ -126,6 +126,11 @@ interface InternalBackfillResult extends BackfillResult {
   readonly closedBars: readonly BarRecord[];
 }
 
+interface InFlightBackfillEntry {
+  promise: Promise<BackfillResult>;
+  minClampTs: number | undefined;
+}
+
 interface ChannelState {
   readonly subscribers: Set<(tick: MarketTickEvent) => void>;
   readonly closeListeners: Set<() => void>;
@@ -168,7 +173,7 @@ export class TalariaDataFoundation implements DataFoundation {
 
   private readonly channels = new Map<string, ChannelState>();
   private readonly autoBackfilledKeys = new Set<string>();
-  private readonly autoBackfillInFlight = new Map<string, Promise<BackfillResult>>();
+  private readonly autoBackfillInFlight = new Map<string, InFlightBackfillEntry>();
   private readonly sessionHistoryBars = new Map<string, Map<number, BarRecord>>();
   private readonly historyGenesisTs = new Map<string, number>();
   private readonly attemptedHistoryGapKeys = new Set<string>();
@@ -1550,6 +1555,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private async backfillIntoTarget(
     options: BackfillOptions,
     target: "hot" | "viewing",
+    getClampUntilTs?: () => number | undefined,
   ): Promise<InternalBackfillResult> {
     const instrument = this.instruments.get(options.instrumentId);
     if (!instrument) {
@@ -1557,13 +1563,18 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const bars = await this.feed.fetchHistoricalBars(instrument, options.timeframe, options);
     const untilBound = options.untilTs;
+    const dynamicBarClamp = getClampUntilTs?.();
+    const effectiveBarClamp =
+      untilBound !== undefined && dynamicBarClamp !== undefined
+        ? Math.min(untilBound, dynamicBarClamp)
+        : (dynamicBarClamp ?? untilBound);
     const closedBars = bars
       .filter((bar) => bar.isClosed)
       .map((bar) =>
-        untilBound !== undefined &&
-        barCloseTs(bar.tsEvent, bar.timeframe) <= untilBound &&
-        bar.tsAvailable > untilBound
-          ? { ...bar, tsAvailable: untilBound }
+        effectiveBarClamp !== undefined &&
+        barCloseTs(bar.tsEvent, bar.timeframe) <= effectiveBarClamp &&
+        bar.tsAvailable > effectiveBarClamp
+          ? { ...bar, tsAvailable: effectiveBarClamp }
           : bar,
       );
     if (target === "hot") {
@@ -1578,11 +1589,16 @@ export class TalariaDataFoundation implements DataFoundation {
     if (options.includeDerivatives && instrument.contractType !== "spot") {
       const kinds = options.derivativeKinds ?? DERIVATIVE_KINDS;
       const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, kinds, options);
+      const dynamicDerivClamp = getClampUntilTs?.();
+      const effectiveDerivClamp =
+        untilBound !== undefined && dynamicDerivClamp !== undefined
+          ? Math.min(untilBound, dynamicDerivClamp)
+          : (dynamicDerivClamp ?? untilBound);
       const derivs = rawDerivs.map((deriv) =>
-        untilBound !== undefined &&
-        deriv.tsEvent <= untilBound &&
-        deriv.tsAvailable > untilBound
-          ? { ...deriv, tsAvailable: untilBound }
+        effectiveDerivClamp !== undefined &&
+        deriv.tsEvent <= effectiveDerivClamp &&
+        deriv.tsAvailable > effectiveDerivClamp
+          ? { ...deriv, tsAvailable: effectiveDerivClamp }
           : deriv,
       );
       for (const deriv of derivs) {
@@ -1688,19 +1704,29 @@ export class TalariaDataFoundation implements DataFoundation {
 
   private runSingleFlightBackfill(
     streamKey: string,
-    task: () => Promise<BackfillResult>,
-  ): Promise<BackfillResult> {
+    task: (getClampTs: () => number | undefined) => Promise<BackfillResult>,
+    clampTs?: number,
+  ): Promise<{ readonly result: BackfillResult; readonly coalesced: boolean }> {
     const existing = this.autoBackfillInFlight.get(streamKey);
     if (existing) {
-      return existing;
+      if (clampTs !== undefined) {
+        existing.minClampTs =
+          existing.minClampTs === undefined ? clampTs : Math.min(existing.minClampTs, clampTs);
+      }
+      return existing.promise.then((result) => ({ result, coalesced: true }));
     }
-    const promise = task().finally(() => {
-      if (this.autoBackfillInFlight.get(streamKey) === promise) {
+    const entry: InFlightBackfillEntry = {
+      promise: Promise.resolve({ barsIngested: 0, derivativesIngested: 0 }),
+      minClampTs: clampTs,
+    };
+    const promise = task(() => entry.minClampTs).finally(() => {
+      if (this.autoBackfillInFlight.get(streamKey) === entry) {
         this.autoBackfillInFlight.delete(streamKey);
       }
     });
-    this.autoBackfillInFlight.set(streamKey, promise);
-    return promise;
+    entry.promise = promise;
+    this.autoBackfillInFlight.set(streamKey, entry);
+    return promise.then((result) => ({ result, coalesced: false }));
   }
 
   async ensureRecentHistory(
@@ -1723,19 +1749,23 @@ export class TalariaDataFoundation implements DataFoundation {
       const maxViewingTs = this.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
       const recentLimit = Math.min(limitBars, this.viewingCacheMaxBars);
       if (maxViewingTs === null) {
-        await this.runSingleFlightBackfill(streamKey, () =>
-          this.backfillIntoTarget(
-            {
-              instrumentId,
-              timeframe,
-              sinceTs: this.computeDefaultBackfillSince(nowTs, timeframe, recentLimit),
-              untilTs: nowTs,
-              limit: recentLimit,
-              granularity: timeframe,
-              includeDerivatives,
-            },
-            "viewing",
-          ),
+        await this.runSingleFlightBackfill(
+          streamKey,
+          (getClampTs) =>
+            this.backfillIntoTarget(
+              {
+                instrumentId,
+                timeframe,
+                sinceTs: this.computeDefaultBackfillSince(nowTs, timeframe, recentLimit),
+                untilTs: nowTs,
+                limit: recentLimit,
+                granularity: timeframe,
+                includeDerivatives,
+              },
+              "viewing",
+              getClampTs,
+            ),
+          nowTs,
         );
         return;
       }
@@ -1744,19 +1774,23 @@ export class TalariaDataFoundation implements DataFoundation {
         const gapStart = barCloseTs(maxViewingTs, timeframe);
         const recentSinceTs = this.computeViewingWindowSince(nowTs, timeframe, recentLimit);
         const clampedSince = Math.max(gapStart, recentSinceTs);
-        await this.runSingleFlightBackfill(streamKey, () =>
-          this.backfillIntoTarget(
-            {
-              instrumentId,
-              timeframe,
-              sinceTs: clampedSince,
-              untilTs: nowTs,
-              limit: recentLimit,
-              granularity: timeframe,
-              includeDerivatives,
-            },
-            "viewing",
-          ),
+        await this.runSingleFlightBackfill(
+          streamKey,
+          (getClampTs) =>
+            this.backfillIntoTarget(
+              {
+                instrumentId,
+                timeframe,
+                sinceTs: clampedSince,
+                untilTs: nowTs,
+                limit: recentLimit,
+                granularity: timeframe,
+                includeDerivatives,
+              },
+              "viewing",
+              getClampTs,
+            ),
+          nowTs,
         );
       }
       return;
@@ -1764,19 +1798,23 @@ export class TalariaDataFoundation implements DataFoundation {
 
     const maxTs = this.getMaxPersistedBarTs(instrumentId, timeframe);
     if (maxTs === null) {
-      await this.runSingleFlightBackfill(streamKey, () =>
-        this.backfillIntoTarget(
-          {
-            instrumentId,
-            timeframe,
-            sinceTs: this.computeDefaultBackfillSince(nowTs, timeframe, limitBars),
-            untilTs: nowTs,
-            limit: limitBars,
-            granularity: timeframe,
-            includeDerivatives,
-          },
-          "hot",
-        ),
+      await this.runSingleFlightBackfill(
+        streamKey,
+        (getClampTs) =>
+          this.backfillIntoTarget(
+            {
+              instrumentId,
+              timeframe,
+              sinceTs: this.computeDefaultBackfillSince(nowTs, timeframe, limitBars),
+              untilTs: nowTs,
+              limit: limitBars,
+              granularity: timeframe,
+              includeDerivatives,
+            },
+            "hot",
+            getClampTs,
+          ),
+        nowTs,
       );
       return;
     }
@@ -1788,19 +1826,23 @@ export class TalariaDataFoundation implements DataFoundation {
         nowTs,
         timeframe,
       );
-      await this.runSingleFlightBackfill(streamKey, () =>
-        this.backfillIntoTarget(
-          {
-            instrumentId,
-            timeframe,
-            sinceTs: clampedStart,
-            untilTs: nowTs,
-            limit: this.maxGapBars,
-            granularity: timeframe,
-            includeDerivatives,
-          },
-          "hot",
-        ),
+      await this.runSingleFlightBackfill(
+        streamKey,
+        (getClampTs) =>
+          this.backfillIntoTarget(
+            {
+              instrumentId,
+              timeframe,
+              sinceTs: clampedStart,
+              untilTs: nowTs,
+              limit: this.maxGapBars,
+              granularity: timeframe,
+              includeDerivatives,
+            },
+            "hot",
+            getClampTs,
+          ),
+        nowTs,
       );
       if (bridgeJobRange) {
         await this.enqueueGapBridgeJob(
@@ -2637,7 +2679,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         filledGapCount += 1;
         const fetchLimit = Math.min(1000, parsed.limitBars);
-        const res = await this.runSingleFlightBackfill(
+        const { result: res } = await this.runSingleFlightBackfill(
           `${streamKey}|gap|${effectiveSinceTs}|${gap.untilTs}`,
           () =>
             this.fetchAndStoreSessionHistory(
@@ -2715,7 +2757,9 @@ export class TalariaDataFoundation implements DataFoundation {
         const attemptKey = `${parsed.instrumentId}|${parsed.timeframe}|${needsForwardCatchup ? maxPersisted : "empty"}`;
         if (!this.autoBackfilledKeys.has(attemptKey)) {
           const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
-          await this.runSingleFlightBackfill(streamKey, async () => {
+          const runQueryBackfill = async (
+            getClampTs: () => number | undefined,
+          ): Promise<BackfillResult> => {
             try {
               const stillArchived = this.isArchivedInstrument(parsed.instrumentId);
               const target = stillArchived ? "hot" : "viewing";
@@ -2763,6 +2807,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   includeDerivatives: false,
                 },
                 target,
+                getClampTs,
               );
               if (res.barsIngested > 0) {
                 this.autoBackfilledKeys.add(attemptKey);
@@ -2788,7 +2833,22 @@ export class TalariaDataFoundation implements DataFoundation {
               // Keep graceful PIT view if offline/unreachable and allow retry on next query
               return { barsIngested: 0, derivativesIngested: 0 };
             }
-          });
+          };
+          const { coalesced } = await this.runSingleFlightBackfill(
+            streamKey,
+            runQueryBackfill,
+            parsed.cutoffTs,
+          );
+          let refreshed = await this.readPitView(parsed, instrument);
+          if (
+            coalesced &&
+            needsEmptyFill &&
+            refreshed.bars.length === 0 &&
+            !this.autoBackfilledKeys.has(attemptKey)
+          ) {
+            await this.runSingleFlightBackfill(streamKey, runQueryBackfill, parsed.cutoffTs);
+            refreshed = await this.readPitView(parsed, instrument);
+          }
           if (shouldWarmDerivatives) {
             this.scheduleBackgroundDerivativeWarmup(
               instrument,
@@ -2797,7 +2857,7 @@ export class TalariaDataFoundation implements DataFoundation {
               parsed.limitBars ?? 200,
             );
           }
-          return this.readPitView(parsed, instrument);
+          return refreshed;
         }
       }
 

@@ -915,4 +915,116 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     await iter2.return?.();
     await foundation.close();
   });
+
+  it("clamps single-flight backfill tsAvailable to concurrent queryPit cutoffTs when ensureRecentHistory leads", async () => {
+    const h2Ms = timeframeToMs("2h");
+    const t0 = 1_760_000_000_000 - (1_760_000_000_000 % h2Ms);
+    const cutoffTs = t0 + 10 * h2Ms + 5_000;
+    const closedBars = Array.from({ length: 10 }, (_, i) => {
+      const ts = t0 + i * h2Ms;
+      return makeClosedBar("BINANCE:SOL-USDT-PERP", "2h", ts, cutoffTs + 50, String(180 + i));
+    });
+    // A bar that closes after cutoffTs must still not leak
+    const futureClosedBar = makeClosedBar(
+      "BINANCE:SOL-USDT-PERP",
+      "2h",
+      t0 + 10 * h2Ms,
+      cutoffTs + 50,
+      "999",
+    );
+
+    // Sub-case A: queryPit coalesces onto ensureRecentHistory while fetchHistoricalBars is pending
+    {
+      const dataDir = makeTempDir();
+      let resolveBarsFetch!: () => void;
+      const barsGate = new Promise<void>((resolve) => {
+        resolveBarsFetch = resolve;
+      });
+      const feed: MarketFeed = {
+        async fetchHistoricalBars() {
+          await barsGate;
+          return [...closedBars, futureClosedBar];
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        initialInstruments: [SOL_PERP],
+        now: () => cutoffTs + 5,
+      });
+
+      const ensurePromise = foundation.ensureRecentHistory("BINANCE:SOL-USDT-PERP", "2h", 200);
+      await Promise.resolve();
+      const queryPromise = foundation.queryPit({
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "2h",
+        cutoffTs,
+        limitBars: 200,
+        includeDerivatives: false,
+      });
+      await Promise.resolve();
+      resolveBarsFetch();
+
+      const [, view] = await Promise.all([ensurePromise, queryPromise]);
+      expect(view.bars).toHaveLength(10);
+      expect(view.bars.every((b) => b.tsAvailable <= cutoffTs)).toBe(true);
+      expect(view.bars.some((b) => b.tsEvent === futureClosedBar.tsEvent)).toBe(false);
+
+      await foundation.close();
+    }
+
+    // Sub-case B: queryPit joins after ensureRecentHistory already persisted bars at cutoffTs + 5 while awaiting derivatives
+    {
+      const dataDir = makeTempDir();
+      let resolveDerivFetch!: () => void;
+      const derivGate = new Promise<void>((resolve) => {
+        resolveDerivFetch = resolve;
+      });
+      let barsFetchCalls = 0;
+      const feed: MarketFeed = {
+        async fetchHistoricalBars() {
+          barsFetchCalls += 1;
+          return [...closedBars, futureClosedBar];
+        },
+        async fetchHistoricalDerivatives() {
+          await derivGate;
+          return [];
+        },
+        async *streamBars() {},
+      };
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        initialInstruments: [SOL_PERP],
+        now: () => cutoffTs + 5,
+      });
+
+      const ensurePromise = foundation.ensureRecentHistory("BINANCE:SOL-USDT-PERP", "2h", 200);
+      // Wait until fetchHistoricalBars has finished and fetchHistoricalDerivatives is suspended
+      for (let i = 0; i < 10 && barsFetchCalls === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      const queryPromise = foundation.queryPit({
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "2h",
+        cutoffTs,
+        limitBars: 200,
+        includeDerivatives: false,
+      });
+      resolveDerivFetch();
+
+      const [, view] = await Promise.all([ensurePromise, queryPromise]);
+      expect(view.bars).toHaveLength(10);
+      expect(view.bars.every((b) => b.tsAvailable <= cutoffTs)).toBe(true);
+      expect(view.bars.some((b) => b.tsEvent === futureClosedBar.tsEvent)).toBe(false);
+
+      await foundation.close();
+    }
+  });
 });
