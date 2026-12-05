@@ -689,6 +689,7 @@ function makeFakeGatewayClient(overrides?: {
     clearViewingCache: vi.fn(),
     deleteArchivedDataset: vi.fn(),
     setPinnedCollectors: vi.fn(),
+    discoverVenueInstruments: vi.fn(),
   };
 
   const client: TalariaGatewayClient = {
@@ -700,6 +701,7 @@ function makeFakeGatewayClient(overrides?: {
     listVenues: async () => venues,
     listVenueCapabilities: async () => venueCapabilities,
     discoverVenueInstruments: async (venue, options) => {
+      calls.discoverVenueInstruments(venue, options);
       const q = options?.search?.trim().toLowerCase();
       return discoverableMarkets.filter((m) => {
         if (m.venue !== venue) return false;
@@ -2069,6 +2071,68 @@ describe("Workbench UI", () => {
           derivativeGranularities: expect.arrayContaining(["settlement", "4h"]),
         }),
       );
+    });
+  });
+
+  it("supports searching, keyboard selection, and exchange sync in DataDownloadsModal instrument combobox", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+
+    const input = screen.getByTestId("download-instrument-input") as HTMLInputElement;
+    await waitFor(() => {
+      expect(input.value).toBe("BINANCE:BTC-USDT-PERP (永续)");
+    });
+
+    // Typing filters the dropdown listbox across symbol and contract type
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "sol" } });
+    const listbox = screen.getByTestId("download-instrument-listbox");
+    expect(within(listbox).getByTestId("download-instrument-option-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    expect(within(listbox).getByTestId("download-instrument-option-BINANCE:SOL-USDT-SPOT")).toBeTruthy();
+    expect(within(listbox).queryByTestId("download-instrument-option-BINANCE:BTC-USDT-PERP")).toBeNull();
+
+    // Multi-token search + ArrowDown / Enter keyboard selection picks spot and unchecks derivatives
+    fireEvent.change(input, { target: { value: "sol" } });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(screen.queryByTestId("download-instrument-listbox")).toBeNull();
+    expect(input.value).toBe("BINANCE:SOL-USDT-SPOT (现货)");
+    const derivCheckbox = screen.getByTestId("download-include-derivatives") as HTMLInputElement;
+    expect(derivCheckbox.disabled).toBe(true);
+    expect(derivCheckbox.checked).toBe(false);
+
+    // Multi-token search + clicking a perpetual option re-enables derivatives; Escape closes dropdown without closing modal
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "sol 永续" } });
+    const perpListbox = screen.getByTestId("download-instrument-listbox");
+    expect(within(perpListbox).queryByTestId("download-instrument-option-BINANCE:SOL-USDT-SPOT")).toBeNull();
+    fireEvent.click(screen.getByTestId("download-instrument-option-BINANCE:SOL-USDT-PERP"));
+    expect(input.value).toBe("BINANCE:SOL-USDT-PERP (永续)");
+    expect(derivCheckbox.disabled).toBe(false);
+    expect(derivCheckbox.checked).toBe(true);
+
+    fireEvent.focus(input);
+    expect(screen.getByTestId("download-instrument-listbox")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("download-instrument-listbox")).toBeNull();
+    expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+
+    // Clicking the inline sync button triggers a live exchange refresh
+    fireEvent.click(screen.getByTestId("download-sync-markets-btn"));
+    await waitFor(() => {
+      expect(calls.discoverVenueInstruments).toHaveBeenCalledWith("binance", { refresh: true });
     });
   });
 

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
+  CcxtBinanceUsdmFeed,
   DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
@@ -209,6 +210,73 @@ describe("InstrumentCatalog (Seam 1)", () => {
       ]);
 
       expect(df.getVenueCapability("bybit")).toBeNull();
+    } finally {
+      await df.close();
+    }
+  });
+
+  it("prefixes live Binance discovered instruments with BINANCE: and deduplicates against local catalog defaults", async () => {
+    const dataDir = makeTempDataDir();
+    const feed = new CcxtBinanceUsdmFeed({
+      restClient: {
+        fetchOHLCV: async () => [],
+        loadMarkets: async () => ({
+          "BTC/USDT:USDT": {
+            swap: true,
+            linear: true,
+            quote: "USDT",
+            base: "BTC",
+            symbol: "BTC/USDT:USDT",
+            active: true,
+            precision: { price: 0.1, amount: 0.001 },
+          },
+          "SOL/USDT:USDT": {
+            swap: true,
+            linear: true,
+            quote: "USDT",
+            base: "SOL",
+            symbol: "SOL/USDT:USDT",
+            active: true,
+            precision: { price: 0.01, amount: 0.01 },
+          },
+        }),
+      },
+      spotRestClient: {
+        fetchOHLCV: async () => [],
+        loadMarkets: async () => ({
+          "SOL/USDT": {
+            spot: true,
+            swap: false,
+            quote: "USDT",
+            base: "SOL",
+            symbol: "SOL/USDT",
+            active: true,
+            precision: { price: 0.01, amount: 0.001 },
+          },
+        }),
+      },
+    });
+
+    const directMarkets = await feed.discoverInstruments("binance");
+    expect(directMarkets.map((m) => m.instrumentId)).toEqual([
+      "BINANCE:BTC-USDT-PERP",
+      "BINANCE:SOL-USDT-PERP",
+      "BINANCE:SOL-USDT-SPOT",
+    ]);
+
+    const df = new TalariaDataFoundation({ dataDir, feed });
+    try {
+      const merged = await df.discoverVenueInstruments("binance", {
+        refreshFromExchange: true,
+      });
+      const ids = merged.map((m) => m.instrumentId);
+      expect(ids.every((id) => id.startsWith("BINANCE:"))).toBe(true);
+      expect(ids).toEqual([
+        "BINANCE:BTC-USDT-PERP",
+        "BINANCE:ETH-USDT-PERP",
+        "BINANCE:SOL-USDT-PERP",
+        "BINANCE:SOL-USDT-SPOT",
+      ]);
     } finally {
       await df.close();
     }

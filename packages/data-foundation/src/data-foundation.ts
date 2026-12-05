@@ -1370,12 +1370,19 @@ export class TalariaDataFoundation implements DataFoundation {
     for (const item of discovered) {
       merged.set(item.instrumentId, item);
     }
+    let appendedLocal = false;
     for (const local of this.instruments.list({ venue })) {
+      if (!merged.has(local.instrumentId)) {
+        appendedLocal = true;
+      }
       merged.set(local.instrumentId, local);
     }
 
     const search = options.search?.trim().toLowerCase();
     let list = Array.from(merged.values());
+    if (appendedLocal) {
+      list.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+    }
     if (options.contractType !== undefined) {
       list = list.filter((inst) => inst.contractType === options.contractType);
     }

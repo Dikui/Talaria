@@ -60,6 +60,7 @@ export interface WorkbenchMessages {
   readonly downloadsDialogTitle: string;
   readonly downloadVenueLabel: string;
   readonly downloadInstrumentLabel: string;
+  downloadInstrumentTruncatedHint(shown: number, total: number): string;
   readonly downloadRangeLabel: string;
   readonly downloadRangePresets: Readonly<Record<DownloadRangePreset, string>>;
   readonly downloadTimeframesLabel: string;
@@ -400,6 +401,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   downloadsDialogTitle: "后台历史数据下载",
   downloadVenueLabel: "交易所",
   downloadInstrumentLabel: "交易标的",
+  downloadInstrumentTruncatedHint: (shown, total) =>
+    `仅显示前 ${shown} / 共 ${total} 项，继续输入关键词缩小范围`,
   downloadRangeLabel: "历史范围",
   downloadRangePresets: {
     "7d": "近 7 天",
@@ -851,6 +854,8 @@ const EN_MESSAGES: WorkbenchMessages = {
   downloadsDialogTitle: "Background Historical Data Downloads",
   downloadVenueLabel: "Exchange",
   downloadInstrumentLabel: "Instrument",
+  downloadInstrumentTruncatedHint: (shown, total) =>
+    `Showing ${shown} of ${total} matches — type more to narrow results`,
   downloadRangeLabel: "History Range",
   downloadRangePresets: {
     "7d": "Last 7D",

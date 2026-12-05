@@ -2275,7 +2275,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           continue;
         }
         const suffix = kind === "perpetual" ? "PERP" : "SPOT";
-        const instrumentId = `${m.base.toUpperCase()}-USDT-${suffix}`;
+        const instrumentId = `BINANCE:${m.base.toUpperCase()}-USDT-${suffix}`;
         const priceTick = decimalStepFromPrecision(
           m.precision?.price,
           assertDecimalStr("0.01"),

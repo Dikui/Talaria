@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TIMEFRAMES,
   type DerivativeCoverageSummary,
@@ -18,6 +18,7 @@ export interface DataDownloadsModalProps {
 }
 
 const RANGE_PRESETS: readonly DownloadRangePreset[] = ["7d", "30d", "90d", "1y", "all"];
+const MAX_COMBOBOX_OPTIONS = 80;
 const COMMON_DOWNLOAD_TIMEFRAMES: readonly Timeframe[] = [
   "1m",
   "5m",
@@ -138,6 +139,15 @@ export function DataDownloadsModal({
   const [cacheError, setCacheError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [instrumentQuery, setInstrumentQuery] = useState<string>("");
+  const [instrumentDropdownOpen, setInstrumentDropdownOpen] = useState<boolean>(false);
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(0);
+  const [syncingMarkets, setSyncingMarkets] = useState<boolean>(false);
+
+  const instrumentComboboxRef = useRef<HTMLDivElement | null>(null);
+  const instrumentInputRef = useRef<HTMLInputElement | null>(null);
+  const selectedInstrumentIdRef = useRef<string>(selectedInstrumentId);
+  selectedInstrumentIdRef.current = selectedInstrumentId;
 
   useEffect(() => {
     if (!open) return;
@@ -148,6 +158,10 @@ export function DataDownloadsModal({
     setCacheFeedback(null);
     setCacheError(null);
     setConfirmDeleteId(null);
+    setInstrumentQuery("");
+    setInstrumentDropdownOpen(false);
+    setHighlightedIndex(0);
+    setSyncingMarkets(false);
     void refreshLocalDatasets?.();
     void refreshViewingCacheStats?.();
   }, [open, refreshLocalDatasets, refreshViewingCacheStats]);
@@ -176,12 +190,32 @@ export function DataDownloadsModal({
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (instrumentDropdownOpen) {
+          setInstrumentDropdownOpen(false);
+          setInstrumentQuery("");
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, instrumentDropdownOpen]);
+
+  useEffect(() => {
+    if (!open || !instrumentDropdownOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        instrumentComboboxRef.current &&
+        !instrumentComboboxRef.current.contains(event.target as Node)
+      ) {
+        setInstrumentDropdownOpen(false);
+        setInstrumentQuery("");
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [open, instrumentDropdownOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -190,9 +224,14 @@ export function DataDownloadsModal({
       .then((list) => {
         if (cancelled) return;
         setMarkets(list);
-        if (list.length > 0 && !list.some((m) => m.instrumentId === selectedInstrumentId)) {
-          setSelectedInstrumentId(list[0]!.instrumentId);
-          setIncludeDerivatives(list[0]!.contractType !== "spot");
+        if (
+          list.length > 0 &&
+          !list.some((m) => m.instrumentId === selectedInstrumentIdRef.current)
+        ) {
+          const fallback =
+            list.find((m) => m.baseAsset === "BTC" && m.contractType === "perpetual") ?? list[0]!;
+          setSelectedInstrumentId(fallback.instrumentId);
+          setIncludeDerivatives(fallback.contractType !== "spot");
         }
       })
       .catch((error: unknown) => {
@@ -203,12 +242,55 @@ export function DataDownloadsModal({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedVenue, discoverVenueInstruments, selectedInstrumentId]);
+  }, [open, selectedVenue, discoverVenueInstruments]);
+
+  const filteredMarkets = useMemo(() => {
+    const rawQuery = instrumentQuery.trim().toLowerCase();
+    if (!rawQuery) {
+      return markets;
+    }
+    const tokens = rawQuery.split(/\s+/).filter(Boolean);
+    const matched = markets.filter((inst) => {
+      const contractLabel = t.contractTypes[inst.contractType].toLowerCase();
+      const haystack = [
+        inst.instrumentId.toLowerCase(),
+        inst.symbol.toLowerCase(),
+        inst.baseAsset.toLowerCase(),
+        inst.quoteAsset.toLowerCase(),
+        inst.contractType.toLowerCase(),
+        contractLabel,
+      ];
+      return tokens.every((tok) => haystack.some((field) => field.includes(tok)));
+    });
+
+    const rank = (inst: Instrument): number => {
+      const base = inst.baseAsset.toLowerCase();
+      const id = inst.instrumentId.toLowerCase();
+      const sym = inst.symbol.toLowerCase();
+      if (base === rawQuery) return 0;
+      if (base.startsWith(rawQuery)) return 1;
+      if (id.startsWith(rawQuery) || sym.startsWith(rawQuery)) return 2;
+      return 3;
+    };
+
+    return matched
+      .map((inst, index) => ({ inst, index, score: rank(inst) }))
+      .sort((a, b) => a.score - b.score || a.index - b.index)
+      .map((entry) => entry.inst);
+  }, [markets, instrumentQuery, t]);
+
+  const visibleMarkets = useMemo(
+    () => filteredMarkets.slice(0, MAX_COMBOBOX_OPTIONS),
+    [filteredMarkets],
+  );
 
   const currentMarket = useMemo(
     () => markets.find((m) => m.instrumentId === selectedInstrumentId) ?? null,
     [markets, selectedInstrumentId],
   );
+  const selectedInstrumentDisplay = currentMarket
+    ? `${currentMarket.instrumentId} (${t.contractTypes[currentMarket.contractType]})`
+    : selectedInstrumentId;
   const isSpot = currentMarket?.contractType === "spot" || selectedInstrumentId.endsWith("-SPOT");
   const selectedVenueCapability = useMemo(
     () => venueCapabilities.find((c) => c.venue === selectedVenue) ?? null,
@@ -313,6 +395,43 @@ export function DataDownloadsModal({
       : [...base, gran];
     setSyncDerivWithBars(false);
     setCustomDerivGranularities(next);
+  };
+
+  const openInstrumentDropdown = () => {
+    setInstrumentQuery("");
+    setInstrumentDropdownOpen(true);
+    const currentIdx = markets.findIndex((m) => m.instrumentId === selectedInstrumentId);
+    setHighlightedIndex(currentIdx >= 0 && currentIdx < MAX_COMBOBOX_OPTIONS ? currentIdx : 0);
+  };
+
+  const handleSelectMarket = (inst: Instrument) => {
+    setSelectedInstrumentId(inst.instrumentId);
+    setIncludeDerivatives(inst.contractType !== "spot");
+    setInstrumentDropdownOpen(false);
+    setInstrumentQuery("");
+  };
+
+  const handleSyncMarkets = async () => {
+    setSyncingMarkets(true);
+    setFormError(null);
+    try {
+      const refreshed = await discoverVenueInstruments(selectedVenue, { refresh: true });
+      setMarkets(refreshed);
+      if (
+        refreshed.length > 0 &&
+        !refreshed.some((m) => m.instrumentId === selectedInstrumentIdRef.current)
+      ) {
+        const fallback =
+          refreshed.find((m) => m.baseAsset === "BTC" && m.contractType === "perpetual") ??
+          refreshed[0]!;
+        setSelectedInstrumentId(fallback.instrumentId);
+        setIncludeDerivatives(fallback.contractType !== "spot");
+      }
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSyncingMarkets(false);
+    }
   };
 
   const handleSubmit = async () => {
@@ -800,7 +919,12 @@ export function DataDownloadsModal({
                   className="compact-input"
                   data-testid="download-venue-select"
                   value={selectedVenue}
-                  onChange={(e) => setSelectedVenue(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedVenue(e.target.value);
+                    setInstrumentQuery("");
+                    setInstrumentDropdownOpen(false);
+                    setHighlightedIndex(0);
+                  }}
                 >
                   {(activeVenues.length > 0
                     ? activeVenues
@@ -816,32 +940,151 @@ export function DataDownloadsModal({
                 </select>
               </label>
 
-              <label className="downloads-field">
-                <span>{t.downloadInstrumentLabel}</span>
-                <select
-                  className="compact-input"
-                  data-testid="download-instrument-select"
-                  value={selectedInstrumentId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedInstrumentId(nextId);
-                    const found = markets.find((m) => m.instrumentId === nextId);
-                    if (found) {
-                      setIncludeDerivatives(found.contractType !== "spot");
-                    }
-                  }}
-                >
-                  {markets.length === 0 ? (
-                    <option value={selectedInstrumentId}>{selectedInstrumentId}</option>
-                  ) : (
-                    markets.map((inst) => (
-                      <option key={inst.instrumentId} value={inst.instrumentId}>
-                        {inst.instrumentId} ({t.contractTypes[inst.contractType]})
-                      </option>
-                    ))
+              <div className="downloads-field">
+                <div className="downloads-field-header">
+                  <label htmlFor="download-instrument-input">{t.downloadInstrumentLabel}</label>
+                  <button
+                    type="button"
+                    className="downloads-tf-quick-btn"
+                    data-testid="download-sync-markets-btn"
+                    disabled={syncingMarkets}
+                    onClick={() => void handleSyncMarkets()}
+                  >
+                    {syncingMarkets ? t.syncingMarketsBtn : t.syncMarketsBtn}
+                  </button>
+                </div>
+                <div className="downloads-combobox" ref={instrumentComboboxRef}>
+                  <div className="downloads-combobox-input-wrap">
+                    <input
+                      id="download-instrument-input"
+                      ref={instrumentInputRef}
+                      type="text"
+                      role="combobox"
+                      aria-expanded={instrumentDropdownOpen}
+                      aria-controls="download-instrument-listbox"
+                      aria-autocomplete="list"
+                      aria-activedescendant={
+                        instrumentDropdownOpen && visibleMarkets[highlightedIndex]
+                          ? `download-instrument-option-${visibleMarkets[highlightedIndex]!.instrumentId}`
+                          : undefined
+                      }
+                      className="compact-input downloads-combobox-input"
+                      data-testid="download-instrument-input"
+                      placeholder={t.searchMarketsPlaceholder}
+                      value={instrumentDropdownOpen ? instrumentQuery : selectedInstrumentDisplay}
+                      onFocus={() => openInstrumentDropdown()}
+                      onClick={() => {
+                        if (!instrumentDropdownOpen) {
+                          openInstrumentDropdown();
+                        }
+                      }}
+                      onChange={(e) => {
+                        setInstrumentQuery(e.target.value);
+                        setInstrumentDropdownOpen(true);
+                        setHighlightedIndex(0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          if (!instrumentDropdownOpen) {
+                            openInstrumentDropdown();
+                          } else {
+                            setHighlightedIndex((prev) =>
+                              visibleMarkets.length === 0
+                                ? 0
+                                : Math.min(prev + 1, visibleMarkets.length - 1),
+                            );
+                          }
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          if (instrumentDropdownOpen) {
+                            setHighlightedIndex((prev) => Math.max(prev - 1, 0));
+                          }
+                        } else if (e.key === "Enter") {
+                          if (instrumentDropdownOpen && visibleMarkets[highlightedIndex]) {
+                            e.preventDefault();
+                            handleSelectMarket(visibleMarkets[highlightedIndex]!);
+                          }
+                        } else if (e.key === "Escape") {
+                          if (instrumentDropdownOpen) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setInstrumentDropdownOpen(false);
+                            setInstrumentQuery("");
+                          }
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="downloads-combobox-toggle"
+                      data-testid="download-instrument-toggle"
+                      tabIndex={-1}
+                      aria-label={t.downloadInstrumentLabel}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (instrumentDropdownOpen && instrumentQuery.length > 0) {
+                          setInstrumentQuery("");
+                          setHighlightedIndex(0);
+                          instrumentInputRef.current?.focus();
+                        } else if (instrumentDropdownOpen) {
+                          setInstrumentDropdownOpen(false);
+                        } else {
+                          openInstrumentDropdown();
+                          instrumentInputRef.current?.focus();
+                        }
+                      }}
+                    >
+                      {instrumentDropdownOpen && instrumentQuery.length > 0 ? "✕" : "▾"}
+                    </button>
+                  </div>
+
+                  {instrumentDropdownOpen && (
+                    <div
+                      id="download-instrument-listbox"
+                      role="listbox"
+                      className="downloads-combobox-menu"
+                      data-testid="download-instrument-listbox"
+                    >
+                      {visibleMarkets.length === 0 ? (
+                        <div className="downloads-combobox-empty">{t.emptyMarketsMatch}</div>
+                      ) : (
+                        visibleMarkets.map((inst, idx) => {
+                          const isSelected = inst.instrumentId === selectedInstrumentId;
+                          const isHighlighted = idx === highlightedIndex;
+                          return (
+                            <button
+                              key={inst.instrumentId}
+                              id={`download-instrument-option-${inst.instrumentId}`}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              data-testid={`download-instrument-option-${inst.instrumentId}`}
+                              className={`downloads-combobox-option ${isSelected ? "is-selected" : ""} ${isHighlighted ? "is-highlighted" : ""}`}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onMouseEnter={() => setHighlightedIndex(idx)}
+                              onClick={() => handleSelectMarket(inst)}
+                            >
+                              <span className="downloads-combobox-id">{inst.instrumentId}</span>
+                              <span className={`contract-badge contract-${inst.contractType}`}>
+                                {t.contractTypes[inst.contractType]}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                      {filteredMarkets.length > visibleMarkets.length && (
+                        <div className="downloads-combobox-footer">
+                          {t.downloadInstrumentTruncatedHint(
+                            visibleMarkets.length,
+                            filteredMarkets.length,
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
-                </select>
-              </label>
+                </div>
+              </div>
             </div>
 
             <div className="downloads-field-row">
