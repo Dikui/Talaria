@@ -369,6 +369,76 @@ export interface WorkbenchMessages {
   readonly inspectorOverlaysTab: string;
   readonly inspectorDraftsTab: string;
   readonly inspectorOrderBookTab: string;
+  readonly inspectorResearchTab: string;
+  readonly researchTitle: string;
+  readonly researchPanel: {
+    readonly instrumentLabel: string;
+    readonly timeframeLabel: string;
+    readonly rangeLabel: string;
+    readonly preset7d: string;
+    readonly preset30d: string;
+    readonly preset90d: string;
+    readonly startDateLabel: string;
+    readonly endDateLabel: string;
+    readonly horizonBarsLabel: string;
+    readonly pluginsLabel: string;
+    readonly parameterSetsTitle: string;
+    readonly addSetBtn: string;
+    readonly removeSetAria: string;
+    readonly setLabelPlaceholder: string;
+    defaultSetLabel(index: number): string;
+    readonly noParamsLabel: string;
+    readonly runScanBtn: string;
+    readonly submittingBtn: string;
+    readonly cancelScanBtn: string;
+    readonly cancellingBtn: string;
+    estimatedDurationHint(estimatedBars: number, setsCount: number): string;
+    readonly jobStatus: Readonly<
+      Record<"queued" | "running" | "completed" | "cancelled" | "failed", string>
+    >;
+    progressSummary(
+      completedSets: number,
+      totalSets: number,
+      barsProcessed: number,
+      totalBars: number,
+    ): string;
+    readonly recentJobsTitle: string;
+    readonly warningsHeading: string;
+    readonly summaryTitle: string;
+    readonly metricTriggers: string;
+    readonly metricEvaluated: string;
+    readonly metricTouchRate: string;
+    readonly metricBounceRate: string;
+    readonly metricBreakRate: string;
+    readonly metricMeanMfe: string;
+    readonly metricMedianMfe: string;
+    readonly metricMeanMae: string;
+    readonly metricMedianMae: string;
+    readonly distributionTitle: string;
+    readonly mfeLegend: string;
+    readonly maeLegend: string;
+    readonly comparisonTitle: string;
+    readonly colSet: string;
+    readonly colTriggers: string;
+    readonly colTouchRate: string;
+    readonly colBounceRate: string;
+    readonly colBreakRate: string;
+    readonly colMeanMfe: string;
+    readonly colMeanMae: string;
+    hitsTitle(count: number): string;
+    readonly emptyHitsTitle: string;
+    readonly emptyHitsBody: string;
+    readonly selectPluginError: string;
+    readonly invalidRangeError: string;
+    readonly apiUnavailableError: string;
+    readonly hitOutcomeTouched: string;
+    readonly hitOutcomeBounced: string;
+    readonly hitOutcomeBroken: string;
+    readonly hitOutcomeUntouched: string;
+    readonly jumpToChartHint: string;
+    readonly directions: Readonly<Record<"bullish" | "bearish" | "neutral", string>>;
+    readonly hitKinds: Readonly<Record<"structure" | "signal", string>>;
+  };
   readonly closeInspectorAria: string;
   pluginConfigBtnAria(pluginId: string): string;
 
@@ -875,6 +945,84 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   inspectorOverlaysTab: "标记",
   inspectorDraftsTab: "草稿",
   inspectorOrderBookTab: "盘口",
+  inspectorResearchTab: "研究",
+  researchTitle: "历史结构与信号研究",
+  researchPanel: {
+    instrumentLabel: "交易标的",
+    timeframeLabel: "K线周期",
+    rangeLabel: "历史区间",
+    preset7d: "7天",
+    preset30d: "30天",
+    preset90d: "90天",
+    startDateLabel: "开始日期",
+    endDateLabel: "结束日期",
+    horizonBarsLabel: "观察窗口 (K线数)",
+    pluginsLabel: "扫描插件",
+    parameterSetsTitle: "参数对比组 (1–5 组)",
+    addSetBtn: "+ 新增对比组",
+    removeSetAria: "移除参数组",
+    setLabelPlaceholder: "参数组名称",
+    defaultSetLabel: (index) => `参数组 ${index + 1}`,
+    noParamsLabel: "所选插件无可调参数",
+    runScanBtn: "开始后台扫描",
+    submittingBtn: "提交中...",
+    cancelScanBtn: "取消扫描",
+    cancellingBtn: "正在取消...",
+    estimatedDurationHint: (estimatedBars, setsCount) =>
+      `预计扫描约 ${estimatedBars.toLocaleString()} 根 K 线 × ${setsCount} 组参数（约需数秒至数十秒），将在后台让出事件循环运行，不阻塞实时看盘。`,
+    jobStatus: {
+      queued: "排队中",
+      running: "扫描中",
+      completed: "已完成",
+      cancelled: "已取消",
+      failed: "失败",
+    },
+    progressSummary: (completedSets, totalSets, barsProcessed, totalBars) =>
+      `参数组 ${completedSets}/${totalSets} · K 线 ${barsProcessed}/${totalBars}`,
+    recentJobsTitle: "最近扫描任务",
+    warningsHeading: "数据覆盖告警（结果可能不完整）",
+    summaryTitle: "统计总览",
+    metricTriggers: "触发次数",
+    metricEvaluated: "可评估样本",
+    metricTouchRate: "触及率",
+    metricBounceRate: "反弹率",
+    metricBreakRate: "跌破率",
+    metricMeanMfe: "MFE 均值",
+    metricMedianMfe: "MFE 中位数",
+    metricMeanMae: "MAE 均值",
+    metricMedianMae: "MAE 中位数",
+    distributionTitle: "MFE / MAE 偏移分布图 (%)",
+    mfeLegend: "MFE 有利偏移",
+    maeLegend: "MAE 不利偏移",
+    comparisonTitle: "多组参数并排对比",
+    colSet: "参数组",
+    colTriggers: "触发",
+    colTouchRate: "触及率",
+    colBounceRate: "反弹率",
+    colBreakRate: "跌破率",
+    colMeanMfe: "MFE均值",
+    colMeanMae: "MAE均值",
+    hitsTitle: (count) => `命中明细 (${count})`,
+    emptyHitsTitle: "当前区间未命中结构或信号",
+    emptyHitsBody: "请尝试扩大历史时间范围、切换周期或调整插件参数后重新扫描。",
+    selectPluginError: "请至少选择一个扫描插件。",
+    invalidRangeError: "结束日期不能早于开始日期。",
+    apiUnavailableError: "研究后台扫描接口未配置。",
+    hitOutcomeTouched: "已触及",
+    hitOutcomeBounced: "反弹",
+    hitOutcomeBroken: "跌破",
+    hitOutcomeUntouched: "未触及",
+    jumpToChartHint: "点击定位图表至该触发时间",
+    directions: {
+      bullish: "看多",
+      bearish: "看空",
+      neutral: "中性",
+    },
+    hitKinds: {
+      structure: "结构",
+      signal: "信号",
+    },
+  },
   closeInspectorAria: "收起右侧面板",
   pluginConfigBtnAria: (pluginId) => `展开参数配置 ${pluginId}`,
 
@@ -1425,6 +1573,84 @@ const EN_MESSAGES: WorkbenchMessages = {
   inspectorOverlaysTab: "Overlays",
   inspectorDraftsTab: "Drafts",
   inspectorOrderBookTab: "Depth",
+  inspectorResearchTab: "Research",
+  researchTitle: "Historical Research Scanner",
+  researchPanel: {
+    instrumentLabel: "Instrument",
+    timeframeLabel: "Timeframe",
+    rangeLabel: "Date Range",
+    preset7d: "7d",
+    preset30d: "30d",
+    preset90d: "90d",
+    startDateLabel: "Start Date",
+    endDateLabel: "End Date",
+    horizonBarsLabel: "Horizon Bars",
+    pluginsLabel: "Plugins",
+    parameterSetsTitle: "Parameter Comparison Sets (1–5)",
+    addSetBtn: "+ Add Set",
+    removeSetAria: "Remove parameter set",
+    setLabelPlaceholder: "Set label",
+    defaultSetLabel: (index) => `Set ${index + 1}`,
+    noParamsLabel: "Selected plugins expose no configurable parameters",
+    runScanBtn: "Run Scan",
+    submittingBtn: "Submitting...",
+    cancelScanBtn: "Cancel Scan",
+    cancellingBtn: "Cancelling...",
+    estimatedDurationHint: (estimatedBars, setsCount) =>
+      `Estimated ~${estimatedBars.toLocaleString()} bars × ${setsCount} set(s). Runs asynchronously in the background without blocking live streams.`,
+    jobStatus: {
+      queued: "Queued",
+      running: "Running",
+      completed: "Completed",
+      cancelled: "Cancelled",
+      failed: "Failed",
+    },
+    progressSummary: (completedSets, totalSets, barsProcessed, totalBars) =>
+      `Set ${completedSets}/${totalSets} · Bars ${barsProcessed}/${totalBars}`,
+    recentJobsTitle: "Recent Jobs",
+    warningsHeading: "Data Coverage Warnings (Results May Be Partial)",
+    summaryTitle: "Reaction Summary",
+    metricTriggers: "Triggers",
+    metricEvaluated: "Evaluated",
+    metricTouchRate: "Touch Rate",
+    metricBounceRate: "Bounce Rate",
+    metricBreakRate: "Break Rate",
+    metricMeanMfe: "Mean MFE",
+    metricMedianMfe: "Median MFE",
+    metricMeanMae: "Mean MAE",
+    metricMedianMae: "Median MAE",
+    distributionTitle: "MFE / MAE Excursion Distribution (%)",
+    mfeLegend: "MFE (Favorable)",
+    maeLegend: "MAE (Adverse)",
+    comparisonTitle: "Parameter Sets Comparison",
+    colSet: "Set",
+    colTriggers: "Hits",
+    colTouchRate: "Touch",
+    colBounceRate: "Bounce",
+    colBreakRate: "Break",
+    colMeanMfe: "Mean MFE",
+    colMeanMae: "Mean MAE",
+    hitsTitle: (count) => `Hit Details (${count})`,
+    emptyHitsTitle: "No structure or signal triggers matched",
+    emptyHitsBody: "Try widening the historical date range, changing the timeframe, or adjusting plugin parameters.",
+    selectPluginError: "Select at least one plugin to scan.",
+    invalidRangeError: "End date must be on or after start date.",
+    apiUnavailableError: "Background research job API is not configured.",
+    hitOutcomeTouched: "Touched",
+    hitOutcomeBounced: "Bounced",
+    hitOutcomeBroken: "Broken",
+    hitOutcomeUntouched: "Untouched",
+    jumpToChartHint: "Click to jump focused chart to activation time",
+    directions: {
+      bullish: "Bullish",
+      bearish: "Bearish",
+      neutral: "Neutral",
+    },
+    hitKinds: {
+      structure: "Structure",
+      signal: "Signal",
+    },
+  },
   closeInspectorAria: "Close right inspector",
   pluginConfigBtnAria: (pluginId) => `Configure ${pluginId}`,
 

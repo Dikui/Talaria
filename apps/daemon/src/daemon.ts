@@ -10,7 +10,7 @@ import {
   type MarketFeed,
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
-import { createResearchScanner } from "@talaria/research";
+import { ResearchJobManager, createResearchScanner } from "@talaria/research";
 import {
   GatewayServer,
   PermissionGateway,
@@ -241,6 +241,13 @@ export async function startTalariaDaemon(
         now,
       });
 
+  const researchJobManager = defaultResearchScanner
+    ? new ResearchJobManager({
+        scanner: defaultResearchScanner,
+        now,
+      })
+    : undefined;
+
   const gateway = new PermissionGateway({
     dataFoundation,
     core,
@@ -248,6 +255,7 @@ export async function startTalariaDaemon(
     researchScanner:
       options.researchScanner ??
       ((request) => defaultResearchScanner!.scan(request)),
+    ...(researchJobManager ? { researchJobManager } : {}),
     maxPendingDraftsPerInstrument: options.maxPendingDraftsPerInstrument,
     now,
   });
@@ -277,6 +285,7 @@ export async function startTalariaDaemon(
     }
     streamStops.length = 0;
     fixtureFeed?.complete();
+    await researchJobManager?.dispose();
     await server.stop();
     gateway.close();
     core.close();

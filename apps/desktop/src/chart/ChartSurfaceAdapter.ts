@@ -613,6 +613,8 @@ export class ChartSurfaceAdapter {
   private isMarketLoading = false;
   private lastRequestedOldestTs: number | null = null;
   private lastRequestedMarketIdentity = "";
+  private lastVisibleRange: VisibleRange | null = null;
+  private pendingVisibleRange: VisibleRange | null = null;
   private destroyed = false;
   private readonly drawingBridge: DrawingBridge;
 
@@ -941,6 +943,11 @@ export class ChartSurfaceAdapter {
         });
         this.loadEndUnsub = chart.on("load:end", () => {
           this.isMarketLoading = false;
+          if (this.pendingVisibleRange !== null) {
+            const pendingRange = this.pendingVisibleRange;
+            this.pendingVisibleRange = null;
+            this.setVisibleRange(pendingRange);
+          }
           for (const listener of this.marketLoadedListeners) {
             listener();
           }
@@ -1142,11 +1149,14 @@ export class ChartSurfaceAdapter {
             this.flushPendingTailBars();
           }
         } else if (diff.kind === "prepend") {
+          this.isMarketLoading = true;
           void this.velaChart
             .setMarket({
               bars: this.syncedVelaBars.length + diff.prependedCount,
             })
-            .catch(() => {});
+            .catch(() => {
+              this.isMarketLoading = false;
+            });
         } else {
           const prevLastTime = this.syncedVelaBars[this.syncedVelaBars.length - 1]?.time;
           const currentRange = this.velaChart.getVisibleRange();
@@ -1156,6 +1166,7 @@ export class ChartSurfaceAdapter {
               : undefined;
           this.liveBarListener = null;
           this.syncedVelaBars = [];
+          this.isMarketLoading = true;
           void this.velaChart
             .setMarket({
               symbol: nextData.instrumentId,
@@ -1164,7 +1175,9 @@ export class ChartSurfaceAdapter {
               force: true,
               ...(preservedVisibleRange ? { visibleRange: preservedVisibleRange } : {}),
             })
-            .catch(() => {});
+            .catch(() => {
+              this.isMarketLoading = false;
+            });
         }
       }
       this.drawingBridge.syncOverlays(nextData.overlays, this.getDrawingBridgeContext(nextData));
@@ -1248,21 +1261,33 @@ export class ChartSurfaceAdapter {
   }
 
   getVisibleRange(): VisibleRange | null {
-    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+    if (this.destroyed) {
       return null;
     }
-    return this.velaChart.getVisibleRange();
+    if (this.mode === "vela" && this.velaChart) {
+      return this.velaChart.getVisibleRange();
+    }
+    return this.lastVisibleRange;
   }
 
   setVisibleRange(range: VisibleRange): void {
-    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+    if (this.destroyed) {
       return;
     }
-    this.applyingExternalViewport = true;
-    try {
-      this.velaChart.setVisibleRange(range);
-    } finally {
-      this.applyingExternalViewport = false;
+    this.lastVisibleRange = { ...range };
+    this.hostEl.dataset.visibleFrom = String(range.from);
+    this.hostEl.dataset.visibleTo = String(range.to);
+    if (this.mode === "vela" && this.velaChart) {
+      if (this.isMarketLoading) {
+        this.pendingVisibleRange = { ...range };
+        return;
+      }
+      this.applyingExternalViewport = true;
+      try {
+        this.velaChart.setVisibleRange(range);
+      } finally {
+        this.applyingExternalViewport = false;
+      }
     }
     // Ensure older history loading triggers when synced past loaded bars even if clamped
     this.handleViewportChanged(range);

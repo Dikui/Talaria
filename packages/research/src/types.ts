@@ -18,6 +18,16 @@ export interface ResearchScannerOptions {
   readonly maxDiscoveryBars?: number;
 }
 
+export interface ResearchScanProgress {
+  readonly barsProcessed: number;
+  readonly totalBars: number;
+}
+
+export interface ResearchScanExecutionOptions {
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (progress: ResearchScanProgress) => void;
+}
+
 export interface HistoricalScanRequest {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;

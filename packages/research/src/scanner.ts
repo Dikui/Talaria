@@ -48,6 +48,7 @@ import type {
   LookAheadAuditReport,
   LookAheadAuditRequest,
   PluginScanBreakdown,
+  ResearchScanExecutionOptions,
   ResearchScannerOptions,
   ScanHitRecord,
 } from "./types.js";
@@ -58,6 +59,19 @@ const DEFAULT_TOUCH_TOLERANCE_PCT = assertDecimalStr("0.001");
 const DEFAULT_DISCOVERY_PAGE_SIZE = 10_000;
 const DEFAULT_MAX_DISCOVERY_BARS = 2_000_000;
 const SCAN_YIELD_INTERVAL_BARS = 32;
+
+export class ResearchScanCancelledError extends Error {
+  constructor(message = "Historical scan cancelled") {
+    super(message);
+    this.name = "ResearchScanCancelledError";
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new ResearchScanCancelledError("Historical scan cancelled");
+  }
+}
 
 async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => {
@@ -268,6 +282,7 @@ export class ResearchScanner {
     readonly includeDerivatives: boolean;
     readonly includeLiquidations: boolean;
     readonly includeOrderBookSummaries: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<{
     readonly instrument: Instrument;
     readonly bars: readonly BarRecord[];
@@ -304,6 +319,7 @@ export class ResearchScanner {
     let pageIdx = 0;
 
     while (true) {
+      throwIfAborted(params.signal);
       const remainingBudget = this.maxDiscoveryBars - barsByTs.size;
       if (remainingBudget <= 0) {
         truncated = true;
@@ -313,6 +329,7 @@ export class ResearchScanner {
 
       if (pageIdx > 0) {
         await yieldToEventLoop();
+        throwIfAborted(params.signal);
       }
       pageIdx += 1;
 
@@ -420,8 +437,15 @@ export class ResearchScanner {
     };
   }
 
-  async scan(request: HistoricalScanRequest): Promise<HistoricalScanReport> {
+  async scan(
+    request: HistoricalScanRequest,
+    executionOptions?: ResearchScanExecutionOptions,
+  ): Promise<HistoricalScanReport> {
+    const signal = executionOptions?.signal;
+    const onProgress = executionOptions?.onProgress;
+    throwIfAborted(signal);
     await this.initialize();
+    throwIfAborted(signal);
 
     const horizonBars = request.horizonBars ?? DEFAULT_HORIZON_BARS;
     const warmupBars = request.warmupBars ?? DEFAULT_WARMUP_BARS;
@@ -464,7 +488,9 @@ export class ResearchScanner {
       includeDerivatives: requirements.needsDerivatives,
       includeLiquidations: requirements.needsLiquidations,
       includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      signal,
     });
+    throwIfAborted(signal);
     const allBars = discovery.bars;
     const scanIndices: number[] = [];
     const scanBars: BarRecord[] = [];
@@ -476,6 +502,8 @@ export class ResearchScanner {
         scanBars.push(bar);
       }
     }
+    const totalBars = scanIndices.length;
+    onProgress?.({ barsProcessed: 0, totalBars });
 
     const venueCapability = this.dataFoundation.getVenueCapability
       ? this.dataFoundation.getVenueCapability(discovery.instrument.venue)
@@ -607,10 +635,16 @@ export class ResearchScanner {
     }
 
     const allHits: ScanHitRecord[] = [];
+    const progressStep =
+      totalBars > 0
+        ? Math.max(1, Math.min(SCAN_YIELD_INTERVAL_BARS, Math.floor(totalBars / 4) || 1))
+        : 1;
 
     for (let stepIdx = 0; stepIdx < scanIndices.length; stepIdx += 1) {
+      throwIfAborted(signal);
       if (stepIdx > 0 && stepIdx % SCAN_YIELD_INTERVAL_BARS === 0) {
         await yieldToEventLoop();
+        throwIfAborted(signal);
       }
       const pos = scanIndices[stepIdx]!;
       const bar = allBars[pos]!;
@@ -705,6 +739,16 @@ export class ResearchScanner {
           allHits.push(hit);
         }
       }
+
+      const barsProcessed = stepIdx + 1;
+      if (barsProcessed % progressStep === 0 || barsProcessed === totalBars) {
+        onProgress?.({ barsProcessed, totalBars });
+      }
+    }
+
+    throwIfAborted(signal);
+    if (totalBars === 0) {
+      onProgress?.({ barsProcessed: 0, totalBars: 0 });
     }
 
     const byPlugin: Record<string, PluginScanBreakdown> = {};

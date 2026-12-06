@@ -27,6 +27,9 @@ import type {
   PluginSeriesRenderMeta,
   PointInTimeView,
   ProposalDraft,
+  ResearchScanJobRecord,
+  ResearchScanJobRequest,
+  ResearchScanJobSummary,
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
@@ -211,6 +214,10 @@ export interface TalariaGatewayClient {
   ): Promise<MicrostructureStateResponse>;
   listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
+  submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
+  listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
+  getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -584,6 +591,29 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/streams/pinned", {
       method: "POST",
       body: JSON.stringify({ instrumentIds }),
+    });
+  }
+
+  submitResearchJob(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> {
+    return this.requestJson("/api/research/jobs", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listResearchJobs(limit?: number): Promise<readonly ResearchScanJobSummary[]> {
+    const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/research/jobs${query}`);
+  }
+
+  getResearchJob(jobId: string): Promise<ResearchScanJobRecord> {
+    return this.requestJson(`/api/research/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  cancelResearchJob(jobId: string): Promise<ResearchScanJobRecord> {
+    return this.requestJson(`/api/research/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
     });
   }
 
