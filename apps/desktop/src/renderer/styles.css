@@ -83,7 +83,7 @@ body,
   background: var(--talaria-rail);
   border-bottom: 1px solid var(--talaria-border);
   position: relative;
-  z-index: 40;
+  z-index: 200;
 }
 
 .header-brand {
