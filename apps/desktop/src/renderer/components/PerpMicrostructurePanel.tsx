@@ -27,9 +27,11 @@ export function PerpMicrostructurePanel({
 
   const contractType =
     activeInstrument?.contractType ?? (instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+  const isPerpetual = contractType === "perpetual";
+  const supportsOrderBook = isPerpetual || contractType === "spot";
   const priceScale = activeInstrument?.priceScale;
 
-  if (contractType !== "perpetual") {
+  if (!supportsOrderBook) {
     return (
       <div className="panel-body inspector-panel" data-testid="panel-orderbook-inspector">
         <div className="empty-state">{t.spotDepthEmpty}</div>
@@ -55,56 +57,63 @@ export function PerpMicrostructurePanel({
     else shortLiqTotal += notional;
   }
 
-
   return (
     <div className="panel-body inspector-panel" data-testid="panel-orderbook-inspector">
+      {isPerpetual && (
+        <section className="panel-section">
+          {!compactHeader && (
+            <div className="section-header">
+              <h3>{t.orderBookDepthTitle}</h3>
+              <span className="muted-count">{instrumentId}</span>
+            </div>
+          )}
+
+          <div className="depth-metric-grid">
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivMark}</span>
+              <span className="depth-metric-val">
+                {formatDisplayPrice(markRec?.value, priceScale)}
+              </span>
+            </div>
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivIndex}</span>
+              <span className="depth-metric-val">
+                {formatDisplayPrice(indexRec?.value, priceScale)}
+              </span>
+            </div>
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivBasis}</span>
+              <span className="depth-metric-val">{formatBasisBps(premiumRec?.value)}</span>
+            </div>
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivFunding}</span>
+              <span className="depth-metric-val">
+                {formatFundingPct(fundingRec?.value)}
+                {fundingRec?.fundingIntervalHours ? ` · ${fundingRec.fundingIntervalHours}h` : ""}
+              </span>
+            </div>
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivOi}</span>
+              <span className="depth-metric-val">
+                {formatCompactValue(oiRec?.value)}
+                {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
+              </span>
+            </div>
+            <div className="depth-metric-cell">
+              <span className="depth-metric-label">{t.derivTopLs}</span>
+              <span className="depth-metric-val">{formatRatioValue(topLsRec?.value)}</span>
+            </div>
+          </div>
+        </section>
+      )}
+
       <section className="panel-section">
-        {!compactHeader && (
+        {!compactHeader && !isPerpetual && (
           <div className="section-header">
             <h3>{t.orderBookDepthTitle}</h3>
             <span className="muted-count">{instrumentId}</span>
           </div>
         )}
-
-        <div className="depth-metric-grid">
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivMark}</span>
-            <span className="depth-metric-val">
-              {formatDisplayPrice(markRec?.value, priceScale)}
-            </span>
-          </div>
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivIndex}</span>
-            <span className="depth-metric-val">
-              {formatDisplayPrice(indexRec?.value, priceScale)}
-            </span>
-          </div>
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivBasis}</span>
-            <span className="depth-metric-val">{formatBasisBps(premiumRec?.value)}</span>
-          </div>
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivFunding}</span>
-            <span className="depth-metric-val">
-              {formatFundingPct(fundingRec?.value)}
-              {fundingRec?.fundingIntervalHours ? ` · ${fundingRec.fundingIntervalHours}h` : ""}
-            </span>
-          </div>
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivOi}</span>
-            <span className="depth-metric-val">
-              {formatCompactValue(oiRec?.value)}
-              {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
-            </span>
-          </div>
-          <div className="depth-metric-cell">
-            <span className="depth-metric-label">{t.derivTopLs}</span>
-            <span className="depth-metric-val">{formatRatioValue(topLsRec?.value)}</span>
-          </div>
-        </div>
-      </section>
-
-      <section className="panel-section">
         <div className="section-header">
           <h3>{t.microBbo} & {t.microWalls}</h3>
           <span className="muted-count">
@@ -161,41 +170,43 @@ export function PerpMicrostructurePanel({
         )}
       </section>
 
-      <section className="panel-section">
-        <div className="section-header">
-          <h3>{t.microRecentLiqs}</h3>
-          <span className="muted-count">
-            {recentLiquidations.length === 0
-              ? t.microNone
-              : t.microLiqLongShort(
-                  `$${formatCompactValue(String(longLiqTotal))}`,
-                  `$${formatCompactValue(String(shortLiqTotal))}`,
-                  recentLiquidations.length,
-                )}
-          </span>
-        </div>
-
-        {recentLiquidations.length === 0 ? (
-          <div className="empty-state">{t.microNone}</div>
-        ) : (
-          <div className="liq-list">
-            {recentLiquidations.slice(0, 8).map((liq) => (
-              <div className="liq-row" key={liq.eventId}>
-                <span className={`liq-side-badge side-${liq.side}`}>
-                  {liq.side === "long" ? "LONG" : "SHORT"}
-                </span>
-                <span className="mono-small">
-                  {formatDisplayPrice(liq.price, priceScale)}
-                </span>
-                <span className="mono-small">${formatCompactValue(liq.notional)}</span>
-                <span className="muted-count">
-                  {new Date(liq.tsEvent).toISOString().slice(11, 19)}Z
-                </span>
-              </div>
-            ))}
+      {isPerpetual && (
+        <section className="panel-section">
+          <div className="section-header">
+            <h3>{t.microRecentLiqs}</h3>
+            <span className="muted-count">
+              {recentLiquidations.length === 0
+                ? t.microNone
+                : t.microLiqLongShort(
+                    `$${formatCompactValue(String(longLiqTotal))}`,
+                    `$${formatCompactValue(String(shortLiqTotal))}`,
+                    recentLiquidations.length,
+                  )}
+            </span>
           </div>
-        )}
-      </section>
+
+          {recentLiquidations.length === 0 ? (
+            <div className="empty-state">{t.microNone}</div>
+          ) : (
+            <div className="liq-list">
+              {recentLiquidations.slice(0, 8).map((liq) => (
+                <div className="liq-row" key={liq.eventId}>
+                  <span className={`liq-side-badge side-${liq.side}`}>
+                    {liq.side === "long" ? "LONG" : "SHORT"}
+                  </span>
+                  <span className="mono-small">
+                    {formatDisplayPrice(liq.price, priceScale)}
+                  </span>
+                  <span className="mono-small">${formatCompactValue(liq.notional)}</span>
+                  <span className="muted-count">
+                    {new Date(liq.tsEvent).toISOString().slice(11, 19)}Z
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="panel-section depth-footer-section">
         <div className="item-row">
@@ -203,7 +214,7 @@ export function PerpMicrostructurePanel({
         </div>
         {microstructureCoverage && (
           <div className="coverage-notes mono-small">
-            <div>{microstructureCoverage.liquidationNote}</div>
+            {isPerpetual && <div>{microstructureCoverage.liquidationNote}</div>}
             <div>{microstructureCoverage.orderBookNote}</div>
           </div>
         )}

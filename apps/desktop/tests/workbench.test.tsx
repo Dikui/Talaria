@@ -3418,4 +3418,155 @@ describe("Workbench UI", () => {
       expect(svg.querySelector('[data-overlay-id="det-stale-ov"]')).toBeNull();
     });
   });
+
+  it("renders Spot live orderbook depth in strip, coverage popover, and depth inspector, and displays live taker B/S flow on market.tick", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, emitEvent } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("derivatives-strip")).toBeTruthy();
+    });
+
+    // Live market.tick with takerBuyVolume updates live-taker-flow readout
+    const tickTs = 1_700_000_000_000 + 5 * 3_600_000;
+    act(() => {
+      emitEvent({
+        type: "market.tick",
+        tsUtc: tickTs + 1_000,
+        tick: {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          tsEvent: tickTs,
+          tsAvailable: tickTs + 1_000,
+          isBarClosed: false,
+          bar: {
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1h",
+            tsEvent: tickTs,
+            tsAvailable: tickTs + 1_000,
+            open: assertDecimalStr("50000.0"),
+            high: assertDecimalStr("50080.0"),
+            low: assertDecimalStr("49980.0"),
+            close: assertDecimalStr("50050.0"),
+            volume: assertDecimalStr("1000"),
+            takerBuyVolume: assertDecimalStr("620"),
+            isClosed: false,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const takerFlow = screen.getByTestId("live-taker-flow");
+      expect(takerFlow.textContent).toContain("Taker B/S");
+      expect(takerFlow.textContent).toContain("620.00 / 380.00");
+    });
+
+    act(() => {
+      emitEvent({
+        type: "market.tick",
+        tsUtc: tickTs + 2_000,
+        tick: {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          tsEvent: tickTs,
+          tsAvailable: tickTs + 2_000,
+          isBarClosed: false,
+          bar: {
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1h",
+            tsEvent: tickTs,
+            tsAvailable: tickTs + 2_000,
+            open: assertDecimalStr("50000.0"),
+            high: assertDecimalStr("50080.0"),
+            low: assertDecimalStr("49980.0"),
+            close: assertDecimalStr("50010.0"),
+            volume: assertDecimalStr("1200"),
+            takerBuyVolume: assertDecimalStr("450"),
+            isClosed: false,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("live-taker-flow").textContent).toContain("450.00 / 750.00");
+    });
+
+    // Switch to OKX:SOL-USDT-SPOT -> spot-orderbook-strip replaces derivatives-strip
+    fireEvent.click(screen.getByTestId("instrument-picker-trigger"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("derivatives-strip")).toBeNull();
+      expect(screen.getByTestId("spot-orderbook-strip")).toBeTruthy();
+      expect(screen.getByTestId("spot-coverage-badge")).toBeTruthy();
+    });
+
+    // Emit live Spot market.orderbook_summary
+    act(() => {
+      emitEvent({
+        type: "market.orderbook_summary",
+        tsUtc: tickTs + 3_000,
+        record: {
+          instrumentId: "OKX:SOL-USDT-SPOT",
+          tsEvent: tickTs + 3_000,
+          tsAvailable: tickTs + 3_050,
+          bestBid: assertDecimalStr("142.35"),
+          bestAsk: assertDecimalStr("142.37"),
+          spreadBps: assertDecimalStr("1.40"),
+          bidDepth05Pct: assertDecimalStr("220000"),
+          askDepth05Pct: assertDecimalStr("180000"),
+          obi05Pct: assertDecimalStr("0.1000"),
+          bidDepth20Pct: assertDecimalStr("640000"),
+          askDepth20Pct: assertDecimalStr("520000"),
+          obi20Pct: assertDecimalStr("0.1034"),
+          wallBandPct: assertDecimalStr("0.05"),
+          bidWallPrice: assertDecimalStr("141.50"),
+          bidWallNotional: assertDecimalStr("120000"),
+          askWallPrice: assertDecimalStr("143.80"),
+          askWallNotional: assertDecimalStr("95000"),
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const spotStrip = screen.getByTestId("spot-orderbook-strip");
+      expect(spotStrip.textContent).toContain("142.35 / 142.37");
+      expect(spotStrip.textContent).toContain("1.40 bps");
+      expect(spotStrip.textContent).toContain("141.50");
+      expect(spotStrip.textContent).toContain("143.80");
+    });
+
+    // Coverage popover on Spot shows orderbook microstructure note without derivatives range
+    fireEvent.click(screen.getByTestId("spot-coverage-badge"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("coverage-derivatives-range")).toBeNull();
+      const spotMicroSection = screen.getByTestId("coverage-spot-micro-section");
+      expect(spotMicroSection.textContent).toContain("OKX L2 books depth summary");
+      expect(spotMicroSection.textContent).not.toContain("liquidation-orders");
+    });
+
+    // Right-rail Depth inspector renders Spot orderbook without perp-only Funding/OI or Liquidations
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      const panel = screen.getByTestId("panel-orderbook-inspector");
+      expect(panel.textContent).toContain("142.35 / 142.37");
+      expect(panel.textContent).toContain("141.50");
+      expect(panel.textContent).toContain("143.80");
+      expect(panel.textContent).toContain("OKX L2 books depth summary");
+      expect(panel.textContent).not.toContain("Funding");
+      expect(panel.textContent).not.toContain("Recent Liq");
+      expect(panel.textContent).not.toContain("liquidation-orders");
+    });
+  });
 });

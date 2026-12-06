@@ -529,13 +529,13 @@ export class DeterministicCore implements DeterministicCorePort {
     return saved;
   }
 
-  private reconcilePerpSubscriptionMap<T>(
+  private reconcileInstrumentSubscriptionMap<T>(
     streamMap: Map<string, AbortController>,
-    desiredPerpInstruments: ReadonlySet<string>,
+    desiredInstruments: ReadonlySet<string>,
     subscribeFn?: (instrumentId: string, signal: AbortSignal) => AsyncIterable<T>,
   ): void {
     for (const [instId, ac] of streamMap.entries()) {
-      if (!desiredPerpInstruments.has(instId)) {
+      if (!desiredInstruments.has(instId)) {
         ac.abort();
         streamMap.delete(instId);
       }
@@ -545,7 +545,7 @@ export class DeterministicCore implements DeterministicCorePort {
       return;
     }
 
-    for (const instId of desiredPerpInstruments) {
+    for (const instId of desiredInstruments) {
       if (!streamMap.has(instId)) {
         const ac = new AbortController();
         streamMap.set(instId, ac);
@@ -615,30 +615,35 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const desiredPerpInstruments = new Set<string>();
+    const desiredOrderBookInstruments = new Set<string>();
     for (const target of desiredBars.values()) {
       const inst = this.dataFoundation.instruments.get(target.instrumentId);
-      if (inst && inst.contractType === "perpetual") {
+      if (!inst) continue;
+      if (inst.contractType === "perpetual") {
         desiredPerpInstruments.add(inst.instrumentId);
+      }
+      if (inst.contractType === "perpetual" || inst.contractType === "spot") {
+        desiredOrderBookInstruments.add(inst.instrumentId);
       }
     }
 
-    this.reconcilePerpSubscriptionMap(
+    this.reconcileInstrumentSubscriptionMap(
       this.managedDerivStreams,
       desiredPerpInstruments,
       this.dataFoundation.subscribeDerivatives
         ? (instId, signal) => this.dataFoundation.subscribeDerivatives!(instId, undefined, signal)
         : undefined,
     );
-    this.reconcilePerpSubscriptionMap(
+    this.reconcileInstrumentSubscriptionMap(
       this.managedLiqStreams,
       desiredPerpInstruments,
       this.dataFoundation.subscribeLiquidations
         ? (instId, signal) => this.dataFoundation.subscribeLiquidations!(instId, signal)
         : undefined,
     );
-    this.reconcilePerpSubscriptionMap(
+    this.reconcileInstrumentSubscriptionMap(
       this.managedOrderBookStreams,
-      desiredPerpInstruments,
+      desiredOrderBookInstruments,
       this.dataFoundation.subscribeOrderBookSummaries
         ? (instId, signal) => this.dataFoundation.subscribeOrderBookSummaries!(instId, signal)
         : undefined,

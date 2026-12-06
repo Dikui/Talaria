@@ -159,6 +159,7 @@ export interface WorkbenchMessages {
   readonly microWalls: string;
   readonly microBidWallShort: string;
   readonly microAskWallShort: string;
+  readonly microTakerFlow: string;
   readonly microRecentLiqs: string;
   readonly microLiqLongShort: (longLabel: string, shortLabel: string, count: number) => string;
   readonly microNone: string;
@@ -562,6 +563,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   microWalls: "挂单墙",
   microBidWallShort: "买",
   microAskWallShort: "卖",
+  microTakerFlow: "主动买/卖",
   microRecentLiqs: "近期强平",
   microLiqLongShort: (longLabel, shortLabel, count) => `${count}笔 · 多${longLabel} / 空${shortLabel}`,
   microNone: "暂无",
@@ -800,7 +802,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
   daemonStatusLabel: (on) => (on ? "后台常驻: 开" : "后台常驻: 关"),
-  spotDepthEmpty: "当前为现货标的，永续衍生品与盘口微结构仅在永续合约下采集。",
+  spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
   orderBookDepthTitle: "盘口深度与微结构",
   obi20Label: "OBI (±2.0%)",
 };
@@ -1013,6 +1015,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   microWalls: "Walls",
   microBidWallShort: "B",
   microAskWallShort: "A",
+  microTakerFlow: "Taker B/S",
   microRecentLiqs: "Recent Liq",
   microLiqLongShort: (longLabel, shortLabel, count) => `${count} · L ${longLabel} / S ${shortLabel}`,
   microNone: "None",
@@ -1240,7 +1243,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   settingsBtnAria: "Workbench settings",
   daemonStatusLabel: (on) => (on ? "Daemon: Keep" : "Daemon: Auto-exit"),
   spotDepthEmpty:
-    "Perpetual derivatives and order book microstructure are only collected on perpetual contracts.",
+    "Order book microstructure is not supported for this contract type.",
   orderBookDepthTitle: "Order Book & Microstructure",
   obi20Label: "OBI (±2.0%)",
 };

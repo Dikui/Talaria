@@ -334,6 +334,54 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
   const isBarUp =
     latestBar !== undefined && Number(latestBar.close) >= Number(latestBar.open);
 
+  const takerFlowMetric = (() => {
+    if (!latestBar || latestBar.takerBuyVolume === undefined) {
+      return null;
+    }
+    const buyVol = Number(latestBar.takerBuyVolume);
+    const totalVol = Number(latestBar.volume);
+    if (!Number.isFinite(buyVol) || !Number.isFinite(totalVol)) {
+      return null;
+    }
+    const sellVol = Math.max(0, totalVol - buyVol);
+    return {
+      buyText: formatCompactValue(String(buyVol)),
+      sellText: formatCompactValue(String(sellVol)),
+      isBuyDominant: buyVol >= sellVol,
+    };
+  })();
+
+  const orderBookMetrics = (
+    <>
+      <span className="deriv-metric">
+        <span className="deriv-label">{t.microBbo}</span>
+        <span className="deriv-value">
+          {latestOrderBook
+            ? `${formatDisplayPrice(latestOrderBook.bestBid, priceScale)} / ${formatDisplayPrice(latestOrderBook.bestAsk, priceScale)}`
+            : "—"}
+        </span>
+      </span>
+      <span className="deriv-metric">
+        <span className="deriv-label">{t.microSpread}</span>
+        <span className="deriv-value">
+          {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
+        </span>
+      </span>
+      <span className="deriv-metric">
+        <span className="deriv-label">{t.microObi05}</span>
+        <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
+      </span>
+      <span className="deriv-metric">
+        <span className="deriv-label">{t.microWalls}</span>
+        <span className="deriv-value">
+          {latestOrderBook
+            ? `${t.microBidWallShort} ${formatDisplayPrice(latestOrderBook.bidWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${formatDisplayPrice(latestOrderBook.askWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
+            : "—"}
+        </span>
+      </span>
+    </>
+  );
+
   return (
     <div
       className={`panel-body chart-panel${isMultiPane ? " is-multi-pane" : ""}${isMultiPane && isFocused ? " is-focused" : ""}`}
@@ -587,6 +635,18 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
           </span>
         )}
 
+        {takerFlowMetric && (
+          <span
+            className={`deriv-metric ${takerFlowMetric.isBuyDominant ? "is-up" : "is-down"}`}
+            data-testid="live-taker-flow"
+          >
+            <span className="deriv-label">{t.microTakerFlow}</span>
+            <span className="deriv-value">
+              {takerFlowMetric.buyText} / {takerFlowMetric.sellText}
+            </span>
+          </span>
+        )}
+
         {contractType === "perpetual" && (
           <div className="derivatives-strip" data-testid="derivatives-strip">
             <span className="deriv-metric">
@@ -623,36 +683,17 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
               <span className="deriv-label">{t.derivTopLs}</span>
               <span className="deriv-value">{formatRatioValue(topLsRec?.value)}</span>
             </span>
-            <span className="deriv-metric">
-              <span className="deriv-label">{t.microBbo}</span>
-              <span className="deriv-value">
-                {latestOrderBook
-                  ? `${formatDisplayPrice(latestOrderBook.bestBid, priceScale)} / ${formatDisplayPrice(latestOrderBook.bestAsk, priceScale)}`
-                  : "—"}
-              </span>
-            </span>
-            <span className="deriv-metric">
-              <span className="deriv-label">{t.microSpread}</span>
-              <span className="deriv-value">
-                {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
-              </span>
-            </span>
-            <span className="deriv-metric">
-              <span className="deriv-label">{t.microObi05}</span>
-              <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
-            </span>
-            <span className="deriv-metric">
-              <span className="deriv-label">{t.microWalls}</span>
-              <span className="deriv-value">
-                {latestOrderBook
-                  ? `${t.microBidWallShort} ${formatDisplayPrice(latestOrderBook.bidWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${formatDisplayPrice(latestOrderBook.askWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
-                  : "—"}
-              </span>
-            </span>
+            {orderBookMetrics}
             <span className="deriv-metric">
               <span className="deriv-label">{t.microRecentLiqs}</span>
               <span className="deriv-value">{recentLiqText}</span>
             </span>
+          </div>
+        )}
+
+        {contractType === "spot" && (
+          <div className="derivatives-strip" data-testid="spot-orderbook-strip">
+            {orderBookMetrics}
           </div>
         )}
       </div>
@@ -707,6 +748,15 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
                 </div>
               </div>
             </>
+          )}
+          {contractType === "spot" && (
+            <div className="coverage-row coverage-micro-section" data-testid="coverage-spot-micro-section">
+              <span className="coverage-row-label">{t.coverageMicroTitle}:</span>
+              <div className="coverage-notes">
+                <div>{t.coverageMicroLiveOnlyNote}</div>
+                {microstructureCoverage && <div>{microstructureCoverage.orderBookNote}</div>}
+              </div>
+            </div>
           )}
           <div className="coverage-actions">
             <button

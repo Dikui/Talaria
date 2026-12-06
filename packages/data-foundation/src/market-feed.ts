@@ -212,6 +212,7 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly spotWsClient?: CcxtWsLike;
   readonly fetchFn?: BinanceFetchLike;
   readonly forceOrderWsFactory?: (url: string) => WebSocketLike;
+  readonly klineWsFactory?: (url: string) => WebSocketLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
@@ -221,6 +222,7 @@ const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
 const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
 const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/ws";
+const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const DAY_MS = 86_400_000;
@@ -348,7 +350,10 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
     a.high === b.high &&
     a.low === b.low &&
     a.close === b.close &&
-    a.volume === b.volume
+    a.volume === b.volume &&
+    a.quoteVolume === b.quoteVolume &&
+    a.takerBuyVolume === b.takerBuyVolume &&
+    a.takerBuyQuoteVolume === b.takerBuyQuoteVolume
   );
 }
 
@@ -393,12 +398,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private spotWsClient: CcxtWsLike | null;
   private readonly injectedRestOnly: boolean;
   private readonly injectedWsClient: boolean;
+  private readonly injectedSpotWsClient: boolean;
   private readonly injectedWsOnly: boolean;
   private readonly hasInjectedClients: boolean;
   private readonly hasCustomFetchFn: boolean;
   private readonly fetchFn: BinanceFetchLike;
   private readonly forceOrderWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly klineWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly activeForceOrderSockets = new Set<WebSocketLike>();
+  private readonly activeKlineSockets = new Set<WebSocketLike>();
   private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
@@ -413,6 +421,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.spotWsClient = options.spotWsClient ?? null;
     this.injectedRestOnly = Boolean(options.restClient && !options.spotRestClient);
     this.injectedWsClient = Boolean(options.wsClient);
+    this.injectedSpotWsClient = Boolean(options.spotWsClient);
     this.injectedWsOnly = Boolean(options.wsClient && !options.spotWsClient);
     this.hasInjectedClients = Boolean(
       options.restClient || options.wsClient || options.spotRestClient || options.spotWsClient,
@@ -423,6 +432,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       ((input, init) =>
         fetch(input, init) as unknown as ReturnType<BinanceFetchLike>);
     this.forceOrderWsFactory = options.forceOrderWsFactory;
+    this.klineWsFactory = options.klineWsFactory;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.orderBookSampleIntervalMs =
@@ -1735,6 +1745,29 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent> {
+    if (signal?.aborted || this.closed) {
+      return;
+    }
+
+    const useInjectedCcxtWs =
+      !this.klineWsFactory &&
+      (instrument.contractType === "spot"
+        ? this.injectedSpotWsClient || this.injectedWsOnly
+        : this.injectedWsClient);
+
+    if (useInjectedCcxtWs) {
+      yield* this.streamBarsViaCcxt(instrument, timeframe, signal);
+      return;
+    }
+
+    yield* this.streamBarsViaNativeWs(instrument, timeframe, signal);
+  }
+
+  private async *streamBarsViaCcxt(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    signal?: AbortSignal,
+  ): AsyncIterable<MarketTickEvent> {
     const ws = this.getWsFor(instrument);
     let currentOpenBar: BarRecord | null = null;
     let lastClosedTsEvent = -1;
@@ -1808,6 +1841,203 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             isBarClosed: false,
           };
         }
+      }
+    }
+  }
+
+  private async *streamBarsViaNativeWs(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    signal?: AbortSignal,
+  ): AsyncIterable<MarketTickEvent> {
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const baseWs =
+      instrument.contractType === "spot" ? BINANCE_SPOT_WS_BASE : BINANCE_FSTREAM_WS_BASE;
+    const url = `${baseWs}/${rawSymbol.toLowerCase()}@kline_${timeframe}`;
+    const factory =
+      this.klineWsFactory ??
+      ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
+    const socket = factory(url);
+    this.activeKlineSockets.add(socket);
+
+    const queue: MarketTickEvent[] = [];
+    let wake: (() => void) | null = null;
+    let closed = false;
+    let streamError: unknown = null;
+    let currentOpenBar: BarRecord | null = null;
+    let lastClosedTsEvent = -1;
+
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+
+    const onMessage = (event: unknown): void => {
+      try {
+        const msgEvent = event as { data?: unknown };
+        const parsed = parseWsMessageJson(msgEvent?.data);
+        if (!parsed || typeof parsed !== "object") return;
+        const envelope = parsed as { k?: unknown };
+        if (!envelope.k || typeof envelope.k !== "object") return;
+        const k = envelope.k as {
+          t?: unknown;
+          T?: unknown;
+          s?: unknown;
+          i?: unknown;
+          o?: unknown;
+          h?: unknown;
+          l?: unknown;
+          c?: unknown;
+          v?: unknown;
+          n?: unknown;
+          x?: unknown;
+          q?: unknown;
+          V?: unknown;
+          Q?: unknown;
+        };
+        if (typeof k.s === "string" && k.s.toUpperCase() !== rawSymbol.toUpperCase()) {
+          return;
+        }
+        if (typeof k.i === "string" && k.i !== timeframe) {
+          return;
+        }
+        const tsOpen = parseSafeInt(k.t);
+        if (tsOpen === null || tsOpen <= lastClosedTsEvent) {
+          return;
+        }
+        const tsAvailable = this.now();
+        const isClosed = k.x === true;
+        const tuple: readonly (number | string | undefined)[] = [
+          tsOpen,
+          k.o as string | number | undefined,
+          k.h as string | number | undefined,
+          k.l as string | number | undefined,
+          k.c as string | number | undefined,
+          k.v as string | number | undefined,
+          k.T as number | string | undefined,
+          k.q as string | number | undefined,
+          k.n as number | string | undefined,
+          k.V as string | number | undefined,
+          k.Q as string | number | undefined,
+        ];
+        const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, isClosed);
+
+        if (
+          currentOpenBar &&
+          tsOpen > currentOpenBar.tsEvent &&
+          currentOpenBar.tsEvent > lastClosedTsEvent
+        ) {
+          const closedPrev: BarRecord = { ...currentOpenBar, isClosed: true, tsAvailable };
+          lastClosedTsEvent = closedPrev.tsEvent;
+          currentOpenBar = null;
+          queue.push({
+            instrumentId: instrument.instrumentId,
+            timeframe,
+            tsEvent: closedPrev.tsEvent,
+            tsAvailable,
+            bar: closedPrev,
+            isBarClosed: true,
+          });
+        }
+
+        if (isClosed) {
+          lastClosedTsEvent = candidate.tsEvent;
+          currentOpenBar = null;
+          queue.push({
+            instrumentId: instrument.instrumentId,
+            timeframe,
+            tsEvent: candidate.tsEvent,
+            tsAvailable,
+            bar: candidate,
+            isBarClosed: true,
+          });
+          notifyWake();
+          return;
+        }
+
+        if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
+          currentOpenBar = candidate;
+          queue.push({
+            instrumentId: instrument.instrumentId,
+            timeframe,
+            tsEvent: candidate.tsEvent,
+            tsAvailable,
+            bar: candidate,
+            isBarClosed: false,
+          });
+          notifyWake();
+        } else if (queue.length > 0) {
+          notifyWake();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const onError = (event: unknown): void => {
+      if (signal?.aborted || this.closed) return;
+      const errObj = event as { message?: unknown; error?: unknown };
+      const detail =
+        errObj?.error instanceof Error
+          ? errObj.error.message
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : "Binance kline WebSocket error";
+      streamError = new Error(detail);
+      notifyWake();
+    };
+
+    const onClose = (event: unknown): void => {
+      closed = true;
+      if (!signal?.aborted && !this.closed && !streamError) {
+        const code =
+          event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
+        streamError = new Error(
+          typeof code === "number"
+            ? `Binance kline WebSocket closed unexpectedly (code ${code})`
+            : "Binance kline WebSocket closed unexpectedly",
+        );
+      }
+      notifyWake();
+    };
+
+    const onAbort = (): void => {
+      notifyWake();
+    };
+
+    socket.addEventListener("message", onMessage);
+    socket.addEventListener("error", onError);
+    socket.addEventListener("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (!signal?.aborted && !this.closed) {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          yield next;
+          if (signal?.aborted || this.closed) return;
+        }
+        if (streamError) {
+          throw streamError;
+        }
+        if (closed) {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    } finally {
+      this.activeKlineSockets.delete(socket);
+      signal?.removeEventListener("abort", onAbort);
+      socket.removeEventListener?.("message", onMessage);
+      socket.removeEventListener?.("error", onError);
+      socket.removeEventListener?.("close", onClose);
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
       }
     }
   }
@@ -2367,6 +2597,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
     this.activeForceOrderSockets.clear();
+    for (const socket of this.activeKlineSockets) {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.activeKlineSockets.clear();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
     await this.spotWsClient?.close?.();

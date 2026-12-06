@@ -13,6 +13,7 @@ import {
   type FeedStreamStatus,
   type Instrument,
   type LiquidationRecord,
+  type MarketTickEvent,
   type OrderBookSummaryRecord,
 } from "@talaria/types";
 import {
@@ -1055,5 +1056,283 @@ describe("TalariaDataFoundation supervised microstructure streams, backfill & co
 
     await foundation.close();
     expect(closedSockets).toBeGreaterThanOrEqual(2);
+  });
+
+  it("streams Binance perp & spot @kline_1m with takerBuyVolume, emits intra-bar taker updates, synthesizes missed closes, and persists via DataFoundation", async () => {
+    const t0 = 1_700_000_040_000;
+    const t1 = t0 + 60_000;
+    const t2 = t1 + 60_000;
+    const capturedUrls: string[] = [];
+    const sockets: Array<{
+      emitMessage: (payload: unknown) => void;
+      closedCount: number;
+    }> = [];
+
+    const makeKlineWsFactory = () => (url: string): WebSocketLike => {
+      capturedUrls.push(url);
+      const listeners = new Map<string, Set<(event: unknown) => void>>();
+      const handle = {
+        closedCount: 0,
+        emitMessage(payload: unknown) {
+          for (const fn of listeners.get("message") ?? []) {
+            fn({ data: JSON.stringify(payload) });
+          }
+        },
+      };
+      sockets.push(handle);
+      return {
+        addEventListener(type, fn) {
+          const set = listeners.get(type) ?? new Set();
+          set.add(fn);
+          listeners.set(type, set);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+        close() {
+          handle.closedCount += 1;
+        },
+      };
+    };
+
+    // 1. Perpetual @kline_1m stream behavior
+    let nowTs = t0 + 1_000;
+    const perpFeed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      klineWsFactory: makeKlineWsFactory(),
+    });
+
+    const perpAc = new AbortController();
+    const perpTicks: MarketTickEvent[] = [];
+    const perpConsumer = (async () => {
+      for await (const tick of perpFeed.streamBars(BINANCE_BTC_PERP, "1m", perpAc.signal)) {
+        perpTicks.push(tick);
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(capturedUrls[0]).toBe("wss://fstream.binance.com/ws/btcusdt@kline_1m");
+    const perpSocket = sockets[0]!;
+
+    // Open bar frame #1
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t0 + 5_000,
+      s: "BTCUSDT",
+      k: {
+        t: t0,
+        T: t0 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90000.0",
+        c: "90010.0",
+        h: "90020.0",
+        l: "89990.0",
+        v: "10.000",
+        q: "900100.0",
+        V: "4.000",
+        Q: "360040.0",
+        x: false,
+      },
+    });
+    // Intra-bar update where ONLY takerBuyVolume (V/Q) changes
+    nowTs += 1_000;
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t0 + 6_000,
+      s: "BTCUSDT",
+      k: {
+        t: t0,
+        T: t0 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90000.0",
+        c: "90010.0",
+        h: "90020.0",
+        l: "89990.0",
+        v: "10.000",
+        q: "900100.0",
+        V: "6.500",
+        Q: "585065.0",
+        x: false,
+      },
+    });
+    // Explicit close (x: true)
+    nowTs += 1_000;
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t0 + 60_000,
+      s: "BTCUSDT",
+      k: {
+        t: t0,
+        T: t0 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90000.0",
+        c: "90015.0",
+        h: "90020.0",
+        l: "89990.0",
+        v: "12.000",
+        q: "1080180.0",
+        V: "7.250",
+        Q: "652608.75",
+        x: true,
+      },
+    });
+    // Stale frame for already-closed t0 -> ignored
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t0 + 60_100,
+      s: "BTCUSDT",
+      k: {
+        t: t0,
+        T: t0 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90000.0",
+        c: "90015.0",
+        h: "90020.0",
+        l: "89990.0",
+        v: "12.000",
+        q: "1080180.0",
+        V: "7.250",
+        Q: "652608.75",
+        x: true,
+      },
+    });
+    // Open bar t1, followed by jump to t2 without explicit close -> synthesizes close for t1
+    nowTs += 1_000;
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t1 + 5_000,
+      s: "BTCUSDT",
+      k: {
+        t: t1,
+        T: t1 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90015.0",
+        c: "90025.0",
+        h: "90030.0",
+        l: "90010.0",
+        v: "5.000",
+        q: "450125.0",
+        V: "3.000",
+        Q: "270075.0",
+        x: false,
+      },
+    });
+    nowTs += 1_000;
+    perpSocket.emitMessage({
+      e: "kline",
+      E: t2 + 1_000,
+      s: "BTCUSDT",
+      k: {
+        t: t2,
+        T: t2 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90025.0",
+        c: "90030.0",
+        h: "90035.0",
+        l: "90020.0",
+        v: "2.000",
+        q: "180060.0",
+        V: "1.100",
+        Q: "99033.0",
+        x: false,
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    perpAc.abort();
+    await perpConsumer;
+    await perpFeed.close();
+
+    expect(perpSocket.closedCount).toBeGreaterThanOrEqual(1);
+    expect(perpTicks).toHaveLength(6);
+    expect(perpTicks[0]?.isBarClosed).toBe(false);
+    expect(perpTicks[0]?.bar.takerBuyVolume).toBe("4");
+    expect(perpTicks[1]?.isBarClosed).toBe(false);
+    expect(perpTicks[1]?.bar.takerBuyVolume).toBe("6.5");
+    expect(perpTicks[1]?.bar.takerBuyQuoteVolume).toBe("585065");
+    expect(perpTicks[2]?.isBarClosed).toBe(true);
+    expect(perpTicks[2]?.bar.tsEvent).toBe(t0);
+    expect(perpTicks[2]?.bar.takerBuyVolume).toBe("7.25");
+    // Synthesized close for t1 then open t2
+    expect(perpTicks[3]?.isBarClosed).toBe(false);
+    expect(perpTicks[3]?.bar.tsEvent).toBe(t1);
+    expect(perpTicks[4]?.isBarClosed).toBe(true);
+    expect(perpTicks[4]?.bar.tsEvent).toBe(t1);
+    expect(perpTicks[4]?.bar.takerBuyVolume).toBe("3");
+    expect(perpTicks[5]?.isBarClosed).toBe(false);
+    expect(perpTicks[5]?.bar.tsEvent).toBe(t2);
+    expect(perpTicks[5]?.bar.takerBuyVolume).toBe("1.1");
+
+    // 2. Spot @kline_1m persisted end-to-end via DataFoundation.subscribeRealtime -> queryPit
+    const dataDir = makeTempDir();
+    const spotFeed = new CcxtBinanceUsdmFeed({
+      now: () => t0 + 60_500,
+      klineWsFactory: makeKlineWsFactory(),
+    });
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: spotFeed,
+      feedMode: "LIVE",
+      now: () => t0 + 60_500,
+      initialInstruments: [BINANCE_BTC_SPOT],
+    });
+
+    const spotReceived: MarketTickEvent[] = [];
+    const spotConsumer = (async () => {
+      for await (const tick of foundation.subscribeRealtime(BINANCE_BTC_SPOT.instrumentId, "1m")) {
+        spotReceived.push(tick);
+        if (tick.isBarClosed) {
+          break;
+        }
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(capturedUrls[1]).toBe("wss://stream.binance.com:9443/ws/btcusdt@kline_1m");
+    const spotSocket = sockets[1]!;
+
+    spotSocket.emitMessage({
+      e: "kline",
+      E: t0 + 60_000,
+      s: "BTCUSDT",
+      k: {
+        t: t0,
+        T: t0 + 59_999,
+        s: "BTCUSDT",
+        i: "1m",
+        o: "90000.00",
+        c: "90050.00",
+        h: "90060.00",
+        l: "89980.00",
+        v: "8.50000",
+        q: "765212.5",
+        V: "5.12500",
+        Q: "461378.125",
+        x: true,
+      },
+    });
+
+    await spotConsumer;
+    expect(spotReceived).toHaveLength(1);
+    expect(spotReceived[0]?.bar.takerBuyVolume).toBe("5.125");
+
+    const pit = await foundation.queryPit({
+      instrumentId: BINANCE_BTC_SPOT.instrumentId,
+      timeframe: "1m",
+      cutoffTs: t0 + 61_000,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(pit.bars).toHaveLength(1);
+    expect(pit.bars[0]?.takerBuyVolume).toBe("5.125");
+    expect(pit.bars[0]?.takerBuyQuoteVolume).toBe("461378.125");
+
+    await foundation.close();
   });
 });

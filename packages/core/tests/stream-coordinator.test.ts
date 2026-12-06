@@ -404,6 +404,7 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       ]);
       expect(Array.from(stub.activeObStreams).sort()).toEqual([
         "OKX:BTC-USDT-PERP",
+        "OKX:BTC-USDT-SPOT",
         "OKX:ETH-USDT-PERP",
       ]);
       expect(Array.from(stub.activeDerivStreams).sort()).toEqual([
@@ -440,6 +441,25 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
         askWallPrice: assertDecimalStr("90200"),
         askWallNotional: assertDecimalStr("300000"),
       });
+      stub.emitOrderBookSummary({
+        instrumentId: "OKX:BTC-USDT-SPOT",
+        tsEvent: t0 + 10_500,
+        tsAvailable: t0 + 10_600,
+        bestBid: assertDecimalStr("89995.0"),
+        bestAsk: assertDecimalStr("89996.0"),
+        spreadBps: assertDecimalStr("0.1111"),
+        bidDepth05Pct: assertDecimalStr("300000"),
+        askDepth05Pct: assertDecimalStr("280000"),
+        obi05Pct: assertDecimalStr("0.0345"),
+        bidDepth20Pct: assertDecimalStr("900000"),
+        askDepth20Pct: assertDecimalStr("850000"),
+        obi20Pct: assertDecimalStr("0.0286"),
+        wallBandPct: assertDecimalStr("0.05"),
+        bidWallPrice: assertDecimalStr("89750"),
+        bidWallNotional: assertDecimalStr("210000"),
+        askWallPrice: assertDecimalStr("90150"),
+        askWallNotional: assertDecimalStr("190000"),
+      });
 
       expect(
         events.some(
@@ -451,6 +471,13 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
           (e) =>
             e.type === "market.orderbook_summary" &&
             e.record.instrumentId === "OKX:BTC-USDT-PERP",
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "market.orderbook_summary" &&
+            e.record.instrumentId === "OKX:BTC-USDT-SPOT",
         ),
       ).toBe(true);
 
