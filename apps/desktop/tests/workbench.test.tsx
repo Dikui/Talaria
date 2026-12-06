@@ -3569,4 +3569,132 @@ describe("Workbench UI", () => {
       expect(panel.textContent).not.toContain("liquidation-orders");
     });
   });
+
+  it("supports collapsible archived dataset cards, inner bars/deriv tabs, and compact >9 granularity summary in DataDownloadsModal", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const manyGrans = [
+      "1m",
+      "3m",
+      "5m",
+      "15m",
+      "30m",
+      "1h",
+      "2h",
+      "4h",
+      "6h",
+      "8h",
+      "12h",
+      "1d",
+      "3d",
+      "1w",
+      "1M",
+    ];
+    const datasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_086_400_000,
+            barCount: 1440,
+            gapWindows: [],
+          },
+          {
+            timeframe: "1h",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_086_400_000,
+            barCount: 24,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: true,
+        derivativeCoverages: [
+          {
+            kind: "mark_price",
+            earliestTs: 1_700_000_000_000,
+            latestTs: 1_700_086_400_000,
+            recordCount: 12000,
+            availability: "AVAILABLE",
+            venueTier: "FULL_HISTORY",
+            granularities: manyGrans,
+          },
+          {
+            kind: "funding_rate",
+            earliestTs: 1_700_000_000_000,
+            latestTs: 1_700_086_400_000,
+            recordCount: 3,
+            availability: "AVAILABLE",
+            venueTier: "FULL_HISTORY",
+            granularities: ["settlement"],
+          },
+        ],
+        bytesOnDisk: 4_194_304,
+        hasGaps: false,
+      },
+      {
+        instrumentId: "OKX:ETH-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_003_600_000,
+            barCount: 60,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 1_048_576,
+        hasGaps: false,
+      },
+    ];
+    const { client } = makeFakeGatewayClient({ localDatasets: datasets });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+
+    const btcCard = screen.getByTestId("local-dataset-BINANCE:BTC-USDT-PERP");
+    const ethCard = screen.getByTestId("local-dataset-OKX:ETH-USDT-PERP");
+
+    // First dataset is expanded by default; second dataset is collapsed by default
+    expect(within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeTruthy();
+    expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeTruthy();
+    expect(within(ethCard).queryByTestId("dataset-tf-OKX:ETH-USDT-PERP-1m")).toBeNull();
+
+    // >9 granularities collapses into a single summary pill instead of 15 separate chips
+    const markGranWrap = within(btcCard).getByTestId("dataset-deriv-gran-BINANCE:BTC-USDT-PERP-mark_price");
+    expect(markGranWrap.textContent).toBe("全周期 1m–1M (15 项)");
+    expect(markGranWrap.querySelectorAll(".dataset-deriv-gran-chip").length).toBe(1);
+
+    // Toggle second dataset open and closed
+    fireEvent.click(within(ethCard).getByTestId("toggle-dataset-OKX:ETH-USDT-PERP"));
+    expect(within(ethCard).getByTestId("dataset-tf-OKX:ETH-USDT-PERP-1m")).toBeTruthy();
+    fireEvent.click(within(ethCard).getByTestId("toggle-dataset-OKX:ETH-USDT-PERP"));
+    expect(within(ethCard).queryByTestId("dataset-tf-OKX:ETH-USDT-PERP-1m")).toBeNull();
+
+    // Inner detail tabs filter K-lines vs Derivatives
+    fireEvent.click(within(btcCard).getByTestId("dataset-tab-BINANCE:BTC-USDT-PERP-bars"));
+    expect(within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeTruthy();
+    expect(within(btcCard).queryByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeNull();
+
+    fireEvent.click(within(btcCard).getByTestId("dataset-tab-BINANCE:BTC-USDT-PERP-deriv"));
+    expect(within(btcCard).queryByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeNull();
+    expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeTruthy();
+
+    fireEvent.click(within(btcCard).getByTestId("dataset-tab-BINANCE:BTC-USDT-PERP-all"));
+    expect(within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeTruthy();
+    expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeTruthy();
+  });
 });

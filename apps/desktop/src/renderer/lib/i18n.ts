@@ -90,12 +90,23 @@ export interface WorkbenchMessages {
   readonly microstructureKindLabels: Readonly<Record<"liquidations" | "orderbook_summary", string>>;
   readonly startDownloadBtn: string;
   readonly startingDownloadBtn: string;
+  readonly newDownloadHeading: string;
+  downloadsHeaderArchiveSummary(datasetCount: number, totalSizeLabel: string): string;
   readonly localDatasetsHeading: string;
   readonly emptyLocalDatasets: string;
   readonly syncAllDatasetsBtn: string;
   readonly syncingDatasetsBtn: string;
   readonly syncDatasetBtn: string;
   readonly datasetGapBadge: string;
+  readonly datasetCompleteBadge: string;
+  readonly expandDetailsBtn: string;
+  readonly collapseDetailsBtn: string;
+  readonly datasetDetailTabAll: string;
+  datasetDetailTabBars(count: number): string;
+  datasetDetailTabDerivs(covered: number, total: number): string;
+  readonly datasetTimeframesSubheading: string;
+  readonly datasetDerivsSubheading: string;
+  datasetDerivAllGransSummary(first: string, last: string, count: number): string;
   readonly viewingCacheHeading: string;
   readonly viewingCachePolicyBadge: string;
   readonly viewingCacheEmpty: string;
@@ -131,6 +142,7 @@ export interface WorkbenchMessages {
   readonly chartViewingGapDetectedBadge: string;
   chartViewingGapTooltip(gapCount: number): string;
   readonly downloadJobsHeading: string;
+  downloadActiveJobsBadge(activeCount: number): string;
   readonly emptyDownloadJobs: string;
   readonly downloadStateLabels: Readonly<
     Record<"QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED", string>
@@ -464,12 +476,24 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
+  newDownloadHeading: "新建下载任务",
+  downloadsHeaderArchiveSummary: (datasetCount, totalSizeLabel) =>
+    `已归档 ${datasetCount} 个标的 · ${totalSizeLabel}`,
   localDatasetsHeading: "本地归档数据集",
-  emptyLocalDatasets: "本地尚无归档数据集，可在下方创建下载任务。",
+  emptyLocalDatasets: "本地尚无归档数据集，可在左侧创建下载任务。",
   syncAllDatasetsBtn: "一键全部续更",
   syncingDatasetsBtn: "续更提交中...",
   syncDatasetBtn: "增量续更",
   datasetGapBadge: "存在断层",
+  datasetCompleteBadge: "数据完整",
+  expandDetailsBtn: "展开明细",
+  collapseDetailsBtn: "收起明细",
+  datasetDetailTabAll: "全部明细",
+  datasetDetailTabBars: (count) => `K 线周期 (${count})`,
+  datasetDetailTabDerivs: (covered, total) => `衍生品覆盖 (${covered}/${total})`,
+  datasetTimeframesSubheading: "K 线周期明细",
+  datasetDerivsSubheading: "衍生品覆盖明细",
+  datasetDerivAllGransSummary: (first, last, count) => `全周期 ${first}–${last} (${count} 项)`,
   viewingCacheHeading: "临时看盘缓存 (Viewing Cache)",
   viewingCachePolicyBadge: "每标的 ≤ 7 天 · ≤ 1,000 根 K 线",
   viewingCacheEmpty: "当前临时看盘缓存为空（仅浏览未归档标的时临时写入）。",
@@ -529,6 +553,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartViewingGapDetectedBadge: "存在断层 · 点击重试",
   chartViewingGapTooltip: (gapCount) => `当前视口检测到 ${gapCount} 处 K 线断层，点击重新拉取补齐`,
   downloadJobsHeading: "下载任务队列",
+  downloadActiveJobsBadge: (activeCount) => `${activeCount} 进行中`,
   emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
   downloadStateLabels: {
     QUEUED: "排队中",
@@ -914,12 +939,24 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
+  newDownloadHeading: "New Download Job",
+  downloadsHeaderArchiveSummary: (datasetCount, totalSizeLabel) =>
+    `${datasetCount} archived · ${totalSizeLabel}`,
   localDatasetsHeading: "Archived Datasets",
-  emptyLocalDatasets: "No local archived datasets yet. Start a download below.",
+  emptyLocalDatasets: "No local archived datasets yet. Start a download on the left.",
   syncAllDatasetsBtn: "Sync All to Latest",
   syncingDatasetsBtn: "Syncing...",
   syncDatasetBtn: "Sync Latest",
   datasetGapBadge: "Gap",
+  datasetCompleteBadge: "Complete",
+  expandDetailsBtn: "Expand",
+  collapseDetailsBtn: "Collapse",
+  datasetDetailTabAll: "All",
+  datasetDetailTabBars: (count) => `Klines (${count})`,
+  datasetDetailTabDerivs: (covered, total) => `Derivatives (${covered}/${total})`,
+  datasetTimeframesSubheading: "Kline Timeframes",
+  datasetDerivsSubheading: "Derivative Coverage",
+  datasetDerivAllGransSummary: (first, last, count) => `${first}–${last} (${count} periods)`,
   viewingCacheHeading: "Viewing Cache",
   viewingCachePolicyBadge: "Max 7d · 1,000 bars / instrument",
   viewingCacheEmpty: "Viewing cache is empty (holds temporary browsing for non-archived instruments).",
@@ -981,6 +1018,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartViewingGapTooltip: (gapCount) =>
     `Detected ${gapCount} bar gap(s) in current chart. Click to retry fetch.`,
   downloadJobsHeading: "Download Queue",
+  downloadActiveJobsBadge: (activeCount) => `${activeCount} active`,
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
   downloadStateLabels: {
     QUEUED: "QUEUED",
