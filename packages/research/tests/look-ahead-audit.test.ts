@@ -153,11 +153,15 @@ describe("Look-Ahead Parity Audit", () => {
     expect(report.mismatches).toEqual([]);
     expect(report.checkedCutoffs).toEqual(cutoffs);
     expect(report.checkedPlugins).toEqual([
+      "indicator.atr",
       "indicator.ema",
       "indicator.liquidation-flow",
+      "indicator.macd",
       "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
+      "indicator.rsi",
+      "indicator.vwap",
       "signal.structure-touch",
       "structure.fvg",
       "structure.liquidation-clusters",

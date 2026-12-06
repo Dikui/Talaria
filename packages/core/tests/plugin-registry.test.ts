@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 9 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 13 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -34,18 +34,26 @@ describe("PluginRegistry", () => {
     const summary = await registry.reload();
 
     expect([...summary.loaded].sort()).toEqual([
+      "indicator.atr",
       "indicator.ema",
       "indicator.liquidation-flow",
+      "indicator.macd",
       "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
+      "indicator.rsi",
+      "indicator.vwap",
       "signal.structure-touch",
       "structure.fvg",
       "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(9);
+    expect(registry.list()).toHaveLength(13);
     expect(registry.get("indicator.ema")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.rsi")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.atr")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.macd")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.vwap")?.manifest.kind).toBe("indicator");
   });
 
   it("validates and applies defaults to plugin parameters against manifest.paramsSchema", async () => {
@@ -62,6 +70,23 @@ describe("PluginRegistry", () => {
       onlyUnfilled: true,
     });
 
+    expect(registry.validateParams("indicator.rsi", {})).toEqual({ period: 14 });
+    expect(registry.validateParams("indicator.atr", {})).toEqual({ period: 14 });
+    expect(registry.validateParams("indicator.macd", {})).toEqual({
+      fastPeriod: 12,
+      slowPeriod: 26,
+      signalPeriod: 9,
+    });
+    expect(registry.validateParams("indicator.vwap", {})).toEqual({ resetMode: "utc_day" });
+    expect(() => registry.validateParams("indicator.rsi", { period: 1 })).toThrow();
+    expect(() => registry.validateParams("indicator.atr", { period: 0 })).toThrow();
+    expect(() =>
+      registry.validateParams("indicator.macd", { fastPeriod: 26, slowPeriod: 12, signalPeriod: 9 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("indicator.macd", { fastPeriod: 12, slowPeriod: 12 }),
+    ).toThrow(RangeError);
+    expect(() => registry.validateParams("indicator.vwap", { resetMode: "weekly" })).toThrow();
     expect(() => registry.validateParams("indicator.ema", { period: 0 })).toThrow();
     expect(() => registry.validateParams("indicator.ema", { period: 14, unknown: true })).toThrow();
     expect(() =>
