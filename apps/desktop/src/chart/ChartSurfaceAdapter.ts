@@ -738,6 +738,7 @@ export class ChartSurfaceAdapter {
     this.lastRequestedOldestTs = null;
     this.lastRequestedMarketIdentity = "";
     this.isMarketLoading = false;
+    this.pendingVisibleRange = null;
     this.cleanupVelaSubscriptions();
     for (const handle of this.subpaneHandles.values()) {
       try {
@@ -943,13 +944,16 @@ export class ChartSurfaceAdapter {
         });
         this.loadEndUnsub = chart.on("load:end", () => {
           this.isMarketLoading = false;
+          const hadPendingRange = this.pendingVisibleRange !== null;
           if (this.pendingVisibleRange !== null) {
             const pendingRange = this.pendingVisibleRange;
             this.pendingVisibleRange = null;
             this.setVisibleRange(pendingRange);
           }
-          for (const listener of this.marketLoadedListeners) {
-            listener();
+          if (!hadPendingRange) {
+            for (const listener of this.marketLoadedListeners) {
+              listener();
+            }
           }
         });
         this.crosshairUnsub = chart.renderer.onCrosshairMove((event) => {
@@ -993,6 +997,7 @@ export class ChartSurfaceAdapter {
         this.lastRequestedOldestTs = null;
         this.lastRequestedMarketIdentity = "";
         this.isMarketLoading = false;
+        this.pendingVisibleRange = null;
         this.cleanupVelaSubscriptions();
         this.subpaneHandles.clear();
         this.sessionBySource.clear();
@@ -1123,6 +1128,7 @@ export class ChartSurfaceAdapter {
         this.lastRequestedMarketIdentity = nextMarketIdentity;
         this.liveBarListener = null;
         this.syncedVelaBars = [];
+        this.pendingVisibleRange = null;
         if (nextData.instrumentId !== prevInstrumentId) {
           this.velaChart.drawings.setExternalGhost(null);
           this.drawingBridge.onInstrumentChanged(nextData.instrumentId);

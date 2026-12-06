@@ -1,12 +1,20 @@
 import type {
-  ChartOverlayKind,
   DataFoundationPort,
   DecimalStr,
-  ResearchCoverageWarning,
+  HistoricalScanReport,
+  PluginScanBreakdown,
+  ReactionMetricsSummary,
+  ScanHitRecord,
   Timeframe,
 } from "@talaria/types";
 import type { PluginRegistry } from "@talaria/core";
-import type { PluginKind } from "@talaria/plugin-sdk";
+
+export type {
+  HistoricalScanReport,
+  PluginScanBreakdown,
+  ReactionMetricsSummary,
+  ScanHitRecord,
+};
 
 export interface ResearchScannerOptions {
   readonly dataDir?: string;
@@ -39,66 +47,6 @@ export interface HistoricalScanRequest {
   readonly warmupBars?: number;
   readonly touchTolerancePct?: DecimalStr;
   readonly referenceTs?: number;
-}
-
-export interface ScanHitRecord {
-  readonly hitId: string;
-  readonly pluginId: string;
-  readonly pluginKind: PluginKind;
-  readonly hitKind: "structure" | "signal";
-  readonly key: string;
-  readonly title: string;
-  readonly direction: "bullish" | "bearish" | "neutral";
-  readonly structureKind?: ChartOverlayKind;
-  readonly activationTs: number;
-  readonly activationAvailableTs: number;
-  readonly referencePrice: DecimalStr;
-  readonly touched: boolean;
-  readonly bounced: boolean;
-  readonly broken: boolean;
-  readonly touchTs?: number;
-  readonly resolutionTs?: number;
-  readonly evaluatedForwardBars: number;
-  readonly mfePct: DecimalStr;
-  readonly maePct: DecimalStr;
-}
-
-export interface ReactionMetricsSummary {
-  readonly totalEvents: number;
-  readonly evaluatedCount: number;
-  readonly touches: number;
-  readonly bounces: number;
-  readonly breaks: number;
-  readonly touchRate: DecimalStr;
-  readonly bounceRate: DecimalStr;
-  readonly breakRate: DecimalStr;
-  readonly meanMfePct: DecimalStr;
-  readonly medianMfePct: DecimalStr;
-  readonly meanMaePct: DecimalStr;
-  readonly medianMaePct: DecimalStr;
-}
-
-export interface PluginScanBreakdown {
-  readonly pluginId: string;
-  readonly pluginKind: PluginKind;
-  readonly barsEvaluated: number;
-  readonly summary: ReactionMetricsSummary;
-}
-
-export interface HistoricalScanReport {
-  readonly instrumentId: string;
-  readonly timeframe: Timeframe;
-  readonly startTs: number;
-  readonly endTs: number;
-  readonly barsScanned: number;
-  readonly horizonBars: number;
-  readonly warmupBars: number;
-  readonly touchTolerancePct: DecimalStr;
-  readonly summary: ReactionMetricsSummary;
-  readonly byPlugin: Readonly<Record<string, PluginScanBreakdown>>;
-  readonly hits: readonly ScanHitRecord[];
-  readonly warnings: readonly ResearchCoverageWarning[];
-  readonly truncated?: boolean;
 }
 
 export interface LookAheadAuditRequest {

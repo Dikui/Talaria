@@ -213,6 +213,72 @@ function isResearchJobScannerCandidate(value: unknown): value is ResearchJobScan
   );
 }
 
+function createReadOnlyResearchDataFoundation(
+  dataFoundation: DataFoundationPort,
+): DataFoundationPort {
+  const shadow = Object.create(dataFoundation) as DataFoundationPort & {
+    autoBackfillOnEmpty?: boolean;
+  };
+  Object.defineProperty(shadow, "autoBackfillOnEmpty", {
+    value: false,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  const forbidWrite = (op: string): never => {
+    throw new Error(`Read-only ResearchScanner DataFoundationPort forbids '${op}'`);
+  };
+  return {
+    instruments: {
+      get: (id) => dataFoundation.instruments.get(id),
+      list: (filter) => dataFoundation.instruments.list(filter),
+      findBySymbol: (venue, symbol) => dataFoundation.instruments.findBySymbol(venue, symbol),
+    },
+    ...(dataFoundation.listVenues ? { listVenues: () => dataFoundation.listVenues!() } : {}),
+    ...(dataFoundation.listVenueCapabilities
+      ? { listVenueCapabilities: () => dataFoundation.listVenueCapabilities!() }
+      : {}),
+    ...(dataFoundation.getVenueCapability
+      ? { getVenueCapability: (venue) => dataFoundation.getVenueCapability!(venue) }
+      : {}),
+    discoverVenueInstruments: () => forbidWrite("discoverVenueInstruments"),
+    registerInstrument: () => forbidWrite("registerInstrument"),
+    subscribeRealtime: () => forbidWrite("subscribeRealtime"),
+    subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
+    ...(dataFoundation.getLatestDerivatives
+      ? { getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives!(id) }
+      : {}),
+    ...(dataFoundation.getFeedStatuses
+      ? { getFeedStatuses: () => dataFoundation.getFeedStatuses!() }
+      : {}),
+    ...(dataFoundation.getLatestOrderBookSummary
+      ? { getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary!(id) }
+      : {}),
+    ...(dataFoundation.getRecentLiquidations
+      ? { getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations!(id, limit) }
+      : {}),
+    ...(dataFoundation.getMicrostructureCoverage
+      ? { getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage!(id) }
+      : {}),
+    enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
+    controlDownloadJob: () => forbidWrite("controlDownloadJob"),
+    ...(dataFoundation.listLocalDatasets
+      ? { listLocalDatasets: () => dataFoundation.listLocalDatasets!() }
+      : {}),
+    syncLocalDatasets: () => forbidWrite("syncLocalDatasets"),
+    ...(dataFoundation.isArchivedInstrument
+      ? { isArchivedInstrument: (id) => dataFoundation.isArchivedInstrument!(id) }
+      : {}),
+    promoteToArchivedDataset: () => forbidWrite("promoteToArchivedDataset"),
+    clearViewingCache: () => forbidWrite("clearViewingCache"),
+    deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
+    ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    queryPit: (opts) => shadow.queryPit(opts),
+    freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
+    getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
+  };
+}
+
 function buildJobScannerFromInput(
   input: HistoricalScanInput | undefined,
   dataFoundation: DataFoundationPort,
@@ -240,7 +306,7 @@ function buildJobScannerFromInput(
     };
   }
   return createResearchScanner({
-    dataFoundation,
+    dataFoundation: createReadOnlyResearchDataFoundation(dataFoundation),
     registry: core.registry,
     now,
   });
@@ -352,6 +418,13 @@ export class PermissionGateway {
     if (prev) {
       void prev.dispose();
     }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.ownsResearchJobManager) {
+      await this.researchJobManager.dispose();
+    }
+    this.store.close();
   }
 
   close(): void {

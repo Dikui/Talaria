@@ -404,6 +404,9 @@ export interface WorkbenchMessages {
     ): string;
     readonly recentJobsTitle: string;
     readonly warningsHeading: string;
+    warningsShowAllBtn(count: number): string;
+    readonly warningsCollapseBtn: string;
+    warningsMoreCount(count: number): string;
     readonly summaryTitle: string;
     readonly metricTriggers: string;
     readonly metricEvaluated: string;
@@ -959,7 +962,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     horizonBarsLabel: "观察窗口 (K线数)",
     pluginsLabel: "扫描插件",
     parameterSetsTitle: "参数对比组 (1–5 组)",
-    addSetBtn: "+ 新增对比组",
+    addSetBtn: "新增对比组",
     removeSetAria: "移除参数组",
     setLabelPlaceholder: "参数组名称",
     defaultSetLabel: (index) => `参数组 ${index + 1}`,
@@ -981,6 +984,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       `参数组 ${completedSets}/${totalSets} · K 线 ${barsProcessed}/${totalBars}`,
     recentJobsTitle: "最近扫描任务",
     warningsHeading: "数据覆盖告警（结果可能不完整）",
+    warningsShowAllBtn: (count) => `展开全部 (${count})`,
+    warningsCollapseBtn: "收起",
+    warningsMoreCount: (count) => `另有 ${count} 条覆盖告警`,
     summaryTitle: "统计总览",
     metricTriggers: "触发次数",
     metricEvaluated: "可评估样本",
@@ -1587,7 +1593,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     horizonBarsLabel: "Horizon Bars",
     pluginsLabel: "Plugins",
     parameterSetsTitle: "Parameter Comparison Sets (1–5)",
-    addSetBtn: "+ Add Set",
+    addSetBtn: "Add Set",
     removeSetAria: "Remove parameter set",
     setLabelPlaceholder: "Set label",
     defaultSetLabel: (index) => `Set ${index + 1}`,
@@ -1609,6 +1615,9 @@ const EN_MESSAGES: WorkbenchMessages = {
       `Set ${completedSets}/${totalSets} · Bars ${barsProcessed}/${totalBars}`,
     recentJobsTitle: "Recent Jobs",
     warningsHeading: "Data Coverage Warnings (Results May Be Partial)",
+    warningsShowAllBtn: (count) => `Show all (${count})`,
+    warningsCollapseBtn: "Collapse",
+    warningsMoreCount: (count) => `+${count} more coverage warning(s)`,
     summaryTitle: "Reaction Summary",
     metricTriggers: "Triggers",
     metricEvaluated: "Evaluated",

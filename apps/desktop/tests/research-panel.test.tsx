@@ -459,4 +459,20 @@ describe("ResearchPanel UI & chart navigation", () => {
       expect(within(panel).getByTestId("research-job-status").textContent).toContain("已取消");
     });
   });
+
+  it("validates invalid integer plugin parameters upfront before submitting", async () => {
+    const { client, submittedRequests } = createResearchMockClient();
+    render(<App gatewayClient={client} initialLocale="en" />);
+
+    fireEvent.click(await screen.findByTestId("right-rail-research"));
+    const panel = await screen.findByTestId("panel-research");
+    const paramInput = (await within(panel).findByTestId(
+      "research-param-input-0-structure.swing-key-level-confirmBars",
+    )) as HTMLInputElement;
+    fireEvent.change(paramInput, { target: { value: "2.5" } });
+    fireEvent.click(within(panel).getByTestId("research-submit-btn"));
+
+    expect(await within(panel).findByTestId("research-form-error")).toBeTruthy();
+    expect(submittedRequests).toHaveLength(0);
+  });
 });

@@ -3,6 +3,7 @@ import { AlertTriangle, FlaskConical, Play, Plus, Square, Trash2 } from "lucide-
 import {
   MAX_RESEARCH_PARAMETER_SETS,
   TIMEFRAMES,
+  assertDecimalStr,
   type ResearchCoverageWarning,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -11,30 +12,17 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-import { formatDisplayPrice, formatUtcMinuteLabel } from "../lib/format.js";
+import { formatDisplayPrice, formatUtcMinuteLabel, timeframeToMs } from "../lib/format.js";
 import type { PluginDescriptor, PluginParamField } from "../lib/gateway-client.js";
-import { localizePluginDisplayName, localizePluginParamLabel } from "../lib/i18n.js";
+import {
+  localizePluginDisplayName,
+  localizePluginParamLabel,
+  type WorkbenchLocale,
+  type WorkbenchMessages,
+} from "../lib/i18n.js";
 
 const DAY_MS = 86_400_000;
 const LONG_SCAN_BAR_THRESHOLD = 2_000;
-
-const TIMEFRAME_MS: Readonly<Record<Timeframe, number>> = {
-  "1m": 60_000,
-  "3m": 180_000,
-  "5m": 300_000,
-  "15m": 900_000,
-  "30m": 1_800_000,
-  "1h": 3_600_000,
-  "2h": 7_200_000,
-  "4h": 14_400_000,
-  "6h": 21_600_000,
-  "8h": 28_800_000,
-  "12h": 43_200_000,
-  "1d": 86_400_000,
-  "3d": 259_200_000,
-  "1w": 604_800_000,
-  "1M": 2_592_000_000,
-};
 
 type RangePresetDays = 7 | 30 | 90;
 
@@ -93,9 +81,21 @@ function buildDefaultParamValuesForPlugin(
   return out;
 }
 
+function buildDefaultValuesMap(
+  plugins: readonly PluginDescriptor[],
+): Record<string, Record<string, string | boolean>> {
+  const defaults: Record<string, Record<string, string | boolean>> = {};
+  for (const p of plugins) {
+    defaults[p.manifest.id] = buildDefaultParamValuesForPlugin(p);
+  }
+  return defaults;
+}
+
 function coerceParamSetForRequest(
   draft: ParamSetDraft,
   selectedPlugins: readonly PluginDescriptor[],
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
 ): Record<string, Record<string, unknown>> {
   const out: Record<string, Record<string, unknown>> = {};
   for (const plugin of selectedPlugins) {
@@ -112,8 +112,23 @@ function coerceParamSetForRequest(
         pluginParams[key] = typeof rawVal === "boolean" ? rawVal : Boolean(fallback);
       } else if (spec.type === "integer") {
         const text = typeof rawVal === "string" ? rawVal.trim() : "";
-        const num = text !== "" ? Number.parseInt(text, 10) : Number(fallback ?? 0);
-        pluginParams[key] = Number.isFinite(num) ? Math.trunc(num) : Number(fallback ?? 0);
+        if (text === "") {
+          if (fallback !== undefined) {
+            pluginParams[key] = fallback;
+          }
+          continue;
+        }
+        const parsed = Number(text);
+        if (!Number.isSafeInteger(parsed)) {
+          throw new TypeError(t.mustBeInteger(localizePluginParamLabel(locale, key, spec.label)));
+        }
+        pluginParams[key] = parsed;
+      } else if (spec.type === "decimal") {
+        const text =
+          typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
+        if (text !== "") {
+          pluginParams[key] = assertDecimalStr(text);
+        }
       } else {
         const text =
           typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
@@ -141,6 +156,7 @@ function buildExcursionBuckets(hits: readonly ScanHitRecord[]): {
   const mfeVals: number[] = [];
   const maeVals: number[] = [];
   for (const hit of hits) {
+    if (!hit.touched || hit.evaluatedForwardBars <= 0) continue;
     const mfe = Math.max(0, Number(hit.mfePct) || 0);
     const mae = Math.max(0, Number(hit.maePct) || 0);
     mfeVals.push(mfe);
@@ -293,11 +309,15 @@ function ExcursionDistributionSvg({
 function CoverageWarningsBanner({
   warnings,
   heading,
-  locale,
+  showAllBtn,
+  collapseBtn,
+  moreCountText,
 }: {
   readonly warnings: readonly ResearchCoverageWarning[];
   readonly heading: string;
-  readonly locale: string;
+  readonly showAllBtn: (count: number) => string;
+  readonly collapseBtn: string;
+  readonly moreCountText: (count: number) => string;
 }) {
   const [expanded, setExpanded] = useState(false);
   if (warnings.length === 0) return null;
@@ -323,13 +343,7 @@ function CoverageWarningsBanner({
             data-testid="research-warnings-toggle"
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded
-              ? locale === "zh-CN"
-                ? "收起"
-                : "Collapse"
-              : locale === "zh-CN"
-                ? `展开全部 (${warnings.length})`
-                : `Show all (${warnings.length})`}
+            {expanded ? collapseBtn : showAllBtn(warnings.length)}
           </button>
         )}
       </div>
@@ -343,11 +357,7 @@ function CoverageWarningsBanner({
           </li>
         ))}
         {!expanded && hiddenCount > 0 && (
-          <li className="muted-count">
-            {locale === "zh-CN"
-              ? `另有 ${hiddenCount} 条覆盖告警`
-              : `+${hiddenCount} more coverage warning(s)`}
-          </li>
+          <li className="muted-count">{moreCountText(hiddenCount)}</li>
         )}
       </ul>
     </div>
@@ -444,10 +454,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
   useEffect(() => {
     if (plugins.length === 0 || paramDefaultsSyncedRef.current) return;
     paramDefaultsSyncedRef.current = true;
-    const defaults: Record<string, Record<string, string | boolean>> = {};
-    for (const p of plugins) {
-      defaults[p.manifest.id] = buildDefaultParamValuesForPlugin(p);
-    }
+    const defaults = buildDefaultValuesMap(plugins);
     setParameterSets((prev) =>
       prev.map((s) => ({
         ...s,
@@ -548,7 +555,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     ) {
       return 0;
     }
-    const tfMs = TIMEFRAME_MS[selectedTimeframe] ?? 60_000;
+    const tfMs = timeframeToMs(selectedTimeframe);
     return Math.ceil((parsedRange.endTs - parsedRange.startTs) / tfMs);
   }, [parsedRange.endTs, parsedRange.startTs, selectedTimeframe]);
 
@@ -569,16 +576,12 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     if (parameterSets.length >= MAX_RESEARCH_PARAMETER_SETS) return;
     setCounterRef.current += 1;
     const nextIdx = parameterSets.length;
-    const defaults: Record<string, Record<string, string | boolean>> = {};
-    for (const p of plugins) {
-      defaults[p.manifest.id] = buildDefaultParamValuesForPlugin(p);
-    }
     setParameterSets((prev) => [
       ...prev,
       {
         id: `set-${setCounterRef.current}`,
         label: rp.defaultSetLabel(nextIdx),
-        values: defaults,
+        values: buildDefaultValuesMap(plugins),
       },
     ]);
   };
@@ -637,6 +640,17 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     const horizonBars =
       Number.isFinite(parsedHorizon) && parsedHorizon >= 1 ? parsedHorizon : 10;
 
+    let coercedSets: ResearchScanJobRequest["parameterSets"];
+    try {
+      coercedSets = parameterSets.map((draft, idx) => ({
+        label: draft.label.trim() || rp.defaultSetLabel(idx),
+        pluginParams: coerceParamSetForRequest(draft, selectedPlugins, locale, t),
+      }));
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+
     const request: ResearchScanJobRequest = {
       instrumentId: selectedInstrumentId,
       timeframe: selectedTimeframe,
@@ -644,10 +658,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
       endTs,
       pluginIds: [...selectedPluginIds],
       horizonBars,
-      parameterSets: parameterSets.map((draft, idx) => ({
-        label: draft.label.trim() || rp.defaultSetLabel(idx),
-        pluginParams: coerceParamSetForRequest(draft, selectedPlugins),
-      })),
+      parameterSets: coercedSets,
     };
 
     setSubmitting(true);
@@ -710,7 +721,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
         </div>
       )}
 
-      <form className="research-form" onSubmit={(e) => void handleSubmit(e)}>
+      <form className="research-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
         <div className="research-grid-2">
           <label className="research-field">
             <span className="research-field-label">{rp.instrumentLabel}</span>
@@ -853,7 +864,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
               onClick={addParameterSet}
             >
               <Plus size={11} aria-hidden="true" />
-              <span>{rp.addSetBtn.replace(/^\+\s*/, "")}</span>
+              <span>{rp.addSetBtn}</span>
             </button>
           </div>
 
@@ -1093,7 +1104,9 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
           <CoverageWarningsBanner
             warnings={selectedReport.warnings}
             heading={rp.warningsHeading}
-            locale={locale}
+            showAllBtn={rp.warningsShowAllBtn}
+            collapseBtn={rp.warningsCollapseBtn}
+            moreCountText={rp.warningsMoreCount}
           />
 
           <div className="research-section-title">{rp.summaryTitle}</div>
@@ -1113,7 +1126,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                 {formatRatioPct(selectedReport.summary.touchRate)}
               </strong>
               <span className="research-metric-sub">
-                {selectedReport.summary.touches}/{selectedReport.summary.evaluatedCount}
+                {selectedReport.summary.touches}/{selectedReport.summary.totalEvents}
               </span>
             </div>
             <div className="research-metric-card">

@@ -100,7 +100,7 @@ import {
   type WorkbenchContextValue,
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
-import { formatDisplayPrice } from "./lib/format.js";
+import { formatDisplayPrice, timeframeToMs } from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
@@ -128,24 +128,6 @@ const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
 const INITIAL_CHART_BARS = 200;
 const HISTORY_PAGE_BARS = 300;
 const MAX_COMPUTE_STATE_BARS = 2000;
-
-const RESEARCH_TIMEFRAME_MS: Readonly<Record<Timeframe, number>> = {
-  "1m": 60_000,
-  "3m": 180_000,
-  "5m": 300_000,
-  "15m": 900_000,
-  "30m": 1_800_000,
-  "1h": 3_600_000,
-  "2h": 7_200_000,
-  "4h": 14_400_000,
-  "6h": 21_600_000,
-  "8h": 28_800_000,
-  "12h": 43_200_000,
-  "1d": 86_400_000,
-  "3d": 259_200_000,
-  "1w": 604_800_000,
-  "1M": 2_592_000_000,
-};
 
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "research" | "alerts-audit";
 
@@ -471,6 +453,7 @@ export function App({
     readonly timeframe: Timeframe;
     readonly ts: number;
     pagesFetched: number;
+    windowJumpTried: boolean;
   } | null>(null);
   const [navTick, setNavTick] = useState<number>(0);
 
@@ -2175,6 +2158,7 @@ export function App({
         timeframe: targetTimeframe,
         ts: targetTs,
         pagesFetched: 0,
+        windowJumpTried: false,
       };
 
       if (
@@ -2230,19 +2214,74 @@ export function App({
       return;
     }
 
+    const tfMs = timeframeToMs(pending.timeframe);
     if (
       data.bars.length > 0 &&
       pending.ts < data.bars[0]!.tsEvent &&
       data.hasMoreHistory &&
-      pending.pagesFetched < 10
+      !pending.windowJumpTried
     ) {
-      pending.pagesFetched += 1;
-      void loadMoreHistoryForPane(pending.paneId);
+      const gapBars = (data.bars[0]!.tsEvent - pending.ts) / tfMs;
+      if (gapBars <= HISTORY_PAGE_BARS * 2 && pending.pagesFetched < 10) {
+        pending.pagesFetched += 1;
+        void loadMoreHistoryForPane(pending.paneId);
+        return;
+      }
+
+      // Target timestamp is far earlier than currently loaded bars; jump-load a window around targetTs.
+      pending.windowJumpTried = true;
+      const reqSeq = paneReqSeqRef.current[pending.paneId] ?? 0;
+      const targetBeforeTs = pending.ts + Math.round(tfMs * (HISTORY_PAGE_BARS / 2));
+      paneLoadingMoreRef.current[pending.paneId] = true;
+      updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: true }));
+      void gatewayClient
+        .queryBars(
+          pending.instrumentId,
+          pending.timeframe,
+          Date.now(),
+          HISTORY_PAGE_BARS,
+          false,
+          targetBeforeTs,
+        )
+        .then((windowView) => {
+          if (reqSeq !== (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            return;
+          }
+          const sorted = [...windowView.bars].sort((a, b) => a.tsEvent - b.tsEvent);
+          if (sorted.length > 0) {
+            paneBarsRef.current[pending.paneId] = sorted;
+            updatePaneData(pending.paneId, (cur) => ({
+              ...cur,
+              bars: sorted,
+              hasMoreHistory: sorted.length >= HISTORY_PAGE_BARS,
+              loadingMoreHistory: false,
+            }));
+            schedulePaneChartStateRefresh(
+              pending.paneId,
+              pending.instrumentId,
+              pending.timeframe,
+              sorted.length,
+              reqSeq,
+            );
+          } else {
+            updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: false }));
+          }
+        })
+        .catch(() => {
+          if (reqSeq === (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: false }));
+          }
+        })
+        .finally(() => {
+          if (reqSeq === (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            paneLoadingMoreRef.current[pending.paneId] = false;
+          }
+        });
       return;
     }
 
-    const tfMs = RESEARCH_TIMEFRAME_MS[pending.timeframe] ?? 60_000;
-    const existingRange = chartSyncHubRef.current?.getPaneVisibleRange(pending.paneId);
+    const effectivePaneId = isMobile ? "mobile-chart" : pending.paneId;
+    const existingRange = chartSyncHubRef.current?.getPaneVisibleRange(effectivePaneId);
     const rawSpan =
       existingRange && existingRange.to > existingRange.from
         ? existingRange.to - existingRange.from
@@ -2259,11 +2298,20 @@ export function App({
     }
     const range = { from, to };
 
-    const applied = chartSyncHubRef.current?.setPaneVisibleRange(pending.paneId, range);
-    if (applied || isMobile) {
+    const applied = chartSyncHubRef.current?.setPaneVisibleRange(effectivePaneId, range);
+    if (applied) {
       pendingNavRef.current = null;
     }
-  }, [isMobile, loadMoreHistoryForPane, mobileTab, navTick, paneDataById]);
+  }, [
+    gatewayClient,
+    isMobile,
+    loadMoreHistoryForPane,
+    mobileTab,
+    navTick,
+    paneDataById,
+    schedulePaneChartStateRefresh,
+    updatePaneData,
+  ]);
 
   const openRightInspector = useCallback(
     (tab: RightInspectorTab, focusPluginId?: string) => {

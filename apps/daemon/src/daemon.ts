@@ -287,7 +287,7 @@ export async function startTalariaDaemon(
     fixtureFeed?.complete();
     await researchJobManager?.dispose();
     await server.stop();
-    gateway.close();
+    await gateway.dispose();
     core.close();
     await dataFoundation.close();
   };
