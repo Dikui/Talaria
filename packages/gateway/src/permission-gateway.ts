@@ -228,6 +228,8 @@ function extractGeometryPrices(geometry: ChartOverlayGeometry): readonly Decimal
       ];
     case "annotation":
       return [geometry.anchor.price];
+    case "drawing":
+      return geometry.anchors.map((a) => a.price);
   }
 }
 

@@ -102,6 +102,7 @@ function projectStructureBandAtTs(
       return makeBand(lower, upper);
     }
     case "annotation":
+    case "drawing":
       return null;
   }
 }

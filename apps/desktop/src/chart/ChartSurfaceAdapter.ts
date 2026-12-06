@@ -492,6 +492,8 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
         });
         break;
       }
+      case "drawing":
+        break;
     }
   }
 
@@ -1307,6 +1309,11 @@ export class ChartSurfaceAdapter {
       }
       if (g.kind === "trendline") prices.push(Number(g.start.price), Number(g.end.price));
       if (g.kind === "annotation") prices.push(Number(g.anchor.price));
+      if (g.kind === "drawing") {
+        for (const a of g.anchors) {
+          prices.push(Number(a.price));
+        }
+      }
     }
 
     const minP = prices.length > 0 ? Math.min(...prices) : 0;
@@ -1540,6 +1547,33 @@ export class ChartSurfaceAdapter {
         label.textContent = g.text;
         group.appendChild(label);
         svg.appendChild(group);
+      } else if (g.kind === "drawing") {
+        const strokeColor = g.style?.lineColor ?? color;
+        if (g.anchors.length >= 2) {
+          const poly = document.createElementNS(svgNS, "polyline");
+          const pts = g.anchors
+            .map((a) => `${xOfTs(a.ts)},${yOfPrice(Number(a.price))}`)
+            .join(" ");
+          poly.setAttribute("points", pts);
+          poly.setAttribute("fill", "none");
+          poly.setAttribute("stroke", strokeColor);
+          poly.setAttribute("stroke-width", isSelected ? "3" : "1.6");
+          poly.setAttribute("data-overlay-id", ov.overlayId);
+          if (isSelected) poly.setAttribute("data-selected", "true");
+          svg.appendChild(poly);
+        } else if (g.anchors.length === 1) {
+          const a = g.anchors[0]!;
+          const cx = Math.max(padX, Math.min(w - padX, xOfTs(a.ts)));
+          const cy = Math.max(padY, Math.min(h - padY, yOfPrice(Number(a.price))));
+          const dot = document.createElementNS(svgNS, "circle");
+          dot.setAttribute("cx", String(cx));
+          dot.setAttribute("cy", String(cy));
+          dot.setAttribute("r", isSelected ? "5" : "3.5");
+          dot.setAttribute("fill", strokeColor);
+          dot.setAttribute("data-overlay-id", ov.overlayId);
+          if (isSelected) dot.setAttribute("data-selected", "true");
+          svg.appendChild(dot);
+        }
       }
     }
 

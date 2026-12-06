@@ -787,4 +787,130 @@ describe("DrawingBridge", () => {
 
     unsubToolbar();
   });
+
+  it("preserves native style and props for extended drawing tools (fibretracement, position) across create, edit, sync, and undo/redo", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const ctx = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    };
+    let serverOverlays: ChartOverlay[] = [];
+
+    const onCreateOverlay = vi.fn(async (input) => {
+      const created: ChartOverlay = {
+        overlayId: input.overlayId,
+        instrumentId: ctx.instrumentId,
+        kind: input.kind,
+        source: "HUMAN",
+        title: input.title,
+        geometry: input.geometry,
+        lineage: [],
+        createdTs: 1_700_000_060_000,
+        updatedTs: 1_700_000_060_000,
+        active: true,
+      };
+      serverOverlays = [...serverOverlays, created];
+      return created;
+    });
+    const onEditOverlayGeometry = vi.fn(async (overlayId: string, geometry, title?: string) => {
+      serverOverlays = serverOverlays.map((ov) =>
+        ov.overlayId === overlayId
+          ? { ...ov, geometry, ...(title ? { title } : {}), updatedTs: 1_700_000_070_000 }
+          : ov,
+      );
+      return serverOverlays.find((ov) => ov.overlayId === overlayId) ?? null;
+    });
+    const onDeactivateOverlay = vi.fn(async (overlayId: string) => {
+      serverOverlays = serverOverlays.filter((ov) => ov.overlayId !== overlayId);
+      return null;
+    });
+    const onRestoreOverlay = vi.fn(async (ov: ChartOverlay) => {
+      const restored = { ...ov, active: true };
+      serverOverlays = [...serverOverlays.filter((x) => x.overlayId !== ov.overlayId), restored];
+      return restored;
+    });
+
+    const bridge = new DrawingBridge(
+      ctx,
+      { onCreateOverlay, onEditOverlayGeometry, onDeactivateOverlay, onRestoreOverlay },
+      () => "ov-human-fib-1",
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, ctx);
+    bridge.syncOverlays(serverOverlays, ctx);
+
+    // Toggle stayMode via DrawingBridge and verify snapshot updates
+    expect(bridge.getToolbarState().stayMode).toBe(false);
+    bridge.toggleStayMode();
+    expect(bridge.getToolbarState().stayMode).toBe(true);
+    bridge.toggleStayMode();
+    expect(bridge.getToolbarState().stayMode).toBe(false);
+
+    // Create a fibretracement drawing with native color & props (must NOT be overwritten by #f59e0b)
+    emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp-fib",
+        type: "fibretracement",
+        paneId: "price",
+        anchors: [
+          { time: 1_700_000_000_000, price: 49900 },
+          { time: 1_700_000_060_000, price: 50200 },
+        ],
+        style: { lineColor: "#2962ff", lineWidth: 1, lineStyle: "solid" },
+        props: { reverse: false, showRatios: true },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: 1_700_000_000_000,
+      },
+    });
+    await bridge.getPendingMutations();
+
+    expect(onCreateOverlay).toHaveBeenCalledTimes(1);
+    expect(onCreateOverlay.mock.calls[0]?.[0]?.kind).toBe("drawing");
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#2962ff");
+    expect(chart.drawings.all()[0]?.props).toMatchObject({ reverse: false, showRatios: true });
+
+    // Edit via external syncOverlays (e.g. from another pane) -> updates props cleanly in Vela
+    const updatedFromRemote: ChartOverlay = {
+      ...serverOverlays[0]!,
+      geometry: {
+        kind: "drawing",
+        drawingType: "fibretracement",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("49900") },
+          { ts: 1_700_000_060_000, price: assertDecimalStr("50300") },
+        ],
+        style: { lineColor: "#2962ff", lineWidth: 1, lineStyle: "solid" },
+        props: { reverse: true, showRatios: true },
+      },
+    };
+    serverOverlays = [updatedFromRemote];
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(chart.drawings.all()[0]?.anchors[1]?.price).toBe(50300);
+    expect(chart.drawings.all()[0]?.props).toMatchObject({ reverse: true, showRatios: true });
+
+    // Undo edit step first, then undo creation cleanly
+    bridge.undo();
+    await bridge.getPendingMutations();
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(chart.drawings.all()[0]?.anchors[1]?.price).toBe(50200);
+    expect(chart.drawings.all()[0]?.props).toMatchObject({ reverse: false, showRatios: true });
+    expect(onEditOverlayGeometry).toHaveBeenCalledTimes(1);
+
+    bridge.undo();
+    await bridge.getPendingMutations();
+    expect(chart.drawings.all()).toHaveLength(0);
+    expect(onDeactivateOverlay).toHaveBeenCalledWith("ov-human-fib-1");
+
+    bridge.redo();
+    await bridge.getPendingMutations();
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#2962ff");
+    expect(onRestoreOverlay).toHaveBeenCalledTimes(1);
+  });
 });

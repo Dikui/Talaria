@@ -12,6 +12,7 @@ export const CHART_OVERLAY_KINDS = [
   "channel",
   "confluence_band",
   "annotation",
+  "drawing",
 ] as const;
 
 export const ChartOverlayKindSchema = z.enum(CHART_OVERLAY_KINDS);
@@ -35,6 +36,34 @@ export const TimePriceAnchorSchema = z.object({
 export type TimePriceAnchor = z.infer<typeof TimePriceAnchorSchema>;
 
 export const DEFAULT_OVERLAY_EXTEND_RIGHT = false as const;
+
+export const DrawingOverlayStyleSchema = z.object({
+  lineColor: z.string().min(1).optional(),
+  lineWidth: z.number().positive().optional(),
+  lineStyle: z.enum(["solid", "dashed", "dotted"]).optional(),
+  fillColor: z.string().min(1).optional(),
+  fillOpacity: z.number().min(0).max(1).optional(),
+  arrowLeft: z.boolean().optional(),
+  arrowRight: z.boolean().optional(),
+  extendLeft: z.boolean().optional(),
+  extendRight: z.boolean().optional(),
+});
+
+export type DrawingOverlayStyle = z.infer<typeof DrawingOverlayStyleSchema>;
+
+export const DrawingOverlayTextSchema = z.object({
+  value: z.string(),
+  color: z.string().min(1).optional(),
+  size: z.enum(["tiny", "small", "normal", "large", "huge", "auto"]).optional(),
+  hAlign: z.enum(["left", "center", "right"]).optional(),
+  vAlign: z.enum(["top", "center", "bottom"]).optional(),
+  bold: z.boolean().optional(),
+  italic: z.boolean().optional(),
+  place: z.enum(["start", "middle", "end"]).optional(),
+  side: z.enum(["above", "below"]).optional(),
+});
+
+export type DrawingOverlayText = z.infer<typeof DrawingOverlayTextSchema>;
 
 export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
   z.object({
@@ -78,6 +107,14 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     kind: z.literal("annotation"),
     anchor: TimePriceAnchorSchema,
     text: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("drawing"),
+    drawingType: z.string().min(1),
+    anchors: z.array(TimePriceAnchorSchema).min(1),
+    text: DrawingOverlayTextSchema.optional(),
+    style: DrawingOverlayStyleSchema.optional(),
+    props: z.record(z.string(), z.unknown()).optional(),
   }),
 ]);
 

@@ -103,7 +103,8 @@ export type OverlayKindFilterGroup =
   | "MARKET_STRUCTURE"
   | "TRENDLINE"
   | "CHANNEL"
-  | "ANNOTATION";
+  | "ANNOTATION"
+  | "DRAWING";
 
 export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly ChartOverlayKind[]> = {
   KEY_LEVEL: ["key_level"],
@@ -111,6 +112,7 @@ export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly Cha
   TRENDLINE: ["trendline"],
   CHANNEL: ["channel"],
   ANNOTATION: ["annotation"],
+  DRAWING: ["drawing"],
 };
 
 export interface WorkbenchContextValue {

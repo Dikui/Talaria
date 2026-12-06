@@ -1,11 +1,11 @@
 import type {
   DrawingStyle,
+  DrawingText,
   DrawingTypeKey,
   SerializedDrawing,
 } from "@luxalgo/vela";
 import {
   addDec,
-  assertDecimalStr,
   cmpDec,
   maxDec,
   minDec,
@@ -16,10 +16,12 @@ import {
   type ChartOverlayGeometry,
   type ChartOverlayKind,
   type DecimalStr,
+  type DrawingOverlayStyle,
+  type DrawingOverlayText,
   type OutputSource,
 } from "@talaria/types";
 
-export const PERSISTENT_DRAWING_TOOLS = [
+export const SEMANTIC_DRAWING_TOOLS = [
   "hline",
   "trendline",
   "box",
@@ -27,7 +29,71 @@ export const PERSISTENT_DRAWING_TOOLS = [
   "text",
 ] as const;
 
+export type SemanticDrawingTool = (typeof SEMANTIC_DRAWING_TOOLS)[number];
+
+export const EXTENDED_DRAWING_TOOLS = [
+  // Levels & Lines
+  "hray",
+  "vline",
+  "crossline",
+  "ray",
+  "extendedline",
+  "arrow",
+  "trendangle",
+  "infoline",
+  // Channels & Pitchforks
+  "disjointchannel",
+  "flattopbottom",
+  "pitchfork",
+  // Fibonacci
+  "fibretracement",
+  "fibextensiontrend",
+  "fibextension",
+  "fibchannel",
+  "fibtimezones",
+  "fibfan",
+  // Shapes & Paths
+  "triangle",
+  "ellipse",
+  "circle",
+  "arc",
+  "polyline",
+  "path",
+  "freehand",
+  // Forecast & Patterns
+  "position",
+  "datepricerange",
+  "headshoulders",
+  "xabcd",
+  "abcd",
+  "elliottimpulse",
+  "elliottcorrection",
+  // Annotations
+  "callout",
+  "pricelabel",
+  "pricenote",
+] as const;
+
+export type ExtendedDrawingTool = (typeof EXTENDED_DRAWING_TOOLS)[number];
+
+export const PERSISTENT_DRAWING_TOOLS = [
+  ...SEMANTIC_DRAWING_TOOLS,
+  ...EXTENDED_DRAWING_TOOLS,
+] as const;
+
 export type PersistentDrawingTool = (typeof PERSISTENT_DRAWING_TOOLS)[number];
+
+const SEMANTIC_DRAWING_TOOL_SET = new Set<string>(SEMANTIC_DRAWING_TOOLS);
+const EXTENDED_DRAWING_TOOL_SET = new Set<string>(EXTENDED_DRAWING_TOOLS);
+const PERSISTENT_DRAWING_TOOL_SET = new Set<string>(PERSISTENT_DRAWING_TOOLS);
+
+export function isSemanticDrawingTool(tool: string): tool is SemanticDrawingTool {
+  return SEMANTIC_DRAWING_TOOL_SET.has(tool);
+}
+
+export function isExtendedDrawingTool(tool: string): tool is ExtendedDrawingTool {
+  return EXTENDED_DRAWING_TOOL_SET.has(tool);
+}
 
 export interface PriceQuantizationSpec {
   readonly priceTick?: DecimalStr | string;
@@ -75,9 +141,9 @@ const SOURCE_STYLE_MAP: Readonly<Record<OutputSource, DrawingStyle>> = {
   },
 };
 
-const KIND_TO_VELA_TYPE: Readonly<
-  Record<Exclude<ChartOverlayKind, "confluence_band">, PersistentDrawingTool>
-> = {
+type SemanticOverlayKind = Exclude<ChartOverlayKind, "confluence_band" | "drawing">;
+
+const KIND_TO_VELA_TYPE: Readonly<Record<SemanticOverlayKind, SemanticDrawingTool>> = {
   key_level: "hline",
   trendline: "trendline",
   zone: "box",
@@ -93,6 +159,40 @@ const VELA_TYPE_TO_KIND: Readonly<
   box: "zone",
   parallelchannel: "channel",
   text: "annotation",
+  hray: "drawing",
+  vline: "drawing",
+  crossline: "drawing",
+  ray: "drawing",
+  extendedline: "drawing",
+  arrow: "drawing",
+  trendangle: "drawing",
+  infoline: "drawing",
+  disjointchannel: "drawing",
+  flattopbottom: "drawing",
+  pitchfork: "drawing",
+  fibretracement: "drawing",
+  fibextensiontrend: "drawing",
+  fibextension: "drawing",
+  fibchannel: "drawing",
+  fibtimezones: "drawing",
+  fibfan: "drawing",
+  triangle: "drawing",
+  ellipse: "drawing",
+  circle: "drawing",
+  arc: "drawing",
+  polyline: "drawing",
+  path: "drawing",
+  freehand: "drawing",
+  position: "drawing",
+  datepricerange: "drawing",
+  headshoulders: "drawing",
+  xabcd: "drawing",
+  abcd: "drawing",
+  elliottimpulse: "drawing",
+  elliottcorrection: "drawing",
+  callout: "drawing",
+  pricelabel: "drawing",
+  pricenote: "drawing",
 };
 
 const READ_ONLY_MICROSTRUCTURE_PLUGINS = new Set<string>([
@@ -172,14 +272,15 @@ export function isEditableDrawingOverlay(overlay: ChartOverlay): boolean {
     overlay.kind === "trendline" ||
     overlay.kind === "zone" ||
     overlay.kind === "channel" ||
-    overlay.kind === "annotation"
+    overlay.kind === "annotation" ||
+    overlay.kind === "drawing"
   );
 }
 
 export function overlayKindToVelaType(
   kind: ChartOverlayKind,
-): PersistentDrawingTool | null {
-  if (kind === "confluence_band") {
+): SemanticDrawingTool | null {
+  if (kind === "confluence_band" || kind === "drawing") {
     return null;
   }
   return KIND_TO_VELA_TYPE[kind] ?? null;
@@ -374,9 +475,178 @@ export function overlayToSerializedDrawing(
         createdAt: overlay.createdTs,
       };
     }
+    case "drawing": {
+      if (!PERSISTENT_DRAWING_TOOL_SET.has(g.drawingType) || g.anchors.length === 0) {
+        return null;
+      }
+      const anchors: Array<{ time: number; price: number }> = [];
+      for (const anchor of g.anchors) {
+        const price = Number(anchor.price);
+        if (!Number.isFinite(price)) return null;
+        anchors.push({
+          time: normalizeDrawingTimestamp(anchor.ts),
+          price,
+        });
+      }
+      const style = buildSerializedDrawingStyle(g.drawingType, g.style, baseStyle);
+      const text = g.text ? toVelaDrawingText(g.text) : undefined;
+      const props = clonePlainJsonRecord(g.props);
+      return {
+        id,
+        type: g.drawingType as DrawingTypeKey,
+        paneId: "price",
+        anchors,
+        style,
+        ...(text ? { text } : {}),
+        ...(props ? { props } : {}),
+        locked: false,
+        visible: true,
+        zIndex,
+        createdAt: overlay.createdTs,
+      };
+    }
     default:
       return null;
   }
+}
+
+function clonePlainJsonValue(value: unknown): unknown {
+  if (value === null) return null;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) {
+    return value.map((item) => clonePlainJsonValue(item));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
+        out[k] = clonePlainJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function clonePlainJsonRecord(
+  record: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> | undefined {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return undefined;
+  }
+  const cloned = clonePlainJsonValue(record) as Record<string, unknown>;
+  return Object.keys(cloned).length > 0 ? cloned : undefined;
+}
+
+function canonicalizeJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJson(v)}`)
+    .join(",")}}`;
+}
+
+function buildSerializedDrawingStyle(
+  drawingType: string,
+  style: DrawingOverlayStyle | undefined,
+  fallbackStyle: DrawingStyle,
+): DrawingStyle {
+  const result: DrawingStyle = {
+    lineColor: style?.lineColor ?? fallbackStyle.lineColor,
+    lineWidth: style?.lineWidth ?? 2,
+    lineStyle: style?.lineStyle ?? "solid",
+    ...(style?.fillColor !== undefined ? { fillColor: style.fillColor } : {}),
+    ...(style?.fillOpacity !== undefined ? { fillOpacity: style.fillOpacity } : {}),
+    ...(style?.arrowLeft !== undefined ? { arrowLeft: style.arrowLeft } : {}),
+    ...(style?.arrowRight !== undefined
+      ? { arrowRight: style.arrowRight }
+      : drawingType === "arrow"
+        ? { arrowRight: true }
+        : {}),
+    ...(style?.extendLeft !== undefined ? { extendLeft: style.extendLeft } : {}),
+    ...(style?.extendRight !== undefined ? { extendRight: style.extendRight } : {}),
+  };
+  return result;
+}
+
+function toDrawingOverlayStyle(
+  style: Partial<DrawingStyle> | undefined,
+): DrawingOverlayStyle | undefined {
+  if (!style) return undefined;
+  const out: {
+    lineColor?: string;
+    lineWidth?: number;
+    lineStyle?: "solid" | "dashed" | "dotted";
+    fillColor?: string;
+    fillOpacity?: number;
+    arrowLeft?: boolean;
+    arrowRight?: boolean;
+    extendLeft?: boolean;
+    extendRight?: boolean;
+  } = {};
+  if (typeof style.lineColor === "string" && style.lineColor.length > 0) {
+    out.lineColor = style.lineColor;
+  }
+  if (typeof style.lineWidth === "number" && Number.isFinite(style.lineWidth) && style.lineWidth > 0) {
+    out.lineWidth = style.lineWidth;
+  }
+  if (style.lineStyle === "solid" || style.lineStyle === "dashed" || style.lineStyle === "dotted") {
+    out.lineStyle = style.lineStyle;
+  }
+  if (typeof style.fillColor === "string" && style.fillColor.length > 0) {
+    out.fillColor = style.fillColor;
+  }
+  if (
+    typeof style.fillOpacity === "number" &&
+    Number.isFinite(style.fillOpacity) &&
+    style.fillOpacity >= 0 &&
+    style.fillOpacity <= 1
+  ) {
+    out.fillOpacity = style.fillOpacity;
+  }
+  if (typeof style.arrowLeft === "boolean") out.arrowLeft = style.arrowLeft;
+  if (typeof style.arrowRight === "boolean") out.arrowRight = style.arrowRight;
+  if (typeof style.extendLeft === "boolean") out.extendLeft = style.extendLeft;
+  if (typeof style.extendRight === "boolean") out.extendRight = style.extendRight;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function toDrawingOverlayText(
+  text: DrawingText | undefined,
+): DrawingOverlayText | undefined {
+  if (!text || typeof text.value !== "string") return undefined;
+  return {
+    value: text.value,
+    ...(typeof text.color === "string" && text.color.length > 0 ? { color: text.color } : {}),
+    ...(text.size ? { size: text.size } : {}),
+    ...(text.hAlign ? { hAlign: text.hAlign } : {}),
+    ...(text.vAlign ? { vAlign: text.vAlign } : {}),
+    ...(typeof text.bold === "boolean" ? { bold: text.bold } : {}),
+    ...(typeof text.italic === "boolean" ? { italic: text.italic } : {}),
+    ...(text.place ? { place: text.place } : {}),
+    ...(text.side ? { side: text.side } : {}),
+  };
+}
+
+function toVelaDrawingText(text: DrawingOverlayText): DrawingText {
+  return {
+    value: text.value,
+    ...(text.color !== undefined ? { color: text.color } : {}),
+    size: text.size ?? "small",
+    hAlign: text.hAlign ?? "left",
+    vAlign: text.vAlign ?? "top",
+    ...(text.bold !== undefined ? { bold: text.bold } : {}),
+    ...(text.italic !== undefined ? { italic: text.italic } : {}),
+    ...(text.place !== undefined ? { place: text.place } : {}),
+    ...(text.side !== undefined ? { side: text.side } : {}),
+  };
 }
 
 /**
@@ -385,7 +655,7 @@ export function overlayToSerializedDrawing(
  * anchors, or is a text annotation with empty content.
  */
 export function serializedDrawingToOverlayGeometry(
-  drawing: Pick<SerializedDrawing, "type" | "anchors" | "style" | "text">,
+  drawing: Pick<SerializedDrawing, "type" | "anchors" | "style" | "text" | "props">,
   spec?: PriceQuantizationSpec,
   prevGeometry?: ChartOverlayGeometry,
 ): ChartOverlayGeometry | null {
@@ -540,10 +810,74 @@ export function serializedDrawingToOverlayGeometry(
         text,
       };
     }
-    default:
-      return null;
+    default: {
+      if (!isExtendedDrawingTool(drawing.type)) {
+        return null;
+      }
+      if (drawing.anchors.length === 0) {
+        return null;
+      }
+      const anchors: Array<{ ts: number; price: DecimalStr }> = [];
+      for (const anchor of drawing.anchors) {
+        if (!anchor || !Number.isFinite(anchor.price) || !Number.isFinite(anchor.time)) {
+          return null;
+        }
+        anchors.push({
+          ts: normalizeDrawingTimestamp(anchor.time),
+          price: quantizePriceToDecimalStr(anchor.price, spec),
+        });
+      }
+      const style = toDrawingOverlayStyle(drawing.style);
+      const text = toDrawingOverlayText(drawing.text);
+      const props = clonePlainJsonRecord(drawing.props);
+      return {
+        kind: "drawing",
+        drawingType: drawing.type,
+        anchors,
+        ...(text ? { text } : {}),
+        ...(style ? { style } : {}),
+        ...(props ? { props } : {}),
+      };
+    }
   }
 }
+
+const DRAWING_TYPE_TITLE_NAMES: Readonly<Record<string, string>> = {
+  hray: "Horizontal Ray",
+  vline: "Vertical Line",
+  crossline: "Cross Line",
+  ray: "Ray",
+  extendedline: "Extended Line",
+  arrow: "Arrow",
+  trendangle: "Trend Angle",
+  infoline: "Info Line",
+  disjointchannel: "Disjoint Channel",
+  flattopbottom: "Flat Top/Bottom",
+  pitchfork: "Pitchfork",
+  fibretracement: "Fib Retracement",
+  fibextensiontrend: "Trend-Based Fib Extension",
+  fibextension: "Fib Extension",
+  fibchannel: "Fib Channel",
+  fibtimezones: "Fib Time Zones",
+  fibfan: "Fib Fan",
+  triangle: "Triangle",
+  ellipse: "Ellipse",
+  circle: "Circle",
+  arc: "Arc",
+  polyline: "Polyline",
+  path: "Path",
+  freehand: "Brush",
+  position: "Position",
+  datepricerange: "Date & Price Range",
+  headshoulders: "Head & Shoulders",
+  xabcd: "XABCD Pattern",
+  abcd: "ABCD Pattern",
+  elliottimpulse: "Elliott Impulse (1-5)",
+  elliottcorrection: "Elliott Correction (ABC)",
+  callout: "Callout",
+  pricelabel: "Price Label",
+  pricenote: "Price Note",
+};
 
 export function buildDefaultOverlayTitle(geometry: ChartOverlayGeometry): string {
   switch (geometry.kind) {
@@ -558,6 +892,26 @@ export function buildDefaultOverlayTitle(geometry: ChartOverlayGeometry): string
       return `Channel ${geometry.lowerStart.price}..${geometry.upperStart.price}`;
     case "annotation":
       return geometry.text.slice(0, 48);
+    case "drawing": {
+      const label = DRAWING_TYPE_TITLE_NAMES[geometry.drawingType] ?? geometry.drawingType;
+      const trimmedText = geometry.text?.value?.trim();
+      if (trimmedText) {
+        return `${label}: ${trimmedText}`.slice(0, 48);
+      }
+      const first = geometry.anchors[0];
+      const last = geometry.anchors[geometry.anchors.length - 1];
+      if (!first) return label;
+      if (
+        geometry.drawingType === "vline" ||
+        geometry.drawingType === "fibtimezones"
+      ) {
+        return label;
+      }
+      if (geometry.anchors.length === 1 || geometry.drawingType === "position") {
+        return `${label} @ ${first.price}`;
+      }
+      return `${label} ${first.price} → ${last!.price}`.slice(0, 48);
+    }
   }
 }
 
@@ -625,6 +979,28 @@ export function areOverlayGeometriesEquivalent(
         a.anchor.ts === bb.anchor.ts &&
         a.anchor.price === bb.anchor.price &&
         a.text === bb.text
+      );
+    }
+    case "drawing": {
+      const bb = b as Extract<ChartOverlayGeometry, { kind: "drawing" }>;
+      if (
+        a.drawingType !== bb.drawingType ||
+        a.anchors.length !== bb.anchors.length
+      ) {
+        return false;
+      }
+      for (let i = 0; i < a.anchors.length; i += 1) {
+        if (
+          a.anchors[i]!.ts !== bb.anchors[i]!.ts ||
+          a.anchors[i]!.price !== bb.anchors[i]!.price
+        ) {
+          return false;
+        }
+      }
+      return (
+        canonicalizeJson(a.text) === canonicalizeJson(bb.text) &&
+        canonicalizeJson(a.style) === canonicalizeJson(bb.style) &&
+        canonicalizeJson(a.props) === canonicalizeJson(bb.props)
       );
     }
   }

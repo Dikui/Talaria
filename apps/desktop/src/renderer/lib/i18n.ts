@@ -12,6 +12,7 @@ import type {
   SystemTradingMode,
   Timeframe,
 } from "@talaria/types";
+import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
 
 export type WorkbenchLocale = "zh-CN" | "en";
 
@@ -22,7 +23,17 @@ export type OverlayKindGroupKey =
   | "MARKET_STRUCTURE"
   | "TRENDLINE"
   | "CHANNEL"
-  | "ANNOTATION";
+  | "ANNOTATION"
+  | "DRAWING";
+
+export type DrawingToolGroupKey =
+  | "levels"
+  | "lines"
+  | "channels"
+  | "fibonacci"
+  | "shapes"
+  | "forecast"
+  | "annotations";
 
 export interface WorkbenchMessages {
   readonly documentTitle: string;
@@ -384,9 +395,13 @@ export interface WorkbenchMessages {
   readonly drawingToolBox: string;
   readonly drawingToolChannel: string;
   readonly drawingToolText: string;
+  readonly drawingToolGroups: Readonly<Record<DrawingToolGroupKey, string>>;
+  readonly drawingTools: Readonly<Record<PersistentDrawingTool, string>>;
+  drawingGroupMoreAria(groupLabel: string): string;
   readonly drawingToolMeasure: string;
   readonly drawingToolEraser: string;
   drawingToolMagnet(mode: "off" | "weak" | "strong"): string;
+  drawingToolStayMode(on: boolean): string;
   readonly drawingToolUndo: string;
   readonly drawingToolRedo: string;
   readonly deterministicOverlayProtectedNotice: string;
@@ -760,6 +775,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     TRENDLINE: "趋势线",
     CHANNEL: "通道",
     ANNOTATION: "注释",
+    DRAWING: "画线工具",
   },
   overlayKinds: {
     key_level: "关键位",
@@ -768,6 +784,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     trendline: "趋势线",
     channel: "通道",
     annotation: "注释",
+    drawing: "画线",
   },
   keyLevelTitlePlaceholder: "人工关键位标题",
   keyLevelTitleAria: "关键位标题",
@@ -884,6 +901,57 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   drawingToolBox: "矩形区间",
   drawingToolChannel: "平行通道",
   drawingToolText: "文字标注",
+  drawingToolGroups: {
+    levels: "水平与轴线",
+    lines: "线条与射线",
+    channels: "通道与分叉线",
+    fibonacci: "斐波那契工具",
+    shapes: "几何与画笔",
+    forecast: "仓位测算与形态",
+    annotations: "文字与标签",
+  },
+  drawingTools: {
+    hline: "水平线（关键位）",
+    hray: "水平射线",
+    vline: "垂直线",
+    crossline: "十字交叉线",
+    trendline: "趋势线",
+    ray: "射线",
+    extendedline: "延长线",
+    arrow: "箭头线",
+    trendangle: "趋势角度线",
+    infoline: "信息线",
+    parallelchannel: "平行通道",
+    disjointchannel: "不相交通道",
+    flattopbottom: "平顶/平底通道",
+    pitchfork: "干草叉分叉线",
+    fibretracement: "斐波那契回撤",
+    fibextensiontrend: "趋势斐波那契扩展",
+    fibextension: "斐波那契扩展",
+    fibchannel: "斐波那契通道",
+    fibtimezones: "斐波那契时间周期",
+    fibfan: "斐波那契扇形",
+    box: "矩形区间",
+    triangle: "三角形",
+    ellipse: "椭圆",
+    circle: "正圆",
+    arc: "圆弧线",
+    polyline: "连续折线",
+    path: "路径箭头",
+    freehand: "画笔",
+    position: "多/空仓位",
+    datepricerange: "时空尺（价格与周期范围）",
+    headshoulders: "头肩型",
+    xabcd: "XABCD 形态",
+    abcd: "ABCD 形态",
+    elliottimpulse: "艾略特驱动浪 (1-5)",
+    elliottcorrection: "艾略特调整浪 (ABC)",
+    text: "文字标注",
+    callout: "气泡标注",
+    pricelabel: "价格标签",
+    pricenote: "价格注释",
+  },
+  drawingGroupMoreAria: (groupLabel) => `${groupLabel} — 展开工具菜单`,
   drawingToolMeasure: "测距尺",
   drawingToolEraser: "橡皮擦（点击删除人工/智能体画线）",
   drawingToolMagnet: (mode) =>
@@ -892,6 +960,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       : mode === "weak"
         ? "磁吸：弱吸附（点击切强吸附）"
         : "磁吸：关闭（点击开启）",
+  drawingToolStayMode: (on) => (on ? "连续画线：开启（点击关闭）" : "连续画线：关闭（点击开启）"),
   drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
   drawingToolRedo: "重做画线 (Ctrl/Cmd+Shift+Z)",
   deterministicOverlayProtectedNotice: "系统画的线不能删除，可关闭对应插件",
@@ -1270,6 +1339,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     TRENDLINE: "TRENDLINE",
     CHANNEL: "CHANNEL",
     ANNOTATION: "ANNOTATION",
+    DRAWING: "DRAWING",
   },
   overlayKinds: {
     key_level: "key_level",
@@ -1278,6 +1348,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     trendline: "trendline",
     channel: "channel",
     annotation: "annotation",
+    drawing: "drawing",
   },
   keyLevelTitlePlaceholder: "Human key level title",
   keyLevelTitleAria: "Key level title",
@@ -1381,6 +1452,57 @@ const EN_MESSAGES: WorkbenchMessages = {
   drawingToolBox: "Rectangle (Zone)",
   drawingToolChannel: "Parallel Channel",
   drawingToolText: "Text Annotation",
+  drawingToolGroups: {
+    levels: "Levels & Axes",
+    lines: "Lines & Rays",
+    channels: "Channels & Pitchforks",
+    fibonacci: "Fibonacci Tools",
+    shapes: "Shapes & Brush",
+    forecast: "Forecast & Patterns",
+    annotations: "Text & Labels",
+  },
+  drawingTools: {
+    hline: "Horizontal Line (Key Level)",
+    hray: "Horizontal Ray",
+    vline: "Vertical Line",
+    crossline: "Cross Line",
+    trendline: "Trend Line",
+    ray: "Ray",
+    extendedline: "Extended Line",
+    arrow: "Arrow",
+    trendangle: "Trend Angle",
+    infoline: "Info Line",
+    parallelchannel: "Parallel Channel",
+    disjointchannel: "Disjoint Channel",
+    flattopbottom: "Flat Top/Bottom",
+    pitchfork: "Pitchfork",
+    fibretracement: "Fib Retracement",
+    fibextensiontrend: "Trend-Based Fib Extension",
+    fibextension: "Fib Extension",
+    fibchannel: "Fib Channel",
+    fibtimezones: "Fib Time Zones",
+    fibfan: "Fib Fan",
+    box: "Rectangle (Zone)",
+    triangle: "Triangle",
+    ellipse: "Ellipse",
+    circle: "Circle",
+    arc: "Arc",
+    polyline: "Polyline",
+    path: "Path",
+    freehand: "Brush",
+    position: "Long/Short Position",
+    datepricerange: "Date & Price Range",
+    headshoulders: "Head & Shoulders",
+    xabcd: "XABCD Pattern",
+    abcd: "ABCD Pattern",
+    elliottimpulse: "Elliott Impulse Wave (1-5)",
+    elliottcorrection: "Elliott Correction Wave (ABC)",
+    text: "Text Annotation",
+    callout: "Callout",
+    pricelabel: "Price Label",
+    pricenote: "Price Note",
+  },
+  drawingGroupMoreAria: (groupLabel) => `${groupLabel} — open tool menu`,
   drawingToolMeasure: "Measure",
   drawingToolEraser: "Eraser (click drawing to delete)",
   drawingToolMagnet: (mode) =>
@@ -1389,6 +1511,8 @@ const EN_MESSAGES: WorkbenchMessages = {
       : mode === "weak"
         ? "Magnet: Weak (click for Strong)"
         : "Magnet: Off (click to enable)",
+  drawingToolStayMode: (on) =>
+    on ? "Stay in Drawing Mode: On (click to turn off)" : "Stay in Drawing Mode: Off (click to enable)",
   drawingToolUndo: "Undo Drawing (Ctrl/Cmd+Z)",
   drawingToolRedo: "Redo Drawing (Ctrl/Cmd+Shift+Z)",
   deterministicOverlayProtectedNotice:

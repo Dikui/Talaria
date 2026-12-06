@@ -211,6 +211,8 @@ function doesBarTouchOverlay(
       const bandHigh = cmpDec(lower, upper) <= 0 ? upper : lower;
       return doesBarTouchBand(barLow, barHigh, bandLow, bandHigh, tolerance);
     }
+    case "drawing":
+      return false;
   }
 }
 

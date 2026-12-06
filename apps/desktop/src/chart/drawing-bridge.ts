@@ -17,7 +17,7 @@ import {
   getOverlayDrawingStyle,
   isEditableDrawingOverlay,
   overlayToSerializedDrawing,
-  PERSISTENT_DRAWING_TOOLS,
+  SEMANTIC_DRAWING_TOOLS,
   serializedDrawingToOverlayGeometry,
   velaTypeToOverlayKind,
   type PersistentDrawingTool,
@@ -60,6 +60,7 @@ export interface DrawingToolbarSnapshot {
   readonly activeTool: DrawingTypeKey | null;
   readonly mode: DrawingMode;
   readonly snapMode: SnapMode;
+  readonly stayMode: boolean;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
 }
@@ -75,6 +76,7 @@ const DEFAULT_TOOLBAR_SNAPSHOT: DrawingToolbarSnapshot = {
   activeTool: null,
   mode: null,
   snapMode: "off",
+  stayMode: false,
   canUndo: false,
   canRedo: false,
 };
@@ -139,6 +141,7 @@ export class DrawingBridge {
       chart.on("drawing:tool", () => this.notifyToolbarListeners()),
       chart.on("drawing:mode", () => this.notifyToolbarListeners()),
       chart.on("drawing:snap", () => this.notifyToolbarListeners()),
+      chart.on("drawing:stay", () => this.notifyToolbarListeners()),
       chart.on("drawing:history", ({ action }) => this.handleDrawingHistory(action)),
       chart.on("drawing:replaced", () => this.notifyToolbarListeners()),
     );
@@ -263,6 +266,7 @@ export class DrawingBridge {
             anchors: serialized.anchors,
             style: serialized.style,
             ...(serialized.text ? { text: serialized.text } : {}),
+            ...(serialized.props !== undefined ? { props: serialized.props } : {}),
           });
           didMutateDrawings = true;
           this.syncedOverlayMeta.set(ov.overlayId, {
@@ -340,6 +344,7 @@ export class DrawingBridge {
           anchors: serialized.anchors,
           style: serialized.style,
           ...(serialized.text ? { text: serialized.text } : {}),
+          ...(serialized.props !== undefined ? { props: serialized.props } : {}),
         });
         didMutateDrawings = true;
         this.syncedOverlayMeta.set(ov.overlayId, {
@@ -369,6 +374,7 @@ export class DrawingBridge {
       activeTool: this.chart.drawings.getTool(),
       mode: this.chart.drawings.getMode(),
       snapMode: this.chart.drawings.getSnapMode(),
+      stayMode: this.chart.drawings.getStayMode?.() ?? false,
       canUndo: this.chart.drawings.canUndo(),
       canRedo: this.chart.drawings.canRedo(),
     };
@@ -430,6 +436,13 @@ export class DrawingBridge {
   setSnapMode(mode: SnapMode): void {
     if (!this.chart) return;
     this.chart.drawings.setSnapMode(mode);
+    this.notifyToolbarListeners();
+  }
+
+  toggleStayMode(): void {
+    if (!this.chart || !this.chart.drawings.setStayMode) return;
+    const next = !(this.chart.drawings.getStayMode?.() ?? false);
+    this.chart.drawings.setStayMode(next);
     this.notifyToolbarListeners();
   }
 
@@ -555,7 +568,7 @@ export class DrawingBridge {
     if (!this.chart || !this.chart.drawings.supported) return;
     const humanStyle = getOverlayDrawingStyle("HUMAN");
     const defaultsMap: Record<string, { readonly style: typeof humanStyle }> = {};
-    for (const tool of PERSISTENT_DRAWING_TOOLS) {
+    for (const tool of SEMANTIC_DRAWING_TOOLS) {
       defaultsMap[tool] = { style: humanStyle };
     }
     this.chart.drawings.setToolDefaults?.(defaultsMap);
@@ -722,16 +735,18 @@ export class DrawingBridge {
       title,
     });
 
-    const humanStyle = getOverlayDrawingStyle("HUMAN");
-    const needsStyleUpdate =
-      drawing.style.lineColor !== humanStyle.lineColor ||
-      drawing.style.lineWidth !== humanStyle.lineWidth ||
-      drawing.style.lineStyle !== humanStyle.lineStyle ||
-      drawing.style.fillColor !== humanStyle.fillColor;
-    if (this.chart && needsStyleUpdate) {
-      this.runWithCoreGuard(() => {
-        this.chart?.drawings.update(drawing.id, { style: humanStyle });
-      });
+    if (kind !== "drawing") {
+      const humanStyle = getOverlayDrawingStyle("HUMAN");
+      const needsStyleUpdate =
+        drawing.style.lineColor !== humanStyle.lineColor ||
+        drawing.style.lineWidth !== humanStyle.lineWidth ||
+        drawing.style.lineStyle !== humanStyle.lineStyle ||
+        drawing.style.fillColor !== humanStyle.fillColor;
+      if (this.chart && needsStyleUpdate) {
+        this.runWithCoreGuard(() => {
+          this.chart?.drawings.update(drawing.id, { style: humanStyle });
+        });
+      }
     }
 
     this.enqueueMutation(async () => {
@@ -774,7 +789,7 @@ export class DrawingBridge {
       drawing.type === "text" && nextGeometry.kind === "annotation"
         ? nextGeometry.text.slice(0, 48)
         : rawText && rawText.length > 0 && rawText !== prevMeta?.title
-          ? rawText
+          ? rawText.slice(0, 48)
           : undefined;
 
     const geometryUnchanged =

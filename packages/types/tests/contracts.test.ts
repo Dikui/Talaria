@@ -162,6 +162,51 @@ describe("@talaria/types domain contracts and schemas", () => {
 
     expect(overlay.source).toBe("HUMAN");
     expect(overlay.lineage[0]?.previousSource).toBe("DETERMINISTIC");
+
+    const fibDrawingOverlay = ChartOverlaySchema.parse({
+      overlayId: "ov-drawing-fib",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      kind: "drawing",
+      source: "HUMAN",
+      title: "Fib Retracement 66000 → 68000",
+      geometry: {
+        kind: "drawing",
+        drawingType: "fibretracement",
+        anchors: [
+          { ts: 1_700_000_000_000, price: "66000" },
+          { ts: 1_700_003_600_000, price: "68000" },
+        ],
+        style: {
+          lineColor: "#2962ff",
+          lineWidth: 1,
+          lineStyle: "solid",
+          extendRight: true,
+        },
+        text: {
+          value: "0.618 OTE",
+          size: "small",
+        },
+        props: {
+          reverse: false,
+          levels: [{ ratio: 0.618, color: "#10b981", enabled: true }],
+        },
+      },
+      lineage: [],
+      createdTs: 1_700_003_600_000,
+      updatedTs: 1_700_003_600_000,
+      active: true,
+    });
+    expect(fibDrawingOverlay.kind).toBe("drawing");
+    expect(() =>
+      ChartOverlaySchema.parse({
+        ...fibDrawingOverlay,
+        geometry: {
+          kind: "drawing",
+          drawingType: "fibretracement",
+          anchors: [],
+        },
+      }),
+    ).toThrow();
   });
 
   it("validates EvidenceSnapshot, ProposalDraft, and immutable AuditRecord contracts", () => {

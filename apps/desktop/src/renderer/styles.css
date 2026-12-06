@@ -3181,6 +3181,7 @@ body,
 }
 
 .drawing-toolbar {
+  position: relative;
   width: 36px;
   min-width: 36px;
   flex-shrink: 0;
@@ -3191,7 +3192,118 @@ body,
   padding: 6px 4px;
   background: var(--talaria-rail);
   border-right: 1px solid var(--talaria-border);
-  z-index: 15;
+  z-index: 30;
+}
+
+.drawing-tool-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+}
+
+.drawing-group-caret {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--talaria-muted);
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.drawing-tool-group:hover .drawing-group-caret,
+.drawing-group-caret.is-open,
+.drawing-group-caret:focus-visible {
+  opacity: 1;
+  color: var(--talaria-fg);
+}
+
+.drawing-tool-flyout {
+  position: absolute;
+  left: calc(100% + 6px);
+  top: 0;
+  min-width: 204px;
+  max-height: min(420px, calc(100vh - 80px));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 7px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+  z-index: 80;
+}
+
+.theme-light .drawing-tool-flyout {
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+}
+
+.drawing-flyout-header {
+  padding: 4px 8px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--talaria-muted);
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.drawing-flyout-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--talaria-fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.drawing-flyout-item:hover {
+  background: var(--talaria-hover);
+}
+
+.drawing-flyout-item.is-recent {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.drawing-flyout-item.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--talaria-accent);
+}
+
+.drawing-flyout-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: inherit;
+}
+
+.drawing-flyout-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .drawing-tool-btn {

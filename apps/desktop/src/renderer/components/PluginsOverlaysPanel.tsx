@@ -24,6 +24,7 @@ const KIND_GROUP_IDS: readonly OverlayKindFilterGroup[] = [
   "TRENDLINE",
   "CHANNEL",
   "ANNOTATION",
+  "DRAWING",
 ];
 
 function formatGeometrySummary(overlay: ChartOverlay): string {
@@ -40,6 +41,15 @@ function formatGeometrySummary(overlay: ChartOverlay): string {
       return `${g.lowerStart.price}..${g.upperStart.price}`;
     case "annotation":
       return `${g.anchor.price}: ${g.text}`;
+    case "drawing": {
+      const trimmedText = g.text?.value?.trim();
+      const first = g.anchors[0];
+      const last = g.anchors[g.anchors.length - 1];
+      if (!first) return g.drawingType;
+      if (trimmedText) return `${first.price}: ${trimmedText}`;
+      if (g.anchors.length === 1) return `@ ${first.price}`;
+      return `${first.price} → ${last!.price}`;
+    }
   }
 }
 

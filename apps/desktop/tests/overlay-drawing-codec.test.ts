@@ -207,4 +207,182 @@ describe("overlay-drawing-codec", () => {
     };
     expect(serializedDrawingToOverlayGeometry(emptyText, { priceTick: "0.1" })).toBeNull();
   });
+
+  it("round-trips extended drawing tools (fib, position, hray, vline, arrow, freehand, callout) with style, text, and props", () => {
+    const spec = { priceTick: "0.1", priceScale: 1 };
+
+    const fibOverlay = makeOverlay({
+      overlayId: "ov-fib",
+      kind: "drawing",
+      title: "Fib Retracement 66000 → 68000",
+      geometry: {
+        kind: "drawing",
+        drawingType: "fibretracement",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("66000") },
+          { ts: 1_700_000_600_000, price: assertDecimalStr("68000") },
+        ],
+        style: {
+          lineColor: "#2962ff",
+          lineWidth: 1,
+          lineStyle: "solid",
+          extendRight: true,
+        },
+        props: {
+          reverse: false,
+          levels: [
+            { ratio: 0.5, color: "#f59e0b", enabled: true },
+            { ratio: 0.618, color: "#10b981", enabled: true },
+          ],
+        },
+      },
+    });
+
+    const positionOverlay = makeOverlay({
+      overlayId: "ov-pos",
+      kind: "drawing",
+      title: "Position @ 67000",
+      geometry: {
+        kind: "drawing",
+        drawingType: "position",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("67000") },
+          { ts: 1_700_000_300_000, price: assertDecimalStr("66500") },
+          { ts: 1_700_000_600_000, price: assertDecimalStr("68500") },
+        ],
+        style: {
+          lineColor: "#2962ff",
+          lineWidth: 2,
+          lineStyle: "solid",
+        },
+        props: {
+          riskPercent: 1.5,
+          accountBalance: 25000,
+          profitColor: "#089981",
+          lossColor: "#f23645",
+        },
+      },
+    });
+
+    const hrayOverlay = makeOverlay({
+      overlayId: "ov-hray",
+      kind: "drawing",
+      title: "Horizontal Ray @ 67250.5",
+      geometry: {
+        kind: "drawing",
+        drawingType: "hray",
+        anchors: [{ ts: 1_700_000_000_000, price: assertDecimalStr("67250.5") }],
+        style: { lineColor: "#38bdf8", lineWidth: 2, lineStyle: "dashed" },
+      },
+    });
+
+    const vlineOverlay = makeOverlay({
+      overlayId: "ov-vline",
+      kind: "drawing",
+      title: "Vertical Line",
+      geometry: {
+        kind: "drawing",
+        drawingType: "vline",
+        anchors: [{ ts: 1_700_000_120_000, price: assertDecimalStr("67000") }],
+        style: { lineColor: "#a855f7", lineWidth: 1, lineStyle: "dotted" },
+      },
+    });
+
+    const freehandOverlay = makeOverlay({
+      overlayId: "ov-freehand",
+      kind: "drawing",
+      title: "Brush 67000 → 67300",
+      geometry: {
+        kind: "drawing",
+        drawingType: "freehand",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("67000") },
+          { ts: 1_700_000_060_000, price: assertDecimalStr("67150.2") },
+          { ts: 1_700_000_120_000, price: assertDecimalStr("67300") },
+        ],
+        style: { lineColor: "#f472b6", lineWidth: 2, lineStyle: "solid" },
+      },
+    });
+
+    const calloutOverlay = makeOverlay({
+      overlayId: "ov-callout",
+      kind: "drawing",
+      title: "Callout: Sweep low",
+      geometry: {
+        kind: "drawing",
+        drawingType: "callout",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("66800") },
+          { ts: 1_700_000_180_000, price: assertDecimalStr("67400") },
+        ],
+        text: {
+          value: "Sweep low",
+          size: "normal",
+          hAlign: "center",
+          vAlign: "center",
+        },
+        style: {
+          lineColor: "#2962ff",
+          lineWidth: 1,
+          lineStyle: "solid",
+          fillColor: "#2962ffd9",
+        },
+      },
+    });
+
+    for (const overlay of [
+      fibOverlay,
+      positionOverlay,
+      hrayOverlay,
+      vlineOverlay,
+      freehandOverlay,
+      calloutOverlay,
+    ]) {
+      expect(isEditableDrawingOverlay(overlay)).toBe(true);
+      const serialized = overlayToSerializedDrawing(overlay);
+      expect(serialized).not.toBeNull();
+      // Line/Fib tools must not have fillColor injected when absent
+      if (overlay.overlayId === "ov-fib" || overlay.overlayId === "ov-hray") {
+        expect(serialized?.style.fillColor).toBeUndefined();
+      }
+      const roundTripped = serializedDrawingToOverlayGeometry(serialized!, spec, overlay.geometry);
+      expect(roundTripped).not.toBeNull();
+      expect(areOverlayGeometriesEquivalent(overlay.geometry, roundTripped!)).toBe(true);
+    }
+
+    // Arrow tool gets arrowRight: true by default when omitted in style
+    const arrowSerialized = overlayToSerializedDrawing(
+      makeOverlay({
+        overlayId: "ov-arrow",
+        kind: "drawing",
+        geometry: {
+          kind: "drawing",
+          drawingType: "arrow",
+          anchors: [
+            { ts: 1_700_000_000_000, price: assertDecimalStr("67000") },
+            { ts: 1_700_000_180_000, price: assertDecimalStr("67500") },
+          ],
+        },
+      }),
+    );
+    expect(arrowSerialized?.style.arrowRight).toBe(true);
+
+    // Canonical props equivalence ignores object key insertion order
+    expect(
+      areOverlayGeometriesEquivalent(
+        {
+          kind: "drawing",
+          drawingType: "position",
+          anchors: [{ ts: 1_700_000_000_000, price: assertDecimalStr("67000") }],
+          props: { a: 1, nested: { x: true, y: 2 } },
+        },
+        {
+          kind: "drawing",
+          drawingType: "position",
+          anchors: [{ ts: 1_700_000_000_000, price: assertDecimalStr("67000") }],
+          props: { nested: { y: 2, x: true }, a: 1 },
+        },
+      ),
+    ).toBe(true);
+  });
 });

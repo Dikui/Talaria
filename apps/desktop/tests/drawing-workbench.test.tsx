@@ -204,25 +204,66 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     window.localStorage.clear();
   });
 
-  it("renders only the 5 persistent drawing tools plus select, measure, eraser, magnet, undo, and redo in both zh-CN and en", async () => {
+  it("renders 7 grouped drawing tool slots with flyout menus plus select, measure, eraser, magnet, stay, undo, and redo in both zh-CN and en", async () => {
     const { client } = makeMockGateway();
     render(<App gatewayClient={client} initialLocale="zh-CN" />);
 
     const toolbar = await screen.findByTestId("drawing-toolbar");
     const buttons = toolbar.querySelectorAll("button");
-    expect(buttons).toHaveLength(11);
+    // 1 select + 7*(1 tool + 1 caret) + 6 controls (measure, eraser, magnet, stay, undo, redo) = 21
+    expect(buttons).toHaveLength(21);
 
     expect(screen.getByTestId("drawing-tool-select").getAttribute("aria-label")).toContain("选择");
     expect(screen.getByTestId("drawing-tool-hline").getAttribute("aria-label")).toContain("水平线");
     expect(screen.getByTestId("drawing-tool-trendline").getAttribute("aria-label")).toContain("趋势线");
-    expect(screen.getByTestId("drawing-tool-box").getAttribute("aria-label")).toContain("矩形");
     expect(screen.getByTestId("drawing-tool-parallelchannel").getAttribute("aria-label")).toContain("平行通道");
+    expect(screen.getByTestId("drawing-tool-fibretracement").getAttribute("aria-label")).toContain("斐波那契回撤");
+    expect(screen.getByTestId("drawing-tool-box").getAttribute("aria-label")).toContain("矩形");
+    expect(screen.getByTestId("drawing-tool-position").getAttribute("aria-label")).toContain("多/空仓位");
     expect(screen.getByTestId("drawing-tool-text").getAttribute("aria-label")).toContain("文字");
     expect(screen.getByTestId("drawing-tool-measure").getAttribute("aria-label")).toContain("测距");
     expect(screen.getByTestId("drawing-tool-eraser").getAttribute("aria-label")).toContain("橡皮擦");
     expect(screen.getByTestId("drawing-tool-magnet").getAttribute("aria-label")).toContain("磁吸");
+    expect(screen.getByTestId("drawing-tool-stay").getAttribute("aria-label")).toContain("连续画线");
     expect(screen.getByTestId("drawing-tool-undo").getAttribute("aria-label")).toContain("撤销");
     expect(screen.getByTestId("drawing-tool-redo").getAttribute("aria-label")).toContain("重做");
+
+    // Open Fibonacci flyout, pick Trend-Based Fib Extension, verify group updates to last-used tool and flyout closes
+    fireEvent.click(screen.getByTestId("drawing-group-flyout-fibonacci"));
+    const fibFlyout = await screen.findByTestId("drawing-flyout-fibonacci");
+    expect(within(fibFlyout).getByTestId("drawing-flyout-tool-fibextensiontrend").textContent).toContain(
+      "趋势斐波那契扩展",
+    );
+    fireEvent.click(within(fibFlyout).getByTestId("drawing-flyout-tool-fibextensiontrend"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("drawing-flyout-fibonacci")).toBeNull();
+    });
+    expect(screen.getByTestId("drawing-tool-fibextensiontrend").getAttribute("aria-label")).toContain(
+      "趋势斐波那契扩展",
+    );
+
+    // Open Levels flyout and pick Horizontal Ray; verify Escape closes an open flyout
+    fireEvent.click(screen.getByTestId("drawing-group-flyout-levels"));
+    const levelsFlyout = await screen.findByTestId("drawing-flyout-levels");
+    expect(within(levelsFlyout).getByTestId("drawing-flyout-tool-hray")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("drawing-flyout-levels")).toBeNull();
+    });
+
+    // Open Forecast flyout and verify outside mousedown closes it, then pick Date & Price Range
+    fireEvent.click(screen.getByTestId("drawing-group-flyout-forecast"));
+    expect(await screen.findByTestId("drawing-flyout-forecast")).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    await waitFor(() => {
+      expect(screen.queryByTestId("drawing-flyout-forecast")).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId("drawing-group-flyout-forecast"));
+    fireEvent.click(screen.getByTestId("drawing-flyout-tool-datepricerange"));
+    expect(screen.getByTestId("drawing-tool-datepricerange").getAttribute("aria-label")).toContain(
+      "时空尺",
+    );
 
     fireEvent.click(screen.getByTestId("locale-toggle"));
     await waitFor(() => {
@@ -232,6 +273,15 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     });
     expect(screen.getByTestId("drawing-tool-parallelchannel").getAttribute("aria-label")).toContain(
       "Parallel Channel",
+    );
+    expect(screen.getByTestId("drawing-tool-fibextensiontrend").getAttribute("aria-label")).toContain(
+      "Trend-Based Fib Extension",
+    );
+    expect(screen.getByTestId("drawing-tool-datepricerange").getAttribute("aria-label")).toContain(
+      "Date & Price Range",
+    );
+    expect(screen.getByTestId("drawing-tool-stay").getAttribute("aria-label")).toContain(
+      "Stay in Drawing Mode",
     );
     expect(screen.getByTestId("drawing-tool-eraser").getAttribute("aria-label")).toContain("Eraser");
     expect(screen.getByTestId("drawing-tool-undo").getAttribute("aria-label")).toContain("Undo");

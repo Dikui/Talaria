@@ -117,6 +117,7 @@ const ALL_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
   "TRENDLINE",
   "CHANNEL",
   "ANNOTATION",
+  "DRAWING",
 ];
 
 const INITIAL_CHART_BARS = 200;
@@ -262,6 +263,7 @@ const DEFAULT_DRAWING_TOOLBAR_STATE: DrawingToolbarSnapshot = {
   activeTool: null,
   mode: null,
   snapMode: "off",
+  stayMode: false,
   canUndo: false,
   canRedo: false,
 };
@@ -2769,6 +2771,9 @@ export function App({
                     }
                     onCycleSnapMode={() =>
                       paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.cycleSnapMode()
+                    }
+                    onToggleStayMode={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleStayMode()
                     }
                     onUndo={() =>
                       paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.undo()
