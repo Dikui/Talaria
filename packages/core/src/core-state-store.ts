@@ -72,6 +72,31 @@ function rowToOverlay(row: OverlayRow): ChartOverlay {
   });
 }
 
+export class OverlayNotFoundError extends Error {
+  readonly overlayId: string;
+
+  constructor(overlayId: string) {
+    super(`Overlay not found: ${overlayId}`);
+    this.name = "OverlayNotFoundError";
+    this.overlayId = overlayId;
+  }
+}
+
+export class DeterministicOverlayProtectedError extends Error {
+  readonly overlayId: string;
+  readonly pluginId: string | undefined;
+
+  constructor(overlayId: string, pluginId?: string) {
+    const pluginHint = pluginId
+      ? `disable plugin '${pluginId}' instead`
+      : "disable the corresponding plugin instead";
+    super(`Cannot deactivate DETERMINISTIC overlay '${overlayId}'; ${pluginHint}`);
+    this.name = "DeterministicOverlayProtectedError";
+    this.overlayId = overlayId;
+    this.pluginId = pluginId;
+  }
+}
+
 export class CoreStateStore {
   private readonly db: DatabaseSync;
   readonly journalMode: string;
@@ -428,7 +453,7 @@ export class CoreStateStore {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(targetOverlayId);
       if (!existing) {
-        throw new Error(`Overlay not found: ${targetOverlayId}`);
+        throw new OverlayNotFoundError(targetOverlayId);
       }
 
       if (existing.source === "HUMAN") {
@@ -475,6 +500,31 @@ export class CoreStateStore {
 
       this.writeOverlayRow(parsed);
       return parsed;
+    });
+  }
+
+  /**
+   * Deactivates a non-DETERMINISTIC overlay while preserving its row and lineage.
+   */
+  deactivateOverlay(overlayId: string, updatedTs: number): ChartOverlay {
+    return this.runInTransaction(() => {
+      const existing = this.getOverlay(overlayId);
+      if (!existing) {
+        throw new OverlayNotFoundError(overlayId);
+      }
+      if (existing.source === "DETERMINISTIC") {
+        throw new DeterministicOverlayProtectedError(overlayId, existing.pluginId);
+      }
+      if (!existing.active) {
+        return existing;
+      }
+      const deactivated = ChartOverlaySchema.parse({
+        ...existing,
+        updatedTs,
+        active: false,
+      });
+      this.writeOverlayRow(deactivated);
+      return deactivated;
     });
   }
 

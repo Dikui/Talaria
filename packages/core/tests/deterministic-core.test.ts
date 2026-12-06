@@ -26,6 +26,10 @@ import {
   type SnapshotReason,
   type Timeframe,
 } from "@talaria/types";
+import {
+  DeterministicOverlayProtectedError,
+  OverlayNotFoundError,
+} from "../src/core-state-store.js";
 import { DeterministicCore } from "../src/deterministic-core.js";
 import { PluginRegistry } from "../src/plugin-registry.js";
 
@@ -1087,5 +1091,82 @@ describe("DeterministicCore", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("deactivates non-DETERMINISTIC overlays with overlay.updated broadcast and rejects DETERMINISTIC overlays", async () => {
+    const baseTs = 1_700_000_000_000;
+    let clock = baseTs;
+    const df = new FakeDataFoundation([makeBar(0, "100", "105", "95", "102")]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+      now: () => {
+        clock += 1000;
+        return clock;
+      },
+    });
+
+    const events: CoreEvent[] = [];
+    const unsubscribe = core.eventStream.subscribe((evt) => events.push(evt));
+
+    const mkOverlay = (
+      overlayId: string,
+      source: ChartOverlay["source"],
+      pluginId?: string,
+    ): ChartOverlay => ({
+      overlayId,
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      kind: "key_level",
+      source,
+      title: overlayId,
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("101"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      ...(pluginId ? { pluginId } : {}),
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+
+    await core.upsertOverlay(mkOverlay("ov-human", "HUMAN"));
+    await core.upsertOverlay(mkOverlay("ov-agent", "AGENT"));
+    await core.upsertOverlay(mkOverlay("ov-copilot", "CO_PILOT"));
+    await core.upsertOverlay(mkOverlay("ov-det", "DETERMINISTIC", "structure.swing"));
+    events.length = 0;
+
+    for (const id of ["ov-human", "ov-agent", "ov-copilot"]) {
+      const deactivated = await core.deactivateOverlay(id);
+      expect(deactivated.active).toBe(false);
+    }
+
+    const updatedIds = events
+      .filter((e): e is Extract<CoreEvent, { type: "overlay.updated" }> => e.type === "overlay.updated")
+      .map((e) => ({ id: e.overlay.overlayId, active: e.overlay.active }));
+    expect(updatedIds).toEqual([
+      { id: "ov-human", active: false },
+      { id: "ov-agent", active: false },
+      { id: "ov-copilot", active: false },
+    ]);
+
+    await expect(core.deactivateOverlay("ov-det")).rejects.toThrow(
+      DeterministicOverlayProtectedError,
+    );
+    await expect(core.deactivateOverlay("ov-missing")).rejects.toThrow(OverlayNotFoundError);
+    expect(events).toHaveLength(3);
+
+    expect((await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).map((o) => o.overlayId)).toEqual([
+      "ov-det",
+    ]);
+    expect(
+      await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { includeInactive: true }),
+    ).toHaveLength(4);
+
+    unsubscribe();
+    core.close();
   });
 });

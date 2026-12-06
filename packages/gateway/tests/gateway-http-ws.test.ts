@@ -1019,4 +1019,104 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(mcpPostDenials).toHaveLength(2);
   });
+
+  it("supports DELETE /api/overlays/:overlayId for HUMAN non-system overlays, protects DETERMINISTIC, returns 404 when missing, and rejects non-HUMAN callers", async () => {
+    const { descriptor, core, gateway, baseTs } = await setupServer();
+
+    const mkOverlay = (
+      overlayId: string,
+      source: "HUMAN" | "AGENT" | "CO_PILOT" | "DETERMINISTIC",
+      pluginId?: string,
+    ) => ({
+      overlayId,
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m" as const,
+      kind: "key_level" as const,
+      source,
+      title: `Overlay ${overlayId}`,
+      geometry: {
+        kind: "key_level" as const,
+        price: assertDecimalStr("50100.0"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      ...(pluginId ? { pluginId } : {}),
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+
+    await core.upsertOverlay(mkOverlay("ov-http-human/slash", "HUMAN"));
+    await core.upsertOverlay(mkOverlay("ov-http-agent", "AGENT"));
+    await core.upsertOverlay(mkOverlay("ov-http-copilot", "CO_PILOT"));
+    await core.upsertOverlay(mkOverlay("ov-http-det", "DETERMINISTIC", "structure.swing-key-level"));
+
+    // Non-HUMAN callers rejected with 403
+    const agentDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-agent`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(agentDel.status).toBe(403);
+
+    const scriptDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-copilot`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
+    });
+    expect(scriptDel.status).toBe(403);
+
+    // DETERMINISTIC overlay rejected with 403 and explicit reason
+    const detDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-det`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(detDel.status).toBe(403);
+    const detErr = (await detDel.json()) as { code: string; error: string };
+    expect(detErr.code).toBe("DETERMINISTIC_OVERLAY_PROTECTED");
+    expect(detErr.error).toMatch(/DETERMINISTIC/);
+
+    // Missing overlay returns 404
+    const missingDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-does-not-exist`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(missingDel.status).toBe(404);
+
+    // HUMAN deactivates HUMAN (including URL-encoded slash), AGENT, CO_PILOT
+    for (const id of ["ov-http-human/slash", "ov-http-agent", "ov-http-copilot"]) {
+      const res = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { overlayId: string; active: boolean };
+      expect(body.overlayId).toBe(id);
+      expect(body.active).toBe(false);
+    }
+
+    const activeRes = await fetch(
+      `${descriptor.baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(activeRes.status).toBe(200);
+    const activeBody = (await activeRes.json()) as Array<{ overlayId: string }>;
+    expect(activeBody.map((o) => o.overlayId)).toEqual(["ov-http-det"]);
+
+    const allRes = await fetch(
+      `${descriptor.baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m&includeInactive=true`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as Array<{ overlayId: string; active: boolean }>;
+    expect(allBody).toHaveLength(4);
+    expect(allBody.find((o) => o.overlayId === "ov-http-human/slash")?.active).toBe(false);
+
+    const denyAudits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "auditor" },
+      { decision: "DENY", limit: 50 },
+    );
+    expect(denyAudits.some((a) => a.principal === "EXTERNAL_AGENT" && a.action === "overlay.write")).toBe(true);
+    expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.action === "overlay.write")).toBe(true);
+    expect(denyAudits.some((a) => a.resource === "overlay:ov-http-det")).toBe(true);
+    expect(denyAudits.some((a) => a.resource === "overlay:ov-does-not-exist")).toBe(true);
+  });
 });

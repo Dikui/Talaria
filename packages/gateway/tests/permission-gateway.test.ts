@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
   type BarRecord,
+  type ChartOverlay,
   type ChartOverlayGeometry,
   type DataFoundationPort,
   type DownloadJob,
@@ -1197,5 +1198,119 @@ describe("PermissionGateway", () => {
         options: { persistOverlays: true },
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+  });
+
+  it("allows HUMAN to deactivate HUMAN/AGENT/CO_PILOT overlays with ALLOW audit & event broadcast, protects DETERMINISTIC overlays, and denies non-HUMAN callers", async () => {
+    const { gateway, core, baseTs } = await setupGateway();
+
+    const mkOverlay = (
+      overlayId: string,
+      source: ChartOverlay["source"],
+      extra: Partial<ChartOverlay> = {},
+    ): ChartOverlay => ({
+      overlayId,
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source,
+      title: `Overlay ${overlayId}`,
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50100.0"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+      ...extra,
+    });
+
+    const lineageEntry = {
+      parentOverlayId: "draft-99",
+      rootOverlayId: "draft-99",
+      previousSource: "AGENT" as const,
+      editedBy: "human",
+      editedTs: baseTs + 500,
+    };
+
+    await core.upsertOverlay(mkOverlay("ov-human", "HUMAN", { lineage: [lineageEntry] }));
+    await core.upsertOverlay(mkOverlay("ov-agent", "AGENT"));
+    await core.upsertOverlay(mkOverlay("ov-copilot", "CO_PILOT"));
+    await core.upsertOverlay(
+      mkOverlay("ov-det", "DETERMINISTIC", { pluginId: "structure.swing-key-level" }),
+    );
+
+    const emitted: Array<{ overlayId: string; active: boolean }> = [];
+    const unsubscribe = gateway.eventStream.subscribe((evt) => {
+      if (evt.type === "overlay.updated") {
+        emitted.push({ overlayId: evt.overlay.overlayId, active: evt.overlay.active });
+      }
+    });
+
+    // EXTERNAL_AGENT & RESEARCH_SCRIPT are always denied with DENY audits
+    await expect(gateway.deactivateOverlay(AGENT_CTX, "ov-human")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.deactivateOverlay(SCRIPT_CTX, "ov-human")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.deactivateOverlay(AGENT_CTX, "ov-missing")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+
+    // HUMAN deactivating missing overlay -> 404 NOT_FOUND + DENY audit
+    await expect(gateway.deactivateOverlay(HUMAN_CTX, "ov-missing")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      statusCode: 404,
+    });
+
+    // HUMAN deactivating DETERMINISTIC overlay -> 403 DETERMINISTIC_OVERLAY_PROTECTED + DENY audit
+    await expect(gateway.deactivateOverlay(HUMAN_CTX, "ov-det")).rejects.toMatchObject({
+      code: "DETERMINISTIC_OVERLAY_PROTECTED",
+      statusCode: 403,
+    });
+
+    // HUMAN deactivating HUMAN / AGENT / CO_PILOT overlays -> succeeds, preserves lineage, emits overlay.updated
+    for (const id of ["ov-human", "ov-agent", "ov-copilot"]) {
+      const deactivated = await gateway.deactivateOverlay(HUMAN_CTX, id);
+      expect(deactivated.active).toBe(false);
+    }
+
+    expect(emitted).toEqual([
+      { overlayId: "ov-human", active: false },
+      { overlayId: "ov-agent", active: false },
+      { overlayId: "ov-copilot", active: false },
+    ]);
+
+    const active = await gateway.listOverlays(HUMAN_CTX, "BTC-USDT-PERP", "1m");
+    expect(active.map((o) => o.overlayId)).toEqual(["ov-det"]);
+
+    const allWithInactive = await gateway.listOverlays(HUMAN_CTX, "BTC-USDT-PERP", "1m", {
+      includeInactive: true,
+    });
+    expect(allWithInactive).toHaveLength(4);
+    expect(allWithInactive.find((o) => o.overlayId === "ov-human")?.lineage).toEqual([lineageEntry]);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 50 });
+    const allowDeactivates = audits.filter(
+      (a) => a.action === "overlay.write" && a.decision === "ALLOW" && a.reason.startsWith("Deactivated "),
+    );
+    expect(allowDeactivates.map((a) => a.resource).sort()).toEqual([
+      "overlay:ov-agent",
+      "overlay:ov-copilot",
+      "overlay:ov-human",
+    ]);
+
+    const denyAudits = audits.filter((a) => a.action === "overlay.write" && a.decision === "DENY");
+    expect(denyAudits.some((a) => a.principal === "EXTERNAL_AGENT" && a.resource === "overlay:ov-human")).toBe(true);
+    expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.resource === "overlay:ov-human")).toBe(true);
+    expect(denyAudits.some((a) => a.principal === "HUMAN" && a.resource === "overlay:ov-det")).toBe(true);
+    expect(denyAudits.some((a) => a.principal === "HUMAN" && a.resource === "overlay:ov-missing")).toBe(true);
+
+    unsubscribe();
   });
 });

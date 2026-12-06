@@ -14,7 +14,11 @@ import {
   type AlertTriggerEvent,
   type ChartOverlay,
 } from "@talaria/types";
-import { CoreStateStore } from "../src/core-state-store.js";
+import {
+  CoreStateStore,
+  DeterministicOverlayProtectedError,
+  OverlayNotFoundError,
+} from "../src/core-state-store.js";
 
 const tempDirs: string[] = [];
 
@@ -313,5 +317,84 @@ describe("CoreStateStore", () => {
     expect(triggers[1]?.triggerBar).toBeUndefined();
     expect(triggers[1]?.prevClose).toBeUndefined();
     reopened.close();
+  });
+
+  it("deactivates HUMAN/AGENT/CO_PILOT overlays preserving lineage and protects DETERMINISTIC overlays", () => {
+    const store = new CoreStateStore({ dbPath: ":memory:" });
+    const baseTs = 1_700_000_000_000;
+    const makeOverlay = (
+      overlayId: string,
+      source: ChartOverlay["source"],
+      extra: Partial<ChartOverlay> = {},
+    ): ChartOverlay => ({
+      overlayId,
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      kind: "key_level",
+      source,
+      title: `${source} level`,
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50100"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+      ...extra,
+    });
+
+    const lineageEntry = {
+      parentOverlayId: "draft-1",
+      rootOverlayId: "draft-1",
+      previousSource: "AGENT" as const,
+      editedBy: "trader-1",
+      editedTs: baseTs + 1000,
+    };
+    store.upsertOverlay(makeOverlay("ov-human", "HUMAN", { lineage: [lineageEntry] }));
+    store.upsertOverlay(makeOverlay("ov-agent", "AGENT"));
+    store.upsertOverlay(makeOverlay("ov-copilot", "CO_PILOT"));
+    store.upsertOverlay(
+      makeOverlay("ov-det", "DETERMINISTIC", { pluginId: "structure.swing-key-level" }),
+    );
+
+    const deactivatedHuman = store.deactivateOverlay("ov-human", baseTs + 5000);
+    expect(deactivatedHuman.active).toBe(false);
+    expect(deactivatedHuman.updatedTs).toBe(baseTs + 5000);
+    expect(deactivatedHuman.lineage).toEqual([lineageEntry]);
+
+    // Idempotent when already inactive
+    expect(store.deactivateOverlay("ov-human", baseTs + 9000)).toEqual(deactivatedHuman);
+
+    expect(store.deactivateOverlay("ov-agent", baseTs + 5100).active).toBe(false);
+    expect(store.deactivateOverlay("ov-copilot", baseTs + 5200).active).toBe(false);
+
+    // DETERMINISTIC overlay cannot be deactivated
+    expect(() => store.deactivateOverlay("ov-det", baseTs + 6000)).toThrow(
+      DeterministicOverlayProtectedError,
+    );
+    expect(() => store.deactivateOverlay("ov-det", baseTs + 6000)).toThrow(
+      /structure\.swing-key-level/,
+    );
+    expect(store.getOverlay("ov-det")?.active).toBe(true);
+
+    // Missing overlay throws OverlayNotFoundError
+    expect(() => store.deactivateOverlay("ov-missing", baseTs + 6000)).toThrow(
+      OverlayNotFoundError,
+    );
+
+    // Active list only shows ov-det; includeInactive returns all 4 with lineage preserved
+    const activeOnly = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
+    expect(activeOnly.map((o) => o.overlayId)).toEqual(["ov-det"]);
+
+    const allOverlays = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
+      includeInactive: true,
+    });
+    expect(allOverlays).toHaveLength(4);
+    const archivedHuman = allOverlays.find((o) => o.overlayId === "ov-human");
+    expect(archivedHuman?.active).toBe(false);
+    expect(archivedHuman?.lineage).toEqual([lineageEntry]);
+    store.close();
   });
 });

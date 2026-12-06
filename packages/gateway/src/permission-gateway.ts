@@ -58,12 +58,14 @@ import {
   type VenueDescriptor,
   type ViewingCacheStats,
 } from "@talaria/types";
-import type {
-  ChartStateOptions,
-  ChartStateProjection,
-  DeterministicCore,
-  HumanOverlayEditPatch,
-  OverlayListFilter,
+import {
+  DeterministicOverlayProtectedError,
+  OverlayNotFoundError,
+  type ChartStateOptions,
+  type ChartStateProjection,
+  type DeterministicCore,
+  type HumanOverlayEditPatch,
+  type OverlayListFilter,
 } from "@talaria/core";
 import { authorizeAction } from "./authz.js";
 import {
@@ -763,7 +765,7 @@ export class PermissionGateway {
       return saved;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      const isNotFound = /Overlay not found/i.test(msg);
+      const isNotFound = error instanceof OverlayNotFoundError || /Overlay not found/i.test(msg);
       this.denyGate(
         ctx,
         "overlay.write",
@@ -772,6 +774,40 @@ export class PermissionGateway {
         isNotFound ? 404 : 400,
         msg,
       );
+    }
+  }
+
+  /**
+   * Deactivates a non-DETERMINISTIC overlay for HUMAN callers, rejecting system overlays
+   * and non-HUMAN principals with explicit DENY audit records.
+   */
+  async deactivateOverlay(ctx: GatewayCallerContext, overlayId: string): Promise<ChartOverlay> {
+    const normalizedId = typeof overlayId === "string" ? overlayId.trim() : "";
+    const resource = `overlay:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "overlayId is required");
+    }
+    try {
+      const deactivated = await this.core.deactivateOverlay(normalizedId);
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        `overlay:${deactivated.overlayId}`,
+        "ALLOW",
+        `Deactivated ${deactivated.source} overlay ${deactivated.overlayId}`,
+        deactivated.snapshotId ?? null,
+      );
+      return deactivated;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (error instanceof OverlayNotFoundError || /Overlay not found/i.test(msg)) {
+        this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, msg);
+      }
+      if (error instanceof DeterministicOverlayProtectedError) {
+        this.denyGate(ctx, "overlay.write", resource, "DETERMINISTIC_OVERLAY_PROTECTED", 403, msg);
+      }
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg);
     }
   }
 
