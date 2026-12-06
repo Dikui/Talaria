@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 15 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 19 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -43,6 +43,10 @@ describe("PluginRegistry", () => {
       "indicator.perp-derivatives",
       "indicator.rsi",
       "indicator.vwap",
+      "signal.bos-pullback",
+      "signal.ema-cross",
+      "signal.macd-cross",
+      "signal.rsi-reversion",
       "signal.structure-touch",
       "structure.bos-choch",
       "structure.confluence-band",
@@ -50,7 +54,7 @@ describe("PluginRegistry", () => {
       "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(15);
+    expect(registry.list()).toHaveLength(19);
     expect(registry.get("indicator.ema")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.rsi")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.atr")?.manifest.kind).toBe("indicator");
@@ -58,6 +62,10 @@ describe("PluginRegistry", () => {
     expect(registry.get("indicator.vwap")?.manifest.kind).toBe("indicator");
     expect(registry.get("structure.bos-choch")?.manifest.kind).toBe("structure");
     expect(registry.get("structure.confluence-band")?.manifest.kind).toBe("structure");
+    expect(registry.get("signal.ema-cross")?.manifest.kind).toBe("signal");
+    expect(registry.get("signal.macd-cross")?.manifest.kind).toBe("signal");
+    expect(registry.get("signal.rsi-reversion")?.manifest.kind).toBe("signal");
+    expect(registry.get("signal.bos-pullback")?.manifest.kind).toBe("signal");
   });
 
   it("validates and applies defaults to plugin parameters against manifest.paramsSchema", async () => {
@@ -93,6 +101,37 @@ describe("PluginRegistry", () => {
       minTimeframes: 2,
       maxBands: 8,
     });
+    expect(registry.validateParams("signal.ema-cross", {})).toEqual({
+      fastPeriod: 9,
+      slowPeriod: 21,
+    });
+    expect(registry.validateParams("signal.macd-cross", {})).toEqual({
+      fastPeriod: 12,
+      slowPeriod: 26,
+      signalPeriod: 9,
+    });
+    expect(registry.validateParams("signal.rsi-reversion", {})).toEqual({
+      period: 14,
+      oversold: "30",
+      overbought: "70",
+    });
+    expect(registry.validateParams("signal.bos-pullback", {})).toEqual({
+      confirmBars: 3,
+      maxPullbackBars: 12,
+      tolerancePct: "0.25",
+    });
+    expect(() =>
+      registry.validateParams("signal.ema-cross", { fastPeriod: 21, slowPeriod: 9 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("signal.macd-cross", { fastPeriod: 26, slowPeriod: 12, signalPeriod: 9 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("signal.rsi-reversion", { oversold: "50" }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("signal.bos-pullback", { maxPullbackBars: 0 }),
+    ).toThrow(RangeError);
     expect(() =>
       registry.validateParams("structure.bos-choch", { maxEvents: 0 }),
     ).toThrow(RangeError);
