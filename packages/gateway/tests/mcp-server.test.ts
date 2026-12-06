@@ -333,4 +333,21 @@ describe("Talaria MCP Server", () => {
     expect(audits.some((a) => a.principal === "EXTERNAL_AGENT" && a.decision === "ALLOW")).toBe(true);
     expect(audits.some((a) => a.principal === "EXTERNAL_AGENT" && a.decision === "DENY")).toBe(true);
   });
+
+  it("P2-2: separates MCP client-supplied actorId from verified agent identity in audit logs", async () => {
+    const { client, gateway } = await setupMcpTest();
+
+    const stopRes = await client.callTool({
+      name: "trigger_latching_stop",
+      arguments: { reason: "Spoof attempt", actorId: "human" },
+    });
+    expect(stopRes.isError).toBeFalsy();
+
+    const audits = await gateway.listAuditRecords({ principal: "HUMAN", actorId: "auditor" });
+    const latchAudit = audits.find((a) => a.action === "stop.latch");
+    expect(latchAudit).toBeDefined();
+    expect(latchAudit?.principal).toBe("EXTERNAL_AGENT");
+    expect(latchAudit?.actorId).toBe("test-mcp-agent");
+    expect(latchAudit?.reason).toContain("reportedActor=human");
+  });
 });

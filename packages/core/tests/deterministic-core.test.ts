@@ -4,6 +4,8 @@
  * Provenance: Ticket 03, docs/architecture.md §4.2, ADR-0004, ADR-0005.
  * Scale: medium | Kind: spec
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -757,5 +759,333 @@ describe("DeterministicCore", () => {
       reason: "catchup",
     });
     expect(events).toHaveLength(1);
+  });
+
+  it("deduplicates unclosed price_cross_above/below pullbacks (99 -> 101 -> 99 -> 99) while preserving closed-bar OHLC range checks (P1-9, P1-10)", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const df = new FakeDataFoundation([makeBar(0, "98", "100", "95", "99")]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+      now: () => 1_700_005_000_000,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-cross-above-100",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Cross above 100",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-cross-below-90",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Cross below 90",
+      condition: { kind: "price_cross_below", threshold: assertDecimalStr("90") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+
+    const mkTick = (
+      idx: number,
+      open: string,
+      high: string,
+      low: string,
+      close: string,
+      isBarClosed: boolean,
+      offsetMs: number,
+    ): MarketTickEvent => {
+      const bar = makeBar(idx, open, high, low, close, isBarClosed);
+      return {
+        instrumentId: bar.instrumentId,
+        timeframe: bar.timeframe,
+        tsEvent: bar.tsEvent,
+        tsAvailable: bar.tsEvent + offsetMs,
+        bar,
+        isBarClosed,
+      };
+    };
+
+    // Unclosed bar 1: 99 -> 101 -> 99 -> 99 (barHigh stays 101 across ticks 2..4)
+    expect(await core.processMarketTick(mkTick(1, "99", "99", "99", "99", false, 1000))).toEqual([]);
+    const t2 = await core.processMarketTick(mkTick(1, "99", "101", "99", "101", false, 2000));
+    expect(t2.map((t) => t.alertId)).toEqual(["rule-cross-above-100"]);
+    expect(t2[0]?.prevClose).toBe("99");
+    expect(t2[0]?.triggerBar?.close).toBe("101");
+
+    // Pullback to 99 and flat 99 on the same unclosed bar must NOT re-trigger
+    expect(await core.processMarketTick(mkTick(1, "99", "101", "99", "99", false, 3000))).toEqual([]);
+    expect(await core.processMarketTick(mkTick(1, "99", "101", "99", "99", false, 4000))).toEqual([]);
+
+    // Same for price_cross_below(90): 91 -> 89 -> 91 -> 91
+    expect(await core.processMarketTick(mkTick(2, "91", "91", "91", "91", false, 1000))).toEqual([]);
+    const b2 = await core.processMarketTick(mkTick(2, "91", "91", "89", "89", false, 2000));
+    expect(b2.map((t) => t.alertId)).toEqual(["rule-cross-below-90"]);
+    expect(await core.processMarketTick(mkTick(2, "91", "91", "89", "91", false, 3000))).toEqual([]);
+    expect(await core.processMarketTick(mkTick(2, "91", "91", "89", "91", false, 4000))).toEqual([]);
+
+    // Closed bar (without prior intrabar cross) preserves OHLC range wick check
+    const closedWick = await core.processMarketTick(
+      mkTick(3, "95", "102", "94", "98", true, 900_000),
+    );
+    expect(closedWick.map((t) => t.alertId)).toEqual(["rule-cross-above-100"]);
+
+    const stored = await core.listAlertTriggers(10);
+    expect(stored).toHaveLength(3);
+    expect(stored.every((s) => s.triggerBar !== undefined && s.prevClose !== undefined)).toBe(true);
+    core.close();
+  });
+
+  it("recovers startRealtimeStream after a tick processing failure, cleans up old iterator, and processes subsequent ticks (P1-6)", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const baseDf = new FakeDataFoundation([makeBar(0, "95", "96", "94", "95")]);
+    const ticks: MarketTickEvent[] = [
+      {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "15m",
+        tsEvent: 1_700_000_900_000,
+        tsAvailable: 1_700_000_901_000,
+        bar: makeBar(1, "95", "96", "94", "96", false),
+        isBarClosed: false,
+      },
+      {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "15m",
+        tsEvent: 1_700_000_900_000,
+        tsAvailable: 1_700_000_902_000,
+        bar: makeBar(1, "95", "105", "94", "105", false),
+        isBarClosed: false,
+      },
+      {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "15m",
+        tsEvent: 1_700_000_900_000,
+        tsAvailable: 1_700_000_903_000,
+        bar: makeBar(1, "95", "108", "94", "108", false),
+        isBarClosed: false,
+      },
+    ];
+
+    let subscribeCalls = 0;
+    let returnCalls = 0;
+    let remainingTicks = [...ticks];
+
+    const df: DataFoundationPort = {
+      instruments: baseDf.instruments,
+      queryPit: baseDf.queryPit.bind(baseDf),
+      freezeEvidenceSnapshot: baseDf.freezeEvidenceSnapshot.bind(baseDf),
+      getEvidenceSnapshot: baseDf.getEvidenceSnapshot.bind(baseDf),
+      subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+        subscribeCalls += 1;
+        return {
+          [Symbol.asyncIterator](): AsyncIterator<MarketTickEvent> {
+            return {
+              async next(): Promise<IteratorResult<MarketTickEvent>> {
+                const nextTick = remainingTicks.shift();
+                if (!nextTick) {
+                  return { value: undefined, done: true };
+                }
+                return { value: nextTick, done: false };
+              },
+              async return(): Promise<IteratorResult<MarketTickEvent>> {
+                returnCalls += 1;
+                return { value: undefined, done: true };
+              },
+            };
+          },
+        };
+      },
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+      streamRetryBaseMs: 20,
+      maxStreamRetries: 3,
+      now: () => 1_700_005_000_000,
+    });
+
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((e) => events.push(e));
+
+    await core.upsertAlertRule({
+      alertId: "rule-recover-100",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Recover cross 100",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+
+    // Fail processing on the very first tick only
+    const originalProcess = core.processMarketTick.bind(core);
+    let failedOnce = false;
+    core.processMarketTick = async (tick) => {
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error("Transient tick processing error");
+      }
+      return originalProcess(tick);
+    };
+
+    await core.setFocusedStreams([
+      { instrumentId: "binance_usdm:BTC/USDT:USDT", timeframe: "15m" },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(subscribeCalls).toBeGreaterThanOrEqual(2);
+    expect(returnCalls).toBeGreaterThanOrEqual(1);
+    expect(
+      events.some(
+        (e) =>
+          e.type === "feed.status" &&
+          e.status.mode === "RECONNECTING" &&
+          e.status.reconnectAttempt === 1,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) => e.type === "market.tick" && e.tick.bar.close === "108",
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) => e.type === "alert.triggered" && e.trigger.alertId === "rule-recover-100",
+      ),
+    ).toBe(true);
+
+    core.close();
+  });
+
+  it("isolates read-only computeChartState from trackedViews and plugin.evaluated broadcasts (P2-1)", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const bar0 = makeBar(0, "10", "12", "9", "10");
+    const bar1 = makeBar(1, "10", "22", "10", "20");
+    const bar2 = makeBar(2, "20", "32", "19", "30");
+    const df = new FakeDataFoundation([bar0, bar1, bar2]);
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+      now: () => 1_700_005_000_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: true,
+      params: { period: 2 },
+      updatedTs: 1_700_000_000_000,
+    });
+
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((e) => events.push(e));
+
+    // Live bar-close tick establishes tracked view at bar2.tsAvailable
+    await core.processMarketTick({
+      instrumentId: bar2.instrumentId,
+      timeframe: bar2.timeframe,
+      tsEvent: bar2.tsEvent,
+      tsAvailable: bar2.tsAvailable,
+      bar: bar2,
+      isBarClosed: true,
+    });
+    const liveEvalCount = events.filter((e) => e.type === "plugin.evaluated").length;
+    expect(liveEvalCount).toBe(1);
+
+    // Read-only historical query at bar0.tsAvailable must NOT emit plugin.evaluated or overwrite trackedViews
+    const historical = await core.computeChartState(
+      bar0.instrumentId,
+      bar0.timeframe,
+      bar0.tsAvailable,
+    );
+    expect(historical.cutoffTs).toBe(bar0.tsAvailable);
+    expect(events.filter((e) => e.type === "plugin.evaluated")).toHaveLength(1);
+
+    // Subsequent setPluginConfig recomputes tracked live view at bar2.tsAvailable (NOT historical bar0.tsAvailable)
+    await core.setPluginConfig({
+      pluginId: "indicator.ema",
+      enabled: true,
+      params: { period: 3 },
+      updatedTs: 1_700_001_000_000,
+    });
+    const evalEvents = events.filter(
+      (e): e is Extract<CoreEvent, { type: "plugin.evaluated" }> => e.type === "plugin.evaluated",
+    );
+    expect(evalEvents).toHaveLength(2);
+    expect(evalEvents[1]?.cutoffTs).toBe(bar2.tsAvailable);
+
+    core.close();
+  });
+
+  it("persists LATCHED_STOP mode across DeterministicCore restarts and requires HUMAN to release (P2-3)", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "talaria-latch-core-"));
+    const dbPath = path.join(tempDir, "core_state.sqlite");
+    try {
+      const df = new FakeDataFoundation([makeBar(0, "100", "105", "95", "102")]);
+
+      const core1 = new DeterministicCore({
+        dataFoundation: df,
+        dbPath,
+        defaultPluginEnabled: false,
+        now: () => 1_700_000_000_000,
+      });
+      expect(core1.executionSeam.mode).toBe("ANALYSIS_ONLY");
+      await core1.executionSeam.triggerLatchingStop("anomaly", "external-agent");
+      expect(core1.executionSeam.mode).toBe("LATCHED_STOP");
+      core1.close();
+
+      const core2 = new DeterministicCore({
+        dataFoundation: df,
+        dbPath,
+        defaultPluginEnabled: false,
+        now: () => 1_700_000_100_000,
+      });
+      expect(core2.executionSeam.mode).toBe("LATCHED_STOP");
+      await expect(
+        core2.executionSeam.releaseLatchingStop("external-agent", "EXTERNAL_AGENT"),
+      ).rejects.toThrow(/HUMAN/);
+      expect(core2.executionSeam.mode).toBe("LATCHED_STOP");
+
+      await core2.executionSeam.releaseLatchingStop("trader-1", "HUMAN");
+      expect(core2.executionSeam.mode).toBe("ANALYSIS_ONLY");
+      core2.close();
+
+      const core3 = new DeterministicCore({
+        dataFoundation: df,
+        dbPath,
+        defaultPluginEnabled: false,
+        now: () => 1_700_000_200_000,
+      });
+      expect(core3.executionSeam.mode).toBe("ANALYSIS_ONLY");
+      core3.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -14,7 +14,8 @@ import {
   type SnapshotReason,
   type Timeframe,
 } from "@talaria/types";
-import { barQuoteScale } from "./decimal-normalize.js";
+import { resolvePathInsideRoot } from "./catalog.js";
+import { alignDecimalToScale, barQuoteStorageScale } from "./decimal-normalize.js";
 import {
   DuckDbSession,
   mapDuckBarRow,
@@ -104,6 +105,10 @@ function canonicalPayloadHash(view: PointInTimeView): string {
   return sha256Buffer(JSON.stringify(payloadObj));
 }
 
+export interface SnapshotStoreOptions {
+  readonly readOnly?: boolean;
+}
+
 /**
  * Immutable EvidenceSnapshot store (`snapshots.sqlite` + `snapshots/<id>.parquet`).
  */
@@ -111,24 +116,52 @@ export class SnapshotStore {
   readonly dbPath: string;
   readonly snapshotsDir: string;
   private readonly dataDir: string;
-  private readonly db: DatabaseSync;
+  private readonly readOnly: boolean;
+  private db: DatabaseSync | null = null;
   private readonly session: DuckDbSession;
 
-  constructor(dataDir: string, session: DuckDbSession = new DuckDbSession()) {
+  constructor(
+    dataDir: string,
+    session: DuckDbSession = new DuckDbSession(),
+    options: SnapshotStoreOptions = {},
+  ) {
     this.dataDir = dataDir;
     this.session = session;
-    mkdirSync(dataDir, { recursive: true });
+    this.readOnly = options.readOnly === true;
     this.snapshotsDir = path.join(dataDir, "snapshots");
-    mkdirSync(this.snapshotsDir, { recursive: true });
     this.dbPath = path.join(dataDir, "snapshots.sqlite");
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.initSchema();
+    if (!this.readOnly) {
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(this.snapshotsDir, { recursive: true });
+      this.db = new DatabaseSync(this.dbPath);
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.initSchema();
+    }
+  }
+
+  private getDbForRead(): DatabaseSync | null {
+    if (this.db) {
+      return this.db;
+    }
+    if (!existsSync(this.dbPath)) {
+      return null;
+    }
+    this.db = new DatabaseSync(this.dbPath, { readOnly: true });
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    return this.db;
+  }
+
+  private getDbForWrite(): DatabaseSync {
+    if (this.readOnly || !this.db) {
+      throw new Error("SnapshotStore is in read-only mode");
+    }
+    return this.db;
   }
 
   private initSchema(): void {
-    this.db.exec(`
+    const db = this.getDbForWrite();
+    db.exec(`
       CREATE TABLE IF NOT EXISTS evidence_snapshots (
         snapshot_id TEXT PRIMARY KEY,
         instrument_id TEXT NOT NULL,
@@ -153,9 +186,10 @@ export class SnapshotStore {
   }
 
   private ensureColumn(table: string, column: string, typeDef: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    const db = this.getDbForWrite();
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
     if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
     }
   }
 
@@ -164,19 +198,80 @@ export class SnapshotStore {
     reason: SnapshotReason,
     createdTs: number,
   ): Promise<EvidenceSnapshot> {
+    const db = this.getDbForWrite();
     const snapshotId = `snap-${createdTs}-${randomUUID().slice(0, 8)}`;
-    const sha256 = canonicalPayloadHash(view);
     const relParquetPath = path.posix.join("snapshots", `${snapshotId}.parquet`);
-    const absParquetPath = path.join(this.dataDir, relParquetPath);
-    const tmpParquetPath = path.join(this.snapshotsDir, `.${snapshotId}.parquet.tmp`);
-    const manifestPath = path.join(this.snapshotsDir, `${snapshotId}.manifest.json`);
+    const absParquetPath = resolvePathInsideRoot(this.dataDir, relParquetPath);
+    const tmpParquetPath = resolvePathInsideRoot(
+      this.dataDir,
+      path.posix.join("snapshots", `.${snapshotId}.parquet.tmp`),
+    );
+    const manifestPath = resolvePathInsideRoot(
+      this.dataDir,
+      path.posix.join("snapshots", `${snapshotId}.manifest.json`),
+    );
 
     const priceScale = view.instrument.priceScale;
     const qtyScale = view.instrument.qtyScale;
-    const qScale = barQuoteScale(view.instrument);
+    const qScale = barQuoteStorageScale(view.instrument);
 
-    const liquidations = view.liquidations ?? [];
-    const orderBookSummaries = view.orderBookSummaries ?? [];
+    // Align decimals to exact Parquet storage scales before computing canonicalPayloadHash
+    // so freeze and getVerified readback match byte-for-byte with zero SHA-256 mismatch.
+    const alignedBars: BarRecord[] = view.bars.map((b) => ({
+      ...b,
+      open: alignDecimalToScale(b.open, priceScale),
+      high: alignDecimalToScale(b.high, priceScale),
+      low: alignDecimalToScale(b.low, priceScale),
+      close: alignDecimalToScale(b.close, priceScale),
+      volume: alignDecimalToScale(b.volume, qtyScale),
+      ...(b.quoteVolume !== undefined
+        ? { quoteVolume: alignDecimalToScale(b.quoteVolume, qScale) }
+        : {}),
+      ...(b.takerBuyVolume !== undefined
+        ? { takerBuyVolume: alignDecimalToScale(b.takerBuyVolume, qtyScale) }
+        : {}),
+      ...(b.takerBuyQuoteVolume !== undefined
+        ? { takerBuyQuoteVolume: alignDecimalToScale(b.takerBuyQuoteVolume, qScale) }
+        : {}),
+    }));
+    const alignedDerivs: DerivativeRecord[] = view.derivatives.map((d) => ({
+      ...d,
+      value: alignDecimalToScale(d.value, 12),
+    }));
+    const alignedLiqs: LiquidationRecord[] = (view.liquidations ?? []).map((l) => ({
+      ...l,
+      price: alignDecimalToScale(l.price, priceScale),
+      qty: alignDecimalToScale(l.qty, qtyScale),
+      notional: alignDecimalToScale(l.notional, 12),
+    }));
+    const alignedObs: OrderBookSummaryRecord[] = (view.orderBookSummaries ?? []).map((ob) => ({
+      ...ob,
+      bestBid: alignDecimalToScale(ob.bestBid, priceScale),
+      bestAsk: alignDecimalToScale(ob.bestAsk, priceScale),
+      spreadBps: alignDecimalToScale(ob.spreadBps, 12),
+      bidDepth05Pct: alignDecimalToScale(ob.bidDepth05Pct, 12),
+      askDepth05Pct: alignDecimalToScale(ob.askDepth05Pct, 12),
+      obi05Pct: alignDecimalToScale(ob.obi05Pct, 12),
+      bidDepth20Pct: alignDecimalToScale(ob.bidDepth20Pct, 12),
+      askDepth20Pct: alignDecimalToScale(ob.askDepth20Pct, 12),
+      obi20Pct: alignDecimalToScale(ob.obi20Pct, 12),
+      wallBandPct: alignDecimalToScale(ob.wallBandPct, 12),
+      bidWallPrice: alignDecimalToScale(ob.bidWallPrice, priceScale),
+      bidWallNotional: alignDecimalToScale(ob.bidWallNotional, 12),
+      askWallPrice: alignDecimalToScale(ob.askWallPrice, priceScale),
+      askWallNotional: alignDecimalToScale(ob.askWallNotional, 12),
+    }));
+    const normalizedView: PointInTimeView = {
+      ...view,
+      bars: alignedBars,
+      derivatives: alignedDerivs,
+      ...(view.liquidations !== undefined ? { liquidations: alignedLiqs } : {}),
+      ...(view.orderBookSummaries !== undefined ? { orderBookSummaries: alignedObs } : {}),
+    };
+    const sha256 = canonicalPayloadHash(normalizedView);
+
+    const liquidations = alignedLiqs;
+    const orderBookSummaries = alignedObs;
 
     await this.session.withConnection(async (conn) => {
       await conn.run(`
@@ -193,9 +288,9 @@ export class SnapshotStore {
           low DECIMAL(18, ${priceScale}),
           close DECIMAL(18, ${priceScale}),
           volume DECIMAL(18, ${qtyScale}),
-          quote_volume DECIMAL(18, ${qScale}),
+          quote_volume DECIMAL(38, ${qScale}),
           taker_buy_volume DECIMAL(18, ${qtyScale}),
-          taker_buy_quote_volume DECIMAL(18, ${qScale}),
+          taker_buy_quote_volume DECIMAL(38, ${qScale}),
           is_closed BOOLEAN,
           deriv_value DECIMAL(38, 12),
           next_funding_ts BIGINT,
@@ -232,9 +327,9 @@ export class SnapshotStore {
           CAST($10 AS DECIMAL(18, ${priceScale})),
           CAST($11 AS DECIMAL(18, ${priceScale})),
           CAST($12 AS DECIMAL(18, ${qtyScale})),
-          CAST($13 AS DECIMAL(18, ${qScale})),
+          CAST($13 AS DECIMAL(38, ${qScale})),
           CAST($14 AS DECIMAL(18, ${qtyScale})),
-          CAST($15 AS DECIMAL(18, ${qScale})),
+          CAST($15 AS DECIMAL(38, ${qScale})),
           $16,
           CAST($17 AS DECIMAL(38, 12)),
           $18, $19, $20,
@@ -267,7 +362,7 @@ export class SnapshotStore {
       };
       try {
         let seq = 0;
-        for (const bar of view.bars) {
+        for (const bar of normalizedView.bars) {
           seq += 1;
           stmt.bindVarchar(1, "bar");
           stmt.bindInteger(2, seq);
@@ -303,7 +398,7 @@ export class SnapshotStore {
           await stmt.run();
           stmt.clearBindings();
         }
-        for (const deriv of view.derivatives) {
+        for (const deriv of normalizedView.derivatives) {
           seq += 1;
           stmt.bindVarchar(1, "derivative");
           stmt.bindInteger(2, seq);
@@ -417,9 +512,9 @@ export class SnapshotStore {
     };
     writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, "utf8");
 
-    this.db.exec("BEGIN IMMEDIATE");
+    db.exec("BEGIN IMMEDIATE");
     try {
-      this.db
+      db
         .prepare(
           `
           INSERT INTO evidence_snapshots (
@@ -432,45 +527,49 @@ export class SnapshotStore {
         )
         .run(
           snapshotId,
-          view.instrument.instrumentId,
-          view.timeframe,
-          view.cutoffTs,
+          normalizedView.instrument.instrumentId,
+          normalizedView.timeframe,
+          normalizedView.cutoffTs,
           reason,
           sha256,
           parquetSha256,
           createdTs,
-          view.bars.length,
-          view.derivatives.length,
+          normalizedView.bars.length,
+          normalizedView.derivatives.length,
           liquidations.length,
           orderBookSummaries.length,
           relParquetPath,
-          JSON.stringify(view.instrument),
+          JSON.stringify(normalizedView.instrument),
         );
-      this.db.exec("COMMIT");
+      db.exec("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      db.exec("ROLLBACK");
       throw error;
     }
 
     const base = EvidenceSnapshotSchema.parse({
       snapshotId,
-      instrumentId: view.instrument.instrumentId,
-      timeframe: view.timeframe,
-      cutoffTs: view.cutoffTs,
+      instrumentId: normalizedView.instrument.instrumentId,
+      timeframe: normalizedView.timeframe,
+      cutoffTs: normalizedView.cutoffTs,
       reason,
       sha256,
       createdTs,
-      barCount: view.bars.length,
-      derivativeCount: view.derivatives.length,
+      barCount: normalizedView.bars.length,
+      derivativeCount: normalizedView.derivatives.length,
       liquidationCount: liquidations.length,
       orderBookSummaryCount: orderBookSummaries.length,
       parquetPath: absParquetPath,
     });
-    return { ...base, view };
+    return { ...base, view: normalizedView };
   }
 
   async getVerified(snapshotId: string): Promise<EvidenceSnapshot | null> {
-    const row = this.db
+    const db = this.getDbForRead();
+    if (!db) {
+      return null;
+    }
+    const row = db
       .prepare(
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
@@ -488,7 +587,7 @@ export class SnapshotStore {
     }
 
     const relParquetPath = row.parquet_path as string;
-    const absParquetPath = path.join(this.dataDir, relParquetPath);
+    const absParquetPath = resolvePathInsideRoot(this.dataDir, relParquetPath);
     if (!existsSync(absParquetPath)) {
       throw new Error(`Snapshot Parquet file missing for ${snapshotId}: ${absParquetPath}`);
     }
@@ -699,6 +798,7 @@ export class SnapshotStore {
   }
 
   close(): void {
-    this.db.close();
+    this.db?.close();
+    this.db = null;
   }
 }

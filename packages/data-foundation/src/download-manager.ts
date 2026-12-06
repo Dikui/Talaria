@@ -14,7 +14,8 @@ import {
   type Instrument,
   type Timeframe,
 } from "@talaria/types";
-import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
+import { BINANCE_VENUE, OKX_VENUE, resolvePathInsideRoot } from "./catalog.js";
+import { alignBarOpenFloor } from "./coverage-intervals.js";
 import { timeframeToMs } from "./decimal-normalize.js";
 import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
@@ -83,6 +84,7 @@ export interface DownloadManagerOptions {
   readonly manifestStore: ManifestStore;
   readonly runner: DownloadBackfillRunner;
   readonly now?: () => number;
+  readonly readOnly?: boolean;
 }
 
 function resolveRangeBounds(
@@ -151,7 +153,8 @@ function buildVenueCoverageNote(venue: string, includeDerivatives: boolean): str
 export class DownloadManager {
   readonly dbPath: string;
   private readonly dataDir: string;
-  private readonly db: DatabaseSync;
+  private readonly readOnly: boolean;
+  private db: DatabaseSync | null = null;
   private readonly manifestStore: ManifestStore;
   private readonly runner: DownloadBackfillRunner;
   private readonly now: () => number;
@@ -162,20 +165,48 @@ export class DownloadManager {
 
   constructor(options: DownloadManagerOptions) {
     this.dataDir = options.dataDir;
-    mkdirSync(this.dataDir, { recursive: true });
+    this.readOnly = options.readOnly === true;
     this.dbPath = path.join(this.dataDir, "downloads.sqlite");
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.manifestStore = options.manifestStore;
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
-    this.initSchema();
+    if (!this.readOnly) {
+      mkdirSync(this.dataDir, { recursive: true });
+      this.db = new DatabaseSync(this.dbPath);
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.initSchema();
+    }
+  }
+
+  private getDbForRead(): DatabaseSync | null {
+    if (this.db) {
+      return this.db;
+    }
+    if (!existsSync(this.dbPath)) {
+      return null;
+    }
+    this.db = new DatabaseSync(this.dbPath, { readOnly: true });
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    return this.db;
+  }
+
+  private getDbForWrite(): DatabaseSync {
+    if (this.readOnly || !this.db) {
+      throw new Error("DownloadManager is in read-only mode");
+    }
+    return this.db;
+  }
+
+  private isMissingTableError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.includes("no such table");
   }
 
   private initSchema(): void {
-    this.db.exec(`
+    const db = this.getDbForWrite();
+    db.exec(`
       CREATE TABLE IF NOT EXISTS download_jobs (
         job_id TEXT PRIMARY KEY,
         venue TEXT NOT NULL,
@@ -204,17 +235,18 @@ export class DownloadManager {
     this.ensureColumn("derivative_granularities_json", "TEXT");
 
     // Recover interrupted RUNNING jobs on restart
-    this.db
+    db
       .prepare("UPDATE download_jobs SET state = 'PAUSED', current_step = 'Interrupted on shutdown' WHERE state = 'RUNNING'")
       .run();
   }
 
   private ensureColumn(columnName: string, definitionSql: string): void {
-    const cols = this.db
+    const db = this.getDbForWrite();
+    const cols = db
       .prepare("PRAGMA table_info(download_jobs)")
       .all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === columnName)) {
-      this.db.exec(`ALTER TABLE download_jobs ADD COLUMN ${columnName} ${definitionSql}`);
+      db.exec(`ALTER TABLE download_jobs ADD COLUMN ${columnName} ${definitionSql}`);
     }
   }
 
@@ -222,7 +254,8 @@ export class DownloadManager {
     readonly completedKeys: Set<string>;
     readonly skipBars: boolean;
   } {
-    const row = this.db
+    const db = this.getDbForWrite();
+    const row = db
       .prepare("SELECT completed_keys_json, skip_bars FROM download_jobs WHERE job_id = ?")
       .get(jobId) as { completed_keys_json?: string; skip_bars?: number } | undefined;
     let parsedKeys: string[] = [];
@@ -243,7 +276,7 @@ export class DownloadManager {
   }
 
   private saveCompletedKeys(jobId: string, keys: ReadonlySet<string>): void {
-    this.db
+    this.getDbForWrite()
       .prepare("UPDATE download_jobs SET completed_keys_json = ? WHERE job_id = ?")
       .run(JSON.stringify(Array.from(keys)), jobId);
   }
@@ -269,7 +302,7 @@ export class DownloadManager {
     const bounds = this.manifestStore.getCoverageSummary(instrumentId);
     let bytesOnDisk = 0;
     for (const relPath of bounds.filePaths) {
-      const absPath = path.join(this.dataDir, relPath);
+      const absPath = resolvePathInsideRoot(this.dataDir, relPath);
       if (existsSync(absPath)) {
         bytesOnDisk += statSync(absPath).size;
       }
@@ -290,7 +323,7 @@ export class DownloadManager {
 
   private saveJob(job: DownloadJob, skipBars = false): void {
     const validated = DownloadJobSchema.parse(job);
-    this.db
+    this.getDbForWrite()
       .prepare(
         `
         INSERT INTO download_jobs (
@@ -378,17 +411,39 @@ export class DownloadManager {
   }
 
   getJob(jobId: string): DownloadJob | null {
-    const row = this.db
-      .prepare("SELECT * FROM download_jobs WHERE job_id = ?")
-      .get(jobId) as Record<string, unknown> | undefined;
-    return row ? this.rowToJob(row) : null;
+    const db = this.getDbForRead();
+    if (!db) {
+      return null;
+    }
+    try {
+      const row = db
+        .prepare("SELECT * FROM download_jobs WHERE job_id = ?")
+        .get(jobId) as Record<string, unknown> | undefined;
+      return row ? this.rowToJob(row) : null;
+    } catch (error) {
+      if (this.readOnly && this.isMissingTableError(error)) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   listJobs(): readonly DownloadJob[] {
-    const rows = this.db
-      .prepare("SELECT * FROM download_jobs ORDER BY created_ts DESC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.rowToJob(r));
+    const db = this.getDbForRead();
+    if (!db) {
+      return [];
+    }
+    try {
+      const rows = db
+        .prepare("SELECT * FROM download_jobs ORDER BY created_ts DESC")
+        .all() as Record<string, unknown>[];
+      return rows.map((r) => this.rowToJob(r));
+    } catch (error) {
+      if (this.readOnly && this.isMissingTableError(error)) {
+        return [];
+      }
+      throw error;
+    }
   }
 
   private findCoveringActiveJob(
@@ -400,7 +455,7 @@ export class DownloadManager {
     skipBars: boolean,
     derivativeGranularities?: readonly string[],
   ): DownloadJob | null {
-    const rows = this.db
+    const rows = this.getDbForWrite()
       .prepare(
         `
         SELECT * FROM download_jobs
@@ -431,27 +486,41 @@ export class DownloadManager {
   }
 
   hasCompletedDerivativeRange(instrumentId: string, startTs: number, endTs: number): boolean {
-    const row = this.db
-      .prepare(
-        `
-        SELECT 1 AS found
-        FROM download_jobs
-        WHERE instrument_id = ?
-          AND state = 'COMPLETED'
-          AND include_derivatives = 1
-          AND start_ts <= ?
-          AND end_ts >= ?
-        LIMIT 1
-      `,
-      )
-      .get(instrumentId, startTs, endTs) as { found?: number } | undefined;
-    return row?.found === 1;
+    const db = this.getDbForRead();
+    if (!db) {
+      return false;
+    }
+    try {
+      const row = db
+        .prepare(
+          `
+          SELECT 1 AS found
+          FROM download_jobs
+          WHERE instrument_id = ?
+            AND state = 'COMPLETED'
+            AND include_derivatives = 1
+            AND start_ts <= ?
+            AND end_ts >= ?
+          LIMIT 1
+        `,
+        )
+        .get(instrumentId, startTs, endTs) as { found?: number } | undefined;
+      return row?.found === 1;
+    } catch (error) {
+      if (this.readOnly && this.isMissingTableError(error)) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async enqueue(
     input: CreateDownloadJobInput,
     options?: { readonly skipBars?: boolean },
   ): Promise<DownloadJob> {
+    if (this.readOnly) {
+      throw new Error("DownloadManager is in read-only mode");
+    }
     const parsed = CreateDownloadJobInputSchema.parse(input);
     const instrument = this.runner.resolveInstrument(parsed.instrumentId);
     const nowTs = this.now();
@@ -521,6 +590,9 @@ export class DownloadManager {
     jobId: string,
     action: "pause" | "resume" | "cancel",
   ): Promise<DownloadJob | null> {
+    if (this.readOnly) {
+      throw new Error("DownloadManager is in read-only mode");
+    }
     const current = this.getJob(jobId);
     if (!current) {
       return null;
@@ -558,7 +630,7 @@ export class DownloadManager {
   }
 
   private ensureWorker(): void {
-    if (this.activeWorker || this.closed) {
+    if (this.readOnly || this.activeWorker || this.closed) {
       return;
     }
     this.activeWorker = this.runQueueLoop().finally(() => {
@@ -568,7 +640,7 @@ export class DownloadManager {
 
   private async runQueueLoop(): Promise<void> {
     while (!this.closed) {
-      const row = this.db
+      const row = this.getDbForWrite()
         .prepare("SELECT * FROM download_jobs WHERE state = 'QUEUED' ORDER BY created_ts ASC LIMIT 1")
         .get() as Record<string, unknown> | undefined;
       if (!row) {
@@ -605,17 +677,24 @@ export class DownloadManager {
       if (!skipBars) {
         for (const tf of job.timeframes) {
           const tfMs = timeframeToMs(tf);
-          const span = Math.max(tfMs, job.endTs - job.startTs);
+          const alignedStart = alignBarOpenFloor(job.startTs, tf);
+          const exclusiveEnd = job.endTs + 1;
+          const span = Math.max(tfMs, exclusiveEnd - alignedStart);
           const rawChunk = tfMs * 500;
           const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
           const chunkSpan = Math.max(rawChunk, minChunkForCap);
-          for (let t = job.startTs; t <= job.endTs; t += chunkSpan) {
-            const untilTs = Math.min(job.endTs, t + chunkSpan - tfMs);
+          for (
+            let chunkStart = alignedStart;
+            chunkStart < exclusiveEnd;
+            chunkStart += chunkSpan
+          ) {
+            const chunkEndExclusive = Math.min(exclusiveEnd, chunkStart + chunkSpan);
+            const untilTs = chunkEndExclusive - 1;
             tasks.push({
-              key: `bars:${tf}:${t}:${untilTs}`,
+              key: `bars:${tf}:${chunkStart}:${untilTs}`,
               kind: "bars",
               timeframe: tf,
-              sinceTs: t,
+              sinceTs: chunkStart,
               untilTs,
             });
           }
@@ -771,7 +850,8 @@ export class DownloadManager {
   }
 
   async cancelAndClearJobsForInstrument(instrumentId: string): Promise<void> {
-    const activeRows = this.db
+    const db = this.getDbForWrite();
+    const activeRows = db
       .prepare(
         "SELECT job_id FROM download_jobs WHERE instrument_id = ? AND state IN ('QUEUED', 'RUNNING', 'PAUSED')",
       )
@@ -782,12 +862,13 @@ export class DownloadManager {
     if (this.activeWorker) {
       await this.activeWorker.catch(() => {});
     }
-    this.db.prepare("DELETE FROM download_jobs WHERE instrument_id = ?").run(instrumentId);
+    db.prepare("DELETE FROM download_jobs WHERE instrument_id = ?").run(instrumentId);
   }
 
   async close(): Promise<void> {
     this.closed = true;
     await this.activeWorker?.catch(() => {});
-    this.db.close();
+    this.db?.close();
+    this.db = null;
   }
 }

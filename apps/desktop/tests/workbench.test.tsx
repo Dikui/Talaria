@@ -4,7 +4,7 @@
  * Provenance: Ticket 06, docs/architecture.md §4.4, THIRD_PARTY_NOTICES.md.
  * Scale: medium | Kind: spec
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   TIMEFRAMES,
@@ -3315,6 +3315,88 @@ describe("Workbench UI", () => {
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
       ]);
+    });
+  });
+
+  it("ignores stale historical plugin.evaluated events without overwriting newer live pane state", async () => {
+    const { client, emitEvent } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+      expect(screen.getByTestId("chart-price-svg")).toBeTruthy();
+    });
+
+    const baseTs = 1_700_000_000_000;
+    const liveCutoffTs = baseTs + 5 * 60_000;
+    const staleCutoffTs = baseTs + 2 * 60_000;
+
+    const liveOverlay: ChartOverlay = {
+      overlayId: "det-live-ov",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "DETERMINISTIC",
+      pluginId: "indicator.ema",
+      title: "Live Level",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50100"),
+        startTs: baseTs,
+      },
+      lineage: [],
+      createdTs: liveCutoffTs,
+      updatedTs: liveCutoffTs,
+      active: true,
+    };
+
+    const staleOverlay: ChartOverlay = {
+      ...liveOverlay,
+      overlayId: "det-stale-ov",
+      title: "Stale Historical Level",
+      createdTs: staleCutoffTs,
+      updatedTs: staleCutoffTs,
+    };
+
+    // Emit live evaluation (>= latest bar tsAvailable) -> accepted
+    act(() => {
+      emitEvent({
+        type: "plugin.evaluated",
+        tsUtc: liveCutoffTs,
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        pluginId: "indicator.ema",
+        cutoffTs: liveCutoffTs,
+        overlays: [liveOverlay],
+        series: [{ tsEvent: baseTs + 4 * 60_000, values: { ema: assertDecimalStr("50100") } }],
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("chart-price-svg").querySelector('[data-overlay-id="det-live-ov"]'),
+      ).not.toBeNull();
+    });
+
+    // Emit stale historical evaluation (< latest bar / live cutoffTs) -> ignored
+    act(() => {
+      emitEvent({
+        type: "plugin.evaluated",
+        tsUtc: liveCutoffTs + 1_000,
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        pluginId: "indicator.ema",
+        cutoffTs: staleCutoffTs,
+        overlays: [staleOverlay],
+        series: [{ tsEvent: baseTs + 60_000, values: { ema: assertDecimalStr("49000") } }],
+      });
+    });
+
+    await waitFor(() => {
+      const svg = screen.getByTestId("chart-price-svg");
+      expect(svg.querySelector('[data-overlay-id="det-live-ov"]')).not.toBeNull();
+      expect(svg.querySelector('[data-overlay-id="det-stale-ov"]')).toBeNull();
     });
   });
 });

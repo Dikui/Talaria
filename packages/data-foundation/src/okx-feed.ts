@@ -18,6 +18,12 @@ import {
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
 import {
+  alignBarOpenFloor,
+  computeEligibleClosedEndTs,
+  deriveCoverageFromBars,
+  type BarCoverageInterval,
+} from "./coverage-intervals.js";
+import {
   addExchangeDecimal,
   alignPriceToTick,
   alignQtyToStep,
@@ -31,6 +37,7 @@ import {
 import type {
   CcxtRestLike,
   CcxtWsLike,
+  HistoricalBarsFetchResult,
   HistoricalQueryOptions,
   MarketFeed,
   RawFundingRateEntry,
@@ -179,12 +186,15 @@ function scaleFromDecimalStr(step: DecimalStr): number {
   return dotIdx === -1 ? 0 : step.length - dotIdx - 1;
 }
 
+type OkxOhlcvRowFormat = "raw" | "ccxt";
+
 function normalizeOkxOhlcvRow(
   instrument: Instrument,
   timeframe: Timeframe,
   tuple: readonly (number | string | undefined)[],
   tsAvailable: number,
   isClosed: boolean,
+  rowFormat: OkxOhlcvRowFormat,
 ): BarRecord {
   const tsOpen = parseSafeInt(tuple[0]);
   if (tsOpen === null) {
@@ -195,24 +205,40 @@ function normalizeOkxOhlcvRow(
   const l = tuple[3];
   const c = tuple[4];
   const rawVol = tuple[5];
-  const rawVolCcyBase = tuple[6];
+  const rawVolCcy = tuple[6];
   const rawVolCcyQuote = tuple[7];
 
   let baseVolume: DecimalStr;
-  if (rawVolCcyBase !== undefined && rawVolCcyBase !== "" && rawVolCcyBase !== null) {
-    baseVolume = alignQtyToStep(rawVolCcyBase, instrument.qtyStep);
-  } else if (instrument.contractType === "perpetual" && instrument.contractSize) {
-    baseVolume = alignQtyToStep(
-      multiplyExchangeDecimal(rawVol, instrument.contractSize),
-      instrument.qtyStep,
-    );
-  } else {
-    baseVolume = alignQtyToStep(rawVol, instrument.qtyStep);
-  }
-
   let quoteVolume: DecimalStr | undefined;
-  if (rawVolCcyQuote !== undefined && rawVolCcyQuote !== "" && rawVolCcyQuote !== null) {
-    quoteVolume = normalizeExchangeDecimal(rawVolCcyQuote);
+
+  if (rowFormat === "ccxt") {
+    // CCXT unified fetchOHLCV / watchOHLCV already converts SWAP volume to base currency.
+    baseVolume = alignQtyToStep(rawVol, instrument.qtyStep);
+  } else if (instrument.contractType === "spot") {
+    // Raw OKX SPOT candles: [5]=vol (base), [6]=volCcy (quote), [7]=volCcyQuote (quote).
+    baseVolume = alignQtyToStep(rawVol, instrument.qtyStep);
+    const rawQuote =
+      rawVolCcyQuote !== undefined && rawVolCcyQuote !== "" && rawVolCcyQuote !== null
+        ? rawVolCcyQuote
+        : rawVolCcy;
+    if (rawQuote !== undefined && rawQuote !== "" && rawQuote !== null) {
+      quoteVolume = normalizeExchangeDecimal(rawQuote);
+    }
+  } else {
+    // Raw OKX SWAP candles: [5]=vol (contracts * contractSize), [6]=volCcy (base), [7]=volCcyQuote (quote).
+    if (rawVolCcy !== undefined && rawVolCcy !== "" && rawVolCcy !== null) {
+      baseVolume = alignQtyToStep(rawVolCcy, instrument.qtyStep);
+    } else if (instrument.contractSize) {
+      baseVolume = alignQtyToStep(
+        multiplyExchangeDecimal(rawVol, instrument.contractSize),
+        instrument.qtyStep,
+      );
+    } else {
+      baseVolume = alignQtyToStep(rawVol, instrument.qtyStep);
+    }
+    if (rawVolCcyQuote !== undefined && rawVolCcyQuote !== "" && rawVolCcyQuote !== null) {
+      quoteVolume = normalizeExchangeDecimal(rawVolCcyQuote);
+    }
   }
 
   return BarRecordSchema.parse({
@@ -250,6 +276,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private restClient: CcxtRestLike | null;
   private wsClient: CcxtWsLike | null;
   private readonly injectedRestOnly: boolean;
+  private readonly injectedWsClient: boolean;
   private readonly hasCustomFetchFn: boolean;
   private readonly fetchFn: OkxFetchLike;
   private readonly now: () => number;
@@ -262,6 +289,7 @@ export class CcxtOkxFeed implements MarketFeed {
     this.restClient = options.restClient ?? null;
     this.wsClient = options.wsClient ?? null;
     this.injectedRestOnly = Boolean(options.restClient && !options.fetchFn);
+    this.injectedWsClient = Boolean(options.wsClient);
     this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.fetchFn =
       options.fetchFn ??
@@ -364,7 +392,15 @@ export class CcxtOkxFeed implements MarketFeed {
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<readonly BarRecord[]> {
-    const fetchTs = this.now();
+    const res = await this.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
+    return res.bars;
+  }
+
+  async fetchHistoricalBarsWithMeta(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options: HistoricalQueryOptions = {},
+  ): Promise<HistoricalBarsFetchResult> {
     if (this.injectedRestOnly && this.restClient) {
       const rawBars = await this.restClient.fetchOHLCV(
         instrument.symbol,
@@ -372,16 +408,35 @@ export class CcxtOkxFeed implements MarketFeed {
         options.sinceTs,
         options.limit,
       );
+      const fetchTs = this.now();
       const closedBars: BarRecord[] = [];
       for (const tuple of rawBars) {
         const tsOpen = parseSafeInt(tuple[0]);
         if (tsOpen === null) continue;
         if (options.untilTs !== undefined && tsOpen > options.untilTs) continue;
         if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
-        closedBars.push(normalizeOkxOhlcvRow(instrument, timeframe, tuple, fetchTs, true));
+        closedBars.push(
+          normalizeOkxOhlcvRow(instrument, timeframe, tuple, fetchTs, true, "ccxt"),
+        );
       }
       closedBars.sort((a, b) => a.tsEvent - b.tsEvent);
-      return closedBars;
+      const untilTs = options.untilTs ?? fetchTs;
+      const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
+      const hitLimit = options.limit !== undefined && rawBars.length >= options.limit;
+      let coveredRanges: readonly BarCoverageInterval[];
+      if (!hitLimit && options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
+        coveredRanges = [{ startTs: options.sinceTs, endTs: coveredEndTs }];
+      } else if (hitLimit && closedBars.length > 0 && options.sinceTs !== undefined) {
+        coveredRanges = [
+          {
+            startTs: options.sinceTs,
+            endTs: barCloseTs(closedBars[closedBars.length - 1]!.tsEvent, timeframe),
+          },
+        ];
+      } else {
+        coveredRanges = deriveCoverageFromBars(closedBars);
+      }
+      return { bars: closedBars, coveredRanges, degraded: false };
     }
 
     if (timeframe === "8h") {
@@ -391,13 +446,14 @@ export class CcxtOkxFeed implements MarketFeed {
           ? Math.floor(options.sinceTs / eightHourMs) * eightHourMs
           : undefined;
       const limit4h = options.limit !== undefined ? options.limit * 2 + 2 : undefined;
-      const bars4h = await this.fetchHistoricalBars(instrument, "4h", {
+      const res4h = await this.fetchHistoricalBarsWithMeta(instrument, "4h", {
         ...(alignedSince !== undefined ? { sinceTs: alignedSince } : {}),
         ...(options.untilTs !== undefined ? { untilTs: options.untilTs } : {}),
         ...(limit4h !== undefined ? { limit: limit4h } : {}),
       });
+      const fetchTs = this.now();
       const buckets = new Map<number, BarRecord[]>();
-      for (const bar of bars4h) {
+      for (const bar of res4h.bars) {
         if (!bar.isClosed) continue;
         const bucketTs = Math.floor(bar.tsEvent / eightHourMs) * eightHourMs;
         let list = buckets.get(bucketTs);
@@ -442,15 +498,35 @@ export class CcxtOkxFeed implements MarketFeed {
         );
       }
       out.sort((a, b) => a.tsEvent - b.tsEvent);
-      if (options.limit !== undefined && out.length > options.limit) {
-        return out.slice(out.length - options.limit);
+      const result =
+        options.limit !== undefined && out.length > options.limit
+          ? out.slice(out.length - options.limit)
+          : out;
+      if (res4h.degraded) {
+        return {
+          bars: result,
+          coveredRanges: deriveCoverageFromBars(result),
+          degraded: true,
+        };
       }
-      return out;
+      const untilBound = options.untilTs ?? fetchTs;
+      const coveredEndTs = computeEligibleClosedEndTs(untilBound, fetchTs, "8h");
+      const hitLimit = options.limit !== undefined && out.length >= options.limit;
+      let coveredRanges: readonly BarCoverageInterval[];
+      if (!hitLimit && options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
+        coveredRanges = [{ startTs: options.sinceTs, endTs: coveredEndTs }];
+      } else if (result.length > 0 && result[0]!.tsEvent < coveredEndTs) {
+        coveredRanges = [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }];
+      } else {
+        coveredRanges = deriveCoverageFromBars(result);
+      }
+      return { bars: result, coveredRanges, degraded: false };
     }
 
+    const initialFetchTs = this.now();
     const instId = toOkxInstId(instrument);
     const okxBar = OKX_BAR_PARAM_MAP[timeframe] ?? "1m";
-    const untilBound = options.untilTs ?? fetchTs;
+    const initialUntilBound = options.untilTs ?? initialFetchTs;
     const sinceBound = options.sinceTs;
     const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 100) + 1) : 200;
 
@@ -463,9 +539,10 @@ export class CcxtOkxFeed implements MarketFeed {
       timeframe === "1m" &&
       !(options.limit !== undefined && options.limit <= 1000) &&
       sinceBound !== undefined &&
-      (untilBound - sinceBound > THIRTY_DAYS_MS || fetchTs - sinceBound > THIRTY_DAYS_MS)
+      (initialUntilBound - sinceBound > THIRTY_DAYS_MS ||
+        initialFetchTs - sinceBound > THIRTY_DAYS_MS)
     ) {
-      const archiveUntil = Math.min(untilBound, fetchTs - 86_400_000);
+      const archiveUntil = Math.min(initialUntilBound, initialFetchTs - 86_400_000);
       if (archiveUntil >= sinceBound) {
         const archiveRows = await this.fetchArchiveRows(
           "2",
@@ -475,11 +552,12 @@ export class CcxtOkxFeed implements MarketFeed {
           archiveUntil,
           "monthly",
         );
+        const archiveReceiptTs = this.now();
         for (const cols of archiveRows) {
           const tsOpen = parseSafeInt(cols[0]);
           if (tsOpen === null) continue;
-          if (tsOpen < sinceBound || tsOpen > untilBound) continue;
-          if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (tsOpen < sinceBound || tsOpen > initialUntilBound) continue;
+          if (barCloseTs(tsOpen, timeframe) > archiveReceiptTs) continue;
           if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
           if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
           byTs.set(
@@ -488,8 +566,9 @@ export class CcxtOkxFeed implements MarketFeed {
               instrument,
               timeframe,
               [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]],
-              fetchTs,
+              archiveReceiptTs,
               true,
+              "raw",
             ),
           );
         }
@@ -501,14 +580,16 @@ export class CcxtOkxFeed implements MarketFeed {
       byTs.size > 0 &&
       sinceBound !== undefined &&
       minArchiveTs <= sinceBound &&
-      maxArchiveTs >= untilBound - oneMinMs;
+      maxArchiveTs >= initialUntilBound - oneMinMs;
     const restSinceBound =
       byTs.size > 0 && sinceBound !== undefined && minArchiveTs <= sinceBound
         ? maxArchiveTs + oneMinMs
         : sinceBound;
 
+    let degraded = false;
     if (!archiveFullyCovered) {
-      let cursorAfter: number | undefined = untilBound + timeframeToMs(timeframe);
+      let cursorAfter: number | undefined = initialUntilBound + timeframeToMs(timeframe);
+      let completedNormally = false;
       for (let page = 0; page < maxPages; page += 1) {
         const endpoint = page === 0 && options.untilTs === undefined
           ? "/api/v5/market/candles"
@@ -528,9 +609,13 @@ export class CcxtOkxFeed implements MarketFeed {
           if (page === 0 && byTs.size === 0) {
             throw new Error(`Failed to fetch OKX candles for ${instId}`);
           }
+          degraded = true;
+          completedNormally = true;
           break;
         }
+        const pageReceiptTs = this.now();
         if (!Array.isArray(rows) || rows.length === 0) {
+          completedNormally = true;
           break;
         }
 
@@ -544,29 +629,85 @@ export class CcxtOkxFeed implements MarketFeed {
           if (options.untilTs !== undefined && tsOpen > options.untilTs) continue;
           if (restSinceBound !== undefined && tsOpen < restSinceBound) continue;
           const confirmFlag = rawRow[8];
-          if (confirmFlag === "0" || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (confirmFlag === "0" || barCloseTs(tsOpen, timeframe) > pageReceiptTs) continue;
           if (!byTs.has(tsOpen)) {
             byTs.set(
               tsOpen,
-              normalizeOkxOhlcvRow(instrument, timeframe, rawRow, fetchTs, true),
+              normalizeOkxOhlcvRow(instrument, timeframe, rawRow, pageReceiptTs, true, "raw"),
             );
             addedInPage += 1;
           }
         }
 
-        if (oldestTsInPage === Number.MAX_SAFE_INTEGER) break;
-        if (restSinceBound !== undefined && oldestTsInPage <= restSinceBound) break;
-        if (options.limit !== undefined && byTs.size >= options.limit) break;
-        if (addedInPage === 0 && cursorAfter !== undefined && oldestTsInPage >= cursorAfter) break;
+        if (oldestTsInPage === Number.MAX_SAFE_INTEGER) {
+          completedNormally = true;
+          break;
+        }
+        if (restSinceBound !== undefined && oldestTsInPage <= restSinceBound) {
+          completedNormally = true;
+          break;
+        }
+        if (options.limit !== undefined && byTs.size >= options.limit) {
+          completedNormally = true;
+          break;
+        }
+        if (addedInPage === 0 && cursorAfter !== undefined && oldestTsInPage >= cursorAfter) {
+          completedNormally = true;
+          break;
+        }
         cursorAfter = oldestTsInPage;
+      }
+      if (!completedNormally) {
+        degraded = true;
       }
     }
 
     const sorted = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
-    if (options.limit !== undefined && sorted.length > options.limit) {
-      return sorted.slice(sorted.length - options.limit);
+    const result =
+      options.limit !== undefined && sorted.length > options.limit
+        ? sorted.slice(sorted.length - options.limit)
+        : sorted;
+
+    if (degraded) {
+      return {
+        bars: result,
+        coveredRanges: deriveCoverageFromBars(result),
+        degraded: true,
+      };
     }
-    return sorted;
+
+    const finalFetchTs = this.now();
+    const untilBound = options.untilTs ?? finalFetchTs;
+    const coveredEndTs = computeEligibleClosedEndTs(untilBound, finalFetchTs, timeframe);
+    const hitLimit = options.limit !== undefined && sorted.length >= options.limit;
+    let coveredRanges: readonly BarCoverageInterval[];
+    if (!hitLimit) {
+      if (sinceBound !== undefined && sinceBound < coveredEndTs) {
+        coveredRanges = [{ startTs: sinceBound, endTs: coveredEndTs }];
+      } else if (result.length > 0 && result[0]!.tsEvent < coveredEndTs) {
+        coveredRanges = [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }];
+      } else {
+        coveredRanges = deriveCoverageFromBars(result);
+      }
+    } else if (result.length > 0 && result[0]!.tsEvent < coveredEndTs) {
+      const startTs =
+        sinceBound !== undefined &&
+        result[0]!.tsEvent <= alignBarOpenFloor(sinceBound, timeframe)
+          ? sinceBound
+          : result[0]!.tsEvent;
+      coveredRanges =
+        startTs < coveredEndTs
+          ? [{ startTs, endTs: coveredEndTs }]
+          : deriveCoverageFromBars(result);
+    } else {
+      coveredRanges = deriveCoverageFromBars(result);
+    }
+
+    return {
+      bars: result,
+      coveredRanges,
+      degraded: false,
+    };
   }
 
   private async fetchPaginatedCandlesForSeries(
@@ -1230,7 +1371,7 @@ export class CcxtOkxFeed implements MarketFeed {
         ) {
           const finalizedPrev = sorted.find((row) => row[0] === currentOpenBar?.tsEvent);
           const closedPrev = finalizedPrev
-            ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true)
+            ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true, "ccxt")
             : { ...currentOpenBar, isClosed: true, tsAvailable };
           lastClosedTsEvent = closedPrev.tsEvent;
           currentOpenBar = null;
@@ -1246,7 +1387,14 @@ export class CcxtOkxFeed implements MarketFeed {
 
         if (!isLastInBatch) {
           if (tsOpen > lastClosedTsEvent) {
-            const closedBar = normalizeOkxOhlcvRow(instrument, timeframe, tuple, tsAvailable, true);
+            const closedBar = normalizeOkxOhlcvRow(
+              instrument,
+              timeframe,
+              tuple,
+              tsAvailable,
+              true,
+              "ccxt",
+            );
             lastClosedTsEvent = closedBar.tsEvent;
             currentOpenBar = null;
             yield {
@@ -1264,7 +1412,14 @@ export class CcxtOkxFeed implements MarketFeed {
         if (tsOpen <= lastClosedTsEvent) {
           continue;
         }
-        const candidate = normalizeOkxOhlcvRow(instrument, timeframe, tuple, tsAvailable, false);
+        const candidate = normalizeOkxOhlcvRow(
+          instrument,
+          timeframe,
+          tuple,
+          tsAvailable,
+          false,
+          "ccxt",
+        );
         if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
           currentOpenBar = candidate;
           yield {
@@ -1285,13 +1440,15 @@ export class CcxtOkxFeed implements MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
-    if (instrument.contractType === "spot") {
+    if (instrument.contractType === "spot" || signal?.aborted) {
       return;
     }
     const want = new Set(kinds);
     const ws = this.getWs();
     const instId = toOkxInstId(instrument);
 
+    const streamController = new AbortController();
+    const streamSignal = streamController.signal;
     const queue: DerivativeRecord[] = [];
     let wake: (() => void) | null = null;
     let drainWake: (() => void) | null = null;
@@ -1307,29 +1464,39 @@ export class CcxtOkxFeed implements MarketFeed {
       fn?.();
     };
     const waitForDrain = async (): Promise<void> => {
-      while (queue.length > 0 && !signal?.aborted) {
+      while (queue.length > 0 && !streamSignal.aborted) {
         await new Promise<void>((resolve) => {
           drainWake = resolve;
         });
       }
     };
     const pushItem = (rec: DerivativeRecord): void => {
+      if (streamSignal.aborted) return;
       queue.push(rec);
       notifyWake();
     };
 
     const tasks: Promise<void>[] = [];
+    const needWsMarkLoop =
+      want.has("mark_price") ||
+      want.has("index_price") ||
+      want.has("premium_index") ||
+      want.has("funding_rate");
+    const shouldRunWsMarkLoop =
+      needWsMarkLoop &&
+      (!this.hasCustomFetchFn || this.injectedWsClient) &&
+      Boolean(ws.watchMarkPrice || ws.watchFundingRate);
 
     // Mark / Index / Funding WS loop
-    if (ws.watchMarkPrice || ws.watchFundingRate) {
+    if (shouldRunWsMarkLoop) {
       tasks.push(
         (async () => {
           try {
-            while (!signal?.aborted) {
+            while (!streamSignal.aborted) {
               const update: RawFundingRateEntry = ws.watchMarkPrice
                 ? await ws.watchMarkPrice(instrument.symbol)
                 : await ws.watchFundingRate!(instrument.symbol);
-              if (signal?.aborted) break;
+              if (streamSignal.aborted) break;
               const tsAvailable = this.now();
               const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
               let markDec: DecimalStr | null = null;
@@ -1400,9 +1567,11 @@ export class CcxtOkxFeed implements MarketFeed {
               await waitForDrain();
             }
           } catch (err) {
-            if (!signal?.aborted) {
+            if (!streamSignal.aborted) {
               streamError = err;
+              streamController.abort();
               notifyWake();
+              notifyDrain();
             }
           }
         })(),
@@ -1410,18 +1579,19 @@ export class CcxtOkxFeed implements MarketFeed {
     }
 
     // Periodic OI + Funding + Ratio poller (unless pure mock WS without fetchFn)
-    const shouldPollRest = !this.injectedRestOnly && !this.wsClient;
+    const shouldPollRest = !this.injectedRestOnly && (!this.injectedWsClient || this.hasCustomFetchFn);
     if (shouldPollRest) {
       tasks.push(
         (async () => {
-          while (!signal?.aborted) {
-            const tsAvailable = this.now();
+          while (!streamSignal.aborted) {
+            const pollStartTs = this.now();
             try {
               if (want.has("open_interest") || want.has("open_interest_value")) {
                 const oiData = await this.fetchOkxJson(
                   `/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(instId)}`,
-                  signal,
+                  streamSignal,
                 );
+                const tsAvailable = this.now();
                 if (Array.isArray(oiData) && oiData[0] && typeof oiData[0] === "object") {
                   const row = oiData[0] as {
                     oiCcy?: string;
@@ -1457,8 +1627,9 @@ export class CcxtOkxFeed implements MarketFeed {
               if (want.has("funding_rate")) {
                 const frData = await this.fetchOkxJson(
                   `/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
-                  signal,
+                  streamSignal,
                 );
+                const tsAvailable = this.now();
                 if (Array.isArray(frData) && frData[0] && typeof frData[0] === "object") {
                   const row = frData[0] as {
                     fundingRate?: string;
@@ -1504,8 +1675,8 @@ export class CcxtOkxFeed implements MarketFeed {
                       k === "taker_sell_volume",
                   ),
                   {
-                    sinceTs: tsAvailable - 15 * 60_000,
-                    untilTs: tsAvailable,
+                    sinceTs: pollStartTs - 15 * 60_000,
+                    untilTs: pollStartTs,
                   },
                 );
                 for (const item of recent) {
@@ -1516,18 +1687,8 @@ export class CcxtOkxFeed implements MarketFeed {
               // Keep polling loop resilient on transient HTTP failures
             }
 
-            if (signal?.aborted) break;
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, this.derivPollIntervalMs);
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  clearTimeout(timer);
-                  resolve();
-                },
-                { once: true },
-              );
-            });
+            if (streamSignal.aborted) break;
+            await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
           }
         })(),
       );
@@ -1538,6 +1699,7 @@ export class CcxtOkxFeed implements MarketFeed {
     }
 
     const onAbort = () => {
+      streamController.abort();
       notifyWake();
       notifyDrain();
     };
@@ -1554,12 +1716,19 @@ export class CcxtOkxFeed implements MarketFeed {
         if (streamError) {
           throw streamError;
         }
+        if (streamSignal.aborted) {
+          break;
+        }
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
       }
+      if (streamError && !signal?.aborted) {
+        throw streamError;
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      streamController.abort();
       notifyDrain();
       await Promise.allSettled(tasks);
     }
@@ -1847,11 +2016,13 @@ export class CcxtOkxFeed implements MarketFeed {
 export function normalizeOkxBarForTest(
   instrument: Instrument,
   timeframe: Timeframe,
-  tuple: RawOhlcvTuple,
+  tuple: readonly (number | string | undefined)[],
   tsAvailable: number,
   isClosed: boolean,
+  rowFormat?: OkxOhlcvRowFormat,
 ): BarRecord {
-  return normalizeOkxOhlcvRow(instrument, timeframe, tuple, tsAvailable, isClosed);
+  const resolvedFormat = rowFormat ?? (tuple.length > 6 ? "raw" : "ccxt");
+  return normalizeOkxOhlcvRow(instrument, timeframe, tuple, tsAvailable, isClosed, resolvedFormat);
 }
 
 export { toOkxInstId, toOkxRubikPeriod };

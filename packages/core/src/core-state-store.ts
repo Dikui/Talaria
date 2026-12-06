@@ -7,6 +7,7 @@ import {
   AlertTriggerEventSchema,
   ChartOverlaySchema,
   PluginConfigSchema,
+  SystemTradingModeSchema,
   type AlertRule,
   type AlertTriggerEvent,
   type ChartOverlay,
@@ -15,6 +16,7 @@ import {
   type OutputSource,
   type OverlayLineage,
   type PluginConfig,
+  type SystemTradingMode,
   type Timeframe,
 } from "@talaria/types";
 
@@ -141,7 +143,9 @@ export class CoreStateStore {
         ts_triggered INTEGER NOT NULL,
         message TEXT NOT NULL,
         overlay_id TEXT,
-        plugin_id TEXT
+        plugin_id TEXT,
+        trigger_bar_json TEXT,
+        prev_close TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_alert_triggers_ts
@@ -151,7 +155,28 @@ export class CoreStateStore {
         instrument_id TEXT PRIMARY KEY,
         created_ts INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS system_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
     `);
+
+    this.ensureAlertTriggersColumns();
+  }
+
+  private ensureAlertTriggersColumns(): void {
+    const cols = this.db.prepare("PRAGMA table_info(alert_triggers)").all() as Array<{
+      name: string;
+    }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("trigger_bar_json")) {
+      this.db.exec("ALTER TABLE alert_triggers ADD COLUMN trigger_bar_json TEXT;");
+    }
+    if (!colNames.has("prev_close")) {
+      this.db.exec("ALTER TABLE alert_triggers ADD COLUMN prev_close TEXT;");
+    }
   }
 
   close(): void {
@@ -560,8 +585,9 @@ export class CoreStateStore {
       .prepare(
         `INSERT INTO alert_triggers (
            trigger_id, alert_id, instrument_id, timeframe, snapshot_id,
-           trigger_price, ts_triggered, message, overlay_id, plugin_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           trigger_price, ts_triggered, message, overlay_id, plugin_id,
+           trigger_bar_json, prev_close
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         parsed.triggerId,
@@ -574,6 +600,8 @@ export class CoreStateStore {
         parsed.message,
         parsed.overlayId ?? null,
         parsed.pluginId ?? null,
+        parsed.triggerBar !== undefined ? JSON.stringify(parsed.triggerBar) : null,
+        parsed.prevClose ?? null,
       );
     return parsed;
   }
@@ -608,6 +636,8 @@ export class CoreStateStore {
       message: string;
       overlay_id: string | null;
       plugin_id: string | null;
+      trigger_bar_json: string | null;
+      prev_close: string | null;
     }>;
 
     return rows.map((row) =>
@@ -622,8 +652,35 @@ export class CoreStateStore {
         message: row.message,
         ...(row.overlay_id !== null ? { overlayId: row.overlay_id } : {}),
         ...(row.plugin_id !== null ? { pluginId: row.plugin_id } : {}),
+        ...(row.trigger_bar_json !== null
+          ? { triggerBar: JSON.parse(row.trigger_bar_json) }
+          : {}),
+        ...(row.prev_close !== null ? { prevClose: row.prev_close } : {}),
       }),
     );
+  }
+
+  getSystemTradingMode(): SystemTradingMode {
+    const row = this.db
+      .prepare("SELECT value FROM system_state WHERE key = 'trading_mode'")
+      .get() as { value: string } | undefined;
+    if (!row) {
+      return "ANALYSIS_ONLY";
+    }
+    return SystemTradingModeSchema.parse(row.value);
+  }
+
+  setSystemTradingMode(mode: SystemTradingMode, updatedTs: number): void {
+    const parsed = SystemTradingModeSchema.parse(mode);
+    this.db
+      .prepare(
+        `INSERT INTO system_state (key, value, updated_ts)
+         VALUES ('trading_mode', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(parsed, updatedTs);
   }
 
   listPinnedCollectors(): readonly string[] {

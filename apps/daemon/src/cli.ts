@@ -87,7 +87,7 @@ function printUsage(): void {
       "Usage: talaria-daemon [options]",
       "",
       "Options:",
-      "  --data-dir <path>      Override data directory (default: TALARIA_DATA_DIR or ~/.talaria/v2-data)",
+      "  --data-dir <path>      Override data directory (default: TALARIA_DATA_DIR or ~/.talaria/v2-data; ~/.talaria/v2-demo-data with --demo-fixtures)",
       "  --plugins-dir <path>   Override plugins directory",
       "  --port <number>        Loopback HTTP/WS/MCP port (default: 0 for ephemeral)",
       "  --demo-fixtures        Run offline with deterministic sample bars & derivatives",

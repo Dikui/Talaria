@@ -95,6 +95,127 @@ describe("DaemonManager", () => {
     expect(manager.isOwnedProcess()).toBe(false);
   });
 
+  it("defaults demo mode to ~/.talaria/v2-demo-data and live mode to ~/.talaria/v2-data when dataDir is omitted", () => {
+    const prevEnv = process.env.TALARIA_DATA_DIR;
+    delete process.env.TALARIA_DATA_DIR;
+    try {
+      expect(new DaemonManager({ mode: "demo" }).dataDir).toBe(
+        path.join(os.homedir(), ".talaria", "v2-demo-data"),
+      );
+      expect(new DaemonManager({ mode: "live" }).dataDir).toBe(
+        path.join(os.homedir(), ".talaria", "v2-data"),
+      );
+    } finally {
+      if (prevEnv !== undefined) {
+        process.env.TALARIA_DATA_DIR = prevEnv;
+      } else {
+        delete process.env.TALARIA_DATA_DIR;
+      }
+    }
+  });
+
+  it("does not reuse an existing daemon whose descriptor or /health mode mismatches this.mode", async () => {
+    const dataDir = makeTempDir();
+    const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");
+    let healthMode: "demo" | "live" = "demo";
+    const mockServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true, mode: healthMode }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          mockServer.close(() => resolve());
+        }),
+    );
+
+    const mockAddr = mockServer.address() as { port: number };
+    const mockBaseUrl = `http://127.0.0.1:${mockAddr.port}`;
+    const runtimeDir = path.join(dataDir, "runtime");
+    mkdirSync(runtimeDir, { recursive: true });
+    writeFileSync(
+      path.join(runtimeDir, "service-descriptor.json"),
+      JSON.stringify({
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: mockAddr.port,
+        baseUrl: mockBaseUrl,
+        wsUrl: `ws://127.0.0.1:${mockAddr.port}/ws/events`,
+        mcpUrl: `${mockBaseUrl}/mcp`,
+        mode: "demo",
+        startedTs: Date.now(),
+        tokens: {
+          HUMAN: "tok-demo-mismatch",
+          EXTERNAL_AGENT: "tok-a",
+          RESEARCH_SCRIPT: "tok-r",
+        },
+      }),
+      "utf8",
+    );
+
+    // Live manager must NOT reuse the demo daemon even though its /health returns 200
+    const liveManager = new DaemonManager({
+      dataDir,
+      pluginsDir,
+      mode: "live",
+      inProcess: true,
+    });
+    cleanups.push(() => liveManager.forceStop());
+
+    const liveConn = await liveManager.ensureDaemon();
+    expect(liveConn.baseUrl).not.toBe(mockBaseUrl);
+    expect(liveConn.humanToken).not.toBe("tok-demo-mismatch");
+    expect(liveManager.isOwnedProcess()).toBe(true);
+    await liveManager.forceStop();
+
+    // Also reject when descriptor omits mode, /health initially matches "live" for activeConfig,
+    // and then /health switches to "demo" on a subsequent ensureDaemon() call.
+    const dataDir2 = makeTempDir();
+    const runtimeDir2 = path.join(dataDir2, "runtime");
+    mkdirSync(runtimeDir2, { recursive: true });
+    healthMode = "live";
+    writeFileSync(
+      path.join(runtimeDir2, "service-descriptor.json"),
+      JSON.stringify({
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: mockAddr.port,
+        baseUrl: mockBaseUrl,
+        wsUrl: `ws://127.0.0.1:${mockAddr.port}/ws/events`,
+        mcpUrl: `${mockBaseUrl}/mcp`,
+        startedTs: Date.now(),
+        tokens: {
+          HUMAN: "tok-switched",
+          EXTERNAL_AGENT: "tok-a",
+          RESEARCH_SCRIPT: "tok-r",
+        },
+      }),
+      "utf8",
+    );
+    const liveManager2 = new DaemonManager({
+      dataDir: dataDir2,
+      pluginsDir,
+      mode: "live",
+      inProcess: true,
+    });
+    cleanups.push(() => liveManager2.forceStop());
+
+    const firstConn = await liveManager2.ensureDaemon();
+    expect(firstConn.baseUrl).toBe(mockBaseUrl);
+
+    healthMode = "demo";
+    const secondConn = await liveManager2.ensureDaemon();
+    expect(secondConn.baseUrl).not.toBe(mockBaseUrl);
+    expect(liveManager2.isOwnedProcess()).toBe(true);
+  });
+
   it("spawns in-process daemon fallback in demo mode and respects keepDaemonOnClose", async () => {
     const dataDir = makeTempDir();
     const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");

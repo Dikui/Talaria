@@ -131,6 +131,7 @@ interface PaneRuntimeState {
   >;
   readonly overlays: readonly ChartOverlay[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly lastPluginCutoffTs?: Readonly<Record<string, number>>;
 }
 
 const EMPTY_PANE_RUNTIME_STATE: PaneRuntimeState = {
@@ -143,7 +144,41 @@ const EMPTY_PANE_RUNTIME_STATE: PaneRuntimeState = {
   seriesMetaByPlugin: {},
   overlays: [],
   latestDerivatives: {},
+  lastPluginCutoffTs: {},
 };
+
+function isFreshPluginEvaluation(
+  cur: PaneRuntimeState,
+  event: Extract<CoreEvent, { readonly type: "plugin.evaluated" }>,
+): boolean {
+  if (!Number.isFinite(event.cutoffTs)) {
+    return false;
+  }
+  if (
+    cur.loadedMarket !== null &&
+    (cur.loadedMarket.instrumentId !== event.instrumentId ||
+      cur.loadedMarket.timeframe !== event.timeframe)
+  ) {
+    return false;
+  }
+  const lastBar = cur.bars[cur.bars.length - 1];
+  let lastClosedAvailableTs = 0;
+  for (let i = cur.bars.length - 1; i >= 0; i -= 1) {
+    if (cur.bars[i]!.isClosed !== false) {
+      lastClosedAvailableTs = cur.bars[i]!.tsAvailable;
+      break;
+    }
+  }
+  const latestBarFloorTs = Math.max(lastBar?.tsEvent ?? 0, lastClosedAvailableTs);
+  const existingSeries = cur.seriesByPlugin[event.pluginId];
+  const lastSeriesTs =
+    existingSeries && existingSeries.length > 0
+      ? existingSeries[existingSeries.length - 1]!.tsEvent
+      : 0;
+  const prevCutoffTs = cur.lastPluginCutoffTs?.[event.pluginId] ?? 0;
+  const minAllowedCutoffTs = Math.max(latestBarFloorTs, lastSeriesTs, prevCutoffTs);
+  return event.cutoffTs >= minAllowedCutoffTs;
+}
 
 function filterOverlays(
   overlays: readonly ChartOverlay[],
@@ -613,6 +648,7 @@ export function App({
           },
           seriesByPlugin: {},
           overlays: [],
+          lastPluginCutoffTs: {},
           loading: false,
           ...(instrumentChanged
             ? { latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives } }
@@ -801,6 +837,7 @@ export function App({
         seriesByPlugin: chartState.seriesByPlugin,
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
         overlays: mergeOverlays(overlayList, chartState.overlays),
+        lastPluginCutoffTs: {},
       }));
       setLatestOrderBook(microState.latestOrderBook);
       setRecentLiquidations(microState.recentLiquidations);
@@ -1040,8 +1077,18 @@ export function App({
           }
         } else if (event.type === "plugin.evaluated") {
           for (const pane of currentVisible) {
-            if (event.instrumentId === pane.instrumentId && event.timeframe === pane.timeframe) {
+            const loaded = paneLoadedMarketRef.current[pane.id];
+            if (
+              event.instrumentId === pane.instrumentId &&
+              event.timeframe === pane.timeframe &&
+              (!loaded ||
+                (loaded.instrumentId === pane.instrumentId &&
+                  loaded.timeframe === pane.timeframe))
+            ) {
               updatePaneData(pane.id, (cur) => {
+                if (!isFreshPluginEvaluation(cur, event)) {
+                  return cur;
+                }
                 const others = cur.overlays.filter(
                   (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
                 );
@@ -1060,6 +1107,10 @@ export function App({
                       }
                     : {}),
                   overlays: mergeOverlays(others, event.overlays),
+                  lastPluginCutoffTs: {
+                    ...(cur.lastPluginCutoffTs ?? {}),
+                    [event.pluginId]: event.cutoffTs,
+                  },
                 };
               });
             }

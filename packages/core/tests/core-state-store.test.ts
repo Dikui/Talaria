@@ -6,6 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
@@ -243,5 +244,74 @@ describe("CoreStateStore", () => {
     expect(viaUpsert.lineage[0]?.previousSource).toBe("AGENT");
     expect(store.getOverlay("ov-agent-1")?.active).toBe(false);
     store.close();
+  });
+
+  it("migrates legacy alert_triggers without trigger_bar_json/prev_close and persists triggerBar/prevClose + system_trading_mode", () => {
+    const dbPath = makeTempDbPath();
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE alert_triggers (
+        trigger_id TEXT PRIMARY KEY,
+        alert_id TEXT NOT NULL,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        snapshot_id TEXT NOT NULL,
+        trigger_price TEXT NOT NULL,
+        ts_triggered INTEGER NOT NULL,
+        message TEXT NOT NULL,
+        overlay_id TEXT,
+        plugin_id TEXT
+      );
+      INSERT INTO alert_triggers (
+        trigger_id, alert_id, instrument_id, timeframe, snapshot_id,
+        trigger_price, ts_triggered, message
+      ) VALUES (
+        'trig-legacy', 'alert-1', 'binance_usdm:BTC/USDT:USDT', '15m', 'snap-0',
+        '50000', 1700000000000, 'Legacy trigger'
+      );
+    `);
+    legacyDb.close();
+
+    const store = new CoreStateStore({ dbPath });
+    expect(store.getSystemTradingMode()).toBe("ANALYSIS_ONLY");
+    store.setSystemTradingMode("LATCHED_STOP", 1_700_000_100_000);
+
+    const triggerBar = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m" as const,
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_900_000,
+      open: assertDecimalStr("49900"),
+      high: assertDecimalStr("50200"),
+      low: assertDecimalStr("49850"),
+      close: assertDecimalStr("50100"),
+      volume: assertDecimalStr("12"),
+      isClosed: false,
+    };
+    store.recordAlertTrigger({
+      triggerId: "trig-new",
+      alertId: "alert-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      snapshotId: "snap-1",
+      triggerPrice: assertDecimalStr("50100"),
+      tsTriggered: 1_700_000_900_000,
+      message: "Crossed 50000",
+      triggerBar,
+      prevClose: assertDecimalStr("49950"),
+    });
+    store.close();
+
+    const reopened = new CoreStateStore({ dbPath });
+    expect(reopened.getSystemTradingMode()).toBe("LATCHED_STOP");
+    const triggers = reopened.listAlertTriggers(10);
+    expect(triggers).toHaveLength(2);
+    expect(triggers[0]?.triggerId).toBe("trig-new");
+    expect(triggers[0]?.triggerBar).toEqual(triggerBar);
+    expect(triggers[0]?.prevClose).toBe("49950");
+    expect(triggers[1]?.triggerId).toBe("trig-legacy");
+    expect(triggers[1]?.triggerBar).toBeUndefined();
+    expect(triggers[1]?.prevClose).toBeUndefined();
+    reopened.close();
   });
 });

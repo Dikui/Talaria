@@ -155,4 +155,92 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
 
     await foundation.close();
   });
+
+  // Scale: medium | Kind: regression | Provenance: P1-2-consistent-decimal-scale
+  it("produces byte-for-byte identical >6-decimal quoteVolume across hot fast-path, DuckDB hot+derivs, cold flush, and snapshot round-trip", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 1_000,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      open: assertDecimalStr("50000.1"),
+      high: assertDecimalStr("50100.2"),
+      low: assertDecimalStr("49950.3"),
+      close: assertDecimalStr("50080.4"),
+      volume: assertDecimalStr("12.345"),
+      quoteVolume: assertDecimalStr("618242.12345678"),
+      takerBuyVolume: assertDecimalStr("6.123"),
+      takerBuyQuoteVolume: assertDecimalStr("306641.87654321"),
+      isClosed: true,
+    });
+    await foundation.ingestDerivative({
+      instrumentId: "BTC-USDT-PERP",
+      kind: "funding_rate",
+      tsEvent: t0,
+      tsAvailable: t0 + 5_000,
+      value: assertDecimalStr("0.000125"),
+    });
+
+    const baseOpts = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      cutoffTs: cutoff,
+      limitBars: 10,
+    };
+
+    // 1. Hot-only fast-path
+    const hotFastView = await foundation.queryPit({
+      ...baseOpts,
+      includeDerivatives: false,
+      includeLiquidations: false,
+      includeOrderBookSummaries: false,
+    });
+    // 2. Derivatives-included DuckDB query (pre-flush)
+    const hotDuckView = await foundation.queryPit({
+      ...baseOpts,
+      includeDerivatives: true,
+    });
+
+    expect(hotFastView.bars).toEqual(hotDuckView.bars);
+    expect(hotFastView.bars[0]?.quoteVolume).toBe("618242.12345678");
+    expect(hotFastView.bars[0]?.takerBuyQuoteVolume).toBe("306641.87654321");
+
+    // 3. Freeze & getVerified from hot path -> zero SHA-256 mismatch
+    const frozenHot = await foundation.freezeEvidenceSnapshot(
+      { ...baseOpts, includeDerivatives: false, includeLiquidations: false, includeOrderBookSummaries: false },
+      "RESEARCH_AUDIT",
+    );
+    const verifiedHot = await foundation.getEvidenceSnapshot(frozenHot.snapshotId);
+    expect(verifiedHot?.sha256).toBe(frozenHot.sha256);
+    expect(verifiedHot?.view?.bars).toEqual(hotFastView.bars);
+
+    // 4. Flush to cold Parquet & query + freeze round-trip
+    await foundation.flushColdStore();
+    const coldView = await foundation.queryPit({
+      ...baseOpts,
+      includeDerivatives: true,
+    });
+    expect(coldView.bars).toEqual(hotFastView.bars);
+    expect(coldView.derivatives).toEqual(hotDuckView.derivatives);
+
+    const frozenCold = await foundation.freezeEvidenceSnapshot(
+      { ...baseOpts, includeDerivatives: true },
+      "RESEARCH_AUDIT",
+    );
+    const verifiedCold = await foundation.getEvidenceSnapshot(frozenCold.snapshotId);
+    expect(verifiedCold?.sha256).toBe(frozenCold.sha256);
+    expect(verifiedCold?.view).toEqual(coldView);
+
+    await foundation.close();
+  });
 });

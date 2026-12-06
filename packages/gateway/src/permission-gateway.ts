@@ -67,6 +67,7 @@ import type {
 } from "@talaria/core";
 import { authorizeAction } from "./authz.js";
 import {
+  DraftReviewConflictError,
   GatewayStore,
   type AuditListFilter,
   type DraftListFilter,
@@ -92,6 +93,7 @@ export type HistoricalScanInput =
 export interface GatewayCallerContext {
   readonly principal: Principal;
   readonly actorId: string;
+  readonly reportedActor?: string;
 }
 
 export interface SubmitDraftInput {
@@ -239,6 +241,7 @@ export class PermissionGateway {
   private researchScanner: HistoricalScanHandler | undefined;
   private readonly maxPendingDraftsPerInstrument: number;
   private readonly now: () => number;
+  private readonly inFlightDraftReviews = new Set<string>();
 
   constructor(options: PermissionGatewayOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -270,16 +273,22 @@ export class PermissionGateway {
     reason: string,
     snapshotId: string | null = null,
   ): AuditRecord {
+    const actorId = ctx.actorId || "anonymous";
+    const sanitizedReported = ctx.reportedActor?.replace(/[\r\n]+/g, " ").trim();
+    const annotatedReason =
+      sanitizedReported && sanitizedReported.length > 0 && sanitizedReported !== actorId
+        ? `${reason} [reportedActor=${sanitizedReported}]`
+        : reason;
     return this.store.appendAuditRecord({
       requestId: `req-${randomUUID()}`,
       tsUtc: this.now(),
       principal: ctx.principal,
-      actorId: ctx.actorId || "anonymous",
+      actorId,
       action,
       resource,
       snapshotId,
       decision,
-      reason,
+      reason: annotatedReason,
     });
   }
 
@@ -290,9 +299,14 @@ export class PermissionGateway {
     resource: string,
     reason: string,
     snapshotId: string | null = null,
+    reportedActor?: string,
   ): AuditRecord {
     return this.recordAudit(
-      { principal, actorId },
+      {
+        principal,
+        actorId,
+        ...(reportedActor !== undefined ? { reportedActor } : {}),
+      },
       action,
       resource,
       "DENY",
@@ -603,16 +617,24 @@ export class PermissionGateway {
       );
     }
     try {
+      const persistOverlays = params.options?.persistOverlays === true;
+      const sanitizedOptions: ChartStateOptions = {
+        ...(params.options?.limitBars !== undefined ? { limitBars: params.options.limitBars } : {}),
+        ...(params.options?.includeDerivatives !== undefined
+          ? { includeDerivatives: params.options.includeDerivatives }
+          : {}),
+        persistOverlays,
+      };
       const projection = await this.core.computeChartState(
         params.instrumentId,
         params.timeframe,
         params.cutoffTs,
-        params.options,
+        sanitizedOptions,
       );
       const activePlugins = await this.buildPluginDescriptors();
       this.recordAudit(
         ctx,
-        params.options?.persistOverlays === true ? "overlay.write" : "core.read",
+        persistOverlays ? "overlay.write" : "core.read",
         resource,
         "ALLOW",
         `Computed chart state for ${params.instrumentId} (${params.timeframe})`,
@@ -1133,80 +1155,113 @@ export class PermissionGateway {
       );
     }
 
-    if (review.decision === "APPROVED" && existing.kind === "trade_plan") {
-      try {
-        await this.core.executionSeam.submitApprovedPlan(existing.payload);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
+    if (this.inFlightDraftReviews.has(draftId)) {
+      this.denyGate(
+        ctx,
+        "draft.review",
+        resource,
+        "CONFLICT",
+        409,
+        `ProposalDraft ${draftId} review is already in progress`,
+        existing.snapshotId,
+      );
+    }
+
+    this.inFlightDraftReviews.add(draftId);
+    try {
+      if (review.decision === "APPROVED" && existing.kind === "trade_plan") {
+        try {
+          await this.core.executionSeam.submitApprovedPlan(existing.payload);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          this.denyGate(
+            ctx,
+            "draft.review",
+            `draft:trade_plan:execute:${draftId}`,
+            "PHASE1_EXECUTION_DISABLED",
+            403,
+            msg,
+            existing.snapshotId,
+          );
+        }
         this.denyGate(
           ctx,
           "draft.review",
           `draft:trade_plan:execute:${draftId}`,
           "PHASE1_EXECUTION_DISABLED",
           403,
-          msg,
+          "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled in Phase 1 (ADR-0005)",
           existing.snapshotId,
         );
       }
-      this.denyGate(
+
+      const reviewedTs = this.now();
+      let promotedOverlay: ChartOverlay | undefined;
+
+      if (review.decision === "APPROVED" && existing.kind === "chart_overlay") {
+        const geometry = ChartOverlayGeometrySchema.parse(existing.payload);
+        const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
+        const overlay: ChartOverlay = {
+          overlayId: `ov-${existing.draftId}`,
+          instrumentId: existing.instrumentId,
+          ...(snapshot ? { timeframe: snapshot.timeframe } : {}),
+          kind: geometry.kind,
+          source: existing.source,
+          title: existing.title,
+          geometry,
+          lineage: [
+            {
+              parentOverlayId: existing.draftId,
+              rootOverlayId: existing.draftId,
+              previousSource: existing.source,
+              editedBy: ctx.actorId,
+              editedTs: reviewedTs,
+            },
+          ],
+          snapshotId: existing.snapshotId,
+          createdTs: reviewedTs,
+          updatedTs: reviewedTs,
+          active: true,
+        };
+        promotedOverlay = await this.core.upsertOverlay(overlay, ctx.actorId);
+      }
+
+      let updatedDraft: ProposalDraft;
+      try {
+        updatedDraft = this.store.updateDraftReview(draftId, {
+          status: review.decision,
+          reviewedTs,
+          reviewedBy: ctx.actorId,
+          reviewNote: review.reviewNote,
+        });
+      } catch (error) {
+        if (error instanceof DraftReviewConflictError) {
+          this.denyGate(
+            ctx,
+            "draft.review",
+            resource,
+            "CONFLICT",
+            409,
+            error.message,
+            existing.snapshotId,
+          );
+        }
+        throw error;
+      }
+
+      this.recordAudit(
         ctx,
         "draft.review",
-        `draft:trade_plan:execute:${draftId}`,
-        "PHASE1_EXECUTION_DISABLED",
-        403,
-        "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled in Phase 1 (ADR-0005)",
+        `draft:${draftId}`,
+        "ALLOW",
+        `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}`,
         existing.snapshotId,
       );
+
+      return promotedOverlay ? { draft: updatedDraft, promotedOverlay } : { draft: updatedDraft };
+    } finally {
+      this.inFlightDraftReviews.delete(draftId);
     }
-
-    const reviewedTs = this.now();
-    let promotedOverlay: ChartOverlay | undefined;
-
-    if (review.decision === "APPROVED" && existing.kind === "chart_overlay") {
-      const geometry = ChartOverlayGeometrySchema.parse(existing.payload);
-      const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
-      const overlay: ChartOverlay = {
-        overlayId: `ov-${existing.draftId}`,
-        instrumentId: existing.instrumentId,
-        ...(snapshot ? { timeframe: snapshot.timeframe } : {}),
-        kind: geometry.kind,
-        source: existing.source,
-        title: existing.title,
-        geometry,
-        lineage: [
-          {
-            parentOverlayId: existing.draftId,
-            rootOverlayId: existing.draftId,
-            previousSource: existing.source,
-            editedBy: ctx.actorId,
-            editedTs: reviewedTs,
-          },
-        ],
-        snapshotId: existing.snapshotId,
-        createdTs: reviewedTs,
-        updatedTs: reviewedTs,
-        active: true,
-      };
-      promotedOverlay = await this.core.upsertOverlay(overlay, ctx.actorId);
-    }
-
-    const updatedDraft = this.store.updateDraftReview(draftId, {
-      status: review.decision,
-      reviewedTs,
-      reviewedBy: ctx.actorId,
-      reviewNote: review.reviewNote,
-    });
-
-    this.recordAudit(
-      ctx,
-      "draft.review",
-      `draft:${draftId}`,
-      "ALLOW",
-      `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}`,
-      existing.snapshotId,
-    );
-
-    return promotedOverlay ? { draft: updatedDraft, promotedOverlay } : { draft: updatedDraft };
   }
 
   async runHistoricalScan(

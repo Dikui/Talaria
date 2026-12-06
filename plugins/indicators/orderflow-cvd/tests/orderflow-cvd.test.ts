@@ -217,4 +217,73 @@ describe("indicator.orderflow-cvd", () => {
     expect(res.series?.delta?.map((p) => p.value)).toEqual(["8", "-3"]);
     expect(res.series?.cvd?.map((p) => p.value)).toEqual(["8", "5"]);
   });
+
+  it("P1-11: does not pull stale prior-bar ASOF taker derivatives when switching from native bar.takerBuyVolume to an empty window", () => {
+    const t0 = 1_760_000_000_000;
+    const view: PointInTimeView = {
+      instrument: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.0001"),
+        priceScale: 1,
+        qtyScale: 4,
+        active: true,
+      },
+      timeframe: "1m",
+      cutoffTs: t0 + 180_000,
+      bars: [
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: t0,
+          tsAvailable: t0 + 60_000,
+          open: assertDecimalStr("90000"),
+          high: assertDecimalStr("90050"),
+          low: assertDecimalStr("89950"),
+          close: assertDecimalStr("90040"),
+          volume: assertDecimalStr("10"),
+          takerBuyVolume: assertDecimalStr("8"), // delta = 8*2 - 10 = 6
+          isClosed: true,
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: t0 + 60_000,
+          tsAvailable: t0 + 120_000,
+          open: assertDecimalStr("90040"),
+          high: assertDecimalStr("90060"),
+          low: assertDecimalStr("89980"),
+          close: assertDecimalStr("90000"),
+          volume: assertDecimalStr("12"),
+          isClosed: true,
+        },
+      ],
+      derivatives: [
+        // Prior-bar taker derivatives at t0 that ASOF alignment exposes to bar 2
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_buy_volume",
+          tsEvent: t0,
+          tsAvailable: t0 + 60_000,
+          value: assertDecimalStr("8"),
+        },
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          kind: "taker_sell_volume",
+          tsEvent: t0,
+          tsAvailable: t0 + 60_000,
+          value: assertDecimalStr("2"),
+        },
+      ],
+    };
+
+    const res = orderflowCvdPlugin.compute(createPluginReadonlyContext(view), {});
+    expect(res.series?.delta?.map((p) => p.value)).toEqual(["6", null]);
+    expect(res.series?.cvd?.map((p) => p.value)).toEqual(["6", "6"]);
+  });
 });

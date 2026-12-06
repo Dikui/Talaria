@@ -425,15 +425,17 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     await foundation.close();
   });
 
-  it("clamps already-closed backfilled bars to cutoffTs on live auto-backfill clock skew", async () => {
+  it("preserves true received tsAvailable and uses effective live cutoffTs so first-load live views are never blank", async () => {
     const dataDir = makeTempDir();
     const h4Ms = timeframeToMs("4h");
     const t0 = 1_760_003_200_000;
     const cutoffTs = t0 + 3 * h4Ms + 100;
     let clockTs = cutoffTs;
+    let fetchCount = 0;
 
     const feed: MarketFeed = {
       async fetchHistoricalBars(inst, tf) {
+        fetchCount += 1;
         // Simulate +25ms wall-clock skew elapsing before feed stamps fetchTs
         clockTs = cutoffTs + 25;
         return [
@@ -457,6 +459,17 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       now: () => clockTs,
     });
 
+    // Non-live historical query must NOT auto-backfill even when autoBackfillOnEmpty is true
+    const historicalView = await foundation.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "4h",
+      cutoffTs: t0 - 10 * h4Ms,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(historicalView.bars).toEqual([]);
+    expect(fetchCount).toBe(0);
+
     const firstView = await foundation.queryPit({
       instrumentId: "BINANCE:SOL-USDT-PERP",
       timeframe: "4h",
@@ -465,10 +478,80 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       includeDerivatives: false,
     });
 
+    expect(firstView.cutoffTs).toBe(cutoffTs + 25);
     expect(firstView.bars.map((b) => [b.tsEvent, b.tsAvailable, b.close])).toEqual([
-      [t0, cutoffTs, "90100"],
-      [t0 + h4Ms, cutoffTs, "90200"],
+      [t0, cutoffTs + 25, "90100"],
+      [t0 + h4Ms, cutoffTs + 25, "90200"],
     ]);
+
+    await foundation.close();
+  });
+
+  it("keeps fixed historical queryPit and freezeEvidenceSnapshot byte-identical across late revisions and autoBackfillOnEmpty", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = 1_760_000_040_000;
+    const historicalCutoff = t0 + 2 * m1Ms;
+    const nowTs = t0 + 20 * m1Ms;
+    let fetchCount = 0;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        fetchCount += 1;
+        return [makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", t0 + 10 * m1Ms, nowTs, "999")];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    await foundation.ingestBar(makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", t0, t0 + m1Ms, "180.5"));
+    const baseline = await foundation.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: historicalCutoff,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    const baselineJson = JSON.stringify(baseline);
+    expect(baseline.bars).toHaveLength(1);
+
+    // Append a late revision with tsAvailable > historicalCutoff
+    await foundation.ingestBar({
+      ...makeClosedBar("BINANCE:SOL-USDT-PERP", "1m", t0, historicalCutoff + 5_000, "189.9"),
+      revision: 2,
+    });
+
+    const afterLateRevision = await foundation.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: historicalCutoff,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(JSON.stringify(afterLateRevision)).toBe(baselineJson);
+    expect(fetchCount).toBe(0);
+
+    const frozen = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: historicalCutoff,
+        limitBars: 100,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    expect(JSON.stringify(frozen.view)).toBe(baselineJson);
 
     await foundation.close();
   });
@@ -916,7 +999,7 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     await foundation.close();
   });
 
-  it("clamps single-flight backfill tsAvailable to concurrent queryPit cutoffTs when ensureRecentHistory leads", async () => {
+  it("preserves true tsAvailable on single-flight backfill and returns non-blank live view when ensureRecentHistory leads", async () => {
     const h2Ms = timeframeToMs("2h");
     const t0 = 1_760_000_000_000 - (1_760_000_000_000 % h2Ms);
     const cutoffTs = t0 + 10 * h2Ms + 5_000;
@@ -972,13 +1055,14 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
       const [, view] = await Promise.all([ensurePromise, queryPromise]);
       expect(view.bars).toHaveLength(10);
-      expect(view.bars.every((b) => b.tsAvailable <= cutoffTs)).toBe(true);
+      expect(view.cutoffTs).toBe(cutoffTs + 50);
+      expect(view.bars.every((b) => b.tsAvailable === cutoffTs + 50)).toBe(true);
       expect(view.bars.some((b) => b.tsEvent === futureClosedBar.tsEvent)).toBe(false);
 
       await foundation.close();
     }
 
-    // Sub-case B: queryPit joins after ensureRecentHistory already persisted bars at cutoffTs + 5 while awaiting derivatives
+    // Sub-case B: queryPit joins after ensureRecentHistory already persisted bars at cutoffTs + 50 while awaiting derivatives
     {
       const dataDir = makeTempDir();
       let resolveDerivFetch!: () => void;
@@ -1021,7 +1105,8 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
       const [, view] = await Promise.all([ensurePromise, queryPromise]);
       expect(view.bars).toHaveLength(10);
-      expect(view.bars.every((b) => b.tsAvailable <= cutoffTs)).toBe(true);
+      expect(view.cutoffTs).toBe(cutoffTs + 50);
+      expect(view.bars.every((b) => b.tsAvailable === cutoffTs + 50)).toBe(true);
       expect(view.bars.some((b) => b.tsEvent === futureClosedBar.tsEvent)).toBe(false);
 
       await foundation.close();

@@ -4,7 +4,6 @@ import path from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import {
   TIMEFRAMES,
-  normalizeDecimalStr,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
@@ -15,9 +14,14 @@ import {
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
-import { instrumentStorageSlug } from "./catalog.js";
 import {
-  barQuoteScale,
+  assertSafePathSegment,
+  instrumentStorageSlug,
+  resolvePathInsideRoot,
+} from "./catalog.js";
+import {
+  alignDecimalToScale,
+  barQuoteStorageScale,
   bigintToSafeInt,
   derivativeScaleForKind,
   timeframeToMs,
@@ -85,7 +89,7 @@ export class ColdStore {
   ): Promise<void> {
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
-    const qScale = barQuoteScale(instrument);
+    const qScale = barQuoteStorageScale(instrument);
     const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
     const rankBind = includeSourceRank ? ", $15" : "";
 
@@ -100,9 +104,9 @@ export class ColdStore {
         low DECIMAL(18, ${priceScale}),
         close DECIMAL(18, ${priceScale}),
         volume DECIMAL(18, ${qtyScale}),
-        quote_volume DECIMAL(18, ${qScale}),
+        quote_volume DECIMAL(38, ${qScale}),
         taker_buy_volume DECIMAL(18, ${qtyScale}),
-        taker_buy_quote_volume DECIMAL(18, ${qScale}),
+        taker_buy_quote_volume DECIMAL(38, ${qScale}),
         is_closed BOOLEAN,
         revision INTEGER
         ${rankCol}
@@ -116,9 +120,9 @@ export class ColdStore {
         CAST($7 AS DECIMAL(18, ${priceScale})),
         CAST($8 AS DECIMAL(18, ${priceScale})),
         CAST($9 AS DECIMAL(18, ${qtyScale})),
-        CAST($10 AS DECIMAL(18, ${qScale})),
+        CAST($10 AS DECIMAL(38, ${qScale})),
         CAST($11 AS DECIMAL(18, ${qtyScale})),
-        CAST($12 AS DECIMAL(18, ${qScale})),
+        CAST($12 AS DECIMAL(38, ${qScale})),
         $13, $14
         ${rankBind}
       )
@@ -191,20 +195,26 @@ export class ColdStore {
       orderbook_summary: "ob",
     };
     const prefix = prefixMap[dataKind];
-    const safeId = instrument.instrumentId.replaceAll(":", "-");
+    const safeVenue = assertSafePathSegment(instrument.venue, "venue");
+    const safeId = assertSafePathSegment(
+      instrument.instrumentId.replaceAll(":", "-"),
+      "instrumentId",
+    );
     const slug = instrumentStorageSlug(instrument.instrumentId);
-    const partitionId = `${prefix}-${safeId}-${subKey}-${monthKey}-${createdTs}-${randomUUID().slice(0, 8)}`;
+    const safeSubKey = assertSafePathSegment(subKey, "subKey");
+    const safeMonthKey = assertSafePathSegment(monthKey, "monthKey");
+    const partitionId = `${prefix}-${safeId}-${safeSubKey}-${safeMonthKey}-${createdTs}-${randomUUID().slice(0, 8)}`;
     const relDir =
       dataKind === "liquidations" || dataKind === "orderbook_summary"
-        ? path.posix.join("cold", instrument.venue, slug, dataKind, monthKey)
-        : path.posix.join("cold", instrument.venue, slug, dataKind, subKey, monthKey);
-    const absDir = path.join(this.dataDir, relDir);
+        ? path.posix.join("cold", safeVenue, slug, dataKind, safeMonthKey)
+        : path.posix.join("cold", safeVenue, slug, dataKind, safeSubKey, safeMonthKey);
+    const absDir = resolvePathInsideRoot(this.dataDir, relDir);
     mkdirSync(absDir, { recursive: true });
 
     const fileName = `part-${createdTs}-${randomUUID().slice(0, 8)}.parquet`;
     const relPath = path.posix.join(relDir, fileName);
-    const finalAbsPath = path.join(this.dataDir, relPath);
-    const tmpAbsPath = path.join(absDir, `.${fileName}.tmp`);
+    const finalAbsPath = resolvePathInsideRoot(this.dataDir, relPath);
+    const tmpAbsPath = resolvePathInsideRoot(this.dataDir, path.posix.join(relDir, `.${fileName}.tmp`));
 
     await this.session.withConnection(async (conn) => {
       await writeTableAndCopy(conn, tmpAbsPath);
@@ -591,10 +601,12 @@ export class ColdStore {
     const barSources: string[] = [];
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
-    const qScale = barQuoteScale(instrument);
+    const qScale = barQuoteStorageScale(instrument);
+    const maxEventClause =
+      options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
     if (barPartitions.length > 0) {
       const parquetFilesSql = barPartitions
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
         CREATE TEMP TABLE stage_cold_bars (
@@ -607,9 +619,9 @@ export class ColdStore {
           low DECIMAL(18, ${priceScale}),
           close DECIMAL(18, ${priceScale}),
           volume DECIMAL(18, ${qtyScale}),
-          quote_volume DECIMAL(18, ${qScale}),
+          quote_volume DECIMAL(38, ${qScale}),
           taker_buy_volume DECIMAL(18, ${qtyScale}),
-          taker_buy_quote_volume DECIMAL(18, ${qScale}),
+          taker_buy_quote_volume DECIMAL(38, ${qScale}),
           is_closed BOOLEAN,
           revision INTEGER,
           source_rank INTEGER
@@ -620,7 +632,8 @@ export class ColdStore {
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
           AND timeframe = ${sqlStringLiteral(options.timeframe)}
           AND ts_available <= ${options.cutoffTs}
-          ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""};
+          ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
+          ${maxEventClause};
       `);
       barSources.push(`
         SELECT
@@ -641,6 +654,7 @@ export class ColdStore {
         FROM stage_hot_bars
         WHERE ts_available <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
+          ${maxEventClause}
       `);
     }
 
@@ -694,6 +708,8 @@ export class ColdStore {
     hotDerivatives: readonly HotDerivativeRow[],
   ): Promise<readonly DerivativeRecord[]> {
     const derivSources: string[] = [];
+    const maxEventClause =
+      options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
 
     const byKind = new Map<string, ColdPartitionEntry[]>();
     for (const p of derivPartitions) {
@@ -703,7 +719,7 @@ export class ColdStore {
     }
     for (const [kindKey, kindParts] of byKind) {
       const filesSql = kindParts
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       const safeTableSuffix = kindKey.replace(/[^a-zA-Z0-9_]/g, "_");
       const coldTable = `stage_cold_derivs_${safeTableSuffix}`;
@@ -724,7 +740,8 @@ export class ColdStore {
         SELECT *, 0 AS source_rank
         FROM read_parquet([${filesSql}], union_by_name = true)
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs};
+          AND ts_available <= ${options.cutoffTs}
+          ${maxEventClause};
       `);
       derivSources.push(`
         SELECT
@@ -811,6 +828,7 @@ export class ColdStore {
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_hot_derivs
         WHERE ts_available <= ${options.cutoffTs}
+          ${maxEventClause}
       `);
     }
 
@@ -873,6 +891,7 @@ export class ColdStore {
           AND COALESCE(d.granularity, '') != ${tfLiteral}
           AND d.ts_event >= COALESCE(bb.min_bar_ts, 0) - ${tfMs}
           AND d.ts_event <= ${options.cutoffTs}
+          ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
           AND (
             eb.exact_min_ts IS NULL
             OR d.ts_event < eb.exact_min_ts
@@ -992,7 +1011,9 @@ export class ColdStore {
           d.funding_interval_hours,
           d.revision
         FROM dedup_derivs d, bar_bounds bb
-        WHERE d.ts_event >= bb.min_bar_ts AND d.ts_event <= ${options.cutoffTs}
+        WHERE d.ts_event >= bb.min_bar_ts
+          AND d.ts_event <= ${options.cutoffTs}
+          ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
       )
       SELECT DISTINCT
         instrument_id, kind, granularity, ts_event, ts_available,
@@ -1015,10 +1036,12 @@ export class ColdStore {
     const liqSources: string[] = [];
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
+    const maxEventClause =
+      options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
 
     if (liqPartitions.length > 0) {
       const filesSql = liqPartitions
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
         CREATE TEMP TABLE stage_cold_liquidations (
@@ -1038,7 +1061,8 @@ export class ColdStore {
         SELECT *, 0 AS source_rank
         FROM read_parquet([${filesSql}], union_by_name = true)
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs};
+          AND ts_available <= ${options.cutoffTs}
+          ${maxEventClause};
       `);
       liqSources.push(`
         SELECT
@@ -1062,6 +1086,7 @@ export class ColdStore {
           price, qty, notional, source, event_id, revision, source_rank
         FROM stage_hot_liquidations
         WHERE ts_available <= ${options.cutoffTs}
+          ${maxEventClause}
       `);
     }
 
@@ -1097,7 +1122,9 @@ export class ColdStore {
         l.event_id,
         l.revision
       FROM dedup_liqs l, bar_bounds bb
-      WHERE l.ts_event >= bb.min_bar_ts AND l.ts_event <= ${options.cutoffTs}
+      WHERE l.ts_event >= bb.min_bar_ts
+        AND l.ts_event <= ${options.cutoffTs}
+        ${options.maxEventTs !== undefined ? `AND l.ts_event <= ${options.maxEventTs}` : ""}
       ORDER BY l.ts_event ASC, l.ts_available ASC, l.side ASC, l.price ASC, l.qty ASC, COALESCE(l.event_id, '') ASC
     `);
 
@@ -1114,10 +1141,12 @@ export class ColdStore {
   ): Promise<readonly OrderBookSummaryRecord[]> {
     const obSources: string[] = [];
     const priceScale = instrument.priceScale;
+    const maxEventClause =
+      options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
 
     if (obPartitions.length > 0) {
       const filesSql = obPartitions
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
         CREATE TEMP TABLE stage_cold_ob (
@@ -1145,7 +1174,8 @@ export class ColdStore {
         SELECT *, 0 AS source_rank
         FROM read_parquet([${filesSql}], union_by_name = true)
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs};
+          AND ts_available <= ${options.cutoffTs}
+          ${maxEventClause};
       `);
       obSources.push(`
         SELECT
@@ -1175,6 +1205,7 @@ export class ColdStore {
           ask_wall_price, ask_wall_notional, revision, source_rank
         FROM stage_hot_ob
         WHERE ts_available <= ${options.cutoffTs}
+          ${maxEventClause}
       `);
     }
 
@@ -1246,7 +1277,9 @@ export class ColdStore {
           CAST(s.ask_wall_notional AS VARCHAR) AS ask_wall_notional,
           s.revision
         FROM dedup_ob s, bar_bounds bb
-        WHERE s.ts_event >= bb.min_bar_ts AND s.ts_event <= ${options.cutoffTs}
+        WHERE s.ts_event >= bb.min_bar_ts
+          AND s.ts_event <= ${options.cutoffTs}
+          ${options.maxEventTs !== undefined ? `AND s.ts_event <= ${options.maxEventTs}` : ""}
       )
       SELECT DISTINCT
         instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
@@ -1290,6 +1323,9 @@ export class ColdStore {
     const wantOb = options.includeOrderBookSummaries ?? options.includeDerivatives;
 
     if (barPartitions.length === 0 && !options.includeDerivatives && !wantLiq && !wantOb) {
+      const priceScale = instrument.priceScale;
+      const qtyScale = instrument.qtyScale;
+      const qScale = barQuoteStorageScale(instrument);
       const dedupByTs = new Map<number, HotBarRow>();
       for (const row of hotBars) {
         const bar = row.bar;
@@ -1300,6 +1336,9 @@ export class ColdStore {
           continue;
         }
         if (options.beforeTs !== undefined && bar.tsEvent >= options.beforeTs) {
+          continue;
+        }
+        if (options.maxEventTs !== undefined && bar.tsEvent > options.maxEventTs) {
           continue;
         }
         const existing = dedupByTs.get(bar.tsEvent);
@@ -1321,19 +1360,19 @@ export class ColdStore {
           const b = row.bar;
           return {
             ...b,
-            open: normalizeDecimalStr(b.open),
-            high: normalizeDecimalStr(b.high),
-            low: normalizeDecimalStr(b.low),
-            close: normalizeDecimalStr(b.close),
-            volume: normalizeDecimalStr(b.volume),
+            open: alignDecimalToScale(b.open, priceScale),
+            high: alignDecimalToScale(b.high, priceScale),
+            low: alignDecimalToScale(b.low, priceScale),
+            close: alignDecimalToScale(b.close, priceScale),
+            volume: alignDecimalToScale(b.volume, qtyScale),
             ...(b.quoteVolume !== undefined
-              ? { quoteVolume: normalizeDecimalStr(b.quoteVolume) }
+              ? { quoteVolume: alignDecimalToScale(b.quoteVolume, qScale) }
               : {}),
             ...(b.takerBuyVolume !== undefined
-              ? { takerBuyVolume: normalizeDecimalStr(b.takerBuyVolume) }
+              ? { takerBuyVolume: alignDecimalToScale(b.takerBuyVolume, qtyScale) }
               : {}),
             ...(b.takerBuyQuoteVolume !== undefined
-              ? { takerBuyQuoteVolume: normalizeDecimalStr(b.takerBuyQuoteVolume) }
+              ? { takerBuyQuoteVolume: alignDecimalToScale(b.takerBuyQuoteVolume, qScale) }
               : {}),
           };
         });
@@ -1412,7 +1451,7 @@ export class ColdStore {
     return this.session.withConnection(async (conn) => {
       const sources: string[] = [];
       const parquetFilesSql = barPartitions
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       sources.push(`
         SELECT ts_event
@@ -1558,7 +1597,7 @@ export class ColdStore {
     return this.session.withConnection(async (conn) => {
       const sources: string[] = [];
       const parquetFilesSql = derivPartitions
-        .map((p) => sqlStringLiteral(path.join(this.dataDir, p.filePath)))
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
         CREATE TEMP TABLE stage_cold_deriv_cov (

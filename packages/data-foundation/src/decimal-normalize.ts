@@ -137,6 +137,20 @@ export function barQuoteScale(instrument: Instrument): number {
   return Math.min(6, Math.max(2, instrument.priceScale + instrument.qtyScale));
 }
 
+export const BAR_QUOTE_STORAGE_SCALE = 12;
+
+export function barQuoteStorageScale(instrument: Instrument): number {
+  return Math.max(BAR_QUOTE_STORAGE_SCALE, barQuoteScale(instrument));
+}
+
+/**
+ * Aligns a DecimalStr to a fixed scale using ROUND_HALF_UP (matching DuckDB DECIMAL casts).
+ */
+export function alignDecimalToScale(value: DecimalStr, scale: number): DecimalStr {
+  const rounded = new SafeDecimal(value).toDecimalPlaces(scale, Decimal.ROUND_HALF_UP);
+  return normalizeDecimalStr(assertDecimalStr(rounded.isZero() ? "0" : rounded.toFixed()));
+}
+
 export function derivativeScaleForKind(instrument: Instrument, kind: DerivativeKind): number {
   switch (kind) {
     case "funding_rate":

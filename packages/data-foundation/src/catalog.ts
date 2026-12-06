@@ -252,12 +252,58 @@ export interface VenueSymbolResolution {
 }
 
 /**
+ * Validates that a single path segment contains no traversal tokens, separators, or null bytes.
+ */
+export function assertSafePathSegment(value: string, label: string): string {
+  if (
+    value.length === 0 ||
+    value.includes("\0") ||
+    value.includes("/") ||
+    value.includes("\\") ||
+    value === "." ||
+    value === ".." ||
+    value.includes("..")
+  ) {
+    throw new Error(`Invalid ${label} path segment: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/**
+ * Resolves `relPath` under `rootDir` and ensures the final path stays strictly inside `rootDir`.
+ */
+export function resolvePathInsideRoot(rootDir: string, relPath: string): string {
+  if (relPath.length === 0 || relPath.includes("\0") || path.isAbsolute(relPath)) {
+    throw new Error(`Unsafe relative path: ${JSON.stringify(relPath)}`);
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, relPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (
+    relative.length === 0 ||
+    relative === "." ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new Error(`Path escapes dataDir root: ${JSON.stringify(relPath)}`);
+  }
+  return resolvedTarget;
+}
+
+/**
  * Strips any `<VENUE>:` prefix and replaces colons so cold-store paths stay portable.
  */
 export function instrumentStorageSlug(instrumentId: string): string {
+  assertSafePathSegment(instrumentId, "instrumentId");
   const idx = instrumentId.indexOf(":");
   const local = idx >= 0 ? instrumentId.slice(idx + 1) : instrumentId;
-  return local.replaceAll(":", "-");
+  const slug = local.replaceAll(":", "-");
+  return assertSafePathSegment(slug, "instrumentStorageSlug");
+}
+
+export interface FileInstrumentCatalogOptions {
+  readonly readOnly?: boolean;
 }
 
 /**
@@ -267,11 +313,20 @@ export function instrumentStorageSlug(instrumentId: string): string {
  */
 export class FileInstrumentCatalog implements InstrumentCatalog {
   readonly filePath: string;
+  private readonly readOnly: boolean;
   private readonly byId = new Map<string, Instrument>();
 
-  constructor(dataDir: string, initialInstruments: readonly Instrument[] = DEFAULT_INSTRUMENTS) {
-    mkdirSync(dataDir, { recursive: true });
+  constructor(
+    dataDir: string,
+    initialInstruments: readonly Instrument[] = DEFAULT_INSTRUMENTS,
+    options: FileInstrumentCatalogOptions = {},
+  ) {
+    this.readOnly = options.readOnly === true;
     this.filePath = path.join(dataDir, "instruments.json");
+
+    if (!this.readOnly) {
+      mkdirSync(dataDir, { recursive: true });
+    }
 
     if (existsSync(this.filePath)) {
       this.reload();
@@ -280,7 +335,9 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
         const validated = InstrumentSchema.parse(spec);
         this.byId.set(validated.instrumentId, validated);
       }
-      this.persist();
+      if (!this.readOnly) {
+        this.persist();
+      }
     }
   }
 
@@ -334,6 +391,9 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
   }
 
   add(input: InstrumentInput): Instrument {
+    if (this.readOnly) {
+      throw new Error("FileInstrumentCatalog is in read-only mode");
+    }
     const normalized = InstrumentSchema.parse({
       instrumentId: input.instrumentId,
       venue: input.venue,
@@ -351,6 +411,8 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
         : {}),
       active: input.active,
     });
+    assertSafePathSegment(normalized.venue, "venue");
+    instrumentStorageSlug(normalized.instrumentId);
     this.byId.set(normalized.instrumentId, normalized);
     this.persist();
     return normalized;

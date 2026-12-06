@@ -34,6 +34,8 @@ export const TimePriceAnchorSchema = z.object({
 
 export type TimePriceAnchor = z.infer<typeof TimePriceAnchorSchema>;
 
+export const DEFAULT_OVERLAY_EXTEND_RIGHT = false as const;
+
 export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("key_level"),

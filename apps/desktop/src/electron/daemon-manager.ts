@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -27,9 +28,24 @@ interface RawServiceDescriptor {
   readonly pid: number;
   readonly baseUrl: string;
   readonly wsUrl: string;
+  readonly mode?: DaemonRunMode;
   readonly tokens: {
     readonly HUMAN: string;
   };
+}
+
+/** Resolves the default Talaria data directory isolated by daemon run mode. */
+export function resolveDesktopDataDir(mode: DaemonRunMode, explicitDataDir?: string): string {
+  if (explicitDataDir) {
+    return path.resolve(explicitDataDir);
+  }
+  const fromEnv = process.env.TALARIA_DATA_DIR?.trim();
+  if (fromEnv && fromEnv.length > 0) {
+    return path.resolve(fromEnv);
+  }
+  return mode === "demo"
+    ? path.join(os.homedir(), ".talaria", "v2-demo-data")
+    : resolveDefaultDataDir();
 }
 
 function resolveDefaultPluginsDir(): string | undefined {
@@ -63,13 +79,23 @@ function resolveDaemonCliPath(explicitPath?: string): string {
   return path.resolve(moduleDir, "../../../daemon/dist/cli.js");
 }
 
-async function isHealthOk(baseUrl: string): Promise<boolean> {
+async function isHealthOk(baseUrl: string, expectedMode: DaemonRunMode): Promise<boolean> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1_200);
     try {
       const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
-      return res.ok;
+      if (!res.ok) {
+        return false;
+      }
+      const body = (await res.json()) as { readonly ok?: unknown; readonly mode?: unknown };
+      if (body?.ok !== true) {
+        return false;
+      }
+      if ((body.mode === "live" || body.mode === "demo") && body.mode !== expectedMode) {
+        return false;
+      }
+      return true;
     } finally {
       clearTimeout(timer);
     }
@@ -117,11 +143,11 @@ export class DaemonManager {
   private activeConfig: TalariaConnectionConfig | null = null;
 
   constructor(options: DaemonManagerOptions = {}) {
-    this.dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDefaultDataDir();
+    this.mode = options.mode ?? "live";
+    this.dataDir = resolveDesktopDataDir(this.mode, options.dataDir);
     this.pluginsDir = options.pluginsDir
       ? path.resolve(options.pluginsDir)
       : resolveDefaultPluginsDir();
-    this.mode = options.mode ?? "live";
     this.keepDaemonOnClose = options.keepDaemonOnClose ?? false;
     this.inProcess = options.inProcess ?? false;
     this.daemonCliPath = resolveDaemonCliPath(options.daemonCliPath);
@@ -153,16 +179,28 @@ export class DaemonManager {
     };
   }
 
+  private isMatchingModeDescriptor(descriptor: RawServiceDescriptor | null): descriptor is RawServiceDescriptor {
+    if (!descriptor) return false;
+    if (descriptor.mode !== undefined && descriptor.mode !== this.mode) {
+      return false;
+    }
+    return true;
+  }
+
   async ensureDaemon(): Promise<TalariaConnectionConfig> {
-    if (this.activeConfig && (await isHealthOk(this.activeConfig.baseUrl))) {
+    if (this.activeConfig && (await isHealthOk(this.activeConfig.baseUrl, this.mode))) {
       return {
         ...this.activeConfig,
         keepDaemonOnClose: this.keepDaemonOnClose,
       };
     }
+    this.activeConfig = null;
 
     const descriptor = readDescriptorFile(this.getDescriptorPath());
-    if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
+    if (
+      this.isMatchingModeDescriptor(descriptor) &&
+      (await isHealthOk(descriptor.baseUrl, this.mode))
+    ) {
       this.activeConfig = this.toConnectionConfig(
         descriptor.baseUrl,
         descriptor.wsUrl,
@@ -233,7 +271,10 @@ export class DaemonManager {
       }
 
       const descriptor = readDescriptorFile(descriptorPath);
-      if (descriptor && (await isHealthOk(descriptor.baseUrl))) {
+      if (
+        this.isMatchingModeDescriptor(descriptor) &&
+        (await isHealthOk(descriptor.baseUrl, this.mode))
+      ) {
         this.activeConfig = this.toConnectionConfig(
           descriptor.baseUrl,
           descriptor.wsUrl,

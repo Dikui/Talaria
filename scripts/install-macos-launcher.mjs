@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +18,135 @@ import { fileURLToPath } from "node:url";
 const PLIST_BUDDY = "/usr/libexec/PlistBuddy";
 const LSREGISTER =
   "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+export const TALARIA_LAUNCHER_BUNDLE_ID = "com.talaria.desktop";
+
+function getProtectedTargetRoots() {
+  const home = path.resolve(os.homedir());
+  return new Set([
+    path.parse(home).root,
+    home,
+    path.resolve("/Applications"),
+    path.resolve("/System"),
+    path.resolve("/Users"),
+    path.resolve("/Library"),
+    path.resolve("/usr"),
+    path.resolve("/bin"),
+    path.resolve("/sbin"),
+    path.resolve("/etc"),
+    path.resolve("/var"),
+    path.resolve("/tmp"),
+    path.resolve("/private"),
+    path.resolve("/opt"),
+    path.join(home, "Applications"),
+    path.join(home, "Desktop"),
+    path.join(home, "Documents"),
+    path.join(home, "Downloads"),
+  ]);
+}
+
+export function readBundleIdentifier(plistPath) {
+  if (existsSync(PLIST_BUDDY)) {
+    try {
+      const value = execFileSync(PLIST_BUDDY, ["-c", "Print :CFBundleIdentifier", plistPath], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (value) return value;
+    } catch {
+      // Fall back to XML inspection if PlistBuddy fails or key is absent
+    }
+  }
+  try {
+    const xml = readFileSync(plistPath, "utf8");
+    const match = /<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>([^<]+)<\/string>/i.exec(xml);
+    return match ? match[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateLauncherTarget(targetPath, options = {}) {
+  if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
+    throw new Error("Launcher target path must be a non-empty string");
+  }
+
+  const resolved = path.resolve(targetPath);
+  if (getProtectedTargetRoots().has(resolved)) {
+    throw new Error(`Refusing to overwrite protected directory: ${resolved}`);
+  }
+
+  const baseName = path.basename(resolved);
+  if (!baseName.endsWith(".app") || baseName.length <= ".app".length) {
+    throw new Error(`Launcher target must be a named .app bundle path: ${resolved}`);
+  }
+
+  let stat = null;
+  try {
+    stat = lstatSync(resolved);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      stat = null;
+    } else {
+      throw error;
+    }
+  }
+
+  if (stat !== null) {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Refusing to overwrite non-bundle target: ${resolved}`);
+    }
+    const infoPlistPath = path.join(resolved, "Contents", "Info.plist");
+    let plistStat = null;
+    try {
+      plistStat = lstatSync(infoPlistPath);
+    } catch {
+      plistStat = null;
+    }
+    if (!plistStat || !plistStat.isFile()) {
+      throw new Error(
+        `Refusing to overwrite existing .app directory without Contents/Info.plist: ${resolved}`,
+      );
+    }
+    const readId = options.readBundleId ?? readBundleIdentifier;
+    const bundleId = readId(infoPlistPath);
+    if (bundleId !== TALARIA_LAUNCHER_BUNDLE_ID) {
+      throw new Error(
+        `Refusing to overwrite bundle with mismatched CFBundleIdentifier "${bundleId ?? ""}" (expected "${TALARIA_LAUNCHER_BUNDLE_ID}"): ${resolved}`,
+      );
+    }
+  }
+
+  return resolved;
+}
+
+export function swapAppBundleWithBackup(tmpAppPath, targetPath, options = {}) {
+  const target = validateLauncherTarget(targetPath, options);
+  const hasExisting = existsSync(target);
+  const backupPath = existsSync(`${target}.bak`)
+    ? `${target}.bak-${process.pid}`
+    : `${target}.bak`;
+
+  if (hasExisting) {
+    renameSync(target, backupPath);
+  }
+
+  try {
+    renameSync(tmpAppPath, target);
+  } catch (error) {
+    if (hasExisting && !existsSync(target) && existsSync(backupPath)) {
+      try {
+        renameSync(backupPath, target);
+      } catch {
+        // Best-effort rollback; backup stays intact at backupPath
+      }
+    }
+    throw error;
+  }
+
+  if (hasExisting && existsSync(backupPath)) {
+    rmSync(backupPath, { recursive: true, force: true });
+  }
+}
 
 function parseArgs(argv) {
   let target = path.join(os.homedir(), "Applications", "Talaria.app");
@@ -230,7 +367,8 @@ async function main() {
     throw new Error(`This launcher installer only supports macOS (current platform: ${process.platform})`);
   }
 
-  const { target, mode, keepDaemon } = parseArgs(process.argv.slice(2));
+  const { target: rawTarget, mode, keepDaemon } = parseArgs(process.argv.slice(2));
+  const target = validateLauncherTarget(rawTarget);
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..");
   const desktopDir = path.join(repoRoot, "apps", "desktop");
@@ -333,8 +471,7 @@ async function main() {
 
     const stoppedCount = await stopExistingInstances(target, electronAppPath);
 
-    rmSync(target, { recursive: true, force: true });
-    renameSync(tmpAppPath, target);
+    swapAppBundleWithBackup(tmpAppPath, target);
 
     if (existsSync(LSREGISTER)) {
       try {
@@ -363,7 +500,13 @@ async function main() {
   }
 }
 
-void main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.stack || error.message : String(error)}\n`);
-  process.exit(1);
-});
+const isCliEntry =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isCliEntry) {
+  void main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.stack || error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}

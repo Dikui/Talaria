@@ -1024,4 +1024,178 @@ describe("PermissionGateway", () => {
       (await gateway.listLocalDatasets(HUMAN_CTX)).datasets.map((d) => d.instrumentId),
     ).toEqual([ethInst.instrumentId]);
   });
+
+  it("P1-12: resolves concurrent reviewDraft calls atomically so only one wins and losers receive 409 CONFLICT + DENY audit", async () => {
+    const { gateway, core, snapshot, baseTs } = await setupGateway();
+
+    const draftApproveFirst = await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      kind: "chart_overlay",
+      title: "Race Test 1",
+      rationale: "Concurrent approve vs reject",
+      evidenceRefs: ["bar:0"],
+      payload: {
+        kind: "key_level",
+        price: assertDecimalStr("50100.0"),
+        startTs: baseTs,
+      },
+    });
+
+    const firstRace = await Promise.allSettled([
+      gateway.reviewDraft(HUMAN_CTX, draftApproveFirst.draftId, { decision: "APPROVED" }),
+      gateway.reviewDraft(HUMAN_CTX, draftApproveFirst.draftId, { decision: "REJECTED" }),
+    ]);
+    const fulfilled1 = firstRace.filter((r) => r.status === "fulfilled");
+    const rejected1 = firstRace.filter((r) => r.status === "rejected");
+    expect(fulfilled1).toHaveLength(1);
+    expect(rejected1).toHaveLength(1);
+    expect((rejected1[0] as PromiseRejectedResult).reason).toMatchObject({
+      code: "CONFLICT",
+      statusCode: 409,
+    });
+
+    // Reverse order: REJECTED first concurrently with APPROVED -> APPROVED loses and must not persist overlay
+    const draftRejectFirst = await gateway.submitDraft(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: snapshot.snapshotId,
+      kind: "chart_overlay",
+      title: "Race Test 2",
+      rationale: "Concurrent reject vs approve",
+      evidenceRefs: ["bar:0"],
+      payload: {
+        kind: "key_level",
+        price: assertDecimalStr("50200.0"),
+        startTs: baseTs,
+      },
+    });
+
+    const secondRace = await Promise.allSettled([
+      gateway.reviewDraft(HUMAN_CTX, draftRejectFirst.draftId, { decision: "REJECTED" }),
+      gateway.reviewDraft(HUMAN_CTX, draftRejectFirst.draftId, { decision: "APPROVED" }),
+    ]);
+    const fulfilled2 = secondRace.filter((r) => r.status === "fulfilled");
+    const rejected2 = secondRace.filter((r) => r.status === "rejected");
+    expect(fulfilled2).toHaveLength(1);
+    expect(rejected2).toHaveLength(1);
+    expect((rejected2[0] as PromiseRejectedResult).reason).toMatchObject({
+      code: "CONFLICT",
+      statusCode: 409,
+    });
+    expect(gateway.store.getDraft(draftRejectFirst.draftId)?.status).toBe("REJECTED");
+    const overlays = await core.listOverlays("BTC-USDT-PERP", "1m");
+    expect(overlays.some((o) => o.overlayId === `ov-${draftRejectFirst.draftId}`)).toBe(false);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { decision: "DENY", limit: 20 });
+    expect(
+      audits.filter(
+        (a) =>
+          a.action === "draft.review" &&
+          (a.resource === `draft:review:${draftApproveFirst.draftId}` ||
+            a.resource === `draft:review:${draftRejectFirst.draftId}`),
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("P2-1: read-only computeChartState does not persist overlays, emit plugin.evaluated, or overwrite trackedViews", async () => {
+    const dir = makeTempDir();
+    const baseTs = 1_700_000_000_000;
+    const feed = new FixtureMarketFeed({
+      bars: [
+        makeBar(baseTs, "49800.0", "50200.0", "50000.0"),
+        makeBar(baseTs + 60_000, "49900.0", "50500.0", "50300.0"),
+      ],
+    });
+    let nowTs = baseTs + 200_000;
+    const now = () => {
+      nowTs += 1_000;
+      return nowTs;
+    };
+    const dataFoundation = new TalariaDataFoundation({ dataDir: dir, feed, now });
+    await dataFoundation.backfill({ instrumentId: "BTC-USDT-PERP", timeframe: "1m" });
+
+    const { PluginRegistry } = await import("@talaria/core");
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "test.p21.level",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "P2-1 Test Level",
+        paramsSchema: {},
+      },
+      compute(ctx) {
+        const lastBar = ctx.bars[ctx.bars.length - 1];
+        return {
+          series: { line: lastBar ? [{ tsEvent: lastBar.tsEvent, value: lastBar.close }] : [] },
+          overlays: lastBar
+            ? [
+                {
+                  key: "last",
+                  kind: "key_level" as const,
+                  title: "Last Close",
+                  geometry: {
+                    kind: "key_level" as const,
+                    price: lastBar.close,
+                    startTs: lastBar.tsEvent,
+                  },
+                },
+              ]
+            : [],
+        };
+      },
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      registry,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now,
+    });
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now,
+    });
+    cleanups.push(async () => {
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    const events: string[] = [];
+    const unsubscribe = gateway.eventStream.subscribe((evt) => {
+      events.push(evt.type);
+    });
+
+    const readOnlyProj = await gateway.computeChartState(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: baseTs + 180_000,
+      options: { persistOverlays: false },
+    });
+    expect(readOnlyProj.overlays).toHaveLength(1);
+    expect(events).not.toContain("plugin.evaluated");
+    expect(await core.listOverlays("BTC-USDT-PERP", "1m")).toHaveLength(0);
+
+    // Changing plugin config must NOT re-evaluate the read-only view as if it were tracked live
+    await gateway.setPluginConfig(HUMAN_CTX, {
+      pluginId: "test.p21.level",
+      enabled: true,
+      params: {},
+      updatedTs: now(),
+    });
+    expect(events).not.toContain("plugin.evaluated");
+    unsubscribe();
+
+    await expect(
+      gateway.computeChartState(AGENT_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        options: { persistOverlays: true },
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+  });
 });

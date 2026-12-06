@@ -537,6 +537,38 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
       }
     }
 
+    // Seed OKX 5m bars pre-5d (no taker_buy_volume) and post-5d (with taker_buy_volume)
+    // matching OKX 5m taker lookback limit = 5 days
+    const fiveMinMs = 5 * MIN_MS;
+    for (let i = 0; i < 20; i += 1) {
+      const preTs = okxStart + i * fiveMinMs;
+      await daemon.dataFoundation.ingestBar({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "5m",
+        tsEvent: preTs,
+        tsAvailable: preTs + fiveMinMs,
+        open: assertDecimalStr("95000"),
+        high: assertDecimalStr("95100"),
+        low: assertDecimalStr("94900"),
+        close: assertDecimalStr("95020"),
+        volume: assertDecimalStr("400"),
+        isClosed: true,
+      });
+      const postTs = okxFiveDays + i * fiveMinMs;
+      await daemon.dataFoundation.ingestBar({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "5m",
+        tsEvent: postTs,
+        tsAvailable: postTs + fiveMinMs,
+        open: assertDecimalStr("95000"),
+        high: assertDecimalStr("95100"),
+        low: assertDecimalStr("94900"),
+        close: assertDecimalStr("95020"),
+        volume: assertDecimalStr("400"),
+        isClosed: true,
+      });
+    }
+
     const postScan = async (body: Record<string, unknown>) => {
       const res = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
         method: "POST",
@@ -565,9 +597,9 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
 
     const okxPre5dTakerScan = await postScan({
       instrumentId: "OKX:BTC-USDT-PERP",
-      timeframe: "4h",
+      timeframe: "5m",
       startTs: okxStart,
-      endTs: refNowTs - 6 * DAY_MS,
+      endTs: okxStart + 15 * fiveMinMs,
       pluginIds: ["indicator.orderflow-cvd"],
     });
     expect(

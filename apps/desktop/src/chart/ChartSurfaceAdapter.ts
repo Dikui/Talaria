@@ -51,6 +51,7 @@ export interface ChartSurfaceAdapterOptions {
     options: VelaOptions,
     deps: VelaDeps,
   ) => Vela;
+  readonly convertBars?: (bars: readonly BarRecord[]) => OHLCV[];
 }
 
 export type VelaBarDiff =
@@ -565,6 +566,7 @@ export class ChartSurfaceAdapter {
     options: VelaOptions,
     deps: VelaDeps,
   ) => Vela;
+  private readonly convertBarsFn: (bars: readonly BarRecord[]) => OHLCV[];
 
   private data: ChartSurfaceData;
   private mode: "vela" | "fallback" = "fallback";
@@ -575,6 +577,10 @@ export class ChartSurfaceAdapter {
   >();
   private readonly subpaneHandles = new Map<string, IndicatorHandle>();
   private currentMarketIdentity = "";
+  private cachedInputBars: readonly BarRecord[] | null = null;
+  private cachedInputBarsLength = -1;
+  private cachedInputFirstBar: BarRecord | undefined = undefined;
+  private cachedInputLastBar: BarRecord | undefined = undefined;
   private latestVelaBars: OHLCV[] = [];
   private syncedVelaBars: OHLCV[] = [];
   private liveBarListener: ((bar: OHLCV) => void) | null = null;
@@ -591,6 +597,7 @@ export class ChartSurfaceAdapter {
     this.canMountVelaFn = options?.canMountVela ?? canMountVela;
     this.createVelaFn =
       options?.createVela ?? ((el, opts, deps) => new Vela(el, opts, deps));
+    this.convertBarsFn = options?.convertBars ?? toVelaBars;
     this.root = container;
     this.data = initialData;
     const t = getWorkbenchMessages(initialData.locale ?? "en");
@@ -714,9 +721,28 @@ export class ChartSurfaceAdapter {
     this.data.onNeedOlderBars(oldestTs);
   }
 
+  private getOrConvertVelaBars(bars: readonly BarRecord[]): OHLCV[] {
+    const firstBar = bars[0];
+    const lastBar = bars.length > 0 ? bars[bars.length - 1] : undefined;
+    if (
+      this.cachedInputBars === bars &&
+      this.cachedInputBarsLength === bars.length &&
+      this.cachedInputFirstBar === firstBar &&
+      this.cachedInputLastBar === lastBar
+    ) {
+      return this.latestVelaBars;
+    }
+    const converted = this.convertBarsFn(bars);
+    this.cachedInputBars = bars;
+    this.cachedInputBarsLength = bars.length;
+    this.cachedInputFirstBar = firstBar;
+    this.cachedInputLastBar = lastBar;
+    this.latestVelaBars = converted;
+    return converted;
+  }
+
   private initializeChart(): void {
-    const ohlcvBars = toVelaBars(this.data.bars);
-    this.latestVelaBars = ohlcvBars;
+    const ohlcvBars = this.getOrConvertVelaBars(this.data.bars);
 
     // Vela treats `data: []` as an unresolved remote market and blocks in `whenResolvable()`.
     // Defer mounting Vela until at least one bar is present, and render the clean empty fallback meanwhile.
@@ -959,8 +985,7 @@ export class ChartSurfaceAdapter {
       this.updateAttributionLocale();
     }
 
-    const ohlcvBars = toVelaBars(nextData.bars);
-    this.latestVelaBars = ohlcvBars;
+    const ohlcvBars = this.getOrConvertVelaBars(nextData.bars);
     if (ohlcvBars.length === 0) {
       if (this.velaChart) {
         this.teardownVelaInstance();

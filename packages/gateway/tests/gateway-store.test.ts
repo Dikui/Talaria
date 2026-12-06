@@ -9,7 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr, type AuditRecord, type ProposalDraft } from "@talaria/types";
-import { GatewayStore } from "../src/gateway-store.js";
+import { DraftReviewConflictError, GatewayStore } from "../src/gateway-store.js";
 
 const tempDirs: string[] = [];
 
@@ -120,6 +120,16 @@ describe("GatewayStore", () => {
     expect(reviewed.status).toBe("APPROVED");
     expect(reviewed.reviewedBy).toBe("human-1");
     expect(store.countPendingDrafts("BTC-USDT-PERP")).toBe(0);
+
+    expect(() =>
+      store.updateDraftReview("draft-1", {
+        status: "REJECTED",
+        reviewedTs: 1_700_000_003_000,
+        reviewedBy: "human-2",
+        reviewNote: "Late rejection",
+      }),
+    ).toThrow(DraftReviewConflictError);
+    expect(store.getDraft("draft-1")?.status).toBe("APPROVED");
     store.close();
   });
 });

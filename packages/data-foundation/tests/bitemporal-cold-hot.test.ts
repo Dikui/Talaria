@@ -12,7 +12,12 @@ import { DatabaseSync } from "node:sqlite";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr, type BarRecord, type DerivativeRecord } from "@talaria/types";
-import { FixtureMarketFeed, TalariaDataFoundation } from "../src/index.js";
+import {
+  ColdStore,
+  FixtureMarketFeed,
+  TalariaDataFoundation,
+  instrumentStorageSlug,
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -434,6 +439,257 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     const oiCov = btcDs?.derivativeCoverages?.find((c) => c.kind === "open_interest");
     expect(oiCov?.granularities).toEqual(["5m", "1h"]);
 
+    await foundation.close();
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P0-2-maxEventTs
+  it("enforces inclusive maxEventTs across hot-only fast-path and DuckDB cold/hot bars, derivatives, liquidations, and orderbook_summary", async () => {
+    const dataDir = makeTempDataDir();
+    const m15Ms = 900_000;
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + m15Ms;
+    const t2 = t0 + 2 * m15Ms;
+    const cutoff = t2 + m15Ms + 10_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 1_000,
+      now: () => cutoff,
+    });
+
+    await foundation.ingestBar(makeBar({ tsEvent: t0, tsAvailable: t0 + m15Ms, close: assertDecimalStr("50000") }));
+    await foundation.ingestBar(makeBar({ tsEvent: t1, tsAvailable: t1 + m15Ms, close: assertDecimalStr("50100") }));
+    await foundation.ingestBar(makeBar({ tsEvent: t2, tsAvailable: t2 + m15Ms, close: assertDecimalStr("50200") }));
+
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: t0, tsAvailable: t0 + 1_000, value: "0.0001" }),
+    );
+    await foundation.ingestDerivative(
+      makeDeriv({ kind: "funding_rate", tsEvent: t2, tsAvailable: t2 + 1_000, value: "0.0003" }),
+    );
+    await foundation.ingestLiquidation({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent: t0 + 5_000,
+      tsAvailable: t0 + 6_000,
+      side: "long",
+      price: assertDecimalStr("50000"),
+      qty: assertDecimalStr("1"),
+      notional: assertDecimalStr("50000"),
+      source: "ws",
+      eventId: "liq-0",
+    });
+    await foundation.ingestLiquidation({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent: t2 + 5_000,
+      tsAvailable: t2 + 6_000,
+      side: "short",
+      price: assertDecimalStr("50200"),
+      qty: assertDecimalStr("2"),
+      notional: assertDecimalStr("100400"),
+      source: "ws",
+      eventId: "liq-2",
+    });
+    const makeOb = (tsEvent: number, tsAvailable: number, bid: string) => ({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent,
+      tsAvailable,
+      bestBid: assertDecimalStr(bid),
+      bestAsk: assertDecimalStr("50010"),
+      spreadBps: assertDecimalStr("2"),
+      bidDepth05Pct: assertDecimalStr("100000"),
+      askDepth05Pct: assertDecimalStr("100000"),
+      obi05Pct: assertDecimalStr("0"),
+      bidDepth20Pct: assertDecimalStr("200000"),
+      askDepth20Pct: assertDecimalStr("200000"),
+      obi20Pct: assertDecimalStr("0"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr(bid),
+      bidWallNotional: assertDecimalStr("50000"),
+      askWallPrice: assertDecimalStr("50010"),
+      askWallNotional: assertDecimalStr("50000"),
+    });
+    await foundation.ingestOrderBookSummary(makeOb(t0 + 10_000, t0 + 10_100, "50000"));
+    await foundation.ingestOrderBookSummary(makeOb(t2 + 10_000, t2 + 10_100, "50200"));
+
+    // 1. Hot-only fast-path (includeDerivatives: false, no liquidations/orderbook)
+    const hotFast = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      maxEventTs: t1,
+      limitBars: 10,
+      includeDerivatives: false,
+      includeLiquidations: false,
+      includeOrderBookSummaries: false,
+    });
+    expect(hotFast.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
+
+    // 2. Hot DuckDB path across bars, derivatives, liquidations, orderbook_summary
+    const hotFull = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      maxEventTs: t1,
+      limitBars: 10,
+      includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
+    });
+    expect(hotFull.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
+    expect(hotFull.derivatives.map((d) => d.tsEvent)).toEqual([t0]);
+    expect(hotFull.liquidations?.map((l) => l.eventId)).toEqual(["liq-0"]);
+    expect(hotFull.orderBookSummaries?.map((ob) => ob.tsEvent)).toEqual([t0 + 10_000]);
+
+    // 3. Cold Parquet + DuckDB path after flushColdStore
+    await foundation.flushColdStore();
+    const coldFull = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      maxEventTs: t1,
+      limitBars: 10,
+      includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
+    });
+    expect(coldFull.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
+    expect(coldFull.derivatives.map((d) => d.tsEvent)).toEqual([t0]);
+    expect(coldFull.liquidations?.map((l) => l.eventId)).toEqual(["liq-0"]);
+    expect(coldFull.orderBookSummaries?.map((ob) => ob.tsEvent)).toEqual([t0 + 10_000]);
+
+    // Unbounded maxEventTs still sees t2 since ts_available <= cutoffTs
+    const unbounded = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
+    });
+    expect(unbounded.bars.map((b) => b.tsEvent)).toEqual([t0, t1, t2]);
+    expect(unbounded.liquidations?.map((l) => l.eventId)).toEqual(["liq-0", "liq-2"]);
+
+    await foundation.close();
+  });
+
+  // Scale: small | Kind: regression | Provenance: P2-7-cold-path-traversal
+  it("rejects path traversal in instrumentStorageSlug, ColdStore exports/reads, and deleteArchivedDataset", async () => {
+    const dataDir = makeTempDataDir();
+    expect(() => instrumentStorageSlug("../../etc/passwd")).toThrow();
+    expect(() => instrumentStorageSlug("BINANCE:foo/bar")).toThrow();
+    expect(() => instrumentStorageSlug("BINANCE:foo\\bar")).toThrow();
+    expect(() => instrumentStorageSlug("BINANCE:foo\0bar")).toThrow();
+
+    const coldStore = new ColdStore(dataDir);
+    const ts = 1_700_000_000_000;
+    const sampleRow = {
+      rowId: 1,
+      revision: 1,
+      bar: makeBar({ tsEvent: ts, tsAvailable: ts + 900_000 }),
+    };
+    const validInst = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    await expect(
+      coldStore.exportBarsPartition({ ...validInst, venue: "../evil" }, "15m", "2023-11", [sampleRow], ts),
+    ).rejects.toThrow();
+    await expect(
+      coldStore.exportBarsPartition(
+        { ...validInst, instrumentId: "BINANCE:../evil" },
+        "15m",
+        "2023-11",
+        [sampleRow],
+        ts,
+      ),
+    ).rejects.toThrow();
+    await expect(
+      coldStore.exportBarsPartition(validInst, "15m", "../2023-11", [sampleRow], ts),
+    ).rejects.toThrow();
+    await expect(
+      coldStore.exportBarsPartition(validInst, "../15m" as never, "2023-11", [sampleRow], ts),
+    ).rejects.toThrow();
+
+    // Tampered manifest partition filePath outside dataDir must be rejected on read and delete
+    await expect(
+      coldStore.queryPit(
+        {
+          instrumentId: validInst.instrumentId,
+          timeframe: "15m",
+          cutoffTs: ts + 1_000_000,
+          limitBars: 10,
+          includeDerivatives: false,
+        },
+        validInst,
+        [
+          {
+            partitionId: "evil-part",
+            dataKind: "bars",
+            venue: "binance",
+            instrumentId: validInst.instrumentId,
+            subKey: "15m",
+            monthKey: "2023-11",
+            filePath: "../../outside.parquet",
+            rowCount: 1,
+            minTsEvent: ts,
+            maxTsEvent: ts,
+            minTsAvailable: ts + 900_000,
+            maxTsAvailable: ts + 900_000,
+            sha256: "0".repeat(64),
+            createdTs: ts,
+            active: true,
+          },
+        ],
+        [],
+        [],
+        [],
+      ),
+    ).rejects.toThrow(/escapes dataDir root/i);
+
+    coldStore.close();
+
+    const foundation = new TalariaDataFoundation({ dataDir });
+    const manifestDb = new DatabaseSync(path.join(dataDir, "data_manifest.sqlite"));
+    manifestDb
+      .prepare(
+        `INSERT INTO cold_partitions (
+          partition_id, data_kind, venue, instrument_id, sub_key, month_key,
+          file_path, row_count, min_ts_event, max_ts_event,
+          min_ts_available, max_ts_available, sha256, created_ts, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        "evil-part",
+        "bars",
+        "binance",
+        validInst.instrumentId,
+        "15m",
+        "2023-11",
+        "../../outside.parquet",
+        1,
+        ts,
+        ts,
+        ts + 900_000,
+        ts + 900_000,
+        "0".repeat(64),
+        ts,
+      );
+    manifestDb.close();
+
+    await expect(foundation.deleteArchivedDataset(validInst.instrumentId)).rejects.toThrow(
+      /escapes dataDir root/i,
+    );
     await foundation.close();
   });
 });

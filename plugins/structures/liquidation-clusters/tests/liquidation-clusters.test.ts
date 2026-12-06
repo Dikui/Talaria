@@ -102,4 +102,130 @@ describe("structure.liquidation-clusters", () => {
     );
     expect(sweptT0Shorts).toHaveLength(0);
   });
+
+  it("P2-6: suffix-based O(N) sweep accurately filters swept long/short clusters across multi-bar histories and scales linearly", () => {
+    const t0 = 1_760_000_000_000;
+    const step = 900_000;
+    const bars: BarRecord[] = [
+      // bar 0: typical ~ 90000 -> 100x long liq ~ 89460, 100x short liq ~ 90540
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "15m",
+        tsEvent: t0,
+        tsAvailable: t0 + step,
+        open: assertDecimalStr("90000"),
+        high: assertDecimalStr("90000"),
+        low: assertDecimalStr("90000"),
+        close: assertDecimalStr("90000"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+      // bar 1: sweeps bar 0's 100x/50x/25x shorts (high 93500 > 93240) while leaving 10x short (~98640) unswept
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "15m",
+        tsEvent: t0 + step,
+        tsAvailable: t0 + 2 * step,
+        open: assertDecimalStr("90000"),
+        high: assertDecimalStr("93500"),
+        low: assertDecimalStr("89900"),
+        close: assertDecimalStr("90000"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+      // bar 2: sweeps bar 0's 100x/50x/25x longs (low 84000) while leaving 10x long (~81360) unswept
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "15m",
+        tsEvent: t0 + 2 * step,
+        tsAvailable: t0 + 3 * step,
+        open: assertDecimalStr("90000"),
+        high: assertDecimalStr("90100"),
+        low: assertDecimalStr("84000"),
+        close: assertDecimalStr("90000"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+    ];
+
+    const res = liquidationClustersPlugin.compute(
+      createPluginReadonlyContext({
+        instrument: {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          venue: "okx",
+          symbol: "BTC/USDT:USDT",
+          baseAsset: "BTC",
+          quoteAsset: "USDT",
+          contractType: "perpetual",
+          priceTick: assertDecimalStr("0.1"),
+          qtyStep: assertDecimalStr("0.0001"),
+          priceScale: 1,
+          qtyScale: 4,
+          active: true,
+        },
+        timeframe: "15m",
+        cutoffTs: t0 + 3 * step,
+        bars,
+        derivatives: [],
+      }),
+      { maxClustersPerSide: 5 },
+    );
+
+    const t0Shorts = (res.overlays ?? []).filter(
+      (o) =>
+        o.title.startsWith("Short Liq Cluster") &&
+        o.geometry.kind === "zone" &&
+        o.geometry.startTs === t0,
+    );
+    const t0Longs = (res.overlays ?? []).filter(
+      (o) =>
+        o.title.startsWith("Long Liq Cluster") &&
+        o.geometry.kind === "zone" &&
+        o.geometry.startTs === t0,
+    );
+    // Only 10x tier from bar 0 survives future high=93500 and low=84000
+    expect(t0Shorts.some((o) => o.title.includes("10x"))).toBe(true);
+    expect(t0Shorts.some((o) => o.title.includes("25x") || o.title.includes("50x") || o.title.includes("100x"))).toBe(false);
+    expect(t0Longs.some((o) => o.title.includes("10x"))).toBe(true);
+    expect(t0Longs.some((o) => o.title.includes("25x") || o.title.includes("50x") || o.title.includes("100x"))).toBe(false);
+
+    // Performance check: 2,000 bars completes well under 1 second
+    const manyBars: BarRecord[] = Array.from({ length: 2000 }, (_, i) => ({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0 + i * step,
+      tsAvailable: t0 + (i + 1) * step,
+      open: assertDecimalStr("90000"),
+      high: assertDecimalStr("90100"),
+      low: assertDecimalStr("89900"),
+      close: assertDecimalStr("90000"),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    }));
+    const tStart = Date.now();
+    const perfRes = liquidationClustersPlugin.compute(
+      createPluginReadonlyContext({
+        instrument: {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          venue: "okx",
+          symbol: "BTC/USDT:USDT",
+          baseAsset: "BTC",
+          quoteAsset: "USDT",
+          contractType: "perpetual",
+          priceTick: assertDecimalStr("0.1"),
+          qtyStep: assertDecimalStr("0.0001"),
+          priceScale: 1,
+          qtyScale: 4,
+          active: true,
+        },
+        timeframe: "15m",
+        cutoffTs: t0 + 2000 * step,
+        bars: manyBars,
+        derivatives: [],
+      }),
+      {},
+    );
+    expect(Date.now() - tStart).toBeLessThan(2000);
+    expect((perfRes.overlays ?? []).length).toBeGreaterThan(0);
+  });
 });

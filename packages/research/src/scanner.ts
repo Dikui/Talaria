@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   assertDecimalStr,
+  liquidationDedupKey,
   type BarRecord,
   type DataFoundationPort,
   type DecimalStr,
@@ -15,7 +16,9 @@ import {
 import { PluginRegistry } from "@talaria/core";
 import {
   TalariaDataFoundation,
+  barCloseTs,
   getVenueCapability,
+  timeframeToMs,
   type HistoricalQueryOptions,
   type MarketFeed,
 } from "@talaria/data-foundation";
@@ -50,7 +53,85 @@ import type {
 const DEFAULT_HORIZON_BARS = 10;
 const DEFAULT_WARMUP_BARS = 100;
 const DEFAULT_TOUCH_TOLERANCE_PCT = assertDecimalStr("0.001");
-const DISCOVERY_LIMIT_BARS = 1_000_000;
+const DEFAULT_DISCOVERY_PAGE_SIZE = 10_000;
+const DEFAULT_MAX_DISCOVERY_BARS = 2_000_000;
+const SCAN_YIELD_INTERVAL_BARS = 32;
+
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+function computeHorizonBeforeTs(endTs: number, timeframe: Timeframe, horizonBars: number): number {
+  if (timeframe !== "1M") {
+    const tfMs = timeframeToMs(timeframe);
+    const offset = (horizonBars + 1) * tfMs;
+    return Number.MAX_SAFE_INTEGER - endTs < offset ? Number.MAX_SAFE_INTEGER : endTs + offset;
+  }
+  let cursor = endTs;
+  for (let i = 0; i < horizonBars + 1; i += 1) {
+    cursor = barCloseTs(cursor, timeframe);
+  }
+  return cursor;
+}
+
+function filterCausalItems<T extends { readonly tsEvent: number; readonly tsAvailable: number }>(
+  items: readonly T[],
+  cutoffTs: number,
+  maxEventTs: number,
+  extraCheck?: (item: T) => boolean,
+): readonly T[] {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (
+      item.tsAvailable > cutoffTs ||
+      item.tsEvent > maxEventTs ||
+      (extraCheck !== undefined && !extraCheck(item))
+    ) {
+      return items.filter(
+        (entry) =>
+          entry.tsAvailable <= cutoffTs &&
+          entry.tsEvent <= maxEventTs &&
+          (extraCheck === undefined || extraCheck(entry)),
+      );
+    }
+  }
+  return items;
+}
+
+function applyCausalViewBounds(
+  view: PointInTimeView,
+  barTsEvent: number,
+  maxEventTs: number,
+  cutoffTs: number,
+): PointInTimeView {
+  const bars = filterCausalItems(view.bars, cutoffTs, barTsEvent, (b) => b.isClosed);
+  const derivatives = filterCausalItems(view.derivatives, cutoffTs, maxEventTs);
+  const liquidations = view.liquidations
+    ? filterCausalItems(view.liquidations, cutoffTs, maxEventTs)
+    : undefined;
+  const orderBookSummaries = view.orderBookSummaries
+    ? filterCausalItems(view.orderBookSummaries, cutoffTs, maxEventTs)
+    : undefined;
+
+  if (
+    bars === view.bars &&
+    derivatives === view.derivatives &&
+    liquidations === view.liquidations &&
+    orderBookSummaries === view.orderBookSummaries
+  ) {
+    return view;
+  }
+
+  return {
+    ...view,
+    bars,
+    derivatives,
+    ...(liquidations !== undefined ? { liquidations } : {}),
+    ...(orderBookSummaries !== undefined ? { orderBookSummaries } : {}),
+  };
+}
 
 /**
  * Guard feed that guarantees a DataFoundation opened by ResearchScanner never initiates
@@ -83,11 +164,26 @@ export class ResearchScanner {
   private readonly dataFoundation: DataFoundationPort;
   private readonly ownsDataFoundation: boolean;
   private readonly now: () => number;
+  private readonly discoveryPageSize: number;
+  private readonly maxDiscoveryBars: number;
   readonly registry: PluginRegistry;
   private initialized = false;
 
   constructor(options: ResearchScannerOptions) {
     this.now = options.now ?? (() => Date.now());
+    this.discoveryPageSize = options.discoveryPageSize ?? DEFAULT_DISCOVERY_PAGE_SIZE;
+    this.maxDiscoveryBars = options.maxDiscoveryBars ?? DEFAULT_MAX_DISCOVERY_BARS;
+    if (!Number.isInteger(this.discoveryPageSize) || this.discoveryPageSize < 1) {
+      throw new RangeError(
+        `discoveryPageSize must be a positive integer, got: ${this.discoveryPageSize}`,
+      );
+    }
+    if (!Number.isInteger(this.maxDiscoveryBars) || this.maxDiscoveryBars < 1) {
+      throw new RangeError(
+        `maxDiscoveryBars must be a positive integer, got: ${this.maxDiscoveryBars}`,
+      );
+    }
+
     if (options.dataFoundation) {
       this.dataFoundation = options.dataFoundation;
       this.ownsDataFoundation = false;
@@ -99,6 +195,7 @@ export class ResearchScanner {
       this.dataFoundation = new TalariaDataFoundation({
         dataDir: resolvedDir,
         feed: READONLY_NOOP_FEED,
+        readOnly: true,
         now: options.now,
       });
       this.ownsDataFoundation = true;
@@ -132,41 +229,165 @@ export class ResearchScanner {
     }
   }
 
-  private async loadDiscoveryData(
-    instrumentId: string,
-    timeframe: Timeframe,
-    includeDerivatives: boolean,
-    includeLiquidations: boolean,
-    includeOrderBookSummaries: boolean,
-  ): Promise<{
+  private async loadDiscoveryData(params: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly startTs: number;
+    readonly endTs: number;
+    readonly horizonBars: number;
+    readonly warmupBars: number;
+    readonly includeDerivatives: boolean;
+    readonly includeLiquidations: boolean;
+    readonly includeOrderBookSummaries: boolean;
+  }): Promise<{
     readonly instrument: Instrument;
     readonly bars: readonly BarRecord[];
     readonly derivatives: readonly DerivativeRecord[];
     readonly liquidations: readonly LiquidationRecord[];
     readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+    readonly truncated: boolean;
   }> {
+    const {
+      instrumentId,
+      timeframe,
+      startTs,
+      endTs,
+      horizonBars,
+      warmupBars,
+      includeDerivatives,
+      includeLiquidations,
+      includeOrderBookSummaries,
+    } = params;
     const instrument = this.dataFoundation.instruments.get(instrumentId);
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
     }
-    const discoveryView = await this.dataFoundation.queryPit({
-      instrumentId,
-      timeframe,
-      cutoffTs: Number.MAX_SAFE_INTEGER,
-      limitBars: DISCOVERY_LIMIT_BARS,
-      includeDerivatives,
-      includeLiquidations,
-      includeOrderBookSummaries,
-    });
+
+    const barsByTs = new Map<number, BarRecord>();
+    const derivsByKey = new Map<string, DerivativeRecord>();
+    const liqsByKey = new Map<string, LiquidationRecord>();
+    const obsByKey = new Map<string, OrderBookSummaryRecord>();
+
+    const minWarmupNeeded = Math.max(1, warmupBars);
+    let beforeTs = computeHorizonBeforeTs(endTs, timeframe, horizonBars);
+    let warmupCount = 0;
+    let truncated = false;
+    let pageIdx = 0;
+
+    while (true) {
+      const remainingBudget = this.maxDiscoveryBars - barsByTs.size;
+      if (remainingBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const pageLimit = Math.min(this.discoveryPageSize, remainingBudget);
+
+      if (pageIdx > 0) {
+        await yieldToEventLoop();
+      }
+      pageIdx += 1;
+
+      const pageView = await this.dataFoundation.queryPit({
+        instrumentId,
+        timeframe,
+        cutoffTs: Number.MAX_SAFE_INTEGER,
+        limitBars: pageLimit,
+        beforeTs,
+        ...(beforeTs > 0 ? { maxEventTs: beforeTs - 1 } : {}),
+        includeDerivatives,
+        includeLiquidations,
+        includeOrderBookSummaries,
+      });
+
+      if (pageView.bars.length === 0) {
+        break;
+      }
+
+      let oldestRawTs = Number.POSITIVE_INFINITY;
+      for (const bar of pageView.bars) {
+        if (bar.tsEvent < oldestRawTs) {
+          oldestRawTs = bar.tsEvent;
+        }
+        if (!bar.isClosed || bar.tsEvent >= beforeTs) {
+          continue;
+        }
+        const existing = barsByTs.get(bar.tsEvent);
+        if (!existing) {
+          barsByTs.set(bar.tsEvent, bar);
+          if (bar.tsEvent < startTs) {
+            warmupCount += 1;
+          }
+        } else if (
+          bar.tsAvailable > existing.tsAvailable ||
+          (bar.tsAvailable === existing.tsAvailable &&
+            (bar.revision ?? 0) >= (existing.revision ?? 0))
+        ) {
+          barsByTs.set(bar.tsEvent, bar);
+        }
+      }
+
+      for (const d of pageView.derivatives) {
+        const key = `${d.instrumentId}:${d.kind}:${d.granularity ?? ""}:${d.tsEvent}`;
+        const existing = derivsByKey.get(key);
+        if (
+          !existing ||
+          d.tsAvailable > existing.tsAvailable ||
+          (d.tsAvailable === existing.tsAvailable &&
+            (d.revision ?? 0) >= (existing.revision ?? 0))
+        ) {
+          derivsByKey.set(key, d);
+        }
+      }
+
+      for (const l of pageView.liquidations ?? []) {
+        const key = liquidationDedupKey(l);
+        const existing = liqsByKey.get(key);
+        if (
+          !existing ||
+          l.tsAvailable > existing.tsAvailable ||
+          (l.tsAvailable === existing.tsAvailable &&
+            (l.revision ?? 0) >= (existing.revision ?? 0))
+        ) {
+          liqsByKey.set(key, l);
+        }
+      }
+
+      for (const o of pageView.orderBookSummaries ?? []) {
+        const key = `${o.instrumentId}|${o.tsEvent}`;
+        const existing = obsByKey.get(key);
+        if (
+          !existing ||
+          o.tsAvailable > existing.tsAvailable ||
+          (o.tsAvailable === existing.tsAvailable &&
+            (o.revision ?? 0) >= (existing.revision ?? 0))
+        ) {
+          obsByKey.set(key, o);
+        }
+      }
+
+      if (warmupCount >= minWarmupNeeded) {
+        break;
+      }
+      if (pageView.bars.length < pageLimit) {
+        break;
+      }
+      if (!Number.isFinite(oldestRawTs) || oldestRawTs >= beforeTs || oldestRawTs <= 0) {
+        break;
+      }
+      if (barsByTs.size >= this.maxDiscoveryBars) {
+        truncated = true;
+        break;
+      }
+      beforeTs = oldestRawTs;
+    }
+
     return {
       instrument,
-      bars: discoveryView.bars
-        .filter((bar) => bar.isClosed)
-        .slice()
-        .sort((a, b) => a.tsEvent - b.tsEvent),
-      derivatives: discoveryView.derivatives,
-      liquidations: discoveryView.liquidations ?? [],
-      orderBookSummaries: discoveryView.orderBookSummaries ?? [],
+      bars: Array.from(barsByTs.values()).sort((a, b) => a.tsEvent - b.tsEvent),
+      derivatives: Array.from(derivsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
+      liquidations: Array.from(liqsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
+      orderBookSummaries: Array.from(obsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
+      truncated,
     };
   }
 
@@ -204,13 +425,17 @@ export class ResearchScanner {
     );
     const requirements = resolvePluginDataRequirements(selectedPlugins);
 
-    const discovery = await this.loadDiscoveryData(
-      request.instrumentId,
-      request.timeframe,
-      requirements.needsDerivatives,
-      requirements.needsLiquidations,
-      requirements.needsOrderBookSummaries,
-    );
+    const discovery = await this.loadDiscoveryData({
+      instrumentId: request.instrumentId,
+      timeframe: request.timeframe,
+      startTs: request.startTs,
+      endTs: request.endTs,
+      horizonBars,
+      warmupBars,
+      includeDerivatives: requirements.needsDerivatives,
+      includeLiquidations: requirements.needsLiquidations,
+      includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+    });
     const allBars = discovery.bars;
     const scanIndices: number[] = [];
     const scanBars: BarRecord[] = [];
@@ -270,6 +495,22 @@ export class ResearchScanner {
       microstructureCoverage,
       referenceNowTs,
     });
+    if (discovery.truncated) {
+      warnings.push({
+        code: "PARTIAL_BAR_COVERAGE",
+        severity: "warning",
+        instrumentId: discovery.instrument.instrumentId,
+        venue: discovery.instrument.venue,
+        dataKind: "bars",
+        pluginIds:
+          requirements.allPluginIds.length > 0 ? [...requirements.allPluginIds] : ["*"],
+        requestedStartTs: request.startTs,
+        requestedEndTs: request.endTs,
+        ...(allBars.length > 0 ? { localEarliestTs: allBars[0]!.tsEvent } : {}),
+        ...(allBars.length > 0 ? { localLatestTs: allBars[allBars.length - 1]!.tsEvent } : {}),
+        message: `Discovery bar loading was truncated after reaching the safety cap of ${this.maxDiscoveryBars} bars; earlier bars in [${request.startTs}..${request.endTs}] may be omitted.`,
+      });
+    }
 
     const seenOverlayKeysByPlugin = new Map<string, Set<string>>();
     const seenSignalKeysByPlugin = new Map<string, Set<string>>();
@@ -287,17 +528,25 @@ export class ResearchScanner {
     // so pre-window warmup structures are not attributed to the first scanned bar.
     if (scanIndices.length > 0 && scanIndices[0]! > 0) {
       const preBar = allBars[scanIndices[0]! - 1]!;
+      const preMaxEventTs = barCloseTs(preBar.tsEvent, request.timeframe) - 1;
       const preView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: preBar.tsAvailable,
+        maxEventTs: preMaxEventTs,
         limitBars: Math.max(1, warmupBars),
-        includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
+        includeDerivatives: requirements.needsDerivatives,
+        includeLiquidations: requirements.needsLiquidations,
+        includeOrderBookSummaries: requirements.needsOrderBookSummaries,
       });
       assertPitViewIntegrity(preView, preBar.tsAvailable);
-      const preCtx = createPluginReadonlyContext(preView);
+      const causalPreView = applyCausalViewBounds(
+        preView,
+        preBar.tsEvent,
+        preMaxEventTs,
+        preBar.tsAvailable,
+      );
+      const preCtx = createPluginReadonlyContext(causalPreView);
 
       for (const { plugin, params } of selectedPlugins) {
         const result = plugin.compute(preCtx, params);
@@ -310,6 +559,9 @@ export class ResearchScanner {
         }
         const seenSignals = seenSignalKeysByPlugin.get(plugin.manifest.id)!;
         for (const sig of result.signals ?? []) {
+          if (sig.tsEvent > preMaxEventTs) {
+            continue;
+          }
           const structKey =
             typeof sig.metadata?.structureKey === "string" ? sig.metadata.structureKey : "";
           seenSignals.add(`${sig.signalName}:${sig.tsEvent}:${sig.direction}:${structKey}`);
@@ -320,20 +572,31 @@ export class ResearchScanner {
     const allHits: ScanHitRecord[] = [];
 
     for (let stepIdx = 0; stepIdx < scanIndices.length; stepIdx += 1) {
+      if (stepIdx > 0 && stepIdx % SCAN_YIELD_INTERVAL_BARS === 0) {
+        await yieldToEventLoop();
+      }
       const pos = scanIndices[stepIdx]!;
       const bar = allBars[pos]!;
+      const barMaxEventTs = barCloseTs(bar.tsEvent, request.timeframe) - 1;
       const pitView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: bar.tsAvailable,
+        maxEventTs: barMaxEventTs,
         limitBars: warmupBars + stepIdx + 1,
-        includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
+        includeDerivatives: requirements.needsDerivatives,
+        includeLiquidations: requirements.needsLiquidations,
+        includeOrderBookSummaries: requirements.needsOrderBookSummaries,
       });
       assertPitViewIntegrity(pitView, bar.tsAvailable);
+      const causalPitView = applyCausalViewBounds(
+        pitView,
+        bar.tsEvent,
+        barMaxEventTs,
+        bar.tsAvailable,
+      );
 
-      const ctx = createPluginReadonlyContext(pitView);
+      const ctx = createPluginReadonlyContext(causalPitView);
       const forwardBars = allBars.slice(pos + 1, pos + 1 + horizonBars);
 
       for (const { plugin, params } of selectedPlugins) {
@@ -370,6 +633,9 @@ export class ResearchScanner {
 
         const seenSignals = seenSignalKeysByPlugin.get(pluginId)!;
         for (const signal of result.signals ?? []) {
+          if (signal.tsEvent > barMaxEventTs) {
+            continue;
+          }
           const structKey =
             typeof signal.metadata?.structureKey === "string"
               ? signal.metadata.structureKey
@@ -420,6 +686,7 @@ export class ResearchScanner {
       byPlugin,
       hits: allHits,
       warnings,
+      truncated: discovery.truncated,
     };
   }
 

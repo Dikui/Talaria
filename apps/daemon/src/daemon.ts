@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Timeframe } from "@talaria/types";
+import type { DataFoundationPort, InstrumentCatalog, Timeframe } from "@talaria/types";
 import {
   FixtureMarketFeed,
   MultiVenueMarketFeed,
@@ -62,12 +62,111 @@ const DEFAULT_STREAM_TARGETS: readonly StreamTarget[] = [
   { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
 ];
 
-export function resolveDefaultDataDir(): string {
+export type DaemonRunMode = "live" | "demo";
+
+const DAEMON_MODE_MARKER_FILE = "daemon-mode.json";
+
+const READONLY_SCAN_FEED: MarketFeed = {
+  async fetchHistoricalBars() {
+    throw new Error("Read-only online ResearchScanner cannot fetch historical bars");
+  },
+  async fetchHistoricalDerivatives() {
+    throw new Error("Read-only online ResearchScanner cannot fetch historical derivatives");
+  },
+  async *streamBars() {
+    throw new Error("Read-only online ResearchScanner cannot open live bar streams");
+  },
+  async *streamDerivatives() {
+    throw new Error("Read-only online ResearchScanner cannot open live derivative streams");
+  },
+  async close() {},
+};
+
+function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation): DataFoundationPort {
+  const shadow = Object.create(dataFoundation) as TalariaDataFoundation;
+  Object.defineProperties(shadow, {
+    autoBackfillOnEmpty: { value: false, writable: false, enumerable: false, configurable: false },
+    feed: { value: READONLY_SCAN_FEED, writable: false, enumerable: false, configurable: false },
+  });
+  const readOnlyInstruments: InstrumentCatalog = {
+    get: (id) => dataFoundation.instruments.get(id),
+    list: (filter) => dataFoundation.instruments.list(filter),
+    findBySymbol: (venue, symbol) => dataFoundation.instruments.findBySymbol(venue, symbol),
+  };
+  const forbidWrite = (op: string): never => {
+    throw new Error(`Read-only ResearchScanner DataFoundationPort forbids '${op}'`);
+  };
+  return {
+    instruments: readOnlyInstruments,
+    listVenues: () => dataFoundation.listVenues(),
+    listVenueCapabilities: () => dataFoundation.listVenueCapabilities(),
+    getVenueCapability: (venue) => dataFoundation.getVenueCapability(venue),
+    discoverVenueInstruments: () => forbidWrite("discoverVenueInstruments"),
+    registerInstrument: () => forbidWrite("registerInstrument"),
+    subscribeRealtime: () => forbidWrite("subscribeRealtime"),
+    subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
+    getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives(id),
+    getFeedStatuses: () => dataFoundation.getFeedStatuses(),
+    onFeedStatus: (listener) => dataFoundation.onFeedStatus(listener),
+    onDerivativeTick: (listener) => dataFoundation.onDerivativeTick(listener),
+    onBarsBackfilled: (listener) => dataFoundation.onBarsBackfilled(listener),
+    subscribeLiquidations: () => forbidWrite("subscribeLiquidations"),
+    subscribeOrderBookSummaries: () => forbidWrite("subscribeOrderBookSummaries"),
+    getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary(id),
+    getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations(id, limit),
+    getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage(id),
+    onLiquidationTick: (listener) => dataFoundation.onLiquidationTick(listener),
+    onOrderBookSummaryTick: (listener) => dataFoundation.onOrderBookSummaryTick(listener),
+    enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
+    listDownloadJobs: () => dataFoundation.listDownloadJobs(),
+    controlDownloadJob: () => forbidWrite("controlDownloadJob"),
+    onDownloadJobUpdated: (listener) => dataFoundation.onDownloadJobUpdated(listener),
+    listLocalDatasets: () => dataFoundation.listLocalDatasets(),
+    syncLocalDatasets: () => forbidWrite("syncLocalDatasets"),
+    isArchivedInstrument: (id) => dataFoundation.isArchivedInstrument(id),
+    promoteToArchivedDataset: () => forbidWrite("promoteToArchivedDataset"),
+    getViewingCacheStats: () => dataFoundation.getViewingCacheStats(),
+    clearViewingCache: () => forbidWrite("clearViewingCache"),
+    deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
+    ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    queryPit: (opts) => shadow.queryPit(opts),
+    freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
+    getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
+  };
+}
+
+function assertAndRecordDataDirMode(dataDir: string, mode: DaemonRunMode, tsUtc: number): void {
+  const markerPath = path.join(dataDir, DAEMON_MODE_MARKER_FILE);
+  if (existsSync(markerPath)) {
+    let existingMode: unknown;
+    try {
+      const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as { mode?: unknown };
+      existingMode = parsed.mode;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to read daemon mode marker at "${markerPath}": ${msg}`);
+    }
+    if ((existingMode === "live" || existingMode === "demo") && existingMode !== mode) {
+      throw new Error(
+        `Data directory "${dataDir}" is initialized for "${existingMode}" mode and cannot be used in "${mode}" mode. Use a separate --data-dir (default live: ~/.talaria/v2-data, demo: ~/.talaria/v2-demo-data).`,
+      );
+    }
+  }
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(
+    markerPath,
+    `${JSON.stringify({ mode, updatedTs: tsUtc }, null, 2)}\n`,
+    "utf8",
+  );
+}
+
+export function resolveDefaultDataDir(mode: DaemonRunMode = "live"): string {
   const fromEnv = process.env.TALARIA_DATA_DIR?.trim();
   if (fromEnv && fromEnv.length > 0) {
     return path.resolve(fromEnv);
   }
-  return path.join(os.homedir(), ".talaria", "v2-data");
+  const dirName = mode === "demo" ? "v2-demo-data" : "v2-data";
+  return path.join(os.homedir(), ".talaria", dirName);
 }
 
 function resolvePluginsDir(explicitDir?: string): string | undefined {
@@ -92,9 +191,11 @@ export async function startTalariaDaemon(
     throw new Error("--demo-fixtures and --live are mutually exclusive");
   }
 
-  const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDefaultDataDir();
+  const mode: DaemonRunMode = options.demoFixtures ? "demo" : "live";
+  const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDefaultDataDir(mode);
   const pluginsDir = resolvePluginsDir(options.pluginsDir);
   const now = options.now ?? (() => Date.now());
+  assertAndRecordDataDirMode(dataDir, mode, now());
 
   const demoBundle = options.demoFixtures ? buildDefaultDemoFixtures() : null;
   let fixtureFeed: FixtureMarketFeed | null = null;
@@ -134,7 +235,11 @@ export async function startTalariaDaemon(
 
   const defaultResearchScanner = options.researchScanner
     ? undefined
-    : createResearchScanner({ dataFoundation, registry, now });
+    : createResearchScanner({
+        dataFoundation: createReadOnlyScanDataFoundation(dataFoundation),
+        registry,
+        now,
+      });
 
   const gateway = new PermissionGateway({
     dataFoundation,
@@ -151,6 +256,7 @@ export async function startTalariaDaemon(
     gateway,
     dataDir,
     port: options.port ?? 0,
+    mode,
     now,
   });
 
@@ -192,15 +298,19 @@ export async function startTalariaDaemon(
         }
       }
 
-      await dataFoundation.backfill({
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframe: "1m",
-        includeDerivatives: true,
-      });
-      await dataFoundation.backfill({
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframe: "15m",
-      });
+      for (const id of ["BINANCE:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
+        await dataFoundation.backfill({
+          instrumentId: id,
+          timeframe: "1m",
+          includeDerivatives: true,
+        });
+        for (const tf of ["15m", "4h", "1d", "1w", "1M"] as const) {
+          await dataFoundation.backfill({
+            instrumentId: id,
+            timeframe: tf,
+          });
+        }
+      }
       await dataFoundation.backfill({
         instrumentId: "OKX:BTC-USDT-PERP",
         timeframe: "1m",
@@ -215,15 +325,6 @@ export async function startTalariaDaemon(
         instrumentId: "OKX:ETH-USDT-PERP",
         timeframe: "1m",
         includeDerivatives: true,
-      });
-      await dataFoundation.backfill({
-        instrumentId: "BTC-USDT-PERP",
-        timeframe: "1m",
-        includeDerivatives: true,
-      });
-      await dataFoundation.backfill({
-        instrumentId: "BTC-USDT-PERP",
-        timeframe: "15m",
       });
       await dataFoundation.backfill({
         instrumentId: "ETH-USDT-PERP",

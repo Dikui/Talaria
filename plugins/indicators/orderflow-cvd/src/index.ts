@@ -1,12 +1,13 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, type DecimalStr } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  TalariaPlugin,
+import {
+  computeBarCloseTs,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_ORDERFLOW_CVD_ID = "indicator.orderflow-cvd" as const;
@@ -95,6 +96,10 @@ export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginCompute
         const buyVol = new FinDecimal(assertDecimalStr(bar.takerBuyVolume));
         const totalVol = new FinDecimal(assertDecimalStr(bar.volume));
         barDelta = buyVol.times("2").minus(totalVol);
+        const barWindowEndTs = computeBarCloseTs(bar.tsEvent, ctx.timeframe) - 1;
+        if (barWindowEndTs > prevTakerTsEvent) {
+          prevTakerTsEvent = barWindowEndTs;
+        }
       } else {
         const barBuys = buyWindows[i] ?? [];
         const barSells = sellWindows[i] ?? [];
@@ -148,6 +153,7 @@ export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginCompute
             buyDeriv &&
             sellDeriv &&
             buyDeriv.tsEvent === sellDeriv.tsEvent &&
+            buyDeriv.tsEvent >= bar.tsEvent &&
             buyDeriv.tsEvent > prevTakerTsEvent
           ) {
             prevTakerTsEvent = buyDeriv.tsEvent;

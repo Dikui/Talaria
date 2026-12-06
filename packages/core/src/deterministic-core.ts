@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 import {
+  DEFAULT_OVERLAY_EXTEND_RIGHT,
   MAX_PINNED_COLLECTORS,
   addDec,
   assertDecimalStr,
@@ -51,6 +52,8 @@ export interface DeterministicCoreOptions {
   readonly defaultLimitBars?: number;
   readonly defaultPluginEnabled?: boolean;
   readonly now?: () => number;
+  readonly streamRetryBaseMs?: number;
+  readonly maxStreamRetries?: number;
 }
 
 export interface ChartStateOptions {
@@ -176,7 +179,7 @@ function doesBarTouchOverlay(
         geometry.end.ts,
         geometry.end.price,
         tick.tsEvent,
-        geometry.extendRight ?? false,
+        geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT,
         geometry.priceScaleMode ?? "linear",
       );
       if (projected === null) return false;
@@ -184,7 +187,7 @@ function doesBarTouchOverlay(
     }
     case "channel": {
       const mode = geometry.priceScaleMode ?? "linear";
-      const extend = geometry.extendRight ?? false;
+      const extend = geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT;
       const upper = interpolateLinePrice(
         geometry.upperStart.ts,
         geometry.upperStart.price,
@@ -221,15 +224,23 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly defaultLimitBars: number;
   private readonly defaultPluginEnabled: boolean;
   private readonly now: () => number;
+  private readonly streamRetryBaseMs: number;
+  private readonly maxStreamRetries: number;
 
+  private isClosed = false;
   private queueTail: Promise<void> = Promise.resolve();
   private readonly lastCloseByStream = new Map<string, DecimalStr>();
+  private readonly lastBarExtremeByStream = new Map<
+    string,
+    { readonly tsEvent: number; readonly high: DecimalStr; readonly low: DecimalStr }
+  >();
   private readonly lastTriggerTsByAlert: Map<string, number>;
   private readonly trackedViews = new Map<
     string,
     { readonly instrumentId: string; readonly timeframe: Timeframe; readonly cutoffTs: number }
   >();
   private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
+  private readonly streamRetryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly managedBarStreams = new Map<string, () => void>();
   private readonly managedDerivStreams = new Map<string, AbortController>();
   private readonly managedLiqStreams = new Map<string, AbortController>();
@@ -248,9 +259,15 @@ export class DeterministicCore implements DeterministicCorePort {
     this.eventStreamImpl = new CoreEventStreamImpl();
     this.eventStream = this.eventStreamImpl;
     this.now = options.now ?? (() => Date.now());
+    this.streamRetryBaseMs = options.streamRetryBaseMs ?? 100;
+    this.maxStreamRetries = options.maxStreamRetries ?? 5;
     this.executionSeam = new DisabledExecutionSeam({
       eventStream: this.eventStreamImpl,
+      initialMode: this.store.getSystemTradingMode(),
       now: this.now,
+      onModeChange: (mode, tsUtc) => {
+        this.store.setSystemTradingMode(mode, tsUtc);
+      },
     });
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
     this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
@@ -334,6 +351,11 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   close(): void {
+    this.isClosed = true;
+    for (const timer of this.streamRetryTimers) {
+      clearTimeout(timer);
+    }
+    this.streamRetryTimers.clear();
     for (const unsub of this.foundationUnsubscribers) {
       unsub();
     }
@@ -540,8 +562,14 @@ export class DeterministicCore implements DeterministicCorePort {
     }
   }
 
-  async refreshManagedStreams(): Promise<void> {
-    const desiredBars = new Map<string, { readonly instrumentId: string; readonly timeframe: Timeframe }>();
+  private computeDesiredBarTargets(): Map<
+    string,
+    { readonly instrumentId: string; readonly timeframe: Timeframe }
+  > {
+    const desiredBars = new Map<
+      string,
+      { readonly instrumentId: string; readonly timeframe: Timeframe }
+    >();
     for (const t of this.focusedStreamTargets) {
       if (this.dataFoundation.instruments.get(t.instrumentId)) {
         desiredBars.set(`${t.instrumentId}:${t.timeframe}`, t);
@@ -564,6 +592,11 @@ export class DeterministicCore implements DeterministicCorePort {
         });
       }
     }
+    return desiredBars;
+  }
+
+  async refreshManagedStreams(): Promise<void> {
+    const desiredBars = this.computeDesiredBarTargets();
 
     for (const [key, stop] of this.managedBarStreams.entries()) {
       if (!desiredBars.has(key)) {
@@ -633,11 +666,14 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     options: ChartStateOptions = {},
   ): Promise<ChartStateProjection> {
-    this.trackedViews.set(`${instrumentId}:${timeframe}`, {
-      instrumentId,
-      timeframe,
-      cutoffTs,
-    });
+    const isLivePersist = options.persistOverlays === true;
+    if (isLivePersist) {
+      this.trackedViews.set(`${instrumentId}:${timeframe}`, {
+        instrumentId,
+        timeframe,
+        cutoffTs,
+      });
+    }
 
     const includeDerivatives = options.includeDerivatives ?? true;
     const view = await this.dataFoundation.queryPit({
@@ -713,17 +749,19 @@ export class DeterministicCore implements DeterministicCorePort {
         allSignals.push({ pluginId: plugin.manifest.id, signal });
       }
 
-      this.eventStreamImpl.emit({
-        type: "plugin.evaluated",
-        tsUtc: this.now(),
-        instrumentId,
-        timeframe,
-        pluginId: plugin.manifest.id,
-        cutoffTs,
-        overlays: activeProjected,
-        series,
-        ...(plugin.manifest.seriesSchema ? { seriesMeta: plugin.manifest.seriesSchema } : {}),
-      });
+      if (isLivePersist) {
+        this.eventStreamImpl.emit({
+          type: "plugin.evaluated",
+          tsUtc: this.now(),
+          instrumentId,
+          timeframe,
+          pluginId: plugin.manifest.id,
+          cutoffTs,
+          overlays: activeProjected,
+          series,
+          ...(plugin.manifest.seriesSchema ? { seriesMeta: plugin.manifest.seriesSchema } : {}),
+        });
+      }
     }
 
     return {
@@ -757,7 +795,21 @@ export class DeterministicCore implements DeterministicCorePort {
 
       const triggered = await this.evaluateAlertsForTick(tick, projection);
       const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
-      this.lastCloseByStream.set(streamKey, assertDecimalStr(tick.bar.close));
+      const barClose = assertDecimalStr(tick.bar.close);
+      const barHigh = assertDecimalStr(tick.bar.high);
+      const barLow = assertDecimalStr(tick.bar.low);
+      this.lastCloseByStream.set(streamKey, barClose);
+      if (tick.isBarClosed) {
+        this.lastBarExtremeByStream.delete(streamKey);
+      } else {
+        const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
+        const sameBar = prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent;
+        this.lastBarExtremeByStream.set(streamKey, {
+          tsEvent: tick.tsEvent,
+          high: sameBar && cmpDec(prevExtreme.high, barHigh) > 0 ? prevExtreme.high : barHigh,
+          low: sameBar && cmpDec(prevExtreme.low, barLow) < 0 ? prevExtreme.low : barLow,
+        });
+      }
       return triggered;
     });
   }
@@ -776,6 +828,9 @@ export class DeterministicCore implements DeterministicCorePort {
 
     const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
     const prevClose = this.lastCloseByStream.get(streamKey);
+    const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
+    const sameBarExtreme =
+      prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent ? prevExtreme : undefined;
     const activeOverlays = this.store.listOverlays(tick.instrumentId, tick.timeframe);
     const overlayById = new Map<string, ChartOverlay>();
     for (const ov of activeOverlays) {
@@ -804,6 +859,7 @@ export class DeterministicCore implements DeterministicCorePort {
         rule.condition,
         tick,
         prevClose,
+        sameBarExtreme,
         overlayById,
         priceTick,
         projection?.signals ?? [],
@@ -834,6 +890,8 @@ export class DeterministicCore implements DeterministicCorePort {
         triggerPrice: assertDecimalStr(tick.bar.close),
         tsTriggered: tick.tsAvailable,
         message: match.message,
+        triggerBar: tick.bar,
+        ...(prevClose !== undefined ? { prevClose } : {}),
         ...(match.overlayId ? { overlayId: match.overlayId } : {}),
         ...(match.pluginId ? { pluginId: match.pluginId } : {}),
       });
@@ -855,6 +913,7 @@ export class DeterministicCore implements DeterministicCorePort {
     condition: AlertCondition,
     tick: MarketTickEvent,
     prevClose: DecimalStr | undefined,
+    sameBarExtreme: { readonly high: DecimalStr; readonly low: DecimalStr } | undefined,
     overlayById: ReadonlyMap<string, ChartOverlay>,
     priceTick: DecimalStr,
     signals: readonly EmittedPluginSignal[],
@@ -863,31 +922,32 @@ export class DeterministicCore implements DeterministicCorePort {
     const barHigh = assertDecimalStr(tick.bar.high);
     const barLow = assertDecimalStr(tick.bar.low);
     const barClose = assertDecimalStr(tick.bar.close);
+    const refPrice = prevClose ?? barOpen;
 
     switch (condition.kind) {
       case "price_cross_above": {
-        const crossed =
-          prevClose !== undefined
-            ? cmpDec(prevClose, condition.threshold) < 0 &&
-              (cmpDec(barClose, condition.threshold) >= 0 ||
-                cmpDec(barHigh, condition.threshold) >= 0)
-            : cmpDec(barOpen, condition.threshold) < 0 &&
-              (cmpDec(barClose, condition.threshold) >= 0 ||
-                cmpDec(barHigh, condition.threshold) >= 0);
+        const crossedByClose =
+          cmpDec(refPrice, condition.threshold) < 0 &&
+          cmpDec(barClose, condition.threshold) >= 0;
+        const newlyCrossedHigh =
+          cmpDec(refPrice, condition.threshold) < 0 &&
+          cmpDec(barHigh, condition.threshold) >= 0 &&
+          (sameBarExtreme === undefined || cmpDec(sameBarExtreme.high, condition.threshold) < 0);
+        const crossed = crossedByClose || newlyCrossedHigh;
         return {
           matched: crossed,
           message: `Price crossed above ${condition.threshold} (close=${barClose})`,
         };
       }
       case "price_cross_below": {
-        const crossed =
-          prevClose !== undefined
-            ? cmpDec(prevClose, condition.threshold) > 0 &&
-              (cmpDec(barClose, condition.threshold) <= 0 ||
-                cmpDec(barLow, condition.threshold) <= 0)
-            : cmpDec(barOpen, condition.threshold) > 0 &&
-              (cmpDec(barClose, condition.threshold) <= 0 ||
-                cmpDec(barLow, condition.threshold) <= 0);
+        const crossedByClose =
+          cmpDec(refPrice, condition.threshold) > 0 &&
+          cmpDec(barClose, condition.threshold) <= 0;
+        const newlyCrossedLow =
+          cmpDec(refPrice, condition.threshold) > 0 &&
+          cmpDec(barLow, condition.threshold) <= 0 &&
+          (sameBarExtreme === undefined || cmpDec(sameBarExtreme.low, condition.threshold) > 0);
+        const crossed = crossedByClose || newlyCrossedLow;
         return {
           matched: crossed,
           message: `Price crossed below ${condition.threshold} (close=${barClose})`,
@@ -938,34 +998,143 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   startRealtimeStream(instrumentId: string, timeframe: Timeframe): () => void {
+    const streamKey = `${instrumentId}:${timeframe}`;
     let aborted = false;
-    const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe);
-    const iterator = iterable[Symbol.asyncIterator]();
-    const stopIterator = () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeHandle: { abort: () => void; done: Promise<void> } | null = null;
+
+    const stopFn = () => {
       aborted = true;
-      void iterator.return?.().catch(() => {});
-    };
-    const handle = {
-      abort: stopIterator,
-      done: Promise.resolve(),
-    };
-
-    handle.done = (async () => {
-      try {
-        while (!aborted) {
-          const step = await iterator.next();
-          if (aborted || step.done) break;
-          await this.processMarketTick(step.value);
-        }
-      } catch {
-        // Ignore stream teardown errors on abort
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        this.streamRetryTimers.delete(retryTimer);
+        retryTimer = null;
       }
-    })();
-
-    this.activeStreams.add(handle);
-    return () => {
-      stopIterator();
-      this.activeStreams.delete(handle);
+      if (activeHandle !== null) {
+        activeHandle.abort();
+        this.activeStreams.delete(activeHandle);
+      }
+      if (this.managedBarStreams.get(streamKey) === stopFn) {
+        this.managedBarStreams.delete(streamKey);
+      }
     };
+
+    const runAttempt = (attempt: number) => {
+      if (aborted || this.isClosed) {
+        return;
+      }
+      let consecutiveAttempt = attempt;
+      let iterator: AsyncIterator<MarketTickEvent> | null = null;
+      let streamError: unknown = null;
+
+      const handle = {
+        abort: () => {
+          aborted = true;
+          if (retryTimer !== null) {
+            clearTimeout(retryTimer);
+            this.streamRetryTimers.delete(retryTimer);
+            retryTimer = null;
+          }
+          void iterator?.return?.().catch(() => {});
+        },
+        done: Promise.resolve(),
+      };
+      activeHandle = handle;
+      this.activeStreams.add(handle);
+
+      handle.done = (async () => {
+        let wasManaged = false;
+        try {
+          const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe);
+          iterator = iterable[Symbol.asyncIterator]();
+          while (!aborted && !this.isClosed) {
+            const step = await iterator.next();
+            if (aborted || this.isClosed || step.done) break;
+            await this.processMarketTick(step.value);
+            consecutiveAttempt = 0;
+          }
+        } catch (error) {
+          if (!aborted && !this.isClosed) {
+            streamError = error;
+          }
+        } finally {
+          if (iterator) {
+            await iterator.return?.().catch(() => {});
+          }
+          this.activeStreams.delete(handle);
+          if (activeHandle === handle) {
+            activeHandle = null;
+          }
+          if (this.managedBarStreams.get(streamKey) === stopFn) {
+            wasManaged = true;
+            this.managedBarStreams.delete(streamKey);
+          }
+
+          if (!aborted && !this.isClosed && streamError !== null) {
+            const errorMessage =
+              streamError instanceof Error ? streamError.message : String(streamError);
+            if (consecutiveAttempt < this.maxStreamRetries) {
+              const nextAttempt = consecutiveAttempt + 1;
+              this.eventStreamImpl.emit({
+                type: "feed.status",
+                tsUtc: this.now(),
+                status: {
+                  streamKey,
+                  instrumentId,
+                  timeframe,
+                  kind: "bars",
+                  mode: "RECONNECTING",
+                  reconnectAttempt: nextAttempt,
+                  gapCount: 0,
+                  message: errorMessage,
+                  updatedTs: this.now(),
+                },
+              });
+              const delayMs = Math.min(
+                this.streamRetryBaseMs * 2 ** consecutiveAttempt,
+                30_000,
+              );
+              retryTimer = setTimeout(() => {
+                if (retryTimer !== null) {
+                  this.streamRetryTimers.delete(retryTimer);
+                  retryTimer = null;
+                }
+                if (aborted || this.isClosed) return;
+                if (wasManaged) {
+                  if (!this.computeDesiredBarTargets().has(streamKey)) {
+                    return;
+                  }
+                  if (this.managedBarStreams.has(streamKey)) {
+                    return;
+                  }
+                  this.managedBarStreams.set(streamKey, stopFn);
+                }
+                runAttempt(nextAttempt);
+              }, delayMs);
+              this.streamRetryTimers.add(retryTimer);
+            } else {
+              this.eventStreamImpl.emit({
+                type: "feed.status",
+                tsUtc: this.now(),
+                status: {
+                  streamKey,
+                  instrumentId,
+                  timeframe,
+                  kind: "bars",
+                  mode: "OFFLINE",
+                  reconnectAttempt: consecutiveAttempt,
+                  gapCount: 0,
+                  message: `Realtime stream stopped after ${this.maxStreamRetries} retries: ${errorMessage}`,
+                  updatedTs: this.now(),
+                },
+              });
+            }
+          }
+        }
+      })();
+    };
+
+    runAttempt(0);
+    return stopFn;
   }
 }

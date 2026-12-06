@@ -1,4 +1,5 @@
 import {
+  DEFAULT_OVERLAY_EXTEND_RIGHT,
   addDec,
   assertDecimalStr,
   cmpDec,
@@ -70,14 +71,14 @@ function projectStructureBandAtTs(
         geometry.end.ts,
         assertDecimalStr(geometry.end.price),
         targetTs,
-        geometry.extendRight !== false,
+        geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT,
         geometry.priceScaleMode ?? "linear",
       );
       if (projected === null) return null;
       return { low: projected, high: projected, mid: projected };
     }
     case "channel": {
-      const extend = geometry.extendRight !== false;
+      const extend = geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT;
       const mode = geometry.priceScaleMode ?? "linear";
       const upper = interpolateLinePrice(
         geometry.upperStart.ts,

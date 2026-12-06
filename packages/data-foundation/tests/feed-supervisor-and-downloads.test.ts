@@ -7,6 +7,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
@@ -452,5 +453,256 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     await foundation.waitForDownloadsIdle();
 
     await foundation.close();
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P1-4-contiguous-chunking
+  it("keeps bar download chunks contiguous without dropping boundary candles when startTs/endTs have sub-bar offsets", async () => {
+    const m1Ms = 60_000;
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+
+    // Case 1: explicit 30s sub-bar offset across >500 bars (2 chunks on 1m)
+    {
+      const dataDir = makeTempDir();
+      const startTs = t0 + 30_000;
+      const endTs = t0 + 600 * m1Ms + 30_000;
+      const nowTs = endTs + m1Ms;
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars(inst, _tf, opts) {
+          const since = opts?.sinceTs ?? startTs;
+          const until = opts?.untilTs ?? endTs;
+          const out: BarRecord[] = [];
+          const firstBar = Math.ceil(since / m1Ms) * m1Ms;
+          const lastBar = Math.floor(until / m1Ms) * m1Ms;
+          for (let ts = firstBar; ts <= lastBar; ts += m1Ms) {
+            out.push(makeClosedBar(inst.instrumentId, ts, nowTs, "50000"));
+          }
+          return out;
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        now: () => nowTs,
+      });
+
+      await foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        rangePreset: "7d",
+        startTs,
+        endTs,
+        includeDerivatives: false,
+      });
+      await foundation.waitForDownloadsIdle();
+
+      const view = await foundation.queryPit({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: nowTs,
+        limitBars: 1_000,
+        includeDerivatives: false,
+      });
+      expect(view.bars).toHaveLength(601);
+      for (let i = 0; i <= 600; i += 1) {
+        expect(view.bars[i]!.tsEvent).toBe(t0 + i * m1Ms);
+      }
+      const datasets = await foundation.listLocalDatasets();
+      expect(datasets[0]?.hasGaps).toBe(false);
+
+      await foundation.close();
+    }
+
+    // Case 2: 7d preset with sub-bar ms offset on nowTs covers all 7d*96+1 15m bars contiguously across multiple chunks
+    {
+      const dataDir = makeTempDir();
+      const m15Ms = 15 * m1Ms;
+      const nowTs = t0 + 7 * 86_400_000 + 30_123;
+      const expectedFirstBar = t0;
+      const expectedLastBar = t0 + 7 * 86_400_000;
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars(inst, tf, opts) {
+          const since = opts?.sinceTs ?? 0;
+          const until = opts?.untilTs ?? nowTs;
+          const out: BarRecord[] = [];
+          const firstBar = Math.ceil(since / m15Ms) * m15Ms;
+          const lastBar = Math.floor(until / m15Ms) * m15Ms;
+          for (let ts = firstBar; ts <= lastBar; ts += m15Ms) {
+            out.push({ ...makeClosedBar(inst.instrumentId, ts, nowTs, "50000"), timeframe: tf });
+          }
+          return out;
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        flushThreshold: 5_000,
+        now: () => nowTs,
+      });
+
+      await foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["15m"],
+        rangePreset: "7d",
+        includeDerivatives: false,
+      });
+      await foundation.waitForDownloadsIdle();
+
+      const datasets = await foundation.listLocalDatasets();
+      expect(datasets[0]?.hasGaps).toBe(false);
+      expect(datasets[0]?.timeframes[0]?.earliestBarTs).toBe(expectedFirstBar);
+      expect(datasets[0]?.timeframes[0]?.latestBarTs).toBe(expectedLastBar);
+      expect(datasets[0]?.timeframes[0]?.barCount).toBe(7 * 96 + 1);
+
+      await foundation.close();
+    }
+  }, 15_000);
+
+  // Scale: medium | Kind: regression | Provenance: P1-1-readOnly-mode
+  it("supports readOnly mode without mutating RUNNING download jobs, triggering autoBackfill, or allowing writes", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_040_000;
+    const cutoff = t0 + 120_000;
+    let feedFetchCount = 0;
+
+    const spyFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        feedFetchCount += 1;
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    // 1. Seed writable foundation with a bar, snapshot, and a RUNNING download job in downloads.sqlite
+    const rw = new TalariaDataFoundation({
+      dataDir,
+      feed: spyFeed,
+      now: () => cutoff,
+    });
+    await rw.ingestBar(makeClosedBar("OKX:BTC-USDT-PERP", t0, t0 + 60_000, "90000"));
+    const frozen = await rw.freezeEvidenceSnapshot(
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: cutoff,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    await rw.close();
+
+    // Insert a RUNNING download job directly (simulating another active daemon)
+    const dlDb = new DatabaseSync(path.join(dataDir, "downloads.sqlite"));
+    dlDb
+      .prepare(
+        `INSERT INTO download_jobs (
+          job_id, venue, instrument_id, timeframes_json, include_derivatives,
+          range_preset, start_ts, end_ts, state, progress_pct,
+          bars_downloaded, derivatives_downloaded, current_step, error_message,
+          coverage_json, created_ts, updated_ts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 40, 10, 0, 'Bars 1m', NULL, ?, ?, ?)`,
+      )
+      .run(
+        "dl-active-running",
+        "okx",
+        "OKX:BTC-USDT-PERP",
+        JSON.stringify(["1m"]),
+        0,
+        "7d",
+        t0,
+        cutoff,
+        JSON.stringify({ bytesOnDisk: 0, note: "OKX" }),
+        t0,
+        cutoff,
+      );
+    dlDb.close();
+
+    // 2. Open readOnly: true foundation (even with autoBackfillOnEmpty: true requested)
+    const ro = new TalariaDataFoundation({
+      dataDir,
+      feed: spyFeed,
+      readOnly: true,
+      autoBackfillOnEmpty: true,
+      now: () => cutoff,
+    });
+
+    // RUNNING job must stay RUNNING
+    const roJobs = ro.listDownloadJobs();
+    expect(roJobs).toHaveLength(1);
+    expect(roJobs[0]?.jobId).toBe("dl-active-running");
+    expect(roJobs[0]?.state).toBe("RUNNING");
+
+    // Reads work cleanly and queryPit never triggers auto-backfill
+    expect(ro.isArchivedInstrument("OKX:BTC-USDT-PERP")).toBe(true);
+    const view = await ro.queryPit({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(view.bars).toHaveLength(1);
+    const emptyUnarchivedView = await ro.queryPit({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(emptyUnarchivedView.bars).toEqual([]);
+    expect(feedFetchCount).toBe(0);
+
+    const datasets = await ro.listLocalDatasets();
+    expect(datasets.map((d) => d.instrumentId)).toEqual(["OKX:BTC-USDT-PERP"]);
+    expect(ro.getMicrostructureCoverage("OKX:BTC-USDT-PERP").instrumentId).toBe("OKX:BTC-USDT-PERP");
+    const snap = await ro.getEvidenceSnapshot(frozen.snapshotId);
+    expect(snap?.sha256).toBe(frozen.sha256);
+
+    // Writes reject cleanly
+    await expect(
+      ro.backfill({ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }),
+    ).rejects.toThrow(/read-only/i);
+    await expect(
+      ro.ingestBar(makeClosedBar("OKX:BTC-USDT-PERP", t0 + 60_000, cutoff, "90100")),
+    ).rejects.toThrow(/read-only/i);
+    await expect(
+      ro.ingestDerivative({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        kind: "funding_rate",
+        tsEvent: t0,
+        tsAvailable: cutoff,
+        value: assertDecimalStr("0.0001"),
+      }),
+    ).rejects.toThrow(/read-only/i);
+    await expect(
+      ro.promoteToArchivedDataset("BINANCE:SOL-USDT-PERP", "manual_ingest"),
+    ).rejects.toThrow(/read-only/i);
+    await expect(ro.flushColdStore()).rejects.toThrow(/read-only/i);
+    await expect(ro.deleteArchivedDataset("OKX:BTC-USDT-PERP")).rejects.toThrow(/read-only/i);
+
+    await ro.close();
+
+    // Confirm on disk downloads.sqlite still has state='RUNNING'
+    const verifyDb = new DatabaseSync(path.join(dataDir, "downloads.sqlite"), { readOnly: true });
+    const row = verifyDb
+      .prepare("SELECT state FROM download_jobs WHERE job_id = ?")
+      .get("dl-active-running") as { state: string };
+    verifyDb.close();
+    expect(row.state).toBe("RUNNING");
   });
 });

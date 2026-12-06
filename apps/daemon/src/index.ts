@@ -4,6 +4,7 @@ export { parseDaemonCliArgs, runDaemonCli, type DaemonCliArgs } from "./cli.js";
 export {
   resolveDefaultDataDir,
   startTalariaDaemon,
+  type DaemonRunMode,
   type StreamTarget,
   type TalariaDaemon,
   type TalariaDaemonOptions,

@@ -33,6 +33,8 @@ import {
   type SubmitDraftInput,
 } from "./permission-gateway.js";
 
+export type GatewayServerMode = "live" | "demo";
+
 export interface ServiceDescriptor {
   readonly pid: number;
   readonly host: "127.0.0.1";
@@ -41,6 +43,7 @@ export interface ServiceDescriptor {
   readonly wsUrl: string;
   readonly mcpUrl: string;
   readonly startedTs: number;
+  readonly mode?: GatewayServerMode;
   readonly tokens: Readonly<Record<Principal, string>>;
 }
 
@@ -48,8 +51,16 @@ export interface GatewayServerOptions {
   readonly gateway: PermissionGateway;
   readonly dataDir?: string;
   readonly port?: number;
+  readonly mode?: GatewayServerMode;
   readonly maxBodyBytes?: number;
   readonly now?: () => number;
+}
+
+class HttpValidationError extends GatewayError {
+  constructor(code: string, statusCode: number, message: string) {
+    super(code, statusCode, message);
+    this.name = "HttpValidationError";
+  }
 }
 
 interface McpHttpSession {
@@ -88,7 +99,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new GatewayError("PAYLOAD_TOO_LARGE", 413, `Request body exceeded ${maxBytes} bytes`);
+      throw new HttpValidationError("PAYLOAD_TOO_LARGE", 413, `Request body exceeded ${maxBytes} bytes`);
     }
     chunks.push(buf);
   }
@@ -99,14 +110,14 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   try {
     return JSON.parse(raw);
   } catch {
-    throw new GatewayError("BAD_REQUEST", 400, "Invalid JSON request body");
+    throw new HttpValidationError("BAD_REQUEST", 400, "Invalid JSON request body");
   }
 }
 
 async function readJsonObject(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
   const parsed = await readJsonBody(req, maxBytes);
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new GatewayError("BAD_REQUEST", 400, "Request body must be a JSON object");
+    throw new HttpValidationError("BAD_REQUEST", 400, "Request body must be a JSON object");
   }
   return parsed as Record<string, unknown>;
 }
@@ -115,14 +126,14 @@ function decodePathParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    throw new GatewayError("BAD_REQUEST", 400, "Malformed URL path encoding");
+    throw new HttpValidationError("BAD_REQUEST", 400, "Malformed URL path encoding");
   }
 }
 
 function parseRequiredStringParam(url: URL, name: string): string {
   const value = url.searchParams.get(name);
   if (!value || value.trim().length === 0) {
-    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' is required`);
+    throw new HttpValidationError("BAD_REQUEST", 400, `Query parameter '${name}' is required`);
   }
   return value;
 }
@@ -130,7 +141,7 @@ function parseRequiredStringParam(url: URL, name: string): string {
 function parseOptionalPositiveInt(raw: string | null, name: string): number | undefined {
   const value = parseOptionalInt(raw, name);
   if (value !== undefined && value < 1) {
-    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' must be >= 1`);
+    throw new HttpValidationError("BAD_REQUEST", 400, `Query parameter '${name}' must be >= 1`);
   }
   return value;
 }
@@ -139,7 +150,7 @@ function parseOptionalInt(raw: string | null, name: string): number | undefined 
   if (raw === null || raw === "") return undefined;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed)) {
-    throw new GatewayError("BAD_REQUEST", 400, `Query parameter '${name}' must be an integer`);
+    throw new HttpValidationError("BAD_REQUEST", 400, `Query parameter '${name}' must be an integer`);
   }
   return parsed;
 }
@@ -152,7 +163,7 @@ function parseOptionalEnum<T extends string>(
   if (raw === null || raw === "") return undefined;
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    throw new GatewayError("BAD_REQUEST", 400, `Invalid query parameter '${name}': ${raw}`);
+    throw new HttpValidationError("BAD_REQUEST", 400, `Invalid query parameter '${name}': ${raw}`);
   }
   return parsed.data;
 }
@@ -164,7 +175,7 @@ function parseOptionalTimeframe(raw: string | null): Timeframe | undefined {
 function parseRequiredTimeframe(raw: string | null): Timeframe {
   const tf = parseOptionalTimeframe(raw);
   if (!tf) {
-    throw new GatewayError("BAD_REQUEST", 400, "Query parameter 'timeframe' is required");
+    throw new HttpValidationError("BAD_REQUEST", 400, "Query parameter 'timeframe' is required");
   }
   return tf;
 }
@@ -184,7 +195,7 @@ function parseListParam<T extends string>(
   for (const item of items) {
     const parsed = schema.safeParse(item);
     if (!parsed.success) {
-      throw new GatewayError("BAD_REQUEST", 400, `Invalid value '${item}' in '${name}'`);
+      throw new HttpValidationError("BAD_REQUEST", 400, `Invalid value '${item}' in '${name}'`);
     }
     validated.push(parsed.data);
   }
@@ -199,6 +210,7 @@ export class GatewayServer {
   private readonly gateway: PermissionGateway;
   private readonly dataDir: string | undefined;
   private readonly requestedPort: number;
+  private readonly mode: GatewayServerMode;
   private readonly maxBodyBytes: number;
   private readonly now: () => number;
 
@@ -215,6 +227,7 @@ export class GatewayServer {
     this.gateway = options.gateway;
     this.dataDir = options.dataDir;
     this.requestedPort = options.port ?? 0;
+    this.mode = options.mode ?? "live";
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.now = options.now ?? (() => Date.now());
     this.tokens = {
@@ -240,11 +253,13 @@ export class GatewayServer {
     ];
     for (const [principal, expected] of entries) {
       if (constantTimeEquals(rawToken, expected)) {
-        const actorId =
-          actorHeader && actorHeader.trim().length > 0
-            ? actorHeader.trim()
-            : principal.toLowerCase();
-        return { principal, actorId };
+        const reportedActor =
+          actorHeader && actorHeader.trim().length > 0 ? actorHeader.trim() : undefined;
+        return {
+          principal,
+          actorId: principal.toLowerCase(),
+          ...(reportedActor !== undefined ? { reportedActor } : {}),
+        };
       }
     }
     return null;
@@ -265,12 +280,16 @@ export class GatewayServer {
         : undefined;
     const ctx = this.authenticateToken(token, actorHeader);
     if (!ctx) {
+      const reportedActor =
+        actorHeader && actorHeader.trim().length > 0 ? actorHeader.trim() : undefined;
       this.gateway.recordExternalDenial(
         "EXTERNAL_AGENT",
         "unauthenticated",
         "http.auth",
         `http:${req.method ?? "GET"}:${pathname}`,
         "Missing or invalid bearer token",
+        null,
+        reportedActor,
       );
       throw new GatewayError("UNAUTHORIZED", 401, "Missing or invalid bearer token");
     }
@@ -311,12 +330,16 @@ export class GatewayServer {
           : undefined;
       const ctx = this.authenticateToken(token, actorHeader);
       if (!ctx) {
+        const reportedActor =
+          actorHeader && actorHeader.trim().length > 0 ? actorHeader.trim() : undefined;
         this.gateway.recordExternalDenial(
           "EXTERNAL_AGENT",
           "unauthenticated",
           "core.read",
           "ws:/ws/events",
           "Missing or invalid WebSocket bearer token",
+          null,
+          reportedActor,
         );
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
@@ -373,6 +396,7 @@ export class GatewayServer {
       wsUrl: `ws://127.0.0.1:${addr.port}/ws/events`,
       mcpUrl: `http://127.0.0.1:${addr.port}/mcp`,
       startedTs: this.now(),
+      mode: this.mode,
       tokens: { ...this.tokens },
     };
     this.descriptor = descriptor;
@@ -433,6 +457,8 @@ export class GatewayServer {
         "mcp.connect",
         "http:/mcp",
         `${ctx.principal} is not permitted to use EXTERNAL_AGENT MCP endpoint`,
+        null,
+        ctx.reportedActor,
       );
       sendJson(res, 403, { error: "Only EXTERNAL_AGENT may access /mcp", code: "FORBIDDEN" });
       return;
@@ -449,7 +475,10 @@ export class GatewayServer {
         return;
       }
       if (!sessionId && isInitializeRequest(parsedBody)) {
-        const mcpServer = createMcpServer(this.gateway, { actorId: ctx.actorId });
+        const mcpServer = createMcpServer(this.gateway, {
+          actorId: ctx.actorId,
+          ...(ctx.reportedActor !== undefined ? { reportedActor: ctx.reportedActor } : {}),
+        });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sid) => {
@@ -477,6 +506,15 @@ export class GatewayServer {
       }
 
       if (sessionId) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "mcp.session",
+          "http:POST:/mcp",
+          `MCP session not found: ${sessionId}`,
+          null,
+          ctx.reportedActor,
+        );
         sendJson(res, 404, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "MCP session not found" },
@@ -485,6 +523,15 @@ export class GatewayServer {
         return;
       }
 
+      this.gateway.recordExternalDenial(
+        ctx.principal,
+        ctx.actorId,
+        "mcp.session",
+        "http:POST:/mcp",
+        "Bad Request: No valid MCP session ID provided",
+        null,
+        ctx.reportedActor,
+      );
       sendJson(res, 400, {
         jsonrpc: "2.0",
         error: { code: -32000, message: "Bad Request: No valid MCP session ID provided" },
@@ -495,11 +542,29 @@ export class GatewayServer {
 
     if (req.method === "GET" || req.method === "DELETE") {
       if (!sessionId) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "mcp.session",
+          `http:${req.method}:/mcp`,
+          "Missing mcp-session-id header",
+          null,
+          ctx.reportedActor,
+        );
         sendJson(res, 400, { error: "Missing mcp-session-id header", code: "BAD_REQUEST" });
         return;
       }
       const existing = this.mcpSessions.get(sessionId);
       if (!existing) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "mcp.session",
+          `http:${req.method}:/mcp`,
+          `MCP session not found: ${sessionId}`,
+          null,
+          ctx.reportedActor,
+        );
         sendJson(res, 404, { error: "MCP session not found", code: "NOT_FOUND" });
         return;
       }
@@ -507,11 +572,22 @@ export class GatewayServer {
       return;
     }
 
+    this.gateway.recordExternalDenial(
+      ctx.principal,
+      ctx.actorId,
+      "mcp.session",
+      `http:${req.method ?? "UNKNOWN"}:/mcp`,
+      `Method not allowed on /mcp: ${req.method ?? "UNKNOWN"}`,
+      null,
+      ctx.reportedActor,
+    );
     sendJson(res, 405, { error: "Method not allowed", code: "METHOD_NOT_ALLOWED" });
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
+    let pathname = "/";
+    let ctx: GatewayCallerContext | null = null;
 
     try {
       const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
@@ -542,20 +618,21 @@ export class GatewayServer {
       try {
         url = new URL(req.url ?? "/", "http://127.0.0.1");
       } catch {
-        throw new GatewayError("BAD_REQUEST", 400, "Malformed request URL");
+        throw new HttpValidationError("BAD_REQUEST", 400, "Malformed request URL");
       }
-      const pathname = url.pathname;
+      pathname = url.pathname;
 
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           ok: true,
-          mode: this.gateway.core.executionSeam.mode,
+          mode: this.mode,
+          tradingMode: this.gateway.core.executionSeam.mode,
           tsUtc: this.now(),
         });
         return;
       }
 
-      const ctx = this.authenticateHttpRequest(req, pathname);
+      ctx = this.authenticateHttpRequest(req, pathname);
 
       if (pathname === "/mcp") {
         await this.handleMcpRequest(req, res, ctx);
@@ -569,6 +646,8 @@ export class GatewayServer {
           "execution.disabled",
           `http:${method}:${pathname}`,
           "Order and execution endpoints are disabled in Phase 1 (ADR-0005)",
+          null,
+          ctx.reportedActor,
         );
         sendJson(res, 403, {
           error: "Phase-1 execution endpoints are disabled (ADR-0005)",
@@ -988,10 +1067,23 @@ export class GatewayServer {
         "http.route",
         `http:${method}:${pathname}`,
         `Route not found: ${method} ${pathname}`,
+        null,
+        ctx.reportedActor,
       );
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}`, code: "NOT_FOUND" });
     } catch (error) {
       if (error instanceof GatewayError) {
+        if (error instanceof HttpValidationError && ctx !== null) {
+          this.gateway.recordExternalDenial(
+            ctx.principal,
+            ctx.actorId,
+            "http.validation",
+            `http:${method}:${pathname}`,
+            error.message,
+            null,
+            ctx.reportedActor,
+          );
+        }
         if (!res.headersSent) {
           sendJson(res, error.statusCode, { error: error.message, code: error.code });
         }

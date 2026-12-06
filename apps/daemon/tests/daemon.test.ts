@@ -9,7 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseDaemonCliArgs } from "../src/cli.js";
-import { startTalariaDaemon } from "../src/daemon.js";
+import { resolveDefaultDataDir, startTalariaDaemon } from "../src/daemon.js";
+import { DEMO_BASE_TS } from "../src/demo-fixtures.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -155,6 +156,7 @@ describe("TalariaDaemon", () => {
       demoFixtures: true,
       port: 0,
       demoTickIntervalMs: 0,
+      now: () => DEMO_BASE_TS + 30 * 60_000,
     });
     cleanups.push(() => daemon.stop());
 
@@ -288,8 +290,8 @@ describe("TalariaDaemon", () => {
       );
       expect(barsResForTarget.status).toBe(200);
       const barsPayload = (await barsResForTarget.json()) as { bars: Array<{ tsEvent: number }> };
-      // Non-archived casual viewing retains 7 days of 4h bars in Viewing Cache (43 bars)
-      expect(barsPayload.bars).toHaveLength(43);
+      // Non-archived casual viewing retains up to max(7d, 220*4h) in Viewing Cache (all 60 fixture bars)
+      expect(barsPayload.bars).toHaveLength(60);
     }
 
     const datasetsRes = await fetch(`${daemon.descriptor.baseUrl}/api/downloads/datasets`, {
@@ -339,6 +341,7 @@ describe("TalariaDaemon", () => {
       demoFixtures: true,
       port: 0,
       demoTickIntervalMs: 0,
+      now: () => DEMO_BASE_TS + 30 * 60_000,
     });
     cleanups.push(() => daemon.stop());
 
@@ -412,5 +415,141 @@ describe("TalariaDaemon", () => {
     expect(pinnedRes.status).toBe(200);
     expect(await pinnedRes.json()).toEqual({ instrumentIds: ["BINANCE:BTC-USDT-PERP"] });
     expect(restarted.core.getManagedStreamKeys()).toContain("BINANCE:BTC-USDT-PERP:1m");
+  });
+
+  it("P1-14: separates default demo vs live data dirs, exposes mode on descriptor/health, and rejects mixing modes on one dataDir", async () => {
+    const prevEnv = process.env.TALARIA_DATA_DIR;
+    try {
+      delete process.env.TALARIA_DATA_DIR;
+      expect(resolveDefaultDataDir()).toBe(path.join(os.homedir(), ".talaria", "v2-data"));
+      expect(resolveDefaultDataDir("live")).toBe(path.join(os.homedir(), ".talaria", "v2-data"));
+      expect(resolveDefaultDataDir("demo")).toBe(
+        path.join(os.homedir(), ".talaria", "v2-demo-data"),
+      );
+
+      process.env.TALARIA_DATA_DIR = "/tmp/talaria-custom-env-dir";
+      expect(resolveDefaultDataDir("demo")).toBe(path.resolve("/tmp/talaria-custom-env-dir"));
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.TALARIA_DATA_DIR;
+      } else {
+        process.env.TALARIA_DATA_DIR = prevEnv;
+      }
+    }
+
+    const demoDir = makeTempDir();
+    const demoDaemon = await startTalariaDaemon({
+      dataDir: demoDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+    });
+    cleanups.push(() => demoDaemon.stop());
+
+    expect(demoDaemon.descriptor.mode).toBe("demo");
+    const demoHealth = (await (await fetch(`${demoDaemon.descriptor.baseUrl}/health`)).json()) as {
+      ok: boolean;
+      mode: string;
+    };
+    expect(demoHealth).toMatchObject({ ok: true, mode: "demo" });
+    await demoDaemon.stop();
+
+    // Reusing demoDir in live mode must fail clearly
+    await expect(
+      startTalariaDaemon({
+        dataDir: demoDir,
+        pluginsDir: WORKSPACE_PLUGINS_DIR,
+        live: true,
+        port: 0,
+      }),
+    ).rejects.toThrow(/demo.*live|cannot be used/i);
+
+    const liveDir = makeTempDir();
+    const liveDaemon = await startTalariaDaemon({
+      dataDir: liveDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      marketFeed: {
+        async fetchHistoricalBars() {
+          return [];
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+        async *streamDerivatives() {},
+      },
+      port: 0,
+    });
+    cleanups.push(() => liveDaemon.stop());
+    expect(liveDaemon.descriptor.mode).toBe("live");
+    const liveHealth = (await (await fetch(`${liveDaemon.descriptor.baseUrl}/health`)).json()) as {
+      ok: boolean;
+      mode: string;
+    };
+    expect(liveHealth).toMatchObject({ ok: true, mode: "live" });
+    await liveDaemon.stop();
+
+    await expect(
+      startTalariaDaemon({
+        dataDir: liveDir,
+        pluginsDir: WORKSPACE_PLUGINS_DIR,
+        demoFixtures: true,
+        port: 0,
+        demoTickIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/live.*demo|cannot be used/i);
+  });
+
+  it("P1-1: online POST /api/research/scan uses read-only DataFoundation wrapper and triggers zero auto-backfill or archive mutation", async () => {
+    const dataDir = makeTempDir();
+    let historicalBarFetches = 0;
+    let historicalDerivFetches = 0;
+    const nowTs = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      live: true,
+      port: 0,
+      now: () => nowTs,
+      marketFeed: {
+        async fetchHistoricalBars() {
+          historicalBarFetches += 1;
+          return [];
+        },
+        async fetchHistoricalDerivatives() {
+          historicalDerivFetches += 1;
+          return [];
+        },
+        async *streamBars() {},
+        async *streamDerivatives() {},
+      },
+    });
+    cleanups.push(() => daemon.stop());
+
+    // Scan an unarchived instrument with zero local bars near `nowTs`:
+    // autoBackfillOnEmpty is true on daemon.dataFoundation, yet scanner MUST NOT fetch or write!
+    const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: nowTs - 3_600_000,
+        endTs: nowTs,
+      }),
+    });
+    expect(scanRes.status).toBe(200);
+    const report = (await scanRes.json()) as { barsScanned: number };
+    expect(report.barsScanned).toBe(0);
+    expect(historicalBarFetches).toBe(0);
+    expect(historicalDerivFetches).toBe(0);
+    expect(daemon.dataFoundation.isArchivedInstrument("OKX:BTC-USDT-PERP")).toBe(false);
+    expect(daemon.dataFoundation.getViewingCacheStats().totalRowCount).toBe(0);
+    expect(await daemon.dataFoundation.listLocalDatasets()).toEqual([]);
   });
 });

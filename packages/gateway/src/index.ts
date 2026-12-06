@@ -7,6 +7,7 @@ export {
   type AuthorizationResult,
 } from "./authz.js";
 export {
+  DraftReviewConflictError,
   GatewayStore,
   type AuditListFilter,
   type DraftListFilter,
@@ -15,6 +16,7 @@ export {
 } from "./gateway-store.js";
 export {
   GatewayServer,
+  type GatewayServerMode,
   type GatewayServerOptions,
   type ServiceDescriptor,
 } from "./http-server.js";

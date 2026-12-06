@@ -10,12 +10,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import type { DerivativeRecord, MarketTickEvent } from "@talaria/types";
 import {
   CcxtBinanceUsdmFeed,
   CcxtOkxFeed,
   FileInstrumentCatalog,
   MultiVenueMarketFeed,
+  OKX_EXCHANGE_MARKETS,
   extractZipTextEntries,
+  type CcxtWsLike,
   type MarketFeed,
   type OkxFetchLike,
 } from "../src/index.js";
@@ -726,5 +729,304 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P1-3-okx-spot-vs-perp-volume-units
+  it("normalizes identical base volume across OKX SPOT/PERP historical raw REST/archive and CCXT WS", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxSpot = OKX_EXCHANGE_MARKETS.find((i) => i.instrumentId === "OKX:BTC-USDT-SPOT")!;
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const t0 = 1_760_000_040_000;
+    const t1 = t0 + 60_000;
+    const nowTs = t1 + 120_000;
+
+    // 1) Historical raw REST:
+    // - SPOT 9-col: [ts, o, h, l, c, vol(base), volCcy(quote), volCcyQuote(quote), confirm]
+    // - SWAP 9-col: [ts, o, h, l, c, vol(contracts), volCcy(base), volCcyQuote(quote), confirm]
+    const restFeed = new CcxtOkxFeed({
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/market/candles")) {
+          if (url.includes("instId=BTC-USDT&")) {
+            return jsonResponse({
+              code: "0",
+              data: [[String(t0), "90000", "90100", "89900", "90050", "1.5", "135075", "135075", "1"]],
+            });
+          }
+          if (url.includes("instId=BTC-USDT-SWAP")) {
+            return jsonResponse({
+              code: "0",
+              data: [[String(t0), "90000", "90100", "89900", "90050", "150", "", "135075", "1"]],
+            });
+          }
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+
+    const spotHist = await restFeed.fetchHistoricalBars(okxSpot, "1m", { limit: 1 });
+    const perpHist = await restFeed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(spotHist).toHaveLength(1);
+    expect(perpHist).toHaveLength(1);
+    expect(spotHist[0]?.volume).toBe("1.5");
+    expect(spotHist[0]?.quoteVolume).toBe("135075");
+    expect(perpHist[0]?.volume).toBe("1.5");
+    expect(perpHist[0]?.quoteVolume).toBe("135075");
+
+    // 2) CCXT unified watchOHLCV 6-element [ts, o, h, l, c, baseVol] for both SPOT and PERP
+    const makeWsStream = (inst: typeof okxSpot): Promise<readonly MarketTickEvent[]> => {
+      let step = 0;
+      const wsFeed = new CcxtOkxFeed({
+        now: () => nowTs,
+        wsClient: {
+          async watchOHLCV() {
+            step += 1;
+            if (step === 1) {
+              return [[t0, 90000, 90100, 89900, 90050, 1.5]];
+            }
+            return [
+              [t0, 90000, 90100, 89900, 90050, 1.5],
+              [t1, 90050, 90080, 90020, 90060, 0.25],
+            ];
+          },
+        },
+      });
+      return (async () => {
+        const ac = new AbortController();
+        const events: MarketTickEvent[] = [];
+        for await (const evt of wsFeed.streamBars(inst, "1m", ac.signal)) {
+          events.push(evt);
+          if (evt.isBarClosed) {
+            ac.abort();
+            break;
+          }
+        }
+        return events;
+      })();
+    };
+
+    const spotWsEvents = await makeWsStream(okxSpot);
+    const perpWsEvents = await makeWsStream(okxPerp);
+    const spotWsClosed = spotWsEvents.find((e) => e.isBarClosed)!;
+    const perpWsClosed = perpWsEvents.find((e) => e.isBarClosed)!;
+
+    expect(spotWsClosed.bar.volume).toBe("1.5");
+    expect(perpWsClosed.bar.volume).toBe("1.5");
+    expect(new Set([
+      spotHist[0]!.volume,
+      spotWsClosed.bar.volume,
+      perpHist[0]!.volume,
+      perpWsClosed.bar.volume,
+    ])).toEqual(new Set(["1.5"]));
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P1-5-okx-partial-pagination-meta
+  it("reports degraded=true and bar-only coveredRanges on partial OKX pagination failure or maxPages cap via MultiVenueMarketFeed", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const m1Ms = 60_000;
+    const endBarTs = 1_760_000_040_000;
+    const nowTs = endBarTs + 2 * m1Ms;
+    const sinceTs = endBarTs - 250 * m1Ms;
+
+    // Case A: page 0 succeeds (100 bars), page 1 fails with HTTP 500
+    let pageCalls = 0;
+    const partialFailOkx = new CcxtOkxFeed({
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/market/history-candles")) {
+          pageCalls += 1;
+          if (pageCalls === 1) {
+            const rows = Array.from({ length: 100 }, (_, i) => {
+              const ts = endBarTs - i * m1Ms;
+              return [String(ts), "90000", "90100", "89900", "90050", "100", "1", "90050", "1"];
+            });
+            return jsonResponse({ code: "0", data: rows });
+          }
+          return {
+            ok: false,
+            status: 500,
+            async json() {
+              return {};
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+    const routerA = new MultiVenueMarketFeed({ okx: partialFailOkx });
+    const resA = await routerA.fetchHistoricalBarsWithMeta(okxBtc, "1m", {
+      sinceTs,
+      untilTs: endBarTs,
+    });
+    expect(resA.degraded).toBe(true);
+    expect(resA.bars).toHaveLength(100);
+    expect(resA.coveredRanges).toEqual([
+      { startTs: endBarTs - 99 * m1Ms, endTs: endBarTs + m1Ms },
+    ]);
+
+    // Case B: limit=150 -> maxPages=3, each page returns 40 bars (120 < 150) without reaching sinceTs
+    let maxPageCalls = 0;
+    const maxPagesOkx = new CcxtOkxFeed({
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/market/history-candles")) {
+          const offset = maxPageCalls * 40;
+          maxPageCalls += 1;
+          const rows = Array.from({ length: 40 }, (_, i) => {
+            const ts = endBarTs - (offset + i) * m1Ms;
+            return [String(ts), "90000", "90100", "89900", "90050", "100", "1", "90050", "1"];
+          });
+          return jsonResponse({ code: "0", data: rows });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+    const routerB = new MultiVenueMarketFeed({ okx: maxPagesOkx });
+    const resB = await routerB.fetchHistoricalBarsWithMeta(okxBtc, "1m", {
+      sinceTs: endBarTs - 500 * m1Ms,
+      untilTs: endBarTs,
+      limit: 150,
+    });
+    expect(maxPageCalls).toBe(3);
+    expect(resB.degraded).toBe(true);
+    expect(resB.bars).toHaveLength(120);
+    expect(resB.coveredRanges).toEqual([
+      { startTs: endBarTs - 119 * m1Ms, endTs: endBarTs + m1Ms },
+    ]);
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P1-8-okx-stream-derivatives-lazy-ws-and-cleanup
+  it("runs OKX streamDerivatives REST poller in default lazy WS mode, cleans up abort listeners, and propagates WS errors immediately", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+
+    // 1) Default lazy WS creation (no wsClient injected) still runs REST poller for all REST-polled kinds
+    let oiPolls = 0;
+    const lazyFeed = new CcxtOkxFeed({
+      derivPollIntervalMs: 5,
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/public/open-interest")) {
+          oiPolls += 1;
+          return jsonResponse({
+            code: "0",
+            data: [{ oiCcy: "1234.5", oiUsd: "111105000", ts: String(nowTs - 1_000) }],
+          });
+        }
+        if (url.includes("/api/v5/public/funding-rate?")) {
+          return jsonResponse({
+            code: "0",
+            data: [
+              {
+                fundingRate: "0.00012",
+                fundingTime: String(nowTs - 60_000),
+                nextFundingTime: String(nowTs + 28_740_000),
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 300_000), "1.42"]] });
+        }
+        if (url.includes("/api/v5/rubik/stat/contracts/long-short-account-ratio")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 300_000), "1.18"]] });
+        }
+        if (url.includes("/api/v5/rubik/stat/taker-volume-contract")) {
+          return jsonResponse({ code: "0", data: [[String(nowTs - 300_000), "150", "210"]] });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+
+    const ac = new AbortController();
+    const trackedListeners = new Set<unknown>();
+    const origAdd = ac.signal.addEventListener.bind(ac.signal);
+    const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = ((
+      type: string,
+      listener: Parameters<AbortSignal["addEventListener"]>[1],
+      opts?: Parameters<AbortSignal["addEventListener"]>[2],
+    ) => {
+      if (type === "abort") trackedListeners.add(listener);
+      return origAdd(type, listener, opts);
+    }) as typeof ac.signal.addEventListener;
+    ac.signal.removeEventListener = ((
+      type: string,
+      listener: Parameters<AbortSignal["removeEventListener"]>[1],
+      opts?: Parameters<AbortSignal["removeEventListener"]>[2],
+    ) => {
+      if (type === "abort") trackedListeners.delete(listener);
+      return origRemove(type, listener, opts);
+    }) as typeof ac.signal.removeEventListener;
+
+    const seenKinds = new Set<string>();
+    const records: DerivativeRecord[] = [];
+    for await (const rec of lazyFeed.streamDerivatives(
+      okxBtc,
+      [
+        "open_interest",
+        "open_interest_value",
+        "funding_rate",
+        "top_long_short_position_ratio",
+        "global_long_short_ratio",
+        "taker_buy_volume",
+        "taker_sell_volume",
+      ],
+      ac.signal,
+    )) {
+      records.push(rec);
+      seenKinds.add(rec.kind);
+      // Wait for at least 3 poll cycles to verify zero abort-listener accumulation
+      if (oiPolls >= 3 && seenKinds.size >= 7) {
+        expect(trackedListeners.size).toBe(1);
+        ac.abort();
+        break;
+      }
+    }
+    expect(trackedListeners.size).toBe(0);
+    expect(seenKinds).toEqual(
+      new Set([
+        "open_interest",
+        "open_interest_value",
+        "funding_rate",
+        "top_long_short_position_ratio",
+        "global_long_short_ratio",
+        "taker_buy_volume",
+        "taker_sell_volume",
+      ]),
+    );
+    await lazyFeed.close();
+
+    // 2) Immediate error propagation when WS fails while REST poller has a 60s sleep
+    const failingWs: CcxtWsLike = {
+      async watchOHLCV() {
+        return [];
+      },
+      async watchMarkPrice() {
+        await new Promise((r) => setTimeout(r, 10));
+        throw new Error("okx ws failed");
+      },
+    };
+    const errFeed = new CcxtOkxFeed({
+      wsClient: failingWs,
+      derivPollIntervalMs: 60_000,
+      now: () => nowTs,
+      fetchFn: async () => jsonResponse({ code: "0", data: [] }),
+    });
+    const startedAt = Date.now();
+    await expect(async () => {
+      for await (const _rec of errFeed.streamDerivatives(okxBtc, ["mark_price", "open_interest"])) {
+        // consume
+      }
+    }).rejects.toThrow("okx ws failed");
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 });

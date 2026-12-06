@@ -239,6 +239,54 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     expect(chHit.referencePrice).toBe("105");
   });
 
+  it("P2-4: does not project trendline or channel past end anchor when extendRight is omitted", () => {
+    const activationBar = bar(2, "105", "106", "104", "106");
+    const omittedTrendline: ChartOverlayPrimitive = {
+      key: "trendline:no-extend",
+      kind: "trendline",
+      title: "Trendline Default Extend",
+      geometry: {
+        kind: "trendline",
+        start: { ts: BASE_TS, price: assertDecimalStr("90") },
+        end: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("100") },
+      },
+    };
+    const tlPastEnd = evaluateStructureOverlayReaction({
+      pluginId: "structure.trendline",
+      pluginKind: "structure",
+      overlay: omittedTrendline,
+      activationBar,
+      forwardBars: [
+        bar(3, "106", "106", "100", "104"), // would touch 105 if extended right, but omitted extendRight=false
+        bar(4, "104", "112", "104", "110"),
+      ],
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    expect(tlPastEnd.touched).toBe(false);
+
+    const omittedChannel: ChartOverlayPrimitive = {
+      key: "channel:no-extend",
+      kind: "channel",
+      title: "Channel Default Extend",
+      geometry: {
+        kind: "channel",
+        upperStart: { ts: BASE_TS, price: assertDecimalStr("110") },
+        upperEnd: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("110") },
+        lowerStart: { ts: BASE_TS, price: assertDecimalStr("100") },
+        lowerEnd: { ts: BASE_TS + 2 * STEP_MS, price: assertDecimalStr("100") },
+      },
+    };
+    const chPastEnd = evaluateStructureOverlayReaction({
+      pluginId: "structure.channel",
+      pluginKind: "structure",
+      overlay: omittedChannel,
+      activationBar: bar(2, "112", "114", "112", "113"),
+      forwardBars: [bar(3, "113", "113", "105", "111")],
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    expect(chPastEnd.touched).toBe(false);
+  });
+
   it("evaluates signal emissions and computes exact summary mean/median MFE/MAE & rates", () => {
     const sig1: PluginSignalEmission = {
       signalName: "structure_touch_support",

@@ -511,6 +511,18 @@ export function checkBoundaries(workspaceRoot) {
               message: `Zero-I/O module '${rule.id}' must not call non-deterministic wall-clock APIs`,
             });
           }
+          if (
+            /(?:(?<![.\w$])|\b(?:globalThis|window|self)\.)(?:fetch\s*\(|WebSocket\b|XMLHttpRequest\b|EventSource\b)|\bnavigator\s*\.\s*sendBeacon\b/.test(
+              lineText,
+            )
+          ) {
+            violations.push({
+              rule: "ZERO_IO_VIOLATION",
+              file: relFile,
+              line: idx + 1,
+              message: `Zero-I/O module '${rule.id}' must not use global network APIs`,
+            });
+          }
         });
       }
 

@@ -611,4 +611,97 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
         : lastLoaded[lastLoaded.length - 1]!.close;
     expect(latestClose).toBe(50222);
   });
+
+  it("caches converted Vela bars when nextData.bars is unchanged on overlay/series/theme updates", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(6);
+    const convertSpy = vi.fn((input: readonly BarRecord[]): OHLCV[] =>
+      input.map((b) => ({
+        time: b.tsEvent,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+        volume: Number(b.volume),
+      })),
+    );
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+        convertBars: convertSpy,
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushMicrotasks();
+    expect(convertSpy).toHaveBeenCalledTimes(1);
+
+    const overlay: ChartOverlay = {
+      overlayId: "ov-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Support",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000"),
+        startTs: bars[0]!.tsEvent,
+      },
+      lineage: [],
+      createdTs: bars[0]!.tsEvent,
+      updatedTs: bars[0]!.tsEvent,
+      active: true,
+    };
+
+    // Overlay-only, series-only, and theme-only updates reuse cached latestVelaBars
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [overlay],
+      theme: "dark",
+    });
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {
+        "indicator.ema": bars.map((b) => ({
+          tsEvent: b.tsEvent,
+          values: { ema: b.close },
+        })),
+      },
+      overlays: [overlay],
+      theme: "light",
+    });
+    await flushMicrotasks();
+    expect(convertSpy).toHaveBeenCalledTimes(1);
+
+    // Changing bars invalidates the cache and triggers conversion
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: [...bars, makeBar(6)],
+      seriesByPlugin: {},
+      overlays: [overlay],
+      theme: "light",
+    });
+    await flushMicrotasks();
+    expect(convertSpy).toHaveBeenCalledTimes(2);
+  });
 });

@@ -14,6 +14,7 @@ export const PitQueryOptionsSchema = z.object({
   cutoffTs: z.number().int().nonnegative(),
   limitBars: z.number().int().positive(),
   beforeTs: z.number().int().nonnegative().optional(),
+  maxEventTs: z.number().int().nonnegative().optional(),
   includeDerivatives: z.boolean(),
   includeLiquidations: z.boolean().optional(),
   includeOrderBookSummaries: z.boolean().optional(),

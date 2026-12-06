@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertDecimalStr, type MarketTickEvent } from "@talaria/types";
+import { assertDecimalStr, type DerivativeRecord, type MarketTickEvent } from "@talaria/types";
 import {
   CcxtBinanceUsdmFeed,
   FileInstrumentCatalog,
@@ -488,5 +488,219 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     });
     expect(mock1mMulti.calls.length).toBeGreaterThanOrEqual(2);
     expect(bars1m1200.map((b) => b.tsEvent)).toEqual(mock1mMulti.closedOpenTimes.slice(-1_200));
+  });
+
+  // Scale: medium | Kind: regression | Provenance: P1-7-binance-stream-derivatives-error-and-listener-cleanup
+  it("propagates Binance streamDerivatives WS errors immediately without polling hang and leaks zero abort listeners", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+
+    // Case A: WS error aborts internal controller immediately even when derivPollIntervalMs is 60s
+    const failingWs: CcxtWsLike = {
+      async watchOHLCV() {
+        return [];
+      },
+      async watchMarkPrice() {
+        await new Promise((r) => setTimeout(r, 15));
+        throw new Error("binance ws disconnected");
+      },
+    };
+    const errFeed = new CcxtBinanceUsdmFeed({
+      wsClient: failingWs,
+      derivPollIntervalMs: 60_000,
+      now: () => nowTs,
+      fetchFn: async (url) => ({
+        ok: true,
+        status: 200,
+        async json() {
+          if (url.includes("/fapi/v1/openInterest")) {
+            return { openInterest: "50000", time: nowTs - 1_000 };
+          }
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+    });
+
+    const startedAt = Date.now();
+    await expect(async () => {
+      for await (const _rec of errFeed.streamDerivatives(btc, ["mark_price", "open_interest"])) {
+        // consume
+      }
+    }).rejects.toThrow("binance ws disconnected");
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+
+    // Case B: Multiple normal poll cycles do not leak abort listeners on outer signal
+    let oiPolls = 0;
+    const pollFeed = new CcxtBinanceUsdmFeed({
+      derivPollIntervalMs: 5,
+      now: () => nowTs,
+      fetchFn: async (url) => ({
+        ok: true,
+        status: 200,
+        async json() {
+          if (url.includes("/fapi/v1/openInterest")) {
+            oiPolls += 1;
+            return { openInterest: String(50000 + oiPolls), time: nowTs - 1_000 };
+          }
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+    });
+
+    const ac = new AbortController();
+    const trackedListeners = new Set<unknown>();
+    const origAdd = ac.signal.addEventListener.bind(ac.signal);
+    const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = ((
+      type: string,
+      listener: Parameters<AbortSignal["addEventListener"]>[1],
+      opts?: Parameters<AbortSignal["addEventListener"]>[2],
+    ) => {
+      if (type === "abort") trackedListeners.add(listener);
+      return origAdd(type, listener, opts);
+    }) as typeof ac.signal.addEventListener;
+    ac.signal.removeEventListener = ((
+      type: string,
+      listener: Parameters<AbortSignal["removeEventListener"]>[1],
+      opts?: Parameters<AbortSignal["removeEventListener"]>[2],
+    ) => {
+      if (type === "abort") trackedListeners.delete(listener);
+      return origRemove(type, listener, opts);
+    }) as typeof ac.signal.removeEventListener;
+
+    const received: DerivativeRecord[] = [];
+    for await (const rec of pollFeed.streamDerivatives(btc, ["open_interest"], ac.signal)) {
+      received.push(rec);
+      if (oiPolls >= 5) {
+        expect(trackedListeners.size).toBe(1);
+        ac.abort();
+        break;
+      }
+    }
+    expect(received.length).toBeGreaterThanOrEqual(5);
+    expect(trackedListeners.size).toBe(0);
+  });
+
+  // Scale: small | Kind: regression | Provenance: P0-1-binance-fetchTs-after-await
+  it("records tsAvailable from this.now() after awaiting HTTP/CCXT responses on Binance historical fetches", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const barOpen = 1_700_000_000_000;
+
+    // 1) CCXT restClient path
+    let ccxtClock = 1_700_002_000_000;
+    const ccxtFeed = new CcxtBinanceUsdmFeed({
+      now: () => ccxtClock,
+      restClient: {
+        async fetchOHLCV() {
+          ccxtClock += 250;
+          return [[barOpen, 50000, 50100, 49900, 50050, 2]];
+        },
+        async fetchFundingRateHistory() {
+          ccxtClock += 100;
+          return [{ timestamp: barOpen, fundingRate: 0.0001 }];
+        },
+        async fetchFundingRate() {
+          ccxtClock += 100;
+          return { timestamp: barOpen, markPrice: 50051, indexPrice: 50050 };
+        },
+        async fetchOpenInterest() {
+          ccxtClock += 100;
+          return { timestamp: barOpen, openInterestAmount: 1000 };
+        },
+      },
+    });
+
+    const ccxtBars = await ccxtFeed.fetchHistoricalBars(btc, "15m");
+    expect(ccxtBars).toHaveLength(1);
+    expect(ccxtBars[0]?.tsAvailable).toBe(1_700_002_000_250);
+
+    const ccxtDerivs = await ccxtFeed.fetchHistoricalDerivatives(btc, [
+      "funding_rate",
+      "mark_price",
+      "open_interest",
+    ]);
+    expect(ccxtDerivs.find((d) => d.kind === "funding_rate")?.tsAvailable).toBe(1_700_002_000_350);
+    expect(ccxtDerivs.find((d) => d.kind === "mark_price")?.tsAvailable).toBe(1_700_002_000_450);
+    expect(ccxtDerivs.find((d) => d.kind === "open_interest")?.tsAvailable).toBe(1_700_002_000_550);
+
+    // 2) Raw HTTP fetchFn path
+    let httpClock = 1_700_003_000_000;
+    const httpFeed = new CcxtBinanceUsdmFeed({
+      now: () => httpClock,
+      fetchFn: async (url) => {
+        httpClock += 300;
+        if (url.includes("/fapi/v1/klines")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return [[barOpen, "50000", "50100", "49900", "50050", "2", barOpen + 899_999, "100100", 10, "1", "50050", "0"]];
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        if (url.includes("/fapi/v1/fundingRate")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return [{ fundingTime: barOpen, fundingRate: "0.0001" }];
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        if (url.includes("/futures/data/openInterestHist")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return [{ timestamp: barOpen, sumOpenInterest: "1000" }];
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {};
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+
+    const httpBars = await httpFeed.fetchHistoricalBars(btc, "15m", { limit: 1 });
+    expect(httpBars).toHaveLength(1);
+    expect(httpBars[0]?.tsAvailable).toBe(1_700_003_000_300);
+
+    const httpDerivs = await httpFeed.fetchHistoricalDerivatives(btc, [
+      "funding_rate",
+      "open_interest",
+    ]);
+    expect(httpDerivs.find((d) => d.kind === "funding_rate")?.tsAvailable).toBeGreaterThanOrEqual(
+      1_700_003_000_900,
+    );
+    expect(httpDerivs.find((d) => d.kind === "open_interest")?.tsAvailable).toBeGreaterThanOrEqual(
+      1_700_003_001_200,
+    );
   });
 });

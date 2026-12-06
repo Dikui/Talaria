@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, type BrowserWindowConstructorOptions } from "electron";
-import { TALARIA_IPC_CHANNELS } from "../shared/bridge.js";
+import { TALARIA_IPC_CHANNELS, type TalariaConnectionConfig } from "../shared/bridge.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
 
@@ -77,6 +77,165 @@ export function suppressNativeWindowTitle(win: {
   });
 }
 
+export interface IpcEventSenderLike {
+  readonly sender?: unknown;
+  readonly senderFrame?: unknown;
+}
+
+export interface MainWindowLike {
+  isDestroyed?(): boolean;
+  readonly webContents: {
+    readonly mainFrame: unknown;
+  };
+}
+
+export interface NavigationGuardWindowLike {
+  readonly webContents: {
+    on(
+      event: "will-navigate",
+      listener: (event: { preventDefault(): void }, url: string) => void,
+    ): unknown;
+    setWindowOpenHandler(
+      handler: (details: { readonly url: string }) => { readonly action: "deny" },
+    ): void;
+  };
+}
+
+export type RendererLoadTarget =
+  | { readonly type: "url"; readonly url: string }
+  | {
+      readonly type: "file";
+      readonly filePath: string;
+      readonly query: Readonly<Record<string, string>>;
+    };
+
+/** Validates that an IPC call originates from the active workbench main frame. */
+export function isTrustedIpcSender(
+  event: IpcEventSenderLike,
+  mainWindow: MainWindowLike | null,
+): boolean {
+  if (!mainWindow || mainWindow.isDestroyed?.()) {
+    return false;
+  }
+  return (
+    event.sender != null &&
+    event.senderFrame != null &&
+    event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame
+  );
+}
+
+/** Registers hardened workbench IPC handlers that reject untrusted senders/frames. */
+export function registerWorkbenchIpcHandlers(
+  ipc: {
+    handle(
+      channel: string,
+      listener: (event: IpcEventSenderLike, ...args: unknown[]) => unknown,
+    ): void;
+  },
+  deps: {
+    readonly getMainWindow: () => MainWindowLike | null;
+    readonly getConnection: () => TalariaConnectionConfig;
+    readonly getKeepDaemonOnClose: () => boolean;
+    readonly setKeepDaemonOnClose: (keep: boolean) => void;
+  },
+): void {
+  const assertTrusted = (event: IpcEventSenderLike): void => {
+    if (!isTrustedIpcSender(event, deps.getMainWindow())) {
+      throw new Error("Untrusted IPC sender");
+    }
+  };
+
+  ipc.handle(TALARIA_IPC_CHANNELS.GET_CONNECTION_CONFIG, (event) => {
+    assertTrusted(event);
+    return {
+      ...deps.getConnection(),
+      keepDaemonOnClose: deps.getKeepDaemonOnClose(),
+    };
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.SET_KEEP_DAEMON_ON_CLOSE, (event, keep: unknown) => {
+    assertTrusted(event);
+    deps.setKeepDaemonOnClose(Boolean(keep));
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.GET_KEEP_DAEMON_ON_CLOSE, (event) => {
+    assertTrusted(event);
+    return deps.getKeepDaemonOnClose();
+  });
+}
+
+/** Builds renderer load target without embedding auth tokens in URL/file query parameters. */
+export function buildRendererLoadTarget(
+  connection: Pick<TalariaConnectionConfig, "baseUrl" | "wsUrl">,
+  rendererHtml: string,
+  devUrl?: string,
+): RendererLoadTarget {
+  if (devUrl) {
+    const url = new URL(devUrl);
+    url.searchParams.set("baseUrl", connection.baseUrl);
+    url.searchParams.set("wsUrl", connection.wsUrl);
+    url.searchParams.delete("token");
+    url.searchParams.delete("humanToken");
+    return { type: "url", url: url.toString() };
+  }
+  return {
+    type: "file",
+    filePath: rendererHtml,
+    query: {
+      baseUrl: connection.baseUrl,
+      wsUrl: connection.wsUrl,
+    },
+  };
+}
+
+/** Checks whether a navigation target belongs to the trusted workbench renderer origin/file. */
+export function isAllowedRendererNavigation(
+  targetUrl: string,
+  allowed: { readonly rendererHtml: string; readonly devUrl?: string },
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+
+  if (allowed.devUrl) {
+    try {
+      const devParsed = new URL(allowed.devUrl);
+      return (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.origin === devParsed.origin
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  if (parsed.protocol !== "file:") {
+    return false;
+  }
+  try {
+    return path.resolve(fileURLToPath(parsed)) === path.resolve(allowed.rendererHtml);
+  } catch {
+    return false;
+  }
+}
+
+/** Installs navigation and popup-blocking security guards on a workbench BrowserWindow. */
+export function attachWindowSecurityGuards(
+  win: NavigationGuardWindowLike,
+  allowed: { readonly rendererHtml: string; readonly devUrl?: string },
+): void {
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedRendererNavigation(url, allowed)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+}
+
 export async function startElectronWorkbench(
   argv: readonly string[] = process.argv.slice(1),
 ): Promise<void> {
@@ -107,25 +266,21 @@ export async function startElectronWorkbench(
 
   const connection = await manager.ensureDaemon();
 
-  ipcMain.handle(TALARIA_IPC_CHANNELS.GET_CONNECTION_CONFIG, () => ({
-    ...connection,
-    keepDaemonOnClose: manager.getKeepDaemonOnClose(),
-  }));
-
-  ipcMain.handle(TALARIA_IPC_CHANNELS.SET_KEEP_DAEMON_ON_CLOSE, (_event, keep: unknown) => {
-    manager.setKeepDaemonOnClose(Boolean(keep));
-  });
-
-  ipcMain.handle(TALARIA_IPC_CHANNELS.GET_KEEP_DAEMON_ON_CLOSE, () =>
-    manager.getKeepDaemonOnClose(),
-  );
-
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.join(currentDir, "preload.js");
   const devUrl = process.env.TALARIA_DESKTOP_DEV_URL ?? process.env.VITE_DEV_SERVER_URL;
   const rendererHtml = path.resolve(currentDir, "../renderer/index.html");
 
   let mainWindow: BrowserWindow | null = null;
+
+  registerWorkbenchIpcHandlers(ipcMain, {
+    getMainWindow: () => mainWindow,
+    getConnection: () => connection,
+    getKeepDaemonOnClose: () => manager.getKeepDaemonOnClose(),
+    setKeepDaemonOnClose: (keep) => {
+      manager.setKeepDaemonOnClose(keep);
+    },
+  });
 
   async function openWorkbenchWindow(): Promise<void> {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -138,6 +293,7 @@ export async function startElectronWorkbench(
 
     const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath));
     suppressNativeWindowTitle(win);
+    attachWindowSecurityGuards(win, { rendererHtml, devUrl });
 
     mainWindow = win;
     win.on("closed", () => {
@@ -146,22 +302,15 @@ export async function startElectronWorkbench(
       }
     });
 
-    if (devUrl) {
-      const url = new URL(devUrl);
-      url.searchParams.set("baseUrl", connection.baseUrl);
-      url.searchParams.set("wsUrl", connection.wsUrl);
-      url.searchParams.set("token", connection.humanToken);
-      await win.loadURL(url.toString());
+    const loadTarget = buildRendererLoadTarget(connection, rendererHtml, devUrl);
+    if (loadTarget.type === "url") {
+      await win.loadURL(loadTarget.url);
     } else {
-      if (!existsSync(rendererHtml)) {
-        throw new Error(`Built renderer entrypoint not found: ${rendererHtml}`);
+      if (!existsSync(loadTarget.filePath)) {
+        throw new Error(`Built renderer entrypoint not found: ${loadTarget.filePath}`);
       }
-      await win.loadFile(rendererHtml, {
-        query: {
-          baseUrl: connection.baseUrl,
-          wsUrl: connection.wsUrl,
-          token: connection.humanToken,
-        },
+      await win.loadFile(loadTarget.filePath, {
+        query: { ...loadTarget.query },
       });
     }
   }

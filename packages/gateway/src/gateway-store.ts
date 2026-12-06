@@ -37,6 +37,18 @@ export interface DraftReviewUpdate {
   readonly reviewNote?: string;
 }
 
+export class DraftReviewConflictError extends Error {
+  readonly draftId: string;
+  readonly currentStatus: ProposalDraftStatus;
+
+  constructor(draftId: string, currentStatus: ProposalDraftStatus) {
+    super(`ProposalDraft ${draftId} is already ${currentStatus}`);
+    this.name = "DraftReviewConflictError";
+    this.draftId = draftId;
+    this.currentStatus = currentStatus;
+  }
+}
+
 interface AuditRow {
   readonly request_id: string;
   readonly ts_utc: number;
@@ -330,15 +342,11 @@ export class GatewayStore {
   }
 
   updateDraftReview(draftId: string, update: DraftReviewUpdate): ProposalDraft {
-    const existing = this.getDraft(draftId);
-    if (!existing) {
-      throw new Error(`ProposalDraft not found: ${draftId}`);
-    }
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE proposal_drafts
          SET status = ?, reviewed_ts = ?, reviewed_by = ?, review_note = ?
-         WHERE draft_id = ?`,
+         WHERE draft_id = ? AND status = 'PENDING_REVIEW'`,
       )
       .run(
         update.status,
@@ -347,6 +355,13 @@ export class GatewayStore {
         update.reviewNote ?? null,
         draftId,
       );
+    if (Number(result.changes) !== 1) {
+      const existing = this.getDraft(draftId);
+      if (!existing) {
+        throw new Error(`ProposalDraft not found: ${draftId}`);
+      }
+      throw new DraftReviewConflictError(draftId, existing.status);
+    }
     return this.getDraft(draftId)!;
   }
 }

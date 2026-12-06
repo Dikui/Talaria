@@ -10,6 +10,7 @@ export interface DisabledExecutionSeamOptions {
   readonly eventStream: CoreEventStreamImpl;
   readonly initialMode?: SystemTradingMode;
   readonly now?: () => number;
+  readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
 }
 
 const HUMAN_ACTOR_PATTERN = /^human(?:[:_-]|$)/i;
@@ -18,11 +19,13 @@ export class DisabledExecutionSeam implements ExecutionSeam {
   private currentMode: SystemTradingMode;
   private readonly eventStream: CoreEventStreamImpl;
   private readonly now: () => number;
+  private readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
 
   constructor(options: DisabledExecutionSeamOptions) {
     this.eventStream = options.eventStream;
     this.currentMode = options.initialMode ?? "ANALYSIS_ONLY";
     this.now = options.now ?? (() => Date.now());
+    this.onModeChange = options.onModeChange;
   }
 
   get mode(): SystemTradingMode {
@@ -53,10 +56,12 @@ export class DisabledExecutionSeam implements ExecutionSeam {
       throw new TypeError("triggerLatchingStop requires a non-empty actorId");
     }
     const previousMode = this.currentMode;
+    const tsUtc = this.now();
     this.currentMode = "LATCHED_STOP";
+    this.onModeChange?.("LATCHED_STOP", tsUtc);
     this.eventStream.emit({
       type: "system.mode_changed",
-      tsUtc: this.now(),
+      tsUtc,
       previousMode,
       nextMode: "LATCHED_STOP",
       actorId,
@@ -83,10 +88,12 @@ export class DisabledExecutionSeam implements ExecutionSeam {
     if (previousMode === "ANALYSIS_ONLY") {
       return;
     }
+    const tsUtc = this.now();
     this.currentMode = "ANALYSIS_ONLY";
+    this.onModeChange?.("ANALYSIS_ONLY", tsUtc);
     this.eventStream.emit({
       type: "system.mode_changed",
-      tsUtc: this.now(),
+      tsUtc,
       previousMode,
       nextMode: "ANALYSIS_ONLY",
       actorId,

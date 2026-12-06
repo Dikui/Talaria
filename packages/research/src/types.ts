@@ -14,6 +14,8 @@ export interface ResearchScannerOptions {
   readonly pluginsDir?: string;
   readonly registry?: PluginRegistry;
   readonly now?: () => number;
+  readonly discoveryPageSize?: number;
+  readonly maxDiscoveryBars?: number;
 }
 
 export interface HistoricalScanRequest {
@@ -86,6 +88,7 @@ export interface HistoricalScanReport {
   readonly byPlugin: Readonly<Record<string, PluginScanBreakdown>>;
   readonly hits: readonly ScanHitRecord[];
   readonly warnings: readonly ResearchCoverageWarning[];
+  readonly truncated?: boolean;
 }
 
 export interface LookAheadAuditRequest {

@@ -228,6 +228,35 @@ export const liquidationClustersPlugin: TalariaPlugin<
     let prevOi: InstanceType<typeof FinDecimal> | null = null;
     let prevOiTs = -1;
 
+    const suffixMinLow = new Array<InstanceType<typeof FinDecimal>>(bars.length);
+    const suffixMaxHigh = new Array<InstanceType<typeof FinDecimal>>(bars.length);
+    let runMinLow = new FinDecimal(assertDecimalStr(bars[bars.length - 1]!.low));
+    let runMaxHigh = new FinDecimal(assertDecimalStr(bars[bars.length - 1]!.high));
+    suffixMinLow[bars.length - 1] = runMinLow;
+    suffixMaxHigh[bars.length - 1] = runMaxHigh;
+    for (let i = bars.length - 2; i >= 0; i -= 1) {
+      const barLow = new FinDecimal(assertDecimalStr(bars[i]!.low));
+      const barHigh = new FinDecimal(assertDecimalStr(bars[i]!.high));
+      if (barLow.lt(runMinLow)) {
+        runMinLow = barLow;
+      }
+      if (barHigh.gt(runMaxHigh)) {
+        runMaxHigh = barHigh;
+      }
+      suffixMinLow[i] = runMinLow;
+      suffixMaxHigh[i] = runMaxHigh;
+    }
+
+    const tierFactors = LEVERAGE_TIERS.map((tier) => {
+      const invLev = new FinDecimal("1").dividedBy(String(tier.leverage));
+      return {
+        label: tier.label,
+        weight: tier.weight,
+        longMult: new FinDecimal("1").minus(invLev).plus(mmr),
+        shortMult: new FinDecimal("1").plus(invLev).minus(mmr),
+      };
+    });
+
     const unsweptLongs: ProjectedLevel[] = [];
     const unsweptShorts: ProjectedLevel[] = [];
 
@@ -256,24 +285,16 @@ export const liquidationClustersPlugin: TalariaPlugin<
         continue;
       }
 
-      for (const tier of LEVERAGE_TIERS) {
-        const invLev = new FinDecimal("1").dividedBy(String(tier.leverage));
-        const longLiq = typical.times(new FinDecimal("1").minus(invLev).plus(mmr));
-        const shortLiq = typical.times(new FinDecimal("1").plus(invLev).minus(mmr));
+      const futureMinLow = i + 1 < bars.length ? suffixMinLow[i + 1]! : null;
+      const futureMaxHigh = i + 1 < bars.length ? suffixMaxHigh[i + 1]! : null;
+
+      for (const tier of tierFactors) {
+        const longLiq = typical.times(tier.longMult);
+        const shortLiq = typical.times(tier.shortMult);
         const tierWeight = activityWeight.times(tier.weight);
 
-        let longSwept = false;
-        let shortSwept = false;
-        for (let k = i + 1; k < bars.length; k += 1) {
-          const futBar = bars[k]!;
-          if (!longSwept && new FinDecimal(assertDecimalStr(futBar.low)).lte(longLiq)) {
-            longSwept = true;
-          }
-          if (!shortSwept && new FinDecimal(assertDecimalStr(futBar.high)).gte(shortLiq)) {
-            shortSwept = true;
-          }
-          if (longSwept && shortSwept) break;
-        }
+        const longSwept = futureMinLow !== null && futureMinLow.lte(longLiq);
+        const shortSwept = futureMaxHigh !== null && futureMaxHigh.gte(shortLiq);
 
         if (!longSwept && longLiq.lt(latestClose) && longLiq.gt("0")) {
           unsweptLongs.push({

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DecimalStrSchema, TimeframeSchema } from "./market.js";
+import { BarRecordSchema, DecimalStrSchema, TimeframeSchema } from "./market.js";
 
 export const ALERT_CONDITION_KINDS = [
   "price_cross_above",
@@ -59,6 +59,8 @@ export const AlertTriggerEventSchema = z.object({
   message: z.string().min(1),
   overlayId: z.string().min(1).optional(),
   pluginId: z.string().min(1).optional(),
+  triggerBar: BarRecordSchema.optional(),
+  prevClose: DecimalStrSchema.optional(),
 });
 
 export type AlertTriggerEvent = z.infer<typeof AlertTriggerEventSchema>;

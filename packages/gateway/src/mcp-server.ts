@@ -26,6 +26,7 @@ export const MCP_TOOL_NAMES = [
 
 export interface CreateMcpServerOptions {
   readonly actorId?: string;
+  readonly reportedActor?: string;
   readonly name?: string;
   readonly version?: string;
 }
@@ -73,11 +74,18 @@ export function createMcpServer(
   gateway: PermissionGateway,
   options: CreateMcpServerOptions = {},
 ): McpServer {
-  const defaultActorId = options.actorId ?? "external-mcp-agent";
-  const ctxFor = (actorOverride?: string): GatewayCallerContext => ({
-    principal: "EXTERNAL_AGENT",
-    actorId: actorOverride && actorOverride.trim().length > 0 ? actorOverride.trim() : defaultActorId,
-  });
+  const defaultActorId = options.actorId ?? "external_agent";
+  const ctxFor = (reportedActorOverride?: string): GatewayCallerContext => {
+    const reported =
+      reportedActorOverride && reportedActorOverride.trim().length > 0
+        ? reportedActorOverride.trim()
+        : options.reportedActor;
+    return {
+      principal: "EXTERNAL_AGENT",
+      actorId: defaultActorId,
+      ...(reported ? { reportedActor: reported } : {}),
+    };
+  };
 
   const server = new McpServer({
     name: options.name ?? "talaria-gateway-mcp",

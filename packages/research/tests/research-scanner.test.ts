@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -275,5 +276,541 @@ describe("ResearchScanner (read-only bar-by-bar PIT scan)", () => {
       bars[2]!.tsAvailable,
       bars[3]!.tsAvailable,
     ]);
+  });
+
+  it("P0-2: prevents per-bar look-ahead when bars share tsAvailable or have late revisions past subsequent bars", async () => {
+    const inst: Instrument = {
+      instrumentId: "BTC-USDT-PERP",
+      venue: "binance_usdm",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    const make1mBar = (tsEvent: number, tsAvailable: number, close: string): BarRecord => ({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      tsEvent,
+      tsAvailable,
+      open: assertDecimalStr(close),
+      high: assertDecimalStr(close),
+      low: assertDecimalStr(close),
+      close: assertDecimalStr(close),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    // Case (a): 3 bars (0, 60000, 120000) all sharing tsAvailable = 240000
+    const sharedAvailBars: BarRecord[] = [
+      make1mBar(0, 240_000, "100"),
+      make1mBar(60_000, 240_000, "101"),
+      make1mBar(120_000, 240_000, "102"),
+    ];
+    const sharedMaxEventsPassed: Array<number | undefined> = [];
+    const sharedSeenBarTsPerStep: number[][] = [];
+
+    const makeLeakyMaxEventPort = (
+      datasetBars: readonly BarRecord[],
+      maxEventsOut: Array<number | undefined>,
+    ): DataFoundationPort => ({
+      instruments: {
+        get: (id) => (id === inst.instrumentId ? inst : null),
+        list: () => [inst],
+        findBySymbol: () => inst,
+      },
+      async *subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+        throw new Error("read-only");
+      },
+      async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+        if (options.cutoffTs < Number.MAX_SAFE_INTEGER) {
+          maxEventsOut.push(options.maxEventTs);
+        }
+        // Intentionally ignore maxEventTs to verify scanner defensive causal filtering as well
+        const visible = datasetBars
+          .filter((b) => b.tsAvailable <= options.cutoffTs)
+          .slice(-options.limitBars);
+        return {
+          instrument: inst,
+          timeframe: options.timeframe,
+          cutoffTs: options.cutoffTs,
+          bars: visible,
+          derivatives: [
+            {
+              instrumentId: inst.instrumentId,
+              kind: "funding_rate" as const,
+              tsEvent: 0,
+              tsAvailable: 240_000,
+              value: assertDecimalStr("0.0001"),
+            },
+            {
+              instrumentId: inst.instrumentId,
+              kind: "funding_rate" as const,
+              tsEvent: 60_000,
+              tsAvailable: 240_000,
+              value: assertDecimalStr("0.0002"),
+            },
+          ].filter((d) => d.tsAvailable <= options.cutoffTs),
+        };
+      },
+      async freezeEvidenceSnapshot(): Promise<EvidenceSnapshot> {
+        throw new Error("read-only");
+      },
+      async getEvidenceSnapshot(): Promise<EvidenceSnapshot | null> {
+        return null;
+      },
+    });
+
+    const seenDerivTsPerStep: number[][] = [];
+    const probePlugin: TalariaPlugin = {
+      manifest: {
+        id: "test.p02-probe",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "P0-2 Probe",
+        paramsSchema: {},
+        dataRequirements: { derivativeKinds: ["funding_rate"] },
+      },
+      compute(ctx: PluginReadonlyContext) {
+        sharedSeenBarTsPerStep.push(ctx.bars.map((b) => b.tsEvent));
+        seenDerivTsPerStep.push(ctx.derivatives.map((d) => d.tsEvent));
+        const lastBar = ctx.bars[ctx.bars.length - 1];
+        return {
+          overlays: [],
+          // Emit a bogus future signal at +180_000 to verify scanner never attributes it backward
+          signals: lastBar
+            ? [
+                {
+                  signalName: "future_leak",
+                  tsEvent: lastBar.tsEvent + 180_000,
+                  price: lastBar.close,
+                  direction: "bullish",
+                },
+              ]
+            : [],
+        };
+      },
+    };
+
+    const registryA = new PluginRegistry();
+    registryA.registerPlugin(probePlugin);
+    const scannerA = createResearchScanner({
+      dataFoundation: makeLeakyMaxEventPort(sharedAvailBars, sharedMaxEventsPassed),
+      registry: registryA,
+    });
+    const reportA = await scannerA.scan({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      startTs: 0,
+      endTs: 120_000,
+      warmupBars: 10,
+      horizonBars: 1,
+    });
+    await scannerA.close();
+
+    expect(sharedMaxEventsPassed).toEqual([59_999, 119_999, 179_999]);
+    expect(sharedSeenBarTsPerStep).toEqual([
+      [0],
+      [0, 60_000],
+      [0, 60_000, 120_000],
+    ]);
+    expect(seenDerivTsPerStep).toEqual([
+      [0],
+      [0, 60_000],
+      [0, 60_000],
+    ]);
+    // Future signal at tsEvent + 180_000 must not be attributed backward to any bar
+    expect(reportA.hits).toEqual([]);
+
+    // Case (b): late revision on bar 1 pushing its tsAvailable past bar 2
+    const lateRevBars: BarRecord[] = [
+      make1mBar(0, 240_000, "100"),
+      make1mBar(60_000, 120_000, "101"),
+      make1mBar(120_000, 180_000, "102"),
+    ];
+    const lateSeenPerStep: number[][] = [];
+    const lateMaxEvents: Array<number | undefined> = [];
+    const registryB = new PluginRegistry();
+    registryB.registerPlugin({
+      manifest: {
+        id: "test.p02-late-rev",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Late Rev Probe",
+        paramsSchema: {},
+      },
+      compute(ctx: PluginReadonlyContext) {
+        lateSeenPerStep.push(ctx.bars.map((b) => b.tsEvent));
+        return { overlays: [] };
+      },
+    });
+    const scannerB = createResearchScanner({
+      dataFoundation: makeLeakyMaxEventPort(lateRevBars, lateMaxEvents),
+      registry: registryB,
+    });
+    await scannerB.scan({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      startTs: 0,
+      endTs: 120_000,
+      warmupBars: 10,
+      horizonBars: 1,
+    });
+    await scannerB.close();
+
+    expect(lateMaxEvents).toEqual([59_999, 119_999, 179_999]);
+    expect(lateSeenPerStep[0]).toEqual([0]);
+    expect(lateSeenPerStep[1]).toEqual([60_000]);
+    expect(lateSeenPerStep[2]).toEqual([60_000, 120_000]);
+  });
+
+  it("P2-5: paginates backward with beforeTs from endTs+horizon and reports truncation when safety cap is hit", async () => {
+    const inst: Instrument = {
+      instrumentId: "BTC-USDT-PERP",
+      venue: "binance_usdm",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    const stepMs = 60_000;
+    const totalBars = 120;
+    const allDatasetBars: BarRecord[] = Array.from({ length: totalBars }, (_, idx) => {
+      const tsEvent = 1_700_000_000_000 + idx * stepMs;
+      return {
+        instrumentId: inst.instrumentId,
+        timeframe: "1m",
+        tsEvent,
+        tsAvailable: tsEvent + stepMs,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("101"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr("100"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      };
+    });
+
+    const discoveryBeforeTsCalls: number[] = [];
+    const paginatedPort: DataFoundationPort = {
+      instruments: {
+        get: (id) => (id === inst.instrumentId ? inst : null),
+        list: () => [inst],
+        findBySymbol: () => inst,
+      },
+      async *subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+        throw new Error("read-only");
+      },
+      async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+        if (options.cutoffTs === Number.MAX_SAFE_INTEGER && options.beforeTs !== undefined) {
+          discoveryBeforeTsCalls.push(options.beforeTs);
+        }
+        const filtered = allDatasetBars.filter(
+          (b) =>
+            b.tsAvailable <= options.cutoffTs &&
+            (options.beforeTs === undefined || b.tsEvent < options.beforeTs) &&
+            (options.maxEventTs === undefined || b.tsEvent <= options.maxEventTs),
+        );
+        return {
+          instrument: inst,
+          timeframe: options.timeframe,
+          cutoffTs: options.cutoffTs,
+          bars: filtered.slice(-options.limitBars),
+          derivatives: [],
+        };
+      },
+      async freezeEvidenceSnapshot(): Promise<EvidenceSnapshot> {
+        throw new Error("read-only");
+      },
+      async getEvidenceSnapshot(): Promise<EvidenceSnapshot | null> {
+        return null;
+      },
+    };
+
+    const noopPlugin: TalariaPlugin = {
+      manifest: {
+        id: "test.noop-pagination",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Noop Pagination",
+        paramsSchema: {},
+      },
+      compute() {
+        return { overlays: [] };
+      },
+    };
+    const registry = new PluginRegistry();
+    registry.registerPlugin(noopPlugin);
+
+    // Target older archived slice [idx=10..19] while idx=20..119 exist after it (simulating >1M newer bars)
+    const scanner = createResearchScanner({
+      dataFoundation: paginatedPort,
+      registry,
+      discoveryPageSize: 5,
+      maxDiscoveryBars: 100,
+    });
+    const report = await scanner.scan({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      startTs: allDatasetBars[10]!.tsEvent,
+      endTs: allDatasetBars[19]!.tsEvent,
+      warmupBars: 6,
+      horizonBars: 2,
+    });
+
+    expect(report.barsScanned).toBe(10);
+    expect(report.truncated).toBe(false);
+    expect(report.warnings.some((w) => w.code === "NO_LOCAL_BARS")).toBe(false);
+    // Discovery started from endTs + horizon (idx=22 -> tsEvent + 3*stepMs) and paginated backward
+    expect(discoveryBeforeTsCalls.length).toBeGreaterThanOrEqual(3);
+    expect(discoveryBeforeTsCalls[0]).toBe(allDatasetBars[19]!.tsEvent + 3 * stepMs);
+
+    // Now test safety cap truncation reporting
+    const truncatedScanner = createResearchScanner({
+      dataFoundation: paginatedPort,
+      registry,
+      discoveryPageSize: 4,
+      maxDiscoveryBars: 8,
+    });
+    const truncatedReport = await truncatedScanner.scan({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      startTs: allDatasetBars[80]!.tsEvent,
+      endTs: allDatasetBars[89]!.tsEvent,
+      warmupBars: 10,
+      horizonBars: 2,
+    });
+
+    expect(truncatedReport.truncated).toBe(true);
+    expect(
+      truncatedReport.warnings.some(
+        (w) => w.code === "PARTIAL_BAR_COVERAGE" && w.message.includes("truncated"),
+      ),
+    ).toBe(true);
+  });
+
+  it("P2-6: yields to event loop during long scans so concurrent callbacks are not starved", async () => {
+    const inst: Instrument = {
+      instrumentId: "BTC-USDT-PERP",
+      venue: "binance_usdm",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    const bars: BarRecord[] = Array.from({ length: 80 }, (_, idx) => {
+      const tsEvent = 1_700_000_000_000 + idx * 60_000;
+      return {
+        instrumentId: inst.instrumentId,
+        timeframe: "1m",
+        tsEvent,
+        tsAvailable: tsEvent + 60_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("101"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr("100"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      };
+    });
+
+    const fastSyncPort: DataFoundationPort = {
+      instruments: {
+        get: (id) => (id === inst.instrumentId ? inst : null),
+        list: () => [inst],
+        findBySymbol: () => inst,
+      },
+      async *subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+        throw new Error("read-only");
+      },
+      async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+        return {
+          instrument: inst,
+          timeframe: options.timeframe,
+          cutoffTs: options.cutoffTs,
+          bars: bars
+            .filter(
+              (b) =>
+                b.tsAvailable <= options.cutoffTs &&
+                (options.maxEventTs === undefined || b.tsEvent <= options.maxEventTs),
+            )
+            .slice(-options.limitBars),
+          derivatives: [],
+        };
+      },
+      async freezeEvidenceSnapshot(): Promise<EvidenceSnapshot> {
+        throw new Error("read-only");
+      },
+      async getEvidenceSnapshot(): Promise<EvidenceSnapshot | null> {
+        return null;
+      },
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "test.yield-check",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Yield Check",
+        paramsSchema: {},
+      },
+      compute() {
+        return { overlays: [] };
+      },
+    });
+
+    const scanner = createResearchScanner({ dataFoundation: fastSyncPort, registry });
+    let timerRanDuringScan = false;
+    setImmediate(() => {
+      timerRanDuringScan = true;
+    });
+
+    const report = await scanner.scan({
+      instrumentId: inst.instrumentId,
+      timeframe: "1m",
+      startTs: bars[0]!.tsEvent,
+      endTs: bars[79]!.tsEvent,
+      warmupBars: 0,
+      horizonBars: 1,
+    });
+    expect(report.barsScanned).toBe(80);
+    expect(timerRanDuringScan).toBe(true);
+  });
+
+  it("P0-2 + P1-1: enforces maxEventTs and strict readOnly (preserving RUNNING jobs) against real TalariaDataFoundation", async () => {
+    const dataDir = makeTempDir();
+    const writer = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => 240_000,
+    });
+    const sharedBars: BarRecord[] = [
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: 0,
+        tsAvailable: 240_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("101"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr("100"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: 60_000,
+        tsAvailable: 240_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("102"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr("101"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: 120_000,
+        tsAvailable: 240_000,
+        open: assertDecimalStr("101"),
+        high: assertDecimalStr("103"),
+        low: assertDecimalStr("100"),
+        close: assertDecimalStr("102"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      },
+    ];
+    for (const b of sharedBars) {
+      await writer.ingestBar(b);
+    }
+    await writer.close();
+
+    // Seed a RUNNING download job in downloads.sqlite to confirm ResearchScanner({ dataDir }) stays strictly readOnly
+    const downloadsDb = new DatabaseSync(path.join(dataDir, "downloads.sqlite"));
+    downloadsDb
+      .prepare(
+        `INSERT INTO download_jobs (
+          job_id, venue, instrument_id, timeframes_json, include_derivatives, range_preset,
+          start_ts, end_ts, state, progress_pct, bars_downloaded, derivatives_downloaded,
+          current_step, error_message, coverage_json, created_ts, updated_ts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "job-running-1",
+        "binance_usdm",
+        "BTC-USDT-PERP",
+        '["1m"]',
+        0,
+        "custom",
+        0,
+        120_000,
+        "RUNNING",
+        50,
+        1,
+        0,
+        "Fetching",
+        null,
+        "{}",
+        240_000,
+        240_000,
+      );
+    downloadsDb.close();
+
+    const seenPerStep: number[][] = [];
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "test.real-df-p02",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Real DF P0-2",
+        paramsSchema: {},
+      },
+      compute(ctx: PluginReadonlyContext) {
+        seenPerStep.push(ctx.bars.map((b) => b.tsEvent));
+        return { overlays: [] };
+      },
+    });
+
+    const scanner = createResearchScanner({ dataDir, registry, now: () => 240_000 });
+    const report = await scanner.scan({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: 0,
+      endTs: 120_000,
+      warmupBars: 10,
+      horizonBars: 1,
+    });
+    await scanner.close();
+
+    expect(report.barsScanned).toBe(3);
+    expect(seenPerStep).toEqual([[0], [0, 60_000], [0, 60_000, 120_000]]);
+
+    const verifyDb = new DatabaseSync(path.join(dataDir, "downloads.sqlite"), { readOnly: true });
+    const row = verifyDb
+      .prepare("SELECT state FROM download_jobs WHERE job_id = ?")
+      .get("job-running-1") as { state: string } | undefined;
+    verifyDb.close();
+    expect(row?.state).toBe("RUNNING");
   });
 });

@@ -65,6 +65,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 
 async function setupServer(options?: {
   dataFoundationOverrides?: Partial<DataFoundationPort>;
+  mode?: "live" | "demo";
 }) {
   const dir = makeTempDir();
   const baseTs = 1_700_000_000_000;
@@ -115,6 +116,7 @@ async function setupServer(options?: {
     gateway,
     dataDir: dir,
     port: 0,
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
     now,
   });
   const descriptor = await server.start();
@@ -142,18 +144,34 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(mode).toBe(0o600);
 
     const parsed = JSON.parse(readFileSync(descriptorPath, "utf8")) as ServiceDescriptor;
+    expect(parsed.mode).toBe("live");
     expect(parsed.tokens.HUMAN).toBe(descriptor.tokens.HUMAN);
     expect(parsed.tokens.EXTERNAL_AGENT).toBe(descriptor.tokens.EXTERNAL_AGENT);
     expect(parsed.tokens.RESEARCH_SCRIPT).toBe(descriptor.tokens.RESEARCH_SCRIPT);
 
     const healthRes = await fetch(`${descriptor.baseUrl}/health`);
     expect(healthRes.status).toBe(200);
-    const healthJson = (await healthRes.json()) as { ok: boolean; mode: string };
+    const healthJson = (await healthRes.json()) as {
+      ok: boolean;
+      mode: string;
+      tradingMode: string;
+    };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.mode).toBe("ANALYSIS_ONLY");
+    expect(healthJson.mode).toBe("live");
+    expect(healthJson.tradingMode).toBe("ANALYSIS_ONLY");
 
     await server.stop();
     expect(existsSync(descriptorPath)).toBe(false);
+  });
+
+  it("P1-14: exposes mode='demo' in ServiceDescriptor and GET /health when configured", async () => {
+    const { descriptor } = await setupServer({ mode: "demo" });
+    expect(descriptor.mode).toBe("demo");
+    const healthRes = await fetch(`${descriptor.baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { ok: boolean; mode: string };
+    expect(healthJson.ok).toBe(true);
+    expect(healthJson.mode).toBe("demo");
   });
 
   it("enforces bearer tokens and principal permissions on REST routes and records DENY audits", async () => {
@@ -917,5 +935,88 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { bars: BarRecord[] };
     expect(body.bars.map((b) => b.tsEvent)).toEqual([baseTs + 60_000, baseTs + 120_000]);
+  });
+
+  it("P2-2: audits parameter-validation failures and invalid MCP sessions with single DENY records and isolates x-talaria-actor", async () => {
+    const { descriptor, gateway } = await setupServer();
+
+    // 1. Authenticated query param validation failure (missing timeframe) -> single DENY
+    const badBarsRes = await fetch(
+      `${descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP`,
+      {
+        headers: {
+          authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+          "x-talaria-actor": "human",
+        },
+      },
+    );
+    expect(badBarsRes.status).toBe(400);
+
+    // 2. Authenticated invalid JSON body -> single DENY
+    const badJsonRes = await fetch(`${descriptor.baseUrl}/api/drafts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: "{bad-json",
+    });
+    expect(badJsonRes.status).toBe(400);
+
+    // 3. Invalid/missing-session authenticated MCP requests -> single DENY each
+    const mcpGetMissingSession = await fetch(descriptor.mcpUrl, {
+      method: "GET",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(mcpGetMissingSession.status).toBe(400);
+
+    const mcpPostUnknownSession = await fetch(descriptor.mcpUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+        "mcp-session-id": "non-existent-session",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(mcpPostUnknownSession.status).toBe(404);
+
+    const mcpPostNoSessionNonInit = await fetch(descriptor.mcpUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    expect(mcpPostNoSessionNonInit.status).toBe(400);
+
+    const audits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "auditor" },
+      { decision: "DENY", limit: 50 },
+    );
+
+    const barsDenials = audits.filter(
+      (a) => a.action === "http.validation" && a.resource === "http:GET:/api/bars",
+    );
+    expect(barsDenials).toHaveLength(1);
+    expect(barsDenials[0]?.principal).toBe("EXTERNAL_AGENT");
+    expect(barsDenials[0]?.actorId).toBe("external_agent");
+    expect(barsDenials[0]?.reason).toContain("reportedActor=human");
+
+    const draftJsonDenials = audits.filter(
+      (a) => a.action === "http.validation" && a.resource === "http:POST:/api/drafts",
+    );
+    expect(draftJsonDenials).toHaveLength(1);
+
+    const mcpGetDenials = audits.filter(
+      (a) => a.action === "mcp.session" && a.resource === "http:GET:/mcp",
+    );
+    expect(mcpGetDenials).toHaveLength(1);
+
+    const mcpPostDenials = audits.filter(
+      (a) => a.action === "mcp.session" && a.resource === "http:POST:/mcp",
+    );
+    expect(mcpPostDenials).toHaveLength(2);
   });
 });

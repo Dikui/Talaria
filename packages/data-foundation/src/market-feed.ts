@@ -37,6 +37,7 @@ import {
 import {
   BoundedDedupSet,
   normalizeRawLiquidationEntry,
+  sleepWithAbort,
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
@@ -391,6 +392,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private spotRestClient: CcxtRestLike | null;
   private spotWsClient: CcxtWsLike | null;
   private readonly injectedRestOnly: boolean;
+  private readonly injectedWsClient: boolean;
   private readonly injectedWsOnly: boolean;
   private readonly hasInjectedClients: boolean;
   private readonly hasCustomFetchFn: boolean;
@@ -410,6 +412,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.spotRestClient = options.spotRestClient ?? null;
     this.spotWsClient = options.spotWsClient ?? null;
     this.injectedRestOnly = Boolean(options.restClient && !options.spotRestClient);
+    this.injectedWsClient = Boolean(options.wsClient);
     this.injectedWsOnly = Boolean(options.wsClient && !options.spotWsClient);
     this.hasInjectedClients = Boolean(
       options.restClient || options.wsClient || options.spotRestClient || options.spotWsClient,
@@ -565,7 +568,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<HistoricalBarsFetchResult> {
-    const fetchTs = this.now();
     // Preserve pure mock CcxtRestLike path when restClient was injected without fetchFn
     if (this.restClient && !this.shouldPreferRawHttp()) {
       const rest = this.getRestFor(instrument);
@@ -575,6 +577,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         options.sinceTs,
         options.limit,
       );
+      const fetchTs = this.now();
       const closedBars: BarRecord[] = [];
 
       for (const tuple of rawBars) {
@@ -612,6 +615,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
 
     // Raw Binance REST klines + data.binance.vision 1m monthly ZIP archives
+    const queryNowTs = this.now();
     const rawSymbol = toBinanceRawSymbol(instrument);
     const isSpot = instrument.contractType === "spot";
     const baseUrl = isSpot
@@ -619,22 +623,22 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       : `${BINANCE_FAPI_BASE}/fapi/v1/klines`;
     const tfMs = timeframeToMs(timeframe);
     const byTs = new Map<number, BarRecord>();
-    const untilTs = options.untilTs ?? fetchTs;
+    const initialUntilTs = options.untilTs ?? queryNowTs;
     const sinceBound = options.sinceTs;
     let usedVisionFallback = false;
 
     let minArchiveTs = Number.MAX_SAFE_INTEGER;
     let maxArchiveTs = -1;
-    const nowDate = new Date(fetchTs);
+    const nowDate = new Date(queryNowTs);
     const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
     const shouldCheckVisionArchive =
       timeframe === "1m" &&
       !(options.limit !== undefined && options.limit <= 1000) &&
       sinceBound !== undefined &&
-      sinceBound <= untilTs &&
+      sinceBound <= initialUntilTs &&
       (sinceBound < currentMonthStartTs ||
-        fetchTs - sinceBound > THIRTY_DAYS_MS ||
-        untilTs - sinceBound > THIRTY_DAYS_MS);
+        queryNowTs - sinceBound > THIRTY_DAYS_MS ||
+        initialUntilTs - sinceBound > THIRTY_DAYS_MS);
 
     if (shouldCheckVisionArchive && sinceBound !== undefined) {
       const sinceDate = new Date(sinceBound);
@@ -642,19 +646,20 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       let month = sinceDate.getUTCMonth();
       let monthStartTs = Date.UTC(year, month, 1);
 
-      while (monthStartTs < currentMonthStartTs && monthStartTs <= untilTs) {
+      while (monthStartTs < currentMonthStartTs && monthStartTs <= initialUntilTs) {
         const yyyy = String(year);
         const mm = String(month + 1).padStart(2, "0");
         const zipUrl = isSpot
           ? `${BINANCE_VISION_BASE}/data/spot/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`
           : `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`;
         const csvRows = await this.fetchBinanceVision1mMonthRows(zipUrl);
+        const receiptTs = this.now();
         for (const cols of csvRows) {
           if (cols.length < 11) continue;
           const tsOpen = normalizeVisionKlineTs(cols[0]);
           if (tsOpen === null) continue;
-          if (tsOpen < sinceBound || tsOpen > untilTs) continue;
-          if (barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (tsOpen < sinceBound || tsOpen > initialUntilTs) continue;
+          if (barCloseTs(tsOpen, timeframe) > receiptTs) continue;
           if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
           if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
           byTs.set(
@@ -663,7 +668,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               instrument,
               timeframe,
               [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10]],
-              fetchTs,
+              receiptTs,
               true,
             ),
           );
@@ -679,7 +684,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     const alignedSince =
       sinceBound !== undefined ? Math.ceil(sinceBound / tfMs) * tfMs : undefined;
-    const latestClosedOpenTs = Math.floor(Math.min(untilTs, fetchTs - tfMs) / tfMs) * tfMs;
+    const latestClosedOpenTs = Math.floor(Math.min(initialUntilTs, queryNowTs - tfMs) / tfMs) * tfMs;
     const archiveCoversStart =
       byTs.size > 0 && alignedSince !== undefined && minArchiveTs <= alignedSince;
     const archiveFullyCovered =
@@ -688,13 +693,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     let startCursor = archiveCoversStart ? maxArchiveTs + tfMs : sinceBound;
     const fitsSingleForwardPage =
       startCursor !== undefined &&
-      untilTs >= startCursor &&
-      Math.ceil((untilTs - startCursor) / tfMs) <= 900;
+      initialUntilTs >= startCursor &&
+      Math.ceil((initialUntilTs - startCursor) / tfMs) <= 900;
     const useBackwardTail = options.limit !== undefined && !fitsSingleForwardPage;
-    let endCursor = untilTs;
+    let endCursor = initialUntilTs;
     const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000) + 1) : 200;
 
-    if (!archiveFullyCovered && (startCursor === undefined || startCursor <= untilTs)) {
+    if (!archiveFullyCovered && (startCursor === undefined || startCursor <= initialUntilTs)) {
       for (let page = 0; page < maxPages; page += 1) {
         let pageLimit: number;
         let qs: URLSearchParams;
@@ -718,7 +723,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             qs.set("startTime", String(startCursor));
           }
           if (options.untilTs !== undefined || archiveCoversStart) {
-            qs.set("endTime", String(untilTs));
+            qs.set("endTime", String(initialUntilTs));
           }
         }
         let rows: unknown;
@@ -740,8 +745,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               instrument,
               timeframe,
               startCursor ?? sinceBound,
-              untilTs,
-              fetchTs,
+              initialUntilTs,
+              queryNowTs,
               options.limit,
             );
             for (const bar of fallbackBars) {
@@ -755,6 +760,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             break;
           }
         }
+        const receiptTs = this.now();
         if (!Array.isArray(rows) || rows.length === 0) {
           break;
         }
@@ -766,7 +772,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const tsOpen = r[0];
           if (tsOpen < minTsInPage) minTsInPage = tsOpen;
           if (tsOpen > maxTsInPage) maxTsInPage = tsOpen;
-          if (tsOpen > untilTs || barCloseTs(tsOpen, timeframe) > fetchTs) continue;
+          if (tsOpen > initialUntilTs || barCloseTs(tsOpen, timeframe) > receiptTs) continue;
           if (useBackwardTail && startCursor !== undefined && tsOpen < startCursor) continue;
           if (!byTs.has(tsOpen)) {
             byTs.set(
@@ -775,7 +781,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 instrument,
                 timeframe,
                 [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]],
-                fetchTs,
+                receiptTs,
                 true,
               ),
             );
@@ -793,7 +799,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           if (maxTsInPage < 0 || rows.length < pageLimit) break;
           if (startCursor === undefined) break;
           startCursor = maxTsInPage + tfMs;
-          if (startCursor > untilTs) break;
+          if (startCursor > initialUntilTs) break;
         }
       }
     }
@@ -812,7 +818,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       };
     }
 
-    const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
+    const finalFetchTs = this.now();
+    const finalUntilTs = options.untilTs ?? finalFetchTs;
+    const coveredEndTs = computeEligibleClosedEndTs(finalUntilTs, finalFetchTs, timeframe);
     const hitLimit = options.limit !== undefined && sorted.length >= options.limit;
     let coveredRanges: readonly BarCoverageInterval[];
     if (!hitLimit) {
@@ -918,20 +926,21 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         const chunkResults = await Promise.all(
           batch.map((zipUrl) => this.fetchBinanceVision1mMonthRows(zipUrl)),
         );
+        const receiptTs = this.now();
         for (const csvRows of chunkResults) {
           for (const cols of csvRows) {
             if (cols.length < 11) continue;
             const tsOpen = normalizeVisionKlineTs(cols[0]);
             if (tsOpen === null) continue;
             if (tsOpen < windowStart || tsOpen > windowEnd) continue;
-            if (barCloseTs(tsOpen, tf) > fetchTs) continue;
+            if (barCloseTs(tsOpen, tf) > receiptTs) continue;
             outByTs.set(
               tsOpen,
               normalizeOhlcvTuple(
                 instrument,
                 tf,
                 [tsOpen, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10]],
-                fetchTs,
+                receiptTs,
                 true,
               ),
             );
@@ -989,6 +998,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (dailyBars.length === 0) {
       return [];
     }
+    const rollupReceiptTs = this.now();
 
     const grouped = new Map<number, BarRecord[]>();
     for (const bar of dailyBars) {
@@ -1007,7 +1017,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (limit === undefined && sinceBound !== undefined && bucketOpen < sinceBound) continue;
       if (bucketOpen > untilTs) continue;
       const closeTs = barCloseTs(bucketOpen, timeframe);
-      if (closeTs > fetchTs) continue;
+      if (closeTs > rollupReceiptTs) continue;
       const group = grouped.get(bucketOpen)!;
       group.sort((a, b) => a.tsEvent - b.tsEvent);
       const expectedDays = Math.floor((closeTs - bucketOpen) / DAY_MS);
@@ -1049,7 +1059,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           instrumentId: instrument.instrumentId,
           timeframe,
           tsEvent: bucketOpen,
-          tsAvailable: fetchTs,
+          tsAvailable: rollupReceiptTs,
           open: group[0]!.open,
           high,
           low,
@@ -1079,7 +1089,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return [];
     }
     const want = new Set(kinds);
-    const fetchTs = this.now();
+    const queryNowTs = this.now();
     const dedup = new Map<string, DerivativeRecord>();
     const putRecord = (rec: DerivativeRecord): void => {
       if (options.sinceTs !== undefined && rec.tsEvent < options.sinceTs) return;
@@ -1100,6 +1110,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           options.sinceTs,
           options.limit,
         );
+        const receiptTs = this.now();
         for (const entry of history) {
           if (entry.fundingRate === undefined || typeof entry.timestamp !== "number") {
             continue;
@@ -1110,7 +1121,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               kind: "funding_rate",
               granularity: "settlement",
               tsEvent: entry.timestamp,
-              tsAvailable: fetchTs,
+              tsAvailable: receiptTs,
               value: normalizeExchangeDecimal(entry.fundingRate),
               nextFundingTs: entry.nextFundingTimestamp,
             }),
@@ -1137,7 +1148,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
 
       if (options.sinceTs !== undefined) {
-        const untilTs = options.untilTs ?? fetchTs;
+        const untilTs = options.untilTs ?? queryNowTs;
         let cursor = options.sinceTs;
         for (let page = 0; page < 100; page += 1) {
           const qs = new URLSearchParams({
@@ -1154,6 +1165,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           } catch {
             break;
           }
+          const receiptTs = this.now();
           if (!Array.isArray(rows) || rows.length === 0) break;
           let maxTs = -1;
           for (const rawEntry of rows) {
@@ -1168,7 +1180,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 kind: "funding_rate",
                 granularity: "settlement",
                 tsEvent,
-                tsAvailable: fetchTs,
+                tsAvailable: receiptTs,
                 value: normalizeExchangeDecimal(entry.fundingRate),
                 ...(latestNextFundingTs !== undefined
                   ? { nextFundingTs: latestNextFundingTs }
@@ -1192,6 +1204,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const rows = await this.fetchBinanceJson(
             `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?${qs.toString()}`,
           );
+          const receiptTs = this.now();
           if (Array.isArray(rows)) {
             for (const rawEntry of rows) {
               if (!rawEntry || typeof rawEntry !== "object") continue;
@@ -1204,7 +1217,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                   kind: "funding_rate",
                   granularity: "settlement",
                   tsEvent,
-                  tsAvailable: fetchTs,
+                  tsAvailable: receiptTs,
                   value: normalizeExchangeDecimal(entry.fundingRate),
                   ...(latestNextFundingTs !== undefined
                     ? { nextFundingTs: latestNextFundingTs }
@@ -1223,14 +1236,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       const rest = this.getRest();
       if (rest.fetchFundingRate) {
         const latest = await rest.fetchFundingRate(instrument.symbol);
-        const tsEvent = typeof latest.timestamp === "number" ? latest.timestamp : fetchTs;
+        const receiptTs = this.now();
+        const tsEvent = typeof latest.timestamp === "number" ? latest.timestamp : receiptTs;
         if (want.has("mark_price") && latest.markPrice !== undefined) {
           putRecord(
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "mark_price",
               tsEvent,
-              tsAvailable: fetchTs,
+              tsAvailable: receiptTs,
               value: normalizeExchangeDecimal(latest.markPrice),
             }),
           );
@@ -1241,7 +1255,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               instrumentId: instrument.instrumentId,
               kind: "index_price",
               tsEvent,
-              tsAvailable: fetchTs,
+              tsAvailable: receiptTs,
               value: normalizeExchangeDecimal(latest.indexPrice),
             }),
           );
@@ -1255,14 +1269,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       (explicitGran === undefined || explicitTf !== undefined)
     ) {
       const rawSymbol = toBinanceRawSymbol(instrument);
-      const untilTs = options.untilTs ?? fetchTs;
+      const untilTs = options.untilTs ?? queryNowTs;
       const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
       const interval: Timeframe = explicitTf ?? (untilTs - sinceTs > 90 * DAY_MS ? "1h" : "5m");
       const needMark = want.has("mark_price") || want.has("premium_index");
       const needIndex = want.has("index_price") || want.has("premium_index");
 
-      const fetchSeries = async (pathStr: string, paramKey: "symbol" | "pair"): Promise<Map<number, DecimalStr>> => {
-        const out = new Map<number, DecimalStr>();
+      type SeriesEntry = { readonly val: DecimalStr; readonly receiptTs: number };
+      const fetchSeries = async (pathStr: string, paramKey: "symbol" | "pair"): Promise<Map<number, SeriesEntry>> => {
+        const out = new Map<number, SeriesEntry>();
         let cursor = sinceTs;
         for (let page = 0; page < 300; page += 1) {
           const qs = new URLSearchParams({
@@ -1278,13 +1293,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           } catch {
             break;
           }
+          const receiptTs = this.now();
           if (!Array.isArray(rows) || rows.length === 0) break;
           let maxTs = -1;
           for (const r of rows) {
             if (!Array.isArray(r) || typeof r[0] !== "number") continue;
             if (r[0] > maxTs) maxTs = r[0];
             if (r[4] !== undefined) {
-              out.set(r[0], normalizeExchangeDecimal(r[4]));
+              out.set(r[0], { val: normalizeExchangeDecimal(r[4]), receiptTs });
             }
           }
           if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
@@ -1294,51 +1310,51 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       };
 
       const [markMap, indexMap] = await Promise.all([
-        needMark ? fetchSeries("/fapi/v1/markPriceKlines", "symbol") : Promise.resolve(new Map<number, DecimalStr>()),
-        needIndex ? fetchSeries("/fapi/v1/indexPriceKlines", "pair") : Promise.resolve(new Map<number, DecimalStr>()),
+        needMark ? fetchSeries("/fapi/v1/markPriceKlines", "symbol") : Promise.resolve(new Map<number, SeriesEntry>()),
+        needIndex ? fetchSeries("/fapi/v1/indexPriceKlines", "pair") : Promise.resolve(new Map<number, SeriesEntry>()),
       ]);
 
       if (want.has("mark_price")) {
-        for (const [tsEvent, val] of markMap) {
+        for (const [tsEvent, entry] of markMap) {
           putRecord(
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "mark_price",
               granularity: interval,
               tsEvent,
-              tsAvailable: fetchTs,
-              value: alignPriceToTick(val, instrument.priceTick),
+              tsAvailable: entry.receiptTs,
+              value: alignPriceToTick(entry.val, instrument.priceTick),
             }),
           );
         }
       }
       if (want.has("index_price")) {
-        for (const [tsEvent, val] of indexMap) {
+        for (const [tsEvent, entry] of indexMap) {
           putRecord(
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "index_price",
               granularity: interval,
               tsEvent,
-              tsAvailable: fetchTs,
-              value: alignPriceToTick(val, instrument.priceTick),
+              tsAvailable: entry.receiptTs,
+              value: alignPriceToTick(entry.val, instrument.priceTick),
             }),
           );
         }
       }
       if (want.has("premium_index")) {
-        for (const [tsEvent, markVal] of markMap) {
-          const idxVal = indexMap.get(tsEvent);
-          if (!idxVal || cmpDec(idxVal, assertDecimalStr("0")) <= 0) continue;
-          const diff = subtractExchangeDecimal(markVal, idxVal);
+        for (const [tsEvent, markEntry] of markMap) {
+          const idxEntry = indexMap.get(tsEvent);
+          if (!idxEntry || cmpDec(idxEntry.val, assertDecimalStr("0")) <= 0) continue;
+          const diff = subtractExchangeDecimal(markEntry.val, idxEntry.val);
           putRecord(
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "premium_index",
               granularity: interval,
               tsEvent,
-              tsAvailable: fetchTs,
-              value: divideExchangeDecimal(diff, idxVal),
+              tsAvailable: Math.max(markEntry.receiptTs, idxEntry.receiptTs),
+              value: divideExchangeDecimal(diff, idxEntry.val),
             }),
           );
         }
@@ -1366,6 +1382,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           options.sinceTs,
           options.limit,
         );
+        const receiptTs = this.now();
         for (const item of oiList) {
           const rawVal = item.openInterestAmount ?? item.openInterestValue;
           if (rawVal === undefined || typeof item.timestamp !== "number") {
@@ -1377,23 +1394,24 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               kind: "open_interest",
               granularity: restGran,
               tsEvent: item.timestamp,
-              tsAvailable: fetchTs,
+              tsAvailable: receiptTs,
               value: normalizeExchangeDecimal(rawVal),
             }),
           );
         }
       } else if (rest.fetchOpenInterest) {
         const oi = await rest.fetchOpenInterest(instrument.symbol);
+        const receiptTs = this.now();
         const rawVal = oi.openInterestAmount ?? oi.openInterestValue;
         if (rawVal !== undefined) {
-          const tsEvent = typeof oi.timestamp === "number" ? oi.timestamp : fetchTs;
+          const tsEvent = typeof oi.timestamp === "number" ? oi.timestamp : receiptTs;
           putRecord(
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "open_interest",
               ...(restGran !== null ? { granularity: restGran } : {}),
               tsEvent,
-              tsAvailable: fetchTs,
+              tsAvailable: receiptTs,
               value: normalizeExchangeDecimal(rawVal),
             }),
           );
@@ -1401,9 +1419,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     } else if (needStatsFromHttp && preferRawHttp) {
       const rawSymbol = toBinanceRawSymbol(instrument);
-      const untilTs = options.untilTs ?? fetchTs;
+      const untilTs = options.untilTs ?? queryNowTs;
       const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
-      const liveWindowStart = fetchTs - (THIRTY_DAYS_MS - DAY_MS);
+      const liveWindowStart = queryNowTs - (THIRTY_DAYS_MS - DAY_MS);
       const recentBoundary = Math.max(sinceTs, liveWindowStart);
       const statsPeriod: Timeframe | null =
         explicitGran === undefined
@@ -1426,6 +1444,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             const zipRes = await this.fetchFn(zipUrl);
             if (!zipRes.ok) continue;
             const buf = Buffer.from(await zipRes.arrayBuffer());
+            const receiptTs = this.now();
             for (const entry of extractZipTextEntries(buf)) {
               const csvRows = parseCsvRows(entry.text);
               for (const cols of csvRows) {
@@ -1441,7 +1460,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                       kind,
                       granularity: "5m",
                       tsEvent: parsedMs,
-                      tsAvailable: fetchTs,
+                      tsAvailable: receiptTs,
                       value: normalizeExchangeDecimal(rawVal),
                     }),
                   );
@@ -1485,6 +1504,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           } catch {
             break;
           }
+          const receiptTs = this.now();
           if (!Array.isArray(rows) || rows.length === 0) break;
           let maxTs = -1;
           for (const r of rows) {
@@ -1495,7 +1515,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             if (
               tsOpen < sinceTs ||
               tsOpen > takerArchiveEnd ||
-              barCloseTs(tsOpen, takerTf) > fetchTs
+              barCloseTs(tsOpen, takerTf) > receiptTs
             ) {
               continue;
             }
@@ -1512,7 +1532,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                   kind: "taker_buy_volume",
                   granularity: takerTf,
                   tsEvent: tsOpen,
-                  tsAvailable: fetchTs,
+                  tsAvailable: receiptTs,
                   value: buyVol,
                 }),
               );
@@ -1524,7 +1544,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                   kind: "taker_sell_volume",
                   granularity: takerTf,
                   tsEvent: tsOpen,
-                  tsAvailable: fetchTs,
+                  tsAvailable: receiptTs,
                   value: sellVol,
                 }),
               );
@@ -1539,15 +1559,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (statsPeriod !== null && untilTs >= recentBoundary) {
         const period = statsPeriod;
         const periodMs = timeframeToMs(period);
+        type StatsEntry = { readonly row: Record<string, unknown>; readonly receiptTs: number };
         const fetchFuturesStats = async (
           endpoint: string,
           minValidTs = 0,
-        ): Promise<readonly Record<string, unknown>[]> => {
+        ): Promise<readonly StatsEntry[]> => {
           const effectiveStart = Math.max(recentBoundary, minValidTs);
           if (untilTs < effectiveStart) {
             return [];
           }
-          const out: Record<string, unknown>[] = [];
+          const out: StatsEntry[] = [];
           let cursor = effectiveStart;
           for (let page = 0; page < 30; page += 1) {
             const qs = new URLSearchParams({
@@ -1563,12 +1584,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             } catch {
               break;
             }
+            const receiptTs = this.now();
             if (!Array.isArray(data) || data.length === 0) break;
             let maxTs = -1;
             for (const row of data) {
               if (!row || typeof row !== "object") continue;
               const rec = row as Record<string, unknown>;
-              out.push(rec);
+              out.push({ row: rec, receiptTs });
               if (typeof rec.timestamp === "number" && rec.timestamp > maxTs) {
                 maxTs = rec.timestamp;
               }
@@ -1582,8 +1604,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         await Promise.all([
           (async () => {
             if (!(want.has("open_interest") || want.has("open_interest_value"))) return;
-            const rows = await fetchFuturesStats("/futures/data/openInterestHist", MIN_VISION_METRICS_TS);
-            for (const r of rows) {
+            const entries = await fetchFuturesStats("/futures/data/openInterestHist", MIN_VISION_METRICS_TS);
+            for (const { row: r, receiptTs } of entries) {
               if (typeof r.timestamp !== "number") continue;
               if (want.has("open_interest") && r.sumOpenInterest !== undefined) {
                 putRecord(
@@ -1592,7 +1614,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "open_interest",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.sumOpenInterest),
                   }),
                 );
@@ -1604,7 +1626,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "open_interest_value",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.sumOpenInterestValue),
                   }),
                 );
@@ -1613,8 +1635,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           })(),
           (async () => {
             if (!want.has("top_long_short_position_ratio")) return;
-            const rows = await fetchFuturesStats("/futures/data/topLongShortPositionRatio", MIN_VISION_METRICS_TS);
-            for (const r of rows) {
+            const entries = await fetchFuturesStats("/futures/data/topLongShortPositionRatio", MIN_VISION_METRICS_TS);
+            for (const { row: r, receiptTs } of entries) {
               if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
                 putRecord(
                   DerivativeRecordSchema.parse({
@@ -1622,7 +1644,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "top_long_short_position_ratio",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.longShortRatio),
                   }),
                 );
@@ -1631,8 +1653,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           })(),
           (async () => {
             if (!want.has("top_long_short_account_ratio")) return;
-            const rows = await fetchFuturesStats("/futures/data/topLongShortAccountRatio", MIN_VISION_METRICS_TS);
-            for (const r of rows) {
+            const entries = await fetchFuturesStats("/futures/data/topLongShortAccountRatio", MIN_VISION_METRICS_TS);
+            for (const { row: r, receiptTs } of entries) {
               if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
                 putRecord(
                   DerivativeRecordSchema.parse({
@@ -1640,7 +1662,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "top_long_short_account_ratio",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.longShortRatio),
                   }),
                 );
@@ -1649,8 +1671,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           })(),
           (async () => {
             if (!want.has("global_long_short_ratio")) return;
-            const rows = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio", MIN_VISION_METRICS_TS);
-            for (const r of rows) {
+            const entries = await fetchFuturesStats("/futures/data/globalLongShortAccountRatio", MIN_VISION_METRICS_TS);
+            for (const { row: r, receiptTs } of entries) {
               if (typeof r.timestamp === "number" && r.longShortRatio !== undefined) {
                 putRecord(
                   DerivativeRecordSchema.parse({
@@ -1658,7 +1680,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "global_long_short_ratio",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.longShortRatio),
                   }),
                 );
@@ -1667,8 +1689,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           })(),
           (async () => {
             if (!(want.has("taker_buy_volume") || want.has("taker_sell_volume"))) return;
-            const rows = await fetchFuturesStats("/futures/data/takerlongshortRatio");
-            for (const r of rows) {
+            const entries = await fetchFuturesStats("/futures/data/takerlongshortRatio");
+            for (const { row: r, receiptTs } of entries) {
               if (typeof r.timestamp !== "number") continue;
               if (want.has("taker_buy_volume") && r.buyVol !== undefined) {
                 putRecord(
@@ -1677,7 +1699,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "taker_buy_volume",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.buyVol),
                   }),
                 );
@@ -1689,7 +1711,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     kind: "taker_sell_volume",
                     granularity: period,
                     tsEvent: r.timestamp,
-                    tsAvailable: fetchTs,
+                    tsAvailable: receiptTs,
                     value: normalizeExchangeDecimal(r.sellVol),
                   }),
                 );
@@ -1795,11 +1817,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
-    if (instrument.contractType === "spot") {
+    if (instrument.contractType === "spot" || signal?.aborted) {
       return;
     }
     const ws = this.getWs();
     const want = new Set(kinds);
+    const streamController = new AbortController();
+    const streamSignal = streamController.signal;
     const queue: DerivativeRecord[] = [];
     let wake: (() => void) | null = null;
     let drainWake: (() => void) | null = null;
@@ -1815,25 +1839,36 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       fn?.();
     };
     const waitForDrain = async (): Promise<void> => {
-      while (queue.length > 0 && !signal?.aborted) {
+      while (queue.length > 0 && !streamSignal.aborted) {
         await new Promise<void>((resolve) => {
           drainWake = resolve;
         });
       }
     };
     const pushItem = (rec: DerivativeRecord): void => {
+      if (streamSignal.aborted) return;
       queue.push(rec);
       notifyWake();
     };
 
     const tasks: Promise<void>[] = [];
-    if (ws.watchMarkPrice) {
+    const needWsMarkLoop =
+      want.has("mark_price") ||
+      want.has("index_price") ||
+      want.has("premium_index") ||
+      want.has("funding_rate");
+    const shouldRunWsMarkLoop =
+      needWsMarkLoop &&
+      (!this.hasCustomFetchFn || this.injectedWsClient) &&
+      Boolean(ws.watchMarkPrice);
+
+    if (shouldRunWsMarkLoop) {
       tasks.push(
         (async () => {
           try {
-            while (!signal?.aborted) {
+            while (!streamSignal.aborted) {
               const update = await ws.watchMarkPrice!(instrument.symbol);
-              if (signal?.aborted) break;
+              if (streamSignal.aborted) break;
               const tsAvailable = this.now();
               const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
               let markDec: DecimalStr | null = null;
@@ -1899,9 +1934,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               await waitForDrain();
             }
           } catch (err) {
-            if (!signal?.aborted) {
+            if (!streamSignal.aborted) {
               streamError = err;
+              streamController.abort();
               notifyWake();
+              notifyDrain();
             }
           }
         })(),
@@ -1912,23 +1949,24 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       tasks.push(
         (async () => {
           const rawSymbol = toBinanceRawSymbol(instrument);
-          while (!signal?.aborted) {
-            const tsAvailable = this.now();
-            if (tsAvailable >= this.fapiRateLimitedUntilTs) {
+          while (!streamSignal.aborted) {
+            const pollStartTs = this.now();
+            if (pollStartTs >= this.fapiRateLimitedUntilTs) {
               try {
                 if (want.has("open_interest") || want.has("open_interest_value")) {
                   const oiRes = (await this.fetchBinanceJson(
                     `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
-                    signal,
+                    streamSignal,
                   )) as { openInterest?: string; time?: number };
-                  const tsEvent = typeof oiRes.time === "number" ? oiRes.time : tsAvailable;
+                  const oiReceiptTs = this.now();
+                  const tsEvent = typeof oiRes.time === "number" ? oiRes.time : oiReceiptTs;
                   if (want.has("open_interest") && oiRes.openInterest !== undefined) {
                     pushItem(
                       DerivativeRecordSchema.parse({
                         instrumentId: instrument.instrumentId,
                         kind: "open_interest",
                         tsEvent,
-                        tsAvailable,
+                        tsAvailable: oiReceiptTs,
                         value: normalizeExchangeDecimal(oiRes.openInterest),
                       }),
                     );
@@ -1949,7 +1987,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                         k === "top_long_short_account_ratio" ||
                         k === "global_long_short_ratio",
                     ),
-                    { sinceTs: tsAvailable - 15 * 60_000, untilTs: tsAvailable },
+                    { sinceTs: pollStartTs - 15 * 60_000, untilTs: pollStartTs },
                   );
                   for (const item of recent) {
                     pushItem(item);
@@ -1959,18 +1997,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 // Resilient polling
               }
             }
-            if (signal?.aborted) break;
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, this.derivPollIntervalMs);
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  clearTimeout(timer);
-                  resolve();
-                },
-                { once: true },
-              );
-            });
+            if (streamSignal.aborted) break;
+            await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
           }
         })(),
       );
@@ -1981,6 +2009,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
 
     const onAbort = () => {
+      streamController.abort();
       notifyWake();
       notifyDrain();
     };
@@ -1997,12 +2026,19 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         if (streamError) {
           throw streamError;
         }
+        if (streamSignal.aborted) {
+          break;
+        }
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
       }
+      if (streamError && !signal?.aborted) {
+        throw streamError;
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      streamController.abort();
       notifyDrain();
       await Promise.allSettled(tasks);
     }
