@@ -123,7 +123,7 @@ describe("DrawingBridge", () => {
     while (charts.length > 0) charts.pop()!.destroy();
   });
 
-  it("creates quantized HUMAN overlays from Vela drawing:created without echo loops", () => {
+  it("creates quantized HUMAN overlays from Vela drawing:created without echo loops", async () => {
     const { chart, emitIntent } = createInteractiveSpyVela();
     charts.push(chart);
 
@@ -155,6 +155,7 @@ describe("DrawingBridge", () => {
       },
     });
 
+    await bridge.getPendingMutations();
     expect(onCreateOverlay).toHaveBeenCalledTimes(1);
     expect(onCreateOverlay).toHaveBeenCalledWith({
       overlayId: "ov-human-fixed-1",
@@ -190,6 +191,7 @@ describe("DrawingBridge", () => {
       priceScale: 1,
     });
     expect(chart.drawings.all()).toHaveLength(1);
+    await bridge.getPendingMutations();
     expect(onCreateOverlay).toHaveBeenCalledTimes(1);
   });
 
@@ -261,8 +263,8 @@ describe("DrawingBridge", () => {
       },
     });
 
+    await bridge.getPendingMutations();
     expect(onEditOverlayGeometry).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
 
     // Syncing the new HUMAN overlay keeps the exact same Vela drawing ID and switches style to solid HUMAN
     bridge.syncOverlays([humanVersion], {
@@ -278,7 +280,7 @@ describe("DrawingBridge", () => {
     expect(bridge.getOverlayIdForDrawing(originalDrawingId)).toBe("ov-human-det-lvl-1");
   });
 
-  it("clears previous symbol drawings immediately on instrument change and waits for non-empty text", () => {
+  it("clears previous symbol drawings immediately on instrument change and waits for non-empty text", async () => {
     const { chart, emitIntent } = createInteractiveSpyVela();
     charts.push(chart);
 
@@ -319,6 +321,7 @@ describe("DrawingBridge", () => {
         text: { ...createdTextDrawing.text!, value: "Sweep low" },
       },
     });
+    await bridge.getPendingMutations();
     expect(onCreateOverlay).toHaveBeenCalledTimes(1);
     expect(onCreateOverlay).toHaveBeenCalledWith({
       overlayId: "ov-text-1",
@@ -334,5 +337,250 @@ describe("DrawingBridge", () => {
     // 3. Switch symbol -> drawings cleared immediately
     bridge.onInstrumentChanged("BINANCE:ETH-USDT-PERP");
     expect(chart.drawings.all()).toHaveLength(0);
+  });
+
+  it("deactivates HUMAN and AGENT drawings on delete while blocking DETERMINISTIC deletes without calling backend", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const humanOv: ChartOverlay = {
+      overlayId: "ov-human-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human Level",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50100"),
+        startTs: 1_700_000_000_000,
+      },
+      lineage: [],
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+    const agentOv: ChartOverlay = {
+      ...humanOv,
+      overlayId: "ov-agent-1",
+      source: "AGENT",
+      title: "Agent Level",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50200"),
+        startTs: 1_700_000_000_000,
+      },
+    };
+    const detOv: ChartOverlay = {
+      ...humanOv,
+      overlayId: "ov-det-1",
+      source: "DETERMINISTIC",
+      pluginId: "structure.key-levels",
+      title: "Det Level",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000"),
+        startTs: 1_700_000_000_000,
+      },
+    };
+
+    const onDeactivateOverlay = vi.fn();
+    const onProtectedDeleteBlocked = vi.fn();
+    const bridge = new DrawingBridge(
+      { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 },
+      { onDeactivateOverlay, onProtectedDeleteBlocked },
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 });
+    bridge.syncOverlays([humanOv, agentOv, detOv], {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    });
+
+    // 1. Selecting DETERMINISTIC drawing and calling tryDeleteSelected is blocked with 0 backend calls
+    bridge.selectOverlay("ov-det-1");
+    expect(bridge.tryDeleteSelected()).toBe(true);
+    await bridge.getPendingMutations();
+    expect(onProtectedDeleteBlocked).toHaveBeenCalledTimes(1);
+    expect(onDeactivateOverlay).not.toHaveBeenCalled();
+    expect(chart.drawings.all()).toHaveLength(3);
+
+    // 2. Removing DETERMINISTIC drawing via Vela eraser/trash intent is also blocked & restored
+    const detDrawingId = bridge.getDrawingIdForOverlay("ov-det-1")!;
+    emitIntent({ kind: "delete", ids: [detDrawingId] });
+    await bridge.getPendingMutations();
+    expect(onProtectedDeleteBlocked).toHaveBeenCalledTimes(2);
+    expect(onDeactivateOverlay).not.toHaveBeenCalled();
+    expect(chart.drawings.all()).toHaveLength(3);
+
+    // 3. Deleting HUMAN and AGENT drawings calls onDeactivateOverlay
+    bridge.selectOverlay("ov-human-1");
+    expect(bridge.tryDeleteSelected()).toBe(true);
+    const agentDrawingId = bridge.getDrawingIdForOverlay("ov-agent-1")!;
+    emitIntent({ kind: "delete", ids: [agentDrawingId] });
+    await bridge.getPendingMutations();
+
+    expect(onDeactivateOverlay).toHaveBeenCalledTimes(2);
+    expect(onDeactivateOverlay).toHaveBeenNthCalledWith(1, "ov-human-1");
+    expect(onDeactivateOverlay).toHaveBeenNthCalledWith(2, "ov-agent-1");
+    expect(chart.drawings.all()).toHaveLength(1);
+  });
+
+  it("syncs create, edit, and delete across undo and redo sequentially to backend", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const onCreateOverlay = vi.fn();
+    const onEditOverlayGeometry = vi.fn();
+    const onDeactivateOverlay = vi.fn();
+    const onRestoreOverlay = vi.fn();
+
+    const bridge = new DrawingBridge(
+      { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 },
+      {
+        onCreateOverlay,
+        onEditOverlayGeometry,
+        onDeactivateOverlay,
+        onRestoreOverlay,
+      },
+      () => "ov-undo-1",
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 });
+    bridge.syncOverlays([], { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 });
+
+    // Create at 50000
+    emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp",
+        type: "hline",
+        paneId: "price",
+        anchors: [{ time: 1_700_000_000_000, price: 50000 }],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: 1_700_000_000_000,
+      },
+    });
+    await bridge.getPendingMutations();
+    await bridge.getPendingMutations();
+    expect(onCreateOverlay).toHaveBeenCalledTimes(1);
+
+    // Edit to 50500
+    const created = chart.drawings.all()[0]!;
+    emitIntent({
+      kind: "edit",
+      doc: { ...created, anchors: [{ time: 1_700_000_000_000, price: 50500 }] },
+    });
+    await bridge.getPendingMutations();
+    expect(onEditOverlayGeometry).toHaveBeenCalledTimes(1);
+
+    // Undo edit -> reverts to 50000 in Vela and calls onEditOverlayGeometry(50000)
+    bridge.undo();
+    await bridge.getPendingMutations();
+    expect(onEditOverlayGeometry).toHaveBeenCalledTimes(2);
+    expect(onEditOverlayGeometry).toHaveBeenLastCalledWith(
+      "ov-undo-1",
+      { kind: "key_level", price: "50000", startTs: 1_700_000_000_000 },
+      undefined,
+    );
+
+    // Undo create -> removes drawing in Vela and calls onDeactivateOverlay("ov-undo-1")
+    bridge.undo();
+    await bridge.getPendingMutations();
+    expect(onDeactivateOverlay).toHaveBeenCalledTimes(1);
+    expect(onDeactivateOverlay).toHaveBeenCalledWith("ov-undo-1");
+    expect(chart.drawings.all()).toHaveLength(0);
+
+    // Redo create -> restores drawing in Vela and calls onRestoreOverlay
+    bridge.redo();
+    await bridge.getPendingMutations();
+    expect(onRestoreOverlay).toHaveBeenCalledTimes(1);
+    expect(onRestoreOverlay.mock.calls[0]![0]).toMatchObject({
+      overlayId: "ov-undo-1",
+      active: true,
+      geometry: { kind: "key_level", price: "50000", startTs: 1_700_000_000_000 },
+    });
+
+    // Redo edit -> updates to 50500 again
+    bridge.redo();
+    await bridge.getPendingMutations();
+    expect(onEditOverlayGeometry).toHaveBeenCalledTimes(3);
+    expect(onEditOverlayGeometry).toHaveBeenLastCalledWith(
+      "ov-undo-1",
+      { kind: "key_level", price: "50500", startTs: 1_700_000_000_000 },
+      undefined,
+    );
+  });
+
+  it("does not promote untouched DETERMINISTIC open-ended zones during undo/redo of other drawings", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const openEndedDetZone: ChartOverlay = {
+      overlayId: "det-zone-open",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "zone",
+      source: "DETERMINISTIC",
+      pluginId: "structure.fvg",
+      title: "Open Bullish FVG",
+      geometry: {
+        kind: "zone",
+        upperPrice: assertDecimalStr("50120"),
+        lowerPrice: assertDecimalStr("50080"),
+        startTs: 1_700_000_000_000,
+      },
+      lineage: [],
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+
+    const onCreateOverlay = vi.fn();
+    const onEditOverlayGeometry = vi.fn();
+    const onDeactivateOverlay = vi.fn();
+    const ctx = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+      fallbackEndTs: 1_700_000_060_000,
+    };
+
+    const bridge = new DrawingBridge(
+      ctx,
+      { onCreateOverlay, onEditOverlayGeometry, onDeactivateOverlay },
+      () => "ov-human-temp",
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, ctx);
+    bridge.syncOverlays([openEndedDetZone], ctx);
+
+    emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp",
+        type: "hline",
+        paneId: "price",
+        anchors: [{ time: 1_700_000_000_000, price: 50000 }],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: 1_700_000_000_000,
+      },
+    });
+    await bridge.getPendingMutations();
+    expect(onCreateOverlay).toHaveBeenCalledTimes(1);
+
+    bridge.undo();
+    await bridge.getPendingMutations();
+
+    expect(onEditOverlayGeometry).not.toHaveBeenCalled();
+    expect(onDeactivateOverlay).toHaveBeenCalledTimes(1);
+    expect(onDeactivateOverlay).toHaveBeenCalledWith("ov-human-temp");
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(chart.drawings.all()[0]!.style.lineStyle).toBe("dashed");
   });
 });

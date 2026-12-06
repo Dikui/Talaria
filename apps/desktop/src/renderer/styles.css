@@ -2994,6 +2994,39 @@ body,
   line-height: 1;
   color: var(--talaria-accent);
 }
+
+.drawing-notice-toast {
+  position: fixed;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: var(--talaria-danger);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.drawing-notice-close {
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: 0.85;
+}
+
+.drawing-notice-close:hover {
+  opacity: 1;
+}
 .workbench-right-rail {
   width: 46px;
   min-width: 46px;

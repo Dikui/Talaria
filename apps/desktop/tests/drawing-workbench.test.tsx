@@ -204,13 +204,13 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     window.localStorage.clear();
   });
 
-  it("renders only the 5 persistent drawing tools plus select, measure, magnet, and undo in both zh-CN and en", async () => {
+  it("renders only the 5 persistent drawing tools plus select, measure, eraser, magnet, undo, and redo in both zh-CN and en", async () => {
     const { client } = makeMockGateway();
     render(<App gatewayClient={client} initialLocale="zh-CN" />);
 
     const toolbar = await screen.findByTestId("drawing-toolbar");
     const buttons = toolbar.querySelectorAll("button");
-    expect(buttons).toHaveLength(9);
+    expect(buttons).toHaveLength(11);
 
     expect(screen.getByTestId("drawing-tool-select").getAttribute("aria-label")).toContain("选择");
     expect(screen.getByTestId("drawing-tool-hline").getAttribute("aria-label")).toContain("水平线");
@@ -219,8 +219,10 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     expect(screen.getByTestId("drawing-tool-parallelchannel").getAttribute("aria-label")).toContain("平行通道");
     expect(screen.getByTestId("drawing-tool-text").getAttribute("aria-label")).toContain("文字");
     expect(screen.getByTestId("drawing-tool-measure").getAttribute("aria-label")).toContain("测距");
+    expect(screen.getByTestId("drawing-tool-eraser").getAttribute("aria-label")).toContain("橡皮擦");
     expect(screen.getByTestId("drawing-tool-magnet").getAttribute("aria-label")).toContain("磁吸");
     expect(screen.getByTestId("drawing-tool-undo").getAttribute("aria-label")).toContain("撤销");
+    expect(screen.getByTestId("drawing-tool-redo").getAttribute("aria-label")).toContain("重做");
 
     fireEvent.click(screen.getByTestId("locale-toggle"));
     await waitFor(() => {
@@ -231,14 +233,43 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     expect(screen.getByTestId("drawing-tool-parallelchannel").getAttribute("aria-label")).toContain(
       "Parallel Channel",
     );
+    expect(screen.getByTestId("drawing-tool-eraser").getAttribute("aria-label")).toContain("Eraser");
     expect(screen.getByTestId("drawing-tool-undo").getAttribute("aria-label")).toContain("Undo");
+    expect(screen.getByTestId("drawing-tool-redo").getAttribute("aria-label")).toContain("Redo");
+  });
+
+  it("does not trigger Delete or Ctrl+Z drawing shortcuts when a form input is focused", async () => {
+    const { client } = makeMockGateway();
+    render(<App gatewayClient={client} initialLocale="en" />);
+
+    fireEvent.click(await screen.findByTestId("right-rail-overlays"));
+    const titleInput = await screen.findByLabelText("Key level title");
+    titleInput.focus();
+
+    const deleteEvent = new KeyboardEvent("keydown", {
+      key: "Delete",
+      bubbles: true,
+      cancelable: true,
+    });
+    titleInput.dispatchEvent(deleteEvent);
+    expect(deleteEvent.defaultPrevented).toBe(false);
+
+    const undoEvent = new KeyboardEvent("keydown", {
+      key: "z",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    titleInput.dispatchEvent(undoEvent);
+    expect(undoEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId("drawing-notice-toast")).toBeNull();
   });
 
   it("preserves unpersisted DETERMINISTIC projection overlays after adding a new overlay and replaces superseded parent on edit", async () => {
     const { client, calls } = makeMockGateway({ unpersistedDet: true });
     render(<App gatewayClient={client} initialLocale="en" />);
 
-    // Open Overlays inspector and confirm the unpersisted projected overlay is shown
+    // Open Overlays dockable panel and confirm the unpersisted projected overlay is shown
     fireEvent.click(await screen.findByTestId("right-rail-overlays"));
     await waitFor(() => {
       expect(screen.getByText("Projected Unpersisted Level")).toBeTruthy();

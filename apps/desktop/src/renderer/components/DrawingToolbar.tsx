@@ -1,8 +1,10 @@
 import { useEffect } from "react";
 import {
+  Eraser,
   Magnet,
   Minus,
   MousePointer,
+  Redo2,
   Ruler,
   Square,
   TrendingUp,
@@ -17,8 +19,11 @@ export interface DrawingToolbarProps {
   readonly state: DrawingToolbarSnapshot;
   readonly onSelectTool: (tool: PersistentDrawingTool | null) => void;
   readonly onToggleMeasure: () => void;
+  readonly onToggleEraser: () => void;
   readonly onCycleSnapMode: () => void;
   readonly onUndo: () => void;
+  readonly onRedo: () => void;
+  readonly onDeleteSelected: () => boolean;
   readonly onCancelActive: () => boolean;
   readonly onReturnFocusToChart: () => void;
 }
@@ -54,31 +59,72 @@ export function DrawingToolbar({
   state,
   onSelectTool,
   onToggleMeasure,
+  onToggleEraser,
   onCycleSnapMode,
   onUndo,
+  onRedo,
+  onDeleteSelected,
   onCancelActive,
   onReturnFocusToChart,
 }: DrawingToolbarProps) {
   const { messages: t } = useWorkbench();
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || isEditableKeyboardTarget(event.target)) {
+    const handleCaptureDelete = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) {
         return;
       }
-      if (onCancelActive()) {
-        event.preventDefault();
-        onReturnFocusToChart();
+      if (event.key === "Delete" || event.key === "Backspace") {
+        if (onDeleteSelected()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
       }
     };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (onCancelActive()) {
+          event.preventDefault();
+          onReturnFocusToChart();
+        }
+        return;
+      }
+      if (event.defaultPrevented) {
+        return;
+      }
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod || event.altKey) {
+        return;
+      }
+      const lower = event.key.toLowerCase();
+      if (lower === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          onRedo();
+        } else {
+          onUndo();
+        }
+      } else if (lower === "y" && !event.shiftKey) {
+        event.preventDefault();
+        onRedo();
+      }
+    };
+
+    window.addEventListener("keydown", handleCaptureDelete, true);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
+      window.removeEventListener("keydown", handleCaptureDelete, true);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onCancelActive, onReturnFocusToChart]);
+  }, [onCancelActive, onDeleteSelected, onRedo, onReturnFocusToChart, onUndo]);
 
   const isSelectActive = state.activeTool === null && state.mode === null;
   const isMeasureActive = state.mode === "measure";
+  const isEraserActive = state.mode === "eraser";
   const isMagnetActive = state.snapMode !== "off";
 
   const invokeAndRefocus = (
@@ -165,6 +211,18 @@ export function DrawingToolbar({
 
       <button
         type="button"
+        className={`drawing-tool-btn ${isEraserActive ? "is-active" : ""}`}
+        data-testid="drawing-tool-eraser"
+        aria-label={t.drawingToolEraser}
+        aria-pressed={isEraserActive}
+        title={t.drawingToolEraser}
+        onClick={(e) => invokeAndRefocus(e, onToggleEraser)}
+      >
+        <Eraser size={14} aria-hidden="true" />
+      </button>
+
+      <button
+        type="button"
         className={`drawing-tool-btn ${isMagnetActive ? "is-active" : ""}`}
         data-testid="drawing-tool-magnet"
         data-snap-mode={state.snapMode}
@@ -191,6 +249,18 @@ export function DrawingToolbar({
         onClick={(e) => invokeAndRefocus(e, onUndo)}
       >
         <Undo2 size={14} aria-hidden="true" />
+      </button>
+
+      <button
+        type="button"
+        className="drawing-tool-btn"
+        data-testid="drawing-tool-redo"
+        aria-label={t.drawingToolRedo}
+        title={t.drawingToolRedo}
+        disabled={!state.canRedo}
+        onClick={(e) => invokeAndRefocus(e, onRedo)}
+      >
+        <Redo2 size={14} aria-hidden="true" />
       </button>
     </nav>
   );
