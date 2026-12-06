@@ -956,6 +956,13 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "DELETE" && pathname.startsWith("/api/overlays/")) {
+        const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
+        const deactivated = await this.gateway.deactivateOverlay(ctx, overlayId);
+        sendJson(res, 200, deactivated);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/alerts") {
         const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
         const rules = await this.gateway.listAlertRules(ctx, instrumentId);
