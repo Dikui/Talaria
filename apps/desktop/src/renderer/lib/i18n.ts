@@ -373,8 +373,11 @@ export interface WorkbenchMessages {
   readonly drawingToolChannel: string;
   readonly drawingToolText: string;
   readonly drawingToolMeasure: string;
+  readonly drawingToolEraser: string;
   drawingToolMagnet(mode: "off" | "weak" | "strong"): string;
   readonly drawingToolUndo: string;
+  readonly drawingToolRedo: string;
+  readonly deterministicOverlayProtectedNotice: string;
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -857,6 +860,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   drawingToolChannel: "平行通道",
   drawingToolText: "文字标注",
   drawingToolMeasure: "测距尺",
+  drawingToolEraser: "橡皮擦（点击删除人工/智能体画线）",
   drawingToolMagnet: (mode) =>
     mode === "strong"
       ? "磁吸：强吸附（点击关闭）"
@@ -864,6 +868,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         ? "磁吸：弱吸附（点击切强吸附）"
         : "磁吸：关闭（点击开启）",
   drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
+  drawingToolRedo: "重做画线 (Ctrl/Cmd+Shift+Z)",
+  deterministicOverlayProtectedNotice: "系统画的线不能删除，可关闭对应插件",
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -1338,6 +1344,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   drawingToolChannel: "Parallel Channel",
   drawingToolText: "Text Annotation",
   drawingToolMeasure: "Measure",
+  drawingToolEraser: "Eraser (click drawing to delete)",
   drawingToolMagnet: (mode) =>
     mode === "strong"
       ? "Magnet: Strong (click to turn off)"
@@ -1345,6 +1352,9 @@ const EN_MESSAGES: WorkbenchMessages = {
         ? "Magnet: Weak (click for Strong)"
         : "Magnet: Off (click to enable)",
   drawingToolUndo: "Undo Drawing (Ctrl/Cmd+Z)",
+  drawingToolRedo: "Redo Drawing (Ctrl/Cmd+Shift+Z)",
+  deterministicOverlayProtectedNotice:
+    "System-drawn overlays cannot be deleted; disable the corresponding plugin instead.",
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {

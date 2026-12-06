@@ -331,6 +331,27 @@ export function App({
     initialKeepDaemonOnClose,
   );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [drawingNotice, setDrawingNotice] = useState<string | null>(null);
+  const drawingNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showDrawingNotice = useCallback((message: string) => {
+    setDrawingNotice(message);
+    if (drawingNoticeTimerRef.current !== null) {
+      clearTimeout(drawingNoticeTimerRef.current);
+    }
+    drawingNoticeTimerRef.current = setTimeout(() => {
+      setDrawingNotice(null);
+      drawingNoticeTimerRef.current = null;
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (drawingNoticeTimerRef.current !== null) {
+        clearTimeout(drawingNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
   const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
@@ -1591,6 +1612,48 @@ export function App({
     ],
   );
 
+  const deactivateCanvasOverlay = useCallback(
+    async (paneId: string, overlayId: string): Promise<ChartOverlay | null> => {
+      if (!gatewayClient.deactivateOverlay) return null;
+      let deactivated: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const existing = (paneDataById[paneId]?.overlays ?? overlays).find(
+          (o) => o.overlayId === overlayId,
+        );
+        deactivated = await gatewayClient.deactivateOverlay!(overlayId);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
+      });
+      return deactivated;
+    },
+    [gatewayClient, overlays, paneDataById, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const restoreCanvasOverlay = useCallback(
+    async (paneId: string, overlay: ChartOverlay): Promise<ChartOverlay | null> => {
+      let restored: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const nextOverlay: ChartOverlay = {
+          ...overlay,
+          instrumentId: overlay.instrumentId || targetPane.instrumentId,
+          active: true,
+          updatedTs: Date.now(),
+        };
+        restored = await gatewayClient.upsertOverlay(nextOverlay);
+        await refreshOverlaysForInstrument(nextOverlay.instrumentId);
+      });
+      return restored;
+    },
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const handleProtectedDeleteBlocked = useCallback(() => {
+    showDrawingNotice(messages.deterministicOverlayProtectedNotice);
+  }, [messages.deterministicOverlayProtectedNotice, showDrawingNotice]);
+
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED") => {
       await runMutation(async () => {
@@ -2321,6 +2384,11 @@ export function App({
       onCreateCanvasOverlay: (input) => createCanvasOverlay(pane.id, input),
       onEditOverlayGeometry: (overlayId, geometry, title) =>
         editCanvasOverlayGeometry(pane.id, overlayId, geometry, title),
+      onDeactivateCanvasOverlay: (overlayId) =>
+        deactivateCanvasOverlay(pane.id, overlayId),
+      onRestoreCanvasOverlay: (overlay) =>
+        restoreCanvasOverlay(pane.id, overlay),
+      onProtectedDeleteBlocked: handleProtectedDeleteBlocked,
       onRegisterDrawingBridge: (bridge, focusChart) =>
         registerPaneDrawingBridge(pane.id, bridge, focusChart),
     };
@@ -2561,6 +2629,20 @@ export function App({
           </div>
         )}
 
+        {drawingNotice && (
+          <div className="drawing-notice-toast" role="alert" data-testid="drawing-notice-toast">
+            <span>{drawingNotice}</span>
+            <button
+              type="button"
+              className="drawing-notice-close"
+              aria-label={messages.cancelBtn}
+              onClick={() => setDrawingNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         <main className="workbench-main">
           {isMobile ? (
             <div className="mobile-workbench">
@@ -2621,11 +2703,22 @@ export function App({
                     onToggleMeasure={() =>
                       paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleMeasure()
                     }
+                    onToggleEraser={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleEraser()
+                    }
                     onCycleSnapMode={() =>
                       paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.cycleSnapMode()
                     }
                     onUndo={() =>
                       paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.undo()
+                    }
+                    onRedo={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.redo()
+                    }
+                    onDeleteSelected={() =>
+                      paneDrawingHandlesRef.current
+                        .get(focusedPane.id)
+                        ?.bridge.tryDeleteSelected() ?? false
                     }
                     onCancelActive={() =>
                       paneDrawingHandlesRef.current

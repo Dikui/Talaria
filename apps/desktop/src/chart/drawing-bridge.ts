@@ -9,7 +9,6 @@ import type {
   ChartOverlay,
   ChartOverlayGeometry,
   ChartOverlayKind,
-  DecimalStr,
   OutputSource,
 } from "@talaria/types";
 import {
@@ -45,6 +44,13 @@ export interface DrawingBridgeCallbacks {
     geometry: ChartOverlayGeometry,
     title?: string,
   ) => Promise<ChartOverlay | null | void> | ChartOverlay | null | void;
+  readonly onDeactivateOverlay?: (
+    overlayId: string,
+  ) => Promise<ChartOverlay | null | void> | ChartOverlay | null | void;
+  readonly onRestoreOverlay?: (
+    overlay: ChartOverlay,
+  ) => Promise<ChartOverlay | null | void> | ChartOverlay | null | void;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onSelectionChanged?: (overlayIds: readonly string[]) => void;
 }
 
@@ -89,10 +95,13 @@ export class DrawingBridge {
   private readonly unsubs: Array<() => void> = [];
   private readonly drawingIdToOverlayId = new Map<string, string>();
   private readonly overlayIdToDrawingId = new Map<string, string>();
+  private readonly knownOverlayByDrawingId = new Map<string, ChartOverlay>();
   private readonly syncedOverlayMeta = new Map<string, SyncedOverlayRecord>();
   private readonly pendingCreatedDrawingIds = new Set<string>();
   private readonly toolbarListeners = new Set<(state: DrawingToolbarSnapshot) => void>();
 
+  private selectedDrawingIds: string[] = [];
+  private mutationQueue: Promise<void> = Promise.resolve();
   private lastSyncedInstrumentId: string | null = null;
   private hasInitialLoad = false;
   private isSyncingFromCore = false;
@@ -126,7 +135,7 @@ export class DrawingBridge {
       chart.on("drawing:tool", () => this.notifyToolbarListeners()),
       chart.on("drawing:mode", () => this.notifyToolbarListeners()),
       chart.on("drawing:snap", () => this.notifyToolbarListeners()),
-      chart.on("drawing:history", () => this.notifyToolbarListeners()),
+      chart.on("drawing:history", ({ action }) => this.handleDrawingHistory(action)),
       chart.on("drawing:replaced", () => this.notifyToolbarListeners()),
     );
 
@@ -145,8 +154,10 @@ export class DrawingBridge {
     this.chart = null;
     this.drawingIdToOverlayId.clear();
     this.overlayIdToDrawingId.clear();
+    this.knownOverlayByDrawingId.clear();
     this.syncedOverlayMeta.clear();
     this.pendingCreatedDrawingIds.clear();
+    this.selectedDrawingIds = [];
     this.hasInitialLoad = false;
     this.lastSyncedInstrumentId = null;
     this.notifyToolbarListeners();
@@ -160,8 +171,10 @@ export class DrawingBridge {
     this.lastSyncedInstrumentId = nextInstrumentId;
     this.drawingIdToOverlayId.clear();
     this.overlayIdToDrawingId.clear();
+    this.knownOverlayByDrawingId.clear();
     this.syncedOverlayMeta.clear();
     this.pendingCreatedDrawingIds.clear();
+    this.selectedDrawingIds = [];
     this.hasInitialLoad = false;
 
     if (this.chart) {
@@ -179,7 +192,10 @@ export class DrawingBridge {
     this.context = context;
     if (!this.chart) return;
 
-    if (prevInstrumentId !== context.instrumentId || this.lastSyncedInstrumentId !== context.instrumentId) {
+    if (
+      prevInstrumentId !== context.instrumentId ||
+      this.lastSyncedInstrumentId !== context.instrumentId
+    ) {
       this.onInstrumentChanged(context.instrumentId);
     }
 
@@ -215,6 +231,7 @@ export class DrawingBridge {
         this.syncedOverlayMeta.delete(matchedParentId);
         this.overlayIdToDrawingId.set(ov.overlayId, drawingId);
         this.drawingIdToOverlayId.set(drawingId, ov.overlayId);
+        this.knownOverlayByDrawingId.set(drawingId, ov);
 
         const serialized = overlayToSerializedDrawing(ov, {
           drawingId,
@@ -264,6 +281,7 @@ export class DrawingBridge {
             if (added) {
               this.overlayIdToDrawingId.set(ov.overlayId, added.id);
               this.drawingIdToOverlayId.set(added.id, ov.overlayId);
+              this.knownOverlayByDrawingId.set(added.id, ov);
               this.syncedOverlayMeta.set(ov.overlayId, {
                 geometry: ov.geometry,
                 source: ov.source,
@@ -271,13 +289,13 @@ export class DrawingBridge {
               });
             }
           } else {
-            // Headless/non-interactive renderer fallback: sync via fromJSON to keep model accurate
             this.loadFullOverlaySet(editable);
             return;
           }
           continue;
         }
 
+        this.knownOverlayByDrawingId.set(existingDrawingId, ov);
         const prevMeta = this.syncedOverlayMeta.get(ov.overlayId);
         const unchanged =
           prevMeta !== undefined &&
@@ -351,8 +369,16 @@ export class DrawingBridge {
   }
 
   toggleMeasure(): void {
+    this.toggleMode("measure");
+  }
+
+  toggleEraser(): void {
+    this.toggleMode("eraser");
+  }
+
+  private toggleMode(target: Exclude<DrawingMode, null>): void {
     if (!this.chart) return;
-    const next: DrawingMode = this.chart.drawings.getMode() === "measure" ? null : "measure";
+    const next: DrawingMode = this.chart.drawings.getMode() === target ? null : target;
     if (next !== null && this.chart.drawings.getTool() !== null) {
       this.chart.drawings.setTool(null);
     }
@@ -397,6 +423,42 @@ export class DrawingBridge {
     return true;
   }
 
+  /**
+   * Attempts to delete the currently selected drawing(s).
+   * Intercepts `DETERMINISTIC` overlays before Vela removes them, triggers `onProtectedDeleteBlocked`,
+   * and returns `true` when the key press was handled.
+   */
+  tryDeleteSelected(): boolean {
+    if (!this.chart || this.selectedDrawingIds.length === 0) {
+      return false;
+    }
+
+    const protectedOverlays: ChartOverlay[] = [];
+    const deletableIds: string[] = [];
+
+    for (const drawingId of this.selectedDrawingIds) {
+      const known = this.knownOverlayByDrawingId.get(drawingId);
+      if (known?.source === "DETERMINISTIC") {
+        protectedOverlays.push(known);
+      } else {
+        deletableIds.push(drawingId);
+      }
+    }
+
+    if (protectedOverlays.length > 0) {
+      this.callbacks.onProtectedDeleteBlocked?.(protectedOverlays[0]!);
+      if (deletableIds.length === 0) {
+        return true;
+      }
+    }
+
+    if (deletableIds.length > 0) {
+      this.chart.drawings.removeMany(deletableIds);
+      return true;
+    }
+    return false;
+  }
+
   selectOverlay(overlayId: string | null): void {
     if (!this.chart) return;
     if (!overlayId) {
@@ -417,12 +479,26 @@ export class DrawingBridge {
     return this.overlayIdToDrawingId.get(overlayId) ?? null;
   }
 
+  getPendingMutations(): Promise<void> {
+    return this.mutationQueue;
+  }
+
+  private enqueueMutation(task: () => Promise<void> | void): void {
+    this.mutationQueue = this.mutationQueue
+      .then(() => task())
+      .catch(() => {
+        // Errors are surfaced by App runMutation/errorBanner
+      });
+  }
+
   private loadFullOverlaySet(editable: readonly ChartOverlay[]): void {
     if (!this.chart) return;
     this.drawingIdToOverlayId.clear();
     this.overlayIdToDrawingId.clear();
+    this.knownOverlayByDrawingId.clear();
     this.syncedOverlayMeta.clear();
     this.pendingCreatedDrawingIds.clear();
+    this.selectedDrawingIds = [];
 
     const drawings: SerializedDrawing[] = [];
     for (const ov of editable) {
@@ -433,6 +509,7 @@ export class DrawingBridge {
       drawings.push(serialized);
       this.drawingIdToOverlayId.set(serialized.id, ov.overlayId);
       this.overlayIdToDrawingId.set(ov.overlayId, serialized.id);
+      this.knownOverlayByDrawingId.set(serialized.id, ov);
       this.syncedOverlayMeta.set(ov.overlayId, {
         geometry: ov.geometry,
         source: ov.source,
@@ -477,6 +554,49 @@ export class DrawingBridge {
     }
   }
 
+  private restoreProtectedDrawing(overlay: ChartOverlay): void {
+    if (!this.chart) return;
+    const serialized = overlayToSerializedDrawing(overlay, {
+      fallbackEndTs: this.context.fallbackEndTs,
+    });
+    if (!serialized) return;
+
+    this.runWithCoreGuard(() => {
+      if (!this.chart) return;
+      if (this.chart.drawings.supported) {
+        const added = this.chart.drawings.add(serialized.type, {
+          paneId: serialized.paneId,
+          anchors: serialized.anchors,
+          style: serialized.style,
+          ...(serialized.text ? { text: serialized.text } : {}),
+          ...(serialized.props ? { props: serialized.props } : {}),
+        });
+        if (added) {
+          this.drawingIdToOverlayId.set(added.id, overlay.overlayId);
+          this.overlayIdToDrawingId.set(overlay.overlayId, added.id);
+          this.knownOverlayByDrawingId.set(added.id, overlay);
+          this.syncedOverlayMeta.set(overlay.overlayId, {
+            geometry: overlay.geometry,
+            source: overlay.source,
+            title: overlay.title,
+          });
+        }
+      } else {
+        const current = this.chart.drawings.all();
+        const restoredDocs = [...current, serialized];
+        this.chart.drawings.fromJSON({ version: 1, drawings: restoredDocs });
+        this.drawingIdToOverlayId.set(serialized.id, overlay.overlayId);
+        this.overlayIdToDrawingId.set(overlay.overlayId, serialized.id);
+        this.knownOverlayByDrawingId.set(serialized.id, overlay);
+        this.syncedOverlayMeta.set(overlay.overlayId, {
+          geometry: overlay.geometry,
+          source: overlay.source,
+          title: overlay.title,
+        });
+      }
+    });
+  }
+
   private handleDrawingCreated(drawingId: string): void {
     if (this.isSyncingFromCore || !this.chart) return;
     if (this.drawingIdToOverlayId.has(drawingId)) return;
@@ -501,40 +621,53 @@ export class DrawingBridge {
 
     this.pendingCreatedDrawingIds.delete(drawing.id);
     const overlayId = this.generateOverlayId();
-    const title =
-      drawing.text?.value?.trim() || buildDefaultOverlayTitle(geometry);
+    const title = drawing.text?.value?.trim() || buildDefaultOverlayTitle(geometry);
+    const nowTs = Date.now();
+    const optimisticOverlay: ChartOverlay = {
+      overlayId,
+      instrumentId: this.context.instrumentId,
+      kind,
+      source: "HUMAN",
+      title,
+      geometry,
+      lineage: [],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    };
 
     this.drawingIdToOverlayId.set(drawing.id, overlayId);
     this.overlayIdToDrawingId.set(overlayId, drawing.id);
+    this.knownOverlayByDrawingId.set(drawing.id, optimisticOverlay);
     this.syncedOverlayMeta.set(overlayId, {
       geometry,
       source: "HUMAN",
       title,
     });
 
-    // Apply canonical HUMAN style if the drawing came in with Vela's default style
     const humanStyle = getOverlayDrawingStyle("HUMAN");
-    if (this.chart) {
+    const needsStyleUpdate =
+      drawing.style.lineColor !== humanStyle.lineColor ||
+      drawing.style.lineWidth !== humanStyle.lineWidth ||
+      drawing.style.lineStyle !== humanStyle.lineStyle ||
+      drawing.style.fillColor !== humanStyle.fillColor;
+    if (this.chart && needsStyleUpdate) {
       this.runWithCoreGuard(() => {
         this.chart?.drawings.update(drawing.id, { style: humanStyle });
       });
     }
 
-    const result = this.callbacks.onCreateOverlay?.({
-      overlayId,
-      kind,
-      title,
-      geometry,
+    this.enqueueMutation(async () => {
+      const saved = await this.callbacks.onCreateOverlay?.({
+        overlayId,
+        kind,
+        title,
+        geometry,
+      });
+      if (saved) {
+        this.reconcileSavedOverlay(drawing.id, overlayId, saved);
+      }
     });
-    if (result && typeof (result as Promise<unknown>).then === "function") {
-      void (result as Promise<ChartOverlay | null | void>).then((saved) => {
-        if (saved) {
-          this.reconcileSavedOverlay(drawing.id, overlayId, saved);
-        }
-      }).catch(() => {});
-    } else if (result) {
-      this.reconcileSavedOverlay(drawing.id, overlayId, result as ChartOverlay);
-    }
     this.notifyToolbarListeners();
   }
 
@@ -575,26 +708,30 @@ export class DrawingBridge {
     }
 
     const effectiveTitle = nextTitle ?? prevMeta?.title ?? buildDefaultOverlayTitle(nextGeometry);
+    const known = this.knownOverlayByDrawingId.get(drawingId);
+    if (known) {
+      this.knownOverlayByDrawingId.set(drawingId, {
+        ...known,
+        title: effectiveTitle,
+        geometry: nextGeometry,
+      });
+    }
     this.syncedOverlayMeta.set(overlayId, {
       geometry: nextGeometry,
       source: prevMeta?.source ?? "HUMAN",
       title: effectiveTitle,
     });
 
-    const result = this.callbacks.onEditOverlayGeometry?.(
-      overlayId,
-      nextGeometry,
-      nextTitle,
-    );
-    if (result && typeof (result as Promise<unknown>).then === "function") {
-      void (result as Promise<ChartOverlay | null | void>).then((saved) => {
-        if (saved) {
-          this.reconcileSavedOverlay(drawingId, overlayId, saved);
-        }
-      }).catch(() => {});
-    } else if (result) {
-      this.reconcileSavedOverlay(drawingId, overlayId, result as ChartOverlay);
-    }
+    this.enqueueMutation(async () => {
+      const saved = await this.callbacks.onEditOverlayGeometry?.(
+        overlayId,
+        nextGeometry,
+        nextTitle,
+      );
+      if (saved) {
+        this.reconcileSavedOverlay(drawingId, overlayId, saved);
+      }
+    });
     this.notifyToolbarListeners();
   }
 
@@ -610,6 +747,7 @@ export class DrawingBridge {
       this.overlayIdToDrawingId.set(saved.overlayId, drawingId);
       this.drawingIdToOverlayId.set(drawingId, saved.overlayId);
     }
+    this.knownOverlayByDrawingId.set(drawingId, saved);
     this.syncedOverlayMeta.set(saved.overlayId, {
       geometry: saved.geometry,
       source: saved.source,
@@ -626,17 +764,183 @@ export class DrawingBridge {
 
   private handleDrawingRemoved(drawingId: string): void {
     if (this.isSyncingFromCore) return;
-    this.pendingCreatedDrawingIds.delete(drawingId);
-    const overlayId = this.drawingIdToOverlayId.get(drawingId);
-    if (overlayId) {
-      this.drawingIdToOverlayId.delete(drawingId);
-      this.overlayIdToDrawingId.delete(overlayId);
-      this.syncedOverlayMeta.delete(overlayId);
+    if (this.pendingCreatedDrawingIds.has(drawingId)) {
+      this.pendingCreatedDrawingIds.delete(drawingId);
+      this.notifyToolbarListeners();
+      return;
     }
+
+    const overlayId = this.drawingIdToOverlayId.get(drawingId);
+    const known = this.knownOverlayByDrawingId.get(drawingId);
+    if (!overlayId || !known) {
+      this.notifyToolbarListeners();
+      return;
+    }
+
+    this.drawingIdToOverlayId.delete(drawingId);
+    this.overlayIdToDrawingId.delete(overlayId);
+    this.syncedOverlayMeta.delete(overlayId);
+
+    if (known.source === "DETERMINISTIC") {
+      this.callbacks.onProtectedDeleteBlocked?.(known);
+      this.restoreProtectedDrawing(known);
+      this.notifyToolbarListeners();
+      return;
+    }
+
+    this.knownOverlayByDrawingId.set(drawingId, { ...known, active: false });
+    this.enqueueMutation(async () => {
+      await this.callbacks.onDeactivateOverlay?.(overlayId);
+    });
     this.notifyToolbarListeners();
   }
 
+  private handleDrawingHistory(action: "undo" | "redo"): void {
+    if (this.isSyncingFromCore || !this.chart) return;
+
+    // Step past internal style-sync snapshot if undo/redo only changed style without altering overlays or geometries
+    if (action === "undo" && this.chart.drawings.canUndo() && this.isEquivalentToSyncedSnapshot()) {
+      this.runWithCoreGuard(() => {
+        this.chart?.drawings.undo();
+      });
+    } else if (action === "redo" && this.chart.drawings.canRedo() && this.isEquivalentToSyncedSnapshot()) {
+      this.runWithCoreGuard(() => {
+        this.chart?.drawings.redo();
+      });
+    }
+
+    const currentDrawings = this.chart.drawings.all();
+    const presentOverlayIds = new Set<string>();
+
+    for (const drawing of currentDrawings) {
+      const known = this.knownOverlayByDrawingId.get(drawing.id);
+      if (!known) {
+        this.commitNewDrawing(drawing);
+        const mappedId = this.drawingIdToOverlayId.get(drawing.id);
+        if (mappedId) presentOverlayIds.add(mappedId);
+        continue;
+      }
+
+      presentOverlayIds.add(known.overlayId);
+      const prevMeta = this.syncedOverlayMeta.get(known.overlayId);
+      const nextGeometry = serializedDrawingToOverlayGeometry(
+        drawing,
+        this.context,
+        prevMeta?.geometry ?? known.geometry,
+      );
+      if (!nextGeometry) continue;
+
+      const rawText = drawing.text?.value?.trim();
+      const nextTitle =
+        drawing.type === "text" && nextGeometry.kind === "annotation"
+          ? nextGeometry.text.slice(0, 48)
+          : rawText && rawText.length > 0
+            ? rawText
+            : (prevMeta?.title ?? known.title);
+
+      if (!prevMeta) {
+        // Restored via Undo of a delete, or Redo of a create
+        this.drawingIdToOverlayId.set(drawing.id, known.overlayId);
+        this.overlayIdToDrawingId.set(known.overlayId, drawing.id);
+        const restoredOverlay: ChartOverlay = {
+          ...known,
+          title: nextTitle,
+          geometry: nextGeometry,
+          active: true,
+          updatedTs: Date.now(),
+        };
+        this.knownOverlayByDrawingId.set(drawing.id, restoredOverlay);
+        this.syncedOverlayMeta.set(known.overlayId, {
+          geometry: nextGeometry,
+          source: known.source,
+          title: nextTitle,
+        });
+        this.enqueueMutation(async () => {
+          const saved = await this.callbacks.onRestoreOverlay?.(restoredOverlay);
+          if (saved) {
+            this.reconcileSavedOverlay(drawing.id, known.overlayId, saved);
+          }
+        });
+      } else if (
+        !areOverlayGeometriesEquivalent(prevMeta.geometry, nextGeometry) ||
+        nextTitle !== prevMeta.title
+      ) {
+        const updatedOverlay: ChartOverlay = {
+          ...known,
+          title: nextTitle,
+          geometry: nextGeometry,
+          updatedTs: Date.now(),
+        };
+        this.knownOverlayByDrawingId.set(drawing.id, updatedOverlay);
+        this.syncedOverlayMeta.set(known.overlayId, {
+          geometry: nextGeometry,
+          source: prevMeta.source,
+          title: nextTitle,
+        });
+        const titleArg = nextTitle !== prevMeta.title ? nextTitle : undefined;
+        this.enqueueMutation(async () => {
+          const saved = await this.callbacks.onEditOverlayGeometry?.(
+            known.overlayId,
+            nextGeometry,
+            titleArg,
+          );
+          if (saved) {
+            this.reconcileSavedOverlay(drawing.id, known.overlayId, saved);
+          }
+        });
+      }
+    }
+
+    // Overlays active in syncedOverlayMeta that are no longer in Vela after undo/redo
+    for (const [overlayId, prevMeta] of Array.from(this.syncedOverlayMeta.entries())) {
+      if (presentOverlayIds.has(overlayId)) continue;
+
+      const drawingId = this.overlayIdToDrawingId.get(overlayId);
+      const known = drawingId ? this.knownOverlayByDrawingId.get(drawingId) : undefined;
+
+      this.syncedOverlayMeta.delete(overlayId);
+      this.overlayIdToDrawingId.delete(overlayId);
+      if (drawingId) {
+        this.drawingIdToOverlayId.delete(drawingId);
+      }
+
+      if (prevMeta.source === "DETERMINISTIC" && known) {
+        this.callbacks.onProtectedDeleteBlocked?.(known);
+        this.restoreProtectedDrawing(known);
+        continue;
+      }
+
+      if (drawingId && known) {
+        this.knownOverlayByDrawingId.set(drawingId, { ...known, active: false });
+      }
+      this.enqueueMutation(async () => {
+        await this.callbacks.onDeactivateOverlay?.(overlayId);
+      });
+    }
+
+    this.notifyToolbarListeners();
+  }
+
+  private isEquivalentToSyncedSnapshot(): boolean {
+    if (!this.chart) return false;
+    const drawings = this.chart.drawings.all();
+    if (drawings.length !== this.syncedOverlayMeta.size) return false;
+
+    for (const d of drawings) {
+      const known = this.knownOverlayByDrawingId.get(d.id);
+      if (!known) return false;
+      const meta = this.syncedOverlayMeta.get(known.overlayId);
+      if (!meta) return false;
+      const geom = serializedDrawingToOverlayGeometry(d, this.context, meta.geometry);
+      if (!geom || !areOverlayGeometriesEquivalent(geom, meta.geometry)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private handleSelectionChanged(drawingIds: readonly string[]): void {
+    this.selectedDrawingIds = [...drawingIds];
     if (this.isSyncingFromCore) return;
     const overlayIds: string[] = [];
     for (const dId of drawingIds) {

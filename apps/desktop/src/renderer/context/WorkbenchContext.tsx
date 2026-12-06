@@ -90,6 +90,9 @@ export interface ChartPaneBinding {
     geometry: ChartOverlayGeometry,
     title?: string,
   ) => Promise<ChartOverlay | null>;
+  readonly onDeactivateCanvasOverlay?: (overlayId: string) => Promise<ChartOverlay | null>;
+  readonly onRestoreCanvasOverlay?: (overlay: ChartOverlay) => Promise<ChartOverlay | null>;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onRegisterDrawingBridge?: (bridge: DrawingBridge, focusChart: () => void) => () => void;
 }
 

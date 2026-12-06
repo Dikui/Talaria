@@ -3,6 +3,7 @@ import { Pin, X } from "lucide-react";
 import {
   MAX_PINNED_COLLECTORS,
   type BarRecord,
+  type ChartOverlay,
   type ChartOverlayGeometry,
   type Timeframe,
 } from "@talaria/types";
@@ -168,6 +169,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   createOverlayRef.current = pane?.onCreateCanvasOverlay;
   const editOverlayRef = useRef(pane?.onEditOverlayGeometry);
   editOverlayRef.current = pane?.onEditOverlayGeometry;
+  const deactivateOverlayRef = useRef(pane?.onDeactivateCanvasOverlay);
+  deactivateOverlayRef.current = pane?.onDeactivateCanvasOverlay;
+  const restoreOverlayRef = useRef(pane?.onRestoreCanvasOverlay);
+  restoreOverlayRef.current = pane?.onRestoreCanvasOverlay;
+  const protectedDeleteBlockedRef = useRef(pane?.onProtectedDeleteBlocked);
+  protectedDeleteBlockedRef.current = pane?.onProtectedDeleteBlocked;
   const drawingCallbacks = useMemo<DrawingBridgeCallbacks>(
     () => ({
       onCreateOverlay: (input: CreateCanvasOverlayInput) =>
@@ -177,6 +184,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         geometry: ChartOverlayGeometry,
         title?: string,
       ) => editOverlayRef.current?.(overlayId, geometry, title),
+      onDeactivateOverlay: (overlayId: string) =>
+        deactivateOverlayRef.current?.(overlayId),
+      onRestoreOverlay: (overlay: ChartOverlay) =>
+        restoreOverlayRef.current?.(overlay),
+      onProtectedDeleteBlocked: (overlay: ChartOverlay) =>
+        protectedDeleteBlockedRef.current?.(overlay),
     }),
     [],
   );

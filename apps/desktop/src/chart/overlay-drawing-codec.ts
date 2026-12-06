@@ -32,6 +32,7 @@ export type PersistentDrawingTool = (typeof PERSISTENT_DRAWING_TOOLS)[number];
 export interface PriceQuantizationSpec {
   readonly priceTick?: DecimalStr | string;
   readonly priceScale?: number;
+  readonly fallbackEndTs?: number;
 }
 
 export interface OverlayToDrawingOptions {
@@ -457,12 +458,19 @@ export function serializedDrawingToOverlayGeometry(
       const p2 = quantizePriceToDecimalStr(b.price, spec);
       const t1 = normalizeDrawingTimestamp(a.time);
       const t2 = normalizeDrawingTimestamp(b.time);
+      const startTs = Math.min(t1, t2);
+      const rawEndTs = Math.max(t1, t2);
+      const preserveUndefinedEndTs =
+        prevGeometry?.kind === "zone" &&
+        prevGeometry.endTs === undefined &&
+        spec?.fallbackEndTs !== undefined &&
+        rawEndTs === normalizeDrawingTimestamp(spec.fallbackEndTs);
       return {
         kind: "zone",
         upperPrice: maxDec(p1, p2),
         lowerPrice: minDec(p1, p2),
-        startTs: Math.min(t1, t2),
-        endTs: Math.max(t1, t2),
+        startTs,
+        ...(preserveUndefinedEndTs ? {} : { endTs: rawEndTs }),
       };
     }
     case "parallelchannel": {
