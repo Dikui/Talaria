@@ -82,6 +82,17 @@ function validateIntParam(name: string, value: number, min: number, max: number)
   }
 }
 
+function resolveAndValidateParams(params: BosChochParams = {}): {
+  readonly confirmBars: number;
+  readonly maxEvents: number;
+} {
+  const confirmBars = params.confirmBars ?? DEFAULT_CONFIRM_BARS;
+  const maxEvents = params.maxEvents ?? DEFAULT_MAX_EVENTS;
+  validateIntParam("confirmBars", confirmBars, MIN_CONFIRM_BARS, MAX_CONFIRM_BARS);
+  validateIntParam("maxEvents", maxEvents, MIN_MAX_EVENTS, MAX_MAX_EVENTS);
+  return { confirmBars, maxEvents };
+}
+
 function formatBreakTitle(evt: MarketStructureBreak): string {
   const dirLabel = evt.direction === "bullish" ? "Bullish" : "Bearish";
   const kindLabel = evt.breakKind === "bos" ? "BOS" : "CHoCH";
@@ -105,29 +116,22 @@ function buildBreakSignalName(
 export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult> = {
   manifest: BOS_CHOCH_MANIFEST,
 
-  validateParams(params: BosChochParams): void {
-    const confirmBars = params.confirmBars ?? DEFAULT_CONFIRM_BARS;
-    const maxEvents = params.maxEvents ?? DEFAULT_MAX_EVENTS;
-    validateIntParam("confirmBars", confirmBars, MIN_CONFIRM_BARS, MAX_CONFIRM_BARS);
-    validateIntParam("maxEvents", maxEvents, MIN_MAX_EVENTS, MAX_MAX_EVENTS);
+  validateParams(params: BosChochParams = {}): void {
+    resolveAndValidateParams(params);
   },
 
   compute(ctx: PluginReadonlyContext, params: BosChochParams = {}): PluginComputedResult {
-    const confirmBars = params.confirmBars ?? DEFAULT_CONFIRM_BARS;
-    const maxEvents = params.maxEvents ?? DEFAULT_MAX_EVENTS;
-    validateIntParam("confirmBars", confirmBars, MIN_CONFIRM_BARS, MAX_CONFIRM_BARS);
-    validateIntParam("maxEvents", maxEvents, MIN_MAX_EVENTS, MAX_MAX_EVENTS);
+    const { confirmBars, maxEvents } = resolveAndValidateParams(params);
 
-    const closedBars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
-      .slice()
-      .sort((a, b) => a.tsEvent - b.tsEvent);
+    const visibleClosedBars = ctx.bars.filter(
+      (bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs,
+    );
 
-    if (closedBars.length === 0) {
+    if (visibleClosedBars.length === 0) {
       return { overlays: [], signals: [] };
     }
 
-    const breaks = detectMarketStructureBreaks(closedBars, confirmBars);
+    const breaks = detectMarketStructureBreaks(visibleClosedBars, confirmBars);
     const recentBreaks = breaks.length > maxEvents ? breaks.slice(-maxEvents) : breaks;
 
     const overlays: ChartOverlayPrimitive[] = recentBreaks.map((evt) => ({
@@ -143,16 +147,19 @@ export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult>
       },
     }));
 
-    const lastBar = closedBars[closedBars.length - 1]!;
+    const latestBarTs = visibleClosedBars.reduce(
+      (maxTs, bar) => (bar.tsEvent > maxTs ? bar.tsEvent : maxTs),
+      visibleClosedBars[0]!.tsEvent,
+    );
     const signals: PluginSignalEmission[] = [];
     for (const evt of breaks) {
-      if (evt.breakTs !== lastBar.tsEvent) {
+      if (evt.breakTs !== latestBarTs) {
         continue;
       }
       const structureKey = buildBreakOverlayKey(ctx.instrument.instrumentId, ctx.timeframe, evt);
       signals.push({
         signalName: buildBreakSignalName(evt),
-        tsEvent: lastBar.tsEvent,
+        tsEvent: latestBarTs,
         price: evt.breakClose,
         direction: evt.direction,
         metadata: {

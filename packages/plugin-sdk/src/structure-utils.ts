@@ -41,16 +41,10 @@ function normalizeClosedBars(bars: readonly BarRecord[]): readonly BarRecord[] {
     .sort((a, b) => a.tsEvent - b.tsEvent);
 }
 
-/**
- * Identifies lookahead-free swing highs and swing lows confirmed by `confirmBars` closed bars
- * on both sides. `confirmTs` is the `tsEvent` of the right-side confirmation bar.
- */
-export function findConfirmedSwingPivots(
-  bars: readonly BarRecord[],
+function findConfirmedSwingPivotsFromNormalized(
+  closedBars: readonly BarRecord[],
   confirmBars: number,
 ): readonly ConfirmedSwingPivot[] {
-  validateConfirmBars(confirmBars);
-  const closedBars = normalizeClosedBars(bars);
   const pivots: ConfirmedSwingPivot[] = [];
 
   for (let i = confirmBars; i + confirmBars < closedBars.length; i += 1) {
@@ -102,6 +96,18 @@ export function findConfirmedSwingPivots(
   return pivots;
 }
 
+/**
+ * Identifies lookahead-free swing highs and swing lows confirmed by `confirmBars` closed bars
+ * on both sides. `confirmTs` is the `tsEvent` of the right-side confirmation bar.
+ */
+export function findConfirmedSwingPivots(
+  bars: readonly BarRecord[],
+  confirmBars: number,
+): readonly ConfirmedSwingPivot[] {
+  validateConfirmBars(confirmBars);
+  return findConfirmedSwingPivotsFromNormalized(normalizeClosedBars(bars), confirmBars);
+}
+
 interface TrackedPivotState {
   readonly pivot: ConfirmedSwingPivot;
   broken: boolean;
@@ -118,7 +124,7 @@ export function detectMarketStructureBreaks(
 ): readonly MarketStructureBreak[] {
   validateConfirmBars(confirmBars);
   const closedBars = normalizeClosedBars(bars);
-  const pivots = findConfirmedSwingPivots(closedBars, confirmBars);
+  const pivots = findConfirmedSwingPivotsFromNormalized(closedBars, confirmBars);
 
   const breaks: MarketStructureBreak[] = [];
   let pivotCursor = 0;

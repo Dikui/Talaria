@@ -116,10 +116,10 @@ describe("@talaria/plugin-sdk structure-utils", () => {
       makeBar(11, "88", "94", "84", "92"),    // L2 = 84 (confirmed at 12)
       makeBar(12, "92", "95", "87", "89"),
       makeBar(13, "89", "90", "80", "81"),    // closes 81 < L2(84) -> Bearish BOS (bearish -> bearish)
-      makeBar(14, "81", "128", "80", "127"),  // H2 was already broken; only unbroken pivot is... wait H2 broken, no new high after idx 7! Let's add H3 first!
+      makeBar(14, "81", "128", "80", "127"),  // closes 127 > H3(95) -> Bullish CHoCH (bearish -> bullish)
     ];
 
-    // Add H3=95 at idx 12 (89/90, 92/95, 89/90 -> H3=95 confirmed at idx 13!)
+    // Bar 12 has high=95 (H3) confirmed at bar 13 (bar 11 high=94, bar 13 high=90).
     // At idx 13 high=90 < 95, at idx 11 high=94 < 95 => idx 12 is H3=95 confirmed at idx 13!
     // So at idx 14, closes 127 > H3(95) -> Bullish CHoCH (bearish -> bullish)!
     const breaks = detectMarketStructureBreaks(bars, 1);

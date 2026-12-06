@@ -548,18 +548,18 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       "structure.bos-choch",
       "structure.confluence-band",
     ]);
-    expect(report.byPlugin["structure.bos-choch"]!.summary.totalEvents).toBeGreaterThanOrEqual(1);
+    expect(report.byPlugin["structure.bos-choch"]!.summary.totalEvents).toBe(2);
+    expect(report.byPlugin["structure.bos-choch"]!.summary.touchRate).toBe("1");
     expect(
-      report.hits.some(
-        (h) =>
-          h.pluginId === "structure.bos-choch" &&
-          h.hitKind === "signal" &&
-          h.title === "bos_bullish",
-      ),
-    ).toBe(true);
-    expect(report.byPlugin["structure.confluence-band"]!.summary.totalEvents).toBeGreaterThanOrEqual(
-      1,
-    );
+      report.hits.filter((h) => h.pluginId === "structure.bos-choch").map((h) => ({
+        hitKind: h.hitKind,
+        title: h.title,
+      })),
+    ).toEqual([
+      { hitKind: "signal", title: "bos_bullish" },
+      { hitKind: "signal", title: "bos_bullish" },
+    ]);
+    expect(report.byPlugin["structure.confluence-band"]!.summary.totalEvents).toBe(1);
     expect(
       report.hits.some(
         (h) =>

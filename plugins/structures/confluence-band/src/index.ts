@@ -2,6 +2,8 @@ import { Decimal } from "decimal.js";
 import {
   assertDecimalStr,
   cmpDec,
+  maxDec,
+  minDec,
   type DecimalStr,
   type Timeframe,
 } from "@talaria/types";
@@ -207,8 +209,9 @@ function buildClusterCandidate(
     return null;
   }
 
-  const lowerPrice = members[0]!.price;
-  const upperPrice = members[members.length - 1]!.price;
+  const prices = members.map((m) => m.price);
+  const lowerPrice = minDec(prices[0]!, ...prices.slice(1));
+  const upperPrice = maxDec(prices[0]!, ...prices.slice(1));
 
   const byConfirmAsc = members
     .slice()
