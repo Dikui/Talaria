@@ -1793,6 +1793,12 @@ body,
   flex-shrink: 0;
 }
 
+.feed-stale {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #f87171;
+}
+
 .derivatives-strip {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -2491,6 +2497,25 @@ body,
   border-color: rgba(56, 189, 248, 0.4);
   color: var(--talaria-accent);
   cursor: default;
+}
+
+.bar-stale-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+  cursor: pointer;
+}
+
+.bar-stale-badge:hover {
+  background: rgba(239, 68, 68, 0.28);
 }
 
 .local-datasets-section {

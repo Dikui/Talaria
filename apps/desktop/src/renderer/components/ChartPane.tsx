@@ -5,6 +5,7 @@ import {
   type BarRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
+  type FeedConnectionMode,
   type Timeframe,
 } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
@@ -72,6 +73,37 @@ function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe):
     }
   }
   return gaps;
+}
+
+export function countTrailingMissingClosedBars(
+  latestBar: BarRecord | undefined,
+  timeframe: Timeframe,
+  nowTs: number,
+  graceMs = 15_000,
+): number {
+  if (!latestBar || !Number.isFinite(nowTs)) {
+    return 0;
+  }
+  const effectiveNow = nowTs - graceMs;
+  const firstMissingOpenTs = expectedBarCloseTs(latestBar.tsEvent, timeframe);
+  if (timeframe === "1M") {
+    let missing = 0;
+    let cursor = firstMissingOpenTs;
+    while (missing < 1200) {
+      const closeTs = expectedBarCloseTs(cursor, "1M");
+      if (closeTs > effectiveNow) {
+        break;
+      }
+      missing += 1;
+      cursor = closeTs;
+    }
+    return missing;
+  }
+  const tfMs = FIXED_TIMEFRAME_MS[timeframe];
+  if (effectiveNow < firstMissingOpenTs + tfMs) {
+    return 0;
+  }
+  return Math.floor((effectiveNow - firstMissingOpenTs) / tfMs);
 }
 
 export interface ChartPaneProps {
@@ -209,6 +241,13 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
+  const [nowTs, setNowTs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTs(Date.now());
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -364,11 +403,16 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   }, [bars, isReplay, paneId, replay, surfaceTimeframe]);
 
   const latestBar = bars[bars.length - 1];
-  const matchedFeed =
-    feedStatuses.find((s) => s.instrumentId === instrumentId && s.timeframe === timeframe) ??
-    feedStatuses.find((s) => s.instrumentId === instrumentId);
-  const effectiveFeedMode =
-    matchedFeed?.mode ?? (wsStatus === "connected" ? "LIVE" : "OFFLINE");
+  const matchedBarFeed = feedStatuses.find(
+    (s) =>
+      s.kind === "bars" &&
+      s.instrumentId === instrumentId &&
+      s.timeframe === timeframe,
+  );
+  const anyDemoFeed = feedStatuses.some((s) => s.mode === "DEMO");
+  const effectiveFeedMode: FeedConnectionMode =
+    matchedBarFeed?.mode ??
+    (anyDemoFeed ? "DEMO" : wsStatus === "connected" ? "LIVE" : "OFFLINE");
 
   const markRec = latestDerivatives.mark_price;
   const indexRec = latestDerivatives.index_price;
@@ -415,6 +459,14 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       (job.state === "QUEUED" || job.state === "RUNNING"),
   );
   const showContinuityBadge = hasBarGap || isIncrementalSyncing;
+  const missingClosedTailBars =
+    !loading &&
+    effectiveFeedMode !== "DEMO" &&
+    surfaceInstrumentId === instrumentId &&
+    surfaceTimeframe === timeframe
+      ? countTrailingMissingClosedBars(latestBar, surfaceTimeframe, nowTs)
+      : 0;
+  const showStaleTailBadge = missingClosedTailBars >= 1 && latestBar !== undefined;
 
   const derivCoverages = matchingDataset?.derivativeCoverages ?? [];
   const availableDerivCoverages = derivCoverages.filter(
@@ -587,9 +639,29 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 {headerPrice}
               </span>
             )}
+            {showStaleTailBadge && latestBar && (
+              <button
+                type="button"
+                className="bar-stale-badge"
+                data-testid={`bar-stale-badge-${pane.paneId}`}
+                data-tooltip={t.chartStaleBarsTooltip(
+                  formatUtcMinuteLabel(latestBar.tsEvent),
+                  missingClosedTailBars,
+                )}
+                data-tooltip-placement="bottom"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onRefreshPane().catch(() => {});
+                }}
+              >
+                {t.chartStaleBarsBadge(missingClosedTailBars)}
+              </button>
+            )}
             <span
               className={`feed-status-badge ${isReplay ? "feed-replay" : `feed-${effectiveFeedMode.toLowerCase()}`}`}
               data-testid={`feed-status-badge-${pane.paneId}`}
+              data-tooltip={t.feedStatusTooltip(effectiveFeedMode, matchedBarFeed?.message)}
+              data-tooltip-placement="bottom"
             >
               {isReplay ? t.snapshotReplayReadonlyBadge : t.feedStatus[effectiveFeedMode]}
             </span>
@@ -767,10 +839,27 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           >
             {matchingDataset ? t.storageTierArchivedBadge : t.storageTierViewingCacheBadge}
           </button>
+          {!isMultiPane && showStaleTailBadge && latestBar && (
+            <button
+              type="button"
+              className="bar-stale-badge"
+              data-testid="bar-stale-badge"
+              data-tooltip={t.chartStaleBarsTooltip(
+                formatUtcMinuteLabel(latestBar.tsEvent),
+                missingClosedTailBars,
+              )}
+              data-tooltip-placement="bottom"
+              onClick={() => void onRefreshPane().catch(() => {})}
+            >
+              {t.chartStaleBarsBadge(missingClosedTailBars)}
+            </button>
+          )}
           {!isMultiPane && (
             <span
               className={`feed-status-badge ${isReplay ? "feed-replay" : `feed-${effectiveFeedMode.toLowerCase()}`}`}
               data-testid="feed-status-badge"
+              data-tooltip={t.feedStatusTooltip(effectiveFeedMode, matchedBarFeed?.message)}
+              data-tooltip-placement="bottom"
             >
               {isReplay ? t.snapshotReplayReadonlyBadge : t.feedStatus[effectiveFeedMode]}
             </span>

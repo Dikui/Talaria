@@ -22,6 +22,7 @@ import {
   type MarketFeed,
   type OkxFetchLike,
 } from "../src/index.js";
+import { STALE_STREAM_ABORT_REASON } from "../src/feed-microstructure-helpers.js";
 
 const tempDirs: string[] = [];
 
@@ -1028,5 +1029,51 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
       }
     }).rejects.toThrow("okx ws failed");
     expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it("aborts hanging watchOHLCV promptly and closes wsClient only on STALE_STREAM_ABORT_REASON", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+
+    // Case A: normal abort exits promptly without closing shared wsClient
+    let normalCloseCalls = 0;
+    const hangingNormalWs: CcxtWsLike = {
+      async watchOHLCV() {
+        return new Promise<never>(() => {});
+      },
+      async close() {
+        normalCloseCalls += 1;
+      },
+    };
+    const normalFeed = new CcxtOkxFeed({ wsClient: hangingNormalWs });
+    const normalAc = new AbortController();
+    const normalIter = normalFeed.streamBars(okxBtc, "1h", normalAc.signal)[Symbol.asyncIterator]();
+    const normalNextPromise = normalIter.next();
+    await new Promise((r) => setTimeout(r, 15));
+    normalAc.abort();
+    const normalStep = await normalNextPromise;
+    expect(normalStep.done).toBe(true);
+    expect(normalCloseCalls).toBe(0);
+
+    // Case B: STALE_STREAM_ABORT_REASON exits promptly AND resets wsClient via close()
+    let staleCloseCalls = 0;
+    const hangingStaleWs: CcxtWsLike = {
+      async watchOHLCV() {
+        return new Promise<never>(() => {});
+      },
+      async close() {
+        staleCloseCalls += 1;
+      },
+    };
+    const staleFeed = new CcxtOkxFeed({ wsClient: hangingStaleWs });
+    const staleAc = new AbortController();
+    const staleIter = staleFeed.streamBars(okxBtc, "1h", staleAc.signal)[Symbol.asyncIterator]();
+    const staleNextPromise = staleIter.next();
+    await new Promise((r) => setTimeout(r, 15));
+    staleAc.abort(STALE_STREAM_ABORT_REASON);
+    const staleStep = await staleNextPromise;
+    expect(staleStep.done).toBe(true);
+    expect(staleCloseCalls).toBe(1);
   });
 });

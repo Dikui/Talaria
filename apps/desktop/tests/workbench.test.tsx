@@ -4651,4 +4651,222 @@ describe("Workbench UI", () => {
     });
     expect(pane0.textContent).not.toContain("51,050");
   });
+
+  it("does not let a LIVE derivatives stream mask a STALE bars stream in ChartPane", async () => {
+    const { client } = makeFakeGatewayClient();
+    client.getFeedStatuses = async () => [
+      {
+        streamKey: "deriv:BINANCE:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "derivatives",
+        mode: "LIVE",
+        reconnectAttempt: 0,
+        gapCount: 0,
+        updatedTs: Date.now(),
+      },
+      {
+        streamKey: "bars:BINANCE:BTC-USDT-PERP:1h",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "bars",
+        mode: "STALE",
+        reconnectAttempt: 0,
+        gapCount: 0,
+        message: "No live kline ticks received",
+        updatedTs: Date.now(),
+      },
+    ];
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      const badge = screen.getByTestId("feed-status-badge");
+      expect(badge.textContent).toBe("无推送");
+      expect(badge.className).toContain("feed-stale");
+    });
+  });
+
+  it("shows clickable bar-stale-badge when latest bar lags behind current time and clears after refresh", async () => {
+    const hourMs = 3_600_000;
+    const currentHourStart = Math.floor((Date.now() - 15_000) / hourMs) * hourMs;
+    const staleBars: BarRecord[] = [-4, -3].map((offset) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: currentHourStart + offset * hourMs,
+      tsAvailable: currentHourStart + (offset + 1) * hourMs,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50010"),
+      low: assertDecimalStr("49990"),
+      close: assertDecimalStr("50005"),
+      volume: assertDecimalStr("10.0"),
+      isClosed: true,
+    }));
+    const freshBars: BarRecord[] = [
+      ...staleBars,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: currentHourStart - hourMs,
+        tsAvailable: currentHourStart,
+        open: assertDecimalStr("50005"),
+        high: assertDecimalStr("50020"),
+        low: assertDecimalStr("49995"),
+        close: assertDecimalStr("50015"),
+        volume: assertDecimalStr("12.0"),
+        isClosed: true,
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInst = instruments[0]!;
+    let returnFresh = false;
+    const queryBarsSpy = vi.fn(async (_instId: string, tf: "1h", cutoffTs: number) => ({
+      instrument: defaultInst,
+      timeframe: tf,
+      cutoffTs,
+      bars: returnFresh ? freshBars : staleBars,
+      derivatives: [],
+    }));
+    client.queryBars = queryBarsSpy as unknown as TalariaGatewayClient["queryBars"];
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bar-stale-badge").textContent).toBe("落后 2 根 · 刷新");
+    });
+
+    const callsBeforeClick = queryBarsSpy.mock.calls.length;
+    returnFresh = true;
+    fireEvent.click(screen.getByTestId("bar-stale-badge"));
+
+    await waitFor(() => {
+      expect(queryBarsSpy.mock.calls.length).toBeGreaterThan(callsBeforeClick);
+      expect(screen.queryByTestId("bar-stale-badge")).toBeNull();
+    });
+  });
+
+  it("hides bar-stale-badge in DEMO mode even for historical fixture timestamps", async () => {
+    const { client } = makeFakeGatewayClient();
+    client.getFeedStatuses = async () => [
+      {
+        streamKey: "bars:BINANCE:BTC-USDT-PERP:1h",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "bars",
+        mode: "DEMO",
+        reconnectAttempt: 0,
+        gapCount: 0,
+        updatedTs: Date.now(),
+      },
+    ];
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("feed-status-badge").textContent).toBe("演示流");
+    });
+    expect(screen.queryByTestId("bar-stale-badge")).toBeNull();
+  });
+
+  it("refreshes visible panes and feed statuses on WS reconnect without duplicating initial fetch or dropping older bars", async () => {
+    const hourMs = 3_600_000;
+    const currentHourStart = Math.floor((Date.now() - 15_000) / hourMs) * hourMs;
+    const olderBar: BarRecord = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: currentHourStart - 3 * hourMs,
+      tsAvailable: currentHourStart - 2 * hourMs,
+      open: assertDecimalStr("49900"),
+      high: assertDecimalStr("49920"),
+      low: assertDecimalStr("49880"),
+      close: assertDecimalStr("49910"),
+      volume: assertDecimalStr("8.0"),
+      isClosed: true,
+    };
+    const midBar: BarRecord = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: currentHourStart - 2 * hourMs,
+      tsAvailable: currentHourStart - hourMs,
+      open: assertDecimalStr("49910"),
+      high: assertDecimalStr("49950"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("49940"),
+      volume: assertDecimalStr("9.0"),
+      isClosed: true,
+    };
+    const newerBar: BarRecord = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: currentHourStart - hourMs,
+      tsAvailable: currentHourStart,
+      open: assertDecimalStr("49940"),
+      high: assertDecimalStr("50030"),
+      low: assertDecimalStr("49930"),
+      close: assertDecimalStr("50025"),
+      volume: assertDecimalStr("11.0"),
+      isClosed: true,
+    };
+
+    const { client } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInst = instruments[0]!;
+    let reconnected = false;
+    const queryBarsSpy = vi.fn(async (_instId: string, tf: "1h", cutoffTs: number) => ({
+      instrument: defaultInst,
+      timeframe: tf,
+      cutoffTs,
+      // On reconnect, return only the newer tail [midBar, newerBar] to prove olderBar is preserved
+      bars: reconnected ? [midBar, newerBar] : [olderBar, midBar],
+      derivatives: [],
+    }));
+    const getFeedStatusesSpy = vi.fn(async () => [
+      {
+        streamKey: "bars:BINANCE:BTC-USDT-PERP:1h",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h" as const,
+        kind: "bars" as const,
+        mode: "LIVE" as const,
+        reconnectAttempt: 0,
+        gapCount: 0,
+        updatedTs: Date.now(),
+      },
+    ]);
+    client.queryBars = queryBarsSpy as unknown as TalariaGatewayClient["queryBars"];
+    client.getFeedStatuses = getFeedStatusesSpy;
+
+    let statusCb: ((status: "connected" | "connecting" | "disconnected") => void) | undefined;
+    const baseSubscribe = client.subscribeEvents.bind(client);
+    client.subscribeEvents = (onEvent, onStatus) => {
+      statusCb = onStatus;
+      return baseSubscribe(onEvent, onStatus);
+    };
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bar-stale-badge")).toBeTruthy();
+    });
+
+    // Initial "connected" must not trigger an extra background refresh
+    expect(queryBarsSpy).toHaveBeenCalledTimes(1);
+    expect(getFeedStatusesSpy).toHaveBeenCalledTimes(1);
+
+    reconnected = true;
+    act(() => {
+      statusCb?.("disconnected");
+    });
+    act(() => {
+      statusCb?.("connected");
+    });
+
+    await waitFor(() => {
+      expect(queryBarsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(getFeedStatusesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByTestId("bar-stale-badge")).toBeNull();
+      expect(screen.getByTestId("panel-chart").textContent).toContain("3 根 K 线");
+      expect(screen.getByTestId("panel-chart").textContent).toContain("50025");
+    });
+  });
 });

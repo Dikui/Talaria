@@ -36,7 +36,9 @@ import {
 } from "./decimal-normalize.js";
 import {
   BoundedDedupSet,
+  isStaleStreamAbort,
   normalizeRawLiquidationEntry,
+  raceWithAbort,
   sleepWithAbort,
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
@@ -221,7 +223,7 @@ export interface CcxtBinanceUsdmFeedOptions {
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
 const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
-const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/ws";
+const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/market/ws";
 const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
@@ -656,6 +658,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return this.spotWsClient;
     }
     return this.getWs();
+  }
+
+  private async resetCcxtWsClient(instrument: Instrument, stalledWs: CcxtWsLike): Promise<void> {
+    await stalledWs.close?.().catch(() => {});
+    if (instrument.contractType === "spot") {
+      if (!this.injectedSpotWsClient && this.spotWsClient === stalledWs) {
+        this.spotWsClient = null;
+      }
+    } else if (!this.injectedWsClient && this.wsClient === stalledWs) {
+      this.wsClient = null;
+    }
   }
 
   async fetchHistoricalBars(
@@ -2048,7 +2061,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     let lastClosedTsEvent = -1;
 
     while (!signal?.aborted) {
-      const batch = await ws.watchOHLCV(instrument.symbol, timeframe);
+      const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
+      if (raced.aborted) {
+        if (isStaleStreamAbort(signal)) {
+          await this.resetCcxtWsClient(instrument, ws);
+        }
+        break;
+      }
+      const batch = raced.value;
       if (signal?.aborted || batch.length === 0) {
         break;
       }

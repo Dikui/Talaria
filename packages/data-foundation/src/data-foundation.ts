@@ -73,7 +73,11 @@ import {
 import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
-import { BoundedDedupSet, sleepWithAbort } from "./feed-microstructure-helpers.js";
+import {
+  BoundedDedupSet,
+  STALE_STREAM_ABORT_REASON,
+  sleepWithAbort,
+} from "./feed-microstructure-helpers.js";
 import { HotStore, type HotBarRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
@@ -99,6 +103,11 @@ export interface TalariaDataFoundationOptions {
   readonly viewingCacheMaxDays?: number;
   readonly viewingCacheMaxBars?: number;
   readonly degradedFetchCooldownMs?: number;
+  readonly barStreamWatchdogIntervalMs?: number;
+  readonly barStreamInitialTickTimeoutMs?: number;
+  readonly barStreamCloseGraceMs?: number;
+  readonly barStreamMidBarStaleMs?: number;
+  readonly barStreamMaxSilenceMs?: number;
   readonly now?: () => number;
   readonly initialInstruments?: readonly InstrumentInput[];
 }
@@ -132,6 +141,11 @@ const SESSION_HISTORY_MAX_BARS = 20_000;
 const DEFAULT_DEGRADED_FETCH_COOLDOWN_MS = 15_000;
 const DEGRADED_COOLDOWN_MAX_KEYS = 500;
 const DERIV_WARMUP_COOLDOWN_MS = 60_000;
+const DEFAULT_BAR_STREAM_WATCHDOG_INTERVAL_MS = 5_000;
+const DEFAULT_BAR_STREAM_INITIAL_TICK_TIMEOUT_MS = 15_000;
+const DEFAULT_BAR_STREAM_CLOSE_GRACE_MS = 15_000;
+const DEFAULT_BAR_STREAM_MID_BAR_STALE_MS = 60_000;
+const DEFAULT_BAR_STREAM_MAX_SILENCE_MS = 180_000;
 
 export interface BarsBackfilledNotification {
   readonly instrumentId: string;
@@ -187,6 +201,11 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly viewingCacheMaxDays: number;
   private readonly viewingCacheMaxBars: number;
   private readonly degradedFetchCooldownMs: number;
+  private readonly barStreamWatchdogIntervalMs: number;
+  private readonly barStreamInitialTickTimeoutMs: number;
+  private readonly barStreamCloseGraceMs: number;
+  private readonly barStreamMidBarStaleMs: number;
+  private readonly barStreamMaxSilenceMs: number;
   private readonly manifestStore: ManifestStore;
   private readonly duckSession: DuckDbSession;
   private readonly coldStore: ColdStore;
@@ -261,6 +280,26 @@ export class TalariaDataFoundation implements DataFoundation {
     this.viewingCacheMaxBars = this.viewingCache.maxBarsPerInstrument;
     this.degradedFetchCooldownMs =
       options.degradedFetchCooldownMs ?? DEFAULT_DEGRADED_FETCH_COOLDOWN_MS;
+    this.barStreamWatchdogIntervalMs = Math.max(
+      0,
+      options.barStreamWatchdogIntervalMs ?? DEFAULT_BAR_STREAM_WATCHDOG_INTERVAL_MS,
+    );
+    this.barStreamInitialTickTimeoutMs = Math.max(
+      0,
+      options.barStreamInitialTickTimeoutMs ?? DEFAULT_BAR_STREAM_INITIAL_TICK_TIMEOUT_MS,
+    );
+    this.barStreamCloseGraceMs = Math.max(
+      0,
+      options.barStreamCloseGraceMs ?? DEFAULT_BAR_STREAM_CLOSE_GRACE_MS,
+    );
+    this.barStreamMidBarStaleMs = Math.max(
+      0,
+      options.barStreamMidBarStaleMs ?? DEFAULT_BAR_STREAM_MID_BAR_STALE_MS,
+    );
+    this.barStreamMaxSilenceMs = Math.max(
+      0,
+      options.barStreamMaxSilenceMs ?? DEFAULT_BAR_STREAM_MAX_SILENCE_MS,
+    );
     this.manifestStore = new ManifestStore(this.dataDir);
     if (!this.readOnly) {
       this.reconcileLegacyArchivedInstruments();
@@ -1923,7 +1962,7 @@ export class TalariaDataFoundation implements DataFoundation {
 
       const maxViewingTs = this.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
       if (maxViewingTs === null && missing.length === 1) {
-        await this.runSingleFlightBackfill(streamKey, () =>
+        const { result, coalesced } = await this.runSingleFlightBackfill(streamKey, () =>
           this.backfillIntoTarget(
             {
               instrumentId,
@@ -1937,6 +1976,14 @@ export class TalariaDataFoundation implements DataFoundation {
             "viewing",
           ),
         );
+        if (!coalesced && result.closedBars.length > 0) {
+          this.emitBarsBackfilled({
+            instrumentId,
+            timeframe,
+            bars: result.closedBars,
+            reason: "catchup",
+          });
+        }
         return;
       }
 
@@ -1944,7 +1991,7 @@ export class TalariaDataFoundation implements DataFoundation {
         const gap = missing[i]!;
         const estBars = estimateBarsInInterval(gap, timeframe);
         const gapLimit = Math.min(1000, this.viewingCacheMaxBars, Math.max(recentLimit, estBars));
-        await this.runSingleFlightBackfill(
+        const { result, coalesced } = await this.runSingleFlightBackfill(
           i === missing.length - 1 ? streamKey : `${streamKey}|gap|${gap.startTs}|${gap.endTs}`,
           () =>
             this.backfillIntoTarget(
@@ -1960,13 +2007,21 @@ export class TalariaDataFoundation implements DataFoundation {
               "viewing",
             ),
         );
+        if (!coalesced && result.closedBars.length > 0) {
+          this.emitBarsBackfilled({
+            instrumentId,
+            timeframe,
+            bars: result.closedBars,
+            reason: "catchup",
+          });
+        }
       }
       return;
     }
 
     const maxTs = this.getMaxPersistedBarTs(instrumentId, timeframe);
     if (maxTs === null) {
-      await this.runSingleFlightBackfill(streamKey, () =>
+      const { result, coalesced } = await this.runSingleFlightBackfill(streamKey, () =>
         this.backfillIntoTarget(
           {
             instrumentId,
@@ -1980,6 +2035,14 @@ export class TalariaDataFoundation implements DataFoundation {
           "hot",
         ),
       );
+      if (!coalesced && result.closedBars.length > 0) {
+        this.emitBarsBackfilled({
+          instrumentId,
+          timeframe,
+          bars: result.closedBars,
+          reason: "catchup",
+        });
+      }
       return;
     }
 
@@ -1990,7 +2053,7 @@ export class TalariaDataFoundation implements DataFoundation {
         nowTs,
         timeframe,
       );
-      await this.runSingleFlightBackfill(streamKey, () =>
+      const { result, coalesced } = await this.runSingleFlightBackfill(streamKey, () =>
         this.backfillIntoTarget(
           {
             instrumentId,
@@ -2004,6 +2067,14 @@ export class TalariaDataFoundation implements DataFoundation {
           "hot",
         ),
       );
+      if (!coalesced && result.closedBars.length > 0) {
+        this.emitBarsBackfilled({
+          instrumentId,
+          timeframe,
+          bars: result.closedBars,
+          reason: "catchup",
+        });
+      }
       if (bridgeJobRange) {
         await this.enqueueGapBridgeJob(
           instrument,
@@ -2293,6 +2364,11 @@ export class TalariaDataFoundation implements DataFoundation {
                     pendingGapWindows.shift();
                   }
                   if (res.closedBars.length > 0) {
+                    for (const closedBar of res.closedBars) {
+                      if (closedBar.tsEvent > lastClosedTsEvent) {
+                        lastClosedTsEvent = closedBar.tsEvent;
+                      }
+                    }
                     self.emitBarsBackfilled({
                       instrumentId,
                       timeframe,
@@ -2306,6 +2382,55 @@ export class TalariaDataFoundation implements DataFoundation {
                 } catch {
                   break; // Keep in pendingGapWindows for retry on next bar/reconnect
                 }
+              }
+            };
+
+            const enqueueGapAndFlush = async (tickTsEvent: number): Promise<void> => {
+              const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
+              const targetTs = tickTsEvent - tfMs;
+              const archived = self.isArchivedInstrument(instrumentId);
+              if (archived) {
+                const { clampedStart, bridgeJobRange } = self.computeGapBridgeBounds(
+                  rawStart,
+                  targetTs,
+                  timeframe,
+                );
+                const alreadyQueued = pendingGapWindows.some(
+                  (w) => w.sinceTs === clampedStart && w.untilTs === targetTs,
+                );
+                if (!alreadyQueued) {
+                  if (bridgeJobRange) {
+                    gapCount += 1;
+                  }
+                  pendingGapWindows.push({
+                    sinceTs: clampedStart,
+                    untilTs: targetTs,
+                  });
+                }
+                await flushPendingGaps();
+                if (bridgeJobRange) {
+                  await self.enqueueGapBridgeJob(
+                    instrument,
+                    timeframe,
+                    bridgeJobRange.startTs,
+                    bridgeJobRange.endTs,
+                  );
+                }
+              } else {
+                const recentSince = self.computeViewingWindowSince(
+                  targetTs + tfMs,
+                  timeframe,
+                  self.viewingCacheMaxBars,
+                );
+                const sinceTs = Math.max(rawStart, recentSince);
+                if (
+                  !pendingGapWindows.some(
+                    (w) => w.sinceTs === sinceTs && w.untilTs === targetTs,
+                  )
+                ) {
+                  pendingGapWindows.push({ sinceTs, untilTs: targetTs });
+                }
+                await flushPendingGaps();
               }
             };
 
@@ -2323,59 +2448,198 @@ export class TalariaDataFoundation implements DataFoundation {
                   gapCount,
                 });
 
+                const attemptController = new AbortController();
+                const forwardAbort = (): void => {
+                  attemptController.abort();
+                };
+                if (channel.abortController.signal.aborted) {
+                  attemptController.abort();
+                } else {
+                  channel.abortController.signal.addEventListener("abort", forwardAbort, {
+                    once: true,
+                  });
+                }
+
+                const attemptStartedAt = self.now();
+                let receivedTickInAttempt = false;
+                let markedStaleInAttempt = false;
+                let stalledByWatchdog = false;
+                let lastTickAvailableTs: number | undefined;
+                let lastTickMarkPriceValue: string | undefined;
+                let highestSeenBarTsEvent = lastClosedTsEvent;
+                let lastIntraBarGapCheckTsEvent = -1;
+                let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+
+                if (self.feedMode === "LIVE" && self.barStreamWatchdogIntervalMs > 0) {
+                  watchdogTimer = setInterval(() => {
+                    if (
+                      channel.abortController.signal.aborted ||
+                      self.closed ||
+                      attemptController.signal.aborted
+                    ) {
+                      return;
+                    }
+                    const nowTs = self.now();
+                    if (receivedTickInAttempt) {
+                      const deadline =
+                        highestSeenBarTsEvent > lastClosedTsEvent
+                          ? barCloseTs(highestSeenBarTsEvent, timeframe) +
+                            self.barStreamCloseGraceMs
+                          : lastClosedTsEvent >= 0
+                            ? barCloseTs(barCloseTs(lastClosedTsEvent, timeframe), timeframe) +
+                              self.barStreamCloseGraceMs
+                            : undefined;
+                      if (deadline !== undefined && nowTs >= deadline) {
+                        stalledByWatchdog = true;
+                        markedStaleInAttempt = true;
+                        self.updateFeedStatus(key, {
+                          instrumentId,
+                          timeframe,
+                          kind: "bars",
+                          mode: "STALE",
+                          lastEventTs:
+                            highestSeenBarTsEvent >= 0 ? highestSeenBarTsEvent : undefined,
+                          lastAvailableTs: lastTickAvailableTs,
+                          reconnectAttempt,
+                          gapCount,
+                          message: "Missed bar close; catching up and reconnecting",
+                        });
+                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        return;
+                      }
+
+                      const currentMark = self.latestDerivativesByInstrument
+                        .get(instrumentId)
+                        ?.get("mark_price");
+                      const markActiveAfterBarSilence =
+                        self.barStreamMidBarStaleMs > 0 &&
+                        lastTickAvailableTs !== undefined &&
+                        nowTs - lastTickAvailableTs >= self.barStreamMidBarStaleMs &&
+                        currentMark !== undefined &&
+                        currentMark.tsAvailable >=
+                          lastTickAvailableTs + Math.floor(self.barStreamMidBarStaleMs / 2) &&
+                        (lastTickMarkPriceValue === undefined ||
+                          currentMark.value !== lastTickMarkPriceValue);
+                      if (markActiveAfterBarSilence) {
+                        stalledByWatchdog = true;
+                        markedStaleInAttempt = true;
+                        self.updateFeedStatus(key, {
+                          instrumentId,
+                          timeframe,
+                          kind: "bars",
+                          mode: "STALE",
+                          lastEventTs:
+                            highestSeenBarTsEvent >= 0 ? highestSeenBarTsEvent : undefined,
+                          lastAvailableTs: lastTickAvailableTs,
+                          reconnectAttempt,
+                          gapCount,
+                          message: "Kline stream silent while mark price is updating; reconnecting",
+                        });
+                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        return;
+                      }
+
+                      const prolongedSilence =
+                        self.barStreamMaxSilenceMs > 0 &&
+                        lastTickAvailableTs !== undefined &&
+                        nowTs - lastTickAvailableTs >= self.barStreamMaxSilenceMs;
+                      if (prolongedSilence) {
+                        stalledByWatchdog = true;
+                        markedStaleInAttempt = true;
+                        self.updateFeedStatus(key, {
+                          instrumentId,
+                          timeframe,
+                          kind: "bars",
+                          mode: "STALE",
+                          lastEventTs:
+                            highestSeenBarTsEvent >= 0 ? highestSeenBarTsEvent : undefined,
+                          lastAvailableTs: lastTickAvailableTs,
+                          reconnectAttempt,
+                          gapCount,
+                          message: "No kline ticks received for prolonged period; reconnecting",
+                        });
+                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                      }
+                    } else {
+                      const elapsed = nowTs - attemptStartedAt;
+                      const missedPersistedClose =
+                        lastClosedTsEvent >= 0 &&
+                        elapsed >= self.barStreamInitialTickTimeoutMs &&
+                        nowTs >=
+                          barCloseTs(barCloseTs(lastClosedTsEvent, timeframe), timeframe) +
+                            self.barStreamCloseGraceMs;
+                      const silentReconnectThreshold = self.barStreamInitialTickTimeoutMs * 3;
+                      if (missedPersistedClose || elapsed >= silentReconnectThreshold) {
+                        stalledByWatchdog = true;
+                        markedStaleInAttempt = true;
+                        self.updateFeedStatus(key, {
+                          instrumentId,
+                          timeframe,
+                          kind: "bars",
+                          mode: "STALE",
+                          lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                          lastAvailableTs: lastTickAvailableTs,
+                          reconnectAttempt,
+                          gapCount,
+                          message: missedPersistedClose
+                            ? "Missed bar close while stream was silent; catching up and reconnecting"
+                            : "No live kline ticks received; reconnecting",
+                        });
+                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                      } else if (
+                        !markedStaleInAttempt &&
+                        elapsed >= self.barStreamInitialTickTimeoutMs
+                      ) {
+                        markedStaleInAttempt = true;
+                        self.updateFeedStatus(key, {
+                          instrumentId,
+                          timeframe,
+                          kind: "bars",
+                          mode: "STALE",
+                          lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                          lastAvailableTs: lastTickAvailableTs,
+                          reconnectAttempt,
+                          gapCount,
+                          message: "No live kline ticks received since stream connected",
+                        });
+                      }
+                    }
+                  }, self.barStreamWatchdogIntervalMs);
+                  watchdogTimer.unref?.();
+                }
+
+                let attemptError: unknown = null;
+                let exitedCleanly = false;
                 try {
                   for await (const tick of self.feed.streamBars(
                     instrument,
                     timeframe,
-                    channel.abortController.signal,
+                    attemptController.signal,
                   )) {
-                    if (channel.abortController.signal.aborted || self.closed) {
+                    if (
+                      channel.abortController.signal.aborted ||
+                      self.closed ||
+                      attemptController.signal.aborted
+                    ) {
                       break;
                     }
                     reconnectAttempt = 0;
+                    receivedTickInAttempt = true;
+                    markedStaleInAttempt = false;
+                    lastTickAvailableTs = tick.tsAvailable;
+                    lastTickMarkPriceValue = self.latestDerivativesByInstrument
+                      .get(instrumentId)
+                      ?.get("mark_price")?.value;
+                    if (tick.tsEvent > highestSeenBarTsEvent) {
+                      highestSeenBarTsEvent = tick.tsEvent;
+                    }
 
                     if (tick.isBarClosed && tick.bar.isClosed) {
-                      const archived = self.isArchivedInstrument(instrumentId);
                       if (
                         lastClosedTsEvent >= 0 &&
                         tick.tsEvent > barCloseTs(lastClosedTsEvent, timeframe)
                       ) {
-                        const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
-                        const targetTs = tick.tsEvent - tfMs;
-                        if (archived) {
-                          const { clampedStart, bridgeJobRange } = self.computeGapBridgeBounds(
-                            rawStart,
-                            targetTs,
-                            timeframe,
-                          );
-                          if (bridgeJobRange) {
-                            gapCount += 1;
-                          }
-                          pendingGapWindows.push({
-                            sinceTs: clampedStart,
-                            untilTs: targetTs,
-                          });
-                          await flushPendingGaps();
-                          if (bridgeJobRange) {
-                            await self.enqueueGapBridgeJob(
-                              instrument,
-                              timeframe,
-                              bridgeJobRange.startTs,
-                              bridgeJobRange.endTs,
-                            );
-                          }
-                        } else {
-                          const recentSince = self.computeViewingWindowSince(
-                            targetTs + tfMs,
-                            timeframe,
-                            self.viewingCacheMaxBars,
-                          );
-                          pendingGapWindows.push({
-                            sinceTs: Math.max(rawStart, recentSince),
-                            untilTs: targetTs,
-                          });
-                          await flushPendingGaps();
-                        }
+                        await enqueueGapAndFlush(tick.tsEvent);
                       } else if (pendingGapWindows.length > 0) {
                         await flushPendingGaps();
                       }
@@ -2388,6 +2652,13 @@ export class TalariaDataFoundation implements DataFoundation {
                       if (tick.tsEvent > lastClosedTsEvent) {
                         lastClosedTsEvent = tick.tsEvent;
                       }
+                    } else if (
+                      lastClosedTsEvent >= 0 &&
+                      tick.tsEvent > barCloseTs(lastClosedTsEvent, timeframe) &&
+                      tick.tsEvent > lastIntraBarGapCheckTsEvent
+                    ) {
+                      lastIntraBarGapCheckTsEvent = tick.tsEvent;
+                      await enqueueGapAndFlush(tick.tsEvent);
                     }
 
                     self.updateFeedStatus(key, {
@@ -2402,31 +2673,60 @@ export class TalariaDataFoundation implements DataFoundation {
                     });
                     self.broadcastTick(tick);
                   }
-
-                  // Clean completion
-                  break;
+                  exitedCleanly = true;
                 } catch (error) {
-                  if (channel.abortController.signal.aborted || self.closed) {
-                    break;
+                  attemptError = error;
+                } finally {
+                  if (watchdogTimer !== null) {
+                    clearInterval(watchdogTimer);
+                    watchdogTimer = null;
+                  }
+                  channel.abortController.signal.removeEventListener("abort", forwardAbort);
+                }
+
+                if (channel.abortController.signal.aborted || self.closed) {
+                  break;
+                }
+
+                if (stalledByWatchdog) {
+                  await self.ensureRecentHistory(instrumentId, timeframe).catch(() => {});
+                  const refreshedMaxTs = self.isArchivedInstrument(instrumentId)
+                    ? self.getMaxPersistedBarTs(instrumentId, timeframe)
+                    : self.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
+                  if (refreshedMaxTs !== null && refreshedMaxTs > lastClosedTsEvent) {
+                    lastClosedTsEvent = refreshedMaxTs;
                   }
                   reconnectAttempt += 1;
-                  const message = error instanceof Error ? error.message : String(error);
-                  self.updateFeedStatus(key, {
-                    instrumentId,
-                    timeframe,
-                    kind: "bars",
-                    mode: "RECONNECTING",
-                    lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
-                    reconnectAttempt,
-                    gapCount,
-                    message,
-                  });
                   const backoff = Math.min(
                     self.maxBackoffMs,
                     self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                   );
                   await sleepWithAbort(backoff, channel.abortController.signal);
+                  continue;
                 }
+
+                if (exitedCleanly) {
+                  break;
+                }
+
+                reconnectAttempt += 1;
+                const message =
+                  attemptError instanceof Error ? attemptError.message : String(attemptError);
+                self.updateFeedStatus(key, {
+                  instrumentId,
+                  timeframe,
+                  kind: "bars",
+                  mode: "RECONNECTING",
+                  lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                  reconnectAttempt,
+                  gapCount,
+                  message,
+                });
+                const backoff = Math.min(
+                  self.maxBackoffMs,
+                  self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
+                );
+                await sleepWithAbort(backoff, channel.abortController.signal);
               }
             } finally {
               streamDone = true;

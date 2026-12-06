@@ -46,7 +46,9 @@ import type {
 import { extractOrderBookSummary } from "./orderbook-summary.js";
 import {
   BoundedDedupSet,
+  isStaleStreamAbort,
   normalizeRawLiquidationEntry,
+  raceWithAbort,
   sleepWithAbort,
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
@@ -314,6 +316,13 @@ export class CcxtOkxFeed implements MarketFeed {
       this.wsClient = new ccxt.pro.okx({ enableRateLimit: true }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
+  }
+
+  private async resetWsClient(stalledWs: CcxtWsLike): Promise<void> {
+    await stalledWs.close?.().catch(() => {});
+    if (!this.injectedWsClient && this.wsClient === stalledWs) {
+      this.wsClient = null;
+    }
   }
 
   private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
@@ -1349,7 +1358,14 @@ export class CcxtOkxFeed implements MarketFeed {
     let lastClosedTsEvent = -1;
 
     while (!signal?.aborted) {
-      const batch = await ws.watchOHLCV(instrument.symbol, timeframe);
+      const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
+      if (raced.aborted) {
+        if (isStaleStreamAbort(signal)) {
+          await this.resetWsClient(ws);
+        }
+        break;
+      }
+      const batch = raced.value;
       if (signal?.aborted || batch.length === 0) {
         break;
       }

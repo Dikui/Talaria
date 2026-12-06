@@ -256,6 +256,7 @@ export const FEED_CONNECTION_MODES = [
   "DEMO",
   "RECONNECTING",
   "BACKFILLING",
+  "STALE",
   "OFFLINE",
 ] as const;
 
