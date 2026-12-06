@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  FlaskConical,
   Languages,
   Layers,
   Link2,
@@ -52,6 +53,9 @@ import {
   type OutputSource,
   type PluginSeriesRenderMeta,
   type ProposalDraft,
+  type ResearchScanJobRecord,
+  type ResearchScanJobRequest,
+  type ResearchScanJobSummary,
   type SystemTradingMode,
   type Timeframe,
   type VenueDataCapability,
@@ -83,6 +87,7 @@ import { DrawingToolbar } from "./components/DrawingToolbar.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
+import { ResearchPanel } from "./components/ResearchPanel.js";
 import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
 import {
   OVERLAY_KIND_GROUP_MAP,
@@ -95,7 +100,7 @@ import {
   type WorkbenchContextValue,
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
-import { formatDisplayPrice } from "./lib/format.js";
+import { formatDisplayPrice, timeframeToMs } from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
@@ -124,7 +129,7 @@ const INITIAL_CHART_BARS = 200;
 const HISTORY_PAGE_BARS = 300;
 const MAX_COMPUTE_STATE_BARS = 2000;
 
-type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
+type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "research" | "alerts-audit";
 
 const DEFAULT_PANE_SLOT: ChartPaneSlot = {
   id: "pane-0",
@@ -442,6 +447,15 @@ export function App({
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<ChartWorkspaceHandle | null>(null);
+  const pendingNavRef = useRef<{
+    readonly paneId: string;
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly ts: number;
+    pagesFetched: number;
+    windowJumpTried: boolean;
+  } | null>(null);
+  const [navTick, setNavTick] = useState<number>(0);
 
   const visiblePanes = paneSlots;
   const isMultiPane = visiblePanes.length > 1;
@@ -2085,6 +2099,220 @@ export function App({
     [loadMoreHistoryForPane],
   );
 
+  const submitResearchJob = useCallback(
+    async (request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> => {
+      if (!gatewayClient.submitResearchJob) {
+        throw new Error("Research job submission API not configured");
+      }
+      const job = await gatewayClient.submitResearchJob(request);
+      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      return job;
+    },
+    [gatewayClient],
+  );
+
+  const listResearchJobs = useCallback(
+    async (limit?: number): Promise<readonly ResearchScanJobSummary[]> => {
+      if (!gatewayClient.listResearchJobs) {
+        return [];
+      }
+      return gatewayClient.listResearchJobs(limit);
+    },
+    [gatewayClient],
+  );
+
+  const getResearchJob = useCallback(
+    async (jobId: string): Promise<ResearchScanJobRecord> => {
+      if (!gatewayClient.getResearchJob) {
+        throw new Error("Research job query API not configured");
+      }
+      return gatewayClient.getResearchJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const cancelResearchJob = useCallback(
+    async (jobId: string): Promise<ResearchScanJobRecord> => {
+      if (!gatewayClient.cancelResearchJob) {
+        throw new Error("Research job cancel API not configured");
+      }
+      const job = await gatewayClient.cancelResearchJob(jobId);
+      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      return job;
+    },
+    [gatewayClient],
+  );
+
+  const navigateToTimestamp = useCallback(
+    async (
+      targetTs: number,
+      options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
+    ) => {
+      const targetPane = focusedPaneRef.current;
+      const targetInstrumentId = options?.instrumentId ?? targetPane.instrumentId;
+      const targetTimeframe = options?.timeframe ?? targetPane.timeframe;
+
+      pendingNavRef.current = {
+        paneId: targetPane.id,
+        instrumentId: targetInstrumentId,
+        timeframe: targetTimeframe,
+        ts: targetTs,
+        pagesFetched: 0,
+        windowJumpTried: false,
+      };
+
+      if (
+        targetPane.instrumentId !== targetInstrumentId ||
+        targetPane.timeframe !== targetTimeframe
+      ) {
+        setPaneSlots((prev) => {
+          const next = prev.map((slot) => {
+            if (slot.id === targetPane.id) {
+              return { ...slot, instrumentId: targetInstrumentId, timeframe: targetTimeframe };
+            }
+            if (linkageSettingsRef.current.symbol && linkageSettingsRef.current.timeframe) {
+              return { ...slot, instrumentId: targetInstrumentId, timeframe: targetTimeframe };
+            }
+            if (linkageSettingsRef.current.symbol) {
+              return { ...slot, instrumentId: targetInstrumentId };
+            }
+            if (linkageSettingsRef.current.timeframe) {
+              return { ...slot, timeframe: targetTimeframe };
+            }
+            return slot;
+          });
+          paneSlotsRef.current = next;
+          visiblePanesRef.current = next;
+          return next;
+        });
+        if (targetPane.instrumentId !== targetInstrumentId) {
+          void syncFocusedInstrumentMeta(targetInstrumentId);
+        }
+        syncFocusedStreams();
+      }
+
+      if (isMobile) {
+        setMobileTab("chart");
+      }
+      setNavTick((n) => n + 1);
+    },
+    [isMobile, syncFocusedInstrumentMeta, syncFocusedStreams],
+  );
+
+  useEffect(() => {
+    const pending = pendingNavRef.current;
+    if (!pending) return;
+
+    const data = paneDataById[pending.paneId];
+    if (!data || data.loading || data.loadingMoreHistory) {
+      return;
+    }
+    if (
+      data.loadedMarket?.instrumentId !== pending.instrumentId ||
+      data.loadedMarket?.timeframe !== pending.timeframe
+    ) {
+      return;
+    }
+
+    const tfMs = timeframeToMs(pending.timeframe);
+    if (
+      data.bars.length > 0 &&
+      pending.ts < data.bars[0]!.tsEvent &&
+      data.hasMoreHistory &&
+      !pending.windowJumpTried
+    ) {
+      const gapBars = (data.bars[0]!.tsEvent - pending.ts) / tfMs;
+      if (gapBars <= HISTORY_PAGE_BARS * 2 && pending.pagesFetched < 10) {
+        pending.pagesFetched += 1;
+        void loadMoreHistoryForPane(pending.paneId);
+        return;
+      }
+
+      // Target timestamp is far earlier than currently loaded bars; jump-load a window around targetTs.
+      pending.windowJumpTried = true;
+      const reqSeq = paneReqSeqRef.current[pending.paneId] ?? 0;
+      const targetBeforeTs = pending.ts + Math.round(tfMs * (HISTORY_PAGE_BARS / 2));
+      paneLoadingMoreRef.current[pending.paneId] = true;
+      updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: true }));
+      void gatewayClient
+        .queryBars(
+          pending.instrumentId,
+          pending.timeframe,
+          Date.now(),
+          HISTORY_PAGE_BARS,
+          false,
+          targetBeforeTs,
+        )
+        .then((windowView) => {
+          if (reqSeq !== (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            return;
+          }
+          const sorted = [...windowView.bars].sort((a, b) => a.tsEvent - b.tsEvent);
+          if (sorted.length > 0) {
+            paneBarsRef.current[pending.paneId] = sorted;
+            updatePaneData(pending.paneId, (cur) => ({
+              ...cur,
+              bars: sorted,
+              hasMoreHistory: sorted.length >= HISTORY_PAGE_BARS,
+              loadingMoreHistory: false,
+            }));
+            schedulePaneChartStateRefresh(
+              pending.paneId,
+              pending.instrumentId,
+              pending.timeframe,
+              sorted.length,
+              reqSeq,
+            );
+          } else {
+            updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: false }));
+          }
+        })
+        .catch(() => {
+          if (reqSeq === (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            updatePaneData(pending.paneId, (cur) => ({ ...cur, loadingMoreHistory: false }));
+          }
+        })
+        .finally(() => {
+          if (reqSeq === (paneReqSeqRef.current[pending.paneId] ?? 0)) {
+            paneLoadingMoreRef.current[pending.paneId] = false;
+          }
+        });
+      return;
+    }
+
+    const effectivePaneId = isMobile ? "mobile-chart" : pending.paneId;
+    const existingRange = chartSyncHubRef.current?.getPaneVisibleRange(effectivePaneId);
+    const rawSpan =
+      existingRange && existingRange.to > existingRange.from
+        ? existingRange.to - existingRange.from
+        : tfMs * 60;
+    const span = Math.min(Math.max(rawSpan, tfMs * 20), tfMs * 100);
+    let from = pending.ts - Math.round(span * 0.35);
+    let to = pending.ts + Math.round(span * 0.65);
+    if (data.bars.length > 0) {
+      const earliestBarTs = data.bars[0]!.tsEvent;
+      if (from < earliestBarTs - tfMs * 2) {
+        from = earliestBarTs - tfMs * 2;
+        to = Math.max(to, from + span);
+      }
+    }
+    const range = { from, to };
+
+    const applied = chartSyncHubRef.current?.setPaneVisibleRange(effectivePaneId, range);
+    if (applied) {
+      pendingNavRef.current = null;
+    }
+  }, [
+    gatewayClient,
+    isMobile,
+    loadMoreHistoryForPane,
+    mobileTab,
+    navTick,
+    paneDataById,
+    schedulePaneChartStateRefresh,
+    updatePaneData,
+  ]);
+
   const openRightInspector = useCallback(
     (tab: RightInspectorTab, focusPluginId?: string) => {
       setFocusedPluginId(focusPluginId ?? null);
@@ -2277,6 +2505,11 @@ export function App({
     toggleRightInspector,
     openBottomConsole,
     toggleBottomConsole,
+    submitResearchJob,
+    listResearchJobs,
+    getResearchJob,
+    cancelResearchJob,
+    navigateToTimestamp,
   };
 
   const focusPane = useCallback(
@@ -2740,6 +2973,16 @@ export function App({
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={mobileTab === "research"}
+                  data-testid="mobile-tab-research"
+                  className={`mobile-tab-btn ${mobileTab === "research" ? "is-active" : ""}`}
+                  onClick={() => setMobileTab("research")}
+                >
+                  {messages.inspectorResearchTab}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={mobileTab === "alerts-audit"}
                   className={`mobile-tab-btn ${mobileTab === "alerts-audit" ? "is-active" : ""}`}
                   onClick={() => setMobileTab("alerts-audit")}
@@ -2751,6 +2994,7 @@ export function App({
                 {mobileTab === "chart" && <ChartPane />}
                 {mobileTab === "plugins-overlays" && <PluginsOverlaysPanel />}
                 {mobileTab === "draft-inbox" && <ProposalDraftInboxPanel />}
+                {mobileTab === "research" && <ResearchPanel />}
                 {mobileTab === "alerts-audit" && <AlertsAuditPanel />}
               </div>
             </div>
@@ -2928,6 +3172,18 @@ export function App({
                 >
                   <BookOpen size={16} aria-hidden="true" />
                   <span className="rail-label">{messages.inspectorOrderBookTab}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`right-rail-btn ${rightInspectorTab === "research" ? "is-active" : openSideTabs.includes("research") ? "is-open" : ""}`}
+                  data-testid="right-rail-research"
+                  aria-label={messages.researchTitle}
+                  data-tooltip={messages.researchTitle}
+                  data-tooltip-placement="left"
+                  onClick={() => toggleRightInspector("research")}
+                >
+                  <FlaskConical size={16} aria-hidden="true" />
+                  <span className="rail-label">{messages.inspectorResearchTab}</span>
                 </button>
               </aside>
             </div>

@@ -552,4 +552,57 @@ describe("TalariaDaemon", () => {
     expect(daemon.dataFoundation.getViewingCacheStats().totalRowCount).toBe(0);
     expect(await daemon.dataFoundation.listLocalDatasets()).toEqual([]);
   });
+
+  it("supports background research scan jobs via /api/research/jobs in read-only mode", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+      now: () => DEMO_BASE_TS + 30 * 60_000,
+    });
+    cleanups.push(() => daemon.stop());
+
+    const submitRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/jobs`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: DEMO_BASE_TS,
+        endTs: DEMO_BASE_TS + 59 * 60_000,
+        pluginIds: ["structure.swing-key-level"],
+        horizonBars: 5,
+        warmupBars: 5,
+        parameterSets: [
+          { label: "Confirm 1", pluginParams: { "structure.swing-key-level": { confirmBars: 1 } } },
+          { label: "Confirm 2", pluginParams: { "structure.swing-key-level": { confirmBars: 2 } } },
+        ],
+      }),
+    });
+    expect(submitRes.status).toBe(202);
+    const created = (await submitRes.json()) as { jobId: string; status: string };
+
+    let status = created.status;
+    let setCount = 0;
+    for (let i = 0; i < 100; i += 1) {
+      const pollRes = await fetch(
+        `${daemon.descriptor.baseUrl}/api/research/jobs/${created.jobId}`,
+        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+      );
+      expect(pollRes.status).toBe(200);
+      const body = (await pollRes.json()) as { status: string; sets: unknown[] };
+      status = body.status;
+      setCount = body.sets.length;
+      if (status === "completed" || status === "failed") break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(status).toBe("completed");
+    expect(setCount).toBe(2);
+  });
 });

@@ -188,6 +188,20 @@ export class ChartSyncHub {
     this.propagateViewport(originPaneId, range);
   }
 
+  getPaneVisibleRange(paneId: string): VisibleRange | null {
+    return this.targets.get(paneId)?.getVisibleRange() ?? null;
+  }
+
+  setPaneVisibleRange(paneId: string, range: VisibleRange): boolean {
+    const target = this.targets.get(paneId);
+    if (!target) return false;
+    target.setVisibleRange(range);
+    if (this.settings.viewport) {
+      this.propagateViewport(paneId, range);
+    }
+    return true;
+  }
+
   handleTargetLoaded(paneId: string): void {
     if (!this.settings.viewport || this.viewportSyncBusy) return;
     const target = this.targets.get(paneId);

@@ -27,6 +27,9 @@ import type {
   OutputSource,
   PluginSeriesRenderMeta,
   ProposalDraft,
+  ResearchScanJobRecord,
+  ResearchScanJobRequest,
+  ResearchScanJobSummary,
   SystemTradingMode,
   Timeframe,
   VenueDataCapability,
@@ -51,7 +54,7 @@ import type {
 
 export type WorkbenchTheme = "dark" | "light";
 
-export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
+export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook" | "research";
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
 
@@ -222,6 +225,14 @@ export interface WorkbenchContextValue {
   toggleRightInspector?(tab: RightInspectorTab): void;
   openBottomConsole?(tab: BottomConsoleTab): void;
   toggleBottomConsole?(tab: BottomConsoleTab): void;
+  submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
+  listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
+  getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  navigateToTimestamp?(
+    ts: number,
+    options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
+  ): Promise<void>;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

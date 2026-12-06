@@ -1,0 +1,1287 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { AlertTriangle, FlaskConical, Play, Plus, Square, Trash2 } from "lucide-react";
+import {
+  MAX_RESEARCH_PARAMETER_SETS,
+  TIMEFRAMES,
+  assertDecimalStr,
+  type ResearchCoverageWarning,
+  type ResearchScanJobRecord,
+  type ResearchScanJobRequest,
+  type ResearchScanJobSummary,
+  type ScanHitRecord,
+  type Timeframe,
+} from "@talaria/types";
+import { useWorkbench } from "../context/WorkbenchContext.js";
+import { formatDisplayPrice, formatUtcMinuteLabel, timeframeToMs } from "../lib/format.js";
+import type { PluginDescriptor, PluginParamField } from "../lib/gateway-client.js";
+import {
+  localizePluginDisplayName,
+  localizePluginParamLabel,
+  type WorkbenchLocale,
+  type WorkbenchMessages,
+} from "../lib/i18n.js";
+
+const DAY_MS = 86_400_000;
+const LONG_SCAN_BAR_THRESHOLD = 2_000;
+
+type RangePresetDays = 7 | 30 | 90;
+
+interface ParamSetDraft {
+  readonly id: string;
+  readonly label: string;
+  readonly values: Readonly<Record<string, Readonly<Record<string, string | boolean>>>>;
+}
+
+function toUtcDateString(ts: number): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function parseUtcDateStartTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 0, 0, 0, 0);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function parseUtcDateEndTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 23, 59, 59, 999);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function formatRatioPct(raw: string | undefined): string {
+  if (!raw) return "0.0%";
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return `${raw}`;
+  return `${(n * 100).toFixed(1)}%`;
+}
+
+function formatExcursionPct(raw: string | undefined): string {
+  if (!raw) return "0.00%";
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return `${raw}%`;
+  return `${n.toFixed(2)}%`;
+}
+
+function buildDefaultParamValuesForPlugin(
+  plugin: PluginDescriptor,
+): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (const [key, spec] of Object.entries(plugin.manifest.paramsSchema ?? {})) {
+    const liveVal = plugin.config?.params?.[key] ?? spec.defaultValue;
+    if (spec.type === "boolean") {
+      out[key] = Boolean(liveVal);
+    } else if (liveVal !== undefined && liveVal !== null) {
+      out[key] = String(liveVal);
+    } else {
+      out[key] = "";
+    }
+  }
+  return out;
+}
+
+function buildDefaultValuesMap(
+  plugins: readonly PluginDescriptor[],
+): Record<string, Record<string, string | boolean>> {
+  const defaults: Record<string, Record<string, string | boolean>> = {};
+  for (const p of plugins) {
+    defaults[p.manifest.id] = buildDefaultParamValuesForPlugin(p);
+  }
+  return defaults;
+}
+
+function coerceParamSetForRequest(
+  draft: ParamSetDraft,
+  selectedPlugins: readonly PluginDescriptor[],
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
+): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const plugin of selectedPlugins) {
+    const pid = plugin.manifest.id;
+    const schema = plugin.manifest.paramsSchema ?? {};
+    const entries = Object.entries(schema);
+    if (entries.length === 0) continue;
+    const draftVals = draft.values[pid] ?? {};
+    const pluginParams: Record<string, unknown> = {};
+    for (const [key, spec] of entries) {
+      const rawVal = draftVals[key];
+      const fallback = plugin.config?.params?.[key] ?? spec.defaultValue;
+      if (spec.type === "boolean") {
+        pluginParams[key] = typeof rawVal === "boolean" ? rawVal : Boolean(fallback);
+      } else if (spec.type === "integer") {
+        const text = typeof rawVal === "string" ? rawVal.trim() : "";
+        if (text === "") {
+          if (fallback !== undefined) {
+            pluginParams[key] = fallback;
+          }
+          continue;
+        }
+        const parsed = Number(text);
+        if (!Number.isSafeInteger(parsed)) {
+          throw new TypeError(t.mustBeInteger(localizePluginParamLabel(locale, key, spec.label)));
+        }
+        pluginParams[key] = parsed;
+      } else if (spec.type === "decimal") {
+        const text =
+          typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
+        if (text !== "") {
+          pluginParams[key] = assertDecimalStr(text);
+        }
+      } else {
+        const text =
+          typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
+        if (text !== "") {
+          pluginParams[key] = text;
+        }
+      }
+    }
+    out[pid] = pluginParams;
+  }
+  return out;
+}
+
+interface ExcursionBucket {
+  readonly label: string;
+  readonly mfeCount: number;
+  readonly maeCount: number;
+}
+
+function buildExcursionBuckets(hits: readonly ScanHitRecord[]): {
+  readonly buckets: readonly ExcursionBucket[];
+  readonly maxCount: number;
+} {
+  let maxPct = 0;
+  const mfeVals: number[] = [];
+  const maeVals: number[] = [];
+  for (const hit of hits) {
+    if (!hit.touched || hit.evaluatedForwardBars <= 0) continue;
+    const mfe = Math.max(0, Number(hit.mfePct) || 0);
+    const mae = Math.max(0, Number(hit.maePct) || 0);
+    mfeVals.push(mfe);
+    maeVals.push(mae);
+    if (mfe > maxPct) maxPct = mfe;
+    if (mae > maxPct) maxPct = mae;
+  }
+
+  const edges: readonly number[] =
+    maxPct <= 0.5
+      ? [0, 0.1, 0.2, 0.3, 0.4]
+      : maxPct <= 2
+        ? [0, 0.25, 0.5, 1.0, 1.5]
+        : [0, 0.5, 1.0, 2.0, 5.0];
+
+  const labels = [
+    `${edges[0]}–${edges[1]}%`,
+    `${edges[1]}–${edges[2]}%`,
+    `${edges[2]}–${edges[3]}%`,
+    `${edges[3]}–${edges[4]}%`,
+    `${edges[4]}%+`,
+  ];
+
+  const mfeCounts = [0, 0, 0, 0, 0];
+  const maeCounts = [0, 0, 0, 0, 0];
+
+  const findBucketIdx = (val: number): number => {
+    for (let i = 0; i < 4; i += 1) {
+      if (val < edges[i + 1]!) return i;
+    }
+    return 4;
+  };
+
+  for (const v of mfeVals) {
+    mfeCounts[findBucketIdx(v)]! += 1;
+  }
+  for (const v of maeVals) {
+    maeCounts[findBucketIdx(v)]! += 1;
+  }
+
+  let maxCount = 1;
+  const buckets: ExcursionBucket[] = labels.map((label, i) => {
+    const mfeCount = mfeCounts[i]!;
+    const maeCount = maeCounts[i]!;
+    if (mfeCount > maxCount) maxCount = mfeCount;
+    if (maeCount > maxCount) maxCount = maeCount;
+    return { label, mfeCount, maeCount };
+  });
+
+  return { buckets, maxCount };
+}
+
+function ExcursionDistributionSvg({
+  hits,
+  title,
+  mfeLegend,
+  maeLegend,
+}: {
+  readonly hits: readonly ScanHitRecord[];
+  readonly title: string;
+  readonly mfeLegend: string;
+  readonly maeLegend: string;
+}) {
+  const { buckets, maxCount } = useMemo(() => buildExcursionBuckets(hits), [hits]);
+  const centerX = 160;
+  const maxBarWidth = 86;
+  const rowHeight = 18;
+  const topPad = 12;
+  const svgHeight = topPad + buckets.length * rowHeight + 4;
+
+  return (
+    <div className="research-chart-card" data-testid="research-excursion-chart">
+      <div className="research-chart-header">
+        <span className="research-card-title">{title}</span>
+        <div className="research-chart-legend">
+          <span className="legend-mae">■ {maeLegend}</span>
+          <span className="legend-mfe">■ {mfeLegend}</span>
+        </div>
+      </div>
+      <svg
+        className="research-excursion-svg"
+        viewBox={`0 0 320 ${svgHeight}`}
+        role="img"
+        aria-label={title}
+      >
+        <line
+          x1={centerX}
+          y1={14}
+          x2={centerX}
+          y2={svgHeight - 4}
+          className="research-svg-axis"
+        />
+        {buckets.map((bucket, idx) => {
+          const y = topPad + idx * rowHeight;
+          const maeWidth = Math.round((bucket.maeCount / maxCount) * maxBarWidth);
+          const mfeWidth = Math.round((bucket.mfeCount / maxCount) * maxBarWidth);
+          return (
+            <g key={bucket.label} transform={`translate(0, ${y})`}>
+              <text x={4} y={12} className="research-svg-label">
+                {bucket.label}
+              </text>
+              {maeWidth > 0 && (
+                <rect
+                  x={centerX - 2 - maeWidth}
+                  y={2}
+                  width={maeWidth}
+                  height={12}
+                  rx={2}
+                  className="research-svg-mae"
+                />
+              )}
+              {bucket.maeCount > 0 && (
+                <text
+                  x={centerX - 6 - maeWidth}
+                  y={12}
+                  textAnchor="end"
+                  className="research-svg-count"
+                >
+                  {bucket.maeCount}
+                </text>
+              )}
+              {mfeWidth > 0 && (
+                <rect
+                  x={centerX + 2}
+                  y={2}
+                  width={mfeWidth}
+                  height={12}
+                  rx={2}
+                  className="research-svg-mfe"
+                />
+              )}
+              {bucket.mfeCount > 0 && (
+                <text
+                  x={centerX + 6 + mfeWidth}
+                  y={12}
+                  textAnchor="start"
+                  className="research-svg-count"
+                >
+                  {bucket.mfeCount}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function CoverageWarningsBanner({
+  warnings,
+  heading,
+  showAllBtn,
+  collapseBtn,
+  moreCountText,
+}: {
+  readonly warnings: readonly ResearchCoverageWarning[];
+  readonly heading: string;
+  readonly showAllBtn: (count: number) => string;
+  readonly collapseBtn: string;
+  readonly moreCountText: (count: number) => string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (warnings.length === 0) return null;
+  const hasError = warnings.some((w) => w.severity === "error");
+  const visibleWarnings = expanded ? warnings : warnings.slice(0, 2);
+  const hiddenCount = warnings.length - visibleWarnings.length;
+
+  return (
+    <div
+      className={`research-warnings-banner ${hasError ? "is-error" : "is-warning"}`}
+      role="alert"
+      data-testid="research-warnings-banner"
+    >
+      <div className="research-warnings-header">
+        <div className="research-warnings-title">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <strong>{heading}</strong>
+        </div>
+        {warnings.length > 2 && (
+          <button
+            type="button"
+            className="btn-secondary btn-xs research-warnings-toggle"
+            data-testid="research-warnings-toggle"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? collapseBtn : showAllBtn(warnings.length)}
+          </button>
+        )}
+      </div>
+      <ul className="research-warnings-list">
+        {visibleWarnings.map((w, idx) => (
+          <li key={`${w.code}-${w.dataKind}-${idx}`} className="wrap-anywhere">
+            <span className="research-warning-code">
+              {w.code} ({w.dataKind})
+            </span>
+            <span>: {w.message}</span>
+          </li>
+        ))}
+        {!expanded && hiddenCount > 0 && (
+          <li className="muted-count">{moreCountText(hiddenCount)}</li>
+        )}
+      </ul>
+    </div>
+  );
+}
+
+export interface ResearchPanelProps {
+  readonly compactHeader?: boolean;
+}
+
+export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}) {
+  const {
+    locale,
+    messages: t,
+    instrumentId,
+    timeframe,
+    instruments,
+    plugins,
+    bars,
+    localDatasets,
+    submitResearchJob,
+    listResearchJobs,
+    getResearchJob,
+    cancelResearchJob,
+    navigateToTimestamp,
+  } = useWorkbench();
+
+  const rp = t.researchPanel;
+
+  const [selectedInstrumentId, setSelectedInstrumentId] = useState<string>(instrumentId);
+  const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>(timeframe);
+  const [instrumentEdited, setInstrumentEdited] = useState<boolean>(false);
+  const [timeframeEdited, setTimeframeEdited] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!instrumentEdited) {
+      setSelectedInstrumentId(instrumentId);
+    }
+  }, [instrumentId, instrumentEdited]);
+
+  useEffect(() => {
+    if (!timeframeEdited) {
+      setSelectedTimeframe(timeframe);
+    }
+  }, [timeframe, timeframeEdited]);
+
+  const anchorEndTs = useMemo(() => {
+    const dataset = localDatasets.find((d) => d.instrumentId === selectedInstrumentId);
+    const tfCov = dataset?.timeframes.find((item) => item.timeframe === selectedTimeframe);
+    if (tfCov?.latestBarTs !== undefined) {
+      return tfCov.latestBarTs;
+    }
+    if (selectedInstrumentId === instrumentId && bars.length > 0) {
+      return bars[bars.length - 1]!.tsEvent;
+    }
+    return Date.now();
+  }, [bars, instrumentId, localDatasets, selectedInstrumentId, selectedTimeframe]);
+
+  const [activePreset, setActivePreset] = useState<RangePresetDays | null>(7);
+  const [startDateStr, setStartDateStr] = useState<string>(() =>
+    toUtcDateString(Math.max(0, anchorEndTs - 7 * DAY_MS)),
+  );
+  const [endDateStr, setEndDateStr] = useState<string>(() => toUtcDateString(anchorEndTs));
+  const [datesEdited, setDatesEdited] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!datesEdited && activePreset !== null) {
+      setEndDateStr(toUtcDateString(anchorEndTs));
+      setStartDateStr(toUtcDateString(Math.max(0, anchorEndTs - activePreset * DAY_MS)));
+    }
+  }, [activePreset, anchorEndTs, datesEdited]);
+
+  const [horizonBarsInput, setHorizonBarsInput] = useState<string>("10");
+  const [selectedPluginIds, setSelectedPluginIds] = useState<readonly string[]>([]);
+  const pluginsInitializedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (plugins.length === 0) return;
+    if (!pluginsInitializedRef.current) {
+      pluginsInitializedRef.current = true;
+      const enabled = plugins
+        .filter((p) => p.config?.enabled ?? true)
+        .map((p) => p.manifest.id);
+      setSelectedPluginIds(enabled.length > 0 ? enabled : [plugins[0]!.manifest.id]);
+    }
+  }, [plugins]);
+
+  const [parameterSets, setParameterSets] = useState<readonly ParamSetDraft[]>(() => [
+    { id: "set-1", label: rp.defaultSetLabel(0), values: {} },
+  ]);
+  const setCounterRef = useRef<number>(1);
+  const paramDefaultsSyncedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (plugins.length === 0 || paramDefaultsSyncedRef.current) return;
+    paramDefaultsSyncedRef.current = true;
+    const defaults = buildDefaultValuesMap(plugins);
+    setParameterSets((prev) =>
+      prev.map((s) => ({
+        ...s,
+        values: { ...defaults, ...s.values },
+      })),
+    );
+  }, [plugins]);
+
+  const [activeJob, setActiveJob] = useState<ResearchScanJobRecord | null>(null);
+  const [recentJobs, setRecentJobs] = useState<readonly ResearchScanJobSummary[]>([]);
+  const [selectedSetIndex, setSelectedSetIndex] = useState<number>(0);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [cancelling, setCancelling] = useState<boolean>(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Load recent jobs on mount
+  useEffect(() => {
+    if (!listResearchJobs) return;
+    let alive = true;
+    void listResearchJobs(8)
+      .then(async (summaries) => {
+        if (!alive) return;
+        setRecentJobs(summaries);
+        if (summaries.length > 0 && getResearchJob) {
+          const full = await getResearchJob(summaries[0]!.jobId).catch(() => null);
+          if (alive && full) {
+            setActiveJob((cur) => cur ?? full);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [getResearchJob, listResearchJobs]);
+
+  // Poll active queued/running job
+  useEffect(() => {
+    if (!activeJob || !getResearchJob) return;
+    if (activeJob.status !== "queued" && activeJob.status !== "running") {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
+      try {
+        const updated = await getResearchJob(activeJob.jobId);
+        if (cancelled) return;
+        setActiveJob(updated);
+        if (updated.status === "queued" || updated.status === "running") {
+          timer = setTimeout(() => void pollOnce(), 250);
+        } else if (listResearchJobs) {
+          void listResearchJobs(8)
+            .then((list) => {
+              if (!cancelled) setRecentJobs(list);
+            })
+            .catch(() => {});
+        }
+      } catch {
+        if (!cancelled) {
+          timer = setTimeout(() => void pollOnce(), 500);
+        }
+      }
+    };
+
+    timer = setTimeout(() => void pollOnce(), 150);
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    };
+  }, [activeJob?.jobId, activeJob?.status, getResearchJob, listResearchJobs]);
+
+  const selectedPlugins = useMemo(
+    () => plugins.filter((p) => selectedPluginIds.includes(p.manifest.id)),
+    [plugins, selectedPluginIds],
+  );
+
+  const selectedInstrument = useMemo(
+    () => instruments.find((inst) => inst.instrumentId === selectedInstrumentId) ?? null,
+    [instruments, selectedInstrumentId],
+  );
+
+  const parsedRange = useMemo(() => {
+    const startTs = parseUtcDateStartTs(startDateStr);
+    const endTs = parseUtcDateEndTs(endDateStr);
+    return { startTs, endTs };
+  }, [endDateStr, startDateStr]);
+
+  const estimatedBars = useMemo(() => {
+    if (
+      parsedRange.startTs === null ||
+      parsedRange.endTs === null ||
+      parsedRange.endTs < parsedRange.startTs
+    ) {
+      return 0;
+    }
+    const tfMs = timeframeToMs(selectedTimeframe);
+    return Math.ceil((parsedRange.endTs - parsedRange.startTs) / tfMs);
+  }, [parsedRange.endTs, parsedRange.startTs, selectedTimeframe]);
+
+  const applyPreset = (days: RangePresetDays) => {
+    setDatesEdited(false);
+    setActivePreset(days);
+    setEndDateStr(toUtcDateString(anchorEndTs));
+    setStartDateStr(toUtcDateString(Math.max(0, anchorEndTs - days * DAY_MS)));
+  };
+
+  const toggleSelectedPlugin = (pluginId: string) => {
+    setSelectedPluginIds((prev) =>
+      prev.includes(pluginId) ? prev.filter((id) => id !== pluginId) : [...prev, pluginId],
+    );
+  };
+
+  const addParameterSet = () => {
+    if (parameterSets.length >= MAX_RESEARCH_PARAMETER_SETS) return;
+    setCounterRef.current += 1;
+    const nextIdx = parameterSets.length;
+    setParameterSets((prev) => [
+      ...prev,
+      {
+        id: `set-${setCounterRef.current}`,
+        label: rp.defaultSetLabel(nextIdx),
+        values: buildDefaultValuesMap(plugins),
+      },
+    ]);
+  };
+
+  const removeParameterSet = (setId: string) => {
+    if (parameterSets.length <= 1) return;
+    setParameterSets((prev) => prev.filter((s) => s.id !== setId));
+  };
+
+  const updateSetLabel = (setId: string, label: string) => {
+    setParameterSets((prev) => prev.map((s) => (s.id === setId ? { ...s, label } : s)));
+  };
+
+  const updateSetParam = (
+    setId: string,
+    pluginId: string,
+    paramKey: string,
+    value: string | boolean,
+  ) => {
+    setParameterSets((prev) =>
+      prev.map((s) => {
+        if (s.id !== setId) return s;
+        return {
+          ...s,
+          values: {
+            ...s.values,
+            [pluginId]: {
+              ...(s.values[pluginId] ?? {}),
+              [paramKey]: value,
+            },
+          },
+        };
+      }),
+    );
+  };
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+
+    if (!submitResearchJob) {
+      setFormError(rp.apiUnavailableError);
+      return;
+    }
+    if (selectedPluginIds.length === 0) {
+      setFormError(rp.selectPluginError);
+      return;
+    }
+    const { startTs, endTs } = parsedRange;
+    if (startTs === null || endTs === null || endTs < startTs) {
+      setFormError(rp.invalidRangeError);
+      return;
+    }
+
+    const parsedHorizon = Number.parseInt(horizonBarsInput, 10);
+    const horizonBars =
+      Number.isFinite(parsedHorizon) && parsedHorizon >= 1 ? parsedHorizon : 10;
+
+    let coercedSets: ResearchScanJobRequest["parameterSets"];
+    try {
+      coercedSets = parameterSets.map((draft, idx) => ({
+        label: draft.label.trim() || rp.defaultSetLabel(idx),
+        pluginParams: coerceParamSetForRequest(draft, selectedPlugins, locale, t),
+      }));
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+
+    const request: ResearchScanJobRequest = {
+      instrumentId: selectedInstrumentId,
+      timeframe: selectedTimeframe,
+      startTs,
+      endTs,
+      pluginIds: [...selectedPluginIds],
+      horizonBars,
+      parameterSets: coercedSets,
+    };
+
+    setSubmitting(true);
+    try {
+      const created = await submitResearchJob(request);
+      setActiveJob(created);
+      setSelectedSetIndex(0);
+      if (listResearchJobs) {
+        void listResearchJobs(8).then(setRecentJobs).catch(() => {});
+      }
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!activeJob || !cancelResearchJob) return;
+    setCancelling(true);
+    try {
+      const updated = await cancelResearchJob(activeJob.jobId);
+      setActiveJob(updated);
+      if (listResearchJobs) {
+        void listResearchJobs(8).then(setRecentJobs).catch(() => {});
+      }
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleSelectRecentJob = async (jobId: string) => {
+    if (!getResearchJob) return;
+    try {
+      const full = await getResearchJob(jobId);
+      setActiveJob(full);
+      setSelectedSetIndex(0);
+    } catch {
+      // Ignore transient fetch failure
+    }
+  };
+
+  const isRunningOrQueued =
+    activeJob !== null && (activeJob.status === "queued" || activeJob.status === "running");
+
+  const activeSets = activeJob?.sets ?? [];
+  const safeSetIndex =
+    activeSets.length > 0 ? Math.min(selectedSetIndex, activeSets.length - 1) : 0;
+  const selectedSetResult = activeSets[safeSetIndex] ?? null;
+  const selectedReport = selectedSetResult?.report ?? null;
+
+  return (
+    <div className="panel-body research-panel" data-testid="panel-research">
+      {!compactHeader && (
+        <div className="section-header">
+          <h3>{t.researchTitle}</h3>
+          <span className="muted-count">{selectedInstrumentId}</span>
+        </div>
+      )}
+
+      <form className="research-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
+        <div className="research-grid-2">
+          <label className="research-field">
+            <span className="research-field-label">{rp.instrumentLabel}</span>
+            <select
+              data-testid="research-instrument-select"
+              value={selectedInstrumentId}
+              onChange={(e) => {
+                setInstrumentEdited(true);
+                setSelectedInstrumentId(e.target.value);
+              }}
+            >
+              {instruments.length === 0 ? (
+                <option value={selectedInstrumentId}>{selectedInstrumentId}</option>
+              ) : (
+                instruments.map((inst) => (
+                  <option key={inst.instrumentId} value={inst.instrumentId}>
+                    {inst.instrumentId}
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+
+          <label className="research-field">
+            <span className="research-field-label">{rp.timeframeLabel}</span>
+            <select
+              data-testid="research-timeframe-select"
+              value={selectedTimeframe}
+              onChange={(e) => {
+                setTimeframeEdited(true);
+                setSelectedTimeframe(e.target.value as Timeframe);
+              }}
+            >
+              {TIMEFRAMES.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <div className="research-field">
+          <div className="research-field-row">
+            <span className="research-field-label">{rp.rangeLabel}</span>
+            <div className="research-preset-group">
+              {([7, 30, 90] as const).map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  data-testid={`research-range-${days}d`}
+                  className={`btn-secondary btn-xs${activePreset === days ? " is-active" : ""}`}
+                  onClick={() => applyPreset(days)}
+                >
+                  {days === 7 ? rp.preset7d : days === 30 ? rp.preset30d : rp.preset90d}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="research-grid-2">
+            <label className="research-sub-field">
+              <span>{rp.startDateLabel}</span>
+              <input
+                type="date"
+                data-testid="research-start-date"
+                value={startDateStr}
+                onChange={(e) => {
+                  setDatesEdited(true);
+                  setActivePreset(null);
+                  setStartDateStr(e.target.value);
+                }}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{rp.endDateLabel}</span>
+              <input
+                type="date"
+                data-testid="research-end-date"
+                value={endDateStr}
+                onChange={(e) => {
+                  setDatesEdited(true);
+                  setActivePreset(null);
+                  setEndDateStr(e.target.value);
+                }}
+              />
+            </label>
+          </div>
+        </div>
+
+        {estimatedBars >= LONG_SCAN_BAR_THRESHOLD && (
+          <div className="research-duration-hint" data-testid="research-duration-hint">
+            {rp.estimatedDurationHint(estimatedBars, parameterSets.length)}
+          </div>
+        )}
+
+        <label className="research-field">
+          <span className="research-field-label">{rp.horizonBarsLabel}</span>
+          <input
+            type="number"
+            min={1}
+            max={500}
+            data-testid="research-horizon-input"
+            value={horizonBarsInput}
+            onChange={(e) => setHorizonBarsInput(e.target.value)}
+          />
+        </label>
+
+        <div className="research-field">
+          <span className="research-field-label">{rp.pluginsLabel}</span>
+          <div className="research-plugin-list" data-testid="research-plugin-list">
+            {plugins.map((plugin) => {
+              const id = plugin.manifest.id;
+              const checked = selectedPluginIds.includes(id);
+              const label = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
+              return (
+                <label key={id} className="research-plugin-item">
+                  <input
+                    type="checkbox"
+                    data-testid={`research-plugin-check-${id}`}
+                    checked={checked}
+                    onChange={() => toggleSelectedPlugin(id)}
+                  />
+                  <span className="research-plugin-name wrap-anywhere" title={id}>
+                    {label}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="research-field">
+          <div className="research-field-row">
+            <span className="research-field-label">{rp.parameterSetsTitle}</span>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="research-add-set-btn"
+              disabled={parameterSets.length >= MAX_RESEARCH_PARAMETER_SETS}
+              onClick={addParameterSet}
+            >
+              <Plus size={11} aria-hidden="true" />
+              <span>{rp.addSetBtn}</span>
+            </button>
+          </div>
+
+          <div className="research-sets-stack">
+            {parameterSets.map((setDraft, setIdx) => (
+              <div
+                key={setDraft.id}
+                className="research-param-set-card"
+                data-testid={`research-param-set-${setIdx}`}
+              >
+                <div className="research-param-set-head">
+                  <input
+                    type="text"
+                    className="research-set-label-input"
+                    data-testid={`research-param-set-label-${setIdx}`}
+                    placeholder={rp.setLabelPlaceholder}
+                    value={setDraft.label}
+                    onChange={(e) => updateSetLabel(setDraft.id, e.target.value)}
+                  />
+                  {parameterSets.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      data-testid={`research-remove-set-${setIdx}`}
+                      aria-label={rp.removeSetAria}
+                      onClick={() => removeParameterSet(setDraft.id)}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {selectedPlugins.every(
+                  (p) => Object.keys(p.manifest.paramsSchema ?? {}).length === 0,
+                ) ? (
+                  <div className="mono-small muted-count">{rp.noParamsLabel}</div>
+                ) : (
+                  <div className="research-param-fields">
+                    {selectedPlugins.map((plugin) => {
+                      const schemaEntries = Object.entries(plugin.manifest.paramsSchema ?? {});
+                      if (schemaEntries.length === 0) return null;
+                      const pluginTitle = localizePluginDisplayName(
+                        locale,
+                        plugin.manifest.id,
+                        plugin.manifest.displayName,
+                      );
+                      return (
+                        <div
+                          key={plugin.manifest.id}
+                          className="research-param-plugin-group"
+                        >
+                          <div
+                            className="research-param-plugin-title wrap-anywhere"
+                            title={plugin.manifest.id}
+                          >
+                            {pluginTitle}
+                          </div>
+                          {schemaEntries.map(([paramKey, spec]: [string, PluginParamField]) => {
+                            const fieldLabel = localizePluginParamLabel(
+                              locale,
+                              paramKey,
+                              spec.label ?? paramKey,
+                            );
+                            const val =
+                              setDraft.values[plugin.manifest.id]?.[paramKey] ??
+                              (spec.type === "boolean"
+                                ? Boolean(plugin.config?.params?.[paramKey] ?? spec.defaultValue)
+                                : String(
+                                    plugin.config?.params?.[paramKey] ?? spec.defaultValue ?? "",
+                                  ));
+                            return (
+                              <label
+                                key={`${plugin.manifest.id}:${paramKey}`}
+                                className="research-param-row"
+                              >
+                                <span
+                                  className="wrap-anywhere"
+                                  title={`${plugin.manifest.id}.${paramKey}`}
+                                >
+                                  {fieldLabel}
+                                </span>
+                                {spec.type === "boolean" ? (
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(val)}
+                                    onChange={(e) =>
+                                      updateSetParam(
+                                        setDraft.id,
+                                        plugin.manifest.id,
+                                        paramKey,
+                                        e.target.checked,
+                                      )
+                                    }
+                                  />
+                                ) : spec.type === "enum" ? (
+                                  <select
+                                    value={String(val)}
+                                    onChange={(e) =>
+                                      updateSetParam(
+                                        setDraft.id,
+                                        plugin.manifest.id,
+                                        paramKey,
+                                        e.target.value,
+                                      )
+                                    }
+                                  >
+                                    {spec.options.map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        {opt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <input
+                                    type={spec.type === "integer" ? "number" : "text"}
+                                    min={spec.type === "integer" ? spec.min : undefined}
+                                    max={spec.type === "integer" ? spec.max : undefined}
+                                    data-testid={`research-param-input-${setIdx}-${plugin.manifest.id}-${paramKey}`}
+                                    value={String(val)}
+                                    onChange={(e) =>
+                                      updateSetParam(
+                                        setDraft.id,
+                                        plugin.manifest.id,
+                                        paramKey,
+                                        e.target.value,
+                                      )
+                                    }
+                                  />
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {formError && (
+          <div className="form-error" role="alert" data-testid="research-form-error">
+            {formError}
+          </div>
+        )}
+
+        <div className="research-actions-row">
+          <button
+            type="submit"
+            className="btn-primary btn-xs research-submit-btn"
+            data-testid="research-submit-btn"
+            disabled={submitting || isRunningOrQueued}
+          >
+            <Play size={11} aria-hidden="true" />
+            <span>{submitting ? rp.submittingBtn : rp.runScanBtn}</span>
+          </button>
+
+          {isRunningOrQueued && (
+            <button
+              type="button"
+              className="btn-danger-outline btn-xs"
+              data-testid="research-cancel-btn"
+              disabled={cancelling}
+              onClick={() => void handleCancel()}
+            >
+              <Square size={11} aria-hidden="true" />
+              <span>{cancelling ? rp.cancellingBtn : rp.cancelScanBtn}</span>
+            </button>
+          )}
+        </div>
+      </form>
+
+      {activeJob && (
+        <section className="research-job-status-card" data-testid="research-job-status">
+          <div className="research-job-status-head">
+            <span className={`research-status-pill status-${activeJob.status}`}>
+              {rp.jobStatus[activeJob.status]}
+            </span>
+            <span className="mono-small">
+              {activeJob.progress.currentSetLabel
+                ? `${activeJob.progress.currentSetLabel} · `
+                : ""}
+              {activeJob.progress.percent}%
+            </span>
+          </div>
+          <div
+            className="research-progress-track"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={activeJob.progress.percent}
+            data-testid="research-progress-bar"
+          >
+            <div
+              className="research-progress-fill"
+              style={{ width: `${activeJob.progress.percent}%` }}
+            />
+          </div>
+          <div className="mono-small muted-count">
+            {rp.progressSummary(
+              activeJob.progress.completedSets,
+              activeJob.progress.totalSets,
+              activeJob.progress.barsProcessed,
+              activeJob.progress.totalBars,
+            )}
+          </div>
+          {activeJob.error && (
+            <div className="form-error wrap-anywhere" data-testid="research-job-error">
+              {activeJob.error}
+            </div>
+          )}
+        </section>
+      )}
+
+      {recentJobs.length > 1 && (
+        <div className="research-recent-jobs">
+          <span className="research-field-label">{rp.recentJobsTitle}</span>
+          <div className="research-recent-chips">
+            {recentJobs.slice(0, 4).map((job) => (
+              <button
+                key={job.jobId}
+                type="button"
+                className={`btn-secondary btn-xs${activeJob?.jobId === job.jobId ? " is-active" : ""}`}
+                onClick={() => void handleSelectRecentJob(job.jobId)}
+              >
+                {job.timeframe} · {rp.jobStatus[job.status]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {selectedReport && (
+        <section className="research-results" data-testid="research-results">
+          <CoverageWarningsBanner
+            warnings={selectedReport.warnings}
+            heading={rp.warningsHeading}
+            showAllBtn={rp.warningsShowAllBtn}
+            collapseBtn={rp.warningsCollapseBtn}
+            moreCountText={rp.warningsMoreCount}
+          />
+
+          <div className="research-section-title">{rp.summaryTitle}</div>
+          <div className="research-summary-grid" data-testid="research-summary-cards">
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricTriggers}</span>
+              <strong className="research-metric-val">
+                {selectedReport.summary.totalEvents}
+              </strong>
+              <span className="research-metric-sub">
+                {rp.metricEvaluated}: {selectedReport.summary.evaluatedCount}
+              </span>
+            </div>
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricTouchRate}</span>
+              <strong className="research-metric-val">
+                {formatRatioPct(selectedReport.summary.touchRate)}
+              </strong>
+              <span className="research-metric-sub">
+                {selectedReport.summary.touches}/{selectedReport.summary.totalEvents}
+              </span>
+            </div>
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricBounceRate}</span>
+              <strong className="research-metric-val is-up">
+                {formatRatioPct(selectedReport.summary.bounceRate)}
+              </strong>
+              <span className="research-metric-sub">{selectedReport.summary.bounces}</span>
+            </div>
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricBreakRate}</span>
+              <strong className="research-metric-val is-down">
+                {formatRatioPct(selectedReport.summary.breakRate)}
+              </strong>
+              <span className="research-metric-sub">{selectedReport.summary.breaks}</span>
+            </div>
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricMeanMfe}</span>
+              <strong className="research-metric-val is-up">
+                {formatExcursionPct(selectedReport.summary.meanMfePct)}
+              </strong>
+              <span className="research-metric-sub">
+                {rp.metricMedianMfe}: {formatExcursionPct(selectedReport.summary.medianMfePct)}
+              </span>
+            </div>
+            <div className="research-metric-card">
+              <span className="research-metric-label">{rp.metricMeanMae}</span>
+              <strong className="research-metric-val is-down">
+                {formatExcursionPct(selectedReport.summary.meanMaePct)}
+              </strong>
+              <span className="research-metric-sub">
+                {rp.metricMedianMae}: {formatExcursionPct(selectedReport.summary.medianMaePct)}
+              </span>
+            </div>
+          </div>
+
+          <ExcursionDistributionSvg
+            hits={selectedReport.hits}
+            title={rp.distributionTitle}
+            mfeLegend={rp.mfeLegend}
+            maeLegend={rp.maeLegend}
+          />
+
+          <div className="research-section-title">{rp.comparisonTitle}</div>
+          <div className="research-table-wrap">
+            <table className="research-comparison-table" data-testid="research-comparison-table">
+              <thead>
+                <tr>
+                  <th>{rp.colSet}</th>
+                  <th>{rp.colTriggers}</th>
+                  <th>{rp.colTouchRate}</th>
+                  <th>{rp.colBounceRate}</th>
+                  <th>{rp.colBreakRate}</th>
+                  <th>{rp.colMeanMfe}</th>
+                  <th>{rp.colMeanMae}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeSets.map((setItem, idx) => {
+                  const isSelected = idx === safeSetIndex;
+                  const s = setItem.report.summary;
+                  return (
+                    <tr
+                      key={`${setItem.label}-${idx}`}
+                      data-testid={`research-compare-row-${idx}`}
+                      className={isSelected ? "is-selected" : undefined}
+                      onClick={() => setSelectedSetIndex(idx)}
+                    >
+                      <td>{setItem.label}</td>
+                      <td>{s.totalEvents}</td>
+                      <td>{formatRatioPct(s.touchRate)}</td>
+                      <td>{formatRatioPct(s.bounceRate)}</td>
+                      <td>{formatRatioPct(s.breakRate)}</td>
+                      <td className="is-up">{formatExcursionPct(s.meanMfePct)}</td>
+                      <td className="is-down">{formatExcursionPct(s.meanMaePct)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="research-section-title">
+            {rp.hitsTitle(selectedReport.hits.length)}
+          </div>
+          {selectedReport.hits.length === 0 ? (
+            <div className="empty-state empty-state-compact" data-testid="research-empty-hits">
+              <FlaskConical size={18} className="empty-state-icon" aria-hidden="true" />
+              <strong>{rp.emptyHitsTitle}</strong>
+              <span>{rp.emptyHitsBody}</span>
+            </div>
+          ) : (
+            <div className="research-hits-list" data-testid="research-hits-list">
+              {selectedReport.hits.map((hit, idx) => {
+                const outcomeLabel = hit.bounced
+                  ? rp.hitOutcomeBounced
+                  : hit.broken
+                    ? rp.hitOutcomeBroken
+                    : hit.touched
+                      ? rp.hitOutcomeTouched
+                      : rp.hitOutcomeUntouched;
+                const outcomeClass = hit.bounced
+                  ? "is-bounced"
+                  : hit.broken
+                    ? "is-broken"
+                    : hit.touched
+                      ? "is-touched"
+                      : "is-untouched";
+                const pluginLabel = localizePluginDisplayName(
+                  locale,
+                  hit.pluginId,
+                  plugins.find((p) => p.manifest.id === hit.pluginId)?.manifest.displayName ??
+                    hit.pluginId,
+                );
+                return (
+                  <button
+                    key={hit.hitId}
+                    type="button"
+                    className="research-hit-row"
+                    data-testid={`research-hit-row-${idx}`}
+                    title={rp.jumpToChartHint}
+                    onClick={() =>
+                      void navigateToTimestamp?.(hit.activationTs, {
+                        instrumentId: selectedReport.instrumentId,
+                        timeframe: selectedReport.timeframe,
+                      })
+                    }
+                  >
+                    <div className="research-hit-top">
+                      <span className="research-hit-title wrap-anywhere">{hit.title}</span>
+                      <span className={`research-hit-dir dir-${hit.direction}`}>
+                        {rp.directions[hit.direction]}
+                      </span>
+                    </div>
+                    <div className="research-hit-meta mono-small">
+                      <span className="wrap-anywhere">{pluginLabel}</span>
+                      <span>{formatUtcMinuteLabel(hit.activationTs)}</span>
+                    </div>
+                    <div className="research-hit-bottom mono-small">
+                      <span>
+                        @{formatDisplayPrice(hit.referencePrice, selectedInstrument?.priceScale)}
+                      </span>
+                      <span className={`research-outcome-badge ${outcomeClass}`}>
+                        {outcomeLabel}
+                      </span>
+                      <span className="is-up">+{formatExcursionPct(hit.mfePct)}</span>
+                      <span className="is-down">-{formatExcursionPct(hit.maePct)}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
