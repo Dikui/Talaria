@@ -1,26 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SerializedDockview } from "dockview-react";
 import {
   Bell,
   BookOpen,
   Bot,
   ChevronDown,
   ChevronUp,
-  Columns2,
   Database,
   Languages,
   Layers,
-  LayoutGrid,
   Link2,
   Moon,
   OctagonAlert,
   PanelRightClose,
-  Rows2,
+  Plus,
+  RotateCcw,
   ScrollText,
   Search,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Square,
   Sun,
 } from "lucide-react";
 import {
@@ -61,6 +60,11 @@ import {
 } from "@talaria/types";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
+import {
+  ChartWorkspace,
+  clearPersistedWorkspaceLayout,
+  loadPersistedWorkspaceLayout,
+} from "./components/ChartWorkspace.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PerpMicrostructurePanel } from "./components/PerpMicrostructurePanel.js";
@@ -70,7 +74,6 @@ import {
   OVERLAY_KIND_GROUP_MAP,
   WorkbenchContext,
   type BottomConsoleTab,
-  type ChartLayoutMode,
   type ChartPaneBinding,
   type ChartPaneSlot,
   type OverlayKindFilterGroup,
@@ -106,17 +109,24 @@ const MAX_COMPUTE_STATE_BARS = 2000;
 
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
 
-const DEFAULT_PANE_SLOTS: readonly ChartPaneSlot[] = [
-  { id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-  { id: "pane-1", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-  { id: "pane-2", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
-  { id: "pane-3", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
-];
+const DEFAULT_PANE_SLOT: ChartPaneSlot = {
+  id: "pane-0",
+  instrumentId: "BINANCE:BTC-USDT-PERP",
+  timeframe: "1h",
+};
 
-function getVisiblePaneCount(layout: ChartLayoutMode): number {
-  if (layout === "single") return 1;
-  if (layout === "split-v" || layout === "split-h") return 2;
-  return 4;
+function computeNextPaneSeq(panes: readonly ChartPaneSlot[]): number {
+  let maxSeq = 0;
+  for (const pane of panes) {
+    const match = /^pane-(\d+)$/.exec(pane.id);
+    if (match) {
+      const seq = Number(match[1]);
+      if (Number.isFinite(seq) && seq >= maxSeq) {
+        maxSeq = seq + 1;
+      }
+    }
+  }
+  return Math.max(1, maxSeq);
 }
 
 interface PaneRuntimeState {
@@ -231,12 +241,26 @@ export function App({
   initialKeepDaemonOnClose = false,
   initialLocale,
 }: AppProps) {
-  const [chartLayout, setChartLayout] = useState<ChartLayoutMode>("single");
+  const [initialWorkspace] = useState(() => loadPersistedWorkspaceLayout());
+  const latestDockviewLayoutRef = useRef<SerializedDockview | null>(
+    initialWorkspace?.dockview ?? null,
+  );
   const [linkSymbol, setLinkSymbol] = useState<boolean>(false);
-  const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(DEFAULT_PANE_SLOTS);
-  const [focusedPaneId, setFocusedPaneId] = useState<string>("pane-0");
+  const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(
+    () => initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT],
+  );
+  const [focusedPaneId, setFocusedPaneId] = useState<string>(
+    () => initialWorkspace?.focusedPaneId ?? DEFAULT_PANE_SLOT.id,
+  );
+  const [layoutResetVersion, setLayoutResetVersion] = useState<number>(0);
   const [paneDataById, setPaneDataById] = useState<Readonly<Record<string, PaneRuntimeState>>>(
-    () => ({ "pane-0": EMPTY_PANE_RUNTIME_STATE }),
+    () => {
+      const initial: Record<string, PaneRuntimeState> = {};
+      for (const pane of initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT]) {
+        initial[pane.id] = EMPTY_PANE_RUNTIME_STATE;
+      }
+      return initial;
+    },
   );
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [venueCapabilities, setVenueCapabilities] = useState<readonly VenueDataCapability[]>([]);
@@ -292,10 +316,7 @@ export function App({
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
 
-  const visiblePanes = useMemo(
-    () => paneSlots.slice(0, getVisiblePaneCount(chartLayout)),
-    [paneSlots, chartLayout],
-  );
+  const visiblePanes = paneSlots;
   const isMultiPane = visiblePanes.length > 1;
   const focusedPane = useMemo(
     () => visiblePanes.find((p) => p.id === focusedPaneId) ?? visiblePanes[0]!,
@@ -327,7 +348,12 @@ export function App({
     Record<string, ReturnType<typeof setTimeout> | undefined>
   >({});
   const focusMetaSeqRef = useRef<number>(0);
-  const pickerTargetPaneIdRef = useRef<string | null>(null);
+  const nextPaneSeqRef = useRef<number>(
+    computeNextPaneSeq(initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT]),
+  );
+  const pickerIntentRef = useRef<
+    { readonly kind: "replace"; readonly paneId: string | null } | { readonly kind: "new-chart" }
+  >({ kind: "replace", paneId: null });
   const bootstrappedRef = useRef<boolean>(false);
   const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
 
@@ -499,7 +525,10 @@ export function App({
 
   const setInstrumentId = useCallback(
     (nextInstrumentId: string) => {
-      const targetId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
+      const targetId =
+        pickerIntentRef.current.kind === "replace" && pickerIntentRef.current.paneId
+          ? pickerIntentRef.current.paneId
+          : focusedPaneRef.current.id;
       setPaneInstrument(targetId, nextInstrumentId);
     },
     [setPaneInstrument],
@@ -1492,9 +1521,41 @@ export function App({
     [gatewayClient],
   );
 
+  const addChartPane = useCallback(
+    (nextInstrumentId: string) => {
+      const prevFocused = focusedPaneRef.current;
+      const newPaneId = `pane-${nextPaneSeqRef.current}`;
+      nextPaneSeqRef.current += 1;
+      const newSlot: ChartPaneSlot = {
+        id: newPaneId,
+        instrumentId: nextInstrumentId,
+        timeframe: "1h",
+      };
+      setPaneSlots((prev) => {
+        const base = linkSymbolRef.current
+          ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
+          : prev;
+        const next = [...base, newSlot];
+        paneSlotsRef.current = next;
+        visiblePanesRef.current = next;
+        return next;
+      });
+      focusedPaneRef.current = newSlot;
+      setFocusedPaneId(newPaneId);
+      setPaneDataById((prev) => ({
+        ...prev,
+        [newPaneId]: EMPTY_PANE_RUNTIME_STATE,
+      }));
+      if (nextInstrumentId !== prevFocused.instrumentId) {
+        void syncFocusedInstrumentMeta(nextInstrumentId);
+      }
+    },
+    [syncFocusedInstrumentMeta],
+  );
+
   const selectInstrumentFromVenue = useCallback(
     async (venue: string, nextInstrumentId: string) => {
-      const targetPaneId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
+      const intent = pickerIntentRef.current;
       await runMutation(async () => {
         const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
         const [instrumentList, auditList] = await Promise.all([
@@ -1503,10 +1564,15 @@ export function App({
         ]);
         setInstruments(instrumentList);
         setAudits(auditList);
-        setPaneInstrument(targetPaneId, selected.instrumentId);
+        if (intent.kind === "new-chart") {
+          addChartPane(selected.instrumentId);
+        } else {
+          const targetPaneId = intent.paneId ?? focusedPaneRef.current.id;
+          setPaneInstrument(targetPaneId, selected.instrumentId);
+        }
       });
     },
-    [gatewayClient, runMutation, setPaneInstrument],
+    [addChartPane, gatewayClient, runMutation, setPaneInstrument],
   );
 
   const openDownloadsModal = useCallback((preselectedInstrument?: Instrument) => {
@@ -1827,56 +1893,76 @@ export function App({
     [syncFocusedInstrumentMeta],
   );
 
-  const setChartLayoutMode = useCallback(
-    (nextLayout: ChartLayoutMode) => {
-      const prevVisible = visiblePanesRef.current;
-      const nextVisible = paneSlotsRef.current.slice(0, getVisiblePaneCount(nextLayout));
-      const prevFocused = focusedPaneRef.current;
-      if (!nextVisible.some((p) => p.id === prevFocused.id)) {
-        const nextFocused = nextVisible[0]!;
-        focusedPaneRef.current = nextFocused;
-        setFocusedPaneId(nextFocused.id);
-        if (nextFocused.instrumentId !== prevFocused.instrumentId) {
-          void syncFocusedInstrumentMeta(nextFocused.instrumentId);
-        }
+  const resetWorkspaceLayout = useCallback(() => {
+    const prevFocused = focusedPaneRef.current;
+    clearPersistedWorkspaceLayout();
+    latestDockviewLayoutRef.current = null;
+    for (const [id, timer] of Object.entries(paneHistoryTimerRef.current)) {
+      if (id !== DEFAULT_PANE_SLOT.id && timer !== undefined) {
+        clearTimeout(timer);
+        delete paneHistoryTimerRef.current[id];
       }
-      visiblePanesRef.current = nextVisible;
-      setChartLayout(nextLayout);
-      if (nextVisible.length < prevVisible.length) {
-        syncFocusedStreams();
+    }
+    for (const id of Object.keys(paneLoadedMarketRef.current)) {
+      if (id !== DEFAULT_PANE_SLOT.id) {
+        delete paneLoadedMarketRef.current[id];
+        delete paneBarsRef.current[id];
+        delete paneReqSeqRef.current[id];
+        delete paneLoadingRef.current[id];
+        delete paneLoadingMoreRef.current[id];
       }
-    },
-    [syncFocusedInstrumentMeta, syncFocusedStreams],
-  );
+    }
+    const existingZero = paneSlotsRef.current.find((p) => p.id === DEFAULT_PANE_SLOT.id);
+    const defaultSlot: ChartPaneSlot = existingZero ?? DEFAULT_PANE_SLOT;
+    const resetSlots = [DEFAULT_PANE_SLOT];
+    paneSlotsRef.current = resetSlots;
+    visiblePanesRef.current = resetSlots;
+    focusedPaneRef.current = DEFAULT_PANE_SLOT;
+    nextPaneSeqRef.current = 1;
+    setPaneSlots(resetSlots);
+    setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+    setPaneDataById((prev) => ({
+      [DEFAULT_PANE_SLOT.id]:
+        defaultSlot.instrumentId === DEFAULT_PANE_SLOT.instrumentId &&
+        defaultSlot.timeframe === DEFAULT_PANE_SLOT.timeframe
+          ? (prev[DEFAULT_PANE_SLOT.id] ?? EMPTY_PANE_RUNTIME_STATE)
+          : EMPTY_PANE_RUNTIME_STATE,
+    }));
+    if (
+      defaultSlot.instrumentId !== DEFAULT_PANE_SLOT.instrumentId ||
+      defaultSlot.timeframe !== DEFAULT_PANE_SLOT.timeframe
+    ) {
+      delete paneLoadedMarketRef.current[DEFAULT_PANE_SLOT.id];
+    }
+    setLayoutResetVersion((v) => v + 1);
+    if (prevFocused.instrumentId !== DEFAULT_PANE_SLOT.instrumentId) {
+      void syncFocusedInstrumentMeta(DEFAULT_PANE_SLOT.instrumentId);
+    }
+    syncFocusedStreams();
+  }, [syncFocusedInstrumentMeta, syncFocusedStreams]);
+
+  const handleWorkspaceFallback = useCallback(() => {
+    latestDockviewLayoutRef.current = null;
+    const resetSlots = [DEFAULT_PANE_SLOT];
+    paneSlotsRef.current = resetSlots;
+    visiblePanesRef.current = resetSlots;
+    focusedPaneRef.current = DEFAULT_PANE_SLOT;
+    nextPaneSeqRef.current = 1;
+    setPaneSlots(resetSlots);
+    setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+  }, []);
 
   const closePane = useCallback(
     (paneId: string) => {
       const curSlots = paneSlotsRef.current;
-      const curVisible = visiblePanesRef.current;
-      if (curVisible.length <= 1) return;
+      if (curSlots.length <= 1) return;
       const closingIdx = curSlots.findIndex((p) => p.id === paneId);
-      if (closingIdx < 0 || closingIdx >= curVisible.length) return;
+      if (closingIdx < 0) return;
 
-      let nextLayout: ChartLayoutMode = "single";
-      let nextSlots: readonly ChartPaneSlot[];
-      if (curVisible.length === 4) {
-        const closed = curSlots[closingIdx]!;
-        const remaining = curSlots.filter((p) => p.id !== paneId);
-        nextSlots = [...remaining, closed];
-        nextLayout = "split-v";
-      } else {
-        const survivingIdx = closingIdx === 0 ? 1 : 0;
-        const surviving = curSlots[survivingIdx]!;
-        const closed = curSlots[closingIdx]!;
-        nextSlots = [surviving, closed, ...curSlots.slice(2)];
-        nextLayout = "single";
-      }
-
-      const nextVisible = nextSlots.slice(0, getVisiblePaneCount(nextLayout));
+      const nextSlots = curSlots.filter((p) => p.id !== paneId);
       const prevFocused = focusedPaneRef.current;
-      const existingFocused = nextVisible.find((p) => p.id === prevFocused.id);
-      if (!existingFocused) {
-        const nextFocused = nextVisible[0]!;
+      if (prevFocused.id === paneId) {
+        const nextFocused = nextSlots[Math.min(closingIdx, nextSlots.length - 1)]!;
         focusedPaneRef.current = nextFocused;
         setFocusedPaneId(nextFocused.id);
         if (nextFocused.instrumentId !== prevFocused.instrumentId) {
@@ -1884,10 +1970,25 @@ export function App({
         }
       }
 
+      const timer = paneHistoryTimerRef.current[paneId];
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        delete paneHistoryTimerRef.current[paneId];
+      }
+      delete paneLoadedMarketRef.current[paneId];
+      delete paneBarsRef.current[paneId];
+      delete paneReqSeqRef.current[paneId];
+      delete paneLoadingRef.current[paneId];
+      delete paneLoadingMoreRef.current[paneId];
+
       paneSlotsRef.current = nextSlots;
-      visiblePanesRef.current = nextVisible;
+      visiblePanesRef.current = nextSlots;
       setPaneSlots(nextSlots);
-      setChartLayout(nextLayout);
+      setPaneDataById((prev) => {
+        const next = { ...prev };
+        delete next[paneId];
+        return next;
+      });
       syncFocusedStreams();
     },
     [syncFocusedInstrumentMeta, syncFocusedStreams],
@@ -1932,13 +2033,12 @@ export function App({
       onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
       onOpenSymbolPicker: () => {
         focusPane(pane.id);
-        pickerTargetPaneIdRef.current = pane.id;
+        pickerIntentRef.current = { kind: "replace", paneId: pane.id };
         setPickerOpen(true);
       },
       onLoadMoreHistory: (beforeTs) => loadMoreHistoryForPane(pane.id, beforeTs),
       onRefreshPane: () =>
         refreshPaneMarket(pane.id, pane.instrumentId, pane.timeframe, false, isFocused),
-      onClosePane: isMultiPane ? () => closePane(pane.id) : undefined,
     };
   });
 
@@ -1973,7 +2073,7 @@ export function App({
               title={instrumentId}
               aria-label={messages.venuePickerAria}
               onClick={() => {
-                pickerTargetPaneIdRef.current = null;
+                pickerIntentRef.current = { kind: "replace", paneId: null };
                 setPickerOpen(true);
               }}
             >
@@ -1992,59 +2092,32 @@ export function App({
 
             {!isMobile && (
               <>
-                <div
-                  className="header-layout-switcher"
-                  data-testid="chart-layout-switcher"
-                  role="group"
-                  aria-label={messages.chartLayoutAria}
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs header-new-chart-btn"
+                  data-testid="add-chart-btn"
+                  title={messages.newChartTitle}
+                  onClick={() => {
+                    pickerIntentRef.current = { kind: "new-chart" };
+                    setPickerOpen(true);
+                  }}
                 >
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "single" ? "is-active" : ""}`}
-                    data-testid="layout-btn-single"
-                    aria-label={messages.layoutSingle}
-                    title={messages.layoutSingle}
-                    aria-pressed={chartLayout === "single"}
-                    onClick={() => setChartLayoutMode("single")}
-                  >
-                    <Square size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "split-v" ? "is-active" : ""}`}
-                    data-testid="layout-btn-split-v"
-                    aria-label={messages.layoutSplitV}
-                    title={messages.layoutSplitV}
-                    aria-pressed={chartLayout === "split-v"}
-                    onClick={() => setChartLayoutMode("split-v")}
-                  >
-                    <Columns2 size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "split-h" ? "is-active" : ""}`}
-                    data-testid="layout-btn-split-h"
-                    aria-label={messages.layoutSplitH}
-                    title={messages.layoutSplitH}
-                    aria-pressed={chartLayout === "split-h"}
-                    onClick={() => setChartLayoutMode("split-h")}
-                  >
-                    <Rows2 size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "grid-4" ? "is-active" : ""}`}
-                    data-testid="layout-btn-grid-4"
-                    aria-label={messages.layoutGrid4}
-                    title={messages.layoutGrid4}
-                    aria-pressed={chartLayout === "grid-4"}
-                    onClick={() => setChartLayoutMode("grid-4")}
-                  >
-                    <LayoutGrid size={13} aria-hidden="true" />
-                  </button>
-                </div>
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{messages.newChartBtn}</span>
+                </button>
 
-                {chartLayout !== "single" && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs header-reset-layout-btn"
+                  data-testid="reset-layout-btn"
+                  title={messages.resetLayoutTitle}
+                  onClick={resetWorkspaceLayout}
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>{messages.resetLayoutBtn}</span>
+                </button>
+
+                {isMultiPane && (
                   <button
                     type="button"
                     className={`header-link-symbol-btn ${linkSymbol ? "is-active" : ""}`}
@@ -2225,24 +2298,19 @@ export function App({
               <div className="workbench-center-col">
                 <div className="workbench-upper-row">
                   <div className="workbench-chart-stage">
-                    <div
-                      className={`workbench-chart-grid layout-${chartLayout}`}
-                      data-testid="workbench-chart-grid"
-                      data-chart-layout={chartLayout}
-                    >
-                      {paneBindings.map((binding) => (
-                        <div
-                          key={binding.paneId}
-                          className={`chart-grid-cell${binding.isMultiPane ? " is-multi-pane" : ""}${binding.isMultiPane && binding.isFocused ? " is-focused" : ""}`}
-                          data-testid={`chart-grid-cell-${binding.paneId}`}
-                          data-pane-focused={binding.isFocused ? "true" : "false"}
-                          onMouseDown={binding.isMultiPane ? binding.onFocus : undefined}
-                          onClick={binding.isMultiPane ? binding.onFocus : undefined}
-                        >
-                          <ChartPane pane={binding} />
-                        </div>
-                      ))}
-                    </div>
+                    <ChartWorkspace
+                      paneBindings={paneBindings}
+                      focusedPaneId={focusedPane.id}
+                      theme={theme}
+                      initialDockviewLayout={latestDockviewLayoutRef.current}
+                      layoutResetVersion={layoutResetVersion}
+                      onFocusPane={focusPane}
+                      onClosePane={closePane}
+                      onLayoutSnapshot={(json) => {
+                        latestDockviewLayoutRef.current = json;
+                      }}
+                      onFallbackToDefault={handleWorkspaceFallback}
+                    />
                   </div>
 
                   {rightInspectorTab !== null && (
@@ -2453,7 +2521,7 @@ export function App({
         <InstrumentPickerModal
           open={pickerOpen}
           onClose={() => {
-            pickerTargetPaneIdRef.current = null;
+            pickerIntentRef.current = { kind: "replace", paneId: null };
             setPickerOpen(false);
           }}
           onOpenDownloadForInstrument={(inst) => openDownloadsModal(inst)}

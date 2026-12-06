@@ -363,40 +363,23 @@ body,
   flex-shrink: 0;
 }
 
-.header-layout-switcher {
+.header-new-chart-btn,
+.header-reset-layout-btn {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 6px;
-  background: var(--talaria-card);
-  border: 1px solid var(--talaria-border);
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
-.layout-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 22px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--talaria-muted);
-  cursor: pointer;
-}
-
-.layout-mode-btn:hover {
-  background: var(--talaria-hover);
+.header-new-chart-btn:hover,
+.header-reset-layout-btn:hover {
+  border-color: var(--talaria-accent);
   color: var(--talaria-fg);
-}
-
-.layout-mode-btn.is-active {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.55);
-  color: var(--talaria-accent);
 }
 
 .header-link-symbol-btn {
@@ -512,37 +495,138 @@ body,
   overflow: hidden;
 }
 
-.workbench-chart-grid {
+.chart-workspace-dockview {
   width: 100%;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  display: grid;
-  gap: 1px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--talaria-bg);
+}
+
+.talaria-dockview {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  --dv-tabs-and-actions-container-height: 30px;
+  --dv-tabs-and-actions-container-font-size: 11.5px;
+  --dv-group-view-background-color: var(--talaria-bg);
+  --dv-tabs-and-actions-container-background-color: var(--talaria-rail);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--talaria-card);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--talaria-rail);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--talaria-bg);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--talaria-rail);
+  --dv-activegroup-visiblepanel-tab-color: var(--talaria-fg);
+  --dv-activegroup-hiddenpanel-tab-color: var(--talaria-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--talaria-fg);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--talaria-muted);
+  --dv-tab-divider-color: var(--talaria-border);
+  --dv-separator-border: var(--talaria-border);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--talaria-accent);
+  --dv-drag-over-background-color: rgba(56, 189, 248, 0.14);
+  --dv-drag-over-border: 2px solid var(--talaria-accent);
+  --dv-icon-hover-background-color: var(--talaria-hover);
+}
+
+.talaria-dockview .dv-tab {
+  padding: 0 8px;
+}
+
+.dv-chart-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+  max-width: 220px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.dv-chart-tab.is-focused {
+  color: var(--talaria-fg);
+}
+
+.dv-chart-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
   background: var(--talaria-border);
+  flex-shrink: 0;
 }
 
-.workbench-chart-grid.layout-single {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+.dv-chart-tab-dot.is-focused {
+  background: var(--talaria-accent);
 }
 
-.workbench-chart-grid.layout-split-v {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: minmax(0, 1fr);
+.dv-chart-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.workbench-chart-grid.layout-split-h {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+.dv-chart-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
-.workbench-chart-grid.layout-grid-4 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+.dv-chart-tab-close:hover {
+  background: var(--talaria-hover);
+  color: var(--talaria-danger);
 }
 
-.chart-grid-cell {
+.dv-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 0 6px;
+}
+
+.dv-group-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+}
+
+.dv-group-action-btn:hover {
+  background: var(--talaria-hover);
+  color: var(--talaria-fg);
+}
+
+.dv-group-action-btn.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--talaria-accent);
+}
+
+.dv-chart-panel-host {
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -551,12 +635,20 @@ body,
   position: relative;
 }
 
-.chart-grid-cell.is-multi-pane {
-  box-shadow: inset 0 0 0 1px transparent;
+.dv-chart-panel-host .chart-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
 }
 
-.chart-grid-cell.is-multi-pane.is-focused {
+.dv-chart-panel-host.is-multi-pane.is-focused {
   box-shadow: inset 0 0 0 1px var(--talaria-accent);
+}
+
+.chart-workspace-dockview .chart-surface-container,
+.chart-workspace-dockview .talaria-chart-surface,
+.chart-workspace-dockview .talaria-chart-host {
+  min-height: 0 !important;
 }
 
 .panel-body {
@@ -736,6 +828,18 @@ body,
 .talaria-vela-attribution {
   background: var(--talaria-surface);
   color: var(--talaria-muted);
+  gap: 8px;
+  overflow: hidden;
+}
+
+.talaria-vela-attribution .talaria-chart-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.talaria-vela-attribution > span:last-child {
+  flex-shrink: 0;
 }
 
 .talaria-vela-attribution a {

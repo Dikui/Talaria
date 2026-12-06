@@ -203,12 +203,13 @@ export interface WorkbenchMessages {
   readonly wsHttp: string;
   readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
   readonly keepDaemon: string;
-  readonly addChart: string;
-  readonly chartLayoutAria: string;
-  readonly layoutSingle: string;
-  readonly layoutSplitV: string;
-  readonly layoutSplitH: string;
-  readonly layoutGrid4: string;
+  readonly newChartBtn: string;
+  readonly newChartTitle: string;
+  readonly resetLayoutBtn: string;
+  readonly resetLayoutTitle: string;
+  readonly chartWorkspaceAria: string;
+  readonly paneMaximizeAria: string;
+  readonly paneRestoreAria: string;
   readonly linkSymbolLabel: string;
   readonly linkSymbolTitle: string;
   readonly paneFocusedBadge: string;
@@ -614,12 +615,13 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     LATCHED_STOP: "单向停止已锁死",
   },
   keepDaemon: "关窗保留后台",
-  addChart: "+ 图表",
-  chartLayoutAria: "分屏布局",
-  layoutSingle: "单图",
-  layoutSplitV: "左右双图",
-  layoutSplitH: "上下双图",
-  layoutGrid4: "四宫格",
+  newChartBtn: "新图表",
+  newChartTitle: "打开标的选择器并在新面板打开图表",
+  resetLayoutBtn: "重置布局",
+  resetLayoutTitle: "恢复默认图表布局",
+  chartWorkspaceAria: "多图停靠工作区",
+  paneMaximizeAria: "最大化面板",
+  paneRestoreAria: "还原面板",
   linkSymbolLabel: "同币联动",
   linkSymbolTitle: "开启后切换任一窗格标的，所有分屏同步切换标的并保留各自周期",
   paneFocusedBadge: "焦点",
@@ -1067,12 +1069,13 @@ const EN_MESSAGES: WorkbenchMessages = {
     LATCHED_STOP: "LATCHED_STOP",
   },
   keepDaemon: "Keep Daemon",
-  addChart: "+ Chart",
-  chartLayoutAria: "Chart layout",
-  layoutSingle: "Single chart",
-  layoutSplitV: "Split left/right",
-  layoutSplitH: "Split top/bottom",
-  layoutGrid4: "2×2 grid",
+  newChartBtn: "New Chart",
+  newChartTitle: "Open symbol picker to add a chart panel",
+  resetLayoutBtn: "Reset Layout",
+  resetLayoutTitle: "Reset workspace to default layout",
+  chartWorkspaceAria: "Dockable chart workspace",
+  paneMaximizeAria: "Maximize panel",
+  paneRestoreAria: "Restore panel",
   linkSymbolLabel: "Sync symbol",
   linkSymbolTitle: "Sync symbol across all panes while keeping each pane's timeframe",
   paneFocusedBadge: "Active",
