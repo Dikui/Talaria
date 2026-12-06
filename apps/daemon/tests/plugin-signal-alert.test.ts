@@ -82,6 +82,57 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+async function setupSignalAlertHarness() {
+  const dir = makeTempDir();
+  // 7 closed bars forming a confirmed swing high at index 3 (high = 50300.0) with confirmBars = 3
+  const initialBars: BarRecord[] = [
+    makeBar(0, "49980.0", "50050.0", "49900.0", "50000.0"),
+    makeBar(1, "50000.0", "50080.0", "49920.0", "50040.0"),
+    makeBar(2, "50040.0", "50100.0", "49950.0", "50060.0"),
+    makeBar(3, "50060.0", "50300.0", "50000.0", "50150.0"),
+    makeBar(4, "50150.0", "50120.0", "49980.0", "50050.0"),
+    makeBar(5, "50050.0", "50100.0", "49970.0", "50030.0"),
+    makeBar(6, "50030.0", "50090.0", "49960.0", "50040.0"),
+  ];
+
+  const feed = new FixtureMarketFeed({ bars: initialBars });
+  const dataFoundation = new TalariaDataFoundation({ dataDir: dir, feed });
+  await dataFoundation.backfill({ instrumentId: INSTRUMENT_ID, timeframe: TIMEFRAME });
+
+  const registry = new PluginRegistry({ pluginsDir: WORKSPACE_PLUGINS_DIR });
+  const core = new DeterministicCore({
+    dataFoundation,
+    registry,
+    dbPath: path.join(dir, "core_state.sqlite"),
+  });
+  await core.initialize();
+
+  const gateway = new PermissionGateway({
+    dataFoundation,
+    core,
+    dbPath: path.join(dir, "gateway.sqlite"),
+  });
+
+  cleanups.push(async () => {
+    feed.complete();
+    await gateway.dispose();
+    core.close();
+    await dataFoundation.close();
+  });
+
+  const plugins = await gateway.listPlugins(HUMAN_CTX);
+  for (const plugin of plugins) {
+    await gateway.setPluginConfig(HUMAN_CTX, {
+      pluginId: plugin.manifest.id,
+      enabled: plugin.manifest.id === "signal.structure-touch",
+      params: plugin.config?.params ?? {},
+      updatedTs: BASE_TS + 7 * ONE_MIN_MS,
+    });
+  }
+
+  return { feed, core, gateway, plugins };
+}
+
 afterEach(async () => {
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
@@ -97,51 +148,8 @@ afterEach(async () => {
 
 describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
   it("creates plugin_signal rule via PermissionGateway, triggers on closed bar from virtual feed, and freezes verified ALERT_TRIGGER EvidenceSnapshot with pluginContext", async () => {
-    const dir = makeTempDir();
-    // 7 closed bars forming a confirmed swing high at index 3 (high = 50300.0) with confirmBars = 3
-    const initialBars: BarRecord[] = [
-      makeBar(0, "49980.0", "50050.0", "49900.0", "50000.0"),
-      makeBar(1, "50000.0", "50080.0", "49920.0", "50040.0"),
-      makeBar(2, "50040.0", "50100.0", "49950.0", "50060.0"),
-      makeBar(3, "50060.0", "50300.0", "50000.0", "50150.0"),
-      makeBar(4, "50150.0", "50120.0", "49980.0", "50050.0"),
-      makeBar(5, "50050.0", "50100.0", "49970.0", "50030.0"),
-      makeBar(6, "50030.0", "50090.0", "49960.0", "50040.0"),
-    ];
+    const { feed, core, gateway, plugins } = await setupSignalAlertHarness();
 
-    const feed = new FixtureMarketFeed({ bars: initialBars });
-    const dataFoundation = new TalariaDataFoundation({
-      dataDir: dir,
-      feed,
-    });
-    await dataFoundation.backfill({
-      instrumentId: INSTRUMENT_ID,
-      timeframe: TIMEFRAME,
-    });
-
-    const registry = new PluginRegistry({ pluginsDir: WORKSPACE_PLUGINS_DIR });
-    const core = new DeterministicCore({
-      dataFoundation,
-      registry,
-      dbPath: path.join(dir, "core_state.sqlite"),
-    });
-    await core.initialize();
-
-    const gateway = new PermissionGateway({
-      dataFoundation,
-      core,
-      dbPath: path.join(dir, "gateway.sqlite"),
-    });
-
-    cleanups.push(async () => {
-      feed.complete();
-      await gateway.dispose();
-      core.close();
-      await dataFoundation.close();
-    });
-
-    // Enable only signal.structure-touch so test stays focused & fast while verifying pluginContext
-    const plugins = await gateway.listPlugins(HUMAN_CTX);
     const structureTouch = plugins.find((p) => p.manifest.id === "signal.structure-touch");
     expect(structureTouch?.manifest.signalsSchema?.structure_break_up).toEqual({
       label: "Structure Break Up",
@@ -149,22 +157,12 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       description: expect.any(String),
     });
 
-    for (const plugin of plugins) {
-      await gateway.setPluginConfig(HUMAN_CTX, {
-        pluginId: plugin.manifest.id,
-        enabled: plugin.manifest.id === "signal.structure-touch",
-        params: plugin.config?.params ?? {},
-        updatedTs: BASE_TS + 7 * ONE_MIN_MS,
-      });
-    }
-
     const emittedEvents: CoreEvent[] = [];
     const unsubscribe = core.eventStream.subscribe((evt) => {
       emittedEvents.push(evt);
     });
     cleanups.push(unsubscribe);
 
-    // Create plugin_signal rule via PermissionGateway; core subscribes to virtual stream
     const createdRule = await gateway.upsertAlertRule(HUMAN_CTX, {
       alertId: "alert-signal-e2e-1",
       instrumentId: INSTRUMENT_ID,
@@ -186,7 +184,6 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       signalName: "structure_break_up",
     });
 
-    // Ensure stream subscription is active before pushing live virtual ticks
     await core.setFocusedStreams([{ instrumentId: INSTRUMENT_ID, timeframe: TIMEFRAME }]);
     await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -269,50 +266,7 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
   });
 
   it("matches wildcard signalName '*' for any emitted signal from the selected plugin", async () => {
-    const dir = makeTempDir();
-    const initialBars: BarRecord[] = [
-      makeBar(0, "49980.0", "50050.0", "49900.0", "50000.0"),
-      makeBar(1, "50000.0", "50080.0", "49920.0", "50040.0"),
-      makeBar(2, "50040.0", "50100.0", "49950.0", "50060.0"),
-      makeBar(3, "50060.0", "50300.0", "50000.0", "50150.0"),
-      makeBar(4, "50150.0", "50120.0", "49980.0", "50050.0"),
-      makeBar(5, "50050.0", "50100.0", "49970.0", "50030.0"),
-      makeBar(6, "50030.0", "50090.0", "49960.0", "50040.0"),
-    ];
-
-    const feed = new FixtureMarketFeed({ bars: initialBars });
-    const dataFoundation = new TalariaDataFoundation({ dataDir: dir, feed });
-    await dataFoundation.backfill({ instrumentId: INSTRUMENT_ID, timeframe: TIMEFRAME });
-
-    const registry = new PluginRegistry({ pluginsDir: WORKSPACE_PLUGINS_DIR });
-    const core = new DeterministicCore({
-      dataFoundation,
-      registry,
-      dbPath: path.join(dir, "core_state.sqlite"),
-    });
-    await core.initialize();
-
-    const gateway = new PermissionGateway({
-      dataFoundation,
-      core,
-      dbPath: path.join(dir, "gateway.sqlite"),
-    });
-    cleanups.push(async () => {
-      feed.complete();
-      await gateway.dispose();
-      core.close();
-      await dataFoundation.close();
-    });
-
-    const plugins = await gateway.listPlugins(HUMAN_CTX);
-    for (const plugin of plugins) {
-      await gateway.setPluginConfig(HUMAN_CTX, {
-        pluginId: plugin.manifest.id,
-        enabled: plugin.manifest.id === "signal.structure-touch",
-        params: plugin.config?.params ?? {},
-        updatedTs: BASE_TS + 7 * ONE_MIN_MS,
-      });
-    }
+    const { feed, core, gateway } = await setupSignalAlertHarness();
 
     await gateway.upsertAlertRule(HUMAN_CTX, {
       alertId: "alert-signal-wildcard",

@@ -6,6 +6,7 @@ import type {
   DerivativeKind,
   DownloadRangePreset,
   OutputSource,
+  PluginSignalDirection,
   Principal,
   ProposalDraft,
   ProposalDraftKind,
@@ -351,9 +352,10 @@ export interface WorkbenchMessages {
   readonly alertPluginDisabledWarning: string;
   readonly alertPluginDisabledBadge: string;
   readonly alertPluginDisabledShort: string;
-  readonly signalDirections: Readonly<Record<"bullish" | "bearish" | "neutral", string>>;
+  readonly signalDirections: Readonly<Record<PluginSignalDirection, string>>;
   readonly createAlertBtn: string;
   readonly alertRequiredError: string;
+  readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
   readonly disableBtn: string;
   readonly triggersTitle: string;
@@ -935,6 +937,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   createAlertBtn: "新建预警",
   alertRequiredError: "请输入预警名称和目标值。",
+  alertSignalRequiredError: "请输入预警名称并选择插件信号。",
   emptyAlerts: "暂无生效中的盘面预警。",
   disableBtn: "停用",
   triggersTitle: "预警触发与证据快照",
@@ -1585,6 +1588,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   createAlertBtn: "Create Alert",
   alertRequiredError: "Alert name and target value are required.",
+  alertSignalRequiredError: "Alert name and plugin signal are required.",
   emptyAlerts: "No active alerts configured.",
   disableBtn: "Disable",
   triggersTitle: "Alert Triggers & EvidenceSnapshots",

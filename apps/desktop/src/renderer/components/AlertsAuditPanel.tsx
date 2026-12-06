@@ -35,9 +35,8 @@ function formatTriggerSignalSummary(
   if (emittedMatch) {
     const signalName = emittedMatch[1]!;
     const direction = emittedMatch[2] as PluginSignalDirection | undefined;
-    const spec = plugin?.manifest.signalsSchema?.[signalName];
-    if (spec) {
-      return `${spec.label} (${signalName} · ${t.signalDirections[spec.direction]})`;
+    if (plugin?.manifest.signalsSchema?.[signalName]) {
+      return formatSignalLabel(signalName, plugin, t);
     }
     return direction
       ? `${signalName} (${t.signalDirections[direction]})`
@@ -112,7 +111,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     setAlertError(null);
     if (alertKind === "plugin_signal") {
       if (!alertName.trim() || !effectivePluginId || !effectiveSignalName) {
-        setAlertError(t.alertRequiredError);
+        setAlertError(t.alertSignalRequiredError);
         return;
       }
       try {
@@ -221,9 +220,9 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   onChange={(e) => setSelectedSignalName(e.target.value)}
                 >
                   <option value="*">{t.alertSignalAllOption}</option>
-                  {signalSchemaEntries.map(([signalName, spec]) => (
+                  {signalSchemaEntries.map(([signalName]) => (
                     <option key={signalName} value={signalName}>
-                      {`${spec.label} (${signalName} · ${t.signalDirections[spec.direction]})`}
+                      {formatSignalLabel(signalName, selectedSignalPlugin ?? undefined, t)}
                     </option>
                   ))}
                 </select>
