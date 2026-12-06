@@ -10,4 +10,5 @@ apps/desktop/src/electron/main.ts  token: connection\.humanToken,$
 apps/desktop/src/renderer/lib/connection.ts  (const token = params\.get\("token"\) \?\? params\.get\("humanToken"\);|humanToken: json\.humanToken,)$
 apps/desktop/tests/five-part-e2e.test.ts  const agentToken = daemon\.descriptor\.tokens\.EXTERNAL_AGENT;$
 apps/desktop/vite.config.ts  humanToken: (envToken|raw\.tokens\.HUMAN),$
+apps/desktop/tests/part3-e2e.test.tsx  humanToken: daemon\.descriptor\.tokens\.HUMAN,$
 ```
