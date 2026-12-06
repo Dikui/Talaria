@@ -382,7 +382,14 @@ body,
   color: var(--talaria-fg);
 }
 
-.header-link-symbol-btn {
+.header-link-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.header-link-menu-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -399,15 +406,75 @@ body,
   cursor: pointer;
 }
 
-.header-link-symbol-btn:hover {
+.header-link-menu-btn:hover,
+.header-link-menu-btn.is-open {
   background: var(--talaria-hover);
   color: var(--talaria-fg);
 }
 
-.header-link-symbol-btn.is-active {
+.header-link-menu-btn.is-active {
   background: rgba(16, 185, 129, 0.14);
   border-color: rgba(16, 185, 129, 0.5);
   color: var(--talaria-up);
+}
+
+.header-link-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.22);
+  color: var(--talaria-up);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.header-link-caret {
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.link-menu-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 800;
+  min-width: 164px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.link-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--talaria-fg);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.link-menu-item:hover {
+  background: var(--talaria-hover);
+}
+
+.link-menu-item input[type="checkbox"] {
+  accent-color: var(--talaria-accent);
+  margin: 0;
+  cursor: pointer;
 }
 
 .header-downloads-btn {

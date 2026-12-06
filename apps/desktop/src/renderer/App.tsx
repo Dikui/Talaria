@@ -58,6 +58,13 @@ import {
   type VenueDescriptor,
   type ViewingCacheStats,
 } from "@talaria/types";
+import {
+  ChartSyncHub,
+  DEFAULT_LINKAGE_SETTINGS,
+  LINKAGE_KEYS,
+  type ChartLinkageKey,
+  type ChartLinkageSettings,
+} from "../chart/chart-sync-hub.js";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
 import {
@@ -284,7 +291,11 @@ export function App({
   const latestDockviewLayoutRef = useRef<SerializedDockview | null>(
     initialWorkspace?.dockview ?? null,
   );
-  const [linkSymbol, setLinkSymbol] = useState<boolean>(false);
+  const [linkageSettings, setLinkageSettings] = useState<ChartLinkageSettings>(
+    () => initialWorkspace?.linkage ?? DEFAULT_LINKAGE_SETTINGS,
+  );
+  const [linkMenuOpen, setLinkMenuOpen] = useState<boolean>(false);
+  const linkMenuRef = useRef<HTMLDivElement | null>(null);
   const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(
     () => initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT],
   );
@@ -454,8 +465,12 @@ export function App({
   focusedPaneRef.current = focusedPane;
   const paneSlotsRef = useRef(paneSlots);
   paneSlotsRef.current = paneSlots;
-  const linkSymbolRef = useRef(linkSymbol);
-  linkSymbolRef.current = linkSymbol;
+  const linkageSettingsRef = useRef(linkageSettings);
+  linkageSettingsRef.current = linkageSettings;
+  const chartSyncHubRef = useRef<ChartSyncHub | null>(null);
+  if (!chartSyncHubRef.current) {
+    chartSyncHubRef.current = new ChartSyncHub(linkageSettings);
+  }
 
   for (const pane of visiblePanes) {
     const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
@@ -533,6 +548,30 @@ export function App({
   );
 
   useEffect(() => {
+    chartSyncHubRef.current?.setFocusedPaneId(focusedPane.id);
+  }, [focusedPane.id]);
+
+  useEffect(() => {
+    if (!linkMenuOpen || typeof document === "undefined") return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (linkMenuRef.current && !linkMenuRef.current.contains(event.target as Node)) {
+        setLinkMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLinkMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [linkMenuOpen]);
+
+  useEffect(() => {
     if (!settingsMenuOpen || typeof document === "undefined") return;
     const handlePointerDown = (event: MouseEvent) => {
       if (settingsRef.current && !settingsRef.current.contains(event.target as Node)) {
@@ -604,7 +643,7 @@ export function App({
 
   const setPaneInstrument = useCallback((paneId: string, nextInstrumentId: string) => {
     setPaneSlots((prev) => {
-      const next = linkSymbolRef.current
+      const next = linkageSettingsRef.current.symbol
         ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
         : prev.map((slot) =>
             slot.id === paneId ? { ...slot, instrumentId: nextInstrumentId } : slot,
@@ -627,9 +666,11 @@ export function App({
 
   const setPaneTimeframe = useCallback((paneId: string, nextTimeframe: Timeframe) => {
     setPaneSlots((prev) => {
-      const next = prev.map((slot) =>
-        slot.id === paneId ? { ...slot, timeframe: nextTimeframe } : slot,
-      );
+      const next = linkageSettingsRef.current.timeframe
+        ? prev.map((slot) => ({ ...slot, timeframe: nextTimeframe }))
+        : prev.map((slot) =>
+            slot.id === paneId ? { ...slot, timeframe: nextTimeframe } : slot,
+          );
       paneSlotsRef.current = next;
       return next;
     });
@@ -1731,10 +1772,10 @@ export function App({
       const newSlot: ChartPaneSlot = {
         id: newPaneId,
         instrumentId: nextInstrumentId,
-        timeframe: "1h",
+        timeframe: linkageSettingsRef.current.timeframe ? prevFocused.timeframe : "1h",
       };
       setPaneSlots((prev) => {
-        const base = linkSymbolRef.current
+        const base = linkageSettingsRef.current.symbol
           ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
           : prev;
         const next = [...base, newSlot];
@@ -2007,6 +2048,39 @@ export function App({
     setBottomConsoleTab((prev) => (prev === tab ? null : tab));
   }, []);
 
+  const toggleLinkage = useCallback((key: ChartLinkageKey) => {
+    const prev = linkageSettingsRef.current;
+    const next: ChartLinkageSettings = {
+      ...prev,
+      [key]: !prev[key],
+    };
+    linkageSettingsRef.current = next;
+    setLinkageSettings(next);
+    chartSyncHubRef.current?.setSettings(next);
+
+    if (key === "symbol" && next.symbol) {
+      const targetInstrumentId = focusedPaneRef.current.instrumentId;
+      setPaneSlots((prevSlots) => {
+        const updated = prevSlots.map((slot) => ({
+          ...slot,
+          instrumentId: targetInstrumentId,
+        }));
+        paneSlotsRef.current = updated;
+        return updated;
+      });
+    } else if (key === "timeframe" && next.timeframe) {
+      const targetTimeframe = focusedPaneRef.current.timeframe;
+      setPaneSlots((prevSlots) => {
+        const updated = prevSlots.map((slot) => ({
+          ...slot,
+          timeframe: targetTimeframe,
+        }));
+        paneSlotsRef.current = updated;
+        return updated;
+      });
+    }
+  }, []);
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -2052,6 +2126,9 @@ export function App({
     openSideTabs,
     bottomConsoleTab,
     focusedPluginId,
+    chartSyncHub: chartSyncHubRef.current,
+    linkageSettings,
+    toggleLinkage,
     setInstrumentId,
     setTimeframe,
     discoverVenueInstruments,
@@ -2132,6 +2209,10 @@ export function App({
     nextPaneSeqRef.current = 1;
     setPaneSlots(resetSlots);
     setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+    setLinkMenuOpen(false);
+    linkageSettingsRef.current = DEFAULT_LINKAGE_SETTINGS;
+    setLinkageSettings(DEFAULT_LINKAGE_SETTINGS);
+    chartSyncHubRef.current?.setSettings(DEFAULT_LINKAGE_SETTINGS);
     setPaneDataById((prev) => ({
       [DEFAULT_PANE_SLOT.id]:
         defaultSlot.instrumentId === DEFAULT_PANE_SLOT.instrumentId &&
@@ -2161,6 +2242,10 @@ export function App({
     nextPaneSeqRef.current = 1;
     setPaneSlots(resetSlots);
     setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+    setLinkMenuOpen(false);
+    linkageSettingsRef.current = DEFAULT_LINKAGE_SETTINGS;
+    setLinkageSettings(DEFAULT_LINKAGE_SETTINGS);
+    chartSyncHubRef.current?.setSettings(DEFAULT_LINKAGE_SETTINGS);
   }, []);
 
   const closePane = useCallback(
@@ -2205,23 +2290,6 @@ export function App({
     [syncFocusedInstrumentMeta, syncFocusedStreams],
   );
 
-  const toggleLinkSymbol = useCallback(() => {
-    const next = !linkSymbolRef.current;
-    linkSymbolRef.current = next;
-    setLinkSymbol(next);
-    if (next) {
-      const targetInstrumentId = focusedPaneRef.current.instrumentId;
-      setPaneSlots((prev) => {
-        const updated = prev.map((slot) => ({
-          ...slot,
-          instrumentId: targetInstrumentId,
-        }));
-        paneSlotsRef.current = updated;
-        return updated;
-      });
-    }
-  }, []);
-
   const paneBindings: readonly ChartPaneBinding[] = visiblePanes.map((pane) => {
     const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
     const isFocused = pane.id === focusedPane.id;
@@ -2258,6 +2326,7 @@ export function App({
     };
   });
 
+  const activeLinkCount = LINKAGE_KEYS.filter((key) => linkageSettings[key]).length;
   const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
   const activeAlertCount = alerts.filter((a) => a.enabled).length;
   const activeDownloadCount = downloadJobs.filter(
@@ -2333,19 +2402,50 @@ export function App({
                   <span>{messages.resetLayoutBtn}</span>
                 </button>
 
-                {isMultiPane && (
+                <div className="header-link-menu-wrap" ref={linkMenuRef}>
                   <button
                     type="button"
-                    className={`header-link-symbol-btn ${linkSymbol ? "is-active" : ""}`}
-                    data-testid="chart-link-symbol-btn"
-                    aria-pressed={linkSymbol}
-                    title={messages.linkSymbolTitle}
-                    onClick={toggleLinkSymbol}
+                    className={`header-link-menu-btn ${activeLinkCount > 0 ? "is-active" : ""} ${linkMenuOpen ? "is-open" : ""}`}
+                    data-testid="chart-link-menu-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={linkMenuOpen}
+                    title={messages.linkMenuTitle}
+                    onClick={() => setLinkMenuOpen((v) => !v)}
                   >
                     <Link2 size={12} aria-hidden="true" />
-                    <span>{messages.linkSymbolLabel}</span>
+                    <span>{messages.linkMenuLabel}</span>
+                    {activeLinkCount > 0 && (
+                      <span className="header-link-count">{activeLinkCount}</span>
+                    )}
+                    <span className="header-link-caret" aria-hidden="true">
+                      ▾
+                    </span>
                   </button>
-                )}
+                  {linkMenuOpen && (
+                    <div
+                      className="link-menu-popover"
+                      data-testid="chart-link-menu-popover"
+                      role="dialog"
+                      aria-label={messages.linkMenuAria}
+                    >
+                      {LINKAGE_KEYS.map((key) => (
+                        <label
+                          key={key}
+                          className="link-menu-item"
+                          title={messages.linkageItems[key].title}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`link-toggle-${key}`}
+                            checked={linkageSettings[key]}
+                            onChange={() => toggleLinkage(key)}
+                          />
+                          <span>{messages.linkageItems[key].label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -2542,6 +2642,7 @@ export function App({
                       paneBindings={paneBindings}
                       focusedPaneId={focusedPane.id}
                       theme={theme}
+                      linkageSettings={linkageSettings}
                       initialDockviewLayout={latestDockviewLayoutRef.current}
                       layoutResetVersion={layoutResetVersion}
                       onFocusPane={focusPane}

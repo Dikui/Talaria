@@ -36,6 +36,7 @@ import {
   localizePluginSeriesLabel,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
+import type { ChartCrosshairMoveEvent } from "./chart-sync-hub.js";
 
 export interface ChartSurfaceData {
   readonly instrumentId: string;
@@ -595,6 +596,15 @@ export class ChartSurfaceAdapter {
   private syncedVelaBars: OHLCV[] = [];
   private liveBarListener: ((bar: OHLCV) => void) | null = null;
   private viewportUnsub: (() => void) | null = null;
+  private crosshairUnsub: (() => void) | null = null;
+  private loadStartUnsub: (() => void) | null = null;
+  private loadEndUnsub: (() => void) | null = null;
+  private readonly crosshairListeners = new Set<(event: ChartCrosshairMoveEvent) => void>();
+  private readonly viewportListeners = new Set<(range: VisibleRange) => void>();
+  private readonly marketLoadedListeners = new Set<() => void>();
+  private applyingExternalCrosshair = false;
+  private applyingExternalViewport = false;
+  private isMarketLoading = false;
   private lastRequestedOldestTs: number | null = null;
   private lastRequestedMarketIdentity = "";
   private destroyed = false;
@@ -699,6 +709,17 @@ export class ChartSurfaceAdapter {
     return true;
   }
 
+  private cleanupVelaSubscriptions(): void {
+    this.viewportUnsub?.();
+    this.viewportUnsub = null;
+    this.crosshairUnsub?.();
+    this.crosshairUnsub = null;
+    this.loadStartUnsub?.();
+    this.loadStartUnsub = null;
+    this.loadEndUnsub?.();
+    this.loadEndUnsub = null;
+  }
+
   private teardownVelaInstance(): void {
     this.drawingBridge.detach();
     this.liveBarListener = null;
@@ -706,10 +727,8 @@ export class ChartSurfaceAdapter {
     this.currentMarketIdentity = "";
     this.lastRequestedOldestTs = null;
     this.lastRequestedMarketIdentity = "";
-    if (this.viewportUnsub) {
-      this.viewportUnsub();
-      this.viewportUnsub = null;
-    }
+    this.isMarketLoading = false;
+    this.cleanupVelaSubscriptions();
     for (const handle of this.subpaneHandles.values()) {
       try {
         handle.remove();
@@ -848,6 +867,7 @@ export class ChartSurfaceAdapter {
           },
           { dataFeed },
         );
+        this.isMarketLoading = true;
 
         const emitForSource = (source: string, instanceId: string, handlers: ExecutionHandlers): void => {
           if (source === "price" || source === "talaria-core") {
@@ -908,8 +928,32 @@ export class ChartSurfaceAdapter {
 
         chart.registerEngine("talaria-core", passthroughEngine);
         chart.addIndicator("price", { language: "talaria-core" });
+        this.loadStartUnsub = chart.on("load:start", () => {
+          this.isMarketLoading = true;
+        });
+        this.loadEndUnsub = chart.on("load:end", () => {
+          this.isMarketLoading = false;
+          for (const listener of this.marketLoadedListeners) {
+            listener();
+          }
+        });
+        this.crosshairUnsub = chart.renderer.onCrosshairMove((event) => {
+          if (this.applyingExternalCrosshair) return;
+          const payload: ChartCrosshairMoveEvent = {
+            time: event.time,
+            price: event.paneKind === "price" ? event.price : null,
+          };
+          for (const listener of this.crosshairListeners) {
+            listener(payload);
+          }
+        });
         this.viewportUnsub = chart.on("viewport:changed", (range) => {
           this.handleViewportChanged(range);
+          if (!this.applyingExternalViewport && !this.isMarketLoading) {
+            for (const listener of this.viewportListeners) {
+              listener(range);
+            }
+          }
         });
         this.velaChart = chart;
         this.drawingBridge.attach(chart, this.getDrawingBridgeContext(this.data));
@@ -925,10 +969,8 @@ export class ChartSurfaceAdapter {
         this.currentMarketIdentity = "";
         this.lastRequestedOldestTs = null;
         this.lastRequestedMarketIdentity = "";
-        if (this.viewportUnsub) {
-          this.viewportUnsub();
-          this.viewportUnsub = null;
-        }
+        this.isMarketLoading = false;
+        this.cleanupVelaSubscriptions();
         this.subpaneHandles.clear();
         this.sessionBySource.clear();
         if (this.velaChart) {
@@ -1061,6 +1103,7 @@ export class ChartSurfaceAdapter {
         if (nextData.instrumentId !== prevInstrumentId) {
           this.drawingBridge.onInstrumentChanged(nextData.instrumentId);
         }
+        this.isMarketLoading = true;
         void this.velaChart
           .setMarket({
             symbol: nextData.instrumentId,
@@ -1068,7 +1111,9 @@ export class ChartSurfaceAdapter {
             bars: ohlcvBars.length,
             force: true,
           })
-          .catch(() => {});
+          .catch(() => {
+            this.isMarketLoading = false;
+          });
       } else if (this.syncedVelaBars.length === 0 && !this.liveBarListener) {
         // Initial load or setMarket is still in flight; dataFeed.load() will read latestVelaBars.
       } else {
@@ -1133,6 +1178,60 @@ export class ChartSurfaceAdapter {
     }
     this.hostEl.tabIndex = -1;
     this.hostEl.focus({ preventScroll: true });
+  }
+
+  onCrosshairMove(listener: (event: ChartCrosshairMoveEvent) => void): () => void {
+    this.crosshairListeners.add(listener);
+    return () => {
+      this.crosshairListeners.delete(listener);
+    };
+  }
+
+  onViewportChanged(listener: (range: VisibleRange) => void): () => void {
+    this.viewportListeners.add(listener);
+    return () => {
+      this.viewportListeners.delete(listener);
+    };
+  }
+
+  onMarketLoaded(listener: () => void): () => void {
+    this.marketLoadedListeners.add(listener);
+    return () => {
+      this.marketLoadedListeners.delete(listener);
+    };
+  }
+
+  setExternalCrosshair(time: number | null, price: number | null = null): void {
+    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+      return;
+    }
+    this.applyingExternalCrosshair = true;
+    try {
+      this.velaChart.renderer.setExternalCrosshair(time, price);
+    } finally {
+      this.applyingExternalCrosshair = false;
+    }
+  }
+
+  getVisibleRange(): VisibleRange | null {
+    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+      return null;
+    }
+    return this.velaChart.getVisibleRange();
+  }
+
+  setVisibleRange(range: VisibleRange): void {
+    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+      return;
+    }
+    this.applyingExternalViewport = true;
+    try {
+      this.velaChart.setVisibleRange(range);
+    } finally {
+      this.applyingExternalViewport = false;
+    }
+    // Ensure older history loading triggers when synced past loaded bars even if clamped
+    this.handleViewportChanged(range);
   }
 
   getMode(): "vela" | "fallback" {
@@ -1530,10 +1629,11 @@ export class ChartSurfaceAdapter {
     this.currentMarketIdentity = "";
     this.lastRequestedOldestTs = null;
     this.lastRequestedMarketIdentity = "";
-    if (this.viewportUnsub) {
-      this.viewportUnsub();
-      this.viewportUnsub = null;
-    }
+    this.isMarketLoading = false;
+    this.cleanupVelaSubscriptions();
+    this.crosshairListeners.clear();
+    this.viewportListeners.clear();
+    this.marketLoadedListeners.clear();
     this.subpaneHandles.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {

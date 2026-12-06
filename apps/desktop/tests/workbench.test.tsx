@@ -3112,6 +3112,7 @@ describe("Workbench UI", () => {
     expect(screen.queryByTestId("layout-btn-split-h")).toBeNull();
     expect(screen.queryByTestId("layout-btn-grid-4")).toBeNull();
     expect(screen.queryByTestId("chart-link-symbol-btn")).toBeNull();
+    expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
     expect(screen.getByTestId("vela-attribution").querySelector("a")?.getAttribute("href")).toBe(
       "https://velacharts.dev",
     );
@@ -3269,7 +3270,7 @@ describe("Workbench UI", () => {
     });
     fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
     await waitFor(() => {
-      expect(screen.getByTestId("chart-link-symbol-btn")).toBeTruthy();
+      expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
       expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
     });
 
@@ -3281,10 +3282,14 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
     });
 
-    // Enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1h/15m
-    fireEvent.click(screen.getByTestId("chart-link-symbol-btn"));
+    // Open linkage menu and enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1h/15m
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("chart-link-symbol-btn").getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByTestId("link-toggle-symbol")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("link-toggle-symbol"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(true);
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("SOL/USDT");
       expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
@@ -3311,6 +3316,108 @@ describe("Workbench UI", () => {
         { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "1h" },
         { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "15m" },
       ]);
+    });
+  });
+
+  it("exposes 5 independent linkage switches, syncs timeframes when enabled, persists with layout, and resets on Reset Layout", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
+    });
+
+    // Add second pane with SOL/USDT
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+
+    // Open linkage menu -> verify 5 switches and defaults
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-menu-popover")).toBeTruthy();
+    });
+
+    const symbolChk = screen.getByTestId("link-toggle-symbol") as HTMLInputElement;
+    const tfChk = screen.getByTestId("link-toggle-timeframe") as HTMLInputElement;
+    const crosshairChk = screen.getByTestId("link-toggle-crosshair") as HTMLInputElement;
+    const viewportChk = screen.getByTestId("link-toggle-viewport") as HTMLInputElement;
+    const drawingsChk = screen.getByTestId("link-toggle-drawings") as HTMLInputElement;
+
+    expect(symbolChk.checked).toBe(false);
+    expect(tfChk.checked).toBe(false);
+    expect(crosshairChk.checked).toBe(true);
+    expect(viewportChk.checked).toBe(false);
+    expect(drawingsChk.checked).toBe(true);
+
+    // Toggle timeframe, viewport, and drawings independently
+    fireEvent.click(tfChk);
+    fireEvent.click(viewportChk);
+    fireEvent.click(drawingsChk);
+
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Switching timeframe on pane-0 syncs pane-1 to 4h while keeping distinct symbols
+    fireEvent.click(
+      within(screen.getByTestId("chart-grid-cell-pane-0")).getByRole("button", { name: "4h" }),
+    );
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-0"))
+          .getByRole("button", { name: "4h" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-1"))
+          .getByRole("button", { name: "4h" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "4h" },
+      ]);
+    });
+
+    // Remount restores all 5 linkage switch states alongside the layout
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-crosshair") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Reset Layout restores default linkage settings
+    fireEvent.click(screen.getByTestId("reset-layout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+    });
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(true);
     });
   });
 

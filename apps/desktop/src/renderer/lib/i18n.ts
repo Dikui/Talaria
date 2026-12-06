@@ -210,8 +210,15 @@ export interface WorkbenchMessages {
   readonly chartWorkspaceAria: string;
   readonly paneMaximizeAria: string;
   readonly paneRestoreAria: string;
-  readonly linkSymbolLabel: string;
-  readonly linkSymbolTitle: string;
+  readonly linkMenuLabel: string;
+  readonly linkMenuAria: string;
+  readonly linkMenuTitle: string;
+  readonly linkageItems: Readonly<
+    Record<
+      "symbol" | "timeframe" | "crosshair" | "viewport" | "drawings",
+      { readonly label: string; readonly title: string }
+    >
+  >;
   readonly paneFocusedBadge: string;
   readonly paneSwitchSymbolAria: string;
   readonly paneCloseAria: string;
@@ -633,8 +640,31 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartWorkspaceAria: "多图停靠工作区",
   paneMaximizeAria: "最大化面板",
   paneRestoreAria: "还原面板",
-  linkSymbolLabel: "同币联动",
-  linkSymbolTitle: "开启后切换任一窗格标的，所有分屏同步切换标的并保留各自周期",
+  linkMenuLabel: "联动",
+  linkMenuAria: "多图联动开关",
+  linkMenuTitle: "配置多图联动：标的、周期、十字线、时间轴、画线",
+  linkageItems: {
+    symbol: {
+      label: "标的",
+      title: "切换任一图表标的时，所有图表同步切换标的并保留各自周期",
+    },
+    timeframe: {
+      label: "周期",
+      title: "切换任一图表周期时，所有图表同步切换周期",
+    },
+    crosshair: {
+      label: "十字线",
+      title: "鼠标在一个图表移动时，其他图表显示对齐的虚线十字线",
+    },
+    viewport: {
+      label: "时间轴",
+      title: "平移或缩放一个图表时，其他图表跟随对齐（按右边缘对齐）",
+    },
+    drawings: {
+      label: "画线",
+      title: "画线过程中同标的其他图表实时显示预览并同步更新",
+    },
+  },
   paneFocusedBadge: "焦点",
   paneSwitchSymbolAria: "切换此窗格标的",
   paneCloseAria: "关闭此分屏窗格",
@@ -1103,8 +1133,31 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartWorkspaceAria: "Dockable chart workspace",
   paneMaximizeAria: "Maximize panel",
   paneRestoreAria: "Restore panel",
-  linkSymbolLabel: "Sync symbol",
-  linkSymbolTitle: "Sync symbol across all panes while keeping each pane's timeframe",
+  linkMenuLabel: "Sync",
+  linkMenuAria: "Multi-chart sync switches",
+  linkMenuTitle: "Configure multi-chart sync: symbol, timeframe, crosshair, viewport, drawings",
+  linkageItems: {
+    symbol: {
+      label: "Symbol",
+      title: "Sync symbol across all charts while keeping each pane's timeframe",
+    },
+    timeframe: {
+      label: "Timeframe",
+      title: "Sync timeframe across all charts when any pane switches interval",
+    },
+    crosshair: {
+      label: "Crosshair",
+      title: "Mirror cursor crosshair onto other charts (price + time for same symbol)",
+    },
+    viewport: {
+      label: "Time axis",
+      title: "Sync pan and zoom across charts (right-edge aligned across timeframes)",
+    },
+    drawings: {
+      label: "Drawings",
+      title: "Preview in-progress drawings and sync annotations across same-symbol charts",
+    },
+  },
   paneFocusedBadge: "Active",
   paneSwitchSymbolAria: "Switch pane symbol",
   paneCloseAria: "Close pane",

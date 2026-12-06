@@ -43,6 +43,11 @@ import type {
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
+import type {
+  ChartLinkageKey,
+  ChartLinkageSettings,
+  ChartSyncHub,
+} from "../../chart/chart-sync-hub.js";
 
 export type WorkbenchTheme = "dark" | "light";
 
@@ -150,6 +155,10 @@ export interface WorkbenchContextValue {
   readonly openSideTabs?: readonly RightInspectorTab[];
   readonly bottomConsoleTab?: BottomConsoleTab | null;
   readonly focusedPluginId?: string | null;
+  readonly chartSyncHub?: ChartSyncHub;
+  readonly linkageSettings?: ChartLinkageSettings;
+
+  toggleLinkage?(key: ChartLinkageKey): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;

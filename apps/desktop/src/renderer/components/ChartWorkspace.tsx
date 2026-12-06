@@ -34,6 +34,10 @@ import {
 } from "lucide-react";
 import { TIMEFRAMES, type Timeframe } from "@talaria/types";
 import {
+  DEFAULT_LINKAGE_SETTINGS,
+  type ChartLinkageSettings,
+} from "../../chart/chart-sync-hub.js";
+import {
   useWorkbench,
   type ChartPaneBinding,
   type ChartPaneSlot,
@@ -75,6 +79,34 @@ export interface PersistedChartWorkspaceState {
   readonly panes: readonly ChartPaneSlot[];
   readonly focusedPaneId: string;
   readonly dockview: SerializedDockview;
+  readonly linkage?: ChartLinkageSettings;
+}
+
+export function sanitizeLinkageSettings(value: unknown): ChartLinkageSettings {
+  if (!value || typeof value !== "object") {
+    return { ...DEFAULT_LINKAGE_SETTINGS };
+  }
+  const candidate = value as Partial<Record<keyof ChartLinkageSettings, unknown>>;
+  return {
+    symbol:
+      typeof candidate.symbol === "boolean" ? candidate.symbol : DEFAULT_LINKAGE_SETTINGS.symbol,
+    timeframe:
+      typeof candidate.timeframe === "boolean"
+        ? candidate.timeframe
+        : DEFAULT_LINKAGE_SETTINGS.timeframe,
+    crosshair:
+      typeof candidate.crosshair === "boolean"
+        ? candidate.crosshair
+        : DEFAULT_LINKAGE_SETTINGS.crosshair,
+    viewport:
+      typeof candidate.viewport === "boolean"
+        ? candidate.viewport
+        : DEFAULT_LINKAGE_SETTINGS.viewport,
+    drawings:
+      typeof candidate.drawings === "boolean"
+        ? candidate.drawings
+        : DEFAULT_LINKAGE_SETTINGS.drawings,
+  };
 }
 
 const VALID_TIMEFRAME_SET = new Set<string>(TIMEFRAMES);
@@ -156,6 +188,7 @@ export function loadPersistedWorkspaceLayout(
       panes: validPanes,
       focusedPaneId,
       dockview: parsed.dockview,
+      linkage: sanitizeLinkageSettings(parsed.linkage),
     };
   } catch {
     return null;
@@ -597,6 +630,7 @@ export interface ChartWorkspaceProps {
   readonly paneBindings: readonly ChartPaneBinding[];
   readonly focusedPaneId: string;
   readonly theme: WorkbenchTheme;
+  readonly linkageSettings: ChartLinkageSettings;
   readonly initialDockviewLayout: SerializedDockview | null;
   readonly layoutResetVersion: number;
   readonly onFocusPane: (paneId: string) => void;
@@ -615,6 +649,7 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
       paneBindings,
       focusedPaneId,
       theme,
+      linkageSettings,
       initialDockviewLayout,
       layoutResetVersion,
       onFocusPane,
@@ -640,6 +675,8 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
     initialLayoutRef.current = initialDockviewLayout;
 
     const [activeSideTab, setActiveSideTab] = useState<RightInspectorTab | null>(null);
+    const linkageSettingsRef = useRef(linkageSettings);
+    linkageSettingsRef.current = linkageSettings;
 
     const paneBindingsRef = useRef(paneBindings);
     paneBindingsRef.current = paneBindings;
@@ -735,6 +772,7 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
         panes: slots,
         focusedPaneId: focusedPaneIdRef.current,
         dockview: dockviewJson,
+        linkage: linkageSettingsRef.current,
       });
     }, []);
 
@@ -1029,7 +1067,15 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
         scheduleResizeAll();
       }
       persistSnapshot(api);
-    }, [focusedPaneId, instruments, paneBindings, persistSnapshot, scheduleResizeAll, t]);
+    }, [
+      focusedPaneId,
+      instruments,
+      linkageSettings,
+      paneBindings,
+      persistSnapshot,
+      scheduleResizeAll,
+      t,
+    ]);
 
     const bindingsById = useMemo(() => {
       const map = new Map<string, ChartPaneBinding>();
