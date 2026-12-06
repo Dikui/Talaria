@@ -136,6 +136,15 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
+  const paneId = pane?.paneId ?? "mobile-chart";
+  const latestMarketRef = useRef({
+    instrumentId: surfaceInstrumentId,
+    timeframe: surfaceTimeframe,
+  });
+  latestMarketRef.current = {
+    instrumentId: surfaceInstrumentId,
+    timeframe: surfaceTimeframe,
+  };
   const handleNeedOlderBarsRef = useRef<(oldestTs: number) => void>(() => {});
   handleNeedOlderBarsRef.current = (oldestTs: number) => {
     if (!loading) {
@@ -184,6 +193,37 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       adapterRef.current?.resize();
     });
   }, [onRegisterResize]);
+
+  useEffect(() => {
+    const adapter = adapterRef.current;
+    const syncHub = ctx.chartSyncHub;
+    if (!adapter || !syncHub) return;
+
+    const unregTarget = syncHub.registerTarget({
+      paneId,
+      getInstrumentId: () => latestMarketRef.current.instrumentId,
+      getTimeframe: () => latestMarketRef.current.timeframe,
+      setExternalCrosshair: (time, price) => adapter.setExternalCrosshair(time, price),
+      getVisibleRange: () => adapter.getVisibleRange(),
+      setVisibleRange: (range) => adapter.setVisibleRange(range),
+    });
+    const unsubCrosshair = adapter.onCrosshairMove((event) => {
+      syncHub.handleCrosshairMove(paneId, event);
+    });
+    const unsubViewport = adapter.onViewportChanged((range) => {
+      syncHub.handleViewportChanged(paneId, range);
+    });
+    const unsubLoaded = adapter.onMarketLoaded(() => {
+      syncHub.handleTargetLoaded(paneId);
+    });
+
+    return () => {
+      unsubCrosshair();
+      unsubViewport();
+      unsubLoaded();
+      unregTarget();
+    };
+  }, [ctx.chartSyncHub, paneId]);
 
   useEffect(() => {
     adapterRef.current?.update({

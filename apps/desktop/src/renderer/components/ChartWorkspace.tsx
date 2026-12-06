@@ -15,6 +15,10 @@ import {
 import { Maximize2, Minimize2, X } from "lucide-react";
 import { TIMEFRAMES, type Timeframe } from "@talaria/types";
 import {
+  DEFAULT_LINKAGE_SETTINGS,
+  type ChartLinkageSettings,
+} from "../../chart/chart-sync-hub.js";
+import {
   useWorkbench,
   type ChartPaneBinding,
   type ChartPaneSlot,
@@ -29,6 +33,34 @@ export interface PersistedChartWorkspaceState {
   readonly panes: readonly ChartPaneSlot[];
   readonly focusedPaneId: string;
   readonly dockview: SerializedDockview;
+  readonly linkage?: ChartLinkageSettings;
+}
+
+export function sanitizeLinkageSettings(value: unknown): ChartLinkageSettings {
+  if (!value || typeof value !== "object") {
+    return { ...DEFAULT_LINKAGE_SETTINGS };
+  }
+  const candidate = value as Partial<Record<keyof ChartLinkageSettings, unknown>>;
+  return {
+    symbol:
+      typeof candidate.symbol === "boolean" ? candidate.symbol : DEFAULT_LINKAGE_SETTINGS.symbol,
+    timeframe:
+      typeof candidate.timeframe === "boolean"
+        ? candidate.timeframe
+        : DEFAULT_LINKAGE_SETTINGS.timeframe,
+    crosshair:
+      typeof candidate.crosshair === "boolean"
+        ? candidate.crosshair
+        : DEFAULT_LINKAGE_SETTINGS.crosshair,
+    viewport:
+      typeof candidate.viewport === "boolean"
+        ? candidate.viewport
+        : DEFAULT_LINKAGE_SETTINGS.viewport,
+    drawings:
+      typeof candidate.drawings === "boolean"
+        ? candidate.drawings
+        : DEFAULT_LINKAGE_SETTINGS.drawings,
+  };
 }
 
 const VALID_TIMEFRAME_SET = new Set<string>(TIMEFRAMES);
@@ -109,6 +141,7 @@ export function loadPersistedWorkspaceLayout(
       panes: validPanes,
       focusedPaneId,
       dockview: parsed.dockview,
+      linkage: sanitizeLinkageSettings(parsed.linkage),
     };
   } catch {
     return null;
@@ -369,6 +402,7 @@ export interface ChartWorkspaceProps {
   readonly paneBindings: readonly ChartPaneBinding[];
   readonly focusedPaneId: string;
   readonly theme: WorkbenchTheme;
+  readonly linkageSettings: ChartLinkageSettings;
   readonly initialDockviewLayout: SerializedDockview | null;
   readonly layoutResetVersion: number;
   readonly onFocusPane: (paneId: string) => void;
@@ -381,6 +415,7 @@ export function ChartWorkspace({
   paneBindings,
   focusedPaneId,
   theme,
+  linkageSettings,
   initialDockviewLayout,
   layoutResetVersion,
   onFocusPane,
@@ -402,6 +437,8 @@ export function ChartWorkspace({
   paneBindingsRef.current = paneBindings;
   const focusedPaneIdRef = useRef(focusedPaneId);
   focusedPaneIdRef.current = focusedPaneId;
+  const linkageSettingsRef = useRef(linkageSettings);
+  linkageSettingsRef.current = linkageSettings;
   const instrumentsRef = useRef(instruments);
   instrumentsRef.current = instruments;
   const onFocusPaneRef = useRef(onFocusPane);
@@ -470,6 +507,7 @@ export function ChartWorkspace({
       panes: slots,
       focusedPaneId: focusedPaneIdRef.current,
       dockview: dockviewJson,
+      linkage: linkageSettingsRef.current,
     });
   }, []);
 
@@ -692,7 +730,7 @@ export function ChartWorkspace({
       scheduleResizeAll();
     }
     persistSnapshot(api);
-  }, [focusedPaneId, instruments, paneBindings, persistSnapshot, scheduleResizeAll]);
+  }, [focusedPaneId, instruments, linkageSettings, paneBindings, persistSnapshot, scheduleResizeAll]);
 
   const bindingsById = useMemo(() => {
     const map = new Map<string, ChartPaneBinding>();
