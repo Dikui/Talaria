@@ -1469,7 +1469,8 @@ export function DataDownloadsModal({
                                       key={tfSummary.timeframe}
                                       className={`dataset-tf-chip ${tfSummary.gapWindows.length > 0 ? "has-gap" : ""}`}
                                       data-testid={`dataset-tf-${ds.instrumentId}-${tfSummary.timeframe}`}
-                                      title={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount})`}
+                                      data-tooltip={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount})`}
+                                      data-tooltip-placement="top"
                                     >
                                       <span className="dataset-tf-top">
                                         <span className="dataset-tf-label">
@@ -1565,11 +1566,12 @@ export function DataDownloadsModal({
                                                 {displayedGrans.length > 9 ? (
                                                   <span
                                                     className="dataset-deriv-gran-chip"
-                                                    title={displayedGrans
+                                                    data-tooltip={displayedGrans
                                                       .map((g) =>
                                                         t.venueCapabilityGranularityLabel(g),
                                                       )
                                                       .join(", ")}
+                                                    data-tooltip-placement="top"
                                                   >
                                                     {t.datasetDerivAllGransSummary(
                                                       t.venueCapabilityGranularityLabel(

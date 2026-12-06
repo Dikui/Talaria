@@ -396,7 +396,11 @@ function ChartTabRenderer(props: IDockviewPanelHeaderProps<{ paneId?: string }>)
         className={`dv-chart-tab-dot${isFocused ? " is-focused" : ""}`}
         aria-hidden="true"
       />
-      <span className="dv-chart-tab-title" title={binding?.instrumentId ?? label}>
+      <span
+        className="dv-chart-tab-title"
+        data-tooltip={binding?.instrumentId ?? label}
+        data-tooltip-placement="bottom"
+      >
         {label}
       </span>
       {canClose && (
@@ -405,7 +409,8 @@ function ChartTabRenderer(props: IDockviewPanelHeaderProps<{ paneId?: string }>)
           className="dv-chart-tab-close"
           data-testid={`pane-close-btn-${paneId}`}
           aria-label={t.paneCloseAria}
-          title={t.paneCloseAria}
+          data-tooltip={t.paneCloseAria}
+          data-tooltip-placement="bottom"
           onMouseDown={(e) => {
             e.stopPropagation();
           }}
@@ -448,7 +453,8 @@ function SideTabRenderer(props: IDockviewPanelHeaderProps<{ tab?: RightInspector
     <div
       className={`dv-side-tab${isActive ? " is-active" : ""}`}
       data-testid={`side-tab-${tab}`}
-      title={fullTitle}
+      data-tooltip={fullTitle}
+      data-tooltip-placement="bottom"
     >
       <SideTabIcon tab={tab} />
       <span className="dv-side-tab-title">{label}</span>
@@ -458,7 +464,8 @@ function SideTabRenderer(props: IDockviewPanelHeaderProps<{ tab?: RightInspector
         className="dv-chart-tab-close"
         data-testid={`side-close-btn-${tab}`}
         aria-label={t.closeInspectorAria}
-        title={t.closeInspectorAria}
+        data-tooltip={t.closeInspectorAria}
+        data-tooltip-placement="bottom"
         onMouseDown={(e) => {
           e.stopPropagation();
         }}
@@ -501,7 +508,8 @@ function GroupHeaderActions(props: IDockviewHeaderActionsProps) {
         data-testid={`pane-maximize-btn-${props.group.id}`}
         aria-label={label}
         aria-pressed={isMaximized}
-        title={label}
+        data-tooltip={label}
+        data-tooltip-placement="bottom"
         onMouseDown={(e) => {
           e.stopPropagation();
         }}

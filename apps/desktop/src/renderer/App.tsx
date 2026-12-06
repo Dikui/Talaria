@@ -83,6 +83,7 @@ import { DrawingToolbar } from "./components/DrawingToolbar.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
+import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
 import {
   OVERLAY_KIND_GROUP_MAP,
   WorkbenchContext,
@@ -2472,7 +2473,8 @@ export function App({
               type="button"
               className="instrument-picker-trigger"
               data-testid="instrument-picker-trigger"
-              title={instrumentId}
+              data-tooltip={instrumentId}
+              data-tooltip-placement="bottom"
               aria-label={messages.venuePickerAria}
               onClick={() => {
                 pickerIntentRef.current = { kind: "replace", paneId: null };
@@ -2498,7 +2500,8 @@ export function App({
                   type="button"
                   className="btn-secondary btn-xs header-new-chart-btn"
                   data-testid="add-chart-btn"
-                  title={messages.newChartTitle}
+                  data-tooltip={messages.newChartTitle}
+                  data-tooltip-placement="bottom"
                   onClick={() => {
                     pickerIntentRef.current = { kind: "new-chart" };
                     setPickerOpen(true);
@@ -2512,7 +2515,8 @@ export function App({
                   type="button"
                   className="btn-secondary btn-xs header-reset-layout-btn"
                   data-testid="reset-layout-btn"
-                  title={messages.resetLayoutTitle}
+                  data-tooltip={messages.resetLayoutTitle}
+                  data-tooltip-placement="bottom"
                   onClick={resetWorkspaceLayout}
                 >
                   <RotateCcw size={12} aria-hidden="true" />
@@ -2526,7 +2530,8 @@ export function App({
                     data-testid="chart-link-menu-btn"
                     aria-haspopup="menu"
                     aria-expanded={linkMenuOpen}
-                    title={messages.linkMenuTitle}
+                    data-tooltip={messages.linkMenuTitle}
+                    data-tooltip-placement="bottom"
                     onClick={() => setLinkMenuOpen((v) => !v)}
                   >
                     <Link2 size={12} aria-hidden="true" />
@@ -2549,7 +2554,8 @@ export function App({
                         <label
                           key={key}
                           className="link-menu-item"
-                          title={messages.linkageItems[key].title}
+                          data-tooltip={messages.linkageItems[key].title}
+                          data-tooltip-placement="left"
                         >
                           <input
                             type="checkbox"
@@ -2585,7 +2591,8 @@ export function App({
               type="button"
               className="btn-icon header-theme-btn"
               aria-label={theme === "dark" ? messages.lightMode : messages.darkMode}
-              title={theme === "dark" ? messages.lightMode : messages.darkMode}
+              data-tooltip={theme === "dark" ? messages.lightMode : messages.darkMode}
+              data-tooltip-placement="bottom"
               onClick={toggleTheme}
             >
               {theme === "dark" ? (
@@ -2602,7 +2609,8 @@ export function App({
                 data-testid="header-settings-btn"
                 aria-label={messages.settingsBtnAria}
                 aria-expanded={settingsMenuOpen}
-                title={messages.settingsBtnAria}
+                data-tooltip={messages.settingsBtnAria}
+                data-tooltip-placement="bottom"
                 onClick={() => setSettingsMenuOpen((v) => !v)}
               >
                 <Settings size={14} aria-hidden="true" />
@@ -2642,6 +2650,8 @@ export function App({
               className="btn-secondary btn-xs header-locale-btn"
               data-testid="locale-toggle"
               aria-label={messages.localeButtonAria}
+              data-tooltip={messages.localeButtonAria}
+              data-tooltip-placement="bottom"
               onClick={toggleLocale}
             >
               <Languages size={12} aria-hidden="true" />
@@ -2685,6 +2695,8 @@ export function App({
               type="button"
               className="drawing-notice-close"
               aria-label={messages.cancelBtn}
+              data-tooltip={messages.cancelBtn}
+              data-tooltip-placement="top"
               onClick={() => setDrawingNotice(null)}
             >
               ×
@@ -2835,6 +2847,8 @@ export function App({
                       data-testid="toggle-bottom-console"
                       aria-label={messages.toggleBottomConsoleAria}
                       aria-expanded={bottomConsoleTab !== null}
+                      data-tooltip={messages.toggleBottomConsoleAria}
+                      data-tooltip-placement="top"
                       onClick={() =>
                         setBottomConsoleTab((prev) => (prev === null ? "alerts" : null))
                       }
@@ -2864,7 +2878,8 @@ export function App({
                   className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : openSideTabs.includes("plugins") ? "is-open" : ""}`}
                   data-testid="right-rail-plugins"
                   aria-label={messages.pluginsTitle}
-                  title={messages.pluginsTitle}
+                  data-tooltip={messages.pluginsTitle}
+                  data-tooltip-placement="left"
                   onClick={() => toggleRightInspector("plugins")}
                 >
                   <SlidersHorizontal size={16} aria-hidden="true" />
@@ -2875,7 +2890,8 @@ export function App({
                   className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : openSideTabs.includes("overlays") ? "is-open" : ""}`}
                   data-testid="right-rail-overlays"
                   aria-label={messages.overlaysTitle}
-                  title={messages.overlaysTitle}
+                  data-tooltip={messages.overlaysTitle}
+                  data-tooltip-placement="left"
                   onClick={() => toggleRightInspector("overlays")}
                 >
                   <Layers size={16} aria-hidden="true" />
@@ -2886,7 +2902,8 @@ export function App({
                   className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : openSideTabs.includes("drafts") ? "is-open" : ""}`}
                   data-testid="right-rail-drafts"
                   aria-label={messages.panelDraftInbox}
-                  title={messages.panelDraftInbox}
+                  data-tooltip={messages.panelDraftInbox}
+                  data-tooltip-placement="left"
                   onClick={() => toggleRightInspector("drafts")}
                 >
                   <Bot size={16} aria-hidden="true" />
@@ -2900,7 +2917,8 @@ export function App({
                   className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : openSideTabs.includes("orderbook") ? "is-open" : ""}`}
                   data-testid="right-rail-orderbook"
                   aria-label={messages.orderBookDepthTitle}
-                  title={messages.orderBookDepthTitle}
+                  data-tooltip={messages.orderBookDepthTitle}
+                  data-tooltip-placement="left"
                   onClick={() => toggleRightInspector("orderbook")}
                 >
                   <BookOpen size={16} aria-hidden="true" />
@@ -2954,6 +2972,7 @@ export function App({
           onClose={() => setDownloadsOpen(false)}
           preselectedInstrument={downloadPreselectInstrument}
         />
+        <WorkbenchTooltipLayer />
       </div>
     </WorkbenchContext.Provider>
   );

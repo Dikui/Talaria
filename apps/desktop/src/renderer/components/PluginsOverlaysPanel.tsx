@@ -184,6 +184,8 @@ export function PluginsOverlaysPanel({
                           data-testid={`plugin-params-btn-${id}`}
                           aria-label={t.pluginConfigBtnAria(id)}
                           aria-expanded={isExpanded}
+                          data-tooltip={t.pluginConfigBtnAria(id)}
+                          data-tooltip-placement="left"
                           onClick={() =>
                             setExpandedPlugins((prev) => ({
                               ...prev,
@@ -352,9 +354,10 @@ export function PluginsOverlaysPanel({
                   type="button"
                   className={`filter-chip ${active ? "is-active" : ""}`}
                   aria-pressed={active}
-                  title={OVERLAY_KIND_GROUP_MAP[groupId]
+                  data-tooltip={OVERLAY_KIND_GROUP_MAP[groupId]
                     .map((k) => t.overlayKinds[k])
                     .join(", ")}
+                  data-tooltip-placement="top"
                   onClick={() => toggleKindGroupFilter(groupId)}
                 >
                   {t.kindGroups[groupId]}
@@ -426,7 +429,8 @@ export function PluginsOverlaysPanel({
                   {lastLineage && (
                     <div
                       className="lineage-badge"
-                      title={t.lineageRootTitle(lastLineage.rootOverlayId)}
+                      data-tooltip={t.lineageRootTitle(lastLineage.rootOverlayId)}
+                      data-tooltip-placement="top"
                     >
                       {t.lineageSummary(
                         t.outputSources[lastLineage.previousSource],

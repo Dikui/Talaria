@@ -170,7 +170,8 @@ export function DrawingToolbar({
         data-testid="drawing-tool-select"
         aria-label={t.drawingToolSelect}
         aria-pressed={isSelectActive}
-        title={t.drawingToolSelect}
+        data-tooltip={t.drawingToolSelect}
+        data-tooltip-placement="right"
         onClick={(e) => invokeAndRefocus(e, () => onSelectTool(null))}
       >
         <MousePointer size={14} aria-hidden="true" />
@@ -187,7 +188,8 @@ export function DrawingToolbar({
             data-drawing-tool={item.id}
             aria-label={item.label}
             aria-pressed={active}
-            title={item.label}
+            data-tooltip={item.label}
+            data-tooltip-placement="right"
             onClick={(e) => invokeAndRefocus(e, () => onSelectTool(item.id))}
           >
             {item.icon}
@@ -203,7 +205,8 @@ export function DrawingToolbar({
         data-testid="drawing-tool-measure"
         aria-label={t.drawingToolMeasure}
         aria-pressed={isMeasureActive}
-        title={t.drawingToolMeasure}
+        data-tooltip={t.drawingToolMeasure}
+        data-tooltip-placement="right"
         onClick={(e) => invokeAndRefocus(e, onToggleMeasure)}
       >
         <Ruler size={14} aria-hidden="true" />
@@ -215,7 +218,8 @@ export function DrawingToolbar({
         data-testid="drawing-tool-eraser"
         aria-label={t.drawingToolEraser}
         aria-pressed={isEraserActive}
-        title={t.drawingToolEraser}
+        data-tooltip={t.drawingToolEraser}
+        data-tooltip-placement="right"
         onClick={(e) => invokeAndRefocus(e, onToggleEraser)}
       >
         <Eraser size={14} aria-hidden="true" />
@@ -228,7 +232,8 @@ export function DrawingToolbar({
         data-snap-mode={state.snapMode}
         aria-label={t.drawingToolMagnet(state.snapMode)}
         aria-pressed={isMagnetActive}
-        title={t.drawingToolMagnet(state.snapMode)}
+        data-tooltip={t.drawingToolMagnet(state.snapMode)}
+        data-tooltip-placement="right"
         onClick={(e) => invokeAndRefocus(e, onCycleSnapMode)}
       >
         <Magnet size={14} aria-hidden="true" />
@@ -244,7 +249,8 @@ export function DrawingToolbar({
         className="drawing-tool-btn"
         data-testid="drawing-tool-undo"
         aria-label={t.drawingToolUndo}
-        title={t.drawingToolUndo}
+        data-tooltip={t.drawingToolUndo}
+        data-tooltip-placement="right"
         disabled={!state.canUndo}
         onClick={(e) => invokeAndRefocus(e, onUndo)}
       >
@@ -256,7 +262,8 @@ export function DrawingToolbar({
         className="drawing-tool-btn"
         data-testid="drawing-tool-redo"
         aria-label={t.drawingToolRedo}
-        title={t.drawingToolRedo}
+        data-tooltip={t.drawingToolRedo}
+        data-tooltip-placement="right"
         disabled={!state.canRedo}
         onClick={(e) => invokeAndRefocus(e, onRedo)}
       >

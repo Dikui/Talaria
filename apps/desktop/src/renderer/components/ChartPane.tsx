@@ -525,7 +525,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               className="pane-symbol-trigger"
               data-testid={`pane-symbol-btn-${pane.paneId}`}
               aria-label={t.paneSwitchSymbolAria}
-              title={instrumentId}
+              data-tooltip={instrumentId}
+              data-tooltip-placement="bottom"
               onClick={(e) => {
                 e.stopPropagation();
                 pane.onOpenSymbolPicker();
@@ -557,7 +558,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 className="pane-close-btn"
                 data-testid={`pane-close-btn-${pane.paneId}`}
                 aria-label={t.paneCloseAria}
-                title={t.paneCloseAria}
+                data-tooltip={t.paneCloseAria}
+                data-tooltip-placement="bottom"
                 onClick={(e) => {
                   e.stopPropagation();
                   pane.onClosePane?.();
@@ -587,7 +589,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                     type="button"
                     className={`chart-tf-btn ${timeframe === tf ? "is-active" : ""}`}
                     aria-pressed={timeframe === tf}
-                    title={t.timeframeTooltip(tf)}
+                    data-tooltip={t.timeframeTooltip(tf)}
+                    data-tooltip-placement="bottom"
                     onClick={() => setTimeframe(tf)}
                   >
                     {tf}
@@ -601,13 +604,14 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
             className="chart-history-btn"
             data-testid="load-more-history-btn"
             disabled={loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
-            title={
+            data-tooltip={
               !hasMoreHistory
                 ? t.historyEarliestTitle
                 : loadingMoreHistory
                   ? t.loadingMoreHistoryBtn
                   : t.loadMoreHistoryTitle
             }
+            data-tooltip-placement="bottom"
             onClick={() => void loadMoreHistory?.()}
           >
             {loadingMoreHistory
@@ -630,13 +634,14 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               className={`bar-continuity-badge ${isIncrementalSyncing ? "is-syncing" : "has-gap"}`}
               data-testid="bar-continuity-badge"
               disabled={isIncrementalSyncing}
-              title={
+              data-tooltip={
                 isIncrementalSyncing
                   ? t.chartGapSyncingBadge
                   : matchingDataset
                     ? t.chartGapTooltip(gapCount)
                     : t.chartViewingGapTooltip(gapCount)
               }
+              data-tooltip-placement="bottom"
               onClick={() => {
                 if (!hasBarGap || isIncrementalSyncing) {
                   return;
@@ -659,7 +664,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
             type="button"
             className={`storage-tier-badge ${matchingDataset ? "is-archived" : "is-viewing-cache"}`}
             data-testid="storage-tier-badge"
-            title={matchingDataset ? t.storageTierArchivedTooltip : t.storageTierViewingCacheTooltip}
+            data-tooltip={matchingDataset ? t.storageTierArchivedTooltip : t.storageTierViewingCacheTooltip}
+            data-tooltip-placement="bottom"
             onClick={() => openDownloadsModal(paneInstrument ?? undefined)}
           >
             {matchingDataset ? t.storageTierArchivedBadge : t.storageTierViewingCacheBadge}
@@ -677,7 +683,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               type="button"
               className="micro-coverage-badge has-history"
               data-testid="spot-coverage-badge"
-              title={t.coverageSpotBadgeTooltip}
+              data-tooltip={t.coverageSpotBadgeTooltip}
+              data-tooltip-placement="bottom"
               aria-expanded={coverageOpen}
               onClick={() => {
                 setCoverageOpen((v) => !v);
@@ -693,7 +700,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 type="button"
                 className={`pin-collector-btn ${isPinned ? "is-pinned" : ""}`}
                 data-testid="pin-collector-btn"
-                title={t.pinCollectorTitle}
+                data-tooltip={t.pinCollectorTitle}
+                data-tooltip-placement="bottom"
                 aria-pressed={isPinned}
                 onClick={() => void togglePinnedCollector(instrumentId)}
               >
@@ -705,7 +713,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                   type="button"
                   className="pin-list-toggle-btn"
                   data-testid="pinned-list-toggle"
-                  title={t.pinnedListToggleTitle}
+                  data-tooltip={t.pinnedListToggleTitle}
+                  data-tooltip-placement="bottom"
                   aria-expanded={pinnedListOpen}
                   onClick={() => {
                     setPinnedListOpen((v) => !v);
@@ -719,7 +728,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 type="button"
                 className="micro-coverage-badge has-history"
                 data-testid="microstructure-coverage-badge"
-                title={t.coveragePerpBadgeTooltip}
+                data-tooltip={t.coveragePerpBadgeTooltip}
+                data-tooltip-placement="bottom"
                 aria-expanded={coverageOpen}
                 onClick={() => {
                   setCoverageOpen((v) => !v);
@@ -829,6 +839,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                   type="button"
                   className="pinned-chip-remove"
                   aria-label={t.unpinInstrumentAria(id)}
+                  data-tooltip={t.unpinInstrumentAria(id)}
+                  data-tooltip-placement="top"
                   onClick={() => void togglePinnedCollector(id)}
                 >
                   ×
