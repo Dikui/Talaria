@@ -330,6 +330,14 @@ export interface WorkbenchMessages {
   readonly closeBtn: string;
   snapshotStats(bars: number, derivatives: number, cutoffIso: string): string;
   localizeSnapshotReason(reason: string): string;
+  readonly snapshotReplayReadonlyBadge: string;
+  readonly snapshotReplayCutoffLabel: string;
+  readonly snapshotReplayReasonLabel: string;
+  readonly snapshotReplayParamRecorded: string;
+  readonly snapshotReplayParamFallback: string;
+  snapshotReplayPluginWarnings(count: number): string;
+  readonly snapshotReplayExitBtn: string;
+  readonly snapshotReplayReadonlyTooltip: string;
 
   readonly alertsTitle: string;
   activeAlertsCount(count: number): string;
@@ -905,9 +913,18 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       ALERT_TRIGGER: "盘面预警触发",
       AGENT_PROPOSAL: "智能体提议固化",
       MANUAL_VIEW: "人工查看固化",
+      RESEARCH_AUDIT: "研究审计固化",
     };
     return map[reason] ?? reason;
   },
+  snapshotReplayReadonlyBadge: "只读快照回放",
+  snapshotReplayCutoffLabel: "截断时刻",
+  snapshotReplayReasonLabel: "冻结原因",
+  snapshotReplayParamRecorded: "快照当时参数",
+  snapshotReplayParamFallback: "使用当前参数（旧快照未记录插件上下文）",
+  snapshotReplayPluginWarnings: (count) => `插件提示 ${count} 条`,
+  snapshotReplayExitBtn: "退出回放",
+  snapshotReplayReadonlyTooltip: "快照只读回放中已禁用",
 
   alertsTitle: "盘面预警",
   activeAlertsCount: (count) => `${count} 条生效中`,
@@ -1559,6 +1576,14 @@ const EN_MESSAGES: WorkbenchMessages = {
   snapshotStats: (bars, derivs, cutoffIso) =>
     `Bars: ${bars} · Derivatives: ${derivs} · Cutoff: ${cutoffIso}`,
   localizeSnapshotReason: (reason) => reason,
+  snapshotReplayReadonlyBadge: "READ-ONLY REPLAY",
+  snapshotReplayCutoffLabel: "Cutoff",
+  snapshotReplayReasonLabel: "Reason",
+  snapshotReplayParamRecorded: "Snapshot Params",
+  snapshotReplayParamFallback: "Using current parameters (legacy snapshot)",
+  snapshotReplayPluginWarnings: (count) => `${count} plugin warning(s)`,
+  snapshotReplayExitBtn: "Exit Replay",
+  snapshotReplayReadonlyTooltip: "Disabled during read-only snapshot replay",
 
   alertsTitle: "Alerts",
   activeAlertsCount: (count) => `${count} active`,

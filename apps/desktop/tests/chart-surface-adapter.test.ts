@@ -704,4 +704,59 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     await flushMicrotasks();
     expect(convertSpy).toHaveBeenCalledTimes(2);
   });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 | Scale: medium | Kind: spec
+  it("renders overlays read-only in Core model and suppresses interactive drawings/older-bar fetches when readOnly=true", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(40);
+    const onNeedOlderBars = vi.fn();
+    const triggerOverlay: ChartOverlay = {
+      overlayId: "replay-trigger:snap-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "annotation",
+      source: "DETERMINISTIC",
+      title: "Signal Trigger",
+      geometry: {
+        kind: "annotation",
+        anchor: { ts: bars[20]!.tsEvent, price: assertDecimalStr("50120") },
+        text: "Trigger @ 50120",
+      },
+      lineage: [],
+      createdTs: bars[20]!.tsAvailable,
+      updatedTs: bars[20]!.tsAvailable,
+      active: true,
+    };
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [triggerOverlay],
+        theme: "dark",
+        readOnly: true,
+        onNeedOlderBars,
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+    await flushMicrotasks();
+
+    // DrawingBridge should be read-only (unsupported in toolbar snapshot) and emit no drawings
+    expect(adapter.getDrawingBridge().getToolbarState().supported).toBe(false);
+    // Panning to left edge in readOnly mode must not trigger onNeedOlderBars
+    spy.emitViewportChange({
+      from: bars[0]!.tsEvent,
+      to: bars[10]!.tsEvent,
+    });
+    expect(onNeedOlderBars).not.toHaveBeenCalled();
+  });
 });

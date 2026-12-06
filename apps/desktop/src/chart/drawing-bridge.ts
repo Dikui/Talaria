@@ -109,6 +109,7 @@ export class DrawingBridge {
   private lastSyncedInstrumentId: string | null = null;
   private hasInitialLoad = false;
   private isSyncingFromCore = false;
+  private readOnly = false;
   private desiredSelectedOverlayIds: string[] = [];
   private lastAppliedDrawingSelection: string[] = [];
 
@@ -124,6 +125,23 @@ export class DrawingBridge {
 
   setCallbacks(callbacks: DrawingBridgeCallbacks): void {
     this.callbacks = callbacks;
+  }
+
+  setReadOnly(readOnly: boolean): void {
+    if (this.readOnly === readOnly) return;
+    this.readOnly = readOnly;
+    if (readOnly) {
+      this.cancelToolAndMode();
+      this.selectedDrawingIds = [];
+      this.desiredSelectedOverlayIds = [];
+      this.lastAppliedDrawingSelection = [];
+      if (this.chart) {
+        this.runWithCoreGuard(() => {
+          this.chart?.drawings.select(null);
+        });
+      }
+    }
+    this.notifyToolbarListeners();
   }
 
   attach(chart: Vela, context: DrawingBridgeContext): void {
@@ -366,7 +384,7 @@ export class DrawingBridge {
   }
 
   getToolbarState(): DrawingToolbarSnapshot {
-    if (!this.chart) {
+    if (!this.chart || this.readOnly) {
       return DEFAULT_TOOLBAR_SNAPSHOT;
     }
     return {
@@ -389,7 +407,7 @@ export class DrawingBridge {
   }
 
   setTool(tool: PersistentDrawingTool | null): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     if (tool === null) {
       if (this.chart.drawings.getMode() !== null) {
         this.chart.drawings.setMode(null);
@@ -416,7 +434,7 @@ export class DrawingBridge {
   }
 
   private toggleMode(target: Exclude<DrawingMode, null>): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     const next: DrawingMode = this.chart.drawings.getMode() === target ? null : target;
     if (next !== null && this.chart.drawings.getTool() !== null) {
       this.chart.drawings.setTool(null);
@@ -426,7 +444,7 @@ export class DrawingBridge {
   }
 
   cycleSnapMode(): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     const cur = this.chart.drawings.getSnapMode();
     const next: SnapMode = cur === "off" ? "weak" : cur === "weak" ? "strong" : "off";
     this.chart.drawings.setSnapMode(next);
@@ -434,26 +452,26 @@ export class DrawingBridge {
   }
 
   setSnapMode(mode: SnapMode): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     this.chart.drawings.setSnapMode(mode);
     this.notifyToolbarListeners();
   }
 
   toggleStayMode(): void {
-    if (!this.chart || !this.chart.drawings.setStayMode) return;
+    if (!this.chart || this.readOnly || !this.chart.drawings.setStayMode) return;
     const next = !(this.chart.drawings.getStayMode?.() ?? false);
     this.chart.drawings.setStayMode(next);
     this.notifyToolbarListeners();
   }
 
   undo(): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     this.chart.drawings.undo();
     this.notifyToolbarListeners();
   }
 
   redo(): void {
-    if (!this.chart) return;
+    if (!this.chart || this.readOnly) return;
     this.chart.drawings.redo();
     this.notifyToolbarListeners();
   }
@@ -475,7 +493,7 @@ export class DrawingBridge {
    * and returns `true` when the key press was handled.
    */
   tryDeleteSelected(): boolean {
-    if (!this.chart || this.selectedDrawingIds.length === 0) {
+    if (!this.chart || this.readOnly || this.selectedDrawingIds.length === 0) {
       return false;
     }
 
@@ -684,7 +702,7 @@ export class DrawingBridge {
   }
 
   private handleDrawingCreated(drawingId: string): void {
-    if (this.isSyncingFromCore || !this.chart) return;
+    if (this.isSyncingFromCore || this.readOnly || !this.chart) return;
     if (this.drawingIdToOverlayId.has(drawingId)) return;
 
     const drawing = this.chart.drawings.all().find((d) => d.id === drawingId);
@@ -764,7 +782,7 @@ export class DrawingBridge {
   }
 
   private handleDrawingEdited(drawingId: string): void {
-    if (this.isSyncingFromCore || !this.chart) return;
+    if (this.isSyncingFromCore || this.readOnly || !this.chart) return;
     const drawing = this.chart.drawings.all().find((d) => d.id === drawingId);
     if (!drawing) return;
 
@@ -855,7 +873,7 @@ export class DrawingBridge {
   }
 
   private handleDrawingRemoved(drawingId: string): void {
-    if (this.isSyncingFromCore) return;
+    if (this.isSyncingFromCore || this.readOnly) return;
     if (this.pendingCreatedDrawingIds.has(drawingId)) {
       this.pendingCreatedDrawingIds.delete(drawingId);
       this.notifyToolbarListeners();
@@ -888,7 +906,7 @@ export class DrawingBridge {
   }
 
   private handleDrawingHistory(action: "undo" | "redo"): void {
-    if (this.isSyncingFromCore || !this.chart) return;
+    if (this.isSyncingFromCore || this.readOnly || !this.chart) return;
 
     // Step past internal style-sync snapshot if undo/redo only changed style without altering overlays or geometries
     if (action === "undo" && this.chart.drawings.canUndo() && this.isEquivalentToSyncedSnapshot()) {
@@ -1033,7 +1051,7 @@ export class DrawingBridge {
 
   private handleSelectionChanged(drawingIds: readonly string[]): void {
     this.selectedDrawingIds = [...drawingIds];
-    if (this.isSyncingFromCore) return;
+    if (this.isSyncingFromCore || this.readOnly) return;
     const overlayIds: string[] = [];
     for (const dId of drawingIds) {
       const ovId = this.drawingIdToOverlayId.get(dId);

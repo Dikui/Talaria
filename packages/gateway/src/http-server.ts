@@ -859,6 +859,14 @@ export class GatewayServer {
         return;
       }
 
+      const snapshotReplayMatch = /^\/api\/snapshots\/([^/]+)\/replay$/.exec(pathname);
+      if (method === "GET" && snapshotReplayMatch) {
+        const snapshotId = decodePathParam(snapshotReplayMatch[1]!);
+        const payload = await this.gateway.replaySnapshot(ctx, snapshotId);
+        sendJson(res, 200, payload);
+        return;
+      }
+
       if (method === "GET" && pathname.startsWith("/api/snapshots/")) {
         const snapshotId = decodePathParam(pathname.slice("/api/snapshots/".length));
         const snapshot = await this.gateway.getSnapshot(ctx, snapshotId);

@@ -781,8 +781,8 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
 
       const slots: ChartPaneSlot[] = bindings.map((b) => ({
         id: b.paneId,
-        instrumentId: b.instrumentId,
-        timeframe: b.timeframe,
+        instrumentId: b.replay ? b.replay.previousInstrumentId : b.instrumentId,
+        timeframe: b.replay ? b.replay.previousTimeframe : b.timeframe,
       }));
       const dockviewJson = api.toJSON();
       onLayoutSnapshotRef.current?.(dockviewJson);
