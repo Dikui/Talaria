@@ -134,6 +134,7 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly rightInspectorTab?: RightInspectorTab | null;
+  readonly openSideTabs?: readonly RightInspectorTab[];
   readonly bottomConsoleTab?: BottomConsoleTab | null;
   readonly focusedPluginId?: string | null;
 

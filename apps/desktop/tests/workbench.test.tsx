@@ -1269,8 +1269,9 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
     });
 
-    // Default desktop state: only main chart is expanded; right & bottom drawers are collapsed
-    expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+    // Default desktop state: only main chart is expanded; dockable side & bottom panels are collapsed
+    expect(screen.queryByTestId("docked-side-panel-overlays")).toBeNull();
+    expect(screen.queryByTestId("docked-side-panel-plugins")).toBeNull();
     expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
     expect(screen.queryByTestId("workbench-left-rail")).toBeNull();
     expect(screen.getByTestId("bottom-console-bar")).toBeTruthy();
@@ -1286,10 +1287,10 @@ describe("Workbench UI", () => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
     });
 
-    // Open Overlays drawer via right rail and edit non-HUMAN overlay as Human
+    // Open Overlays dockable panel via right rail and edit non-HUMAN overlay as Human
     fireEvent.click(screen.getByTestId("right-rail-overlays"));
     await waitFor(() => {
-      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-overlays")).toBeTruthy();
     });
 
     const editButtons = screen.getAllByRole("button", { name: /edit as human/i });
@@ -1362,11 +1363,13 @@ describe("Workbench UI", () => {
       expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
     });
 
-    // Collapse right inspector and bottom console back to full-screen main chart
-    fireEvent.click(screen.getByTestId("close-right-inspector"));
+    // Close docked side panels and bottom console back to full-screen main chart
+    fireEvent.click(screen.getByTestId("side-close-btn-overlays"));
+    fireEvent.click(screen.getByTestId("side-close-btn-plugins"));
     fireEvent.click(screen.getByTestId("toggle-bottom-console"));
     await waitFor(() => {
-      expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+      expect(screen.queryByTestId("docked-side-panel-overlays")).toBeNull();
+      expect(screen.queryByTestId("docked-side-panel-plugins")).toBeNull();
       expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
     });
   });
@@ -1564,7 +1567,7 @@ describe("Workbench UI", () => {
       expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
-    expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+    expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
     expect(within(rightRail).getByText("插件")).toBeTruthy();
     expect(within(rightRail).getByText("标记")).toBeTruthy();
   });
@@ -2339,10 +2342,10 @@ describe("Workbench UI", () => {
     expect(screen.queryByTestId("right-rail-alerts")).toBeNull();
     expect(screen.queryByTestId("right-rail-triggers")).toBeNull();
 
-    // Right rail is the sole switcher for the right inspector (no inner tab strip)
+    // Right rail opens dockable side panels inside dockview (no inner tab strip)
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
       expect(screen.queryByTestId("inspector-tab-plugins")).toBeNull();
     });
 
@@ -3481,6 +3484,115 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
     });
     expect(document.querySelector(".error-banner")).toBeNull();
+  });
+
+  it("opens, activates, closes, reopens, follows focused chart, and persists dockable side panels", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace")).toBeTruthy();
+    });
+
+    // Open all 4 side panels via right rail buttons
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-plugins")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-overlays")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-overlays")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-orderbook")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-orderbook")).toBeTruthy();
+    });
+
+    // Clicking an inactive side panel's rail button activates it again
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    await waitFor(() => {
+      expect(screen.getByTestId("side-tab-overlays").classList.contains("is-active")).toBe(true);
+      expect(screen.getByTestId("right-rail-overlays").classList.contains("is-active")).toBe(true);
+    });
+
+    // Open a second chart for SOL/USDT -> docked side panels follow focused chart
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+
+    // Click orderbook rail button to make orderbook active, then verify it follows focused chart
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+      expect(screen.getByTestId("docked-side-panel-orderbook").textContent).toContain(
+        "BINANCE:SOL-USDT-PERP",
+      );
+    });
+
+    // Focus back to pane-0 (BTC) -> docked orderbook panel updates to BTC
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-orderbook").textContent).toContain(
+        "BINANCE:BTC-USDT-PERP",
+      );
+    });
+
+    // Close drafts via tab close button and reopen via right rail
+    fireEvent.click(screen.getByTestId("side-close-btn-drafts"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("side-tab-drafts")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+    });
+
+    // Remount restores docked side panels alongside charts
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("side-tab-plugins")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-overlays")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-orderbook")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "2",
+      );
+    });
+
+    // Reset Layout restores default single chart without docked side panels
+    fireEvent.click(screen.getByTestId("reset-layout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+      expect(screen.queryByTestId("side-tab-plugins")).toBeNull();
+      expect(screen.queryByTestId("side-tab-overlays")).toBeNull();
+      expect(screen.queryByTestId("side-tab-drafts")).toBeNull();
+      expect(screen.queryByTestId("side-tab-orderbook")).toBeNull();
+    });
   });
 
   it("ignores stale historical plugin.evaluated events without overwriting newer live pane state", async () => {
