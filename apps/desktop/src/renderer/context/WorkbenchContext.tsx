@@ -5,6 +5,7 @@ import type {
   AuditRecord,
   BarRecord,
   ChartOverlay,
+  ChartOverlayGeometry,
   ChartOverlayKind,
   ClearViewingCacheResult,
   ContractType,
@@ -33,6 +34,11 @@ import type {
   ViewingCacheStats,
 } from "@talaria/types";
 import type {
+  CreateCanvasOverlayInput,
+  DrawingBridge,
+} from "../../chart/drawing-bridge.js";
+import type {
+  HumanOverlayEditInput,
   PluginDescriptor,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
@@ -73,6 +79,13 @@ export interface ChartPaneBinding {
   readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
   readonly onRefreshPane: () => Promise<void>;
   readonly onClosePane?: () => void;
+  readonly onCreateCanvasOverlay?: (input: CreateCanvasOverlayInput) => Promise<ChartOverlay | null>;
+  readonly onEditOverlayGeometry?: (
+    overlayId: string,
+    geometry: ChartOverlayGeometry,
+    title?: string,
+  ) => Promise<ChartOverlay | null>;
+  readonly onRegisterDrawingBridge?: (bridge: DrawingBridge, focusChart: () => void) => () => void;
 }
 
 export type OverlayKindFilterGroup =
@@ -157,7 +170,11 @@ export interface WorkbenchContextValue {
   toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
   togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;
   addHumanKeyLevel(title: string, price: DecimalStr): Promise<void>;
-  editOverlayAsHuman(overlayId: string, title: string, price?: DecimalStr): Promise<void>;
+  editOverlayAsHuman(
+    overlayId: string,
+    titleOrPatch: string | HumanOverlayEditInput,
+    price?: DecimalStr,
+  ): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: {
     readonly name: string;

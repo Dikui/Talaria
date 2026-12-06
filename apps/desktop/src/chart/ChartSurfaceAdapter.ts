@@ -19,10 +19,17 @@ import type {
   BarRecord,
   ChartOverlay,
   CoreIndicatorPoint,
+  DecimalStr,
   OutputSource,
   PluginSeriesRenderMeta,
   Timeframe,
 } from "@talaria/types";
+import {
+  DrawingBridge,
+  type DrawingBridgeCallbacks,
+  type DrawingBridgeContext,
+} from "./drawing-bridge.js";
+import { isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
 import {
   getWorkbenchMessages,
   localizePluginDisplayName,
@@ -41,6 +48,9 @@ export interface ChartSurfaceData {
   readonly overlays: readonly ChartOverlay[];
   readonly theme: "dark" | "light";
   readonly locale?: WorkbenchLocale;
+  readonly priceTick?: DecimalStr | string;
+  readonly priceScale?: number;
+  readonly drawingCallbacks?: DrawingBridgeCallbacks;
   readonly onNeedOlderBars?: (oldestLoadedTs: number) => void;
 }
 
@@ -354,7 +364,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
   const t = getWorkbenchMessages(data.locale ?? "en");
 
   for (const overlay of data.overlays) {
-    if (!overlay.active) continue;
+    if (!overlay.active || isEditableDrawingOverlay(overlay)) continue;
     const color = SOURCE_COLORS[overlay.source];
     const sourceLabel = t.outputSources[overlay.source];
     const g = overlay.geometry;
@@ -588,6 +598,7 @@ export class ChartSurfaceAdapter {
   private lastRequestedOldestTs: number | null = null;
   private lastRequestedMarketIdentity = "";
   private destroyed = false;
+  private readonly drawingBridge: DrawingBridge;
 
   constructor(
     container: HTMLElement,
@@ -600,6 +611,10 @@ export class ChartSurfaceAdapter {
     this.convertBarsFn = options?.convertBars ?? toVelaBars;
     this.root = container;
     this.data = initialData;
+    this.drawingBridge = new DrawingBridge(
+      this.getDrawingBridgeContext(initialData),
+      initialData.drawingCallbacks,
+    );
     const t = getWorkbenchMessages(initialData.locale ?? "en");
 
     this.wrapperEl = document.createElement("div");
@@ -654,6 +669,21 @@ export class ChartSurfaceAdapter {
     this.initializeChart();
   }
 
+  private getDrawingBridgeContext(data: ChartSurfaceData = this.data): DrawingBridgeContext {
+    let fallbackEndTs: number | undefined;
+    for (const bar of data.bars) {
+      if (fallbackEndTs === undefined || bar.tsEvent > fallbackEndTs) {
+        fallbackEndTs = bar.tsEvent;
+      }
+    }
+    return {
+      instrumentId: data.instrumentId,
+      priceTick: data.priceTick,
+      priceScale: data.priceScale,
+      fallbackEndTs,
+    };
+  }
+
   private buildMarketIdentity(instrumentId: string, timeframe: Timeframe): string {
     return `${instrumentId}:${timeframe}`;
   }
@@ -670,6 +700,7 @@ export class ChartSurfaceAdapter {
   }
 
   private teardownVelaInstance(): void {
+    this.drawingBridge.detach();
     this.liveBarListener = null;
     this.syncedVelaBars = [];
     this.currentMarketIdentity = "";
@@ -810,7 +841,7 @@ export class ChartSurfaceAdapter {
             live: true,
             theme: this.data.theme,
             volume: false,
-            drawings: { toolbar: false },
+            drawings: { toolbar: false, clearOnSymbolChange: true },
             animations: false,
             nativeBackend: "auto",
             height: "100%",
@@ -881,6 +912,8 @@ export class ChartSurfaceAdapter {
           this.handleViewportChanged(range);
         });
         this.velaChart = chart;
+        this.drawingBridge.attach(chart, this.getDrawingBridgeContext(this.data));
+        this.drawingBridge.syncOverlays(this.data.overlays, this.getDrawingBridgeContext(this.data));
         this.syncSubpaneHandles();
         this.mode = "vela";
         this.hostEl.dataset.renderer = "vela";
@@ -976,10 +1009,14 @@ export class ChartSurfaceAdapter {
 
   update(nextData: ChartSurfaceData): void {
     if (this.destroyed) return;
+    const prevInstrumentId = this.data.instrumentId;
     const prevTheme = this.data.theme;
     const prevLocale = this.data.locale ?? "en";
     const nextLocale = nextData.locale ?? "en";
     this.data = nextData;
+    if (nextData.drawingCallbacks) {
+      this.drawingBridge.setCallbacks(nextData.drawingCallbacks);
+    }
     this.wrapperEl.dataset.theme = nextData.theme;
     if (prevLocale !== nextLocale) {
       this.updateAttributionLocale();
@@ -1021,6 +1058,9 @@ export class ChartSurfaceAdapter {
         this.lastRequestedMarketIdentity = nextMarketIdentity;
         this.liveBarListener = null;
         this.syncedVelaBars = [];
+        if (nextData.instrumentId !== prevInstrumentId) {
+          this.drawingBridge.onInstrumentChanged(nextData.instrumentId);
+        }
         void this.velaChart
           .setMarket({
             symbol: nextData.instrumentId,
@@ -1065,6 +1105,7 @@ export class ChartSurfaceAdapter {
             .catch(() => {});
         }
       }
+      this.drawingBridge.syncOverlays(nextData.overlays, this.getDrawingBridgeContext(nextData));
     } else {
       this.renderFallback();
     }
@@ -1077,6 +1118,21 @@ export class ChartSurfaceAdapter {
     if (this.mode === "vela" && this.velaChart) {
       this.velaChart.resize();
     }
+  }
+
+  getDrawingBridge(): DrawingBridge {
+    return this.drawingBridge;
+  }
+
+  focusChart(): void {
+    if (this.destroyed) return;
+    const focusable = this.hostEl.querySelector<HTMLElement>("[tabindex]");
+    if (focusable) {
+      focusable.focus({ preventScroll: true });
+      return;
+    }
+    this.hostEl.tabIndex = -1;
+    this.hostEl.focus({ preventScroll: true });
   }
 
   getMode(): "vela" | "fallback" {
@@ -1468,6 +1524,7 @@ export class ChartSurfaceAdapter {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.drawingBridge.detach();
     this.liveBarListener = null;
     this.syncedVelaBars = [];
     this.currentMarketIdentity = "";
