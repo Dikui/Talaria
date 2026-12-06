@@ -1435,4 +1435,66 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     ]);
     store.close();
   });
+
+  it("emits onBarsBackfilled with reason catchup when ensureRecentHistory fills Viewing Cache", async () => {
+    const dataDir = makeTempDir();
+    const h1Ms = timeframeToMs("1h");
+    const t0 = Date.UTC(2026, 11, 6, 11, 0, 0);
+    const t1 = t0 + h1Ms;
+    const t2 = t0 + 2 * h1Ms;
+    const nowTs = t0 + 3 * h1Ms + 10_000;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    const fetchedBars = [
+      makeClosedBar(targetId, "1h", t0, nowTs, "100"),
+      makeClosedBar(targetId, "1h", t1, nowTs, "101"),
+      makeClosedBar(targetId, "1h", t2, nowTs, "102"),
+    ];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return fetchedBars;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const backfilledEvents: Array<{
+      readonly instrumentId: string;
+      readonly timeframe: string;
+      readonly reason: string;
+      readonly tsList: number[];
+    }> = [];
+    const unsub = foundation.onBarsBackfilled((ev) => {
+      backfilledEvents.push({
+        instrumentId: ev.instrumentId,
+        timeframe: ev.timeframe,
+        reason: ev.reason,
+        tsList: ev.bars.map((b) => b.tsEvent),
+      });
+    });
+
+    await foundation.ensureRecentHistory(targetId, "1h", 10);
+    unsub();
+
+    expect(backfilledEvents).toEqual([
+      {
+        instrumentId: targetId,
+        timeframe: "1h",
+        reason: "catchup",
+        tsList: [t0, t1, t2],
+      },
+    ]);
+
+    await foundation.close();
+  });
 });

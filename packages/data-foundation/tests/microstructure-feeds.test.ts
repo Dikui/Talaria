@@ -581,7 +581,7 @@ describe("CcxtBinanceUsdmFeed liquidations & orderbook summaries (Ticket 02)", (
 
     // Yield microtask so streamLiquidations subscribes listeners
     await Promise.resolve();
-    expect(connectedUrl).toBe("wss://fstream.binance.com/ws/btcusdt@forceOrder");
+    expect(connectedUrl).toBe("wss://fstream.binance.com/market/ws/btcusdt@forceOrder");
 
     const emitMsg = (payload: unknown) => {
       for (const fn of listeners.get("message") ?? []) {
@@ -1111,7 +1111,7 @@ describe("TalariaDataFoundation supervised microstructure streams, backfill & co
     })();
 
     await new Promise((r) => setTimeout(r, 0));
-    expect(capturedUrls[0]).toBe("wss://fstream.binance.com/ws/btcusdt@kline_1m");
+    expect(capturedUrls[0]).toBe("wss://fstream.binance.com/market/ws/btcusdt@kline_1m");
     const perpSocket = sockets[0]!;
 
     // Open bar frame #1

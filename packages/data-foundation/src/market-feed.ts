@@ -221,7 +221,7 @@ export interface CcxtBinanceUsdmFeedOptions {
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
 const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
-const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/ws";
+const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/market/ws";
 const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;

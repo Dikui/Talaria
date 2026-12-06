@@ -781,4 +781,189 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     manifestStore.close();
     hotStore.close();
   });
+
+  it("marks bar stream STALE when no live ticks arrive and recovers to LIVE once a tick arrives", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_000_000;
+    let currentNow = t0;
+    let releaseTick!: () => void;
+    const tickGate = new Promise<void>((resolve) => {
+      releaseTick = resolve;
+    });
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        await Promise.race([
+          tickGate,
+          new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        if (signal?.aborted) return;
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: currentNow,
+          bar: {
+            ...makeClosedBar(inst.instrumentId, t0, currentNow, "90010"),
+            isClosed: false,
+          },
+          isBarClosed: false,
+        };
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      barStreamWatchdogIntervalMs: 10,
+      barStreamInitialTickTimeoutMs: 25,
+      barStreamCloseGraceMs: 25,
+      now: () => currentNow,
+    });
+
+    const modes: FeedStreamStatus["mode"][] = [];
+    const unsubStatus = foundation.onFeedStatus((st) => {
+      if (st.kind === "bars") {
+        modes.push(st.mode);
+      }
+    });
+
+    const ac = new AbortController();
+    const ticks: MarketTickEvent[] = [];
+    const consumer = (async () => {
+      for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1m")) {
+        ticks.push(tick);
+        if (ticks.length >= 1) {
+          ac.abort();
+          break;
+        }
+      }
+    })();
+
+    // Advance mock clock past initial tick timeout without emitting any tick -> STALE
+    await new Promise((r) => setTimeout(r, 15));
+    currentNow = t0 + 35;
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(modes).toContain("STALE");
+
+    // Emit a live tick -> recovers to LIVE
+    releaseTick();
+    await consumer;
+    unsubStatus();
+
+    expect(ticks).toHaveLength(1);
+    expect(modes[modes.length - 1]).toBe("LIVE");
+
+    await foundation.close();
+  });
+
+  it("catches up missed closed bars and reconnects when an open bar misses its close deadline", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_000_000;
+    const t1 = t0 + 60_000;
+    let currentNow = t0 + 5_000;
+    let streamCalls = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars(inst) {
+        return [makeClosedBar(inst.instrumentId, t0, currentNow, "90005")];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          // Emit one open tick for t0 then stall past t0 close + grace
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: t0,
+            tsAvailable: currentNow,
+            bar: {
+              ...makeClosedBar(inst.instrumentId, t0, currentNow, "90000"),
+              isClosed: false,
+            },
+            isBarClosed: false,
+          };
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t1,
+          tsAvailable: currentNow,
+          bar: makeClosedBar(inst.instrumentId, t1, currentNow, "90020"),
+          isBarClosed: true,
+        };
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      barStreamWatchdogIntervalMs: 10,
+      barStreamInitialTickTimeoutMs: 25,
+      barStreamCloseGraceMs: 25,
+      now: () => currentNow,
+    });
+
+    const statuses: FeedStreamStatus[] = [];
+    const backfilled: Array<{ reason: string; tsList: number[] }> = [];
+    const unsubStatus = foundation.onFeedStatus((s) => {
+      if (s.kind === "bars") statuses.push(s);
+    });
+    const unsubBackfill = foundation.onBarsBackfilled((ev) => {
+      backfilled.push({ reason: ev.reason, tsList: ev.bars.map((b) => b.tsEvent) });
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const consumer = (async () => {
+      for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1m")) {
+        ticks.push(tick);
+        if (ticks.length >= 2) {
+          break;
+        }
+      }
+    })();
+
+    // Wait for first open tick, then advance clock past t0 close (t0 + 60s) + grace (25ms)
+    await new Promise((r) => setTimeout(r, 20));
+    currentNow = t0 + 60_000 + 30;
+    await consumer;
+
+    unsubStatus();
+    unsubBackfill();
+
+    expect(streamCalls).toBeGreaterThanOrEqual(2);
+    expect(statuses.some((s) => s.mode === "STALE")).toBe(true);
+    expect(backfilled.some((b) => b.reason === "catchup" && b.tsList.includes(t0))).toBe(true);
+    expect(ticks.map((t) => t.tsEvent)).toEqual([t0, t1]);
+
+    await foundation.close();
+  });
 });

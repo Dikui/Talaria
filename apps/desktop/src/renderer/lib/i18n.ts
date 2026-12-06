@@ -5,6 +5,7 @@ import type {
   DerivativeCapabilityTier,
   DerivativeKind,
   DownloadRangePreset,
+  FeedConnectionMode,
   OutputSource,
   Principal,
   ProposalDraft,
@@ -152,6 +153,8 @@ export interface WorkbenchMessages {
   chartGapTooltip(gapCount: number): string;
   readonly chartViewingGapDetectedBadge: string;
   chartViewingGapTooltip(gapCount: number): string;
+  chartStaleBarsBadge(missingClosedCount: number): string;
+  chartStaleBarsTooltip(latestLabel: string, missingClosedCount: number): string;
   readonly downloadJobsHeading: string;
   downloadActiveJobsBadge(activeCount: number): string;
   readonly emptyDownloadJobs: string;
@@ -163,13 +166,8 @@ export interface WorkbenchMessages {
   readonly cancelJobBtn: string;
   downloadStatsSummary(bars: number, derivs: number, sizeLabel: string): string;
   readonly downloadCoveragePrefix: string;
-  readonly feedStatus: Readonly<{
-    readonly LIVE: string;
-    readonly DEMO: string;
-    readonly RECONNECTING: string;
-    readonly BACKFILLING: string;
-    readonly OFFLINE: string;
-  }>;
+  readonly feedStatus: Readonly<Record<FeedConnectionMode, string>>;
+  feedStatusTooltip(mode: FeedConnectionMode, detail?: string): string;
   readonly derivMark: string;
   readonly derivIndex: string;
   readonly derivBasis: string;
@@ -589,6 +587,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartGapTooltip: (gapCount) => `检测到 ${gapCount} 处历史 K 线断层，点击立即增量续更`,
   chartViewingGapDetectedBadge: "存在断层 · 点击重试",
   chartViewingGapTooltip: (gapCount) => `当前视口检测到 ${gapCount} 处 K 线断层，点击重新拉取补齐`,
+  chartStaleBarsBadge: (missingClosedCount) =>
+    missingClosedCount <= 99 ? `落后 ${missingClosedCount} 根 · 刷新` : "K线滞后 · 刷新",
+  chartStaleBarsTooltip: (latestLabel, missingClosedCount) =>
+    `最新 K 线停留在 ${latestLabel} UTC，已落后至少 ${missingClosedCount} 根已收盘 K 线，点击立即刷新`,
   downloadJobsHeading: "下载任务队列",
   downloadActiveJobsBadge: (activeCount) => `${activeCount} 进行中`,
   emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
@@ -611,7 +613,23 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     DEMO: "演示流",
     RECONNECTING: "重连中",
     BACKFILLING: "补齐缺口",
+    STALE: "无推送",
     OFFLINE: "本地离线",
+  },
+  feedStatusTooltip: (mode, detail) => {
+    const base =
+      mode === "LIVE"
+        ? "K 线实时流正常"
+        : mode === "STALE"
+          ? "K 线实时流长时间无推送，图表可能未更新"
+          : mode === "RECONNECTING"
+            ? "K 线实时流正在重连"
+            : mode === "BACKFILLING"
+              ? "正在补齐缺失 K 线"
+              : mode === "DEMO"
+                ? "离线演示数据流"
+                : "实时连接已断开";
+    return detail && detail.trim().length > 0 ? `${base}：${detail}` : base;
   },
   derivMark: "标记价",
   derivIndex: "指数价",
@@ -1151,6 +1169,10 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartViewingGapDetectedBadge: "Gap detected · Retry",
   chartViewingGapTooltip: (gapCount) =>
     `Detected ${gapCount} bar gap(s) in current chart. Click to retry fetch.`,
+  chartStaleBarsBadge: (missingClosedCount) =>
+    missingClosedCount <= 99 ? `${missingClosedCount} bar(s) behind · Refresh` : "Stale bars · Refresh",
+  chartStaleBarsTooltip: (latestLabel, missingClosedCount) =>
+    `Latest bar is at ${latestLabel} UTC (at least ${missingClosedCount} closed bar(s) behind). Click to refresh.`,
   downloadJobsHeading: "Download Queue",
   downloadActiveJobsBadge: (activeCount) => `${activeCount} active`,
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
@@ -1173,7 +1195,23 @@ const EN_MESSAGES: WorkbenchMessages = {
     DEMO: "DEMO",
     RECONNECTING: "RECONNECTING",
     BACKFILLING: "BACKFILLING",
+    STALE: "STALE",
     OFFLINE: "OFFLINE",
+  },
+  feedStatusTooltip: (mode, detail) => {
+    const base =
+      mode === "LIVE"
+        ? "Live kline stream active"
+        : mode === "STALE"
+          ? "Live kline stream is silent; chart bars may be stale"
+          : mode === "RECONNECTING"
+            ? "Reconnecting live kline stream"
+            : mode === "BACKFILLING"
+              ? "Backfilling missing bars"
+              : mode === "DEMO"
+                ? "Offline demo fixture stream"
+                : "Realtime connection offline";
+    return detail && detail.trim().length > 0 ? `${base}: ${detail}` : base;
   },
   derivMark: "Mark",
   derivIndex: "Index",
