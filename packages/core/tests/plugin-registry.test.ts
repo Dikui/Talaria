@@ -80,6 +80,12 @@ describe("PluginRegistry", () => {
     expect(registry.validateParams("indicator.vwap", {})).toEqual({ resetMode: "utc_day" });
     expect(() => registry.validateParams("indicator.rsi", { period: 1 })).toThrow();
     expect(() => registry.validateParams("indicator.atr", { period: 0 })).toThrow();
+    expect(() =>
+      registry.validateParams("indicator.macd", { fastPeriod: 26, slowPeriod: 12, signalPeriod: 9 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("indicator.macd", { fastPeriod: 12, slowPeriod: 12 }),
+    ).toThrow(RangeError);
     expect(() => registry.validateParams("indicator.vwap", { resetMode: "weekly" })).toThrow();
     expect(() => registry.validateParams("indicator.ema", { period: 0 })).toThrow();
     expect(() => registry.validateParams("indicator.ema", { period: 14, unknown: true })).toThrow();

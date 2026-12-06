@@ -129,23 +129,37 @@ export const MACD_MANIFEST: PluginManifest = {
   },
 };
 
+function resolveAndValidateMacdParams(params: MacdParams = {}): {
+  readonly fastPeriod: number;
+  readonly slowPeriod: number;
+  readonly signalPeriod: number;
+} {
+  const fastPeriod = params.fastPeriod ?? DEFAULT_FAST_PERIOD;
+  const slowPeriod = params.slowPeriod ?? DEFAULT_SLOW_PERIOD;
+  const signalPeriod = params.signalPeriod ?? DEFAULT_SIGNAL_PERIOD;
+
+  validateIntRange("fastPeriod", fastPeriod, MIN_FAST_PERIOD, MAX_FAST_PERIOD);
+  validateIntRange("slowPeriod", slowPeriod, MIN_SLOW_PERIOD, MAX_SLOW_PERIOD);
+  validateIntRange("signalPeriod", signalPeriod, MIN_SIGNAL_PERIOD, MAX_SIGNAL_PERIOD);
+
+  if (fastPeriod >= slowPeriod) {
+    throw new RangeError(
+      `MACD fastPeriod (${fastPeriod}) must be strictly less than slowPeriod (${slowPeriod})`,
+    );
+  }
+
+  return { fastPeriod, slowPeriod, signalPeriod };
+}
+
 export const macdPlugin: TalariaPlugin<MacdParams, PluginComputedResult> = {
   manifest: MACD_MANIFEST,
 
+  validateParams(params: MacdParams = {}): void {
+    resolveAndValidateMacdParams(params);
+  },
+
   compute(ctx: PluginReadonlyContext, params: MacdParams = {}): PluginComputedResult {
-    const fastPeriod = params.fastPeriod ?? DEFAULT_FAST_PERIOD;
-    const slowPeriod = params.slowPeriod ?? DEFAULT_SLOW_PERIOD;
-    const signalPeriod = params.signalPeriod ?? DEFAULT_SIGNAL_PERIOD;
-
-    validateIntRange("fastPeriod", fastPeriod, MIN_FAST_PERIOD, MAX_FAST_PERIOD);
-    validateIntRange("slowPeriod", slowPeriod, MIN_SLOW_PERIOD, MAX_SLOW_PERIOD);
-    validateIntRange("signalPeriod", signalPeriod, MIN_SIGNAL_PERIOD, MAX_SIGNAL_PERIOD);
-
-    if (fastPeriod >= slowPeriod) {
-      throw new RangeError(
-        `MACD fastPeriod (${fastPeriod}) must be strictly less than slowPeriod (${slowPeriod})`,
-      );
-    }
+    const { fastPeriod, slowPeriod, signalPeriod } = resolveAndValidateMacdParams(params);
 
     const bars = ctx.bars
       .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)

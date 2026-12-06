@@ -151,6 +151,7 @@ export interface TalariaPlugin<
 > {
   readonly manifest: PluginManifest;
   resolveDataRequirements?(params: TParams, primaryTimeframe: Timeframe): PluginDataRequirements;
+  validateParams?(params: TParams): void;
   compute(ctx: PluginReadonlyContext, params: TParams): TOutput;
   describeChartOverlays?(output: TOutput): readonly ChartOverlayPrimitive[];
 }

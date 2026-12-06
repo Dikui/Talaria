@@ -90,6 +90,12 @@ function isTalariaPlugin(candidate: unknown): candidate is TalariaPlugin<Record<
   ) {
     return false;
   }
+  if (
+    candidate.validateParams !== undefined &&
+    typeof candidate.validateParams !== "function"
+  ) {
+    return false;
+  }
   const manifest = candidate.manifest;
   if (!isPlainObject(manifest)) {
     return false;
@@ -316,6 +322,7 @@ export class PluginRegistry {
     for (const [key, spec] of Object.entries(schema)) {
       resolved[key] = validateField(key, spec, params[key]);
     }
+    plugin.validateParams?.(resolved);
     return resolved;
   }
 
