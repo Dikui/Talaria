@@ -38,6 +38,7 @@ import { toFinDecimal } from "./decimal-stats.js";
 import {
   evaluateSignalEmissionReaction,
   evaluateStructureOverlayReaction,
+  hasForwardStructureProjection,
   isEvaluableStructureKind,
   summarizeHits,
 } from "./evaluator.js";
@@ -695,7 +696,10 @@ export class ResearchScanner {
             continue;
           }
           seenOverlays.add(overlay.key);
-          if (!isEvaluableStructureKind(overlay.kind)) {
+          if (
+            !isEvaluableStructureKind(overlay.kind) ||
+            !hasForwardStructureProjection(overlay.geometry, bar.tsEvent)
+          ) {
             continue;
           }
           const hit = evaluateStructureOverlayReaction({

@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 13 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 15 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -44,16 +44,20 @@ describe("PluginRegistry", () => {
       "indicator.rsi",
       "indicator.vwap",
       "signal.structure-touch",
+      "structure.bos-choch",
+      "structure.confluence-band",
       "structure.fvg",
       "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(13);
+    expect(registry.list()).toHaveLength(15);
     expect(registry.get("indicator.ema")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.rsi")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.atr")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.macd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.vwap")?.manifest.kind).toBe("indicator");
+    expect(registry.get("structure.bos-choch")?.manifest.kind).toBe("structure");
+    expect(registry.get("structure.confluence-band")?.manifest.kind).toBe("structure");
   });
 
   it("validates and applies defaults to plugin parameters against manifest.paramsSchema", async () => {
@@ -78,6 +82,23 @@ describe("PluginRegistry", () => {
       signalPeriod: 9,
     });
     expect(registry.validateParams("indicator.vwap", {})).toEqual({ resetMode: "utc_day" });
+    expect(registry.validateParams("structure.bos-choch", {})).toEqual({
+      confirmBars: 3,
+      maxEvents: 20,
+    });
+    expect(registry.validateParams("structure.confluence-band", {})).toEqual({
+      timeframeGroup: "1h,4h,1d",
+      confirmBars: 3,
+      clusterTolerancePct: "0.35",
+      minTimeframes: 2,
+      maxBands: 8,
+    });
+    expect(() =>
+      registry.validateParams("structure.bos-choch", { maxEvents: 0 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("structure.confluence-band", { clusterTolerancePct: "0.01" }),
+    ).toThrow(RangeError);
     expect(() => registry.validateParams("indicator.rsi", { period: 1 })).toThrow();
     expect(() => registry.validateParams("indicator.atr", { period: 0 })).toThrow();
     expect(() =>

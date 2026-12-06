@@ -296,6 +296,27 @@ importers:
         specifier: ^10.6.0
         version: 10.6.0
 
+  plugins/structures/bos-choch:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+
+  plugins/structures/confluence-band:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
   plugins/structures/fvg:
     dependencies:
       '@talaria/plugin-sdk':
