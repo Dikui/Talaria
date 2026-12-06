@@ -66,9 +66,10 @@ function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe):
 
 export interface ChartPaneProps {
   readonly pane?: ChartPaneBinding;
+  readonly onRegisterResize?: (resize: () => void) => () => void;
 }
 
-export function ChartPane({ pane }: ChartPaneProps = {}) {
+export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const ctx = useWorkbench();
   const {
     venues,
@@ -176,6 +177,13 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
       adapterRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!onRegisterResize) return;
+    return onRegisterResize(() => {
+      adapterRef.current?.resize();
+    });
+  }, [onRegisterResize]);
 
   useEffect(() => {
     adapterRef.current?.update({

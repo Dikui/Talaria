@@ -44,8 +44,6 @@ export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
 
-export type ChartLayoutMode = "single" | "split-v" | "split-h" | "grid-4";
-
 export interface ChartPaneSlot {
   readonly id: string;
   readonly instrumentId: string;
