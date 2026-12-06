@@ -31,6 +31,7 @@ import {
   type AuditRecord,
   type BarRecord,
   type ChartOverlay,
+  type ChartOverlayGeometry,
   type ClearViewingCacheResult,
   type ContractType,
   type CoreEvent,
@@ -65,7 +66,13 @@ import {
   clearPersistedWorkspaceLayout,
   loadPersistedWorkspaceLayout,
 } from "./components/ChartWorkspace.js";
+import type {
+  CreateCanvasOverlayInput,
+  DrawingBridge,
+  DrawingToolbarSnapshot,
+} from "../chart/drawing-bridge.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import { DrawingToolbar } from "./components/DrawingToolbar.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PerpMicrostructurePanel } from "./components/PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
@@ -82,10 +89,12 @@ import {
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
 import { formatDisplayPrice } from "./lib/format.js";
-import type {
-  PluginDescriptor,
-  TalariaGatewayClient,
-  WsConnectionStatus,
+import {
+  GatewayHttpError,
+  type HumanOverlayEditInput,
+  type PluginDescriptor,
+  type TalariaGatewayClient,
+  type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
   getWorkbenchMessages,
@@ -219,6 +228,37 @@ function mergeOverlays(
   return Array.from(byId.values());
 }
 
+function collectSupersededOverlayIds(overlays: readonly ChartOverlay[]): Set<string> {
+  const ids = new Set<string>();
+  for (const ov of overlays) {
+    if (!ov.active) continue;
+    for (const link of ov.lineage) {
+      ids.add(link.parentOverlayId);
+    }
+  }
+  return ids;
+}
+
+function reconcilePaneOverlays(
+  persisted: readonly ChartOverlay[],
+  previous: readonly ChartOverlay[],
+): ChartOverlay[] {
+  const supersededIds = collectSupersededOverlayIds(persisted);
+  const unpersistedDeterministic = previous.filter(
+    (ov) => ov.active && ov.source === "DETERMINISTIC" && !supersededIds.has(ov.overlayId),
+  );
+  return mergeOverlays(persisted, unpersistedDeterministic);
+}
+
+const DEFAULT_DRAWING_TOOLBAR_STATE: DrawingToolbarSnapshot = {
+  supported: false,
+  activeTool: null,
+  mode: null,
+  snapMode: "off",
+  canUndo: false,
+  canRedo: false,
+};
+
 function extendTsBounds(
   earliest: number | undefined,
   latest: number | undefined,
@@ -304,6 +344,56 @@ export function App({
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
   const [audits, setAudits] = useState<readonly AuditRecord[]>([]);
   const [inspectedSnapshot, setInspectedSnapshot] = useState<EvidenceSnapshot | null>(null);
+
+  const paneDrawingHandlesRef = useRef<
+    Map<string, { readonly bridge: DrawingBridge; readonly focusChart: () => void }>
+  >(new Map());
+  const [focusedToolbarState, setFocusedToolbarState] = useState<DrawingToolbarSnapshot>(
+    DEFAULT_DRAWING_TOOLBAR_STATE,
+  );
+  const focusedToolbarUnsubRef = useRef<(() => void) | null>(null);
+
+  const subscribeFocusedDrawingBridge = useCallback((paneId: string) => {
+    focusedToolbarUnsubRef.current?.();
+    focusedToolbarUnsubRef.current = null;
+    const handle = paneDrawingHandlesRef.current.get(paneId);
+    if (!handle) {
+      setFocusedToolbarState(DEFAULT_DRAWING_TOOLBAR_STATE);
+      return;
+    }
+    focusedToolbarUnsubRef.current = handle.bridge.subscribeToolbarState((snap) => {
+      setFocusedToolbarState(snap);
+    });
+  }, []);
+
+  const registerPaneDrawingBridge = useCallback(
+    (paneId: string, bridge: DrawingBridge, focusChart: () => void) => {
+      const entry = { bridge, focusChart };
+      paneDrawingHandlesRef.current.set(paneId, entry);
+      if (focusedPaneRef.current.id === paneId) {
+        subscribeFocusedDrawingBridge(paneId);
+      }
+      return () => {
+        if (paneDrawingHandlesRef.current.get(paneId) === entry) {
+          paneDrawingHandlesRef.current.delete(paneId);
+          if (focusedPaneRef.current.id === paneId) {
+            focusedToolbarUnsubRef.current?.();
+            focusedToolbarUnsubRef.current = null;
+            setFocusedToolbarState(DEFAULT_DRAWING_TOOLBAR_STATE);
+          }
+        }
+      };
+    },
+    [subscribeFocusedDrawingBridge],
+  );
+
+  useEffect(() => {
+    subscribeFocusedDrawingBridge(focusedPaneId);
+    return () => {
+      focusedToolbarUnsubRef.current?.();
+      focusedToolbarUnsubRef.current = null;
+    };
+  }, [focusedPaneId, subscribeFocusedDrawingBridge]);
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false,
@@ -1152,7 +1242,10 @@ export function App({
             void gatewayClient
               .listOverlays(pane.instrumentId, pane.timeframe)
               .then((overlayList) => {
-                updatePaneData(pane.id, (cur) => ({ ...cur, overlays: overlayList }));
+                updatePaneData(pane.id, (cur) => ({
+                  ...cur,
+                  overlays: reconcilePaneOverlays(overlayList, cur.overlays),
+                }));
               })
               .catch(() => {});
           }
@@ -1258,6 +1351,79 @@ export function App({
     [gatewayClient, runMutation],
   );
 
+  const refreshOverlaysForInstrument = useCallback(
+    async (targetInstrumentId: string) => {
+      const matchingPanes = visiblePanesRef.current.filter(
+        (p) => p.instrumentId === targetInstrumentId,
+      );
+      const uniqueTimeframes = Array.from(new Set(matchingPanes.map((p) => p.timeframe)));
+      const [auditList, ...tfResults] = await Promise.all([
+        gatewayClient.listAuditRecords(20),
+        ...uniqueTimeframes.map(async (tf) => ({
+          tf,
+          overlays: await gatewayClient.listOverlays(targetInstrumentId, tf),
+        })),
+      ]);
+      const byTimeframe = new Map(tfResults.map((r) => [r.tf, r.overlays]));
+      setPaneDataById((prev) => {
+        const next = { ...prev };
+        for (const pane of matchingPanes) {
+          const persisted = byTimeframe.get(pane.timeframe);
+          if (!persisted) continue;
+          const cur = next[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+          next[pane.id] = {
+            ...cur,
+            overlays: reconcilePaneOverlays(persisted, cur.overlays),
+          };
+        }
+        return next;
+      });
+      setAudits(auditList);
+    },
+    [gatewayClient],
+  );
+
+  const persistHumanOverlayEdit = useCallback(
+    async (
+      overlayId: string,
+      patch: HumanOverlayEditInput,
+      existing?: ChartOverlay,
+    ): Promise<ChartOverlay> => {
+      try {
+        return await gatewayClient.editOverlayAsHuman(overlayId, patch);
+      } catch (error) {
+        const isNotFound = error instanceof GatewayHttpError && error.statusCode === 404;
+        if (!isNotFound || !existing || existing.source === "HUMAN") {
+          throw error;
+        }
+        const nowTs = Date.now();
+        const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+        const promoted: ChartOverlay = {
+          ...existing,
+          overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+          source: "HUMAN",
+          title: patch.title ?? existing.title,
+          geometry: patch.geometry ?? existing.geometry,
+          lineage: [
+            ...existing.lineage,
+            {
+              parentOverlayId: existing.overlayId,
+              rootOverlayId,
+              previousSource: existing.source,
+              editedBy: "human",
+              editedTs: nowTs,
+            },
+          ],
+          createdTs: nowTs,
+          updatedTs: nowTs,
+          active: true,
+        };
+        return gatewayClient.upsertOverlay(promoted);
+      }
+    },
+    [gatewayClient],
+  );
+
   const addHumanKeyLevel = useCallback(
     async (title: string, price: DecimalStr) => {
       await runMutation(async () => {
@@ -1283,72 +1449,104 @@ export function App({
           active: true,
         };
         await gatewayClient.upsertOverlay(overlay);
-        const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
-          gatewayClient.listAuditRecords(20),
-        ]);
-        const matchingIds = visiblePanesRef.current
-          .filter(
-            (p) =>
-              p.instrumentId === targetPane.instrumentId &&
-              p.timeframe === targetPane.timeframe,
-          )
-          .map((p) => p.id);
-        setPaneDataById((prev) => {
-          const next = { ...prev };
-          for (const id of matchingIds) {
-            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
-            next[id] = {
-              ...cur,
-              overlays: mergeOverlays(
-                overlayList,
-                cur.overlays.filter((o) => o.source === "DETERMINISTIC"),
-              ),
-            };
-          }
-          return next;
-        });
-        setAudits(auditList);
+        await refreshOverlaysForInstrument(targetPane.instrumentId);
       });
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
   );
 
   const editOverlayAsHuman = useCallback(
-    async (overlayId: string, title: string, price?: DecimalStr) => {
+    async (
+      overlayId: string,
+      titleOrPatch: string | HumanOverlayEditInput,
+      price?: DecimalStr,
+    ) => {
       await runMutation(async () => {
         const targetPane = focusedPaneRef.current;
-        const existing = overlays.find((o) => o.overlayId === overlayId);
-        const patch = {
-          title,
-          ...(price && existing?.geometry.kind === "key_level"
-            ? { geometry: { ...existing.geometry, price } }
-            : {}),
-        };
-        await gatewayClient.editOverlayAsHuman(overlayId, patch);
-        const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
-          gatewayClient.listAuditRecords(20),
-        ]);
-        const matchingIds = visiblePanesRef.current
-          .filter(
-            (p) =>
-              p.instrumentId === targetPane.instrumentId &&
-              p.timeframe === targetPane.timeframe,
-          )
-          .map((p) => p.id);
-        setPaneDataById((prev) => {
-          const next = { ...prev };
-          for (const id of matchingIds) {
-            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
-            next[id] = { ...cur, overlays: overlayList };
-          }
-          return next;
-        });
-        setAudits(auditList);
+        const existing =
+          overlays.find((o) => o.overlayId === overlayId) ??
+          Object.values(paneDataById)
+            .flatMap((d) => d.overlays)
+            .find((o) => o.overlayId === overlayId);
+        const patch: HumanOverlayEditInput =
+          typeof titleOrPatch === "string"
+            ? {
+                title: titleOrPatch,
+                ...(price && existing?.geometry.kind === "key_level"
+                  ? { geometry: { ...existing.geometry, price } }
+                  : {}),
+              }
+            : titleOrPatch;
+        await persistHumanOverlayEdit(overlayId, patch, existing);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
       });
     },
-    [gatewayClient, overlays, runMutation],
+    [
+      overlays,
+      paneDataById,
+      persistHumanOverlayEdit,
+      refreshOverlaysForInstrument,
+      runMutation,
+    ],
+  );
+
+  const createCanvasOverlay = useCallback(
+    async (paneId: string, input: CreateCanvasOverlayInput): Promise<ChartOverlay | null> => {
+      let saved: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const nowTs = Date.now();
+        const overlay: ChartOverlay = {
+          overlayId: input.overlayId,
+          instrumentId: targetPane.instrumentId,
+          kind: input.kind,
+          source: "HUMAN",
+          title: input.title,
+          geometry: input.geometry,
+          lineage: [],
+          createdTs: nowTs,
+          updatedTs: nowTs,
+          active: true,
+        };
+        saved = await gatewayClient.upsertOverlay(overlay);
+        await refreshOverlaysForInstrument(targetPane.instrumentId);
+      });
+      return saved;
+    },
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const editCanvasOverlayGeometry = useCallback(
+    async (
+      paneId: string,
+      overlayId: string,
+      geometry: ChartOverlayGeometry,
+      title?: string,
+    ): Promise<ChartOverlay | null> => {
+      let saved: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const existing = (paneDataById[paneId]?.overlays ?? overlays).find(
+          (o) => o.overlayId === overlayId,
+        );
+        const patch: HumanOverlayEditInput = {
+          geometry,
+          ...(title ? { title } : {}),
+        };
+        saved = await persistHumanOverlayEdit(overlayId, patch, existing);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
+      });
+      return saved;
+    },
+    [
+      overlays,
+      paneDataById,
+      persistHumanOverlayEdit,
+      refreshOverlaysForInstrument,
+      runMutation,
+    ],
   );
 
   const reviewDraft = useCallback(
@@ -1380,7 +1578,10 @@ export function App({
             const list = overlaysByMarket.get(`${pane.instrumentId}|${pane.timeframe}`);
             if (list) {
               const cur = next[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
-              next[pane.id] = { ...cur, overlays: list };
+              next[pane.id] = {
+                ...cur,
+                overlays: reconcilePaneOverlays(list, cur.overlays),
+              };
             }
           }
           return next;
@@ -2039,6 +2240,11 @@ export function App({
       onLoadMoreHistory: (beforeTs) => loadMoreHistoryForPane(pane.id, beforeTs),
       onRefreshPane: () =>
         refreshPaneMarket(pane.id, pane.instrumentId, pane.timeframe, false, isFocused),
+      onCreateCanvasOverlay: (input) => createCanvasOverlay(pane.id, input),
+      onEditOverlayGeometry: (overlayId, geometry, title) =>
+        editCanvasOverlayGeometry(pane.id, overlayId, geometry, title),
+      onRegisterDrawingBridge: (bridge, focusChart) =>
+        registerPaneDrawingBridge(pane.id, bridge, focusChart),
     };
   });
 
@@ -2297,6 +2503,29 @@ export function App({
             <div className="workbench-desktop-layout">
               <div className="workbench-center-col">
                 <div className="workbench-upper-row">
+                  <DrawingToolbar
+                    state={focusedToolbarState}
+                    onSelectTool={(tool) =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.setTool(tool)
+                    }
+                    onToggleMeasure={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleMeasure()
+                    }
+                    onCycleSnapMode={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.cycleSnapMode()
+                    }
+                    onUndo={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.undo()
+                    }
+                    onCancelActive={() =>
+                      paneDrawingHandlesRef.current
+                        .get(focusedPane.id)
+                        ?.bridge.cancelToolAndMode() ?? false
+                    }
+                    onReturnFocusToChart={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.focusChart()
+                    }
+                  />
                   <div className="workbench-chart-stage">
                     <ChartWorkspace
                       paneBindings={paneBindings}

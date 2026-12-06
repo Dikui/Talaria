@@ -2775,6 +2775,68 @@ body,
   flex-direction: column;
 }
 
+.drawing-toolbar {
+  width: 36px;
+  min-width: 36px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 4px;
+  background: var(--talaria-rail);
+  border-right: 1px solid var(--talaria-border);
+  z-index: 15;
+}
+
+.drawing-tool-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+}
+
+.drawing-tool-btn:hover:not(:disabled) {
+  background: var(--talaria-hover);
+  color: var(--talaria-fg);
+}
+
+.drawing-tool-btn.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--talaria-accent);
+}
+
+.drawing-tool-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.drawing-toolbar-divider {
+  width: 20px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--talaria-border);
+}
+
+.drawing-snap-badge {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--talaria-accent);
+}
+
 .right-inspector-drawer {
   width: 336px;
   min-width: 300px;

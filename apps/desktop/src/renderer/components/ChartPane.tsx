@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pin, X } from "lucide-react";
-import { MAX_PINNED_COLLECTORS, type BarRecord, type Timeframe } from "@talaria/types";
+import {
+  MAX_PINNED_COLLECTORS,
+  type BarRecord,
+  type ChartOverlayGeometry,
+  type Timeframe,
+} from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
+import type {
+  CreateCanvasOverlayInput,
+  DrawingBridgeCallbacks,
+} from "../../chart/drawing-bridge.js";
 import { type ChartPaneBinding, useWorkbench } from "../context/WorkbenchContext.js";
 import {
   formatBasisBps,
@@ -145,6 +154,24 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const onNeedOlderBars = useCallback((oldestTs: number) => {
     handleNeedOlderBarsRef.current(oldestTs);
   }, []);
+
+  const createOverlayRef = useRef(pane?.onCreateCanvasOverlay);
+  createOverlayRef.current = pane?.onCreateCanvasOverlay;
+  const editOverlayRef = useRef(pane?.onEditOverlayGeometry);
+  editOverlayRef.current = pane?.onEditOverlayGeometry;
+  const drawingCallbacks = useMemo<DrawingBridgeCallbacks>(
+    () => ({
+      onCreateOverlay: (input: CreateCanvasOverlayInput) =>
+        createOverlayRef.current?.(input),
+      onEditOverlayGeometry: (
+        overlayId: string,
+        geometry: ChartOverlayGeometry,
+        title?: string,
+      ) => editOverlayRef.current?.(overlayId, geometry, title),
+    }),
+    [],
+  );
+
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
 
@@ -161,6 +188,9 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       overlays: filteredOverlays,
       theme,
       locale,
+      priceTick: paneInstrument?.priceTick,
+      priceScale: paneInstrument?.priceScale,
+      drawingCallbacks,
       onNeedOlderBars,
     });
     adapterRef.current = adapter;
@@ -185,6 +215,13 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     });
   }, [onRegisterResize]);
 
+  const registerDrawingBridge = pane?.onRegisterDrawingBridge;
+  useEffect(() => {
+    const adapter = adapterRef.current;
+    if (!adapter || !registerDrawingBridge) return;
+    return registerDrawingBridge(adapter.getDrawingBridge(), () => adapter.focusChart());
+  }, [registerDrawingBridge]);
+
   useEffect(() => {
     adapterRef.current?.update({
       instrumentId: surfaceInstrumentId,
@@ -195,6 +232,9 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       overlays: filteredOverlays,
       theme,
       locale,
+      priceTick: paneInstrument?.priceTick,
+      priceScale: paneInstrument?.priceScale,
+      drawingCallbacks,
       onNeedOlderBars,
     });
   }, [
@@ -206,6 +246,9 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     filteredOverlays,
     theme,
     locale,
+    paneInstrument?.priceTick,
+    paneInstrument?.priceScale,
+    drawingCallbacks,
     onNeedOlderBars,
   ]);
 

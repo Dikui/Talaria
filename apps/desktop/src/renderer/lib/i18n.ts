@@ -357,6 +357,17 @@ export interface WorkbenchMessages {
   readonly spotDepthEmpty: string;
   readonly orderBookDepthTitle: string;
   readonly obi20Label: string;
+
+  readonly drawingToolbarAria: string;
+  readonly drawingToolSelect: string;
+  readonly drawingToolHline: string;
+  readonly drawingToolTrendline: string;
+  readonly drawingToolBox: string;
+  readonly drawingToolChannel: string;
+  readonly drawingToolText: string;
+  readonly drawingToolMeasure: string;
+  drawingToolMagnet(mode: "off" | "weak" | "strong"): string;
+  readonly drawingToolUndo: string;
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -807,6 +818,22 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
   orderBookDepthTitle: "盘口深度与微结构",
   obi20Label: "OBI (±2.0%)",
+
+  drawingToolbarAria: "图表画线工具栏",
+  drawingToolSelect: "选择与移动 (Esc)",
+  drawingToolHline: "水平线（关键位）",
+  drawingToolTrendline: "趋势线",
+  drawingToolBox: "矩形区间",
+  drawingToolChannel: "平行通道",
+  drawingToolText: "文字标注",
+  drawingToolMeasure: "测距尺",
+  drawingToolMagnet: (mode) =>
+    mode === "strong"
+      ? "磁吸：强吸附（点击关闭）"
+      : mode === "weak"
+        ? "磁吸：弱吸附（点击切强吸附）"
+        : "磁吸：关闭（点击开启）",
+  drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -1249,6 +1276,22 @@ const EN_MESSAGES: WorkbenchMessages = {
     "Order book microstructure is not supported for this contract type.",
   orderBookDepthTitle: "Order Book & Microstructure",
   obi20Label: "OBI (±2.0%)",
+
+  drawingToolbarAria: "Chart drawing toolbar",
+  drawingToolSelect: "Select / Cursor (Esc)",
+  drawingToolHline: "Horizontal Line (Key Level)",
+  drawingToolTrendline: "Trend Line",
+  drawingToolBox: "Rectangle (Zone)",
+  drawingToolChannel: "Parallel Channel",
+  drawingToolText: "Text Annotation",
+  drawingToolMeasure: "Measure",
+  drawingToolMagnet: (mode) =>
+    mode === "strong"
+      ? "Magnet: Strong (click to turn off)"
+      : mode === "weak"
+        ? "Magnet: Weak (click for Strong)"
+        : "Magnet: Off (click to enable)",
+  drawingToolUndo: "Undo Drawing (Ctrl/Cmd+Z)",
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {
