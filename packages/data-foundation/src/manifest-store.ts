@@ -19,6 +19,7 @@ export interface ColdPartitionEntry {
   readonly minTsAvailable: number;
   readonly maxTsAvailable: number;
   readonly sha256: string;
+  readonly fileSizeBytes?: number;
   readonly createdTs: number;
   readonly active: boolean;
 }
@@ -56,6 +57,7 @@ export class ManifestStore {
         min_ts_available INTEGER NOT NULL,
         max_ts_available INTEGER NOT NULL,
         sha256 TEXT NOT NULL,
+        file_size_bytes INTEGER,
         created_ts INTEGER NOT NULL,
         active INTEGER NOT NULL DEFAULT 1
       );
@@ -68,6 +70,14 @@ export class ManifestStore {
         archived_ts INTEGER NOT NULL
       );
     `);
+    this.ensureColumn("cold_partitions", "file_size_bytes", "INTEGER");
+  }
+
+  private ensureColumn(table: string, column: string, typeDef: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeDef}`);
+    }
   }
 
   isArchivedInstrument(instrumentId: string): boolean {
@@ -139,8 +149,8 @@ export class ManifestStore {
         INSERT INTO cold_partitions (
           partition_id, data_kind, venue, instrument_id, sub_key, month_key,
           file_path, row_count, min_ts_event, max_ts_event,
-          min_ts_available, max_ts_available, sha256, created_ts, active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          min_ts_available, max_ts_available, sha256, file_size_bytes, created_ts, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const p of partitions) {
         stmt.run(
@@ -157,6 +167,7 @@ export class ManifestStore {
           p.minTsAvailable,
           p.maxTsAvailable,
           p.sha256,
+          p.fileSizeBytes ?? null,
           p.createdTs,
           p.active ? 1 : 0,
         );
@@ -197,7 +208,7 @@ export class ManifestStore {
     const sql = `
       SELECT partition_id, data_kind, venue, instrument_id, sub_key, month_key,
              file_path, row_count, min_ts_event, max_ts_event,
-             min_ts_available, max_ts_available, sha256, created_ts, active
+             min_ts_available, max_ts_available, sha256, file_size_bytes, created_ts, active
       FROM cold_partitions
       WHERE ${clauses.join(" AND ")}
       ORDER BY min_ts_event ASC, created_ts ASC
@@ -217,6 +228,7 @@ export class ManifestStore {
       minTsAvailable: r.min_ts_available as number,
       maxTsAvailable: r.max_ts_available as number,
       sha256: r.sha256 as string,
+      ...(typeof r.file_size_bytes === "number" ? { fileSizeBytes: r.file_size_bytes } : {}),
       createdTs: r.created_ts as number,
       active: r.active === 1,
     }));
@@ -306,11 +318,23 @@ export class ManifestStore {
     readonly latestLiquidationTs: number | undefined;
     readonly earliestOrderBookTs: number | undefined;
     readonly latestOrderBookTs: number | undefined;
+    readonly knownBytesOnDisk: number;
+    readonly unknownSizeFilePaths: readonly string[];
     readonly filePaths: readonly string[];
   } {
     const barBounds = this.getKindTsBounds(instrumentId, "bars");
     const derivBounds = this.getKindTsBounds(instrumentId, "derivatives");
     const microBounds = this.getMicrostructureCoverageSummary(instrumentId);
+    const sizeRow = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(file_size_bytes), 0) AS total_bytes FROM cold_partitions WHERE active = 1 AND instrument_id = ? AND file_size_bytes IS NOT NULL",
+      )
+      .get(instrumentId) as { total_bytes?: number } | undefined;
+    const unknownFiles = this.db
+      .prepare(
+        "SELECT file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ? AND file_size_bytes IS NULL",
+      )
+      .all(instrumentId) as Array<{ file_path: string }>;
     const files = this.db
       .prepare(
         "SELECT file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ?",
@@ -323,6 +347,8 @@ export class ManifestStore {
       earliestDerivativeTs: derivBounds.minTs,
       latestDerivativeTs: derivBounds.maxTs,
       ...microBounds,
+      knownBytesOnDisk: typeof sizeRow?.total_bytes === "number" ? sizeRow.total_bytes : 0,
+      unknownSizeFilePaths: unknownFiles.map((f) => f.file_path),
       filePaths: files.map((f) => f.file_path),
     };
   }

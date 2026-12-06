@@ -30,6 +30,8 @@ const DEFAULT_ALL_PERP_START_TS = Date.UTC(2019, 8, 1); // 2019-09-01T00:00:00Z
 const DEFAULT_ALL_SPOT_START_TS = Date.UTC(2017, 7, 1); // 2017-08-01T00:00:00Z
 const DERIVATIVE_CHUNK_MS = 15 * DAY_MS;
 const MAX_CHUNKS_PER_TIMEFRAME = 240;
+const FLUSH_ROW_THRESHOLD = 100_000;
+const FLUSH_CHUNK_THRESHOLD = 20;
 
 function resolveDerivativeChunkSpanMs(granularity: string): number {
   switch (granularity) {
@@ -162,6 +164,8 @@ export class DownloadManager {
 
   private activeWorker: Promise<void> | null = null;
   private closed = false;
+  private completionSeq = 0;
+  private readonly completedSeqByJobId = new Map<string, number>();
 
   constructor(options: DownloadManagerOptions) {
     this.dataDir = options.dataDir;
@@ -300,8 +304,8 @@ export class DownloadManager {
     includeDerivatives: boolean,
   ): DownloadCoverageSummary {
     const bounds = this.manifestStore.getCoverageSummary(instrumentId);
-    let bytesOnDisk = 0;
-    for (const relPath of bounds.filePaths) {
+    let bytesOnDisk = bounds.knownBytesOnDisk;
+    for (const relPath of bounds.unknownSizeFilePaths) {
       const absPath = resolvePathInsideRoot(this.dataDir, relPath);
       if (existsSync(absPath)) {
         bytesOnDisk += statSync(absPath).size;
@@ -446,6 +450,10 @@ export class DownloadManager {
     }
   }
 
+  getCompletionSeq(): number {
+    return this.completionSeq;
+  }
+
   private findCoveringActiveJob(
     instrumentId: string,
     timeframes: readonly Timeframe[],
@@ -454,18 +462,29 @@ export class DownloadManager {
     includeDerivatives: boolean,
     skipBars: boolean,
     derivativeGranularities?: readonly string[],
+    dedupCompletedAfterSeq?: number,
   ): DownloadJob | null {
+    const statesSql =
+      dedupCompletedAfterSeq !== undefined
+        ? "('QUEUED', 'RUNNING', 'PAUSED', 'COMPLETED')"
+        : "('QUEUED', 'RUNNING', 'PAUSED')";
     const rows = this.getDbForWrite()
       .prepare(
         `
         SELECT * FROM download_jobs
-        WHERE instrument_id = ? AND state IN ('QUEUED', 'RUNNING', 'PAUSED')
+        WHERE instrument_id = ? AND state IN ${statesSql}
         ORDER BY created_ts ASC
       `,
       )
       .all(instrumentId) as Record<string, unknown>[];
     for (const row of rows) {
       const existing = this.rowToJob(row);
+      if (existing.state === "COMPLETED") {
+        const seq = this.completedSeqByJobId.get(existing.jobId) ?? 0;
+        if (dedupCompletedAfterSeq === undefined || seq <= dedupCompletedAfterSeq) {
+          continue;
+        }
+      }
       const existingSkipBars = row.skip_bars === 1;
       const coversBars = skipBars
         ? true
@@ -516,7 +535,7 @@ export class DownloadManager {
 
   async enqueue(
     input: CreateDownloadJobInput,
-    options?: { readonly skipBars?: boolean },
+    options?: { readonly skipBars?: boolean; readonly dedupCompletedAfterSeq?: number },
   ): Promise<DownloadJob> {
     if (this.readOnly) {
       throw new Error("DownloadManager is in read-only mode");
@@ -556,6 +575,7 @@ export class DownloadManager {
       includeDerivatives,
       skipBars,
       derivativeGranularities,
+      options?.dedupCompletedAfterSeq,
     );
     if (existing) {
       return existing;
@@ -753,54 +773,142 @@ export class DownloadManager {
       };
       this.saveJob(job);
 
-      for (const task of tasks) {
-        if (isHalted()) {
+      let pendingFlushRows = 0;
+      let pendingFlushChunks = 0;
+      let inFlightFlush: Promise<void> | null = null;
+      let latestCoverage = job.coverage;
+
+      const refreshCoverage = (): void => {
+        latestCoverage = this.computeCoverage(
+          instrument.instrumentId,
+          instrument.venue,
+          job.includeDerivatives,
+        );
+      };
+
+      const awaitInFlightFlush = async (): Promise<void> => {
+        if (!inFlightFlush) {
           return;
         }
-        if (completedKeys.has(task.key)) {
-          continue;
-        }
-        if (task.kind === "bars" && task.timeframe) {
-          const added = await this.runner.backfillChunk({
-            instrument,
-            timeframe: task.timeframe,
-            sinceTs: task.sinceTs,
-            untilTs: task.untilTs,
-          });
-          job = {
-            ...job,
-            barsDownloaded: job.barsDownloaded + added,
-            currentStep: `Bars ${task.timeframe} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
-          };
+        const active = inFlightFlush;
+        inFlightFlush = null;
+        await active;
+        refreshCoverage();
+      };
+
+      const triggerFlush = async (blocking: boolean): Promise<void> => {
+        await awaitInFlightFlush();
+        pendingFlushRows = 0;
+        pendingFlushChunks = 0;
+        const flushPromise = this.runner.flushColdStore();
+        flushPromise.catch(() => {});
+        if (blocking) {
+          await flushPromise;
+          refreshCoverage();
         } else {
-          const added = await this.runner.backfillDerivativesChunk({
-            instrument,
-            sinceTs: task.sinceTs,
-            untilTs: task.untilTs,
-            ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
-            ...(task.granularity ? { granularity: task.granularity } : {}),
-          });
+          inFlightFlush = flushPromise;
+        }
+      };
+
+      try {
+        for (let idx = 0; idx < tasks.length; idx += 1) {
+          const task = tasks[idx]!;
+          if (isHalted()) {
+            if (pendingFlushRows > 0) {
+              await triggerFlush(true);
+            } else {
+              await awaitInFlightFlush();
+            }
+            return;
+          }
+          if (completedKeys.has(task.key)) {
+            continue;
+          }
+          let added = 0;
+          if (task.kind === "bars" && task.timeframe) {
+            added = await this.runner.backfillChunk({
+              instrument,
+              timeframe: task.timeframe,
+              sinceTs: task.sinceTs,
+              untilTs: task.untilTs,
+            });
+            job = {
+              ...job,
+              barsDownloaded: job.barsDownloaded + added,
+              currentStep: `Bars ${task.timeframe} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+            };
+          } else {
+            added = await this.runner.backfillDerivativesChunk({
+              instrument,
+              sinceTs: task.sinceTs,
+              untilTs: task.untilTs,
+              ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
+              ...(task.granularity ? { granularity: task.granularity } : {}),
+            });
+            job = {
+              ...job,
+              derivativesDownloaded: job.derivativesDownloaded + added,
+              currentStep: `Derivatives ${task.granularity ?? "default"} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+            };
+          }
+
+          completedSteps += 1;
+          completedKeys.add(task.key);
+          this.saveCompletedKeys(job.jobId, completedKeys);
+          pendingFlushRows += added;
+          pendingFlushChunks += 1;
+
+          const haltedNow = isHalted();
+          const nextTask = tasks[idx + 1];
+          const isLastTask = idx === tasks.length - 1;
+          const groupBoundary =
+            !nextTask ||
+            nextTask.kind !== task.kind ||
+            nextTask.timeframe !== task.timeframe ||
+            nextTask.granularity !== task.granularity;
+
+          if (haltedNow) {
+            await triggerFlush(true);
+            return;
+          }
+          if (isLastTask) {
+            await triggerFlush(true);
+          } else if (
+            pendingFlushRows >= FLUSH_ROW_THRESHOLD ||
+            pendingFlushChunks >= FLUSH_CHUNK_THRESHOLD ||
+            groupBoundary
+          ) {
+            await triggerFlush(false);
+          }
+
+          const pct = Math.min(99, Math.floor((completedSteps * 100) / totalSteps));
           job = {
             ...job,
-            derivativesDownloaded: job.derivativesDownloaded + added,
-            currentStep: `Derivatives ${task.granularity ?? "default"} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+            state: "RUNNING",
+            progressPct: pct,
+            coverage: latestCoverage,
+            updatedTs: this.now(),
           };
+          this.saveJob(job);
         }
 
-        completedSteps += 1;
-        await this.runner.flushColdStore();
-        completedKeys.add(task.key);
-        this.saveCompletedKeys(job.jobId, completedKeys);
+        if (pendingFlushRows > 0) {
+          await triggerFlush(true);
+        } else {
+          await awaitInFlightFlush();
+        }
 
         if (isHalted()) {
           return;
         }
 
-        const pct = Math.min(99, Math.floor((completedSteps * 100) / totalSteps));
+        this.completionSeq += 1;
+        this.completedSeqByJobId.set(job.jobId, this.completionSeq);
         job = {
           ...job,
-          state: "RUNNING",
-          progressPct: pct,
+          state: "COMPLETED",
+          progressPct: 100,
+          currentStep: "Completed",
           coverage: this.computeCoverage(
             instrument.instrumentId,
             instrument.venue,
@@ -809,25 +917,16 @@ export class DownloadManager {
           updatedTs: this.now(),
         };
         this.saveJob(job);
+      } catch (innerError) {
+        if (inFlightFlush) {
+          await (inFlightFlush as Promise<void>).catch(() => {});
+          inFlightFlush = null;
+        }
+        if (pendingFlushRows > 0 && !isHalted()) {
+          await this.runner.flushColdStore().catch(() => {});
+        }
+        throw innerError;
       }
-
-      if (isHalted()) {
-        return;
-      }
-
-      job = {
-        ...job,
-        state: "COMPLETED",
-        progressPct: 100,
-        currentStep: "Completed",
-        coverage: this.computeCoverage(
-          instrument.instrumentId,
-          instrument.venue,
-          job.includeDerivatives,
-        ),
-        updatedTs: this.now(),
-      };
-      this.saveJob(job);
     } catch (error) {
       if (isHalted()) {
         return;

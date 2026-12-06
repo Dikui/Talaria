@@ -466,4 +466,175 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     expect(bars[0]!.tsEvent).toBe(nov01Start + 40 * 60_000);
     expect(bars[199]!.tsEvent).toBe(nov01Start + 239 * 60_000);
   });
+
+  it("loads non-1m (5m) monthly Vision kline ZIPs over >30d windows and skips REST when covered", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const octStart = Date.UTC(2025, 9, 1, 0, 0, 0);
+    const nowTs = Date.UTC(2025, 11, 2, 0, 0, 0); // Dec 2 -> Oct & Nov are completed months
+    const octCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${octStart},90000.0,90100.0,89900.0,90050.0,10.0,${octStart + 299_999},900250.0,100,6.0,540150.0,0`,
+    ].join("\n");
+    const novEnd = Date.UTC(2025, 10, 30, 23, 55, 0);
+    const novCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${novEnd},92000.0,92100.0,91900.0,92050.0,12.0,${novEnd + 299_999},1104300.0,120,7.0,644210.0,0`,
+    ].join("\n");
+    const octZip = buildTestZip("BTCUSDT-5m-2025-10.csv", octCsv);
+    const novZip = buildTestZip("BTCUSDT-5m-2025-11.csv", novCsv);
+
+    const restUrls: string[] = [];
+    const visionUrls: string[] = [];
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        restUrls.push(url);
+        return jsonResponse([]);
+      }
+      visionUrls.push(url);
+      if (url === "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/5m/BTCUSDT-5m-2025-10.zip") {
+        return binaryResponse(octZip);
+      }
+      if (url === "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/5m/BTCUSDT-5m-2025-11.zip") {
+        return binaryResponse(novZip);
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const bars = await feed.fetchHistoricalBars(binancePerp, "5m", {
+      sinceTs: octStart,
+      untilTs: novEnd,
+    });
+
+    expect(visionUrls).toEqual([
+      "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/5m/BTCUSDT-5m-2025-10.zip",
+      "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/5m/BTCUSDT-5m-2025-11.zip",
+    ]);
+    expect(restUrls).toHaveLength(0);
+    expect(bars.map((b) => [b.tsEvent, b.close])).toEqual([
+      [octStart, "90050"],
+      [novEnd, "92050"],
+    ]);
+  });
+
+  it("loads 1m markPriceKlines, indexPriceKlines, and klines (taker) from Vision monthly ZIPs with 0 FAPI calls and caches ZIPs", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const octStart = Date.UTC(2025, 9, 1, 0, 0, 0);
+    const octLast = octStart + 1000 * 60_000; // >900 bars span
+    const nowTs = Date.UTC(2025, 10, 5, 0, 0, 0);
+
+    const klineCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${octStart},90000,90010,89990,90005,10.0,${octStart + 59_999},900000,10,6.5,585000,0`,
+      `${octLast},90100,90110,90090,90105,8.0,${octLast + 59_999},720800,8,3.0,270300,0`,
+    ].join("\n");
+    const markCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${octStart},90010,90020,90000,90090,0,${octStart + 59_999},0,60,0,0,0`,
+      `${octLast},90110,90120,90100,90180,0,${octLast + 59_999},0,60,0,0,0`,
+    ].join("\n");
+    const indexCsv = [
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${octStart},90000,90010,89990,90000,0,${octStart + 59_999},0,60,0,0,0`,
+      `${octLast},90100,90110,90090,90000,0,${octLast + 59_999},0,60,0,0,0`,
+    ].join("\n");
+
+    const klineZip = buildTestZip("BTCUSDT-1m-2025-10.csv", klineCsv);
+    const markZip = buildTestZip("BTCUSDT-1m-2025-10.csv", markCsv);
+    const indexZip = buildTestZip("BTCUSDT-1m-2025-10.csv", indexCsv);
+
+    const restUrls: string[] = [];
+    const fetchCounts = new Map<string, number>();
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.startsWith("https://fapi.binance.com")) {
+        restUrls.push(url);
+        return jsonResponse([]);
+      }
+      fetchCounts.set(url, (fetchCounts.get(url) ?? 0) + 1);
+      if (url.includes("/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2025-10.zip")) {
+        return binaryResponse(klineZip);
+      }
+      if (url.includes("/monthly/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2025-10.zip")) {
+        return binaryResponse(markZip);
+      }
+      if (url.includes("/monthly/indexPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2025-10.zip")) {
+        return binaryResponse(indexZip);
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const derivs = await feed.fetchHistoricalDerivatives(
+      binancePerp,
+      ["mark_price", "index_price", "premium_index", "taker_buy_volume", "taker_sell_volume"],
+      { sinceTs: octStart, untilTs: octLast, granularity: "1m" },
+    );
+
+    expect(restUrls).toHaveLength(0);
+    expect(derivs).toHaveLength(10);
+    expect(derivs.find((d) => d.kind === "mark_price" && d.tsEvent === octStart)?.value).toBe("90090");
+    expect(derivs.find((d) => d.kind === "index_price" && d.tsEvent === octStart)?.value).toBe("90000");
+    expect(derivs.find((d) => d.kind === "premium_index" && d.tsEvent === octStart)?.value).toBe("0.001");
+    expect(derivs.find((d) => d.kind === "taker_buy_volume" && d.tsEvent === octStart)?.value).toBe("6.5");
+    expect(derivs.find((d) => d.kind === "taker_sell_volume" && d.tsEvent === octStart)?.value).toBe("3.5");
+
+    // Second query inside the same month reuses zipRowCache (still 1 fetch per URL)
+    const bars1m = await feed.fetchHistoricalBars(binancePerp, "1m", {
+      sinceTs: octStart,
+      untilTs: octLast,
+    });
+    expect(bars1m).toHaveLength(2);
+    expect(Array.from(fetchCounts.values())).toEqual([1, 1, 1]);
+  });
+
+  it("fetches historical daily Binance Vision metrics ZIPs concurrently and returns sorted records", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const day0 = Date.UTC(2025, 8, 1, 0, 0, 0);
+    const nowTs = Date.UTC(2025, 10, 15, 0, 0, 0); // >30d later so metrics come from Vision daily ZIPs
+    const zipsByDate = new Map<string, Buffer>();
+    for (let d = 0; d < 6; d += 1) {
+      const ts = day0 + d * 86_400_000;
+      const dateStr = new Date(ts).toISOString().slice(0, 10);
+      const isoTime = new Date(ts + 300_000).toISOString().slice(0, 19).replace("T", " ");
+      const csv = [
+        "create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio",
+        `${isoTime},BTCUSDT,${10000 + d},${900000000 + d},1.2,1.3,1.1,1.0`,
+      ].join("\n");
+      zipsByDate.set(dateStr, buildTestZip(`BTCUSDT-metrics-${dateStr}.csv`, csv));
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const mockFetch: BinanceFetchLike = async (url) => {
+      const match = /BTCUSDT-metrics-(\d{4}-\d{2}-\d{2})\.zip$/.exec(url);
+      if (match) {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        const zip = zipsByDate.get(match[1]!);
+        return zip ? binaryResponse(zip) : notFoundResponse();
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    const derivs = await feed.fetchHistoricalDerivatives(binancePerp, ["open_interest"], {
+      sinceTs: day0,
+      untilTs: day0 + 5 * 86_400_000 + 600_000,
+      granularity: "5m",
+    });
+
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(derivs.map((d) => d.value)).toEqual(["10000", "10001", "10002", "10003", "10004", "10005"]);
+  });
 });

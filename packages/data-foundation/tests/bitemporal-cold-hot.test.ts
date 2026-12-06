@@ -15,6 +15,8 @@ import { assertDecimalStr, type BarRecord, type DerivativeRecord } from "@talari
 import {
   ColdStore,
   FixtureMarketFeed,
+  HotStore,
+  ManifestStore,
   TalariaDataFoundation,
   instrumentStorageSlug,
 } from "../src/index.js";
@@ -691,5 +693,147 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
       /escapes dataDir root/i,
     );
     await foundation.close();
+  });
+
+  // Scale: small | Kind: regression | Provenance: tier1-appender-batch-filesize
+  it("batches HotStore writes, exports via DuckDB Appender with exact decimal/NULL fidelity, and tracks file_size_bytes alongside legacy NULL rows", async () => {
+    const dataDir = makeTempDataDir();
+    const hotStore = new HotStore(dataDir);
+    const manifestStore = new ManifestStore(dataDir);
+    const coldStore = new ColdStore(dataDir);
+
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const t1 = t0 + 60_000;
+    const validInst = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    const barCount = hotStore.appendBarsBatch([
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1m",
+        tsEvent: t0,
+        tsAvailable: t0 + 60_000,
+        open: assertDecimalStr("90000.1"),
+        high: assertDecimalStr("90050.5"),
+        low: assertDecimalStr("89950.2"),
+        close: assertDecimalStr("90010.3"),
+        volume: assertDecimalStr("12.345"),
+        quoteVolume: assertDecimalStr("1111177.1535"),
+        takerBuyVolume: assertDecimalStr("7.001"),
+        takerBuyQuoteVolume: assertDecimalStr("630162.1103"),
+      }),
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1m",
+        tsEvent: t1,
+        tsAvailable: t1 + 60_000,
+        open: assertDecimalStr("90010.3"),
+        high: assertDecimalStr("90020.4"),
+        low: assertDecimalStr("90000"),
+        close: assertDecimalStr("90015"),
+        volume: assertDecimalStr("1.5"),
+        // Optional fields intentionally omitted (NULL in DuckDB Appender)
+      }),
+    ]);
+    expect(barCount).toBe(2);
+
+    const derivCount = hotStore.appendDerivativesBatch([
+      makeDeriv({
+        instrumentId: validInst.instrumentId,
+        kind: "funding_rate",
+        granularity: "settlement",
+        tsEvent: t0,
+        tsAvailable: t0 + 1_000,
+        value: "0.00012345",
+        nextFundingTs: t0 + 28_800_000,
+        fundingIntervalHours: 8,
+      }),
+      makeDeriv({
+        instrumentId: validInst.instrumentId,
+        kind: "mark_price",
+        granularity: "1m",
+        tsEvent: t1,
+        tsAvailable: t1 + 1_000,
+        value: "90012.7",
+      }),
+    ]);
+    expect(derivCount).toBe(2);
+
+    const hotBars = hotStore.readAllBarsForFlush();
+    const hotDerivs = hotStore.readAllDerivativesForFlush();
+    const barPart = await coldStore.exportBarsPartition(validInst, "1m", "2025-01", hotBars, t1 + 120_000);
+    const fundingPart = await coldStore.exportDerivativesPartition(
+      validInst,
+      "funding_rate",
+      "2025-01",
+      [hotDerivs[0]!],
+      t1 + 120_000,
+      "settlement",
+    );
+    const markPart = await coldStore.exportDerivativesPartition(
+      validInst,
+      "mark_price",
+      "2025-01",
+      [hotDerivs[1]!],
+      t1 + 120_000,
+      "1m",
+    );
+
+    expect(barPart.fileSizeBytes).toBeGreaterThan(0);
+    expect(fundingPart.fileSizeBytes).toBeGreaterThan(0);
+    expect(markPart.fileSizeBytes).toBeGreaterThan(0);
+
+    hotStore.commitFlushWithManifest(
+      manifestStore.dbPath,
+      [barPart, fundingPart, markPart],
+      hotBars.map((r) => r.rowId),
+      hotDerivs.map((r) => r.rowId),
+    );
+
+    // Simulate a legacy row whose file_size_bytes is NULL (must still be summed via unknownSizeFilePaths)
+    const mfDb = new DatabaseSync(manifestStore.dbPath);
+    mfDb
+      .prepare("UPDATE cold_partitions SET file_size_bytes = NULL WHERE partition_id = ?")
+      .run(markPart.partitionId);
+    mfDb.close();
+
+    const summary = manifestStore.getCoverageSummary(validInst.instrumentId);
+    expect(summary.knownBytesOnDisk).toBe((barPart.fileSizeBytes ?? 0) + (fundingPart.fileSizeBytes ?? 0));
+    expect(summary.unknownSizeFilePaths).toEqual([markPart.filePath]);
+
+    const pit = await coldStore.queryPit(
+      {
+        instrumentId: validInst.instrumentId,
+        timeframe: "1m",
+        cutoffTs: t1 + 120_000,
+        limitBars: 10,
+        includeDerivatives: true,
+      },
+      validInst,
+      [barPart],
+      [fundingPart, markPart],
+      [],
+      [],
+    );
+    expect(pit.bars).toHaveLength(2);
+    expect(pit.bars[0]!.quoteVolume).toBe("1111177.1535");
+    expect(pit.bars[1]!.quoteVolume).toBeUndefined();
+    expect(pit.derivatives.find((d) => d.kind === "funding_rate")?.value).toBe("0.00012345");
+    expect(pit.derivatives.find((d) => d.kind === "mark_price")?.value).toBe("90012.7");
+
+    coldStore.close();
+    manifestStore.close();
+    hotStore.close();
   });
 });

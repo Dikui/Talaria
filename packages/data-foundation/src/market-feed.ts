@@ -233,6 +233,8 @@ const BINANCE_1W_EPOCH_OFFSET_MS = 345_600_000;
 const MIN_VISION_METRICS_TS = Date.UTC(2020, 8, 1); // 2020-09-01T00:00:00Z
 const MICROSECOND_TS_THRESHOLD = 100_000_000_000_000;
 const BINANCE_ZIP_CACHE_LIMIT = 24;
+const VISION_ZIP_CONCURRENCY = 4;
+const VISION_METRICS_CONCURRENCY = 8;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
 const BINANCE_VISION_DIRECT_TIMEFRAMES = new Set<Timeframe>([
@@ -412,6 +414,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
+  private readonly inFlightZipFetches = new Map<string, Promise<readonly (readonly string[])[]>>();
   private fapiRateLimitedUntilTs = 0;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
@@ -484,7 +487,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return res.json();
   }
 
-  private async fetchBinanceVision1mMonthRows(
+  private async fetchBinanceVisionZipRows(
     zipUrl: string,
   ): Promise<readonly (readonly string[])[]> {
     const cached = this.zipRowCache.get(zipUrl);
@@ -493,24 +496,77 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.zipRowCache.set(zipUrl, cached);
       return cached;
     }
-    try {
-      const res = await this.fetchFn(zipUrl);
-      if (!res.ok) {
-        if (res.status === 404) {
-          this.putZipRowCache(zipUrl, []);
+    const existing = this.inFlightZipFetches.get(zipUrl);
+    if (existing) {
+      return existing;
+    }
+    const task = (async (): Promise<readonly (readonly string[])[]> => {
+      try {
+        const res = await this.fetchFn(zipUrl);
+        if (!res.ok) {
+          if (res.status === 404) {
+            this.putZipRowCache(zipUrl, []);
+          }
+          return [];
         }
+        const buf = Buffer.from(await res.arrayBuffer());
+        const parsedRows: (readonly string[])[] = [];
+        for (const entry of extractZipTextEntries(buf)) {
+          parsedRows.push(...parseCsvRows(entry.text));
+        }
+        this.putZipRowCache(zipUrl, parsedRows);
+        return parsedRows;
+      } catch {
         return [];
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      const parsedRows: (readonly string[])[] = [];
-      for (const entry of extractZipTextEntries(buf)) {
-        parsedRows.push(...parseCsvRows(entry.text));
+    })().finally(() => {
+      if (this.inFlightZipFetches.get(zipUrl) === task) {
+        this.inFlightZipFetches.delete(zipUrl);
       }
-      this.putZipRowCache(zipUrl, parsedRows);
-      return parsedRows;
-    } catch {
-      return [];
+    });
+    this.inFlightZipFetches.set(zipUrl, task);
+    return task;
+  }
+
+  private listCompletedVisionMonthUrls(
+    sinceTs: number,
+    untilTs: number,
+    currentMonthStartTs: number,
+    buildUrl: (yyyy: string, mm: string) => string,
+  ): string[] {
+    const urls: string[] = [];
+    const sinceDate = new Date(sinceTs);
+    let year = sinceDate.getUTCFullYear();
+    let month = sinceDate.getUTCMonth();
+    let monthStartTs = Date.UTC(year, month, 1);
+
+    while (monthStartTs < currentMonthStartTs && monthStartTs <= untilTs) {
+      const yyyy = String(year);
+      const mm = String(month + 1).padStart(2, "0");
+      urls.push(buildUrl(yyyy, mm));
+      month += 1;
+      if (month === 12) {
+        month = 0;
+        year += 1;
+      }
+      monthStartTs = Date.UTC(year, month, 1);
     }
+    return urls;
+  }
+
+  private async fetchVisionZipBatched(
+    urls: readonly string[],
+    concurrency: number,
+  ): Promise<readonly (readonly (readonly string[])[])[]> {
+    const out: (readonly (readonly string[])[])[] = [];
+    for (let i = 0; i < urls.length; i += concurrency) {
+      const batch = urls.slice(i, i + concurrency);
+      const chunkResults = await Promise.all(
+        batch.map((zipUrl) => this.fetchBinanceVisionZipRows(zipUrl)),
+      );
+      out.push(...chunkResults);
+    }
+    return out;
   }
 
   private putZipRowCache(zipUrl: string, rows: readonly (readonly string[])[]): void {
@@ -641,29 +697,34 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     let maxArchiveTs = -1;
     const nowDate = new Date(queryNowTs);
     const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+    const estimatedBars =
+      sinceBound !== undefined && initialUntilTs >= sinceBound
+        ? Math.ceil((initialUntilTs - sinceBound) / tfMs)
+        : 0;
     const shouldCheckVisionArchive =
-      timeframe === "1m" &&
+      BINANCE_VISION_DIRECT_TIMEFRAMES.has(timeframe) &&
       !(options.limit !== undefined && options.limit <= 1000) &&
       sinceBound !== undefined &&
       sinceBound <= initialUntilTs &&
-      (sinceBound < currentMonthStartTs ||
+      sinceBound < currentMonthStartTs &&
+      (timeframe === "1m" ||
+        estimatedBars > 900 ||
         queryNowTs - sinceBound > THIRTY_DAYS_MS ||
         initialUntilTs - sinceBound > THIRTY_DAYS_MS);
 
     if (shouldCheckVisionArchive && sinceBound !== undefined) {
-      const sinceDate = new Date(sinceBound);
-      let year = sinceDate.getUTCFullYear();
-      let month = sinceDate.getUTCMonth();
-      let monthStartTs = Date.UTC(year, month, 1);
-
-      while (monthStartTs < currentMonthStartTs && monthStartTs <= initialUntilTs) {
-        const yyyy = String(year);
-        const mm = String(month + 1).padStart(2, "0");
-        const zipUrl = isSpot
-          ? `${BINANCE_VISION_BASE}/data/spot/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`
-          : `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/1m/${rawSymbol}-1m-${yyyy}-${mm}.zip`;
-        const csvRows = await this.fetchBinanceVision1mMonthRows(zipUrl);
-        const receiptTs = this.now();
+      const urls = this.listCompletedVisionMonthUrls(
+        sinceBound,
+        initialUntilTs,
+        currentMonthStartTs,
+        (yyyy, mm) =>
+          isSpot
+            ? `${BINANCE_VISION_BASE}/data/spot/monthly/klines/${rawSymbol}/${timeframe}/${rawSymbol}-${timeframe}-${yyyy}-${mm}.zip`
+            : `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/${timeframe}/${rawSymbol}-${timeframe}-${yyyy}-${mm}.zip`,
+      );
+      const zipChunks = await this.fetchVisionZipBatched(urls, VISION_ZIP_CONCURRENCY);
+      const receiptTs = this.now();
+      for (const csvRows of zipChunks) {
         for (const cols of csvRows) {
           if (cols.length < 11) continue;
           const tsOpen = normalizeVisionKlineTs(cols[0]);
@@ -683,12 +744,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             ),
           );
         }
-        month += 1;
-        if (month === 12) {
-          month = 0;
-          year += 1;
-        }
-        monthStartTs = Date.UTC(year, month, 1);
       }
     }
 
@@ -934,7 +989,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       for (let i = 0; i < urls.length; i += batchSize) {
         const batch = urls.slice(i, i + batchSize);
         const chunkResults = await Promise.all(
-          batch.map((zipUrl) => this.fetchBinanceVision1mMonthRows(zipUrl)),
+          batch.map((zipUrl) => this.fetchBinanceVisionZipRows(zipUrl)),
         );
         const receiptTs = this.now();
         for (const csvRows of chunkResults) {
@@ -1273,102 +1328,160 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
 
+    const rawHttpDerivTasks: Promise<void>[] = [];
+
     if (
       (want.has("mark_price") || want.has("index_price") || want.has("premium_index")) &&
       preferRawHttp &&
       (explicitGran === undefined || explicitTf !== undefined)
     ) {
-      const rawSymbol = toBinanceRawSymbol(instrument);
-      const untilTs = options.untilTs ?? queryNowTs;
-      const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
-      const interval: Timeframe = explicitTf ?? (untilTs - sinceTs > 90 * DAY_MS ? "1h" : "5m");
-      const needMark = want.has("mark_price") || want.has("premium_index");
-      const needIndex = want.has("index_price") || want.has("premium_index");
+      rawHttpDerivTasks.push(
+        (async () => {
+          const rawSymbol = toBinanceRawSymbol(instrument);
+          const untilTs = options.untilTs ?? queryNowTs;
+          const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
+          const interval: Timeframe = explicitTf ?? (untilTs - sinceTs > 90 * DAY_MS ? "1h" : "5m");
+          const needMark = want.has("mark_price") || want.has("premium_index");
+          const needIndex = want.has("index_price") || want.has("premium_index");
+          const nowDate = new Date(queryNowTs);
+          const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+          const intervalMs = timeframeToMs(interval);
+          const alignedSince = Math.ceil(sinceTs / intervalMs) * intervalMs;
+          const estimatedBars = untilTs >= sinceTs ? Math.ceil((untilTs - sinceTs) / intervalMs) : 0;
+          const shouldCheckVision =
+            BINANCE_VISION_DIRECT_TIMEFRAMES.has(interval) &&
+            sinceTs < currentMonthStartTs &&
+            sinceTs <= untilTs &&
+            (estimatedBars > 900 ||
+              queryNowTs - sinceTs > THIRTY_DAYS_MS ||
+              untilTs - sinceTs > THIRTY_DAYS_MS);
 
-      type SeriesEntry = { readonly val: DecimalStr; readonly receiptTs: number };
-      const fetchSeries = async (pathStr: string, paramKey: "symbol" | "pair"): Promise<Map<number, SeriesEntry>> => {
-        const out = new Map<number, SeriesEntry>();
-        let cursor = sinceTs;
-        for (let page = 0; page < 300; page += 1) {
-          const qs = new URLSearchParams({
-            [paramKey]: rawSymbol,
-            interval,
-            startTime: String(cursor),
-            endTime: String(untilTs),
-            limit: "1000",
-          });
-          let rows: unknown;
-          try {
-            rows = await this.fetchBinanceJson(`${BINANCE_FAPI_BASE}${pathStr}?${qs.toString()}`);
-          } catch {
-            break;
-          }
-          const receiptTs = this.now();
-          if (!Array.isArray(rows) || rows.length === 0) break;
-          let maxTs = -1;
-          for (const r of rows) {
-            if (!Array.isArray(r) || typeof r[0] !== "number") continue;
-            if (r[0] > maxTs) maxTs = r[0];
-            if (r[4] !== undefined) {
-              out.set(r[0], { val: normalizeExchangeDecimal(r[4]), receiptTs });
+          type SeriesEntry = { readonly val: DecimalStr; readonly receiptTs: number };
+          const fetchSeries = async (
+            pathStr: string,
+            paramKey: "symbol" | "pair",
+            visionSubdir: "markPriceKlines" | "indexPriceKlines",
+          ): Promise<Map<number, SeriesEntry>> => {
+            const out = new Map<number, SeriesEntry>();
+            let cursor = sinceTs;
+
+            if (shouldCheckVision) {
+              const urls = this.listCompletedVisionMonthUrls(
+                sinceTs,
+                untilTs,
+                currentMonthStartTs,
+                (yyyy, mm) =>
+                  `${BINANCE_VISION_BASE}/data/futures/um/monthly/${visionSubdir}/${rawSymbol}/${interval}/${rawSymbol}-${interval}-${yyyy}-${mm}.zip`,
+              );
+              const zipChunks = await this.fetchVisionZipBatched(urls, VISION_ZIP_CONCURRENCY);
+              const receiptTs = this.now();
+              let minArchiveTs = Number.MAX_SAFE_INTEGER;
+              let maxArchiveTs = -1;
+              for (const csvRows of zipChunks) {
+                for (const cols of csvRows) {
+                  if (cols.length < 5) continue;
+                  const tsOpen = normalizeVisionKlineTs(cols[0]);
+                  if (tsOpen === null || tsOpen < sinceTs || tsOpen > untilTs) continue;
+                  if (barCloseTs(tsOpen, interval) > receiptTs) continue;
+                  if (cols[4] === undefined) continue;
+                  if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
+                  if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
+                  out.set(tsOpen, { val: normalizeExchangeDecimal(cols[4]), receiptTs });
+                }
+              }
+              if (out.size > 0 && minArchiveTs <= alignedSince && maxArchiveTs >= 0) {
+                cursor = maxArchiveTs + intervalMs;
+              }
+            }
+
+            if (cursor <= untilTs) {
+              for (let page = 0; page < 300; page += 1) {
+                const qs = new URLSearchParams({
+                  [paramKey]: rawSymbol,
+                  interval,
+                  startTime: String(cursor),
+                  endTime: String(untilTs),
+                  limit: "1000",
+                });
+                let rows: unknown;
+                try {
+                  rows = await this.fetchBinanceJson(`${BINANCE_FAPI_BASE}${pathStr}?${qs.toString()}`);
+                } catch {
+                  break;
+                }
+                const receiptTs = this.now();
+                if (!Array.isArray(rows) || rows.length === 0) break;
+                let maxTs = -1;
+                for (const r of rows) {
+                  if (!Array.isArray(r) || typeof r[0] !== "number") continue;
+                  if (r[0] > maxTs) maxTs = r[0];
+                  if (r[4] !== undefined && !out.has(r[0])) {
+                    out.set(r[0], { val: normalizeExchangeDecimal(r[4]), receiptTs });
+                  }
+                }
+                if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
+                cursor = maxTs + intervalMs;
+              }
+            }
+            return out;
+          };
+
+          const [markMap, indexMap] = await Promise.all([
+            needMark
+              ? fetchSeries("/fapi/v1/markPriceKlines", "symbol", "markPriceKlines")
+              : Promise.resolve(new Map<number, SeriesEntry>()),
+            needIndex
+              ? fetchSeries("/fapi/v1/indexPriceKlines", "pair", "indexPriceKlines")
+              : Promise.resolve(new Map<number, SeriesEntry>()),
+          ]);
+
+          if (want.has("mark_price")) {
+            for (const [tsEvent, entry] of markMap) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "mark_price",
+                  granularity: interval,
+                  tsEvent,
+                  tsAvailable: entry.receiptTs,
+                  value: alignPriceToTick(entry.val, instrument.priceTick),
+                }),
+              );
             }
           }
-          if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
-          cursor = maxTs + timeframeToMs(interval);
-        }
-        return out;
-      };
-
-      const [markMap, indexMap] = await Promise.all([
-        needMark ? fetchSeries("/fapi/v1/markPriceKlines", "symbol") : Promise.resolve(new Map<number, SeriesEntry>()),
-        needIndex ? fetchSeries("/fapi/v1/indexPriceKlines", "pair") : Promise.resolve(new Map<number, SeriesEntry>()),
-      ]);
-
-      if (want.has("mark_price")) {
-        for (const [tsEvent, entry] of markMap) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "mark_price",
-              granularity: interval,
-              tsEvent,
-              tsAvailable: entry.receiptTs,
-              value: alignPriceToTick(entry.val, instrument.priceTick),
-            }),
-          );
-        }
-      }
-      if (want.has("index_price")) {
-        for (const [tsEvent, entry] of indexMap) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "index_price",
-              granularity: interval,
-              tsEvent,
-              tsAvailable: entry.receiptTs,
-              value: alignPriceToTick(entry.val, instrument.priceTick),
-            }),
-          );
-        }
-      }
-      if (want.has("premium_index")) {
-        for (const [tsEvent, markEntry] of markMap) {
-          const idxEntry = indexMap.get(tsEvent);
-          if (!idxEntry || cmpDec(idxEntry.val, assertDecimalStr("0")) <= 0) continue;
-          const diff = subtractExchangeDecimal(markEntry.val, idxEntry.val);
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "premium_index",
-              granularity: interval,
-              tsEvent,
-              tsAvailable: Math.max(markEntry.receiptTs, idxEntry.receiptTs),
-              value: divideExchangeDecimal(diff, idxEntry.val),
-            }),
-          );
-        }
-      }
+          if (want.has("index_price")) {
+            for (const [tsEvent, entry] of indexMap) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "index_price",
+                  granularity: interval,
+                  tsEvent,
+                  tsAvailable: entry.receiptTs,
+                  value: alignPriceToTick(entry.val, instrument.priceTick),
+                }),
+              );
+            }
+          }
+          if (want.has("premium_index")) {
+            for (const [tsEvent, markEntry] of markMap) {
+              const idxEntry = indexMap.get(tsEvent);
+              if (!idxEntry || cmpDec(idxEntry.val, assertDecimalStr("0")) <= 0) continue;
+              const diff = subtractExchangeDecimal(markEntry.val, idxEntry.val);
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "premium_index",
+                  granularity: interval,
+                  tsEvent,
+                  tsAvailable: Math.max(markEntry.receiptTs, idxEntry.receiptTs),
+                  value: divideExchangeDecimal(diff, idxEntry.val),
+                }),
+              );
+            }
+          }
+        })(),
+      );
     }
 
     const needVisionMetrics =
@@ -1442,24 +1555,44 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       const takerTf: Timeframe | null =
         explicitGran === undefined ? "5m" : explicitTf ?? null;
 
-      // 1) Binance Vision daily metrics archives (5m only) for dates older than live REST window
-      if (needVisionMetrics && statsPeriod === "5m" && sinceTs < liveWindowStart) {
+      const fetchVisionMetricsTask = async (): Promise<void> => {
+        if (!(needVisionMetrics && statsPeriod === "5m" && sinceTs < liveWindowStart)) {
+          return;
+        }
         const archiveEnd = Math.min(untilTs, liveWindowStart);
         const startDay = Math.max(Math.floor(sinceTs / DAY_MS) * DAY_MS, MIN_VISION_METRICS_TS);
+        const dayUrls: string[] = [];
         for (let dayTs = startDay; dayTs <= archiveEnd; dayTs += DAY_MS) {
           const d = new Date(dayTs);
           const dateStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-          const zipUrl = `${BINANCE_VISION_BASE}/data/futures/um/daily/metrics/${rawSymbol}/${rawSymbol}-metrics-${dateStr}.zip`;
-          try {
-            const zipRes = await this.fetchFn(zipUrl);
-            if (!zipRes.ok) continue;
-            const buf = Buffer.from(await zipRes.arrayBuffer());
-            const receiptTs = this.now();
-            for (const entry of extractZipTextEntries(buf)) {
+          dayUrls.push(
+            `${BINANCE_VISION_BASE}/data/futures/um/daily/metrics/${rawSymbol}/${rawSymbol}-metrics-${dateStr}.zip`,
+          );
+        }
+        for (let i = 0; i < dayUrls.length; i += VISION_METRICS_CONCURRENCY) {
+          const batch = dayUrls.slice(i, i + VISION_METRICS_CONCURRENCY);
+          const batchPayloads = await Promise.all(
+            batch.map(async (zipUrl) => {
+              try {
+                const zipRes = await this.fetchFn(zipUrl);
+                if (!zipRes.ok) return null;
+                const buf = Buffer.from(await zipRes.arrayBuffer());
+                const receiptTs = this.now();
+                return { buf, receiptTs };
+              } catch {
+                return null;
+              }
+            }),
+          );
+          for (const payload of batchPayloads) {
+            if (!payload) continue;
+            for (const entry of extractZipTextEntries(payload.buf)) {
               const csvRows = parseCsvRows(entry.text);
               for (const cols of csvRows) {
                 if (cols[0] === "create_time" || cols.length < 8) continue;
-                const parsedMs = Date.parse(cols[0]!.includes("T") ? cols[0]! : `${cols[0]!.replace(" ", "T")}Z`);
+                const parsedMs = Date.parse(
+                  cols[0]!.includes("T") ? cols[0]! : `${cols[0]!.replace(" ", "T")}Z`,
+                );
                 if (!Number.isFinite(parsedMs) || parsedMs < sinceTs || parsedMs > untilTs) continue;
                 // [create_time, symbol, sum_open_interest, sum_open_interest_value, count_toptrader_long_short_ratio, sum_toptrader_long_short_ratio, count_long_short_ratio, sum_taker_long_short_vol_ratio]
                 const pushMetric = (kind: DerivativeKind, rawVal: string | undefined): void => {
@@ -1470,7 +1603,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                       kind,
                       granularity: "5m",
                       tsEvent: parsedMs,
-                      tsAvailable: receiptTs,
+                      tsAvailable: payload.receiptTs,
                       value: normalizeExchangeDecimal(rawVal),
                     }),
                   );
@@ -1482,91 +1615,145 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 pushMetric("global_long_short_ratio", cols[6]);
               }
             }
-          } catch {
-            // Skip unavailable archive days
           }
         }
-      }
+      };
 
-      // 2) Derive taker_buy_volume / taker_sell_volume from historical klines for takerTf
-      const takerSupportsStatsRest = takerTf !== null && BINANCE_STATS_PERIODS.has(takerTf);
-      if (
-        (want.has("taker_buy_volume") || want.has("taker_sell_volume")) &&
-        takerTf !== null &&
-        (sinceTs < liveWindowStart || !takerSupportsStatsRest)
-      ) {
+      const fetchTakerHistoryTask = async (): Promise<void> => {
+        const takerSupportsStatsRest = takerTf !== null && BINANCE_STATS_PERIODS.has(takerTf);
+        if (
+          !(want.has("taker_buy_volume") || want.has("taker_sell_volume")) ||
+          takerTf === null ||
+          !(sinceTs < liveWindowStart || !takerSupportsStatsRest)
+        ) {
+          return;
+        }
         const takerArchiveEnd = takerSupportsStatsRest ? Math.min(untilTs, liveWindowStart) : untilTs;
         const takerTfMs = timeframeToMs(takerTf);
-        let cursor = sinceTs;
-        for (let page = 0; page < 300; page += 1) {
-          const qs = new URLSearchParams({
-            symbol: rawSymbol,
-            interval: takerTf,
-            startTime: String(cursor),
-            endTime: String(takerArchiveEnd),
-            limit: "1000",
-          });
-          let rows: unknown;
-          try {
-            rows = await this.fetchBinanceJson(
-              `${BINANCE_FAPI_BASE}/fapi/v1/klines?${qs.toString()}`,
-            );
-          } catch {
-            break;
-          }
-          const receiptTs = this.now();
-          if (!Array.isArray(rows) || rows.length === 0) break;
-          let maxTs = -1;
-          for (const r of rows) {
-            if (!Array.isArray(r)) continue;
-            const tsOpen = parseSafeInt(r[0]);
-            if (tsOpen === null) continue;
-            if (tsOpen > maxTs) maxTs = tsOpen;
-            if (
-              tsOpen < sinceTs ||
-              tsOpen > takerArchiveEnd ||
-              barCloseTs(tsOpen, takerTf) > receiptTs
-            ) {
-              continue;
-            }
-            if (r[5] === undefined || r[9] === undefined) continue;
-            const totalVol = normalizeExchangeDecimal(r[5]);
-            const buyVol = normalizeExchangeDecimal(r[9]);
-            const diff = subtractExchangeDecimal(totalVol, buyVol);
-            const sellVol =
-              cmpDec(diff, assertDecimalStr("0")) >= 0 ? diff : assertDecimalStr("0");
-            if (want.has("taker_buy_volume")) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "taker_buy_volume",
-                  granularity: takerTf,
-                  tsEvent: tsOpen,
-                  tsAvailable: receiptTs,
-                  value: buyVol,
-                }),
-              );
-            }
-            if (want.has("taker_sell_volume")) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "taker_sell_volume",
-                  granularity: takerTf,
-                  tsEvent: tsOpen,
-                  tsAvailable: receiptTs,
-                  value: sellVol,
-                }),
-              );
-            }
-          }
-          if (rows.length < 1000 || maxTs < cursor || maxTs >= takerArchiveEnd) break;
-          cursor = maxTs + takerTfMs;
-        }
-      }
+        const nowDate = new Date(queryNowTs);
+        const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+        const alignedSince = Math.ceil(sinceTs / takerTfMs) * takerTfMs;
+        const estimatedBars =
+          takerArchiveEnd >= sinceTs ? Math.ceil((takerArchiveEnd - sinceTs) / takerTfMs) : 0;
+        const shouldCheckTakerVision =
+          BINANCE_VISION_DIRECT_TIMEFRAMES.has(takerTf) &&
+          sinceTs < currentMonthStartTs &&
+          sinceTs <= takerArchiveEnd &&
+          (estimatedBars > 900 ||
+            queryNowTs - sinceTs > THIRTY_DAYS_MS ||
+            takerArchiveEnd - sinceTs > THIRTY_DAYS_MS);
 
-      // 3) Live REST stats with pagination for recent <= 29 days
-      if (statsPeriod !== null && untilTs >= recentBoundary) {
+        const recordTakerRow = (
+          tsOpen: number,
+          rawTotalVol: unknown,
+          rawBuyVol: unknown,
+          receiptTs: number,
+        ): void => {
+          if (
+            tsOpen < sinceTs ||
+            tsOpen > takerArchiveEnd ||
+            barCloseTs(tsOpen, takerTf) > receiptTs
+          ) {
+            return;
+          }
+          if (rawTotalVol === undefined || rawBuyVol === undefined) return;
+          const totalVol = normalizeExchangeDecimal(rawTotalVol as string | number);
+          const buyVol = normalizeExchangeDecimal(rawBuyVol as string | number);
+          const diff = subtractExchangeDecimal(totalVol, buyVol);
+          const sellVol =
+            cmpDec(diff, assertDecimalStr("0")) >= 0 ? diff : assertDecimalStr("0");
+          if (want.has("taker_buy_volume")) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "taker_buy_volume",
+                granularity: takerTf,
+                tsEvent: tsOpen,
+                tsAvailable: receiptTs,
+                value: buyVol,
+              }),
+            );
+          }
+          if (want.has("taker_sell_volume")) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "taker_sell_volume",
+                granularity: takerTf,
+                tsEvent: tsOpen,
+                tsAvailable: receiptTs,
+                value: sellVol,
+              }),
+            );
+          }
+        };
+
+        let cursor = sinceTs;
+        if (shouldCheckTakerVision) {
+          const urls = this.listCompletedVisionMonthUrls(
+            sinceTs,
+            takerArchiveEnd,
+            currentMonthStartTs,
+            (yyyy, mm) =>
+              `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/${takerTf}/${rawSymbol}-${takerTf}-${yyyy}-${mm}.zip`,
+          );
+          const zipChunks = await this.fetchVisionZipBatched(urls, VISION_ZIP_CONCURRENCY);
+          const receiptTs = this.now();
+          let minArchiveTs = Number.MAX_SAFE_INTEGER;
+          let maxArchiveTs = -1;
+          for (const csvRows of zipChunks) {
+            for (const cols of csvRows) {
+              if (cols.length < 10) continue;
+              const tsOpen = normalizeVisionKlineTs(cols[0]);
+              if (tsOpen === null || tsOpen < sinceTs || tsOpen > takerArchiveEnd) continue;
+              if (barCloseTs(tsOpen, takerTf) > receiptTs) continue;
+              if (tsOpen < minArchiveTs) minArchiveTs = tsOpen;
+              if (tsOpen > maxArchiveTs) maxArchiveTs = tsOpen;
+              recordTakerRow(tsOpen, cols[5], cols[9], receiptTs);
+            }
+          }
+          if (minArchiveTs <= alignedSince && maxArchiveTs >= 0) {
+            cursor = maxArchiveTs + takerTfMs;
+          }
+        }
+
+        if (cursor <= takerArchiveEnd) {
+          for (let page = 0; page < 300; page += 1) {
+            const qs = new URLSearchParams({
+              symbol: rawSymbol,
+              interval: takerTf,
+              startTime: String(cursor),
+              endTime: String(takerArchiveEnd),
+              limit: "1000",
+            });
+            let rows: unknown;
+            try {
+              rows = await this.fetchBinanceJson(
+                `${BINANCE_FAPI_BASE}/fapi/v1/klines?${qs.toString()}`,
+              );
+            } catch {
+              break;
+            }
+            const receiptTs = this.now();
+            if (!Array.isArray(rows) || rows.length === 0) break;
+            let maxTs = -1;
+            for (const r of rows) {
+              if (!Array.isArray(r)) continue;
+              const tsOpen = parseSafeInt(r[0]);
+              if (tsOpen === null) continue;
+              if (tsOpen > maxTs) maxTs = tsOpen;
+              recordTakerRow(tsOpen, r[5], r[9], receiptTs);
+            }
+            if (rows.length < 1000 || maxTs < cursor || maxTs >= takerArchiveEnd) break;
+            cursor = maxTs + takerTfMs;
+          }
+        }
+      };
+
+      const fetchLiveRestStatsTask = async (): Promise<void> => {
+        if (!(statsPeriod !== null && untilTs >= recentBoundary)) {
+          return;
+        }
         const period = statsPeriod;
         const periodMs = timeframeToMs(period);
         type StatsEntry = { readonly row: Record<string, unknown>; readonly receiptTs: number };
@@ -1729,7 +1916,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             }
           })(),
         ]);
-      }
+      };
+
+      rawHttpDerivTasks.push(
+        fetchVisionMetricsTask(),
+        fetchTakerHistoryTask(),
+        fetchLiveRestStatsTask(),
+      );
+    }
+
+    if (rawHttpDerivTasks.length > 0) {
+      await Promise.all(rawHttpDerivTasks);
     }
 
     return Array.from(dedup.values()).sort(

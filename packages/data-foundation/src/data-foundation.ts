@@ -281,14 +281,8 @@ export class TalariaDataFoundation implements DataFoundation {
             sinceTs,
             untilTs,
           });
-          let count = 0;
-          for (const bar of bars) {
-            if (bar.isClosed) {
-              this.hotStore.appendBar(bar);
-              count += 1;
-            }
-          }
-          return count;
+          const closedBars = bars.filter((bar) => bar.isClosed);
+          return this.hotStore.appendBarsBatch(closedBars);
         },
         backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds, granularity }) => {
           if (instrument.contractType === "spot") {
@@ -302,9 +296,8 @@ export class TalariaDataFoundation implements DataFoundation {
           );
           for (const d of derivs) {
             this.recordLatestDerivative(d);
-            this.hotStore.appendDerivative(d);
           }
-          return derivs.length;
+          return this.hotStore.appendDerivativesBatch(derivs);
         },
         flushColdStore: async () => {
           await this.flushColdStore();
@@ -650,11 +643,10 @@ export class TalariaDataFoundation implements DataFoundation {
         const derivs = rawDerivs;
         for (const deriv of derivs) {
           this.recordLatestDerivative(deriv);
-          if (target === "hot") {
-            this.hotStore.appendDerivative(deriv);
-          }
         }
-        if (target !== "hot" && derivs.length > 0) {
+        if (target === "hot") {
+          this.hotStore.appendDerivativesBatch(derivs);
+        } else if (derivs.length > 0) {
           this.viewingCache.appendDerivatives(derivs);
         }
         if (target === "hot" && derivs.length > 0) {
@@ -982,8 +974,8 @@ export class TalariaDataFoundation implements DataFoundation {
             })
           : [];
 
-      let bytesOnDisk = 0;
-      for (const relPath of coldCoverage.filePaths) {
+      let bytesOnDisk = coldCoverage.knownBytesOnDisk;
+      for (const relPath of coldCoverage.unknownSizeFilePaths) {
         const absPath = resolvePathInsideRoot(this.dataDir, relPath);
         if (existsSync(absPath)) {
           bytesOnDisk += statSync(absPath).size;
@@ -1040,6 +1032,7 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     const endTs = parsed.endTs ?? this.now();
+    const syncStartCompletionSeq = this.downloadManager.getCompletionSeq();
     const allDatasets = await this.listLocalDatasets();
     let targets: readonly LocalDatasetSummary[];
     if (parsed.instrumentId !== undefined) {
@@ -1121,17 +1114,20 @@ export class TalariaDataFoundation implements DataFoundation {
 
       let enqueuedForDataset = false;
       for (const bucket of grouped.values()) {
-        const job = await this.enqueueDownloadJob({
-          instrumentId: ds.instrumentId,
-          timeframes: bucket.timeframes,
-          includeDerivatives: instrument.contractType === "perpetual",
-          ...(syncDerivativeGranularities
-            ? { derivativeGranularities: syncDerivativeGranularities }
-            : {}),
-          rangePreset: "incremental",
-          startTs: bucket.startTs,
-          endTs: bucket.endTs,
-        });
+        const job = await this.downloadManager.enqueue(
+          {
+            instrumentId: ds.instrumentId,
+            timeframes: bucket.timeframes,
+            includeDerivatives: instrument.contractType === "perpetual",
+            ...(syncDerivativeGranularities
+              ? { derivativeGranularities: syncDerivativeGranularities }
+              : {}),
+            rangePreset: "incremental",
+            startTs: bucket.startTs,
+            endTs: bucket.endTs,
+          },
+          { dedupCompletedAfterSeq: syncStartCompletionSeq },
+        );
         jobsById.set(job.jobId, job);
         enqueuedForDataset = true;
       }
@@ -1208,7 +1204,7 @@ export class TalariaDataFoundation implements DataFoundation {
               startTs: gap.startTs,
               endTs: gap.endTs,
             },
-            { skipBars: true },
+            { skipBars: true, dedupCompletedAfterSeq: syncStartCompletionSeq },
           );
           jobsById.set(derivJob.jobId, derivJob);
           enqueuedForDataset = true;
@@ -1731,9 +1727,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
     if (target === "hot") {
-      for (const bar of closedBars) {
-        this.hotStore.appendBar(bar);
-      }
+      this.hotStore.appendBarsBatch(closedBars);
     } else {
       if (closedBars.length > 0) {
         this.viewingCache.appendBars(closedBars);
@@ -1756,11 +1750,10 @@ export class TalariaDataFoundation implements DataFoundation {
           maxTsAvailable = deriv.tsAvailable;
         }
         this.recordLatestDerivative(deriv);
-        if (target === "hot") {
-          this.hotStore.appendDerivative(deriv);
-        }
       }
-      if (target !== "hot" && derivs.length > 0) {
+      if (target === "hot") {
+        this.hotStore.appendDerivativesBatch(derivs);
+      } else if (derivs.length > 0) {
         this.viewingCache.appendDerivatives(derivs);
       }
       derivativesIngested = derivs.length;

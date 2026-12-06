@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import {
@@ -32,7 +32,7 @@ import {
   mapDuckDerivativeRow,
   mapDuckLiquidationRow,
   mapDuckOrderBookSummaryRow,
-  sha256File,
+  sha256Buffer,
   sqlStringLiteral,
 } from "./duckdb-session.js";
 import type {
@@ -90,92 +90,111 @@ export class ColdStore {
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
     const qScale = barQuoteStorageScale(instrument);
-    const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
-    const rankBind = includeSourceRank ? ", $15" : "";
+    const rankColDef = includeSourceRank ? ", source_rank INTEGER" : "";
+    const rankSelect = includeSourceRank ? ", source_rank" : "";
 
+    if (rows.length === 0) {
+      await conn.run(`
+        CREATE TEMP TABLE ${tableName} (
+          instrument_id VARCHAR,
+          timeframe VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          open DECIMAL(18, ${priceScale}),
+          high DECIMAL(18, ${priceScale}),
+          low DECIMAL(18, ${priceScale}),
+          close DECIMAL(18, ${priceScale}),
+          volume DECIMAL(18, ${qtyScale}),
+          quote_volume DECIMAL(38, ${qScale}),
+          taker_buy_volume DECIMAL(18, ${qtyScale}),
+          taker_buy_quote_volume DECIMAL(38, ${qScale}),
+          is_closed BOOLEAN,
+          revision INTEGER
+          ${rankColDef}
+        )
+      `);
+      return;
+    }
+
+    const rawTable = `${tableName}_raw`;
     await conn.run(`
-      CREATE TEMP TABLE ${tableName} (
+      CREATE TEMP TABLE ${rawTable} (
         instrument_id VARCHAR,
         timeframe VARCHAR,
         ts_event BIGINT,
         ts_available BIGINT,
-        open DECIMAL(18, ${priceScale}),
-        high DECIMAL(18, ${priceScale}),
-        low DECIMAL(18, ${priceScale}),
-        close DECIMAL(18, ${priceScale}),
-        volume DECIMAL(18, ${qtyScale}),
-        quote_volume DECIMAL(38, ${qScale}),
-        taker_buy_volume DECIMAL(18, ${qtyScale}),
-        taker_buy_quote_volume DECIMAL(38, ${qScale}),
+        open VARCHAR,
+        high VARCHAR,
+        low VARCHAR,
+        close VARCHAR,
+        volume VARCHAR,
+        quote_volume VARCHAR,
+        taker_buy_volume VARCHAR,
+        taker_buy_quote_volume VARCHAR,
         is_closed BOOLEAN,
         revision INTEGER
-        ${rankCol}
+        ${rankColDef}
       )
     `);
-    const stmt = await conn.prepare(`
-      INSERT INTO ${tableName} VALUES (
-        $1, $2, $3, $4,
-        CAST($5 AS DECIMAL(18, ${priceScale})),
-        CAST($6 AS DECIMAL(18, ${priceScale})),
-        CAST($7 AS DECIMAL(18, ${priceScale})),
-        CAST($8 AS DECIMAL(18, ${priceScale})),
-        CAST($9 AS DECIMAL(18, ${qtyScale})),
-        CAST($10 AS DECIMAL(38, ${qScale})),
-        CAST($11 AS DECIMAL(18, ${qtyScale})),
-        CAST($12 AS DECIMAL(38, ${qScale})),
-        $13, $14
-        ${rankBind}
-      )
-    `);
-    if (rows.length === 0) {
-      stmt.destroySync();
-      return;
-    }
-    await conn.run("BEGIN TRANSACTION");
+    const appender = await conn.createAppender(rawTable, null, "temp");
     try {
-      try {
-        for (const item of rows) {
-          const b = item.bar;
-          stmt.bindVarchar(1, b.instrumentId);
-          stmt.bindVarchar(2, b.timeframe);
-          stmt.bindBigInt(3, BigInt(b.tsEvent));
-          stmt.bindBigInt(4, BigInt(b.tsAvailable));
-          stmt.bindVarchar(5, b.open);
-          stmt.bindVarchar(6, b.high);
-          stmt.bindVarchar(7, b.low);
-          stmt.bindVarchar(8, b.close);
-          stmt.bindVarchar(9, b.volume);
-          if (b.quoteVolume !== undefined) {
-            stmt.bindVarchar(10, b.quoteVolume);
-          } else {
-            stmt.bindNull(10);
-          }
-          if (b.takerBuyVolume !== undefined) {
-            stmt.bindVarchar(11, b.takerBuyVolume);
-          } else {
-            stmt.bindNull(11);
-          }
-          if (b.takerBuyQuoteVolume !== undefined) {
-            stmt.bindVarchar(12, b.takerBuyQuoteVolume);
-          } else {
-            stmt.bindNull(12);
-          }
-          stmt.bindBoolean(13, b.isClosed);
-          stmt.bindInteger(14, item.revision);
-          if (includeSourceRank) {
-            stmt.bindInteger(15, item.rowId);
-          }
-          await stmt.run();
-          stmt.clearBindings();
+      for (const item of rows) {
+        const b = item.bar;
+        appender.appendVarchar(b.instrumentId);
+        appender.appendVarchar(b.timeframe);
+        appender.appendBigInt(BigInt(b.tsEvent));
+        appender.appendBigInt(BigInt(b.tsAvailable));
+        appender.appendVarchar(b.open);
+        appender.appendVarchar(b.high);
+        appender.appendVarchar(b.low);
+        appender.appendVarchar(b.close);
+        appender.appendVarchar(b.volume);
+        if (b.quoteVolume !== undefined) {
+          appender.appendVarchar(b.quoteVolume);
+        } else {
+          appender.appendNull();
         }
-      } finally {
-        stmt.destroySync();
+        if (b.takerBuyVolume !== undefined) {
+          appender.appendVarchar(b.takerBuyVolume);
+        } else {
+          appender.appendNull();
+        }
+        if (b.takerBuyQuoteVolume !== undefined) {
+          appender.appendVarchar(b.takerBuyQuoteVolume);
+        } else {
+          appender.appendNull();
+        }
+        appender.appendBoolean(b.isClosed);
+        appender.appendInteger(item.revision);
+        if (includeSourceRank) {
+          appender.appendInteger(item.rowId);
+        }
+        appender.endRow();
       }
-      await conn.run("COMMIT");
-    } catch (error) {
-      await conn.run("ROLLBACK").catch(() => {});
-      throw error;
+      appender.flushSync();
+    } finally {
+      appender.closeSync();
     }
+    await conn.run(`
+      CREATE TEMP TABLE ${tableName} AS
+      SELECT
+        instrument_id,
+        timeframe,
+        ts_event,
+        ts_available,
+        CAST(open AS DECIMAL(18, ${priceScale})) AS open,
+        CAST(high AS DECIMAL(18, ${priceScale})) AS high,
+        CAST(low AS DECIMAL(18, ${priceScale})) AS low,
+        CAST(close AS DECIMAL(18, ${priceScale})) AS close,
+        CAST(volume AS DECIMAL(18, ${qtyScale})) AS volume,
+        CAST(quote_volume AS DECIMAL(38, ${qScale})) AS quote_volume,
+        CAST(taker_buy_volume AS DECIMAL(18, ${qtyScale})) AS taker_buy_volume,
+        CAST(taker_buy_quote_volume AS DECIMAL(38, ${qScale})) AS taker_buy_quote_volume,
+        is_closed,
+        revision${rankSelect}
+      FROM ${rawTable};
+      DROP TABLE ${rawTable};
+    `);
   }
 
   private async exportParquetAtomic(
@@ -221,7 +240,9 @@ export class ColdStore {
     });
 
     renameSync(tmpAbsPath, finalAbsPath);
-    const sha256 = sha256File(finalAbsPath);
+    const fileBuf = readFileSync(finalAbsPath);
+    const sha256 = sha256Buffer(fileBuf);
+    const fileSizeBytes = fileBuf.byteLength;
 
     return {
       partitionId,
@@ -233,6 +254,7 @@ export class ColdStore {
       filePath: relPath,
       rowCount,
       ...bounds,
+      fileSizeBytes,
       sha256,
       createdTs,
       active: true,
@@ -297,57 +319,65 @@ export class ColdStore {
       createdTs,
       async (conn, tmpAbsPath) => {
         await conn.run(`
-          CREATE TEMP TABLE export_derivs (
+          CREATE TEMP TABLE export_derivs_raw (
             instrument_id VARCHAR,
             kind VARCHAR,
             granularity VARCHAR,
             ts_event BIGINT,
             ts_available BIGINT,
-            value DECIMAL(18, ${scale}),
+            value VARCHAR,
             next_funding_ts BIGINT,
             funding_interval_hours INTEGER,
             revision INTEGER
           )
         `);
-        const stmt = await conn.prepare(`
-          INSERT INTO export_derivs VALUES (
-            $1, $2, $3, $4, $5,
-            CAST($6 AS DECIMAL(18, ${scale})),
-            $7, $8, $9
-          )
-        `);
+        const appender = await conn.createAppender("export_derivs_raw", null, "temp");
         try {
           for (const item of rows) {
             const r = item.record;
-            stmt.bindVarchar(1, r.instrumentId);
-            stmt.bindVarchar(2, r.kind);
+            appender.appendVarchar(r.instrumentId);
+            appender.appendVarchar(r.kind);
             if (r.granularity !== undefined) {
-              stmt.bindVarchar(3, r.granularity);
+              appender.appendVarchar(r.granularity);
             } else {
-              stmt.bindNull(3);
+              appender.appendNull();
             }
-            stmt.bindBigInt(4, BigInt(r.tsEvent));
-            stmt.bindBigInt(5, BigInt(r.tsAvailable));
-            stmt.bindVarchar(6, r.value);
+            appender.appendBigInt(BigInt(r.tsEvent));
+            appender.appendBigInt(BigInt(r.tsAvailable));
+            appender.appendVarchar(r.value);
             if (r.nextFundingTs !== undefined) {
-              stmt.bindBigInt(7, BigInt(r.nextFundingTs));
+              appender.appendBigInt(BigInt(r.nextFundingTs));
             } else {
-              stmt.bindNull(7);
+              appender.appendNull();
             }
             if (r.fundingIntervalHours !== undefined) {
-              stmt.bindInteger(8, r.fundingIntervalHours);
+              appender.appendInteger(r.fundingIntervalHours);
             } else {
-              stmt.bindNull(8);
+              appender.appendNull();
             }
-            stmt.bindInteger(9, item.revision);
-            await stmt.run();
-            stmt.clearBindings();
+            appender.appendInteger(item.revision);
+            appender.endRow();
           }
+          appender.flushSync();
         } finally {
-          stmt.destroySync();
+          appender.closeSync();
         }
         await conn.run(
-          `COPY (SELECT * FROM export_derivs ORDER BY ts_event ASC, ts_available ASC, revision ASC) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+          `COPY (
+            SELECT
+              instrument_id,
+              kind,
+              granularity,
+              ts_event,
+              ts_available,
+              CAST(value AS DECIMAL(18, ${scale})) AS value,
+              next_funding_ts,
+              funding_interval_hours,
+              revision
+            FROM export_derivs_raw
+            ORDER BY ts_event ASC, ts_available ASC, revision ASC
+          ) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD);
+          DROP TABLE export_derivs_raw;`,
         );
       },
       rows.length,
@@ -364,71 +394,87 @@ export class ColdStore {
   ): Promise<void> {
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
-    const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
-    const rankBind = includeSourceRank ? ", $11" : "";
+    const rankColDef = includeSourceRank ? ", source_rank INTEGER" : "";
+    const rankSelect = includeSourceRank ? ", source_rank" : "";
 
+    if (rows.length === 0) {
+      await conn.run(`
+        CREATE TEMP TABLE ${tableName} (
+          instrument_id VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          side VARCHAR,
+          price DECIMAL(28, ${priceScale}),
+          qty DECIMAL(28, ${qtyScale}),
+          notional DECIMAL(38, 8),
+          source VARCHAR,
+          event_id VARCHAR,
+          revision INTEGER
+          ${rankColDef}
+        )
+      `);
+      return;
+    }
+
+    const rawTable = `${tableName}_raw`;
     await conn.run(`
-      CREATE TEMP TABLE ${tableName} (
+      CREATE TEMP TABLE ${rawTable} (
         instrument_id VARCHAR,
         ts_event BIGINT,
         ts_available BIGINT,
         side VARCHAR,
-        price DECIMAL(28, ${priceScale}),
-        qty DECIMAL(28, ${qtyScale}),
-        notional DECIMAL(38, 8),
+        price VARCHAR,
+        qty VARCHAR,
+        notional VARCHAR,
         source VARCHAR,
         event_id VARCHAR,
         revision INTEGER
-        ${rankCol}
+        ${rankColDef}
       )
     `);
-    const stmt = await conn.prepare(`
-      INSERT INTO ${tableName} VALUES (
-        $1, $2, $3, $4,
-        CAST($5 AS DECIMAL(28, ${priceScale})),
-        CAST($6 AS DECIMAL(28, ${qtyScale})),
-        CAST($7 AS DECIMAL(38, 8)),
-        $8, $9, $10
-        ${rankBind}
-      )
-    `);
-    if (rows.length === 0) {
-      stmt.destroySync();
-      return;
-    }
-    await conn.run("BEGIN TRANSACTION");
+    const appender = await conn.createAppender(rawTable, null, "temp");
     try {
-      try {
-        for (const item of rows) {
-          const r = item.record;
-          stmt.bindVarchar(1, r.instrumentId);
-          stmt.bindBigInt(2, BigInt(r.tsEvent));
-          stmt.bindBigInt(3, BigInt(r.tsAvailable));
-          stmt.bindVarchar(4, r.side);
-          stmt.bindVarchar(5, r.price);
-          stmt.bindVarchar(6, r.qty);
-          stmt.bindVarchar(7, r.notional);
-          stmt.bindVarchar(8, r.source);
-          if (r.eventId !== undefined) {
-            stmt.bindVarchar(9, r.eventId);
-          } else {
-            stmt.bindNull(9);
-          }
-          stmt.bindInteger(10, item.revision);
-          if (includeSourceRank) {
-            stmt.bindInteger(11, item.rowId);
-          }
-          await stmt.run();
-          stmt.clearBindings();
+      for (const item of rows) {
+        const r = item.record;
+        appender.appendVarchar(r.instrumentId);
+        appender.appendBigInt(BigInt(r.tsEvent));
+        appender.appendBigInt(BigInt(r.tsAvailable));
+        appender.appendVarchar(r.side);
+        appender.appendVarchar(r.price);
+        appender.appendVarchar(r.qty);
+        appender.appendVarchar(r.notional);
+        appender.appendVarchar(r.source);
+        if (r.eventId !== undefined) {
+          appender.appendVarchar(r.eventId);
+        } else {
+          appender.appendNull();
         }
-      } finally {
-        stmt.destroySync();
+        appender.appendInteger(item.revision);
+        if (includeSourceRank) {
+          appender.appendInteger(item.rowId);
+        }
+        appender.endRow();
       }
-      await conn.run("COMMIT");
-    } catch (error) {
-      await conn.run("ROLLBACK").catch(() => {});
-      throw error;
+      appender.flushSync();
+    } finally {
+      appender.closeSync();
     }
+    await conn.run(`
+      CREATE TEMP TABLE ${tableName} AS
+      SELECT
+        instrument_id,
+        ts_event,
+        ts_available,
+        side,
+        CAST(price AS DECIMAL(28, ${priceScale})) AS price,
+        CAST(qty AS DECIMAL(28, ${qtyScale})) AS qty,
+        CAST(notional AS DECIMAL(38, 8)) AS notional,
+        source,
+        event_id,
+        revision${rankSelect}
+      FROM ${rawTable};
+      DROP TABLE ${rawTable};
+    `);
   }
 
   async exportLiquidationsPartition(
@@ -470,94 +516,115 @@ export class ColdStore {
     includeSourceRank: boolean,
   ): Promise<void> {
     const priceScale = instrument.priceScale;
-    const rankCol = includeSourceRank ? ", source_rank INTEGER" : "";
-    const rankBind = includeSourceRank ? ", $19" : "";
+    const rankColDef = includeSourceRank ? ", source_rank INTEGER" : "";
+    const rankSelect = includeSourceRank ? ", source_rank" : "";
 
+    if (rows.length === 0) {
+      await conn.run(`
+        CREATE TEMP TABLE ${tableName} (
+          instrument_id VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          best_bid DECIMAL(28, ${priceScale}),
+          best_ask DECIMAL(28, ${priceScale}),
+          spread_bps DECIMAL(38, 8),
+          bid_depth_05_pct DECIMAL(38, 8),
+          ask_depth_05_pct DECIMAL(38, 8),
+          obi_05_pct DECIMAL(38, 8),
+          bid_depth_20_pct DECIMAL(38, 8),
+          ask_depth_20_pct DECIMAL(38, 8),
+          obi_20_pct DECIMAL(38, 8),
+          wall_band_pct DECIMAL(38, 8),
+          bid_wall_price DECIMAL(28, ${priceScale}),
+          bid_wall_notional DECIMAL(38, 8),
+          ask_wall_price DECIMAL(28, ${priceScale}),
+          ask_wall_notional DECIMAL(38, 8),
+          revision INTEGER
+          ${rankColDef}
+        )
+      `);
+      return;
+    }
+
+    const rawTable = `${tableName}_raw`;
     await conn.run(`
-      CREATE TEMP TABLE ${tableName} (
+      CREATE TEMP TABLE ${rawTable} (
         instrument_id VARCHAR,
         ts_event BIGINT,
         ts_available BIGINT,
-        best_bid DECIMAL(28, ${priceScale}),
-        best_ask DECIMAL(28, ${priceScale}),
-        spread_bps DECIMAL(38, 8),
-        bid_depth_05_pct DECIMAL(38, 8),
-        ask_depth_05_pct DECIMAL(38, 8),
-        obi_05_pct DECIMAL(38, 8),
-        bid_depth_20_pct DECIMAL(38, 8),
-        ask_depth_20_pct DECIMAL(38, 8),
-        obi_20_pct DECIMAL(38, 8),
-        wall_band_pct DECIMAL(38, 8),
-        bid_wall_price DECIMAL(28, ${priceScale}),
-        bid_wall_notional DECIMAL(38, 8),
-        ask_wall_price DECIMAL(28, ${priceScale}),
-        ask_wall_notional DECIMAL(38, 8),
+        best_bid VARCHAR,
+        best_ask VARCHAR,
+        spread_bps VARCHAR,
+        bid_depth_05_pct VARCHAR,
+        ask_depth_05_pct VARCHAR,
+        obi_05_pct VARCHAR,
+        bid_depth_20_pct VARCHAR,
+        ask_depth_20_pct VARCHAR,
+        obi_20_pct VARCHAR,
+        wall_band_pct VARCHAR,
+        bid_wall_price VARCHAR,
+        bid_wall_notional VARCHAR,
+        ask_wall_price VARCHAR,
+        ask_wall_notional VARCHAR,
         revision INTEGER
-        ${rankCol}
+        ${rankColDef}
       )
     `);
-    const stmt = await conn.prepare(`
-      INSERT INTO ${tableName} VALUES (
-        $1, $2, $3,
-        CAST($4 AS DECIMAL(28, ${priceScale})),
-        CAST($5 AS DECIMAL(28, ${priceScale})),
-        CAST($6 AS DECIMAL(38, 8)),
-        CAST($7 AS DECIMAL(38, 8)),
-        CAST($8 AS DECIMAL(38, 8)),
-        CAST($9 AS DECIMAL(38, 8)),
-        CAST($10 AS DECIMAL(38, 8)),
-        CAST($11 AS DECIMAL(38, 8)),
-        CAST($12 AS DECIMAL(38, 8)),
-        CAST($13 AS DECIMAL(38, 8)),
-        CAST($14 AS DECIMAL(28, ${priceScale})),
-        CAST($15 AS DECIMAL(38, 8)),
-        CAST($16 AS DECIMAL(28, ${priceScale})),
-        CAST($17 AS DECIMAL(38, 8)),
-        $18
-        ${rankBind}
-      )
-    `);
-    if (rows.length === 0) {
-      stmt.destroySync();
-      return;
-    }
-    await conn.run("BEGIN TRANSACTION");
+    const appender = await conn.createAppender(rawTable, null, "temp");
     try {
-      try {
-        for (const item of rows) {
-          const r = item.record;
-          stmt.bindVarchar(1, r.instrumentId);
-          stmt.bindBigInt(2, BigInt(r.tsEvent));
-          stmt.bindBigInt(3, BigInt(r.tsAvailable));
-          stmt.bindVarchar(4, r.bestBid);
-          stmt.bindVarchar(5, r.bestAsk);
-          stmt.bindVarchar(6, r.spreadBps);
-          stmt.bindVarchar(7, r.bidDepth05Pct);
-          stmt.bindVarchar(8, r.askDepth05Pct);
-          stmt.bindVarchar(9, r.obi05Pct);
-          stmt.bindVarchar(10, r.bidDepth20Pct);
-          stmt.bindVarchar(11, r.askDepth20Pct);
-          stmt.bindVarchar(12, r.obi20Pct);
-          stmt.bindVarchar(13, r.wallBandPct);
-          stmt.bindVarchar(14, r.bidWallPrice);
-          stmt.bindVarchar(15, r.bidWallNotional);
-          stmt.bindVarchar(16, r.askWallPrice);
-          stmt.bindVarchar(17, r.askWallNotional);
-          stmt.bindInteger(18, item.revision);
-          if (includeSourceRank) {
-            stmt.bindInteger(19, item.rowId);
-          }
-          await stmt.run();
-          stmt.clearBindings();
+      for (const item of rows) {
+        const r = item.record;
+        appender.appendVarchar(r.instrumentId);
+        appender.appendBigInt(BigInt(r.tsEvent));
+        appender.appendBigInt(BigInt(r.tsAvailable));
+        appender.appendVarchar(r.bestBid);
+        appender.appendVarchar(r.bestAsk);
+        appender.appendVarchar(r.spreadBps);
+        appender.appendVarchar(r.bidDepth05Pct);
+        appender.appendVarchar(r.askDepth05Pct);
+        appender.appendVarchar(r.obi05Pct);
+        appender.appendVarchar(r.bidDepth20Pct);
+        appender.appendVarchar(r.askDepth20Pct);
+        appender.appendVarchar(r.obi20Pct);
+        appender.appendVarchar(r.wallBandPct);
+        appender.appendVarchar(r.bidWallPrice);
+        appender.appendVarchar(r.bidWallNotional);
+        appender.appendVarchar(r.askWallPrice);
+        appender.appendVarchar(r.askWallNotional);
+        appender.appendInteger(item.revision);
+        if (includeSourceRank) {
+          appender.appendInteger(item.rowId);
         }
-      } finally {
-        stmt.destroySync();
+        appender.endRow();
       }
-      await conn.run("COMMIT");
-    } catch (error) {
-      await conn.run("ROLLBACK").catch(() => {});
-      throw error;
+      appender.flushSync();
+    } finally {
+      appender.closeSync();
     }
+    await conn.run(`
+      CREATE TEMP TABLE ${tableName} AS
+      SELECT
+        instrument_id,
+        ts_event,
+        ts_available,
+        CAST(best_bid AS DECIMAL(28, ${priceScale})) AS best_bid,
+        CAST(best_ask AS DECIMAL(28, ${priceScale})) AS best_ask,
+        CAST(spread_bps AS DECIMAL(38, 8)) AS spread_bps,
+        CAST(bid_depth_05_pct AS DECIMAL(38, 8)) AS bid_depth_05_pct,
+        CAST(ask_depth_05_pct AS DECIMAL(38, 8)) AS ask_depth_05_pct,
+        CAST(obi_05_pct AS DECIMAL(38, 8)) AS obi_05_pct,
+        CAST(bid_depth_20_pct AS DECIMAL(38, 8)) AS bid_depth_20_pct,
+        CAST(ask_depth_20_pct AS DECIMAL(38, 8)) AS ask_depth_20_pct,
+        CAST(obi_20_pct AS DECIMAL(38, 8)) AS obi_20_pct,
+        CAST(wall_band_pct AS DECIMAL(38, 8)) AS wall_band_pct,
+        CAST(bid_wall_price AS DECIMAL(28, ${priceScale})) AS bid_wall_price,
+        CAST(bid_wall_notional AS DECIMAL(38, 8)) AS bid_wall_notional,
+        CAST(ask_wall_price AS DECIMAL(28, ${priceScale})) AS ask_wall_price,
+        CAST(ask_wall_notional AS DECIMAL(38, 8)) AS ask_wall_notional,
+        revision${rankSelect}
+      FROM ${rawTable};
+      DROP TABLE ${rawTable};
+    `);
   }
 
   async exportOrderBookSummariesPartition(
@@ -776,51 +843,68 @@ export class ColdStore {
       }
       for (const [kind, items] of byHotKind) {
         const kindScale = derivativeScaleForKind(instrument, kind);
-        const dStmt = await conn.prepare(`
-          INSERT INTO stage_hot_derivs VALUES (
-            $1, $2, $3, $4, $5,
-            CAST(CAST($6 AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
-            $7, $8, $9, $10
+        await conn.run(`
+          CREATE TEMP TABLE stage_hot_derivs_raw (
+            instrument_id VARCHAR,
+            kind VARCHAR,
+            granularity VARCHAR,
+            ts_event BIGINT,
+            ts_available BIGINT,
+            value VARCHAR,
+            next_funding_ts BIGINT,
+            funding_interval_hours INTEGER,
+            revision INTEGER,
+            source_rank INTEGER
           )
         `);
-        await conn.run("BEGIN TRANSACTION");
+        const appender = await conn.createAppender("stage_hot_derivs_raw", null, "temp");
         try {
-          try {
-            for (const item of items) {
-              const r = item.record;
-              dStmt.bindVarchar(1, r.instrumentId);
-              dStmt.bindVarchar(2, r.kind);
-              if (r.granularity !== undefined) {
-                dStmt.bindVarchar(3, r.granularity);
-              } else {
-                dStmt.bindNull(3);
-              }
-              dStmt.bindBigInt(4, BigInt(r.tsEvent));
-              dStmt.bindBigInt(5, BigInt(r.tsAvailable));
-              dStmt.bindVarchar(6, r.value);
-              if (r.nextFundingTs !== undefined) {
-                dStmt.bindBigInt(7, BigInt(r.nextFundingTs));
-              } else {
-                dStmt.bindNull(7);
-              }
-              if (r.fundingIntervalHours !== undefined) {
-                dStmt.bindInteger(8, r.fundingIntervalHours);
-              } else {
-                dStmt.bindNull(8);
-              }
-              dStmt.bindInteger(9, item.revision);
-              dStmt.bindInteger(10, item.rowId);
-              await dStmt.run();
-              dStmt.clearBindings();
+          for (const item of items) {
+            const r = item.record;
+            appender.appendVarchar(r.instrumentId);
+            appender.appendVarchar(r.kind);
+            if (r.granularity !== undefined) {
+              appender.appendVarchar(r.granularity);
+            } else {
+              appender.appendNull();
             }
-          } finally {
-            dStmt.destroySync();
+            appender.appendBigInt(BigInt(r.tsEvent));
+            appender.appendBigInt(BigInt(r.tsAvailable));
+            appender.appendVarchar(r.value);
+            if (r.nextFundingTs !== undefined) {
+              appender.appendBigInt(BigInt(r.nextFundingTs));
+            } else {
+              appender.appendNull();
+            }
+            if (r.fundingIntervalHours !== undefined) {
+              appender.appendInteger(r.fundingIntervalHours);
+            } else {
+              appender.appendNull();
+            }
+            appender.appendInteger(item.revision);
+            appender.appendInteger(item.rowId);
+            appender.endRow();
           }
-          await conn.run("COMMIT");
-        } catch (error) {
-          await conn.run("ROLLBACK").catch(() => {});
-          throw error;
+          appender.flushSync();
+        } finally {
+          appender.closeSync();
         }
+        await conn.run(`
+          INSERT INTO stage_hot_derivs
+          SELECT
+            instrument_id,
+            kind,
+            granularity,
+            ts_event,
+            ts_available,
+            CAST(CAST(value AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
+            next_funding_ts,
+            funding_interval_hours,
+            revision,
+            source_rank
+          FROM stage_hot_derivs_raw;
+          DROP TABLE stage_hot_derivs_raw;
+        `);
       }
       derivSources.push(`
         SELECT

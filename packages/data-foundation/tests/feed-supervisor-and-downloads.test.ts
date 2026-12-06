@@ -16,7 +16,13 @@ import {
   type FeedStreamStatus,
   type MarketTickEvent,
 } from "@talaria/types";
-import { TalariaDataFoundation, type MarketFeed } from "../src/index.js";
+import {
+  DownloadManager,
+  HotStore,
+  ManifestStore,
+  TalariaDataFoundation,
+  type MarketFeed,
+} from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -704,5 +710,75 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
       .get("dl-active-running") as { state: string };
     verifyDb.close();
     expect(row.state).toBe("RUNNING");
+  });
+
+  // Scale: small | Kind: regression | Provenance: tier1-batched-flush-download-manager
+  it("batches cold flushes across multiple chunks instead of flushing every chunk", async () => {
+    const dataDir = makeTempDir();
+    const nowTs = Date.UTC(2025, 6, 1, 0, 0, 0);
+    const hotStore = new HotStore(dataDir);
+    const manifestStore = new ManifestStore(dataDir);
+    let flushCalls = 0;
+
+    // 700 minutes -> 2 chunks (500 bars + 200 bars) on 1m
+    const dm = new DownloadManager({
+      dataDir,
+      hotStore,
+      manifestStore,
+      now: () => nowTs,
+      runner: {
+        resolveInstrument(instrumentId) {
+          return {
+            instrumentId,
+            venue: "binance",
+            symbol: "BTC/USDT:USDT",
+            baseAsset: "BTC",
+            quoteAsset: "USDT",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.1"),
+            qtyStep: assertDecimalStr("0.001"),
+            priceScale: 1,
+            qtyScale: 3,
+            active: true,
+          };
+        },
+        async backfillChunk({ instrument, timeframe, sinceTs, untilTs }) {
+          let count = 0;
+          const batch: BarRecord[] = [];
+          for (let ts = sinceTs; ts <= untilTs; ts += 60_000) {
+            batch.push({ ...makeClosedBar(instrument.instrumentId, ts, nowTs, "90000"), timeframe });
+            count += 1;
+          }
+          hotStore.appendBarsBatch(batch);
+          return count;
+        },
+        async backfillDerivativesChunk() {
+          return 0;
+        },
+        async flushColdStore() {
+          flushCalls += 1;
+        },
+      },
+    });
+
+    const job = await dm.enqueue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1m"],
+      rangePreset: "7d",
+      startTs: nowTs - 700 * 60_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    await dm.waitForIdle();
+
+    const done = dm.getJob(job.jobId);
+    expect(done?.state).toBe("COMPLETED");
+    expect(done?.progressPct).toBe(100);
+    expect(done?.barsDownloaded).toBe(701);
+    expect(flushCalls).toBe(1);
+
+    dm.close();
+    manifestStore.close();
+    hotStore.close();
   });
 });

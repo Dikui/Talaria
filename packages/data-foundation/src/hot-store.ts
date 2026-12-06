@@ -189,6 +189,52 @@ export class HotStore {
     return Number.parseInt(String(result.lastInsertRowid), 10);
   }
 
+  appendBarsBatch(bars: readonly BarRecord[]): number {
+    if (bars.length === 0) {
+      return 0;
+    }
+    const parsedBars: BarRecord[] = [];
+    for (const bar of bars) {
+      const parsed = BarRecordSchema.parse(bar);
+      if (!parsed.isClosed) {
+        throw new Error("HotStore only accepts closed bars (isClosed = true)");
+      }
+      parsedBars.push(parsed);
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO hot_bars (
+          instrument_id, timeframe, ts_event, ts_available,
+          open, high, low, close, volume, quote_volume,
+          taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `);
+      for (const parsed of parsedBars) {
+        stmt.run(
+          parsed.instrumentId,
+          parsed.timeframe,
+          parsed.tsEvent,
+          parsed.tsAvailable,
+          parsed.open,
+          parsed.high,
+          parsed.low,
+          parsed.close,
+          parsed.volume,
+          parsed.quoteVolume ?? null,
+          parsed.takerBuyVolume ?? null,
+          parsed.takerBuyQuoteVolume ?? null,
+          parsed.revision ?? 1,
+        );
+      }
+      this.db.exec("COMMIT");
+      return parsedBars.length;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   appendDerivative(record: DerivativeRecord): number {
     const parsed = DerivativeRecordSchema.parse(record);
     const stmt = this.db.prepare(`
@@ -209,6 +255,43 @@ export class HotStore {
       parsed.revision ?? 1,
     );
     return Number.parseInt(String(result.lastInsertRowid), 10);
+  }
+
+  appendDerivativesBatch(records: readonly DerivativeRecord[]): number {
+    if (records.length === 0) {
+      return 0;
+    }
+    const parsedRecords: DerivativeRecord[] = [];
+    for (const record of records) {
+      parsedRecords.push(DerivativeRecordSchema.parse(record));
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO hot_derivatives (
+          instrument_id, kind, granularity, ts_event, ts_available,
+          value, next_funding_ts, funding_interval_hours, revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const parsed of parsedRecords) {
+        stmt.run(
+          parsed.instrumentId,
+          parsed.kind,
+          parsed.granularity ?? null,
+          parsed.tsEvent,
+          parsed.tsAvailable,
+          parsed.value,
+          parsed.nextFundingTs ?? null,
+          parsed.fundingIntervalHours ?? null,
+          parsed.revision ?? 1,
+        );
+      }
+      this.db.exec("COMMIT");
+      return parsedRecords.length;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   appendLiquidation(record: LiquidationRecord): number {
@@ -722,8 +805,8 @@ export class HotStore {
             INSERT INTO manifest_db.cold_partitions (
               partition_id, data_kind, venue, instrument_id, sub_key, month_key,
               file_path, row_count, min_ts_event, max_ts_event,
-              min_ts_available, max_ts_available, sha256, created_ts, active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              min_ts_available, max_ts_available, sha256, file_size_bytes, created_ts, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           for (const p of partitions) {
             insertPart.run(
@@ -740,6 +823,7 @@ export class HotStore {
               p.minTsAvailable,
               p.maxTsAvailable,
               p.sha256,
+              p.fileSizeBytes ?? null,
               p.createdTs,
               p.active ? 1 : 0,
             );
