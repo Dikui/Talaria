@@ -17,6 +17,7 @@ import {
   getOverlayDrawingStyle,
   isEditableDrawingOverlay,
   overlayToSerializedDrawing,
+  PERSISTENT_DRAWING_TOOLS,
   serializedDrawingToOverlayGeometry,
   velaTypeToOverlayKind,
   type PersistentDrawingTool,
@@ -102,6 +103,7 @@ export class DrawingBridge {
 
   private selectedDrawingIds: string[] = [];
   private mutationQueue: Promise<void> = Promise.resolve();
+  private pendingMutationCount = 0;
   private lastSyncedInstrumentId: string | null = null;
   private hasInitialLoad = false;
   private isSyncingFromCore = false;
@@ -141,6 +143,7 @@ export class DrawingBridge {
       chart.on("drawing:replaced", () => this.notifyToolbarListeners()),
     );
 
+    this.ensureHumanToolDefaults();
     this.notifyToolbarListeners();
   }
 
@@ -205,6 +208,11 @@ export class DrawingBridge {
       this.onInstrumentChanged(context.instrumentId);
     }
 
+    // Never overwrite in-flight optimistic/undo/redo canvas state with stale pre-mutation overlays
+    if (this.hasInitialLoad && this.pendingMutationCount > 0) {
+      return;
+    }
+
     const editable = overlays.filter(
       (ov) => ov.instrumentId === context.instrumentId && isEditableDrawingOverlay(ov),
     );
@@ -220,6 +228,7 @@ export class DrawingBridge {
     }
 
     let reboundSelectionChanged = false;
+    let didMutateDrawings = false;
     this.runWithCoreGuard(() => {
       if (!this.chart) return;
 
@@ -255,6 +264,7 @@ export class DrawingBridge {
             style: serialized.style,
             ...(serialized.text ? { text: serialized.text } : {}),
           });
+          didMutateDrawings = true;
           this.syncedOverlayMeta.set(ov.overlayId, {
             geometry: ov.geometry,
             source: ov.source,
@@ -267,6 +277,7 @@ export class DrawingBridge {
       for (const [overlayId, drawingId] of Array.from(this.overlayIdToDrawingId.entries())) {
         if (!nextById.has(overlayId)) {
           this.chart.drawings.remove(drawingId);
+          didMutateDrawings = true;
           this.overlayIdToDrawingId.delete(overlayId);
           this.drawingIdToOverlayId.delete(drawingId);
           this.syncedOverlayMeta.delete(overlayId);
@@ -290,6 +301,7 @@ export class DrawingBridge {
               ...(serialized.text ? { text: serialized.text } : {}),
               ...(serialized.props ? { props: serialized.props } : {}),
             });
+            didMutateDrawings = true;
             if (added) {
               this.overlayIdToDrawingId.set(ov.overlayId, added.id);
               this.drawingIdToOverlayId.set(added.id, ov.overlayId);
@@ -329,6 +341,7 @@ export class DrawingBridge {
           style: serialized.style,
           ...(serialized.text ? { text: serialized.text } : {}),
         });
+        didMutateDrawings = true;
         this.syncedOverlayMeta.set(ov.overlayId, {
           geometry: ov.geometry,
           source: ov.source,
@@ -338,10 +351,13 @@ export class DrawingBridge {
       this.applyDesiredSelectionInGuard(true);
     });
 
+    if (didMutateDrawings) {
+      this.ensureHumanToolDefaults();
+      this.notifyToolbarListeners();
+    }
     if (reboundSelectionChanged) {
       this.callbacks.onSelectionChanged?.([...this.desiredSelectedOverlayIds]);
     }
-    this.notifyToolbarListeners();
   }
 
   getToolbarState(): DrawingToolbarSnapshot {
@@ -379,6 +395,7 @@ export class DrawingBridge {
       if (this.chart.drawings.getMode() !== null) {
         this.chart.drawings.setMode(null);
       }
+      this.ensureHumanToolDefaults();
       this.chart.drawings.setTool(tool);
     }
     this.notifyToolbarListeners();
@@ -523,11 +540,25 @@ export class DrawingBridge {
   }
 
   private enqueueMutation(task: () => Promise<void> | void): void {
+    this.pendingMutationCount += 1;
     this.mutationQueue = this.mutationQueue
       .then(() => task())
       .catch(() => {
         // Errors are surfaced by App runMutation/errorBanner
+      })
+      .finally(() => {
+        this.pendingMutationCount = Math.max(0, this.pendingMutationCount - 1);
       });
+  }
+
+  private ensureHumanToolDefaults(): void {
+    if (!this.chart || !this.chart.drawings.supported) return;
+    const humanStyle = getOverlayDrawingStyle("HUMAN");
+    const defaultsMap: Record<string, { readonly style: typeof humanStyle }> = {};
+    for (const tool of PERSISTENT_DRAWING_TOOLS) {
+      defaultsMap[tool] = { style: humanStyle };
+    }
+    this.chart.drawings.setToolDefaults?.(defaultsMap);
   }
 
   private loadFullOverlaySet(editable: readonly ChartOverlay[]): void {
@@ -560,6 +591,7 @@ export class DrawingBridge {
       this.chart?.drawings.fromJSON({ version: 1, drawings });
       this.applyDesiredSelectionInGuard(true);
     });
+    this.ensureHumanToolDefaults();
     this.hasInitialLoad = true;
     this.lastSyncedInstrumentId = this.context.instrumentId;
     this.notifyToolbarListeners();
@@ -635,6 +667,7 @@ export class DrawingBridge {
         });
       }
     });
+    this.ensureHumanToolDefaults();
   }
 
   private handleDrawingCreated(drawingId: string): void {
@@ -661,7 +694,11 @@ export class DrawingBridge {
 
     this.pendingCreatedDrawingIds.delete(drawing.id);
     const overlayId = this.generateOverlayId();
-    const title = drawing.text?.value?.trim() || buildDefaultOverlayTitle(geometry);
+    const rawTitle = drawing.text?.value?.trim();
+    const title =
+      rawTitle && rawTitle.length > 0
+        ? rawTitle.slice(0, 48)
+        : buildDefaultOverlayTitle(geometry);
     const nowTs = Date.now();
     const optimisticOverlay: ChartOverlay = {
       overlayId,
