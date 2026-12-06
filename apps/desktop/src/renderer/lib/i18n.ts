@@ -1557,6 +1557,10 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.ema": "指数移动平均线 (EMA)",
+  "indicator.rsi": "相对强弱指数 (RSI)",
+  "indicator.atr": "平均真实波幅 (ATR)",
+  "indicator.macd": "指数平滑异同移动平均线 (MACD)",
+  "indicator.vwap": "成交量加权平均价 (VWAP)",
   "indicator.orderflow-cvd": "主动买卖量与累计成交量差 (CVD)",
   "indicator.perp-derivatives": "永续合约衍生品监控 (OI / 费率 / 基差 / 多空比)",
   "indicator.orderbook-liquidity": "盘口深度与挂单墙",
@@ -1575,6 +1579,10 @@ const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
 
 const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   period: "周期",
+  fastPeriod: "快线周期",
+  slowPeriod: "慢线周期",
+  signalPeriod: "信号线周期",
+  resetMode: "重置模式",
   confirmBars: "两侧确认 K 线数",
   maxLevels: "最大关键位数",
   minGapPct: "最小缺口幅度 %",
@@ -1602,6 +1610,20 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "indicator.rsi": {
+    rsi: "RSI",
+  },
+  "indicator.atr": {
+    atr: "ATR",
+  },
+  "indicator.macd": {
+    macd: "MACD",
+    signal: "信号线",
+    histogram: "柱状图",
+  },
+  "indicator.vwap": {
+    vwap: "VWAP",
+  },
   "indicator.orderbook-liquidity": {
     obi05: "失衡度 OBI (±0.5%)",
     bidDepth05: "买盘深度 ±0.5% ($)",
@@ -1653,6 +1675,10 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
 
 const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.ema": "Exponential Moving Average (EMA)",
+  "indicator.rsi": "Relative Strength Index (RSI)",
+  "indicator.atr": "Average True Range (ATR)",
+  "indicator.macd": "Moving Average Convergence Divergence (MACD)",
+  "indicator.vwap": "Volume Weighted Average Price (VWAP)",
   "indicator.orderflow-cvd": "Taker Volume & CVD",
   "indicator.perp-derivatives": "Perpetual Derivatives (OI / Funding / Basis / L/S)",
   "indicator.orderbook-liquidity": "Order Book Depth & Liquidity Walls",
