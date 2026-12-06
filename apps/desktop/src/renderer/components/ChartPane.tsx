@@ -107,6 +107,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const seriesMetaByPlugin = pane?.seriesMetaByPlugin ?? ctx.seriesMetaByPlugin;
   const latestDerivatives = pane?.latestDerivatives ?? ctx.latestDerivatives;
   const filteredOverlays = pane?.filteredOverlays ?? ctx.filteredOverlays;
+  const selectedOverlayIds = pane?.selectedOverlayIds ?? ctx.selectedOverlayIds;
   const loading = pane?.loading ?? ctx.loading;
   const loadingMoreHistory = pane?.loadingMoreHistory ?? ctx.loadingMoreHistory ?? false;
   const hasMoreHistory = pane?.hasMoreHistory ?? ctx.hasMoreHistory ?? true;
@@ -175,6 +176,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   restoreOverlayRef.current = pane?.onRestoreCanvasOverlay;
   const protectedDeleteBlockedRef = useRef(pane?.onProtectedDeleteBlocked);
   protectedDeleteBlockedRef.current = pane?.onProtectedDeleteBlocked;
+  const selectionChangedRef = useRef(pane?.onSelectionChanged);
+  selectionChangedRef.current = pane?.onSelectionChanged;
   const drawingCallbacks = useMemo<DrawingBridgeCallbacks>(
     () => ({
       onCreateOverlay: (input: CreateCanvasOverlayInput) =>
@@ -190,8 +193,15 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         restoreOverlayRef.current?.(overlay),
       onProtectedDeleteBlocked: (overlay: ChartOverlay) =>
         protectedDeleteBlockedRef.current?.(overlay),
+      onSelectionChanged: (overlayIds: readonly string[]) => {
+        if (selectionChangedRef.current) {
+          selectionChangedRef.current(overlayIds);
+        } else {
+          ctx.selectOverlay?.(overlayIds[0] ?? null);
+        }
+      },
     }),
-    [],
+    [ctx.selectOverlay],
   );
 
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
@@ -208,6 +218,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
+      selectedOverlayIds,
       theme,
       locale,
       priceTick: paneInstrument?.priceTick,
@@ -256,6 +267,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       setExternalCrosshair: (time, price) => adapter.setExternalCrosshair(time, price),
       getVisibleRange: () => adapter.getVisibleRange(),
       setVisibleRange: (range) => adapter.setVisibleRange(range),
+      setExternalGhost: (doc) => adapter.setExternalGhost(doc),
     });
     const unsubCrosshair = adapter.onCrosshairMove((event) => {
       syncHub.handleCrosshairMove(paneId, event);
@@ -266,11 +278,15 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     const unsubLoaded = adapter.onMarketLoaded(() => {
       syncHub.handleTargetLoaded(paneId);
     });
+    const unsubDraft = adapter.onDrawingDraft((doc) => {
+      syncHub.handleDrawingDraft(paneId, doc);
+    });
 
     return () => {
       unsubCrosshair();
       unsubViewport();
       unsubLoaded();
+      unsubDraft();
       unregTarget();
     };
   }, [ctx.chartSyncHub, paneId]);
@@ -283,6 +299,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
+      selectedOverlayIds,
       theme,
       locale,
       priceTick: paneInstrument?.priceTick,
@@ -297,6 +314,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     seriesByPlugin,
     seriesMetaByPlugin,
     filteredOverlays,
+    selectedOverlayIds,
     theme,
     locale,
     paneInstrument?.priceTick,

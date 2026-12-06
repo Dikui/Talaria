@@ -375,6 +375,7 @@ export function App({
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
   const [audits, setAudits] = useState<readonly AuditRecord[]>([]);
   const [inspectedSnapshot, setInspectedSnapshot] = useState<EvidenceSnapshot | null>(null);
+  const [selectedOverlayIds, setSelectedOverlayIds] = useState<readonly string[]>([]);
 
   const paneDrawingHandlesRef = useRef<
     Map<string, { readonly bridge: DrawingBridge; readonly focusChart: () => void }>
@@ -1497,7 +1498,6 @@ export function App({
         const overlay: ChartOverlay = {
           overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
           instrumentId: targetPane.instrumentId,
-          timeframe: targetPane.timeframe,
           kind: "key_level",
           source: "HUMAN",
           title,
@@ -2144,6 +2144,51 @@ export function App({
     }
   }, []);
 
+  const handlePaneSelectionChanged = useCallback(
+    (paneId: string, overlayIds: readonly string[]) => {
+      if (overlayIds.length > 0) {
+        setSelectedOverlayIds(overlayIds);
+        return;
+      }
+      if (paneId === focusedPaneRef.current.id) {
+        setSelectedOverlayIds([]);
+      }
+    },
+    [],
+  );
+
+  const selectOverlay = useCallback((overlayId: string | null) => {
+    const nextIds = overlayId ? [overlayId] : [];
+    setSelectedOverlayIds(nextIds);
+    const focused = focusedPaneRef.current;
+    for (const pane of visiblePanesRef.current) {
+      if (pane.id === focused.id || pane.instrumentId === focused.instrumentId) {
+        paneDrawingHandlesRef.current.get(pane.id)?.bridge.syncSelection(nextIds);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setSelectedOverlayIds((prev) => {
+      if (prev.length === 0) return prev;
+      const loadedPanes = visiblePanes.filter((pane) => {
+        const data = paneDataById[pane.id];
+        return data && !data.loading && data.loadedMarket !== null;
+      });
+      if (loadedPanes.length === 0) return prev;
+      const activeIds = new Set<string>();
+      for (const pane of loadedPanes) {
+        const data = paneDataById[pane.id];
+        if (!data) continue;
+        for (const ov of data.overlays) {
+          if (ov.active) activeIds.add(ov.overlayId);
+        }
+      }
+      const next = prev.filter((id) => activeIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [paneDataById, visiblePanes]);
+
   const contextValue: WorkbenchContextValue = {
     instrumentId,
     activeInstrument,
@@ -2191,7 +2236,9 @@ export function App({
     focusedPluginId,
     chartSyncHub: chartSyncHubRef.current,
     linkageSettings,
+    selectedOverlayIds,
     toggleLinkage,
+    selectOverlay,
     setInstrumentId,
     setTimeframe,
     discoverVenueInstruments,
@@ -2370,6 +2417,7 @@ export function App({
       seriesByPlugin: data.seriesByPlugin,
       seriesMetaByPlugin: data.seriesMetaByPlugin,
       filteredOverlays: filterOverlays(data.overlays, activeSources, activeKindGroups),
+      selectedOverlayIds,
       latestDerivatives: data.latestDerivatives,
       onFocus: () => focusPane(pane.id),
       onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
@@ -2391,6 +2439,7 @@ export function App({
       onProtectedDeleteBlocked: handleProtectedDeleteBlocked,
       onRegisterDrawingBridge: (bridge, focusChart) =>
         registerPaneDrawingBridge(pane.id, bridge, focusChart),
+      onSelectionChanged: (overlayIds) => handlePaneSelectionChanged(pane.id, overlayIds),
     };
   });
 

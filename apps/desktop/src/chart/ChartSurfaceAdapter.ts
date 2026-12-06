@@ -11,6 +11,7 @@ import {
   type OHLCV,
   type PriceLine,
   type ScriptingEngine,
+  type SerializedDrawing,
   type VelaDeps,
   type VelaOptions,
   type VisibleRange,
@@ -47,6 +48,7 @@ export interface ChartSurfaceData {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly overlays: readonly ChartOverlay[];
+  readonly selectedOverlayIds?: readonly string[];
   readonly theme: "dark" | "light";
   readonly locale?: WorkbenchLocale;
   readonly priceTick?: DecimalStr | string;
@@ -599,9 +601,11 @@ export class ChartSurfaceAdapter {
   private crosshairUnsub: (() => void) | null = null;
   private loadStartUnsub: (() => void) | null = null;
   private loadEndUnsub: (() => void) | null = null;
+  private draftUnsub: (() => void) | null = null;
   private readonly crosshairListeners = new Set<(event: ChartCrosshairMoveEvent) => void>();
   private readonly viewportListeners = new Set<(range: VisibleRange) => void>();
   private readonly marketLoadedListeners = new Set<() => void>();
+  private readonly draftListeners = new Set<(doc: SerializedDrawing | null) => void>();
   private applyingExternalCrosshair = false;
   private applyingExternalViewport = false;
   private isMarketLoading = false;
@@ -718,6 +722,8 @@ export class ChartSurfaceAdapter {
     this.loadStartUnsub = null;
     this.loadEndUnsub?.();
     this.loadEndUnsub = null;
+    this.draftUnsub?.();
+    this.draftUnsub = null;
   }
 
   private teardownVelaInstance(): void {
@@ -955,9 +961,17 @@ export class ChartSurfaceAdapter {
             }
           }
         });
+        this.draftUnsub = chart.on("drawing:draft", ({ doc }) => {
+          for (const listener of this.draftListeners) {
+            listener(doc);
+          }
+        });
         this.velaChart = chart;
         this.drawingBridge.attach(chart, this.getDrawingBridgeContext(this.data));
         this.drawingBridge.syncOverlays(this.data.overlays, this.getDrawingBridgeContext(this.data));
+        if (this.data.selectedOverlayIds) {
+          this.drawingBridge.syncSelection(this.data.selectedOverlayIds);
+        }
         this.syncSubpaneHandles();
         this.mode = "vela";
         this.hostEl.dataset.renderer = "vela";
@@ -1101,6 +1115,7 @@ export class ChartSurfaceAdapter {
         this.liveBarListener = null;
         this.syncedVelaBars = [];
         if (nextData.instrumentId !== prevInstrumentId) {
+          this.velaChart.drawings.setExternalGhost(null);
           this.drawingBridge.onInstrumentChanged(nextData.instrumentId);
         }
         this.isMarketLoading = true;
@@ -1151,6 +1166,9 @@ export class ChartSurfaceAdapter {
         }
       }
       this.drawingBridge.syncOverlays(nextData.overlays, this.getDrawingBridgeContext(nextData));
+      if (nextData.selectedOverlayIds !== undefined) {
+        this.drawingBridge.syncSelection(nextData.selectedOverlayIds);
+      }
     } else {
       this.renderFallback();
     }
@@ -1199,6 +1217,20 @@ export class ChartSurfaceAdapter {
     return () => {
       this.marketLoadedListeners.delete(listener);
     };
+  }
+
+  onDrawingDraft(listener: (doc: SerializedDrawing | null) => void): () => void {
+    this.draftListeners.add(listener);
+    return () => {
+      this.draftListeners.delete(listener);
+    };
+  }
+
+  setExternalGhost(doc: SerializedDrawing | null): void {
+    if (this.destroyed || this.mode !== "vela" || !this.velaChart) {
+      return;
+    }
+    this.velaChart.drawings.setExternalGhost(doc);
   }
 
   setExternalCrosshair(time: number | null, price: number | null = null): void {
@@ -1417,8 +1449,15 @@ export class ChartSurfaceAdapter {
     }
 
     // Overlays
+    const selectedSet = new Set(this.data.selectedOverlayIds ?? []);
+    svg.addEventListener("click", (event) => {
+      const targetEl = (event.target as Element | null)?.closest?.("[data-overlay-id]");
+      const ovId = targetEl?.getAttribute("data-overlay-id") ?? null;
+      this.data.drawingCallbacks?.onSelectionChanged?.(ovId ? [ovId] : []);
+    });
     for (const ov of activeOverlays) {
       const color = SOURCE_COLORS[ov.source];
+      const isSelected = selectedSet.has(ov.overlayId);
       const g = ov.geometry;
       if (g.kind === "key_level") {
         const y = yOfPrice(Number(g.price));
@@ -1428,9 +1467,10 @@ export class ChartSurfaceAdapter {
         line.setAttribute("y1", String(y));
         line.setAttribute("y2", String(y));
         line.setAttribute("stroke", color);
-        line.setAttribute("stroke-width", "1.5");
+        line.setAttribute("stroke-width", isSelected ? "3" : "1.5");
         line.setAttribute("stroke-dasharray", ov.source === "HUMAN" ? "" : "4 3");
         line.setAttribute("data-overlay-id", ov.overlayId);
+        if (isSelected) line.setAttribute("data-selected", "true");
         svg.appendChild(line);
       } else if (g.kind === "zone" || g.kind === "confluence_band") {
         const x1 = xOfTs(g.startTs);
@@ -1444,7 +1484,9 @@ export class ChartSurfaceAdapter {
         rect.setAttribute("height", String(Math.max(2, Math.abs(yBot - yTop))));
         rect.setAttribute("fill", `${color}33`);
         rect.setAttribute("stroke", color);
+        if (isSelected) rect.setAttribute("stroke-width", "2.5");
         rect.setAttribute("data-overlay-id", ov.overlayId);
+        if (isSelected) rect.setAttribute("data-selected", "true");
         svg.appendChild(rect);
       } else if (g.kind === "trendline") {
         const line = document.createElementNS(svgNS, "line");
@@ -1453,8 +1495,9 @@ export class ChartSurfaceAdapter {
         line.setAttribute("x2", String(xOfTs(g.end.ts)));
         line.setAttribute("y2", String(yOfPrice(Number(g.end.price))));
         line.setAttribute("stroke", color);
-        line.setAttribute("stroke-width", "1.8");
+        line.setAttribute("stroke-width", isSelected ? "3.2" : "1.8");
         line.setAttribute("data-overlay-id", ov.overlayId);
+        if (isSelected) line.setAttribute("data-selected", "true");
         svg.appendChild(line);
       } else if (g.kind === "channel") {
         for (const seg of [
@@ -1467,8 +1510,9 @@ export class ChartSurfaceAdapter {
           line.setAttribute("x2", String(xOfTs(seg[1].ts)));
           line.setAttribute("y2", String(yOfPrice(Number(seg[1].price))));
           line.setAttribute("stroke", color);
-          line.setAttribute("stroke-width", "1.4");
+          line.setAttribute("stroke-width", isSelected ? "2.8" : "1.4");
           line.setAttribute("data-overlay-id", ov.overlayId);
+          if (isSelected) line.setAttribute("data-selected", "true");
           svg.appendChild(line);
         }
       } else if (g.kind === "annotation") {
@@ -1476,6 +1520,7 @@ export class ChartSurfaceAdapter {
         const ay = Math.max(padY, Math.min(h - padY, yOfPrice(Number(g.anchor.price))));
         const group = document.createElementNS(svgNS, "g");
         group.setAttribute("data-overlay-id", ov.overlayId);
+        if (isSelected) group.setAttribute("data-selected", "true");
         const marker = document.createElementNS(svgNS, "polygon");
         marker.setAttribute(
           "points",
@@ -1634,6 +1679,7 @@ export class ChartSurfaceAdapter {
     this.crosshairListeners.clear();
     this.viewportListeners.clear();
     this.marketLoadedListeners.clear();
+    this.draftListeners.clear();
     this.subpaneHandles.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {

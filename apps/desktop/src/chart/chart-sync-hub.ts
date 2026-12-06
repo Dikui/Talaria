@@ -1,4 +1,4 @@
-import type { VisibleRange } from "@luxalgo/vela";
+import type { SerializedDrawing, VisibleRange } from "@luxalgo/vela";
 import type { Timeframe } from "@talaria/types";
 
 export interface ChartLinkageSettings {
@@ -39,6 +39,7 @@ export interface ChartSyncTarget {
   readonly setExternalCrosshair: (time: number | null, price?: number | null) => void;
   readonly getVisibleRange: () => VisibleRange | null;
   readonly setVisibleRange: (range: VisibleRange) => void;
+  readonly setExternalGhost?: (doc: SerializedDrawing | null) => void;
 }
 
 const TIMEFRAME_MS: Readonly<Record<Timeframe, number>> = {
@@ -74,6 +75,7 @@ export class ChartSyncHub {
   private focusedPaneId: string | null = null;
   private viewportSyncBusy = false;
   private lastCrosshairOriginId: string | null = null;
+  private lastDraftOriginId: string | null = null;
 
   constructor(initialSettings: ChartLinkageSettings = DEFAULT_LINKAGE_SETTINGS) {
     this.settings = { ...initialSettings };
@@ -95,6 +97,10 @@ export class ChartSyncHub {
       this.clearAllCrosshairs();
     }
 
+    if (prev.drawings && !next.drawings) {
+      this.clearAllExternalGhosts();
+    }
+
     if (!prev.viewport && next.viewport) {
       this.alignAllToFocused();
     }
@@ -109,6 +115,9 @@ export class ChartSyncHub {
       if (this.lastCrosshairOriginId === target.paneId) {
         this.clearAllCrosshairs();
       }
+      if (this.lastDraftOriginId === target.paneId) {
+        this.clearAllExternalGhosts();
+      }
     };
   }
 
@@ -116,6 +125,36 @@ export class ChartSyncHub {
     this.lastCrosshairOriginId = null;
     for (const target of this.targets.values()) {
       target.setExternalCrosshair(null, null);
+    }
+  }
+
+  clearAllExternalGhosts(): void {
+    this.lastDraftOriginId = null;
+    for (const target of this.targets.values()) {
+      target.setExternalGhost?.(null);
+    }
+  }
+
+  handleDrawingDraft(originPaneId: string, doc: SerializedDrawing | null): void {
+    if (!this.settings.drawings) return;
+    const origin = this.targets.get(originPaneId);
+    if (!origin) return;
+
+    if (doc === null) {
+      if (this.lastDraftOriginId === originPaneId) {
+        this.clearAllExternalGhosts();
+      }
+      return;
+    }
+
+    this.lastDraftOriginId = originPaneId;
+    const originInstrumentId = origin.getInstrumentId();
+    origin.setExternalGhost?.(null);
+
+    for (const target of this.targets.values()) {
+      if (target.paneId === originPaneId) continue;
+      const sameInstrument = target.getInstrumentId() === originInstrumentId;
+      target.setExternalGhost?.(sameInstrument ? doc : null);
     }
   }
 

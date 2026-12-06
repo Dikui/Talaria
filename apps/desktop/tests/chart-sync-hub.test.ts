@@ -3,8 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Vela,
   type CrosshairEvent,
+  type DrawingIntent,
   type IChartRenderer,
+  type IDrawingsRendererPort,
   type OHLCV,
+  type SerializedDrawing,
   type VisibleRange,
 } from "@luxalgo/vela";
 import { assertDecimalStr, type BarRecord, type Timeframe } from "@talaria/types";
@@ -49,20 +52,24 @@ interface LinkageSpyRendererState {
   visibleRange: VisibleRange | null;
   readonly setVisibleRangeCalls: VisibleRange[];
   readonly setExternalCrosshairCalls: Array<{ time: number | null; price: number | null }>;
+  readonly setExternalGhostCalls: Array<SerializedDrawing | null>;
   emitCrosshairMove: (event: CrosshairEvent) => void;
   emitViewportChange: (range: VisibleRange) => void;
+  emitDrawingIntent: (intent: DrawingIntent) => void;
   reemitOnSetVisibleRange: boolean;
 }
 
 function createLinkageSpyRenderer(): LinkageSpyRendererState {
   const crosshairListeners = new Set<(e: CrosshairEvent) => void>();
   const viewportListeners = new Set<(range: VisibleRange) => void>();
+  let drawingIntentCb: ((intent: DrawingIntent) => void) | null = null;
 
   const state: LinkageSpyRendererState = {
     renderer: null as unknown as IChartRenderer,
     visibleRange: null,
     setVisibleRangeCalls: [],
     setExternalCrosshairCalls: [],
+    setExternalGhostCalls: [],
     reemitOnSetVisibleRange: true,
     emitCrosshairMove: (event) => {
       for (const cb of crosshairListeners) cb(event);
@@ -70,6 +77,27 @@ function createLinkageSpyRenderer(): LinkageSpyRendererState {
     emitViewportChange: (range) => {
       state.visibleRange = { ...range };
       for (const cb of viewportListeners) cb(range);
+    },
+    emitDrawingIntent: (intent) => {
+      drawingIntentCb?.(intent);
+    },
+  };
+
+  const userDrawingsPort: IDrawingsRendererPort = {
+    setToolbar: vi.fn(),
+    showToolbar: vi.fn(),
+    setActiveTool: vi.fn(),
+    syncDrawings: vi.fn(),
+    setSelection: vi.fn(),
+    openSettings: vi.fn(),
+    setExternalGhost: (doc) => {
+      state.setExternalGhostCalls.push(doc);
+    },
+    onDrawingIntent: (cb) => {
+      drawingIntentCb = cb;
+      return () => {
+        if (drawingIntentCb === cb) drawingIntentCb = null;
+      };
     },
   };
 
@@ -84,7 +112,7 @@ function createLinkageSpyRenderer(): LinkageSpyRendererState {
       barcolor: "native",
       perPointColor: true,
       drawings: true,
-      userDrawings: false,
+      userDrawings: true,
       tables: false,
       inputsUI: false,
     },
@@ -133,6 +161,7 @@ function createLinkageSpyRenderer(): LinkageSpyRendererState {
       viewportListeners.add(cb);
       return () => viewportListeners.delete(cb);
     },
+    userDrawingsPort,
   };
 
   state.renderer = renderer;
@@ -433,5 +462,122 @@ describe("ChartSurfaceAdapter linkage integration", () => {
     expect(() =>
       adapter.setVisibleRange({ from: 1_700_000_000_000, to: 1_700_010_000_000 }),
     ).not.toThrow();
+    expect(() => adapter.setExternalGhost(null)).not.toThrow();
+  });
+
+  it("previews in-progress drawing drafts only on same-symbol charts and clears on completion, cancel, or toggle off", async () => {
+    const baseTs = 1_700_000_000_000;
+    const containerBtc1h = document.createElement("div");
+    const containerBtc15m = document.createElement("div");
+    const containerEth1h = document.createElement("div");
+    document.body.append(containerBtc1h, containerBtc15m, containerEth1h);
+
+    const spyBtc1h = createLinkageSpyRenderer();
+    const spyBtc15m = createLinkageSpyRenderer();
+    const spyEth1h = createLinkageSpyRenderer();
+
+    const mkAdapter = (
+      container: HTMLElement,
+      instrumentId: string,
+      timeframe: Timeframe,
+      spy: LinkageSpyRendererState,
+    ) =>
+      new ChartSurfaceAdapter(
+        container,
+        {
+          instrumentId,
+          timeframe,
+          bars: makeBars(10, timeframe, baseTs),
+          seriesByPlugin: {},
+          overlays: [],
+          theme: "dark",
+        },
+        {
+          canMountVela: () => true,
+          createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+        },
+      );
+
+    const adapterBtc1h = mkAdapter(containerBtc1h, "BINANCE:BTC-USDT-PERP", "1h", spyBtc1h);
+    const adapterBtc15m = mkAdapter(containerBtc15m, "BINANCE:BTC-USDT-PERP", "15m", spyBtc15m);
+    const adapterEth1h = mkAdapter(containerEth1h, "BINANCE:ETH-USDT-PERP", "1h", spyEth1h);
+    cleanupTargets.push(
+      { adapter: adapterBtc1h, container: containerBtc1h },
+      { adapter: adapterBtc15m, container: containerBtc15m },
+      { adapter: adapterEth1h, container: containerEth1h },
+    );
+    await flushMicrotasks();
+
+    const hub = new ChartSyncHub({
+      ...DEFAULT_LINKAGE_SETTINGS,
+      drawings: true,
+    });
+    hub.registerTarget({
+      paneId: "pane-0",
+      getInstrumentId: () => "BINANCE:BTC-USDT-PERP",
+      getTimeframe: () => "1h",
+      setExternalCrosshair: (t, p) => adapterBtc1h.setExternalCrosshair(t, p),
+      getVisibleRange: () => adapterBtc1h.getVisibleRange(),
+      setVisibleRange: (r) => adapterBtc1h.setVisibleRange(r),
+      setExternalGhost: (doc) => adapterBtc1h.setExternalGhost(doc),
+    });
+    hub.registerTarget({
+      paneId: "pane-1",
+      getInstrumentId: () => "BINANCE:BTC-USDT-PERP",
+      getTimeframe: () => "15m",
+      setExternalCrosshair: (t, p) => adapterBtc15m.setExternalCrosshair(t, p),
+      getVisibleRange: () => adapterBtc15m.getVisibleRange(),
+      setVisibleRange: (r) => adapterBtc15m.setVisibleRange(r),
+      setExternalGhost: (doc) => adapterBtc15m.setExternalGhost(doc),
+    });
+    hub.registerTarget({
+      paneId: "pane-2",
+      getInstrumentId: () => "BINANCE:ETH-USDT-PERP",
+      getTimeframe: () => "1h",
+      setExternalCrosshair: (t, p) => adapterEth1h.setExternalCrosshair(t, p),
+      getVisibleRange: () => adapterEth1h.getVisibleRange(),
+      setVisibleRange: (r) => adapterEth1h.setExternalGhost(null),
+      setExternalGhost: (doc) => adapterEth1h.setExternalGhost(doc),
+    });
+
+    adapterBtc1h.onDrawingDraft((doc) => hub.handleDrawingDraft("pane-0", doc));
+
+    const draftDoc: SerializedDrawing = {
+      id: "draft-1",
+      type: "trendline",
+      paneId: "price",
+      anchors: [
+        { time: baseTs, price: 50000 },
+        { time: baseTs + 3_600_000, price: 50200 },
+      ],
+      style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+      locked: false,
+      visible: true,
+      zIndex: 0,
+      createdAt: baseTs,
+    };
+
+    // Draft on BTC 1h -> BTC 15m previews ghost, ETH 1h receives null (no preview)
+    spyBtc1h.emitDrawingIntent({ kind: "draft", doc: draftDoc });
+    expect(spyBtc15m.setExternalGhostCalls[spyBtc15m.setExternalGhostCalls.length - 1]).toEqual(
+      draftDoc,
+    );
+    expect(spyEth1h.setExternalGhostCalls[spyEth1h.setExternalGhostCalls.length - 1]).toBeNull();
+
+    // Completion/cancellation (doc: null) clears preview on BTC 15m
+    spyBtc1h.emitDrawingIntent({ kind: "draft", doc: null });
+    expect(spyBtc15m.setExternalGhostCalls[spyBtc15m.setExternalGhostCalls.length - 1]).toBeNull();
+
+    // Turning drawings linkage off clears active ghosts and stops forwarding
+    spyBtc1h.emitDrawingIntent({ kind: "draft", doc: draftDoc });
+    expect(spyBtc15m.setExternalGhostCalls[spyBtc15m.setExternalGhostCalls.length - 1]).toEqual(
+      draftDoc,
+    );
+    hub.setSettings({ ...hub.getSettings(), drawings: false });
+    expect(spyBtc15m.setExternalGhostCalls[spyBtc15m.setExternalGhostCalls.length - 1]).toBeNull();
+
+    const countBefore = spyBtc15m.setExternalGhostCalls.length;
+    spyBtc1h.emitDrawingIntent({ kind: "draft", doc: draftDoc });
+    expect(spyBtc15m.setExternalGhostCalls.length).toBe(countBefore);
   });
 });

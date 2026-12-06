@@ -13,15 +13,19 @@ import {
 import { assertDecimalStr, type ChartOverlay } from "@talaria/types";
 import { DrawingBridge } from "../src/chart/drawing-bridge.js";
 
-function createInteractiveSpyVela(): {
+interface InteractiveSpyVela {
   chart: Vela;
   emitIntent: (intent: DrawingIntent) => void;
   getSyncedDrawings: () => SerializedDrawing[];
   getToolbarTool: () => string | null;
-} {
+  getLastSelectedIds: () => string[];
+}
+
+function createInteractiveSpyVela(): InteractiveSpyVela {
   let intentCb: ((intent: DrawingIntent) => void) | null = null;
   let syncedDrawings: SerializedDrawing[] = [];
   let activeTool: string | null = null;
+  let lastSelectedIds: string[] = [];
 
   const port: IDrawingsRendererPort = {
     setToolbar: vi.fn(),
@@ -32,7 +36,9 @@ function createInteractiveSpyVela(): {
     syncDrawings: (docs) => {
       syncedDrawings = docs.map((d) => ({ ...d, anchors: d.anchors.map((a) => ({ ...a })) }));
     },
-    setSelection: vi.fn(),
+    setSelection: (ids) => {
+      lastSelectedIds = [...ids];
+    },
     openSettings: vi.fn(),
     onDrawingIntent: (cb) => {
       intentCb = cb;
@@ -111,6 +117,7 @@ function createInteractiveSpyVela(): {
     },
     getSyncedDrawings: () => syncedDrawings,
     getToolbarTool: () => activeTool,
+    getLastSelectedIds: () => lastSelectedIds,
   };
 }
 
@@ -582,5 +589,74 @@ describe("DrawingBridge", () => {
     expect(onDeactivateOverlay).toHaveBeenCalledWith("ov-human-temp");
     expect(chart.drawings.all()).toHaveLength(1);
     expect(chart.drawings.all()[0]!.style.lineStyle).toBe("dashed");
+  });
+
+  it("supports bidirectional selection sync and restores selection after filter hide/re-enable", () => {
+    const { chart, emitIntent, getLastSelectedIds } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const ov1: ChartOverlay = {
+      overlayId: "ov-human-tl-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "trendline",
+      source: "HUMAN",
+      title: "Trendline A",
+      geometry: {
+        kind: "trendline",
+        start: { ts: 1_700_000_000_000, price: assertDecimalStr("50010") },
+        end: { ts: 1_700_000_060_000, price: assertDecimalStr("50120") },
+      },
+      lineage: [],
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+
+    const onSelectionChanged = vi.fn();
+    const bridge = new DrawingBridge(
+      { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 },
+      { onSelectionChanged },
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 });
+    bridge.syncOverlays([ov1], {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    });
+
+    const drawingId1 = bridge.getDrawingIdForOverlay("ov-human-tl-1")!;
+    expect(drawingId1).toBeTruthy();
+
+    // Chart click selects drawing -> emits overlayId without loop
+    emitIntent({ kind: "select", ids: [drawingId1], additive: false });
+    expect(onSelectionChanged).toHaveBeenCalledWith(["ov-human-tl-1"]);
+    expect(getLastSelectedIds()).toEqual([drawingId1]);
+
+    // Filter hides overlay -> removed from Vela without clearing desired selection callback
+    onSelectionChanged.mockClear();
+    bridge.syncOverlays([], {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    });
+    expect(chart.drawings.all()).toHaveLength(0);
+    expect(onSelectionChanged).not.toHaveBeenCalled();
+
+    // Filter re-enabled -> overlay restored AND Vela selection restored to new drawing ID
+    bridge.syncOverlays([ov1], {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    });
+    const restoredDrawingId = bridge.getDrawingIdForOverlay("ov-human-tl-1")!;
+    expect(restoredDrawingId).toBeTruthy();
+    expect(getLastSelectedIds()).toEqual([restoredDrawingId]);
+
+    // Programmatic selection from panel syncs to chart without echoing back
+    onSelectionChanged.mockClear();
+    bridge.syncSelection(["ov-human-tl-1"]);
+    expect(getLastSelectedIds()).toEqual([restoredDrawingId]);
+    expect(onSelectionChanged).not.toHaveBeenCalled();
   });
 });

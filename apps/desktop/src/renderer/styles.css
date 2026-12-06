@@ -1042,6 +1042,21 @@ body,
   gap: 6px;
 }
 
+.item-card.overlay-row {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.item-card.overlay-row:hover {
+  border-color: var(--talaria-muted);
+}
+
+.item-card.overlay-row.is-selected {
+  border-color: var(--talaria-accent);
+  background: rgba(56, 189, 248, 0.12);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
 .item-row {
   display: flex;
   align-items: center;

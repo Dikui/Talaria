@@ -105,6 +105,8 @@ export class DrawingBridge {
   private lastSyncedInstrumentId: string | null = null;
   private hasInitialLoad = false;
   private isSyncingFromCore = false;
+  private desiredSelectedOverlayIds: string[] = [];
+  private lastAppliedDrawingSelection: string[] = [];
 
   constructor(
     initialContext: DrawingBridgeContext,
@@ -158,6 +160,8 @@ export class DrawingBridge {
     this.syncedOverlayMeta.clear();
     this.pendingCreatedDrawingIds.clear();
     this.selectedDrawingIds = [];
+    this.desiredSelectedOverlayIds = [];
+    this.lastAppliedDrawingSelection = [];
     this.hasInitialLoad = false;
     this.lastSyncedInstrumentId = null;
     this.notifyToolbarListeners();
@@ -175,6 +179,8 @@ export class DrawingBridge {
     this.syncedOverlayMeta.clear();
     this.pendingCreatedDrawingIds.clear();
     this.selectedDrawingIds = [];
+    this.desiredSelectedOverlayIds = [];
+    this.lastAppliedDrawingSelection = [];
     this.hasInitialLoad = false;
 
     if (this.chart) {
@@ -213,6 +219,7 @@ export class DrawingBridge {
       nextById.set(ov.overlayId, ov);
     }
 
+    let reboundSelectionChanged = false;
     this.runWithCoreGuard(() => {
       if (!this.chart) return;
 
@@ -232,6 +239,11 @@ export class DrawingBridge {
         this.overlayIdToDrawingId.set(ov.overlayId, drawingId);
         this.drawingIdToOverlayId.set(drawingId, ov.overlayId);
         this.knownOverlayByDrawingId.set(drawingId, ov);
+        const selIdx = this.desiredSelectedOverlayIds.indexOf(matchedParentId);
+        if (selIdx >= 0) {
+          this.desiredSelectedOverlayIds[selIdx] = ov.overlayId;
+          reboundSelectionChanged = true;
+        }
 
         const serialized = overlayToSerializedDrawing(ov, {
           drawingId,
@@ -323,8 +335,12 @@ export class DrawingBridge {
           title: ov.title,
         });
       }
+      this.applyDesiredSelectionInGuard(true);
     });
 
+    if (reboundSelectionChanged) {
+      this.callbacks.onSelectionChanged?.([...this.desiredSelectedOverlayIds]);
+    }
     this.notifyToolbarListeners();
   }
 
@@ -460,15 +476,38 @@ export class DrawingBridge {
   }
 
   selectOverlay(overlayId: string | null): void {
+    this.syncSelection(overlayId ? [overlayId] : []);
+  }
+
+  syncSelection(overlayIds: readonly string[]): void {
+    this.desiredSelectedOverlayIds = [...overlayIds];
     if (!this.chart) return;
-    if (!overlayId) {
-      this.chart.drawings.select(null);
+    this.runWithCoreGuard(() => {
+      this.applyDesiredSelectionInGuard(false);
+    });
+  }
+
+  private applyDesiredSelectionInGuard(forceReapply: boolean): void {
+    if (!this.chart || !this.chart.drawings.supported) return;
+    const drawingIds: string[] = [];
+    for (const ovId of this.desiredSelectedOverlayIds) {
+      const drawingId = this.overlayIdToDrawingId.get(ovId);
+      if (drawingId && !drawingIds.includes(drawingId)) {
+        drawingIds.push(drawingId);
+      }
+    }
+    const unchanged =
+      !forceReapply &&
+      drawingIds.length === this.lastAppliedDrawingSelection.length &&
+      drawingIds.every((id, idx) => id === this.lastAppliedDrawingSelection[idx]);
+    if (unchanged) {
       return;
     }
-    const drawingId = this.overlayIdToDrawingId.get(overlayId);
-    if (drawingId) {
-      this.chart.drawings.select([drawingId]);
+    if (forceReapply && drawingIds.length === 0 && this.lastAppliedDrawingSelection.length === 0) {
+      return;
     }
+    this.lastAppliedDrawingSelection = drawingIds;
+    this.chart.drawings.select(drawingIds.length > 0 ? drawingIds : null);
   }
 
   getOverlayIdForDrawing(drawingId: string): string | null {
@@ -519,6 +558,7 @@ export class DrawingBridge {
 
     this.runWithCoreGuard(() => {
       this.chart?.drawings.fromJSON({ version: 1, drawings });
+      this.applyDesiredSelectionInGuard(true);
     });
     this.hasInitialLoad = true;
     this.lastSyncedInstrumentId = this.context.instrumentId;
@@ -947,6 +987,8 @@ export class DrawingBridge {
       const ovId = this.drawingIdToOverlayId.get(dId);
       if (ovId) overlayIds.push(ovId);
     }
+    this.desiredSelectedOverlayIds = overlayIds;
+    this.lastAppliedDrawingSelection = [...drawingIds];
     this.callbacks.onSelectionChanged?.(overlayIds);
   }
 }
