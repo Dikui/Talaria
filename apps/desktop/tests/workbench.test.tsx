@@ -1985,9 +1985,10 @@ describe("Workbench UI", () => {
     expect(btcCard.textContent).toContain("3.00 MB");
     expect(btcCard.textContent).not.toContain("含衍生品");
     expect(btcCard.textContent).toContain("衍生品已覆盖 2/3 项");
+    expect(within(btcCard).getByTestId("dataset-gap-badge-BINANCE:BTC-USDT-PERP").textContent).toBe("存在断层");
+    fireEvent.click(within(btcCard).getByTestId("toggle-dataset-BINANCE:BTC-USDT-PERP"));
     expect(btcCard.textContent).toContain("2023-11-14 → 2023-11-15");
     expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-taker_buy_volume").textContent).toContain("缺失");
-    expect(within(btcCard).getByTestId("dataset-gap-badge-BINANCE:BTC-USDT-PERP").textContent).toBe("存在断层");
     expect(
       within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1h").className,
     ).toContain("has-gap");
@@ -3668,10 +3669,15 @@ describe("Workbench UI", () => {
     const btcCard = screen.getByTestId("local-dataset-BINANCE:BTC-USDT-PERP");
     const ethCard = screen.getByTestId("local-dataset-OKX:ETH-USDT-PERP");
 
-    // First dataset is expanded by default; second dataset is collapsed by default
+    // All archived datasets are collapsed by default
+    expect(within(btcCard).queryByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeNull();
+    expect(within(btcCard).queryByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeNull();
+    expect(within(ethCard).queryByTestId("dataset-tf-OKX:ETH-USDT-PERP-1m")).toBeNull();
+
+    // Expand first dataset to inspect K-line grid and derivative coverage
+    fireEvent.click(within(btcCard).getByTestId("toggle-dataset-BINANCE:BTC-USDT-PERP"));
     expect(within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeTruthy();
     expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeTruthy();
-    expect(within(ethCard).queryByTestId("dataset-tf-OKX:ETH-USDT-PERP-1m")).toBeNull();
 
     // >9 granularities collapses into a single summary pill instead of 15 separate chips
     const markGranWrap = within(btcCard).getByTestId("dataset-deriv-gran-BINANCE:BTC-USDT-PERP-mark_price");

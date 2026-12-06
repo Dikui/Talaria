@@ -1271,7 +1271,7 @@ export function DataDownloadsModal({
                 <div className="empty-state">{t.emptyLocalDatasets}</div>
               ) : (
                 <div className="local-datasets-list">
-                  {localDatasets.map((ds, index) => {
+                  {localDatasets.map((ds) => {
                     const totalBars = ds.timeframes.reduce((sum, tf) => sum + tf.barCount, 0);
                     const derivCoverages = ds.derivativeCoverages ?? [];
                     const datasetVenueCap =
@@ -1279,7 +1279,7 @@ export function DataDownloadsModal({
                     const coveredDerivCount = derivCoverages.filter(
                       (c) => c.availability === "AVAILABLE",
                     ).length;
-                    const isExpanded = datasetExpandOverrides[ds.instrumentId] ?? index === 0;
+                    const isExpanded = Boolean(datasetExpandOverrides[ds.instrumentId]);
                     const activeDetailTab = datasetDetailTabs[ds.instrumentId] ?? "all";
                     const earliestTs =
                       ds.timeframes.length > 0
