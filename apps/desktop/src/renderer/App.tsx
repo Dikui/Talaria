@@ -937,6 +937,8 @@ export function App({
           ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
           : Promise.resolve(null),
       ]);
+      // Prevent unhandledRejection if secondaryPromise settles before barsPromise finishes or reqSeq is superseded
+      void secondaryPromise.catch(() => {});
 
       try {
         const barsView = await barsPromise;
@@ -980,7 +982,6 @@ export function App({
           setErrorBanner(error instanceof Error ? error.message : String(error));
           updatePaneData(paneId, (cur) => ({ ...cur, loading: false }));
         }
-        void secondaryPromise.catch(() => {});
         return;
       }
 
