@@ -12,7 +12,6 @@ import {
   Link2,
   Moon,
   OctagonAlert,
-  PanelRightClose,
   Plus,
   RotateCcw,
   ScrollText,
@@ -62,12 +61,12 @@ import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
 import {
   ChartWorkspace,
+  type ChartWorkspaceHandle,
   clearPersistedWorkspaceLayout,
   loadPersistedWorkspaceLayout,
 } from "./components/ChartWorkspace.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
-import { PerpMicrostructurePanel } from "./components/PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
 import {
@@ -311,10 +310,12 @@ export function App({
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
   const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab | null>(null);
+  const [openSideTabs, setOpenSideTabs] = useState<readonly RightInspectorTab[]>([]);
   const [bottomConsoleTab, setBottomConsoleTab] = useState<BottomConsoleTab | null>(null);
   const [focusedPluginId, setFocusedPluginId] = useState<string | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<ChartWorkspaceHandle | null>(null);
 
   const visiblePanes = paneSlots;
   const isMultiPane = visiblePanes.length > 1;
@@ -1778,16 +1779,24 @@ export function App({
 
   const openRightInspector = useCallback(
     (tab: RightInspectorTab, focusPluginId?: string) => {
-      setRightInspectorTab(tab);
       setFocusedPluginId(focusPluginId ?? null);
+      workspaceRef.current?.openSidePanel(tab);
     },
     [],
   );
 
   const toggleRightInspector = useCallback((tab: RightInspectorTab) => {
-    setRightInspectorTab((prev) => (prev === tab ? null : tab));
     setFocusedPluginId(null);
+    workspaceRef.current?.toggleSidePanel(tab);
   }, []);
+
+  const handleSidePanelsChange = useCallback(
+    (openTabs: readonly RightInspectorTab[], activeSideTab: RightInspectorTab | null) => {
+      setOpenSideTabs(openTabs);
+      setRightInspectorTab(activeSideTab);
+    },
+    [],
+  );
 
   const openBottomConsole = useCallback((tab: BottomConsoleTab) => {
     setBottomConsoleTab(tab);
@@ -1839,6 +1848,7 @@ export function App({
     audits,
     inspectedSnapshot,
     rightInspectorTab,
+    openSideTabs,
     bottomConsoleTab,
     focusedPluginId,
     setInstrumentId,
@@ -2299,6 +2309,7 @@ export function App({
                 <div className="workbench-upper-row">
                   <div className="workbench-chart-stage">
                     <ChartWorkspace
+                      ref={workspaceRef}
                       paneBindings={paneBindings}
                       focusedPaneId={focusedPane.id}
                       theme={theme}
@@ -2306,73 +2317,13 @@ export function App({
                       layoutResetVersion={layoutResetVersion}
                       onFocusPane={focusPane}
                       onClosePane={closePane}
+                      onSidePanelsChange={handleSidePanelsChange}
                       onLayoutSnapshot={(json) => {
                         latestDockviewLayoutRef.current = json;
                       }}
                       onFallbackToDefault={handleWorkspaceFallback}
                     />
                   </div>
-
-                  {rightInspectorTab !== null && (
-                    <aside
-                      className="right-inspector-drawer"
-                      data-testid="right-inspector-drawer"
-                    >
-                      <div className="inspector-tabs-header">
-                        <div className="inspector-header-title">
-                          <strong>
-                            {rightInspectorTab === "plugins"
-                              ? messages.pluginsTitle
-                              : rightInspectorTab === "overlays"
-                                ? messages.overlaysTitle
-                                : rightInspectorTab === "drafts"
-                                  ? messages.draftInboxTitle
-                                  : messages.orderBookDepthTitle}
-                          </strong>
-                          <span className="muted-count">
-                            {rightInspectorTab === "plugins"
-                              ? messages.pluginsLoadedCount(plugins.length)
-                              : rightInspectorTab === "overlays"
-                                ? messages.overlaysShownCount(
-                                    filteredOverlays.length,
-                                    overlays.length,
-                                  )
-                                : rightInspectorTab === "drafts"
-                                  ? messages.pendingDraftsCount(pendingDraftCount)
-                                  : instrumentId}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn-icon-xs"
-                          data-testid="close-right-inspector"
-                          aria-label={messages.closeInspectorAria}
-                          title={messages.closeInspectorAria}
-                          onClick={() => {
-                            setRightInspectorTab(null);
-                            setFocusedPluginId(null);
-                          }}
-                        >
-                          <PanelRightClose size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-
-                      <div className="inspector-drawer-body">
-                        {rightInspectorTab === "plugins" && (
-                          <PluginsOverlaysPanel section="plugins" compactHeader />
-                        )}
-                        {rightInspectorTab === "overlays" && (
-                          <PluginsOverlaysPanel section="overlays" compactHeader />
-                        )}
-                        {rightInspectorTab === "drafts" && (
-                          <ProposalDraftInboxPanel compactHeader />
-                        )}
-                        {rightInspectorTab === "orderbook" && (
-                          <PerpMicrostructurePanel compactHeader />
-                        )}
-                      </div>
-                    </aside>
-                  )}
                 </div>
 
                 <div className="bottom-console-shell">
@@ -2438,7 +2389,7 @@ export function App({
               <aside className="workbench-right-rail" data-testid="workbench-right-rail">
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : openSideTabs.includes("plugins") ? "is-open" : ""}`}
                   data-testid="right-rail-plugins"
                   aria-label={messages.pluginsTitle}
                   title={messages.pluginsTitle}
@@ -2449,7 +2400,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : openSideTabs.includes("overlays") ? "is-open" : ""}`}
                   data-testid="right-rail-overlays"
                   aria-label={messages.overlaysTitle}
                   title={messages.overlaysTitle}
@@ -2460,7 +2411,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : openSideTabs.includes("drafts") ? "is-open" : ""}`}
                   data-testid="right-rail-drafts"
                   aria-label={messages.panelDraftInbox}
                   title={messages.panelDraftInbox}
@@ -2474,7 +2425,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : openSideTabs.includes("orderbook") ? "is-open" : ""}`}
                   data-testid="right-rail-orderbook"
                   aria-label={messages.orderBookDepthTitle}
                   title={messages.orderBookDepthTitle}
