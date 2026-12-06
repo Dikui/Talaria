@@ -6,6 +6,7 @@ import {
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type Timeframe,
 } from "./market.js";
 
 export const PitQueryOptionsSchema = z.object({
@@ -30,6 +31,7 @@ export interface PointInTimeView {
   readonly derivatives: readonly DerivativeRecord[];
   readonly liquidations?: readonly LiquidationRecord[];
   readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
+  readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
 }
 
 export const SNAPSHOT_REASONS = [
@@ -41,6 +43,15 @@ export const SNAPSHOT_REASONS = [
 
 export const SnapshotReasonSchema = z.enum(SNAPSHOT_REASONS);
 export type SnapshotReason = z.infer<typeof SnapshotReasonSchema>;
+
+export const SnapshotPluginContextEntrySchema = z.object({
+  pluginId: z.string().min(1),
+  version: z.string().min(1),
+  enabled: z.boolean(),
+  params: z.record(z.string(), z.unknown()),
+});
+
+export type SnapshotPluginContextEntry = z.infer<typeof SnapshotPluginContextEntrySchema>;
 
 export const EvidenceSnapshotSchema = z.object({
   snapshotId: z.string().min(1),
@@ -55,6 +66,7 @@ export const EvidenceSnapshotSchema = z.object({
   liquidationCount: z.number().int().nonnegative().optional(),
   orderBookSummaryCount: z.number().int().nonnegative().optional(),
   parquetPath: z.string().min(1).optional(),
+  pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
 });
 
 export type EvidenceSnapshot = z.infer<typeof EvidenceSnapshotSchema> & {

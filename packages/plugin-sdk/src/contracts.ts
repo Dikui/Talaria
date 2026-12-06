@@ -9,10 +9,13 @@ import type {
   LiquidationRecord,
   LiquidationSide,
   OrderBookSummaryRecord,
+  PluginKind,
+  PluginSignalDirection,
+  PluginSignalSpec,
   Timeframe,
 } from "@talaria/types";
 
-export type PluginKind = "indicator" | "structure" | "signal";
+export type { PluginKind, PluginSignalDirection, PluginSignalSpec };
 
 export type ParamFieldSpec =
   | {
@@ -67,6 +70,7 @@ export interface PluginDataRequirements {
   readonly microstructureKinds?: readonly ("liquidations" | "orderbook_summary")[];
   readonly prefersBarTakerBuyVolume?: boolean;
   readonly requiresPerpetual?: boolean;
+  readonly extraTimeframes?: readonly Timeframe[];
 }
 
 export interface PluginManifest {
@@ -77,6 +81,7 @@ export interface PluginManifest {
   readonly description?: string;
   readonly paramsSchema: Readonly<Record<string, ParamFieldSpec>>;
   readonly seriesSchema?: Readonly<Record<string, PluginSeriesSpec>>;
+  readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
   readonly dataRequirements?: PluginDataRequirements;
 }
 
@@ -99,6 +104,7 @@ export interface PluginReadonlyContext {
   readonly derivatives: readonly DerivativeRecord[];
   readonly liquidations: readonly LiquidationRecord[];
   readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  getTimeframeBars(timeframe: Timeframe): readonly BarRecord[];
   getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
   getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null;
   alignDerivativesToBars(kind: DerivativeKind): readonly (DerivativeRecord | null)[];
@@ -144,6 +150,7 @@ export interface TalariaPlugin<
   TOutput extends PluginComputedResult = PluginComputedResult,
 > {
   readonly manifest: PluginManifest;
+  resolveDataRequirements?(params: TParams, primaryTimeframe: Timeframe): PluginDataRequirements;
   compute(ctx: PluginReadonlyContext, params: TParams): TOutput;
   describeChartOverlays?(output: TOutput): readonly ChartOverlayPrimitive[];
 }

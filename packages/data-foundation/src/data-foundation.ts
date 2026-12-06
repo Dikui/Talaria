@@ -28,6 +28,7 @@ import {
   type EvidenceSnapshot,
   type FeedConnectionMode,
   type FeedStreamStatus,
+  type FreezeEvidenceSnapshotOptions,
   type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
@@ -3355,11 +3356,12 @@ export class TalariaDataFoundation implements DataFoundation {
   async freezeEvidenceSnapshot(
     options: PitQueryOptions,
     reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot> {
     this.assertWritable("freezeEvidenceSnapshot");
     const parsedReason = SnapshotReasonSchema.parse(reason);
     const view = await this.queryPit(options);
-    return this.snapshotStore.freeze(view, parsedReason, this.now());
+    return this.snapshotStore.freeze(view, parsedReason, this.now(), freezeOptions);
   }
 
   async getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {

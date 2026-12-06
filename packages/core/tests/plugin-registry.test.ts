@@ -120,4 +120,81 @@ describe("PluginRegistry", () => {
     expect(registry.get("indicator.custom-constant")).toBeUndefined();
     expect(registry.list()).toEqual([]);
   });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: small | Kind: spec
+  it("validates optional signalsSchema on registerPlugin and reload", async () => {
+    const registry = new PluginRegistry();
+
+    expect(() =>
+      registry.registerPlugin({
+        manifest: {
+          id: "signal.valid",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Valid Signal",
+          paramsSchema: {},
+          signalsSchema: {
+            breakout_up: {
+              label: "Breakout Up",
+              direction: "bullish",
+              description: "Closes above resistance",
+            },
+          },
+        },
+        compute: () => ({ signals: [] }),
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      registry.registerPlugin({
+        manifest: {
+          id: "signal.bad-direction",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Bad Direction",
+          paramsSchema: {},
+          signalsSchema: {
+            bad: {
+              label: "Bad",
+              direction: "sideways" as "bullish",
+            },
+          },
+        },
+        compute: () => ({ signals: [] }),
+      }),
+    ).toThrow(TypeError);
+
+    expect(() =>
+      registry.registerPlugin({
+        manifest: {
+          id: "signal.empty-label",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Empty Label",
+          paramsSchema: {},
+          signalsSchema: {
+            empty_label: {
+              label: "  ",
+              direction: "neutral",
+            },
+          },
+        },
+        compute: () => ({ signals: [] }),
+      }),
+    ).toThrow(TypeError);
+
+    expect(() =>
+      registry.registerPlugin({
+        manifest: {
+          id: "signal.array-schema",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Array Schema",
+          paramsSchema: {},
+          signalsSchema: [] as unknown as Record<string, never>,
+        },
+        compute: () => ({ signals: [] }),
+      }),
+    ).toThrow(TypeError);
+  });
 });

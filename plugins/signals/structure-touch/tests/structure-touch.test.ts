@@ -53,6 +53,33 @@ describe("@talaria/plugin-structure-touch", () => {
     expect(structureTouchPlugin.manifest.paramsSchema.tolerancePct?.defaultValue).toBe("0.05");
   });
 
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: small | Kind: spec
+  it("declares all 8 signals in manifest.signalsSchema with accurate directions", () => {
+    const schema = structureTouchPlugin.manifest.signalsSchema;
+    expect(schema).toBeDefined();
+    expect(Object.keys(schema!).sort()).toEqual([
+      "fvg_break_bearish",
+      "fvg_break_bullish",
+      "fvg_touch_bearish",
+      "fvg_touch_bullish",
+      "structure_break_down",
+      "structure_break_up",
+      "structure_touch_resistance",
+      "structure_touch_support",
+    ]);
+    expect(schema!.structure_break_up?.direction).toBe("bullish");
+    expect(schema!.structure_touch_resistance?.direction).toBe("bearish");
+    expect(schema!.structure_break_down?.direction).toBe("bearish");
+    expect(schema!.structure_touch_support?.direction).toBe("bullish");
+    expect(schema!.fvg_break_bearish?.direction).toBe("bearish");
+    expect(schema!.fvg_touch_bullish?.direction).toBe("bullish");
+    expect(schema!.fvg_break_bullish?.direction).toBe("bullish");
+    expect(schema!.fvg_touch_bearish?.direction).toBe("bearish");
+    for (const spec of Object.values(schema!)) {
+      expect(spec.label.trim().length).toBeGreaterThan(0);
+    }
+  });
+
   it("emits bearish touch signal on resistance test and bullish break signal on breakout", () => {
     // confirmBars=1:
     // idx 1 is swing high at 120 (confirmed by idx 2 before lastBar idx 3)

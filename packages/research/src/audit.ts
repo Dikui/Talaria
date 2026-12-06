@@ -1,15 +1,18 @@
 import { createHash } from "node:crypto";
 import type {
+  BarRecord,
   DataFoundationPort,
   PointInTimeView,
   Timeframe,
 } from "@talaria/types";
 import { PluginRegistry } from "@talaria/core";
 import {
+  computeBarCloseTs,
   createPluginReadonlyContext,
   type PluginComputedResult,
   type TalariaPlugin,
 } from "@talaria/plugin-sdk";
+import { resolvePluginDataRequirements } from "./coverage-guard.js";
 import type {
   FutureAppendInvarianceRequest,
   LookAheadAuditReport,
@@ -85,6 +88,9 @@ export function canonicalizePitView(view: PointInTimeView): string {
     derivatives: view.derivatives,
     liquidations: view.liquidations ?? [],
     orderBookSummaries: view.orderBookSummaries ?? [],
+    ...(view.extraTimeframeBars !== undefined
+      ? { extraTimeframeBars: view.extraTimeframeBars }
+      : {}),
   });
 }
 
@@ -138,7 +144,59 @@ export function findPitViolations(view: PointInTimeView, cutoffTs: number): stri
       );
     }
   }
+  for (const [tfKey, extraBars] of Object.entries(view.extraTimeframeBars ?? {})) {
+    const tf = tfKey as Timeframe;
+    for (const bar of extraBars ?? []) {
+      if (bar.tsAvailable > cutoffTs) {
+        problems.push(
+          `extraTimeframe(${tf}) bar tsEvent=${bar.tsEvent} has tsAvailable=${bar.tsAvailable} > ${cutoffTs}`,
+        );
+      }
+      if (!bar.isClosed) {
+        problems.push(`unclosed extraTimeframe(${tf}) bar tsEvent=${bar.tsEvent}`);
+      }
+      if (computeBarCloseTs(bar.tsEvent, tf) > cutoffTs) {
+        problems.push(
+          `extraTimeframe(${tf}) bar tsEvent=${bar.tsEvent} closes after cutoffTs=${cutoffTs}`,
+        );
+      }
+    }
+  }
   return problems;
+}
+
+export async function attachExtraTimeframeBars(options: {
+  readonly dataFoundation: DataFoundationPort;
+  readonly view: PointInTimeView;
+  readonly extraTimeframes: readonly Timeframe[];
+  readonly limitBars: number;
+  readonly maxCloseTs?: number;
+}): Promise<PointInTimeView> {
+  const { dataFoundation, view, extraTimeframes, limitBars, maxCloseTs } = options;
+  if (extraTimeframes.length === 0) {
+    return view;
+  }
+  const extraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {};
+  for (const extraTf of extraTimeframes) {
+    if (extraTf === view.timeframe) {
+      continue;
+    }
+    const extraView = await dataFoundation.queryPit({
+      instrumentId: view.instrument.instrumentId,
+      timeframe: extraTf,
+      cutoffTs: view.cutoffTs,
+      ...(maxCloseTs !== undefined && maxCloseTs > 0 ? { maxEventTs: maxCloseTs - 1 } : {}),
+      limitBars,
+      includeDerivatives: false,
+      includeLiquidations: false,
+      includeOrderBookSummaries: false,
+    });
+    extraTimeframeBars[extraTf] = extraView.bars;
+  }
+  return {
+    ...view,
+    extraTimeframeBars,
+  };
 }
 
 export function sampleCutoffTimestamps(
@@ -171,7 +229,7 @@ export async function executeLookAheadAudit(options: {
     throw new RangeError(`warmupBars must be a positive integer, got: ${warmupBars}`);
   }
 
-  const fullView = await dataFoundation.queryPit({
+  const fullBaseView = await dataFoundation.queryPit({
     instrumentId: request.instrumentId,
     timeframe: request.timeframe,
     cutoffTs: Number.MAX_SAFE_INTEGER,
@@ -179,6 +237,13 @@ export async function executeLookAheadAudit(options: {
     includeDerivatives: true,
     includeLiquidations: true,
     includeOrderBookSummaries: true,
+  });
+  const { extraTimeframes } = resolvePluginDataRequirements(plugins, request.timeframe);
+  const fullView = await attachExtraTimeframeBars({
+    dataFoundation,
+    view: fullBaseView,
+    extraTimeframes,
+    limitBars: Math.max(warmupBars, 1_000_000),
   });
 
   let cutoffs: number[];
@@ -208,7 +273,7 @@ export async function executeLookAheadAudit(options: {
   >();
 
   for (const cutoffTs of cutoffs) {
-    const view = await dataFoundation.queryPit({
+    const baseView = await dataFoundation.queryPit({
       instrumentId: request.instrumentId,
       timeframe: request.timeframe,
       cutoffTs,
@@ -216,6 +281,12 @@ export async function executeLookAheadAudit(options: {
       includeDerivatives: true,
       includeLiquidations: true,
       includeOrderBookSummaries: true,
+    });
+    const view = await attachExtraTimeframeBars({
+      dataFoundation,
+      view: baseView,
+      extraTimeframes,
+      limitBars: warmupBars,
     });
 
     const pitViolations = findPitViolations(view, cutoffTs);
@@ -254,7 +325,7 @@ export async function executeLookAheadAudit(options: {
   // Second pass: re-query each cutoff and compare byte-identical PIT views and plugin outputs
   for (const cutoffTs of cutoffs) {
     const baseline = baselineByCutoff.get(cutoffTs)!;
-    const reQueriedView = await dataFoundation.queryPit({
+    const reQueriedBaseView = await dataFoundation.queryPit({
       instrumentId: request.instrumentId,
       timeframe: request.timeframe,
       cutoffTs,
@@ -262,6 +333,12 @@ export async function executeLookAheadAudit(options: {
       includeDerivatives: true,
       includeLiquidations: true,
       includeOrderBookSummaries: true,
+    });
+    const reQueriedView = await attachExtraTimeframeBars({
+      dataFoundation,
+      view: reQueriedBaseView,
+      extraTimeframes,
+      limitBars: warmupBars,
     });
     const reQueriedJson = canonicalizePitView(reQueriedView);
     if (reQueriedJson !== baseline.viewJson) {
@@ -332,11 +409,12 @@ export async function executeFutureAppendInvariance(options: {
     throw new RangeError("cutoffTimestamps must not be empty");
   }
 
+  const { extraTimeframes } = resolvePluginDataRequirements(plugins, timeframe);
   const mismatches: LookAheadMismatch[] = [];
   const checkedPlugins = plugins.map((p) => p.plugin.manifest.id);
 
   for (const cutoffTs of cutoffTimestamps) {
-    const pastView = await pastDataFoundation.queryPit({
+    const pastBaseView = await pastDataFoundation.queryPit({
       instrumentId,
       timeframe,
       cutoffTs,
@@ -345,7 +423,13 @@ export async function executeFutureAppendInvariance(options: {
       includeLiquidations: true,
       includeOrderBookSummaries: true,
     });
-    const extView = await extendedDataFoundation.queryPit({
+    const pastView = await attachExtraTimeframeBars({
+      dataFoundation: pastDataFoundation,
+      view: pastBaseView,
+      extraTimeframes,
+      limitBars: warmupBars,
+    });
+    const extBaseView = await extendedDataFoundation.queryPit({
       instrumentId,
       timeframe,
       cutoffTs,
@@ -353,6 +437,12 @@ export async function executeFutureAppendInvariance(options: {
       includeDerivatives: true,
       includeLiquidations: true,
       includeOrderBookSummaries: true,
+    });
+    const extView = await attachExtraTimeframeBars({
+      dataFoundation: extendedDataFoundation,
+      view: extBaseView,
+      extraTimeframes,
+      limitBars: warmupBars,
     });
 
     const pastPitViolations = findPitViolations(pastView, cutoffTs);

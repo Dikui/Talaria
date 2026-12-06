@@ -11,6 +11,7 @@ import {
   type AlertCondition,
   type AlertRule,
   type AlertTriggerEvent,
+  type BarRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
   type CoreEventStream,
@@ -21,12 +22,15 @@ import {
   type MarketTickEvent,
   type PluginConfig,
   type PluginSeriesRenderMeta,
+  type SnapshotPluginContextEntry,
   type Timeframe,
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
+  resolveEffectivePluginDataRequirements,
   type PluginComputedResult,
   type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 import {
   CoreStateStore,
@@ -409,6 +413,28 @@ export class DeterministicCore implements DeterministicCorePort {
     return this.store.listPluginConfigs();
   }
 
+  collectPluginContext(): readonly SnapshotPluginContextEntry[] {
+    const entries: SnapshotPluginContextEntry[] = [];
+    for (const plugin of this.registry.list()) {
+      const config = this.store.getPluginConfig(plugin.manifest.id);
+      const enabled = config ? config.enabled : this.defaultPluginEnabled;
+      let params: Record<string, unknown>;
+      try {
+        params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+      } catch {
+        params = { ...(config?.params ?? {}) };
+      }
+      entries.push({
+        pluginId: plugin.manifest.id,
+        version: plugin.manifest.version,
+        enabled,
+        params,
+      });
+    }
+    entries.sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+    return entries;
+  }
+
   async setPluginConfig(config: PluginConfig): Promise<void> {
     const plugin = this.registry.get(config.pluginId);
     const validatedParams = plugin
@@ -695,22 +721,11 @@ export class DeterministicCore implements DeterministicCorePort {
       });
     }
 
-    const includeDerivatives = options.includeDerivatives ?? true;
-    const view = await this.dataFoundation.queryPit({
-      instrumentId,
-      timeframe,
-      cutoffTs,
-      limitBars: options.limitBars ?? this.defaultLimitBars,
-      includeDerivatives,
-      includeLiquidations: includeDerivatives,
-      includeOrderBookSummaries: includeDerivatives,
-    });
-    const ctx = createPluginReadonlyContext(view);
-
-    const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
-    const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
-    const allOverlays: ChartOverlay[] = [];
-    const allSignals: EmittedPluginSignal[] = [];
+    const enabledPlugins: Array<{
+      readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+      readonly params: Record<string, unknown>;
+    }> = [];
+    const extraTimeframesSet = new Set<Timeframe>();
 
     for (const plugin of this.registry.list()) {
       const config = this.store.getPluginConfig(plugin.manifest.id);
@@ -728,6 +743,54 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+      enabledPlugins.push({ plugin, params });
+      const reqs = resolveEffectivePluginDataRequirements(plugin, params, timeframe);
+      for (const extraTf of reqs?.extraTimeframes ?? []) {
+        if (extraTf !== timeframe) {
+          extraTimeframesSet.add(extraTf);
+        }
+      }
+    }
+
+    const limitBars = options.limitBars ?? this.defaultLimitBars;
+    const includeDerivatives = options.includeDerivatives ?? true;
+    const baseView = await this.dataFoundation.queryPit({
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      limitBars,
+      includeDerivatives,
+      includeLiquidations: includeDerivatives,
+      includeOrderBookSummaries: includeDerivatives,
+    });
+    let view = baseView;
+    if (extraTimeframesSet.size > 0) {
+      const extraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {};
+      for (const extraTf of extraTimeframesSet) {
+        const extraView = await this.dataFoundation.queryPit({
+          instrumentId,
+          timeframe: extraTf,
+          cutoffTs,
+          limitBars,
+          includeDerivatives: false,
+          includeLiquidations: false,
+          includeOrderBookSummaries: false,
+        });
+        extraTimeframeBars[extraTf] = extraView.bars;
+      }
+      view = {
+        ...baseView,
+        extraTimeframeBars,
+      };
+    }
+    const ctx = createPluginReadonlyContext(view);
+
+    const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
+    const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
+    const allOverlays: ChartOverlay[] = [];
+    const allSignals: EmittedPluginSignal[] = [];
+
+    for (const { plugin, params } of enabledPlugins) {
       const result = plugin.compute(ctx, params);
       const series = buildCoreSeriesPoints(result);
       seriesByPlugin[plugin.manifest.id] = series;
@@ -888,6 +951,7 @@ export class DeterministicCore implements DeterministicCorePort {
         continue;
       }
 
+      const pluginContext = this.collectPluginContext();
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
@@ -899,6 +963,7 @@ export class DeterministicCore implements DeterministicCorePort {
           includeOrderBookSummaries: true,
         },
         "ALERT_TRIGGER",
+        { pluginContext },
       );
 
       const triggerEvent = this.store.recordAlertTrigger({

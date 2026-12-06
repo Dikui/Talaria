@@ -1119,4 +1119,40 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(denyAudits.some((a) => a.resource === "overlay:ov-http-det")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-does-not-exist")).toBe(true);
   });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: medium | Kind: spec
+  it("GET /api/plugins returns declared signalsSchema for registered plugins", async () => {
+    const { descriptor, core } = await setupServer();
+    core.registry.registerPlugin({
+      manifest: {
+        id: "signal.http-schema-test",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "HTTP Signal Schema Test",
+        paramsSchema: {},
+        signalsSchema: {
+          breakout_up: {
+            label: "Breakout Up",
+            direction: "bullish",
+            description: "Test breakout signal",
+          },
+        },
+      },
+      compute: () => ({ signals: [] }),
+    });
+
+    const res = await fetch(`${descriptor.baseUrl}/api/plugins`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(res.status).toBe(200);
+    const plugins = (await res.json()) as Array<{
+      manifest: { id: string; signalsSchema?: Record<string, { label: string; direction: string }> };
+    }>;
+    const found = plugins.find((p) => p.manifest.id === "signal.http-schema-test");
+    expect(found?.manifest.signalsSchema?.breakout_up).toEqual({
+      label: "Breakout Up",
+      direction: "bullish",
+      description: "Test breakout signal",
+    });
+  });
 });

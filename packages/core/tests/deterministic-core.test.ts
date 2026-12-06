@@ -17,6 +17,7 @@ import {
   type DataFoundationPort,
   type DeterministicCorePort,
   type EvidenceSnapshot,
+  type FreezeEvidenceSnapshotOptions,
   type Instrument,
   type LiquidationRecord,
   type MarketTickEvent,
@@ -79,7 +80,11 @@ class FakeDataFoundation implements DataFoundationPort {
   readonly bars: BarRecord[];
   readonly liquidations: LiquidationRecord[] = [];
   readonly orderBookSummaries: OrderBookSummaryRecord[] = [];
-  readonly frozenRequests: Array<{ options: PitQueryOptions; reason: SnapshotReason }> = [];
+  readonly frozenRequests: Array<{
+    options: PitQueryOptions;
+    reason: SnapshotReason;
+    freezeOptions?: FreezeEvidenceSnapshotOptions;
+  }> = [];
   readonly snapshots = new Map<string, EvidenceSnapshot>();
   private readonly streamTicks: MarketTickEvent[] = [];
   private readonly barsBackfilledListeners = new Set<
@@ -114,7 +119,7 @@ class FakeDataFoundation implements DataFoundationPort {
 
   async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
     const visible = this.bars
-      .filter((b) => b.tsAvailable <= options.cutoffTs)
+      .filter((b) => b.timeframe === options.timeframe && b.tsAvailable <= options.cutoffTs)
       .slice(-options.limitBars);
     return {
       instrument: this.inst,
@@ -130,8 +135,9 @@ class FakeDataFoundation implements DataFoundationPort {
   async freezeEvidenceSnapshot(
     options: PitQueryOptions,
     reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot> {
-    this.frozenRequests.push({ options, reason });
+    this.frozenRequests.push({ options, reason, freezeOptions });
     const view = await this.queryPit(options);
     const snapshotId = `snap-${this.frozenRequests.length}`;
     const snap: EvidenceSnapshot = {
@@ -146,6 +152,9 @@ class FakeDataFoundation implements DataFoundationPort {
       derivativeCount: 0,
       liquidationCount: view.liquidations?.length ?? 0,
       orderBookSummaryCount: view.orderBookSummaries?.length ?? 0,
+      ...(freezeOptions?.pluginContext !== undefined
+        ? { pluginContext: freezeOptions.pluginContext }
+        : {}),
       view,
     };
     this.snapshots.set(snapshotId, snap);
@@ -1167,6 +1176,219 @@ describe("DeterministicCore", () => {
     ).toHaveLength(4);
 
     unsubscribe();
+    core.close();
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.2 | Scale: medium | Kind: spec
+  it("supplies extraTimeframeBars via resolveDataRequirements and manifest.dataRequirements without leaking unclosed HTF bars", async () => {
+    const h4Start = 1_700_006_400_000;
+    const h4SecondStart = h4Start + 14_400_000;
+    const cutoffBeforeH4SecondClose = h4SecondStart + 900_000; // 15m bar closed, 4h #2 still open
+
+    const m15ClosedBar: BarRecord = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: h4SecondStart,
+      tsAvailable: cutoffBeforeH4SecondClose,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49950"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("25"),
+      isClosed: true,
+    };
+    const h4ClosedBar: BarRecord = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      tsEvent: h4Start,
+      tsAvailable: h4SecondStart,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("50000"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49980"),
+      volume: assertDecimalStr("300"),
+      isClosed: true,
+    };
+    // Spoofed/in-progress 4h bar whose window hasn't closed at cutoffBeforeH4SecondClose
+    const h4UnclosedWindowBar: BarRecord = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      tsEvent: h4SecondStart,
+      tsAvailable: cutoffBeforeH4SecondClose,
+      open: assertDecimalStr("49980"),
+      high: assertDecimalStr("51000"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50900"),
+      volume: assertDecimalStr("400"),
+      isClosed: true,
+    };
+
+    const df = new FakeDataFoundation([m15ClosedBar, h4ClosedBar, h4UnclosedWindowBar]);
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.mtf-dynamic",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "MTF Dynamic",
+        paramsSchema: {
+          htf: { type: "enum", label: "HTF", defaultValue: "4h", options: ["4h", "1d"] },
+        },
+        dataRequirements: { extraTimeframes: ["1d"] },
+      },
+      resolveDataRequirements(params) {
+        return { extraTimeframes: [params.htf as Timeframe] };
+      },
+      compute(ctx) {
+        const h4 = ctx.getTimeframeBars("4h");
+        const lastH4 = h4[h4.length - 1];
+        return {
+          series: {
+            h4Close: lastH4
+              ? [{ tsEvent: ctx.bars[ctx.bars.length - 1]!.tsEvent, value: lastH4.close }]
+              : [],
+          },
+        };
+      },
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      now: () => cutoffBeforeH4SecondClose,
+    });
+
+    const state = await core.computeChartState(
+      "binance_usdm:BTC/USDT:USDT",
+      "15m",
+      cutoffBeforeH4SecondClose,
+    );
+    expect(state.seriesByPlugin["indicator.mtf-dynamic"]).toEqual([
+      { tsEvent: h4SecondStart, values: { h4Close: "49980" } },
+    ]);
+
+    // Also verify closed tick path (processMarketTick)
+    const next15mCloseTs = h4SecondStart + 14_400_000;
+    df.bars.push({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: next15mCloseTs - 900_000,
+      tsAvailable: next15mCloseTs,
+      open: assertDecimalStr("50050"),
+      high: assertDecimalStr("50950"),
+      low: assertDecimalStr("50000"),
+      close: assertDecimalStr("50900"),
+      volume: assertDecimalStr("30"),
+      isClosed: true,
+    });
+    const evaluatedEvents: Array<{ pluginId: string; series: readonly unknown[] }> = [];
+    const unsub = core.eventStream.subscribe((ev) => {
+      if (ev.type === "plugin.evaluated") {
+        evaluatedEvents.push({ pluginId: ev.pluginId, series: ev.series });
+      }
+    });
+
+    await core.processMarketTick({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: next15mCloseTs - 900_000,
+      tsAvailable: next15mCloseTs,
+      isBarClosed: true,
+      bar: df.bars[df.bars.length - 1]!,
+    });
+    expect(evaluatedEvents).toHaveLength(1);
+    expect(evaluatedEvents[0]?.series).toEqual([
+      { tsEvent: next15mCloseTs - 900_000, values: { h4Close: "50900" } },
+    ]);
+
+    unsub();
+    core.close();
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.3 | Scale: medium | Kind: spec
+  it("passes current pluginContext when freezing ALERT_TRIGGER EvidenceSnapshot", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.alpha",
+        version: "1.2.3",
+        kind: "indicator",
+        displayName: "Alpha",
+        paramsSchema: {
+          length: { type: "integer", label: "Length", defaultValue: 14, min: 1, max: 100 },
+        },
+      },
+      compute: () => ({}),
+    });
+    registry.registerPlugin({
+      manifest: {
+        id: "structure.beta",
+        version: "0.4.0",
+        kind: "structure",
+        displayName: "Beta",
+        paramsSchema: {
+          mode: { type: "enum", label: "Mode", defaultValue: "strict", options: ["strict", "loose"] },
+        },
+      },
+      compute: () => ({}),
+    });
+
+    const core = new DeterministicCore({ dataFoundation: df, registry, now: () => b0.tsAvailable });
+    await core.setPluginConfig({
+      pluginId: "indicator.alpha",
+      enabled: true,
+      params: { length: 21 },
+      updatedTs: b0.tsAvailable,
+    });
+    await core.setPluginConfig({
+      pluginId: "structure.beta",
+      enabled: false,
+      params: { mode: "loose" },
+      updatedTs: b0.tsAvailable,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "alert-plugin-ctx",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      name: "Price > 103",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("103") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+    });
+
+    const tick1Bar = makeBar(1, "102", "106", "101", "105");
+    df.bars.push(tick1Bar);
+    await core.processMarketTick({
+      instrumentId: tick1Bar.instrumentId,
+      timeframe: tick1Bar.timeframe,
+      tsEvent: tick1Bar.tsEvent,
+      tsAvailable: tick1Bar.tsAvailable,
+      isBarClosed: true,
+      bar: tick1Bar,
+    });
+
+    expect(df.frozenRequests).toHaveLength(1);
+    expect(df.frozenRequests[0]?.reason).toBe("ALERT_TRIGGER");
+    expect(df.frozenRequests[0]?.freezeOptions?.pluginContext).toEqual([
+      {
+        pluginId: "indicator.alpha",
+        version: "1.2.3",
+        enabled: true,
+        params: { length: 21 },
+      },
+      {
+        pluginId: "structure.beta",
+        version: "0.4.0",
+        enabled: false,
+        params: { mode: "loose" },
+      },
+    ]);
+
     core.close();
   });
 });
