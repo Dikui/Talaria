@@ -54,6 +54,10 @@ _Avoid_: Latest table dump, unclipped query
 在盘面预警触发、外部智能体分析或生成提议草稿时，将当时的防前视快照输入固化并附带内容摘要保存的不可变数据包，供事后审计与复盘核验。
 _Avoid_: Mutable cache, screenshot only
 
+**Snapshot Plugin Context（快照插件上下文）**:
+固化 `Evidence Snapshot` 瞬间随同防前视行情视图一并持久化（并纳入新快照 SHA-256 完整性校验）的已加载插件配置列表（含 `pluginId`、`version`、`enabled` 与有效参数），用于保证事后回放与审计可精确复现当时的确定性计算条件。
+_Avoid_: Global latest config assumption, unverified plugin metadata
+
 **Download Job（数据下载任务）**:
 由用户发起历史区间采集、触发本地数据集增量同步或系统检测到超限缺口时自动排队去重的后台异步任务，负责拉取历史 K 线与衍生品并实时汇报进度、已覆盖区间与本地占用体积。
 _Avoid_: Hidden scraper, blocking fetch
@@ -79,6 +83,18 @@ _Avoid_: Hardcoded venue flag, guessed retention
 **Plugin（插件）**:
 遵循统一无副作用纯计算契约与可选图表渲染描述、可独立增删与动态启停的扩展单元，涵盖指标、市场结构与信号三类，供界面、确定性核心与研究工具同源共用。
 _Avoid_: Dual-language operator, hardcoded study
+
+**Signal Schema（信号声明）**:
+插件清单（`signalsSchema`）中对可发出确定性信号的名称、方向（`bullish` / `bearish` / `neutral`）与语义说明的显式结构化声明，供预警面板与研究面板动态枚举可选信号。
+_Avoid_: Hardcoded signal string, untyped event name
+
+**Research Scan Job（研究扫描任务）**:
+由工作台或接口层发起、由研究工具后台异步调度并支持进度查询与取消的历史扫描任务，按统一防前视截断与多周期规则并行对比多组手动参数并汇总命中与收益偏移统计。
+_Avoid_: Blocking scan request, auto grid optimizer
+
+**Snapshot Chart Replay（证据快照图上回放）**:
+点击预警触发记录或提议草稿中的 `snapshotId` 后，在当前聚焦图表面板进入的只读历史核验态；锁定画线编辑与标的/周期切换并高亮触发 K 线，优先使用 `Snapshot Plugin Context` 重算插件输出（缺失插件上下文的旧快照退回当前插件配置并显式标注），退出后恢复原实盘上下文。
+_Avoid_: Live feed mutation, mutable replay mode
 
 **Output Source（产出来源）**:
 标识任一图表标记、预警、简报或草稿由谁直接产出的四类互斥标签：人工操作（`HUMAN`）、确定性插件产生（`DETERMINISTIC`）、智能体自主产生（`AGENT`）、人工交互驱动智能体产生（`CO_PILOT`）；同一领域概念不按来源另起名称。

@@ -941,6 +941,7 @@ export function App({
       try {
         const barsView = await barsPromise;
         if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
+          void secondaryPromise.catch(() => {});
           return;
         }
         const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};

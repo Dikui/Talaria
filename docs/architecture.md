@@ -35,10 +35,10 @@ flowchart TB
 | 模块 | 首期实做职责 | 预留接口槽位（暂不实现业务逻辑） | 禁止越界红线 |
 |---|---|---|---|
 | `Data Foundation` | 币安默认主市场与主力研究冷库、欧易等多场所独立接入（`BINANCE:...` / `OKX:...`）、按 `Venue Data Capability` 分级下载与增量续更、`Archived Dataset` 与 `Viewing Cache` 物理隔离、断线补取与 `maxGapBars` 零缺口追平（自动入队去重 `"incremental"` `Download Job` 桥接）、`syncLocalDatasets` 增量同步、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` / `DECIMAL(28/38, s)` Parquet 冷库（含 `liquidations` 与 `orderbook_summary` 实时微结构数据集）、`(ts_event, ts_available)` 双时间防前视查询、唯一向后兼容的 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
-| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），承担在线看盘的指标与市场结构唯一计算及实时盯盘 `Alert` 求值、单线程事件循环、`StreamCoordinator` 订阅调度（看盘焦点 ∪ 启用 `Alert` ∪ `Pinned Collector`，持久化于 `core_state.sqlite`）与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
-| `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
-| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、纯渲染核心推来的插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心 | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算指标或市场结构**，不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
-| `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，承担过去历史区间的离线批量扫描、结构反应胜率与参数对比统计 | 带全成本撮合与两阶段账本的策略回测编排 | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
+| `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），支持多周期防前视输入（`extraTimeframes`）与 `signalsSchema` 信号求值；承担在线看盘的指标与市场结构唯一计算、`plugin_signal` 与价格/结构实时盯盘 `Alert` 求值（触发时自动固化带 `Snapshot Plugin Context` 的 `Evidence Snapshot`）、`Snapshot Chart Replay` 确定性重算、单线程事件循环、`StreamCoordinator` 订阅调度（看盘焦点 ∪ 启用 `Alert` ∪ `Pinned Collector`，持久化于 `core_state.sqlite`）与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
+| `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机，以及 `/api/research/jobs` 后台研究扫描任务与 `/api/snapshots/:id/replay` 只读回放编排入口 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
+| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`dockview-react` 多图网格、`@luxalgo/vela` 薄适配层、纯渲染核心推来的插件图层与 `Output Source × 类型` 筛选、草稿审阅确认面板、预警中心（含 `plugin_signal` 规则创建与触发元数据）、可停靠研究面板（`Research Scan Job` 提交、多组参数对比与命中定位）以及聚焦面板级只读 `Snapshot Chart Replay` | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算指标或市场结构**，不直接读取交易所 WS 或冷库文件，不自建智能体模型循环 |
+| `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，承担过去历史区间的离线批量扫描、结构/信号反应胜率与 MFE/MAE 统计、多周期防前视一致性审计，以及通过 `ResearchJobManager` 托管支持进度查询、取消与多组参数并行对比的异步 `Research Scan Job` | 带全成本撮合与两阶段账本的策略回测编排 | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
 | `External Agent` | 外部独立运行（任意支持标准 MCP 的宿主），只读快照与核心状态、提交带证据引用的 `Proposal Draft`（图表标记草稿、解读简报） | 触发 `Latching Stop`（锁死停新单，不可自行解锁） | 不内置于 Talaria 进程内，无旁路文件或私有接口 |
 
 ---
@@ -131,11 +131,11 @@ export interface DataFoundation {
 }
 ```
 
-`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断：衍生品与 `orderbook_summary` 通过原生 `ASOF JOIN` 实现回望对齐，而 `liquidations` 严格使用 `[min_bar_ts, cutoffTs]` 窗口过滤（**零 `ASOF JOIN` 沿用前值**）；`queryPit` 前向追平、历史补齐与断线恢复将前景拉取限幅在 `maxGapBars` 内，遇超限缺口时自动入队去重的 `"incremental"` `Download Job` 桥接历史空洞。`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，固化文件与向后兼容的 SHA-256 摘要登记在 `snapshots.sqlite`）。
+`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断：衍生品与 `orderbook_summary` 通过原生 `ASOF JOIN` 实现回望对齐，而 `liquidations` 严格使用 `[min_bar_ts, cutoffTs]` 窗口过滤（**零 `ASOF JOIN` 沿用前值**）；`PointInTimeView` 支持按同一 `cutoffTs` 附加只读 `extraTimeframeBars` 以供给多周期插件（[ADR-0007](./adr/0007-multi-timeframe-plugins-and-snapshot-plugin-context.md)）。`queryPit` 前向追平、历史补齐与断线恢复将前景拉取限幅在 `maxGapBars` 内，遇超限缺口时自动入队去重的 `"incremental"` `Download Job` 桥接历史空洞。`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，支持附带 `Snapshot Plugin Context` 持久化于 `snapshots.sqlite` 的 `plugin_context_json` 并纳入新快照 SHA-256 完整性校验，同时保持未记录插件上下文的旧快照哈希 100% 向后兼容）。
 
 ### 4.2 同构插件（`Plugin`）与确定性核心（`Deterministic Core`）
 
-1. **统一同构插件契约**（[ADR-0004](./adr/0004-isomorphic-typescript-plugin-architecture.md)）：
+1. **统一同构插件契约**（[ADR-0004](./adr/0004-isomorphic-typescript-plugin-architecture.md)、[ADR-0007](./adr/0007-multi-timeframe-plugins-and-snapshot-plugin-context.md)）：
 
 ```ts
 export type PluginKind = "indicator" | "structure" | "signal";
@@ -146,21 +146,26 @@ export interface PluginManifest {
   readonly kind: PluginKind;
   readonly displayName: string;
   readonly paramsSchema: Record<string, ParamFieldSpec>;
+  readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
+  readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
+  readonly dataRequirements?: PluginDataRequirements; // 含 extraTimeframes 多周期需求
 }
 
 export interface TalariaPlugin<TParams = Record<string, unknown>, TOutput = unknown> {
   readonly manifest: PluginManifest;
-  compute(ctx: PluginReadonlyContext, params: TParams): TOutput;
+  resolveDataRequirements?(params: TParams, primaryTimeframe: Timeframe): PluginDataRequirements;
+  compute(ctx: PluginReadonlyContext, params: TParams): TOutput; // 可通过 ctx.getTimeframeBars(tf) 读取已收盘额外周期
   describeChartOverlays?(output: TOutput): readonly ChartOverlayPrimitive[];
 }
 ```
 
-- **动态增删与热插拔**：`plugins/` 下每个插件拥有独立清单与入口文件，启动或触发重载时扫描目录注册；关闭、切换参数或启用某个指标/结构只改配置并重算受影响视图，不重启数据采集流。
-- **无前视上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列及对齐的衍生品数据，插件代码无法看到当前未收盘柱之后的数据。
+- **动态增删与热插拔**：`plugins/` 下每个插件拥有独立清单与入口文件，启动或触发重载时扫描目录注册并校验 `signalsSchema`、`seriesSchema` 与参数约束；关闭、切换参数或启用某个指标/结构只改配置并重算受影响视图，不重启数据采集流。
+- **无前视与多周期上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列、对齐的衍生品/微结构数据，以及通过 `ctx.getTimeframeBars(tf)` 暴露的经三重防前视过滤（`isClosed && tsAvailable <= cutoffTs && barCloseTs <= cutoffTs`）的额外周期已收盘 K 线，插件代码无法看到未收盘柱或未来数据。
 
-2. **确定性核心事件循环与预留 `Execution Seam`**：
-- **`Deterministic Core` 唯一计算与实时盯盘**：在线看盘时的技术指标序列与市场结构图元均由 `Deterministic Core` 统一计算并向界面推送，`Workbench` 只负责渲染与人工交互，绝不在前端重复计算；
-- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估实时盯盘 `Alert` 条件，触发时调用 `DataFoundation.freezeEvidenceSnapshot` 绑定证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector`（仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表或无预警时仍持续录制 `1m` 基础柱及微结构数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
+2. **确定性核心事件循环、`plugin_signal` 预警、快照回放与预留 `Execution Seam`**：
+- **`Deterministic Core` 唯一计算与实时盯盘**：在线看盘时的技术指标序列、市场结构图元与组合信号均由 `Deterministic Core` 统一计算并向界面推送，`Workbench` 只负责渲染与人工交互，绝不在前端重复计算；
+- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估 `price_cross_*`、`overlay_touch` 与 `plugin_signal`（仅在已收盘柱上按插件信号名或 `*` 匹配）实时盯盘 `Alert` 条件，触发时自动收集当前 `Snapshot Plugin Context` 并调用 `DataFoundation.freezeEvidenceSnapshot` 绑定 `ALERT_TRIGGER` 证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector`（仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表或无预警时仍持续录制 `1m` 基础柱及微结构数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
+- `DeterministicCore.replaySnapshot(snapshotId)` 对已通过 SHA-256 校验的 `Evidence Snapshot` 执行只读同源重算：若快照记录了 `pluginContext`，则严格按当时的插件版本、启停状态与参数重算（标记 `SNAPSHOT_CONTEXT`）；若为未记录插件上下文的历史旧快照，则退回当前插件配置并标记 `CURRENT_CONFIG_FALLBACK`，供工作台显式提示；
 - 正式生效的 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发历史以及 `Pinned Collector` 清单持久化于核心独享的 `core_state.sqlite`；
 - 所有内部状态变化（最新指标/结构集合、预警触发事件、系统保护态）通过单向只读 **`CoreEventStream`** 向 `Permission Gateway` 与界面广播，绝不阻塞热路径；
 - **`Execution Seam`（首期空接口占位，[ADR-0005](./adr/0005-phase1-non-execution-scope-and-execution-seam.md)）**：
@@ -198,8 +203,10 @@ export interface ExecutionSeam {
 - **`Workbench`**：Electron 主进程负责启动与健康监控后台 `daemon`（支持配置“关窗保留后台运行”以持续采集行情与触发预警）。渲染进程使用 `dockview-react` 组织多图联动网格，通过窄接口 `ChartSurfaceAdapter` 隔离 `@luxalgo/vela`：
   - 前端只渲染来自 `Deterministic Core` 的指标与结构图元，不自行计算指标或市场结构；所有图表标注统一在单一图层管理，支持按 `Output Source`（`HUMAN` / `DETERMINISTIC` / `AGENT` / `CO_PILOT`）× 几何类型（关键位、水平区间、趋势线、通道、注释）自由过滤；
   - 人工拖拽编辑一条来自 `DETERMINISTIC` 或 `AGENT` 的标记时，保留原来源链并生成一条标记为 `HUMAN` 的新版本；
-  - 独立的“草稿审阅抽屉”与“预警通知栏”实时展示待确认的智能体提议及其绑定的证据快照视图。
-- **`Research Tool`**：提供离线 CLI 与库接口，直接挂载本地数据目录与 `plugins/` 目录执行过去历史区间的批量扫描、结构触及/突破后收益分布统计、以及无前视一致性比对测试；离线运行时无需拉起守护进程或网关，绝不向核心或冷库回写状态。
+  - 独立的“草稿审阅抽屉”与“预警通知栏”实时展示待确认的智能体提议、`plugin_signal` 预警规则配置（按 `signalsSchema` 枚举信号）及其绑定的证据快照视图；
+  - **可停靠研究面板（`ResearchPanel`）**：支持在工作台内选择标的、周期、时间范围与多组手动对比参数提交异步 `Research Scan Job`（`/api/research/jobs`），实时轮询进度与取消运行中任务，展示触及/反弹/跌破率、MFE/MAE 分布直方图、参数组对比表，并支持点击命中行定位聚焦图表至对应历史时间；
+  - **只读证据快照图上回放（`Snapshot Chart Replay`）**：从预警触发记录或草稿审阅中点击 `snapshotId` 时，仅将当前聚焦图表面板切入只读回放态（调用 `/api/snapshots/:id/replay`），展示回放横幅（快照 ID、截断时刻、触发原因及 `SNAPSHOT_CONTEXT` / `CURRENT_CONFIG_FALLBACK` 参数来源）、触发价格/K 线高亮标记，并隔离实时推送、禁用画线工具栏与标的/周期切换；多图联动下其余未回放面板继续保持实盘独立运行，点击“退出回放”后恢复原标的、周期与可编辑态。
+- **`Research Tool`**：提供离线 CLI、只读扫描库接口与 `ResearchJobManager` 后台任务管理器，直接挂载本地数据目录与 `plugins/` 目录执行过去历史区间的批量扫描（含额外周期 K 线 PIT 过滤与未来追加不变性审计）、多组参数并行对比、结构/信号触及与突破后 MFE/MAE 分布统计；绝不向核心或冷库回写状态。
 
 ---
 
