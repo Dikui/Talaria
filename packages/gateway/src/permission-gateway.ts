@@ -8,6 +8,7 @@ import {
   PitQueryOptionsSchema,
   PluginConfigSchema,
   ProposalDraftKindSchema,
+  ResearchScanJobRequestSchema,
   SnapshotReasonSchema,
   SyncLocalDatasetsInputSchema,
   TimeframeSchema,
@@ -45,12 +46,17 @@ import {
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
+  type PluginDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
   type Principal,
   type ProposalDraft,
   type ProposalDraftKind,
+  type ResearchScanJobRecord,
+  type ResearchScanJobRequest,
+  type ResearchScanJobSummary,
   type SnapshotReason,
+  type SnapshotReplayPayload,
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type Timeframe,
@@ -67,6 +73,13 @@ import {
   type HumanOverlayEditPatch,
   type OverlayListFilter,
 } from "@talaria/core";
+import {
+  ResearchJobManager,
+  ResearchScanCancelledError,
+  createResearchScanner,
+  type HistoricalScanReport,
+  type ResearchJobScanner,
+} from "@talaria/research";
 import { authorizeAction } from "./authz.js";
 import {
   DraftReviewConflictError,
@@ -119,18 +132,7 @@ export interface ReviewDraftResult {
   readonly promotedOverlay?: ChartOverlay;
 }
 
-export interface PluginDescriptor {
-  readonly manifest: {
-    readonly id: string;
-    readonly version: string;
-    readonly kind: string;
-    readonly displayName: string;
-    readonly description?: string;
-    readonly paramsSchema: Record<string, unknown>;
-    readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
-  };
-  readonly config: PluginConfig | null;
-}
+export type { PluginDescriptor };
 
 const FocusStreamsInputSchema = z.object({
   targets: z.array(
@@ -154,6 +156,7 @@ export interface PermissionGatewayOptions {
   readonly core: DeterministicCore;
   readonly dbPath?: string;
   readonly researchScanner?: HistoricalScanInput;
+  readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
   readonly now?: () => number;
 }
@@ -203,6 +206,113 @@ function normalizeScanner(
   return input;
 }
 
+function isResearchJobScannerCandidate(value: unknown): value is ResearchJobScanner {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { scan?: unknown }).scan === "function"
+  );
+}
+
+function createReadOnlyResearchDataFoundation(
+  dataFoundation: DataFoundationPort,
+): DataFoundationPort {
+  const shadow = Object.create(dataFoundation) as DataFoundationPort & {
+    autoBackfillOnEmpty?: boolean;
+  };
+  Object.defineProperty(shadow, "autoBackfillOnEmpty", {
+    value: false,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  const forbidWrite = (op: string): never => {
+    throw new Error(`Read-only ResearchScanner DataFoundationPort forbids '${op}'`);
+  };
+  return {
+    instruments: {
+      get: (id) => dataFoundation.instruments.get(id),
+      list: (filter) => dataFoundation.instruments.list(filter),
+      findBySymbol: (venue, symbol) => dataFoundation.instruments.findBySymbol(venue, symbol),
+    },
+    ...(dataFoundation.listVenues ? { listVenues: () => dataFoundation.listVenues!() } : {}),
+    ...(dataFoundation.listVenueCapabilities
+      ? { listVenueCapabilities: () => dataFoundation.listVenueCapabilities!() }
+      : {}),
+    ...(dataFoundation.getVenueCapability
+      ? { getVenueCapability: (venue) => dataFoundation.getVenueCapability!(venue) }
+      : {}),
+    discoverVenueInstruments: () => forbidWrite("discoverVenueInstruments"),
+    registerInstrument: () => forbidWrite("registerInstrument"),
+    subscribeRealtime: () => forbidWrite("subscribeRealtime"),
+    subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
+    ...(dataFoundation.getLatestDerivatives
+      ? { getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives!(id) }
+      : {}),
+    ...(dataFoundation.getFeedStatuses
+      ? { getFeedStatuses: () => dataFoundation.getFeedStatuses!() }
+      : {}),
+    ...(dataFoundation.getLatestOrderBookSummary
+      ? { getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary!(id) }
+      : {}),
+    ...(dataFoundation.getRecentLiquidations
+      ? { getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations!(id, limit) }
+      : {}),
+    ...(dataFoundation.getMicrostructureCoverage
+      ? { getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage!(id) }
+      : {}),
+    enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
+    controlDownloadJob: () => forbidWrite("controlDownloadJob"),
+    ...(dataFoundation.listLocalDatasets
+      ? { listLocalDatasets: () => dataFoundation.listLocalDatasets!() }
+      : {}),
+    syncLocalDatasets: () => forbidWrite("syncLocalDatasets"),
+    ...(dataFoundation.isArchivedInstrument
+      ? { isArchivedInstrument: (id) => dataFoundation.isArchivedInstrument!(id) }
+      : {}),
+    promoteToArchivedDataset: () => forbidWrite("promoteToArchivedDataset"),
+    clearViewingCache: () => forbidWrite("clearViewingCache"),
+    deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
+    ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    queryPit: (opts) => shadow.queryPit(opts),
+    freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
+    getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
+  };
+}
+
+function buildJobScannerFromInput(
+  input: HistoricalScanInput | undefined,
+  dataFoundation: DataFoundationPort,
+  core: DeterministicCore,
+  now: () => number,
+): ResearchJobScanner {
+  if (isResearchJobScannerCandidate(input)) {
+    return input;
+  }
+  const handler = normalizeScanner(input);
+  if (handler) {
+    return {
+      async scan(req, execOpts) {
+        if (execOpts?.signal?.aborted) {
+          throw new ResearchScanCancelledError("Historical scan cancelled");
+        }
+        const report = (await handler.runHistoricalScan(req)) as HistoricalScanReport;
+        if (execOpts?.signal?.aborted) {
+          throw new ResearchScanCancelledError("Historical scan cancelled");
+        }
+        const totalBars = report?.barsScanned ?? 0;
+        execOpts?.onProgress?.({ barsProcessed: totalBars, totalBars });
+        return report;
+      },
+    };
+  }
+  return createResearchScanner({
+    dataFoundation: createReadOnlyResearchDataFoundation(dataFoundation),
+    registry: core.registry,
+    now,
+  });
+}
+
 function extractGeometryPrices(geometry: ChartOverlayGeometry): readonly DecimalStr[] {
   switch (geometry.kind) {
     case "key_level":
@@ -243,6 +353,8 @@ export class PermissionGateway {
   readonly core: DeterministicCore;
   readonly store: GatewayStore;
   private researchScanner: HistoricalScanHandler | undefined;
+  private researchJobManager: ResearchJobManager;
+  private ownsResearchJobManager: boolean;
   private readonly maxPendingDraftsPerInstrument: number;
   private readonly now: () => number;
   private readonly inFlightDraftReviews = new Set<string>();
@@ -253,6 +365,21 @@ export class PermissionGateway {
     this.now = options.now ?? (() => Date.now());
     this.store = new GatewayStore({ dbPath: options.dbPath, now: this.now });
     this.researchScanner = normalizeScanner(options.researchScanner);
+    if (options.researchJobManager) {
+      this.researchJobManager = options.researchJobManager;
+      this.ownsResearchJobManager = false;
+    } else {
+      this.researchJobManager = new ResearchJobManager({
+        scanner: buildJobScannerFromInput(
+          options.researchScanner,
+          this.dataFoundation,
+          this.core,
+          this.now,
+        ),
+        now: this.now,
+      });
+      this.ownsResearchJobManager = true;
+    }
     this.maxPendingDraftsPerInstrument =
       options.maxPendingDraftsPerInstrument ?? DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT;
   }
@@ -263,9 +390,48 @@ export class PermissionGateway {
 
   setResearchScanner(scanner: HistoricalScanInput | undefined): void {
     this.researchScanner = normalizeScanner(scanner);
+    const prev = this.ownsResearchJobManager ? this.researchJobManager : null;
+    this.researchJobManager = new ResearchJobManager({
+      scanner: buildJobScannerFromInput(scanner, this.dataFoundation, this.core, this.now),
+      now: this.now,
+    });
+    this.ownsResearchJobManager = true;
+    void prev?.dispose();
+  }
+
+  setResearchJobManager(manager: ResearchJobManager | undefined): void {
+    const prev = this.ownsResearchJobManager ? this.researchJobManager : null;
+    if (manager) {
+      this.researchJobManager = manager;
+      this.ownsResearchJobManager = false;
+    } else {
+      this.researchJobManager = new ResearchJobManager({
+        scanner: buildJobScannerFromInput(
+          undefined,
+          this.dataFoundation,
+          this.core,
+          this.now,
+        ),
+        now: this.now,
+      });
+      this.ownsResearchJobManager = true;
+    }
+    if (prev) {
+      void prev.dispose();
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.ownsResearchJobManager) {
+      await this.researchJobManager.dispose();
+    }
+    this.store.close();
   }
 
   close(): void {
+    if (this.ownsResearchJobManager) {
+      void this.researchJobManager.dispose();
+    }
     this.store.close();
   }
 
@@ -554,9 +720,11 @@ export class PermissionGateway {
       this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedReason.error.message);
     }
     try {
+      const pluginContext = this.core.collectPluginContext();
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         parsedOptions.data,
         parsedReason.data,
+        { pluginContext },
       );
       this.recordAudit(
         ctx,
@@ -580,6 +748,77 @@ export class PermissionGateway {
     const resource = `snapshot:${snapshotId}`;
     this.authorizeOrThrow(ctx, "snapshot.read", resource, snapshotId);
     return this.dataFoundation.getEvidenceSnapshot(snapshotId);
+  }
+
+  /**
+   * Verifies snapshot integrity (SHA-256) and computes a strictly read-only chart replay payload.
+   * Rejects missing snapshots with 404 NOT_FOUND and tampered/corrupt snapshots with 422 SNAPSHOT_INTEGRITY_ERROR.
+   */
+  async replaySnapshot(
+    ctx: GatewayCallerContext,
+    snapshotId: string,
+  ): Promise<SnapshotReplayPayload> {
+    const normalizedId = typeof snapshotId === "string" ? snapshotId.trim() : "";
+    const resource = `snapshot:${normalizedId || "unknown"}:replay`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, normalizedId || null, true);
+
+    if (!normalizedId) {
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, "snapshotId is required");
+    }
+
+    let snapshot: EvidenceSnapshot | null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(normalizedId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "SNAPSHOT_INTEGRITY_ERROR",
+        422,
+        msg,
+        normalizedId,
+      );
+    }
+
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Snapshot not found: ${normalizedId}`,
+        normalizedId,
+      );
+    }
+
+    let payload: SnapshotReplayPayload;
+    try {
+      payload = await this.core.computeSnapshotReplay(snapshot);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "SNAPSHOT_INTEGRITY_ERROR",
+        422,
+        msg,
+        normalizedId,
+      );
+    }
+
+    this.recordAudit(
+      ctx,
+      "snapshot.read",
+      resource,
+      "ALLOW",
+      `Replayed evidence snapshot ${normalizedId} (${payload.parameterSource})`,
+      normalizedId,
+    );
+    return payload;
   }
 
   private async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
@@ -1365,6 +1604,121 @@ export class PermissionGateway {
       const msg = error instanceof Error ? error.message : String(error);
       this.denyGate(ctx, "research.scan", resource, "RESEARCH_SCAN_FAILED", 500, msg);
     }
+  }
+
+  async submitResearchJob(
+    ctx: GatewayCallerContext,
+    request: ResearchScanJobRequest,
+  ): Promise<ResearchScanJobRecord> {
+    const raw = (request && typeof request === "object"
+      ? request
+      : {}) as Partial<ResearchScanJobRequest>;
+    const resource = `research:job:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "research.scan", resource, null, true);
+
+    const parsed = ResearchScanJobRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.scan", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+
+    if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+
+    try {
+      const job = this.researchJobManager.submitJob(parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.scan",
+        `research:job:${job.jobId}`,
+        "ALLOW",
+        `Submitted background research scan job ${job.jobId} on ${parsed.data.instrumentId} (${parsed.data.timeframe})`,
+      );
+      return job;
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        this.denyGate(ctx, "research.scan", resource, error.code, error.statusCode, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.scan", resource, "RESEARCH_JOB_SUBMIT_FAILED", 500, msg);
+    }
+  }
+
+  async listResearchJobs(
+    ctx: GatewayCallerContext,
+    limit?: number,
+  ): Promise<readonly ResearchScanJobSummary[]> {
+    this.authorizeOrThrow(ctx, "research.scan", "research:jobs");
+    return this.researchJobManager.listJobs(limit);
+  }
+
+  async getResearchJob(
+    ctx: GatewayCallerContext,
+    jobId: string,
+  ): Promise<ResearchScanJobRecord> {
+    const normalizedId = typeof jobId === "string" ? jobId.trim() : "";
+    const resource = `research:job:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.scan", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.scan", resource, "BAD_REQUEST", 400, "jobId is required");
+    }
+    const job = this.researchJobManager.getJob(normalizedId);
+    if (!job) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Research scan job not found: ${normalizedId}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "research.scan",
+      resource,
+      "ALLOW",
+      `Read research scan job ${normalizedId} (${job.status})`,
+    );
+    return job;
+  }
+
+  async cancelResearchJob(
+    ctx: GatewayCallerContext,
+    jobId: string,
+  ): Promise<ResearchScanJobRecord> {
+    const normalizedId = typeof jobId === "string" ? jobId.trim() : "";
+    const resource = `research:job:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.scan", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.scan", resource, "BAD_REQUEST", 400, "jobId is required");
+    }
+    const job = this.researchJobManager.cancelJob(normalizedId);
+    if (!job) {
+      this.denyGate(
+        ctx,
+        "research.scan",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Research scan job not found: ${normalizedId}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "research.scan",
+      resource,
+      "ALLOW",
+      `Cancelled research scan job ${normalizedId} (${job.status})`,
+    );
+    return job;
   }
 
   async getLatestDerivatives(

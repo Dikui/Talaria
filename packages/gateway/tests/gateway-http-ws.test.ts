@@ -4,7 +4,7 @@
  * Scale: medium | Kind: spec
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1118,5 +1118,173 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.action === "overlay.write")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-http-det")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-does-not-exist")).toBe(true);
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: medium | Kind: spec
+  it("GET /api/plugins returns declared signalsSchema for registered plugins", async () => {
+    const { descriptor, core } = await setupServer();
+    core.registry.registerPlugin({
+      manifest: {
+        id: "signal.http-schema-test",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "HTTP Signal Schema Test",
+        paramsSchema: {},
+        signalsSchema: {
+          breakout_up: {
+            label: "Breakout Up",
+            direction: "bullish",
+            description: "Test breakout signal",
+          },
+        },
+      },
+      compute: () => ({ signals: [] }),
+    });
+
+    const res = await fetch(`${descriptor.baseUrl}/api/plugins`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(res.status).toBe(200);
+    const plugins = (await res.json()) as Array<{
+      manifest: { id: string; signalsSchema?: Record<string, { label: string; direction: string }> };
+    }>;
+    const found = plugins.find((p) => p.manifest.id === "signal.http-schema-test");
+    expect(found?.manifest.signalsSchema?.breakout_up).toEqual({
+      label: "Breakout Up",
+      direction: "bullish",
+      description: "Test breakout signal",
+    });
+  });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 D3, ADR-0007 | Scale: medium | Kind: spec
+  it("GET /api/snapshots/:snapshotId/replay verifies SHA-256, replays recorded or fallback params, and returns 404/422 with DENY audits", async () => {
+    const { descriptor, gateway, core, dataFoundation, baseTs } = await setupServer();
+
+    core.registry.registerPlugin({
+      manifest: {
+        id: "indicator.replay-http-test",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "Replay HTTP Test",
+        paramsSchema: {
+          offset: { type: "integer", label: "Offset", defaultValue: 1, min: 0, max: 100 },
+        },
+        seriesSchema: {
+          shifted: { label: "Shifted", pane: "price" },
+        },
+      },
+      compute: (ctx, params) => {
+        const offset = Number((params as { offset: number }).offset);
+        return {
+          series: {
+            shifted: ctx.bars.map((b) => ({
+              tsEvent: b.tsEvent,
+              value: assertDecimalStr(String(Number(b.close) + offset)),
+            })),
+          },
+        };
+      },
+    });
+
+    await core.setPluginConfig({
+      pluginId: "indicator.replay-http-test",
+      enabled: true,
+      params: { offset: 5 },
+      updatedTs: baseTs + 120_000,
+    });
+
+    const snapRes = await fetch(`${descriptor.baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        reason: "MANUAL_VIEW",
+      }),
+    });
+    expect(snapRes.status).toBe(201);
+    const snapshot = (await snapRes.json()) as { snapshotId: string; parquetPath?: string };
+
+    // Change live plugin config AFTER freezing snapshot
+    await core.setPluginConfig({
+      pluginId: "indicator.replay-http-test",
+      enabled: true,
+      params: { offset: 25 },
+      updatedTs: baseTs + 200_000,
+    });
+
+    // 1. Replay recorded SNAPSHOT_CONTEXT (offset=5, so close 50100 + 5 = 50105)
+    const replayRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots/${encodeURIComponent(snapshot.snapshotId)}/replay`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(replayRes.status).toBe(200);
+    const replayJson = (await replayRes.json()) as {
+      parameterSource: string;
+      bars: BarRecord[];
+      seriesByPlugin: Record<string, Array<{ values: Record<string, string | null> }>>;
+    };
+    expect(replayJson.parameterSource).toBe("SNAPSHOT_CONTEXT");
+    expect(replayJson.bars).toHaveLength(2);
+    expect(replayJson.seriesByPlugin["indicator.replay-http-test"]?.[0]?.values.shifted).toBe("50105");
+
+    // 2. Legacy snapshot without pluginContext -> CURRENT_CONFIG_FALLBACK (offset=25 -> 50125)
+    const legacySnap = await dataFoundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+    );
+    const legacyReplayRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots/${encodeURIComponent(legacySnap.snapshotId)}/replay`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(legacyReplayRes.status).toBe(200);
+    const legacyJson = (await legacyReplayRes.json()) as {
+      parameterSource: string;
+      seriesByPlugin: Record<string, Array<{ values: Record<string, string | null> }>>;
+    };
+    expect(legacyJson.parameterSource).toBe("CURRENT_CONFIG_FALLBACK");
+    expect(legacyJson.seriesByPlugin["indicator.replay-http-test"]?.[0]?.values.shifted).toBe("50125");
+
+    // 3. Missing snapshot -> 404 NOT_FOUND
+    const missingRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots/snap-missing-404/replay`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(missingRes.status).toBe(404);
+    const missingErr = (await missingRes.json()) as { code: string };
+    expect(missingErr.code).toBe("NOT_FOUND");
+
+    // 4. Tampered Parquet -> 422 SNAPSHOT_INTEGRITY_ERROR
+    expect(snapshot.parquetPath).toBeTruthy();
+    const origBytes = readFileSync(snapshot.parquetPath!);
+    writeFileSync(snapshot.parquetPath!, Buffer.concat([origBytes, Buffer.from("tamper")]));
+    const tamperedRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots/${encodeURIComponent(snapshot.snapshotId)}/replay`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(tamperedRes.status).toBe(422);
+    const tamperedErr = (await tamperedRes.json()) as { code: string; error: string };
+    expect(tamperedErr.code).toBe("SNAPSHOT_INTEGRITY_ERROR");
+    expect(tamperedErr.error).toMatch(/integrity|mismatch|sha-256/i);
+
+    const denyAudits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "http-caller" },
+      { decision: "DENY", limit: 20 },
+    );
+    expect(denyAudits.some((a) => a.resource === `snapshot:${snapshot.snapshotId}:replay`)).toBe(
+      true,
+    );
+    expect(denyAudits.some((a) => a.resource === "snapshot:snap-missing-404:replay")).toBe(true);
   });
 });

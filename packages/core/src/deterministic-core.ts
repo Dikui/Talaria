@@ -11,6 +11,7 @@ import {
   type AlertCondition,
   type AlertRule,
   type AlertTriggerEvent,
+  type BarRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
   type CoreEventStream,
@@ -18,15 +19,23 @@ import {
   type DataFoundationPort,
   type DecimalStr,
   type DeterministicCorePort,
+  type EvidenceSnapshot,
   type MarketTickEvent,
   type PluginConfig,
   type PluginSeriesRenderMeta,
+  type PointInTimeView,
+  type SnapshotPluginContextEntry,
+  type SnapshotReplayParameterSource,
+  type SnapshotReplayPayload,
+  type SnapshotReplaySignal,
   type Timeframe,
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
+  resolveEffectivePluginDataRequirements,
   type PluginComputedResult,
   type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 import {
   CoreStateStore,
@@ -409,6 +418,28 @@ export class DeterministicCore implements DeterministicCorePort {
     return this.store.listPluginConfigs();
   }
 
+  collectPluginContext(): readonly SnapshotPluginContextEntry[] {
+    const entries: SnapshotPluginContextEntry[] = [];
+    for (const plugin of this.registry.list()) {
+      const config = this.store.getPluginConfig(plugin.manifest.id);
+      const enabled = config ? config.enabled : this.defaultPluginEnabled;
+      let params: Record<string, unknown>;
+      try {
+        params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+      } catch {
+        params = { ...(config?.params ?? {}) };
+      }
+      entries.push({
+        pluginId: plugin.manifest.id,
+        version: plugin.manifest.version,
+        enabled,
+        params,
+      });
+    }
+    entries.sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+    return entries;
+  }
+
   async setPluginConfig(config: PluginConfig): Promise<void> {
     const plugin = this.registry.get(config.pluginId);
     const validatedParams = plugin
@@ -680,6 +711,197 @@ export class DeterministicCore implements DeterministicCorePort {
     );
   }
 
+  /**
+   * Computes a strictly read-only historical replay payload for a verified `EvidenceSnapshot`.
+   * Uses `snapshot.pluginContext` when present, or falls back to current plugin configs for
+   * legacy snapshots without `pluginContext`. Never mutates `store`, `trackedViews`, alerts, or events.
+   */
+  async computeSnapshotReplay(snapshot: EvidenceSnapshot): Promise<SnapshotReplayPayload> {
+    return this.enqueue(async () => {
+      const baseView = snapshot.view;
+      if (!baseView) {
+        throw new Error(`Snapshot ${snapshot.snapshotId} is missing frozen view data`);
+      }
+      const instrumentId = baseView.instrument.instrumentId;
+      const timeframe = baseView.timeframe;
+      const cutoffTs = snapshot.cutoffTs;
+
+      const enabledPlugins: Array<{
+        readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+        readonly params: Record<string, unknown>;
+      }> = [];
+      const pluginWarnings: string[] = [];
+      const parameterSource: SnapshotReplayParameterSource =
+        snapshot.pluginContext !== undefined ? "SNAPSHOT_CONTEXT" : "CURRENT_CONFIG_FALLBACK";
+
+      if (snapshot.pluginContext !== undefined) {
+        for (const entry of snapshot.pluginContext) {
+          if (!entry.enabled) {
+            continue;
+          }
+          const plugin = this.registry.get(entry.pluginId);
+          if (!plugin) {
+            pluginWarnings.push(
+              `Plugin '${entry.pluginId}' (version ${entry.version}) is not loaded in the current registry and was skipped.`,
+            );
+            continue;
+          }
+          if (plugin.manifest.version !== entry.version) {
+            pluginWarnings.push(
+              `Plugin '${entry.pluginId}' version mismatch: snapshot recorded ${entry.version}, current registry has ${plugin.manifest.version}.`,
+            );
+          }
+          let params: Record<string, unknown>;
+          try {
+            params = this.registry.validateParams(plugin.manifest.id, entry.params);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            pluginWarnings.push(
+              `Plugin '${entry.pluginId}' recorded params failed validation (${msg}); falling back to defaults.`,
+            );
+            params = this.registry.validateParams(plugin.manifest.id, {});
+          }
+          enabledPlugins.push({ plugin, params });
+        }
+      } else {
+        for (const plugin of this.registry.list()) {
+          const config = this.store.getPluginConfig(plugin.manifest.id);
+          const enabled = config ? config.enabled : this.defaultPluginEnabled;
+          if (!enabled) {
+            continue;
+          }
+          const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+          enabledPlugins.push({ plugin, params });
+        }
+      }
+
+      const extraTimeframesSet = this.collectExtraTimeframes(enabledPlugins, timeframe);
+      const limitBars = Math.max(baseView.bars.length, this.defaultLimitBars);
+      const view = await this.attachExtraTimeframeBars(
+        baseView,
+        instrumentId,
+        cutoffTs,
+        limitBars,
+        extraTimeframesSet,
+      );
+      const ctx = createPluginReadonlyContext(view);
+
+      const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
+      const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> =
+        {};
+      const overlays: ChartOverlay[] = [];
+      const signals: SnapshotReplaySignal[] = [];
+
+      for (const { plugin, params } of enabledPlugins) {
+        const result = plugin.compute(ctx, params);
+        seriesByPlugin[plugin.manifest.id] = buildCoreSeriesPoints(result);
+        if (plugin.manifest.seriesSchema) {
+          seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
+        }
+        overlays.push(
+          ...this.buildPluginCandidateOverlays(plugin, result, instrumentId, timeframe, cutoffTs),
+        );
+        for (const signal of result.signals ?? []) {
+          signals.push({ pluginId: plugin.manifest.id, signal });
+        }
+      }
+
+      return {
+        snapshot,
+        parameterSource,
+        bars: baseView.bars,
+        derivatives: baseView.derivatives,
+        liquidations: baseView.liquidations ?? [],
+        orderBookSummaries: baseView.orderBookSummaries ?? [],
+        seriesByPlugin,
+        seriesMetaByPlugin,
+        overlays,
+        signals,
+        ...(pluginWarnings.length > 0 ? { pluginWarnings } : {}),
+      };
+    });
+  }
+
+  private collectExtraTimeframes(
+    enabledPlugins: ReadonlyArray<{
+      readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+      readonly params: Record<string, unknown>;
+    }>,
+    primaryTimeframe: Timeframe,
+  ): Set<Timeframe> {
+    const extraTimeframesSet = new Set<Timeframe>();
+    for (const { plugin, params } of enabledPlugins) {
+      const reqs = resolveEffectivePluginDataRequirements(plugin, params, primaryTimeframe);
+      for (const extraTf of reqs?.extraTimeframes ?? []) {
+        if (extraTf !== primaryTimeframe) {
+          extraTimeframesSet.add(extraTf);
+        }
+      }
+    }
+    return extraTimeframesSet;
+  }
+
+  private async attachExtraTimeframeBars(
+    baseView: PointInTimeView,
+    instrumentId: string,
+    cutoffTs: number,
+    limitBars: number,
+    extraTimeframesSet: ReadonlySet<Timeframe>,
+  ): Promise<PointInTimeView> {
+    if (extraTimeframesSet.size === 0) {
+      return baseView;
+    }
+    const extraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {
+      ...(baseView.extraTimeframeBars ?? {}),
+    };
+    for (const extraTf of extraTimeframesSet) {
+      if (extraTimeframeBars[extraTf] !== undefined) {
+        continue;
+      }
+      const extraView = await this.dataFoundation.queryPit({
+        instrumentId,
+        timeframe: extraTf,
+        cutoffTs,
+        limitBars,
+        includeDerivatives: false,
+        includeLiquidations: false,
+        includeOrderBookSummaries: false,
+      });
+      extraTimeframeBars[extraTf] = extraView.bars;
+    }
+    return {
+      ...baseView,
+      extraTimeframeBars,
+    };
+  }
+
+  private buildPluginCandidateOverlays(
+    plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>,
+    result: PluginComputedResult,
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs: number,
+  ): ChartOverlay[] {
+    const primitives = plugin.describeChartOverlays
+      ? plugin.describeChartOverlays(result)
+      : (result.overlays ?? []);
+
+    return primitives.map((primitive) => ({
+      overlayId: `${plugin.manifest.id}:${instrumentId}:${timeframe}:${primitive.key}`,
+      instrumentId,
+      timeframe: primitive.timeframe ?? timeframe,
+      kind: primitive.kind,
+      source: "DETERMINISTIC",
+      title: primitive.title,
+      geometry: primitive.geometry,
+      lineage: [],
+      pluginId: plugin.manifest.id,
+      createdTs: cutoffTs,
+      updatedTs: cutoffTs,
+      active: true,
+    }));
+  }
+
   private async computeChartStateInternal(
     instrumentId: string,
     timeframe: Timeframe,
@@ -695,22 +917,10 @@ export class DeterministicCore implements DeterministicCorePort {
       });
     }
 
-    const includeDerivatives = options.includeDerivatives ?? true;
-    const view = await this.dataFoundation.queryPit({
-      instrumentId,
-      timeframe,
-      cutoffTs,
-      limitBars: options.limitBars ?? this.defaultLimitBars,
-      includeDerivatives,
-      includeLiquidations: includeDerivatives,
-      includeOrderBookSummaries: includeDerivatives,
-    });
-    const ctx = createPluginReadonlyContext(view);
-
-    const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
-    const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
-    const allOverlays: ChartOverlay[] = [];
-    const allSignals: EmittedPluginSignal[] = [];
+    const enabledPlugins: Array<{
+      readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+      readonly params: Record<string, unknown>;
+    }> = [];
 
     for (const plugin of this.registry.list()) {
       const config = this.store.getPluginConfig(plugin.manifest.id);
@@ -728,6 +938,36 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+      enabledPlugins.push({ plugin, params });
+    }
+
+    const extraTimeframesSet = this.collectExtraTimeframes(enabledPlugins, timeframe);
+    const limitBars = options.limitBars ?? this.defaultLimitBars;
+    const includeDerivatives = options.includeDerivatives ?? true;
+    const baseView = await this.dataFoundation.queryPit({
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      limitBars,
+      includeDerivatives,
+      includeLiquidations: includeDerivatives,
+      includeOrderBookSummaries: includeDerivatives,
+    });
+    const view = await this.attachExtraTimeframeBars(
+      baseView,
+      instrumentId,
+      cutoffTs,
+      limitBars,
+      extraTimeframesSet,
+    );
+    const ctx = createPluginReadonlyContext(view);
+
+    const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
+    const seriesMetaByPlugin: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
+    const allOverlays: ChartOverlay[] = [];
+    const allSignals: EmittedPluginSignal[] = [];
+
+    for (const { plugin, params } of enabledPlugins) {
       const result = plugin.compute(ctx, params);
       const series = buildCoreSeriesPoints(result);
       seriesByPlugin[plugin.manifest.id] = series;
@@ -735,24 +975,13 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
       }
 
-      const primitives = plugin.describeChartOverlays
-        ? plugin.describeChartOverlays(result)
-        : (result.overlays ?? []);
-
-      const candidateOverlays: ChartOverlay[] = primitives.map((primitive) => ({
-        overlayId: `${plugin.manifest.id}:${instrumentId}:${timeframe}:${primitive.key}`,
+      const candidateOverlays = this.buildPluginCandidateOverlays(
+        plugin,
+        result,
         instrumentId,
-        timeframe: primitive.timeframe ?? timeframe,
-        kind: primitive.kind,
-        source: "DETERMINISTIC",
-        title: primitive.title,
-        geometry: primitive.geometry,
-        lineage: [],
-        pluginId: plugin.manifest.id,
-        createdTs: cutoffTs,
-        updatedTs: cutoffTs,
-        active: true,
-      }));
+        timeframe,
+        cutoffTs,
+      );
 
       const activeProjected = this.store.syncDeterministicOverlays(
         instrumentId,
@@ -888,6 +1117,7 @@ export class DeterministicCore implements DeterministicCorePort {
         continue;
       }
 
+      const pluginContext = this.collectPluginContext();
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
@@ -899,6 +1129,7 @@ export class DeterministicCore implements DeterministicCorePort {
           includeOrderBookSummaries: true,
         },
         "ALERT_TRIGGER",
+        { pluginContext },
       );
 
       const triggerEvent = this.store.recordAlertTrigger({

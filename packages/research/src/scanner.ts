@@ -23,9 +23,11 @@ import {
   type MarketFeed,
 } from "@talaria/data-foundation";
 import {
+  computeBarCloseTs,
   createPluginReadonlyContext,
 } from "@talaria/plugin-sdk";
 import {
+  attachExtraTimeframeBars,
   executeFutureAppendInvariance,
   executeLookAheadAudit,
   findPitViolations,
@@ -36,6 +38,7 @@ import { toFinDecimal } from "./decimal-stats.js";
 import {
   evaluateSignalEmissionReaction,
   evaluateStructureOverlayReaction,
+  hasForwardStructureProjection,
   isEvaluableStructureKind,
   summarizeHits,
 } from "./evaluator.js";
@@ -46,6 +49,7 @@ import type {
   LookAheadAuditReport,
   LookAheadAuditRequest,
   PluginScanBreakdown,
+  ResearchScanExecutionOptions,
   ResearchScannerOptions,
   ScanHitRecord,
 } from "./types.js";
@@ -56,6 +60,19 @@ const DEFAULT_TOUCH_TOLERANCE_PCT = assertDecimalStr("0.001");
 const DEFAULT_DISCOVERY_PAGE_SIZE = 10_000;
 const DEFAULT_MAX_DISCOVERY_BARS = 2_000_000;
 const SCAN_YIELD_INTERVAL_BARS = 32;
+
+export class ResearchScanCancelledError extends Error {
+  constructor(message = "Historical scan cancelled") {
+    super(message);
+    this.name = "ResearchScanCancelledError";
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new ResearchScanCancelledError("Historical scan cancelled");
+  }
+}
 
 async function yieldToEventLoop(): Promise<void> {
   await new Promise<void>((resolve) => {
@@ -114,12 +131,38 @@ function applyCausalViewBounds(
   const orderBookSummaries = view.orderBookSummaries
     ? filterCausalItems(view.orderBookSummaries, cutoffTs, maxEventTs)
     : undefined;
+  let extraTimeframeBars = view.extraTimeframeBars;
+  let extraChanged = false;
+  if (view.extraTimeframeBars) {
+    const causalCloseLimit = Math.min(cutoffTs, maxEventTs + 1);
+    const boundedExtra: Partial<Record<Timeframe, readonly BarRecord[]>> = {};
+    for (const [tfKey, extraBars] of Object.entries(view.extraTimeframeBars)) {
+      if (!extraBars) {
+        continue;
+      }
+      const tf = tfKey as Timeframe;
+      const filtered = filterCausalItems(
+        extraBars,
+        cutoffTs,
+        maxEventTs,
+        (b) => b.isClosed && computeBarCloseTs(b.tsEvent, tf) <= causalCloseLimit,
+      );
+      if (filtered !== extraBars) {
+        extraChanged = true;
+      }
+      boundedExtra[tf] = filtered;
+    }
+    if (extraChanged) {
+      extraTimeframeBars = boundedExtra;
+    }
+  }
 
   if (
     bars === view.bars &&
     derivatives === view.derivatives &&
     liquidations === view.liquidations &&
-    orderBookSummaries === view.orderBookSummaries
+    orderBookSummaries === view.orderBookSummaries &&
+    !extraChanged
   ) {
     return view;
   }
@@ -130,6 +173,7 @@ function applyCausalViewBounds(
     derivatives,
     ...(liquidations !== undefined ? { liquidations } : {}),
     ...(orderBookSummaries !== undefined ? { orderBookSummaries } : {}),
+    ...(extraTimeframeBars !== undefined ? { extraTimeframeBars } : {}),
   };
 }
 
@@ -239,6 +283,7 @@ export class ResearchScanner {
     readonly includeDerivatives: boolean;
     readonly includeLiquidations: boolean;
     readonly includeOrderBookSummaries: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<{
     readonly instrument: Instrument;
     readonly bars: readonly BarRecord[];
@@ -275,6 +320,7 @@ export class ResearchScanner {
     let pageIdx = 0;
 
     while (true) {
+      throwIfAborted(params.signal);
       const remainingBudget = this.maxDiscoveryBars - barsByTs.size;
       if (remainingBudget <= 0) {
         truncated = true;
@@ -284,6 +330,7 @@ export class ResearchScanner {
 
       if (pageIdx > 0) {
         await yieldToEventLoop();
+        throwIfAborted(params.signal);
       }
       pageIdx += 1;
 
@@ -391,8 +438,15 @@ export class ResearchScanner {
     };
   }
 
-  async scan(request: HistoricalScanRequest): Promise<HistoricalScanReport> {
+  async scan(
+    request: HistoricalScanRequest,
+    executionOptions?: ResearchScanExecutionOptions,
+  ): Promise<HistoricalScanReport> {
+    const signal = executionOptions?.signal;
+    const onProgress = executionOptions?.onProgress;
+    throwIfAborted(signal);
     await this.initialize();
+    throwIfAborted(signal);
 
     const horizonBars = request.horizonBars ?? DEFAULT_HORIZON_BARS;
     const warmupBars = request.warmupBars ?? DEFAULT_WARMUP_BARS;
@@ -423,7 +477,7 @@ export class ResearchScanner {
       request.pluginIds,
       request.pluginParams,
     );
-    const requirements = resolvePluginDataRequirements(selectedPlugins);
+    const requirements = resolvePluginDataRequirements(selectedPlugins, request.timeframe);
 
     const discovery = await this.loadDiscoveryData({
       instrumentId: request.instrumentId,
@@ -435,7 +489,9 @@ export class ResearchScanner {
       includeDerivatives: requirements.needsDerivatives,
       includeLiquidations: requirements.needsLiquidations,
       includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      signal,
     });
+    throwIfAborted(signal);
     const allBars = discovery.bars;
     const scanIndices: number[] = [];
     const scanBars: BarRecord[] = [];
@@ -447,6 +503,8 @@ export class ResearchScanner {
         scanBars.push(bar);
       }
     }
+    const totalBars = scanIndices.length;
+    onProgress?.({ barsProcessed: 0, totalBars });
 
     const venueCapability = this.dataFoundation.getVenueCapability
       ? this.dataFoundation.getVenueCapability(discovery.instrument.venue)
@@ -529,15 +587,23 @@ export class ResearchScanner {
     if (scanIndices.length > 0 && scanIndices[0]! > 0) {
       const preBar = allBars[scanIndices[0]! - 1]!;
       const preMaxEventTs = barCloseTs(preBar.tsEvent, request.timeframe) - 1;
-      const preView = await this.dataFoundation.queryPit({
+      const preLimitBars = Math.max(1, warmupBars);
+      const preBaseView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: preBar.tsAvailable,
         maxEventTs: preMaxEventTs,
-        limitBars: Math.max(1, warmupBars),
+        limitBars: preLimitBars,
         includeDerivatives: requirements.needsDerivatives,
         includeLiquidations: requirements.needsLiquidations,
         includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      });
+      const preView = await attachExtraTimeframeBars({
+        dataFoundation: this.dataFoundation,
+        view: preBaseView,
+        extraTimeframes: requirements.extraTimeframes,
+        limitBars: preLimitBars,
+        maxCloseTs: preMaxEventTs + 1,
       });
       assertPitViewIntegrity(preView, preBar.tsAvailable);
       const causalPreView = applyCausalViewBounds(
@@ -570,23 +636,37 @@ export class ResearchScanner {
     }
 
     const allHits: ScanHitRecord[] = [];
+    const progressStep =
+      totalBars > 0
+        ? Math.max(1, Math.min(SCAN_YIELD_INTERVAL_BARS, Math.floor(totalBars / 4) || 1))
+        : 1;
 
     for (let stepIdx = 0; stepIdx < scanIndices.length; stepIdx += 1) {
+      throwIfAborted(signal);
       if (stepIdx > 0 && stepIdx % SCAN_YIELD_INTERVAL_BARS === 0) {
         await yieldToEventLoop();
+        throwIfAborted(signal);
       }
       const pos = scanIndices[stepIdx]!;
       const bar = allBars[pos]!;
       const barMaxEventTs = barCloseTs(bar.tsEvent, request.timeframe) - 1;
-      const pitView = await this.dataFoundation.queryPit({
+      const stepLimitBars = warmupBars + stepIdx + 1;
+      const basePitView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: bar.tsAvailable,
         maxEventTs: barMaxEventTs,
-        limitBars: warmupBars + stepIdx + 1,
+        limitBars: stepLimitBars,
         includeDerivatives: requirements.needsDerivatives,
         includeLiquidations: requirements.needsLiquidations,
         includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      });
+      const pitView = await attachExtraTimeframeBars({
+        dataFoundation: this.dataFoundation,
+        view: basePitView,
+        extraTimeframes: requirements.extraTimeframes,
+        limitBars: stepLimitBars,
+        maxCloseTs: barMaxEventTs + 1,
       });
       assertPitViewIntegrity(pitView, bar.tsAvailable);
       const causalPitView = applyCausalViewBounds(
@@ -616,7 +696,10 @@ export class ResearchScanner {
             continue;
           }
           seenOverlays.add(overlay.key);
-          if (!isEvaluableStructureKind(overlay.kind)) {
+          if (
+            !isEvaluableStructureKind(overlay.kind) ||
+            !hasForwardStructureProjection(overlay.geometry, bar.tsEvent)
+          ) {
             continue;
           }
           const hit = evaluateStructureOverlayReaction({
@@ -660,6 +743,16 @@ export class ResearchScanner {
           allHits.push(hit);
         }
       }
+
+      const barsProcessed = stepIdx + 1;
+      if (barsProcessed % progressStep === 0 || barsProcessed === totalBars) {
+        onProgress?.({ barsProcessed, totalBars });
+      }
+    }
+
+    throwIfAborted(signal);
+    if (totalBars === 0) {
+      onProgress?.({ barsProcessed: 0, totalBars: 0 });
     }
 
     const byPlugin: Record<string, PluginScanBreakdown> = {};

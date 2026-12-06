@@ -27,7 +27,17 @@ import type {
   ViewingCacheStats,
 } from "./market.js";
 import type { ChartOverlay, PluginConfig } from "./overlay.js";
-import type { EvidenceSnapshot, PitQueryOptions, PointInTimeView, SnapshotReason } from "./pit.js";
+import type {
+  EvidenceSnapshot,
+  PitQueryOptions,
+  PointInTimeView,
+  SnapshotPluginContextEntry,
+  SnapshotReason,
+} from "./pit.js";
+
+export interface FreezeEvidenceSnapshotOptions {
+  readonly pluginContext?: readonly SnapshotPluginContextEntry[];
+}
 
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
@@ -98,6 +108,7 @@ export interface DataFoundationPort {
   freezeEvidenceSnapshot(
     options: PitQueryOptions,
     reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot>;
   getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
 }

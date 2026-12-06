@@ -20,6 +20,7 @@ import {
   type OutputSource,
   type Principal,
   type ProposalDraftStatus,
+  type ResearchScanJobRequest,
   type SyncLocalDatasetsInput,
   type Timeframe,
 } from "@talaria/types";
@@ -858,6 +859,14 @@ export class GatewayServer {
         return;
       }
 
+      const snapshotReplayMatch = /^\/api\/snapshots\/([^/]+)\/replay$/.exec(pathname);
+      if (method === "GET" && snapshotReplayMatch) {
+        const snapshotId = decodePathParam(snapshotReplayMatch[1]!);
+        const payload = await this.gateway.replaySnapshot(ctx, snapshotId);
+        sendJson(res, 200, payload);
+        return;
+      }
+
       if (method === "GET" && pathname.startsWith("/api/snapshots/")) {
         const snapshotId = decodePathParam(pathname.slice("/api/snapshots/".length));
         const snapshot = await this.gateway.getSnapshot(ctx, snapshotId);
@@ -1026,6 +1035,36 @@ export class GatewayServer {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as GatewayHistoricalScanRequest;
         const result = await this.gateway.runHistoricalScan(ctx, body);
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/research/jobs") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as ResearchScanJobRequest;
+        const job = await this.gateway.submitResearchJob(ctx, body);
+        sendJson(res, 202, job);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/research/jobs") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const jobs = await this.gateway.listResearchJobs(ctx, limit);
+        sendJson(res, 200, jobs);
+        return;
+      }
+
+      const researchJobCancelMatch = /^\/api\/research\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+      if (method === "POST" && researchJobCancelMatch) {
+        const jobId = decodePathParam(researchJobCancelMatch[1]!);
+        const job = await this.gateway.cancelResearchJob(ctx, jobId);
+        sendJson(res, 200, job);
+        return;
+      }
+
+      const researchJobDetailMatch = /^\/api\/research\/jobs\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && researchJobDetailMatch) {
+        const jobId = decodePathParam(researchJobDetailMatch[1]!);
+        const job = await this.gateway.getResearchJob(ctx, jobId);
+        sendJson(res, 200, job);
         return;
       }
 

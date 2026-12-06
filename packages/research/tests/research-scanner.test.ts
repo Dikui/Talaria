@@ -23,9 +23,9 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { TalariaDataFoundation } from "@talaria/data-foundation";
-import type { PluginManifest, PluginReadonlyContext, TalariaPlugin } from "@talaria/plugin-sdk";
+import type { PluginComputedResult, PluginManifest, PluginReadonlyContext, TalariaPlugin } from "@talaria/plugin-sdk";
 import { PluginRegistry } from "@talaria/core";
-import { createResearchScanner } from "../src/index.js";
+import { createResearchScanner, resolvePluginDataRequirements } from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -812,5 +812,122 @@ describe("ResearchScanner (read-only bar-by-bar PIT scan)", () => {
       .get("job-running-1") as { state: string } | undefined;
     verifyDb.close();
     expect(row?.state).toBe("RUNNING");
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.2 | Scale: medium | Kind: spec
+  it("provides extraTimeframeBars bar-by-bar in ResearchScanner without leaking unclosed HTF bars", async () => {
+    const dataDir = makeTempDir();
+    const h4Start = 1_700_006_400_000; // aligned to 4h boundary
+    const h4Close = h4Start + 14_400_000;
+    const m15Step = 900_000;
+
+    const df = new TalariaDataFoundation({
+      dataDir,
+      now: () => h4Close + m15Step * 2,
+    });
+
+    // Previous closed 4h bar [h4Start - 4h, h4Start)
+    await df.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "4h",
+      tsEvent: h4Start - 14_400_000,
+      tsAvailable: h4Start,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49500"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49400"),
+      volume: assertDecimalStr("200"),
+      isClosed: true,
+    });
+    // Current 4h bar [h4Start, h4Close) closes only at h4Close!
+    await df.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "4h",
+      tsEvent: h4Start,
+      tsAvailable: h4Close,
+      open: assertDecimalStr("49400"),
+      high: assertDecimalStr("50500"),
+      low: assertDecimalStr("49300"),
+      close: assertDecimalStr("50400"),
+      volume: assertDecimalStr("500"),
+      isClosed: true,
+    });
+
+    // Ingest 15m bars spanning h4Start + 14*15m (= h4Close - 30m) .. h4Close
+    for (let i = 14; i <= 16; i += 1) {
+      const ts = h4Start + i * m15Step;
+      await df.ingestBar({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        tsEvent: ts,
+        tsAvailable: ts + m15Step,
+        open: assertDecimalStr("50000"),
+        high: assertDecimalStr("50100"),
+        low: assertDecimalStr("49900"),
+        close: assertDecimalStr("50050"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      });
+    }
+    await df.close();
+
+    const observedH4ByStep: Array<{ stepTs: number; h4Closes: string[] }> = [];
+    const mtfPlugin: TalariaPlugin<{ readonly htf: Timeframe }, PluginComputedResult> = {
+      manifest: {
+        id: "test.mtf-scan",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "MTF Scan",
+        paramsSchema: {
+          htf: { type: "enum", label: "HTF", defaultValue: "1d", options: ["4h", "1d"] },
+        },
+      },
+      resolveDataRequirements(params) {
+        return { extraTimeframes: [params.htf] };
+      },
+      compute(ctx) {
+        const last15m = ctx.bars[ctx.bars.length - 1];
+        if (last15m) {
+          observedH4ByStep.push({
+            stepTs: last15m.tsEvent,
+            h4Closes: ctx.getTimeframeBars("4h").map((b) => b.close),
+          });
+        }
+        return { overlays: [] };
+      },
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin(mtfPlugin);
+
+    const reqs = resolvePluginDataRequirements(
+      [{ plugin: mtfPlugin as TalariaPlugin<Record<string, unknown>, PluginComputedResult>, params: { htf: "4h" } }],
+      "15m",
+    );
+    expect(reqs.extraTimeframes).toEqual(["4h"]);
+
+    const scanner = createResearchScanner({
+      dataDir,
+      registry,
+      now: () => h4Close + m15Step * 2,
+    });
+    await scanner.scan({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: h4Start + 14 * m15Step,
+      endTs: h4Start + 15 * m15Step, // 15m bar #15 closes at h4Close!
+      warmupBars: 1,
+      horizonBars: 1,
+      pluginIds: ["test.mtf-scan"],
+      pluginParams: { "test.mtf-scan": { htf: "4h" } },
+    });
+    await scanner.close();
+
+    // At bar #14 (closes 15m before h4Close), only the earlier 4h bar (49400) is visible.
+    // At bar #15 (closes at h4Close), the second 4h bar (50400) becomes visible.
+    expect(observedH4ByStep).toEqual([
+      { stepTs: h4Start + 14 * m15Step, h4Closes: ["49400"] },
+      { stepTs: h4Start + 15 * m15Step, h4Closes: ["49400", "50400"] },
+    ]);
   });
 });

@@ -25,12 +25,28 @@ export {
   type AggregatedPluginRequirements,
   type EvaluateScanCoverageParams,
 } from "./coverage-guard.js";
-export { ResearchScanner, createResearchScanner } from "./scanner.js";
+export {
+  ResearchJobManager,
+  type ResearchJobManagerOptions,
+  type ResearchJobScanner,
+} from "./job-manager.js";
+export {
+  ResearchScanCancelledError,
+  ResearchScanner,
+  createResearchScanner,
+} from "./scanner.js";
 export type {
   ResearchCoverageDataKind,
   ResearchCoverageWarning,
   ResearchCoverageWarningCode,
   ResearchCoverageWarningSeverity,
+  ResearchScanJobProgress,
+  ResearchScanJobRecord,
+  ResearchScanJobRequest,
+  ResearchScanJobSetResult,
+  ResearchScanJobStatus,
+  ResearchScanJobSummary,
+  ResearchScanParameterSet,
 } from "@talaria/types";
 export type {
   FutureAppendInvarianceRequest,
@@ -41,6 +57,8 @@ export type {
   LookAheadMismatch,
   PluginScanBreakdown,
   ReactionMetricsSummary,
+  ResearchScanExecutionOptions,
+  ResearchScanProgress,
   ResearchScannerOptions,
   ScanHitRecord,
 } from "./types.js";

@@ -57,7 +57,11 @@ export function ProposalDraftInboxPanel({
                 <button
                   type="button"
                   className="snapshot-link-btn"
-                  onClick={() => void inspectSnapshot(draft.snapshotId)}
+                  onClick={() =>
+                    void inspectSnapshot(draft.snapshotId, {
+                      triggerLabel: draft.title,
+                    })
+                  }
                 >
                   {t.snapshotBtn(draft.snapshotId)}
                 </button>

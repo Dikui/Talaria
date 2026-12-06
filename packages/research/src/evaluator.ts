@@ -248,6 +248,35 @@ export function isEvaluableStructureKind(kind: ChartOverlayPrimitive["kind"]): b
   );
 }
 
+/**
+ * Returns true when a structure overlay projects past `activationTs` so forward bars
+ * can meaningfully interact with it (e.g., excludes already-ended non-extending break lines).
+ */
+export function hasForwardStructureProjection(
+  geometry: ChartOverlayGeometry,
+  activationTs: number,
+): boolean {
+  switch (geometry.kind) {
+    case "key_level":
+    case "zone":
+    case "confluence_band":
+      return geometry.endTs === undefined || geometry.endTs > activationTs;
+    case "trendline":
+      return (
+        (geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT) ||
+        geometry.end.ts > activationTs
+      );
+    case "channel":
+      return (
+        (geometry.extendRight ?? DEFAULT_OVERLAY_EXTEND_RIGHT) ||
+        (geometry.upperEnd.ts > activationTs && geometry.lowerEnd.ts > activationTs)
+      );
+    case "annotation":
+    case "drawing":
+      return false;
+  }
+}
+
 export interface EvaluateStructureReactionInput {
   readonly pluginId: string;
   readonly pluginKind: PluginKind;

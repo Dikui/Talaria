@@ -1,5 +1,6 @@
 import {
   DERIVATIVE_KINDS,
+  TIMEFRAMES,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
@@ -14,7 +15,11 @@ import {
   type VenueDerivativeKindCapability,
 } from "@talaria/types";
 import { timeframeToMs } from "@talaria/data-foundation";
-import { computeBarCloseTs, type PluginDataRequirements } from "@talaria/plugin-sdk";
+import {
+  computeBarCloseTs,
+  resolveEffectivePluginDataRequirements,
+  type PluginDataRequirements,
+} from "@talaria/plugin-sdk";
 import type { SelectedAuditPlugin } from "./audit.js";
 
 const DAY_MS = 86_400_000;
@@ -55,6 +60,7 @@ export interface AggregatedPluginRequirements {
   readonly derivativePluginIds: ReadonlyMap<DerivativeKind, readonly string[]>;
   readonly microstructurePluginIds: ReadonlyMap<"liquidations" | "orderbook_summary", readonly string[]>;
   readonly takerBarPluginIds: readonly string[];
+  readonly extraTimeframes: readonly Timeframe[];
   readonly needsDerivatives: boolean;
   readonly needsLiquidations: boolean;
   readonly needsOrderBookSummaries: boolean;
@@ -75,18 +81,32 @@ function addToMapSet<K>(map: Map<K, Set<string>>, key: K, pluginId: string): voi
  */
 export function resolvePluginDataRequirements(
   selectedPlugins: readonly SelectedAuditPlugin[],
+  primaryTimeframe?: Timeframe,
 ): AggregatedPluginRequirements {
   const allPluginIds: string[] = [];
   const derivMap = new Map<DerivativeKind, Set<string>>();
   const microMap = new Map<"liquidations" | "orderbook_summary", Set<string>>();
   const takerBarPluginIds: string[] = [];
+  const extraTimeframesSet = new Set<Timeframe>();
 
-  for (const { plugin } of selectedPlugins) {
+  for (const { plugin, params } of selectedPlugins) {
     const pluginId = plugin.manifest.id;
     allPluginIds.push(pluginId);
-    const reqs = plugin.manifest.dataRequirements ?? BUILTIN_PLUGIN_DATA_REQUIREMENTS[pluginId];
+    const reqs =
+      primaryTimeframe !== undefined
+        ? (resolveEffectivePluginDataRequirements(plugin, params, primaryTimeframe) ??
+          BUILTIN_PLUGIN_DATA_REQUIREMENTS[pluginId])
+        : (plugin.manifest.dataRequirements ?? BUILTIN_PLUGIN_DATA_REQUIREMENTS[pluginId]);
     if (!reqs) {
       continue;
+    }
+
+    if (reqs.extraTimeframes) {
+      for (const tf of reqs.extraTimeframes) {
+        if (primaryTimeframe === undefined || tf !== primaryTimeframe) {
+          extraTimeframesSet.add(tf);
+        }
+      }
     }
 
     if (reqs.prefersBarTakerBuyVolume) {
@@ -120,11 +140,14 @@ export function resolvePluginDataRequirements(
     microstructurePluginIds.set(k, Array.from(v));
   }
 
+  const extraTimeframes = TIMEFRAMES.filter((tf) => extraTimeframesSet.has(tf));
+
   return {
     allPluginIds,
     derivativePluginIds,
     microstructurePluginIds,
     takerBarPluginIds,
+    extraTimeframes,
     needsDerivatives: derivativePluginIds.size > 0 || takerBarPluginIds.length > 0,
     needsLiquidations: microstructurePluginIds.has("liquidations"),
     needsOrderBookSummaries: microstructurePluginIds.has("orderbook_summary"),

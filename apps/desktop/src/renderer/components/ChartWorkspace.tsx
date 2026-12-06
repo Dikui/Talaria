@@ -26,6 +26,7 @@ import {
 import {
   BookOpen,
   Bot,
+  FlaskConical,
   Layers,
   Maximize2,
   Minimize2,
@@ -49,6 +50,7 @@ import { ChartPane } from "./ChartPane.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
+import { ResearchPanel } from "./ResearchPanel.js";
 
 export const WORKBENCH_LAYOUT_STORAGE_KEY = "talaria.workbench.layout.v1" as const;
 
@@ -57,6 +59,7 @@ export const SIDE_PANEL_IDS: Readonly<Record<RightInspectorTab, string>> = {
   overlays: "side-overlays",
   drafts: "side-drafts",
   orderbook: "side-orderbook",
+  research: "side-research",
 };
 
 const SIDE_TAB_BY_PANEL_ID: Readonly<Record<string, RightInspectorTab>> = {
@@ -64,6 +67,7 @@ const SIDE_TAB_BY_PANEL_ID: Readonly<Record<string, RightInspectorTab>> = {
   "side-overlays": "overlays",
   "side-drafts": "drafts",
   "side-orderbook": "orderbook",
+  "side-research": "research",
 };
 
 export function isSidePanelId(panelId: string): boolean {
@@ -247,6 +251,8 @@ function getSideTabShortTitle(tab: RightInspectorTab, t: WorkbenchMessages): str
       return t.inspectorDraftsTab;
     case "orderbook":
       return t.inspectorOrderBookTab;
+    case "research":
+      return t.inspectorResearchTab;
   }
 }
 
@@ -260,6 +266,8 @@ function getSideTabFullTitle(tab: RightInspectorTab, t: WorkbenchMessages): stri
       return t.draftInboxTitle;
     case "orderbook":
       return t.orderBookDepthTitle;
+    case "research":
+      return t.researchTitle;
   }
 }
 
@@ -367,6 +375,7 @@ function SidePanelRenderer(props: IDockviewPanelProps<{ tab?: RightInspectorTab 
         {tab === "overlays" && <PluginsOverlaysPanel section="overlays" compactHeader />}
         {tab === "drafts" && <ProposalDraftInboxPanel compactHeader />}
         {tab === "orderbook" && <PerpMicrostructurePanel compactHeader />}
+        {tab === "research" && <ResearchPanel compactHeader />}
       </div>
     </div>
   );
@@ -436,6 +445,8 @@ function SideTabIcon({ tab }: { readonly tab: RightInspectorTab }) {
       return <Bot size={11} aria-hidden="true" />;
     case "orderbook":
       return <BookOpen size={11} aria-hidden="true" />;
+    case "research":
+      return <FlaskConical size={11} aria-hidden="true" />;
   }
 }
 
@@ -623,7 +634,7 @@ function addOrActivateSidePanelInApi(
       title: getSideTabFullTitle(tab, t),
       params: { tab },
       position: { direction: "right" },
-      initialWidth: 336,
+      initialWidth: tab === "research" ? 420 : 336,
       minimumWidth: 260,
     });
   }
@@ -770,8 +781,8 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
 
       const slots: ChartPaneSlot[] = bindings.map((b) => ({
         id: b.paneId,
-        instrumentId: b.instrumentId,
-        timeframe: b.timeframe,
+        instrumentId: b.replay ? b.replay.previousInstrumentId : b.instrumentId,
+        timeframe: b.replay ? b.replay.previousTimeframe : b.timeframe,
       }));
       const dockviewJson = api.toJSON();
       onLayoutSnapshotRef.current?.(dockviewJson);

@@ -71,6 +71,7 @@ export function PluginsOverlaysPanel({
     activeSources,
     activeKindGroups,
     focusedPluginId,
+    focusedReplay,
     selectedOverlayIds = [],
     selectOverlay,
     togglePlugin,
@@ -79,6 +80,7 @@ export function PluginsOverlaysPanel({
     addHumanKeyLevel,
     editOverlayAsHuman,
   } = useWorkbench();
+  const isReplay = Boolean(focusedReplay);
 
   const overlayRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const primarySelectedOverlayId = selectedOverlayIds[0] ?? null;
@@ -394,7 +396,7 @@ export function PluginsOverlaysPanel({
             value={newLevelPrice}
             onChange={(e) => setNewLevelPrice(e.target.value)}
           />
-          <button type="submit" className="btn-primary btn-xs">
+          <button type="submit" className="btn-primary btn-xs" disabled={isReplay}>
             {t.addHumanLevelBtn}
           </button>
         </form>
@@ -482,6 +484,7 @@ export function PluginsOverlaysPanel({
                       <button
                         type="button"
                         className="btn-secondary btn-xs"
+                        disabled={isReplay}
                         onClick={() => {
                           setFormError(null);
                           const nextTitle =

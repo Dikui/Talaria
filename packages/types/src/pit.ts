@@ -1,4 +1,6 @@
 import { z } from "zod";
+import type { DecimalStr } from "./decimal.js";
+import type { CoreIndicatorPoint, PluginSeriesRenderMeta } from "./events.js";
 import {
   TimeframeSchema,
   type BarRecord,
@@ -6,7 +8,9 @@ import {
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type Timeframe,
 } from "./market.js";
+import type { ChartOverlay, PluginSignalDirection } from "./overlay.js";
 
 export const PitQueryOptionsSchema = z.object({
   instrumentId: z.string().min(1),
@@ -30,6 +34,7 @@ export interface PointInTimeView {
   readonly derivatives: readonly DerivativeRecord[];
   readonly liquidations?: readonly LiquidationRecord[];
   readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
+  readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
 }
 
 export const SNAPSHOT_REASONS = [
@@ -41,6 +46,15 @@ export const SNAPSHOT_REASONS = [
 
 export const SnapshotReasonSchema = z.enum(SNAPSHOT_REASONS);
 export type SnapshotReason = z.infer<typeof SnapshotReasonSchema>;
+
+export const SnapshotPluginContextEntrySchema = z.object({
+  pluginId: z.string().min(1),
+  version: z.string().min(1),
+  enabled: z.boolean(),
+  params: z.record(z.string(), z.unknown()),
+});
+
+export type SnapshotPluginContextEntry = z.infer<typeof SnapshotPluginContextEntrySchema>;
 
 export const EvidenceSnapshotSchema = z.object({
   snapshotId: z.string().min(1),
@@ -55,8 +69,38 @@ export const EvidenceSnapshotSchema = z.object({
   liquidationCount: z.number().int().nonnegative().optional(),
   orderBookSummaryCount: z.number().int().nonnegative().optional(),
   parquetPath: z.string().min(1).optional(),
+  pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
 });
 
 export type EvidenceSnapshot = z.infer<typeof EvidenceSnapshotSchema> & {
   readonly view?: PointInTimeView;
 };
+
+export type SnapshotReplayParameterSource = "SNAPSHOT_CONTEXT" | "CURRENT_CONFIG_FALLBACK";
+
+export interface SnapshotReplaySignal {
+  readonly pluginId: string;
+  readonly signal: {
+    readonly signalName: string;
+    readonly tsEvent: number;
+    readonly price: DecimalStr;
+    readonly direction: PluginSignalDirection;
+    readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
+  };
+}
+
+export interface SnapshotReplayPayload {
+  readonly snapshot: EvidenceSnapshot;
+  readonly parameterSource: SnapshotReplayParameterSource;
+  readonly bars: readonly BarRecord[];
+  readonly derivatives: readonly DerivativeRecord[];
+  readonly liquidations: readonly LiquidationRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByPlugin: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
+  readonly overlays: readonly ChartOverlay[];
+  readonly signals: readonly SnapshotReplaySignal[];
+  readonly pluginWarnings?: readonly string[];
+}

@@ -7,6 +7,7 @@ import type {
   DownloadRangePreset,
   FeedConnectionMode,
   OutputSource,
+  PluginSignalDirection,
   Principal,
   ProposalDraft,
   ProposalDraftKind,
@@ -327,6 +328,14 @@ export interface WorkbenchMessages {
   readonly closeBtn: string;
   snapshotStats(bars: number, derivatives: number, cutoffIso: string): string;
   localizeSnapshotReason(reason: string): string;
+  readonly snapshotReplayReadonlyBadge: string;
+  readonly snapshotReplayCutoffLabel: string;
+  readonly snapshotReplayReasonLabel: string;
+  readonly snapshotReplayParamRecorded: string;
+  readonly snapshotReplayParamFallback: string;
+  snapshotReplayPluginWarnings(count: number): string;
+  readonly snapshotReplayExitBtn: string;
+  readonly snapshotReplayReadonlyTooltip: string;
 
   readonly alertsTitle: string;
   activeAlertsCount(count: number): string;
@@ -342,8 +351,17 @@ export interface WorkbenchMessages {
   readonly alertTargetOverlayPlaceholder: string;
   readonly alertTargetPricePlaceholder: string;
   readonly alertTargetAria: string;
+  readonly alertPluginAria: string;
+  readonly alertSignalAria: string;
+  readonly alertSignalAllOption: string;
+  readonly emptySignalPlugins: string;
+  readonly alertPluginDisabledWarning: string;
+  readonly alertPluginDisabledBadge: string;
+  readonly alertPluginDisabledShort: string;
+  readonly signalDirections: Readonly<Record<PluginSignalDirection, string>>;
   readonly createAlertBtn: string;
   readonly alertRequiredError: string;
+  readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
   readonly disableBtn: string;
   readonly triggersTitle: string;
@@ -367,6 +385,79 @@ export interface WorkbenchMessages {
   readonly inspectorOverlaysTab: string;
   readonly inspectorDraftsTab: string;
   readonly inspectorOrderBookTab: string;
+  readonly inspectorResearchTab: string;
+  readonly researchTitle: string;
+  readonly researchPanel: {
+    readonly instrumentLabel: string;
+    readonly timeframeLabel: string;
+    readonly rangeLabel: string;
+    readonly preset7d: string;
+    readonly preset30d: string;
+    readonly preset90d: string;
+    readonly startDateLabel: string;
+    readonly endDateLabel: string;
+    readonly horizonBarsLabel: string;
+    readonly pluginsLabel: string;
+    readonly parameterSetsTitle: string;
+    readonly addSetBtn: string;
+    readonly removeSetAria: string;
+    readonly setLabelPlaceholder: string;
+    defaultSetLabel(index: number): string;
+    readonly noParamsLabel: string;
+    readonly runScanBtn: string;
+    readonly submittingBtn: string;
+    readonly cancelScanBtn: string;
+    readonly cancellingBtn: string;
+    estimatedDurationHint(estimatedBars: number, setsCount: number): string;
+    readonly jobStatus: Readonly<
+      Record<"queued" | "running" | "completed" | "cancelled" | "failed", string>
+    >;
+    progressSummary(
+      completedSets: number,
+      totalSets: number,
+      barsProcessed: number,
+      totalBars: number,
+    ): string;
+    readonly recentJobsTitle: string;
+    readonly warningsHeading: string;
+    warningsShowAllBtn(count: number): string;
+    readonly warningsCollapseBtn: string;
+    warningsMoreCount(count: number): string;
+    readonly summaryTitle: string;
+    readonly metricTriggers: string;
+    readonly metricEvaluated: string;
+    readonly metricTouchRate: string;
+    readonly metricBounceRate: string;
+    readonly metricBreakRate: string;
+    readonly metricMeanMfe: string;
+    readonly metricMedianMfe: string;
+    readonly metricMeanMae: string;
+    readonly metricMedianMae: string;
+    readonly distributionTitle: string;
+    readonly mfeLegend: string;
+    readonly maeLegend: string;
+    readonly comparisonTitle: string;
+    readonly colSet: string;
+    readonly colTriggers: string;
+    readonly colTouchRate: string;
+    readonly colBounceRate: string;
+    readonly colBreakRate: string;
+    readonly colMeanMfe: string;
+    readonly colMeanMae: string;
+    hitsTitle(count: number): string;
+    readonly emptyHitsTitle: string;
+    readonly emptyHitsBody: string;
+    readonly selectPluginError: string;
+    readonly invalidRangeError: string;
+    readonly apiUnavailableError: string;
+    readonly hitOutcomeTouched: string;
+    readonly hitOutcomeBounced: string;
+    readonly hitOutcomeBroken: string;
+    readonly hitOutcomeUntouched: string;
+    readonly jumpToChartHint: string;
+    readonly directions: Readonly<Record<"bullish" | "bearish" | "neutral", string>>;
+    readonly hitKinds: Readonly<Record<"structure" | "signal", string>>;
+  };
   readonly closeInspectorAria: string;
   pluginConfigBtnAria(pluginId: string): string;
 
@@ -840,9 +931,18 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       ALERT_TRIGGER: "盘面预警触发",
       AGENT_PROPOSAL: "智能体提议固化",
       MANUAL_VIEW: "人工查看固化",
+      RESEARCH_AUDIT: "研究审计固化",
     };
     return map[reason] ?? reason;
   },
+  snapshotReplayReadonlyBadge: "只读快照回放",
+  snapshotReplayCutoffLabel: "截断时刻",
+  snapshotReplayReasonLabel: "冻结原因",
+  snapshotReplayParamRecorded: "快照当时参数",
+  snapshotReplayParamFallback: "使用当前参数（旧快照未记录插件上下文）",
+  snapshotReplayPluginWarnings: (count) => `插件提示 ${count} 条`,
+  snapshotReplayExitBtn: "退出回放",
+  snapshotReplayReadonlyTooltip: "快照只读回放中已禁用",
 
   alertsTitle: "盘面预警",
   activeAlertsCount: (count) => `${count} 条生效中`,
@@ -858,8 +958,21 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   alertTargetOverlayPlaceholder: "图表标记 ID",
   alertTargetPricePlaceholder: "目标价格",
   alertTargetAria: "预警目标值",
+  alertPluginAria: "选择信号插件",
+  alertSignalAria: "选择插件信号",
+  alertSignalAllOption: "全部信号 (*)",
+  emptySignalPlugins: "暂无声明信号的可用插件（需包含 signalsSchema）。",
+  alertPluginDisabledWarning: "该插件当前已禁用，预警不会触发。",
+  alertPluginDisabledBadge: "插件已禁用（不会触发）",
+  alertPluginDisabledShort: "已禁用",
+  signalDirections: {
+    bullish: "看多",
+    bearish: "看空",
+    neutral: "中性",
+  },
   createAlertBtn: "新建预警",
   alertRequiredError: "请输入预警名称和目标值。",
+  alertSignalRequiredError: "请输入预警名称并选择插件信号。",
   emptyAlerts: "暂无生效中的盘面预警。",
   disableBtn: "停用",
   triggersTitle: "预警触发与证据快照",
@@ -893,6 +1006,87 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   inspectorOverlaysTab: "标记",
   inspectorDraftsTab: "草稿",
   inspectorOrderBookTab: "盘口",
+  inspectorResearchTab: "研究",
+  researchTitle: "历史结构与信号研究",
+  researchPanel: {
+    instrumentLabel: "交易标的",
+    timeframeLabel: "K线周期",
+    rangeLabel: "历史区间",
+    preset7d: "7天",
+    preset30d: "30天",
+    preset90d: "90天",
+    startDateLabel: "开始日期",
+    endDateLabel: "结束日期",
+    horizonBarsLabel: "观察窗口 (K线数)",
+    pluginsLabel: "扫描插件",
+    parameterSetsTitle: "参数对比组 (1–5 组)",
+    addSetBtn: "新增对比组",
+    removeSetAria: "移除参数组",
+    setLabelPlaceholder: "参数组名称",
+    defaultSetLabel: (index) => `参数组 ${index + 1}`,
+    noParamsLabel: "所选插件无可调参数",
+    runScanBtn: "开始后台扫描",
+    submittingBtn: "提交中...",
+    cancelScanBtn: "取消扫描",
+    cancellingBtn: "正在取消...",
+    estimatedDurationHint: (estimatedBars, setsCount) =>
+      `预计扫描约 ${estimatedBars.toLocaleString()} 根 K 线 × ${setsCount} 组参数（约需数秒至数十秒），将在后台让出事件循环运行，不阻塞实时看盘。`,
+    jobStatus: {
+      queued: "排队中",
+      running: "扫描中",
+      completed: "已完成",
+      cancelled: "已取消",
+      failed: "失败",
+    },
+    progressSummary: (completedSets, totalSets, barsProcessed, totalBars) =>
+      `参数组 ${completedSets}/${totalSets} · K 线 ${barsProcessed}/${totalBars}`,
+    recentJobsTitle: "最近扫描任务",
+    warningsHeading: "数据覆盖告警（结果可能不完整）",
+    warningsShowAllBtn: (count) => `展开全部 (${count})`,
+    warningsCollapseBtn: "收起",
+    warningsMoreCount: (count) => `另有 ${count} 条覆盖告警`,
+    summaryTitle: "统计总览",
+    metricTriggers: "触发次数",
+    metricEvaluated: "可评估样本",
+    metricTouchRate: "触及率",
+    metricBounceRate: "反弹率",
+    metricBreakRate: "跌破率",
+    metricMeanMfe: "MFE 均值",
+    metricMedianMfe: "MFE 中位数",
+    metricMeanMae: "MAE 均值",
+    metricMedianMae: "MAE 中位数",
+    distributionTitle: "MFE / MAE 偏移分布图 (%)",
+    mfeLegend: "MFE 有利偏移",
+    maeLegend: "MAE 不利偏移",
+    comparisonTitle: "多组参数并排对比",
+    colSet: "参数组",
+    colTriggers: "触发",
+    colTouchRate: "触及率",
+    colBounceRate: "反弹率",
+    colBreakRate: "跌破率",
+    colMeanMfe: "MFE均值",
+    colMeanMae: "MAE均值",
+    hitsTitle: (count) => `命中明细 (${count})`,
+    emptyHitsTitle: "当前区间未命中结构或信号",
+    emptyHitsBody: "请尝试扩大历史时间范围、切换周期或调整插件参数后重新扫描。",
+    selectPluginError: "请至少选择一个扫描插件。",
+    invalidRangeError: "结束日期不能早于开始日期。",
+    apiUnavailableError: "研究后台扫描接口未配置。",
+    hitOutcomeTouched: "已触及",
+    hitOutcomeBounced: "反弹",
+    hitOutcomeBroken: "跌破",
+    hitOutcomeUntouched: "未触及",
+    jumpToChartHint: "点击定位图表至该触发时间",
+    directions: {
+      bullish: "看多",
+      bearish: "看空",
+      neutral: "中性",
+    },
+    hitKinds: {
+      structure: "结构",
+      signal: "信号",
+    },
+  },
   closeInspectorAria: "收起右侧面板",
   pluginConfigBtnAria: (pluginId) => `展开参数配置 ${pluginId}`,
 
@@ -1420,6 +1614,14 @@ const EN_MESSAGES: WorkbenchMessages = {
   snapshotStats: (bars, derivs, cutoffIso) =>
     `Bars: ${bars} · Derivatives: ${derivs} · Cutoff: ${cutoffIso}`,
   localizeSnapshotReason: (reason) => reason,
+  snapshotReplayReadonlyBadge: "READ-ONLY REPLAY",
+  snapshotReplayCutoffLabel: "Cutoff",
+  snapshotReplayReasonLabel: "Reason",
+  snapshotReplayParamRecorded: "Snapshot Params",
+  snapshotReplayParamFallback: "Using current parameters (legacy snapshot)",
+  snapshotReplayPluginWarnings: (count) => `${count} plugin warning(s)`,
+  snapshotReplayExitBtn: "Exit Replay",
+  snapshotReplayReadonlyTooltip: "Disabled during read-only snapshot replay",
 
   alertsTitle: "Alerts",
   activeAlertsCount: (count) => `${count} active`,
@@ -1435,8 +1637,21 @@ const EN_MESSAGES: WorkbenchMessages = {
   alertTargetOverlayPlaceholder: "Overlay ID",
   alertTargetPricePlaceholder: "Price",
   alertTargetAria: "Alert target",
+  alertPluginAria: "Signal plugin",
+  alertSignalAria: "Plugin signal",
+  alertSignalAllOption: "All Signals (*)",
+  emptySignalPlugins: "No signal-capable plugins available (requires signalsSchema).",
+  alertPluginDisabledWarning: "This plugin is currently disabled; alerts will not trigger.",
+  alertPluginDisabledBadge: "Plugin disabled (will not trigger)",
+  alertPluginDisabledShort: "Disabled",
+  signalDirections: {
+    bullish: "Bullish",
+    bearish: "Bearish",
+    neutral: "Neutral",
+  },
   createAlertBtn: "Create Alert",
   alertRequiredError: "Alert name and target value are required.",
+  alertSignalRequiredError: "Alert name and plugin signal are required.",
   emptyAlerts: "No active alerts configured.",
   disableBtn: "Disable",
   triggersTitle: "Alert Triggers & EvidenceSnapshots",
@@ -1463,6 +1678,87 @@ const EN_MESSAGES: WorkbenchMessages = {
   inspectorOverlaysTab: "Overlays",
   inspectorDraftsTab: "Drafts",
   inspectorOrderBookTab: "Depth",
+  inspectorResearchTab: "Research",
+  researchTitle: "Historical Research Scanner",
+  researchPanel: {
+    instrumentLabel: "Instrument",
+    timeframeLabel: "Timeframe",
+    rangeLabel: "Date Range",
+    preset7d: "7d",
+    preset30d: "30d",
+    preset90d: "90d",
+    startDateLabel: "Start Date",
+    endDateLabel: "End Date",
+    horizonBarsLabel: "Horizon Bars",
+    pluginsLabel: "Plugins",
+    parameterSetsTitle: "Parameter Comparison Sets (1–5)",
+    addSetBtn: "Add Set",
+    removeSetAria: "Remove parameter set",
+    setLabelPlaceholder: "Set label",
+    defaultSetLabel: (index) => `Set ${index + 1}`,
+    noParamsLabel: "Selected plugins expose no configurable parameters",
+    runScanBtn: "Run Scan",
+    submittingBtn: "Submitting...",
+    cancelScanBtn: "Cancel Scan",
+    cancellingBtn: "Cancelling...",
+    estimatedDurationHint: (estimatedBars, setsCount) =>
+      `Estimated ~${estimatedBars.toLocaleString()} bars × ${setsCount} set(s). Runs asynchronously in the background without blocking live streams.`,
+    jobStatus: {
+      queued: "Queued",
+      running: "Running",
+      completed: "Completed",
+      cancelled: "Cancelled",
+      failed: "Failed",
+    },
+    progressSummary: (completedSets, totalSets, barsProcessed, totalBars) =>
+      `Set ${completedSets}/${totalSets} · Bars ${barsProcessed}/${totalBars}`,
+    recentJobsTitle: "Recent Jobs",
+    warningsHeading: "Data Coverage Warnings (Results May Be Partial)",
+    warningsShowAllBtn: (count) => `Show all (${count})`,
+    warningsCollapseBtn: "Collapse",
+    warningsMoreCount: (count) => `+${count} more coverage warning(s)`,
+    summaryTitle: "Reaction Summary",
+    metricTriggers: "Triggers",
+    metricEvaluated: "Evaluated",
+    metricTouchRate: "Touch Rate",
+    metricBounceRate: "Bounce Rate",
+    metricBreakRate: "Break Rate",
+    metricMeanMfe: "Mean MFE",
+    metricMedianMfe: "Median MFE",
+    metricMeanMae: "Mean MAE",
+    metricMedianMae: "Median MAE",
+    distributionTitle: "MFE / MAE Excursion Distribution (%)",
+    mfeLegend: "MFE (Favorable)",
+    maeLegend: "MAE (Adverse)",
+    comparisonTitle: "Parameter Sets Comparison",
+    colSet: "Set",
+    colTriggers: "Hits",
+    colTouchRate: "Touch",
+    colBounceRate: "Bounce",
+    colBreakRate: "Break",
+    colMeanMfe: "Mean MFE",
+    colMeanMae: "Mean MAE",
+    hitsTitle: (count) => `Hit Details (${count})`,
+    emptyHitsTitle: "No structure or signal triggers matched",
+    emptyHitsBody: "Try widening the historical date range, changing the timeframe, or adjusting plugin parameters.",
+    selectPluginError: "Select at least one plugin to scan.",
+    invalidRangeError: "End date must be on or after start date.",
+    apiUnavailableError: "Background research job API is not configured.",
+    hitOutcomeTouched: "Touched",
+    hitOutcomeBounced: "Bounced",
+    hitOutcomeBroken: "Broken",
+    hitOutcomeUntouched: "Untouched",
+    jumpToChartHint: "Click to jump focused chart to activation time",
+    directions: {
+      bullish: "Bullish",
+      bearish: "Bearish",
+      neutral: "Neutral",
+    },
+    hitKinds: {
+      structure: "Structure",
+      signal: "Signal",
+    },
+  },
   closeInspectorAria: "Close right inspector",
   pluginConfigBtnAria: (pluginId) => `Configure ${pluginId}`,
 
@@ -1595,14 +1891,24 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.ema": "指数移动平均线 (EMA)",
+  "indicator.rsi": "相对强弱指数 (RSI)",
+  "indicator.atr": "平均真实波幅 (ATR)",
+  "indicator.macd": "指数平滑异同移动平均线 (MACD)",
+  "indicator.vwap": "成交量加权平均价 (VWAP)",
   "indicator.orderflow-cvd": "主动买卖量与累计成交量差 (CVD)",
   "indicator.perp-derivatives": "永续合约衍生品监控 (OI / 费率 / 基差 / 多空比)",
   "indicator.orderbook-liquidity": "盘口深度与挂单墙",
   "indicator.liquidation-flow": "真实强平流与爆仓标记",
   "structure.swing-key-level": "波段高低关键位",
+  "structure.bos-choch": "结构破坏与趋势转换 (BOS / CHoCH)",
+  "structure.confluence-band": "多周期共振带 (MTF Confluence)",
   "structure.fvg": "公允价值缺口 (FVG)",
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
+  "signal.ema-cross": "均线交叉信号 (EMA Cross)",
+  "signal.macd-cross": "MACD 交叉信号 (MACD Cross)",
+  "signal.rsi-reversion": "RSI 超买超卖回归信号 (RSI Reversion)",
+  "signal.bos-pullback": "BOS 后回踩信号 (BOS Pullback)",
 };
 
 const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
@@ -1613,8 +1919,20 @@ const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
 
 const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   period: "周期",
+  fastPeriod: "快线周期",
+  slowPeriod: "慢线周期",
+  signalPeriod: "信号线周期",
+  resetMode: "重置模式",
   confirmBars: "两侧确认 K 线数",
+  maxPullbackBars: "最大回踩 K 线数",
+  oversold: "超卖阈值",
+  overbought: "超买阈值",
   maxLevels: "最大关键位数",
+  maxEvents: "最大事件数",
+  timeframeGroup: "周期组合",
+  clusterTolerancePct: "聚类容差 %",
+  minTimeframes: "最少共振周期数",
+  maxBands: "最大共振带数",
   minGapPct: "最小缺口幅度 %",
   onlyUnfilled: "仅显示未回补",
   tolerancePct: "容差幅度 %",
@@ -1640,6 +1958,20 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "indicator.rsi": {
+    rsi: "RSI",
+  },
+  "indicator.atr": {
+    atr: "ATR",
+  },
+  "indicator.macd": {
+    macd: "MACD",
+    signal: "信号线",
+    histogram: "柱状图",
+  },
+  "indicator.vwap": {
+    vwap: "VWAP",
+  },
   "indicator.orderbook-liquidity": {
     obi05: "失衡度 OBI (±0.5%)",
     bidDepth05: "买盘深度 ±0.5% ($)",
@@ -1691,14 +2023,24 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
 
 const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.ema": "Exponential Moving Average (EMA)",
+  "indicator.rsi": "Relative Strength Index (RSI)",
+  "indicator.atr": "Average True Range (ATR)",
+  "indicator.macd": "Moving Average Convergence Divergence (MACD)",
+  "indicator.vwap": "Volume Weighted Average Price (VWAP)",
   "indicator.orderflow-cvd": "Taker Volume & CVD",
   "indicator.perp-derivatives": "Perpetual Derivatives (OI / Funding / Basis / L/S)",
   "indicator.orderbook-liquidity": "Order Book Depth & Liquidity Walls",
   "indicator.liquidation-flow": "Real Liquidation Flow & Markers",
   "structure.swing-key-level": "Swing Key Levels",
+  "structure.bos-choch": "BOS / CHoCH",
+  "structure.confluence-band": "MTF Confluence Bands",
   "structure.fvg": "Fair Value Gap (FVG)",
   "structure.liquidation-clusters": "Estimated Liquidation Clusters",
   "signal.structure-touch": "Structure Touch & Breakout Signals",
+  "signal.ema-cross": "EMA Cross Signals",
+  "signal.macd-cross": "MACD Cross Signals",
+  "signal.rsi-reversion": "RSI Mean Reversion Signals",
+  "signal.bos-pullback": "BOS Pullback Signals",
 };
 
 export function localizePluginDisplayName(

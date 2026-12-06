@@ -1313,4 +1313,51 @@ describe("PermissionGateway", () => {
 
     unsubscribe();
   });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.3 | Scale: medium | Kind: spec
+  it("records and verifies pluginContext when freezing EvidenceSnapshot through PermissionGateway", async () => {
+    const { gateway, core, baseTs } = await setupGateway();
+    core.registry.registerPlugin({
+      manifest: {
+        id: "indicator.gateway-ctx",
+        version: "0.2.0",
+        kind: "indicator",
+        displayName: "Gateway Ctx",
+        paramsSchema: {
+          period: { type: "integer", label: "Period", defaultValue: 10, min: 1, max: 100 },
+        },
+      },
+      compute: () => ({}),
+    });
+    await core.setPluginConfig({
+      pluginId: "indicator.gateway-ctx",
+      enabled: true,
+      params: { period: 30 },
+      updatedTs: baseTs + 120_000,
+    });
+
+    const frozen = await gateway.freezeSnapshot(
+      HUMAN_CTX,
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 120_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+    );
+    expect(frozen.pluginContext).toEqual([
+      {
+        pluginId: "indicator.gateway-ctx",
+        version: "0.2.0",
+        enabled: true,
+        params: { period: 30 },
+      },
+    ]);
+
+    const loaded = await gateway.getSnapshot(HUMAN_CTX, frozen.snapshotId);
+    expect(loaded?.sha256).toBe(frozen.sha256);
+    expect(loaded?.pluginContext).toEqual(frozen.pluginContext);
+  });
 });

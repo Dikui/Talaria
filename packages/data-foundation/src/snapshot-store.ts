@@ -5,12 +5,15 @@ import { DatabaseSync } from "node:sqlite";
 import {
   EvidenceSnapshotSchema,
   InstrumentSchema,
+  SnapshotPluginContextEntrySchema,
   type BarRecord,
   type DerivativeRecord,
   type EvidenceSnapshot,
+  type FreezeEvidenceSnapshotOptions,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
   type PointInTimeView,
+  type SnapshotPluginContextEntry,
   type SnapshotReason,
   type Timeframe,
 } from "@talaria/types";
@@ -27,7 +30,44 @@ import {
   sqlStringLiteral,
 } from "./duckdb-session.js";
 
-function canonicalPayloadHash(view: PointInTimeView): string {
+function stableSortJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stableSortJson(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const child = record[key];
+      if (child !== undefined) {
+        sorted[key] = stableSortJson(child);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function normalizePluginContext(
+  entries: readonly SnapshotPluginContextEntry[],
+): SnapshotPluginContextEntry[] {
+  return entries
+    .map((entry) => {
+      const parsed = SnapshotPluginContextEntrySchema.parse(entry);
+      return {
+        pluginId: parsed.pluginId,
+        version: parsed.version,
+        enabled: parsed.enabled,
+        params: stableSortJson(parsed.params) as Record<string, unknown>,
+      };
+    })
+    .sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+}
+
+function canonicalPayloadHash(
+  view: PointInTimeView,
+  pluginContext?: readonly SnapshotPluginContextEntry[],
+): string {
   const canonicalBars = view.bars.map((b) => ({
     instrumentId: b.instrumentId,
     timeframe: b.timeframe,
@@ -101,6 +141,9 @@ function canonicalPayloadHash(view: PointInTimeView): string {
       askWallNotional: ob.askWallNotional,
       revision: ob.revision ?? 1,
     }));
+  }
+  if (pluginContext !== undefined) {
+    payloadObj.pluginContext = normalizePluginContext(pluginContext);
   }
   return sha256Buffer(JSON.stringify(payloadObj));
 }
@@ -176,13 +219,15 @@ export class SnapshotStore {
         liquidation_count INTEGER NOT NULL DEFAULT 0,
         orderbook_summary_count INTEGER NOT NULL DEFAULT 0,
         parquet_path TEXT NOT NULL,
-        instrument_json TEXT NOT NULL
+        instrument_json TEXT NOT NULL,
+        plugin_context_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_snapshots_instrument_cutoff
         ON evidence_snapshots (instrument_id, timeframe, cutoff_ts);
     `);
     this.ensureColumn("evidence_snapshots", "liquidation_count", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("evidence_snapshots", "orderbook_summary_count", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("evidence_snapshots", "plugin_context_json", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, typeDef: string): void {
@@ -197,6 +242,7 @@ export class SnapshotStore {
     view: PointInTimeView,
     reason: SnapshotReason,
     createdTs: number,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot> {
     const db = this.getDbForWrite();
     const snapshotId = `snap-${createdTs}-${randomUUID().slice(0, 8)}`;
@@ -268,7 +314,11 @@ export class SnapshotStore {
       ...(view.liquidations !== undefined ? { liquidations: alignedLiqs } : {}),
       ...(view.orderBookSummaries !== undefined ? { orderBookSummaries: alignedObs } : {}),
     };
-    const sha256 = canonicalPayloadHash(normalizedView);
+    const normalizedPluginContext =
+      freezeOptions?.pluginContext !== undefined
+        ? normalizePluginContext(freezeOptions.pluginContext)
+        : undefined;
+    const sha256 = canonicalPayloadHash(normalizedView, normalizedPluginContext);
 
     const liquidations = alignedLiqs;
     const orderBookSummaries = alignedObs;
@@ -509,8 +559,12 @@ export class SnapshotStore {
       liquidationCount: liquidations.length,
       orderBookSummaryCount: orderBookSummaries.length,
       parquetPath: relParquetPath,
+      ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     };
     writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, "utf8");
+
+    const pluginContextJson =
+      normalizedPluginContext !== undefined ? JSON.stringify(normalizedPluginContext) : null;
 
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -521,8 +575,8 @@ export class SnapshotStore {
             snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
             sha256, parquet_sha256, created_ts, bar_count, derivative_count,
             liquidation_count, orderbook_summary_count,
-            parquet_path, instrument_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            parquet_path, instrument_json, plugin_context_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         )
         .run(
@@ -540,6 +594,7 @@ export class SnapshotStore {
           orderBookSummaries.length,
           relParquetPath,
           JSON.stringify(normalizedView.instrument),
+          pluginContextJson,
         );
       db.exec("COMMIT");
     } catch (error) {
@@ -560,6 +615,7 @@ export class SnapshotStore {
       liquidationCount: liquidations.length,
       orderBookSummaryCount: orderBookSummaries.length,
       parquetPath: absParquetPath,
+      ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     });
     return { ...base, view: normalizedView };
   }
@@ -569,13 +625,17 @@ export class SnapshotStore {
     if (!db) {
       return null;
     }
+    const cols = db.prepare("PRAGMA table_info(evidence_snapshots)").all() as Array<{
+      name?: string;
+    }>;
+    const hasPluginContextCol = cols.some((c) => c.name === "plugin_context_json");
     const row = db
       .prepare(
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
                sha256, parquet_sha256, created_ts, bar_count, derivative_count,
                liquidation_count, orderbook_summary_count,
-               parquet_path, instrument_json
+               parquet_path, instrument_json${hasPluginContextCol ? ", plugin_context_json" : ""}
         FROM evidence_snapshots
         WHERE snapshot_id = ?
       `,
@@ -772,7 +832,26 @@ export class SnapshotStore {
       liquidations,
       orderBookSummaries,
     };
-    const recomputedSha = canonicalPayloadHash(view);
+
+    let pluginContext: SnapshotPluginContextEntry[] | undefined;
+    if (
+      hasPluginContextCol &&
+      row.plugin_context_json !== null &&
+      row.plugin_context_json !== undefined
+    ) {
+      if (typeof row.plugin_context_json !== "string") {
+        throw new Error(`Invalid plugin_context_json type for ${snapshotId}`);
+      }
+      const rawCtx = JSON.parse(row.plugin_context_json) as unknown;
+      if (!Array.isArray(rawCtx)) {
+        throw new Error(`Invalid plugin_context_json array for ${snapshotId}`);
+      }
+      pluginContext = normalizePluginContext(
+        rawCtx.map((entry) => SnapshotPluginContextEntrySchema.parse(entry)),
+      );
+    }
+
+    const recomputedSha = canonicalPayloadHash(view, pluginContext);
     if (recomputedSha !== row.sha256) {
       throw new Error(
         `Snapshot payload SHA-256 mismatch for ${snapshotId}: expected ${String(row.sha256)}, got ${recomputedSha}`,
@@ -793,6 +872,7 @@ export class SnapshotStore {
       orderBookSummaryCount:
         typeof row.orderbook_summary_count === "number" ? row.orderbook_summary_count : 0,
       parquetPath: absParquetPath,
+      ...(pluginContext !== undefined ? { pluginContext } : {}),
     });
     return { ...base, view };
   }

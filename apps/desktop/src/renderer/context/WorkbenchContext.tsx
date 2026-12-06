@@ -27,6 +27,10 @@ import type {
   OutputSource,
   PluginSeriesRenderMeta,
   ProposalDraft,
+  ResearchScanJobRecord,
+  ResearchScanJobRequest,
+  ResearchScanJobSummary,
+  SnapshotReplayParameterSource,
   SystemTradingMode,
   Timeframe,
   VenueDataCapability,
@@ -51,9 +55,38 @@ import type {
 
 export type WorkbenchTheme = "dark" | "light";
 
-export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
+export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook" | "research";
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
+
+export type CreateAlertRuleInput =
+  | {
+      readonly name: string;
+      readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
+      readonly value: string;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "plugin_signal";
+      readonly pluginId: string;
+      readonly signalName: string;
+    };
+
+export interface SnapshotReplayTriggerMeta {
+  readonly triggerTs?: number;
+  readonly triggerPrice?: DecimalStr;
+  readonly triggerLabel?: string;
+}
+
+export interface ChartPaneReplayBinding {
+  readonly snapshot: EvidenceSnapshot;
+  readonly parameterSource: SnapshotReplayParameterSource;
+  readonly pluginWarnings?: readonly string[];
+  readonly triggerMeta?: SnapshotReplayTriggerMeta;
+  readonly markerTs: number | null;
+  readonly previousInstrumentId: string;
+  readonly previousTimeframe: Timeframe;
+}
 
 export interface ChartPaneSlot {
   readonly id: string;
@@ -79,6 +112,8 @@ export interface ChartPaneBinding {
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly selectedOverlayIds?: readonly string[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly replay?: ChartPaneReplayBinding | null;
+  readonly onExitReplay?: () => void;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
   readonly onOpenSymbolPicker: () => void;
@@ -158,6 +193,8 @@ export interface WorkbenchContextValue {
   readonly triggers: readonly AlertTriggerEvent[];
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
+  readonly focusedReplay?: ChartPaneReplayBinding | null;
+  readonly paneReplayByPaneId?: Readonly<Record<string, ChartPaneReplayBinding>>;
   readonly rightInspectorTab?: RightInspectorTab | null;
   readonly openSideTabs?: readonly RightInspectorTab[];
   readonly bottomConsoleTab?: BottomConsoleTab | null;
@@ -194,13 +231,10 @@ export interface WorkbenchContextValue {
     price?: DecimalStr,
   ): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
-  createAlertRule(input: {
-    readonly name: string;
-    readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
-    readonly value: string;
-  }): Promise<void>;
+  createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
-  inspectSnapshot(snapshotId: string): Promise<void>;
+  inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
+  exitSnapshotReplay?(paneId?: string): void;
   clearInspectedSnapshot(): void;
   triggerLatchingStop(reason: string): Promise<void>;
   releaseLatchingStop(): Promise<void>;
@@ -222,6 +256,14 @@ export interface WorkbenchContextValue {
   toggleRightInspector?(tab: RightInspectorTab): void;
   openBottomConsole?(tab: BottomConsoleTab): void;
   toggleBottomConsole?(tab: BottomConsoleTab): void;
+  submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
+  listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
+  getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  navigateToTimestamp?(
+    ts: number,
+    options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
+  ): Promise<void>;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

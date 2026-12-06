@@ -25,8 +25,13 @@ import type {
   OutputSource,
   PluginConfig,
   PluginSeriesRenderMeta,
+  PluginSignalSpec,
   PointInTimeView,
   ProposalDraft,
+  ResearchScanJobRecord,
+  ResearchScanJobRequest,
+  ResearchScanJobSummary,
+  SnapshotReplayPayload,
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
@@ -82,6 +87,7 @@ export interface PluginDescriptor {
     readonly description?: string;
     readonly paramsSchema: Record<string, PluginParamField>;
     readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
+    readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
   };
   readonly config: PluginConfig | null;
 }
@@ -183,6 +189,7 @@ export interface TalariaGatewayClient {
   disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
+  replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
   listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
@@ -211,6 +218,10 @@ export interface TalariaGatewayClient {
   ): Promise<MicrostructureStateResponse>;
   listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
+  submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
+  listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
+  getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -464,6 +475,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     }
   }
 
+  replaySnapshot(snapshotId: string): Promise<SnapshotReplayPayload> {
+    return this.requestJson(`/api/snapshots/${encodeURIComponent(snapshotId)}/replay`);
+  }
+
   listAuditRecords(limit = 20): Promise<readonly AuditRecord[]> {
     return this.requestJson(`/api/audit?limit=${limit}`);
   }
@@ -584,6 +599,29 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/streams/pinned", {
       method: "POST",
       body: JSON.stringify({ instrumentIds }),
+    });
+  }
+
+  submitResearchJob(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> {
+    return this.requestJson("/api/research/jobs", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listResearchJobs(limit?: number): Promise<readonly ResearchScanJobSummary[]> {
+    const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/research/jobs${query}`);
+  }
+
+  getResearchJob(jobId: string): Promise<ResearchScanJobRecord> {
+    return this.requestJson(`/api/research/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  cancelResearchJob(jobId: string): Promise<ResearchScanJobRecord> {
+    return this.requestJson(`/api/research/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
     });
   }
 
