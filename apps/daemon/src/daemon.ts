@@ -304,7 +304,7 @@ export async function startTalariaDaemon(
           timeframe: "1m",
           includeDerivatives: true,
         });
-        for (const tf of ["15m", "4h", "1d", "1w", "1M"] as const) {
+        for (const tf of ["15m", "1h", "4h", "1d", "1w", "1M"] as const) {
           await dataFoundation.backfill({
             instrumentId: id,
             timeframe: tf,

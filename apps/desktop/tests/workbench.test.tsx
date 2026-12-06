@@ -1660,7 +1660,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(calls.selectVenueInstrument).toHaveBeenCalledWith("okx", "OKX:SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
-      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:SOL-USDT-SPOT", "1m", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:SOL-USDT-SPOT", "1h", expect.any(Number), 200);
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
       expect(triggerText).toContain("OKX");
       expect(triggerText).toContain("现货");
@@ -1891,7 +1891,7 @@ describe("Workbench UI", () => {
         contractType: "perpetual",
         timeframes: [
           {
-            timeframe: "1m",
+            timeframe: "1h",
             earliestBarTs: 1_700_000_000_000,
             latestBarTs: 1_700_000_600_000,
             barCount: 8,
@@ -1989,7 +1989,7 @@ describe("Workbench UI", () => {
     expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-taker_buy_volume").textContent).toContain("缺失");
     expect(within(btcCard).getByTestId("dataset-gap-badge-BINANCE:BTC-USDT-PERP").textContent).toBe("存在断层");
     expect(
-      within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m").className,
+      within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1h").className,
     ).toContain("has-gap");
     expect(
       within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-15m").className,
@@ -2156,7 +2156,7 @@ describe("Workbench UI", () => {
         contractType: "perpetual",
         timeframes: [
           {
-            timeframe: "1m",
+            timeframe: "1h",
             earliestBarTs: 1_700_000_000_000,
             latestBarTs: 1_700_000_600_000,
             barCount: 8,
@@ -2202,7 +2202,7 @@ describe("Workbench UI", () => {
         jobId: "sync-1",
         venue: "binance",
         instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframes: ["1m"],
+        timeframes: ["1h"],
         includeDerivatives: true,
         rangePreset: "incremental",
         startTs: 1_700_000_000_000,
@@ -2449,18 +2449,18 @@ describe("Workbench UI", () => {
       <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
     );
 
-    // Initial load: 1m · 5 bars
+    // Initial load: 1h · 5 bars
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 5 bars");
     });
 
     const tfBar = screen.getByTestId("chart-timeframe-bar");
 
-    // Switch to 4h while request stays pending: chart stays mounted on 1m · 5 bars with loading badge
+    // Switch to 4h while request stays pending: chart stays mounted on 1h · 5 bars with loading badge
     fireEvent.click(within(tfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
       expect(screen.getByTestId("chart-loading-badge")).toBeTruthy();
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 5 bars");
     });
 
     // Rapidly switch to 15m before 4h resolves: 15m · 3 bars should render
@@ -2494,7 +2494,7 @@ describe("Workbench UI", () => {
     const baseTs = 1_700_000_000_000;
     const olderBars: BarRecord[] = [-3, -2, -1].map((i) => ({
       instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1m" as const,
+      timeframe: "1h" as const,
       tsEvent: baseTs + i * 60_000,
       tsAvailable: baseTs + (i + 1) * 60_000,
       open: assertDecimalStr("49950"),
@@ -2527,7 +2527,7 @@ describe("Workbench UI", () => {
     );
 
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 5 bars");
     });
 
     const loadMoreBtn = screen.getByTestId("load-more-history-btn") as HTMLButtonElement;
@@ -2537,13 +2537,13 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(queryBarsSpy).toHaveBeenCalledWith(
         "BINANCE:BTC-USDT-PERP",
-        "1m",
+        "1h",
         expect.any(Number),
         300,
         false,
         baseTs,
       );
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 8 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 8 bars");
     });
 
     // Click again when exchange has no older bars -> transitions to Earliest (disabled)
@@ -2602,7 +2602,7 @@ describe("Workbench UI", () => {
     );
 
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 5 bars");
     });
 
     fireEvent.click(within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", { name: "4h" }));
@@ -2636,7 +2636,7 @@ describe("Workbench UI", () => {
     );
 
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 5 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 5 bars");
     });
 
     const computeCountBefore = computeSpy.mock.calls.length;
@@ -2648,12 +2648,12 @@ describe("Workbench UI", () => {
       type: "market.bars_backfilled",
       tsUtc: baseTs + 420_000,
       instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1m",
+      timeframe: "1h",
       reason: "gap_heal",
       bars: [
         {
           instrumentId: "BINANCE:BTC-USDT-PERP",
-          timeframe: "1m",
+          timeframe: "1h",
           tsEvent: baseTs + 240_000,
           tsAvailable: baseTs + 300_000,
           open: assertDecimalStr("50040"),
@@ -2666,7 +2666,7 @@ describe("Workbench UI", () => {
         },
         {
           instrumentId: "BINANCE:BTC-USDT-PERP",
-          timeframe: "1m",
+          timeframe: "1h",
           tsEvent: baseTs + 300_000,
           tsAvailable: baseTs + 360_000,
           open: assertDecimalStr("50065"),
@@ -2679,7 +2679,7 @@ describe("Workbench UI", () => {
         },
         {
           instrumentId: "BINANCE:BTC-USDT-PERP",
-          timeframe: "1m",
+          timeframe: "1h",
           tsEvent: baseTs + 360_000,
           tsAvailable: baseTs + 420_000,
           open: assertDecimalStr("50085"),
@@ -2717,7 +2717,7 @@ describe("Workbench UI", () => {
     });
 
     await waitFor(() => {
-      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1m · 7 bars");
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 7 bars");
       expect(screen.getByTestId("panel-chart").textContent).toContain("50100");
     });
 
@@ -2983,7 +2983,7 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(calls.setFocusedStreams).toHaveBeenCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
       ]);
     });
 
@@ -3023,11 +3023,11 @@ describe("Workbench UI", () => {
 
   it("shows ChartPane bar-continuity-badge on unarchived Viewing Cache gap and retries via refreshAll on click", async () => {
     const baseTs = 1_700_000_000_000;
-    const gappedBars: BarRecord[] = [0, 1, 20, 21].map((i) => ({
+    const gappedBars: BarRecord[] = [0, 1, 5, 6].map((i) => ({
       instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1m",
-      tsEvent: baseTs + i * 60_000,
-      tsAvailable: baseTs + (i + 1) * 60_000,
+      timeframe: "1h",
+      tsEvent: baseTs + i * 3_600_000,
+      tsAvailable: baseTs + (i + 1) * 3_600_000,
       open: assertDecimalStr("50000"),
       high: assertDecimalStr("50010"),
       low: assertDecimalStr("49990"),
@@ -3093,6 +3093,11 @@ describe("Workbench UI", () => {
     expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
     expect(screen.queryByTestId("chart-grid-cell-pane-1")).toBeNull();
     expect(screen.queryByTestId("chart-pane-header-pane-0")).toBeNull();
+    expect(
+      within(screen.getByTestId("chart-timeframe-bar"))
+        .getByRole("button", { name: "1h" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
     expect(document.querySelector(".header-add-chart-btn")).toBeNull();
     expect(screen.queryByTestId("chart-link-symbol-btn")).toBeNull();
     expect(screen.getByTestId("chart-layout-switcher")).toBeTruthy();
@@ -3107,7 +3112,7 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(calls.setFocusedStreams).toHaveBeenCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
       ]);
     });
 
@@ -3127,7 +3132,7 @@ describe("Workbench UI", () => {
         200,
       );
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
       ]);
     });
@@ -3149,10 +3154,10 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
       expect(screen.getByTestId("chart-grid-cell-pane-3")).toBeTruthy();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
       ]);
     });
   });
@@ -3172,7 +3177,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
       ]);
     });
@@ -3189,7 +3194,7 @@ describe("Workbench UI", () => {
     });
     expect(queryBarsSpy.mock.calls.length).toBe(queryCountBeforeFocus);
 
-    // Change timeframe on pane-1 only; pane-0 stays at 1m
+    // Change timeframe on pane-1 only; pane-0 stays at 1h
     const pane1El = screen.getByTestId("chart-grid-cell-pane-1");
     const pane0El = screen.getByTestId("chart-grid-cell-pane-0");
     fireEvent.click(within(pane1El).getByRole("button", { name: "30m" }));
@@ -3199,10 +3204,10 @@ describe("Workbench UI", () => {
         within(pane1El).getByRole("button", { name: "30m" }).getAttribute("aria-pressed"),
       ).toBe("true");
       expect(
-        within(pane0El).getByRole("button", { name: "1m" }).getAttribute("aria-pressed"),
+        within(pane0El).getByRole("button", { name: "1h" }).getAttribute("aria-pressed"),
       ).toBe("true");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "30m" },
       ]);
     });
@@ -3249,14 +3254,14 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
     });
 
-    // Enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1m/15m
+    // Enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1h/15m
     fireEvent.click(screen.getByTestId("chart-link-symbol-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("chart-link-symbol-btn").getAttribute("aria-pressed")).toBe("true");
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("SOL/USDT");
       expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1m" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1h" },
         { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "15m" },
       ]);
     });
@@ -3276,7 +3281,7 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("OKX");
       expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("OKX");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "1m" },
+        { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "1h" },
         { instrumentId: "OKX:SOL-USDT-SPOT", timeframe: "15m" },
       ]);
     });
@@ -3296,10 +3301,10 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("pane-close-btn-pane-3")).toBeTruthy();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
       ]);
     });
 
@@ -3314,7 +3319,7 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("chart-grid-cell-pane-0")).toBeNull();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
       ]);
     });
 
@@ -3327,7 +3332,7 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
       expect(screen.queryByTestId("chart-pane-header-pane-2")).toBeNull();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
       ]);
     });
   });
@@ -3349,7 +3354,7 @@ describe("Workbench UI", () => {
     const liveOverlay: ChartOverlay = {
       overlayId: "det-live-ov",
       instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1m",
+      timeframe: "1h",
       kind: "key_level",
       source: "DETERMINISTIC",
       pluginId: "indicator.ema",
@@ -3379,7 +3384,7 @@ describe("Workbench UI", () => {
         type: "plugin.evaluated",
         tsUtc: liveCutoffTs,
         instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframe: "1m",
+        timeframe: "1h",
         pluginId: "indicator.ema",
         cutoffTs: liveCutoffTs,
         overlays: [liveOverlay],
@@ -3399,7 +3404,7 @@ describe("Workbench UI", () => {
         type: "plugin.evaluated",
         tsUtc: liveCutoffTs + 1_000,
         instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframe: "1m",
+        timeframe: "1h",
         pluginId: "indicator.ema",
         cutoffTs: staleCutoffTs,
         overlays: [staleOverlay],

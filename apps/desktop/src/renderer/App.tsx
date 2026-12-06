@@ -107,10 +107,10 @@ const MAX_COMPUTE_STATE_BARS = 2000;
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
 
 const DEFAULT_PANE_SLOTS: readonly ChartPaneSlot[] = [
-  { id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1m" },
+  { id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
   { id: "pane-1", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-  { id: "pane-2", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-  { id: "pane-3", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+  { id: "pane-2", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+  { id: "pane-3", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
 ];
 
 function getVisiblePaneCount(layout: ChartLayoutMode): number {
