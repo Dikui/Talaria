@@ -146,3 +146,45 @@ export const PluginConfigSchema = z.object({
 });
 
 export type PluginConfig = z.infer<typeof PluginConfigSchema>;
+
+export const PLUGIN_KINDS = ["indicator", "structure", "signal"] as const;
+export const PluginKindSchema = z.enum(PLUGIN_KINDS);
+export type PluginKind = z.infer<typeof PluginKindSchema>;
+
+export const PLUGIN_SIGNAL_DIRECTIONS = ["bullish", "bearish", "neutral"] as const;
+export const PluginSignalDirectionSchema = z.enum(PLUGIN_SIGNAL_DIRECTIONS);
+export type PluginSignalDirection = z.infer<typeof PluginSignalDirectionSchema>;
+
+export const PluginSignalSpecSchema = z.object({
+  label: z.string().trim().min(1),
+  direction: PluginSignalDirectionSchema,
+  description: z.string().trim().min(1).optional(),
+});
+
+export type PluginSignalSpec = z.infer<typeof PluginSignalSpecSchema>;
+
+export const PluginSeriesRenderMetaSchema = z.object({
+  label: z.string().min(1),
+  pane: z.enum(["price", "subpane"]),
+  style: z.enum(["line", "histogram"]).optional(),
+});
+
+export const PluginManifestSchema = z.object({
+  id: z.string().min(1),
+  version: z.string().min(1),
+  kind: PluginKindSchema,
+  displayName: z.string().min(1),
+  description: z.string().optional(),
+  paramsSchema: z.record(z.string(), z.unknown()),
+  seriesSchema: z.record(z.string(), PluginSeriesRenderMetaSchema).optional(),
+  signalsSchema: z.record(z.string().min(1), PluginSignalSpecSchema).optional(),
+});
+
+export type PluginManifestDescriptor = z.infer<typeof PluginManifestSchema>;
+
+export const PluginDescriptorSchema = z.object({
+  manifest: PluginManifestSchema,
+  config: PluginConfigSchema.nullable(),
+});
+
+export type PluginDescriptor = z.infer<typeof PluginDescriptorSchema>;

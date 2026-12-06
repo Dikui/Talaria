@@ -23,9 +23,11 @@ import {
   type MarketFeed,
 } from "@talaria/data-foundation";
 import {
+  computeBarCloseTs,
   createPluginReadonlyContext,
 } from "@talaria/plugin-sdk";
 import {
+  attachExtraTimeframeBars,
   executeFutureAppendInvariance,
   executeLookAheadAudit,
   findPitViolations,
@@ -114,12 +116,38 @@ function applyCausalViewBounds(
   const orderBookSummaries = view.orderBookSummaries
     ? filterCausalItems(view.orderBookSummaries, cutoffTs, maxEventTs)
     : undefined;
+  let extraTimeframeBars = view.extraTimeframeBars;
+  let extraChanged = false;
+  if (view.extraTimeframeBars) {
+    const causalCloseLimit = Math.min(cutoffTs, maxEventTs + 1);
+    const boundedExtra: Partial<Record<Timeframe, readonly BarRecord[]>> = {};
+    for (const [tfKey, extraBars] of Object.entries(view.extraTimeframeBars)) {
+      if (!extraBars) {
+        continue;
+      }
+      const tf = tfKey as Timeframe;
+      const filtered = filterCausalItems(
+        extraBars,
+        cutoffTs,
+        maxEventTs,
+        (b) => b.isClosed && computeBarCloseTs(b.tsEvent, tf) <= causalCloseLimit,
+      );
+      if (filtered !== extraBars) {
+        extraChanged = true;
+      }
+      boundedExtra[tf] = filtered;
+    }
+    if (extraChanged) {
+      extraTimeframeBars = boundedExtra;
+    }
+  }
 
   if (
     bars === view.bars &&
     derivatives === view.derivatives &&
     liquidations === view.liquidations &&
-    orderBookSummaries === view.orderBookSummaries
+    orderBookSummaries === view.orderBookSummaries &&
+    !extraChanged
   ) {
     return view;
   }
@@ -130,6 +158,7 @@ function applyCausalViewBounds(
     derivatives,
     ...(liquidations !== undefined ? { liquidations } : {}),
     ...(orderBookSummaries !== undefined ? { orderBookSummaries } : {}),
+    ...(extraTimeframeBars !== undefined ? { extraTimeframeBars } : {}),
   };
 }
 
@@ -423,7 +452,7 @@ export class ResearchScanner {
       request.pluginIds,
       request.pluginParams,
     );
-    const requirements = resolvePluginDataRequirements(selectedPlugins);
+    const requirements = resolvePluginDataRequirements(selectedPlugins, request.timeframe);
 
     const discovery = await this.loadDiscoveryData({
       instrumentId: request.instrumentId,
@@ -529,15 +558,23 @@ export class ResearchScanner {
     if (scanIndices.length > 0 && scanIndices[0]! > 0) {
       const preBar = allBars[scanIndices[0]! - 1]!;
       const preMaxEventTs = barCloseTs(preBar.tsEvent, request.timeframe) - 1;
-      const preView = await this.dataFoundation.queryPit({
+      const preLimitBars = Math.max(1, warmupBars);
+      const preBaseView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: preBar.tsAvailable,
         maxEventTs: preMaxEventTs,
-        limitBars: Math.max(1, warmupBars),
+        limitBars: preLimitBars,
         includeDerivatives: requirements.needsDerivatives,
         includeLiquidations: requirements.needsLiquidations,
         includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      });
+      const preView = await attachExtraTimeframeBars({
+        dataFoundation: this.dataFoundation,
+        view: preBaseView,
+        extraTimeframes: requirements.extraTimeframes,
+        limitBars: preLimitBars,
+        maxCloseTs: preMaxEventTs + 1,
       });
       assertPitViewIntegrity(preView, preBar.tsAvailable);
       const causalPreView = applyCausalViewBounds(
@@ -578,15 +615,23 @@ export class ResearchScanner {
       const pos = scanIndices[stepIdx]!;
       const bar = allBars[pos]!;
       const barMaxEventTs = barCloseTs(bar.tsEvent, request.timeframe) - 1;
-      const pitView = await this.dataFoundation.queryPit({
+      const stepLimitBars = warmupBars + stepIdx + 1;
+      const basePitView = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         cutoffTs: bar.tsAvailable,
         maxEventTs: barMaxEventTs,
-        limitBars: warmupBars + stepIdx + 1,
+        limitBars: stepLimitBars,
         includeDerivatives: requirements.needsDerivatives,
         includeLiquidations: requirements.needsLiquidations,
         includeOrderBookSummaries: requirements.needsOrderBookSummaries,
+      });
+      const pitView = await attachExtraTimeframeBars({
+        dataFoundation: this.dataFoundation,
+        view: basePitView,
+        extraTimeframes: requirements.extraTimeframes,
+        limitBars: stepLimitBars,
+        maxCloseTs: barMaxEventTs + 1,
       });
       assertPitViewIntegrity(pitView, bar.tsAvailable);
       const causalPitView = applyCausalViewBounds(

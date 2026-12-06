@@ -13,7 +13,13 @@ import {
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
-import type { BarLiquidationSummary, PluginReadonlyContext } from "./contracts.js";
+import type {
+  BarLiquidationSummary,
+  PluginComputedResult,
+  PluginDataRequirements,
+  PluginReadonlyContext,
+  TalariaPlugin,
+} from "./contracts.js";
 
 const FinDecimal = Decimal.clone({
   precision: 34,
@@ -21,6 +27,20 @@ const FinDecimal = Decimal.clone({
 });
 
 const ZERO_DEC_STR: DecimalStr = assertDecimalStr("0");
+const EMPTY_BARS: readonly BarRecord[] = Object.freeze([]);
+
+export function resolveEffectivePluginDataRequirements<TParams>(
+  plugin: Pick<
+    TalariaPlugin<TParams, PluginComputedResult>,
+    "manifest" | "resolveDataRequirements"
+  >,
+  params: TParams,
+  primaryTimeframe: Timeframe,
+): PluginDataRequirements | undefined {
+  return plugin.resolveDataRequirements
+    ? plugin.resolveDataRequirements(params, primaryTimeframe)
+    : plugin.manifest.dataRequirements;
+}
 
 function formatFinDecimal(value: InstanceType<typeof FinDecimal>): DecimalStr {
   if (!value.isFinite()) {
@@ -156,6 +176,25 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     (item) => `${item.instrumentId}|${item.tsEvent}`,
     () => true,
   );
+  const extraTimeframeBarsByTf = new Map<Timeframe, readonly BarRecord[]>();
+  if (view.extraTimeframeBars) {
+    for (const [tfKey, rawBars] of Object.entries(view.extraTimeframeBars)) {
+      if (!rawBars || tfKey === view.timeframe) {
+        continue;
+      }
+      const tf = tfKey as Timeframe;
+      const filtered = latestVisibleByKey(
+        rawBars,
+        view.cutoffTs,
+        (bar) => `${bar.instrumentId}:${tf}:${bar.tsEvent}`,
+        (bar) =>
+          bar.timeframe === tf &&
+          bar.isClosed &&
+          computeBarCloseTs(bar.tsEvent, tf) <= view.cutoffTs,
+      );
+      extraTimeframeBarsByTf.set(tf, filtered);
+    }
+  }
 
   const derivativesByKind = new Map<DerivativeKind, readonly DerivativeRecord[]>();
   const alignedByKind = new Map<DerivativeKind, readonly (DerivativeRecord | null)[]>();
@@ -192,6 +231,12 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     derivatives,
     liquidations,
     orderBookSummaries,
+    getTimeframeBars(timeframe: Timeframe): readonly BarRecord[] {
+      if (timeframe === view.timeframe) {
+        return bars;
+      }
+      return extraTimeframeBarsByTf.get(timeframe) ?? EMPTY_BARS;
+    },
     getDerivatives,
     getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null {
       const effectiveTs = targetTs <= view.cutoffTs ? targetTs : view.cutoffTs;

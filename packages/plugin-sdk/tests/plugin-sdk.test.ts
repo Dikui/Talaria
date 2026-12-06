@@ -15,6 +15,7 @@ import {
   type BarLiquidationSummary,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
+  type PluginSignalSpec,
   type TalariaPlugin,
 } from "../src/index.js";
 
@@ -456,5 +457,169 @@ describe("@talaria/plugin-sdk contracts", () => {
       "1.1",
       "2.5",
     ]);
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: small | Kind: spec
+  it("accepts optional signalsSchema on PluginManifest", () => {
+    const signalSpec: PluginSignalSpec = {
+      label: "Bullish Cross",
+      direction: "bullish",
+      description: "Fast crosses above slow.",
+    };
+    const plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult> = {
+      manifest: {
+        id: "signal.test-schema",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "Test Schema Signal",
+        paramsSchema: {},
+        signalsSchema: {
+          bullish_cross: signalSpec,
+        },
+      },
+      compute() {
+        return { signals: [] };
+      },
+    };
+    expect(plugin.manifest.signalsSchema?.bullish_cross?.direction).toBe("bullish");
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.2 | Scale: small | Kind: spec
+  it("getTimeframeBars returns primary bars, frozen empty array when missing, and strictly filters extraTimeframeBars against look-ahead", () => {
+    const base = makeView();
+    // 1_700_006_400_000 is aligned to 4h UTC boundary: 1700006400000 % 14400000 === 0
+    const h4Start = 1_700_006_400_000;
+    const h4SecondStart = h4Start + 14_400_000;
+    // Cutoff is 1h15m after h4SecondStart: first 4h bar is closed, second 4h bar is STILL in progress!
+    const cutoffTs = h4SecondStart + 4_500_000;
+
+    const mtfView: PointInTimeView = {
+      ...base,
+      cutoffTs,
+      bars: [
+        {
+          instrumentId: base.instrument.instrumentId,
+          timeframe: "15m",
+          tsEvent: cutoffTs - 900_000,
+          tsAvailable: cutoffTs,
+          open: assertDecimalStr("50000"),
+          high: assertDecimalStr("50100"),
+          low: assertDecimalStr("49900"),
+          close: assertDecimalStr("50050"),
+          volume: assertDecimalStr("10"),
+          isClosed: true,
+        },
+      ],
+      extraTimeframeBars: {
+        "4h": [
+          // Newer revision out of order, should win and sort ascending
+          {
+            instrumentId: base.instrument.instrumentId,
+            timeframe: "4h",
+            tsEvent: h4Start,
+            tsAvailable: h4Start + 14_400_500,
+            open: assertDecimalStr("49500"),
+            high: assertDecimalStr("50200"),
+            low: assertDecimalStr("49400"),
+            close: assertDecimalStr("50100"),
+            volume: assertDecimalStr("400"),
+            isClosed: true,
+            revision: 2,
+          },
+          {
+            instrumentId: base.instrument.instrumentId,
+            timeframe: "4h",
+            tsEvent: h4Start,
+            tsAvailable: h4Start + 14_400_000,
+            open: assertDecimalStr("49500"),
+            high: assertDecimalStr("50100"),
+            low: assertDecimalStr("49400"),
+            close: assertDecimalStr("50000"),
+            volume: assertDecimalStr("390"),
+            isClosed: true,
+            revision: 1,
+          },
+          // In-progress 4h bar (closes at h4SecondStart + 14_400_000 > cutoffTs) — MUST NOT LEAK even if marked closed
+          {
+            instrumentId: base.instrument.instrumentId,
+            timeframe: "4h",
+            tsEvent: h4SecondStart,
+            tsAvailable: cutoffTs,
+            open: assertDecimalStr("50100"),
+            high: assertDecimalStr("50900"),
+            low: assertDecimalStr("50050"),
+            close: assertDecimalStr("50800"),
+            volume: assertDecimalStr("999"),
+            isClosed: true,
+          },
+          // Unclosed bar
+          {
+            instrumentId: base.instrument.instrumentId,
+            timeframe: "4h",
+            tsEvent: h4Start - 14_400_000,
+            tsAvailable: h4Start,
+            open: assertDecimalStr("49000"),
+            high: assertDecimalStr("49500"),
+            low: assertDecimalStr("48900"),
+            close: assertDecimalStr("49400"),
+            volume: assertDecimalStr("100"),
+            isClosed: false,
+          },
+          // Future tsAvailable > cutoffTs
+          {
+            instrumentId: base.instrument.instrumentId,
+            timeframe: "4h",
+            tsEvent: h4Start - 28_800_000,
+            tsAvailable: cutoffTs + 1,
+            open: assertDecimalStr("48000"),
+            high: assertDecimalStr("48500"),
+            low: assertDecimalStr("47900"),
+            close: assertDecimalStr("48400"),
+            volume: assertDecimalStr("100"),
+            isClosed: true,
+          },
+        ],
+      },
+    };
+
+    const ctx = createPluginReadonlyContext(mtfView);
+    expect(ctx.getTimeframeBars("15m")).toBe(ctx.bars);
+
+    const h4Bars = ctx.getTimeframeBars("4h");
+    expect(h4Bars).toHaveLength(1);
+    expect(h4Bars[0]?.tsEvent).toBe(h4Start);
+    expect(h4Bars[0]?.close).toBe("50100");
+    expect(h4Bars[0]?.revision).toBe(2);
+    expect(Object.isFrozen(h4Bars)).toBe(true);
+    expect(Object.isFrozen(h4Bars[0])).toBe(true);
+
+    const missingBars = ctx.getTimeframeBars("1d");
+    expect(missingBars).toEqual([]);
+    expect(Object.isFrozen(missingBars)).toBe(true);
+
+    // Also verifies resolveDataRequirements & extraTimeframes contract on TalariaPlugin
+    const mtfPlugin: TalariaPlugin<{ readonly htf: "4h" | "1d" }, PluginComputedResult> = {
+      manifest: {
+        id: "indicator.mtf-test",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "MTF Test",
+        paramsSchema: {
+          htf: { type: "enum", label: "HTF", defaultValue: "4h", options: ["4h", "1d"] },
+        },
+        dataRequirements: { extraTimeframes: ["4h"] },
+      },
+      resolveDataRequirements(params) {
+        return { extraTimeframes: [params.htf] };
+      },
+      compute(c) {
+        return {
+          series: {
+            htfClose: c.getTimeframeBars("4h").map((b) => ({ tsEvent: b.tsEvent, value: b.close })),
+          },
+        };
+      },
+    };
+    expect(mtfPlugin.resolveDataRequirements?.({ htf: "1d" }, "15m").extraTimeframes).toEqual(["1d"]);
   });
 });

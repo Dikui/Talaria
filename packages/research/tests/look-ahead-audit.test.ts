@@ -298,4 +298,107 @@ describe("Look-Ahead Parity Audit", () => {
     expect(statefulReport.passed).toBe(false);
     expect(statefulReport.mismatches.some((m) => m.reason === "NON_DETERMINISTIC_OUTPUT")).toBe(true);
   });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.2 | Scale: medium | Kind: spec
+  it("verifies look-ahead and future-append invariance for multi-timeframe plugins", async () => {
+    const h4Start = 1_700_006_400_000;
+    const h4Close = h4Start + 14_400_000;
+    const m15Step = 900_000;
+
+    const pastDir = makeTempDir();
+    const extDir = makeTempDir();
+    const pastDf = new TalariaDataFoundation({ dataDir: pastDir, now: () => h4Close });
+    const extDf = new TalariaDataFoundation({ dataDir: extDir, now: () => h4Close + 14_400_000 });
+
+    const sharedBars: BarRecord[] = [
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "4h",
+        tsEvent: h4Start - 14_400_000,
+        tsAvailable: h4Start,
+        open: assertDecimalStr("49000"),
+        high: assertDecimalStr("49500"),
+        low: assertDecimalStr("48900"),
+        close: assertDecimalStr("49400"),
+        volume: assertDecimalStr("200"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        tsEvent: h4Start,
+        tsAvailable: h4Start + m15Step,
+        open: assertDecimalStr("49400"),
+        high: assertDecimalStr("49600"),
+        low: assertDecimalStr("49350"),
+        close: assertDecimalStr("49550"),
+        volume: assertDecimalStr("20"),
+        isClosed: true,
+      },
+    ];
+
+    for (const bar of sharedBars) {
+      await pastDf.ingestBar(bar);
+      await extDf.ingestBar(bar);
+    }
+
+    // Future 4h bar appended ONLY to extended DataFoundation
+    await extDf.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "4h",
+      tsEvent: h4Start,
+      tsAvailable: h4Close,
+      open: assertDecimalStr("49400"),
+      high: assertDecimalStr("52000"),
+      low: assertDecimalStr("49300"),
+      close: assertDecimalStr("51800"),
+      volume: assertDecimalStr("900"),
+      isClosed: true,
+    });
+
+    const mtfPlugin: TalariaPlugin = {
+      manifest: {
+        id: "test.mtf-audit",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "MTF Audit",
+        paramsSchema: {},
+        dataRequirements: { extraTimeframes: ["4h"] },
+      },
+      compute(ctx) {
+        const h4Bars = ctx.getTimeframeBars("4h");
+        const lastH4 = h4Bars[h4Bars.length - 1];
+        return {
+          series: {
+            h4Close: lastH4 ? [{ tsEvent: lastH4.tsEvent, value: lastH4.close }] : [],
+          },
+        };
+      },
+    };
+    const registry = new PluginRegistry();
+    registry.registerPlugin(mtfPlugin);
+
+    const scanner = createResearchScanner({ dataFoundation: extDf, registry });
+    const lookAheadReport = await scanner.runLookAheadAudit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTimestamps: [h4Start + m15Step, h4Close],
+    });
+    expect(lookAheadReport.passed).toBe(true);
+    expect(lookAheadReport.mismatches).toEqual([]);
+
+    const appendReport = await auditFutureAppendInvariance({
+      pastDataFoundation: pastDf,
+      extendedDataFoundation: extDf,
+      registry,
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTimestamps: [h4Start + m15Step],
+    });
+    expect(appendReport.passed).toBe(true);
+    expect(appendReport.mismatches).toEqual([]);
+
+    await pastDf.close();
+    await extDf.close();
+  });
 });

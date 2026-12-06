@@ -69,6 +69,48 @@ export const STRUCTURE_TOUCH_MANIFEST: PluginManifest = {
       max: MAX_MIN_GAP_PCT,
     },
   },
+  signalsSchema: {
+    structure_break_up: {
+      label: "Structure Break Up",
+      direction: "bullish",
+      description: "Latest closed bar breaks and closes above a confirmed swing high resistance.",
+    },
+    structure_touch_resistance: {
+      label: "Structure Touch Resistance",
+      direction: "bearish",
+      description: "Latest closed bar tests a confirmed swing high resistance without closing above.",
+    },
+    structure_break_down: {
+      label: "Structure Break Down",
+      direction: "bearish",
+      description: "Latest closed bar breaks and closes below a confirmed swing low support.",
+    },
+    structure_touch_support: {
+      label: "Structure Touch Support",
+      direction: "bullish",
+      description: "Latest closed bar tests a confirmed swing low support without closing below.",
+    },
+    fvg_break_bearish: {
+      label: "FVG Break Bearish",
+      direction: "bearish",
+      description: "Latest closed bar breaks and closes below an unfilled bullish FVG.",
+    },
+    fvg_touch_bullish: {
+      label: "FVG Touch Bullish",
+      direction: "bullish",
+      description: "Latest closed bar tests an unfilled bullish FVG zone.",
+    },
+    fvg_break_bullish: {
+      label: "FVG Break Bullish",
+      direction: "bullish",
+      description: "Latest closed bar breaks and closes above an unfilled bearish FVG.",
+    },
+    fvg_touch_bearish: {
+      label: "FVG Touch Bearish",
+      direction: "bearish",
+      description: "Latest closed bar tests an unfilled bearish FVG zone.",
+    },
+  },
 };
 
 interface ConfirmedSwing {

@@ -45,6 +45,7 @@ import {
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
+  type PluginDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
   type Principal,
@@ -119,18 +120,7 @@ export interface ReviewDraftResult {
   readonly promotedOverlay?: ChartOverlay;
 }
 
-export interface PluginDescriptor {
-  readonly manifest: {
-    readonly id: string;
-    readonly version: string;
-    readonly kind: string;
-    readonly displayName: string;
-    readonly description?: string;
-    readonly paramsSchema: Record<string, unknown>;
-    readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
-  };
-  readonly config: PluginConfig | null;
-}
+export type { PluginDescriptor };
 
 const FocusStreamsInputSchema = z.object({
   targets: z.array(
@@ -554,9 +544,11 @@ export class PermissionGateway {
       this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedReason.error.message);
     }
     try {
+      const pluginContext = this.core.collectPluginContext();
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         parsedOptions.data,
         parsedReason.data,
+        { pluginContext },
       );
       this.recordAudit(
         ctx,

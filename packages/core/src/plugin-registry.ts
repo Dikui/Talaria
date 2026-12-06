@@ -1,7 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { assertDecimalStr, cmpDec } from "@talaria/types";
+import {
+  PLUGIN_SIGNAL_DIRECTIONS,
+  TIMEFRAMES,
+  assertDecimalStr,
+  cmpDec,
+} from "@talaria/types";
 import type {
   ParamFieldSpec,
   PluginComputedResult,
@@ -24,28 +29,89 @@ interface RegisteredPluginEntry {
   readonly entryPath?: string;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidSignalsSchema(candidate: unknown): boolean {
+  if (!isPlainObject(candidate)) {
+    return false;
+  }
+  for (const [signalName, spec] of Object.entries(candidate)) {
+    if (signalName.trim().length === 0 || !isPlainObject(spec)) {
+      return false;
+    }
+    if (typeof spec.label !== "string" || spec.label.trim().length === 0) {
+      return false;
+    }
+    if (
+      typeof spec.direction !== "string" ||
+      !(PLUGIN_SIGNAL_DIRECTIONS as readonly string[]).includes(spec.direction)
+    ) {
+      return false;
+    }
+    if (
+      spec.description !== undefined &&
+      (typeof spec.description !== "string" || spec.description.trim().length === 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidDataRequirements(candidate: unknown): boolean {
+  if (!isPlainObject(candidate)) {
+    return false;
+  }
+  if (candidate.extraTimeframes !== undefined) {
+    if (!Array.isArray(candidate.extraTimeframes)) {
+      return false;
+    }
+    for (const tf of candidate.extraTimeframes) {
+      if (typeof tf !== "string" || !(TIMEFRAMES as readonly string[]).includes(tf)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function isTalariaPlugin(candidate: unknown): candidate is TalariaPlugin<Record<string, unknown>, PluginComputedResult> {
-  if (candidate === null || typeof candidate !== "object") {
+  if (!isPlainObject(candidate)) {
     return false;
   }
-  const record = candidate as Record<string, unknown>;
-  if (typeof record.compute !== "function") {
+  if (typeof candidate.compute !== "function") {
     return false;
   }
-  const manifest = record.manifest as Record<string, unknown> | undefined;
-  if (!manifest || typeof manifest !== "object") {
+  if (
+    candidate.resolveDataRequirements !== undefined &&
+    typeof candidate.resolveDataRequirements !== "function"
+  ) {
     return false;
   }
-  return (
-    typeof manifest.id === "string" &&
-    manifest.id.length > 0 &&
-    typeof manifest.version === "string" &&
-    typeof manifest.kind === "string" &&
-    (manifest.kind === "indicator" || manifest.kind === "structure" || manifest.kind === "signal") &&
-    typeof manifest.displayName === "string" &&
-    manifest.paramsSchema !== null &&
-    typeof manifest.paramsSchema === "object"
-  );
+  const manifest = candidate.manifest;
+  if (!isPlainObject(manifest)) {
+    return false;
+  }
+  if (
+    typeof manifest.id !== "string" ||
+    manifest.id.length === 0 ||
+    typeof manifest.version !== "string" ||
+    typeof manifest.kind !== "string" ||
+    (manifest.kind !== "indicator" && manifest.kind !== "structure" && manifest.kind !== "signal") ||
+    typeof manifest.displayName !== "string" ||
+    !isPlainObject(manifest.paramsSchema)
+  ) {
+    return false;
+  }
+  if (manifest.signalsSchema !== undefined && !isValidSignalsSchema(manifest.signalsSchema)) {
+    return false;
+  }
+  if (manifest.dataRequirements !== undefined && !isValidDataRequirements(manifest.dataRequirements)) {
+    return false;
+  }
+  return true;
 }
 
 function extractPluginFromModule(

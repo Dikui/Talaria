@@ -6,9 +6,10 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr } from "@talaria/types";
-import { TalariaDataFoundation } from "../src/index.js";
+import { SnapshotStore, TalariaDataFoundation } from "../src/index.js";
 
 const tempDirs: string[] = [];
 
@@ -242,5 +243,151 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
     expect(verifiedCold?.view).toEqual(coldView);
 
     await foundation.close();
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.3 | Scale: medium | Kind: spec
+  it("persists canonicalized pluginContext in SQLite/manifest, verifies integrity on tamper, and remains compatible with legacy snapshots", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const queryOptions = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    };
+
+    // Legacy 2-arg freeze (pluginContext === undefined)
+    const legacySnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW");
+    expect(legacySnap.pluginContext).toBeUndefined();
+    const legacyLoaded = await foundation.getEvidenceSnapshot(legacySnap.snapshotId);
+    expect(legacyLoaded?.pluginContext).toBeUndefined();
+    expect(legacyLoaded?.sha256).toBe(legacySnap.sha256);
+
+    // Freeze with unsorted pluginContext entries and unsorted param keys
+    const ctxSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "ALERT_TRIGGER", {
+      pluginContext: [
+        {
+          pluginId: "structure.fvg",
+          version: "0.1.0",
+          enabled: false,
+          params: { onlyUnfilled: true, minGapPct: "0.05" },
+        },
+        {
+          pluginId: "indicator.ema",
+          version: "0.1.0",
+          enabled: true,
+          params: { period: 21 },
+        },
+      ],
+    });
+
+    expect(ctxSnap.pluginContext).toEqual([
+      {
+        pluginId: "indicator.ema",
+        version: "0.1.0",
+        enabled: true,
+        params: { period: 21 },
+      },
+      {
+        pluginId: "structure.fvg",
+        version: "0.1.0",
+        enabled: false,
+        params: { minGapPct: "0.05", onlyUnfilled: true },
+      },
+    ]);
+    expect(ctxSnap.sha256).not.toBe(legacySnap.sha256);
+
+    const manifestPath = path.join(dataDir, "snapshots", `${ctxSnap.snapshotId}.manifest.json`);
+    const manifestJson = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      pluginContext?: unknown;
+    };
+    expect(manifestJson.pluginContext).toEqual(ctxSnap.pluginContext);
+
+    const loadedCtxSnap = await foundation.getEvidenceSnapshot(ctxSnap.snapshotId);
+    expect(loadedCtxSnap?.pluginContext).toEqual(ctxSnap.pluginContext);
+    expect(loadedCtxSnap?.sha256).toBe(ctxSnap.sha256);
+    await foundation.close();
+
+    // Tampering plugin_context_json in SQLite must fail SHA-256 verification
+    const snapDb = new DatabaseSync(path.join(dataDir, "snapshots.sqlite"));
+    snapDb
+      .prepare("UPDATE evidence_snapshots SET plugin_context_json = ? WHERE snapshot_id = ?")
+      .run(
+        JSON.stringify([
+          {
+            pluginId: "indicator.ema",
+            version: "0.1.0",
+            enabled: false,
+            params: { period: 50 },
+          },
+        ]),
+        ctxSnap.snapshotId,
+      );
+    snapDb.close();
+
+    const readFoundation = new TalariaDataFoundation({ dataDir, readOnly: true });
+    await expect(readFoundation.getEvidenceSnapshot(ctxSnap.snapshotId)).rejects.toThrow(
+      /SHA-256 mismatch/i,
+    );
+    await readFoundation.close();
+
+    // Pre-migration SQLite DB without plugin_context_json column opened read-only must still verify legacy snapshots
+    const legacyOnlyDir = makeTempDataDir();
+    const legacyStore = new SnapshotStore(legacyOnlyDir);
+    const legacyOnlySnap = await legacyStore.freeze(
+      {
+        instrument: {
+          instrumentId: "BTC-USDT-PERP",
+          venue: "binance_usdm",
+          symbol: "BTC/USDT:USDT",
+          baseAsset: "BTC",
+          quoteAsset: "USDT",
+          contractType: "perpetual",
+          priceTick: assertDecimalStr("0.1"),
+          qtyStep: assertDecimalStr("0.001"),
+          priceScale: 1,
+          qtyScale: 3,
+          active: true,
+        },
+        timeframe: "15m",
+        cutoffTs: cutoff,
+        bars: legacyLoaded!.view!.bars,
+        derivatives: [],
+      },
+      "MANUAL_VIEW",
+      cutoff,
+    );
+    legacyStore.close();
+
+    const migrateSimDb = new DatabaseSync(path.join(legacyOnlyDir, "snapshots.sqlite"));
+    migrateSimDb.exec("ALTER TABLE evidence_snapshots DROP COLUMN plugin_context_json");
+    migrateSimDb.close();
+
+    const roStore = new SnapshotStore(legacyOnlyDir, undefined, { readOnly: true });
+    const verifiedLegacy = await roStore.getVerified(legacyOnlySnap.snapshotId);
+    expect(verifiedLegacy?.sha256).toBe(legacyOnlySnap.sha256);
+    expect(verifiedLegacy?.pluginContext).toBeUndefined();
+    roStore.close();
   });
 });

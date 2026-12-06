@@ -30,8 +30,12 @@ import {
   OrderBookSummaryRecordSchema,
   OutputSourceSchema,
   PitQueryOptionsSchema,
+  PluginDescriptorSchema,
+  PluginManifestSchema,
+  PluginSignalSpecSchema,
   ProposalDraftSchema,
   ResearchCoverageWarningSchema,
+  SnapshotPluginContextEntrySchema,
   SyncLocalDatasetsInputSchema,
   TimeframeCoverageSummarySchema,
   VenueDataCapabilitySchema,
@@ -750,5 +754,95 @@ describe("@talaria/types domain contracts and schemas", () => {
     });
     expect(warning.code).toBe("VENUE_DERIVATIVE_HISTORY_BOUND");
     expect(warning.pluginIds).toHaveLength(2);
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.1 | Scale: small | Kind: spec
+  it("validates PluginSignalSpec, PluginManifest, and PluginDescriptor with optional signalsSchema", () => {
+    const spec = PluginSignalSpecSchema.parse({
+      label: "Structure Break Up",
+      direction: "bullish",
+      description: "Price closes above confirmed swing high.",
+    });
+    expect(spec.direction).toBe("bullish");
+
+    expect(() =>
+      PluginSignalSpecSchema.parse({
+        label: "",
+        direction: "bullish",
+      }),
+    ).toThrow();
+    expect(() =>
+      PluginSignalSpecSchema.parse({
+        label: "Bad",
+        direction: "sideways",
+      }),
+    ).toThrow();
+
+    const manifest = PluginManifestSchema.parse({
+      id: "signal.structure-touch",
+      version: "0.1.0",
+      kind: "signal",
+      displayName: "Structure Touch & Break",
+      paramsSchema: {},
+      signalsSchema: {
+        structure_break_up: spec,
+      },
+    });
+    expect(manifest.signalsSchema?.structure_break_up?.label).toBe("Structure Break Up");
+
+    const descriptor = PluginDescriptorSchema.parse({
+      manifest,
+      config: null,
+    });
+    expect(descriptor.manifest.signalsSchema?.structure_break_up?.direction).toBe("bullish");
+
+    const mtfView: PointInTimeView = {
+      instrument: {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        venue: "binance_usdm",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      },
+      timeframe: "15m",
+      cutoffTs: 1_700_000_900_000,
+      bars: [],
+      derivatives: [],
+      extraTimeframeBars: {
+        "4h": [],
+      },
+    };
+    expect(mtfView.extraTimeframeBars?.["4h"]).toEqual([]);
+  });
+
+  // Provenance: Ticket 01 (Part 3), spec.md §3.3 | Scale: small | Kind: spec
+  it("validates SnapshotPluginContextEntrySchema and optional EvidenceSnapshot.pluginContext", () => {
+    const entry = SnapshotPluginContextEntrySchema.parse({
+      pluginId: "indicator.ema",
+      version: "0.1.0",
+      enabled: true,
+      params: { period: 20 },
+    });
+    expect(entry.pluginId).toBe("indicator.ema");
+
+    const snapWithCtx = EvidenceSnapshotSchema.parse({
+      snapshotId: "snap-ctx-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      cutoffTs: 1_700_000_900_000,
+      reason: "ALERT_TRIGGER",
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      createdTs: 1_700_000_901_000,
+      barCount: 10,
+      derivativeCount: 0,
+      pluginContext: [entry],
+    });
+    expect(snapWithCtx.pluginContext).toEqual([entry]);
   });
 });
