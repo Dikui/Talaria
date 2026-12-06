@@ -483,6 +483,10 @@ export function App({
   >({ kind: "replace", paneId: null });
   const bootstrappedRef = useRef<boolean>(false);
   const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
+  const lastAutoRefreshAtRef = useRef(0);
+  const lastHiddenAtRef = useRef<number | null>(null);
+  const hasWsConnectedRef = useRef(false);
+  const prevWsStatusRef = useRef<WsConnectionStatus | null>(null);
 
   const visiblePanesRef = useRef(visiblePanes);
   visiblePanesRef.current = visiblePanes;
@@ -665,6 +669,115 @@ export function App({
     if (targets.length === 0) return;
     void gatewayClient.setFocusedStreams?.(targets)?.catch(() => {});
   }, [gatewayClient]);
+
+  const refreshVisiblePanesInBackground = useCallback(
+    (force = false) => {
+      if (!bootstrappedRef.current) {
+        return;
+      }
+      const now = Date.now();
+      if (!force && now - lastAutoRefreshAtRef.current < 5_000) {
+        return;
+      }
+      lastAutoRefreshAtRef.current = now;
+      if (gatewayClient.getFeedStatuses) {
+        void gatewayClient
+          .getFeedStatuses()
+          .then((list) => setFeedStatuses(list))
+          .catch(() => {});
+      }
+      syncFocusedStreams();
+      for (const pane of visiblePanesRef.current) {
+        const loaded = paneLoadedMarketRef.current[pane.id];
+        if (
+          !loaded ||
+          loaded.instrumentId !== pane.instrumentId ||
+          loaded.timeframe !== pane.timeframe ||
+          paneLoadingRef.current[pane.id]
+        ) {
+          continue;
+        }
+        const reqSeq = paneReqSeqRef.current[pane.id] ?? 0;
+        const targetInstrumentId = pane.instrumentId;
+        const targetTimeframe = pane.timeframe;
+        void gatewayClient
+          .queryBars(targetInstrumentId, targetTimeframe, now, INITIAL_CHART_BARS)
+          .then((barsView) => {
+            if (reqSeq !== (paneReqSeqRef.current[pane.id] ?? 0)) {
+              return;
+            }
+            const currentLoaded = paneLoadedMarketRef.current[pane.id];
+            if (
+              !currentLoaded ||
+              currentLoaded.instrumentId !== targetInstrumentId ||
+              currentLoaded.timeframe !== targetTimeframe
+            ) {
+              return;
+            }
+            const snapshot = paneBarsRef.current[pane.id] ?? [];
+            const snapByTs = new Map<number, BarRecord>();
+            for (const b of snapshot) {
+              snapByTs.set(b.tsEvent, b);
+            }
+            let hasDelta = false;
+            for (const b of barsView.bars) {
+              if (b.instrumentId !== targetInstrumentId || b.timeframe !== targetTimeframe) {
+                continue;
+              }
+              const existing = snapByTs.get(b.tsEvent);
+              if (
+                !existing ||
+                (b.revision ?? 1) > (existing.revision ?? 1) ||
+                (!existing.isClosed && b.isClosed) ||
+                ((b.revision ?? 1) === (existing.revision ?? 1) &&
+                  b.tsAvailable > existing.tsAvailable)
+              ) {
+                hasDelta = true;
+                break;
+              }
+            }
+            if (!hasDelta) {
+              return;
+            }
+            updatePaneData(pane.id, (cur) => {
+              const byTs = new Map<number, BarRecord>();
+              for (const b of cur.bars) {
+                byTs.set(b.tsEvent, b);
+              }
+              for (const b of barsView.bars) {
+                if (b.instrumentId !== targetInstrumentId || b.timeframe !== targetTimeframe) {
+                  continue;
+                }
+                const existing = byTs.get(b.tsEvent);
+                if (
+                  !existing ||
+                  (b.revision ?? 1) > (existing.revision ?? 1) ||
+                  (!existing.isClosed && b.isClosed) ||
+                  ((b.revision ?? 1) === (existing.revision ?? 1) &&
+                    b.tsAvailable > existing.tsAvailable)
+                ) {
+                  byTs.set(b.tsEvent, b);
+                }
+              }
+              const nextBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+              paneBarsRef.current[pane.id] = nextBars;
+              return { ...cur, bars: nextBars };
+            });
+            schedulePaneChartStateRefresh(
+              pane.id,
+              targetInstrumentId,
+              targetTimeframe,
+              Math.max(snapshot.length, barsView.bars.length),
+              reqSeq,
+            );
+          })
+          .catch(() => {});
+      }
+    },
+    [gatewayClient, schedulePaneChartStateRefresh, syncFocusedStreams, updatePaneData],
+  );
+  const refreshVisiblePanesInBackgroundRef = useRef(refreshVisiblePanesInBackground);
+  refreshVisiblePanesInBackgroundRef.current = refreshVisiblePanesInBackground;
 
   const setPaneInstrument = useCallback((paneId: string, nextInstrumentId: string) => {
     setPaneSlots((prev) => {
@@ -1322,10 +1435,52 @@ export function App({
           setSystemMode(event.nextMode);
         }
       },
-      (status) => setWsStatus(status),
+      (status) => {
+        const prev = prevWsStatusRef.current;
+        prevWsStatusRef.current = status;
+        setWsStatus(status);
+        if (status === "connected") {
+          if (hasWsConnectedRef.current && prev !== "connected") {
+            refreshVisiblePanesInBackgroundRef.current();
+          }
+          hasWsConnectedRef.current = true;
+        }
+      },
     );
-    return unsubscribe;
+    return () => {
+      hasWsConnectedRef.current = false;
+      prevWsStatusRef.current = null;
+      unsubscribe();
+    };
   }, [gatewayClient, refreshLocalDatasets, schedulePaneChartStateRefresh, updatePaneData]);
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") {
+      return;
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        lastHiddenAtRef.current = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible" && lastHiddenAtRef.current !== null) {
+        const hiddenDurationMs = Date.now() - lastHiddenAtRef.current;
+        lastHiddenAtRef.current = null;
+        if (hiddenDurationMs >= 15_000) {
+          refreshVisiblePanesInBackgroundRef.current();
+        }
+      }
+    };
+    const handleOnline = () => {
+      refreshVisiblePanesInBackgroundRef.current();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, []);
 
   const filteredOverlays = useMemo(
     () => filterOverlays(overlays, activeSources, activeKindGroups),

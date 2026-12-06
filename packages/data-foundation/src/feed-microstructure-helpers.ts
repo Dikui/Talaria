@@ -47,6 +47,49 @@ export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
+export const STALE_STREAM_ABORT_REASON = "STALE_BAR_STREAM";
+
+export function isStaleStreamAbort(signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted && signal.reason === STALE_STREAM_ABORT_REASON);
+}
+
+export function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<{ readonly aborted: false; readonly value: T } | { readonly aborted: true }> {
+  if (signal?.aborted) {
+    void promise.catch(() => {});
+    return Promise.resolve({ aborted: true });
+  }
+  if (!signal) {
+    return promise.then((value) => ({ aborted: false as const, value }));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      void promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value });
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export class BoundedDedupSet {
   private readonly keys = new Set<string>();
   private readonly maxSize: number;

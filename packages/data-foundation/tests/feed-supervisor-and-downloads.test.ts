@@ -23,6 +23,7 @@ import {
   TalariaDataFoundation,
   type MarketFeed,
 } from "../src/index.js";
+import { STALE_STREAM_ABORT_REASON } from "../src/feed-microstructure-helpers.js";
 
 const tempDirs: string[] = [];
 
@@ -963,6 +964,316 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     expect(statuses.some((s) => s.mode === "STALE")).toBe(true);
     expect(backfilled.some((b) => b.reason === "catchup" && b.tsList.includes(t0))).toBe(true);
     expect(ticks.map((t) => t.tsEvent)).toEqual([t0, t1]);
+
+    await foundation.close();
+  });
+
+  it("detects mid-bar silent freeze via updating mark_price and reconnects with STALE_STREAM_ABORT_REASON", async () => {
+    const dataDir = makeTempDir();
+    const h1Ms = 3_600_000;
+    const t0 = 1_760_000_400_000;
+    let currentNow = t0 + 10_000;
+    let streamCalls = 0;
+    const capturedAbortReasons: unknown[] = [];
+
+    let markVal = "90000";
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: t0,
+            tsAvailable: currentNow,
+            bar: {
+              ...makeClosedBar(inst.instrumentId, t0, currentNow, "90000"),
+              timeframe: tf,
+              isClosed: false,
+            },
+            isBarClosed: false,
+          };
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              capturedAbortReasons.push(signal.reason);
+              resolve();
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => {
+                capturedAbortReasons.push(signal.reason);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return;
+        }
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: currentNow,
+          bar: {
+            ...makeClosedBar(inst.instrumentId, t0, currentNow, "90080"),
+            timeframe: tf,
+            isClosed: false,
+          },
+          isBarClosed: false,
+        };
+      },
+      async *streamDerivatives(inst, _kinds, signal) {
+        while (!signal?.aborted) {
+          yield {
+            instrumentId: inst.instrumentId,
+            kind: "mark_price",
+            tsEvent: currentNow,
+            tsAvailable: currentNow,
+            value: assertDecimalStr(markVal),
+          };
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      barStreamWatchdogIntervalMs: 10,
+      barStreamInitialTickTimeoutMs: 500,
+      barStreamCloseGraceMs: 500,
+      barStreamMidBarStaleMs: 40,
+      barStreamMaxSilenceMs: 10_000,
+      now: () => currentNow,
+    });
+
+    const derivAc = new AbortController();
+    const derivConsumer = (async () => {
+      for await (const _d of foundation.subscribeDerivatives("OKX:BTC-USDT-PERP", ["mark_price"], derivAc.signal)) {
+        // drive latestDerivativesByInstrument
+      }
+    })();
+
+    const statuses: FeedStreamStatus[] = [];
+    const unsubStatus = foundation.onFeedStatus((s) => {
+      if (s.kind === "bars") statuses.push(s);
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const consumer = (async () => {
+      for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1h")) {
+        ticks.push(tick);
+        if (ticks.length >= 2) {
+          break;
+        }
+      }
+    })();
+
+    // Advance clock only 50ms into a 1h bar while mark_price updates (still ~59m before barCloseTs)
+    await new Promise((r) => setTimeout(r, 20));
+    currentNow += 50;
+    markVal = "90075";
+    await consumer;
+    derivAc.abort();
+    await derivConsumer;
+    unsubStatus();
+
+    expect(streamCalls).toBeGreaterThanOrEqual(2);
+    expect(capturedAbortReasons).toContain(STALE_STREAM_ABORT_REASON);
+    expect(
+      statuses.some(
+        (s) => s.mode === "STALE" && s.message?.includes("mark price is updating"),
+      ),
+    ).toBe(true);
+    expect(ticks.map((t) => t.bar.close)).toEqual(["90000", "90080"]);
+    expect(t0 + h1Ms - currentNow).toBeGreaterThan(3_000_000);
+
+    await foundation.close();
+  });
+
+  it("detects prolonged mid-bar silence without derivatives via barStreamMaxSilenceMs", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_400_000;
+    let currentNow = t0 + 10_000;
+    let streamCalls = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: t0,
+            tsAvailable: currentNow,
+            bar: {
+              ...makeClosedBar(inst.instrumentId, t0, currentNow, "90000"),
+              timeframe: tf,
+              isClosed: false,
+            },
+            isBarClosed: false,
+          };
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: currentNow,
+          bar: {
+            ...makeClosedBar(inst.instrumentId, t0, currentNow, "90055"),
+            timeframe: tf,
+            isClosed: false,
+          },
+          isBarClosed: false,
+        };
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      barStreamWatchdogIntervalMs: 10,
+      barStreamInitialTickTimeoutMs: 500,
+      barStreamCloseGraceMs: 500,
+      barStreamMidBarStaleMs: 0,
+      barStreamMaxSilenceMs: 45,
+      now: () => currentNow,
+    });
+
+    const statuses: FeedStreamStatus[] = [];
+    const unsubStatus = foundation.onFeedStatus((s) => {
+      if (s.kind === "bars") statuses.push(s);
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const consumer = (async () => {
+      for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1h")) {
+        ticks.push(tick);
+        if (ticks.length >= 2) {
+          break;
+        }
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 20));
+    currentNow += 50;
+    await consumer;
+    unsubStatus();
+
+    expect(streamCalls).toBeGreaterThanOrEqual(2);
+    expect(
+      statuses.some((s) => s.mode === "STALE" && s.message?.includes("prolonged period")),
+    ).toBe(true);
+    expect(ticks.map((t) => t.bar.close)).toEqual(["90000", "90055"]);
+
+    await foundation.close();
+  });
+
+  it("heals missed closed bars immediately on the first intra-bar tick of a newer bar without re-fetching", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_000_000;
+    const t1 = t0 + 60_000;
+    const t2 = t0 + 120_000;
+    const nowTs = t2 + 10_000;
+    let restFetchCalls = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars(inst) {
+        restFetchCalls += 1;
+        return [makeClosedBar(inst.instrumentId, t1, nowTs, "90010")];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf) {
+        // Closed t0, then skip t1 and emit two intra-bar ticks for t2
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: t0 + 60_000,
+          bar: makeClosedBar(inst.instrumentId, t0, t0 + 60_000, "90000"),
+          isBarClosed: true,
+        };
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t2,
+          tsAvailable: t2 + 2_000,
+          bar: { ...makeClosedBar(inst.instrumentId, t2, t2 + 2_000, "90020"), isClosed: false },
+          isBarClosed: false,
+        };
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t2,
+          tsAvailable: t2 + 4_000,
+          bar: { ...makeClosedBar(inst.instrumentId, t2, t2 + 4_000, "90025"), isClosed: false },
+          isBarClosed: false,
+        };
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      barStreamWatchdogIntervalMs: 0,
+      now: () => nowTs,
+    });
+
+    const backfilled: Array<{ reason: string; tsList: number[] }> = [];
+    const unsubBackfill = foundation.onBarsBackfilled((ev) => {
+      backfilled.push({ reason: ev.reason, tsList: ev.bars.map((b) => b.tsEvent) });
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1m")) {
+      ticks.push(tick);
+      if (ticks.length >= 3) {
+        break;
+      }
+    }
+    unsubBackfill();
+
+    expect(restFetchCalls).toBe(1);
+    expect(backfilled).toEqual([{ reason: "gap_heal", tsList: [t1] }]);
+
+    const pit = await foundation.queryPit({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(pit.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
 
     await foundation.close();
   });
