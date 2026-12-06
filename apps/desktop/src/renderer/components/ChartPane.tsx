@@ -235,28 +235,6 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
           recentLiquidations.length,
         );
 
-  const earliestMicroCandidates = [
-    microstructureCoverage?.earliestLiquidationTs,
-    microstructureCoverage?.earliestOrderBookTs,
-  ].filter((v): v is number => typeof v === "number");
-  const earliestMicroTs =
-    earliestMicroCandidates.length > 0 ? Math.min(...earliestMicroCandidates) : undefined;
-  const hasMicroHistory = earliestMicroTs !== undefined;
-  const hasPartialCoverageGap =
-    hasMicroHistory && bars.length > 0 && bars[0]!.tsEvent < earliestMicroTs;
-  const earliestMicroLabel = hasMicroHistory ? formatUtcMinuteLabel(earliestMicroTs) : "";
-  const coverageBadgeText = hasMicroHistory
-    ? t.coverageCollectedBadge(earliestMicroLabel, hasPartialCoverageGap)
-    : t.coverageEmptyBadge;
-  const coverageTooltip = hasMicroHistory
-    ? t.coverageCollectedTooltip(
-        new Date(earliestMicroTs).toISOString(),
-        microstructureCoverage?.liquidationNote ?? "",
-        microstructureCoverage?.orderBookNote ?? "",
-      )
-    : microstructureCoverage
-      ? `${t.coverageEmptyTooltip}\n${microstructureCoverage.liquidationNote}\n${microstructureCoverage.orderBookNote}`
-      : t.coverageEmptyTooltip;
 
   const matchingDataset = localDatasets.find((ds) => ds.instrumentId === instrumentId);
   const tfSummary = matchingDataset?.timeframes.find((tf) => tf.timeframe === timeframe);
@@ -571,16 +549,16 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
               )}
               <button
                 type="button"
-                className={`micro-coverage-badge ${hasMicroHistory ? (hasPartialCoverageGap ? "has-gap" : "has-history") : "is-empty"}`}
+                className="micro-coverage-badge has-history"
                 data-testid="microstructure-coverage-badge"
-                title={coverageTooltip}
+                title={t.coveragePerpBadgeTooltip}
                 aria-expanded={coverageOpen}
                 onClick={() => {
                   setCoverageOpen((v) => !v);
                   setPinnedListOpen(false);
                 }}
               >
-                {coverageBadgeText}
+                {t.coveragePerpBadge(bars.length)}
               </button>
             </span>
           )}
@@ -719,8 +697,7 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
               <div className="coverage-row coverage-micro-section">
                 <span className="coverage-row-label">{t.coverageMicroTitle}:</span>
                 <div className="coverage-notes">
-                  {hasPartialCoverageGap && <div className="coverage-gap-warn">{t.coverageGapWarning}</div>}
-                  {!hasMicroHistory && <div>{t.coverageEmptyTooltip}</div>}
+                  <div>{t.coverageMicroLiveOnlyNote}</div>
                   {microstructureCoverage && (
                     <>
                       <div>{microstructureCoverage.liquidationNote}</div>

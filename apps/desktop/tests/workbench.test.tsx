@@ -1779,7 +1779,13 @@ describe("Workbench UI", () => {
     });
 
     const coverageBadge = screen.getByTestId("microstructure-coverage-badge");
+    expect(coverageBadge.className).toContain("has-history");
+    expect(coverageBadge.className).not.toContain("has-gap");
+    expect(coverageBadge.className).not.toContain("is-empty");
+    expect(coverageBadge.textContent).toContain("Coverage (");
     expect(coverageBadge.textContent).not.toContain("Collecting live");
+    expect(coverageBadge.textContent).not.toContain("Partial");
+    expect(coverageBadge.textContent).not.toContain("Micro From");
 
     // WS live microstructure + pinned updates
     emitEvent({
@@ -1835,7 +1841,9 @@ describe("Workbench UI", () => {
     fireEvent.click(screen.getByTestId("microstructure-coverage-badge"));
     await waitFor(() => {
       const covPopover = screen.getByTestId("microstructure-coverage-popover");
+      expect(covPopover.textContent).toContain("Live viewing & Evidence Snapshot slices only");
       expect(covPopover.textContent).toContain("Binance L2 depth summary");
+      expect(covPopover.textContent).not.toContain("predate local collection start");
     });
 
     // Switch to OKX:ETH-USDT-PERP (configured with empty microstructure coverage)
@@ -1849,9 +1857,12 @@ describe("Workbench UI", () => {
     });
     fireEvent.click(screen.getByTestId("market-row-OKX:ETH-USDT-PERP"));
     await waitFor(() => {
-      expect(screen.getByTestId("microstructure-coverage-badge").textContent).toContain(
-        "Collecting live",
-      );
+      const okxCoverageBadge = screen.getByTestId("microstructure-coverage-badge");
+      expect(okxCoverageBadge.className).toContain("has-history");
+      expect(okxCoverageBadge.className).not.toContain("has-gap");
+      expect(okxCoverageBadge.className).not.toContain("is-empty");
+      expect(okxCoverageBadge.textContent).toContain("Coverage (");
+      expect(okxCoverageBadge.textContent).not.toContain("Collecting live");
     });
 
     // Switch to spot instrument -> strip, pin button, coverage badge hidden
@@ -2377,6 +2388,9 @@ describe("Workbench UI", () => {
       expect(orderbookPanel.textContent).toContain("43046.3");
       expect(orderbookPanel.textContent).toContain("49950.0");
       expect(orderbookPanel.textContent).toContain("50340.0");
+      expect(orderbookPanel.textContent).toContain("Live viewing & Evidence Snapshot slices only");
+      expect(orderbookPanel.textContent).not.toContain("Micro From");
+      expect(orderbookPanel.textContent).not.toContain("Collecting live");
     });
   });
 

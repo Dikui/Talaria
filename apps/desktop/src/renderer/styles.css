@@ -1436,12 +1436,6 @@ body,
   color: var(--talaria-accent);
 }
 
-.micro-coverage-badge.has-gap,
-.micro-coverage-badge.is-empty {
-  background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
-}
-
 .pin-list-toggle-btn {
   display: inline-flex;
   align-items: center;

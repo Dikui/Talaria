@@ -6,7 +6,6 @@ import {
   formatFundingPct,
   formatRatioValue,
   formatSignedDecimal,
-  formatUtcMinuteLabel,
 } from "../lib/format.js";
 
 export interface PerpMicrostructurePanelProps {
@@ -56,16 +55,6 @@ export function PerpMicrostructurePanel({
     else shortLiqTotal += notional;
   }
 
-  const earliestMicroCandidates = [
-    microstructureCoverage?.earliestLiquidationTs,
-    microstructureCoverage?.earliestOrderBookTs,
-  ].filter((v): v is number => typeof v === "number");
-  const earliestMicroTs =
-    earliestMicroCandidates.length > 0 ? Math.min(...earliestMicroCandidates) : undefined;
-  const coverageLabel =
-    earliestMicroTs !== undefined
-      ? t.coverageCollectedBadge(formatUtcMinuteLabel(earliestMicroTs), false)
-      : t.coverageEmptyBadge;
 
   return (
     <div className="panel-body inspector-panel" data-testid="panel-orderbook-inspector">
@@ -210,7 +199,7 @@ export function PerpMicrostructurePanel({
 
       <section className="panel-section depth-footer-section">
         <div className="item-row">
-          <span className="muted-count">{coverageLabel}</span>
+          <span className="muted-count">{t.coverageMicroLiveOnlyNote}</span>
         </div>
         {microstructureCoverage && (
           <div className="coverage-notes mono-small">

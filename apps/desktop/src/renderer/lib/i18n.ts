@@ -167,11 +167,9 @@ export interface WorkbenchMessages {
   pinnedListToggleTitle: string;
   pinnedListHeading: string;
   unpinInstrumentAria(instrumentId: string): string;
-  coverageCollectedBadge(earliestLabel: string, isPartial: boolean): string;
-  readonly coverageEmptyBadge: string;
-  readonly coverageEmptyTooltip: string;
-  coverageCollectedTooltip(earliestLabel: string, liqNote: string, obNote: string): string;
-  readonly coverageGapWarning: string;
+  coveragePerpBadge(count: number): string;
+  readonly coveragePerpBadgeTooltip: string;
+  readonly coverageMicroLiveOnlyNote: string;
   readonly coverageBarsTitle: string;
   coverageBarsRangeText(earliestLabel: string, latestLabel: string, count: number): string;
   readonly coverageBarsEmpty: string;
@@ -573,14 +571,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pinnedListToggleTitle: "查看或管理全部已钉选的后台常驻采集标的",
   pinnedListHeading: "后台常驻采集清单",
   unpinInstrumentAria: (id) => `取消钉选 ${id}`,
-  coverageCollectedBadge: (earliestLabel, isPartial) =>
-    isPartial ? `微结构起点 ${earliestLabel} (部分缺失)` : `微结构起点 ${earliestLabel}`,
-  coverageEmptyBadge: "实时采集中 · 无历史归档",
-  coverageEmptyTooltip:
-    "强平与盘口摘要仅从本地开启实时采集起留存，无交易所历史归档；更早的 K 线区间无记录不代表市场无活动。",
-  coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
-    `本地最早采集起点：${earliestLabel}\n强平流：${liqNote}\n盘口摘要：${obNote}`,
-  coverageGapWarning: "注意：当前图表包含早于本地采集起点的历史 K 线，早段无记录不代表市场无活动。",
+  coveragePerpBadge: (count) => `数据覆盖 (${count})`,
+  coveragePerpBadgeTooltip: "查看当前已加载 K 线、衍生品历史覆盖与实时盘口说明",
+  coverageMicroLiveOnlyNote: "仅用于实时看盘与证据快照切片，不纳入历史下载归档。",
   coverageBarsTitle: "已加载 K 线",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel}（${count.toLocaleString()} 根）`,
@@ -1030,15 +1023,9 @@ const EN_MESSAGES: WorkbenchMessages = {
   pinnedListToggleTitle: "Inspect or unpin active background collectors",
   pinnedListHeading: "Pinned Collectors",
   unpinInstrumentAria: (id) => `Unpin ${id}`,
-  coverageCollectedBadge: (earliestLabel, isPartial) =>
-    isPartial ? `Micro From ${earliestLabel} (Partial)` : `Micro From ${earliestLabel}`,
-  coverageEmptyBadge: "Collecting live · No archive",
-  coverageEmptyTooltip:
-    "Collecting from live stream — no historical archive; earlier bars without microstructure records do not imply zero market activity.",
-  coverageCollectedTooltip: (earliestLabel, liqNote, obNote) =>
-    `Local collection start: ${earliestLabel}\nLiquidations: ${liqNote}\nOrder Book: ${obNote}`,
-  coverageGapWarning:
-    "Note: Loaded bars predate local collection start; missing earlier records do not imply zero market activity.",
+  coveragePerpBadge: (count) => `Coverage (${count})`,
+  coveragePerpBadgeTooltip: "Inspect loaded K-line, derivatives coverage, and live microstructure notes",
+  coverageMicroLiveOnlyNote: "Live viewing & Evidence Snapshot slices only; excluded from historical archive downloads.",
   coverageBarsTitle: "Loaded K-Lines",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel} (${count.toLocaleString()} bars)`,
