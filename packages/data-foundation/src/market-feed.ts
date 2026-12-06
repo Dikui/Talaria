@@ -414,7 +414,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
-  private readonly inFlightZipFetches = new Map<string, Promise<readonly (readonly string[])[]>>();
+  private readonly inFlightZipFetches = new Map<
+    string,
+    Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }>
+  >();
   private fapiRateLimitedUntilTs = 0;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
@@ -445,13 +448,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
     const isFapi = url.startsWith(BINANCE_FAPI_BASE);
     if (isFapi && this.now() < this.fapiRateLimitedUntilTs) {
-      throw new Error(`Binance FAPI rate-limited until ${this.fapiRateLimitedUntilTs} for ${url}`);
+      throw new Error(
+        `Binance FAPI rate-limited until ${new Date(this.fapiRateLimitedUntilTs).toISOString()} (${this.fapiRateLimitedUntilTs}) for ${url}`,
+      );
     }
     const res = await this.fetchFn(url, { signal });
     if (!res.ok) {
+      let bodyText = "";
       if (isFapi && (res.status === 418 || res.status === 429)) {
         const nowTs = this.now();
-        let bodyText = "";
         if (typeof res.text === "function") {
           bodyText = await res.text().catch(() => "");
         }
@@ -482,32 +487,41 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           Math.max(untilTs, nowTs + 5_000),
         );
       }
-      throw new Error(`Binance HTTP ${res.status} for ${url}`);
+      const snippet = bodyText.trim().slice(0, 200);
+      throw new Error(
+        snippet
+          ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
+          : `Binance HTTP ${res.status} for ${url}`,
+      );
     }
     return res.json();
   }
 
-  private async fetchBinanceVisionZipRows(
+  private async fetchBinanceVisionZipRowsWithStatus(
     zipUrl: string,
-  ): Promise<readonly (readonly string[])[]> {
+  ): Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }> {
     const cached = this.zipRowCache.get(zipUrl);
     if (cached !== undefined) {
       this.zipRowCache.delete(zipUrl);
       this.zipRowCache.set(zipUrl, cached);
-      return cached;
+      return { rows: cached, failed: false };
     }
     const existing = this.inFlightZipFetches.get(zipUrl);
     if (existing) {
       return existing;
     }
-    const task = (async (): Promise<readonly (readonly string[])[]> => {
+    const task = (async (): Promise<{
+      readonly rows: readonly (readonly string[])[];
+      readonly failed: boolean;
+    }> => {
       try {
         const res = await this.fetchFn(zipUrl);
         if (!res.ok) {
           if (res.status === 404) {
             this.putZipRowCache(zipUrl, []);
+            return { rows: [], failed: false };
           }
-          return [];
+          return { rows: [], failed: true };
         }
         const buf = Buffer.from(await res.arrayBuffer());
         const parsedRows: (readonly string[])[] = [];
@@ -515,9 +529,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           parsedRows.push(...parseCsvRows(entry.text));
         }
         this.putZipRowCache(zipUrl, parsedRows);
-        return parsedRows;
+        return { rows: parsedRows, failed: false };
       } catch {
-        return [];
+        return { rows: [], failed: true };
       }
     })().finally(() => {
       if (this.inFlightZipFetches.get(zipUrl) === task) {
@@ -526,6 +540,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     });
     this.inFlightZipFetches.set(zipUrl, task);
     return task;
+  }
+
+  private async fetchBinanceVisionZipRows(
+    zipUrl: string,
+  ): Promise<readonly (readonly string[])[]> {
+    const res = await this.fetchBinanceVisionZipRowsWithStatus(zipUrl);
+    return res.rows;
   }
 
   private listCompletedVisionMonthUrls(
@@ -554,19 +575,36 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return urls;
   }
 
+  private async fetchVisionZipBatchedWithStatus(
+    urls: readonly string[],
+    concurrency: number,
+  ): Promise<{
+    readonly chunks: readonly (readonly (readonly string[])[])[];
+    readonly hadFailure: boolean;
+  }> {
+    const out: (readonly (readonly string[])[])[] = [];
+    let hadFailure = false;
+    for (let i = 0; i < urls.length; i += concurrency) {
+      const batch = urls.slice(i, i + concurrency);
+      const chunkResults = await Promise.all(
+        batch.map((zipUrl) => this.fetchBinanceVisionZipRowsWithStatus(zipUrl)),
+      );
+      for (const item of chunkResults) {
+        if (item.failed) {
+          hadFailure = true;
+        }
+        out.push(item.rows);
+      }
+    }
+    return { chunks: out, hadFailure };
+  }
+
   private async fetchVisionZipBatched(
     urls: readonly string[],
     concurrency: number,
   ): Promise<readonly (readonly (readonly string[])[])[]> {
-    const out: (readonly (readonly string[])[])[] = [];
-    for (let i = 0; i < urls.length; i += concurrency) {
-      const batch = urls.slice(i, i + concurrency);
-      const chunkResults = await Promise.all(
-        batch.map((zipUrl) => this.fetchBinanceVisionZipRows(zipUrl)),
-      );
-      out.push(...chunkResults);
-    }
-    return out;
+    const res = await this.fetchVisionZipBatchedWithStatus(urls, concurrency);
+    return res.chunks;
   }
 
   private putZipRowCache(zipUrl: string, rows: readonly (readonly string[])[]): void {
@@ -712,6 +750,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         queryNowTs - sinceBound > THIRTY_DAYS_MS ||
         initialUntilTs - sinceBound > THIRTY_DAYS_MS);
 
+    let degraded = false;
     if (shouldCheckVisionArchive && sinceBound !== undefined) {
       const urls = this.listCompletedVisionMonthUrls(
         sinceBound,
@@ -722,9 +761,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             ? `${BINANCE_VISION_BASE}/data/spot/monthly/klines/${rawSymbol}/${timeframe}/${rawSymbol}-${timeframe}-${yyyy}-${mm}.zip`
             : `${BINANCE_VISION_BASE}/data/futures/um/monthly/klines/${rawSymbol}/${timeframe}/${rawSymbol}-${timeframe}-${yyyy}-${mm}.zip`,
       );
-      const zipChunks = await this.fetchVisionZipBatched(urls, VISION_ZIP_CONCURRENCY);
+      const visionRes = await this.fetchVisionZipBatchedWithStatus(urls, VISION_ZIP_CONCURRENCY);
+      if (visionRes.hadFailure) {
+        degraded = true;
+      }
       const receiptTs = this.now();
-      for (const csvRows of zipChunks) {
+      for (const csvRows of visionRes.chunks) {
         for (const cols of csvRows) {
           if (cols.length < 11) continue;
           const tsOpen = normalizeVisionKlineTs(cols[0]);
@@ -764,6 +806,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     let endCursor = initialUntilTs;
     const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 1000) + 1) : 200;
 
+    let completedNormally = false;
     if (!archiveFullyCovered && (startCursor === undefined || startCursor <= initialUntilTs)) {
       for (let page = 0; page < maxPages; page += 1) {
         let pageLimit: number;
@@ -794,13 +837,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         let rows: unknown;
         try {
           rows = await this.fetchBinanceJson(`${baseUrl}?${qs.toString()}`);
-        } catch {
+        } catch (err) {
+          let fetchError: unknown = err;
           if (isSpot) {
             try {
               rows = await this.fetchBinanceJson(
                 `${BINANCE_SPOT_VISION_API_BASE}/api/v3/klines?${qs.toString()}`,
               );
-            } catch {
+            } catch (spotErr) {
+              fetchError = spotErr;
               rows = undefined;
             }
           }
@@ -819,14 +864,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 byTs.set(bar.tsEvent, bar);
               }
             }
-            if (page === 0 && !this.restClient && byTs.size === 0) {
-              throw new Error(`Failed to fetch Binance klines for ${rawSymbol}`);
+            if (page === 0 && !this.hasInjectedClients && byTs.size === 0) {
+              const detail =
+                fetchError instanceof Error
+                  ? fetchError.message
+                  : String(fetchError ?? "");
+              throw new Error(
+                detail
+                  ? `Failed to fetch Binance klines for ${rawSymbol}: ${detail}`
+                  : `Failed to fetch Binance klines for ${rawSymbol}`,
+              );
             }
             break;
           }
         }
         const receiptTs = this.now();
         if (!Array.isArray(rows) || rows.length === 0) {
+          completedNormally = true;
           break;
         }
 
@@ -854,18 +908,42 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
 
         if (useBackwardTail) {
-          if (minTsInPage === Number.MAX_SAFE_INTEGER || rows.length < pageLimit) break;
-          if (startCursor !== undefined && minTsInPage <= startCursor) break;
-          if (options.limit !== undefined && byTs.size >= options.limit) break;
+          if (minTsInPage === Number.MAX_SAFE_INTEGER || rows.length < pageLimit) {
+            completedNormally = true;
+            break;
+          }
+          if (startCursor !== undefined && minTsInPage <= startCursor) {
+            completedNormally = true;
+            break;
+          }
+          if (options.limit !== undefined && byTs.size >= options.limit) {
+            completedNormally = true;
+            break;
+          }
           const nextEndCursor = minTsInPage - 1;
-          if (nextEndCursor < 0 || nextEndCursor >= endCursor) break;
+          if (nextEndCursor < 0 || nextEndCursor >= endCursor) {
+            completedNormally = true;
+            break;
+          }
           endCursor = nextEndCursor;
         } else {
-          if (maxTsInPage < 0 || rows.length < pageLimit) break;
-          if (startCursor === undefined) break;
+          if (maxTsInPage < 0 || rows.length < pageLimit) {
+            completedNormally = true;
+            break;
+          }
+          if (startCursor === undefined) {
+            completedNormally = true;
+            break;
+          }
           startCursor = maxTsInPage + tfMs;
-          if (startCursor > initialUntilTs) break;
+          if (startCursor > initialUntilTs) {
+            completedNormally = true;
+            break;
+          }
         }
+      }
+      if (!usedVisionFallback && !completedNormally) {
+        degraded = true;
       }
     }
 
@@ -875,7 +953,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         ? sorted.slice(sorted.length - options.limit)
         : sorted;
 
-    if (usedVisionFallback) {
+    if (usedVisionFallback || degraded) {
       return {
         bars: result,
         coveredRanges: deriveCoverageFromBars(result),

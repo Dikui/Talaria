@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ArchivePromotionReason, Timeframe } from "@talaria/types";
+import { mergeCoverageIntervals, type BarCoverageInterval } from "./coverage-intervals.js";
 
 export type PartitionDataKind = "bars" | "derivatives" | "liquidations" | "orderbook_summary";
 
@@ -69,6 +70,16 @@ export class ManifestStore {
         reason TEXT NOT NULL,
         archived_ts INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS bar_coverage_intervals (
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        PRIMARY KEY (instrument_id, timeframe, start_ts)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bar_coverage_lookup
+        ON bar_coverage_intervals (instrument_id, timeframe, start_ts);
     `);
     this.ensureColumn("cold_partitions", "file_size_bytes", "INTEGER");
   }
@@ -126,6 +137,9 @@ export class ManifestStore {
         .run(instrumentId);
       this.db
         .prepare("DELETE FROM archived_instruments WHERE instrument_id = ?")
+        .run(instrumentId);
+      this.db
+        .prepare("DELETE FROM bar_coverage_intervals WHERE instrument_id = ?")
         .run(instrumentId);
       this.db.exec("COMMIT");
       return {
@@ -351,6 +365,67 @@ export class ManifestStore {
       unknownSizeFilePaths: unknownFiles.map((f) => f.file_path),
       filePaths: files.map((f) => f.file_path),
     };
+  }
+
+  private readBarCoverageRaw(
+    instrumentId: string,
+    timeframe: Timeframe,
+  ): BarCoverageInterval[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT start_ts, end_ts
+        FROM bar_coverage_intervals
+        WHERE instrument_id = ? AND timeframe = ?
+        ORDER BY start_ts ASC
+      `,
+      )
+      .all(instrumentId, timeframe) as Array<{ start_ts: number; end_ts: number }>;
+    return rows.map((r) => ({ startTs: r.start_ts, endTs: r.end_ts }));
+  }
+
+  getBarCoverage(instrumentId: string, timeframe: Timeframe): readonly BarCoverageInterval[] {
+    return mergeCoverageIntervals(this.readBarCoverageRaw(instrumentId, timeframe));
+  }
+
+  recordBarCoverage(
+    instrumentId: string,
+    timeframe: Timeframe,
+    intervals: readonly BarCoverageInterval[],
+  ): void {
+    const additions = mergeCoverageIntervals(intervals);
+    if (additions.length === 0) {
+      return;
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.readBarCoverageRaw(instrumentId, timeframe);
+      const merged = mergeCoverageIntervals([...existing, ...additions]);
+      const unchanged =
+        merged.length === existing.length &&
+        merged.every(
+          (item, idx) =>
+            item.startTs === existing[idx]!.startTs && item.endTs === existing[idx]!.endTs,
+        );
+      if (!unchanged) {
+        this.db
+          .prepare("DELETE FROM bar_coverage_intervals WHERE instrument_id = ? AND timeframe = ?")
+          .run(instrumentId, timeframe);
+        const insertStmt = this.db.prepare(
+          `
+          INSERT INTO bar_coverage_intervals (instrument_id, timeframe, start_ts, end_ts)
+          VALUES (?, ?, ?, ?)
+        `,
+        );
+        for (const interval of merged) {
+          insertStmt.run(instrumentId, timeframe, interval.startTs, interval.endTs);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close(): void {

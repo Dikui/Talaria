@@ -66,6 +66,7 @@ import {
   mergeCoverageIntervals,
   stepBarWindowStart,
   subtractCoverageIntervals,
+  subtractVerifiedGapWindows,
   type BarCoverageInterval,
 } from "./coverage-intervals.js";
 import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
@@ -277,12 +278,22 @@ export class TalariaDataFoundation implements DataFoundation {
       runner: {
         resolveInstrument: (instrumentId) => this.resolveOrDiscoverInstrument(instrumentId),
         backfillChunk: async ({ instrument, timeframe, sinceTs, untilTs }) => {
-          const bars = await this.feed.fetchHistoricalBars(instrument, timeframe, {
+          const fetched = await this.fetchBarsWithCoverage(instrument, timeframe, {
             sinceTs,
             untilTs,
           });
-          const closedBars = bars.filter((bar) => bar.isClosed);
-          return this.hotStore.appendBarsBatch(closedBars);
+          const closedBars = fetched.bars.filter(
+            (bar) => bar.isClosed && bar.tsEvent <= untilTs,
+          );
+          const inserted = this.hotStore.appendBarsBatch(closedBars);
+          if (!fetched.degraded && fetched.coveredRanges.length > 0) {
+            this.manifestStore.recordBarCoverage(
+              instrument.instrumentId,
+              timeframe,
+              fetched.coveredRanges,
+            );
+          }
+          return inserted;
         },
         backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds, granularity }) => {
           if (instrument.contractType === "spot") {
@@ -892,12 +903,18 @@ export class TalariaDataFoundation implements DataFoundation {
         if (!tfCov) {
           continue;
         }
+        const verifiedCoverage = this.manifestStore.getBarCoverage(instrumentId, tf);
+        const gapWindows = subtractVerifiedGapWindows(
+          tfCov.gapWindows,
+          verifiedCoverage,
+          tf,
+        );
         timeframeSummaries.push({
           timeframe: tf,
           earliestBarTs: tfCov.earliestBarTs,
           latestBarTs: tfCov.latestBarTs,
           barCount: tfCov.barCount,
-          gapWindows: [...tfCov.gapWindows],
+          gapWindows,
         });
       }
 
@@ -1087,28 +1104,13 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
 
-      const archivedDerivGrans = new Set<string>();
-      for (const cov of ds.derivativeCoverages ?? []) {
-        for (const g of cov.granularities ?? []) {
-          archivedDerivGrans.add(g);
-        }
-      }
-      for (const tfSummary of ds.timeframes) {
-        archivedDerivGrans.add(tfSummary.timeframe);
-      }
-      const syncDerivativeGranularities =
-        archivedDerivGrans.size > 0 ? Array.from(archivedDerivGrans) : undefined;
-
       let enqueuedForDataset = false;
       for (const bucket of grouped.values()) {
         const job = await this.downloadManager.enqueue(
           {
             instrumentId: ds.instrumentId,
             timeframes: bucket.timeframes,
-            includeDerivatives: instrument.contractType === "perpetual",
-            ...(syncDerivativeGranularities
-              ? { derivativeGranularities: syncDerivativeGranularities }
-              : {}),
+            includeDerivatives: false,
             rangePreset: "incremental",
             startTs: bucket.startTs,
             endTs: bucket.endTs,
@@ -1129,7 +1131,17 @@ export class TalariaDataFoundation implements DataFoundation {
           }
         }
         const targetDerivEndTs = Math.min(endTs, Math.max(maxLatestBarTs, maxQueuedEndTs));
-        const coarsestTf = ds.timeframes[ds.timeframes.length - 1]!.timeframe;
+        const existingDerivGrans = new Set<string>();
+        for (const cov of ds.derivativeCoverages ?? []) {
+          for (const g of cov.granularities ?? []) {
+            existingDerivGrans.add(g);
+          }
+        }
+        if (existingDerivGrans.size > 0) {
+          existingDerivGrans.add("settlement");
+        }
+        const syncDerivativeGranularities =
+          existingDerivGrans.size > 0 ? Array.from(existingDerivGrans) : undefined;
         const derivGaps: Array<{ readonly startTs: number; readonly endTs: number }> = [];
 
         if (!ds.hasDerivatives) {
@@ -1146,11 +1158,11 @@ export class TalariaDataFoundation implements DataFoundation {
           }
           if (
             ds.latestDerivativeTs !== undefined &&
-            ds.latestDerivativeTs < maxLatestBarTs
+            ds.latestDerivativeTs < targetDerivEndTs
           ) {
             derivGaps.push({
               startTs: ds.latestDerivativeTs + 1,
-              endTs: Math.min(endTs, maxLatestBarTs),
+              endTs: targetDerivEndTs,
             });
           }
         }
@@ -1182,7 +1194,7 @@ export class TalariaDataFoundation implements DataFoundation {
           const derivJob = await this.downloadManager.enqueue(
             {
               instrumentId: ds.instrumentId,
-              timeframes: [coarsestTf],
+              timeframes: ds.timeframes.map((t) => t.timeframe),
               includeDerivatives: true,
               ...(syncDerivativeGranularities
                 ? { derivativeGranularities: syncDerivativeGranularities }
@@ -1715,6 +1727,13 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     if (target === "hot") {
       this.hotStore.appendBarsBatch(closedBars);
+      if (!fetched.degraded && fetched.coveredRanges.length > 0) {
+        this.manifestStore.recordBarCoverage(
+          options.instrumentId,
+          options.timeframe,
+          fetched.coveredRanges,
+        );
+      }
     } else {
       if (closedBars.length > 0) {
         this.viewingCache.appendBars(closedBars);

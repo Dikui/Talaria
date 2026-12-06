@@ -365,9 +365,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     !loading && surfaceInstrumentId === instrumentId && surfaceTimeframe === timeframe
       ? countRenderedBarGaps(bars, surfaceTimeframe)
       : 0;
-  const gapCount = matchingDataset
-    ? Math.max(archivedGapCount, renderedGapCount)
-    : renderedGapCount;
+  const gapCount = matchingDataset && tfSummary ? archivedGapCount : renderedGapCount;
   const hasBarGap = gapCount > 0;
   const isIncrementalSyncing = downloadJobs.some(
     (job) =>

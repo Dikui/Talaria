@@ -637,4 +637,50 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     expect(maxInFlight).toBeGreaterThan(1);
     expect(derivs.map((d) => d.value)).toEqual(["10000", "10001", "10002", "10003", "10004", "10005"]);
   });
+
+  it("throws FAPI HTTP 418 error when Vision fallback yields 0 bars even after lazy restClient initialization", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const nowTs = Date.UTC(2025, 10, 2, 12, 30, 0);
+    const todayStart = Date.UTC(2025, 10, 2, 0, 0, 0);
+
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        return {
+          ok: false,
+          status: 418,
+          async text() {
+            return JSON.stringify({
+              code: -1003,
+              msg: `Way too many requests; IP(1.2.3.4) banned until ${nowTs + 300_000}.`,
+            });
+          },
+          async json() {
+            return {
+              code: -1003,
+              msg: `Way too many requests; IP(1.2.3.4) banned until ${nowTs + 300_000}.`,
+            };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+    // Simulate prior discoverInstruments("binance") lazily initializing this.restClient
+    (feed as unknown as { getRest(): unknown }).getRest();
+    expect((feed as unknown as { restClient: unknown }).restClient).not.toBeNull();
+
+    await expect(
+      feed.fetchHistoricalBars(binancePerp, "1m", {
+        sinceTs: todayStart,
+        untilTs: nowTs,
+      }),
+    ).rejects.toThrow(/418/);
+  });
 });

@@ -4068,4 +4068,58 @@ describe("Workbench UI", () => {
     expect(within(btcCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m")).toBeTruthy();
     expect(within(btcCard).getByTestId("dataset-deriv-BINANCE:BTC-USDT-PERP-mark_price")).toBeTruthy();
   });
+
+  it("hides ChartPane bar-continuity-badge when archived dataset timeframe has empty gapWindows even if rendered bars contain an exchange outage", async () => {
+    const baseTs = 1_700_000_000_000;
+    const outageBars: BarRecord[] = [0, 1, 5, 6].map((i) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: baseTs + i * 3_600_000,
+      tsAvailable: baseTs + (i + 1) * 3_600_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50010"),
+      low: assertDecimalStr("49990"),
+      close: assertDecimalStr("50005"),
+      volume: assertDecimalStr("10.0"),
+      isClosed: true,
+    }));
+
+    const verifiedArchivedDataset: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1h",
+            earliestBarTs: baseTs,
+            latestBarTs: baseTs + 6 * 3_600_000,
+            barCount: 4,
+            gapWindows: [],
+          },
+        ],
+        hasDerivatives: true,
+        bytesOnDisk: 524_288,
+        hasGaps: false,
+      },
+    ];
+    const { client } = makeFakeGatewayClient({ localDatasets: verifiedArchivedDataset });
+    const instruments = await client.listInstruments();
+    const defaultInst = instruments[0]!;
+    client.queryBars = vi.fn(async (_instId, tf, cutoffTs) => ({
+      instrument: defaultInst,
+      timeframe: tf,
+      cutoffTs,
+      bars: outageBars,
+      derivatives: [],
+    }));
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+      expect(client.queryBars).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
+  });
 });

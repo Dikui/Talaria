@@ -240,3 +240,40 @@ export function findBarGaps(
   }
   return gaps;
 }
+
+/**
+ * Filters detected `[startTs, endTs]` (inclusive open-timestamp) bar gap windows against
+ * verified exchange coverage `[startTs, endTs)` intervals, removing windows already confirmed
+ * empty by a non-degraded exchange response and trimming partially covered ones.
+ */
+export function subtractVerifiedGapWindows(
+  gapWindows: readonly { readonly startTs: number; readonly endTs: number }[],
+  verifiedCoverage: readonly BarCoverageInterval[],
+  timeframe: Timeframe,
+): Array<{ readonly startTs: number; readonly endTs: number }> {
+  if (gapWindows.length === 0 || verifiedCoverage.length === 0) {
+    return gapWindows.map((g) => ({ startTs: g.startTs, endTs: g.endTs }));
+  }
+  const merged = mergeCoverageIntervals(verifiedCoverage);
+  if (merged.length === 0) {
+    return gapWindows.map((g) => ({ startTs: g.startTs, endTs: g.endTs }));
+  }
+  const remainingGaps: Array<{ readonly startTs: number; readonly endTs: number }> = [];
+  for (const gap of gapWindows) {
+    const remaining = subtractCoverageIntervals(
+      { startTs: gap.startTs, endTs: gap.endTs + 1 },
+      merged,
+    );
+    for (const rem of remaining) {
+      const endTs =
+        rem.endTs >= gap.endTs + 1
+          ? gap.endTs
+          : Math.max(
+              rem.startTs,
+              Math.min(gap.endTs, alignBarOpenFloor(rem.endTs - 1, timeframe)),
+            );
+      remainingGaps.push({ startTs: rem.startTs, endTs });
+    }
+  }
+  return remainingGaps;
+}
