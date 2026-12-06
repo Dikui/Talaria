@@ -1322,6 +1322,60 @@ body,
   margin-bottom: 6px;
 }
 
+.alert-select-plugin,
+.alert-select-signal {
+  max-width: 100%;
+  min-width: 160px;
+}
+
+.alert-rule-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.alert-warning-banner {
+  padding: 6px 9px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.workbench-shell.theme-light .alert-warning-banner {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.alert-disabled-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fbbf24;
+}
+
+.workbench-shell.theme-light .alert-disabled-badge {
+  color: #b45309;
+}
+
+.alert-empty-signal-plugins {
+  margin-bottom: 8px;
+}
+
+.trigger-price-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .mobile-workbench {
   display: flex;
   flex-direction: column;

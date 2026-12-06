@@ -142,6 +142,7 @@ function makeFakeGatewayClient(overrides?: {
   drafts?: ProposalDraft[];
   alerts?: AlertRule[];
   triggers?: AlertTriggerEvent[];
+  plugins?: PluginDescriptor[];
   emptyMicrostructureFor?: readonly string[];
   localDatasets?: LocalDatasetSummary[];
   viewingCacheStats?: ViewingCacheStats;
@@ -263,7 +264,7 @@ function makeFakeGatewayClient(overrides?: {
       message: "Crossed above 50100.0",
     },
   ];
-  const plugins: PluginDescriptor[] = [
+  let plugins: PluginDescriptor[] = overrides?.plugins ?? [
     {
       manifest: {
         id: "indicator.ema",
@@ -752,16 +753,13 @@ function makeFakeGatewayClient(overrides?: {
     listPlugins: async () => plugins,
     setPluginConfig: async (pluginId, input) => {
       calls.setPluginConfig(pluginId, input);
-      const target = plugins.find((p) => p.manifest.id === pluginId);
       const next = {
         pluginId,
         enabled: input.enabled,
         params: input.params,
         updatedTs: Date.now(),
       };
-      if (target) {
-        (target as { config: typeof next }).config = next;
-      }
+      plugins = plugins.map((p) => (p.manifest.id === pluginId ? { ...p, config: next } : p));
       return next;
     },
     listOverlays: async (_instrumentId, _timeframe, filter) =>
@@ -4123,5 +4121,205 @@ describe("Workbench UI", () => {
       expect(client.queryBars).toHaveBeenCalled();
     });
     expect(screen.queryByTestId("bar-continuity-badge")).toBeNull();
+  });
+
+  it("supports creating plugin_signal alerts from signalsSchema plugins, warns on disabled plugins, and renders plugin trigger metadata with snapshot inspection", async () => {
+    const signalPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "indicator.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Exponential Moving Average",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "indicator.ema",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "signal.structure-touch",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Structure Touch & Break",
+          paramsSchema: {},
+          signalsSchema: {
+            structure_break_up: {
+              label: "Structure Break Up",
+              direction: "bullish",
+              description: "Breaks above confirmed swing high.",
+            },
+            structure_touch_support: {
+              label: "Structure Touch Support",
+              direction: "bullish",
+            },
+          },
+        },
+        config: {
+          pluginId: "signal.structure-touch",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "signal.rsi-reversion",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "RSI Mean Reversion",
+          paramsSchema: {},
+          signalsSchema: {
+            rsi_oversold_reclaim: {
+              label: "RSI Oversold Reclaim",
+              direction: "bullish",
+            },
+          },
+        },
+        config: {
+          pluginId: "signal.rsi-reversion",
+          enabled: false,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+    ];
+
+    const { client, calls } = makeFakeGatewayClient({
+      plugins: signalPlugins,
+      alerts: [
+        {
+          alertId: "alert-disabled-plugin",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          name: "Disabled RSI Rule",
+          condition: {
+            kind: "plugin_signal",
+            pluginId: "signal.rsi-reversion",
+            signalName: "rsi_oversold_reclaim",
+          },
+          enabled: true,
+          cooldownMs: 60_000,
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+      ],
+      triggers: [
+        {
+          triggerId: "trig-sig-1",
+          alertId: "alert-sig-existing",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          snapshotId: "snap-1234",
+          triggerPrice: assertDecimalStr("50340.0"),
+          tsTriggered: 1_700_000_240_000,
+          message: "Plugin signal.structure-touch emitted structure_break_up (bullish)",
+          pluginId: "signal.structure-touch",
+        },
+      ],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bottom-tab-alerts")).toBeTruthy();
+    });
+
+    // Open alerts drawer
+    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
+    const panel = await screen.findByTestId("panel-alerts-audit");
+
+    // Existing active rule referencing disabled plugin shows disabled badge + plugin & signal info
+    expect(within(panel).getByText("Disabled RSI Rule")).toBeTruthy();
+    expect(within(panel).getByTestId("alert-plugin-disabled-alert-disabled-plugin")).toBeTruthy();
+    expect(within(panel).getByText(/signal\.rsi-reversion/)).toBeTruthy();
+    expect(within(panel).getByText(/rsi_oversold_reclaim/)).toBeTruthy();
+
+    // Switch condition kind to plugin_signal
+    const kindSelect = within(panel).getByLabelText("预警触发条件") as HTMLSelectElement;
+    fireEvent.change(kindSelect, { target: { value: "plugin_signal" } });
+
+    const pluginSelect = within(panel).getByTestId("alert-plugin-select") as HTMLSelectElement;
+    const pluginOptionValues = Array.from(pluginSelect.options).map((o) => o.value);
+    expect(pluginOptionValues).toEqual(["signal.structure-touch", "signal.rsi-reversion"]);
+    expect(pluginOptionValues).not.toContain("indicator.ema");
+
+    // Signal select contains "*" plus declared signals of selected plugin
+    const signalSelect = within(panel).getByTestId("alert-signal-select") as HTMLSelectElement;
+    const signalOptionValues = Array.from(signalSelect.options).map((o) => o.value);
+    expect(signalOptionValues).toEqual(["*", "structure_break_up", "structure_touch_support"]);
+    expect(within(panel).queryByTestId("alert-form-disabled-plugin-warning")).toBeNull();
+
+    // Selecting disabled plugin shows explicit warning in the form
+    fireEvent.change(pluginSelect, { target: { value: "signal.rsi-reversion" } });
+    expect(within(panel).getByTestId("alert-form-disabled-plugin-warning")).toBeTruthy();
+    expect(
+      Array.from((within(panel).getByTestId("alert-signal-select") as HTMLSelectElement).options).map(
+        (o) => o.value,
+      ),
+    ).toEqual(["*", "rsi_oversold_reclaim"]);
+
+    // Switch back to enabled plugin, pick structure_break_up, and submit
+    fireEvent.change(pluginSelect, { target: { value: "signal.structure-touch" } });
+    expect(within(panel).queryByTestId("alert-form-disabled-plugin-warning")).toBeNull();
+    fireEvent.change(within(panel).getByTestId("alert-signal-select"), {
+      target: { value: "structure_break_up" },
+    });
+    fireEvent.change(within(panel).getByLabelText("预警名称"), {
+      target: { value: "结构突破多头预警" },
+    });
+    fireEvent.submit(within(panel).getByLabelText("预警名称").closest("form")!);
+
+    await waitFor(() => {
+      expect(calls.upsertAlertRule).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "结构突破多头预警",
+          condition: {
+            kind: "plugin_signal",
+            pluginId: "signal.structure-touch",
+            signalName: "structure_break_up",
+          },
+        }),
+      );
+    });
+    expect(await within(panel).findByText("结构突破多头预警")).toBeTruthy();
+
+    // Switch to triggers tab and verify plugin metadata & snapshotId click
+    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    const trigMeta = await within(panel).findByTestId("trigger-plugin-meta-trig-sig-1");
+    expect(trigMeta.textContent).toContain("Structure Break Up");
+    expect(trigMeta.textContent).toContain("structure_break_up");
+    const snapBtn = within(panel).getByRole("button", { name: "snap-1234" });
+    fireEvent.click(snapBtn);
+    expect(await screen.findByTestId("snapshot-inspector")).toBeTruthy();
+  });
+
+  it("shows empty states in AlertsAuditPanel when no signal plugins, no alerts, and no triggers exist", async () => {
+    const { client } = makeFakeGatewayClient({
+      alerts: [],
+      triggers: [],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bottom-tab-alerts")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
+    const panel = await screen.findByTestId("panel-alerts-audit");
+    expect(within(panel).getByTestId("empty-alerts")).toBeTruthy();
+
+    // Default plugins have no signalsSchema -> empty signal plugin state
+    const kindSelect = within(panel).getByLabelText("Alert condition kind");
+    fireEvent.change(kindSelect, { target: { value: "plugin_signal" } });
+    expect(within(panel).getByTestId("empty-signal-plugins")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    expect(await within(panel).findByTestId("empty-triggers")).toBeTruthy();
   });
 });
