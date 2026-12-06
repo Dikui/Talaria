@@ -57,7 +57,7 @@ export type WorkbenchTheme = "dark" | "light";
 
 export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook" | "research";
 
-export type BottomConsoleTab = "alerts" | "triggers" | "audit";
+export type BottomConsoleTab = "alerts" | "triggers" | "snapshots" | "audit";
 
 export type CreateAlertRuleInput =
   | {
@@ -116,6 +116,8 @@ export interface ChartPaneBinding {
   readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly liquidations?: readonly LiquidationRecord[];
   readonly replay?: ChartPaneReplayBinding | null;
+  readonly freezingSnapshot?: boolean;
+  readonly onFreezeSnapshot?: () => Promise<EvidenceSnapshot | null>;
   readonly onExitReplay?: () => void;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
@@ -197,6 +199,8 @@ export interface WorkbenchContextValue {
   readonly drafts: readonly ProposalDraft[];
   readonly alerts: readonly AlertRule[];
   readonly triggers: readonly AlertTriggerEvent[];
+  readonly snapshots?: readonly EvidenceSnapshot[];
+  readonly freezingSnapshot?: boolean;
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly focusedReplay?: ChartPaneReplayBinding | null;
@@ -239,6 +243,7 @@ export interface WorkbenchContextValue {
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
+  freezeCurrentSnapshot?(paneId?: string): Promise<EvidenceSnapshot | null>;
   inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
   exitSnapshotReplay?(paneId?: string): void;
   clearInspectedSnapshot(): void;

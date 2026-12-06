@@ -40,6 +40,7 @@ import {
   type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
+  type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
@@ -277,6 +278,9 @@ function createReadOnlyResearchDataFoundation(
     queryPit: (opts) => shadow.queryPit(opts),
     freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
     getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
+    ...(dataFoundation.listEvidenceSnapshots
+      ? { listEvidenceSnapshots: (filter) => dataFoundation.listEvidenceSnapshots!(filter) }
+      : {}),
   };
 }
 
@@ -748,6 +752,49 @@ export class PermissionGateway {
     const resource = `snapshot:${snapshotId}`;
     this.authorizeOrThrow(ctx, "snapshot.read", resource, snapshotId);
     return this.dataFoundation.getEvidenceSnapshot(snapshotId);
+  }
+
+  async listSnapshots(
+    ctx: GatewayCallerContext,
+    filter?: ListEvidenceSnapshotsFilter,
+  ): Promise<readonly EvidenceSnapshot[]> {
+    const resource = "snapshot:list";
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, null);
+    if (filter?.timeframe !== undefined) {
+      const parsedTf = TimeframeSchema.safeParse(filter.timeframe);
+      if (!parsedTf.success) {
+        this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedTf.error.message);
+      }
+    }
+    if (filter?.reason !== undefined) {
+      const parsedReason = SnapshotReasonSchema.safeParse(filter.reason);
+      if (!parsedReason.success) {
+        this.denyGate(
+          ctx,
+          "snapshot.read",
+          resource,
+          "BAD_REQUEST",
+          400,
+          parsedReason.error.message,
+        );
+      }
+    }
+    if (
+      filter?.limit !== undefined &&
+      (typeof filter.limit !== "number" || !Number.isInteger(filter.limit) || filter.limit <= 0)
+    ) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Snapshot list limit must be a positive integer",
+      );
+    }
+    return this.dataFoundation.listEvidenceSnapshots
+      ? await this.dataFoundation.listEvidenceSnapshots(filter)
+      : [];
   }
 
   /**

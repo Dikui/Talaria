@@ -4,6 +4,7 @@ import {
   Bell,
   BookOpen,
   Bot,
+  Camera,
   ChevronDown,
   ChevronUp,
   Database,
@@ -502,6 +503,8 @@ export function App({
   const [drafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
   const [alerts, setAlerts] = useState<readonly AlertRule[]>([]);
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
+  const [snapshots, setSnapshots] = useState<readonly EvidenceSnapshot[]>([]);
+  const [freezingSnapshot, setFreezingSnapshot] = useState(false);
   const [audits, setAudits] = useState<readonly AuditRecord[]>([]);
   const [inspectedSnapshot, setInspectedSnapshot] = useState<EvidenceSnapshot | null>(null);
   const [paneReplayByPaneId, setPaneReplayByPaneId] = useState<
@@ -1254,6 +1257,7 @@ export function App({
         draftList,
         alertList,
         triggerList,
+        snapshotList,
         auditList,
         sysState,
         latestDerivMap,
@@ -1276,6 +1280,9 @@ export function App({
         gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
         gatewayClient.listAlertRules(targetInstrumentId),
         gatewayClient.listAlertTriggers(50),
+        gatewayClient.listSnapshots
+          ? gatewayClient.listSnapshots({ limit: 50 }).catch(() => [])
+          : Promise.resolve([] as readonly EvidenceSnapshot[]),
         gatewayClient.listAuditRecords(20),
         gatewayClient.getSystemState(),
         gatewayClient.getLatestDerivatives
@@ -1375,6 +1382,7 @@ export function App({
       setDrafts(draftList);
       setAlerts(alertList);
       setTriggers(triggerList);
+      setSnapshots(snapshotList);
       setAudits(auditList);
       setSystemMode(sysState.mode);
       setFeedStatuses(feedStatusList);
@@ -1723,6 +1731,9 @@ export function App({
           }
         } else if (event.type === "alert.triggered") {
           setTriggers((prev) => [event.trigger, ...prev].slice(0, 50));
+          if (gatewayClient.listSnapshots) {
+            void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
+          }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
         }
@@ -2275,6 +2286,49 @@ export function App({
   const clearInspectedSnapshot = useCallback(() => {
     setInspectedSnapshot(null);
   }, []);
+
+  const freezeCurrentSnapshot = useCallback(
+    async (explicitPaneId?: string): Promise<EvidenceSnapshot | null> => {
+      if (!gatewayClient.freezeSnapshot) {
+        return null;
+      }
+      const targetPaneId = explicitPaneId ?? focusedPaneRef.current.id;
+      const targetPane =
+        visiblePanesRef.current.find((p) => p.id === targetPaneId) ?? focusedPaneRef.current;
+      if (paneReplayByIdRef.current[targetPane.id]) {
+        return null;
+      }
+      setFreezingSnapshot(true);
+      setErrorBanner(null);
+      try {
+        const currentBars = paneBarsRef.current[targetPane.id] ?? [];
+        const limitBars = Math.min(Math.max(200, currentBars.length), 2000);
+        const created = await gatewayClient.freezeSnapshot({
+          instrumentId: targetPane.instrumentId,
+          timeframe: targetPane.timeframe,
+          cutoffTs: Date.now(),
+          limitBars,
+          includeDerivatives: true,
+          includeLiquidations: true,
+          includeOrderBookSummaries: true,
+          reason: "MANUAL_VIEW",
+        });
+        setSnapshots((prev) =>
+          [created, ...prev.filter((item) => item.snapshotId !== created.snapshotId)].slice(0, 50),
+        );
+        setInspectedSnapshot(created);
+        setBottomConsoleTab("snapshots");
+        void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+        return created;
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        return null;
+      } finally {
+        setFreezingSnapshot(false);
+      }
+    },
+    [gatewayClient],
+  );
 
   const triggerLatchingStop = useCallback(
     async (reason: string) => {
@@ -3007,6 +3061,8 @@ export function App({
     drafts,
     alerts,
     triggers,
+    snapshots,
+    freezingSnapshot,
     audits,
     inspectedSnapshot,
     focusedReplay,
@@ -3036,6 +3092,7 @@ export function App({
     reviewDraft,
     createAlertRule,
     disableAlertRule,
+    freezeCurrentSnapshot,
     inspectSnapshot,
     exitSnapshotReplay,
     clearInspectedSnapshot,
@@ -3225,6 +3282,10 @@ export function App({
       orderBookSummaries: replay ? replay.orderBookSummaries : data.orderBookSummaries,
       liquidations: replay ? replay.liquidations : data.liquidations,
       replay,
+      freezingSnapshot,
+      onFreezeSnapshot: gatewayClient.freezeSnapshot
+        ? () => freezeCurrentSnapshot(pane.id)
+        : undefined,
       onExitReplay: () => exitSnapshotReplay(pane.id),
       onFocus: () => focusPane(pane.id),
       onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
@@ -3672,6 +3733,15 @@ export function App({
                       >
                         <ScrollText size={12} aria-hidden="true" />
                         <span>{messages.bottomTriggersTab(triggers.length)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`bottom-tab-btn ${bottomConsoleTab === "snapshots" ? "is-active" : ""}`}
+                        data-testid="bottom-tab-snapshots"
+                        onClick={() => toggleBottomConsole("snapshots")}
+                      >
+                        <Camera size={12} aria-hidden="true" />
+                        <span>{messages.bottomSnapshotsTab(snapshots.length)}</span>
                       </button>
                       <button
                         type="button"

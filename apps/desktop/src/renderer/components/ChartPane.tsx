@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pin, X } from "lucide-react";
+import { Camera, Pin, X } from "lucide-react";
 import {
   MAX_PINNED_COLLECTORS,
   type BarRecord,
@@ -154,6 +154,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const hasMoreHistory = pane?.hasMoreHistory ?? ctx.hasMoreHistory ?? true;
   const loadedMarket = pane?.loadedMarket ?? ctx.loadedMarket;
   const loadMoreHistory = pane?.onLoadMoreHistory ?? ctx.loadMoreHistory;
+  const freezingSnapshot = pane?.freezingSnapshot ?? ctx.freezingSnapshot ?? false;
+  const onFreezeSnapshot = pane?.onFreezeSnapshot ?? ctx.freezeCurrentSnapshot;
   const onRefreshPane = pane?.onRefreshPane ?? refreshAll;
   const isFocused = pane?.isFocused ?? true;
   const isMultiPane = pane?.isMultiPane ?? false;
@@ -877,6 +879,22 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 ? t.historyEarliestBtn
                 : t.loadMoreHistoryBtn}
           </button>
+          {onFreezeSnapshot && (
+            <button
+              type="button"
+              className="chart-snapshot-btn"
+              data-testid="freeze-snapshot-btn"
+              disabled={isReplay || loading || freezingSnapshot || bars.length === 0}
+              data-tooltip={isReplay ? t.snapshotReplayReadonlyTooltip : t.freezeSnapshotTooltip}
+              data-tooltip-placement="bottom"
+              onClick={() => {
+                if (!isReplay) void onFreezeSnapshot();
+              }}
+            >
+              <Camera size={12} aria-hidden="true" />
+              <span>{freezingSnapshot ? t.freezingSnapshotBtn : t.freezeSnapshotBtn}</span>
+            </button>
+          )}
           {loading && bars.length > 0 && (
             <span className="chart-loading-badge" data-testid="chart-loading-badge">
               {t.switchingTimeframeBadge}

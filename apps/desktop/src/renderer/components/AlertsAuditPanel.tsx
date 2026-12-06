@@ -1,11 +1,17 @@
 import { useMemo, useState, type FormEvent } from "react";
-import type { AlertConditionKind, AlertRule, AlertTriggerEvent, PluginSignalDirection } from "@talaria/types";
+import type {
+  AlertConditionKind,
+  AlertRule,
+  AlertTriggerEvent,
+  PluginSignalDirection,
+  SnapshotReason,
+} from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import type { PluginDescriptor } from "../lib/gateway-client.js";
 import { localizePluginDisplayName, type WorkbenchMessages } from "../lib/i18n.js";
 
 export interface AlertsAuditPanelProps {
-  readonly section?: "all" | "alerts" | "triggers" | "audit";
+  readonly section?: "all" | "alerts" | "triggers" | "snapshots" | "audit";
 }
 
 function formatSignalLabel(
@@ -57,10 +63,15 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     plugins,
     alerts,
     triggers,
+    snapshots = [],
+    freezingSnapshot = false,
+    focusedReplay = null,
+    bars,
     audits,
     inspectedSnapshot,
     createAlertRule,
     disableAlertRule,
+    freezeCurrentSnapshot,
     inspectSnapshot,
     clearInspectedSnapshot,
   } = useWorkbench();
@@ -71,6 +82,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
   const [selectedPluginId, setSelectedPluginId] = useState("");
   const [selectedSignalName, setSelectedSignalName] = useState("*");
   const [alertError, setAlertError] = useState<string | null>(null);
+  const [reasonFilter, setReasonFilter] = useState<"ALL" | SnapshotReason>("ALL");
 
   const activeAlerts = alerts.filter((a) => a.enabled);
 
@@ -147,7 +159,16 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
 
   const showAlerts = section === "all" || section === "alerts";
   const showTriggers = section === "all" || section === "triggers";
+  const showSnapshots = section === "all" || section === "snapshots";
   const showAudit = section === "all" || section === "audit";
+
+  const filteredSnapshots = useMemo(
+    () =>
+      reasonFilter === "ALL"
+        ? snapshots
+        : snapshots.filter((snap) => snap.reason === reasonFilter),
+    [snapshots, reasonFilter],
+  );
 
   return (
     <div className="panel-body" data-testid="panel-alerts-audit">
@@ -406,6 +427,130 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
         )}
 
         {inspectedSnapshot && (
+          <div className="snapshot-drawer" data-testid="snapshot-inspector">
+            <div className="item-row">
+              <strong>{t.snapshotInspectorTitle(inspectedSnapshot.snapshotId)}</strong>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={clearInspectedSnapshot}
+              >
+                {t.closeBtn}
+              </button>
+            </div>
+            <div className="snapshot-details mono-small">
+              <div>
+                {inspectedSnapshot.instrumentId} ({inspectedSnapshot.timeframe}) ·{" "}
+                {t.localizeSnapshotReason(inspectedSnapshot.reason)}
+              </div>
+              <div>
+                {t.snapshotStats(
+                  inspectedSnapshot.barCount,
+                  inspectedSnapshot.derivativeCount,
+                  new Date(inspectedSnapshot.cutoffTs).toISOString(),
+                )}
+              </div>
+              <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>
+            </div>
+          </div>
+        )}
+      </section>
+      )}
+
+      {showSnapshots && (
+      <section className="panel-section" data-testid="snapshots-section">
+        {section === "all" && (
+          <div className="section-header">
+            <h3>{t.snapshotsTitle}</h3>
+            <span className="muted-count">{t.snapshotsCount(filteredSnapshots.length)}</span>
+          </div>
+        )}
+
+        <div className="snapshots-toolbar">
+          <select
+            className="compact-input"
+            data-testid="snapshot-reason-filter"
+            aria-label={t.snapshotReasonFilterAria}
+            value={reasonFilter}
+            onChange={(e) => setReasonFilter(e.target.value as "ALL" | SnapshotReason)}
+          >
+            <option value="ALL">{t.snapshotReasonFilterAll}</option>
+            <option value="MANUAL_VIEW">{t.localizeSnapshotReason("MANUAL_VIEW")}</option>
+            <option value="ALERT_TRIGGER">{t.localizeSnapshotReason("ALERT_TRIGGER")}</option>
+            <option value="AGENT_PROPOSAL">{t.localizeSnapshotReason("AGENT_PROPOSAL")}</option>
+            <option value="RESEARCH_AUDIT">{t.localizeSnapshotReason("RESEARCH_AUDIT")}</option>
+          </select>
+          {freezeCurrentSnapshot && (
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="panel-freeze-snapshot-btn"
+              disabled={Boolean(focusedReplay) || freezingSnapshot || bars.length === 0}
+              onClick={() => void freezeCurrentSnapshot()}
+            >
+              {freezingSnapshot ? t.freezingSnapshotBtn : t.snapshotFreezeCurrentBtn}
+            </button>
+          )}
+        </div>
+
+        {filteredSnapshots.length === 0 ? (
+          <div className="empty-state" data-testid="empty-snapshots">
+            {t.emptySnapshots}
+          </div>
+        ) : (
+          <div className="card-stack">
+            {filteredSnapshots.slice(0, 20).map((snap) => {
+              const liqCount = snap.liquidationCount ?? 0;
+              const obCount = snap.orderBookSummaryCount ?? 0;
+              return (
+                <div
+                  className="item-card trigger-card"
+                  key={snap.snapshotId}
+                  data-testid={`snapshot-card-${snap.snapshotId}`}
+                >
+                  <div className="item-row">
+                    <button
+                      type="button"
+                      className="snapshot-link-btn"
+                      data-testid={`snapshot-replay-trigger-${snap.snapshotId}`}
+                      onClick={() =>
+                        void inspectSnapshot(snap.snapshotId, {
+                          triggerTs: snap.cutoffTs,
+                          triggerLabel: t.localizeSnapshotReason(snap.reason),
+                        })
+                      }
+                    >
+                      {snap.snapshotId}
+                    </button>
+                    <span className="kind-badge">{t.localizeSnapshotReason(snap.reason)}</span>
+                  </div>
+                  <div className="item-row mono-small">
+                    <span>
+                      {snap.instrumentId} · {snap.timeframe}
+                    </span>
+                    <span className="muted-count">
+                      {new Date(snap.createdTs).toISOString().slice(0, 19).replace("T", " ")}Z
+                    </span>
+                  </div>
+                  <div className="snapshot-details mono-small">
+                    <span>
+                      {t.snapshotStats(
+                        snap.barCount,
+                        snap.derivativeCount,
+                        new Date(snap.cutoffTs).toISOString(),
+                      )}
+                    </span>
+                    {(liqCount > 0 || obCount > 0) && (
+                      <span> · {t.snapshotMicroStats(liqCount, obCount)}</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {section === "snapshots" && inspectedSnapshot && (
           <div className="snapshot-drawer" data-testid="snapshot-inspector">
             <div className="item-row">
               <strong>{t.snapshotInspectorTitle(inspectedSnapshot.snapshotId)}</strong>

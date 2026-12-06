@@ -390,4 +390,101 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
     expect(verifiedLegacy?.pluginContext).toBeUndefined();
     roStore.close();
   });
+
+  it("lists evidence snapshot metadata newest-first without view and supports filtering", async () => {
+    const emptyDir = makeTempDataDir();
+    const emptyRoStore = new SnapshotStore(emptyDir, undefined, { readOnly: true });
+    expect(emptyRoStore.list()).toEqual([]);
+    emptyRoStore.close();
+
+    const dataDir = makeTempDataDir();
+    let tick = 1_700_000_000_000;
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      now: () => {
+        tick += 1_000;
+        return tick;
+      },
+    });
+    const t0 = 1_700_000_000_000;
+    await foundation.ingestBar({
+      instrumentId: "ETH-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t0 + 900_000,
+      open: assertDecimalStr("2000"),
+      high: assertDecimalStr("2010"),
+      low: assertDecimalStr("1995"),
+      close: assertDecimalStr("2005"),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    });
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: t0,
+      tsAvailable: t0 + 3_600_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50200"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50100"),
+      volume: assertDecimalStr("25"),
+      isClosed: true,
+    });
+
+    const snap1 = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "ETH-USDT-PERP",
+        timeframe: "15m",
+        cutoffTs: t0 + 900_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "ALERT_TRIGGER",
+    );
+    const snap2 = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: t0 + 3_600_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+    );
+    const snap3 = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "ETH-USDT-PERP",
+        timeframe: "15m",
+        cutoffTs: t0 + 900_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+    );
+
+    const all = await foundation.listEvidenceSnapshots();
+    expect(all.map((s) => s.snapshotId)).toEqual([
+      snap3.snapshotId,
+      snap2.snapshotId,
+      snap1.snapshotId,
+    ]);
+    for (const item of all) {
+      expect(item.view).toBeUndefined();
+    }
+
+    const manualOnly = await foundation.listEvidenceSnapshots({ reason: "MANUAL_VIEW" });
+    expect(manualOnly.map((s) => s.snapshotId)).toEqual([snap3.snapshotId, snap2.snapshotId]);
+
+    const ethOnly = await foundation.listEvidenceSnapshots({
+      instrumentId: "ETH-USDT-PERP",
+      timeframe: "15m",
+    });
+    expect(ethOnly.map((s) => s.snapshotId)).toEqual([snap3.snapshotId, snap1.snapshotId]);
+
+    const limited = await foundation.listEvidenceSnapshots({ limit: 2 });
+    expect(limited.map((s) => s.snapshotId)).toEqual([snap3.snapshotId, snap2.snapshotId]);
+
+    await foundation.close();
+  });
 });

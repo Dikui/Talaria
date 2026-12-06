@@ -1287,4 +1287,101 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(denyAudits.some((a) => a.resource === "snapshot:snap-missing-404:replay")).toBe(true);
   });
+
+  it("POST /api/snapshots freezes MANUAL_VIEW with microstructure and GET /api/snapshots lists and filters", async () => {
+    const { descriptor, dataFoundation, baseTs } = await setupServer();
+
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent: baseTs + 30_000,
+      tsAvailable: baseTs + 30_100,
+      side: "long",
+      price: assertDecimalStr("50050"),
+      qty: assertDecimalStr("1.5"),
+      notional: assertDecimalStr("75075"),
+      source: "ws",
+      eventId: "http-liq-1",
+    });
+    await dataFoundation.ingestOrderBookSummary({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_100,
+      bestBid: assertDecimalStr("50099"),
+      bestAsk: assertDecimalStr("50101"),
+      spreadBps: assertDecimalStr("0.4"),
+      bidDepth05Pct: assertDecimalStr("500000"),
+      askDepth05Pct: assertDecimalStr("450000"),
+      obi05Pct: assertDecimalStr("0.0526"),
+      bidDepth20Pct: assertDecimalStr("2000000"),
+      askDepth20Pct: assertDecimalStr("1900000"),
+      obi20Pct: assertDecimalStr("0.0256"),
+      wallBandPct: assertDecimalStr("0.05"),
+      bidWallPrice: assertDecimalStr("49950"),
+      bidWallNotional: assertDecimalStr("300000"),
+      askWallPrice: assertDecimalStr("50250"),
+      askWallNotional: assertDecimalStr("280000"),
+    });
+
+    const alertSnap = await dataFoundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        includeDerivatives: true,
+      },
+      "ALERT_TRIGGER",
+    );
+
+    const manualRes = await fetch(`${descriptor.baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        includeDerivatives: true,
+        includeLiquidations: true,
+        includeOrderBookSummaries: true,
+        reason: "MANUAL_VIEW",
+      }),
+    });
+    expect(manualRes.status).toBe(201);
+    const manualSnap = (await manualRes.json()) as {
+      snapshotId: string;
+      reason: string;
+      liquidationCount?: number;
+      orderBookSummaryCount?: number;
+    };
+    expect(manualSnap.reason).toBe("MANUAL_VIEW");
+    expect(manualSnap.liquidationCount).toBe(1);
+    expect(manualSnap.orderBookSummaryCount).toBe(1);
+
+    const listRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots?reason=MANUAL_VIEW&instrumentId=BTC-USDT-PERP&timeframe=1m&limit=5`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as Array<{ snapshotId: string; reason: string }>;
+    expect(listed.map((s) => s.snapshotId)).toEqual([manualSnap.snapshotId]);
+
+    const allRes = await fetch(`${descriptor.baseUrl}/api/snapshots?limit=10`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(allRes.status).toBe(200);
+    const allListed = (await allRes.json()) as Array<{ snapshotId: string }>;
+    expect(allListed.map((s) => s.snapshotId)).toEqual([
+      manualSnap.snapshotId,
+      alertSnap.snapshotId,
+    ]);
+
+    const badRes = await fetch(`${descriptor.baseUrl}/api/snapshots?reason=INVALID_REASON`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(badRes.status).toBe(400);
+  });
 });

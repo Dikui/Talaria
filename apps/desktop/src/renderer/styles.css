@@ -964,6 +964,33 @@ body,
   cursor: default;
 }
 
+.chart-snapshot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 5px;
+  background: var(--talaria-surface-2);
+  color: var(--talaria-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chart-snapshot-btn:hover:not(:disabled) {
+  color: var(--talaria-fg);
+  border-color: var(--talaria-accent);
+}
+
+.chart-snapshot-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .chart-loading-badge {
   display: inline-flex;
   align-items: center;
@@ -1273,6 +1300,14 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.snapshots-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
 .audit-list {

@@ -104,3 +104,10 @@ export interface SnapshotReplayPayload {
   readonly signals: readonly SnapshotReplaySignal[];
   readonly pluginWarnings?: readonly string[];
 }
+
+export interface ListEvidenceSnapshotsFilter {
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
+  readonly reason?: SnapshotReason;
+  readonly limit?: number;
+}

@@ -11,6 +11,7 @@ import {
   type EvidenceSnapshot,
   type FreezeEvidenceSnapshotOptions,
   type LiquidationRecord,
+  type ListEvidenceSnapshotsFilter,
   type OrderBookSummaryRecord,
   type PointInTimeView,
   type SnapshotPluginContextEntry,
@@ -224,6 +225,8 @@ export class SnapshotStore {
       );
       CREATE INDEX IF NOT EXISTS idx_snapshots_instrument_cutoff
         ON evidence_snapshots (instrument_id, timeframe, cutoff_ts);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_created
+        ON evidence_snapshots (created_ts DESC);
     `);
     this.ensureColumn("evidence_snapshots", "liquidation_count", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("evidence_snapshots", "orderbook_summary_count", "INTEGER NOT NULL DEFAULT 0");
@@ -618,6 +621,92 @@ export class SnapshotStore {
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     });
     return { ...base, view: normalizedView };
+  }
+
+  list(filter?: ListEvidenceSnapshotsFilter): EvidenceSnapshot[] {
+    const db = this.getDbForRead();
+    if (!db) {
+      return [];
+    }
+    const cols = db.prepare("PRAGMA table_info(evidence_snapshots)").all() as Array<{
+      name?: string;
+    }>;
+    if (cols.length === 0) {
+      return [];
+    }
+    const hasLiqCol = cols.some((c) => c.name === "liquidation_count");
+    const hasObCol = cols.some((c) => c.name === "orderbook_summary_count");
+    const hasPluginContextCol = cols.some((c) => c.name === "plugin_context_json");
+
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.instrumentId) {
+      conditions.push("instrument_id = ?");
+      params.push(filter.instrumentId);
+    }
+    if (filter?.timeframe) {
+      conditions.push("timeframe = ?");
+      params.push(filter.timeframe);
+    }
+    if (filter?.reason) {
+      conditions.push("reason = ?");
+      params.push(filter.reason);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const limit = Math.min(200, Math.max(1, Math.floor(filter?.limit ?? 50)));
+
+    const rows = db
+      .prepare(
+        `
+        SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
+               sha256, created_ts, bar_count, derivative_count,
+               ${hasLiqCol ? "liquidation_count" : "0 AS liquidation_count"},
+               ${hasObCol ? "orderbook_summary_count" : "0 AS orderbook_summary_count"},
+               parquet_path${hasPluginContextCol ? ", plugin_context_json" : ""}
+        FROM evidence_snapshots
+        ${whereClause}
+        ORDER BY created_ts DESC, snapshot_id DESC
+        LIMIT ?
+      `,
+      )
+      .all(...params, limit) as Array<Record<string, unknown>>;
+
+    const snapshots: EvidenceSnapshot[] = [];
+    for (const row of rows) {
+      const absParquetPath = resolvePathInsideRoot(this.dataDir, row.parquet_path as string);
+      let pluginContext: SnapshotPluginContextEntry[] | undefined;
+      if (
+        hasPluginContextCol &&
+        typeof row.plugin_context_json === "string"
+      ) {
+        const rawCtx = JSON.parse(row.plugin_context_json) as unknown;
+        if (Array.isArray(rawCtx)) {
+          pluginContext = normalizePluginContext(
+            rawCtx.map((entry) => SnapshotPluginContextEntrySchema.parse(entry)),
+          );
+        }
+      }
+      snapshots.push(
+        EvidenceSnapshotSchema.parse({
+          snapshotId: row.snapshot_id,
+          instrumentId: row.instrument_id,
+          timeframe: row.timeframe,
+          cutoffTs: row.cutoff_ts,
+          reason: row.reason,
+          sha256: row.sha256,
+          createdTs: row.created_ts,
+          barCount: row.bar_count,
+          derivativeCount: row.derivative_count,
+          liquidationCount:
+            typeof row.liquidation_count === "number" ? row.liquidation_count : 0,
+          orderBookSummaryCount:
+            typeof row.orderbook_summary_count === "number" ? row.orderbook_summary_count : 0,
+          parquetPath: absParquetPath,
+          ...(pluginContext !== undefined ? { pluginContext } : {}),
+        }),
+      );
+    }
+    return snapshots;
   }
 
   async getVerified(snapshotId: string): Promise<EvidenceSnapshot | null> {

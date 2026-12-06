@@ -132,6 +132,7 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     queryPit: (opts) => shadow.queryPit(opts),
     freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
     getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
+    listEvidenceSnapshots: (filter) => dataFoundation.listEvidenceSnapshots(filter),
   };
 }
 

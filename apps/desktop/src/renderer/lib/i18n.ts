@@ -336,6 +336,17 @@ export interface WorkbenchMessages {
   snapshotReplayPluginWarnings(count: number): string;
   readonly snapshotReplayExitBtn: string;
   readonly snapshotReplayReadonlyTooltip: string;
+  readonly freezeSnapshotBtn: string;
+  readonly freezingSnapshotBtn: string;
+  readonly freezeSnapshotTooltip: string;
+  readonly snapshotsTitle: string;
+  snapshotsCount(count: number): string;
+  readonly emptySnapshots: string;
+  readonly snapshotReasonFilterAria: string;
+  readonly snapshotReasonFilterAll: string;
+  readonly snapshotReplayBtn: string;
+  readonly snapshotFreezeCurrentBtn: string;
+  snapshotMicroStats(liqs: number, obs: number): string;
 
   readonly alertsTitle: string;
   activeAlertsCount(count: number): string;
@@ -463,6 +474,7 @@ export interface WorkbenchMessages {
 
   bottomAlertsTab(count: number): string;
   bottomTriggersTab(count: number): string;
+  bottomSnapshotsTab(count: number): string;
   bottomAuditTab(count: number): string;
   readonly toggleBottomConsoleAria: string;
 
@@ -943,6 +955,19 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   snapshotReplayPluginWarnings: (count) => `插件提示 ${count} 条`,
   snapshotReplayExitBtn: "退出回放",
   snapshotReplayReadonlyTooltip: "快照只读回放中已禁用",
+  freezeSnapshotBtn: "冻结快照",
+  freezingSnapshotBtn: "冻结中…",
+  freezeSnapshotTooltip:
+    "冻结当前图表防前视证据快照（含行情、衍生品、强平、盘口摘要与插件参数）",
+  snapshotsTitle: "证据快照",
+  snapshotsCount: (count) => `${count} 条快照`,
+  emptySnapshots:
+    "暂无证据快照。点击图表工具栏「冻结快照」可人工固化当前盘面，盘面预警触发或外部智能体提议时也会自动保存。",
+  snapshotReasonFilterAria: "按冻结原因筛选快照",
+  snapshotReasonFilterAll: "全部来源",
+  snapshotReplayBtn: "图上回放",
+  snapshotFreezeCurrentBtn: "冻结当前图表快照",
+  snapshotMicroStats: (liqs, obs) => `强平 ${liqs} · 盘口 ${obs}`,
 
   alertsTitle: "盘面预警",
   activeAlertsCount: (count) => `${count} 条生效中`,
@@ -1092,6 +1117,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
 
   bottomAlertsTab: (count) => `盘面预警 (${count})`,
   bottomTriggersTab: (count) => `触发与证据快照 (${count})`,
+  bottomSnapshotsTab: (count) => `证据快照 (${count})`,
   bottomAuditTab: (count) => `权限与接口层审计记录 (${count})`,
   toggleBottomConsoleAria: "切换底部监控面板",
 
@@ -1622,6 +1648,19 @@ const EN_MESSAGES: WorkbenchMessages = {
   snapshotReplayPluginWarnings: (count) => `${count} plugin warning(s)`,
   snapshotReplayExitBtn: "Exit Replay",
   snapshotReplayReadonlyTooltip: "Disabled during read-only snapshot replay",
+  freezeSnapshotBtn: "Snapshot",
+  freezingSnapshotBtn: "Freezing…",
+  freezeSnapshotTooltip:
+    "Freeze a Point-in-Time Evidence Snapshot (bars, derivatives, liquidations, order book & plugin config)",
+  snapshotsTitle: "Evidence Snapshots",
+  snapshotsCount: (count) => `${count} snapshots`,
+  emptySnapshots:
+    "No evidence snapshots yet. Click 'Snapshot' in the chart toolbar to freeze the current view, or wait for alerts / external agents.",
+  snapshotReasonFilterAria: "Filter snapshots by reason",
+  snapshotReasonFilterAll: "All reasons",
+  snapshotReplayBtn: "Replay",
+  snapshotFreezeCurrentBtn: "Freeze current chart",
+  snapshotMicroStats: (liqs, obs) => `Liqs ${liqs} · OB ${obs}`,
 
   alertsTitle: "Alerts",
   activeAlertsCount: (count) => `${count} active`,
@@ -1764,6 +1803,7 @@ const EN_MESSAGES: WorkbenchMessages = {
 
   bottomAlertsTab: (count) => `Alerts (${count})`,
   bottomTriggersTab: (count) => `Triggers & Snapshots (${count})`,
+  bottomSnapshotsTab: (count) => `Snapshots (${count})`,
   bottomAuditTab: (count) => `Gateway Audit (${count})`,
   toggleBottomConsoleAria: "Toggle bottom console",
 

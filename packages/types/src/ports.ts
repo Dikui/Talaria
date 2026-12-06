@@ -29,6 +29,7 @@ import type {
 import type { ChartOverlay, PluginConfig } from "./overlay.js";
 import type {
   EvidenceSnapshot,
+  ListEvidenceSnapshotsFilter,
   PitQueryOptions,
   PointInTimeView,
   SnapshotPluginContextEntry,
@@ -111,6 +112,9 @@ export interface DataFoundationPort {
     freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot>;
   getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
+  listEvidenceSnapshots?(
+    filter?: ListEvidenceSnapshotsFilter,
+  ): Promise<readonly EvidenceSnapshot[]>;
 }
 
 /**

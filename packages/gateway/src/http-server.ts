@@ -12,6 +12,7 @@ import {
   OutputSourceSchema,
   PrincipalSchema,
   ProposalDraftStatusSchema,
+  SnapshotReasonSchema,
   TimeframeSchema,
   type AuditDecision,
   type ChartOverlayKind,
@@ -21,6 +22,7 @@ import {
   type Principal,
   type ProposalDraftStatus,
   type ResearchScanJobRequest,
+  type SnapshotReason,
   type SyncLocalDatasetsInput,
   type Timeframe,
 } from "@talaria/types";
@@ -840,6 +842,25 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/snapshots") {
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const timeframe = parseOptionalTimeframe(url.searchParams.get("timeframe"));
+        const reason = parseOptionalEnum<SnapshotReason>(
+          url.searchParams.get("reason"),
+          "reason",
+          SnapshotReasonSchema,
+        );
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
+        const snapshots = await this.gateway.listSnapshots(ctx, {
+          instrumentId,
+          timeframe,
+          reason,
+          limit,
+        });
+        sendJson(res, 200, snapshots);
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/snapshots") {
         const body = await readJsonObject(req, this.maxBodyBytes);
         const snapshot = await this.gateway.freezeSnapshot(
@@ -851,9 +872,14 @@ export class GatewayServer {
             limitBars: typeof body.limitBars === "number" ? body.limitBars : 200,
             includeDerivatives:
               typeof body.includeDerivatives === "boolean" ? body.includeDerivatives : true,
+            ...(typeof body.includeLiquidations === "boolean"
+              ? { includeLiquidations: body.includeLiquidations }
+              : {}),
+            ...(typeof body.includeOrderBookSummaries === "boolean"
+              ? { includeOrderBookSummaries: body.includeOrderBookSummaries }
+              : {}),
           },
-          (body.reason as "MANUAL_VIEW" | "ALERT_TRIGGER" | "AGENT_PROPOSAL" | "RESEARCH_AUDIT") ??
-            "MANUAL_VIEW",
+          (body.reason as SnapshotReason | undefined) ?? "MANUAL_VIEW",
         );
         sendJson(res, 201, snapshot);
         return;

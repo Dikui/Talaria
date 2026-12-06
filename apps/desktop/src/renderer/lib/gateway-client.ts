@@ -19,6 +19,7 @@ import type {
   IncrementalSyncResult,
   Instrument,
   LiquidationRecord,
+  ListEvidenceSnapshotsFilter,
   LocalDatasetSummary,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
@@ -31,6 +32,7 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SnapshotReason,
   SnapshotReplayPayload,
   SyncLocalDatasetsInput,
   SystemTradingMode,
@@ -119,6 +121,17 @@ export interface HumanOverlayEditInput {
   readonly geometry?: ChartOverlayGeometry;
 }
 
+export interface FreezeSnapshotInput {
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly cutoffTs?: number;
+  readonly limitBars?: number;
+  readonly includeDerivatives?: boolean;
+  readonly includeLiquidations?: boolean;
+  readonly includeOrderBookSummaries?: boolean;
+  readonly reason?: SnapshotReason;
+}
+
 export interface ReviewDraftResponse {
   readonly draft: ProposalDraft;
   readonly promotedOverlay?: ChartOverlay;
@@ -188,6 +201,8 @@ export interface TalariaGatewayClient {
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
   disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
+  freezeSnapshot?(input: FreezeSnapshotInput): Promise<EvidenceSnapshot>;
+  listSnapshots?(filter?: ListEvidenceSnapshotsFilter): Promise<readonly EvidenceSnapshot[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
   replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
   listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
@@ -462,6 +477,23 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   listAlertTriggers(limit = 50): Promise<readonly AlertTriggerEvent[]> {
     return this.requestJson(`/api/alert-triggers?limit=${limit}`);
+  }
+
+  freezeSnapshot(input: FreezeSnapshotInput): Promise<EvidenceSnapshot> {
+    return this.requestJson("/api/snapshots", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  listSnapshots(filter?: ListEvidenceSnapshotsFilter): Promise<readonly EvidenceSnapshot[]> {
+    const params = new URLSearchParams();
+    if (filter?.instrumentId) params.set("instrumentId", filter.instrumentId);
+    if (filter?.timeframe) params.set("timeframe", filter.timeframe);
+    if (filter?.reason) params.set("reason", filter.reason);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const query = params.toString();
+    return this.requestJson(`/api/snapshots${query ? `?${query}` : ""}`);
   }
 
   async getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {

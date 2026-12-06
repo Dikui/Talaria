@@ -162,6 +162,8 @@ export function createMcpServer(
         cutoffTs: z.number().int().nonnegative().optional(),
         limitBars: z.number().int().positive().optional(),
         includeDerivatives: z.boolean().optional(),
+        includeLiquidations: z.boolean().optional(),
+        includeOrderBookSummaries: z.boolean().optional(),
         reason: SnapshotReasonSchema.optional(),
       },
     },
@@ -194,6 +196,12 @@ export function createMcpServer(
             cutoffTs: args.cutoffTs,
             limitBars: args.limitBars ?? 200,
             includeDerivatives: args.includeDerivatives ?? true,
+            ...(args.includeLiquidations !== undefined
+              ? { includeLiquidations: args.includeLiquidations }
+              : {}),
+            ...(args.includeOrderBookSummaries !== undefined
+              ? { includeOrderBookSummaries: args.includeOrderBookSummaries }
+              : {}),
           },
           args.reason ?? "AGENT_PROPOSAL",
         );

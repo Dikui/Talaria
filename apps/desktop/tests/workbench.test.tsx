@@ -149,6 +149,7 @@ function makeFakeGatewayClient(overrides?: {
   emptyMicrostructureFor?: readonly string[];
   localDatasets?: LocalDatasetSummary[];
   viewingCacheStats?: ViewingCacheStats;
+  snapshots?: EvidenceSnapshot[];
 }) {
   const bars = makeSampleBars();
   let overlays = makeSampleOverlays(bars);
@@ -674,6 +675,7 @@ function makeFakeGatewayClient(overrides?: {
     maxBarsPerInstrument: 1000,
   };
   const listeners = new Set<(event: CoreEvent) => void>();
+  let snapshots: EvidenceSnapshot[] = [...(overrides?.snapshots ?? [])];
 
   const calls = {
     setPluginConfig: vi.fn(),
@@ -683,6 +685,8 @@ function makeFakeGatewayClient(overrides?: {
     upsertAlertRule: vi.fn(),
     releaseLatchingStop: vi.fn(),
     triggerLatchingStop: vi.fn(),
+    freezeSnapshot: vi.fn(),
+    listSnapshots: vi.fn(),
     getSnapshot: vi.fn(),
     replaySnapshot: vi.fn(),
     selectVenueInstrument: vi.fn(),
@@ -855,6 +859,36 @@ function makeFakeGatewayClient(overrides?: {
       };
     },
     listAlertTriggers: async () => triggers,
+    freezeSnapshot: async (input) => {
+      calls.freezeSnapshot(input);
+      const created: EvidenceSnapshot = {
+        snapshotId: `snap-manual-${snapshots.length + 1}`,
+        instrumentId: input.instrumentId,
+        timeframe: input.timeframe,
+        cutoffTs: input.cutoffTs ?? bars[bars.length - 1]!.tsAvailable,
+        reason: input.reason ?? "MANUAL_VIEW",
+        sha256: "b".repeat(64),
+        createdTs: input.cutoffTs ?? 1_700_000_250_000,
+        barCount: bars.length,
+        derivativeCount: 1,
+        liquidationCount: 2,
+        orderBookSummaryCount: 1,
+        pluginContext: [],
+      };
+      snapshots = [created, ...snapshots];
+      return created;
+    },
+    listSnapshots: async (filter) => {
+      calls.listSnapshots(filter);
+      return snapshots
+        .filter((s) => {
+          if (filter?.instrumentId && s.instrumentId !== filter.instrumentId) return false;
+          if (filter?.timeframe && s.timeframe !== filter.timeframe) return false;
+          if (filter?.reason && s.reason !== filter.reason) return false;
+          return true;
+        })
+        .slice(0, filter?.limit ?? 50);
+    },
     getSnapshot: async (snapshotId): Promise<EvidenceSnapshot | null> => {
       calls.getSnapshot(snapshotId);
       return {
@@ -4953,5 +4987,47 @@ describe("Workbench UI", () => {
         350,
       );
     });
+  });
+
+  it("freezes a manual evidence snapshot from chart toolbar, lists it in Snapshots tab, and replays read-only", async () => {
+    const { client, calls } = makeFakeGatewayClient();
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    const freezeBtn = await screen.findByTestId("freeze-snapshot-btn");
+    await waitFor(() => {
+      expect((freezeBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    fireEvent.click(freezeBtn);
+
+    await waitFor(() => {
+      expect(calls.freezeSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          includeDerivatives: true,
+          includeLiquidations: true,
+          includeOrderBookSummaries: true,
+          reason: "MANUAL_VIEW",
+        }),
+      );
+    });
+
+    const snapshotsTab = screen.getByTestId("bottom-tab-snapshots");
+    expect(snapshotsTab.className).toContain("is-active");
+    expect(snapshotsTab.textContent).toContain("1");
+
+    const card = await screen.findByTestId("snapshot-card-snap-manual-1");
+    expect(card.textContent).toContain("人工查看固化");
+    expect(screen.getByTestId("snapshot-inspector").textContent).toContain("snap-manual-1");
+
+    fireEvent.click(screen.getByTestId("snapshot-replay-trigger-snap-manual-1"));
+
+    await waitFor(() => {
+      expect(calls.replaySnapshot).toHaveBeenCalledWith("snap-manual-1");
+      expect(screen.getByTestId("snapshot-replay-banner")).toBeTruthy();
+    });
+    expect((screen.getByTestId("freeze-snapshot-btn") as HTMLButtonElement).disabled).toBe(true);
   });
 });

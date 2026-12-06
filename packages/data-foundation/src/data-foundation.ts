@@ -32,6 +32,7 @@ import {
   type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
+  type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type MarketTickEvent,
   type MicrostructureCoverageNotice,
@@ -3667,6 +3668,13 @@ export class TalariaDataFoundation implements DataFoundation {
   async getEvidenceSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null> {
     this.assertOpen();
     return this.snapshotStore.getVerified(snapshotId);
+  }
+
+  async listEvidenceSnapshots(
+    filter?: ListEvidenceSnapshotsFilter,
+  ): Promise<readonly EvidenceSnapshot[]> {
+    this.assertOpen();
+    return this.snapshotStore.list(filter);
   }
 
   getHotStats(): HotStoreStats {
