@@ -11,6 +11,7 @@ import {
   type OHLCV,
   type PriceLine,
   type ScriptingEngine,
+  type SeriesSpec,
   type SerializedDrawing,
   type VelaDeps,
   type VelaOptions,
@@ -289,9 +290,47 @@ function getActiveSubpanePlugins(data: ChartSurfaceData): string[] {
   return active;
 }
 
+function getSortedUniqueBarTimes(bars: readonly BarRecord[]): number[] {
+  const uniqueTimes = new Set<number>();
+  for (const bar of bars) {
+    uniqueTimes.add(bar.tsEvent);
+  }
+  return Array.from(uniqueTimes).sort((a, b) => a - b);
+}
+
+function buildSeriesStructureSignature(series: readonly SeriesSpec[]): string {
+  return series
+    .map((s) => {
+      const color = "style" in s && s.style && "color" in s.style ? s.style.color : "";
+      return `${s.id}|${s.kind}|${color}|${s.title}`;
+    })
+    .join("\n");
+}
+
+type ParsedIndicatorSource =
+  | { readonly kind: "price"; readonly logicalKey: "price" }
+  | { readonly kind: "subpane"; readonly pluginId: string; readonly logicalKey: string };
+
+function parseIndicatorSource(source: string): ParsedIndicatorSource {
+  const hashIdx = source.indexOf("#");
+  const baseSource = hashIdx >= 0 ? source.slice(0, hashIdx) : source;
+  if (baseSource.startsWith("subpane:")) {
+    const pluginId = baseSource.slice("subpane:".length);
+    return {
+      kind: "subpane",
+      pluginId,
+      logicalKey: `subpane:${pluginId}`,
+    };
+  }
+  return {
+    kind: "price",
+    logicalKey: "price",
+  };
+}
+
 function buildPluginSeries(
   data: ChartSurfaceData,
-  sortedBars: readonly BarRecord[],
+  sortedBarTimes: readonly number[],
   targetPane: "price" | "subpane",
   filterPluginId?: string,
 ): LineLikeSeries[] {
@@ -315,10 +354,10 @@ function buildPluginSeries(
         colorIndex += 1;
         continue;
       }
-      const mappedPoints = sortedBars.map((bar) => {
-        const raw = byTs.get(bar.tsEvent)?.values[field] ?? null;
+      const mappedPoints = sortedBarTimes.map((time) => {
+        const raw = byTs.get(time)?.values[field] ?? null;
         return {
-          time: bar.tsEvent,
+          time,
           value: raw !== null ? Number(raw) : null,
         };
       });
@@ -356,9 +395,9 @@ function buildPluginSeries(
 }
 
 function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "talaria-core-projection"): IndicatorModel {
-  const sortedBars = [...data.bars].sort((a, b) => a.tsEvent - b.tsEvent);
-  const lastTs = sortedBars[sortedBars.length - 1]?.tsEvent ?? Date.now();
-  const series = buildPluginSeries(data, sortedBars, "price");
+  const sortedBarTimes = getSortedUniqueBarTimes(data.bars);
+  const lastTs = sortedBarTimes[sortedBarTimes.length - 1] ?? Date.now();
+  const series = buildPluginSeries(data, sortedBarTimes, "price");
 
   const priceLines: PriceLine[] = [];
   const lines: DrawingLine[] = [];
@@ -507,6 +546,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
     legend: false,
     paneHint: "price",
     paneId: "price",
+    ...(series.length > 0 && sortedBarTimes.length > 0 ? { anchorTime: sortedBarTimes[0]! } : {}),
     inputs: [],
     inputValues: {},
     series,
@@ -524,8 +564,8 @@ function buildCoreSubpaneIndicatorModel(
   pluginId: string,
   instanceId: string,
 ): IndicatorModel {
-  const sortedBars = [...data.bars].sort((a, b) => a.tsEvent - b.tsEvent);
-  const series = buildPluginSeries(data, sortedBars, "subpane", pluginId);
+  const sortedBarTimes = getSortedUniqueBarTimes(data.bars);
+  const series = buildPluginSeries(data, sortedBarTimes, "subpane", pluginId);
   const title = localizePluginDisplayName(data.locale ?? "en", pluginId, pluginId);
   return {
     id: instanceId,
@@ -535,6 +575,7 @@ function buildCoreSubpaneIndicatorModel(
     legend: true,
     paneHint: "new",
     paneId: "",
+    ...(series.length > 0 && sortedBarTimes.length > 0 ? { anchorTime: sortedBarTimes[0]! } : {}),
     inputs: [],
     inputValues: {},
     series,
@@ -592,7 +633,10 @@ export class ChartSurfaceAdapter {
     string,
     { readonly instanceId: string; readonly handlers: ExecutionHandlers }
   >();
+  private priceHandle: IndicatorHandle | null = null;
   private readonly subpaneHandles = new Map<string, IndicatorHandle>();
+  private readonly mountedSeriesSignatureBySource = new Map<string, string>();
+  private sourceRevisionCounter = 0;
   private currentMarketIdentity = "";
   private cachedInputBars: readonly BarRecord[] | null = null;
   private cachedInputBarsLength = -1;
@@ -742,6 +786,14 @@ export class ChartSurfaceAdapter {
     this.isMarketLoading = false;
     this.pendingVisibleRange = null;
     this.cleanupVelaSubscriptions();
+    if (this.priceHandle) {
+      try {
+        this.priceHandle.remove();
+      } catch {
+        // Ignore removal failure during teardown
+      }
+      this.priceHandle = null;
+    }
     for (const handle of this.subpaneHandles.values()) {
       try {
         handle.remove();
@@ -750,6 +802,7 @@ export class ChartSurfaceAdapter {
       }
     }
     this.subpaneHandles.clear();
+    this.mountedSeriesSignatureBySource.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {
       try {
@@ -882,15 +935,6 @@ export class ChartSurfaceAdapter {
         );
         this.isMarketLoading = true;
 
-        const emitForSource = (source: string, instanceId: string, handlers: ExecutionHandlers): void => {
-          if (source === "price" || source === "talaria-core") {
-            handlers.onModel(buildCorePriceIndicatorModel(this.data, instanceId));
-          } else if (source.startsWith("subpane:")) {
-            const pluginId = source.slice("subpane:".length);
-            handlers.onModel(buildCoreSubpaneIndicatorModel(this.data, pluginId, instanceId));
-          }
-        };
-
         const passthroughEngine: ScriptingEngine = {
           language: "talaria-core",
           capabilities: {
@@ -899,48 +943,70 @@ export class ChartSurfaceAdapter {
             inputs: false,
           },
           prepare: async (source, instanceId) => {
-            const isSubpane = source.startsWith("subpane:");
-            const pluginId = isSubpane ? source.slice("subpane:".length) : "";
+            const parsed = parseIndicatorSource(source);
             return {
               language: "talaria-core",
               inputs: [],
               meta: {
-                title: isSubpane
-                  ? localizePluginDisplayName(this.data.locale ?? "en", pluginId, pluginId)
-                  : "Talaria Core",
-                overlay: !isSubpane,
+                title:
+                  parsed.kind === "subpane"
+                    ? localizePluginDisplayName(
+                        this.data.locale ?? "en",
+                        parsed.pluginId,
+                        parsed.pluginId,
+                      )
+                    : "Talaria Core",
+                overlay: parsed.kind === "price",
               },
               reactsToViewport: false,
-              token: { instanceId, source },
+              token: { instanceId, logicalKey: parsed.logicalKey },
             };
           },
           execute: (req, handlers) => {
-            const preparedMeta = req.prepared.token as { instanceId: string; source: string };
-            this.sessionBySource.set(preparedMeta.source, {
+            const preparedMeta = req.prepared.token as {
+              instanceId: string;
+              logicalKey: string;
+            };
+            this.sessionBySource.set(preparedMeta.logicalKey, {
               instanceId: preparedMeta.instanceId,
               handlers,
             });
-            emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
+            this.emitForLogicalSource(
+              preparedMeta.logicalKey,
+              preparedMeta.instanceId,
+              handlers,
+              true,
+            );
             return {
               stop: () => {
-                const current = this.sessionBySource.get(preparedMeta.source);
+                const current = this.sessionBySource.get(preparedMeta.logicalKey);
                 if (current?.handlers === handlers) {
-                  this.sessionBySource.delete(preparedMeta.source);
+                  this.sessionBySource.delete(preparedMeta.logicalKey);
                 }
               },
               update: () => {
-                emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
+                this.emitForLogicalSource(
+                  preparedMeta.logicalKey,
+                  preparedMeta.instanceId,
+                  handlers,
+                  false,
+                );
               },
               setVisibleRange: () => {},
               notifyBars: () => {
-                emitForSource(preparedMeta.source, preparedMeta.instanceId, handlers);
+                this.emitForLogicalSource(
+                  preparedMeta.logicalKey,
+                  preparedMeta.instanceId,
+                  handlers,
+                  false,
+                );
               },
             };
           },
         };
 
         chart.registerEngine("talaria-core", passthroughEngine);
-        chart.addIndicator("price", { language: "talaria-core" });
+        this.priceHandle = chart.addIndicator("price", { language: "talaria-core" });
         this.loadStartUnsub = chart.on("load:start", () => {
           this.isMarketLoading = true;
         });
@@ -1005,7 +1071,9 @@ export class ChartSurfaceAdapter {
         this.isMarketLoading = false;
         this.pendingVisibleRange = null;
         this.cleanupVelaSubscriptions();
+        this.priceHandle = null;
         this.subpaneHandles.clear();
+        this.mountedSeriesSignatureBySource.clear();
         this.sessionBySource.clear();
         if (this.velaChart) {
           try {
@@ -1056,6 +1124,7 @@ export class ChartSurfaceAdapter {
           // Ignore removal failure
         }
         this.subpaneHandles.delete(pluginId);
+        this.mountedSeriesSignatureBySource.delete(`subpane:${pluginId}`);
         this.sessionBySource.delete(`subpane:${pluginId}`);
       }
     }
@@ -1070,16 +1139,43 @@ export class ChartSurfaceAdapter {
     }
   }
 
-  private emitAllVelaModels(): void {
-    for (const [source, session] of this.sessionBySource.entries()) {
-      if (source === "price" || source === "talaria-core") {
-        session.handlers.onModel(buildCorePriceIndicatorModel(this.data, session.instanceId));
-      } else if (source.startsWith("subpane:")) {
-        const pluginId = source.slice("subpane:".length);
-        session.handlers.onModel(
-          buildCoreSubpaneIndicatorModel(this.data, pluginId, session.instanceId),
-        );
+  private emitForLogicalSource(
+    logicalKey: string,
+    instanceId: string,
+    handlers: ExecutionHandlers,
+    isInitialExecute: boolean,
+  ): void {
+    const parsed = parseIndicatorSource(logicalKey);
+    const model =
+      parsed.kind === "price"
+        ? buildCorePriceIndicatorModel(this.data, instanceId)
+        : buildCoreSubpaneIndicatorModel(this.data, parsed.pluginId, instanceId);
+    const nextSig = buildSeriesStructureSignature(model.series);
+
+    if (!isInitialExecute) {
+      const prevSig = this.mountedSeriesSignatureBySource.get(parsed.logicalKey);
+      if (prevSig !== undefined && prevSig !== nextSig) {
+        const handle =
+          parsed.kind === "price"
+            ? this.priceHandle
+            : this.subpaneHandles.get(parsed.pluginId);
+        if (handle) {
+          this.mountedSeriesSignatureBySource.set(parsed.logicalKey, nextSig);
+          void handle.updateCode(
+            `${parsed.logicalKey}#${++this.sourceRevisionCounter}`,
+          );
+          return;
+        }
       }
+    }
+
+    this.mountedSeriesSignatureBySource.set(parsed.logicalKey, nextSig);
+    handlers.onModel(model);
+  }
+
+  private emitAllVelaModels(): void {
+    for (const [logicalKey, session] of this.sessionBySource.entries()) {
+      this.emitForLogicalSource(logicalKey, session.instanceId, session.handlers, false);
     }
   }
 
@@ -1764,7 +1860,9 @@ export class ChartSurfaceAdapter {
     this.viewportListeners.clear();
     this.marketLoadedListeners.clear();
     this.draftListeners.clear();
+    this.priceHandle = null;
     this.subpaneHandles.clear();
+    this.mountedSeriesSignatureBySource.clear();
     this.sessionBySource.clear();
     if (this.velaChart) {
       try {

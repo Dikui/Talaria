@@ -43,6 +43,7 @@ import {
   type PluginDescriptor,
   type TalariaGatewayClient,
 } from "../src/renderer/lib/gateway-client.js";
+import { localizePluginDisplayName } from "../src/renderer/lib/i18n.js";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -1524,9 +1525,29 @@ describe("Workbench UI", () => {
     // Open Plugins drawer and expand EMA params -> verify Chinese plugin & param label
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      const emaTitle = screen.getByText("EMA 指数移动平均线");
+      expect(emaTitle).toBeTruthy();
+      expect(emaTitle.getAttribute("title")).toBe("EMA 指数移动平均线");
       expect(screen.getByTestId("plugin-params-btn-indicator.ema")).toBeTruthy();
     });
+    expect(localizePluginDisplayName("zh-CN", "indicator.atr", "Average True Range")).toBe(
+      "ATR 平均真实波幅",
+    );
+    expect(
+      localizePluginDisplayName("zh-CN", "indicator.macd", "Moving Average Convergence Divergence"),
+    ).toBe("MACD 指数平滑异同移动平均线");
+    expect(localizePluginDisplayName("zh-CN", "structure.bos-choch", "BOS / CHoCH")).toBe(
+      "BOS / CHoCH 结构破坏与趋势转换",
+    );
+    expect(
+      localizePluginDisplayName("zh-CN", "structure.confluence-band", "MTF Confluence Bands"),
+    ).toBe("MTF 多周期共振带");
+    expect(localizePluginDisplayName("zh-CN", "signal.ema-cross", "EMA Cross")).toBe(
+      "EMA Cross 均线交叉信号",
+    );
+    expect(localizePluginDisplayName("zh-CN", "signal.macd-cross", "MACD Cross")).toBe(
+      "MACD Cross 交叉信号",
+    );
     fireEvent.click(screen.getByTestId("plugin-params-btn-indicator.ema"));
     expect(screen.getByText("周期")).toBeTruthy();
 
@@ -1568,7 +1589,7 @@ describe("Workbench UI", () => {
 
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      expect(screen.getByText("EMA 指数移动平均线")).toBeTruthy();
     });
     fireEvent.click(localeToggle);
 
@@ -1591,7 +1612,7 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(document.documentElement.lang).toBe("zh-CN");
-      expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
+      expect(screen.getByText("EMA 指数移动平均线")).toBeTruthy();
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
     expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
@@ -4867,6 +4888,70 @@ describe("Workbench UI", () => {
       expect(screen.queryByTestId("bar-stale-badge")).toBeNull();
       expect(screen.getByTestId("panel-chart").textContent).toContain("3 根 K 线");
       expect(screen.getByTestId("panel-chart").textContent).toContain("50025");
+    });
+  });
+
+  it("recomputes plugins using full loaded bar count (> 200) when toggling a plugin after loading history", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const instruments = await client.listInstruments();
+    const defaultInstrument = instruments[0]!;
+    const baseTs = 1_700_000_000_000;
+    const makeSampleBar = (idx: number): BarRecord => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: baseTs + idx * 3_600_000,
+      tsAvailable: baseTs + (idx + 1) * 3_600_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50050"),
+      low: assertDecimalStr("49950"),
+      close: assertDecimalStr("50020"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const initialBars = Array.from({ length: 200 }, (_, i) => makeSampleBar(i));
+    const olderBars = Array.from({ length: 150 }, (_, i) => makeSampleBar(i - 150));
+
+    vi.spyOn(client, "queryBars").mockImplementation(
+      async (_instId, tf, cutoffTs, _limitBars, _includeDerivatives, beforeTs) => ({
+        instrument: defaultInstrument,
+        timeframe: tf,
+        cutoffTs: cutoffTs ?? Date.now(),
+        bars: beforeTs !== undefined ? olderBars : initialBars,
+        derivatives: [],
+      }),
+    );
+    const computeSpy = vi.spyOn(client, "computeChartState");
+
+    const { container } = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 200 bars");
+    });
+
+    // Load 150 older bars -> total 350 loaded bars
+    fireEvent.click(screen.getByTestId("load-more-history-btn"));
+    await waitFor(() => {
+      expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 350 bars");
+    });
+
+    computeSpy.mockClear();
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i }));
+    await waitFor(() => {
+      expect(computeSpy).toHaveBeenCalledWith(
+        "BINANCE:BTC-USDT-PERP",
+        "1h",
+        expect.any(Number),
+        350,
+      );
     });
   });
 });

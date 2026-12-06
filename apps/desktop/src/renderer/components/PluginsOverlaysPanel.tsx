@@ -162,6 +162,11 @@ export function PluginsOverlaysPanel({
                 currentParams,
               );
               const isExpanded = Boolean(expandedPlugins[id]);
+              const displayName = localizePluginDisplayName(
+                locale,
+                id,
+                plugin.manifest.displayName,
+              );
 
               return (
                 <div
@@ -178,8 +183,8 @@ export function PluginsOverlaysPanel({
                           void togglePlugin(id, e.target.checked, currentParams);
                         }}
                       />
-                      <span className="plugin-compact-title">
-                        {localizePluginDisplayName(locale, id, plugin.manifest.displayName)}
+                      <span className="plugin-compact-title" title={displayName}>
+                        {displayName}
                       </span>
                       <span className="plugin-kind-tag">
                         {localizePluginKind(locale, plugin.manifest.kind)}

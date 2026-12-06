@@ -759,4 +759,242 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     });
     expect(onNeedOlderBars).not.toHaveBeenCalled();
   });
+
+  it("remounts price indicator structurally when price-pane series are removed or re-added", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(8);
+    const emaSeries = bars.map((b) => ({
+      tsEvent: b.tsEvent,
+      values: { ema: b.close },
+    }));
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: { "indicator.ema": emaSeries },
+        seriesMetaByPlugin: {
+          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        },
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushVelaReady();
+    const getExecutedPriceMounts = () =>
+      spy.mountIndicatorCalls.filter((m) => m.overlay && m.shorttitle !== undefined);
+
+    expect(getExecutedPriceMounts().length).toBe(1);
+    expect(getExecutedPriceMounts()[0]!.series.map((s) => s.id)).toEqual(["core:indicator.ema:ema"]);
+    expect(getExecutedPriceMounts()[0]!.anchorTime).toBe(bars[0]!.tsEvent);
+
+    // Unchecking EMA removes the series -> must trigger structural remount instead of value patch
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    expect(getExecutedPriceMounts().length).toBe(2);
+    expect(getExecutedPriceMounts()[1]!.series).toEqual([]);
+    expect(getExecutedPriceMounts()[1]!.anchorTime).toBeUndefined();
+
+    // Re-enabling EMA -> must structurally remount with the new series again
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: { "indicator.ema": emaSeries },
+      seriesMetaByPlugin: {
+        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+      },
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    expect(getExecutedPriceMounts().length).toBe(3);
+    expect(getExecutedPriceMounts()[2]!.series.map((s) => s.id)).toEqual(["core:indicator.ema:ema"]);
+    expect(getExecutedPriceMounts()[2]!.anchorTime).toBe(bars[0]!.tsEvent);
+  });
+
+  it("leaves no ghost price series on prepend after unchecking EMA and keeps anchorTime aligned when active", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const recentBars = Array.from({ length: 10 }, (_, i) => makeBar(10 + i));
+    const olderBars = Array.from({ length: 10 }, (_, i) => makeBar(i));
+    const emaRecent = recentBars.map((b) => ({
+      tsEvent: b.tsEvent,
+      values: { ema: b.close },
+    }));
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars: recentBars,
+        seriesByPlugin: { "indicator.ema": emaRecent },
+        seriesMetaByPlugin: {
+          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        },
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushVelaReady();
+    const getExecutedPriceMounts = () =>
+      spy.mountIndicatorCalls.filter((m) => m.overlay && m.shorttitle !== undefined);
+    expect(getExecutedPriceMounts()[0]!.series.length).toBe(1);
+
+    // Uncheck EMA, then prepend 10 older bars
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: recentBars,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    const combinedBars = [...olderBars, ...recentBars];
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: combinedBars,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    const latestMounted = spy.mountIndicatorCalls[spy.mountIndicatorCalls.length - 1]!;
+    expect(latestMounted.series).toEqual([]);
+
+    // Re-enable EMA on the prepended bar array -> anchorTime must point to the prepended first bar
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: combinedBars,
+      seriesByPlugin: {
+        "indicator.ema": combinedBars.map((b) => ({
+          tsEvent: b.tsEvent,
+          values: { ema: b.close },
+        })),
+      },
+      seriesMetaByPlugin: {
+        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+      },
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    const remounted = spy.mountIndicatorCalls[spy.mountIndicatorCalls.length - 1]!;
+    expect(remounted.anchorTime).toBe(olderBars[0]!.tsEvent);
+    const remountedSeries = remounted.series[0]!;
+    expect("points" in remountedSeries && remountedSeries.points.length).toBe(combinedBars.length);
+  });
+
+  it("remounts subpane indicator structurally in place when subpane series membership changes", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(6);
+    const perpMeta = {
+      basisBps: { label: "Basis (bps)", pane: "subpane" as const, style: "histogram" as const },
+      openInterestUsd: {
+        label: "Open Interest (USDT)",
+        pane: "subpane" as const,
+        style: "line" as const,
+      },
+    };
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {
+          "indicator.perp-derivatives": bars.map((b) => ({
+            tsEvent: b.tsEvent,
+            values: { basisBps: null, openInterestUsd: assertDecimalStr("1000000") },
+          })),
+        },
+        seriesMetaByPlugin: { "indicator.perp-derivatives": perpMeta },
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => new Vela(el, opts, { ...deps, renderer: spy.renderer }),
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushVelaReady();
+    const initialSubpaneMounts = spy.mountIndicatorCalls.filter(
+      (m) => !m.overlay && m.shorttitle !== undefined,
+    );
+    expect(initialSubpaneMounts.length).toBe(1);
+    expect(initialSubpaneMounts[0]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.perp-derivatives:openInterestUsd",
+    ]);
+
+    // Later bar update brings basisBps non-null -> subpane indicator must remount structurally with both series without removing the pane
+    adapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {
+        "indicator.perp-derivatives": bars.map((b) => ({
+          tsEvent: b.tsEvent,
+          values: {
+            basisBps: assertDecimalStr("2.5"),
+            openInterestUsd: assertDecimalStr("1000000"),
+          },
+        })),
+      },
+      seriesMetaByPlugin: { "indicator.perp-derivatives": perpMeta },
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    const updatedSubpaneMounts = spy.mountIndicatorCalls.filter(
+      (m) => !m.overlay && m.shorttitle !== undefined,
+    );
+    expect(updatedSubpaneMounts.length).toBe(2);
+    expect(updatedSubpaneMounts[1]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.perp-derivatives:basisBps",
+      "core:indicator.perp-derivatives:openInterestUsd",
+    ]);
+    expect(spy.renderer.removePane).not.toHaveBeenCalled();
+  });
 });

@@ -1522,10 +1522,34 @@ export function App({
                 (loaded.instrumentId === pane.instrumentId &&
                   loaded.timeframe === pane.timeframe))
             ) {
+              const paneBars = paneBarsRef.current[pane.id] ?? [];
+              const loadedBarsCount = paneBars.length;
+              const targetWindowBars = Math.min(loadedBarsCount, MAX_COMPUTE_STATE_BARS);
+              const lastBar = paneBars[loadedBarsCount - 1];
+              let lastClosedAvailableTs = 0;
+              for (let i = loadedBarsCount - 1; i >= 0; i -= 1) {
+                if (paneBars[i]!.isClosed !== false) {
+                  lastClosedAvailableTs = paneBars[i]!.tsAvailable;
+                  break;
+                }
+              }
+              const latestBarFloorTs = Math.max(lastBar?.tsEvent ?? 0, lastClosedAvailableTs);
+              const isTruncatedLiveSeries =
+                loadedBarsCount > INITIAL_CHART_BARS &&
+                event.series.length < targetWindowBars &&
+                event.cutoffTs >= latestBarFloorTs;
+
               updatePaneData(pane.id, (cur) => {
                 if (!isFreshPluginEvaluation(cur, event)) {
                   return cur;
                 }
+                const existingSeries = cur.seriesByPlugin[event.pluginId];
+                const nextSeries =
+                  isTruncatedLiveSeries &&
+                  existingSeries !== undefined &&
+                  existingSeries.length > event.series.length
+                    ? existingSeries
+                    : event.series;
                 const others = cur.overlays.filter(
                   (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
                 );
@@ -1533,7 +1557,7 @@ export function App({
                   ...cur,
                   seriesByPlugin: {
                     ...cur.seriesByPlugin,
-                    [event.pluginId]: event.series,
+                    [event.pluginId]: nextSeries,
                   },
                   ...(event.seriesMeta
                     ? {
@@ -1550,6 +1574,16 @@ export function App({
                   },
                 };
               });
+
+              if (isTruncatedLiveSeries) {
+                schedulePaneChartStateRefresh(
+                  pane.id,
+                  pane.instrumentId,
+                  pane.timeframe,
+                  loadedBarsCount,
+                  paneReqSeqRef.current[pane.id] ?? 0,
+                );
+              }
             }
           }
         } else if (event.type === "overlay.updated") {
@@ -1684,8 +1718,12 @@ export function App({
           gatewayClient.listPlugins(),
           gatewayClient.listAuditRecords(20),
           ...targets.map(async (pane) => {
+            const computeLimit = Math.min(
+              Math.max((paneBarsRef.current[pane.id] ?? []).length, INITIAL_CHART_BARS),
+              MAX_COMPUTE_STATE_BARS,
+            );
             const [chartState, overlayList] = await Promise.all([
-              gatewayClient.computeChartState(pane.instrumentId, pane.timeframe, Date.now(), 200),
+              gatewayClient.computeChartState(pane.instrumentId, pane.timeframe, Date.now(), computeLimit),
               gatewayClient.listOverlays(pane.instrumentId, pane.timeframe),
             ]);
             return { paneId: pane.id, chartState, overlayList };
