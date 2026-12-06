@@ -659,4 +659,132 @@ describe("DrawingBridge", () => {
     expect(getLastSelectedIds()).toEqual([restoredDrawingId]);
     expect(onSelectionChanged).not.toHaveBeenCalled();
   });
+
+  it("preserves redoStack and single-step HUMAN styling when stale syncOverlays arrives during async undo/redo", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const ctx = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      priceTick: "0.1",
+      priceScale: 1,
+    };
+    let serverOverlays: ChartOverlay[] = [];
+
+    const onCreateOverlay = vi.fn(async (input) => {
+      await Promise.resolve();
+      const created: ChartOverlay = {
+        overlayId: input.overlayId,
+        instrumentId: ctx.instrumentId,
+        kind: input.kind,
+        source: "HUMAN",
+        title: input.title,
+        geometry: input.geometry,
+        lineage: [],
+        createdTs: 1_700_000_060_000,
+        updatedTs: 1_700_000_060_000,
+        active: true,
+      };
+      serverOverlays = [created];
+      return created;
+    });
+    const onDeactivateOverlay = vi.fn(async (overlayId: string) => {
+      await Promise.resolve();
+      serverOverlays = serverOverlays.filter((ov) => ov.overlayId !== overlayId);
+      return null;
+    });
+    const onRestoreOverlay = vi.fn(async (ov: ChartOverlay) => {
+      await Promise.resolve();
+      const restored = { ...ov, active: true };
+      serverOverlays = [restored];
+      return restored;
+    });
+
+    const bridge = new DrawingBridge(
+      ctx,
+      { onCreateOverlay, onDeactivateOverlay, onRestoreOverlay },
+      () => "ov-human-redo-1",
+    );
+    bridges.push(bridge);
+    bridge.attach(chart, ctx);
+    bridge.syncOverlays(serverOverlays, ctx);
+
+    // Simulate React re-rendering ChartPane immediately on toolbar updates with whatever serverOverlays currently holds
+    let syncingToolbar = false;
+    const unsubToolbar = bridge.subscribeToolbarState(() => {
+      if (syncingToolbar) return;
+      syncingToolbar = true;
+      try {
+        bridge.syncOverlays(serverOverlays, ctx);
+      } finally {
+        syncingToolbar = false;
+      }
+    });
+
+    // 1. Create hline with non-HUMAN default doc style (Vela tool defaults seed HUMAN amber style in 1 step)
+    emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp-hline",
+        type: "hline",
+        paneId: "price",
+        anchors: [{ time: 1_700_000_000_000, price: 50000 }],
+        style: { lineColor: "#3b82f6", lineWidth: 2, lineStyle: "solid" },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: 1_700_000_000_000,
+      },
+    });
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#f59e0b");
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(bridge.getToolbarState().canUndo).toBe(true);
+    expect(bridge.getToolbarState().canRedo).toBe(false);
+
+    // 2. Undo create -> stale serverOverlays still has [created] during notifyToolbarListeners -> must NOT wipe redoStack!
+    bridge.undo();
+    expect(bridge.getToolbarState().canRedo).toBe(true);
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(chart.drawings.all()).toHaveLength(0);
+    expect(bridge.getToolbarState().canRedo).toBe(true);
+    expect(bridge.getToolbarState().canUndo).toBe(false);
+
+    // 3. Redo create in ONE step -> restores amber style & calls onRestoreOverlay
+    bridge.redo();
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#f59e0b");
+    expect(bridge.getToolbarState().canRedo).toBe(false);
+    expect(bridge.getToolbarState().canUndo).toBe(true);
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(onRestoreOverlay).toHaveBeenCalledTimes(1);
+    expect(bridge.getToolbarState().canRedo).toBe(false);
+    expect(bridge.getToolbarState().canUndo).toBe(true);
+
+    // 4. Delete -> Undo -> Redo (stale overlays during async restore must NOT delete drawing or wipe redoStack)
+    bridge.selectOverlay("ov-human-redo-1");
+    expect(bridge.tryDeleteSelected()).toBe(true);
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(chart.drawings.all()).toHaveLength(0);
+
+    bridge.undo();
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(bridge.getToolbarState().canRedo).toBe(true);
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(chart.drawings.all()).toHaveLength(1);
+    expect(bridge.getToolbarState().canRedo).toBe(true);
+
+    bridge.redo();
+    expect(chart.drawings.all()).toHaveLength(0);
+    await bridge.getPendingMutations();
+    bridge.syncOverlays(serverOverlays, ctx);
+    expect(chart.drawings.all()).toHaveLength(0);
+    expect(onDeactivateOverlay).toHaveBeenCalledTimes(3);
+
+    unsubToolbar();
+  });
 });
