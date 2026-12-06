@@ -14,9 +14,9 @@ export type ChartLinkageKey = keyof ChartLinkageSettings;
 export const DEFAULT_LINKAGE_SETTINGS: ChartLinkageSettings = {
   symbol: false,
   timeframe: false,
-  crosshair: true,
+  crosshair: false,
   viewport: false,
-  drawings: true,
+  drawings: false,
 };
 
 export const LINKAGE_KEYS: readonly ChartLinkageKey[] = [

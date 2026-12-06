@@ -3356,9 +3356,9 @@ describe("Workbench UI", () => {
 
     expect(symbolChk.checked).toBe(false);
     expect(tfChk.checked).toBe(false);
-    expect(crosshairChk.checked).toBe(true);
+    expect(crosshairChk.checked).toBe(false);
     expect(viewportChk.checked).toBe(false);
-    expect(drawingsChk.checked).toBe(true);
+    expect(drawingsChk.checked).toBe(false);
 
     // Toggle timeframe, viewport, and drawings independently
     fireEvent.click(tfChk);
@@ -3368,7 +3368,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
       expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
-      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(true);
     });
 
     // Switching timeframe on pane-0 syncs pane-1 to 4h while keeping distinct symbols
@@ -3402,9 +3402,9 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(false);
       expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
-      expect((screen.getByTestId("link-toggle-crosshair") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-crosshair") as HTMLInputElement).checked).toBe(false);
       expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
-      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(true);
     });
 
     // Reset Layout restores default linkage settings
@@ -3416,9 +3416,11 @@ describe("Workbench UI", () => {
     });
     fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
     await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(false);
       expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-crosshair") as HTMLInputElement).checked).toBe(false);
       expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(false);
-      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
     });
   });
 
