@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   assertDecimalStr,
   type BarRecord,
@@ -297,6 +297,298 @@ describe("DrawingToolbar & unpersisted deterministic overlay preservation", () =
     await waitFor(() => {
       expect(screen.getByText(/lineage:/i)).toBeTruthy();
       expect(screen.queryByText("Projected Unpersisted Level")).toBeNull();
+    });
+  });
+
+  it("syncs overlays across BTC 1h + BTC 15m (not ETH 1h), links chart <-> panel selection, and preserves selection across filters", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const bars1h = makeBars();
+    const bars15m: BarRecord[] = bars1h.map((b, idx) => ({
+      ...b,
+      timeframe: "15m",
+      tsEvent: 1_700_000_000_000 + idx * 900_000,
+      tsAvailable: 1_700_000_000_000 + (idx + 1) * 900_000,
+    }));
+    const barsEth: BarRecord[] = bars1h.map((b) => ({
+      ...b,
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      open: assertDecimalStr("3000"),
+      high: assertDecimalStr("3020"),
+      low: assertDecimalStr("2990"),
+      close: assertDecimalStr("3010"),
+    }));
+
+    const instruments: Instrument[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        symbol: "BTCUSDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      },
+      {
+        instrumentId: "BINANCE:ETH-USDT-PERP",
+        venue: "binance",
+        symbol: "ETHUSDT",
+        baseAsset: "ETH",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.01"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 2,
+        qtyScale: 3,
+        active: true,
+      },
+    ];
+
+    const initialBtcTrendline: ChartOverlay = {
+      overlayId: "ov-human-btc-tl",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "trendline",
+      source: "HUMAN",
+      title: "BTC Trendline",
+      geometry: {
+        kind: "trendline",
+        start: { ts: bars1h[1]!.tsEvent, price: assertDecimalStr("67020") },
+        end: { ts: bars1h[7]!.tsEvent, price: assertDecimalStr("67120") },
+      },
+      lineage: [],
+      createdTs: bars1h[0]!.tsEvent,
+      updatedTs: bars1h[0]!.tsEvent,
+      active: true,
+    };
+
+    let persistedOverlays: ChartOverlay[] = [initialBtcTrendline];
+    const eventListeners = new Set<(event: CoreEvent) => void>();
+
+    const multiClient: TalariaGatewayClient = {
+      ...makeMockGateway().client,
+      discoverVenueInstruments: async () => instruments,
+      selectVenueInstrument: async (_venue, id) =>
+        instruments.find((i) => i.instrumentId === id) ?? instruments[0]!,
+      listInstruments: async () => instruments,
+      queryBars: async (instrumentId, timeframe) => ({
+        instrument: instruments.find((i) => i.instrumentId === instrumentId) ?? instruments[0]!,
+        timeframe,
+        cutoffTs: Date.now(),
+        bars:
+          instrumentId === "BINANCE:ETH-USDT-PERP"
+            ? barsEth
+            : timeframe === "15m"
+              ? bars15m
+              : bars1h,
+        derivatives: [],
+      }),
+      computeChartState: async (instrumentId, timeframe): Promise<ChartStateResponse> => ({
+        instrumentId,
+        timeframe,
+        cutoffTs: Date.now(),
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [],
+        signals: [],
+        activePlugins: [],
+      }),
+      listOverlays: async (instrumentId, timeframe, filter) =>
+        persistedOverlays.filter(
+          (o) =>
+            o.instrumentId === instrumentId &&
+            (o.timeframe === undefined || o.timeframe === timeframe) &&
+            (filter?.includeInactive ? true : o.active),
+        ),
+      upsertOverlay: async (overlay) => {
+        persistedOverlays = [
+          ...persistedOverlays.filter((o) => o.overlayId !== overlay.overlayId),
+          overlay,
+        ];
+        return overlay;
+      },
+      subscribeEvents: (onEvent, onStatus) => {
+        eventListeners.add(onEvent);
+        onStatus?.("connected");
+        return () => {
+          eventListeners.delete(onEvent);
+        };
+      },
+    };
+
+    render(<App gatewayClient={multiClient} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+    });
+
+    // Open pane-1: BTC 15m
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:BTC-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:BTC-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+    fireEvent.click(
+      within(screen.getByTestId("chart-grid-cell-pane-1")).getByRole("button", { name: "15m" }),
+    );
+
+    // Open pane-2: ETH 1h
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:ETH-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:ETH-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
+    });
+
+    // Focus back to pane-0 (BTC 1h) and open Overlays side panel
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("overlay-row-ov-human-btc-tl")).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-1")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-2")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeNull();
+    });
+
+    // Add a new HUMAN key level from panel -> both BTC 1h and BTC 15m sync immediately; ETH 1h stays clean
+    fireEvent.change(screen.getByLabelText("Key level title"), {
+      target: { value: "BTC Synced Level" },
+    });
+    fireEvent.change(screen.getByLabelText("Key level price"), {
+      target: { value: "67150" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add human level/i }));
+
+    await waitFor(() => {
+      const added = persistedOverlays.find((o) => o.title === "BTC Synced Level");
+      expect(added).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector(`[data-overlay-id="${added!.overlayId}"]`),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-1")
+          .querySelector(`[data-overlay-id="${added!.overlayId}"]`),
+      ).toBeTruthy();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-2")
+          .querySelector(`[data-overlay-id="${added!.overlayId}"]`),
+      ).toBeNull();
+    });
+
+    // Panel click selects row AND marks chart overlay selected on both BTC panes
+    fireEvent.click(screen.getByTestId("overlay-row-ov-human-btc-tl"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("overlay-row-ov-human-btc-tl").getAttribute("data-selected"),
+      ).toBe("true");
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]')
+          ?.getAttribute("data-selected"),
+      ).toBe("true");
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-1")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]')
+          ?.getAttribute("data-selected"),
+      ).toBe("true");
+    });
+
+    // Chart click on the second overlay highlights its row in the Overlays panel
+    const addedLevel = persistedOverlays.find((o) => o.title === "BTC Synced Level")!;
+    const addedLineEl = screen
+      .getByTestId("chart-grid-cell-pane-0")
+      .querySelector(`[data-overlay-id="${addedLevel.overlayId}"]`)!;
+    fireEvent.click(addedLineEl);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId(`overlay-row-${addedLevel.overlayId}`).getAttribute("data-selected"),
+      ).toBe("true");
+      expect(
+        screen.getByTestId("overlay-row-ov-human-btc-tl").getAttribute("data-selected"),
+      ).toBe("false");
+    });
+
+    // Toggle Trendline filter off -> hides BTC trendline; toggle back on -> restores it AND preserves selection
+    fireEvent.click(screen.getByTestId("overlay-row-ov-human-btc-tl"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("overlay-row-ov-human-btc-tl").getAttribute("data-selected"),
+      ).toBe("true");
+    });
+
+    const overlaysPanel = screen.getByTestId("panel-plugins-overlays");
+    const trendlineChip = within(overlaysPanel).getByRole("button", { name: /^trendline$/i });
+    fireEvent.click(trendlineChip);
+    await waitFor(() => {
+      expect(screen.queryByTestId("overlay-row-ov-human-btc-tl")).toBeNull();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeNull();
+    });
+
+    fireEvent.click(trendlineChip);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("overlay-row-ov-human-btc-tl").getAttribute("data-selected"),
+      ).toBe("true");
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]')
+          ?.getAttribute("data-selected"),
+      ).toBe("true");
+    });
+
+    // External deactivation (overlay.updated active=false) removes overlay from both BTC 1h and BTC 15m immediately
+    persistedOverlays = persistedOverlays.map((o) =>
+      o.overlayId === "ov-human-btc-tl" ? { ...o, active: false } : o,
+    );
+    for (const listener of eventListeners) {
+      listener({
+        type: "overlay.updated",
+        tsUtc: Date.now(),
+        overlay: { ...initialBtcTrendline, active: false },
+      });
+    }
+    await waitFor(() => {
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-0")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeNull();
+      expect(
+        screen
+          .getByTestId("chart-grid-cell-pane-1")
+          .querySelector('[data-overlay-id="ov-human-btc-tl"]'),
+      ).toBeNull();
     });
   });
 });

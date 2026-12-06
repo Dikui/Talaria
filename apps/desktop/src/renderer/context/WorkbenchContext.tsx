@@ -77,6 +77,7 @@ export interface ChartPaneBinding {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly filteredOverlays: readonly ChartOverlay[];
+  readonly selectedOverlayIds?: readonly string[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
@@ -94,6 +95,7 @@ export interface ChartPaneBinding {
   readonly onRestoreCanvasOverlay?: (overlay: ChartOverlay) => Promise<ChartOverlay | null>;
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onRegisterDrawingBridge?: (bridge: DrawingBridge, focusChart: () => void) => () => void;
+  readonly onSelectionChanged?: (overlayIds: readonly string[]) => void;
 }
 
 export type OverlayKindFilterGroup =
@@ -160,8 +162,10 @@ export interface WorkbenchContextValue {
   readonly focusedPluginId?: string | null;
   readonly chartSyncHub?: ChartSyncHub;
   readonly linkageSettings?: ChartLinkageSettings;
+  readonly selectedOverlayIds?: readonly string[];
 
   toggleLinkage?(key: ChartLinkageKey): void;
+  selectOverlay?(overlayId: string | null): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;

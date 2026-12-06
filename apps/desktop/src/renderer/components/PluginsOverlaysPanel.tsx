@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { SlidersHorizontal } from "lucide-react";
 import {
   OUTPUT_SOURCES,
@@ -61,12 +61,25 @@ export function PluginsOverlaysPanel({
     activeSources,
     activeKindGroups,
     focusedPluginId,
+    selectedOverlayIds = [],
+    selectOverlay,
     togglePlugin,
     toggleSourceFilter,
     toggleKindGroupFilter,
     addHumanKeyLevel,
     editOverlayAsHuman,
   } = useWorkbench();
+
+  const overlayRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const primarySelectedOverlayId = selectedOverlayIds[0] ?? null;
+
+  useEffect(() => {
+    if (!primarySelectedOverlayId) return;
+    const el = overlayRowRefs.current.get(primarySelectedOverlayId);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [primarySelectedOverlayId]);
 
   const [expandedPlugins, setExpandedPlugins] = useState<Record<string, boolean>>({});
   const [paramDrafts, setParamDrafts] = useState<Record<string, Record<string, string>>>({});
@@ -380,8 +393,26 @@ export function PluginsOverlaysPanel({
           ) : (
             filteredOverlays.map((ov) => {
               const lastLineage = ov.lineage[ov.lineage.length - 1];
+              const isSelected = selectedOverlayIds.includes(ov.overlayId);
               return (
-                <div className="item-card" key={ov.overlayId}>
+                <div
+                  className={`item-card overlay-row${isSelected ? " is-selected" : ""}`}
+                  key={ov.overlayId}
+                  ref={(el) => {
+                    if (el) overlayRowRefs.current.set(ov.overlayId, el);
+                    else overlayRowRefs.current.delete(ov.overlayId);
+                  }}
+                  data-testid={`overlay-row-${ov.overlayId}`}
+                  data-selected={isSelected ? "true" : "false"}
+                  aria-selected={isSelected}
+                  onClick={(event) => {
+                    const target = event.target as HTMLElement | null;
+                    if (target?.closest("button, input, select, textarea, a")) {
+                      return;
+                    }
+                    selectOverlay?.(ov.overlayId);
+                  }}
+                >
                   <div className="item-row">
                     <div className="badge-row">
                       <span className={`source-badge source-${ov.source.toLowerCase()}`}>
