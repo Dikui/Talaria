@@ -6,13 +6,18 @@ import {
   type IndicatorModel,
   type IndicatorRenderHandle,
   type OHLCV,
+  type PriceFormatContext,
   type ScenePatch,
+  type VelaOptions,
   type VisibleRange,
 } from "@luxalgo/vela";
 import { assertDecimalStr, type BarRecord, type ChartOverlay, type Timeframe } from "@talaria/types";
 import {
   ChartSurfaceAdapter,
+  computeBarPriceBounds,
   diffVelaBars,
+  formatChartPriceWithCompactFallback,
+  formatCompactChartNumber,
 } from "../src/chart/ChartSurfaceAdapter.js";
 
 function makeBar(
@@ -996,5 +1001,237 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
       "core:indicator.perp-derivatives:openInterestUsd",
     ]);
     expect(spy.renderer.removePane).not.toHaveBeenCalled();
+  });
+
+  it("abbreviates large subpane numbers while preserving main-chart prices and small subpane values", () => {
+    expect(formatCompactChartNumber(1_841_786_889.74)).toBe("1.84B");
+    expect(formatCompactChartNumber(2_000_000_000)).toBe("2.00B");
+    expect(formatCompactChartNumber(520_400_000)).toBe("520.4M");
+    expect(formatCompactChartNumber(-1_250_000)).toBe("-1.25M");
+    expect(formatCompactChartNumber(250_000)).toBe("250.0K");
+
+    const fallback = vi.fn(() => "FALLBACK");
+    const makeCtx = (
+      overrides: Partial<Pick<PriceFormatContext, "mode" | "surface" | "paneId">> = {},
+    ): Pick<PriceFormatContext, "mode" | "surface" | "paneId" | "fallback"> => ({
+      mode: overrides.mode ?? "price",
+      surface: overrides.surface ?? "priceAxis",
+      paneId: overrides.paneId,
+      fallback,
+    });
+
+    const ethBounds = computeBarPriceBounds([
+      { time: 1, open: 2500, high: 4000, low: 2000, close: 3000, volume: 10 },
+    ]);
+    expect(formatChartPriceWithCompactFallback(250_000, makeCtx(), ethBounds)).toBe("250.0K");
+    expect(
+      formatChartPriceWithCompactFallback(1_841_786_889.74, makeCtx({ surface: "legend" }), ethBounds),
+    ).toBe("1.84B");
+
+    const btcBounds = computeBarPriceBounds([
+      { time: 1, open: 45000, high: 125000, low: 40000, close: 120000, volume: 10 },
+    ]);
+    expect(formatChartPriceWithCompactFallback(46_886.6, makeCtx(), btcBounds)).toBe("FALLBACK");
+    expect(formatChartPriceWithCompactFallback(125_000, makeCtx(), btcBounds)).toBe("FALLBACK");
+    expect(
+      formatChartPriceWithCompactFallback(1_841_786_889.74, makeCtx({ surface: "lastPrice" }), btcBounds),
+    ).toBe("FALLBACK");
+    expect(
+      formatChartPriceWithCompactFallback(1_841_786_889.74, makeCtx({ surface: "drawing" }), btcBounds),
+    ).toBe("FALLBACK");
+    expect(
+      formatChartPriceWithCompactFallback(1_841_786_889.74, makeCtx({ mode: "percent" }), btcBounds),
+    ).toBe("FALLBACK");
+    expect(
+      formatChartPriceWithCompactFallback(1_841_786_889.74, makeCtx({ paneId: "price" }), btcBounds),
+    ).toBe("FALLBACK");
+    expect(formatChartPriceWithCompactFallback(-4.35, makeCtx({ surface: "legend" }), btcBounds)).toBe(
+      "FALLBACK",
+    );
+    expect(formatChartPriceWithCompactFallback(0.87, makeCtx({ surface: "legend" }), btcBounds)).toBe(
+      "FALLBACK",
+    );
+  });
+
+  it("splits subpaneGroup series into separate Vela subpanes, omits all-null groups, and wires compact formatter", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const spy = createSpyRenderer();
+    const bars = makeBars(6);
+    const capturedOpts: VelaOptions[] = [];
+    const perpMeta = {
+      openInterestUsd: {
+        label: "Open Interest (USDT)",
+        pane: "subpane" as const,
+        style: "line" as const,
+        subpaneGroup: "oi",
+      },
+      basisBps: {
+        label: "Basis (bps)",
+        pane: "subpane" as const,
+        style: "histogram" as const,
+        subpaneGroup: "rates",
+      },
+      fundingBps: {
+        label: "Funding (bps)",
+        pane: "subpane" as const,
+        style: "line" as const,
+        subpaneGroup: "rates",
+      },
+      topTraderLsRatio: {
+        label: "Top L/S Ratio",
+        pane: "subpane" as const,
+        style: "line" as const,
+        subpaneGroup: "ratio",
+      },
+    };
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "1h",
+        bars,
+        locale: "zh-CN",
+        seriesByPlugin: {
+          "indicator.perp-derivatives": bars.map((b, i) => ({
+            tsEvent: b.tsEvent,
+            values: {
+              openInterestUsd: assertDecimalStr("1841786889.74"),
+              basisBps: assertDecimalStr("-4.35"),
+              fundingBps: assertDecimalStr("0.75"),
+              topTraderLsRatio: i >= 0 ? null : assertDecimalStr("0.87"),
+            },
+          })),
+        },
+        seriesMetaByPlugin: { "indicator.perp-derivatives": perpMeta },
+        overlays: [],
+        theme: "dark",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => {
+          capturedOpts.push(opts);
+          return new Vela(el, opts, { ...deps, renderer: spy.renderer });
+        },
+      },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    await flushVelaReady();
+    expect(capturedOpts.length).toBe(1);
+    const priceFmt = capturedOpts[0]?.formatters?.price;
+    expect(priceFmt).toBeTypeOf("function");
+    expect(
+      priceFmt!(1_841_786_889.74, {
+        locale: "en",
+        timeZone: "UTC",
+        surface: "legend",
+        decimals: 2,
+        mode: "price",
+        grouping: false,
+        fallback: () => "1841786889.74",
+      }),
+    ).toBe("1.84B");
+
+    const initialSubpanes = spy.mountIndicatorCalls.filter(
+      (m) => !m.overlay && m.shorttitle !== undefined,
+    );
+    expect(initialSubpanes.map((m) => m.title)).toEqual([
+      "OI 持仓量 (USDT)",
+      "基差 / 资金费率 (bps)",
+    ]);
+    expect(initialSubpanes[0]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.perp-derivatives:openInterestUsd",
+    ]);
+    expect(initialSubpanes[1]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.perp-derivatives:basisBps",
+      "core:indicator.perp-derivatives:fundingBps",
+    ]);
+
+    // When topTraderLsRatio becomes non-null, its third subpane mounts cleanly
+    adapter.update({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1h",
+      bars,
+      locale: "zh-CN",
+      seriesByPlugin: {
+        "indicator.perp-derivatives": bars.map((b) => ({
+          tsEvent: b.tsEvent,
+          values: {
+            openInterestUsd: assertDecimalStr("1841786889.74"),
+            basisBps: assertDecimalStr("-4.35"),
+            fundingBps: assertDecimalStr("0.75"),
+            topTraderLsRatio: assertDecimalStr("0.87"),
+          },
+        })),
+      },
+      seriesMetaByPlugin: { "indicator.perp-derivatives": perpMeta },
+      overlays: [],
+      theme: "dark",
+    });
+    await flushVelaReady();
+
+    const afterUpdateSubpanes = spy.mountIndicatorCalls.filter(
+      (m) => !m.overlay && m.shorttitle !== undefined,
+    );
+    expect(afterUpdateSubpanes.length).toBe(3);
+    expect(afterUpdateSubpanes[2]!.title).toBe("大户多空比");
+    expect(afterUpdateSubpanes[2]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.perp-derivatives:topTraderLsRatio",
+    ]);
+  });
+
+  it("isolates subpaneGroup entries into separate fallback SVG subpanes", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const bars = makeBars(5);
+
+    const adapter = new ChartSurfaceAdapter(
+      container,
+      {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "1h",
+        bars,
+        locale: "zh-CN",
+        seriesByPlugin: {
+          "indicator.perp-derivatives": bars.map((b) => ({
+            tsEvent: b.tsEvent,
+            values: {
+              openInterestUsd: assertDecimalStr("1841786889.74"),
+              basisBps: assertDecimalStr("-4.35"),
+              fundingBps: assertDecimalStr("0.75"),
+              topTraderLsRatio: assertDecimalStr("0.87"),
+            },
+          })),
+        },
+        seriesMetaByPlugin: {
+          "indicator.perp-derivatives": {
+            openInterestUsd: { label: "Open Interest (USDT)", pane: "subpane", style: "line", subpaneGroup: "oi" },
+            basisBps: { label: "Basis (bps)", pane: "subpane", style: "histogram", subpaneGroup: "rates" },
+            fundingBps: { label: "Funding (bps)", pane: "subpane", style: "line", subpaneGroup: "rates" },
+            topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line", subpaneGroup: "ratio" },
+          },
+        },
+        overlays: [],
+        theme: "dark",
+      },
+      { canMountVela: () => false },
+    );
+    cleanupTargets.push({ adapter, container });
+
+    const oiPane = container.querySelector('[data-testid="chart-subpane-indicator.perp-derivatives::oi"]');
+    const ratesPane = container.querySelector('[data-testid="chart-subpane-indicator.perp-derivatives::rates"]');
+    const ratioPane = container.querySelector('[data-testid="chart-subpane-indicator.perp-derivatives::ratio"]');
+
+    expect(oiPane).not.toBeNull();
+    expect(ratesPane).not.toBeNull();
+    expect(ratioPane).not.toBeNull();
+    expect(oiPane!.querySelector(".talaria-fallback-subpane-title")?.textContent).toBe("OI 持仓量 (USDT)");
+    expect(ratesPane!.querySelector(".talaria-fallback-subpane-title")?.textContent).toBe("基差 / 资金费率 (bps)");
+    expect(ratioPane!.querySelector(".talaria-fallback-subpane-title")?.textContent).toBe("大户多空比");
+    expect(oiPane!.querySelector('[data-series="indicator.perp-derivatives:openInterestUsd"]')).not.toBeNull();
+    expect(ratesPane!.querySelector('[data-series="indicator.perp-derivatives:fundingBps"]')).not.toBeNull();
+    expect(ratioPane!.querySelector('[data-series="indicator.perp-derivatives:topTraderLsRatio"]')).not.toBeNull();
   });
 });

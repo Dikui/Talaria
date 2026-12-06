@@ -81,4 +81,18 @@ describe("indicator.perp-derivatives", () => {
     expect(res.series?.basisBps).toEqual([]);
     expect(res.signals).toEqual([]);
   });
+
+  it("assigns scale-compatible subpaneGroup metadata with openInterestUsd ordered first", () => {
+    const schema = perpDerivativesPlugin.manifest.seriesSchema;
+    expect(Object.keys(schema ?? {})).toEqual([
+      "openInterestUsd",
+      "basisBps",
+      "fundingBps",
+      "topTraderLsRatio",
+    ]);
+    expect(schema?.openInterestUsd?.subpaneGroup).toBe("oi");
+    expect(schema?.basisBps?.subpaneGroup).toBe("rates");
+    expect(schema?.fundingBps?.subpaneGroup).toBe("rates");
+    expect(schema?.topTraderLsRatio?.subpaneGroup).toBe("ratio");
+  });
 });

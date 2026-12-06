@@ -104,6 +104,12 @@ import {
   type WorkbenchContextValue,
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
+import {
+  mergeDerivativeRecords,
+  mergeLiquidationRecords,
+  mergeOrderBookSummaries,
+  upsertLiveDerivativeRecord,
+} from "./lib/chart-telemetry.js";
 import { formatDisplayPrice, timeframeToMs } from "./lib/format.js";
 import {
   GatewayHttpError,
@@ -167,6 +173,9 @@ interface PaneRuntimeState {
   >;
   readonly overlays: readonly ChartOverlay[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly derivatives: readonly DerivativeRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  readonly liquidations: readonly LiquidationRecord[];
   readonly lastPluginCutoffTs?: Readonly<Record<string, number>>;
 }
 
@@ -179,6 +188,9 @@ interface PaneReplayRuntimeState extends ChartPaneReplayBinding {
   readonly overlays: readonly ChartOverlay[];
   readonly triggerOverlay: ChartOverlay | null;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly derivatives: readonly DerivativeRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+  readonly liquidations: readonly LiquidationRecord[];
 }
 
 function resolveReplayMarkerBar(
@@ -257,6 +269,9 @@ function buildPaneReplayState(
     overlays: payload.overlays,
     triggerOverlay,
     latestDerivatives,
+    derivatives: payload.derivatives ?? [],
+    orderBookSummaries: payload.orderBookSummaries ?? [],
+    liquidations: payload.liquidations ?? [],
   };
 }
 
@@ -279,6 +294,9 @@ const EMPTY_PANE_RUNTIME_STATE: PaneRuntimeState = {
   seriesMetaByPlugin: {},
   overlays: [],
   latestDerivatives: {},
+  derivatives: [],
+  orderBookSummaries: [],
+  liquidations: [],
   lastPluginCutoffTs: {},
 };
 
@@ -583,6 +601,9 @@ export function App({
     seriesMetaByPlugin,
     overlays,
     latestDerivatives,
+    derivatives,
+    orderBookSummaries,
+    liquidations,
   } = focusedData;
   const loadedMarket = focusedData.loadedMarket ?? { instrumentId, timeframe };
 
@@ -888,7 +909,20 @@ export function App({
               }
               const nextBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
               paneBarsRef.current[pane.id] = nextBars;
-              return { ...cur, bars: nextBars };
+              return {
+                ...cur,
+                bars: nextBars,
+                derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
+                orderBookSummaries: mergeOrderBookSummaries(
+                  cur.orderBookSummaries,
+                  barsView.orderBookSummaries ?? [],
+                ),
+                liquidations: mergeLiquidationRecords(
+                  cur.liquidations,
+                  barsView.liquidations ?? [],
+                  liquidationDedupKey,
+                ),
+              };
             });
             schedulePaneChartStateRefresh(
               pane.id,
@@ -1008,7 +1042,9 @@ export function App({
         loading: true,
         loadingMoreHistory: false,
         hasMoreHistory: true,
-        ...(instrumentChanged ? { latestDerivatives: {} } : {}),
+        ...(instrumentChanged
+          ? { latestDerivatives: {}, derivatives: [], orderBookSummaries: [], liquidations: [] }
+          : {}),
       }));
       if (isFocusedPane && instrumentChanged) {
         setLatestOrderBook(null);
@@ -1085,8 +1121,31 @@ export function App({
           lastPluginCutoffTs: {},
           loading: false,
           ...(instrumentChanged
-            ? { latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives } }
-            : {}),
+            ? {
+                latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives },
+                derivatives: mergeDerivativeRecords(barsView.derivatives, cur.derivatives),
+                orderBookSummaries: mergeOrderBookSummaries(
+                  barsView.orderBookSummaries ?? [],
+                  cur.orderBookSummaries,
+                ),
+                liquidations: mergeLiquidationRecords(
+                  barsView.liquidations ?? [],
+                  cur.liquidations,
+                  liquidationDedupKey,
+                ),
+              }
+            : {
+                derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
+                orderBookSummaries: mergeOrderBookSummaries(
+                  cur.orderBookSummaries,
+                  barsView.orderBookSummaries ?? [],
+                ),
+                liquidations: mergeLiquidationRecords(
+                  cur.liquidations,
+                  barsView.liquidations ?? [],
+                  liquidationDedupKey,
+                ),
+              }),
         }));
         syncFocusedStreams();
       } catch (error) {
@@ -1110,15 +1169,35 @@ export function App({
         if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
           return;
         }
-        updatePaneData(paneId, (cur) => ({
-          ...cur,
-          seriesByPlugin: chartState.seriesByPlugin,
-          seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
-          overlays: mergeOverlays(overlayList, chartState.overlays),
-          ...(latestDerivMap !== null
-            ? { latestDerivatives: { ...cur.latestDerivatives, ...latestDerivMap } }
-            : {}),
-        }));
+        updatePaneData(paneId, (cur) => {
+          const latestDerivRecords = latestDerivMap
+            ? Object.values(latestDerivMap).filter((rec): rec is DerivativeRecord => Boolean(rec))
+            : [];
+          return {
+            ...cur,
+            seriesByPlugin: chartState.seriesByPlugin,
+            seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+            overlays: mergeOverlays(overlayList, chartState.overlays),
+            ...(latestDerivMap !== null
+              ? {
+                  latestDerivatives: { ...cur.latestDerivatives, ...latestDerivMap },
+                  derivatives: mergeDerivativeRecords(cur.derivatives, latestDerivRecords),
+                }
+              : {}),
+            ...(microState !== null
+              ? {
+                  orderBookSummaries: microState.latestOrderBook
+                    ? mergeOrderBookSummaries(cur.orderBookSummaries, [microState.latestOrderBook])
+                    : cur.orderBookSummaries,
+                  liquidations: mergeLiquidationRecords(
+                    cur.liquidations,
+                    microState.recentLiquidations,
+                    liquidationDedupKey,
+                  ),
+                }
+              : {}),
+          };
+        });
         if (focusedPaneRef.current.id === paneId) {
           if (alertList !== null) {
             setAlerts(alertList);
@@ -1252,6 +1331,19 @@ export function App({
         }
       }
       Object.assign(mergedDerivs, latestDerivMap);
+      const mergedDerivRecords = mergeDerivativeRecords(
+        barsView.derivatives,
+        Object.values(latestDerivMap).filter((rec): rec is DerivativeRecord => Boolean(rec)),
+      );
+      const mergedOrderBookRecords = mergeOrderBookSummaries(
+        barsView.orderBookSummaries ?? [],
+        microState.latestOrderBook ? [microState.latestOrderBook] : [],
+      );
+      const mergedLiquidationRecords = mergeLiquidationRecords(
+        barsView.liquidations ?? [],
+        microState.recentLiquidations,
+        liquidationDedupKey,
+      );
       paneBarsRef.current[paneId] = barsView.bars;
       paneLoadingRef.current[paneId] = false;
       paneLoadedMarketRef.current[paneId] = {
@@ -1267,6 +1359,9 @@ export function App({
           timeframe: targetTimeframe,
         },
         latestDerivatives: mergedDerivs,
+        derivatives: mergedDerivRecords,
+        orderBookSummaries: mergedOrderBookRecords,
+        liquidations: mergedLiquidationRecords,
         seriesByPlugin: chartState.seriesByPlugin,
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
         overlays: mergeOverlays(overlayList, chartState.overlays),
@@ -1416,20 +1511,36 @@ export function App({
             if (event.record.instrumentId === pane.instrumentId) {
               updatePaneData(pane.id, (cur) => {
                 const existing = cur.latestDerivatives[event.record.kind];
-                if (!existing || event.record.tsEvent >= existing.tsEvent) {
-                  return {
-                    ...cur,
-                    latestDerivatives: {
-                      ...cur.latestDerivatives,
-                      [event.record.kind]: event.record,
-                    },
-                  };
-                }
-                return cur;
+                const isNewerLatest = !existing || event.record.tsEvent >= existing.tsEvent;
+                return {
+                  ...cur,
+                  ...(isNewerLatest
+                    ? {
+                        latestDerivatives: {
+                          ...cur.latestDerivatives,
+                          [event.record.kind]: event.record,
+                        },
+                      }
+                    : {}),
+                  derivatives: upsertLiveDerivativeRecord(cur.derivatives, event.record),
+                };
               });
             }
           }
         } else if (event.type === "market.liquidation") {
+          for (const pane of currentVisible) {
+            if (paneReplayByIdRef.current[pane.id]) continue;
+            if (event.record.instrumentId === pane.instrumentId) {
+              updatePaneData(pane.id, (cur) => ({
+                ...cur,
+                liquidations: mergeLiquidationRecords(
+                  cur.liquidations,
+                  [event.record],
+                  liquidationDedupKey,
+                ),
+              }));
+            }
+          }
           if (event.record.instrumentId === currentFocused.instrumentId) {
             setRecentLiquidations((prev) => {
               const next = [...prev];
@@ -1458,6 +1569,15 @@ export function App({
             });
           }
         } else if (event.type === "market.orderbook_summary") {
+          for (const pane of currentVisible) {
+            if (paneReplayByIdRef.current[pane.id]) continue;
+            if (event.record.instrumentId === pane.instrumentId) {
+              updatePaneData(pane.id, (cur) => ({
+                ...cur,
+                orderBookSummaries: mergeOrderBookSummaries(cur.orderBookSummaries, [event.record]),
+              }));
+            }
+          }
           if (event.record.instrumentId === currentFocused.instrumentId) {
             setLatestOrderBook((prev) => {
               if (
@@ -2833,6 +2953,11 @@ export function App({
   const focusedEffectiveLatestDerivatives = focusedReplay
     ? focusedReplay.latestDerivatives
     : latestDerivatives;
+  const focusedEffectiveDerivatives = focusedReplay ? focusedReplay.derivatives : derivatives;
+  const focusedEffectiveOrderBookSummaries = focusedReplay
+    ? focusedReplay.orderBookSummaries
+    : orderBookSummaries;
+  const focusedEffectiveLiquidations = focusedReplay ? focusedReplay.liquidations : liquidations;
   const focusedEffectiveLoadedMarket = focusedReplay
     ? {
         instrumentId: focusedReplay.snapshot.instrumentId,
@@ -2863,6 +2988,9 @@ export function App({
     seriesByPlugin: focusedEffectiveSeriesByPlugin,
     seriesMetaByPlugin: focusedEffectiveSeriesMetaByPlugin,
     latestDerivatives: focusedEffectiveLatestDerivatives,
+    derivatives: focusedEffectiveDerivatives,
+    orderBookSummaries: focusedEffectiveOrderBookSummaries,
+    liquidations: focusedEffectiveLiquidations,
     latestOrderBook: focusedReplay ? null : latestOrderBook,
     recentLiquidations: focusedReplay ? [] : recentLiquidations,
     microstructureCoverage: focusedReplay ? null : microstructureCoverage,
@@ -3093,6 +3221,9 @@ export function App({
       filteredOverlays: effectiveFilteredOverlays,
       selectedOverlayIds: replay ? [] : selectedOverlayIds,
       latestDerivatives: replay ? replay.latestDerivatives : data.latestDerivatives,
+      derivatives: replay ? replay.derivatives : data.derivatives,
+      orderBookSummaries: replay ? replay.orderBookSummaries : data.orderBookSummaries,
+      liquidations: replay ? replay.liquidations : data.liquidations,
       replay,
       onExitReplay: () => exitSnapshotReplay(pane.id),
       onFocus: () => focusPane(pane.id),

@@ -63,6 +63,7 @@ export interface PluginSeriesSpec {
   readonly label: string;
   readonly pane: "price" | "subpane";
   readonly style?: "line" | "histogram";
+  readonly subpaneGroup?: string;
 }
 
 export interface PluginDataRequirements {

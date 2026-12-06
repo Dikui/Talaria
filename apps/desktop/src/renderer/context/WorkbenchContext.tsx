@@ -112,6 +112,9 @@ export interface ChartPaneBinding {
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly selectedOverlayIds?: readonly string[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly derivatives?: readonly DerivativeRecord[];
+  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
+  readonly liquidations?: readonly LiquidationRecord[];
   readonly replay?: ChartPaneReplayBinding | null;
   readonly onExitReplay?: () => void;
   readonly onFocus: () => void;
@@ -175,6 +178,9 @@ export interface WorkbenchContextValue {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly derivatives?: readonly DerivativeRecord[];
+  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
+  readonly liquidations?: readonly LiquidationRecord[];
   readonly latestOrderBook: OrderBookSummaryRecord | null;
   readonly recentLiquidations: readonly LiquidationRecord[];
   readonly microstructureCoverage: MicrostructureCoverageNotice | null;

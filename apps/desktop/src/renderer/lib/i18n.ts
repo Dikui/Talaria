@@ -1986,6 +1986,32 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
     shortLiqNotional: "空头强平 ($)",
     netLiqDelta: "净强平差 ($)",
   },
+  "indicator.perp-derivatives": {
+    openInterestUsd: "持仓量 (USDT)",
+    basisBps: "基差 (bps)",
+    fundingBps: "资金费率 (bps)",
+    topTraderLsRatio: "大户多空比",
+  },
+};
+
+const PLUGIN_SUBPANE_GROUP_TITLE_ZH: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  "indicator.perp-derivatives": {
+    oi: "OI 持仓量 (USDT)",
+    rates: "基差 / 资金费率 (bps)",
+    ratio: "大户多空比",
+  },
+};
+
+const PLUGIN_SUBPANE_GROUP_TITLE_EN: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  "indicator.perp-derivatives": {
+    oi: "Open Interest (USDT)",
+    rates: "Basis / Funding (bps)",
+    ratio: "Top Trader L/S Ratio",
+  },
 };
 
 export function resolveInitialLocale(explicitLocale?: WorkbenchLocale): WorkbenchLocale {
@@ -2078,6 +2104,23 @@ export function localizePluginSeriesLabel(
 ): string {
   if (locale === "en") return fallbackLabel ?? field;
   return PLUGIN_SERIES_LABEL_ZH[pluginId]?.[field] ?? fallbackLabel ?? field;
+}
+
+export function localizePluginSubpaneTitle(
+  locale: WorkbenchLocale,
+  pluginId: string,
+  subpaneGroup: string | undefined,
+  fallbackDisplayName: string,
+): string {
+  if (!subpaneGroup) {
+    return localizePluginDisplayName(locale, pluginId, fallbackDisplayName);
+  }
+  const table =
+    locale === "en" ? PLUGIN_SUBPANE_GROUP_TITLE_EN : PLUGIN_SUBPANE_GROUP_TITLE_ZH;
+  return (
+    table[pluginId]?.[subpaneGroup] ??
+    `${localizePluginDisplayName(locale, pluginId, fallbackDisplayName)} (${subpaneGroup})`
+  );
 }
 
 export function formatLocalizedDraftPayloadSummary(

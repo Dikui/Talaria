@@ -15,6 +15,17 @@ import type {
 } from "../../chart/drawing-bridge.js";
 import { type ChartPaneBinding, useWorkbench } from "../context/WorkbenchContext.js";
 import {
+  alignDerivativesToBar,
+  buildDerivativeIndex,
+  ensureSortedBars,
+  expectedBarCloseTs,
+  formatOpenInterestReadout,
+  resolveBarLiquidations,
+  resolveBarOrderBookSummary,
+  resolveBasisRatioRaw,
+  resolveHoveredBar,
+} from "../lib/chart-telemetry.js";
+import {
   formatBasisBps,
   formatCompactValue,
   formatDisplayPrice,
@@ -46,14 +57,6 @@ const FIXED_TIMEFRAME_MS: Readonly<Record<Exclude<Timeframe, "1M">, number>> = {
   "3d": 259_200_000,
   "1w": 604_800_000,
 };
-
-function expectedBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
-  if (timeframe === "1M") {
-    const d = new Date(tsOpen);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-  }
-  return tsOpen + FIXED_TIMEFRAME_MS[timeframe];
-}
 
 function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe): number {
   if (bars.length <= 1) {
@@ -141,6 +144,9 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const seriesByPlugin = pane?.seriesByPlugin ?? ctx.seriesByPlugin;
   const seriesMetaByPlugin = pane?.seriesMetaByPlugin ?? ctx.seriesMetaByPlugin;
   const latestDerivatives = pane?.latestDerivatives ?? ctx.latestDerivatives;
+  const paneDerivatives = pane?.derivatives ?? ctx.derivatives ?? [];
+  const paneOrderBookSummaries = pane?.orderBookSummaries ?? ctx.orderBookSummaries ?? [];
+  const paneLiquidations = pane?.liquidations ?? ctx.liquidations ?? [];
   const filteredOverlays = pane?.filteredOverlays ?? ctx.filteredOverlays;
   const selectedOverlayIds = pane?.selectedOverlayIds ?? ctx.selectedOverlayIds;
   const loading = pane?.loading ?? ctx.loading;
@@ -241,6 +247,9 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
+  const [localCrosshairTime, setLocalCrosshairTime] = useState<number | null>(null);
+  const [externalCrosshairTime, setExternalCrosshairTime] = useState<number | null>(null);
+  const activeCrosshairTime = localCrosshairTime ?? externalCrosshairTime;
   const [nowTs, setNowTs] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => {
@@ -271,6 +280,10 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     });
     adapterRef.current = adapter;
 
+    const unsubLocalCrosshair = adapter.onCrosshairMove((event) => {
+      setLocalCrosshairTime((prev) => (prev === event.time ? prev : event.time));
+    });
+
     const observer =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => adapter.resize())
@@ -278,6 +291,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     observer?.observe(el);
 
     return () => {
+      unsubLocalCrosshair();
       observer?.disconnect();
       adapter.destroy();
       adapterRef.current = null;
@@ -307,7 +321,10 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       paneId,
       getInstrumentId: () => latestMarketRef.current.instrumentId,
       getTimeframe: () => latestMarketRef.current.timeframe,
-      setExternalCrosshair: (time, price) => adapter.setExternalCrosshair(time, price),
+      setExternalCrosshair: (time, price) => {
+        adapter.setExternalCrosshair(time, price);
+        setExternalCrosshairTime((prev) => (prev === time ? prev : time));
+      },
       getVisibleRange: () => adapter.getVisibleRange(),
       setVisibleRange: (range) => adapter.setVisibleRange(range),
       setExternalGhost: (doc) => adapter.setExternalGhost(doc),
@@ -326,6 +343,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     });
 
     return () => {
+      setExternalCrosshairTime(null);
       unsubCrosshair();
       unsubViewport();
       unsubLoaded();
@@ -333,6 +351,11 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       unregTarget();
     };
   }, [ctx.chartSyncHub, isReplay, paneId]);
+
+  useEffect(() => {
+    setLocalCrosshairTime(null);
+    setExternalCrosshairTime(null);
+  }, [surfaceInstrumentId, surfaceTimeframe, replay?.snapshot.snapshotId]);
 
   useEffect(() => {
     adapterRef.current?.update({
@@ -402,7 +425,16 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     adapter.setVisibleRange({ from, to });
   }, [bars, isReplay, paneId, replay, surfaceTimeframe]);
 
-  const latestBar = bars[bars.length - 1];
+  const sortedBars = useMemo(() => ensureSortedBars(bars), [bars]);
+  const latestBar = sortedBars[sortedBars.length - 1];
+  const hoveredBar = useMemo(
+    () => resolveHoveredBar(sortedBars, activeCrosshairTime, surfaceTimeframe),
+    [sortedBars, activeCrosshairTime, surfaceTimeframe],
+  );
+  const displayBar = hoveredBar ?? latestBar;
+  const isHistoricalHover =
+    hoveredBar !== null && latestBar !== undefined && hoveredBar.tsEvent !== latestBar.tsEvent;
+
   const matchedBarFeed = feedStatuses.find(
     (s) =>
       s.kind === "bars" &&
@@ -414,31 +446,85 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     matchedBarFeed?.mode ??
     (anyDemoFeed ? "DEMO" : wsStatus === "connected" ? "LIVE" : "OFFLINE");
 
-  const markRec = latestDerivatives.mark_price;
-  const indexRec = latestDerivatives.index_price;
-  const premiumRec = latestDerivatives.premium_index;
-  const fundingRec = latestDerivatives.funding_rate;
-  const oiRec = latestDerivatives.open_interest;
-  const oiUsdRec = latestDerivatives.open_interest_value;
+  const derivativeIndex = useMemo(
+    () => buildDerivativeIndex(paneDerivatives),
+    [paneDerivatives],
+  );
+  const activeDerivatives = useMemo(
+    () =>
+      isHistoricalHover && hoveredBar
+        ? alignDerivativesToBar(derivativeIndex, hoveredBar, surfaceTimeframe)
+        : latestDerivatives,
+    [derivativeIndex, hoveredBar, isHistoricalHover, latestDerivatives, surfaceTimeframe],
+  );
+
+  const markRec = activeDerivatives.mark_price;
+  const indexRec = activeDerivatives.index_price;
+  const fundingRec = activeDerivatives.funding_rate;
+  const oiRec = activeDerivatives.open_interest;
+  const oiUsdRec = activeDerivatives.open_interest_value;
   const topLsRec =
-    latestDerivatives.top_long_short_position_ratio ?? latestDerivatives.global_long_short_ratio;
+    activeDerivatives.top_long_short_position_ratio ?? activeDerivatives.global_long_short_ratio;
+  const basisRaw = resolveBasisRatioRaw(activeDerivatives);
+  const oiReadout = formatOpenInterestReadout(oiRec, oiUsdRec);
+  const fundingIntervalHours = fundingRec
+    ? (fundingRec.fundingIntervalHours ??
+      paneInstrument?.fundingIntervalHours ??
+      latestDerivatives.funding_rate?.fundingIntervalHours)
+    : undefined;
+
+  const displayOrderBook = useMemo(() => {
+    if (isHistoricalHover && hoveredBar) {
+      return resolveBarOrderBookSummary(paneOrderBookSummaries, hoveredBar, surfaceTimeframe);
+    }
+    if (isReplay && latestBar) {
+      return resolveBarOrderBookSummary(paneOrderBookSummaries, latestBar, surfaceTimeframe);
+    }
+    return latestOrderBook;
+  }, [
+    hoveredBar,
+    isHistoricalHover,
+    isReplay,
+    latestBar,
+    latestOrderBook,
+    paneOrderBookSummaries,
+    surfaceTimeframe,
+  ]);
+
+  const displayLiquidations = useMemo(() => {
+    if (isHistoricalHover && hoveredBar) {
+      return resolveBarLiquidations(paneLiquidations, hoveredBar, surfaceTimeframe);
+    }
+    if (isReplay && latestBar) {
+      return resolveBarLiquidations(paneLiquidations, latestBar, surfaceTimeframe);
+    }
+    return recentLiquidations;
+  }, [
+    hoveredBar,
+    isHistoricalHover,
+    isReplay,
+    latestBar,
+    paneLiquidations,
+    recentLiquidations,
+    surfaceTimeframe,
+  ]);
 
   const isPinned = pinnedCollectors.includes(instrumentId);
   let longLiqTotal = 0;
   let shortLiqTotal = 0;
-  for (const liq of recentLiquidations) {
+  for (const liq of displayLiquidations) {
     const notional = Number(liq.notional);
     if (!Number.isFinite(notional)) continue;
     if (liq.side === "long") longLiqTotal += notional;
     else shortLiqTotal += notional;
   }
   const recentLiqText =
-    recentLiquidations.length === 0
+    displayLiquidations.length === 0
       ? t.microNone
       : t.microLiqLongShort(
           `$${formatCompactValue(String(longLiqTotal))}`,
           `$${formatCompactValue(String(shortLiqTotal))}`,
-          recentLiquidations.length,
+          displayLiquidations.length,
         );
 
 
@@ -543,15 +629,17 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           )
       : t.coverageDerivativesViewingCacheText(derivWindowSummary);
 
-  const isBarUp =
+  const isLatestBarUp =
     latestBar !== undefined && Number(latestBar.close) >= Number(latestBar.open);
+  const isDisplayBarUp =
+    displayBar !== undefined && Number(displayBar.close) >= Number(displayBar.open);
 
   const takerFlowMetric = (() => {
-    if (!latestBar || latestBar.takerBuyVolume === undefined) {
+    if (!displayBar || displayBar.takerBuyVolume === undefined) {
       return null;
     }
-    const buyVol = Number(latestBar.takerBuyVolume);
-    const totalVol = Number(latestBar.volume);
+    const buyVol = Number(displayBar.takerBuyVolume);
+    const totalVol = Number(displayBar.volume);
     if (!Number.isFinite(buyVol) || !Number.isFinite(totalVol)) {
       return null;
     }
@@ -568,26 +656,26 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       <span className="deriv-metric">
         <span className="deriv-label">{t.microBbo}</span>
         <span className="deriv-value">
-          {latestOrderBook
-            ? `${formatDisplayPrice(latestOrderBook.bestBid, priceScale)} / ${formatDisplayPrice(latestOrderBook.bestAsk, priceScale)}`
+          {displayOrderBook
+            ? `${formatDisplayPrice(displayOrderBook.bestBid, priceScale)} / ${formatDisplayPrice(displayOrderBook.bestAsk, priceScale)}`
             : "—"}
         </span>
       </span>
       <span className="deriv-metric">
         <span className="deriv-label">{t.microSpread}</span>
         <span className="deriv-value">
-          {latestOrderBook ? `${latestOrderBook.spreadBps} bps` : "—"}
+          {displayOrderBook ? `${displayOrderBook.spreadBps} bps` : "—"}
         </span>
       </span>
       <span className="deriv-metric">
         <span className="deriv-label">{t.microObi05}</span>
-        <span className="deriv-value">{formatSignedDecimal(latestOrderBook?.obi05Pct)}</span>
+        <span className="deriv-value">{formatSignedDecimal(displayOrderBook?.obi05Pct)}</span>
       </span>
       <span className="deriv-metric">
         <span className="deriv-label">{t.microWalls}</span>
         <span className="deriv-value">
-          {latestOrderBook
-            ? `${t.microBidWallShort} ${formatDisplayPrice(latestOrderBook.bidWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${formatDisplayPrice(latestOrderBook.askWallPrice, priceScale)} ($${formatCompactValue(latestOrderBook.askWallNotional)})`
+          {displayOrderBook
+            ? `${t.microBidWallShort} ${formatDisplayPrice(displayOrderBook.bidWallPrice, priceScale)} ($${formatCompactValue(displayOrderBook.bidWallNotional)}) · ${t.microAskWallShort} ${formatDisplayPrice(displayOrderBook.askWallPrice, priceScale)} ($${formatCompactValue(displayOrderBook.askWallNotional)})`
             : "—"}
         </span>
       </span>
@@ -635,7 +723,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           </div>
           <div className="pane-header-right">
             {headerPrice !== "—" && (
-              <span className={`pane-header-price ${isBarUp ? "is-up" : "is-down"}`}>
+              <span className={`pane-header-price ${isLatestBarUp ? "is-up" : "is-down"}`}>
                 {headerPrice}
               </span>
             )}
@@ -932,24 +1020,30 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         </div>
       </div>
 
-      <div className="chart-telemetry-bar">
-        {latestBar ? (
-          <span className={`chart-ohlc-readout ${isBarUp ? "is-up" : "is-down"}`}>
+      <div
+        className="chart-telemetry-bar"
+        data-hover-ts={hoveredBar ? String(hoveredBar.tsEvent) : undefined}
+      >
+        {displayBar ? (
+          <span
+            className={`chart-ohlc-readout ${isDisplayBarUp ? "is-up" : "is-down"}`}
+            data-testid="chart-ohlc-readout"
+          >
             <span>
-              {t.ohlc.open} {formatDisplayPrice(latestBar.open, priceScale)}
+              {t.ohlc.open} {formatDisplayPrice(displayBar.open, priceScale)}
             </span>
             <span>
-              {t.ohlc.high} {formatDisplayPrice(latestBar.high, priceScale)}
+              {t.ohlc.high} {formatDisplayPrice(displayBar.high, priceScale)}
             </span>
             <span>
-              {t.ohlc.low} {formatDisplayPrice(latestBar.low, priceScale)}
+              {t.ohlc.low} {formatDisplayPrice(displayBar.low, priceScale)}
             </span>
             <span>
-              {t.ohlc.close} {formatDisplayPrice(latestBar.close, priceScale)}
+              {t.ohlc.close} {formatDisplayPrice(displayBar.close, priceScale)}
             </span>
           </span>
         ) : (
-          <span className="chart-ohlc-readout">
+          <span className="chart-ohlc-readout" data-testid="chart-ohlc-readout">
             {loading ? t.loadingBars : t.noBars}
           </span>
         )}
@@ -982,21 +1076,18 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
             </span>
             <span className="deriv-metric">
               <span className="deriv-label">{t.derivBasis}</span>
-              <span className="deriv-value">{formatBasisBps(premiumRec?.value)}</span>
+              <span className="deriv-value">{formatBasisBps(basisRaw)}</span>
             </span>
             <span className="deriv-metric">
               <span className="deriv-label">{t.derivFunding}</span>
               <span className="deriv-value">
                 {formatFundingPct(fundingRec?.value)}
-                {fundingRec?.fundingIntervalHours ? `·${fundingRec.fundingIntervalHours}h` : ""}
+                {fundingIntervalHours ? `·${fundingIntervalHours}h` : ""}
               </span>
             </span>
             <span className="deriv-metric">
               <span className="deriv-label">{t.derivOi}</span>
-              <span className="deriv-value">
-                {formatCompactValue(oiRec?.value)}
-                {oiUsdRec ? ` ($${formatCompactValue(oiUsdRec.value)})` : ""}
-              </span>
+              <span className="deriv-value">{oiReadout}</span>
             </span>
             <span className="deriv-metric">
               <span className="deriv-label">{t.derivTopLs}</span>

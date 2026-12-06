@@ -9,6 +9,7 @@ import {
   type LineLikeSeries,
   type MarketDataFeed,
   type OHLCV,
+  type PriceFormatContext,
   type PriceLine,
   type ScriptingEngine,
   type SeriesSpec,
@@ -34,8 +35,8 @@ import {
 import { isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
 import {
   getWorkbenchMessages,
-  localizePluginDisplayName,
   localizePluginSeriesLabel,
+  localizePluginSubpaneTitle,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
 import type { ChartCrosshairMoveEvent } from "./chart-sync-hub.js";
@@ -111,6 +112,70 @@ const TIMEFRAME_MS_MAP: Record<Timeframe, number> = {
   "1w": 604_800_000,
   "1M": 2_592_000_000,
 };
+
+export interface BarPriceBounds {
+  readonly min: number;
+  readonly max: number;
+}
+
+export function computeBarPriceBounds(bars: readonly OHLCV[]): BarPriceBounds | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const bar of bars) {
+    if (Number.isFinite(bar.low) && bar.low < min) min = bar.low;
+    if (Number.isFinite(bar.high) && bar.high > max) max = bar.high;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= 0) {
+    return null;
+  }
+  return { min, max };
+}
+
+export function formatCompactChartNumber(value: number): string {
+  if (!Number.isFinite(value)) return String(value);
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  const formatScaled = (divisor: number, suffix: string): string => {
+    const scaled = abs / divisor;
+    const decimals = scaled < 100 ? 2 : 1;
+    return `${sign}${scaled.toFixed(decimals)}${suffix}`;
+  };
+  if (abs >= 1e12) return formatScaled(1e12, "T");
+  if (abs >= 1e9) return formatScaled(1e9, "B");
+  if (abs >= 1e6) return formatScaled(1e6, "M");
+  if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(1)}K`;
+  return value.toFixed(2);
+}
+
+export function formatChartPriceWithCompactFallback(
+  value: number,
+  ctx: Pick<PriceFormatContext, "mode" | "surface" | "paneId" | "fallback">,
+  barPriceBounds: BarPriceBounds | null,
+): string {
+  if (
+    !Number.isFinite(value) ||
+    ctx.mode !== "price" ||
+    ctx.surface === "lastPrice" ||
+    ctx.surface === "drawing" ||
+    ctx.paneId === "price"
+  ) {
+    return ctx.fallback();
+  }
+  if (Math.abs(value) < 100_000) {
+    return ctx.fallback();
+  }
+  // Vela 0.10.17 leaves ctx.paneId undefined in formatPriceLabel, so guard values near the asset's price range.
+  if (
+    ctx.paneId === undefined &&
+    barPriceBounds !== null &&
+    value >= 0 &&
+    value >= barPriceBounds.min * 0.05 &&
+    value <= barPriceBounds.max * 10
+  ) {
+    return ctx.fallback();
+  }
+  return formatCompactChartNumber(value);
+}
 
 function toVelaBars(bars: readonly BarRecord[]): OHLCV[] {
   const byTime = new Map<number, OHLCV>();
@@ -268,23 +333,43 @@ function resolveSeriesMeta(
   };
 }
 
-function getActiveSubpanePlugins(data: ChartSurfaceData): string[] {
-  const active: string[] = [];
+interface ActiveSubpaneSpec {
+  readonly key: string;
+  readonly pluginId: string;
+  readonly subpaneGroup?: string;
+}
+
+function buildSubpaneKey(pluginId: string, subpaneGroup?: string): string {
+  return subpaneGroup ? `${pluginId}::${subpaneGroup}` : pluginId;
+}
+
+function getActiveSubpaneSpecs(data: ChartSurfaceData): ActiveSubpaneSpec[] {
+  const active: ActiveSubpaneSpec[] = [];
+  const seenKeys = new Set<string>();
   for (const [pluginId, points] of Object.entries(data.seriesByPlugin)) {
-    let hasSubpaneField = false;
-    let hasNonNullPoint = false;
+    const fieldNames = new Set<string>();
     for (const pt of points) {
-      for (const [field, val] of Object.entries(pt.values)) {
-        if (resolveSeriesMeta(data, pluginId, field).pane === "subpane") {
-          hasSubpaneField = true;
-          if (val !== null && val !== undefined) {
-            hasNonNullPoint = true;
-          }
-        }
+      for (const field of Object.keys(pt.values)) {
+        fieldNames.add(field);
       }
     }
-    if (hasSubpaneField && hasNonNullPoint) {
-      active.push(pluginId);
+    for (const field of fieldNames) {
+      const meta = resolveSeriesMeta(data, pluginId, field);
+      if (meta.pane !== "subpane") continue;
+      const hasNonNullPoint = points.some(
+        (pt) => pt.values[field] !== null && pt.values[field] !== undefined,
+      );
+      if (!hasNonNullPoint) continue;
+      const subpaneGroup = meta.subpaneGroup || undefined;
+      const key = buildSubpaneKey(pluginId, subpaneGroup);
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        active.push({
+          key,
+          pluginId,
+          ...(subpaneGroup !== undefined ? { subpaneGroup } : {}),
+        });
+      }
     }
   }
   return active;
@@ -309,17 +394,28 @@ function buildSeriesStructureSignature(series: readonly SeriesSpec[]): string {
 
 type ParsedIndicatorSource =
   | { readonly kind: "price"; readonly logicalKey: "price" }
-  | { readonly kind: "subpane"; readonly pluginId: string; readonly logicalKey: string };
+  | {
+      readonly kind: "subpane";
+      readonly key: string;
+      readonly pluginId: string;
+      readonly subpaneGroup?: string;
+      readonly logicalKey: string;
+    };
 
 function parseIndicatorSource(source: string): ParsedIndicatorSource {
   const hashIdx = source.indexOf("#");
   const baseSource = hashIdx >= 0 ? source.slice(0, hashIdx) : source;
   if (baseSource.startsWith("subpane:")) {
-    const pluginId = baseSource.slice("subpane:".length);
+    const key = baseSource.slice("subpane:".length);
+    const sepIdx = key.indexOf("::");
+    const pluginId = sepIdx >= 0 ? key.slice(0, sepIdx) : key;
+    const subpaneGroup = sepIdx >= 0 ? key.slice(sepIdx + 2) || undefined : undefined;
     return {
       kind: "subpane",
+      key,
       pluginId,
-      logicalKey: `subpane:${pluginId}`,
+      ...(subpaneGroup !== undefined ? { subpaneGroup } : {}),
+      logicalKey: `subpane:${key}`,
     };
   }
   return {
@@ -333,6 +429,7 @@ function buildPluginSeries(
   sortedBarTimes: readonly number[],
   targetPane: "price" | "subpane",
   filterPluginId?: string,
+  filterSubpaneGroup?: string,
 ): LineLikeSeries[] {
   const series: LineLikeSeries[] = [];
   let colorIndex = 0;
@@ -351,6 +448,14 @@ function buildPluginSeries(
     for (const field of fieldNames) {
       const meta = resolveSeriesMeta(data, pluginId, field);
       if (meta.pane !== targetPane) {
+        colorIndex += 1;
+        continue;
+      }
+      if (
+        targetPane === "subpane" &&
+        filterPluginId !== undefined &&
+        (meta.subpaneGroup || undefined) !== filterSubpaneGroup
+      ) {
         colorIndex += 1;
         continue;
       }
@@ -562,11 +667,17 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
 function buildCoreSubpaneIndicatorModel(
   data: ChartSurfaceData,
   pluginId: string,
+  subpaneGroup: string | undefined,
   instanceId: string,
 ): IndicatorModel {
   const sortedBarTimes = getSortedUniqueBarTimes(data.bars);
-  const series = buildPluginSeries(data, sortedBarTimes, "subpane", pluginId);
-  const title = localizePluginDisplayName(data.locale ?? "en", pluginId, pluginId);
+  const series = buildPluginSeries(data, sortedBarTimes, "subpane", pluginId, subpaneGroup);
+  const title = localizePluginSubpaneTitle(
+    data.locale ?? "en",
+    pluginId,
+    subpaneGroup,
+    pluginId,
+  );
   return {
     id: instanceId,
     title,
@@ -643,6 +754,7 @@ export class ChartSurfaceAdapter {
   private cachedInputFirstBar: BarRecord | undefined = undefined;
   private cachedInputLastBar: BarRecord | undefined = undefined;
   private latestVelaBars: OHLCV[] = [];
+  private latestBarPriceBounds: BarPriceBounds | null = null;
   private syncedVelaBars: OHLCV[] = [];
   private liveBarListener: ((bar: OHLCV) => void) | null = null;
   private viewportUnsub: (() => void) | null = null;
@@ -854,6 +966,7 @@ export class ChartSurfaceAdapter {
     this.cachedInputFirstBar = firstBar;
     this.cachedInputLastBar = lastBar;
     this.latestVelaBars = converted;
+    this.latestBarPriceBounds = computeBarPriceBounds(converted);
     return converted;
   }
 
@@ -930,6 +1043,10 @@ export class ChartSurfaceAdapter {
             animations: false,
             nativeBackend: "auto",
             height: "100%",
+            formatters: {
+              price: (value, ctx) =>
+                formatChartPriceWithCompactFallback(value, ctx, this.latestBarPriceBounds),
+            },
           },
           { dataFeed },
         );
@@ -950,9 +1067,10 @@ export class ChartSurfaceAdapter {
               meta: {
                 title:
                   parsed.kind === "subpane"
-                    ? localizePluginDisplayName(
+                    ? localizePluginSubpaneTitle(
                         this.data.locale ?? "en",
                         parsed.pluginId,
+                        parsed.subpaneGroup,
                         parsed.pluginId,
                       )
                     : "Talaria Core",
@@ -1114,27 +1232,27 @@ export class ChartSurfaceAdapter {
 
   private syncSubpaneHandles(): void {
     if (!this.velaChart) return;
-    const activeSubpanes = new Set(getActiveSubpanePlugins(this.data));
+    const activeSubpanes = new Set(getActiveSubpaneSpecs(this.data).map((spec) => spec.key));
 
-    for (const [pluginId, handle] of this.subpaneHandles.entries()) {
-      if (!activeSubpanes.has(pluginId)) {
+    for (const [subpaneKey, handle] of this.subpaneHandles.entries()) {
+      if (!activeSubpanes.has(subpaneKey)) {
         try {
           handle.remove();
         } catch {
           // Ignore removal failure
         }
-        this.subpaneHandles.delete(pluginId);
-        this.mountedSeriesSignatureBySource.delete(`subpane:${pluginId}`);
-        this.sessionBySource.delete(`subpane:${pluginId}`);
+        this.subpaneHandles.delete(subpaneKey);
+        this.mountedSeriesSignatureBySource.delete(`subpane:${subpaneKey}`);
+        this.sessionBySource.delete(`subpane:${subpaneKey}`);
       }
     }
 
-    for (const pluginId of activeSubpanes) {
-      if (!this.subpaneHandles.has(pluginId)) {
-        const handle = this.velaChart.addIndicator(`subpane:${pluginId}`, {
+    for (const subpaneKey of activeSubpanes) {
+      if (!this.subpaneHandles.has(subpaneKey)) {
+        const handle = this.velaChart.addIndicator(`subpane:${subpaneKey}`, {
           language: "talaria-core",
         });
-        this.subpaneHandles.set(pluginId, handle);
+        this.subpaneHandles.set(subpaneKey, handle);
       }
     }
   }
@@ -1149,7 +1267,12 @@ export class ChartSurfaceAdapter {
     const model =
       parsed.kind === "price"
         ? buildCorePriceIndicatorModel(this.data, instanceId)
-        : buildCoreSubpaneIndicatorModel(this.data, parsed.pluginId, instanceId);
+        : buildCoreSubpaneIndicatorModel(
+            this.data,
+            parsed.pluginId,
+            parsed.subpaneGroup,
+            instanceId,
+          );
     const nextSig = buildSeriesStructureSignature(model.series);
 
     if (!isInitialExecute) {
@@ -1158,7 +1281,7 @@ export class ChartSurfaceAdapter {
         const handle =
           parsed.kind === "price"
             ? this.priceHandle
-            : this.subpaneHandles.get(parsed.pluginId);
+            : this.subpaneHandles.get(parsed.key);
         if (handle) {
           this.mountedSeriesSignatureBySource.set(parsed.logicalKey, nextSig);
           void handle.updateCode(
@@ -1530,27 +1653,25 @@ export class ChartSurfaceAdapter {
 
     // Core-computed price-pane series polylines (subpane series render in dedicated subpanes below)
     let sIdx = 0;
+    type FallbackSubpaneSeriesItem = {
+      readonly field: string;
+      readonly meta: PluginSeriesRenderMeta;
+      readonly color: string;
+      readonly values: ReadonlyArray<{ readonly tsEvent: number; readonly val: number }>;
+    };
     const subpaneEntries: Array<{
+      readonly key: string;
       readonly pluginId: string;
-      readonly seriesList: Array<{
-        readonly field: string;
-        readonly meta: PluginSeriesRenderMeta;
-        readonly color: string;
-        readonly values: ReadonlyArray<{ readonly tsEvent: number; readonly val: number }>;
-      }>;
+      readonly subpaneGroup?: string;
+      readonly seriesList: FallbackSubpaneSeriesItem[];
     }> = [];
+    const subpaneEntryByKey = new Map<string, (typeof subpaneEntries)[number]>();
 
     for (const [pluginId, points] of Object.entries(this.data.seriesByPlugin)) {
       const fields = new Set<string>();
       for (const pt of points) {
         for (const f of Object.keys(pt.values)) fields.add(f);
       }
-      const pluginSubSeries: Array<{
-        readonly field: string;
-        readonly meta: PluginSeriesRenderMeta;
-        readonly color: string;
-        readonly values: ReadonlyArray<{ readonly tsEvent: number; readonly val: number }>;
-      }> = [];
 
       for (const field of fields) {
         const meta = resolveSeriesMeta(this.data, pluginId, field);
@@ -1566,7 +1687,20 @@ export class ChartSurfaceAdapter {
             }
           }
           if (nonNullVals.length > 0) {
-            pluginSubSeries.push({ field, meta, color, values: nonNullVals });
+            const subpaneGroup = meta.subpaneGroup || undefined;
+            const key = buildSubpaneKey(pluginId, subpaneGroup);
+            let entry = subpaneEntryByKey.get(key);
+            if (!entry) {
+              entry = {
+                key,
+                pluginId,
+                ...(subpaneGroup !== undefined ? { subpaneGroup } : {}),
+                seriesList: [],
+              };
+              subpaneEntryByKey.set(key, entry);
+              subpaneEntries.push(entry);
+            }
+            entry.seriesList.push({ field, meta, color, values: nonNullVals });
           }
           continue;
         }
@@ -1587,10 +1721,6 @@ export class ChartSurfaceAdapter {
           poly.setAttribute("data-series", `${pluginId}:${field}`);
           svg.appendChild(poly);
         }
-      }
-
-      if (pluginSubSeries.length > 0) {
-        subpaneEntries.push({ pluginId, seriesList: pluginSubSeries });
       }
     }
 
@@ -1729,11 +1859,16 @@ export class ChartSurfaceAdapter {
     for (const sub of subpaneEntries) {
       const subWrap = document.createElement("div");
       subWrap.className = "talaria-fallback-subpane";
-      subWrap.dataset.testid = `chart-subpane-${sub.pluginId}`;
+      subWrap.dataset.testid = `chart-subpane-${sub.key}`;
 
       const subHeader = document.createElement("div");
       subHeader.className = "talaria-fallback-subpane-title";
-      subHeader.textContent = localizePluginDisplayName(locale, sub.pluginId, sub.pluginId);
+      subHeader.textContent = localizePluginSubpaneTitle(
+        locale,
+        sub.pluginId,
+        sub.subpaneGroup,
+        sub.pluginId,
+      );
       subWrap.appendChild(subHeader);
 
       const subH = 84;

@@ -22,6 +22,7 @@ export interface PluginSeriesRenderMeta {
   readonly label: string;
   readonly pane: "price" | "subpane";
   readonly style?: "line" | "histogram";
+  readonly subpaneGroup?: string;
 }
 
 export type CoreEvent =

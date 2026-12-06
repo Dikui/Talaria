@@ -167,6 +167,7 @@ export const PluginSeriesRenderMetaSchema = z.object({
   label: z.string().min(1),
   pane: z.enum(["price", "subpane"]),
   style: z.enum(["line", "histogram"]).optional(),
+  subpaneGroup: z.string().min(1).optional(),
 });
 
 export const PluginManifestSchema = z.object({

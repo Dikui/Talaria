@@ -58,25 +58,29 @@ export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
     },
   },
   seriesSchema: {
-    basisBps: {
-      label: "Basis (bps)",
-      pane: "subpane",
-      style: "histogram",
-    },
     openInterestUsd: {
       label: "Open Interest (USDT)",
       pane: "subpane",
       style: "line",
+      subpaneGroup: "oi",
+    },
+    basisBps: {
+      label: "Basis (bps)",
+      pane: "subpane",
+      style: "histogram",
+      subpaneGroup: "rates",
     },
     fundingBps: {
       label: "Funding (bps)",
       pane: "subpane",
       style: "line",
+      subpaneGroup: "rates",
     },
     topTraderLsRatio: {
       label: "Top L/S Ratio",
       pane: "subpane",
       style: "line",
+      subpaneGroup: "ratio",
     },
   },
   dataRequirements: {
@@ -103,8 +107,8 @@ export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginC
     if (ctx.instrument.contractType === "spot") {
       return {
         series: {
-          basisBps: [],
           openInterestUsd: [],
+          basisBps: [],
           fundingBps: [],
           topTraderLsRatio: [],
         },
@@ -234,8 +238,8 @@ export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginC
 
     return {
       series: {
-        basisBps: basisBpsSeries,
         openInterestUsd: oiUsdSeries,
+        basisBps: basisBpsSeries,
         fundingBps: fundingBpsSeries,
         topTraderLsRatio: lsRatioSeries,
       },
