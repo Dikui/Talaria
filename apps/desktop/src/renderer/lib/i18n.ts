@@ -6,6 +6,7 @@ import type {
   DerivativeKind,
   DownloadRangePreset,
   OutputSource,
+  PluginSignalDirection,
   Principal,
   ProposalDraft,
   ProposalDraftKind,
@@ -344,8 +345,17 @@ export interface WorkbenchMessages {
   readonly alertTargetOverlayPlaceholder: string;
   readonly alertTargetPricePlaceholder: string;
   readonly alertTargetAria: string;
+  readonly alertPluginAria: string;
+  readonly alertSignalAria: string;
+  readonly alertSignalAllOption: string;
+  readonly emptySignalPlugins: string;
+  readonly alertPluginDisabledWarning: string;
+  readonly alertPluginDisabledBadge: string;
+  readonly alertPluginDisabledShort: string;
+  readonly signalDirections: Readonly<Record<PluginSignalDirection, string>>;
   readonly createAlertBtn: string;
   readonly alertRequiredError: string;
+  readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
   readonly disableBtn: string;
   readonly triggersTitle: string;
@@ -913,8 +923,21 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   alertTargetOverlayPlaceholder: "图表标记 ID",
   alertTargetPricePlaceholder: "目标价格",
   alertTargetAria: "预警目标值",
+  alertPluginAria: "选择信号插件",
+  alertSignalAria: "选择插件信号",
+  alertSignalAllOption: "全部信号 (*)",
+  emptySignalPlugins: "暂无声明信号的可用插件（需包含 signalsSchema）。",
+  alertPluginDisabledWarning: "该插件当前已禁用，预警不会触发。",
+  alertPluginDisabledBadge: "插件已禁用（不会触发）",
+  alertPluginDisabledShort: "已禁用",
+  signalDirections: {
+    bullish: "看多",
+    bearish: "看空",
+    neutral: "中性",
+  },
   createAlertBtn: "新建预警",
   alertRequiredError: "请输入预警名称和目标值。",
+  alertSignalRequiredError: "请输入预警名称并选择插件信号。",
   emptyAlerts: "暂无生效中的盘面预警。",
   disableBtn: "停用",
   triggersTitle: "预警触发与证据快照",
@@ -1551,8 +1574,21 @@ const EN_MESSAGES: WorkbenchMessages = {
   alertTargetOverlayPlaceholder: "Overlay ID",
   alertTargetPricePlaceholder: "Price",
   alertTargetAria: "Alert target",
+  alertPluginAria: "Signal plugin",
+  alertSignalAria: "Plugin signal",
+  alertSignalAllOption: "All Signals (*)",
+  emptySignalPlugins: "No signal-capable plugins available (requires signalsSchema).",
+  alertPluginDisabledWarning: "This plugin is currently disabled; alerts will not trigger.",
+  alertPluginDisabledBadge: "Plugin disabled (will not trigger)",
+  alertPluginDisabledShort: "Disabled",
+  signalDirections: {
+    bullish: "Bullish",
+    bearish: "Bearish",
+    neutral: "Neutral",
+  },
   createAlertBtn: "Create Alert",
   alertRequiredError: "Alert name and target value are required.",
+  alertSignalRequiredError: "Alert name and plugin signal are required.",
   emptyAlerts: "No active alerts configured.",
   disableBtn: "Disable",
   triggersTitle: "Alert Triggers & EvidenceSnapshots",

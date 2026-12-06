@@ -95,6 +95,7 @@ import {
   type BottomConsoleTab,
   type ChartPaneBinding,
   type ChartPaneSlot,
+  type CreateAlertRuleInput,
   type OverlayKindFilterGroup,
   type RightInspectorTab,
   type WorkbenchContextValue,
@@ -1714,17 +1715,19 @@ export function App({
   );
 
   const createAlertRule = useCallback(
-    async (input: {
-      readonly name: string;
-      readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
-      readonly value: string;
-    }) => {
+    async (input: CreateAlertRuleInput) => {
       await runMutation(async () => {
         const nowTs = Date.now();
         const condition: AlertRule["condition"] =
           input.kind === "overlay_touch"
             ? { kind: "overlay_touch", overlayId: input.value }
-            : { kind: input.kind, threshold: assertDecimalStr(input.value) };
+            : input.kind === "plugin_signal"
+              ? {
+                  kind: "plugin_signal",
+                  pluginId: input.pluginId,
+                  signalName: input.signalName,
+                }
+              : { kind: input.kind, threshold: assertDecimalStr(input.value) };
 
         const rule: AlertRule = {
           alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,

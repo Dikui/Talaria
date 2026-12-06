@@ -58,6 +58,19 @@ export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook" 
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
 
+export type CreateAlertRuleInput =
+  | {
+      readonly name: string;
+      readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
+      readonly value: string;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "plugin_signal";
+      readonly pluginId: string;
+      readonly signalName: string;
+    };
+
 export interface ChartPaneSlot {
   readonly id: string;
   readonly instrumentId: string;
@@ -197,11 +210,7 @@ export interface WorkbenchContextValue {
     price?: DecimalStr,
   ): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
-  createAlertRule(input: {
-    readonly name: string;
-    readonly kind: "price_cross_above" | "price_cross_below" | "overlay_touch";
-    readonly value: string;
-  }): Promise<void>;
+  createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
   inspectSnapshot(snapshotId: string): Promise<void>;
   clearInspectedSnapshot(): void;

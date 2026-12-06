@@ -25,6 +25,7 @@ import type {
   OutputSource,
   PluginConfig,
   PluginSeriesRenderMeta,
+  PluginSignalSpec,
   PointInTimeView,
   ProposalDraft,
   ResearchScanJobRecord,
@@ -85,6 +86,7 @@ export interface PluginDescriptor {
     readonly description?: string;
     readonly paramsSchema: Record<string, PluginParamField>;
     readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
+    readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
   };
   readonly config: PluginConfig | null;
 }
