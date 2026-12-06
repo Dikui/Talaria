@@ -30,6 +30,7 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SnapshotReplayParameterSource,
   SystemTradingMode,
   Timeframe,
   VenueDataCapability,
@@ -71,6 +72,22 @@ export type CreateAlertRuleInput =
       readonly signalName: string;
     };
 
+export interface SnapshotReplayTriggerMeta {
+  readonly triggerTs?: number;
+  readonly triggerPrice?: DecimalStr;
+  readonly triggerLabel?: string;
+}
+
+export interface ChartPaneReplayBinding {
+  readonly snapshot: EvidenceSnapshot;
+  readonly parameterSource: SnapshotReplayParameterSource;
+  readonly pluginWarnings?: readonly string[];
+  readonly triggerMeta?: SnapshotReplayTriggerMeta;
+  readonly markerTs: number | null;
+  readonly previousInstrumentId: string;
+  readonly previousTimeframe: Timeframe;
+}
+
 export interface ChartPaneSlot {
   readonly id: string;
   readonly instrumentId: string;
@@ -95,6 +112,8 @@ export interface ChartPaneBinding {
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly selectedOverlayIds?: readonly string[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly replay?: ChartPaneReplayBinding | null;
+  readonly onExitReplay?: () => void;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
   readonly onOpenSymbolPicker: () => void;
@@ -174,6 +193,8 @@ export interface WorkbenchContextValue {
   readonly triggers: readonly AlertTriggerEvent[];
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
+  readonly focusedReplay?: ChartPaneReplayBinding | null;
+  readonly paneReplayByPaneId?: Readonly<Record<string, ChartPaneReplayBinding>>;
   readonly rightInspectorTab?: RightInspectorTab | null;
   readonly openSideTabs?: readonly RightInspectorTab[];
   readonly bottomConsoleTab?: BottomConsoleTab | null;
@@ -212,7 +233,8 @@ export interface WorkbenchContextValue {
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
-  inspectSnapshot(snapshotId: string): Promise<void>;
+  inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
+  exitSnapshotReplay?(paneId?: string): void;
   clearInspectedSnapshot(): void;
   triggerLatchingStop(reason: string): Promise<void>;
   releaseLatchingStop(): Promise<void>;

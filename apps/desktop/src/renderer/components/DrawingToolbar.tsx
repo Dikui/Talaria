@@ -26,6 +26,7 @@ import type { DrawingToolGroupKey } from "../lib/i18n.js";
 
 export interface DrawingToolbarProps {
   readonly state: DrawingToolbarSnapshot;
+  readonly disabled?: boolean;
   readonly onSelectTool: (tool: PersistentDrawingTool | null) => void;
   readonly onToggleMeasure: () => void;
   readonly onToggleEraser: () => void;
@@ -375,6 +376,7 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 
 export function DrawingToolbar({
   state,
+  disabled = false,
   onSelectTool,
   onToggleMeasure,
   onToggleEraser,
@@ -392,6 +394,12 @@ export function DrawingToolbar({
   const [openGroupId, setOpenGroupId] = useState<DrawingToolGroupKey | null>(null);
 
   useEffect(() => {
+    if (disabled && openGroupId !== null) {
+      setOpenGroupId(null);
+    }
+  }, [disabled, openGroupId]);
+
+  useEffect(() => {
     if (!openGroupId) return;
     const handleOutsidePointerDown = (event: MouseEvent) => {
       const root = toolbarRef.current;
@@ -406,6 +414,7 @@ export function DrawingToolbar({
   }, [openGroupId]);
 
   useEffect(() => {
+    if (disabled) return;
     const handleCaptureDelete = (event: KeyboardEvent) => {
       if (isEditableKeyboardTarget(event.target)) {
         return;
@@ -461,7 +470,7 @@ export function DrawingToolbar({
       window.removeEventListener("keydown", handleCaptureDelete, true);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onCancelActive, onDeleteSelected, onRedo, onReturnFocusToChart, onUndo, openGroupId]);
+  }, [disabled, onCancelActive, onDeleteSelected, onRedo, onReturnFocusToChart, onUndo, openGroupId]);
 
   const isSelectActive = state.activeTool === null && state.mode === null;
   const isMeasureActive = state.mode === "measure";
@@ -473,6 +482,7 @@ export function DrawingToolbar({
     event: React.MouseEvent<HTMLButtonElement>,
     action: () => void,
   ) => {
+    if (disabled) return;
     action();
     event.currentTarget.blur();
     onReturnFocusToChart();
@@ -483,6 +493,7 @@ export function DrawingToolbar({
     toolId: PersistentDrawingTool,
     event: React.MouseEvent<HTMLButtonElement>,
   ) => {
+    if (disabled) return;
     setSelectedByGroup((prev) => {
       if (prev[groupId] === toolId) return prev;
       const next = { ...prev, [groupId]: toolId };
@@ -496,8 +507,10 @@ export function DrawingToolbar({
   return (
     <nav
       ref={toolbarRef}
-      className="drawing-toolbar"
+      className={`drawing-toolbar${disabled ? " is-disabled" : ""}`}
       data-testid="drawing-toolbar"
+      data-disabled={disabled ? "true" : undefined}
+      aria-disabled={disabled || undefined}
       aria-label={t.drawingToolbarAria}
       role="toolbar"
       aria-orientation="vertical"
@@ -508,8 +521,9 @@ export function DrawingToolbar({
         data-testid="drawing-tool-select"
         aria-label={t.drawingToolSelect}
         aria-pressed={isSelectActive}
-        data-tooltip={t.drawingToolSelect}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolSelect}
         data-tooltip-placement="right"
+        disabled={disabled}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, () => onSelectTool(null));
@@ -543,14 +557,16 @@ export function DrawingToolbar({
               data-drawing-tool={displayTool}
               aria-label={toolLabel}
               aria-pressed={isGroupActive}
-              data-tooltip={toolLabel}
+              data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : toolLabel}
               data-tooltip-placement="right"
+              disabled={disabled}
               onClick={(e) => {
                 setOpenGroupId(null);
                 invokeAndRefocus(e, () => onSelectTool(displayTool));
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
+                if (disabled) return;
                 setOpenGroupId((cur) => (cur === group.id ? null : group.id));
               }}
             >
@@ -562,12 +578,14 @@ export function DrawingToolbar({
               className={`drawing-group-caret ${isFlyoutOpen ? "is-open" : ""}`}
               data-testid={`drawing-group-flyout-${group.id}`}
               aria-label={t.drawingGroupMoreAria(groupLabel)}
-              data-tooltip={t.drawingGroupMoreAria(groupLabel)}
+              data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingGroupMoreAria(groupLabel)}
               data-tooltip-placement="right"
               aria-haspopup="menu"
               aria-expanded={isFlyoutOpen}
+              disabled={disabled}
               onClick={(e) => {
                 e.stopPropagation();
+                if (disabled) return;
                 setOpenGroupId((cur) => (cur === group.id ? null : group.id));
               }}
             >
@@ -618,8 +636,9 @@ export function DrawingToolbar({
         data-testid="drawing-tool-measure"
         aria-label={t.drawingToolMeasure}
         aria-pressed={isMeasureActive}
-        data-tooltip={t.drawingToolMeasure}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolMeasure}
         data-tooltip-placement="right"
+        disabled={disabled}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, onToggleMeasure);
@@ -634,8 +653,9 @@ export function DrawingToolbar({
         data-testid="drawing-tool-eraser"
         aria-label={t.drawingToolEraser}
         aria-pressed={isEraserActive}
-        data-tooltip={t.drawingToolEraser}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolEraser}
         data-tooltip-placement="right"
+        disabled={disabled}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, onToggleEraser);
@@ -651,8 +671,9 @@ export function DrawingToolbar({
         data-snap-mode={state.snapMode}
         aria-label={t.drawingToolMagnet(state.snapMode)}
         aria-pressed={isMagnetActive}
-        data-tooltip={t.drawingToolMagnet(state.snapMode)}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolMagnet(state.snapMode)}
         data-tooltip-placement="right"
+        disabled={disabled}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, onCycleSnapMode);
@@ -672,8 +693,9 @@ export function DrawingToolbar({
         data-testid="drawing-tool-stay"
         aria-label={t.drawingToolStayMode(isStayActive)}
         aria-pressed={isStayActive}
-        data-tooltip={t.drawingToolStayMode(isStayActive)}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolStayMode(isStayActive)}
         data-tooltip-placement="right"
+        disabled={disabled}
         onClick={(e) => {
           setOpenGroupId(null);
           if (onToggleStayMode) {
@@ -689,9 +711,9 @@ export function DrawingToolbar({
         className="drawing-tool-btn"
         data-testid="drawing-tool-undo"
         aria-label={t.drawingToolUndo}
-        data-tooltip={t.drawingToolUndo}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolUndo}
         data-tooltip-placement="right"
-        disabled={!state.canUndo}
+        disabled={disabled || !state.canUndo}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, onUndo);
@@ -705,9 +727,9 @@ export function DrawingToolbar({
         className="drawing-tool-btn"
         data-testid="drawing-tool-redo"
         aria-label={t.drawingToolRedo}
-        data-tooltip={t.drawingToolRedo}
+        data-tooltip={disabled ? t.snapshotReplayReadonlyTooltip : t.drawingToolRedo}
         data-tooltip-placement="right"
-        disabled={!state.canRedo}
+        disabled={disabled || !state.canRedo}
         onClick={(e) => {
           setOpenGroupId(null);
           invokeAndRefocus(e, onRedo);

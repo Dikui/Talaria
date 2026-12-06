@@ -28,6 +28,7 @@ import {
   type OrderBookSummaryRecord,
   type PointInTimeView,
   type ProposalDraft,
+  type SnapshotReplayPayload,
   type SystemTradingMode,
   type VenueDataCapability,
   type VenueDescriptor,
@@ -36,10 +37,11 @@ import {
 import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
 import { App } from "../src/renderer/App.js";
 import { WORKBENCH_LAYOUT_STORAGE_KEY } from "../src/renderer/components/ChartWorkspace.js";
-import type {
-  ChartStateResponse,
-  PluginDescriptor,
-  TalariaGatewayClient,
+import {
+  GatewayHttpError,
+  type ChartStateResponse,
+  type PluginDescriptor,
+  type TalariaGatewayClient,
 } from "../src/renderer/lib/gateway-client.js";
 
 beforeAll(() => {
@@ -681,6 +683,7 @@ function makeFakeGatewayClient(overrides?: {
     releaseLatchingStop: vi.fn(),
     triggerLatchingStop: vi.fn(),
     getSnapshot: vi.fn(),
+    replaySnapshot: vi.fn(),
     selectVenueInstrument: vi.fn(),
     setFocusedStreams: vi.fn(),
     enqueueDownloadJob: vi.fn(),
@@ -863,6 +866,32 @@ function makeFakeGatewayClient(overrides?: {
         createdTs: 1_700_000_240_000,
         barCount: 5,
         derivativeCount: 0,
+      };
+    },
+    replaySnapshot: async (snapshotId): Promise<SnapshotReplayPayload> => {
+      calls.replaySnapshot(snapshotId);
+      return {
+        snapshot: {
+          snapshotId,
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          cutoffTs: bars[bars.length - 1]!.tsAvailable,
+          reason: "ALERT_TRIGGER",
+          sha256: "a".repeat(64),
+          createdTs: 1_700_000_240_000,
+          barCount: bars.length,
+          derivativeCount: 0,
+          pluginContext: [],
+        },
+        parameterSource: "SNAPSHOT_CONTEXT",
+        bars,
+        derivatives: [],
+        liquidations: [],
+        orderBookSummaries: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [],
+        signals: [],
       };
     },
     listAuditRecords: async () => audits,
@@ -1426,7 +1455,7 @@ describe("Workbench UI", () => {
     const snapBtn = await screen.findByRole("button", { name: /snap-1234/i });
     fireEvent.click(snapBtn);
     await waitFor(() => {
-      expect(calls.getSnapshot).toHaveBeenCalledWith("snap-1234");
+      expect(calls.replaySnapshot).toHaveBeenCalledWith("snap-1234");
       expect(within(screen.getByTestId("snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
       expect(within(screen.getByTestId("draft-snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
     });
@@ -4321,5 +4350,305 @@ describe("Workbench UI", () => {
 
     fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
     expect(await within(panel).findByTestId("empty-triggers")).toBeTruthy();
+  });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 D3 | Scale: medium | Kind: spec
+  it("enters read-only snapshot chart replay from trigger/draft snapshotId, disables drawing/switching, highlights trigger bar, and restores live mode on Exit Replay", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+    const replayBars = makeSampleBars("OKX:ETH-USDT-PERP").map((b, i) => ({
+      ...b,
+      timeframe: "5m" as const,
+      tsEvent: 1_699_990_000_000 + i * 300_000,
+      tsAvailable: 1_699_990_300_000 + i * 300_000,
+      close: assertDecimalStr(String(3000 + i * 15)),
+    }));
+    const triggerBar = replayBars[3]!;
+    const replayOverlay: ChartOverlay = {
+      overlayId: "indicator.ema:OKX:ETH-USDT-PERP:5m:zone-1",
+      instrumentId: "OKX:ETH-USDT-PERP",
+      timeframe: "5m",
+      kind: "key_level",
+      source: "DETERMINISTIC",
+      title: "Replay Key Level 3030",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("3030"),
+        startTs: replayBars[0]!.tsEvent,
+      },
+      lineage: [],
+      pluginId: "indicator.ema",
+      createdTs: triggerBar.tsAvailable,
+      updatedTs: triggerBar.tsAvailable,
+      active: true,
+    };
+
+    client.replaySnapshot = async (snapshotId: string): Promise<SnapshotReplayPayload> => {
+      calls.replaySnapshot(snapshotId);
+      return {
+        snapshot: {
+          snapshotId,
+          instrumentId: "OKX:ETH-USDT-PERP",
+          timeframe: "5m",
+          cutoffTs: triggerBar.tsAvailable,
+          reason: "ALERT_TRIGGER",
+          sha256: "b".repeat(64),
+          createdTs: triggerBar.tsAvailable,
+          barCount: replayBars.length,
+          derivativeCount: 0,
+          pluginContext: [
+            { pluginId: "indicator.ema", version: "0.1.0", enabled: true, params: { period: 9 } },
+          ],
+        },
+        parameterSource: "SNAPSHOT_CONTEXT",
+        bars: replayBars,
+        derivatives: [],
+        liquidations: [],
+        orderBookSummaries: [],
+        seriesByPlugin: {
+          "indicator.ema": replayBars.map((b) => ({ tsEvent: b.tsEvent, values: { ema: b.close } })),
+        },
+        seriesMetaByPlugin: {
+          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        },
+        overlays: [replayOverlay],
+        signals: [],
+      };
+    };
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("panel-chart")).toBeTruthy();
+    });
+
+    // Click snapshotId in bottom Triggers tab
+    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    const snapBtn = await screen.findByRole("button", { name: "snap-1234" });
+    fireEvent.click(snapBtn);
+
+    const banner = await screen.findByTestId("snapshot-replay-banner");
+    expect(within(banner).getByTestId("snapshot-replay-id").textContent).toBe("snap-1234");
+    expect(within(banner).getByTestId("snapshot-replay-param-source").textContent).toMatch(
+      /Snapshot Params/i,
+    );
+    expect(banner.textContent).toContain(new Date(triggerBar.tsAvailable).toISOString());
+    expect(screen.getByTestId("snapshot-inspector")).toBeTruthy();
+
+    // Controls & drawing toolbar disabled during replay
+    expect((screen.getByTestId("instrument-picker-trigger") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("load-more-history-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("drawing-toolbar").getAttribute("data-disabled")).toBe("true");
+    expect((screen.getByTestId("drawing-tool-select") as HTMLButtonElement).disabled).toBe(true);
+    const tfButtons = within(screen.getByTestId("chart-timeframe-bar")).getAllByRole("button");
+    expect(tfButtons.every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+
+    // ChartSurfaceAdapter rendered replay bars, trigger highlight annotation, and visible range
+    const chartPane = screen.getByTestId("panel-chart");
+    const triggerAnnotation = chartPane.querySelector('[data-replay-trigger="true"]');
+    expect(triggerAnnotation).toBeTruthy();
+    expect(triggerAnnotation?.textContent).toContain("Trigger @ 50105.0");
+
+    // Exit replay restores live instrument, timeframe, and interactive controls
+    fireEvent.click(screen.getByTestId("snapshot-replay-exit-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("snapshot-replay-banner")).toBeNull();
+    });
+    expect((screen.getByTestId("instrument-picker-trigger") as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId("drawing-toolbar").getAttribute("data-disabled")).toBeNull();
+    expect((screen.getByTestId("drawing-tool-select") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 D3 | Scale: medium | Kind: spec
+  it("labels legacy snapshots without pluginContext as using current parameters in EN and ZH-CN, and rejects integrity failures cleanly", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+    const bars = makeSampleBars();
+
+    let failIntegrity = true;
+    client.replaySnapshot = async (snapshotId: string): Promise<SnapshotReplayPayload> => {
+      if (failIntegrity) {
+        throw new GatewayHttpError(
+          422,
+          "SNAPSHOT_INTEGRITY_ERROR",
+          `Snapshot payload SHA-256 mismatch for ${snapshotId}`,
+        );
+      }
+      return {
+        snapshot: {
+          snapshotId,
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          cutoffTs: bars[bars.length - 1]!.tsAvailable,
+          reason: "AGENT_PROPOSAL",
+          sha256: "c".repeat(64),
+          createdTs: bars[bars.length - 1]!.tsAvailable,
+          barCount: bars.length,
+          derivativeCount: 0,
+        },
+        parameterSource: "CURRENT_CONFIG_FALLBACK",
+        bars,
+        derivatives: [],
+        liquidations: [],
+        orderBookSummaries: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [],
+        signals: [],
+      };
+    };
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("right-rail-drafts")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    const draftSnapBtn = await screen.findByRole("button", { name: /Snapshot: snap-1234/i });
+
+    // 1. Integrity failure -> shows error banner, does NOT enter replay
+    fireEvent.click(draftSnapBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Snapshot payload SHA-256 mismatch for snap-1234/i)).toBeTruthy();
+    });
+    expect(screen.queryByTestId("snapshot-replay-banner")).toBeNull();
+    expect((screen.getByTestId("instrument-picker-trigger") as HTMLButtonElement).disabled).toBe(false);
+
+    // 2. Legacy fallback -> shows "Using current parameters" in EN and ZH-CN
+    failIntegrity = false;
+    fireEvent.click(draftSnapBtn);
+    const banner = await screen.findByTestId("snapshot-replay-banner");
+    expect(within(banner).getByTestId("snapshot-replay-param-source").textContent).toContain(
+      "Using current parameters",
+    );
+
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("snapshot-replay-banner")).getByTestId(
+          "snapshot-replay-param-source",
+        ).textContent,
+      ).toContain("使用当前参数");
+    });
+  });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 | Scale: medium | Kind: spec
+  it("isolates snapshot chart replay to the focused pane when multi-pane linkage is enabled and blocks live ticks on the replaying pane", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+
+    const { client, emitEvent } = makeFakeGatewayClient();
+    const replayBars = makeSampleBars("BINANCE:BTC-USDT-PERP").slice(0, 3);
+    client.replaySnapshot = async (snapshotId: string): Promise<SnapshotReplayPayload> => ({
+      snapshot: {
+        snapshotId,
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: replayBars[2]!.tsAvailable,
+        reason: "ALERT_TRIGGER",
+        sha256: "d".repeat(64),
+        createdTs: replayBars[2]!.tsAvailable,
+        barCount: replayBars.length,
+        derivativeCount: 0,
+        pluginContext: [],
+      },
+      parameterSource: "SNAPSHOT_CONTEXT",
+      bars: replayBars,
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    fireEvent.click(await screen.findByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+
+    const pane0 = await screen.findByTestId("panel-chart-pane-0");
+    const pane1 = await screen.findByTestId("panel-chart-pane-1");
+
+    // Enable multi-chart linkage & focus pane-0
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    fireEvent.click(screen.getByTestId("link-toggle-timeframe"));
+    fireEvent.click(screen.getByTestId("link-toggle-viewport"));
+    fireEvent.click(screen.getByTestId("link-toggle-crosshair"));
+    fireEvent.click(screen.getByTestId("link-toggle-drawings"));
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-0").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    fireEvent.click(await screen.findByRole("button", { name: "snap-1234" }));
+
+    await waitFor(() => {
+      expect(within(pane0).getByTestId("snapshot-replay-banner")).toBeTruthy();
+    });
+    expect(within(pane1).queryByTestId("snapshot-replay-banner")).toBeNull();
+    expect(within(pane1).getByTestId("feed-status-badge-pane-1").textContent).toBe("LIVE");
+    expect(within(pane0).getByTestId("feed-status-badge-pane-0").textContent).toBe("READ-ONLY REPLAY");
+
+    // Emit live ticks for both panes: pane-0 must ignore it, pane-1 must ingest it
+    const liveTs = 1_700_000_300_000;
+    emitEvent({
+      type: "market.tick",
+      tsUtc: liveTs,
+      tick: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: liveTs,
+        tsAvailable: liveTs + 3_600_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          tsEvent: liveTs,
+          tsAvailable: liveTs + 3_600_000,
+          open: assertDecimalStr("51000"),
+          high: assertDecimalStr("51100"),
+          low: assertDecimalStr("50900"),
+          close: assertDecimalStr("51050"),
+          volume: assertDecimalStr("10"),
+          isClosed: true,
+        },
+      },
+    });
+    emitEvent({
+      type: "market.tick",
+      tsUtc: liveTs,
+      tick: {
+        instrumentId: "BINANCE:SOL-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: liveTs,
+        tsAvailable: liveTs + 3_600_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: "BINANCE:SOL-USDT-PERP",
+          timeframe: "1h",
+          tsEvent: liveTs,
+          tsAvailable: liveTs + 3_600_000,
+          open: assertDecimalStr("150"),
+          high: assertDecimalStr("155"),
+          low: assertDecimalStr("148"),
+          close: assertDecimalStr("154.25"),
+          volume: assertDecimalStr("200"),
+          isClosed: true,
+        },
+      },
+    });
+
+    await waitFor(() => {
+      expect(pane1.textContent).toContain("154.25");
+    });
+    expect(pane0.textContent).not.toContain("51,050");
   });
 });

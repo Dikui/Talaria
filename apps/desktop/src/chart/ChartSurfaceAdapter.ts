@@ -55,6 +55,7 @@ export interface ChartSurfaceData {
   readonly priceScale?: number;
   readonly drawingCallbacks?: DrawingBridgeCallbacks;
   readonly onNeedOlderBars?: (oldestLoadedTs: number) => void;
+  readonly readOnly?: boolean;
 }
 
 export interface ChartSurfaceAdapterOptions {
@@ -367,7 +368,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
   const t = getWorkbenchMessages(data.locale ?? "en");
 
   for (const overlay of data.overlays) {
-    if (!overlay.active || isEditableDrawingOverlay(overlay)) continue;
+    if (!overlay.active || (!data.readOnly && isEditableDrawingOverlay(overlay))) continue;
     const color = SOURCE_COLORS[overlay.source];
     const sourceLabel = t.outputSources[overlay.source];
     const g = overlay.geometry;
@@ -473,6 +474,7 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
         break;
       }
       case "annotation": {
+        const isTriggerMarker = overlay.overlayId.startsWith("replay-trigger:");
         const isShortAnnotation = /\bSHORT\b/i.test(g.text);
         labels.push({
           id: overlay.overlayId,
@@ -483,9 +485,9 @@ function buildCorePriceIndicatorModel(data: ChartSurfaceData, instanceId = "tala
           yloc: "price",
           text: g.text,
           style: isShortAnnotation ? "label_down" : "label_up",
-          color,
-          textColor: "#ffffff",
-          size: "tiny",
+          color: isTriggerMarker ? "#f59e0b" : color,
+          textColor: isTriggerMarker ? "#0f172a" : "#ffffff",
+          size: isTriggerMarker ? "small" : "tiny",
           textAlign: "left",
           fontFamily: "default",
           overlay: true,
@@ -761,7 +763,7 @@ export class ChartSurfaceAdapter {
   }
 
   private handleViewportChanged(range: VisibleRange): void {
-    if (!this.data.onNeedOlderBars || this.syncedVelaBars.length === 0) {
+    if (this.data.readOnly || !this.data.onNeedOlderBars || this.syncedVelaBars.length === 0) {
       return;
     }
     const oldestTs = this.syncedVelaBars[0]!.time;
@@ -980,9 +982,13 @@ export class ChartSurfaceAdapter {
           }
         });
         this.velaChart = chart;
+        this.drawingBridge.setReadOnly(Boolean(this.data.readOnly));
         this.drawingBridge.attach(chart, this.getDrawingBridgeContext(this.data));
-        this.drawingBridge.syncOverlays(this.data.overlays, this.getDrawingBridgeContext(this.data));
-        if (this.data.selectedOverlayIds) {
+        this.drawingBridge.syncOverlays(
+          this.data.readOnly ? [] : this.data.overlays,
+          this.getDrawingBridgeContext(this.data),
+        );
+        if (!this.data.readOnly && this.data.selectedOverlayIds) {
           this.drawingBridge.syncSelection(this.data.selectedOverlayIds);
         }
         this.syncSubpaneHandles();
@@ -1186,8 +1192,14 @@ export class ChartSurfaceAdapter {
             });
         }
       }
-      this.drawingBridge.syncOverlays(nextData.overlays, this.getDrawingBridgeContext(nextData));
-      if (nextData.selectedOverlayIds !== undefined) {
+      this.drawingBridge.setReadOnly(Boolean(nextData.readOnly));
+      this.drawingBridge.syncOverlays(
+        nextData.readOnly ? [] : nextData.overlays,
+        this.getDrawingBridgeContext(nextData),
+      );
+      if (nextData.readOnly) {
+        this.drawingBridge.syncSelection([]);
+      } else if (nextData.selectedOverlayIds !== undefined) {
         this.drawingBridge.syncSelection(nextData.selectedOverlayIds);
       }
     } else {
@@ -1488,11 +1500,13 @@ export class ChartSurfaceAdapter {
 
     // Overlays
     const selectedSet = new Set(this.data.selectedOverlayIds ?? []);
-    svg.addEventListener("click", (event) => {
-      const targetEl = (event.target as Element | null)?.closest?.("[data-overlay-id]");
-      const ovId = targetEl?.getAttribute("data-overlay-id") ?? null;
-      this.data.drawingCallbacks?.onSelectionChanged?.(ovId ? [ovId] : []);
-    });
+    if (!this.data.readOnly) {
+      svg.addEventListener("click", (event) => {
+        const targetEl = (event.target as Element | null)?.closest?.("[data-overlay-id]");
+        const ovId = targetEl?.getAttribute("data-overlay-id") ?? null;
+        this.data.drawingCallbacks?.onSelectionChanged?.(ovId ? [ovId] : []);
+      });
+    }
     for (const ov of activeOverlays) {
       const color = SOURCE_COLORS[ov.source];
       const isSelected = selectedSet.has(ov.overlayId);
@@ -1554,26 +1568,31 @@ export class ChartSurfaceAdapter {
           svg.appendChild(line);
         }
       } else if (g.kind === "annotation") {
+        const isTriggerMarker = ov.overlayId.startsWith("replay-trigger:");
+        const markerColor = isTriggerMarker ? "#f59e0b" : color;
         const ax = Math.max(padX, Math.min(w - padX, xOfTs(g.anchor.ts)));
         const ay = Math.max(padY, Math.min(h - padY, yOfPrice(Number(g.anchor.price))));
         const group = document.createElementNS(svgNS, "g");
         group.setAttribute("data-overlay-id", ov.overlayId);
+        if (isTriggerMarker) group.setAttribute("data-replay-trigger", "true");
         if (isSelected) group.setAttribute("data-selected", "true");
+        const r = isTriggerMarker ? 6 : 5;
         const marker = document.createElementNS(svgNS, "polygon");
         marker.setAttribute(
           "points",
-          `${ax},${ay - 5} ${ax + 5},${ay} ${ax},${ay + 5} ${ax - 5},${ay}`,
+          `${ax},${ay - r} ${ax + r},${ay} ${ax},${ay + r} ${ax - r},${ay}`,
         );
-        marker.setAttribute("fill", color);
+        marker.setAttribute("fill", markerColor);
         marker.setAttribute("stroke", "#ffffff");
-        marker.setAttribute("stroke-width", "1");
+        marker.setAttribute("stroke-width", isTriggerMarker ? "1.5" : "1");
         group.appendChild(marker);
 
         const label = document.createElementNS(svgNS, "text");
         label.setAttribute("x", String(Math.min(w - padX - 80, ax + 7)));
         label.setAttribute("y", String(Math.max(padY + 10, ay - 6)));
-        label.setAttribute("fill", color);
-        label.setAttribute("font-size", "10");
+        label.setAttribute("fill", markerColor);
+        label.setAttribute("font-size", isTriggerMarker ? "11" : "10");
+        if (isTriggerMarker) label.setAttribute("font-weight", "700");
         label.setAttribute("font-family", "monospace");
         label.textContent = g.text;
         group.appendChild(label);

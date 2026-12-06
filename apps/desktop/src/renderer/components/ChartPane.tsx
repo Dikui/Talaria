@@ -99,9 +99,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     messages: t,
   } = ctx;
 
-  const instrumentId = pane?.instrumentId ?? ctx.instrumentId;
-  const timeframe = pane?.timeframe ?? ctx.timeframe;
+  const instrumentId = pane?.instrumentId ?? ctx.focusedReplay?.snapshot.instrumentId ?? ctx.instrumentId;
+  const timeframe = pane?.timeframe ?? ctx.focusedReplay?.snapshot.timeframe ?? ctx.timeframe;
   const setTimeframe = pane?.onSetTimeframe ?? ctx.setTimeframe;
+  const replay = pane ? (pane.replay ?? null) : (ctx.focusedReplay ?? null);
+  const isReplay = replay !== null;
+  const onExitReplay = pane?.onExitReplay ?? ctx.exitSnapshotReplay;
   const bars = pane?.bars ?? ctx.bars;
   const seriesByPlugin = pane?.seriesByPlugin ?? ctx.seriesByPlugin;
   const seriesMetaByPlugin = pane?.seriesMetaByPlugin ?? ctx.seriesMetaByPlugin;
@@ -116,7 +119,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const onRefreshPane = pane?.onRefreshPane ?? refreshAll;
   const isFocused = pane?.isFocused ?? true;
   const isMultiPane = pane?.isMultiPane ?? false;
-  const isFocusedInstrument = instrumentId === ctx.instrumentId;
+  const isFocusedInstrument = !isReplay && instrumentId === ctx.instrumentId;
   const latestOrderBook = isFocusedInstrument ? ctx.latestOrderBook : null;
   const recentLiquidations = isFocusedInstrument ? ctx.recentLiquidations : [];
   const microstructureCoverage = isFocusedInstrument ? ctx.microstructureCoverage : null;
@@ -158,7 +161,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   };
   const handleNeedOlderBarsRef = useRef<(oldestTs: number) => void>(() => {});
   handleNeedOlderBarsRef.current = (oldestTs: number) => {
-    if (!loading) {
+    if (!loading && !isReplay) {
       void loadMoreHistory?.(oldestTs);
     }
   };
@@ -225,6 +228,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       priceScale: paneInstrument?.priceScale,
       drawingCallbacks,
       onNeedOlderBars,
+      readOnly: isReplay,
     });
     adapterRef.current = adapter;
 
@@ -258,7 +262,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   useEffect(() => {
     const adapter = adapterRef.current;
     const syncHub = ctx.chartSyncHub;
-    if (!adapter || !syncHub) return;
+    if (!adapter || !syncHub || isReplay) return;
 
     const unregTarget = syncHub.registerTarget({
       paneId,
@@ -289,7 +293,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       unsubDraft();
       unregTarget();
     };
-  }, [ctx.chartSyncHub, paneId]);
+  }, [ctx.chartSyncHub, isReplay, paneId]);
 
   useEffect(() => {
     adapterRef.current?.update({
@@ -306,6 +310,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       priceScale: paneInstrument?.priceScale,
       drawingCallbacks,
       onNeedOlderBars,
+      readOnly: isReplay,
     });
   }, [
     surfaceInstrumentId,
@@ -321,7 +326,42 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     paneInstrument?.priceScale,
     drawingCallbacks,
     onNeedOlderBars,
+    isReplay,
   ]);
+
+  const lastFocusedReplayKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isReplay || !replay) {
+      lastFocusedReplayKeyRef.current = null;
+      return;
+    }
+    const adapter = adapterRef.current;
+    if (!adapter || bars.length === 0) return;
+    const replayKey = `${paneId}:${replay.snapshot.snapshotId}:${replay.markerTs ?? "none"}`;
+    if (lastFocusedReplayKeyRef.current === replayKey) return;
+    lastFocusedReplayKeyRef.current = replayKey;
+
+    const sortedBars = [...bars].sort((a, b) => a.tsEvent - b.tsEvent);
+    const targetTs = replay.markerTs ?? sortedBars[sortedBars.length - 1]!.tsEvent;
+    const tfMs =
+      surfaceTimeframe === "1M" ? 30 * 86_400_000 : FIXED_TIMEFRAME_MS[surfaceTimeframe];
+    const span = tfMs * 60;
+    const earliestTs = sortedBars[0]!.tsEvent;
+    const latestTs = sortedBars[sortedBars.length - 1]!.tsEvent;
+    let from = targetTs - Math.round(span * 0.65);
+    let to = targetTs + Math.round(span * 0.35);
+    if (from < earliestTs - tfMs * 2) {
+      from = earliestTs - tfMs * 2;
+      to = Math.max(to, from + span);
+    }
+    if (to < targetTs + tfMs * 2) {
+      to = targetTs + tfMs * 2;
+    }
+    if (to > latestTs + tfMs * 6) {
+      to = latestTs + tfMs * 6;
+    }
+    adapter.setVisibleRange({ from, to });
+  }, [bars, isReplay, paneId, replay, surfaceTimeframe]);
 
   const latestBar = bars[bars.length - 1];
   const matchedFeed =
@@ -525,11 +565,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               className="pane-symbol-trigger"
               data-testid={`pane-symbol-btn-${pane.paneId}`}
               aria-label={t.paneSwitchSymbolAria}
-              data-tooltip={instrumentId}
+              data-tooltip={isReplay ? t.snapshotReplayReadonlyTooltip : instrumentId}
               data-tooltip-placement="bottom"
+              disabled={isReplay}
               onClick={(e) => {
                 e.stopPropagation();
-                pane.onOpenSymbolPicker();
+                if (!isReplay) pane.onOpenSymbolPicker();
               }}
             >
               <span className="pane-symbol-venue">{paneVenueShortLabel}</span>
@@ -547,10 +588,10 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               </span>
             )}
             <span
-              className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+              className={`feed-status-badge ${isReplay ? "feed-replay" : `feed-${effectiveFeedMode.toLowerCase()}`}`}
               data-testid={`feed-status-badge-${pane.paneId}`}
             >
-              {t.feedStatus[effectiveFeedMode]}
+              {isReplay ? t.snapshotReplayReadonlyBadge : t.feedStatus[effectiveFeedMode]}
             </span>
             {pane.onClosePane && (
               <button
@@ -572,6 +613,55 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         </div>
       )}
 
+      {replay && (
+        <div
+          className={`snapshot-replay-banner${replay.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""}`}
+          data-testid="snapshot-replay-banner"
+          role="status"
+        >
+          <div className="snapshot-replay-info">
+            <span className="snapshot-replay-badge">{t.snapshotReplayReadonlyBadge}</span>
+            <span className="mono-small snapshot-replay-id" data-testid="snapshot-replay-id">
+              {replay.snapshot.snapshotId}
+            </span>
+            <span className="snapshot-replay-meta">
+              {t.snapshotReplayCutoffLabel}: {new Date(replay.snapshot.cutoffTs).toISOString()}
+            </span>
+            <span className="snapshot-replay-meta">
+              {t.snapshotReplayReasonLabel}: {t.localizeSnapshotReason(replay.snapshot.reason)}
+            </span>
+            <span
+              className={`snapshot-replay-param-badge ${
+                replay.parameterSource === "CURRENT_CONFIG_FALLBACK" ? "is-fallback" : "is-recorded"
+              }`}
+              data-testid="snapshot-replay-param-source"
+            >
+              {replay.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                ? t.snapshotReplayParamFallback
+                : t.snapshotReplayParamRecorded}
+            </span>
+            {replay.pluginWarnings && replay.pluginWarnings.length > 0 && (
+              <span
+                className="snapshot-replay-warn-badge"
+                data-testid="snapshot-replay-warnings"
+                data-tooltip={replay.pluginWarnings.join("\n")}
+                data-tooltip-placement="bottom"
+              >
+                {t.snapshotReplayPluginWarnings(replay.pluginWarnings.length)}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-secondary btn-xs snapshot-replay-exit-btn"
+            data-testid="snapshot-replay-exit-btn"
+            onClick={() => onExitReplay?.()}
+          >
+            {t.snapshotReplayExitBtn}
+          </button>
+        </div>
+      )}
+
       <div className="chart-toolbar">
         <div className="chart-toolbar-left">
           <div
@@ -589,9 +679,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                     type="button"
                     className={`chart-tf-btn ${timeframe === tf ? "is-active" : ""}`}
                     aria-pressed={timeframe === tf}
-                    data-tooltip={t.timeframeTooltip(tf)}
+                    disabled={isReplay}
+                    data-tooltip={isReplay ? t.snapshotReplayReadonlyTooltip : t.timeframeTooltip(tf)}
                     data-tooltip-placement="bottom"
-                    onClick={() => setTimeframe(tf)}
+                    onClick={() => {
+                      if (!isReplay) setTimeframe(tf);
+                    }}
                   >
                     {tf}
                   </button>
@@ -603,16 +696,20 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
             type="button"
             className="chart-history-btn"
             data-testid="load-more-history-btn"
-            disabled={loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
+            disabled={isReplay || loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
             data-tooltip={
-              !hasMoreHistory
-                ? t.historyEarliestTitle
-                : loadingMoreHistory
-                  ? t.loadingMoreHistoryBtn
-                  : t.loadMoreHistoryTitle
+              isReplay
+                ? t.snapshotReplayReadonlyTooltip
+                : !hasMoreHistory
+                  ? t.historyEarliestTitle
+                  : loadingMoreHistory
+                    ? t.loadingMoreHistoryBtn
+                    : t.loadMoreHistoryTitle
             }
             data-tooltip-placement="bottom"
-            onClick={() => void loadMoreHistory?.()}
+            onClick={() => {
+              if (!isReplay) void loadMoreHistory?.();
+            }}
           >
             {loadingMoreHistory
               ? t.loadingMoreHistoryBtn
@@ -633,7 +730,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               type="button"
               className={`bar-continuity-badge ${isIncrementalSyncing ? "is-syncing" : "has-gap"}`}
               data-testid="bar-continuity-badge"
-              disabled={isIncrementalSyncing}
+              disabled={isReplay || isIncrementalSyncing}
               data-tooltip={
                 isIncrementalSyncing
                   ? t.chartGapSyncingBadge
@@ -672,10 +769,10 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           </button>
           {!isMultiPane && (
             <span
-              className={`feed-status-badge feed-${effectiveFeedMode.toLowerCase()}`}
+              className={`feed-status-badge ${isReplay ? "feed-replay" : `feed-${effectiveFeedMode.toLowerCase()}`}`}
               data-testid="feed-status-badge"
             >
-              {t.feedStatus[effectiveFeedMode]}
+              {isReplay ? t.snapshotReplayReadonlyBadge : t.feedStatus[effectiveFeedMode]}
             </span>
           )}
           {(!isMultiPane || isFocused) && contractType !== "perpetual" && (
@@ -703,7 +800,10 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 data-tooltip={t.pinCollectorTitle}
                 data-tooltip-placement="bottom"
                 aria-pressed={isPinned}
-                onClick={() => void togglePinnedCollector(instrumentId)}
+                disabled={isReplay}
+                onClick={() => {
+                  if (!isReplay) void togglePinnedCollector(instrumentId);
+                }}
               >
                 <Pin size={11} aria-hidden="true" />
                 <span>{t.pinCollectorBtn(isPinned, pinnedCollectors.length, MAX_PINNED_COLLECTORS)}</span>

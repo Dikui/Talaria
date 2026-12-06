@@ -31,6 +31,7 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SnapshotReplayPayload,
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
@@ -188,6 +189,7 @@ export interface TalariaGatewayClient {
   disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
+  replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
   listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
@@ -471,6 +473,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       }
       throw error;
     }
+  }
+
+  replaySnapshot(snapshotId: string): Promise<SnapshotReplayPayload> {
+    return this.requestJson(`/api/snapshots/${encodeURIComponent(snapshotId)}/replay`);
   }
 
   listAuditRecords(limit = 20): Promise<readonly AuditRecord[]> {

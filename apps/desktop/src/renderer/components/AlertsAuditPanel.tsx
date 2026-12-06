@@ -385,7 +385,13 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                     <button
                       type="button"
                       className="snapshot-link-btn"
-                      onClick={() => void inspectSnapshot(trig.snapshotId)}
+                      onClick={() =>
+                        void inspectSnapshot(trig.snapshotId, {
+                          triggerTs: trig.triggerBar?.tsEvent ?? trig.tsTriggered,
+                          triggerPrice: trig.triggerPrice,
+                          triggerLabel: trig.message,
+                        })
+                      }
                     >
                       {trig.snapshotId}
                     </button>

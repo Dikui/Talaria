@@ -56,6 +56,7 @@ import {
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type SnapshotReason,
+  type SnapshotReplayPayload,
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type Timeframe,
@@ -747,6 +748,77 @@ export class PermissionGateway {
     const resource = `snapshot:${snapshotId}`;
     this.authorizeOrThrow(ctx, "snapshot.read", resource, snapshotId);
     return this.dataFoundation.getEvidenceSnapshot(snapshotId);
+  }
+
+  /**
+   * Verifies snapshot integrity (SHA-256) and computes a strictly read-only chart replay payload.
+   * Rejects missing snapshots with 404 NOT_FOUND and tampered/corrupt snapshots with 422 SNAPSHOT_INTEGRITY_ERROR.
+   */
+  async replaySnapshot(
+    ctx: GatewayCallerContext,
+    snapshotId: string,
+  ): Promise<SnapshotReplayPayload> {
+    const normalizedId = typeof snapshotId === "string" ? snapshotId.trim() : "";
+    const resource = `snapshot:${normalizedId || "unknown"}:replay`;
+    this.authorizeOrThrow(ctx, "snapshot.read", resource, normalizedId || null, true);
+
+    if (!normalizedId) {
+      this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, "snapshotId is required");
+    }
+
+    let snapshot: EvidenceSnapshot | null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(normalizedId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "SNAPSHOT_INTEGRITY_ERROR",
+        422,
+        msg,
+        normalizedId,
+      );
+    }
+
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Snapshot not found: ${normalizedId}`,
+        normalizedId,
+      );
+    }
+
+    let payload: SnapshotReplayPayload;
+    try {
+      payload = await this.core.computeSnapshotReplay(snapshot);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "SNAPSHOT_INTEGRITY_ERROR",
+        422,
+        msg,
+        normalizedId,
+      );
+    }
+
+    this.recordAudit(
+      ctx,
+      "snapshot.read",
+      resource,
+      "ALLOW",
+      `Replayed evidence snapshot ${normalizedId} (${payload.parameterSource})`,
+      normalizedId,
+    );
+    return payload;
   }
 
   private async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {

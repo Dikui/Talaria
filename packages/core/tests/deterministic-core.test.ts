@@ -1391,4 +1391,232 @@ describe("DeterministicCore", () => {
 
     core.close();
   });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 D3, ADR-0007 | Scale: medium | Kind: spec
+  it("replays snapshot with recorded pluginContext without side effects, supports extraTimeframes, and warns on version mismatch or missing plugin", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const b1 = makeBar(1, "102", "108", "101", "106");
+    const htfBar: BarRecord = {
+      ...makeBar(0, "98", "110", "95", "104"),
+      timeframe: "1h",
+      tsEvent: b1.tsAvailable - 3_600_000,
+      tsAvailable: b1.tsAvailable,
+    };
+    const futureHtfBar: BarRecord = {
+      ...makeBar(4, "104", "130", "103", "128"),
+      timeframe: "1h",
+      tsEvent: b1.tsAvailable,
+      tsAvailable: b1.tsAvailable + 3_600_000,
+    };
+    const df = new FakeDataFoundation([b0, b1, htfBar, futureHtfBar]);
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.alpha",
+        version: "2.0.0",
+        kind: "indicator",
+        displayName: "Alpha",
+        paramsSchema: {
+          multiplier: { type: "integer", label: "Multiplier", defaultValue: 1, min: 1, max: 10 },
+        },
+        seriesSchema: {
+          val: { label: "Val", pane: "price" },
+        },
+        dataRequirements: {
+          extraTimeframes: ["1h"],
+        },
+      },
+      compute: (ctx, params) => {
+        const mult = Number((params as { multiplier: number }).multiplier);
+        const htfBars = ctx.getTimeframeBars("1h");
+        const lastBar = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          series: {
+            val: ctx.bars.map((b) => ({
+              tsEvent: b.tsEvent,
+              value: assertDecimalStr(String(Number(b.close) * mult + htfBars.length)),
+            })),
+          },
+          overlays: [
+            {
+              key: `alpha-${mult}`,
+              kind: "key_level",
+              title: `Alpha x${mult} (htf=${htfBars.length})`,
+              geometry: {
+                kind: "key_level",
+                price: lastBar.close,
+                startTs: lastBar.tsEvent,
+              },
+            },
+          ],
+          signals: [
+            {
+              signalName: "alpha_trigger",
+              tsEvent: lastBar.tsEvent,
+              price: lastBar.close,
+              direction: "bullish",
+            },
+          ],
+        };
+      },
+    });
+
+    const core = new DeterministicCore({ dataFoundation: df, registry, now: () => b1.tsAvailable });
+    const events: CoreEvent[] = [];
+    const unsub = core.eventStream.subscribe((ev) => events.push(ev));
+
+    // Mutate current plugin config AFTER snapshot context was captured (disabled + different param)
+    await core.setPluginConfig({
+      pluginId: "indicator.alpha",
+      enabled: false,
+      params: { multiplier: 9 },
+      updatedTs: b1.tsAvailable + 1000,
+    });
+    await core.upsertAlertRule({
+      alertId: "alert-should-not-fire",
+      instrumentId: b1.instrumentId,
+      timeframe: b1.timeframe,
+      name: "Should not fire during replay",
+      condition: { kind: "plugin_signal", pluginId: "indicator.alpha", signalName: "alpha_trigger" },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b1.tsAvailable,
+      updatedTs: b1.tsAvailable,
+    });
+
+    const snapshotView = await df.queryPit({
+      instrumentId: b1.instrumentId,
+      timeframe: b1.timeframe,
+      cutoffTs: b1.tsAvailable,
+      limitBars: 100,
+      includeDerivatives: true,
+    });
+    const snapshot: EvidenceSnapshot = {
+      snapshotId: "snap-replay-1",
+      instrumentId: b1.instrumentId,
+      timeframe: b1.timeframe,
+      cutoffTs: b1.tsAvailable,
+      reason: "ALERT_TRIGGER",
+      sha256: "a".repeat(64),
+      createdTs: b1.tsAvailable,
+      barCount: snapshotView.bars.length,
+      derivativeCount: 0,
+      pluginContext: [
+        {
+          pluginId: "indicator.alpha",
+          version: "1.0.0", // differs from 2.0.0 in registry
+          enabled: true,
+          params: { multiplier: 3 },
+        },
+        {
+          pluginId: "indicator.removed",
+          version: "1.0.0",
+          enabled: true,
+          params: {},
+        },
+      ],
+      view: snapshotView,
+    };
+
+    const replay = await core.computeSnapshotReplay(snapshot);
+
+    expect(replay.parameterSource).toBe("SNAPSHOT_CONTEXT");
+    expect(replay.bars).toHaveLength(2);
+    // 106 * 3 + 1 (only 1 closed HTF bar visible at b1.tsAvailable, NOT futureHtfBar) = 319
+    expect(replay.seriesByPlugin["indicator.alpha"]?.[1]?.values.val).toBe("319");
+    expect(replay.seriesMetaByPlugin["indicator.alpha"]?.val?.label).toBe("Val");
+    expect(replay.overlays).toHaveLength(1);
+    expect(replay.overlays[0]?.title).toBe("Alpha x3 (htf=1)");
+    expect(replay.signals).toHaveLength(1);
+    expect(replay.signals[0]?.signal.signalName).toBe("alpha_trigger");
+    expect(replay.pluginWarnings).toHaveLength(2);
+    expect(replay.pluginWarnings?.join(" ")).toContain("1.0.0");
+    expect(replay.pluginWarnings?.join(" ")).toContain("indicator.removed");
+
+    // Strict read-only checks: no persisted overlays, no emitted events, no frozen snapshots, no alert triggers
+    expect(await core.listOverlays(b1.instrumentId, b1.timeframe)).toHaveLength(0);
+    expect(await core.listAlertTriggers()).toHaveLength(0);
+    expect(events).toHaveLength(0);
+    expect(df.frozenRequests).toHaveLength(0);
+
+    // Tracked views check: changing config later must NOT emit plugin.evaluated for the replayed view
+    await core.setPluginConfig({
+      pluginId: "indicator.alpha",
+      enabled: true,
+      params: { multiplier: 2 },
+      updatedTs: b1.tsAvailable + 2000,
+    });
+    expect(events.filter((e) => e.type === "plugin.evaluated")).toHaveLength(0);
+
+    unsub();
+    core.close();
+  });
+
+  // Provenance: Ticket 07 (Part 3), spec.md §5 D3 | Scale: medium | Kind: spec
+  it("falls back to CURRENT_CONFIG_FALLBACK when snapshot has no pluginContext", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.alpha",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "Alpha",
+        paramsSchema: {
+          offset: { type: "integer", label: "Offset", defaultValue: 5, min: 0, max: 100 },
+        },
+        seriesSchema: {
+          val: { label: "Val", pane: "price" },
+        },
+      },
+      compute: (ctx, params) => {
+        const offset = Number((params as { offset: number }).offset);
+        return {
+          series: {
+            val: ctx.bars.map((b) => ({
+              tsEvent: b.tsEvent,
+              value: assertDecimalStr(String(Number(b.close) + offset)),
+            })),
+          },
+        };
+      },
+    });
+
+    const core = new DeterministicCore({ dataFoundation: df, registry, now: () => b0.tsAvailable });
+    await core.setPluginConfig({
+      pluginId: "indicator.alpha",
+      enabled: true,
+      params: { offset: 15 },
+      updatedTs: b0.tsAvailable,
+    });
+
+    const view = await df.queryPit({
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      cutoffTs: b0.tsAvailable,
+      limitBars: 50,
+      includeDerivatives: true,
+    });
+    const legacySnapshot: EvidenceSnapshot = {
+      snapshotId: "snap-legacy-1",
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      cutoffTs: b0.tsAvailable,
+      reason: "MANUAL_VIEW",
+      sha256: "b".repeat(64),
+      createdTs: b0.tsAvailable,
+      barCount: 1,
+      derivativeCount: 0,
+      view,
+    };
+
+    const replay = await core.computeSnapshotReplay(legacySnapshot);
+    expect(replay.parameterSource).toBe("CURRENT_CONFIG_FALLBACK");
+    expect(replay.seriesByPlugin["indicator.alpha"]?.[0]?.values.val).toBe("117");
+    expect(replay.pluginWarnings).toBeUndefined();
+
+    core.close();
+  });
 });

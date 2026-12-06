@@ -1685,6 +1685,114 @@ body,
   color: var(--talaria-muted);
 }
 
+.feed-replay {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.workbench-shell.theme-light .feed-replay {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.15);
+}
+
+.snapshot-replay-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  font-size: 11px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.snapshot-replay-banner.is-fallback {
+  background: rgba(249, 115, 22, 0.14);
+  border-bottom-color: rgba(249, 115, 22, 0.55);
+}
+
+.snapshot-replay-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.snapshot-replay-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.24);
+  color: #fbbf24;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.workbench-shell.theme-light .snapshot-replay-badge {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.snapshot-replay-id {
+  color: var(--talaria-fg);
+  font-weight: 600;
+}
+
+.snapshot-replay-meta {
+  color: var(--talaria-muted);
+}
+
+.snapshot-replay-param-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.snapshot-replay-param-badge.is-recorded {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--talaria-accent);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.snapshot-replay-param-badge.is-fallback {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+}
+
+.workbench-shell.theme-light .snapshot-replay-param-badge.is-fallback {
+  color: #b45309;
+}
+
+.snapshot-replay-warn-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--talaria-danger);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.snapshot-replay-exit-btn {
+  flex-shrink: 0;
+}
+
 .derivatives-strip {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -3254,6 +3362,14 @@ body,
   background: var(--talaria-rail);
   border-right: 1px solid var(--talaria-border);
   z-index: 30;
+}
+
+.drawing-toolbar.is-disabled {
+  opacity: 0.45;
+}
+
+.drawing-toolbar.is-disabled button {
+  cursor: not-allowed;
 }
 
 .drawing-tool-group {
