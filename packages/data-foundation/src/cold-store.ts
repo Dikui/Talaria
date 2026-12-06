@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import {
   TIMEFRAMES,
+  type BarGapWindow,
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
@@ -21,6 +22,7 @@ import {
 } from "./catalog.js";
 import {
   alignDecimalToScale,
+  barCloseTs,
   barQuoteStorageScale,
   bigintToSafeInt,
   derivativeScaleForKind,
@@ -658,12 +660,13 @@ export class ColdStore {
     );
   }
 
-  private async queryPitBars(
+  private async loadPitBarsFromPartitions(
     conn: DuckDBConnection,
     options: PitQueryOptions,
     instrument: Instrument,
-    barPartitions: readonly ColdPartitionEntry[],
+    selectedPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
+    minTsEventFloor?: number,
   ): Promise<readonly BarRecord[]> {
     const barSources: string[] = [];
     const priceScale = instrument.priceScale;
@@ -671,8 +674,11 @@ export class ColdStore {
     const qScale = barQuoteStorageScale(instrument);
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
-    if (barPartitions.length > 0) {
-      const parquetFilesSql = barPartitions
+    const minEventClause =
+      minTsEventFloor !== undefined ? `AND ts_event >= ${minTsEventFloor}` : "";
+
+    if (selectedPartitions.length > 0) {
+      const parquetFilesSql = selectedPartitions
         .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
@@ -700,6 +706,7 @@ export class ColdStore {
           AND timeframe = ${sqlStringLiteral(options.timeframe)}
           AND ts_available <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
+          ${minEventClause}
           ${maxEventClause};
       `);
       barSources.push(`
@@ -711,8 +718,12 @@ export class ColdStore {
       `);
     }
 
-    if (hotBars.length > 0) {
-      await this.stageBarsTable(conn, "stage_hot_bars", instrument, hotBars, true);
+    const filteredHotBars =
+      minTsEventFloor !== undefined
+        ? hotBars.filter((r) => r.bar.tsEvent >= minTsEventFloor)
+        : hotBars;
+    if (filteredHotBars.length > 0) {
+      await this.stageBarsTable(conn, "stage_hot_bars", instrument, filteredHotBars, true);
       barSources.push(`
         SELECT
           instrument_id, timeframe, ts_event, ts_available,
@@ -721,8 +732,31 @@ export class ColdStore {
         FROM stage_hot_bars
         WHERE ts_available <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
+          ${minEventClause}
           ${maxEventClause}
       `);
+    }
+
+    if (barSources.length === 0) {
+      await conn.run(`
+        CREATE TEMP TABLE pit_bars (
+          instrument_id VARCHAR,
+          timeframe VARCHAR,
+          ts_event BIGINT,
+          ts_available BIGINT,
+          open DECIMAL(18, ${priceScale}),
+          high DECIMAL(18, ${priceScale}),
+          low DECIMAL(18, ${priceScale}),
+          close DECIMAL(18, ${priceScale}),
+          volume DECIMAL(18, ${qtyScale}),
+          quote_volume DECIMAL(38, ${qScale}),
+          taker_buy_volume DECIMAL(18, ${qtyScale}),
+          taker_buy_quote_volume DECIMAL(38, ${qScale}),
+          is_closed BOOLEAN,
+          revision INTEGER
+        );
+      `);
+      return [];
     }
 
     await conn.run(`
@@ -746,6 +780,7 @@ export class ColdStore {
       ORDER BY ts_event DESC
       LIMIT ${options.limitBars}
     `);
+    await conn.run("DROP TABLE IF EXISTS stage_cold_bars; DROP TABLE IF EXISTS stage_hot_bars;");
 
     const barsRes = await conn.run(`
       SELECT
@@ -767,31 +802,109 @@ export class ColdStore {
     return rawBarRows.map((row) => mapDuckBarRow(row, "bar"));
   }
 
+  private async queryPitBars(
+    conn: DuckDBConnection,
+    options: PitQueryOptions,
+    instrument: Instrument,
+    barPartitions: readonly ColdPartitionEntry[],
+    hotBars: readonly HotBarRow[],
+  ): Promise<readonly BarRecord[]> {
+    const candidates = barPartitions.filter((p) => {
+      if (options.beforeTs !== undefined && p.minTsEvent >= options.beforeTs) return false;
+      if (options.maxEventTs !== undefined && p.minTsEvent > options.maxEventTs) return false;
+      return true;
+    });
+
+    if (candidates.length > 8) {
+      const sorted = [...candidates].sort(
+        (a, b) => b.maxTsEvent - a.maxTsEvent || b.createdTs - a.createdTs,
+      );
+      const minEstRows = Math.max(options.limitBars * 3, 2_000);
+      let estRows = 0;
+      let tailMinTs = Number.MAX_SAFE_INTEGER;
+      let pickedCount = 0;
+      for (const p of sorted) {
+        estRows += p.rowCount;
+        if (p.minTsEvent < tailMinTs) tailMinTs = p.minTsEvent;
+        pickedCount += 1;
+        if (pickedCount >= 2 && estRows >= minEstRows) {
+          break;
+        }
+      }
+      const tailPartitions = candidates.filter((p) => p.maxTsEvent >= tailMinTs);
+      const tailBars = await this.loadPitBarsFromPartitions(
+        conn,
+        options,
+        instrument,
+        tailPartitions,
+        hotBars,
+        tailMinTs,
+      );
+      if (tailBars.length >= options.limitBars || tailPartitions.length === candidates.length) {
+        return tailBars;
+      }
+      await conn.run("DROP TABLE IF EXISTS pit_bars;");
+    }
+
+    return this.loadPitBarsFromPartitions(conn, options, instrument, candidates, hotBars);
+  }
+
   private async queryAlignedDerivatives(
     conn: DuckDBConnection,
     options: PitQueryOptions,
     instrument: Instrument,
+    bars: readonly BarRecord[],
     derivPartitions: readonly ColdPartitionEntry[],
     hotDerivatives: readonly HotDerivativeRow[],
   ): Promise<readonly DerivativeRecord[]> {
     const derivSources: string[] = [];
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
+    const minBarTs = bars[0]!.tsEvent;
+    const maxBarTs = bars[bars.length - 1]!.tsEvent;
+    const tfMs = timeframeToMs(options.timeframe);
+    const windowStartTs = minBarTs - tfMs;
+    const rawUpper = Math.max(maxBarTs + tfMs, options.cutoffTs);
+    const upperBoundTs =
+      options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
 
-    const byKind = new Map<string, ColdPartitionEntry[]>();
+    const bySubKey = new Map<string, ColdPartitionEntry[]>();
     for (const p of derivPartitions) {
-      const list = byKind.get(p.subKey) ?? [];
+      if (p.minTsEvent > upperBoundTs) continue;
+      const list = bySubKey.get(p.subKey) ?? [];
       list.push(p);
-      byKind.set(p.subKey, list);
+      bySubKey.set(p.subKey, list);
     }
-    for (const [kindKey, kindParts] of byKind) {
-      const filesSql = kindParts
-        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
-        .join(", ");
-      const safeTableSuffix = kindKey.replace(/[^a-zA-Z0-9_]/g, "_");
-      const coldTable = `stage_cold_derivs_${safeTableSuffix}`;
+
+    const inWindowPartitions: ColdPartitionEntry[] = [];
+    const anchorPartitions: ColdPartitionEntry[] = [];
+    for (const subParts of bySubKey.values()) {
+      const preWindow: ColdPartitionEntry[] = [];
+      for (const p of subParts) {
+        if (p.maxTsEvent >= windowStartTs) {
+          inWindowPartitions.push(p);
+        } else {
+          preWindow.push(p);
+        }
+      }
+      if (preWindow.length > 0) {
+        preWindow.sort((a, b) => b.maxTsEvent - a.maxTsEvent || b.createdTs - a.createdTs);
+        const anchorTop = preWindow.find((p) => p.maxTsAvailable <= options.cutoffTs);
+        if (anchorTop) {
+          for (const p of preWindow) {
+            if (p.maxTsEvent >= anchorTop.minTsEvent) {
+              anchorPartitions.push(p);
+            }
+          }
+        } else {
+          anchorPartitions.push(...preWindow);
+        }
+      }
+    }
+
+    if (inWindowPartitions.length > 0 || anchorPartitions.length > 0) {
       await conn.run(`
-        CREATE TEMP TABLE ${coldTable} (
+        CREATE TEMP TABLE stage_cold_derivs (
           instrument_id VARCHAR,
           kind VARCHAR,
           granularity VARCHAR,
@@ -802,19 +915,62 @@ export class ColdStore {
           funding_interval_hours INTEGER,
           revision INTEGER,
           source_rank INTEGER
-        );
-        INSERT INTO ${coldTable} BY NAME
-        SELECT *, 0 AS source_rank
-        FROM read_parquet([${filesSql}], union_by_name = true)
-        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs}
-          ${maxEventClause};
+        )
       `);
+      if (inWindowPartitions.length > 0) {
+        const inWindowFilesSql = inWindowPartitions
+          .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+          .join(", ");
+        await conn.run(`
+          INSERT INTO stage_cold_derivs BY NAME
+          SELECT *, 0 AS source_rank
+          FROM read_parquet([${inWindowFilesSql}], union_by_name = true)
+          WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+            AND ts_available <= ${options.cutoffTs}
+            AND ts_event >= ${windowStartTs}
+            AND ts_event <= ${upperBoundTs};
+        `);
+      }
+      if (anchorPartitions.length > 0) {
+        const anchorFilesSql = anchorPartitions
+          .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+          .join(", ");
+        await conn.run(`
+          CREATE TEMP TABLE stage_cold_derivs_anchor (
+            instrument_id VARCHAR,
+            kind VARCHAR,
+            granularity VARCHAR,
+            ts_event BIGINT,
+            ts_available BIGINT,
+            value DECIMAL(38, 12),
+            next_funding_ts BIGINT,
+            funding_interval_hours INTEGER,
+            revision INTEGER,
+            source_rank INTEGER
+          );
+          INSERT INTO stage_cold_derivs_anchor BY NAME
+          SELECT *, 0 AS source_rank
+          FROM read_parquet([${anchorFilesSql}], union_by_name = true)
+          WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+            AND ts_available <= ${options.cutoffTs}
+            AND ts_event < ${windowStartTs};
+          INSERT INTO stage_cold_derivs
+          SELECT
+            instrument_id, kind, granularity, ts_event, ts_available,
+            value, next_funding_ts, funding_interval_hours, revision, source_rank
+          FROM stage_cold_derivs_anchor
+          QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY kind, COALESCE(granularity, '')
+            ORDER BY ts_event DESC, ts_available DESC, revision DESC
+          ) = 1;
+          DROP TABLE stage_cold_derivs_anchor;
+        `);
+      }
       derivSources.push(`
         SELECT
           instrument_id, kind, granularity, ts_event, ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
-        FROM ${coldTable}
+        FROM stage_cold_derivs
       `);
     }
 
@@ -916,8 +1072,10 @@ export class ColdStore {
       `);
     }
 
-    const tfMs = timeframeToMs(options.timeframe);
-    const tfLiteral = sqlStringLiteral(options.timeframe);
+    if (derivSources.length === 0) {
+      return [];
+    }
+
     const granMsSql = `
       CASE COALESCE(d.granularity, '5m')
         WHEN '1m' THEN 60000
@@ -938,6 +1096,7 @@ export class ColdStore {
         ELSE 300000
       END
     `;
+    const tfLiteral = sqlStringLiteral(options.timeframe);
     const derivRes = await conn.run(`
       WITH combined_derivs AS (
         ${derivSources.join("\nUNION ALL\n")}
@@ -1107,6 +1266,7 @@ export class ColdStore {
     `);
 
     const rawDerivRows = await derivRes.getRowObjectsJS();
+    await conn.run("DROP TABLE IF EXISTS stage_cold_derivs; DROP TABLE IF EXISTS stage_hot_derivs;");
     return rawDerivRows.map((row) => mapDuckDerivativeRow(row, "value", "deriv"));
   }
 
@@ -1114,17 +1274,26 @@ export class ColdStore {
     conn: DuckDBConnection,
     options: PitQueryOptions,
     instrument: Instrument,
+    bars: readonly BarRecord[],
     liqPartitions: readonly ColdPartitionEntry[],
     hotLiquidations: readonly HotLiquidationRow[],
   ): Promise<readonly LiquidationRecord[]> {
     const liqSources: string[] = [];
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
+    const minBarTs = bars[0]!.tsEvent;
+    const upperBoundTs =
+      options.maxEventTs !== undefined
+        ? Math.min(options.cutoffTs, options.maxEventTs)
+        : options.cutoffTs;
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
+    const filteredLiqPartitions = liqPartitions.filter(
+      (p) => p.maxTsEvent >= minBarTs && p.minTsEvent <= upperBoundTs,
+    );
 
-    if (liqPartitions.length > 0) {
-      const filesSql = liqPartitions
+    if (filteredLiqPartitions.length > 0) {
+      const filesSql = filteredLiqPartitions
         .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
         .join(", ");
       await conn.run(`
@@ -1146,7 +1315,8 @@ export class ColdStore {
         FROM read_parquet([${filesSql}], union_by_name = true)
         WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
           AND ts_available <= ${options.cutoffTs}
-          ${maxEventClause};
+          AND ts_event >= ${minBarTs}
+          AND ts_event <= ${upperBoundTs};
       `);
       liqSources.push(`
         SELECT
@@ -1172,6 +1342,10 @@ export class ColdStore {
         WHERE ts_available <= ${options.cutoffTs}
           ${maxEventClause}
       `);
+    }
+
+    if (liqSources.length === 0) {
+      return [];
     }
 
     const liqRes = await conn.run(`
@@ -1213,6 +1387,9 @@ export class ColdStore {
     `);
 
     const rawLiqRows = await liqRes.getRowObjectsJS();
+    await conn.run(
+      "DROP TABLE IF EXISTS stage_cold_liquidations; DROP TABLE IF EXISTS stage_hot_liquidations;",
+    );
     return rawLiqRows.map((row) => mapDuckLiquidationRow(row, "liq"));
   }
 
@@ -1220,18 +1397,47 @@ export class ColdStore {
     conn: DuckDBConnection,
     options: PitQueryOptions,
     instrument: Instrument,
+    bars: readonly BarRecord[],
     obPartitions: readonly ColdPartitionEntry[],
     hotOrderBookSummaries: readonly HotOrderBookSummaryRow[],
   ): Promise<readonly OrderBookSummaryRecord[]> {
     const obSources: string[] = [];
     const priceScale = instrument.priceScale;
+    const minBarTs = bars[0]!.tsEvent;
+    const maxBarTs = bars[bars.length - 1]!.tsEvent;
+    const tfMs = timeframeToMs(options.timeframe);
+    const rawUpper = Math.max(maxBarTs + tfMs - 1, options.cutoffTs);
+    const upperBoundTs =
+      options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
 
-    if (obPartitions.length > 0) {
-      const filesSql = obPartitions
-        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
-        .join(", ");
+    const inWindowOb: ColdPartitionEntry[] = [];
+    const preWindowOb: ColdPartitionEntry[] = [];
+    for (const p of obPartitions) {
+      if (p.minTsEvent > upperBoundTs) continue;
+      if (p.maxTsEvent >= minBarTs) {
+        inWindowOb.push(p);
+      } else {
+        preWindowOb.push(p);
+      }
+    }
+    const anchorOb: ColdPartitionEntry[] = [];
+    if (preWindowOb.length > 0) {
+      preWindowOb.sort((a, b) => b.maxTsEvent - a.maxTsEvent || b.createdTs - a.createdTs);
+      const anchorTop = preWindowOb.find((p) => p.maxTsAvailable <= options.cutoffTs);
+      if (anchorTop) {
+        for (const p of preWindowOb) {
+          if (p.maxTsEvent >= anchorTop.minTsEvent) {
+            anchorOb.push(p);
+          }
+        }
+      } else {
+        anchorOb.push(...preWindowOb);
+      }
+    }
+
+    if (inWindowOb.length > 0 || anchorOb.length > 0) {
       await conn.run(`
         CREATE TEMP TABLE stage_cold_ob (
           instrument_id VARCHAR,
@@ -1253,14 +1459,68 @@ export class ColdStore {
           ask_wall_notional DECIMAL(38, 8),
           revision INTEGER,
           source_rank INTEGER
-        );
-        INSERT INTO stage_cold_ob BY NAME
-        SELECT *, 0 AS source_rank
-        FROM read_parquet([${filesSql}], union_by_name = true)
-        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND ts_available <= ${options.cutoffTs}
-          ${maxEventClause};
+        )
       `);
+      if (inWindowOb.length > 0) {
+        const filesSql = inWindowOb
+          .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+          .join(", ");
+        await conn.run(`
+          INSERT INTO stage_cold_ob BY NAME
+          SELECT *, 0 AS source_rank
+          FROM read_parquet([${filesSql}], union_by_name = true)
+          WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+            AND ts_available <= ${options.cutoffTs}
+            AND ts_event >= ${minBarTs}
+            AND ts_event <= ${upperBoundTs};
+        `);
+      }
+      if (anchorOb.length > 0) {
+        const anchorFilesSql = anchorOb
+          .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+          .join(", ");
+        await conn.run(`
+          CREATE TEMP TABLE stage_cold_ob_anchor (
+            instrument_id VARCHAR,
+            ts_event BIGINT,
+            ts_available BIGINT,
+            best_bid DECIMAL(28, ${priceScale}),
+            best_ask DECIMAL(28, ${priceScale}),
+            spread_bps DECIMAL(38, 8),
+            bid_depth_05_pct DECIMAL(38, 8),
+            ask_depth_05_pct DECIMAL(38, 8),
+            obi_05_pct DECIMAL(38, 8),
+            bid_depth_20_pct DECIMAL(38, 8),
+            ask_depth_20_pct DECIMAL(38, 8),
+            obi_20_pct DECIMAL(38, 8),
+            wall_band_pct DECIMAL(38, 8),
+            bid_wall_price DECIMAL(28, ${priceScale}),
+            bid_wall_notional DECIMAL(38, 8),
+            ask_wall_price DECIMAL(28, ${priceScale}),
+            ask_wall_notional DECIMAL(38, 8),
+            revision INTEGER,
+            source_rank INTEGER
+          );
+          INSERT INTO stage_cold_ob_anchor BY NAME
+          SELECT *, 0 AS source_rank
+          FROM read_parquet([${anchorFilesSql}], union_by_name = true)
+          WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
+            AND ts_available <= ${options.cutoffTs}
+            AND ts_event < ${minBarTs};
+          INSERT INTO stage_cold_ob
+          SELECT
+            instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
+            bid_depth_05_pct, ask_depth_05_pct, obi_05_pct,
+            bid_depth_20_pct, ask_depth_20_pct, obi_20_pct,
+            wall_band_pct, bid_wall_price, bid_wall_notional,
+            ask_wall_price, ask_wall_notional, revision, source_rank
+          FROM stage_cold_ob_anchor
+          QUALIFY ROW_NUMBER() OVER (
+            ORDER BY ts_event DESC, ts_available DESC, revision DESC
+          ) = 1;
+          DROP TABLE stage_cold_ob_anchor;
+        `);
+      }
       obSources.push(`
         SELECT
           instrument_id, ts_event, ts_available, best_bid, best_ask, spread_bps,
@@ -1293,7 +1553,9 @@ export class ColdStore {
       `);
     }
 
-    const tfMs = timeframeToMs(options.timeframe);
+    if (obSources.length === 0) {
+      return [];
+    }
     const obRes = await conn.run(`
       WITH combined_ob AS (
         ${obSources.join("\nUNION ALL\n")}
@@ -1376,6 +1638,7 @@ export class ColdStore {
     `);
 
     const rawObRows = await obRes.getRowObjectsJS();
+    await conn.run("DROP TABLE IF EXISTS stage_cold_ob; DROP TABLE IF EXISTS stage_hot_ob;");
     return rawObRows.map((row) => mapDuckOrderBookSummaryRow(row, "ob"));
   }
 
@@ -1480,6 +1743,7 @@ export class ColdStore {
               conn,
               options,
               instrument,
+              bars,
               derivPartitions,
               hotDerivatives,
             )
@@ -1491,6 +1755,7 @@ export class ColdStore {
               conn,
               options,
               instrument,
+              bars,
               liqPartitions,
               hotLiquidations,
             )
@@ -1502,6 +1767,7 @@ export class ColdStore {
               conn,
               options,
               instrument,
+              bars,
               obPartitions,
               hotOrderBookSummaries,
             )
@@ -1572,6 +1838,133 @@ export class ColdStore {
     });
   }
 
+  async summarizeBarTimeframeCoverage(
+    instrumentId: string,
+    timeframe: Timeframe,
+    barPartitions: readonly ColdPartitionEntry[],
+    hotTsEvents: readonly number[],
+  ): Promise<{
+    readonly earliestBarTs: number;
+    readonly latestBarTs: number;
+    readonly barCount: number;
+    readonly gapWindows: readonly BarGapWindow[];
+  } | null> {
+    if (barPartitions.length === 0 && hotTsEvents.length === 0) {
+      return null;
+    }
+    const tfMs = timeframeToMs(timeframe);
+    if (barPartitions.length === 0 || timeframe === "1M") {
+      const tsEvents =
+        barPartitions.length === 0
+          ? Array.from(new Set(hotTsEvents)).sort((a, b) => a - b)
+          : await this.listDistinctBarTsEvents(instrumentId, timeframe, barPartitions, hotTsEvents);
+      if (tsEvents.length === 0) {
+        return null;
+      }
+      const gapWindows: BarGapWindow[] = [];
+      for (let i = 1; i < tsEvents.length; i += 1) {
+        const prevTs = tsEvents[i - 1]!;
+        const nextTs = tsEvents[i]!;
+        const expectedNext = barCloseTs(prevTs, timeframe);
+        if (nextTs > expectedNext) {
+          gapWindows.push({
+            startTs: expectedNext,
+            endTs: Math.max(expectedNext, nextTs - tfMs),
+          });
+        }
+      }
+      return {
+        earliestBarTs: tsEvents[0]!,
+        latestBarTs: tsEvents[tsEvents.length - 1]!,
+        barCount: tsEvents.length,
+        gapWindows,
+      };
+    }
+
+    return this.session.withConnection(async (conn) => {
+      const sources: string[] = [];
+      const parquetFilesSql = barPartitions
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+        .join(", ");
+      sources.push(`
+        SELECT ts_event
+        FROM read_parquet([${parquetFilesSql}])
+        WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+          AND timeframe = ${sqlStringLiteral(timeframe)}
+      `);
+
+      if (hotTsEvents.length > 0) {
+        await conn.run("CREATE TEMP TABLE stage_hot_bar_ts (ts_event BIGINT)");
+        const appender = await conn.createAppender("stage_hot_bar_ts", null, "temp");
+        try {
+          for (const ts of hotTsEvents) {
+            appender.appendBigInt(BigInt(ts));
+            appender.endRow();
+          }
+          appender.flushSync();
+        } finally {
+          appender.closeSync();
+        }
+        sources.push("SELECT ts_event FROM stage_hot_bar_ts");
+      }
+
+      await conn.run(`
+        CREATE TEMP TABLE distinct_bar_ts AS
+        SELECT DISTINCT ts_event
+        FROM (
+          ${sources.join("\nUNION ALL\n")}
+        )
+        ORDER BY ts_event ASC;
+      `);
+      await conn.run("DROP TABLE IF EXISTS stage_hot_bar_ts;");
+
+      const summaryRes = await conn.run(
+        "SELECT MIN(ts_event) AS min_ts, MAX(ts_event) AS max_ts, COUNT(*) AS cnt FROM distinct_bar_ts",
+      );
+      const summaryRows = await summaryRes.getRowObjectsJS();
+      const summary = summaryRows[0];
+      const barCount = summary ? bigintToSafeInt(summary.cnt, "bar_cov_count") : 0;
+      if (!summary || barCount === 0 || summary.min_ts === null || summary.max_ts === null) {
+        await conn.run("DROP TABLE IF EXISTS distinct_bar_ts;");
+        return null;
+      }
+      const earliestBarTs = bigintToSafeInt(summary.min_ts, "bar_cov_min_ts");
+      const latestBarTs = bigintToSafeInt(summary.max_ts, "bar_cov_max_ts");
+
+      const gapsRes = await conn.run(`
+        SELECT prev_ts, next_ts
+        FROM (
+          SELECT
+            ts_event AS prev_ts,
+            LEAD(ts_event) OVER (ORDER BY ts_event ASC) AS next_ts
+          FROM distinct_bar_ts
+        )
+        WHERE next_ts IS NOT NULL
+          AND next_ts > prev_ts + ${tfMs}
+        ORDER BY prev_ts ASC
+      `);
+      const gapRows = await gapsRes.getRowObjectsJS();
+      await conn.run("DROP TABLE IF EXISTS distinct_bar_ts;");
+
+      const gapWindows: BarGapWindow[] = gapRows.map((row) => {
+        const prevTs = bigintToSafeInt(row.prev_ts, "bar_gap_prev_ts");
+        const nextTs = bigintToSafeInt(row.next_ts, "bar_gap_next_ts");
+        const expectedNext = prevTs + tfMs;
+        return {
+          startTs: expectedNext,
+          endTs: Math.max(expectedNext, nextTs - tfMs),
+        };
+      });
+
+      return {
+        earliestBarTs,
+        latestBarTs,
+        barCount,
+        gapWindows,
+      };
+    });
+  }
+
   async listDerivativeCoverageStatsByKind(
     instrumentId: string,
     derivPartitions: readonly ColdPartitionEntry[],
@@ -1620,164 +2013,267 @@ export class ColdStore {
           return a.localeCompare(b);
         });
 
+    const accByKind = new Map<
+      DerivativeKind,
+      {
+        earliestTs: number;
+        latestTs: number;
+        recordCount: number;
+        readonly granularities: Set<string>;
+      }
+    >();
+    const mergeKindStat = (
+      kind: DerivativeKind,
+      gran: string,
+      minTs: number,
+      maxTs: number,
+      cnt: number,
+    ): void => {
+      if (cnt <= 0) return;
+      let acc = accByKind.get(kind);
+      if (!acc) {
+        acc = {
+          earliestTs: minTs,
+          latestTs: maxTs,
+          recordCount: cnt,
+          granularities: new Set<string>(),
+        };
+        accByKind.set(kind, acc);
+      } else {
+        if (minTs < acc.earliestTs) acc.earliestTs = minTs;
+        if (maxTs > acc.latestTs) acc.latestTs = maxTs;
+        acc.recordCount += cnt;
+      }
+      if (gran.length > 0) {
+        acc.granularities.add(gran);
+      }
+    };
+
     if (derivPartitions.length === 0) {
-      const seenByKind = new Map<DerivativeKind, Set<string>>();
-      const gransByKind = new Map<DerivativeKind, Set<string>>();
-      const boundsByKind = new Map<DerivativeKind, { minTs: number; maxTs: number }>();
+      const seenByKindGran = new Map<string, Set<number>>();
+      const boundsByKindGran = new Map<string, { kind: DerivativeKind; gran: string; minTs: number; maxTs: number }>();
       for (const pair of hotPairs) {
-        let keySet = seenByKind.get(pair.kind);
-        if (!keySet) {
-          keySet = new Set<string>();
-          seenByKind.set(pair.kind, keySet);
+        const gran = pair.granularity ?? "";
+        const mapKey = `${pair.kind}|${gran}`;
+        let tsSet = seenByKindGran.get(mapKey);
+        if (!tsSet) {
+          tsSet = new Set<number>();
+          seenByKindGran.set(mapKey, tsSet);
         }
-        keySet.add(`${pair.granularity ?? ""}|${pair.tsEvent}`);
-        if (pair.granularity) {
-          let gSet = gransByKind.get(pair.kind);
-          if (!gSet) {
-            gSet = new Set<string>();
-            gransByKind.set(pair.kind, gSet);
-          }
-          gSet.add(pair.granularity);
-        }
-        const cur = boundsByKind.get(pair.kind);
+        tsSet.add(pair.tsEvent);
+        const cur = boundsByKindGran.get(mapKey);
         if (!cur) {
-          boundsByKind.set(pair.kind, { minTs: pair.tsEvent, maxTs: pair.tsEvent });
+          boundsByKindGran.set(mapKey, { kind: pair.kind, gran, minTs: pair.tsEvent, maxTs: pair.tsEvent });
         } else {
           if (pair.tsEvent < cur.minTs) cur.minTs = pair.tsEvent;
           if (pair.tsEvent > cur.maxTs) cur.maxTs = pair.tsEvent;
         }
       }
-      for (const [kind, keySet] of seenByKind) {
-        const bounds = boundsByKind.get(kind);
-        if (bounds && keySet.size > 0) {
-          out.set(kind, {
-            earliestTs: bounds.minTs,
-            latestTs: bounds.maxTs,
-            recordCount: keySet.size,
-            granularities: sortGrans(gransByKind.get(kind) ?? []),
-          });
-        }
+      for (const [mapKey, tsSet] of seenByKindGran) {
+        const meta = boundsByKindGran.get(mapKey)!;
+        mergeKindStat(meta.kind, meta.gran, meta.minTs, meta.maxTs, tsSet.size);
+      }
+      for (const [kind, acc] of accByKind) {
+        out.set(kind, {
+          earliestTs: acc.earliestTs,
+          latestTs: acc.latestTs,
+          recordCount: acc.recordCount,
+          granularities: sortGrans(acc.granularities),
+        });
       }
       return out;
     }
 
-    const partitionGransByKind = new Map<DerivativeKind, Set<string>>();
+    const partsBySubKey = new Map<string, ColdPartitionEntry[]>();
     for (const part of derivPartitions) {
-      const sepIdx = part.subKey.indexOf("__");
-      if (sepIdx > 0) {
-        const kind = part.subKey.slice(0, sepIdx) as DerivativeKind;
-        const gran = part.subKey.slice(sepIdx + 2);
-        if (gran.length > 0) {
-          let gSet = partitionGransByKind.get(kind);
-          if (!gSet) {
-            gSet = new Set<string>();
-            partitionGransByKind.set(kind, gSet);
-          }
-          gSet.add(gran);
-        }
+      let list = partsBySubKey.get(part.subKey);
+      if (!list) {
+        list = [];
+        partsBySubKey.set(part.subKey, list);
       }
+      list.push(part);
     }
 
-    return this.session.withConnection(async (conn) => {
-      const sources: string[] = [];
-      const parquetFilesSql = derivPartitions
-        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
-        .join(", ");
-      await conn.run(`
-        CREATE TEMP TABLE stage_cold_deriv_cov (
-          instrument_id VARCHAR,
-          kind VARCHAR,
-          granularity VARCHAR,
-          ts_event BIGINT,
-          ts_available BIGINT,
-          value DECIMAL(38, 12),
-          next_funding_ts BIGINT,
-          funding_interval_hours INTEGER,
-          revision INTEGER
-        );
-        INSERT INTO stage_cold_deriv_cov BY NAME
-        SELECT *
-        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
-        WHERE instrument_id = ${sqlStringLiteral(instrumentId)};
-      `);
-      sources.push("SELECT kind, granularity, ts_event FROM stage_cold_deriv_cov");
+    type HotPair = (typeof hotPairs)[number];
+    const hotBySubKey = new Map<string, HotPair[]>();
+    for (const pair of hotPairs) {
+      const exactSubKey =
+        pair.granularity && pair.granularity !== "settlement"
+          ? `${pair.kind}__${pair.granularity}`
+          : pair.kind;
+      const targetSubKey = partsBySubKey.has(exactSubKey)
+        ? exactSubKey
+        : partsBySubKey.has(pair.kind)
+          ? pair.kind
+          : exactSubKey;
+      let list = hotBySubKey.get(targetSubKey);
+      if (!list) {
+        list = [];
+        hotBySubKey.set(targetSubKey, list);
+      }
+      list.push(pair);
+    }
 
-      if (hotPairs.length > 0) {
-        await conn.run(
-          "CREATE TEMP TABLE stage_hot_deriv_ts (kind VARCHAR, granularity VARCHAR, ts_event BIGINT)",
-        );
-        const stmt = await conn.prepare("INSERT INTO stage_hot_deriv_ts VALUES ($1, $2, $3)");
-        try {
-          for (const pair of hotPairs) {
-            stmt.bindVarchar(1, pair.kind);
-            if (pair.granularity) {
-              stmt.bindVarchar(2, pair.granularity);
-            } else {
-              stmt.bindNull(2);
+    const allSubKeys = Array.from(
+      new Set<string>([...partsBySubKey.keys(), ...hotBySubKey.keys()]),
+    );
+
+    await this.session.withConnection(async (conn) => {
+      for (const subKey of allSubKeys) {
+        const subParts = partsBySubKey.get(subKey) ?? [];
+        const subHot = hotBySubKey.get(subKey) ?? [];
+        const sepIdx = subKey.indexOf("__");
+
+        if (subParts.length === 0) {
+          const seenByGran = new Map<string, Set<number>>();
+          const boundsByGran = new Map<string, { minTs: number; maxTs: number }>();
+          for (const pair of subHot) {
+            const gran = pair.granularity ?? "";
+            let set = seenByGran.get(gran);
+            if (!set) {
+              set = new Set<number>();
+              seenByGran.set(gran, set);
             }
-            stmt.bindBigInt(3, BigInt(pair.tsEvent));
-            await stmt.run();
-            stmt.clearBindings();
+            set.add(pair.tsEvent);
+            const cur = boundsByGran.get(gran);
+            if (!cur) {
+              boundsByGran.set(gran, { minTs: pair.tsEvent, maxTs: pair.tsEvent });
+            } else {
+              if (pair.tsEvent < cur.minTs) cur.minTs = pair.tsEvent;
+              if (pair.tsEvent > cur.maxTs) cur.maxTs = pair.tsEvent;
+            }
           }
-        } finally {
-          stmt.destroySync();
+          for (const [gran, set] of seenByGran) {
+            const b = boundsByGran.get(gran)!;
+            const kind = (sepIdx > 0 ? subKey.slice(0, sepIdx) : subHot[0]!.kind) as DerivativeKind;
+            mergeKindStat(kind, gran, b.minTs, b.maxTs, set.size);
+          }
+          continue;
         }
-        sources.push("SELECT kind, granularity, ts_event FROM stage_hot_deriv_ts");
-      }
 
-      const res = await conn.run(`
-        WITH combined AS (
-          ${sources.join("\nUNION ALL\n")}
-        )
-        SELECT
-          kind,
-          MIN(ts_event) AS min_ts,
-          MAX(ts_event) AS max_ts,
-          COUNT(DISTINCT COALESCE(granularity, '') || '|' || CAST(ts_event AS VARCHAR)) AS cnt
-        FROM combined
-        GROUP BY kind
-      `);
-      const granRes = await conn.run(`
-        WITH combined AS (
-          ${sources.join("\nUNION ALL\n")}
-        )
-        SELECT DISTINCT kind, granularity
-        FROM combined
-        WHERE granularity IS NOT NULL AND granularity != ''
-      `);
-      const granRows = await granRes.getRowObjectsJS();
-      const gransByKind = new Map<DerivativeKind, Set<string>>();
-      for (const [k, set] of partitionGransByKind) {
-        gransByKind.set(k, new Set(set));
-      }
-      for (const grow of granRows) {
-        const k = grow.kind as DerivativeKind;
-        const g = grow.granularity as string;
-        let gSet = gransByKind.get(k);
-        if (!gSet) {
-          gSet = new Set<string>();
-          gransByKind.set(k, gSet);
-        }
-        gSet.add(g);
-      }
+        const parquetFilesSql = subParts
+          .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+          .join(", ");
 
-      const rows = await res.getRowObjectsJS();
-      for (const row of rows) {
-        const kind = row.kind as DerivativeKind;
-        const earliestTs = bigintToSafeInt(row.min_ts, "deriv_min_ts");
-        const latestTs = bigintToSafeInt(row.max_ts, "deriv_max_ts");
-        const recordCount = bigintToSafeInt(row.cnt, "deriv_count");
-        if (recordCount > 0) {
-          out.set(kind, {
-            earliestTs,
-            latestTs,
-            recordCount,
-            granularities: sortGrans(gransByKind.get(kind) ?? []),
-          });
+        if (sepIdx > 0) {
+          const kind = subKey.slice(0, sepIdx) as DerivativeKind;
+          const gran = subKey.slice(sepIdx + 2);
+          const sources: string[] = [
+            `
+            SELECT ts_event
+            FROM read_parquet([${parquetFilesSql}])
+            WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+            `,
+          ];
+          if (subHot.length > 0) {
+            await conn.run("CREATE TEMP TABLE stage_sub_hot_ts (ts_event BIGINT)");
+            const appender = await conn.createAppender("stage_sub_hot_ts", null, "temp");
+            try {
+              for (const pair of subHot) {
+                appender.appendBigInt(BigInt(pair.tsEvent));
+                appender.endRow();
+              }
+              appender.flushSync();
+            } finally {
+              appender.closeSync();
+            }
+            sources.push("SELECT ts_event FROM stage_sub_hot_ts");
+          }
+          const res = await conn.run(`
+            SELECT
+              MIN(ts_event) AS min_ts,
+              MAX(ts_event) AS max_ts,
+              COUNT(DISTINCT ts_event) AS cnt
+            FROM (
+              ${sources.join("\nUNION ALL\n")}
+            )
+          `);
+          await conn.run("DROP TABLE IF EXISTS stage_sub_hot_ts;");
+          const rows = await res.getRowObjectsJS();
+          const row = rows[0];
+          if (row && row.min_ts !== null && row.max_ts !== null) {
+            const cnt = bigintToSafeInt(row.cnt, "deriv_sub_cnt");
+            mergeKindStat(
+              kind,
+              gran,
+              bigintToSafeInt(row.min_ts, "deriv_sub_min_ts"),
+              bigintToSafeInt(row.max_ts, "deriv_sub_max_ts"),
+              cnt,
+            );
+          }
+        } else {
+          const descRes = await conn.run(
+            `DESCRIBE SELECT * FROM read_parquet([${parquetFilesSql}], union_by_name = true)`,
+          );
+          const descRows = await descRes.getRowObjectsJS();
+          const hasGranCol = descRows.some((r) => r.column_name === "granularity");
+          const granExpr = hasGranCol ? "COALESCE(granularity, '')" : "''";
+
+          const sources: string[] = [
+            `
+            SELECT kind, ${granExpr} AS gran, ts_event
+            FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+            WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+            `,
+          ];
+          if (subHot.length > 0) {
+            await conn.run(
+              "CREATE TEMP TABLE stage_sub_hot_deriv_ts (kind VARCHAR, gran VARCHAR, ts_event BIGINT)",
+            );
+            const appender = await conn.createAppender("stage_sub_hot_deriv_ts", null, "temp");
+            try {
+              for (const pair of subHot) {
+                appender.appendVarchar(pair.kind);
+                appender.appendVarchar(pair.granularity ?? "");
+                appender.appendBigInt(BigInt(pair.tsEvent));
+                appender.endRow();
+              }
+              appender.flushSync();
+            } finally {
+              appender.closeSync();
+            }
+            sources.push("SELECT kind, gran, ts_event FROM stage_sub_hot_deriv_ts");
+          }
+          const res = await conn.run(`
+            SELECT
+              kind,
+              gran,
+              MIN(ts_event) AS min_ts,
+              MAX(ts_event) AS max_ts,
+              COUNT(DISTINCT ts_event) AS cnt
+            FROM (
+              ${sources.join("\nUNION ALL\n")}
+            )
+            GROUP BY kind, gran
+          `);
+          await conn.run("DROP TABLE IF EXISTS stage_sub_hot_deriv_ts;");
+          const rows = await res.getRowObjectsJS();
+          for (const row of rows) {
+            if (row.min_ts === null || row.max_ts === null) continue;
+            const kind = row.kind as DerivativeKind;
+            const gran = (row.gran as string) ?? "";
+            const cnt = bigintToSafeInt(row.cnt, "deriv_kind_cnt");
+            mergeKindStat(
+              kind,
+              gran,
+              bigintToSafeInt(row.min_ts, "deriv_kind_min_ts"),
+              bigintToSafeInt(row.max_ts, "deriv_kind_max_ts"),
+              cnt,
+            );
+          }
         }
       }
-      return out;
     });
+
+    for (const [kind, acc] of accByKind) {
+      out.set(kind, {
+        earliestTs: acc.earliestTs,
+        latestTs: acc.latestTs,
+        recordCount: acc.recordCount,
+        granularities: sortGrans(acc.granularities),
+      });
+    }
+    return out;
   }
 
   close(): void {

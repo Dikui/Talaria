@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import {
   BarRecordSchema,
@@ -137,10 +139,16 @@ export function mapDuckOrderBookSummaryRow(
  */
 export class DuckDbSession {
   private instancePromise: Promise<DuckDBInstance> | null = null;
+  private tempDir: string | null = null;
 
   private async getInstance(): Promise<DuckDBInstance> {
     if (!this.instancePromise) {
-      this.instancePromise = DuckDBInstance.create(":memory:");
+      this.tempDir = mkdtempSync(path.join(os.tmpdir(), "talaria-duckdb-"));
+      this.instancePromise = DuckDBInstance.create(":memory:", {
+        memory_limit: "768MB",
+        threads: "4",
+        temp_directory: this.tempDir,
+      });
     }
     return this.instancePromise;
   }
@@ -156,9 +164,29 @@ export class DuckDbSession {
   }
 
   close(): void {
+    const dirToClean = this.tempDir;
+    this.tempDir = null;
     if (this.instancePromise) {
-      void this.instancePromise.then((inst) => inst.closeSync()).catch(() => {});
+      const pending = this.instancePromise;
       this.instancePromise = null;
+      void pending
+        .then((inst) => inst.closeSync())
+        .catch(() => {})
+        .finally(() => {
+          if (dirToClean) {
+            try {
+              rmSync(dirToClean, { recursive: true, force: true });
+            } catch {
+              // Ignore temp dir cleanup errors
+            }
+          }
+        });
+    } else if (dirToClean) {
+      try {
+        rmSync(dirToClean, { recursive: true, force: true });
+      } catch {
+        // Ignore temp dir cleanup errors
+      }
     }
   }
 }

@@ -883,34 +883,21 @@ export class TalariaDataFoundation implements DataFoundation {
           subKey: tf,
         });
         const hotTsEvents = this.hotStore.readBarTsEvents(instrumentId, tf);
-        const tsEvents = await this.coldStore.listDistinctBarTsEvents(
+        const tfCov = await this.coldStore.summarizeBarTimeframeCoverage(
           instrumentId,
           tf,
           barPartitions,
           hotTsEvents,
         );
-        if (tsEvents.length === 0) {
+        if (!tfCov) {
           continue;
-        }
-        const tfMs = timeframeToMs(tf);
-        const gapWindows: BarGapWindow[] = [];
-        for (let i = 1; i < tsEvents.length; i += 1) {
-          const prevTs = tsEvents[i - 1]!;
-          const nextTs = tsEvents[i]!;
-          const expectedNext = barCloseTs(prevTs, tf);
-          if (nextTs > expectedNext) {
-            gapWindows.push({
-              startTs: expectedNext,
-              endTs: Math.max(expectedNext, nextTs - tfMs),
-            });
-          }
         }
         timeframeSummaries.push({
           timeframe: tf,
-          earliestBarTs: tsEvents[0]!,
-          latestBarTs: tsEvents[tsEvents.length - 1]!,
-          barCount: tsEvents.length,
-          gapWindows,
+          earliestBarTs: tfCov.earliestBarTs,
+          latestBarTs: tfCov.latestBarTs,
+          barCount: tfCov.barCount,
+          gapWindows: [...tfCov.gapWindows],
         });
       }
 

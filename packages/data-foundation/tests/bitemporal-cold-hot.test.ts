@@ -836,4 +836,233 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     manifestStore.close();
     hotStore.close();
   });
+
+  // Scale: medium | Kind: regression | Provenance: partition-pruning-pit-and-streaming-coverage
+  it("preserves exact bitemporal PIT bars, ASOF carry-forward anchors, beforeTs scroll, and streaming bar gap coverage across >10 partitions", async () => {
+    const dataDir = makeTempDataDir();
+    const hotStore = new HotStore(dataDir);
+    const manifestStore = new ManifestStore(dataDir);
+    const coldStore = new ColdStore(dataDir);
+
+    const validInst = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    const hMs = 3_600_000;
+    const barPartitions = [];
+    const derivPartitions = [];
+
+    // Create 12 monthly bar partitions (months 0..11 of 2024), 4 hourly bars per month,
+    // leaving an intentional 1-hour interior gap in month 5 (bar index 2 skipped).
+    for (let m = 0; m < 12; m += 1) {
+      const monthKey = `2024-${String(m + 1).padStart(2, "0")}`;
+      const baseTs = Date.UTC(2024, m, 1, 0, 0, 0);
+      const monthBars: BarRecord[] = [];
+      for (let b = 0; b < 4; b += 1) {
+        if (m === 5 && b === 2) continue; // intentional gap at baseTs + 2*hMs
+        const tsEvent = baseTs + b * hMs;
+        monthBars.push(
+          makeBar({
+            instrumentId: validInst.instrumentId,
+            timeframe: "1h",
+            tsEvent,
+            tsAvailable: tsEvent + hMs,
+            close: assertDecimalStr(String(40_000 + m * 100 + b)),
+          }),
+        );
+      }
+      hotStore.appendBarsBatch(monthBars);
+      const hotRows = hotStore.readAllBarsForFlush();
+      const bPart = await coldStore.exportBarsPartition(
+        validInst,
+        "1h",
+        monthKey,
+        hotRows,
+        baseTs + 10 * hMs,
+      );
+      barPartitions.push(bPart);
+
+      // Export an older pre-window ASOF carry-forward funding_rate in month 2 (and another in month 11)
+      // plus monthly mark_price across all 12 months.
+      const derivRowsInput: DerivativeRecord[] = [
+        makeDeriv({
+          instrumentId: validInst.instrumentId,
+          kind: "mark_price",
+          granularity: "1h",
+          tsEvent: baseTs,
+          tsAvailable: baseTs + hMs,
+          value: String(40_000 + m * 100),
+        }),
+      ];
+      if (m === 2 || m === 11) {
+        derivRowsInput.push(
+          makeDeriv({
+            instrumentId: validInst.instrumentId,
+            kind: "funding_rate",
+            granularity: "settlement",
+            tsEvent: baseTs,
+            tsAvailable: baseTs + hMs,
+            value: m === 2 ? "0.00025" : "0.0005",
+          }),
+        );
+      }
+      hotStore.appendDerivativesBatch(derivRowsInput);
+      const hotDerivs = hotStore.readAllDerivativesForFlush();
+      const markRows = hotDerivs.filter((r) => r.record.kind === "mark_price");
+      const fundingRows = hotDerivs.filter((r) => r.record.kind === "funding_rate");
+      const createdParts = [];
+      const markPart = await coldStore.exportDerivativesPartition(
+        validInst,
+        "mark_price",
+        monthKey,
+        markRows,
+        baseTs + 10 * hMs,
+        "1h",
+      );
+      createdParts.push(markPart);
+      derivPartitions.push(markPart);
+      if (fundingRows.length > 0) {
+        const fPart = await coldStore.exportDerivativesPartition(
+          validInst,
+          "funding_rate",
+          monthKey,
+          fundingRows,
+          baseTs + 10 * hMs,
+          "settlement",
+        );
+        createdParts.push(fPart);
+        derivPartitions.push(fPart);
+      }
+      hotStore.commitFlushWithManifest(
+        manifestStore.dbPath,
+        [bPart, ...createdParts],
+        hotRows.map((r) => r.rowId),
+        hotDerivs.map((r) => r.rowId),
+      );
+    }
+
+    // Add an overlapping bitemporal revision in month 11 with a later tsAvailable
+    const decBase = Date.UTC(2024, 11, 1, 0, 0, 0);
+    const revAvailableTs = decBase + 20 * hMs;
+    hotStore.appendBarsBatch([
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1h",
+        tsEvent: decBase + 3 * hMs,
+        tsAvailable: revAvailableTs,
+        close: assertDecimalStr("99999.9"),
+      }),
+    ]);
+    const revHot = hotStore.readAllBarsForFlush();
+    const revPart = await coldStore.exportBarsPartition(
+      validInst,
+      "1h",
+      "2024-12",
+      revHot,
+      revAvailableTs,
+    );
+    hotStore.commitFlushWithManifest(
+      manifestStore.dbPath,
+      [revPart],
+      revHot.map((r) => r.rowId),
+      [],
+    );
+    barPartitions.push(revPart);
+
+    // 1) Tail query before revision (cutoff = decBase + 4*hMs) must ignore revPart and still get Dec bars + Dec funding_rate
+    const beforeRev = await coldStore.queryPit(
+      {
+        instrumentId: validInst.instrumentId,
+        timeframe: "1h",
+        cutoffTs: decBase + 4 * hMs,
+        limitBars: 4,
+        includeDerivatives: true,
+      },
+      validInst,
+      barPartitions.filter((p) => p.minTsAvailable <= decBase + 4 * hMs),
+      derivPartitions.filter((p) => p.minTsAvailable <= decBase + 4 * hMs),
+      [],
+      [],
+    );
+    expect(beforeRev.bars).toHaveLength(4);
+    expect(beforeRev.bars[3]!.close).toBe("41103");
+    expect(beforeRev.derivatives.find((d) => d.kind === "funding_rate")?.value).toBe("0.0005");
+
+    // 2) Tail query after revision sees "99999.9"
+    const afterRev = await coldStore.queryPit(
+      {
+        instrumentId: validInst.instrumentId,
+        timeframe: "1h",
+        cutoffTs: revAvailableTs,
+        limitBars: 4,
+        includeDerivatives: true,
+      },
+      validInst,
+      barPartitions,
+      derivPartitions,
+      [],
+      [],
+    );
+    expect(afterRev.bars[3]!.close).toBe("99999.9");
+
+    // 3) Scrolled-back beforeTs query in month 8 (Sep 2024) must trigger tail fallback & carry forward month 2 funding_rate (0.00025)!
+    const sepCutoff = Date.UTC(2024, 8, 1, 2, 0, 0);
+    const sepView = await coldStore.queryPit(
+      {
+        instrumentId: validInst.instrumentId,
+        timeframe: "1h",
+        cutoffTs: revAvailableTs,
+        beforeTs: sepCutoff,
+        maxEventTs: sepCutoff - hMs,
+        limitBars: 6,
+        includeDerivatives: true,
+      },
+      validInst,
+      barPartitions,
+      derivPartitions,
+      [],
+      [],
+    );
+    expect(sepView.bars).toHaveLength(6);
+    expect(sepView.bars[5]!.tsEvent).toBe(Date.UTC(2024, 8, 1, 1, 0, 0));
+    expect(sepView.derivatives.find((d) => d.kind === "funding_rate")?.value).toBe("0.00025");
+
+    // 4) summarizeBarTimeframeCoverage detects the month-5 interior gap across 13 cold partitions + 1 hot bar
+    const jan2025 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    hotStore.appendBarsBatch([
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1h",
+        tsEvent: jan2025,
+        tsAvailable: jan2025 + hMs,
+        close: assertDecimalStr("50000"),
+      }),
+    ]);
+    const cov = await coldStore.summarizeBarTimeframeCoverage(
+      validInst.instrumentId,
+      "1h",
+      barPartitions,
+      hotStore.readBarTsEvents(validInst.instrumentId, "1h"),
+    );
+    expect(cov?.barCount).toBe(12 * 4 - 1 + 1);
+    const junBase = Date.UTC(2024, 5, 1, 0, 0, 0);
+    expect(cov?.gapWindows).toContainEqual({
+      startTs: junBase + 2 * hMs,
+      endTs: junBase + 2 * hMs,
+    });
+
+    coldStore.close();
+    manifestStore.close();
+    hotStore.close();
+  });
 });
