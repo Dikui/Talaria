@@ -1,26 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SerializedDockview } from "dockview-react";
 import {
   Bell,
   BookOpen,
   Bot,
   ChevronDown,
   ChevronUp,
-  Columns2,
   Database,
   Languages,
   Layers,
-  LayoutGrid,
   Link2,
   Moon,
   OctagonAlert,
-  PanelRightClose,
-  Rows2,
+  Plus,
+  RotateCcw,
   ScrollText,
   Search,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Square,
   Sun,
 } from "lucide-react";
 import {
@@ -32,6 +30,7 @@ import {
   type AuditRecord,
   type BarRecord,
   type ChartOverlay,
+  type ChartOverlayGeometry,
   type ClearViewingCacheResult,
   type ContractType,
   type CoreEvent,
@@ -59,18 +58,35 @@ import {
   type VenueDescriptor,
   type ViewingCacheStats,
 } from "@talaria/types";
+import {
+  ChartSyncHub,
+  DEFAULT_LINKAGE_SETTINGS,
+  LINKAGE_KEYS,
+  type ChartLinkageKey,
+  type ChartLinkageSettings,
+} from "../chart/chart-sync-hub.js";
 import { AlertsAuditPanel } from "./components/AlertsAuditPanel.js";
 import { ChartPane } from "./components/ChartPane.js";
+import {
+  ChartWorkspace,
+  type ChartWorkspaceHandle,
+  clearPersistedWorkspaceLayout,
+  loadPersistedWorkspaceLayout,
+} from "./components/ChartWorkspace.js";
+import type {
+  CreateCanvasOverlayInput,
+  DrawingBridge,
+  DrawingToolbarSnapshot,
+} from "../chart/drawing-bridge.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import { DrawingToolbar } from "./components/DrawingToolbar.js";
 import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
-import { PerpMicrostructurePanel } from "./components/PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
 import {
   OVERLAY_KIND_GROUP_MAP,
   WorkbenchContext,
   type BottomConsoleTab,
-  type ChartLayoutMode,
   type ChartPaneBinding,
   type ChartPaneSlot,
   type OverlayKindFilterGroup,
@@ -79,10 +95,12 @@ import {
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
 import { formatDisplayPrice } from "./lib/format.js";
-import type {
-  PluginDescriptor,
-  TalariaGatewayClient,
-  WsConnectionStatus,
+import {
+  GatewayHttpError,
+  type HumanOverlayEditInput,
+  type PluginDescriptor,
+  type TalariaGatewayClient,
+  type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
   getWorkbenchMessages,
@@ -106,17 +124,24 @@ const MAX_COMPUTE_STATE_BARS = 2000;
 
 type MobileTabId = "chart" | "plugins-overlays" | "draft-inbox" | "alerts-audit";
 
-const DEFAULT_PANE_SLOTS: readonly ChartPaneSlot[] = [
-  { id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-  { id: "pane-1", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-  { id: "pane-2", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
-  { id: "pane-3", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
-];
+const DEFAULT_PANE_SLOT: ChartPaneSlot = {
+  id: "pane-0",
+  instrumentId: "BINANCE:BTC-USDT-PERP",
+  timeframe: "1h",
+};
 
-function getVisiblePaneCount(layout: ChartLayoutMode): number {
-  if (layout === "single") return 1;
-  if (layout === "split-v" || layout === "split-h") return 2;
-  return 4;
+function computeNextPaneSeq(panes: readonly ChartPaneSlot[]): number {
+  let maxSeq = 0;
+  for (const pane of panes) {
+    const match = /^pane-(\d+)$/.exec(pane.id);
+    if (match) {
+      const seq = Number(match[1]);
+      if (Number.isFinite(seq) && seq >= maxSeq) {
+        maxSeq = seq + 1;
+      }
+    }
+  }
+  return Math.max(1, maxSeq);
 }
 
 interface PaneRuntimeState {
@@ -209,6 +234,37 @@ function mergeOverlays(
   return Array.from(byId.values());
 }
 
+function collectSupersededOverlayIds(overlays: readonly ChartOverlay[]): Set<string> {
+  const ids = new Set<string>();
+  for (const ov of overlays) {
+    if (!ov.active) continue;
+    for (const link of ov.lineage) {
+      ids.add(link.parentOverlayId);
+    }
+  }
+  return ids;
+}
+
+function reconcilePaneOverlays(
+  persisted: readonly ChartOverlay[],
+  previous: readonly ChartOverlay[],
+): ChartOverlay[] {
+  const supersededIds = collectSupersededOverlayIds(persisted);
+  const unpersistedDeterministic = previous.filter(
+    (ov) => ov.active && ov.source === "DETERMINISTIC" && !supersededIds.has(ov.overlayId),
+  );
+  return mergeOverlays(persisted, unpersistedDeterministic);
+}
+
+const DEFAULT_DRAWING_TOOLBAR_STATE: DrawingToolbarSnapshot = {
+  supported: false,
+  activeTool: null,
+  mode: null,
+  snapMode: "off",
+  canUndo: false,
+  canRedo: false,
+};
+
 function extendTsBounds(
   earliest: number | undefined,
   latest: number | undefined,
@@ -231,12 +287,30 @@ export function App({
   initialKeepDaemonOnClose = false,
   initialLocale,
 }: AppProps) {
-  const [chartLayout, setChartLayout] = useState<ChartLayoutMode>("single");
-  const [linkSymbol, setLinkSymbol] = useState<boolean>(false);
-  const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(DEFAULT_PANE_SLOTS);
-  const [focusedPaneId, setFocusedPaneId] = useState<string>("pane-0");
+  const [initialWorkspace] = useState(() => loadPersistedWorkspaceLayout());
+  const latestDockviewLayoutRef = useRef<SerializedDockview | null>(
+    initialWorkspace?.dockview ?? null,
+  );
+  const [linkageSettings, setLinkageSettings] = useState<ChartLinkageSettings>(
+    () => initialWorkspace?.linkage ?? DEFAULT_LINKAGE_SETTINGS,
+  );
+  const [linkMenuOpen, setLinkMenuOpen] = useState<boolean>(false);
+  const linkMenuRef = useRef<HTMLDivElement | null>(null);
+  const [paneSlots, setPaneSlots] = useState<readonly ChartPaneSlot[]>(
+    () => initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT],
+  );
+  const [focusedPaneId, setFocusedPaneId] = useState<string>(
+    () => initialWorkspace?.focusedPaneId ?? DEFAULT_PANE_SLOT.id,
+  );
+  const [layoutResetVersion, setLayoutResetVersion] = useState<number>(0);
   const [paneDataById, setPaneDataById] = useState<Readonly<Record<string, PaneRuntimeState>>>(
-    () => ({ "pane-0": EMPTY_PANE_RUNTIME_STATE }),
+    () => {
+      const initial: Record<string, PaneRuntimeState> = {};
+      for (const pane of initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT]) {
+        initial[pane.id] = EMPTY_PANE_RUNTIME_STATE;
+      }
+      return initial;
+    },
   );
   const [venues, setVenues] = useState<readonly VenueDescriptor[]>([]);
   const [venueCapabilities, setVenueCapabilities] = useState<readonly VenueDataCapability[]>([]);
@@ -257,6 +331,27 @@ export function App({
     initialKeepDaemonOnClose,
   );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [drawingNotice, setDrawingNotice] = useState<string | null>(null);
+  const drawingNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showDrawingNotice = useCallback((message: string) => {
+    setDrawingNotice(message);
+    if (drawingNoticeTimerRef.current !== null) {
+      clearTimeout(drawingNoticeTimerRef.current);
+    }
+    drawingNoticeTimerRef.current = setTimeout(() => {
+      setDrawingNotice(null);
+      drawingNoticeTimerRef.current = null;
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (drawingNoticeTimerRef.current !== null) {
+        clearTimeout(drawingNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
   const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
@@ -280,6 +375,57 @@ export function App({
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
   const [audits, setAudits] = useState<readonly AuditRecord[]>([]);
   const [inspectedSnapshot, setInspectedSnapshot] = useState<EvidenceSnapshot | null>(null);
+  const [selectedOverlayIds, setSelectedOverlayIds] = useState<readonly string[]>([]);
+
+  const paneDrawingHandlesRef = useRef<
+    Map<string, { readonly bridge: DrawingBridge; readonly focusChart: () => void }>
+  >(new Map());
+  const [focusedToolbarState, setFocusedToolbarState] = useState<DrawingToolbarSnapshot>(
+    DEFAULT_DRAWING_TOOLBAR_STATE,
+  );
+  const focusedToolbarUnsubRef = useRef<(() => void) | null>(null);
+
+  const subscribeFocusedDrawingBridge = useCallback((paneId: string) => {
+    focusedToolbarUnsubRef.current?.();
+    focusedToolbarUnsubRef.current = null;
+    const handle = paneDrawingHandlesRef.current.get(paneId);
+    if (!handle) {
+      setFocusedToolbarState(DEFAULT_DRAWING_TOOLBAR_STATE);
+      return;
+    }
+    focusedToolbarUnsubRef.current = handle.bridge.subscribeToolbarState((snap) => {
+      setFocusedToolbarState(snap);
+    });
+  }, []);
+
+  const registerPaneDrawingBridge = useCallback(
+    (paneId: string, bridge: DrawingBridge, focusChart: () => void) => {
+      const entry = { bridge, focusChart };
+      paneDrawingHandlesRef.current.set(paneId, entry);
+      if (focusedPaneRef.current.id === paneId) {
+        subscribeFocusedDrawingBridge(paneId);
+      }
+      return () => {
+        if (paneDrawingHandlesRef.current.get(paneId) === entry) {
+          paneDrawingHandlesRef.current.delete(paneId);
+          if (focusedPaneRef.current.id === paneId) {
+            focusedToolbarUnsubRef.current?.();
+            focusedToolbarUnsubRef.current = null;
+            setFocusedToolbarState(DEFAULT_DRAWING_TOOLBAR_STATE);
+          }
+        }
+      };
+    },
+    [subscribeFocusedDrawingBridge],
+  );
+
+  useEffect(() => {
+    subscribeFocusedDrawingBridge(focusedPaneId);
+    return () => {
+      focusedToolbarUnsubRef.current?.();
+      focusedToolbarUnsubRef.current = null;
+    };
+  }, [focusedPaneId, subscribeFocusedDrawingBridge]);
 
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false,
@@ -287,15 +433,14 @@ export function App({
   const [mobileTab, setMobileTab] = useState<MobileTabId>("chart");
 
   const [rightInspectorTab, setRightInspectorTab] = useState<RightInspectorTab | null>(null);
+  const [openSideTabs, setOpenSideTabs] = useState<readonly RightInspectorTab[]>([]);
   const [bottomConsoleTab, setBottomConsoleTab] = useState<BottomConsoleTab | null>(null);
   const [focusedPluginId, setFocusedPluginId] = useState<string | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<ChartWorkspaceHandle | null>(null);
 
-  const visiblePanes = useMemo(
-    () => paneSlots.slice(0, getVisiblePaneCount(chartLayout)),
-    [paneSlots, chartLayout],
-  );
+  const visiblePanes = paneSlots;
   const isMultiPane = visiblePanes.length > 1;
   const focusedPane = useMemo(
     () => visiblePanes.find((p) => p.id === focusedPaneId) ?? visiblePanes[0]!,
@@ -327,7 +472,12 @@ export function App({
     Record<string, ReturnType<typeof setTimeout> | undefined>
   >({});
   const focusMetaSeqRef = useRef<number>(0);
-  const pickerTargetPaneIdRef = useRef<string | null>(null);
+  const nextPaneSeqRef = useRef<number>(
+    computeNextPaneSeq(initialWorkspace?.panes ?? [DEFAULT_PANE_SLOT]),
+  );
+  const pickerIntentRef = useRef<
+    { readonly kind: "replace"; readonly paneId: string | null } | { readonly kind: "new-chart" }
+  >({ kind: "replace", paneId: null });
   const bootstrappedRef = useRef<boolean>(false);
   const bootstrappedClientRef = useRef<TalariaGatewayClient | null>(null);
 
@@ -337,8 +487,12 @@ export function App({
   focusedPaneRef.current = focusedPane;
   const paneSlotsRef = useRef(paneSlots);
   paneSlotsRef.current = paneSlots;
-  const linkSymbolRef = useRef(linkSymbol);
-  linkSymbolRef.current = linkSymbol;
+  const linkageSettingsRef = useRef(linkageSettings);
+  linkageSettingsRef.current = linkageSettings;
+  const chartSyncHubRef = useRef<ChartSyncHub | null>(null);
+  if (!chartSyncHubRef.current) {
+    chartSyncHubRef.current = new ChartSyncHub(linkageSettings);
+  }
 
   for (const pane of visiblePanes) {
     const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
@@ -416,6 +570,30 @@ export function App({
   );
 
   useEffect(() => {
+    chartSyncHubRef.current?.setFocusedPaneId(focusedPane.id);
+  }, [focusedPane.id]);
+
+  useEffect(() => {
+    if (!linkMenuOpen || typeof document === "undefined") return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (linkMenuRef.current && !linkMenuRef.current.contains(event.target as Node)) {
+        setLinkMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLinkMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [linkMenuOpen]);
+
+  useEffect(() => {
     if (!settingsMenuOpen || typeof document === "undefined") return;
     const handlePointerDown = (event: MouseEvent) => {
       if (settingsRef.current && !settingsRef.current.contains(event.target as Node)) {
@@ -487,7 +665,7 @@ export function App({
 
   const setPaneInstrument = useCallback((paneId: string, nextInstrumentId: string) => {
     setPaneSlots((prev) => {
-      const next = linkSymbolRef.current
+      const next = linkageSettingsRef.current.symbol
         ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
         : prev.map((slot) =>
             slot.id === paneId ? { ...slot, instrumentId: nextInstrumentId } : slot,
@@ -499,7 +677,10 @@ export function App({
 
   const setInstrumentId = useCallback(
     (nextInstrumentId: string) => {
-      const targetId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
+      const targetId =
+        pickerIntentRef.current.kind === "replace" && pickerIntentRef.current.paneId
+          ? pickerIntentRef.current.paneId
+          : focusedPaneRef.current.id;
       setPaneInstrument(targetId, nextInstrumentId);
     },
     [setPaneInstrument],
@@ -507,9 +688,11 @@ export function App({
 
   const setPaneTimeframe = useCallback((paneId: string, nextTimeframe: Timeframe) => {
     setPaneSlots((prev) => {
-      const next = prev.map((slot) =>
-        slot.id === paneId ? { ...slot, timeframe: nextTimeframe } : slot,
-      );
+      const next = linkageSettingsRef.current.timeframe
+        ? prev.map((slot) => ({ ...slot, timeframe: nextTimeframe }))
+        : prev.map((slot) =>
+            slot.id === paneId ? { ...slot, timeframe: nextTimeframe } : slot,
+          );
       paneSlotsRef.current = next;
       return next;
     });
@@ -1123,7 +1306,10 @@ export function App({
             void gatewayClient
               .listOverlays(pane.instrumentId, pane.timeframe)
               .then((overlayList) => {
-                updatePaneData(pane.id, (cur) => ({ ...cur, overlays: overlayList }));
+                updatePaneData(pane.id, (cur) => ({
+                  ...cur,
+                  overlays: reconcilePaneOverlays(overlayList, cur.overlays),
+                }));
               })
               .catch(() => {});
           }
@@ -1229,6 +1415,79 @@ export function App({
     [gatewayClient, runMutation],
   );
 
+  const refreshOverlaysForInstrument = useCallback(
+    async (targetInstrumentId: string) => {
+      const matchingPanes = visiblePanesRef.current.filter(
+        (p) => p.instrumentId === targetInstrumentId,
+      );
+      const uniqueTimeframes = Array.from(new Set(matchingPanes.map((p) => p.timeframe)));
+      const [auditList, ...tfResults] = await Promise.all([
+        gatewayClient.listAuditRecords(20),
+        ...uniqueTimeframes.map(async (tf) => ({
+          tf,
+          overlays: await gatewayClient.listOverlays(targetInstrumentId, tf),
+        })),
+      ]);
+      const byTimeframe = new Map(tfResults.map((r) => [r.tf, r.overlays]));
+      setPaneDataById((prev) => {
+        const next = { ...prev };
+        for (const pane of matchingPanes) {
+          const persisted = byTimeframe.get(pane.timeframe);
+          if (!persisted) continue;
+          const cur = next[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
+          next[pane.id] = {
+            ...cur,
+            overlays: reconcilePaneOverlays(persisted, cur.overlays),
+          };
+        }
+        return next;
+      });
+      setAudits(auditList);
+    },
+    [gatewayClient],
+  );
+
+  const persistHumanOverlayEdit = useCallback(
+    async (
+      overlayId: string,
+      patch: HumanOverlayEditInput,
+      existing?: ChartOverlay,
+    ): Promise<ChartOverlay> => {
+      try {
+        return await gatewayClient.editOverlayAsHuman(overlayId, patch);
+      } catch (error) {
+        const isNotFound = error instanceof GatewayHttpError && error.statusCode === 404;
+        if (!isNotFound || !existing || existing.source === "HUMAN") {
+          throw error;
+        }
+        const nowTs = Date.now();
+        const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+        const promoted: ChartOverlay = {
+          ...existing,
+          overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+          source: "HUMAN",
+          title: patch.title ?? existing.title,
+          geometry: patch.geometry ?? existing.geometry,
+          lineage: [
+            ...existing.lineage,
+            {
+              parentOverlayId: existing.overlayId,
+              rootOverlayId,
+              previousSource: existing.source,
+              editedBy: "human",
+              editedTs: nowTs,
+            },
+          ],
+          createdTs: nowTs,
+          updatedTs: nowTs,
+          active: true,
+        };
+        return gatewayClient.upsertOverlay(promoted);
+      }
+    },
+    [gatewayClient],
+  );
+
   const addHumanKeyLevel = useCallback(
     async (title: string, price: DecimalStr) => {
       await runMutation(async () => {
@@ -1239,7 +1498,6 @@ export function App({
         const overlay: ChartOverlay = {
           overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
           instrumentId: targetPane.instrumentId,
-          timeframe: targetPane.timeframe,
           kind: "key_level",
           source: "HUMAN",
           title,
@@ -1254,73 +1512,147 @@ export function App({
           active: true,
         };
         await gatewayClient.upsertOverlay(overlay);
-        const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
-          gatewayClient.listAuditRecords(20),
-        ]);
-        const matchingIds = visiblePanesRef.current
-          .filter(
-            (p) =>
-              p.instrumentId === targetPane.instrumentId &&
-              p.timeframe === targetPane.timeframe,
-          )
-          .map((p) => p.id);
-        setPaneDataById((prev) => {
-          const next = { ...prev };
-          for (const id of matchingIds) {
-            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
-            next[id] = {
-              ...cur,
-              overlays: mergeOverlays(
-                overlayList,
-                cur.overlays.filter((o) => o.source === "DETERMINISTIC"),
-              ),
-            };
-          }
-          return next;
-        });
-        setAudits(auditList);
+        await refreshOverlaysForInstrument(targetPane.instrumentId);
       });
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
   );
 
   const editOverlayAsHuman = useCallback(
-    async (overlayId: string, title: string, price?: DecimalStr) => {
+    async (
+      overlayId: string,
+      titleOrPatch: string | HumanOverlayEditInput,
+      price?: DecimalStr,
+    ) => {
       await runMutation(async () => {
         const targetPane = focusedPaneRef.current;
-        const existing = overlays.find((o) => o.overlayId === overlayId);
-        const patch = {
-          title,
-          ...(price && existing?.geometry.kind === "key_level"
-            ? { geometry: { ...existing.geometry, price } }
-            : {}),
-        };
-        await gatewayClient.editOverlayAsHuman(overlayId, patch);
-        const [overlayList, auditList] = await Promise.all([
-          gatewayClient.listOverlays(targetPane.instrumentId, targetPane.timeframe),
-          gatewayClient.listAuditRecords(20),
-        ]);
-        const matchingIds = visiblePanesRef.current
-          .filter(
-            (p) =>
-              p.instrumentId === targetPane.instrumentId &&
-              p.timeframe === targetPane.timeframe,
-          )
-          .map((p) => p.id);
-        setPaneDataById((prev) => {
-          const next = { ...prev };
-          for (const id of matchingIds) {
-            const cur = next[id] ?? EMPTY_PANE_RUNTIME_STATE;
-            next[id] = { ...cur, overlays: overlayList };
-          }
-          return next;
-        });
-        setAudits(auditList);
+        const existing =
+          overlays.find((o) => o.overlayId === overlayId) ??
+          Object.values(paneDataById)
+            .flatMap((d) => d.overlays)
+            .find((o) => o.overlayId === overlayId);
+        const patch: HumanOverlayEditInput =
+          typeof titleOrPatch === "string"
+            ? {
+                title: titleOrPatch,
+                ...(price && existing?.geometry.kind === "key_level"
+                  ? { geometry: { ...existing.geometry, price } }
+                  : {}),
+              }
+            : titleOrPatch;
+        await persistHumanOverlayEdit(overlayId, patch, existing);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
       });
     },
-    [gatewayClient, overlays, runMutation],
+    [
+      overlays,
+      paneDataById,
+      persistHumanOverlayEdit,
+      refreshOverlaysForInstrument,
+      runMutation,
+    ],
   );
+
+  const createCanvasOverlay = useCallback(
+    async (paneId: string, input: CreateCanvasOverlayInput): Promise<ChartOverlay | null> => {
+      let saved: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const nowTs = Date.now();
+        const overlay: ChartOverlay = {
+          overlayId: input.overlayId,
+          instrumentId: targetPane.instrumentId,
+          kind: input.kind,
+          source: "HUMAN",
+          title: input.title,
+          geometry: input.geometry,
+          lineage: [],
+          createdTs: nowTs,
+          updatedTs: nowTs,
+          active: true,
+        };
+        saved = await gatewayClient.upsertOverlay(overlay);
+        await refreshOverlaysForInstrument(targetPane.instrumentId);
+      });
+      return saved;
+    },
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const editCanvasOverlayGeometry = useCallback(
+    async (
+      paneId: string,
+      overlayId: string,
+      geometry: ChartOverlayGeometry,
+      title?: string,
+    ): Promise<ChartOverlay | null> => {
+      let saved: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const existing = (paneDataById[paneId]?.overlays ?? overlays).find(
+          (o) => o.overlayId === overlayId,
+        );
+        const patch: HumanOverlayEditInput = {
+          geometry,
+          ...(title ? { title } : {}),
+        };
+        saved = await persistHumanOverlayEdit(overlayId, patch, existing);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
+      });
+      return saved;
+    },
+    [
+      overlays,
+      paneDataById,
+      persistHumanOverlayEdit,
+      refreshOverlaysForInstrument,
+      runMutation,
+    ],
+  );
+
+  const deactivateCanvasOverlay = useCallback(
+    async (paneId: string, overlayId: string): Promise<ChartOverlay | null> => {
+      if (!gatewayClient.deactivateOverlay) return null;
+      let deactivated: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const existing = (paneDataById[paneId]?.overlays ?? overlays).find(
+          (o) => o.overlayId === overlayId,
+        );
+        deactivated = await gatewayClient.deactivateOverlay!(overlayId);
+        await refreshOverlaysForInstrument(existing?.instrumentId ?? targetPane.instrumentId);
+      });
+      return deactivated;
+    },
+    [gatewayClient, overlays, paneDataById, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const restoreCanvasOverlay = useCallback(
+    async (paneId: string, overlay: ChartOverlay): Promise<ChartOverlay | null> => {
+      let restored: ChartOverlay | null = null;
+      await runMutation(async () => {
+        const targetPane =
+          visiblePanesRef.current.find((p) => p.id === paneId) ?? focusedPaneRef.current;
+        const nextOverlay: ChartOverlay = {
+          ...overlay,
+          instrumentId: overlay.instrumentId || targetPane.instrumentId,
+          active: true,
+          updatedTs: Date.now(),
+        };
+        restored = await gatewayClient.upsertOverlay(nextOverlay);
+        await refreshOverlaysForInstrument(nextOverlay.instrumentId);
+      });
+      return restored;
+    },
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const handleProtectedDeleteBlocked = useCallback(() => {
+    showDrawingNotice(messages.deterministicOverlayProtectedNotice);
+  }, [messages.deterministicOverlayProtectedNotice, showDrawingNotice]);
 
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED") => {
@@ -1351,7 +1683,10 @@ export function App({
             const list = overlaysByMarket.get(`${pane.instrumentId}|${pane.timeframe}`);
             if (list) {
               const cur = next[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
-              next[pane.id] = { ...cur, overlays: list };
+              next[pane.id] = {
+                ...cur,
+                overlays: reconcilePaneOverlays(list, cur.overlays),
+              };
             }
           }
           return next;
@@ -1492,9 +1827,41 @@ export function App({
     [gatewayClient],
   );
 
+  const addChartPane = useCallback(
+    (nextInstrumentId: string) => {
+      const prevFocused = focusedPaneRef.current;
+      const newPaneId = `pane-${nextPaneSeqRef.current}`;
+      nextPaneSeqRef.current += 1;
+      const newSlot: ChartPaneSlot = {
+        id: newPaneId,
+        instrumentId: nextInstrumentId,
+        timeframe: linkageSettingsRef.current.timeframe ? prevFocused.timeframe : "1h",
+      };
+      setPaneSlots((prev) => {
+        const base = linkageSettingsRef.current.symbol
+          ? prev.map((slot) => ({ ...slot, instrumentId: nextInstrumentId }))
+          : prev;
+        const next = [...base, newSlot];
+        paneSlotsRef.current = next;
+        visiblePanesRef.current = next;
+        return next;
+      });
+      focusedPaneRef.current = newSlot;
+      setFocusedPaneId(newPaneId);
+      setPaneDataById((prev) => ({
+        ...prev,
+        [newPaneId]: EMPTY_PANE_RUNTIME_STATE,
+      }));
+      if (nextInstrumentId !== prevFocused.instrumentId) {
+        void syncFocusedInstrumentMeta(nextInstrumentId);
+      }
+    },
+    [syncFocusedInstrumentMeta],
+  );
+
   const selectInstrumentFromVenue = useCallback(
     async (venue: string, nextInstrumentId: string) => {
-      const targetPaneId = pickerTargetPaneIdRef.current ?? focusedPaneRef.current.id;
+      const intent = pickerIntentRef.current;
       await runMutation(async () => {
         const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
         const [instrumentList, auditList] = await Promise.all([
@@ -1503,10 +1870,15 @@ export function App({
         ]);
         setInstruments(instrumentList);
         setAudits(auditList);
-        setPaneInstrument(targetPaneId, selected.instrumentId);
+        if (intent.kind === "new-chart") {
+          addChartPane(selected.instrumentId);
+        } else {
+          const targetPaneId = intent.paneId ?? focusedPaneRef.current.id;
+          setPaneInstrument(targetPaneId, selected.instrumentId);
+        }
       });
     },
-    [gatewayClient, runMutation, setPaneInstrument],
+    [addChartPane, gatewayClient, runMutation, setPaneInstrument],
   );
 
   const openDownloadsModal = useCallback((preselectedInstrument?: Instrument) => {
@@ -1712,16 +2084,24 @@ export function App({
 
   const openRightInspector = useCallback(
     (tab: RightInspectorTab, focusPluginId?: string) => {
-      setRightInspectorTab(tab);
       setFocusedPluginId(focusPluginId ?? null);
+      workspaceRef.current?.openSidePanel(tab);
     },
     [],
   );
 
   const toggleRightInspector = useCallback((tab: RightInspectorTab) => {
-    setRightInspectorTab((prev) => (prev === tab ? null : tab));
     setFocusedPluginId(null);
+    workspaceRef.current?.toggleSidePanel(tab);
   }, []);
+
+  const handleSidePanelsChange = useCallback(
+    (openTabs: readonly RightInspectorTab[], activeSideTab: RightInspectorTab | null) => {
+      setOpenSideTabs(openTabs);
+      setRightInspectorTab(activeSideTab);
+    },
+    [],
+  );
 
   const openBottomConsole = useCallback((tab: BottomConsoleTab) => {
     setBottomConsoleTab(tab);
@@ -1730,6 +2110,84 @@ export function App({
   const toggleBottomConsole = useCallback((tab: BottomConsoleTab) => {
     setBottomConsoleTab((prev) => (prev === tab ? null : tab));
   }, []);
+
+  const toggleLinkage = useCallback((key: ChartLinkageKey) => {
+    const prev = linkageSettingsRef.current;
+    const next: ChartLinkageSettings = {
+      ...prev,
+      [key]: !prev[key],
+    };
+    linkageSettingsRef.current = next;
+    setLinkageSettings(next);
+    chartSyncHubRef.current?.setSettings(next);
+
+    if (key === "symbol" && next.symbol) {
+      const targetInstrumentId = focusedPaneRef.current.instrumentId;
+      setPaneSlots((prevSlots) => {
+        const updated = prevSlots.map((slot) => ({
+          ...slot,
+          instrumentId: targetInstrumentId,
+        }));
+        paneSlotsRef.current = updated;
+        return updated;
+      });
+    } else if (key === "timeframe" && next.timeframe) {
+      const targetTimeframe = focusedPaneRef.current.timeframe;
+      setPaneSlots((prevSlots) => {
+        const updated = prevSlots.map((slot) => ({
+          ...slot,
+          timeframe: targetTimeframe,
+        }));
+        paneSlotsRef.current = updated;
+        return updated;
+      });
+    }
+  }, []);
+
+  const handlePaneSelectionChanged = useCallback(
+    (paneId: string, overlayIds: readonly string[]) => {
+      if (overlayIds.length > 0) {
+        setSelectedOverlayIds(overlayIds);
+        return;
+      }
+      if (paneId === focusedPaneRef.current.id) {
+        setSelectedOverlayIds([]);
+      }
+    },
+    [],
+  );
+
+  const selectOverlay = useCallback((overlayId: string | null) => {
+    const nextIds = overlayId ? [overlayId] : [];
+    setSelectedOverlayIds(nextIds);
+    const focused = focusedPaneRef.current;
+    for (const pane of visiblePanesRef.current) {
+      if (pane.id === focused.id || pane.instrumentId === focused.instrumentId) {
+        paneDrawingHandlesRef.current.get(pane.id)?.bridge.syncSelection(nextIds);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setSelectedOverlayIds((prev) => {
+      if (prev.length === 0) return prev;
+      const loadedPanes = visiblePanes.filter((pane) => {
+        const data = paneDataById[pane.id];
+        return data && !data.loading && data.loadedMarket !== null;
+      });
+      if (loadedPanes.length === 0) return prev;
+      const activeIds = new Set<string>();
+      for (const pane of loadedPanes) {
+        const data = paneDataById[pane.id];
+        if (!data) continue;
+        for (const ov of data.overlays) {
+          if (ov.active) activeIds.add(ov.overlayId);
+        }
+      }
+      const next = prev.filter((id) => activeIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [paneDataById, visiblePanes]);
 
   const contextValue: WorkbenchContextValue = {
     instrumentId,
@@ -1773,8 +2231,14 @@ export function App({
     audits,
     inspectedSnapshot,
     rightInspectorTab,
+    openSideTabs,
     bottomConsoleTab,
     focusedPluginId,
+    chartSyncHub: chartSyncHubRef.current,
+    linkageSettings,
+    selectedOverlayIds,
+    toggleLinkage,
+    selectOverlay,
     setInstrumentId,
     setTimeframe,
     discoverVenueInstruments,
@@ -1827,56 +2291,84 @@ export function App({
     [syncFocusedInstrumentMeta],
   );
 
-  const setChartLayoutMode = useCallback(
-    (nextLayout: ChartLayoutMode) => {
-      const prevVisible = visiblePanesRef.current;
-      const nextVisible = paneSlotsRef.current.slice(0, getVisiblePaneCount(nextLayout));
-      const prevFocused = focusedPaneRef.current;
-      if (!nextVisible.some((p) => p.id === prevFocused.id)) {
-        const nextFocused = nextVisible[0]!;
-        focusedPaneRef.current = nextFocused;
-        setFocusedPaneId(nextFocused.id);
-        if (nextFocused.instrumentId !== prevFocused.instrumentId) {
-          void syncFocusedInstrumentMeta(nextFocused.instrumentId);
-        }
+  const resetWorkspaceLayout = useCallback(() => {
+    const prevFocused = focusedPaneRef.current;
+    clearPersistedWorkspaceLayout();
+    latestDockviewLayoutRef.current = null;
+    for (const [id, timer] of Object.entries(paneHistoryTimerRef.current)) {
+      if (id !== DEFAULT_PANE_SLOT.id && timer !== undefined) {
+        clearTimeout(timer);
+        delete paneHistoryTimerRef.current[id];
       }
-      visiblePanesRef.current = nextVisible;
-      setChartLayout(nextLayout);
-      if (nextVisible.length < prevVisible.length) {
-        syncFocusedStreams();
+    }
+    for (const id of Object.keys(paneLoadedMarketRef.current)) {
+      if (id !== DEFAULT_PANE_SLOT.id) {
+        delete paneLoadedMarketRef.current[id];
+        delete paneBarsRef.current[id];
+        delete paneReqSeqRef.current[id];
+        delete paneLoadingRef.current[id];
+        delete paneLoadingMoreRef.current[id];
       }
-    },
-    [syncFocusedInstrumentMeta, syncFocusedStreams],
-  );
+    }
+    const existingZero = paneSlotsRef.current.find((p) => p.id === DEFAULT_PANE_SLOT.id);
+    const defaultSlot: ChartPaneSlot = existingZero ?? DEFAULT_PANE_SLOT;
+    const resetSlots = [DEFAULT_PANE_SLOT];
+    paneSlotsRef.current = resetSlots;
+    visiblePanesRef.current = resetSlots;
+    focusedPaneRef.current = DEFAULT_PANE_SLOT;
+    nextPaneSeqRef.current = 1;
+    setPaneSlots(resetSlots);
+    setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+    setLinkMenuOpen(false);
+    linkageSettingsRef.current = DEFAULT_LINKAGE_SETTINGS;
+    setLinkageSettings(DEFAULT_LINKAGE_SETTINGS);
+    chartSyncHubRef.current?.setSettings(DEFAULT_LINKAGE_SETTINGS);
+    setPaneDataById((prev) => ({
+      [DEFAULT_PANE_SLOT.id]:
+        defaultSlot.instrumentId === DEFAULT_PANE_SLOT.instrumentId &&
+        defaultSlot.timeframe === DEFAULT_PANE_SLOT.timeframe
+          ? (prev[DEFAULT_PANE_SLOT.id] ?? EMPTY_PANE_RUNTIME_STATE)
+          : EMPTY_PANE_RUNTIME_STATE,
+    }));
+    if (
+      defaultSlot.instrumentId !== DEFAULT_PANE_SLOT.instrumentId ||
+      defaultSlot.timeframe !== DEFAULT_PANE_SLOT.timeframe
+    ) {
+      delete paneLoadedMarketRef.current[DEFAULT_PANE_SLOT.id];
+    }
+    setLayoutResetVersion((v) => v + 1);
+    if (prevFocused.instrumentId !== DEFAULT_PANE_SLOT.instrumentId) {
+      void syncFocusedInstrumentMeta(DEFAULT_PANE_SLOT.instrumentId);
+    }
+    syncFocusedStreams();
+  }, [syncFocusedInstrumentMeta, syncFocusedStreams]);
+
+  const handleWorkspaceFallback = useCallback(() => {
+    latestDockviewLayoutRef.current = null;
+    const resetSlots = [DEFAULT_PANE_SLOT];
+    paneSlotsRef.current = resetSlots;
+    visiblePanesRef.current = resetSlots;
+    focusedPaneRef.current = DEFAULT_PANE_SLOT;
+    nextPaneSeqRef.current = 1;
+    setPaneSlots(resetSlots);
+    setFocusedPaneId(DEFAULT_PANE_SLOT.id);
+    setLinkMenuOpen(false);
+    linkageSettingsRef.current = DEFAULT_LINKAGE_SETTINGS;
+    setLinkageSettings(DEFAULT_LINKAGE_SETTINGS);
+    chartSyncHubRef.current?.setSettings(DEFAULT_LINKAGE_SETTINGS);
+  }, []);
 
   const closePane = useCallback(
     (paneId: string) => {
       const curSlots = paneSlotsRef.current;
-      const curVisible = visiblePanesRef.current;
-      if (curVisible.length <= 1) return;
+      if (curSlots.length <= 1) return;
       const closingIdx = curSlots.findIndex((p) => p.id === paneId);
-      if (closingIdx < 0 || closingIdx >= curVisible.length) return;
+      if (closingIdx < 0) return;
 
-      let nextLayout: ChartLayoutMode = "single";
-      let nextSlots: readonly ChartPaneSlot[];
-      if (curVisible.length === 4) {
-        const closed = curSlots[closingIdx]!;
-        const remaining = curSlots.filter((p) => p.id !== paneId);
-        nextSlots = [...remaining, closed];
-        nextLayout = "split-v";
-      } else {
-        const survivingIdx = closingIdx === 0 ? 1 : 0;
-        const surviving = curSlots[survivingIdx]!;
-        const closed = curSlots[closingIdx]!;
-        nextSlots = [surviving, closed, ...curSlots.slice(2)];
-        nextLayout = "single";
-      }
-
-      const nextVisible = nextSlots.slice(0, getVisiblePaneCount(nextLayout));
+      const nextSlots = curSlots.filter((p) => p.id !== paneId);
       const prevFocused = focusedPaneRef.current;
-      const existingFocused = nextVisible.find((p) => p.id === prevFocused.id);
-      if (!existingFocused) {
-        const nextFocused = nextVisible[0]!;
+      if (prevFocused.id === paneId) {
+        const nextFocused = nextSlots[Math.min(closingIdx, nextSlots.length - 1)]!;
         focusedPaneRef.current = nextFocused;
         setFocusedPaneId(nextFocused.id);
         if (nextFocused.instrumentId !== prevFocused.instrumentId) {
@@ -1884,31 +2376,29 @@ export function App({
         }
       }
 
+      const timer = paneHistoryTimerRef.current[paneId];
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        delete paneHistoryTimerRef.current[paneId];
+      }
+      delete paneLoadedMarketRef.current[paneId];
+      delete paneBarsRef.current[paneId];
+      delete paneReqSeqRef.current[paneId];
+      delete paneLoadingRef.current[paneId];
+      delete paneLoadingMoreRef.current[paneId];
+
       paneSlotsRef.current = nextSlots;
-      visiblePanesRef.current = nextVisible;
+      visiblePanesRef.current = nextSlots;
       setPaneSlots(nextSlots);
-      setChartLayout(nextLayout);
+      setPaneDataById((prev) => {
+        const next = { ...prev };
+        delete next[paneId];
+        return next;
+      });
       syncFocusedStreams();
     },
     [syncFocusedInstrumentMeta, syncFocusedStreams],
   );
-
-  const toggleLinkSymbol = useCallback(() => {
-    const next = !linkSymbolRef.current;
-    linkSymbolRef.current = next;
-    setLinkSymbol(next);
-    if (next) {
-      const targetInstrumentId = focusedPaneRef.current.instrumentId;
-      setPaneSlots((prev) => {
-        const updated = prev.map((slot) => ({
-          ...slot,
-          instrumentId: targetInstrumentId,
-        }));
-        paneSlotsRef.current = updated;
-        return updated;
-      });
-    }
-  }, []);
 
   const paneBindings: readonly ChartPaneBinding[] = visiblePanes.map((pane) => {
     const data = paneDataById[pane.id] ?? EMPTY_PANE_RUNTIME_STATE;
@@ -1927,21 +2417,33 @@ export function App({
       seriesByPlugin: data.seriesByPlugin,
       seriesMetaByPlugin: data.seriesMetaByPlugin,
       filteredOverlays: filterOverlays(data.overlays, activeSources, activeKindGroups),
+      selectedOverlayIds,
       latestDerivatives: data.latestDerivatives,
       onFocus: () => focusPane(pane.id),
       onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
       onOpenSymbolPicker: () => {
         focusPane(pane.id);
-        pickerTargetPaneIdRef.current = pane.id;
+        pickerIntentRef.current = { kind: "replace", paneId: pane.id };
         setPickerOpen(true);
       },
       onLoadMoreHistory: (beforeTs) => loadMoreHistoryForPane(pane.id, beforeTs),
       onRefreshPane: () =>
         refreshPaneMarket(pane.id, pane.instrumentId, pane.timeframe, false, isFocused),
-      onClosePane: isMultiPane ? () => closePane(pane.id) : undefined,
+      onCreateCanvasOverlay: (input) => createCanvasOverlay(pane.id, input),
+      onEditOverlayGeometry: (overlayId, geometry, title) =>
+        editCanvasOverlayGeometry(pane.id, overlayId, geometry, title),
+      onDeactivateCanvasOverlay: (overlayId) =>
+        deactivateCanvasOverlay(pane.id, overlayId),
+      onRestoreCanvasOverlay: (overlay) =>
+        restoreCanvasOverlay(pane.id, overlay),
+      onProtectedDeleteBlocked: handleProtectedDeleteBlocked,
+      onRegisterDrawingBridge: (bridge, focusChart) =>
+        registerPaneDrawingBridge(pane.id, bridge, focusChart),
+      onSelectionChanged: (overlayIds) => handlePaneSelectionChanged(pane.id, overlayIds),
     };
   });
 
+  const activeLinkCount = LINKAGE_KEYS.filter((key) => linkageSettings[key]).length;
   const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
   const activeAlertCount = alerts.filter((a) => a.enabled).length;
   const activeDownloadCount = downloadJobs.filter(
@@ -1973,7 +2475,7 @@ export function App({
               title={instrumentId}
               aria-label={messages.venuePickerAria}
               onClick={() => {
-                pickerTargetPaneIdRef.current = null;
+                pickerIntentRef.current = { kind: "replace", paneId: null };
                 setPickerOpen(true);
               }}
             >
@@ -1992,71 +2494,75 @@ export function App({
 
             {!isMobile && (
               <>
-                <div
-                  className="header-layout-switcher"
-                  data-testid="chart-layout-switcher"
-                  role="group"
-                  aria-label={messages.chartLayoutAria}
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs header-new-chart-btn"
+                  data-testid="add-chart-btn"
+                  title={messages.newChartTitle}
+                  onClick={() => {
+                    pickerIntentRef.current = { kind: "new-chart" };
+                    setPickerOpen(true);
+                  }}
                 >
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "single" ? "is-active" : ""}`}
-                    data-testid="layout-btn-single"
-                    aria-label={messages.layoutSingle}
-                    title={messages.layoutSingle}
-                    aria-pressed={chartLayout === "single"}
-                    onClick={() => setChartLayoutMode("single")}
-                  >
-                    <Square size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "split-v" ? "is-active" : ""}`}
-                    data-testid="layout-btn-split-v"
-                    aria-label={messages.layoutSplitV}
-                    title={messages.layoutSplitV}
-                    aria-pressed={chartLayout === "split-v"}
-                    onClick={() => setChartLayoutMode("split-v")}
-                  >
-                    <Columns2 size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "split-h" ? "is-active" : ""}`}
-                    data-testid="layout-btn-split-h"
-                    aria-label={messages.layoutSplitH}
-                    title={messages.layoutSplitH}
-                    aria-pressed={chartLayout === "split-h"}
-                    onClick={() => setChartLayoutMode("split-h")}
-                  >
-                    <Rows2 size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`layout-mode-btn ${chartLayout === "grid-4" ? "is-active" : ""}`}
-                    data-testid="layout-btn-grid-4"
-                    aria-label={messages.layoutGrid4}
-                    title={messages.layoutGrid4}
-                    aria-pressed={chartLayout === "grid-4"}
-                    onClick={() => setChartLayoutMode("grid-4")}
-                  >
-                    <LayoutGrid size={13} aria-hidden="true" />
-                  </button>
-                </div>
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{messages.newChartBtn}</span>
+                </button>
 
-                {chartLayout !== "single" && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs header-reset-layout-btn"
+                  data-testid="reset-layout-btn"
+                  title={messages.resetLayoutTitle}
+                  onClick={resetWorkspaceLayout}
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>{messages.resetLayoutBtn}</span>
+                </button>
+
+                <div className="header-link-menu-wrap" ref={linkMenuRef}>
                   <button
                     type="button"
-                    className={`header-link-symbol-btn ${linkSymbol ? "is-active" : ""}`}
-                    data-testid="chart-link-symbol-btn"
-                    aria-pressed={linkSymbol}
-                    title={messages.linkSymbolTitle}
-                    onClick={toggleLinkSymbol}
+                    className={`header-link-menu-btn ${activeLinkCount > 0 ? "is-active" : ""} ${linkMenuOpen ? "is-open" : ""}`}
+                    data-testid="chart-link-menu-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={linkMenuOpen}
+                    title={messages.linkMenuTitle}
+                    onClick={() => setLinkMenuOpen((v) => !v)}
                   >
                     <Link2 size={12} aria-hidden="true" />
-                    <span>{messages.linkSymbolLabel}</span>
+                    <span>{messages.linkMenuLabel}</span>
+                    {activeLinkCount > 0 && (
+                      <span className="header-link-count">{activeLinkCount}</span>
+                    )}
+                    <span className="header-link-caret" aria-hidden="true">
+                      ▾
+                    </span>
                   </button>
-                )}
+                  {linkMenuOpen && (
+                    <div
+                      className="link-menu-popover"
+                      data-testid="chart-link-menu-popover"
+                      role="dialog"
+                      aria-label={messages.linkMenuAria}
+                    >
+                      {LINKAGE_KEYS.map((key) => (
+                        <label
+                          key={key}
+                          className="link-menu-item"
+                          title={messages.linkageItems[key].title}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`link-toggle-${key}`}
+                            checked={linkageSettings[key]}
+                            onChange={() => toggleLinkage(key)}
+                          />
+                          <span>{messages.linkageItems[key].label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -2172,6 +2678,20 @@ export function App({
           </div>
         )}
 
+        {drawingNotice && (
+          <div className="drawing-notice-toast" role="alert" data-testid="drawing-notice-toast">
+            <span>{drawingNotice}</span>
+            <button
+              type="button"
+              className="drawing-notice-close"
+              aria-label={messages.cancelBtn}
+              onClick={() => setDrawingNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         <main className="workbench-main">
           {isMobile ? (
             <div className="mobile-workbench">
@@ -2224,87 +2744,58 @@ export function App({
             <div className="workbench-desktop-layout">
               <div className="workbench-center-col">
                 <div className="workbench-upper-row">
+                  <DrawingToolbar
+                    state={focusedToolbarState}
+                    onSelectTool={(tool) =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.setTool(tool)
+                    }
+                    onToggleMeasure={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleMeasure()
+                    }
+                    onToggleEraser={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.toggleEraser()
+                    }
+                    onCycleSnapMode={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.cycleSnapMode()
+                    }
+                    onUndo={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.undo()
+                    }
+                    onRedo={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.bridge.redo()
+                    }
+                    onDeleteSelected={() =>
+                      paneDrawingHandlesRef.current
+                        .get(focusedPane.id)
+                        ?.bridge.tryDeleteSelected() ?? false
+                    }
+                    onCancelActive={() =>
+                      paneDrawingHandlesRef.current
+                        .get(focusedPane.id)
+                        ?.bridge.cancelToolAndMode() ?? false
+                    }
+                    onReturnFocusToChart={() =>
+                      paneDrawingHandlesRef.current.get(focusedPane.id)?.focusChart()
+                    }
+                  />
                   <div className="workbench-chart-stage">
-                    <div
-                      className={`workbench-chart-grid layout-${chartLayout}`}
-                      data-testid="workbench-chart-grid"
-                      data-chart-layout={chartLayout}
-                    >
-                      {paneBindings.map((binding) => (
-                        <div
-                          key={binding.paneId}
-                          className={`chart-grid-cell${binding.isMultiPane ? " is-multi-pane" : ""}${binding.isMultiPane && binding.isFocused ? " is-focused" : ""}`}
-                          data-testid={`chart-grid-cell-${binding.paneId}`}
-                          data-pane-focused={binding.isFocused ? "true" : "false"}
-                          onMouseDown={binding.isMultiPane ? binding.onFocus : undefined}
-                          onClick={binding.isMultiPane ? binding.onFocus : undefined}
-                        >
-                          <ChartPane pane={binding} />
-                        </div>
-                      ))}
-                    </div>
+                    <ChartWorkspace
+                      ref={workspaceRef}
+                      paneBindings={paneBindings}
+                      focusedPaneId={focusedPane.id}
+                      theme={theme}
+                      linkageSettings={linkageSettings}
+                      initialDockviewLayout={latestDockviewLayoutRef.current}
+                      layoutResetVersion={layoutResetVersion}
+                      onFocusPane={focusPane}
+                      onClosePane={closePane}
+                      onSidePanelsChange={handleSidePanelsChange}
+                      onLayoutSnapshot={(json) => {
+                        latestDockviewLayoutRef.current = json;
+                      }}
+                      onFallbackToDefault={handleWorkspaceFallback}
+                    />
                   </div>
-
-                  {rightInspectorTab !== null && (
-                    <aside
-                      className="right-inspector-drawer"
-                      data-testid="right-inspector-drawer"
-                    >
-                      <div className="inspector-tabs-header">
-                        <div className="inspector-header-title">
-                          <strong>
-                            {rightInspectorTab === "plugins"
-                              ? messages.pluginsTitle
-                              : rightInspectorTab === "overlays"
-                                ? messages.overlaysTitle
-                                : rightInspectorTab === "drafts"
-                                  ? messages.draftInboxTitle
-                                  : messages.orderBookDepthTitle}
-                          </strong>
-                          <span className="muted-count">
-                            {rightInspectorTab === "plugins"
-                              ? messages.pluginsLoadedCount(plugins.length)
-                              : rightInspectorTab === "overlays"
-                                ? messages.overlaysShownCount(
-                                    filteredOverlays.length,
-                                    overlays.length,
-                                  )
-                                : rightInspectorTab === "drafts"
-                                  ? messages.pendingDraftsCount(pendingDraftCount)
-                                  : instrumentId}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn-icon-xs"
-                          data-testid="close-right-inspector"
-                          aria-label={messages.closeInspectorAria}
-                          title={messages.closeInspectorAria}
-                          onClick={() => {
-                            setRightInspectorTab(null);
-                            setFocusedPluginId(null);
-                          }}
-                        >
-                          <PanelRightClose size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-
-                      <div className="inspector-drawer-body">
-                        {rightInspectorTab === "plugins" && (
-                          <PluginsOverlaysPanel section="plugins" compactHeader />
-                        )}
-                        {rightInspectorTab === "overlays" && (
-                          <PluginsOverlaysPanel section="overlays" compactHeader />
-                        )}
-                        {rightInspectorTab === "drafts" && (
-                          <ProposalDraftInboxPanel compactHeader />
-                        )}
-                        {rightInspectorTab === "orderbook" && (
-                          <PerpMicrostructurePanel compactHeader />
-                        )}
-                      </div>
-                    </aside>
-                  )}
                 </div>
 
                 <div className="bottom-console-shell">
@@ -2370,7 +2861,7 @@ export function App({
               <aside className="workbench-right-rail" data-testid="workbench-right-rail">
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "plugins" ? "is-active" : openSideTabs.includes("plugins") ? "is-open" : ""}`}
                   data-testid="right-rail-plugins"
                   aria-label={messages.pluginsTitle}
                   title={messages.pluginsTitle}
@@ -2381,7 +2872,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "overlays" ? "is-active" : openSideTabs.includes("overlays") ? "is-open" : ""}`}
                   data-testid="right-rail-overlays"
                   aria-label={messages.overlaysTitle}
                   title={messages.overlaysTitle}
@@ -2392,7 +2883,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "drafts" ? "is-active" : openSideTabs.includes("drafts") ? "is-open" : ""}`}
                   data-testid="right-rail-drafts"
                   aria-label={messages.panelDraftInbox}
                   title={messages.panelDraftInbox}
@@ -2406,7 +2897,7 @@ export function App({
                 </button>
                 <button
                   type="button"
-                  className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : ""}`}
+                  className={`right-rail-btn ${rightInspectorTab === "orderbook" ? "is-active" : openSideTabs.includes("orderbook") ? "is-open" : ""}`}
                   data-testid="right-rail-orderbook"
                   aria-label={messages.orderBookDepthTitle}
                   title={messages.orderBookDepthTitle}
@@ -2453,7 +2944,7 @@ export function App({
         <InstrumentPickerModal
           open={pickerOpen}
           onClose={() => {
-            pickerTargetPaneIdRef.current = null;
+            pickerIntentRef.current = { kind: "replace", paneId: null };
             setPickerOpen(false);
           }}
           onOpenDownloadForInstrument={(inst) => openDownloadsModal(inst)}

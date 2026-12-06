@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pin, X } from "lucide-react";
-import { MAX_PINNED_COLLECTORS, type BarRecord, type Timeframe } from "@talaria/types";
+import {
+  MAX_PINNED_COLLECTORS,
+  type BarRecord,
+  type ChartOverlay,
+  type ChartOverlayGeometry,
+  type Timeframe,
+} from "@talaria/types";
 import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
+import type {
+  CreateCanvasOverlayInput,
+  DrawingBridgeCallbacks,
+} from "../../chart/drawing-bridge.js";
 import { type ChartPaneBinding, useWorkbench } from "../context/WorkbenchContext.js";
 import {
   formatBasisBps,
@@ -66,9 +76,10 @@ function countRenderedBarGaps(bars: readonly BarRecord[], timeframe: Timeframe):
 
 export interface ChartPaneProps {
   readonly pane?: ChartPaneBinding;
+  readonly onRegisterResize?: (resize: () => void) => () => void;
 }
 
-export function ChartPane({ pane }: ChartPaneProps = {}) {
+export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
   const ctx = useWorkbench();
   const {
     venues,
@@ -96,6 +107,7 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
   const seriesMetaByPlugin = pane?.seriesMetaByPlugin ?? ctx.seriesMetaByPlugin;
   const latestDerivatives = pane?.latestDerivatives ?? ctx.latestDerivatives;
   const filteredOverlays = pane?.filteredOverlays ?? ctx.filteredOverlays;
+  const selectedOverlayIds = pane?.selectedOverlayIds ?? ctx.selectedOverlayIds;
   const loading = pane?.loading ?? ctx.loading;
   const loadingMoreHistory = pane?.loadingMoreHistory ?? ctx.loadingMoreHistory ?? false;
   const hasMoreHistory = pane?.hasMoreHistory ?? ctx.hasMoreHistory ?? true;
@@ -135,6 +147,15 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<ChartSurfaceAdapter | null>(null);
+  const paneId = pane?.paneId ?? "mobile-chart";
+  const latestMarketRef = useRef({
+    instrumentId: surfaceInstrumentId,
+    timeframe: surfaceTimeframe,
+  });
+  latestMarketRef.current = {
+    instrumentId: surfaceInstrumentId,
+    timeframe: surfaceTimeframe,
+  };
   const handleNeedOlderBarsRef = useRef<(oldestTs: number) => void>(() => {});
   handleNeedOlderBarsRef.current = (oldestTs: number) => {
     if (!loading) {
@@ -144,6 +165,45 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
   const onNeedOlderBars = useCallback((oldestTs: number) => {
     handleNeedOlderBarsRef.current(oldestTs);
   }, []);
+
+  const createOverlayRef = useRef(pane?.onCreateCanvasOverlay);
+  createOverlayRef.current = pane?.onCreateCanvasOverlay;
+  const editOverlayRef = useRef(pane?.onEditOverlayGeometry);
+  editOverlayRef.current = pane?.onEditOverlayGeometry;
+  const deactivateOverlayRef = useRef(pane?.onDeactivateCanvasOverlay);
+  deactivateOverlayRef.current = pane?.onDeactivateCanvasOverlay;
+  const restoreOverlayRef = useRef(pane?.onRestoreCanvasOverlay);
+  restoreOverlayRef.current = pane?.onRestoreCanvasOverlay;
+  const protectedDeleteBlockedRef = useRef(pane?.onProtectedDeleteBlocked);
+  protectedDeleteBlockedRef.current = pane?.onProtectedDeleteBlocked;
+  const selectionChangedRef = useRef(pane?.onSelectionChanged);
+  selectionChangedRef.current = pane?.onSelectionChanged;
+  const drawingCallbacks = useMemo<DrawingBridgeCallbacks>(
+    () => ({
+      onCreateOverlay: (input: CreateCanvasOverlayInput) =>
+        createOverlayRef.current?.(input),
+      onEditOverlayGeometry: (
+        overlayId: string,
+        geometry: ChartOverlayGeometry,
+        title?: string,
+      ) => editOverlayRef.current?.(overlayId, geometry, title),
+      onDeactivateOverlay: (overlayId: string) =>
+        deactivateOverlayRef.current?.(overlayId),
+      onRestoreOverlay: (overlay: ChartOverlay) =>
+        restoreOverlayRef.current?.(overlay),
+      onProtectedDeleteBlocked: (overlay: ChartOverlay) =>
+        protectedDeleteBlockedRef.current?.(overlay),
+      onSelectionChanged: (overlayIds: readonly string[]) => {
+        if (selectionChangedRef.current) {
+          selectionChangedRef.current(overlayIds);
+        } else {
+          ctx.selectOverlay?.(overlayIds[0] ?? null);
+        }
+      },
+    }),
+    [ctx.selectOverlay],
+  );
+
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
 
@@ -158,8 +218,12 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
+      selectedOverlayIds,
       theme,
       locale,
+      priceTick: paneInstrument?.priceTick,
+      priceScale: paneInstrument?.priceScale,
+      drawingCallbacks,
       onNeedOlderBars,
     });
     adapterRef.current = adapter;
@@ -178,6 +242,56 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
   }, []);
 
   useEffect(() => {
+    if (!onRegisterResize) return;
+    return onRegisterResize(() => {
+      adapterRef.current?.resize();
+    });
+  }, [onRegisterResize]);
+
+  const registerDrawingBridge = pane?.onRegisterDrawingBridge;
+  useEffect(() => {
+    const adapter = adapterRef.current;
+    if (!adapter || !registerDrawingBridge) return;
+    return registerDrawingBridge(adapter.getDrawingBridge(), () => adapter.focusChart());
+  }, [registerDrawingBridge]);
+
+  useEffect(() => {
+    const adapter = adapterRef.current;
+    const syncHub = ctx.chartSyncHub;
+    if (!adapter || !syncHub) return;
+
+    const unregTarget = syncHub.registerTarget({
+      paneId,
+      getInstrumentId: () => latestMarketRef.current.instrumentId,
+      getTimeframe: () => latestMarketRef.current.timeframe,
+      setExternalCrosshair: (time, price) => adapter.setExternalCrosshair(time, price),
+      getVisibleRange: () => adapter.getVisibleRange(),
+      setVisibleRange: (range) => adapter.setVisibleRange(range),
+      setExternalGhost: (doc) => adapter.setExternalGhost(doc),
+    });
+    const unsubCrosshair = adapter.onCrosshairMove((event) => {
+      syncHub.handleCrosshairMove(paneId, event);
+    });
+    const unsubViewport = adapter.onViewportChanged((range) => {
+      syncHub.handleViewportChanged(paneId, range);
+    });
+    const unsubLoaded = adapter.onMarketLoaded(() => {
+      syncHub.handleTargetLoaded(paneId);
+    });
+    const unsubDraft = adapter.onDrawingDraft((doc) => {
+      syncHub.handleDrawingDraft(paneId, doc);
+    });
+
+    return () => {
+      unsubCrosshair();
+      unsubViewport();
+      unsubLoaded();
+      unsubDraft();
+      unregTarget();
+    };
+  }, [ctx.chartSyncHub, paneId]);
+
+  useEffect(() => {
     adapterRef.current?.update({
       instrumentId: surfaceInstrumentId,
       timeframe: surfaceTimeframe,
@@ -185,8 +299,12 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
       seriesByPlugin,
       seriesMetaByPlugin,
       overlays: filteredOverlays,
+      selectedOverlayIds,
       theme,
       locale,
+      priceTick: paneInstrument?.priceTick,
+      priceScale: paneInstrument?.priceScale,
+      drawingCallbacks,
       onNeedOlderBars,
     });
   }, [
@@ -196,8 +314,12 @@ export function ChartPane({ pane }: ChartPaneProps = {}) {
     seriesByPlugin,
     seriesMetaByPlugin,
     filteredOverlays,
+    selectedOverlayIds,
     theme,
     locale,
+    paneInstrument?.priceTick,
+    paneInstrument?.priceScale,
+    drawingCallbacks,
     onNeedOlderBars,
   ]);
 

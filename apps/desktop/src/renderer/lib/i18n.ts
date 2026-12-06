@@ -215,14 +215,22 @@ export interface WorkbenchMessages {
   readonly wsHttp: string;
   readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
   readonly keepDaemon: string;
-  readonly addChart: string;
-  readonly chartLayoutAria: string;
-  readonly layoutSingle: string;
-  readonly layoutSplitV: string;
-  readonly layoutSplitH: string;
-  readonly layoutGrid4: string;
-  readonly linkSymbolLabel: string;
-  readonly linkSymbolTitle: string;
+  readonly newChartBtn: string;
+  readonly newChartTitle: string;
+  readonly resetLayoutBtn: string;
+  readonly resetLayoutTitle: string;
+  readonly chartWorkspaceAria: string;
+  readonly paneMaximizeAria: string;
+  readonly paneRestoreAria: string;
+  readonly linkMenuLabel: string;
+  readonly linkMenuAria: string;
+  readonly linkMenuTitle: string;
+  readonly linkageItems: Readonly<
+    Record<
+      "symbol" | "timeframe" | "crosshair" | "viewport" | "drawings",
+      { readonly label: string; readonly title: string }
+    >
+  >;
   readonly paneFocusedBadge: string;
   readonly paneSwitchSymbolAria: string;
   readonly paneCloseAria: string;
@@ -368,6 +376,20 @@ export interface WorkbenchMessages {
   readonly spotDepthEmpty: string;
   readonly orderBookDepthTitle: string;
   readonly obi20Label: string;
+
+  readonly drawingToolbarAria: string;
+  readonly drawingToolSelect: string;
+  readonly drawingToolHline: string;
+  readonly drawingToolTrendline: string;
+  readonly drawingToolBox: string;
+  readonly drawingToolChannel: string;
+  readonly drawingToolText: string;
+  readonly drawingToolMeasure: string;
+  readonly drawingToolEraser: string;
+  drawingToolMagnet(mode: "off" | "weak" | "strong"): string;
+  readonly drawingToolUndo: string;
+  readonly drawingToolRedo: string;
+  readonly deterministicOverlayProtectedNotice: string;
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -639,14 +661,38 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     LATCHED_STOP: "单向停止已锁死",
   },
   keepDaemon: "关窗保留后台",
-  addChart: "+ 图表",
-  chartLayoutAria: "分屏布局",
-  layoutSingle: "单图",
-  layoutSplitV: "左右双图",
-  layoutSplitH: "上下双图",
-  layoutGrid4: "四宫格",
-  linkSymbolLabel: "同币联动",
-  linkSymbolTitle: "开启后切换任一窗格标的，所有分屏同步切换标的并保留各自周期",
+  newChartBtn: "新图表",
+  newChartTitle: "打开标的选择器并在新面板打开图表",
+  resetLayoutBtn: "重置布局",
+  resetLayoutTitle: "恢复默认图表布局",
+  chartWorkspaceAria: "多图停靠工作区",
+  paneMaximizeAria: "最大化面板",
+  paneRestoreAria: "还原面板",
+  linkMenuLabel: "联动",
+  linkMenuAria: "多图联动开关",
+  linkMenuTitle: "配置多图联动：标的、周期、十字线、时间轴、画线",
+  linkageItems: {
+    symbol: {
+      label: "标的",
+      title: "切换任一图表标的时，所有图表同步切换标的并保留各自周期",
+    },
+    timeframe: {
+      label: "周期",
+      title: "切换任一图表周期时，所有图表同步切换周期",
+    },
+    crosshair: {
+      label: "十字线",
+      title: "鼠标在一个图表移动时，其他图表显示对齐的虚线十字线",
+    },
+    viewport: {
+      label: "时间轴",
+      title: "平移或缩放一个图表时，其他图表跟随对齐（按右边缘对齐）",
+    },
+    drawings: {
+      label: "画线",
+      title: "画线过程中同标的其他图表实时显示预览并同步更新",
+    },
+  },
   paneFocusedBadge: "焦点",
   paneSwitchSymbolAria: "切换此窗格标的",
   paneCloseAria: "关闭此分屏窗格",
@@ -830,6 +876,25 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
   orderBookDepthTitle: "盘口深度与微结构",
   obi20Label: "OBI (±2.0%)",
+
+  drawingToolbarAria: "图表画线工具栏",
+  drawingToolSelect: "选择与移动 (Esc)",
+  drawingToolHline: "水平线（关键位）",
+  drawingToolTrendline: "趋势线",
+  drawingToolBox: "矩形区间",
+  drawingToolChannel: "平行通道",
+  drawingToolText: "文字标注",
+  drawingToolMeasure: "测距尺",
+  drawingToolEraser: "橡皮擦（点击删除人工/智能体画线）",
+  drawingToolMagnet: (mode) =>
+    mode === "strong"
+      ? "磁吸：强吸附（点击关闭）"
+      : mode === "weak"
+        ? "磁吸：弱吸附（点击切强吸附）"
+        : "磁吸：关闭（点击开启）",
+  drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
+  drawingToolRedo: "重做画线 (Ctrl/Cmd+Shift+Z)",
+  deterministicOverlayProtectedNotice: "系统画的线不能删除，可关闭对应插件",
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -1105,14 +1170,38 @@ const EN_MESSAGES: WorkbenchMessages = {
     LATCHED_STOP: "LATCHED_STOP",
   },
   keepDaemon: "Keep Daemon",
-  addChart: "+ Chart",
-  chartLayoutAria: "Chart layout",
-  layoutSingle: "Single chart",
-  layoutSplitV: "Split left/right",
-  layoutSplitH: "Split top/bottom",
-  layoutGrid4: "2×2 grid",
-  linkSymbolLabel: "Sync symbol",
-  linkSymbolTitle: "Sync symbol across all panes while keeping each pane's timeframe",
+  newChartBtn: "New Chart",
+  newChartTitle: "Open symbol picker to add a chart panel",
+  resetLayoutBtn: "Reset Layout",
+  resetLayoutTitle: "Reset workspace to default layout",
+  chartWorkspaceAria: "Dockable chart workspace",
+  paneMaximizeAria: "Maximize panel",
+  paneRestoreAria: "Restore panel",
+  linkMenuLabel: "Sync",
+  linkMenuAria: "Multi-chart sync switches",
+  linkMenuTitle: "Configure multi-chart sync: symbol, timeframe, crosshair, viewport, drawings",
+  linkageItems: {
+    symbol: {
+      label: "Symbol",
+      title: "Sync symbol across all charts while keeping each pane's timeframe",
+    },
+    timeframe: {
+      label: "Timeframe",
+      title: "Sync timeframe across all charts when any pane switches interval",
+    },
+    crosshair: {
+      label: "Crosshair",
+      title: "Mirror cursor crosshair onto other charts (price + time for same symbol)",
+    },
+    viewport: {
+      label: "Time axis",
+      title: "Sync pan and zoom across charts (right-edge aligned across timeframes)",
+    },
+    drawings: {
+      label: "Drawings",
+      title: "Preview in-progress drawings and sync annotations across same-symbol charts",
+    },
+  },
   paneFocusedBadge: "Active",
   paneSwitchSymbolAria: "Switch pane symbol",
   paneCloseAria: "Close pane",
@@ -1284,6 +1373,26 @@ const EN_MESSAGES: WorkbenchMessages = {
     "Order book microstructure is not supported for this contract type.",
   orderBookDepthTitle: "Order Book & Microstructure",
   obi20Label: "OBI (±2.0%)",
+
+  drawingToolbarAria: "Chart drawing toolbar",
+  drawingToolSelect: "Select / Cursor (Esc)",
+  drawingToolHline: "Horizontal Line (Key Level)",
+  drawingToolTrendline: "Trend Line",
+  drawingToolBox: "Rectangle (Zone)",
+  drawingToolChannel: "Parallel Channel",
+  drawingToolText: "Text Annotation",
+  drawingToolMeasure: "Measure",
+  drawingToolEraser: "Eraser (click drawing to delete)",
+  drawingToolMagnet: (mode) =>
+    mode === "strong"
+      ? "Magnet: Strong (click to turn off)"
+      : mode === "weak"
+        ? "Magnet: Weak (click for Strong)"
+        : "Magnet: Off (click to enable)",
+  drawingToolUndo: "Undo Drawing (Ctrl/Cmd+Z)",
+  drawingToolRedo: "Redo Drawing (Ctrl/Cmd+Shift+Z)",
+  deterministicOverlayProtectedNotice:
+    "System-drawn overlays cannot be deleted; disable the corresponding plugin instead.",
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {

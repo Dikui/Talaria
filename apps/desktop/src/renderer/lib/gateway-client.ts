@@ -171,6 +171,7 @@ export interface TalariaGatewayClient {
   ): Promise<readonly ChartOverlay[]>;
   upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay>;
   editOverlayAsHuman(overlayId: string, patch: HumanOverlayEditInput): Promise<ChartOverlay>;
+  deactivateOverlay?(overlayId: string): Promise<ChartOverlay>;
   listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]>;
   reviewDraft(
     draftId: string,
@@ -395,6 +396,12 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/overlays/${encodeURIComponent(overlayId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  }
+
+  deactivateOverlay(overlayId: string): Promise<ChartOverlay> {
+    return this.requestJson(`/api/overlays/${encodeURIComponent(overlayId)}`, {
+      method: "DELETE",
     });
   }
 

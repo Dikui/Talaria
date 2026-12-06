@@ -459,6 +459,19 @@ export class DeterministicCore implements DeterministicCorePort {
     return saved;
   }
 
+  /**
+   * Deactivates a non-DETERMINISTIC overlay and broadcasts an `overlay.updated` event.
+   */
+  async deactivateOverlay(overlayId: string): Promise<ChartOverlay> {
+    const deactivated = this.store.deactivateOverlay(overlayId, this.now());
+    this.eventStreamImpl.emit({
+      type: "overlay.updated",
+      tsUtc: this.now(),
+      overlay: deactivated,
+    });
+    return deactivated;
+  }
+
   async listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
     return this.store.listAlertRules(instrumentId);
   }

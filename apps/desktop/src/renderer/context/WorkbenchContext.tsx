@@ -5,6 +5,7 @@ import type {
   AuditRecord,
   BarRecord,
   ChartOverlay,
+  ChartOverlayGeometry,
   ChartOverlayKind,
   ClearViewingCacheResult,
   ContractType,
@@ -33,18 +34,26 @@ import type {
   ViewingCacheStats,
 } from "@talaria/types";
 import type {
+  CreateCanvasOverlayInput,
+  DrawingBridge,
+} from "../../chart/drawing-bridge.js";
+import type {
+  HumanOverlayEditInput,
   PluginDescriptor,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
+import type {
+  ChartLinkageKey,
+  ChartLinkageSettings,
+  ChartSyncHub,
+} from "../../chart/chart-sync-hub.js";
 
 export type WorkbenchTheme = "dark" | "light";
 
 export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook";
 
 export type BottomConsoleTab = "alerts" | "triggers" | "audit";
-
-export type ChartLayoutMode = "single" | "split-v" | "split-h" | "grid-4";
 
 export interface ChartPaneSlot {
   readonly id: string;
@@ -68,6 +77,7 @@ export interface ChartPaneBinding {
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly filteredOverlays: readonly ChartOverlay[];
+  readonly selectedOverlayIds?: readonly string[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
@@ -75,6 +85,17 @@ export interface ChartPaneBinding {
   readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
   readonly onRefreshPane: () => Promise<void>;
   readonly onClosePane?: () => void;
+  readonly onCreateCanvasOverlay?: (input: CreateCanvasOverlayInput) => Promise<ChartOverlay | null>;
+  readonly onEditOverlayGeometry?: (
+    overlayId: string,
+    geometry: ChartOverlayGeometry,
+    title?: string,
+  ) => Promise<ChartOverlay | null>;
+  readonly onDeactivateCanvasOverlay?: (overlayId: string) => Promise<ChartOverlay | null>;
+  readonly onRestoreCanvasOverlay?: (overlay: ChartOverlay) => Promise<ChartOverlay | null>;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
+  readonly onRegisterDrawingBridge?: (bridge: DrawingBridge, focusChart: () => void) => () => void;
+  readonly onSelectionChanged?: (overlayIds: readonly string[]) => void;
 }
 
 export type OverlayKindFilterGroup =
@@ -136,8 +157,15 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly rightInspectorTab?: RightInspectorTab | null;
+  readonly openSideTabs?: readonly RightInspectorTab[];
   readonly bottomConsoleTab?: BottomConsoleTab | null;
   readonly focusedPluginId?: string | null;
+  readonly chartSyncHub?: ChartSyncHub;
+  readonly linkageSettings?: ChartLinkageSettings;
+  readonly selectedOverlayIds?: readonly string[];
+
+  toggleLinkage?(key: ChartLinkageKey): void;
+  selectOverlay?(overlayId: string | null): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -158,7 +186,11 @@ export interface WorkbenchContextValue {
   toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
   togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;
   addHumanKeyLevel(title: string, price: DecimalStr): Promise<void>;
-  editOverlayAsHuman(overlayId: string, title: string, price?: DecimalStr): Promise<void>;
+  editOverlayAsHuman(
+    overlayId: string,
+    titleOrPatch: string | HumanOverlayEditInput,
+    price?: DecimalStr,
+  ): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: {
     readonly name: string;

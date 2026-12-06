@@ -35,6 +35,7 @@ import {
 } from "@talaria/types";
 import { ChartSurfaceAdapter } from "../src/chart/ChartSurfaceAdapter.js";
 import { App } from "../src/renderer/App.js";
+import { WORKBENCH_LAYOUT_STORAGE_KEY } from "../src/renderer/components/ChartWorkspace.js";
 import type {
   ChartStateResponse,
   PluginDescriptor,
@@ -1268,8 +1269,9 @@ describe("Workbench UI", () => {
       expect(screen.getByTestId("workbench-right-rail")).toBeTruthy();
     });
 
-    // Default desktop state: only main chart is expanded; right & bottom drawers are collapsed
-    expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+    // Default desktop state: only main chart is expanded; dockable side & bottom panels are collapsed
+    expect(screen.queryByTestId("docked-side-panel-overlays")).toBeNull();
+    expect(screen.queryByTestId("docked-side-panel-plugins")).toBeNull();
     expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
     expect(screen.queryByTestId("workbench-left-rail")).toBeNull();
     expect(screen.getByTestId("bottom-console-bar")).toBeTruthy();
@@ -1285,10 +1287,10 @@ describe("Workbench UI", () => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
     });
 
-    // Open Overlays drawer via right rail and edit non-HUMAN overlay as Human
+    // Open Overlays dockable panel via right rail and edit non-HUMAN overlay as Human
     fireEvent.click(screen.getByTestId("right-rail-overlays"));
     await waitFor(() => {
-      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-overlays")).toBeTruthy();
     });
 
     const editButtons = screen.getAllByRole("button", { name: /edit as human/i });
@@ -1361,11 +1363,13 @@ describe("Workbench UI", () => {
       expect(screen.getByText(/no active alerts configured/i)).toBeTruthy();
     });
 
-    // Collapse right inspector and bottom console back to full-screen main chart
-    fireEvent.click(screen.getByTestId("close-right-inspector"));
+    // Close docked side panels and bottom console back to full-screen main chart
+    fireEvent.click(screen.getByTestId("side-close-btn-overlays"));
+    fireEvent.click(screen.getByTestId("side-close-btn-plugins"));
     fireEvent.click(screen.getByTestId("toggle-bottom-console"));
     await waitFor(() => {
-      expect(screen.queryByTestId("right-inspector-drawer")).toBeNull();
+      expect(screen.queryByTestId("docked-side-panel-overlays")).toBeNull();
+      expect(screen.queryByTestId("docked-side-panel-plugins")).toBeNull();
       expect(screen.queryByTestId("bottom-console-drawer")).toBeNull();
     });
   });
@@ -1563,7 +1567,7 @@ describe("Workbench UI", () => {
       expect(screen.getByText("指数移动平均线 (EMA)")).toBeTruthy();
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
-    expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+    expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
     expect(within(rightRail).getByText("插件")).toBeTruthy();
     expect(within(rightRail).getByText("标记")).toBeTruthy();
   });
@@ -2339,10 +2343,10 @@ describe("Workbench UI", () => {
     expect(screen.queryByTestId("right-rail-alerts")).toBeNull();
     expect(screen.queryByTestId("right-rail-triggers")).toBeNull();
 
-    // Right rail is the sole switcher for the right inspector (no inner tab strip)
+    // Right rail opens dockable side panels inside dockview (no inner tab strip)
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByTestId("right-inspector-drawer")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
       expect(screen.queryByTestId("inspector-tab-plugins")).toBeNull();
     });
 
@@ -3079,32 +3083,43 @@ describe("Workbench UI", () => {
     expect(calls.syncLocalDatasets).not.toHaveBeenCalled();
   });
 
-  it("defaults to single layout without + button or pane headers and exposes layout switcher", async () => {
+  it("defaults to single dockview panel without legacy fixed layout buttons and exposes New Chart & Reset Layout", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid")).toBeTruthy();
+      expect(screen.getByTestId("workbench-chart-workspace")).toBeTruthy();
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
     });
 
-    const grid = screen.getByTestId("workbench-chart-grid");
-    expect(grid.getAttribute("data-chart-layout")).toBe("single");
-    expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+    const workspace = screen.getByTestId("workbench-chart-workspace");
+    expect(workspace.getAttribute("data-pane-count")).toBe("1");
+    expect(screen.getByTestId("chart-tab-pane-0")).toBeTruthy();
     expect(screen.queryByTestId("chart-grid-cell-pane-1")).toBeNull();
     expect(screen.queryByTestId("chart-pane-header-pane-0")).toBeNull();
+    expect(screen.queryByTestId("pane-close-btn-pane-0")).toBeNull();
     expect(
       within(screen.getByTestId("chart-timeframe-bar"))
         .getByRole("button", { name: "1h" })
         .getAttribute("aria-pressed"),
     ).toBe("true");
-    expect(document.querySelector(".header-add-chart-btn")).toBeNull();
+    expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
+    expect(screen.getByTestId("reset-layout-btn")).toBeTruthy();
+    expect(screen.queryByTestId("chart-layout-switcher")).toBeNull();
+    expect(screen.queryByTestId("layout-btn-single")).toBeNull();
+    expect(screen.queryByTestId("layout-btn-split-v")).toBeNull();
+    expect(screen.queryByTestId("layout-btn-split-h")).toBeNull();
+    expect(screen.queryByTestId("layout-btn-grid-4")).toBeNull();
     expect(screen.queryByTestId("chart-link-symbol-btn")).toBeNull();
-    expect(screen.getByTestId("chart-layout-switcher")).toBeTruthy();
+    expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
+    expect(screen.getByTestId("vela-attribution").querySelector("a")?.getAttribute("href")).toBe(
+      "https://velacharts.dev",
+    );
   });
 
-  it("switches between split-v, split-h, and grid-4 layouts and focuses all visible streams", async () => {
+  it("opens new chart panels via New Chart picker, tracks focus, and subscribes all open streams", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -3118,52 +3133,41 @@ describe("Workbench UI", () => {
     });
 
     calls.setFocusedStreams.mockClear();
-    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
-        "split-v",
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "2",
       );
       expect(screen.getByTestId("chart-pane-header-pane-0")).toBeTruthy();
       expect(screen.getByTestId("chart-pane-header-pane-1")).toBeTruthy();
+      expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
       expect(queryBarsSpy).toHaveBeenCalledWith(
-        "BINANCE:BTC-USDT-PERP",
-        "15m",
+        "BINANCE:SOL-USDT-PERP",
+        "1h",
         expect.any(Number),
         200,
       );
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1h" },
       ]);
     });
 
-    fireEvent.click(screen.getByTestId("layout-btn-split-h"));
-    await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
-        "split-h",
-      );
-      expect(screen.queryByTestId("chart-grid-cell-pane-2")).toBeNull();
-    });
-
-    calls.setFocusedStreams.mockClear();
-    fireEvent.click(screen.getByTestId("layout-btn-grid-4"));
-    await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
-        "grid-4",
-      );
-      expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
-      expect(screen.getByTestId("chart-grid-cell-pane-3")).toBeTruthy();
-      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
-      ]);
-    });
+    // Both panels show visible Vela attribution links
+    expect(screen.getAllByTestId("vela-attribution")).toHaveLength(2);
+    for (const attr of screen.getAllByTestId("vela-attribution")) {
+      expect(attr.querySelector("a")?.textContent).toBe("Vela");
+    }
   });
 
-  it("supports click-to-focus perimeter sync and independent per-pane timeframe & symbol switching", async () => {
+  it("supports click-to-focus perimeter sync, independent per-pane timeframe & symbol switching, and maximize/restore", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
     const queryBarsSpy = vi.spyOn(client, "queryBars");
@@ -3171,25 +3175,28 @@ describe("Workbench UI", () => {
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("layout-btn-split-v")).toBeTruthy();
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
-      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-      ]);
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
     });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
 
-    const queryCountBeforeFocus = queryBarsSpy.mock.calls.length;
-    fireEvent.click(screen.getByTestId("chart-grid-cell-pane-1"));
     await waitFor(() => {
       expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
         "true",
       );
+    });
+
+    const queryCountBeforeFocus = queryBarsSpy.mock.calls.length;
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+    await waitFor(() => {
       expect(screen.getByTestId("chart-grid-cell-pane-0").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
         "false",
       );
     });
@@ -3209,56 +3216,81 @@ describe("Workbench UI", () => {
       ).toBe("true");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "30m" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "30m" },
       ]);
     });
 
     // Switch symbol on pane-1 only via pane header symbol trigger
     fireEvent.click(screen.getByTestId("pane-symbol-btn-pane-1"));
     await waitFor(() => {
-      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
     });
-    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:SOL-USDT-SPOT"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("OKX");
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
-      expect(screen.getByTestId("workbench-statusbar").textContent).toContain(
-        "BINANCE:SOL-USDT-PERP",
-      );
+      expect(screen.getByTestId("workbench-statusbar").textContent).toContain("OKX:SOL-USDT-SPOT");
+    });
+
+    // Maximize & restore button on group header
+    const maxButtons = document.querySelectorAll<HTMLButtonElement>(
+      '[data-testid^="pane-maximize-btn-"]',
+    );
+    expect(maxButtons.length).toBeGreaterThanOrEqual(2);
+    const firstMaxBtn = maxButtons[0]!;
+    expect(firstMaxBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(firstMaxBtn);
+    await waitFor(() => {
+      expect(firstMaxBtn.getAttribute("aria-pressed")).toBe("true");
+    });
+    fireEvent.click(firstMaxBtn);
+    await waitFor(() => {
+      expect(firstMaxBtn.getAttribute("aria-pressed")).toBe("false");
     });
   });
 
-  it("syncs symbols across all panes while preserving per-pane timeframes when link-symbol is enabled", async () => {
+  it("syncs symbols across all dockview panes while preserving per-pane timeframes when link-symbol is enabled", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("layout-btn-split-v")).toBeTruthy();
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("layout-btn-split-v"));
-    await waitFor(() => {
-      expect(screen.getByTestId("chart-link-symbol-btn")).toBeTruthy();
-    });
-
-    // Change pane-1 to SOL/USDT first while unlinked
-    fireEvent.click(screen.getByTestId("pane-symbol-btn-pane-1"));
+    // Add second pane with SOL/USDT and set its timeframe to 15m
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
     });
     fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
     await waitFor(() => {
+      expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+
+    fireEvent.click(
+      within(screen.getByTestId("chart-grid-cell-pane-1")).getByRole("button", { name: "15m" }),
+    );
+    await waitFor(() => {
       expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("BTC/USDT");
     });
 
-    // Enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1h/15m
-    fireEvent.click(screen.getByTestId("chart-link-symbol-btn"));
+    // Open linkage menu and enable symbol link while pane-1 (SOL/USDT) is focused -> pane-0 syncs to SOL/USDT, keeping 1h/15m
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("chart-link-symbol-btn").getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByTestId("link-toggle-symbol")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("link-toggle-symbol"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(true);
       expect(screen.getByTestId("pane-symbol-btn-pane-0").textContent).toContain("SOL/USDT");
       expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
@@ -3288,53 +3320,386 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("closes individual split panes cleanly and shrinks focused streams", async () => {
+  it("exposes 5 independent linkage switches, syncs timeframes when enabled, persists with layout, and resets on Reset Layout", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, calls } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
+    });
+
+    // Add second pane with SOL/USDT
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+
+    // Open linkage menu -> verify 5 switches and defaults
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-menu-popover")).toBeTruthy();
+    });
+
+    const symbolChk = screen.getByTestId("link-toggle-symbol") as HTMLInputElement;
+    const tfChk = screen.getByTestId("link-toggle-timeframe") as HTMLInputElement;
+    const crosshairChk = screen.getByTestId("link-toggle-crosshair") as HTMLInputElement;
+    const viewportChk = screen.getByTestId("link-toggle-viewport") as HTMLInputElement;
+    const drawingsChk = screen.getByTestId("link-toggle-drawings") as HTMLInputElement;
+
+    expect(symbolChk.checked).toBe(false);
+    expect(tfChk.checked).toBe(false);
+    expect(crosshairChk.checked).toBe(true);
+    expect(viewportChk.checked).toBe(false);
+    expect(drawingsChk.checked).toBe(true);
+
+    // Toggle timeframe, viewport, and drawings independently
+    fireEvent.click(tfChk);
+    fireEvent.click(viewportChk);
+    fireEvent.click(drawingsChk);
+
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Switching timeframe on pane-0 syncs pane-1 to 4h while keeping distinct symbols
+    fireEvent.click(
+      within(screen.getByTestId("chart-grid-cell-pane-0")).getByRole("button", { name: "4h" }),
+    );
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-0"))
+          .getByRole("button", { name: "4h" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-1"))
+          .getByRole("button", { name: "4h" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "4h" },
+      ]);
+    });
+
+    // Remount restores all 5 linkage switch states alongside the layout
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-link-menu-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-symbol") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-crosshair") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Reset Layout restores default linkage settings
+    fireEvent.click(screen.getByTestId("reset-layout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+    });
+    fireEvent.click(screen.getByTestId("chart-link-menu-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("link-toggle-timeframe") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-viewport") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId("link-toggle-drawings") as HTMLInputElement).checked).toBe(true);
+    });
+  });
+
+  it("closes dockview panels via tab close button, moves focus to adjacent panel, and shrinks focused streams", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();
 
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("layout-btn-grid-4")).toBeTruthy();
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("layout-btn-grid-4"));
+    // Open pane-1 (SOL) and pane-2 (OKX BTC)
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("pane-close-btn-pane-3")).toBeTruthy();
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("venue-option-okx")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("venue-option-okx"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-OKX:BTC-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-OKX:BTC-USDT-PERP"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "3",
+      );
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1d" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1h" },
       ]);
     });
 
-    // Closing a pane in grid-4 collapses to split-v
+    // Focus pane-0 and close it -> focus falls to adjacent pane and focused streams shrink
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-0").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+    });
+
     fireEvent.click(screen.getByTestId("pane-close-btn-pane-0"));
     await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
-        "split-v",
-      );
+      expect(screen.queryByTestId("chart-grid-cell-pane-0")).toBeNull();
       expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
       expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
-      expect(screen.queryByTestId("chart-grid-cell-pane-0")).toBeNull();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "15m" },
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "BINANCE:SOL-USDT-PERP", timeframe: "1h" },
+        { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1h" },
       ]);
     });
 
-    // Closing pane-1 in split-v collapses to single keeping pane-2
+    // Close pane-1 -> collapses to single pane-2 without close button
     fireEvent.click(screen.getByTestId("pane-close-btn-pane-1"));
     await waitFor(() => {
-      expect(screen.getByTestId("workbench-chart-grid").getAttribute("data-chart-layout")).toBe(
-        "single",
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
       );
       expect(screen.getByTestId("chart-grid-cell-pane-2")).toBeTruthy();
-      expect(screen.queryByTestId("chart-pane-header-pane-2")).toBeNull();
+      expect(screen.queryByTestId("pane-close-btn-pane-2")).toBeNull();
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
-        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "4h" },
+        { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1h" },
       ]);
+    });
+  });
+
+  it("persists dockview layout to localStorage, restores on remount, resets via Reset Layout, and recovers from corrupted storage", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("add-chart-btn")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1")).toBeTruthy();
+    });
+
+    fireEvent.click(
+      within(screen.getByTestId("chart-grid-cell-pane-1")).getByRole("button", { name: "15m" }),
+    );
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-1"))
+          .getByRole("button", { name: "15m" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(window.localStorage.getItem(WORKBENCH_LAYOUT_STORAGE_KEY)).toBeTruthy();
+    });
+
+    // Remount restores previous 2-panel layout with symbols and timeframes
+    firstRender.unmount();
+    const secondRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "2",
+      );
+      expect(screen.getByTestId("pane-symbol-btn-pane-1").textContent).toContain("SOL/USDT");
+      expect(
+        within(screen.getByTestId("chart-grid-cell-pane-1"))
+          .getByRole("button", { name: "15m" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+
+    // Reset Layout restores default single BTC 1h chart
+    fireEvent.click(screen.getByTestId("reset-layout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+      expect(screen.queryByTestId("chart-grid-cell-pane-1")).toBeNull();
+    });
+
+    // Corrupted localStorage falls back cleanly without crashing or error banner
+    secondRender.unmount();
+    window.localStorage.setItem(WORKBENCH_LAYOUT_STORAGE_KEY, "{broken-json");
+    const thirdRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+    });
+    expect(document.querySelector(".error-banner")).toBeNull();
+
+    // Valid JSON but broken dockview structure also recovers cleanly
+    thirdRender.unmount();
+    window.localStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        panes: [{ id: "pane-0", instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" }],
+        focusedPaneId: "pane-0",
+        dockview: { grid: { root: "bad" }, panels: { "pane-0": {} } },
+      }),
+    );
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+      expect(screen.getByTestId("chart-grid-cell-pane-0")).toBeTruthy();
+    });
+    expect(document.querySelector(".error-banner")).toBeNull();
+  });
+
+  it("opens, activates, closes, reopens, follows focused chart, and persists dockable side panels", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace")).toBeTruthy();
+    });
+
+    // Open all 4 side panels via right rail buttons
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-plugins")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-overlays")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-overlays")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-orderbook")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-orderbook")).toBeTruthy();
+    });
+
+    // Clicking an inactive side panel's rail button activates it again
+    fireEvent.click(screen.getByTestId("right-rail-overlays"));
+    await waitFor(() => {
+      expect(screen.getByTestId("side-tab-overlays").classList.contains("is-active")).toBe(true);
+      expect(screen.getByTestId("right-rail-overlays").classList.contains("is-active")).toBe(true);
+    });
+
+    // Open a second chart for SOL/USDT -> docked side panels follow focused chart
+    fireEvent.click(screen.getByTestId("add-chart-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("market-row-BINANCE:SOL-USDT-PERP"));
+
+    // Click orderbook rail button to make orderbook active, then verify it follows focused chart
+    fireEvent.click(screen.getByTestId("right-rail-orderbook"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-grid-cell-pane-1").getAttribute("data-pane-focused")).toBe(
+        "true",
+      );
+      expect(screen.getByTestId("docked-side-panel-orderbook").textContent).toContain(
+        "BINANCE:SOL-USDT-PERP",
+      );
+    });
+
+    // Focus back to pane-0 (BTC) -> docked orderbook panel updates to BTC
+    fireEvent.mouseDown(screen.getByTestId("chart-grid-cell-pane-0"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-orderbook").textContent).toContain(
+        "BINANCE:BTC-USDT-PERP",
+      );
+    });
+
+    // Close drafts via tab close button and reopen via right rail
+    fireEvent.click(screen.getByTestId("side-close-btn-drafts"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("side-tab-drafts")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId("right-rail-drafts"));
+    await waitFor(() => {
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+    });
+
+    // Remount restores docked side panels alongside charts
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("side-tab-plugins")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-overlays")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-drafts")).toBeTruthy();
+      expect(screen.getByTestId("side-tab-orderbook")).toBeTruthy();
+      expect(screen.getByTestId("docked-side-panel-drafts")).toBeTruthy();
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "2",
+      );
+    });
+
+    // Reset Layout restores default single chart without docked side panels
+    fireEvent.click(screen.getByTestId("reset-layout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("workbench-chart-workspace").getAttribute("data-pane-count")).toBe(
+        "1",
+      );
+      expect(screen.queryByTestId("side-tab-plugins")).toBeNull();
+      expect(screen.queryByTestId("side-tab-overlays")).toBeNull();
+      expect(screen.queryByTestId("side-tab-drafts")).toBeNull();
+      expect(screen.queryByTestId("side-tab-orderbook")).toBeNull();
     });
   });
 
