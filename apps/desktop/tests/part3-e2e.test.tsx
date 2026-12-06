@@ -43,6 +43,7 @@ const WORKSPACE_PLUGINS_DIR = path.resolve(import.meta.dirname, "../../../plugin
  * real GatewayServer `/ws/events` endpoint over loopback TCP without unhandled errors.
  */
 class LoopbackJsdomWebSocket extends EventTarget {
+  private req: http.ClientRequest | null = null;
   private socket: Socket | null = null;
   private closed = false;
   private buffer = Buffer.alloc(0);
@@ -62,8 +63,10 @@ class LoopbackJsdomWebSocket extends EventTarget {
         "Sec-WebSocket-Version": "13",
       },
     });
+    this.req = req;
 
     req.on("upgrade", (_res, socket, head) => {
+      this.req = null;
       if (this.closed) {
         socket.destroy();
         return;
@@ -74,6 +77,7 @@ class LoopbackJsdomWebSocket extends EventTarget {
       }
       socket.on("data", (chunk: Buffer) => this.handleData(chunk));
       socket.on("close", () => {
+        this.socket = null;
         if (!this.closed) {
           this.closed = true;
           this.dispatchEvent(new Event("close"));
@@ -82,14 +86,26 @@ class LoopbackJsdomWebSocket extends EventTarget {
       socket.on("error", () => {
         if (!this.closed) {
           this.dispatchEvent(new Event("error"));
+          this.close();
         }
       });
       this.dispatchEvent(new Event("open"));
     });
 
-    req.on("error", () => {
+    req.on("response", (res) => {
+      res.resume();
+      this.req = null;
       if (!this.closed) {
         this.dispatchEvent(new Event("error"));
+        this.close();
+      }
+    });
+
+    req.on("error", () => {
+      this.req = null;
+      if (!this.closed) {
+        this.dispatchEvent(new Event("error"));
+        this.close();
       }
     });
     req.end();
@@ -134,10 +150,18 @@ class LoopbackJsdomWebSocket extends EventTarget {
         return;
       }
       if (opcode === 0x09 && this.socket) {
-        // Reply to ping with masked pong
+        if (payload.length > 125) {
+          this.close();
+          return;
+        }
+        // Reply to ping with masked pong carrying the echoed payload
         const mask = crypto.randomBytes(4);
         const header = Buffer.from([0x8a, 0x80 | payload.length]);
-        this.socket.write(Buffer.concat([header, mask]));
+        const maskedPayload = Buffer.from(payload);
+        for (let i = 0; i < maskedPayload.length; i += 1) {
+          maskedPayload[i] = maskedPayload[i]! ^ mask[i % 4]!;
+        }
+        this.socket.write(Buffer.concat([header, mask, maskedPayload]));
         continue;
       }
       if (opcode === 0x01) {
@@ -149,6 +173,8 @@ class LoopbackJsdomWebSocket extends EventTarget {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.req?.destroy();
+    this.req = null;
     this.socket?.destroy();
     this.socket = null;
     this.dispatchEvent(new Event("close"));
@@ -424,7 +450,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     );
     expect(tfButtonsDuringReplay.every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
 
-    // Verify trigger bar highlight marker rendered on chart surface and timeframe switched to 1m
+    // Verify frozen replay bars, recomputed plugin series/overlays, and trigger bar highlight marker
     const chartPane = screen.getByTestId("panel-chart");
     expect(within(chartPane).getByTestId("feed-status-badge").textContent).toBe("只读快照回放");
     expect(
@@ -434,6 +460,14 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     ).toBe("true");
     await waitFor(
       () => {
+        expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 1m · 61 根 K 线");
+        expect(chartPane.querySelectorAll("[data-bar-idx]").length).toBe(61);
+        expect(chartPane.querySelector('[data-series^="indicator.ema:"]')).toBeTruthy();
+        const nonTriggerOverlays = Array.from(
+          chartPane.querySelectorAll<HTMLElement>("[data-overlay-id]"),
+        ).filter((el) => !(el.dataset.overlayId ?? "").startsWith("replay-trigger:"));
+        expect(nonTriggerOverlays.length).toBeGreaterThan(0);
+
         const triggerAnnotation = chartPane.querySelector('[data-replay-trigger="true"]');
         expect(triggerAnnotation).toBeTruthy();
         expect(triggerAnnotation?.textContent).toContain("49300.0");
@@ -450,6 +484,8 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       () => {
         expect(screen.queryByTestId("snapshot-replay-banner")).toBeNull();
         expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 15m · 60 根 K 线");
+        expect(chartPane.querySelector('[data-series^="indicator.ema:"]')).toBeTruthy();
+        expect(chartPane.querySelector('[data-replay-trigger="true"]')).toBeNull();
       },
       { timeout: 10_000 },
     );
@@ -466,7 +502,5 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       name: "15m",
     });
     expect(restored15m.getAttribute("aria-pressed")).toBe("true");
-    // Allow any background secondary requests (e.g. computeChartState/feedStatuses) from exit-replay refresh to settle before daemon.stop()
-    await new Promise((resolve) => setTimeout(resolve, 150));
   }, 45_000);
 });
