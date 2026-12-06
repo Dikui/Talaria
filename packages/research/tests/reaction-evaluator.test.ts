@@ -399,4 +399,174 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     expect(report.byPlugin["signal.structure-touch"]!.summary.totalEvents).toBeGreaterThanOrEqual(1);
     expect(report.summary.totalEvents).toBe(report.hits.length);
   });
+
+  it("scans structure.bos-choch and structure.confluence-band via ResearchScanner with multi-timeframe PIT data", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pluginsDir = path.resolve(here, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir });
+    await registry.reload();
+
+    const h4Step = 14_400_000;
+    const h1Step = 3_600_000;
+    const m15Step = 900_000;
+    const t0 = 1_700_006_400_000; // aligned to 4h boundary
+
+    const makeTfBar = (
+      tf: "15m" | "1h" | "4h",
+      stepMs: number,
+      idx: number,
+      open: string,
+      high: string,
+      low: string,
+      close: string,
+    ): BarRecord => {
+      const tsEvent = t0 + idx * stepMs;
+      return {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: tf,
+        tsEvent,
+        tsAvailable: tsEvent + stepMs,
+        open: assertDecimalStr(open),
+        high: assertDecimalStr(high),
+        low: assertDecimalStr(low),
+        close: assertDecimalStr(close),
+        volume: assertDecimalStr("20"),
+        isClosed: true,
+      };
+    };
+
+    // 4h swing high at 50100 (confirmed at t0 + 3*4h = t0 + 12h)
+    const h4Bars: BarRecord[] = [
+      makeTfBar("4h", h4Step, 0, "49800", "49900", "49700", "49850"),
+      makeTfBar("4h", h4Step, 1, "49850", "50100", "49800", "50000"),
+      makeTfBar("4h", h4Step, 2, "50000", "49950", "49750", "49800"),
+    ];
+    // 1h swing high at 50050 (confirmed at t0 + 3h) -> clusters with 4h 50100 (0.1% <= 0.35%)
+    const h1Bars: BarRecord[] = [
+      makeTfBar("1h", h1Step, 0, "49800", "49900", "49700", "49850"),
+      makeTfBar("1h", h1Step, 1, "49850", "50050", "49800", "50000"),
+      makeTfBar("1h", h1Step, 2, "50000", "49950", "49750", "49800"),
+    ];
+
+    // 15m bars spanning t0 .. t0 + 16h (64 bars) with BOS break + pullback touch on confluence band [50050, 50100]
+    const m15Bars: BarRecord[] = [];
+    for (let i = 0; i < 64; i += 1) {
+      if (i === 2) {
+        // Swing high at 49900 (confirmed at i=3)
+        m15Bars.push(makeTfBar("15m", m15Step, i, "49800", "49900", "49780", "49850"));
+      } else if (i === 49) {
+        // At t0 + 12h15m (after 4h bar[2] closed at t0 + 12h): break above 49900 -> BOS!
+        m15Bars.push(makeTfBar("15m", m15Step, i, "49860", "49980", "49850", "49950"));
+      } else if (i === 51) {
+        // Touches confluence band [50050, 50100] within horizonBars of i=47 and bounces upward
+        m15Bars.push(makeTfBar("15m", m15Step, i, "49950", "50080", "49940", "50140"));
+      } else if (i === 52) {
+        m15Bars.push(makeTfBar("15m", m15Step, i, "50140", "50300", "50120", "50260"));
+      } else {
+        m15Bars.push(makeTfBar("15m", m15Step, i, "49800", "49840", "49760", "49820"));
+      }
+    }
+
+    const inst: Instrument = {
+      instrumentId: "BTC-USDT-PERP",
+      venue: "binance_usdm",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+    const mtfPort: DataFoundationPort = {
+      instruments: {
+        get: (id) => (id === inst.instrumentId ? inst : null),
+        list: () => [inst],
+        findBySymbol: () => inst,
+      },
+      async *subscribeRealtime(): AsyncIterable<MarketTickEvent> {
+        throw new Error("read-only");
+      },
+      async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
+        const source =
+          options.timeframe === "4h"
+            ? h4Bars
+            : options.timeframe === "1h"
+              ? h1Bars
+              : options.timeframe === "15m"
+                ? m15Bars
+                : [];
+        const visible = source
+          .filter(
+            (b) =>
+              b.tsAvailable <= options.cutoffTs &&
+              (options.maxEventTs === undefined || b.tsEvent <= options.maxEventTs),
+          )
+          .slice(-options.limitBars);
+        return {
+          instrument: inst,
+          timeframe: options.timeframe,
+          cutoffTs: options.cutoffTs,
+          bars: visible,
+          derivatives: [],
+        };
+      },
+      async freezeEvidenceSnapshot(): Promise<EvidenceSnapshot> {
+        throw new Error("read-only");
+      },
+      async getEvidenceSnapshot(): Promise<EvidenceSnapshot | null> {
+        return null;
+      },
+    };
+
+    const scanner = createResearchScanner({ dataFoundation: mtfPort, registry });
+    const report = await scanner.scan({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: m15Bars[0]!.tsEvent,
+      endTs: m15Bars[60]!.tsEvent,
+      pluginIds: ["structure.bos-choch", "structure.confluence-band"],
+      pluginParams: {
+        "structure.bos-choch": { confirmBars: 1, maxEvents: 20 },
+        "structure.confluence-band": {
+          timeframeGroup: "1h,4h,1d",
+          confirmBars: 1,
+          clusterTolerancePct: "0.35",
+          minTimeframes: 2,
+          maxBands: 8,
+        },
+      },
+      horizonBars: 6,
+      warmupBars: 64,
+      touchTolerancePct: assertDecimalStr("0"),
+    });
+    await scanner.close();
+
+    expect(Object.keys(report.byPlugin).sort()).toEqual([
+      "structure.bos-choch",
+      "structure.confluence-band",
+    ]);
+    expect(report.byPlugin["structure.bos-choch"]!.summary.totalEvents).toBeGreaterThanOrEqual(1);
+    expect(
+      report.hits.some(
+        (h) =>
+          h.pluginId === "structure.bos-choch" &&
+          h.hitKind === "signal" &&
+          h.title === "bos_bullish",
+      ),
+    ).toBe(true);
+    expect(report.byPlugin["structure.confluence-band"]!.summary.totalEvents).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(
+      report.hits.some(
+        (h) =>
+          h.pluginId === "structure.confluence-band" &&
+          h.structureKind === "confluence_band" &&
+          h.touched,
+      ),
+    ).toBe(true);
+  });
 });

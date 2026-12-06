@@ -163,6 +163,8 @@ describe("Look-Ahead Parity Audit", () => {
       "indicator.rsi",
       "indicator.vwap",
       "signal.structure-touch",
+      "structure.bos-choch",
+      "structure.confluence-band",
       "structure.fvg",
       "structure.liquidation-clusters",
       "structure.swing-key-level",
@@ -398,6 +400,103 @@ describe("Look-Ahead Parity Audit", () => {
       instrumentId: "BTC-USDT-PERP",
       timeframe: "15m",
       cutoffTimestamps: [h4Start + m15Step],
+    });
+    expect(appendReport.passed).toBe(true);
+    expect(appendReport.mismatches).toEqual([]);
+
+    await pastDf.close();
+    await extDf.close();
+  });
+
+  // Provenance: Ticket 03 (Part 3), spec.md §3.2 & §6 | Scale: medium | Kind: spec
+  it("verifies look-ahead and future-append invariance for built-in structure.confluence-band with in-progress HTF bars", async () => {
+    const h4Start = 1_700_006_400_000;
+    const h4Step = 14_400_000;
+    const h1Step = 3_600_000;
+    const m15Step = 900_000;
+
+    const pastDir = makeTempDir();
+    const extDir = makeTempDir();
+    const pastDf = new TalariaDataFoundation({
+      dataDir: pastDir,
+      now: () => h4Start + h4Step,
+    });
+    const extDf = new TalariaDataFoundation({
+      dataDir: extDir,
+      now: () => h4Start + 3 * h4Step,
+    });
+
+    const mkTfBar = (
+      timeframe: "15m" | "1h" | "4h",
+      tsEvent: number,
+      tsAvailable: number,
+      high: string,
+      low: string,
+    ): BarRecord => ({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe,
+      tsEvent,
+      tsAvailable,
+      open: assertDecimalStr(low),
+      high: assertDecimalStr(high),
+      low: assertDecimalStr(low),
+      close: assertDecimalStr(high),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    });
+
+    const sharedBars: BarRecord[] = [
+      // Closed 4h bars 0 and 1 (bar 2 not yet closed at cutoff = h4Start + 3h)
+      mkTfBar("4h", h4Start - 2 * h4Step, h4Start - h4Step, "50000", "49500"),
+      mkTfBar("4h", h4Start - h4Step, h4Start, "50200", "49600"),
+      // Closed 1h bars 0, 1, 2
+      mkTfBar("1h", h4Start, h4Start + h1Step, "49950", "49600"),
+      mkTfBar("1h", h4Start + h1Step, h4Start + 2 * h1Step, "50150", "49700"),
+      mkTfBar("1h", h4Start + 2 * h1Step, h4Start + 3 * h1Step, "49900", "49650"),
+      // Primary 15m bar at h4Start + 2h45m (tsAvailable = h4Start + 3h)
+      mkTfBar("15m", h4Start + 11 * m15Step, h4Start + 3 * h1Step, "49900", "49800"),
+    ];
+
+    for (const bar of sharedBars) {
+      await pastDf.ingestBar(bar);
+      await extDf.ingestBar(bar);
+    }
+
+    // Future 4h bar that confirms the 4h swing high 50200 -> only in extDf!
+    await extDf.ingestBar(
+      mkTfBar("4h", h4Start, h4Start + h4Step, "49900", "49500"),
+    );
+
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pluginsDir = path.resolve(here, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir });
+    await registry.reload();
+
+    const cutoff = h4Start + 3 * h1Step;
+    const scanner = createResearchScanner({ dataFoundation: extDf, registry });
+    const lookAheadReport = await scanner.runLookAheadAudit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTimestamps: [cutoff],
+      pluginIds: ["structure.confluence-band"],
+      pluginParams: {
+        "structure.confluence-band": { confirmBars: 1, timeframeGroup: "1h,4h,1d" },
+      },
+    });
+    expect(lookAheadReport.passed).toBe(true);
+    expect(lookAheadReport.mismatches).toEqual([]);
+
+    const appendReport = await auditFutureAppendInvariance({
+      pastDataFoundation: pastDf,
+      extendedDataFoundation: extDf,
+      registry,
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTimestamps: [cutoff],
+      pluginIds: ["structure.confluence-band"],
+      pluginParams: {
+        "structure.confluence-band": { confirmBars: 1, timeframeGroup: "1h,4h,1d" },
+      },
     });
     expect(appendReport.passed).toBe(true);
     expect(appendReport.mismatches).toEqual([]);
