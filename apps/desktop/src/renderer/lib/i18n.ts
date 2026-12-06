@@ -1842,6 +1842,10 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "structure.fvg": "公允价值缺口 (FVG)",
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
+  "signal.ema-cross": "均线交叉信号 (EMA Cross)",
+  "signal.macd-cross": "MACD 交叉信号 (MACD Cross)",
+  "signal.rsi-reversion": "RSI 超买超卖回归信号 (RSI Reversion)",
+  "signal.bos-pullback": "BOS 后回踩信号 (BOS Pullback)",
 };
 
 const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
@@ -1857,6 +1861,9 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   signalPeriod: "信号线周期",
   resetMode: "重置模式",
   confirmBars: "两侧确认 K 线数",
+  maxPullbackBars: "最大回踩 K 线数",
+  oversold: "超卖阈值",
+  overbought: "超买阈值",
   maxLevels: "最大关键位数",
   maxEvents: "最大事件数",
   timeframeGroup: "周期组合",
@@ -1967,6 +1974,10 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "structure.fvg": "Fair Value Gap (FVG)",
   "structure.liquidation-clusters": "Estimated Liquidation Clusters",
   "signal.structure-touch": "Structure Touch & Breakout Signals",
+  "signal.ema-cross": "EMA Cross Signals",
+  "signal.macd-cross": "MACD Cross Signals",
+  "signal.rsi-reversion": "RSI Mean Reversion Signals",
+  "signal.bos-pullback": "BOS Pullback Signals",
 };
 
 export function localizePluginDisplayName(

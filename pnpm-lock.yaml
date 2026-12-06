@@ -284,6 +284,54 @@ importers:
         specifier: ^10.6.0
         version: 10.6.0
 
+  plugins/signals/bos-pullback:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
+  plugins/signals/ema-cross:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
+  plugins/signals/macd-cross:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
+  plugins/signals/rsi-reversion:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
   plugins/signals/structure-touch:
     dependencies:
       '@talaria/plugin-sdk':
