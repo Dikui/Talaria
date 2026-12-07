@@ -378,6 +378,7 @@ function createSpyWorkspace() {
     setTheme,
     setLocale,
     replay,
+    registerProvider,
     destroy,
   };
 }
@@ -476,6 +477,49 @@ describe("VelaWorkbenchHost", () => {
     const attribution = screen.getByTestId("vela-attribution");
     expect(attribution.textContent).toContain("Vela");
     expect(attribution.textContent).toContain("Apache-2.0");
+    expect(spy.registerProvider).not.toHaveBeenCalled();
+  });
+
+  it("defers VelaWorkspace mount during initial bootstrap and registers loaded venues once without calling chart.data.registerProvider", () => {
+    const { client } = makeFakeGatewayClient();
+    const spy = createSpyWorkspace();
+    const loadingCtx = { ...makeWorkbenchContextForHost(), loading: true };
+    const readyCtx = { ...loadingCtx, loading: false };
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={loadingCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={[]}
+          instruments={[]}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(spy.createWorkspace).not.toHaveBeenCalled();
+    expect(spy.registerProvider).not.toHaveBeenCalled();
+
+    rerender(
+      <WorkbenchContext.Provider value={readyCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
+    expect(Object.keys(spy.getOptions()?.providers ?? {}).sort()).toEqual(["binance", "okx"]);
+    expect(spy.registerProvider).not.toHaveBeenCalled();
   });
 
   it("drives multi-chart workspace.replay controls", async () => {

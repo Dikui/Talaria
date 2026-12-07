@@ -45,10 +45,6 @@ License, Version 2.0: redistributions of this software, in source or binary
 form, must include a readable copy of these attribution notices.
 ```
 
-## 已标记移除的布局依赖：`dockview-react`
-
-- 迁移说明（见 [ADR-0008](docs/adr/0008-vela-workspace-shell-and-layer-taxonomy.md)）：桌面工作台多图布局已迁至 `@luxalgo/vela/workspace`（Apache-2.0），明确以**彻底移除 `dockview-react`（MIT）依赖**为迁移目标。在完全卸载清理前保留此条目说明（MIT 协议，无强传染性风险），项目主页：<https://github.com/dockview/dockview>。
-
 ## Electron
 
 - 用途：跨平台桌面应用外壳与后台守护进程生命周期管理

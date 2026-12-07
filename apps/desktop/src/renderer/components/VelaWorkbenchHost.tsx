@@ -240,8 +240,6 @@ export function VelaWorkbenchHost({
   const workspaceRef = useRef<VelaWorkspaceLike | null>(null);
   const bridgeRef = useRef<VelaCoreBridgeHandle | null>(null);
   const providersRef = useRef<Map<string, TalariaGatewayProvider>>(new Map());
-  const registeredVenuesRef = useRef<Set<string>>(new Set());
-  const prevInstrumentCountsRef = useRef<Map<string, number>>(new Map());
   const onWorkspaceLifecycleRef = useRef(onWorkspaceLifecycle);
   onWorkspaceLifecycleRef.current = onWorkspaceLifecycle;
   const onExitSnapshotReplayRef = useRef(onExitSnapshotReplay);
@@ -516,6 +514,36 @@ export function VelaWorkbenchHost({
     }
   }, []);
 
+  const providerVenuesKey = useMemo(() => {
+    const activeNames = Array.from(
+      new Set(
+        venues
+          .filter((v) => v.status === "ACTIVE")
+          .map((v) => v.venue.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+    const resolved =
+      activeNames.length > 0
+        ? activeNames
+        : Array.from(
+            new Set(
+              instruments
+                .map((inst) => inst.venue.trim().toLowerCase())
+                .filter(Boolean),
+            ),
+          );
+    return resolved.sort().join(",");
+  }, [instruments, venues]);
+
+  const isWaitingForInitialBootstrap =
+    Boolean(workbenchCtx?.loading) && providerVenuesKey.length === 0;
+  const mountUnlockedRef = useRef<boolean>(false);
+  if (!mountUnlockedRef.current && !isWaitingForInitialBootstrap) {
+    mountUnlockedRef.current = true;
+  }
+  const mountUnlocked = mountUnlockedRef.current;
+
   // Keep latest initial props in refs for one-time mount.
   const initialConfigRef = useRef({
     venues,
@@ -551,6 +579,7 @@ export function VelaWorkbenchHost({
   };
 
   useEffect(() => {
+    if (!mountUnlocked) return;
     ensureVelaLocalesRegistered();
     const host = containerRef.current;
     const boot = initialConfigRef.current;
@@ -573,21 +602,12 @@ export function VelaWorkbenchHost({
       },
     });
     providersRef.current = bundle.instances;
-    registeredVenuesRef.current = new Set(bundle.instances.keys());
-
-    for (const [venueName] of bundle.instances) {
-      const count = boot.instruments.filter(
-        (i) => i.venue.trim().toLowerCase() === venueName && i.active !== false,
-      ).length;
-      prevInstrumentCountsRef.current.set(venueName, count);
-    }
 
     if (!host || !boot.canMountWorkspace()) {
       setMountedMode("fallback");
       return () => {
         for (const p of providersRef.current.values()) p.destroy();
         providersRef.current.clear();
-        registeredVenuesRef.current.clear();
       };
     }
 
@@ -641,7 +661,6 @@ export function VelaWorkbenchHost({
       return () => {
         for (const p of providersRef.current.values()) p.destroy();
         providersRef.current.clear();
-        registeredVenuesRef.current.clear();
       };
     }
 
@@ -822,11 +841,11 @@ export function VelaWorkbenchHost({
       workspaceRef.current = null;
       for (const p of providersRef.current.values()) p.destroy();
       providersRef.current.clear();
-      registeredVenuesRef.current.clear();
       host.replaceChildren();
     };
   }, [
     gatewayClient,
+    mountUnlocked,
     refreshReplaySnapshot,
     syncActiveMarketToContext,
     syncFocusedStreams,
@@ -895,9 +914,6 @@ export function VelaWorkbenchHost({
       if (!venueName) continue;
       const cap = capByVenue.get(venueName);
       let provider = providersRef.current.get(venueName);
-      const nextCount = instruments.filter(
-        (i) => i.venue.trim().toLowerCase() === venueName && i.active !== false,
-      ).length;
 
       if (!provider) {
         provider = new TalariaGatewayProvider({
@@ -917,20 +933,6 @@ export function VelaWorkbenchHost({
         provider.setInstruments(instruments);
         if (cap?.bars.supportedTimeframes) {
           provider.setSupportedTimeframes(cap.bars.supportedTimeframes);
-        }
-      }
-
-      const prevCount = prevInstrumentCountsRef.current.get(venueName) ?? 0;
-      const shouldRegister =
-        !registeredVenuesRef.current.has(venueName) || (prevCount === 0 && nextCount > 0);
-      prevInstrumentCountsRef.current.set(venueName, nextCount);
-
-      if (ws && shouldRegister) {
-        try {
-          ws.chart.data.registerProvider(venueName, provider);
-          registeredVenuesRef.current.add(venueName);
-        } catch {
-          // Ignore if workspace chart is not initialized in fallback mode.
         }
       }
     }

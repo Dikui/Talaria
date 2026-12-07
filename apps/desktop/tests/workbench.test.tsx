@@ -1561,7 +1561,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
     });
 
-    expect(screen.getByTestId("panel-draft-inbox").textContent).toMatch(/no pending proposal drafts/i);
+    const draftPanel = await screen.findByTestId("panel-draft-inbox");
+    expect(draftPanel.textContent).toMatch(/no pending proposal drafts/i);
 
     // Open docked Triggers & inspect EvidenceSnapshot
     fireEvent.click(screen.getByTestId("vela-alerts-dock-toggle"));
@@ -2162,11 +2163,15 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       };
     };
 
-    let statusCb: ((status: "connected" | "connecting" | "disconnected") => void) | undefined;
+    const statusCbs = new Set<(status: "connected" | "connecting" | "disconnected") => void>();
     const baseSubscribe = client.subscribeEvents.bind(client);
     client.subscribeEvents = (onEvent, onStatus) => {
-      statusCb = onStatus;
-      return baseSubscribe(onEvent, onStatus);
+      if (onStatus) statusCbs.add(onStatus);
+      const unsub = baseSubscribe(onEvent, onStatus);
+      return () => {
+        if (onStatus) statusCbs.delete(onStatus);
+        unsub();
+      };
     };
 
     const ws = createWorkbenchTestWorkspace(
@@ -2195,7 +2200,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Turn on OI raw market-data subpane via unified `/` dialog
-    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.indicators}`));
+    fireEvent.click(await screen.findByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.indicators}`));
     const dialog = await screen.findByTestId("talaria-indicators-dialog");
     fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-microstructure"));
     fireEvent.click(within(dialog).getByTestId("talaria-toggle-subpane-oi"));
@@ -2230,8 +2235,10 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     const callsBeforeReconnect = queryCalls.length;
     reconnected = true;
     act(() => {
-      statusCb?.("disconnected");
-      statusCb?.("connected");
+      for (const cb of statusCbs) {
+        cb("disconnected");
+        cb("connected");
+      }
     });
 
     await waitFor(() => {
