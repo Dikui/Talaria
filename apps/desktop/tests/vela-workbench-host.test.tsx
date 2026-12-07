@@ -385,6 +385,7 @@ describe("VelaWorkbenchHost", () => {
     expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
     const opts = spy.getOptions()!;
     expect(opts.layout).toBe("4");
+    expect(opts.sidebar).toBe(true);
     expect(opts.drawingToolbar).toBe(true);
     expect(opts.sync).toEqual({ crosshair: true, drawings: true });
     expect(opts.theme).toBe("dark");
@@ -518,5 +519,31 @@ describe("VelaWorkbenchHost", () => {
       expect(screen.getByTestId("instrument-picker-trigger")).toBeTruthy();
     });
     expect(screen.queryByTestId("vela-workbench-host")).toBeNull();
+  });
+
+  it("invokes onWorkspaceLifecycle on mount and runs returned cleanup on unmount", () => {
+    const { client } = makeFakeGatewayClient();
+    const spy = createSpyWorkspace();
+    const lifecycleCleanup = vi.fn();
+    const onWorkspaceLifecycle = vi.fn(() => lifecycleCleanup);
+
+    const { unmount } = render(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        onWorkspaceLifecycle={onWorkspaceLifecycle}
+        canMountWorkspace={() => true}
+        createWorkspace={spy.createWorkspace}
+      />,
+    );
+
+    expect(onWorkspaceLifecycle).toHaveBeenCalledTimes(1);
+    expect(lifecycleCleanup).not.toHaveBeenCalled();
+
+    unmount();
+    expect(lifecycleCleanup).toHaveBeenCalledTimes(1);
   });
 });

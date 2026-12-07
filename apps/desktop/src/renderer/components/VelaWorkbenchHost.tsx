@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { VelaWorkspace, type VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
 import { registerLocale } from "@luxalgo/vela/plugin";
 import enLocale from "@luxalgo/vela/locales/en";
@@ -16,7 +17,22 @@ import {
   talariaTimeframeToVela,
   velaTimeframeToTalaria,
 } from "../../chart/talaria-data-provider.js";
+import {
+  bindTalariaWorkspaceChrome,
+  ensureTalariaWorkspaceChromeRegistered,
+  notifyTalariaAlertTrigger,
+  updateTalariaWorkspaceChrome,
+  type TalariaAlertsDockState,
+  type TalariaChromeCallbacks,
+  type TalariaChromePortals,
+  type TalariaChromeSnapshot,
+} from "../../chart/vela-workspace-chrome.js";
+import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import type { TalariaGatewayClient } from "../lib/gateway-client.js";
+import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
+import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
+import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
+import { ResearchPanel } from "./ResearchPanel.js";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -45,6 +61,7 @@ export interface VelaWorkbenchHostProps {
   readonly initialTimeframe?: Timeframe;
   readonly initialLayout?: string;
   readonly onOpenDownloads?: () => void;
+  readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
   readonly createWorkspace?: (
     container: HTMLElement,
@@ -55,6 +72,7 @@ export interface VelaWorkbenchHostProps {
 let localesRegistered = false;
 
 function ensureVelaLocalesRegistered(): void {
+  ensureTalariaWorkspaceChromeRegistered();
   if (localesRegistered) return;
   registerLocale(enLocale);
   registerLocale(zhHansLocale);
@@ -142,14 +160,32 @@ export function VelaWorkbenchHost({
   initialTimeframe = "1h",
   initialLayout = "4",
   onOpenDownloads,
+  onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
   createWorkspace = defaultCreateWorkspace,
 }: VelaWorkbenchHostProps) {
+  const workbenchCtx = useContext(WorkbenchContext);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<VelaWorkspaceLike | null>(null);
   const providersRef = useRef<Map<string, TalariaGatewayProvider>>(new Map());
   const registeredVenuesRef = useRef<Set<string>>(new Set());
   const prevInstrumentCountsRef = useRef<Map<string, number>>(new Map());
+  const onWorkspaceLifecycleRef = useRef(onWorkspaceLifecycle);
+  onWorkspaceLifecycleRef.current = onWorkspaceLifecycle;
+
+  const [portals, setPortals] = useState<TalariaChromePortals>({
+    drafts: null,
+    research: null,
+    microstructure: null,
+    alertsDockBody: null,
+  });
+  const [alertsDockState, setAlertsDockState] = useState<TalariaAlertsDockState>({
+    open: false,
+    section: "all",
+    highlighted: false,
+    unreadCount: 0,
+    covered: false,
+  });
 
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountedMode, setMountedMode] = useState<"vela" | "fallback">("vela");
@@ -231,6 +267,97 @@ export function VelaWorkbenchHost({
       remaining: state.remaining,
       hasBounds: bounds !== null && bounds.last > bounds.first,
     });
+  }, []);
+
+  const chromeSnapshot: TalariaChromeSnapshot = useMemo(() => {
+    const drafts = workbenchCtx?.drafts ?? [];
+    const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
+    const alerts = workbenchCtx?.alerts ?? [];
+    const activeAlertCount = alerts.filter((a) => a.enabled).length;
+    const bars = workbenchCtx?.bars ?? [];
+    const latestPrice =
+      workbenchCtx?.latestDerivatives?.mark_price?.value ??
+      bars[bars.length - 1]?.close ??
+      null;
+
+    return {
+      locale,
+      theme,
+      instrumentId: workbenchCtx?.instrumentId ?? initialSymbol ?? "",
+      activeInstrument: workbenchCtx?.activeInstrument ?? null,
+      systemMode: workbenchCtx?.systemMode ?? "ANALYSIS_ONLY",
+      pendingDraftCount,
+      activeAlertCount,
+      triggerCount: workbenchCtx?.triggers.length ?? 0,
+      snapshotCount: workbenchCtx?.snapshots?.length ?? 0,
+      auditCount: workbenchCtx?.audits.length ?? 0,
+      plugins: workbenchCtx?.plugins ?? [],
+      marketDataSubpanes: [],
+      latestPrice,
+      inSnapshotReplay: Boolean(workbenchCtx?.focusedReplay),
+      freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
+    };
+  }, [initialSymbol, locale, theme, workbenchCtx]);
+
+  const chromeSnapshotRef = useRef<TalariaChromeSnapshot>(chromeSnapshot);
+  chromeSnapshotRef.current = chromeSnapshot;
+
+  const workbenchCtxRef = useRef(workbenchCtx);
+  workbenchCtxRef.current = workbenchCtx;
+
+  const onOpenDownloadsRef = useRef(onOpenDownloads);
+  onOpenDownloadsRef.current = onOpenDownloads;
+
+  const chromeCallbacksRef = useRef<TalariaChromeCallbacks>({});
+  chromeCallbacksRef.current = {
+    onOpenDownloads: () => {
+      if (onOpenDownloadsRef.current) {
+        onOpenDownloadsRef.current();
+        return;
+      }
+      const ctx = workbenchCtxRef.current;
+      ctx?.openDownloadsModal(ctx.activeInstrument ?? undefined);
+    },
+    onFreezeSnapshot: async () => {
+      const ctx = workbenchCtxRef.current;
+      if (ctx?.freezeCurrentSnapshot) {
+        return ctx.freezeCurrentSnapshot();
+      }
+      return null;
+    },
+    onTriggerLatchingStop: async (reason) => {
+      await workbenchCtxRef.current?.triggerLatchingStop(reason);
+    },
+    onReleaseLatchingStop: async () => {
+      await workbenchCtxRef.current?.releaseLatchingStop();
+    },
+    onTogglePlugin: async (pluginId, enabled, params) => {
+      await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
+    },
+    onCreatePriceAlert: async (input) => {
+      await workbenchCtxRef.current?.createAlertRule(input);
+    },
+    onPortalsChange: (nextPortals) => {
+      setPortals(nextPortals);
+    },
+    onAlertsDockStateChange: (nextDockState) => {
+      setAlertsDockState(nextDockState);
+    },
+  };
+
+  const syncActiveMarketToContext = useCallback(() => {
+    const ws = workspaceRef.current;
+    const ctx = workbenchCtxRef.current;
+    if (!ws || !ctx || ctx.focusedReplay) return;
+    const activeCell = ws.active;
+    if (!activeCell) return;
+    if (activeCell.symbol && activeCell.symbol !== ctx.instrumentId) {
+      ctx.setInstrumentId(activeCell.symbol);
+    }
+    const tf = velaTimeframeToTalaria(activeCell.timeframe);
+    if (tf && tf !== ctx.timeframe) {
+      ctx.setTimeframe(tf);
+    }
   }, []);
 
   // Keep latest initial props in refs for one-time mount.
@@ -326,6 +453,7 @@ export function VelaWorkbenchHost({
       live: true,
       theme: boot.theme,
       locale: toVelaLocale(boot.locale),
+      sidebar: true,
       drawingToolbar: true,
       drawings: { clearOnSymbolChange: true },
       sync: {
@@ -353,12 +481,37 @@ export function VelaWorkbenchHost({
       };
     }
 
+    const stableChromeCallbacks: TalariaChromeCallbacks = {
+      onOpenDownloads: () => chromeCallbacksRef.current.onOpenDownloads?.(),
+      onFreezeSnapshot: () =>
+        chromeCallbacksRef.current.onFreezeSnapshot?.() ?? Promise.resolve(null),
+      onTriggerLatchingStop: (reason) =>
+        chromeCallbacksRef.current.onTriggerLatchingStop?.(reason) ?? Promise.resolve(),
+      onReleaseLatchingStop: () =>
+        chromeCallbacksRef.current.onReleaseLatchingStop?.() ?? Promise.resolve(),
+      onTogglePlugin: (pluginId, enabled, params) =>
+        chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
+        Promise.resolve(),
+      onCreatePriceAlert: (input) =>
+        chromeCallbacksRef.current.onCreatePriceAlert?.(input) ?? Promise.resolve(),
+      onPortalsChange: (nextPortals) => chromeCallbacksRef.current.onPortalsChange?.(nextPortals),
+      onAlertsDockStateChange: (nextDockState) =>
+        chromeCallbacksRef.current.onAlertsDockStateChange?.(nextDockState),
+    };
+    const unbindChrome = bindTalariaWorkspaceChrome(
+      ws.root,
+      chromeSnapshotRef.current,
+      stableChromeCallbacks,
+    );
+    const lifecycleCleanup = onWorkspaceLifecycleRef.current?.(ws);
+
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
       const cell = ws?.cells().find((c) => c.id === cellId);
       if (!cell || cellMarketUnsubs.has(cellId)) return;
       const offMarket = cell.chart.on("market:changed", () => {
         syncFocusedStreams();
+        syncActiveMarketToContext();
         refreshReplaySnapshot();
       });
       const offLoaded = cell.chart.on("data:loaded", () => {
@@ -386,6 +539,7 @@ export function VelaWorkbenchHost({
       }),
       ws.on("cell:active", () => {
         syncFocusedStreams();
+        syncActiveMarketToContext();
         refreshReplaySnapshot();
       }),
       ws.replay.on("replay:start", refreshReplaySnapshot),
@@ -402,6 +556,16 @@ export function VelaWorkbenchHost({
       for (const off of unsubs) off();
       for (const off of cellMarketUnsubs.values()) off();
       cellMarketUnsubs.clear();
+      if (typeof lifecycleCleanup === "function") {
+        lifecycleCleanup();
+      }
+      unbindChrome();
+      setPortals({
+        drafts: null,
+        research: null,
+        microstructure: null,
+        alertsDockBody: null,
+      });
       ws?.destroy();
       workspaceRef.current = null;
       for (const p of providersRef.current.values()) p.destroy();
@@ -412,8 +576,46 @@ export function VelaWorkbenchHost({
   }, [
     gatewayClient,
     refreshReplaySnapshot,
+    syncActiveMarketToContext,
     syncFocusedStreams,
   ]);
+
+  // Sync live chrome snapshot (badges, systemMode, locale, theme, plugins, alert counts).
+  useEffect(() => {
+    const ws = workspaceRef.current;
+    if (!ws) return;
+    updateTalariaWorkspaceChrome(ws.root, chromeSnapshot);
+  }, [chromeSnapshot]);
+
+  // Highlight collapsed bottom Alerts & Audit dockStrip when a new alert trigger arrives.
+  const seenTriggerIdsRef = useRef<Set<string> | null>(null);
+  const wasLoadingTriggersRef = useRef<boolean>(Boolean(workbenchCtx?.loading));
+  useEffect(() => {
+    const triggers = workbenchCtx?.triggers ?? [];
+    const isLoading = Boolean(workbenchCtx?.loading);
+    if (seenTriggerIdsRef.current === null) {
+      seenTriggerIdsRef.current = new Set(triggers.map((t) => t.triggerId));
+      wasLoadingTriggersRef.current = isLoading;
+      return;
+    }
+    if (wasLoadingTriggersRef.current && !isLoading) {
+      seenTriggerIdsRef.current = new Set(triggers.map((t) => t.triggerId));
+      wasLoadingTriggersRef.current = false;
+      return;
+    }
+    wasLoadingTriggersRef.current = isLoading;
+
+    let newCount = 0;
+    for (const trig of triggers) {
+      if (!seenTriggerIdsRef.current.has(trig.triggerId)) {
+        seenTriggerIdsRef.current.add(trig.triggerId);
+        newCount += 1;
+      }
+    }
+    if (newCount > 0 && workspaceRef.current) {
+      notifyTalariaAlertTrigger(workspaceRef.current.root, newCount);
+    }
+  }, [workbenchCtx?.loading, workbenchCtx?.triggers]);
 
   // Sync theme live without rebuilding the workspace.
   useEffect(() => {
@@ -543,7 +745,7 @@ export function VelaWorkbenchHost({
 
   return (
     <section
-      className="vela-workbench-host"
+      className={`vela-workbench-host theme-${theme}`}
       data-testid="vela-workbench-host"
       data-theme={theme}
       data-locale={toVelaLocale(locale)}
@@ -769,6 +971,19 @@ export function VelaWorkbenchHost({
         </span>
         <span>{registeredVenueList.map((v) => v.toUpperCase()).join(" · ") || "GATEWAY"}</span>
       </footer>
+
+      {workbenchCtx &&
+        portals.drafts &&
+        createPortal(<ProposalDraftInboxPanel compactHeader />, portals.drafts)}
+      {workbenchCtx &&
+        portals.research &&
+        createPortal(<ResearchPanel compactHeader />, portals.research)}
+      {workbenchCtx &&
+        portals.microstructure &&
+        createPortal(<PerpMicrostructurePanel compactHeader />, portals.microstructure)}
+      {workbenchCtx &&
+        portals.alertsDockBody &&
+        createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}
     </section>
   );
 }

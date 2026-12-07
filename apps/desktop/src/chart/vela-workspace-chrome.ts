@@ -1,0 +1,1720 @@
+import {
+  msg,
+  registerIcon,
+  registerLocale,
+  registerSidePanel,
+  registerWidgetAction,
+  registerWidgetAttachment,
+  type DockedStrip,
+  type LocalePack,
+  type NativeIndicatorInfo,
+  type SidebarControl,
+  type WidgetContext,
+} from "@luxalgo/vela/plugin";
+import { Dialog, ensureUIHost } from "@luxalgo/vela/ui";
+import {
+  assertDecimalStr,
+  type Instrument,
+  type SystemTradingMode,
+} from "@talaria/types";
+import type { PluginDescriptor, PluginParamField } from "../renderer/lib/gateway-client.js";
+import {
+  localizePluginDisplayName,
+  localizePluginParamLabel,
+  type WorkbenchLocale,
+} from "../renderer/lib/i18n.js";
+import {
+  MARKET_DATA_SUBPANE_KEYS,
+  isMarketDataSubpaneAvailable,
+  type MarketDataSubpaneKey,
+} from "../renderer/lib/market-data-subpanes.js";
+
+export const TALARIA_SIDE_PANEL_IDS = {
+  drafts: "talaria.drafts",
+  research: "talaria.research",
+  microstructure: "talaria.microstructure",
+} as const;
+
+export const TALARIA_ACTION_IDS = {
+  indicators: "indicators",
+  downloads: "talaria.downloads",
+  freezeSnapshot: "talaria.freeze-snapshot",
+  latchingStop: "talaria.latching-stop",
+  contextPriceAlertBody: "talaria.context.price-alert-body",
+  contextPriceAlertAxis: "talaria.context.price-alert-axis",
+} as const;
+
+export const TALARIA_ATTACHMENT_IDS = {
+  chrome: "talaria.workspace-chrome",
+  indicatorsDialog: "talaria.indicators-dialog",
+} as const;
+
+export type TalariaIndicatorTabId = "classic" | "microstructure" | "structure" | "signal";
+
+export type AlertsDockSection = "all" | "alerts" | "triggers" | "snapshots" | "audit";
+
+export interface TalariaChromePortals {
+  readonly drafts: HTMLElement | null;
+  readonly research: HTMLElement | null;
+  readonly microstructure: HTMLElement | null;
+  readonly alertsDockBody: HTMLElement | null;
+}
+
+export interface TalariaAlertsDockState {
+  readonly open: boolean;
+  readonly section: AlertsDockSection;
+  readonly highlighted: boolean;
+  readonly unreadCount: number;
+  readonly covered: boolean;
+}
+
+export interface TalariaChromeSnapshot {
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly instrumentId: string;
+  readonly activeInstrument: Instrument | null;
+  readonly systemMode: SystemTradingMode;
+  readonly pendingDraftCount: number;
+  readonly activeAlertCount: number;
+  readonly triggerCount: number;
+  readonly snapshotCount: number;
+  readonly auditCount: number;
+  readonly plugins: readonly PluginDescriptor[];
+  readonly marketDataSubpanes: readonly MarketDataSubpaneKey[];
+  readonly latestPrice: string | null;
+  readonly inSnapshotReplay: boolean;
+  readonly freezingSnapshot: boolean;
+}
+
+export interface TalariaQuickPriceAlertInput {
+  readonly name: string;
+  readonly kind: "price_cross_above" | "price_cross_below";
+  readonly value: string;
+}
+
+export interface TalariaChromeCallbacks {
+  readonly onOpenDownloads?: () => void;
+  readonly onFreezeSnapshot?: () => Promise<unknown>;
+  readonly onTriggerLatchingStop?: (reason: string) => Promise<void>;
+  readonly onReleaseLatchingStop?: () => Promise<void>;
+  readonly onTogglePlugin?: (
+    pluginId: string,
+    enabled: boolean,
+    params: Record<string, unknown>,
+  ) => Promise<void>;
+  readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
+  readonly onCreatePriceAlert?: (input: TalariaQuickPriceAlertInput) => Promise<void>;
+  readonly onPortalsChange?: (portals: TalariaChromePortals) => void;
+  readonly onAlertsDockStateChange?: (state: TalariaAlertsDockState) => void;
+}
+
+interface DockStripElements {
+  readonly rootEl: HTMLElement;
+  readonly toggleBtn: HTMLButtonElement;
+  readonly titleEl: HTMLElement;
+  readonly countsEl: HTMLElement;
+  readonly highlightBadgeEl: HTMLElement;
+  readonly sectionBarEl: HTMLElement;
+  readonly coverBtn: HTMLButtonElement;
+  readonly bodyEl: HTMLElement;
+  readonly dockedStrip: DockedStrip;
+}
+
+interface IndicatorsDialogController {
+  readonly dialog: Dialog;
+  activeTab: TalariaIndicatorTabId;
+  searchQuery: string;
+  expandedPluginIds: Set<string>;
+  paramDrafts: Map<string, Record<string, string>>;
+  nativeStudies: readonly NativeIndicatorInfo[];
+  marketNativeStudies: readonly NativeIndicatorInfo[];
+  loadingNatives: boolean;
+  lastCtx: WidgetContext | null;
+  show(ctx: WidgetContext): void;
+  refresh(): void;
+  destroy(): void;
+}
+
+interface ChromeHostState {
+  readonly host: HTMLElement;
+  portals: TalariaChromePortals;
+  snapshot: TalariaChromeSnapshot;
+  callbacks: TalariaChromeCallbacks;
+  sidebarCtl: SidebarControl | null;
+  lastCtx: WidgetContext | null;
+  dockStrip: DockStripElements | null;
+  alertsDockOpen: boolean;
+  alertsDockSection: AlertsDockSection;
+  alertsDockHighlighted: boolean;
+  alertsDockUnreadCount: number;
+  alertsDockCovered: boolean;
+  indicatorsDialog: IndicatorsDialogController | null;
+  priceAlertDialog: Dialog | null;
+}
+
+const DEFAULT_SNAPSHOT: TalariaChromeSnapshot = {
+  locale: "zh-CN",
+  theme: "dark",
+  instrumentId: "",
+  activeInstrument: null,
+  systemMode: "ANALYSIS_ONLY",
+  pendingDraftCount: 0,
+  activeAlertCount: 0,
+  triggerCount: 0,
+  snapshotCount: 0,
+  auditCount: 0,
+  plugins: [],
+  marketDataSubpanes: [],
+  latestPrice: null,
+  inSnapshotReplay: false,
+  freezingSnapshot: false,
+};
+
+const EMPTY_PORTALS: TalariaChromePortals = {
+  drafts: null,
+  research: null,
+  microstructure: null,
+  alertsDockBody: null,
+};
+
+const hostStateMap = new WeakMap<HTMLElement, ChromeHostState>();
+
+let chromeRegistered = false;
+let iconsAndLocalesRegistered = false;
+
+const MSG_PANEL_DRAFTS = msg("talaria.panel.drafts", "AI Drafts");
+const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
+const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Microstructure");
+const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
+const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
+const MSG_ACTION_FREEZE_SNAPSHOT = msg("talaria.action.freezeSnapshot", "Freeze Evidence Snapshot");
+const MSG_ACTION_LATCHING_STOP = msg("talaria.action.latchingStop", "Latching Stop");
+const MSG_ACTION_PRICE_ALERT = msg(
+  "talaria.action.createPriceAlert",
+  "Create Price Alert at Cursor",
+);
+
+const TALARIA_LOCALE_EN: LocalePack = {
+  locale: "en",
+  messages: {
+    "talaria.panel.drafts": "AI Drafts",
+    "talaria.panel.research": "Offline Research",
+    "talaria.panel.microstructure": "Perp Microstructure",
+    "talaria.action.indicators": "Indicators & Plugins",
+    "talaria.action.downloads": "Data Downloads",
+    "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
+    "talaria.action.latchingStop": "Latching Stop",
+    "talaria.action.createPriceAlert": "Create Price Alert",
+  },
+};
+
+const TALARIA_LOCALE_ZH_HANS: LocalePack = {
+  locale: "zh-Hans",
+  messages: {
+    "talaria.panel.drafts": "AI 提议草稿箱",
+    "talaria.panel.research": "离线历史研究",
+    "talaria.panel.microstructure": "永续微结构明细",
+    "talaria.action.indicators": "指标与插件",
+    "talaria.action.downloads": "历史数据下载",
+    "talaria.action.freezeSnapshot": "冻结证据快照",
+    "talaria.action.latchingStop": "紧急停机",
+    "talaria.action.createPriceAlert": "快捷创建价格预警",
+  },
+};
+
+function wrapSvg(body: string): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+}
+
+function ensureIconsAndLocales(): void {
+  if (iconsAndLocalesRegistered) return;
+  registerIcon(
+    "talaria-drafts",
+    wrapSvg(
+      '<rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2v3"/><circle cx="6" cy="9" r="0.8" fill="currentColor" stroke="none"/><circle cx="10" cy="9" r="0.8" fill="currentColor" stroke="none"/>',
+    ),
+  );
+  registerIcon(
+    "talaria-research",
+    wrapSvg('<path d="M6 2h4"/><path d="M7 2v4l-3.5 6.2A1 1 0 0 0 4.4 13.7h7.2a1 1 0 0 0 .9-1.5L9 6V2"/>'),
+  );
+  registerIcon(
+    "talaria-microstructure",
+    wrapSvg('<path d="M2.5 5.5 8 2.5l5.5 3L8 8.5z"/><path d="m2.5 8.5 5.5 3 5.5-3"/><path d="m2.5 11.5 5.5 3 5.5-3"/>'),
+  );
+  registerIcon(
+    "talaria-downloads",
+    wrapSvg('<ellipse cx="8" cy="4" rx="4.5" ry="1.8"/><path d="M3.5 4v8c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8V4"/><path d="M3.5 8c0 1 2 1.8 4.5 1.8s4.5-.8 4.5-1.8"/>'),
+  );
+  registerIcon(
+    "talaria-snapshot",
+    wrapSvg('<path d="M5 4 6 2.5h4L11 4h2a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><circle cx="8" cy="8.5" r="2.2"/>'),
+  );
+  registerIcon(
+    "talaria-stop",
+    wrapSvg('<path d="M5.5 2.2h5l3.3 3.3v5l-3.3 3.3h-5L2.2 10.5v-5z"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.8" r="0.7" fill="currentColor" stroke="none"/>'),
+  );
+  registerIcon(
+    "talaria-bell",
+    wrapSvg('<path d="M8 2a3.5 3.5 0 0 0-3.5 3.5V8L3 10.5v.8h10v-.8L11.5 8V5.5A3.5 3.5 0 0 0 8 2z"/><path d="M6.6 12.8a1.4 1.4 0 0 0 2.8 0"/>'),
+  );
+  registerLocale(TALARIA_LOCALE_EN);
+  registerLocale(TALARIA_LOCALE_ZH_HANS);
+  iconsAndLocalesRegistered = true;
+}
+
+function getOrCreateHostState(host: HTMLElement): ChromeHostState {
+  let existing = hostStateMap.get(host);
+  if (existing) return existing;
+  existing = {
+    host,
+    portals: { ...EMPTY_PORTALS },
+    snapshot: { ...DEFAULT_SNAPSHOT },
+    callbacks: {},
+    sidebarCtl: null,
+    lastCtx: null,
+    dockStrip: null,
+    alertsDockOpen: false,
+    alertsDockSection: "all",
+    alertsDockHighlighted: false,
+    alertsDockUnreadCount: 0,
+    alertsDockCovered: false,
+    indicatorsDialog: null,
+    priceAlertDialog: null,
+  };
+  hostStateMap.set(host, existing);
+  return existing;
+}
+
+export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocale): string {
+  const isZh = locale === "zh-CN";
+  switch (panelId) {
+    case TALARIA_SIDE_PANEL_IDS.drafts:
+      return isZh ? "AI 提议草稿箱" : "AI Drafts";
+    case TALARIA_SIDE_PANEL_IDS.research:
+      return isZh ? "离线历史研究" : "Offline Research";
+    case TALARIA_SIDE_PANEL_IDS.microstructure:
+      return isZh ? "永续微结构明细" : "Perp Microstructure";
+    default:
+      return panelId;
+  }
+}
+
+export function isNativeStudyEligibleForClassicTab(info: Pick<NativeIndicatorInfo, "type">): boolean {
+  return !info.type.startsWith("talaria.");
+}
+
+export function classifyTalariaPluginTab(
+  plugin: PluginDescriptor,
+): Exclude<TalariaIndicatorTabId, "classic"> {
+  const kind = plugin.manifest.kind;
+  if (kind === "structure") return "structure";
+  if (kind === "signal") return "signal";
+  return "microstructure";
+}
+
+function getTabLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): string {
+  const isZh = locale === "zh-CN";
+  switch (tabId) {
+    case "classic":
+      return isZh ? "经典技术指标" : "Classic Studies";
+    case "microstructure":
+      return isZh ? "永续微结构" : "Perp Microstructure";
+    case "structure":
+      return isZh ? "市场结构" : "Market Structure";
+    case "signal":
+      return isZh ? "交易信号" : "Trading Signals";
+  }
+}
+
+function getTabBadgeLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): string {
+  if (tabId === "classic") {
+    return locale === "zh-CN" ? "看盘" : "Chart";
+  }
+  return "Core";
+}
+
+function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): string {
+  const isZh = locale === "zh-CN";
+  switch (key) {
+    case "oi":
+      return isZh ? "持仓量 OI (USDT)" : "Open Interest (USDT)";
+    case "rates":
+      return isZh ? "资金费率 / 基差 (bps)" : "Funding / Basis (bps)";
+    case "ratio":
+      return isZh ? "大户多空比" : "Top Trader L/S Ratio";
+    case "liquidations":
+      return isZh ? "强平流 (Liquidations)" : "Liquidation Flow";
+    case "orderbook":
+      return isZh ? "盘口失衡度 (OBI)" : "Order Book Imbalance (OBI)";
+  }
+}
+
+function getAlertsDockSectionLabel(section: AlertsDockSection, locale: WorkbenchLocale): string {
+  const isZh = locale === "zh-CN";
+  switch (section) {
+    case "all":
+      return isZh ? "全部" : "All";
+    case "alerts":
+      return isZh ? "预警规则" : "Alerts";
+    case "triggers":
+      return isZh ? "触发记录" : "Triggers";
+    case "snapshots":
+      return isZh ? "证据快照" : "Snapshots";
+    case "audit":
+      return isZh ? "审计日志" : "Audit";
+  }
+}
+
+function emitPortals(state: ChromeHostState): void {
+  state.callbacks.onPortalsChange?.({ ...state.portals });
+}
+
+function emitAlertsDockState(state: ChromeHostState): void {
+  state.callbacks.onAlertsDockStateChange?.({
+    open: state.alertsDockOpen,
+    section: state.alertsDockSection,
+    highlighted: state.alertsDockHighlighted,
+    unreadCount: state.alertsDockUnreadCount,
+    covered: state.alertsDockCovered,
+  });
+}
+
+function syncSidebarBadge(state: ChromeHostState): void {
+  const count = state.snapshot.pendingDraftCount;
+  state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.drafts, count > 0 ? count : null);
+}
+
+function syncLatchingStopButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.latchingStop}"]`,
+  );
+  if (!btn) return;
+  const isZh = state.snapshot.locale === "zh-CN";
+  const latched = state.snapshot.systemMode === "LATCHED_STOP";
+  btn.dataset.systemMode = state.snapshot.systemMode;
+  btn.setAttribute("aria-pressed", latched ? "true" : "false");
+  btn.classList.toggle("is-latched-stop", latched);
+  const label = latched
+    ? isZh
+      ? "解除停机"
+      : "Release Stop"
+    : state.snapshot.systemMode === "ACTIVE"
+      ? isZh
+        ? "运行中 · 停机"
+        : "Active · Stop"
+      : isZh
+        ? "紧急停机"
+        : "Latching Stop";
+  const textNode = Array.from(btn.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
+  if (textNode) {
+    textNode.textContent = label;
+  } else {
+    btn.appendChild(btn.ownerDocument.createTextNode(label));
+  }
+  btn.title = latched
+    ? isZh
+      ? "当前处于 Latching Stop 锁定态，点击解除"
+      : "System is in LATCHED_STOP; click to release"
+    : isZh
+      ? "触发紧急停机 (Latching Stop)"
+      : "Trigger Latching Stop";
+}
+
+function syncDockStripUI(state: ChromeHostState): void {
+  const strip = state.dockStrip;
+  if (!strip) return;
+  const isZh = state.snapshot.locale === "zh-CN";
+  const open = state.alertsDockOpen;
+
+  strip.rootEl.dataset.open = open ? "true" : "false";
+  strip.rootEl.dataset.highlighted = state.alertsDockHighlighted ? "true" : "false";
+  strip.rootEl.classList.toggle("is-open", open);
+  strip.rootEl.classList.toggle("is-highlighted", state.alertsDockHighlighted);
+
+  strip.toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  strip.titleEl.textContent = isZh ? "预警与审计" : "Alerts & Audit";
+
+  const { activeAlertCount, triggerCount, snapshotCount, auditCount } = state.snapshot;
+  strip.countsEl.textContent = isZh
+    ? `规则 ${activeAlertCount} · 触发 ${triggerCount} · 快照 ${snapshotCount} · 审计 ${auditCount}`
+    : `${activeAlertCount} alerts · ${triggerCount} triggers · ${snapshotCount} snapshots · ${auditCount} audit`;
+
+  if (state.alertsDockHighlighted) {
+    strip.highlightBadgeEl.hidden = false;
+    strip.highlightBadgeEl.textContent =
+      state.alertsDockUnreadCount > 0
+        ? isZh
+          ? `新触发 (${state.alertsDockUnreadCount})`
+          : `New (${state.alertsDockUnreadCount})`
+        : isZh
+          ? "新触发"
+          : "New";
+  } else {
+    strip.highlightBadgeEl.hidden = true;
+    strip.highlightBadgeEl.textContent = "";
+  }
+
+  strip.sectionBarEl.hidden = !open;
+  for (const btn of Array.from(strip.sectionBarEl.querySelectorAll<HTMLButtonElement>("button"))) {
+    const sec = btn.dataset.section as AlertsDockSection | undefined;
+    if (!sec) continue;
+    btn.textContent = getAlertsDockSectionLabel(sec, state.snapshot.locale);
+    const active = sec === state.alertsDockSection;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  strip.coverBtn.hidden = !open;
+  strip.coverBtn.textContent = state.alertsDockCovered
+    ? isZh
+      ? "还原"
+      : "Restore"
+    : isZh
+      ? "最大化"
+      : "Expand";
+  strip.coverBtn.setAttribute("aria-pressed", state.alertsDockCovered ? "true" : "false");
+
+  strip.bodyEl.hidden = !open;
+}
+
+function createDockStripElements(state: ChromeHostState, ctx: WidgetContext): DockStripElements {
+  const doc = ctx.host.ownerDocument;
+  const rootEl = doc.createElement("section");
+  rootEl.className = "talaria-alerts-dock";
+  rootEl.dataset.testid = "vela-alerts-dock";
+
+  const barEl = doc.createElement("div");
+  barEl.className = "talaria-alerts-dock-bar";
+  barEl.dataset.testid = "vela-alerts-dock-bar";
+
+  const toggleBtn = doc.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "talaria-alerts-dock-toggle";
+  toggleBtn.dataset.testid = "vela-alerts-dock-toggle";
+
+  const titleEl = doc.createElement("span");
+  titleEl.className = "talaria-alerts-dock-title";
+
+  const highlightBadgeEl = doc.createElement("span");
+  highlightBadgeEl.className = "talaria-alerts-dock-highlight-badge";
+  highlightBadgeEl.dataset.testid = "vela-alerts-dock-highlight-badge";
+  highlightBadgeEl.hidden = true;
+
+  const countsEl = doc.createElement("span");
+  countsEl.className = "talaria-alerts-dock-counts";
+
+  toggleBtn.append(titleEl, highlightBadgeEl, countsEl);
+
+  const controlsEl = doc.createElement("div");
+  controlsEl.className = "talaria-alerts-dock-controls";
+
+  const sectionBarEl = doc.createElement("div");
+  sectionBarEl.className = "talaria-alerts-dock-sections";
+  const sections: readonly AlertsDockSection[] = ["all", "alerts", "triggers", "snapshots", "audit"];
+  for (const sec of sections) {
+    const secBtn = doc.createElement("button");
+    secBtn.type = "button";
+    secBtn.className = "talaria-alerts-dock-sec-btn";
+    secBtn.dataset.section = sec;
+    secBtn.dataset.testid = `vela-alerts-dock-sec-${sec}`;
+    secBtn.addEventListener("click", () => {
+      state.alertsDockSection = sec;
+      state.alertsDockOpen = true;
+      state.alertsDockHighlighted = false;
+      state.alertsDockUnreadCount = 0;
+      syncDockStripUI(state);
+      emitAlertsDockState(state);
+    });
+    sectionBarEl.appendChild(secBtn);
+  }
+
+  const coverBtn = doc.createElement("button");
+  coverBtn.type = "button";
+  coverBtn.className = "talaria-alerts-dock-cover-btn";
+  coverBtn.dataset.testid = "vela-alerts-dock-cover";
+
+  controlsEl.append(sectionBarEl, coverBtn);
+  barEl.append(toggleBtn, controlsEl);
+
+  const bodyEl = doc.createElement("div");
+  bodyEl.className = "talaria-alerts-dock-body";
+  bodyEl.dataset.testid = "vela-alerts-dock-body";
+  bodyEl.hidden = true;
+
+  rootEl.append(barEl, bodyEl);
+
+  const dockedStrip = ctx.dockStrip(rootEl, { position: "above-bottombar" });
+
+  toggleBtn.addEventListener("click", () => {
+    setTalariaAlertsDockOpen(state.host, !state.alertsDockOpen);
+  });
+
+  coverBtn.addEventListener("click", () => {
+    state.alertsDockCovered = !state.alertsDockCovered;
+    dockedStrip.cover(state.alertsDockCovered);
+    syncDockStripUI(state);
+    emitAlertsDockState(state);
+  });
+
+  return {
+    rootEl,
+    toggleBtn,
+    titleEl,
+    countsEl,
+    highlightBadgeEl,
+    sectionBarEl,
+    coverBtn,
+    bodyEl,
+    dockedStrip,
+  };
+}
+
+function getEffectiveLatestPrice(state: ChromeHostState, ctx: WidgetContext): number | null {
+  if (state.snapshot.latestPrice) {
+    const parsed = Number(state.snapshot.latestPrice);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const chartWithBars = ctx.chart as unknown as {
+    bars?: () => ReadonlyArray<{ readonly close?: number }>;
+  };
+  const bars = typeof chartWithBars.bars === "function" ? chartWithBars.bars() : [];
+  const lastClose = bars[bars.length - 1]?.close;
+  return typeof lastClose === "number" && Number.isFinite(lastClose) ? lastClose : null;
+}
+
+function formatPriceInput(price: number): string {
+  if (!Number.isFinite(price)) return "";
+  return String(Number(price.toFixed(8)));
+}
+
+function openQuickPriceAlertDialog(
+  state: ChromeHostState,
+  ctx: WidgetContext,
+  initialPrice: number | null,
+): void {
+  state.priceAlertDialog?.destroy();
+  const isZh = state.snapshot.locale === "zh-CN";
+  if (!ctx.host.classList.contains("vela-ui")) {
+    ensureUIHost(ctx.host);
+  }
+  const doc = ctx.host.ownerDocument;
+
+  const dialog = new Dialog({
+    title: isZh ? "快捷创建价格预警" : "Quick Price Alert",
+    host: ctx.host,
+    i18n: ctx.i18n,
+    closeOnInteractOutside: true,
+    closeOnEscape: true,
+    className: "talaria-quick-alert-dialog",
+    content: (body) => {
+      const form = doc.createElement("form");
+      form.className = "talaria-quick-alert-form";
+      form.dataset.testid = "vela-quick-alert-form";
+
+      const priceLabel = doc.createElement("label");
+      priceLabel.textContent = isZh ? "触发价格" : "Target Price";
+      const priceInput = doc.createElement("input");
+      priceInput.type = "text";
+      priceInput.className = "talaria-vela-input";
+      priceInput.dataset.testid = "vela-quick-alert-price";
+      priceInput.value = initialPrice !== null ? formatPriceInput(initialPrice) : "";
+      priceLabel.appendChild(priceInput);
+
+      const kindLabel = doc.createElement("label");
+      kindLabel.textContent = isZh ? "触发方向" : "Condition";
+      const kindSelect = doc.createElement("select");
+      kindSelect.className = "talaria-vela-input";
+      kindSelect.dataset.testid = "vela-quick-alert-kind";
+      const optAbove = doc.createElement("option");
+      optAbove.value = "price_cross_above";
+      optAbove.textContent = isZh ? "上穿价格" : "Cross Above";
+      const optBelow = doc.createElement("option");
+      optBelow.value = "price_cross_below";
+      optBelow.textContent = isZh ? "下穿价格" : "Cross Below";
+      kindSelect.append(optAbove, optBelow);
+      kindLabel.appendChild(kindSelect);
+
+      const errorEl = doc.createElement("div");
+      errorEl.className = "talaria-vela-form-error";
+      errorEl.hidden = true;
+
+      const actions = doc.createElement("div");
+      actions.className = "talaria-vela-form-actions";
+      const submitBtn = doc.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
+      submitBtn.textContent = isZh ? "创建预警" : "Create Alert";
+      actions.appendChild(submitBtn);
+
+      form.append(priceLabel, kindLabel, errorEl, actions);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        errorEl.hidden = true;
+        const raw = priceInput.value.trim();
+        if (!raw) {
+          errorEl.textContent = isZh ? "请输入有效价格" : "Enter a valid price";
+          errorEl.hidden = false;
+          return;
+        }
+        try {
+          const dec = assertDecimalStr(raw);
+          const kind = kindSelect.value as "price_cross_above" | "price_cross_below";
+          const sym = ctx.symbol || state.snapshot.instrumentId || "Market";
+          const name = `${sym} ${kind === "price_cross_above" ? ">=" : "<="} ${dec}`;
+          void submitQuickPriceAlert(state, ctx, { name, kind, value: dec }).then((ok) => {
+            if (ok) dialog.hide();
+          });
+        } catch (err) {
+          errorEl.textContent = err instanceof Error ? err.message : String(err);
+          errorEl.hidden = false;
+        }
+      });
+      body.appendChild(form);
+    },
+  });
+
+  state.priceAlertDialog = dialog;
+  dialog.show();
+}
+
+async function submitQuickPriceAlert(
+  state: ChromeHostState,
+  ctx: WidgetContext,
+  input: TalariaQuickPriceAlertInput,
+): Promise<boolean> {
+  const isZh = state.snapshot.locale === "zh-CN";
+  if (!state.callbacks.onCreatePriceAlert) {
+    ctx.toast(
+      isZh ? "当前上下文不支持创建预警" : "Alert creation unavailable in this view",
+      "error",
+    );
+    return false;
+  }
+  try {
+    await state.callbacks.onCreatePriceAlert(input);
+    ctx.toast(
+      isZh ? `已创建价格预警：${input.value}` : `Created price alert @ ${input.value}`,
+      "success",
+    );
+    return true;
+  } catch (err) {
+    ctx.toast(err instanceof Error ? err.message : String(err), "error");
+    return false;
+  }
+}
+
+function handleQuickPriceAlertAction(state: ChromeHostState, ctx: WidgetContext): void {
+  const pointerPrice = ctx.pointer?.price;
+  if (typeof pointerPrice === "number" && Number.isFinite(pointerPrice)) {
+    const formatted = assertDecimalStr(formatPriceInput(pointerPrice));
+    const latest = getEffectiveLatestPrice(state, ctx);
+    const kind: "price_cross_above" | "price_cross_below" =
+      latest !== null && pointerPrice < latest ? "price_cross_below" : "price_cross_above";
+    const sym = ctx.symbol || state.snapshot.instrumentId || "Market";
+    const name = `${sym} ${kind === "price_cross_above" ? ">=" : "<="} ${formatted}`;
+    void submitQuickPriceAlert(state, ctx, { name, kind, value: formatted });
+    return;
+  }
+  openQuickPriceAlertDialog(state, ctx, getEffectiveLatestPrice(state, ctx));
+}
+
+function matchesSearch(query: string, fields: ReadonlyArray<string | undefined>): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return fields.some((field) => field !== undefined && field.toLowerCase().includes(q));
+}
+
+function createIndicatorsDialogController(
+  state: ChromeHostState,
+  mountCtx: WidgetContext,
+): IndicatorsDialogController {
+  if (!mountCtx.host.classList.contains("vela-ui")) {
+    ensureUIHost(mountCtx.host);
+  }
+  const doc = mountCtx.host.ownerDocument;
+
+  const root = doc.createElement("div");
+  root.className = "talaria-indicators-dialog-root";
+  root.dataset.testid = "talaria-indicators-dialog";
+
+  const searchWrap = doc.createElement("div");
+  searchWrap.className = "talaria-indicators-search-wrap";
+  const searchInput = doc.createElement("input");
+  searchInput.type = "search";
+  searchInput.className = "talaria-vela-input talaria-indicators-search";
+  searchInput.dataset.testid = "talaria-indicator-search";
+  searchWrap.appendChild(searchInput);
+
+  const tabsBar = doc.createElement("div");
+  tabsBar.className = "talaria-indicators-tabs";
+  tabsBar.setAttribute("role", "tablist");
+
+  const listEl = doc.createElement("div");
+  listEl.className = "talaria-indicators-list";
+  listEl.dataset.testid = "talaria-indicators-list";
+
+  root.append(searchWrap, tabsBar, listEl);
+
+  const dialog = new Dialog({
+    title: getTalariaIndicatorsDialogTitle(state.snapshot.locale),
+    host: mountCtx.host,
+    i18n: mountCtx.i18n,
+    closeOnInteractOutside: true,
+    closeOnEscape: true,
+    className: "talaria-indicators-dialog",
+    content: root,
+  });
+
+  const controller: IndicatorsDialogController = {
+    dialog,
+    activeTab: "classic",
+    searchQuery: "",
+    expandedPluginIds: new Set(),
+    paramDrafts: new Map(),
+    nativeStudies: [],
+    marketNativeStudies: [],
+    loadingNatives: false,
+    lastCtx: mountCtx,
+    show(ctx: WidgetContext) {
+      controller.lastCtx = ctx;
+      dialog.setI18n(ctx.i18n);
+      void loadNativeStudies(ctx);
+      renderDialog();
+      dialog.show();
+    },
+    refresh() {
+      if (dialog.open) {
+        renderDialog();
+      }
+    },
+    destroy() {
+      dialog.destroy();
+    },
+  };
+
+  async function loadNativeStudies(ctx: WidgetContext): Promise<void> {
+    const chartAny = ctx.chart as unknown as {
+      availableNativeIndicators?: () => Promise<NativeIndicatorInfo[]>;
+    };
+    if (typeof chartAny?.availableNativeIndicators !== "function") {
+      controller.nativeStudies = [];
+      controller.marketNativeStudies = [];
+      controller.loadingNatives = false;
+      renderDialog();
+      return;
+    }
+    controller.loadingNatives = true;
+    renderDialog();
+    try {
+      const list = await chartAny.availableNativeIndicators();
+      const all = Array.isArray(list) ? list : [];
+      controller.nativeStudies = all.filter((item) => isNativeStudyEligibleForClassicTab(item));
+      controller.marketNativeStudies = all.filter((item) => item.type.startsWith("talaria.market."));
+    } catch {
+      controller.nativeStudies = [];
+      controller.marketNativeStudies = [];
+    } finally {
+      controller.loadingNatives = false;
+      renderDialog();
+    }
+  }
+
+  function renderDialog(): void {
+    const locale = state.snapshot.locale;
+    const isZh = locale === "zh-CN";
+    dialog.titleEl.textContent = getTalariaIndicatorsDialogTitle(locale);
+    searchInput.placeholder = isZh
+      ? "搜索经典指标、永续微结构、市场结构或交易信号…"
+      : "Search classic studies, microstructure, structure, or signals…";
+    searchInput.setAttribute(
+      "aria-label",
+      isZh ? "搜索指标与插件" : "Search indicators and plugins",
+    );
+
+    const query = controller.searchQuery.trim();
+    const isSearching = query.length > 0;
+
+    const classicMatches = controller.nativeStudies.filter((item) =>
+      matchesSearch(query, [
+        item.title,
+        item.type,
+        getTabLabel("classic", locale),
+        getTabBadgeLabel("classic", locale),
+      ]),
+    );
+
+    const microPlugins = state.snapshot.plugins.filter(
+      (p) => classifyTalariaPluginTab(p) === "microstructure",
+    );
+    const structurePlugins = state.snapshot.plugins.filter(
+      (p) => classifyTalariaPluginTab(p) === "structure",
+    );
+    const signalPlugins = state.snapshot.plugins.filter(
+      (p) => classifyTalariaPluginTab(p) === "signal",
+    );
+
+    const contractType =
+      state.snapshot.activeInstrument?.contractType ??
+      (state.snapshot.instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+    const subpaneKeys = state.callbacks.onToggleMarketDataSubpane
+      ? MARKET_DATA_SUBPANE_KEYS.filter((k) =>
+          matchesSearch(query, [
+            k,
+            `market-data.${k}`,
+            getSubpaneLabel(k, "zh-CN"),
+            getSubpaneLabel(k, "en"),
+          ]),
+        )
+      : [];
+
+    const matchPlugin = (p: PluginDescriptor): boolean =>
+      matchesSearch(query, [
+        p.manifest.id,
+        p.manifest.displayName,
+        localizePluginDisplayName("zh-CN", p.manifest.id, p.manifest.displayName),
+        localizePluginDisplayName("en", p.manifest.id, p.manifest.displayName),
+        p.manifest.description,
+      ]);
+
+    const microPluginMatches = microPlugins.filter(matchPlugin);
+    const structureMatches = structurePlugins.filter(matchPlugin);
+    const signalMatches = signalPlugins.filter(matchPlugin);
+
+    const marketNativeMatches = controller.marketNativeStudies.filter((item) =>
+      matchesSearch(query, [item.title, item.type, getTabLabel("microstructure", locale), "Core"]),
+    );
+
+    const counts: Record<TalariaIndicatorTabId, number> = {
+      classic: classicMatches.length,
+      microstructure:
+        microPluginMatches.length + subpaneKeys.length + marketNativeMatches.length,
+      structure: structureMatches.length,
+      signal: signalMatches.length,
+    };
+
+    const tabOrder: readonly TalariaIndicatorTabId[] = [
+      "classic",
+      "microstructure",
+      "structure",
+      "signal",
+    ];
+    tabsBar.replaceChildren();
+    for (const tabId of tabOrder) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.role = "tab";
+      btn.className = "talaria-indicators-tab-btn";
+      btn.dataset.tabId = tabId;
+      btn.dataset.testid = `talaria-indicator-tab-${tabId}`;
+      const selected = !isSearching && controller.activeTab === tabId;
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+      btn.classList.toggle("is-active", selected);
+
+      const labelSpan = doc.createElement("span");
+      labelSpan.textContent = getTabLabel(tabId, locale);
+      const countSpan = doc.createElement("span");
+      countSpan.className = "talaria-tab-count";
+      countSpan.textContent = String(counts[tabId]);
+      btn.append(labelSpan, countSpan);
+
+      btn.addEventListener("click", () => {
+        controller.activeTab = tabId;
+        if (controller.searchQuery) {
+          controller.searchQuery = "";
+          searchInput.value = "";
+        }
+        renderDialog();
+      });
+      tabsBar.appendChild(btn);
+    }
+
+    listEl.replaceChildren();
+
+    const tabsToRender: readonly TalariaIndicatorTabId[] = isSearching
+      ? tabOrder.filter((t) => counts[t] > 0)
+      : [controller.activeTab];
+
+    if (tabsToRender.length === 0) {
+      const emptyEl = doc.createElement("div");
+      emptyEl.className = "talaria-indicators-empty";
+      emptyEl.dataset.testid = "talaria-indicators-empty";
+      emptyEl.textContent = isZh
+        ? "未找到匹配的指标或插件"
+        : "No matching studies or plugins found";
+      listEl.appendChild(emptyEl);
+      return;
+    }
+
+    for (const tabId of tabsToRender) {
+      if (isSearching) {
+        const groupHeader = doc.createElement("div");
+        groupHeader.className = "talaria-indicators-group-header";
+        groupHeader.textContent = `${getTabLabel(tabId, locale)} (${counts[tabId]})`;
+        listEl.appendChild(groupHeader);
+      }
+
+      if (tabId === "classic") {
+        if (controller.loadingNatives && classicMatches.length === 0) {
+          const loadingEl = doc.createElement("div");
+          loadingEl.className = "talaria-indicators-empty";
+          loadingEl.textContent = isZh ? "正在加载内置技术指标…" : "Loading classic studies…";
+          listEl.appendChild(loadingEl);
+          continue;
+        }
+        if (classicMatches.length === 0) {
+          const emptyEl = doc.createElement("div");
+          emptyEl.className = "talaria-indicators-empty";
+          emptyEl.dataset.testid = "talaria-indicators-empty-classic";
+          emptyEl.textContent = isZh
+            ? "当前无可添加的 Vela 经典技术指标"
+            : "No Vela classic studies available";
+          listEl.appendChild(emptyEl);
+          continue;
+        }
+        for (const study of classicMatches) {
+          listEl.appendChild(buildClassicStudyRow(study, locale));
+        }
+      } else {
+        const pluginList =
+          tabId === "microstructure"
+            ? microPluginMatches
+            : tabId === "structure"
+              ? structureMatches
+              : signalMatches;
+
+        const hasSubpanes = tabId === "microstructure" && subpaneKeys.length > 0;
+        const hasMarketNatives = tabId === "microstructure" && marketNativeMatches.length > 0;
+        if (pluginList.length === 0 && !hasSubpanes && !hasMarketNatives) {
+          const emptyEl = doc.createElement("div");
+          emptyEl.className = "talaria-indicators-empty";
+          emptyEl.dataset.testid = `talaria-indicators-empty-${tabId}`;
+          emptyEl.textContent = isZh
+            ? "当前分类暂无 Core 插件"
+            : "No Core plugins in this category";
+          listEl.appendChild(emptyEl);
+          continue;
+        }
+
+        if (hasMarketNatives) {
+          for (const marketStudy of marketNativeMatches) {
+            listEl.appendChild(buildMarketNativeRow(marketStudy, locale));
+          }
+        }
+        if (hasSubpanes) {
+          for (const key of subpaneKeys) {
+            const available = isMarketDataSubpaneAvailable(key, contractType);
+            const active = available && state.snapshot.marketDataSubpanes.includes(key);
+            listEl.appendChild(buildRawSubpaneRow(key, available, active, locale));
+          }
+        }
+        for (const plugin of pluginList) {
+          listEl.appendChild(buildCorePluginRow(plugin, tabId, locale));
+        }
+      }
+    }
+  }
+
+  function buildMarketNativeRow(study: NativeIndicatorInfo, locale: WorkbenchLocale): HTMLElement {
+    const isZh = locale === "zh-CN";
+    const row = doc.createElement("div");
+    row.className = "talaria-indicator-row";
+    row.dataset.testid = `talaria-market-native-row-${study.type}`;
+    row.dataset.route = "gateway";
+
+    const infoCol = doc.createElement("div");
+    infoCol.className = "talaria-indicator-info";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "talaria-indicator-title";
+    titleEl.textContent = study.title;
+    titleEl.title = study.title;
+
+    const metaRow = doc.createElement("div");
+    metaRow.className = "talaria-indicator-meta";
+    const badge = doc.createElement("span");
+    badge.className = "talaria-indicator-badge badge-core";
+    badge.dataset.badge = "Core";
+    badge.textContent = "Core";
+    const idLabel = doc.createElement("span");
+    idLabel.className = "talaria-indicator-id";
+    idLabel.textContent = study.type;
+    metaRow.append(badge, idLabel);
+    infoCol.append(titleEl, metaRow);
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "talaria-vela-btn talaria-vela-btn-primary";
+    btn.dataset.testid = `talaria-add-market-native-${study.type}`;
+    const alreadySingle = study.present && !study.multiInstance;
+    btn.disabled = !study.supported || alreadySingle;
+    btn.textContent = !study.supported
+      ? isZh
+        ? "不支持"
+        : "Unsupported"
+      : alreadySingle
+        ? isZh
+          ? "已添加"
+          : "Added"
+        : isZh
+          ? "添加"
+          : "Add";
+
+    btn.addEventListener("click", () => {
+      const ctx = controller.lastCtx ?? mountCtx;
+      ctx.addNativeIndicator(study.type);
+      void loadNativeStudies(ctx);
+    });
+
+    row.append(infoCol, btn);
+    return row;
+  }
+
+  function buildClassicStudyRow(study: NativeIndicatorInfo, locale: WorkbenchLocale): HTMLElement {
+    const isZh = locale === "zh-CN";
+    const row = doc.createElement("div");
+    row.className = "talaria-indicator-row";
+    row.dataset.testid = `talaria-classic-row-${study.type}`;
+    row.dataset.route = "native";
+
+    const infoCol = doc.createElement("div");
+    infoCol.className = "talaria-indicator-info";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "talaria-indicator-title";
+    titleEl.textContent = study.title;
+    titleEl.title = study.title;
+
+    const metaRow = doc.createElement("div");
+    metaRow.className = "talaria-indicator-meta";
+    const badge = doc.createElement("span");
+    badge.className = "talaria-indicator-badge badge-visual";
+    badge.dataset.badge = "看盘";
+    badge.textContent = getTabBadgeLabel("classic", locale);
+    const idLabel = doc.createElement("span");
+    idLabel.className = "talaria-indicator-id";
+    idLabel.textContent = study.type;
+    metaRow.append(badge, idLabel);
+    infoCol.append(titleEl, metaRow);
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "talaria-vela-btn talaria-vela-btn-primary";
+    btn.dataset.testid = `talaria-add-native-${study.type}`;
+    const alreadySingle = study.present && !study.multiInstance;
+    btn.disabled = !study.supported || alreadySingle;
+    btn.textContent = !study.supported
+      ? isZh
+        ? "不支持"
+        : "Unsupported"
+      : alreadySingle
+        ? isZh
+          ? "已添加"
+          : "Added"
+        : isZh
+          ? "添加"
+          : "Add";
+
+    btn.addEventListener("click", () => {
+      const ctx = controller.lastCtx ?? mountCtx;
+      ctx.addNativeIndicator(study.type);
+      void loadNativeStudies(ctx);
+    });
+
+    row.append(infoCol, btn);
+    return row;
+  }
+
+  function buildRawSubpaneRow(
+    key: MarketDataSubpaneKey,
+    available: boolean,
+    active: boolean,
+    locale: WorkbenchLocale,
+  ): HTMLElement {
+    const isZh = locale === "zh-CN";
+    const row = doc.createElement("div");
+    row.className = `talaria-indicator-row ${active ? "is-enabled" : ""}`;
+    row.dataset.testid = `talaria-raw-subpane-row-${key}`;
+    row.dataset.route = "gateway";
+
+    const infoCol = doc.createElement("div");
+    infoCol.className = "talaria-indicator-info";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "talaria-indicator-title";
+    const label = getSubpaneLabel(key, locale);
+    titleEl.textContent = label;
+    titleEl.title = label;
+
+    const metaRow = doc.createElement("div");
+    metaRow.className = "talaria-indicator-meta";
+    const badge = doc.createElement("span");
+    badge.className = "talaria-indicator-badge badge-core";
+    badge.dataset.badge = "Core";
+    badge.textContent = "Core";
+    const idLabel = doc.createElement("span");
+    idLabel.className = "talaria-indicator-id";
+    idLabel.textContent = `market-data.${key}`;
+    metaRow.append(badge, idLabel);
+    infoCol.append(titleEl, metaRow);
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = `talaria-vela-btn ${active ? "talaria-vela-btn-secondary" : "talaria-vela-btn-primary"}`;
+    btn.dataset.testid = `talaria-toggle-subpane-${key}`;
+    btn.disabled = !available;
+    btn.textContent = !available
+      ? isZh
+        ? "仅永续"
+        : "Perp Only"
+      : active
+        ? isZh
+          ? "已开启"
+          : "Enabled"
+        : isZh
+          ? "开启"
+          : "Enable";
+
+    btn.addEventListener("click", () => {
+      state.callbacks.onToggleMarketDataSubpane?.(key);
+      renderDialog();
+    });
+
+    row.append(infoCol, btn);
+    return row;
+  }
+
+  function buildCorePluginRow(
+    plugin: PluginDescriptor,
+    tabId: Exclude<TalariaIndicatorTabId, "classic">,
+    locale: WorkbenchLocale,
+  ): HTMLElement {
+    const isZh = locale === "zh-CN";
+    const id = plugin.manifest.id;
+    const enabled = plugin.config?.enabled ?? true;
+    const currentParams = plugin.config?.params ?? {};
+    const displayName = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
+
+    const wrapper = doc.createElement("div");
+    wrapper.className = `talaria-indicator-card ${enabled ? "is-enabled" : "is-disabled"}`;
+    wrapper.dataset.testid = `talaria-core-row-${id}`;
+    wrapper.dataset.tab = tabId;
+    wrapper.dataset.route = "gateway";
+
+    const row = doc.createElement("div");
+    row.className = "talaria-indicator-row";
+
+    const infoCol = doc.createElement("div");
+    infoCol.className = "talaria-indicator-info";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "talaria-indicator-title";
+    titleEl.textContent = displayName;
+    titleEl.title = displayName;
+
+    const metaRow = doc.createElement("div");
+    metaRow.className = "talaria-indicator-meta";
+    const badge = doc.createElement("span");
+    badge.className = "talaria-indicator-badge badge-core";
+    badge.dataset.badge = "Core";
+    badge.textContent = "Core";
+    const idLabel = doc.createElement("span");
+    idLabel.className = "talaria-indicator-id";
+    idLabel.textContent = id;
+    metaRow.append(badge, idLabel);
+    infoCol.append(titleEl, metaRow);
+
+    const actionsEl = doc.createElement("div");
+    actionsEl.className = "talaria-indicator-actions";
+
+    const paramEntries = Object.entries(plugin.manifest.paramsSchema ?? {});
+    if (paramEntries.length > 0) {
+      const paramsBtn = doc.createElement("button");
+      paramsBtn.type = "button";
+      paramsBtn.className = "talaria-vela-btn talaria-vela-btn-ghost";
+      paramsBtn.dataset.testid = `talaria-params-toggle-${id}`;
+      paramsBtn.textContent = isZh ? "参数" : "Params";
+      paramsBtn.addEventListener("click", () => {
+        if (controller.expandedPluginIds.has(id)) {
+          controller.expandedPluginIds.delete(id);
+        } else {
+          controller.expandedPluginIds.add(id);
+        }
+        renderDialog();
+      });
+      actionsEl.appendChild(paramsBtn);
+    }
+
+    const toggleBtn = doc.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = `talaria-vela-btn ${enabled ? "talaria-vela-btn-secondary" : "talaria-vela-btn-primary"}`;
+    toggleBtn.dataset.testid = `talaria-toggle-core-${id}`;
+    toggleBtn.textContent = enabled ? (isZh ? "停用" : "Disable") : isZh ? "启用" : "Enable";
+    toggleBtn.addEventListener("click", () => {
+      if (!state.callbacks.onTogglePlugin) return;
+      void state.callbacks.onTogglePlugin(id, !enabled, currentParams).then(() => {
+        renderDialog();
+      });
+    });
+    actionsEl.appendChild(toggleBtn);
+    row.append(infoCol, actionsEl);
+    wrapper.appendChild(row);
+
+    if (controller.expandedPluginIds.has(id) && paramEntries.length > 0) {
+      const form = doc.createElement("form");
+      form.className = "talaria-core-params-form";
+      const draft = controller.paramDrafts.get(id) ?? {};
+
+      for (const [key, spec] of paramEntries) {
+        const fieldLabel = doc.createElement("label");
+        fieldLabel.className = "talaria-core-param-row";
+        const labelText = doc.createElement("span");
+        labelText.textContent = localizePluginParamLabel(locale, key, spec.label);
+        const inputEl = createParamInputElement(doc, key, spec, currentParams[key], draft[key], (val) => {
+          const nextDraft = { ...(controller.paramDrafts.get(id) ?? {}), [key]: val };
+          controller.paramDrafts.set(id, nextDraft);
+        });
+        fieldLabel.append(labelText, inputEl);
+        form.appendChild(fieldLabel);
+      }
+
+      const applyBtn = doc.createElement("button");
+      applyBtn.type = "submit";
+      applyBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
+      applyBtn.textContent = isZh ? "应用参数" : "Apply";
+      form.appendChild(applyBtn);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (!state.callbacks.onTogglePlugin) return;
+        const nextParams = buildCoercedPluginParams(
+          paramEntries,
+          currentParams,
+          controller.paramDrafts.get(id) ?? {},
+        );
+        void state.callbacks.onTogglePlugin(id, enabled, nextParams).then(() => {
+          controller.paramDrafts.delete(id);
+          renderDialog();
+        });
+      });
+
+      wrapper.appendChild(form);
+    }
+
+    return wrapper;
+  }
+
+  const handleSearch = () => {
+    controller.searchQuery = searchInput.value;
+    renderDialog();
+  };
+  searchInput.addEventListener("input", handleSearch);
+  searchInput.addEventListener("change", handleSearch);
+
+  return controller;
+}
+
+function createParamInputElement(
+  doc: Document,
+  key: string,
+  spec: PluginParamField,
+  liveValue: unknown,
+  draftValue: string | undefined,
+  onChange: (value: string) => void,
+): HTMLElement {
+  const initial = draftValue ?? (liveValue !== undefined ? String(liveValue) : spec.defaultValue !== undefined ? String(spec.defaultValue) : "");
+  if (spec.type === "enum") {
+    const select = doc.createElement("select");
+    select.className = "talaria-vela-input";
+    select.name = key;
+    for (const optVal of spec.options) {
+      const opt = doc.createElement("option");
+      opt.value = optVal;
+      opt.textContent = optVal;
+      select.appendChild(opt);
+    }
+    select.value = initial;
+    select.addEventListener("change", () => onChange(select.value));
+    return select;
+  }
+  if (spec.type === "boolean") {
+    const select = doc.createElement("select");
+    select.className = "talaria-vela-input";
+    select.name = key;
+    for (const optVal of ["true", "false"]) {
+      const opt = doc.createElement("option");
+      opt.value = optVal;
+      opt.textContent = optVal;
+      select.appendChild(opt);
+    }
+    select.value = initial === "true" || initial === "false" ? initial : "false";
+    select.addEventListener("change", () => onChange(select.value));
+    return select;
+  }
+  const input = doc.createElement("input");
+  input.type = "text";
+  input.className = "talaria-vela-input";
+  input.name = key;
+  input.value = initial;
+  input.addEventListener("input", () => onChange(input.value));
+  input.addEventListener("change", () => onChange(input.value));
+  return input;
+}
+
+function buildCoercedPluginParams(
+  entries: ReadonlyArray<readonly [string, PluginParamField]>,
+  currentParams: Record<string, unknown>,
+  draft: Record<string, string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...currentParams };
+  for (const [key, spec] of entries) {
+    const raw = draft[key];
+    if (raw === undefined) continue;
+    if (spec.type === "integer") {
+      const num = Number(raw.trim());
+      if (Number.isSafeInteger(num)) out[key] = num;
+    } else if (spec.type === "boolean") {
+      out[key] = raw === "true";
+    } else if (spec.type === "decimal") {
+      out[key] = assertDecimalStr(raw.trim());
+    } else {
+      out[key] = raw.trim();
+    }
+  }
+  return out;
+}
+
+function getTalariaIndicatorsDialogTitle(locale: WorkbenchLocale): string {
+  return locale === "zh-CN" ? "指标与插件" : "Indicators & Plugins";
+}
+
+function ensureIndicatorsDialog(state: ChromeHostState, ctx: WidgetContext): IndicatorsDialogController {
+  if (!state.indicatorsDialog) {
+    state.indicatorsDialog = createIndicatorsDialogController(state, ctx);
+  }
+  return state.indicatorsDialog;
+}
+
+function registerPortalSidePanel(
+  id: string,
+  portalKey: "drafts" | "research" | "microstructure",
+  title: ReturnType<typeof msg>,
+  icon: string,
+  order: number,
+  width: number,
+): void {
+  registerSidePanel({
+    id,
+    title,
+    icon,
+    order,
+    width,
+    resizable: true,
+    minWidth: 280,
+    maxWidth: 640,
+    overlay: true,
+    maximizable: true,
+    mount: (ctx, body) => {
+      const state = getOrCreateHostState(ctx.host);
+      const container = body.ownerDocument.createElement("div");
+      container.className = "talaria-vela-portal-panel";
+      container.dataset.talariaPanel = id;
+      container.dataset.testid = `vela-portal-${portalKey}`;
+      body.appendChild(container);
+      state.portals = { ...state.portals, [portalKey]: container };
+      emitPortals(state);
+      return {
+        destroy: () => {
+          container.remove();
+          if (state.portals[portalKey] === container) {
+            state.portals = { ...state.portals, [portalKey]: null };
+            emitPortals(state);
+          }
+        },
+      };
+    },
+  });
+}
+
+/**
+ * Idempotently register all Talaria VelaWorkspace chrome contributions:
+ * - 3 right-hand side panels (Portal targets for Drafts, Research, Microstructure)
+ * - Collapsible bottom Alerts & Audit dockStrip attachment
+ * - Topbar actions (Downloads, Freeze Snapshot, Latching Stop) & context price-alert actions
+ * - Unified `/` Indicators & Plugins 4-tab dialog overriding built-in `indicators` slot
+ */
+export function ensureTalariaWorkspaceChromeRegistered(): void {
+  ensureIconsAndLocales();
+  if (chromeRegistered) return;
+
+  registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.drafts,
+    "drafts",
+    MSG_PANEL_DRAFTS,
+    "talaria-drafts",
+    30,
+    340,
+  );
+  registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.research,
+    "research",
+    MSG_PANEL_RESEARCH,
+    "talaria-research",
+    40,
+    380,
+  );
+  registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.microstructure,
+    "microstructure",
+    MSG_PANEL_MICROSTRUCTURE,
+    "talaria-microstructure",
+    50,
+    340,
+  );
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.indicators,
+    target: "topbar",
+    label: MSG_ACTION_INDICATORS,
+    icon: "indicators",
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      const controller = ensureIndicatorsDialog(state, ctx);
+      controller.show(ctx);
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.downloads,
+    target: "topbar",
+    label: MSG_ACTION_DOWNLOADS,
+    icon: "talaria-downloads",
+    iconOnly: true,
+    align: "right",
+    order: 10,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.callbacks.onOpenDownloads?.();
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.freezeSnapshot,
+    target: "topbar",
+    label: MSG_ACTION_FREEZE_SNAPSHOT,
+    icon: "talaria-snapshot",
+    iconOnly: true,
+    align: "right",
+    order: 20,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      const isZh = state.snapshot.locale === "zh-CN";
+      if (state.snapshot.inSnapshotReplay) {
+        ctx.toast(
+          isZh
+            ? "快照回放只读模式下不可冻结新快照"
+            : "Cannot freeze snapshot during read-only snapshot replay",
+          "info",
+        );
+        return;
+      }
+      if (!state.callbacks.onFreezeSnapshot) {
+        ctx.toast(isZh ? "冻结快照不可用" : "Snapshot freeze unavailable", "error");
+        return;
+      }
+      void state.callbacks.onFreezeSnapshot().then((created) => {
+        if (created) {
+          ctx.toast(isZh ? "已冻结证据快照" : "Evidence snapshot frozen", "success");
+        }
+      });
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.latchingStop,
+    target: "topbar",
+    label: MSG_ACTION_LATCHING_STOP,
+    icon: "talaria-stop",
+    iconOnly: false,
+    align: "right",
+    order: 30,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      const isZh = state.snapshot.locale === "zh-CN";
+      if (state.snapshot.systemMode === "LATCHED_STOP") {
+        void state.callbacks.onReleaseLatchingStop?.().then(() => {
+          ctx.toast(isZh ? "已解除紧急停机" : "Latching stop released", "info");
+        });
+      } else {
+        const reason = isZh ? "工作台顶栏手动触发紧急停机" : "Manual stop from Vela topbar";
+        void state.callbacks.onTriggerLatchingStop?.(reason).then(() => {
+          ctx.toast(isZh ? "已触发紧急停机" : "Latching stop triggered", "error");
+        });
+      }
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.contextPriceAlertBody,
+    target: "context:body",
+    label: MSG_ACTION_PRICE_ALERT,
+    icon: "talaria-bell",
+    order: -50,
+    when: (ctx) =>
+      ctx.pointer?.paneKind === "price" &&
+      ctx.pointer.price !== null &&
+      Number.isFinite(ctx.pointer.price),
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      handleQuickPriceAlertAction(state, ctx);
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.contextPriceAlertAxis,
+    target: "context:price-axis",
+    label: MSG_ACTION_PRICE_ALERT,
+    icon: "talaria-bell",
+    order: -15,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      handleQuickPriceAlertAction(state, ctx);
+    },
+  });
+
+  registerWidgetAttachment({
+    id: TALARIA_ATTACHMENT_IDS.chrome,
+    mount: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      state.sidebarCtl = ctx.sidebar;
+      syncSidebarBadge(state);
+
+      const dockStrip = createDockStripElements(state, ctx);
+      state.dockStrip = dockStrip;
+      state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
+      syncDockStripUI(state);
+      syncLatchingStopButton(state);
+      emitPortals(state);
+      emitAlertsDockState(state);
+
+      return () => {
+        dockStrip.dockedStrip();
+        if (state.dockStrip === dockStrip) {
+          state.dockStrip = null;
+        }
+        if (state.portals.alertsDockBody === dockStrip.bodyEl) {
+          state.portals = { ...state.portals, alertsDockBody: null };
+          emitPortals(state);
+        }
+        if (state.sidebarCtl === ctx.sidebar) {
+          state.sidebarCtl = null;
+        }
+      };
+    },
+  });
+
+  registerWidgetAttachment({
+    id: TALARIA_ATTACHMENT_IDS.indicatorsDialog,
+    mount: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      const controller = ensureIndicatorsDialog(state, ctx);
+      return () => {
+        if (state.indicatorsDialog === controller) {
+          state.indicatorsDialog = null;
+        }
+        controller.destroy();
+      };
+    },
+  });
+
+  chromeRegistered = true;
+}
+
+export function bindTalariaWorkspaceChrome(
+  host: HTMLElement,
+  snapshot: TalariaChromeSnapshot,
+  callbacks: TalariaChromeCallbacks,
+): () => void {
+  ensureTalariaWorkspaceChromeRegistered();
+  const state = getOrCreateHostState(host);
+  state.snapshot = snapshot;
+  state.callbacks = callbacks;
+  syncSidebarBadge(state);
+  syncDockStripUI(state);
+  syncLatchingStopButton(state);
+  emitPortals(state);
+  emitAlertsDockState(state);
+
+  return () => {
+    state.priceAlertDialog?.destroy();
+    state.priceAlertDialog = null;
+    state.indicatorsDialog?.destroy();
+    state.indicatorsDialog = null;
+    state.callbacks = {};
+  };
+}
+
+export function updateTalariaWorkspaceChrome(
+  host: HTMLElement,
+  snapshot: TalariaChromeSnapshot,
+): void {
+  const state = hostStateMap.get(host);
+  if (!state) return;
+  state.snapshot = snapshot;
+  syncSidebarBadge(state);
+  syncDockStripUI(state);
+  syncLatchingStopButton(state);
+  state.indicatorsDialog?.refresh();
+}
+
+export function notifyTalariaAlertTrigger(host: HTMLElement, delta = 1): void {
+  const state = hostStateMap.get(host);
+  if (!state) return;
+  if (!state.alertsDockOpen) {
+    state.alertsDockHighlighted = true;
+    state.alertsDockUnreadCount += Math.max(1, delta);
+    syncDockStripUI(state);
+    emitAlertsDockState(state);
+  }
+}
+
+export function setTalariaAlertsDockOpen(
+  host: HTMLElement,
+  open: boolean,
+  section?: AlertsDockSection,
+): void {
+  const state = hostStateMap.get(host);
+  if (!state) return;
+  state.alertsDockOpen = open;
+  if (section) {
+    state.alertsDockSection = section;
+  }
+  if (open) {
+    state.alertsDockHighlighted = false;
+    state.alertsDockUnreadCount = 0;
+  } else if (state.alertsDockCovered) {
+    state.alertsDockCovered = false;
+    state.dockStrip?.dockedStrip.cover(false);
+  }
+  syncDockStripUI(state);
+  emitAlertsDockState(state);
+}
+
+export function getTalariaAlertsDockState(host: HTMLElement): TalariaAlertsDockState {
+  const state = hostStateMap.get(host);
+  if (!state) {
+    return {
+      open: false,
+      section: "all",
+      highlighted: false,
+      unreadCount: 0,
+      covered: false,
+    };
+  }
+  return {
+    open: state.alertsDockOpen,
+    section: state.alertsDockSection,
+    highlighted: state.alertsDockHighlighted,
+    unreadCount: state.alertsDockUnreadCount,
+    covered: state.alertsDockCovered,
+  };
+}

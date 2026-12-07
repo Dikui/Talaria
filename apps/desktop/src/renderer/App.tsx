@@ -3658,18 +3658,20 @@ export function App({
                     : "Vela Workspace"}
               </span>
             </button>
-            <button
-              type="button"
-              className="btn-secondary btn-xs header-downloads-btn"
-              data-testid="open-downloads-btn"
-              onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
-            >
-              <Database size={12} aria-hidden="true" />
-              <span>{messages.openDownloadsBtn}</span>
-              {activeDownloadCount > 0 && (
-                <span className="header-count-badge">{activeDownloadCount}</span>
-              )}
-            </button>
+            {!useVelaWorkspace && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs header-downloads-btn"
+                data-testid="open-downloads-btn"
+                onClick={() => openDownloadsModal(activeInstrument ?? undefined)}
+              >
+                <Database size={12} aria-hidden="true" />
+                <span>{messages.openDownloadsBtn}</span>
+                {activeDownloadCount > 0 && (
+                  <span className="header-count-badge">{activeDownloadCount}</span>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -3718,7 +3720,7 @@ export function App({
               )}
             </div>
 
-            {systemMode !== "LATCHED_STOP" && (
+            {!useVelaWorkspace && systemMode !== "LATCHED_STOP" && (
               <button
                 type="button"
                 className="btn-danger-outline btn-xs header-stop-btn"

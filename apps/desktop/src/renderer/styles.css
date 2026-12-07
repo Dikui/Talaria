@@ -4983,3 +4983,412 @@ body,
   background: rgba(148, 163, 184, 0.16);
   color: var(--talaria-muted);
 }
+
+
+/* ── VelaWorkspace Chrome, Portal Panels, Alerts Dock & Unified `/` Dialog ── */
+
+.vela-workbench-host.theme-dark {
+  --talaria-bg: #0b0e14;
+  --talaria-surface: #11161f;
+  --talaria-rail: #0d1118;
+  --talaria-card: #161d27;
+  --talaria-hover: rgba(148, 163, 184, 0.1);
+  --talaria-border: rgba(148, 163, 184, 0.14);
+  --talaria-fg: #e2e8f0;
+  --talaria-muted: #8b9bb4;
+  --talaria-accent: #38bdf8;
+  --talaria-accent-fg: #082f49;
+  --talaria-danger: #ef4444;
+  --talaria-up: #10b981;
+  --talaria-down: #ef4444;
+}
+
+.vela-workbench-host.theme-light {
+  --talaria-bg: #eef2f6;
+  --talaria-surface: #ffffff;
+  --talaria-rail: #f8fafc;
+  --talaria-card: #f1f5f9;
+  --talaria-hover: rgba(15, 23, 42, 0.06);
+  --talaria-border: rgba(15, 23, 42, 0.12);
+  --talaria-fg: #0f172a;
+  --talaria-muted: #475569;
+  --talaria-accent: #0284c7;
+  --talaria-accent-fg: #ffffff;
+  --talaria-danger: #dc2626;
+  --talaria-up: #059669;
+  --talaria-down: #dc2626;
+}
+
+.talaria-vela-portal-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  color: var(--talaria-fg);
+}
+
+.talaria-vela-portal-panel > .panel-body {
+  padding: 10px;
+}
+
+.talaria-alerts-dock {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  background: var(--talaria-rail);
+  color: var(--talaria-fg);
+  border-top: 1px solid var(--talaria-border);
+  font-size: 12px;
+}
+
+.talaria-alerts-dock.is-highlighted {
+  border-top-color: #f59e0b;
+  box-shadow: inset 0 2px 0 rgba(245, 158, 11, 0.75);
+}
+
+.talaria-alerts-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  min-height: 28px;
+  flex-wrap: wrap;
+}
+
+.talaria-alerts-dock-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.talaria-alerts-dock-toggle:hover {
+  background: var(--talaria-hover);
+}
+
+.talaria-alerts-dock-title {
+  font-weight: 600;
+}
+
+.talaria-alerts-dock-counts {
+  color: var(--talaria-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.talaria-alerts-dock-highlight-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.22);
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.talaria-alerts-dock-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.talaria-alerts-dock-sections {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.talaria-alerts-dock-sec-btn,
+.talaria-alerts-dock-cover-btn {
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  color: var(--talaria-muted);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.talaria-alerts-dock-sec-btn.is-active {
+  color: var(--talaria-fg);
+  border-color: var(--talaria-accent);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.talaria-alerts-dock-body {
+  max-height: 240px;
+  overflow-y: auto;
+  border-top: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  padding: 8px 10px;
+}
+
+.talaria-alerts-dock[data-vela-cover] .talaria-alerts-dock-body {
+  max-height: none;
+  flex: 1 1 auto;
+}
+
+[data-action-id="talaria.latching-stop"].is-latched-stop {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: var(--talaria-danger);
+  color: var(--talaria-danger);
+  font-weight: 600;
+}
+
+.talaria-indicators-dialog .vela-dialog {
+  width: min(640px, 94vw);
+  max-width: min(640px, 94vw);
+}
+
+.talaria-indicators-dialog-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.talaria-indicators-search-wrap {
+  display: flex;
+}
+
+.talaria-vela-input {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--vela-border-strong, var(--talaria-border));
+  background: var(--vela-surface, var(--talaria-surface));
+  color: var(--vela-fg-bright, var(--talaria-fg));
+  font-size: 12.5px;
+}
+
+.talaria-indicators-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--vela-border, var(--talaria-border));
+  padding-bottom: 8px;
+}
+
+.talaria-indicators-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--vela-border, var(--talaria-border));
+  background: transparent;
+  color: var(--vela-fg-muted, var(--talaria-muted));
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.talaria-indicators-tab-btn.is-active {
+  color: var(--vela-fg-bright, var(--talaria-fg));
+  border-color: var(--vela-accent, var(--talaria-accent));
+  background: rgba(56, 189, 248, 0.14);
+  font-weight: 600;
+}
+
+.talaria-tab-count {
+  font-size: 11px;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.talaria-indicators-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 48vh;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.talaria-indicators-group-header {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--vela-fg-muted, var(--talaria-muted));
+  padding: 4px 2px 2px;
+}
+
+.talaria-indicator-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--vela-border, var(--talaria-border));
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--vela-surface, var(--talaria-card));
+}
+
+.talaria-indicator-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
+.talaria-indicator-card > .talaria-indicator-row {
+  padding: 0;
+}
+
+.talaria-indicator-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.talaria-indicator-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--vela-fg-bright, var(--talaria-fg));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.talaria-indicator-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.talaria-indicator-id {
+  font-size: 10.5px;
+  color: var(--vela-fg-muted, var(--talaria-muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.talaria-indicator-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.talaria-indicator-badge.badge-visual {
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--vela-fg-bright, var(--talaria-fg));
+}
+
+.talaria-indicator-badge.badge-core {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--vela-accent, var(--talaria-accent));
+}
+
+.talaria-indicator-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.talaria-vela-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  cursor: pointer;
+  border: 1px solid var(--vela-border-strong, var(--talaria-border));
+  background: transparent;
+  color: var(--vela-fg-bright, var(--talaria-fg));
+  flex-shrink: 0;
+}
+
+.talaria-vela-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.talaria-vela-btn-primary {
+  background: var(--vela-accent, var(--talaria-accent));
+  border-color: var(--vela-accent, var(--talaria-accent));
+  color: var(--vela-fg-on-fill, #082f49);
+  font-weight: 600;
+}
+
+.talaria-vela-btn-secondary {
+  background: var(--vela-hover, var(--talaria-hover));
+}
+
+.talaria-core-params-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--vela-border, var(--talaria-border));
+}
+
+.talaria-core-param-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.talaria-core-param-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.talaria-core-param-row > .talaria-vela-input {
+  width: 120px;
+  flex-shrink: 0;
+}
+
+.talaria-indicators-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--vela-fg-muted, var(--talaria-muted));
+  font-size: 12px;
+}
+
+.talaria-quick-alert-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.talaria-quick-alert-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.talaria-vela-form-error {
+  color: var(--talaria-danger);
+  font-size: 11.5px;
+}
+
+.talaria-vela-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
