@@ -8,7 +8,10 @@ import {
   type FeedConnectionMode,
   type Timeframe,
 } from "@talaria/types";
-import { ChartSurfaceAdapter } from "../../chart/ChartSurfaceAdapter.js";
+import {
+  ChartSurfaceAdapter,
+  type ChartPriceScaleMode,
+} from "../../chart/ChartSurfaceAdapter.js";
 import type {
   CreateCanvasOverlayInput,
   DrawingBridgeCallbacks,
@@ -247,6 +250,36 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     [ctx.selectOverlay],
   );
 
+  const [localPriceScaleMode, setLocalPriceScaleMode] = useState<ChartPriceScaleMode>("linear");
+  const priceScaleMode: ChartPriceScaleMode = pane?.priceScaleMode ?? localPriceScaleMode;
+  const setPriceScaleMode = useCallback(
+    (nextMode: ChartPriceScaleMode) => {
+      if (pane?.onSetPriceScaleMode) {
+        pane.onSetPriceScaleMode(nextMode);
+      } else {
+        setLocalPriceScaleMode(nextMode);
+      }
+    },
+    [pane],
+  );
+  const setPriceScaleModeRef = useRef(setPriceScaleMode);
+  setPriceScaleModeRef.current = setPriceScaleMode;
+
+  const [localShowVolume, setLocalShowVolume] = useState<boolean>(true);
+  const showVolume: boolean = pane?.showVolume ?? localShowVolume;
+  const setShowVolume = useCallback(
+    (visible: boolean) => {
+      if (pane?.onSetShowVolume) {
+        pane.onSetShowVolume(visible);
+      } else {
+        setLocalShowVolume(visible);
+      }
+    },
+    [pane],
+  );
+  const setShowVolumeRef = useRef(setShowVolume);
+  setShowVolumeRef.current = setShowVolume;
+
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [localCrosshairTime, setLocalCrosshairTime] = useState<number | null>(null);
@@ -273,6 +306,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       overlays: filteredOverlays,
       selectedOverlayIds,
       theme,
+      priceScaleMode,
+      showVolume,
       locale,
       priceTick: paneInstrument?.priceTick,
       priceScale: paneInstrument?.priceScale,
@@ -285,6 +320,12 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     const unsubLocalCrosshair = adapter.onCrosshairMove((event) => {
       setLocalCrosshairTime((prev) => (prev === event.time ? prev : event.time));
     });
+    const unsubPriceScaleMode = adapter.onPriceScaleModeChanged((nextMode) => {
+      setPriceScaleModeRef.current(nextMode);
+    });
+    const unsubShowVolume = adapter.onShowVolumeChanged((visible) => {
+      setShowVolumeRef.current(visible);
+    });
 
     const observer =
       typeof ResizeObserver !== "undefined"
@@ -294,6 +335,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
     return () => {
       unsubLocalCrosshair();
+      unsubPriceScaleMode();
+      unsubShowVolume();
       observer?.disconnect();
       adapter.destroy();
       adapterRef.current = null;
@@ -369,6 +412,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       overlays: filteredOverlays,
       selectedOverlayIds,
       theme,
+      priceScaleMode,
+      showVolume,
       locale,
       priceTick: paneInstrument?.priceTick,
       priceScale: paneInstrument?.priceScale,
@@ -385,6 +430,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     filteredOverlays,
     selectedOverlayIds,
     theme,
+    priceScaleMode,
+    showVolume,
     locale,
     paneInstrument?.priceTick,
     paneInstrument?.priceScale,
@@ -854,6 +901,36 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               </span>
             ))}
           </div>
+          <button
+            type="button"
+            className={`chart-scale-btn ${priceScaleMode === "log" ? "is-active" : ""}`}
+            data-testid="price-scale-mode-btn"
+            data-scale-mode={priceScaleMode}
+            aria-pressed={priceScaleMode === "log"}
+            aria-label={priceScaleMode === "log" ? t.priceScaleLogAria : t.priceScaleLinearAria}
+            data-tooltip={
+              priceScaleMode === "log"
+                ? t.priceScaleSwitchToLinearTooltip
+                : t.priceScaleSwitchToLogTooltip
+            }
+            data-tooltip-placement="bottom"
+            onClick={() => setPriceScaleMode(priceScaleMode === "log" ? "linear" : "log")}
+          >
+            {t.priceScaleLogBtn}
+          </button>
+          <button
+            type="button"
+            className={`chart-scale-btn ${showVolume ? "is-active" : ""}`}
+            data-testid="chart-volume-toggle-btn"
+            data-volume-visible={showVolume ? "true" : "false"}
+            aria-pressed={showVolume}
+            aria-label={showVolume ? t.chartVolumeOnAria : t.chartVolumeOffAria}
+            data-tooltip={showVolume ? t.chartVolumeHideTooltip : t.chartVolumeShowTooltip}
+            data-tooltip-placement="bottom"
+            onClick={() => setShowVolume(!showVolume)}
+          >
+            {t.chartVolumeBtn}
+          </button>
           <button
             type="button"
             className="chart-history-btn"

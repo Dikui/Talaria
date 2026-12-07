@@ -42,6 +42,7 @@ import {
   useWorkbench,
   type ChartPaneBinding,
   type ChartPaneSlot,
+  type ChartPriceScaleMode,
   type RightInspectorTab,
   type WorkbenchTheme,
 } from "../context/WorkbenchContext.js";
@@ -168,10 +169,17 @@ export function loadPersistedWorkspaceLayout(
         return null;
       }
       seenIds.add(pane.id);
+      const priceScaleMode: ChartPriceScaleMode | undefined =
+        pane.priceScaleMode === "linear" || pane.priceScaleMode === "log"
+          ? pane.priceScaleMode
+          : undefined;
+      const showVolume = typeof pane.showVolume === "boolean" ? pane.showVolume : undefined;
       validPanes.push({
         id: pane.id,
         instrumentId: pane.instrumentId,
         timeframe: pane.timeframe,
+        ...(priceScaleMode !== undefined ? { priceScaleMode } : {}),
+        ...(showVolume !== undefined ? { showVolume } : {}),
       });
     }
     if (!isValidSerializedDockview(parsed.dockview)) {
@@ -783,6 +791,8 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
         id: b.paneId,
         instrumentId: b.replay ? b.replay.previousInstrumentId : b.instrumentId,
         timeframe: b.replay ? b.replay.previousTimeframe : b.timeframe,
+        ...(b.priceScaleMode === "log" ? { priceScaleMode: "log" as const } : {}),
+        ...(b.showVolume === false ? { showVolume: false } : {}),
       }));
       const dockviewJson = api.toJSON();
       onLayoutSnapshotRef.current?.(dockviewJson);

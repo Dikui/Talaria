@@ -281,6 +281,16 @@ export interface WorkbenchMessages {
   readonly loadMoreHistoryTitle: string;
   readonly historyEarliestTitle: string;
   readonly switchingTimeframeBadge: string;
+  readonly priceScaleLogBtn: string;
+  readonly priceScaleLogAria: string;
+  readonly priceScaleLinearAria: string;
+  readonly priceScaleSwitchToLogTooltip: string;
+  readonly priceScaleSwitchToLinearTooltip: string;
+  readonly chartVolumeBtn: string;
+  readonly chartVolumeOnAria: string;
+  readonly chartVolumeOffAria: string;
+  readonly chartVolumeHideTooltip: string;
+  readonly chartVolumeShowTooltip: string;
   readonly ohlc: {
     readonly open: string;
     readonly high: string;
@@ -878,6 +888,16 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   loadMoreHistoryTitle: "向左加载更多历史 K 线（也可直接左拖图表）",
   historyEarliestTitle: "已加载至当前接口可获取的最早历史 K 线",
   switchingTimeframeBadge: "切换周期中...",
+  priceScaleLogBtn: "对数",
+  priceScaleLogAria: "价格轴：对数坐标（点击切换为线性坐标）",
+  priceScaleLinearAria: "价格轴：线性坐标（点击切换为对数坐标）",
+  priceScaleSwitchToLogTooltip: "当前线性坐标 · 点击切换为对数坐标（Log）",
+  priceScaleSwitchToLinearTooltip: "当前对数坐标（Log）· 点击切换为线性坐标",
+  chartVolumeBtn: "成交量",
+  chartVolumeOnAria: "主图底部成交量：已显示（点击隐藏）",
+  chartVolumeOffAria: "主图底部成交量：已隐藏（点击显示）",
+  chartVolumeHideTooltip: "主图底部成交量柱已开启 · 点击隐藏",
+  chartVolumeShowTooltip: "主图底部成交量柱已隐藏 · 点击显示",
   ohlc: {
     open: "开",
     high: "高",
@@ -1589,6 +1609,16 @@ const EN_MESSAGES: WorkbenchMessages = {
   loadMoreHistoryTitle: "Load older historical bars (or pan chart left)",
   historyEarliestTitle: "Reached earliest available bars",
   switchingTimeframeBadge: "Switching...",
+  priceScaleLogBtn: "Log",
+  priceScaleLogAria: "Price scale: Logarithmic (click to switch to linear)",
+  priceScaleLinearAria: "Price scale: Linear (click to switch to logarithmic)",
+  priceScaleSwitchToLogTooltip: "Linear price scale · Click to switch to logarithmic (Log)",
+  priceScaleSwitchToLinearTooltip: "Logarithmic price scale (Log) · Click to switch to linear",
+  chartVolumeBtn: "Vol",
+  chartVolumeOnAria: "Bottom volume bars: Visible (click to hide)",
+  chartVolumeOffAria: "Bottom volume bars: Hidden (click to show)",
+  chartVolumeHideTooltip: "Bottom volume bars visible · Click to hide",
+  chartVolumeShowTooltip: "Bottom volume bars hidden · Click to show",
   ohlc: {
     open: "O",
     high: "H",

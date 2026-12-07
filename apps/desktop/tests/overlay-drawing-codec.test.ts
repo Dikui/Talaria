@@ -385,4 +385,56 @@ describe("overlay-drawing-codec", () => {
       ),
     ).toBe(true);
   });
+
+  it("records spec.priceScaleMode for new trendlines and channels while preserving prevGeometry on edit", () => {
+    const newTrendline = serializedDrawingToOverlayGeometry(
+      {
+        type: "trendline",
+        anchors: [
+          { time: 1_700_000_000_000, price: 66000 },
+          { time: 1_700_000_300_000, price: 68000 },
+        ],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+      },
+      { priceTick: "0.5", priceScale: 1, priceScaleMode: "log" },
+    );
+    expect(newTrendline).toMatchObject({
+      kind: "trendline",
+      priceScaleMode: "log",
+    });
+
+    const editedTrendline = serializedDrawingToOverlayGeometry(
+      {
+        type: "trendline",
+        anchors: [
+          { time: 1_700_000_000_000, price: 66500 },
+          { time: 1_700_000_300_000, price: 68500 },
+        ],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+      },
+      { priceTick: "0.5", priceScale: 1, priceScaleMode: "linear" },
+      newTrendline!,
+    );
+    expect(editedTrendline).toMatchObject({
+      kind: "trendline",
+      priceScaleMode: "log",
+    });
+
+    const newChannel = serializedDrawingToOverlayGeometry(
+      {
+        type: "parallelchannel",
+        anchors: [
+          { time: 1_700_000_000_000, price: 66000 },
+          { time: 1_700_000_300_000, price: 67000 },
+          { time: 1_700_000_150_000, price: 67500 },
+        ],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+      },
+      { priceTick: "0.5", priceScale: 1, priceScaleMode: "log" },
+    );
+    expect(newChannel).toMatchObject({
+      kind: "channel",
+      priceScaleMode: "log",
+    });
+  });
 });

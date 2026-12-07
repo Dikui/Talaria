@@ -1234,4 +1234,286 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     expect(ratesPane!.querySelector('[data-series="indicator.perp-derivatives:fundingBps"]')).not.toBeNull();
     expect(ratioPane!.querySelector('[data-series="indicator.perp-derivatives:topTraderLsRatio"]')).not.toBeNull();
   });
+
+  it("wires priceScaleMode into Vela options, live toggle, config sync, and fallback SVG scale", async () => {
+    const bars = [
+      ...makeBars(2),
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        tsEvent: 1_700_000_120_000,
+        tsAvailable: 1_700_000_120_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("400"),
+        low: assertDecimalStr("100"),
+        close: assertDecimalStr("200"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+        source: "test",
+      },
+    ];
+
+    // 1. Vela mode: passes logScale on init, toggles via renderer.set("logScale", ...), and notifies onConfigChanged
+    const velaContainer = document.createElement("div");
+    document.body.appendChild(velaContainer);
+    const spy = createSpyRenderer();
+    (spy.renderer as { features: readonly string[] }).features = ["logScale"];
+    let currentLogState = true;
+    (spy.renderer as { readFeature: (key: string) => unknown }).readFeature = (key: string) =>
+      key === "logScale" ? currentLogState : undefined;
+    const configListeners = new Set<() => void>();
+    (spy.renderer as { onConfigChanged: (cb: () => void) => () => void }).onConfigChanged = (cb) => {
+      configListeners.add(cb);
+      return () => {
+        configListeners.delete(cb);
+      };
+    };
+
+    let capturedVelaOptions: Record<string, unknown> | null = null;
+    const velaAdapter = new ChartSurfaceAdapter(
+      velaContainer,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+        priceScaleMode: "log",
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => {
+          capturedVelaOptions = opts as unknown as Record<string, unknown>;
+          return new Vela(el, opts, { ...deps, renderer: spy.renderer });
+        },
+      },
+    );
+    cleanupTargets.push({ adapter: velaAdapter, container: velaContainer });
+    await flushVelaReady();
+
+    expect(capturedVelaOptions?.["logScale"]).toBe(true);
+    expect(velaAdapter.getRenderedSnapshot().priceScaleMode).toBe("log");
+
+    velaAdapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      priceScaleMode: "linear",
+    });
+
+    expect(spy.renderer.applyFeature).toHaveBeenCalledWith("logScale", {
+      pane: "price",
+      value: false,
+    });
+    expect(velaAdapter.getRenderedSnapshot().priceScaleMode).toBe("linear");
+
+    const modeChanges: string[] = [];
+    const unsub = velaAdapter.onPriceScaleModeChanged((mode) => {
+      modeChanges.push(mode);
+    });
+    currentLogState = true;
+    for (const cb of configListeners) cb();
+    expect(modeChanges).toEqual(["log"]);
+    unsub();
+
+    // 2. Fallback SVG mode: updates data-price-scale-mode and renders bar midpoint logarithmically vs linearly
+    const fallbackContainer = document.createElement("div");
+    document.body.appendChild(fallbackContainer);
+    const scaleBars = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("100"),
+        low: assertDecimalStr("100"),
+        close: assertDecimalStr("100"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+        source: "test",
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        tsEvent: 1_700_000_060_000,
+        tsAvailable: 1_700_000_060_000,
+        open: assertDecimalStr("200"),
+        high: assertDecimalStr("200"),
+        low: assertDecimalStr("200"),
+        close: assertDecimalStr("200"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+        source: "test",
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        tsEvent: 1_700_000_120_000,
+        tsAvailable: 1_700_000_120_000,
+        open: assertDecimalStr("400"),
+        high: assertDecimalStr("400"),
+        low: assertDecimalStr("400"),
+        close: assertDecimalStr("400"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+        source: "test",
+      },
+    ];
+    const fallbackAdapter = new ChartSurfaceAdapter(
+      fallbackContainer,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars: scaleBars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+        priceScaleMode: "linear",
+      },
+      { canMountVela: () => false },
+    );
+    cleanupTargets.push({ adapter: fallbackAdapter, container: fallbackContainer });
+
+    const linearSvg = fallbackContainer.querySelector('[data-testid="chart-price-svg"]');
+    expect(linearSvg?.getAttribute("data-price-scale-mode")).toBe("linear");
+    const linearMidY = Number(
+      linearSvg?.querySelector('line[data-bar-idx="1"]')?.getAttribute("y1"),
+    );
+    // In linear space [100..400], 200 is at 1/3 height -> y = 320 - 24 - (272 * 1/3) = 205.33
+    expect(linearMidY).toBeCloseTo(205.33, 1);
+
+    fallbackAdapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars: scaleBars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      priceScaleMode: "log",
+    });
+
+    const logSvg = fallbackContainer.querySelector('[data-testid="chart-price-svg"]');
+    expect(logSvg?.getAttribute("data-price-scale-mode")).toBe("log");
+    const logMidY = Number(
+      logSvg?.querySelector('line[data-bar-idx="1"]')?.getAttribute("y1"),
+    );
+    // In log space [100..400], 200 is the geometric midpoint -> y = 160
+    expect(logMidY).toBeCloseTo(160, 1);
+  });
+
+  it("toggles Vela native volume indicator and fallback bottom volume bars via showVolume", async () => {
+    const bars = makeBars(3);
+    const spy = createSpyRenderer();
+    let mountedVela: Vela | null = null;
+    const velaContainer = document.createElement("div");
+    document.body.appendChild(velaContainer);
+
+    const velaAdapter = new ChartSurfaceAdapter(
+      velaContainer,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+        showVolume: true,
+      },
+      {
+        canMountVela: () => true,
+        createVela: (el, opts, deps) => {
+          mountedVela = new Vela(el, opts, { ...deps, renderer: spy.renderer });
+          return mountedVela;
+        },
+      },
+    );
+    cleanupTargets.push({ adapter: velaAdapter, container: velaContainer });
+    await flushVelaReady();
+
+    expect(mountedVela).not.toBeNull();
+    expect(mountedVela!.presentNativeIndicators()).toContain("volume");
+    expect(velaAdapter.getRenderedSnapshot().showVolume).toBe(true);
+
+    velaAdapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      showVolume: false,
+    });
+    await flushVelaReady();
+
+    expect(mountedVela!.presentNativeIndicators()).not.toContain("volume");
+    expect(velaAdapter.getRenderedSnapshot().showVolume).toBe(false);
+
+    velaAdapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      showVolume: true,
+    });
+    await flushVelaReady();
+
+    expect(mountedVela!.presentNativeIndicators()).toContain("volume");
+
+    const externalChanges: boolean[] = [];
+    const unsub = velaAdapter.onShowVolumeChanged((visible) => {
+      externalChanges.push(visible);
+    });
+    const volHandle = mountedVela!
+      .indicators()
+      .find((h) => h.nativeType === "volume");
+    expect(volHandle).toBeDefined();
+    volHandle!.remove();
+    expect(externalChanges).toEqual([false]);
+    unsub();
+
+    // Fallback SVG mode
+    const fallbackContainer = document.createElement("div");
+    document.body.appendChild(fallbackContainer);
+    const fallbackAdapter = new ChartSurfaceAdapter(
+      fallbackContainer,
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        bars,
+        seriesByPlugin: {},
+        overlays: [],
+        theme: "dark",
+        showVolume: true,
+      },
+      { canMountVela: () => false },
+    );
+    cleanupTargets.push({ adapter: fallbackAdapter, container: fallbackContainer });
+
+    const svgOn = fallbackContainer.querySelector('[data-testid="chart-price-svg"]');
+    expect(svgOn?.getAttribute("data-show-volume")).toBe("true");
+    const volGroup = svgOn?.querySelector('[data-testid="chart-volume-bars"]');
+    expect(volGroup).not.toBeNull();
+    expect(volGroup?.querySelectorAll("rect").length).toBe(3);
+
+    fallbackAdapter.update({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      bars,
+      seriesByPlugin: {},
+      overlays: [],
+      theme: "dark",
+      showVolume: false,
+    });
+
+    const svgOff = fallbackContainer.querySelector('[data-testid="chart-price-svg"]');
+    expect(svgOff?.getAttribute("data-show-volume")).toBe("false");
+    expect(svgOff?.querySelector('[data-testid="chart-volume-bars"]')).toBeNull();
+  });
 });

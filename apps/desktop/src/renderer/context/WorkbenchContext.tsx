@@ -47,11 +47,14 @@ import type {
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
+import type { ChartPriceScaleMode } from "../../chart/ChartSurfaceAdapter.js";
 import type {
   ChartLinkageKey,
   ChartLinkageSettings,
   ChartSyncHub,
 } from "../../chart/chart-sync-hub.js";
+
+export type { ChartPriceScaleMode };
 
 export type WorkbenchTheme = "dark" | "light";
 
@@ -92,6 +95,8 @@ export interface ChartPaneSlot {
   readonly id: string;
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
+  readonly priceScaleMode?: ChartPriceScaleMode;
+  readonly showVolume?: boolean;
 }
 
 export interface ChartPaneBinding {
@@ -121,6 +126,10 @@ export interface ChartPaneBinding {
   readonly onExitReplay?: () => void;
   readonly onFocus: () => void;
   readonly onSetTimeframe: (tf: Timeframe) => void;
+  readonly priceScaleMode?: ChartPriceScaleMode;
+  readonly onSetPriceScaleMode?: (mode: ChartPriceScaleMode) => void;
+  readonly showVolume?: boolean;
+  readonly onSetShowVolume?: (visible: boolean) => void;
   readonly onOpenSymbolPicker: () => void;
   readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
   readonly onRefreshPane: () => Promise<void>;

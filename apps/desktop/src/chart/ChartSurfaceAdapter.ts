@@ -41,6 +41,8 @@ import {
 } from "../renderer/lib/i18n.js";
 import type { ChartCrosshairMoveEvent } from "./chart-sync-hub.js";
 
+export type ChartPriceScaleMode = "linear" | "log";
+
 export interface ChartSurfaceData {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -52,6 +54,8 @@ export interface ChartSurfaceData {
   readonly overlays: readonly ChartOverlay[];
   readonly selectedOverlayIds?: readonly string[];
   readonly theme: "dark" | "light";
+  readonly priceScaleMode?: ChartPriceScaleMode;
+  readonly showVolume?: boolean;
   readonly locale?: WorkbenchLocale;
   readonly priceTick?: DecimalStr | string;
   readonly priceScale?: number;
@@ -84,6 +88,8 @@ export interface ChartRenderedSnapshot {
   readonly seriesKeys: readonly string[];
   readonly overlayIds: readonly string[];
   readonly theme: "dark" | "light";
+  readonly priceScaleMode: ChartPriceScaleMode;
+  readonly showVolume: boolean;
 }
 
 const SOURCE_COLORS: Record<OutputSource, string> = {
@@ -745,6 +751,7 @@ export class ChartSurfaceAdapter {
     { readonly instanceId: string; readonly handlers: ExecutionHandlers }
   >();
   private priceHandle: IndicatorHandle | null = null;
+  private volumeHandle: IndicatorHandle | null = null;
   private readonly subpaneHandles = new Map<string, IndicatorHandle>();
   private readonly mountedSeriesSignatureBySource = new Map<string, string>();
   private sourceRevisionCounter = 0;
@@ -762,12 +769,19 @@ export class ChartSurfaceAdapter {
   private loadStartUnsub: (() => void) | null = null;
   private loadEndUnsub: (() => void) | null = null;
   private draftUnsub: (() => void) | null = null;
+  private configChangedUnsub: (() => void) | null = null;
+  private indicatorVisibilityUnsub: (() => void) | null = null;
+  private indicatorRemovedUnsub: (() => void) | null = null;
   private readonly crosshairListeners = new Set<(event: ChartCrosshairMoveEvent) => void>();
   private readonly viewportListeners = new Set<(range: VisibleRange) => void>();
   private readonly marketLoadedListeners = new Set<() => void>();
   private readonly draftListeners = new Set<(doc: SerializedDrawing | null) => void>();
+  private readonly priceScaleModeListeners = new Set<(mode: ChartPriceScaleMode) => void>();
+  private readonly showVolumeListeners = new Set<(visible: boolean) => void>();
   private applyingExternalCrosshair = false;
   private applyingExternalViewport = false;
+  private applyingPriceScaleMode = false;
+  private applyingVolumeVisibility = false;
   private isMarketLoading = false;
   private lastRequestedOldestTs: number | null = null;
   private lastRequestedMarketIdentity = "";
@@ -796,6 +810,8 @@ export class ChartSurfaceAdapter {
     this.wrapperEl = document.createElement("div");
     this.wrapperEl.className = "talaria-chart-surface";
     this.wrapperEl.dataset.theme = initialData.theme;
+    this.wrapperEl.dataset.priceScaleMode = initialData.priceScaleMode ?? "linear";
+    this.wrapperEl.dataset.showVolume = String(Boolean(initialData.showVolume));
     this.wrapperEl.style.position = "relative";
     this.wrapperEl.style.width = "100%";
     this.wrapperEl.style.height = "100%";
@@ -857,6 +873,7 @@ export class ChartSurfaceAdapter {
       priceTick: data.priceTick,
       priceScale: data.priceScale,
       fallbackEndTs,
+      priceScaleMode: data.priceScaleMode,
     };
   }
 
@@ -886,6 +903,12 @@ export class ChartSurfaceAdapter {
     this.loadEndUnsub = null;
     this.draftUnsub?.();
     this.draftUnsub = null;
+    this.configChangedUnsub?.();
+    this.configChangedUnsub = null;
+    this.indicatorVisibilityUnsub?.();
+    this.indicatorVisibilityUnsub = null;
+    this.indicatorRemovedUnsub?.();
+    this.indicatorRemovedUnsub = null;
   }
 
   private teardownVelaInstance(): void {
@@ -906,6 +929,7 @@ export class ChartSurfaceAdapter {
       }
       this.priceHandle = null;
     }
+    this.volumeHandle = null;
     for (const handle of this.subpaneHandles.values()) {
       try {
         handle.remove();
@@ -1038,6 +1062,7 @@ export class ChartSurfaceAdapter {
             bars: ohlcvBars.length,
             live: true,
             theme: this.data.theme,
+            logScale: (this.data.priceScaleMode ?? "linear") === "log",
             volume: false,
             drawings: { toolbar: false, clearOnSymbolChange: true },
             animations: false,
@@ -1165,6 +1190,42 @@ export class ChartSurfaceAdapter {
             listener(doc);
           }
         });
+        this.configChangedUnsub =
+          typeof chart.renderer.onConfigChanged === "function"
+            ? chart.renderer.onConfigChanged(() => {
+                if (this.applyingPriceScaleMode || !this.velaChart) return;
+                const currentLog = this.velaChart.renderer.get("logScale");
+                if (typeof currentLog !== "boolean") return;
+                const nextMode: ChartPriceScaleMode = currentLog ? "log" : "linear";
+                const activeMode: ChartPriceScaleMode = this.data.priceScaleMode ?? "linear";
+                if (nextMode !== activeMode) {
+                  for (const listener of this.priceScaleModeListeners) {
+                    listener(nextMode);
+                  }
+                }
+              })
+            : null;
+        this.indicatorVisibilityUnsub = chart.on("indicator:visibility", ({ id, visible }) => {
+          if (this.applyingVolumeVisibility) return;
+          if (this.volumeHandle && this.volumeHandle.id === id) {
+            const current = Boolean(this.data.showVolume);
+            if (visible !== current) {
+              for (const listener of this.showVolumeListeners) {
+                listener(visible);
+              }
+            }
+          }
+        });
+        this.indicatorRemovedUnsub = chart.on("indicator:removed", ({ id }) => {
+          if (this.volumeHandle && this.volumeHandle.id === id) {
+            this.volumeHandle = null;
+            if (!this.applyingVolumeVisibility && Boolean(this.data.showVolume)) {
+              for (const listener of this.showVolumeListeners) {
+                listener(false);
+              }
+            }
+          }
+        });
         this.velaChart = chart;
         this.drawingBridge.setReadOnly(Boolean(this.data.readOnly));
         this.drawingBridge.attach(chart, this.getDrawingBridgeContext(this.data));
@@ -1174,6 +1235,9 @@ export class ChartSurfaceAdapter {
         );
         if (!this.data.readOnly && this.data.selectedOverlayIds) {
           this.drawingBridge.syncSelection(this.data.selectedOverlayIds);
+        }
+        if (this.data.showVolume) {
+          this.syncVelaVolumeIndicator(true);
         }
         this.syncSubpaneHandles();
         this.mode = "vela";
@@ -1190,6 +1254,7 @@ export class ChartSurfaceAdapter {
         this.pendingVisibleRange = null;
         this.cleanupVelaSubscriptions();
         this.priceHandle = null;
+        this.volumeHandle = null;
         this.subpaneHandles.clear();
         this.mountedSeriesSignatureBySource.clear();
         this.sessionBySource.clear();
@@ -1302,10 +1367,69 @@ export class ChartSurfaceAdapter {
     }
   }
 
+  private applyVelaPriceScaleMode(mode: ChartPriceScaleMode): void {
+    if (!this.velaChart) return;
+    const isLog = mode === "log";
+    this.applyingPriceScaleMode = true;
+    try {
+      if (this.velaChart.renderer.supports("logScale")) {
+        this.velaChart.renderer.set("logScale", { pane: "price", value: isLog });
+      } else if (typeof this.velaChart.renderer.applyConfig === "function") {
+        this.velaChart.renderer.applyConfig({
+          priceScale: { mode: "price", log: isLog },
+        });
+      }
+    } finally {
+      this.applyingPriceScaleMode = false;
+    }
+  }
+
+  onPriceScaleModeChanged(listener: (mode: ChartPriceScaleMode) => void): () => void {
+    this.priceScaleModeListeners.add(listener);
+    return () => {
+      this.priceScaleModeListeners.delete(listener);
+    };
+  }
+
+  onShowVolumeChanged(listener: (visible: boolean) => void): () => void {
+    this.showVolumeListeners.add(listener);
+    return () => {
+      this.showVolumeListeners.delete(listener);
+    };
+  }
+
+  private syncVelaVolumeIndicator(showVolume: boolean): void {
+    if (!this.velaChart) return;
+    this.applyingVolumeVisibility = true;
+    try {
+      if (showVolume) {
+        if (this.volumeHandle) {
+          this.volumeHandle.setVisible(true);
+        } else if (typeof this.velaChart.addNativeIndicator === "function") {
+          this.volumeHandle = this.velaChart.addNativeIndicator("volume");
+        }
+      } else if (this.volumeHandle) {
+        const handle = this.volumeHandle;
+        this.volumeHandle = null;
+        try {
+          handle.remove();
+        } catch {
+          // Ignore removal failure during teardown or toggle
+        }
+      }
+    } finally {
+      this.applyingVolumeVisibility = false;
+    }
+  }
+
   update(nextData: ChartSurfaceData): void {
     if (this.destroyed) return;
     const prevInstrumentId = this.data.instrumentId;
     const prevTheme = this.data.theme;
+    const prevPriceScaleMode: ChartPriceScaleMode = this.data.priceScaleMode ?? "linear";
+    const nextPriceScaleMode: ChartPriceScaleMode = nextData.priceScaleMode ?? "linear";
+    const prevShowVolume = Boolean(this.data.showVolume);
+    const nextShowVolume = Boolean(nextData.showVolume);
     const prevLocale = this.data.locale ?? "en";
     const nextLocale = nextData.locale ?? "en";
     this.data = nextData;
@@ -1313,6 +1437,8 @@ export class ChartSurfaceAdapter {
       this.drawingBridge.setCallbacks(nextData.drawingCallbacks);
     }
     this.wrapperEl.dataset.theme = nextData.theme;
+    this.wrapperEl.dataset.priceScaleMode = nextPriceScaleMode;
+    this.wrapperEl.dataset.showVolume = String(nextShowVolume);
     if (prevLocale !== nextLocale) {
       this.updateAttributionLocale();
     }
@@ -1341,6 +1467,12 @@ export class ChartSurfaceAdapter {
     if (this.mode === "vela" && this.velaChart) {
       if (prevTheme !== nextData.theme) {
         this.velaChart.setTheme(nextData.theme);
+      }
+      if (prevPriceScaleMode !== nextPriceScaleMode) {
+        this.applyVelaPriceScaleMode(nextPriceScaleMode);
+      }
+      if (prevShowVolume !== nextShowVolume) {
+        this.syncVelaVolumeIndicator(nextShowVolume);
       }
       this.syncSubpaneHandles();
       const nextMarketIdentity = this.buildMarketIdentity(
@@ -1543,6 +1675,8 @@ export class ChartSurfaceAdapter {
       seriesKeys: extractSeriesKeys(this.data.seriesByPlugin),
       overlayIds: this.data.overlays.filter((o) => o.active).map((o) => o.overlayId),
       theme: this.data.theme,
+      priceScaleMode: this.data.priceScaleMode ?? "linear",
+      showVolume: Boolean(this.data.showVolume),
     };
   }
 
@@ -1578,17 +1712,27 @@ export class ChartSurfaceAdapter {
       }
     }
 
+    const priceScaleMode: ChartPriceScaleMode = this.data.priceScaleMode ?? "linear";
+    const showVolume = Boolean(this.data.showVolume);
     const minP = prices.length > 0 ? Math.min(...prices) : 0;
     const maxP = prices.length > 0 ? Math.max(...prices) : 100;
     const spanP = maxP - minP || 1;
+    const useLog = priceScaleMode === "log" && minP > 0 && maxP > 0;
+    const logMinP = useLog ? Math.log(minP) : 0;
+    const logSpanP = useLog ? Math.log(maxP) - logMinP || 1 : 1;
     const minTs = bars[0]?.tsEvent ?? 0;
     const maxTs = bars[bars.length - 1]?.tsEvent ?? minTs + 60_000;
     const spanTs = maxTs - minTs || 1;
 
     const xOfTs = (ts: number): number =>
       padX + ((ts - minTs) / spanTs) * (w - padX * 2);
-    const yOfPrice = (p: number): number =>
-      h - padY - ((p - minP) / spanP) * (h - padY * 2);
+    const yOfPrice = (p: number): number => {
+      if (useLog) {
+        const clamped = p > 0 ? p : minP;
+        return h - padY - ((Math.log(clamped) - logMinP) / logSpanP) * (h - padY * 2);
+      }
+      return h - padY - ((p - minP) / spanP) * (h - padY * 2);
+    };
 
     const svgNS = "http://www.w3.org/2000/svg";
     this.hostEl.innerHTML = "";
@@ -1605,6 +1749,8 @@ export class ChartSurfaceAdapter {
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     svg.setAttribute("preserveAspectRatio", "none");
     svg.setAttribute("data-testid", "chart-price-svg");
+    svg.setAttribute("data-price-scale-mode", priceScaleMode);
+    svg.setAttribute("data-show-volume", String(showVolume));
     svg.style.width = "100%";
     svg.style.flex = "1 1 auto";
 
@@ -1620,8 +1766,44 @@ export class ChartSurfaceAdapter {
       svg.appendChild(line);
     }
 
-    // Candlesticks
+    // Bottom-anchored volume bars (drawn behind candles on independent scale)
     const candleW = Math.max(3, Math.min(12, (w - padX * 2) / Math.max(bars.length, 1) * 0.6));
+    if (showVolume && bars.length > 0) {
+      let maxVol = 0;
+      for (const bar of bars) {
+        const vol = Number(bar.volume);
+        if (Number.isFinite(vol) && vol > maxVol) {
+          maxVol = vol;
+        }
+      }
+      if (maxVol > 0) {
+        const volGroup = document.createElementNS(svgNS, "g");
+        volGroup.setAttribute("data-testid", "chart-volume-bars");
+        const maxVolHeight = (h - padY * 2) * 0.22;
+        const baseY = h - padY;
+        bars.forEach((bar, idx) => {
+          const vol = Number(bar.volume);
+          if (!Number.isFinite(vol) || vol <= 0) return;
+          const x = bars.length > 1 ? xOfTs(bar.tsEvent) : w / 2;
+          const open = Number(bar.open);
+          const close = Number(bar.close);
+          const color = close >= open ? "#10b981" : "#ef4444";
+          const volH = Math.max(1.5, (vol / maxVol) * maxVolHeight);
+          const volRect = document.createElementNS(svgNS, "rect");
+          volRect.setAttribute("x", String(x - candleW / 2));
+          volRect.setAttribute("y", String(baseY - volH));
+          volRect.setAttribute("width", String(candleW));
+          volRect.setAttribute("height", String(volH));
+          volRect.setAttribute("fill", color);
+          volRect.setAttribute("fill-opacity", "0.32");
+          volRect.setAttribute("data-volume-bar-idx", String(idx));
+          volGroup.appendChild(volRect);
+        });
+        svg.appendChild(volGroup);
+      }
+    }
+
+    // Candlesticks
     bars.forEach((bar, idx) => {
       const x = bars.length > 1 ? xOfTs(bar.tsEvent) : w / 2;
       const open = Number(bar.open);

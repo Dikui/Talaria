@@ -5150,4 +5150,98 @@ describe("Workbench UI", () => {
     });
     expect((screen.getByTestId("freeze-snapshot-btn") as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("toggles per-pane linear/log price scale from chart toolbar and persists across remount", async () => {
+    const { client } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    const logBtn = await screen.findByTestId("price-scale-mode-btn");
+    expect(logBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(logBtn.getAttribute("data-scale-mode")).toBe("linear");
+
+    fireEvent.click(logBtn);
+
+    await waitFor(() => {
+      expect(logBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(logBtn.getAttribute("data-scale-mode")).toBe("log");
+      expect(
+        screen.getByTestId("chart-price-svg").getAttribute("data-price-scale-mode"),
+      ).toBe("log");
+      const saved = window.localStorage.getItem(WORKBENCH_LAYOUT_STORAGE_KEY);
+      expect(saved).toContain('"priceScaleMode":"log"');
+    });
+
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      const restoredBtn = screen.getByTestId("price-scale-mode-btn");
+      expect(restoredBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(restoredBtn.getAttribute("data-scale-mode")).toBe("log");
+    });
+
+    fireEvent.click(screen.getByTestId("price-scale-mode-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("price-scale-mode-btn").getAttribute("aria-pressed")).toBe(
+        "false",
+      );
+      expect(
+        screen.getByTestId("chart-price-svg").getAttribute("data-price-scale-mode"),
+      ).toBe("linear");
+    });
+  });
+
+  it("toggles per-pane bottom volume bars from chart toolbar and persists across remount", async () => {
+    const { client } = makeFakeGatewayClient();
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    const volBtn = await screen.findByTestId("chart-volume-toggle-btn");
+    expect(volBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(volBtn.getAttribute("data-volume-visible")).toBe("true");
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("chart-price-svg").querySelector('[data-testid="chart-volume-bars"]'),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(volBtn);
+
+    await waitFor(() => {
+      expect(volBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(volBtn.getAttribute("data-volume-visible")).toBe("false");
+      expect(
+        screen.getByTestId("chart-price-svg").getAttribute("data-show-volume"),
+      ).toBe("false");
+      expect(
+        screen.getByTestId("chart-price-svg").querySelector('[data-testid="chart-volume-bars"]'),
+      ).toBeNull();
+      const saved = window.localStorage.getItem(WORKBENCH_LAYOUT_STORAGE_KEY);
+      expect(saved).toContain('"showVolume":false');
+    });
+
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      const restoredBtn = screen.getByTestId("chart-volume-toggle-btn");
+      expect(restoredBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(restoredBtn.getAttribute("data-volume-visible")).toBe("false");
+    });
+
+    fireEvent.click(screen.getByTestId("chart-volume-toggle-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-volume-toggle-btn").getAttribute("aria-pressed")).toBe(
+        "true",
+      );
+      expect(
+        screen.getByTestId("chart-price-svg").querySelector('[data-testid="chart-volume-bars"]'),
+      ).toBeTruthy();
+    });
+  });
 });

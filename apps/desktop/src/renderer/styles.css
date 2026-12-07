@@ -964,6 +964,33 @@ body,
   cursor: default;
 }
 
+.chart-scale-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 5px;
+  background: var(--talaria-surface-2);
+  color: var(--talaria-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chart-scale-btn:hover:not(:disabled) {
+  color: var(--talaria-fg);
+  border-color: var(--talaria-accent);
+}
+
+.chart-scale-btn.is-active {
+  background: var(--talaria-accent);
+  border-color: var(--talaria-accent);
+  color: var(--talaria-accent-fg);
+}
+
 .chart-snapshot-btn {
   display: inline-flex;
   align-items: center;

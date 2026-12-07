@@ -98,6 +98,7 @@ import {
   type ChartPaneBinding,
   type ChartPaneReplayBinding,
   type ChartPaneSlot,
+  type ChartPriceScaleMode,
   type CreateAlertRuleInput,
   type OverlayKindFilterGroup,
   type RightInspectorTab,
@@ -990,6 +991,29 @@ export function App({
     },
     [setPaneTimeframe],
   );
+
+  const setPanePriceScaleMode = useCallback(
+    (paneId: string, nextMode: ChartPriceScaleMode) => {
+      setPaneSlots((prev) => {
+        const next = prev.map((slot) =>
+          slot.id === paneId ? { ...slot, priceScaleMode: nextMode } : slot,
+        );
+        paneSlotsRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const setPaneShowVolume = useCallback((paneId: string, nextShowVolume: boolean) => {
+    setPaneSlots((prev) => {
+      const next = prev.map((slot) =>
+        slot.id === paneId ? { ...slot, showVolume: nextShowVolume } : slot,
+      );
+      paneSlotsRef.current = next;
+      return next;
+    });
+  }, []);
 
   const syncFocusedInstrumentMeta = useCallback(
     async (targetInstrumentId: string) => {
@@ -3289,6 +3313,10 @@ export function App({
       onExitReplay: () => exitSnapshotReplay(pane.id),
       onFocus: () => focusPane(pane.id),
       onSetTimeframe: (tf) => setPaneTimeframe(pane.id, tf),
+      priceScaleMode: pane.priceScaleMode ?? "linear",
+      onSetPriceScaleMode: (mode) => setPanePriceScaleMode(pane.id, mode),
+      showVolume: pane.showVolume ?? true,
+      onSetShowVolume: (visible) => setPaneShowVolume(pane.id, visible),
       onOpenSymbolPicker: () => {
         if (paneReplayByIdRef.current[pane.id]) return;
         focusPane(pane.id);

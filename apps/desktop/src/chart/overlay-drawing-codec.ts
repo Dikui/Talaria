@@ -99,6 +99,7 @@ export interface PriceQuantizationSpec {
   readonly priceTick?: DecimalStr | string;
   readonly priceScale?: number;
   readonly fallbackEndTs?: number;
+  readonly priceScaleMode?: "linear" | "log";
 }
 
 export interface OverlayToDrawingOptions {
@@ -696,7 +697,9 @@ export function serializedDrawingToOverlayGeometry(
             ? prevGeometry.extendRight
             : undefined;
       const priceScaleMode =
-        prevGeometry?.kind === "trendline" ? prevGeometry.priceScaleMode : undefined;
+        prevGeometry?.kind === "trendline"
+          ? prevGeometry.priceScaleMode
+          : spec?.priceScaleMode;
       return {
         kind: "trendline",
         start: {
@@ -783,7 +786,9 @@ export function serializedDrawingToOverlayGeometry(
             ? prevGeometry.extendRight
             : undefined;
       const priceScaleMode =
-        prevGeometry?.kind === "channel" ? prevGeometry.priceScaleMode : undefined;
+        prevGeometry?.kind === "channel"
+          ? prevGeometry.priceScaleMode
+          : spec?.priceScaleMode;
 
       return {
         kind: "channel",
