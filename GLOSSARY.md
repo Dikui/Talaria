@@ -81,7 +81,7 @@ _Avoid_: Hardcoded venue flag, guessed retention
 ## 插件、看盘与人机协同
 
 **Plugin（插件）**:
-遵循统一无副作用纯计算契约与可选图表渲染描述、可独立增删与动态启停的扩展单元，涵盖指标、市场结构与信号三类，供界面、确定性核心与研究工具同源共用。
+遵循统一无副作用纯计算契约与可选图表渲染描述、可独立增删与动态启停的扩展单元，涵盖第 3 类特征/微结构与第 4 类策略信号（区别于仅作前端视觉参考的 Vela 原生第 2 类看盘辅助指标），由确定性核心与研究工具同源计算并向界面投影。
 _Avoid_: Dual-language operator, hardcoded study
 
 **Signal Schema（信号声明）**:
@@ -93,7 +93,7 @@ _Avoid_: Hardcoded signal string, untyped event name
 _Avoid_: Blocking scan request, auto grid optimizer
 
 **Snapshot Chart Replay（证据快照图上回放）**:
-点击预警触发记录或提议草稿中的 `snapshotId` 后，在当前聚焦图表面板进入的只读历史核验态；锁定画线编辑与标的/周期切换并高亮触发 K 线，优先使用 `Snapshot Plugin Context` 重算插件输出（缺失插件上下文的旧快照退回当前插件配置并显式标注），退出后恢复原实盘上下文。
+点击预警触发记录或提议草稿中的 `snapshotId` 后，在当前聚焦图表面板进入的只读历史核验态；锁定画线编辑与标的/周期切换并高亮触发 K 线，优先使用 `Snapshot Plugin Context` 重算插件输出（缺失插件上下文的旧快照退回当前插件配置并显式标注），退出后恢复原实盘上下文（与前端纯看盘 `workspace.replay` 推演回放严格互斥）。
 _Avoid_: Live feed mutation, mutable replay mode
 
 **Output Source（产出来源）**:

@@ -4,12 +4,13 @@
 
 ## Vela (`@luxalgo/vela`)
 
-- 版本：目标集成 `@luxalgo/vela@0.10.17`（仅引入无头核心与 `@luxalgo/vela/plugin`；**严禁**引入 AGPL-3.0 的 `@luxalgo/vela-pinets`）
-- 用途：桌面工作台主力 K 线与原生 WebGL2/Canvas2D 图表渲染核
+- 版本：`@luxalgo/vela@0.10.17`（引入 `@luxalgo/vela/workspace`、`@luxalgo/vela/plugin` 及核心图表导出；**严禁引入** AGPL-3.0 的 `@luxalgo/vela-pinets`，且**严禁引入或注册**直连交易所的 `@luxalgo/vela/providers/*`）
+- 用途：桌面工作台主力多图交互工作台主壳（`VelaWorkspace`，替代原 `dockview-react`）、扩展槽（`@luxalgo/vela/plugin`）与原生 WebGL2/Canvas2D 图表渲染核（含内置第 2 类看盘辅助指标、画线工具与 `workspace.replay`）
 - 许可证：Apache License 2.0
 - 项目主页：<https://velacharts.dev>
 - 代码仓库：<https://github.com/LuxAlgo/Vela>
 - 许可证全文：<https://github.com/LuxAlgo/Vela/blob/main/LICENSE>
+- 许可合规声明：全仓依赖与静态边界门禁确认 **零 AGPL-3.0 包引入**（显式封禁 `@luxalgo/vela-pinets`）。所有展示 Vela 图表或工作台的界面必须遵守下方 Apache-2.0 §4(d) 可见署名要求。
 
 NOTICE 原文（Apache-2.0 §4(d)，须在所有展示 Vela 图表的页面保持可见署名 `"Vela"` 与主页链接 `https://velacharts.dev`）：
 
@@ -44,11 +45,9 @@ License, Version 2.0: redistributions of this software, in source or binary
 form, must include a readable copy of these attribution notices.
 ```
 
-## dockview-react
+## 已标记移除的布局依赖：`dockview-react`
 
-- 用途：桌面多图分屏、标签组与可停靠面板布局引擎
-- 许可证：MIT
-- 项目主页：<https://github.com/dockview/dockview>
+- 迁移说明（见 [ADR-0008](docs/adr/0008-vela-workspace-shell-and-layer-taxonomy.md)）：桌面工作台多图布局已迁至 `@luxalgo/vela/workspace`（Apache-2.0），明确以**彻底移除 `dockview-react`（MIT）依赖**为迁移目标。在完全卸载清理前保留此条目说明（MIT 协议，无强传染性风险），项目主页：<https://github.com/dockview/dockview>。
 
 ## Electron
 
