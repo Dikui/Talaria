@@ -1,10 +1,14 @@
 export const DESKTOP_PACKAGE = "@talaria/desktop" as const;
 
 export {
-  ChartSurfaceAdapter,
-  type ChartRenderedSnapshot,
-  type ChartSurfaceData,
-} from "./chart/ChartSurfaceAdapter.js";
+  TalariaGatewayProvider,
+  type TalariaGatewayProviderOptions,
+} from "./chart/talaria-data-provider.js";
+export {
+  VelaWorkbenchHost,
+  type VelaWorkbenchHostProps,
+  type VelaWorkspaceLike,
+} from "./renderer/components/VelaWorkbenchHost.js";
 export {
   DaemonManager,
   type DaemonManagerOptions,

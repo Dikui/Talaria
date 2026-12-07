@@ -41,6 +41,7 @@ import {
   type TalariaChromeSnapshot,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
+import { timeframeToMs } from "../lib/format.js";
 import type { PluginDescriptor, TalariaGatewayClient } from "../lib/gateway-client.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
@@ -96,6 +97,12 @@ export interface VelaWorkbenchHostProps {
   ) => void;
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onOpenDownloads?: () => void;
+  readonly onRegisterNavigator?: (
+    navigator: (
+      ts: number,
+      options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
+    ) => Promise<void>,
+  ) => () => void;
   readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
   readonly createWorkspace?: (
@@ -223,6 +230,7 @@ export function VelaWorkbenchHost({
   onPluginConfigSynced,
   onProtectedDeleteBlocked,
   onOpenDownloads,
+  onRegisterNavigator,
   onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
   createWorkspace = defaultCreateWorkspace,
@@ -244,6 +252,8 @@ export function VelaWorkbenchHost({
   onPluginConfigSyncedRef.current = onPluginConfigSynced;
   const onProtectedDeleteBlockedRef = useRef(onProtectedDeleteBlocked);
   onProtectedDeleteBlockedRef.current = onProtectedDeleteBlocked;
+  const onRegisterNavigatorRef = useRef(onRegisterNavigator);
+  onRegisterNavigatorRef.current = onRegisterNavigator;
 
   const effectivePlugins = pluginsProp ?? workbenchCtx?.plugins ?? EMPTY_PLUGINS;
   const effectiveDrafts = draftsProp ?? workbenchCtx?.drafts ?? EMPTY_DRAFTS;
@@ -646,6 +656,7 @@ export function VelaWorkbenchHost({
       onTogglePlugin: (pluginId, enabled, params) =>
         chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
         Promise.resolve(),
+      onToggleMarketDataSubpane: (key) => chromeCallbacksRef.current.onToggleMarketDataSubpane?.(key),
       onCreatePriceAlert: (input) =>
         chromeCallbacksRef.current.onCreatePriceAlert?.(input) ?? Promise.resolve(),
       onPortalsChange: (nextPortals) => chromeCallbacksRef.current.onPortalsChange?.(nextPortals),
@@ -704,6 +715,36 @@ export function VelaWorkbenchHost({
       void bridge.refreshAll();
     }
     const lifecycleCleanup = onWorkspaceLifecycleRef.current?.(ws);
+    const navigatorCleanup = onRegisterNavigatorRef.current?.(
+      async (
+        targetTs: number,
+        options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
+      ) => {
+        if (snapshotReplayStateRef.current.active) return;
+        const cell = ws?.active ?? ws?.cells()[0];
+        if (!cell) return;
+        const targetInstrumentId = options?.instrumentId ?? cell.symbol;
+        const currentTf = velaTimeframeToTalaria(cell.timeframe) ?? initialConfigRef.current.initialTimeframe;
+        const targetTimeframe = options?.timeframe ?? currentTf;
+        if (targetInstrumentId && targetInstrumentId !== cell.symbol && typeof cell.setSymbol === "function") {
+          cell.setSymbol(targetInstrumentId);
+        }
+        const targetVelaTf = toVelaWorkspaceTimeframe(targetTimeframe);
+        if (targetVelaTf !== cell.timeframe && typeof cell.setTimeframe === "function") {
+          cell.setTimeframe(targetVelaTf);
+        }
+        if (typeof cell.chart.ready === "function") {
+          await cell.chart.ready().catch(() => {});
+        }
+        const tfMs = timeframeToMs(targetTimeframe);
+        const span = tfMs * 60;
+        const from = targetTs - Math.round(span * 0.35);
+        const to = targetTs + Math.round(span * 0.65);
+        if (typeof cell.chart.setVisibleRange === "function") {
+          cell.chart.setVisibleRange({ from, to });
+        }
+      },
+    );
 
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
@@ -760,6 +801,9 @@ export function VelaWorkbenchHost({
       for (const off of unsubs) off();
       for (const off of cellMarketUnsubs.values()) off();
       cellMarketUnsubs.clear();
+      if (typeof navigatorCleanup === "function") {
+        navigatorCleanup();
+      }
       if (typeof lifecycleCleanup === "function") {
         lifecycleCleanup();
       }

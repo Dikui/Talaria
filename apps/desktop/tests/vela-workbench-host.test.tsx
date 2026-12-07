@@ -538,33 +538,33 @@ describe("VelaWorkbenchHost", () => {
     expect(onOpenDownloads).toHaveBeenCalledTimes(1);
   });
 
-  it("supports non-destructive toggle in App.tsx between legacy dockview shell and VelaWorkbenchHost", async () => {
+  it("renders VelaWorkbenchHost as the sole Workbench in App.tsx without legacy dockview toggle and syncs locale/theme", async () => {
     const { client } = makeFakeGatewayClient();
-    render(<App gatewayClient={client} initialLocale="en" />);
+    const spy = createSpyWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={spy.createWorkspace}
+      />,
+    );
 
-    await waitFor(() => {
-      expect(screen.getByTestId("instrument-picker-trigger")).toBeTruthy();
-    });
-    expect(screen.queryByTestId("vela-workbench-host")).toBeNull();
-
-    // Toggle ON -> switches to VelaWorkbenchHost (falls back cleanly in jsdom)
-    fireEvent.click(screen.getByTestId("vela-workspace-toggle"));
     await waitFor(() => {
       expect(screen.getByTestId("vela-workbench-host")).toBeTruthy();
+      expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
     });
+    expect(screen.queryByTestId("vela-workspace-toggle")).toBeNull();
     expect(screen.queryByTestId("instrument-picker-trigger")).toBeNull();
     expect(screen.getByTestId("vela-attribution")).toBeTruthy();
+    expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("en");
+    expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("dark");
 
-    // Locale toggle continues to sync into VelaWorkbenchHost
+    // Locale and theme toggles sync live into VelaWorkbenchHost
     fireEvent.click(screen.getByTestId("locale-toggle"));
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
-
-    // Toggle OFF -> restores legacy dockview shell intact
-    fireEvent.click(screen.getByTestId("vela-workspace-toggle"));
-    await waitFor(() => {
-      expect(screen.getByTestId("instrument-picker-trigger")).toBeTruthy();
-    });
-    expect(screen.queryByTestId("vela-workbench-host")).toBeNull();
+    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
   });
 
   it("invokes onWorkspaceLifecycle on mount and runs returned cleanup on unmount", () => {

@@ -400,26 +400,23 @@ describe("App icon tooltips integration", () => {
     }
   });
 
-  it("shows localized tooltips for drawing tools, disabled undo, header icons, bottom toggle, and right rail", async () => {
+  it("shows localized tooltips for header controls and disabled Vela replay control", async () => {
     const client = makeMinimalGateway();
     render(<App gatewayClient={client} initialLocale="zh-CN" />);
 
-    const hlineBtn = await screen.findByTestId("drawing-tool-hline");
-    const toolbar = screen.getByTestId("drawing-toolbar");
-    const undoBtn = screen.getByTestId("drawing-tool-undo");
+    const themeBtn = await screen.findByTestId("header-theme-btn");
     const settingsBtn = screen.getByTestId("header-settings-btn");
-    const bottomToggle = screen.getByTestId("toggle-bottom-console");
-    const rightRailPlugins = screen.getByTestId("right-rail-plugins");
+    const localeBtn = screen.getByTestId("locale-toggle");
 
-    vi.spyOn(hlineBtn, "getBoundingClientRect").mockReturnValue({
-      left: 4,
-      top: 120,
-      right: 32,
-      bottom: 148,
-      width: 28,
-      height: 28,
-      x: 4,
-      y: 120,
+    vi.spyOn(themeBtn, "getBoundingClientRect").mockReturnValue({
+      left: 1060,
+      top: 6,
+      right: 1086,
+      bottom: 32,
+      width: 26,
+      height: 26,
+      x: 1060,
+      y: 6,
       toJSON: () => ({}),
     });
     vi.spyOn(settingsBtn, "getBoundingClientRect").mockReturnValue({
@@ -433,65 +430,43 @@ describe("App icon tooltips integration", () => {
       y: 6,
       toJSON: () => ({}),
     });
-    vi.spyOn(bottomToggle, "getBoundingClientRect").mockReturnValue({
-      left: 900,
-      top: 740,
-      right: 922,
-      bottom: 762,
-      width: 22,
-      height: 22,
-      x: 900,
-      y: 740,
-      toJSON: () => ({}),
-    });
-    vi.spyOn(rightRailPlugins, "getBoundingClientRect").mockReturnValue({
-      left: 1230,
-      top: 80,
-      right: 1270,
-      bottom: 120,
-      width: 40,
-      height: 40,
-      x: 1230,
-      y: 80,
+    vi.spyOn(localeBtn, "getBoundingClientRect").mockReturnValue({
+      left: 1140,
+      top: 6,
+      right: 1210,
+      bottom: 32,
+      width: 70,
+      height: 26,
+      x: 1140,
+      y: 6,
       toJSON: () => ({}),
     });
 
     vi.useFakeTimers();
 
-    // Drawing toolbar icon (enabled)
-    fireEvent.mouseOver(hlineBtn);
+    fireEvent.mouseOver(themeBtn);
     act(() => {
       vi.advanceTimersByTime(TOOLTIP_SHOW_DELAY_MS);
     });
-    expect(screen.getByRole("tooltip").textContent).toContain("水平线");
-    expect(screen.getByRole("tooltip").dataset.placement).toBe("right");
+    expect(screen.getByRole("tooltip").textContent).toBe("浅色模式");
+    expect(screen.getByRole("tooltip").dataset.placement).toBe("bottom");
 
-    // Disabled undo button via toolbar mousemove + elementsFromPoint
-    document.elementsFromPoint = vi.fn(() => [undoBtn, toolbar]);
-    fireEvent.mouseMove(toolbar, { clientX: 18, clientY: 240 });
-    expect(screen.getByRole("tooltip").textContent).toContain("撤销画线");
-
-    // Header icon
     fireEvent.mouseOver(settingsBtn);
     expect(screen.getByRole("tooltip").textContent).toBe("工作台设置");
     expect(screen.getByRole("tooltip").dataset.placement).toBe("bottom");
 
-    // Bottom console toggle icon (previously lacked tooltip)
-    fireEvent.mouseOver(bottomToggle);
-    expect(screen.getByRole("tooltip").textContent).toBe("切换底部监控面板");
-    expect(screen.getByRole("tooltip").dataset.placement).toBe("top");
-
-    // Right rail icon
-    fireEvent.mouseOver(rightRailPlugins);
-    expect(screen.getByRole("tooltip").textContent).toContain("插件");
-    expect(screen.getByRole("tooltip").dataset.placement).toBe("left");
-
     // Switching locale updates button tooltips to English
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(localeBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
     fireEvent.mouseOver(settingsBtn);
     act(() => {
       vi.advanceTimersByTime(TOOLTIP_SHOW_DELAY_MS);
     });
     expect(screen.getByRole("tooltip").textContent).toBe("Workbench settings");
+
+    fireEvent.mouseOver(themeBtn);
+    expect(screen.getByRole("tooltip").textContent).toBe("Light Mode");
   });
 });

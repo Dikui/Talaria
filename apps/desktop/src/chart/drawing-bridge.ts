@@ -55,7 +55,7 @@ export interface DrawingBridgeCallbacks {
   readonly onSelectionChanged?: (overlayIds: readonly string[]) => void;
 }
 
-export interface DrawingToolbarSnapshot {
+export interface DrawingToolStateSnapshot {
   readonly supported: boolean;
   readonly activeTool: DrawingTypeKey | null;
   readonly mode: DrawingMode;
@@ -71,7 +71,7 @@ interface SyncedOverlayRecord {
   readonly title: string;
 }
 
-const DEFAULT_TOOLBAR_SNAPSHOT: DrawingToolbarSnapshot = {
+const DEFAULT_TOOLBAR_SNAPSHOT: DrawingToolStateSnapshot = {
   supported: false,
   activeTool: null,
   mode: null,
@@ -101,7 +101,7 @@ export class DrawingBridge {
   private readonly knownOverlayByDrawingId = new Map<string, ChartOverlay>();
   private readonly syncedOverlayMeta = new Map<string, SyncedOverlayRecord>();
   private readonly pendingCreatedDrawingIds = new Set<string>();
-  private readonly toolbarListeners = new Set<(state: DrawingToolbarSnapshot) => void>();
+  private readonly toolbarListeners = new Set<(state: DrawingToolStateSnapshot) => void>();
 
   private selectedDrawingIds: string[] = [];
   private mutationQueue: Promise<void> = Promise.resolve();
@@ -383,7 +383,7 @@ export class DrawingBridge {
     }
   }
 
-  getToolbarState(): DrawingToolbarSnapshot {
+  getToolbarState(): DrawingToolStateSnapshot {
     if (!this.chart || this.readOnly) {
       return DEFAULT_TOOLBAR_SNAPSHOT;
     }
@@ -398,7 +398,7 @@ export class DrawingBridge {
     };
   }
 
-  subscribeToolbarState(listener: (state: DrawingToolbarSnapshot) => void): () => void {
+  subscribeToolbarState(listener: (state: DrawingToolStateSnapshot) => void): () => void {
     this.toolbarListeners.add(listener);
     listener(this.getToolbarState());
     return () => {

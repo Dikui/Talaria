@@ -8,6 +8,12 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  sidePanels,
+  widgetAttachments,
+  type WidgetContext,
+} from "@luxalgo/vela/plugin";
+import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+import {
   assertDecimalStr,
   type BarRecord,
   type Instrument,
@@ -16,6 +22,7 @@ import {
   type ResearchScanJobSummary,
 } from "@talaria/types";
 import { App } from "../src/renderer/App.js";
+import type { VelaWorkspaceLike } from "../src/renderer/components/VelaWorkbenchHost.js";
 import type {
   ChartStateResponse,
   PluginDescriptor,
@@ -375,13 +382,157 @@ function createResearchMockClient(options?: {
   return { client, submittedRequests, queryBarsCalls };
 }
 
-describe("ResearchPanel UI & chart navigation", () => {
-  it("opens from right rail, submits multi-set comparison, renders warnings/chart/table/empty state, and jumps focused chart on hit click", async () => {
-    const { client, submittedRequests, queryBarsCalls } = createResearchMockClient();
-    const { container } = render(<App gatewayClient={client} initialLocale="en" />);
+function createResearchTestWorkspace() {
+  const visibleRanges: Array<{ from: number; to: number }> = [];
+  const setVisibleRange = vi.fn((range: { from: number; to: number }) => {
+    visibleRanges.push(range);
+  });
 
-    const railBtn = await screen.findByTestId("right-rail-research");
-    fireEvent.click(railBtn);
+  const createWorkspace = vi.fn(
+    (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+      const root = document.createElement("div");
+      root.className = "vela-workspace";
+      const panelsHost = document.createElement("div");
+      const stripsHost = document.createElement("div");
+      root.append(panelsHost, stripsHost);
+      container.appendChild(root);
+
+      const chartStub = {
+        market: { symbol: options.symbol ?? "BINANCE:BTC-USDT-PERP", timeframe: options.timeframe ?? "60" },
+        ready: vi.fn(async () => {}),
+        on: vi.fn(() => () => {}),
+        setVisibleRange,
+        data: { registerProvider: vi.fn() },
+        drawings: {
+          supported: true,
+          all: () => [],
+          add: vi.fn(),
+          remove: vi.fn(),
+          select: vi.fn(),
+          getSelection: () => [],
+          getTool: () => null,
+          getMode: () => null,
+          getSnapMode: () => "off",
+          canUndo: () => false,
+          canRedo: () => false,
+          replace: vi.fn(),
+          setTool: vi.fn(),
+          setMode: vi.fn(),
+          setSnapMode: vi.fn(),
+          setStayMode: vi.fn(),
+          undo: vi.fn(),
+          redo: vi.fn(),
+          fromJSON: vi.fn(),
+          toJSON: () => ({ version: 1, drawings: [] }),
+        },
+        indicators: () => [],
+        addIndicator: vi.fn(),
+        removeIndicator: vi.fn(),
+      };
+
+      const ctx: WidgetContext = {
+        chart: chartStub as unknown as WidgetContext["chart"],
+        symbol: options.symbol ?? "BINANCE:BTC-USDT-PERP",
+        timeframe: options.timeframe ?? "60",
+        priceStyle: "candles",
+        setSymbol: vi.fn(),
+        setTimeframe: vi.fn(),
+        setPriceStyle: vi.fn(),
+        openSymbolSearch: vi.fn(),
+        togglePanel: vi.fn(),
+        dockStrip: (el) => {
+          stripsHost.appendChild(el);
+          const undock = (() => el.remove()) as ReturnType<WidgetContext["dockStrip"]>;
+          undock.cover = vi.fn();
+          return undock;
+        },
+        dockEdge: () => () => {},
+        host: root,
+        i18n: {
+          locale: options.locale ?? "en",
+          direction: "ltr",
+          t: (m) => (typeof m === "string" ? m : m.defaultMessage),
+          format: {} as WidgetContext["i18n"]["format"],
+        } as WidgetContext["i18n"],
+        toast: vi.fn(),
+        addIndicator: vi.fn(),
+        addNativeIndicator: vi.fn(),
+        stateChanged: vi.fn(),
+        topbar: { isVisible: () => true, setVisible: vi.fn() },
+        panels: { list: () => [], openId: () => null, isMaximized: () => false, onDidChange: () => () => {} },
+        sidebar: { enabled: true, setBadge: vi.fn(), refresh: vi.fn(), isVisible: () => true, setVisible: vi.fn() },
+        fullscreen: { isOn: () => false, set: vi.fn(), onDidChange: () => () => {} },
+      };
+
+      const disposers: Array<() => void> = [];
+      for (const panel of sidePanels()) {
+        if (!panel.id.startsWith("talaria.")) continue;
+        const body = document.createElement("div");
+        body.dataset.panelId = panel.id;
+        panelsHost.appendChild(body);
+        const handle = panel.mount(ctx, body, {
+          slot: document.createElement("div"),
+          setTitle: vi.fn(),
+          maximized: false,
+          setMaximized: vi.fn(),
+          close: vi.fn(),
+        });
+        if (handle?.destroy) disposers.push(() => handle.destroy?.());
+      }
+      for (const att of widgetAttachments()) {
+        if (!att.id.startsWith("talaria.")) continue;
+        disposers.push(att.mount(ctx));
+      }
+
+      const cell = {
+        id: "c1",
+        symbol: options.symbol ?? "BINANCE:BTC-USDT-PERP",
+        timeframe: options.timeframe ?? "60",
+        chart: chartStub,
+        setSymbol: vi.fn((s: string) => {
+          cell.symbol = s;
+        }),
+        setTimeframe: vi.fn((tf: string) => {
+          cell.timeframe = tf;
+        }),
+      };
+
+      return {
+        root,
+        replay: {
+          state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+          bounds: null,
+          on: vi.fn(() => () => {}),
+        } as unknown as VelaWorkspaceLike["replay"],
+        cells: () => [cell] as unknown as ReturnType<VelaWorkspaceLike["cells"]>,
+        active: cell as unknown as VelaWorkspaceLike["active"],
+        chart: chartStub as unknown as VelaWorkspaceLike["chart"],
+        setTheme: vi.fn(),
+        setLocale: vi.fn(),
+        setLayout: vi.fn(),
+        on: vi.fn(() => () => {}),
+        destroy: vi.fn(() => {
+          for (const d of disposers) d();
+        }),
+      };
+    },
+  );
+
+  return { createWorkspace, setVisibleRange, visibleRanges };
+}
+
+describe("ResearchPanel UI & chart navigation", () => {
+  it("mounts via Vela Portal side panel, submits multi-set comparison, renders warnings/chart/table/empty state, and jumps active Vela cell on hit click", async () => {
+    const { client, submittedRequests } = createResearchMockClient();
+    const ws = createResearchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
 
     const panel = await screen.findByTestId("panel-research");
     expect(within(panel).getByTestId("research-instrument-select")).toBeTruthy();
@@ -420,18 +571,14 @@ describe("ResearchPanel UI & chart navigation", () => {
     expect(within(panel).getByTestId("research-comparison-table")).toBeTruthy();
     expect(within(panel).getByTestId("research-hit-row-0")).toBeTruthy();
 
-    // Click first hit (activationTs in olderBars) -> fetches older bars & updates visible range
+    // Click first hit -> navigates active Vela cell visible range around activationTs
     fireEvent.click(within(panel).getByTestId("research-hit-row-0"));
     await waitFor(() => {
-      expect(queryBarsCalls.some((c) => c.beforeTs !== undefined)).toBe(true);
-      const surface = container.querySelector(".talaria-chart-host") as HTMLElement | null;
-      expect(surface?.dataset.visibleFrom).toBeTruthy();
-      expect(surface?.dataset.visibleTo).toBeTruthy();
-      const from = Number(surface!.dataset.visibleFrom);
-      const to = Number(surface!.dataset.visibleTo);
+      expect(ws.setVisibleRange).toHaveBeenCalled();
+      const range = ws.visibleRanges[ws.visibleRanges.length - 1]!;
       const targetTs = BASE_TS + 5 * 3_600_000;
-      expect(from).toBeLessThanOrEqual(targetTs);
-      expect(to).toBeGreaterThanOrEqual(targetTs);
+      expect(range.from).toBeLessThanOrEqual(targetTs);
+      expect(range.to).toBeGreaterThanOrEqual(targetTs);
     });
 
     // Switch to second comparison row -> shows empty hits state
@@ -441,10 +588,20 @@ describe("ResearchPanel UI & chart navigation", () => {
 
   it("displays live progress bar and supports cancelling an active background job", async () => {
     const { client } = createResearchMockClient({ keepRunning: true });
-    render(<App gatewayClient={client} initialLocale="zh-CN" />);
+    const ws = createResearchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
 
-    fireEvent.click(await screen.findByTestId("right-rail-research"));
     const panel = await screen.findByTestId("panel-research");
+    await within(panel).findByTestId(
+      "research-param-input-0-structure.swing-key-level-confirmBars",
+    );
 
     fireEvent.click(within(panel).getByTestId("research-submit-btn"));
 
@@ -462,9 +619,16 @@ describe("ResearchPanel UI & chart navigation", () => {
 
   it("validates invalid integer plugin parameters upfront before submitting", async () => {
     const { client, submittedRequests } = createResearchMockClient();
-    render(<App gatewayClient={client} initialLocale="en" />);
+    const ws = createResearchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
 
-    fireEvent.click(await screen.findByTestId("right-rail-research"));
     const panel = await screen.findByTestId("panel-research");
     const paramInput = (await within(panel).findByTestId(
       "research-param-input-0-structure.swing-key-level-confirmBars",

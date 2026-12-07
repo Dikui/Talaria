@@ -38,30 +38,16 @@ import type {
   ViewingCacheStats,
 } from "@talaria/types";
 import type {
-  CreateCanvasOverlayInput,
-  DrawingBridge,
-} from "../../chart/drawing-bridge.js";
-import type {
   HumanOverlayEditInput,
   PluginDescriptor,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
-import type { ChartPriceScaleMode } from "../../chart/ChartSurfaceAdapter.js";
-import type {
-  ChartLinkageKey,
-  ChartLinkageSettings,
-  ChartSyncHub,
-} from "../../chart/chart-sync-hub.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 
-export type { ChartPriceScaleMode, MarketDataSubpaneKey };
+export type { MarketDataSubpaneKey };
 
 export type WorkbenchTheme = "dark" | "light";
-
-export type RightInspectorTab = "plugins" | "overlays" | "drafts" | "orderbook" | "research";
-
-export type BottomConsoleTab = "alerts" | "triggers" | "snapshots" | "audit";
 
 export type CreateAlertRuleInput =
   | {
@@ -90,66 +76,6 @@ export interface ChartPaneReplayBinding {
   readonly markerTs: number | null;
   readonly previousInstrumentId: string;
   readonly previousTimeframe: Timeframe;
-}
-
-export interface ChartPaneSlot {
-  readonly id: string;
-  readonly instrumentId: string;
-  readonly timeframe: Timeframe;
-  readonly priceScaleMode?: ChartPriceScaleMode;
-  readonly showVolume?: boolean;
-  readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
-}
-
-export interface ChartPaneBinding {
-  readonly paneId: string;
-  readonly instrumentId: string;
-  readonly timeframe: Timeframe;
-  readonly isFocused: boolean;
-  readonly isMultiPane: boolean;
-  readonly loading: boolean;
-  readonly loadingMoreHistory: boolean;
-  readonly hasMoreHistory: boolean;
-  readonly loadedMarket: { readonly instrumentId: string; readonly timeframe: Timeframe } | null;
-  readonly bars: readonly BarRecord[];
-  readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
-  readonly seriesMetaByPlugin: Readonly<
-    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
-  >;
-  readonly filteredOverlays: readonly ChartOverlay[];
-  readonly selectedOverlayIds?: readonly string[];
-  readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
-  readonly derivatives?: readonly DerivativeRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly replay?: ChartPaneReplayBinding | null;
-  readonly freezingSnapshot?: boolean;
-  readonly onFreezeSnapshot?: () => Promise<EvidenceSnapshot | null>;
-  readonly onExitReplay?: () => void;
-  readonly onFocus: () => void;
-  readonly onSetTimeframe: (tf: Timeframe) => void;
-  readonly priceScaleMode?: ChartPriceScaleMode;
-  readonly onSetPriceScaleMode?: (mode: ChartPriceScaleMode) => void;
-  readonly showVolume?: boolean;
-  readonly onSetShowVolume?: (visible: boolean) => void;
-  readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
-  readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
-  readonly onClearMarketDataSubpanes?: () => void;
-  readonly onOpenSymbolPicker: () => void;
-  readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
-  readonly onRefreshPane: () => Promise<void>;
-  readonly onClosePane?: () => void;
-  readonly onCreateCanvasOverlay?: (input: CreateCanvasOverlayInput) => Promise<ChartOverlay | null>;
-  readonly onEditOverlayGeometry?: (
-    overlayId: string,
-    geometry: ChartOverlayGeometry,
-    title?: string,
-  ) => Promise<ChartOverlay | null>;
-  readonly onDeactivateCanvasOverlay?: (overlayId: string) => Promise<ChartOverlay | null>;
-  readonly onRestoreCanvasOverlay?: (overlay: ChartOverlay) => Promise<ChartOverlay | null>;
-  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
-  readonly onRegisterDrawingBridge?: (bridge: DrawingBridge, focusChart: () => void) => () => void;
-  readonly onSelectionChanged?: (overlayIds: readonly string[]) => void;
 }
 
 export type OverlayKindFilterGroup =
@@ -218,17 +144,6 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly focusedReplay?: ChartPaneReplayBinding | null;
-  readonly paneReplayByPaneId?: Readonly<Record<string, ChartPaneReplayBinding>>;
-  readonly rightInspectorTab?: RightInspectorTab | null;
-  readonly openSideTabs?: readonly RightInspectorTab[];
-  readonly bottomConsoleTab?: BottomConsoleTab | null;
-  readonly focusedPluginId?: string | null;
-  readonly chartSyncHub?: ChartSyncHub;
-  readonly linkageSettings?: ChartLinkageSettings;
-  readonly selectedOverlayIds?: readonly string[];
-
-  toggleLinkage?(key: ChartLinkageKey): void;
-  selectOverlay?(overlayId: string | null): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -277,10 +192,6 @@ export interface WorkbenchContextValue {
   togglePinnedCollector(instrumentId: string): Promise<void>;
   refreshAll(): Promise<void>;
   loadMoreHistory?(beforeTs?: number): Promise<void>;
-  openRightInspector?(tab: RightInspectorTab, focusPluginId?: string): void;
-  toggleRightInspector?(tab: RightInspectorTab): void;
-  openBottomConsole?(tab: BottomConsoleTab): void;
-  toggleBottomConsole?(tab: BottomConsoleTab): void;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
   listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
   getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;

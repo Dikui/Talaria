@@ -13,15 +13,36 @@ import http from "node:http";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  Vela,
+  type DrawingIntent,
+  type IChartRenderer,
+  type IDrawingsRendererPort,
+  type IndicatorModel,
+  type IndicatorRenderHandle,
+  type MarketDataFeed,
+  type OHLCV,
+  type ScenePatch,
+  type SerializedDrawing,
+  type TimelineMark,
+} from "@luxalgo/vela";
+import { sidePanels, widgetAttachments, type WidgetContext } from "@luxalgo/vela/plugin";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
   assertDecimalStr,
   BarRecordSchema,
   type MarketTickEvent,
 } from "@talaria/types";
+import {
+  SNAPSHOT_REPLAY_NATIVE_TYPE,
+  unregisterTalariaNativeIndicators,
+} from "../src/chart/vela-core-projections.js";
+import type { VelaWorkspaceCellLike } from "../src/chart/vela-cell-bridge.js";
 import { App } from "../src/renderer/App.js";
+import type { VelaWorkspaceLike } from "../src/renderer/components/VelaWorkbenchHost.js";
 import { HttpGatewayClient } from "../src/renderer/lib/gateway-client.js";
 
 const tempDirs: string[] = [];
@@ -200,6 +221,7 @@ afterAll(() => {
 
 afterEach(async () => {
   cleanup();
+  unregisterTalariaNativeIndicators();
   if (typeof window !== "undefined") {
     window.localStorage.clear();
   }
@@ -213,7 +235,253 @@ afterEach(async () => {
   }
 });
 
-describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Workbench UI)", () => {
+function createPart3VelaHarness(initialBars: OHLCV[]) {
+  let intentCb: ((intent: DrawingIntent) => void) | null = null;
+  const mountedModels = new Map<string, IndicatorModel>();
+  let timelineMarks: TimelineMark[] = [];
+  let visibleRange = {
+    from: initialBars[0]?.time ?? 1_700_000_000_000,
+    to: initialBars[initialBars.length - 1]?.time ?? 1_700_036_000_000,
+  };
+
+  const port: IDrawingsRendererPort = {
+    setToolbar: vi.fn(),
+    showToolbar: vi.fn(),
+    setActiveTool: vi.fn(),
+    syncDrawings: vi.fn(),
+    setSelection: vi.fn(),
+    openSettings: vi.fn(),
+    onDrawingIntent: (cb) => {
+      intentCb = cb;
+      return () => {
+        intentCb = null;
+      };
+    },
+  };
+
+  const renderer: IChartRenderer = {
+    capabilities: {
+      panes: true,
+      paneManagement: true,
+      fills: "native",
+      bgcolor: "native",
+      hline: "native",
+      markers: true,
+      barcolor: "native",
+      perPointColor: true,
+      drawings: true,
+      userDrawings: true,
+      timelineMarks: true,
+      tables: false,
+      inputsUI: false,
+    },
+    name: "part3-e2e-headless",
+    features: [],
+    applyFeature: vi.fn(),
+    readFeature: vi.fn(() => undefined),
+    mount: vi.fn(),
+    setTheme: vi.fn(),
+    resize: vi.fn(),
+    destroy: vi.fn(),
+    setBars: vi.fn(),
+    updateBar: vi.fn(),
+    ensurePane: vi.fn(),
+    removePane: vi.fn(),
+    mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => {
+      mountedModels.set(model.id, model);
+      return { id: model.id };
+    },
+    updateIndicator: (handle: IndicatorRenderHandle, patch: ScenePatch) => {
+      const prev = mountedModels.get(handle.id);
+      if (!prev) return;
+      if (patch.kind === "schema") {
+        const nextSeries = prev.series
+          .filter((s) => !patch.removed.includes(s.id))
+          .concat(patch.added);
+        mountedModels.set(handle.id, { ...prev, series: nextSeries });
+        return;
+      }
+      mountedModels.set(handle.id, {
+        ...prev,
+        ...(patch.lines ? { lines: patch.lines } : {}),
+        ...(patch.boxes ? { boxes: patch.boxes } : {}),
+        ...(patch.labels ? { labels: patch.labels } : {}),
+        ...(patch.backgrounds ? { backgrounds: patch.backgrounds } : {}),
+        ...(patch.priceLines ? { priceLines: patch.priceLines } : {}),
+      });
+    },
+    removeIndicator: (handle: IndicatorRenderHandle) => {
+      mountedModels.delete(handle.id);
+    },
+    setIndicatorInputs: vi.fn(),
+    onInputChange: () => () => {},
+    onRemoveIndicator: () => () => {},
+    onCrosshairMove: () => () => {},
+    onClick: () => () => {},
+    getVisibleRange: () => visibleRange,
+    setVisibleRange: (r) => {
+      visibleRange = { ...r };
+    },
+    onViewportChange: () => () => {},
+    setTimelineMarks: (marks) => {
+      timelineMarks = [...marks];
+    },
+    userDrawingsPort: port,
+  };
+
+  const dataFeed: MarketDataFeed = {
+    load: async () => initialBars.map((b) => ({ ...b })),
+    subscribe: () => () => {},
+  };
+
+  const chart = new Vela(
+    document.createElement("div"),
+    {
+      symbol: "BINANCE:BTC-USDT-PERP",
+      timeframe: "60",
+      volume: false,
+      bars: initialBars.length,
+    },
+    { renderer, dataFeed },
+  );
+
+  const cell: VelaWorkspaceCellLike = {
+    id: "c1",
+    chart,
+    get symbol() {
+      return chart.market.symbol ?? "BINANCE:BTC-USDT-PERP";
+    },
+    get timeframe() {
+      return chart.market.timeframe ?? "60";
+    },
+    setSymbol(sym: string) {
+      void chart.setMarket({ symbol: sym });
+    },
+    setTimeframe(tf: string) {
+      void chart.setMarket({ timeframe: tf });
+    },
+  };
+
+  const wsListeners = new Map<keyof WorkspaceEventMap, Set<(payload: unknown) => void>>();
+  const replayListeners = new Map<string, Set<(payload?: unknown) => void>>();
+
+  const createWorkspace = vi.fn(
+    (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+      const root = document.createElement("div");
+      root.className = "vela-workspace";
+      const panelsHost = document.createElement("div");
+      const stripsHost = document.createElement("div");
+      root.append(panelsHost, stripsHost);
+      container.appendChild(root);
+
+      const ctx: WidgetContext = {
+        chart: chart as unknown as WidgetContext["chart"],
+        symbol: options.symbol ?? "BINANCE:BTC-USDT-PERP",
+        timeframe: options.timeframe ?? "60",
+        priceStyle: "candles",
+        setSymbol: vi.fn(),
+        setTimeframe: vi.fn(),
+        setPriceStyle: vi.fn(),
+        openSymbolSearch: vi.fn(),
+        togglePanel: vi.fn(),
+        dockStrip: (el) => {
+          stripsHost.appendChild(el);
+          const undock = (() => el.remove()) as ReturnType<WidgetContext["dockStrip"]>;
+          undock.cover = vi.fn();
+          return undock;
+        },
+        dockEdge: () => () => {},
+        host: root,
+        i18n: {
+          locale: options.locale ?? "zh-Hans",
+          direction: "ltr",
+          t: (m) => (typeof m === "string" ? m : m.defaultMessage),
+          format: {} as WidgetContext["i18n"]["format"],
+        } as WidgetContext["i18n"],
+        toast: vi.fn(),
+        addIndicator: vi.fn(),
+        addNativeIndicator: vi.fn(),
+        stateChanged: vi.fn(),
+        topbar: { isVisible: () => true, setVisible: vi.fn() },
+        panels: { list: () => [], openId: () => null, isMaximized: () => false, onDidChange: () => () => {} },
+        sidebar: { enabled: true, setBadge: vi.fn(), refresh: vi.fn(), isVisible: () => true, setVisible: vi.fn() },
+        fullscreen: { isOn: () => false, set: vi.fn(), onDidChange: () => () => {} },
+      };
+
+      const disposers: Array<() => void> = [];
+      for (const panel of sidePanels()) {
+        if (!panel.id.startsWith("talaria.")) continue;
+        const body = document.createElement("div");
+        panelsHost.appendChild(body);
+        const handle = panel.mount(ctx, body, {
+          slot: document.createElement("div"),
+          setTitle: vi.fn(),
+          maximized: false,
+          setMaximized: vi.fn(),
+          close: vi.fn(),
+        });
+        if (handle?.destroy) disposers.push(() => handle.destroy?.());
+      }
+      for (const att of widgetAttachments()) {
+        if (!att.id.startsWith("talaria.")) continue;
+        disposers.push(att.mount(ctx));
+      }
+
+      return {
+        root,
+        replay: {
+          state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+          bounds: { first: initialBars[0]?.time ?? 1_700_000_000_000, last: initialBars[initialBars.length - 1]?.time ?? 1_700_036_000_000 },
+          start: vi.fn(async () => {}),
+          stop: vi.fn(),
+          play: vi.fn(),
+          pause: vi.fn(),
+          step: vi.fn(() => true),
+          on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+            let set = replayListeners.get(event);
+            if (!set) {
+              set = new Set();
+              replayListeners.set(event, set);
+            }
+            set.add(cb);
+            return () => set.delete(cb);
+          }),
+        } as unknown as VelaWorkspaceLike["replay"],
+        cells: () => [cell] as unknown as ReturnType<VelaWorkspaceLike["cells"]>,
+        active: cell as unknown as VelaWorkspaceLike["active"],
+        chart: chart as unknown as VelaWorkspaceLike["chart"],
+        setTheme: vi.fn(),
+        setLocale: vi.fn(),
+        setLayout: vi.fn(),
+        on: ((event: keyof WorkspaceEventMap, cb: (payload: unknown) => void) => {
+          let set = wsListeners.get(event);
+          if (!set) {
+            set = new Set();
+            wsListeners.set(event, set);
+          }
+          set.add(cb);
+          return () => set.delete(cb);
+        }) as unknown as VelaWorkspaceLike["on"],
+        toast: vi.fn(),
+        destroy: vi.fn(() => {
+          for (const d of disposers) d();
+          chart.destroy();
+        }),
+      };
+    },
+  );
+
+  return {
+    cell,
+    chart,
+    createWorkspace,
+    getMountedModels: () => mountedModels,
+    getTimelineMarks: () => timelineMarks,
+    emitIntent: (intent: DrawingIntent) => intentCb?.(intent),
+  };
+}
+
+describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + VelaWorkspace UI)", () => {
   it("runs Research scan job -> plugin_signal alert -> closed-bar trigger -> read-only snapshot chart replay -> exit replay", async () => {
     Object.defineProperty(window, "innerWidth", {
       writable: true,
@@ -239,20 +507,40 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       keepDaemonOnClose: false,
     });
 
-    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+    const initialView = await client.queryBars("BINANCE:BTC-USDT-PERP", "1h", Date.now(), 60, false);
+    const harness = createPart3VelaHarness(
+      initialView.bars.map((b) => ({
+        time: b.tsEvent,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+        volume: Number(b.volume),
+      })),
+    );
+    await harness.chart.ready();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={harness.createWorkspace}
+      />,
+    );
 
     await waitFor(
       () => {
-        expect(screen.getByTestId("panel-chart")).toBeTruthy();
-        expect(screen.getByTestId("right-rail-research")).toBeTruthy();
+        expect(screen.getByTestId("vela-workbench-host")).toBeTruthy();
+        expect(screen.getByTestId("panel-research")).toBeTruthy();
       },
       { timeout: 10_000 },
     );
 
     // -----------------------------------------------------------------------
-    // 1. Research Panel: select instrument, timeframe, plugins & multi-set params -> /api/research/jobs
+    // 1. Research Panel (Portal): select instrument, timeframe, plugins & multi-set params -> /api/research/jobs
     // -----------------------------------------------------------------------
-    fireEvent.click(screen.getByTestId("right-rail-research"));
     const researchPanel = await screen.findByTestId("panel-research", {}, { timeout: 10_000 });
     await within(researchPanel).findByTestId(
       "research-plugin-check-signal.structure-touch",
@@ -267,7 +555,6 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       target: { value: "1m" },
     });
 
-    // Narrow selected plugins to structure.fvg + signal.structure-touch so parameter comparison is fast and deterministic
     const pluginCheckboxes = within(researchPanel)
       .getByTestId("research-plugin-list")
       .querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
@@ -281,7 +568,6 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       }
     }
 
-    // Add a second parameter set and adjust confirmBars on Structure Touch for comparison
     fireEvent.click(within(researchPanel).getByTestId("research-add-set-btn"));
     const labelInput1 = within(researchPanel).getByTestId(
       "research-param-set-label-1",
@@ -295,7 +581,6 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
 
     fireEvent.click(within(researchPanel).getByTestId("research-submit-btn"));
 
-    // Wait for background job completion via real /api/research/jobs polling
     const resultsSection = await within(researchPanel).findByTestId(
       "research-results",
       {},
@@ -307,7 +592,6 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     expect(within(compareTable).getByTestId("research-compare-row-1")).toBeTruthy();
     expect(compareTable.textContent).toContain("快速均线对比组");
 
-    // Verify at least one hit row is rendered and job is persisted on daemon
     expect(within(resultsSection).getByTestId("research-hit-row-0")).toBeTruthy();
     const jobsList = await client.listResearchJobs(10);
     expect(jobsList.length).toBeGreaterThanOrEqual(1);
@@ -315,22 +599,16 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     expect(jobsList[0]!.totalHits).toBeGreaterThan(0);
 
     // -----------------------------------------------------------------------
-    // 2. Alerts Panel: switch chart to 1m, create plugin_signal rule, then switch live pane back to 15m
+    // 2. Alerts Dock (Portal): switch cell to 1m, create plugin_signal rule, then switch cell to 15m
     //    so replay later proves switching to snapshot's 1m & restoring original 15m on exit
     // -----------------------------------------------------------------------
-    const tfBar = screen.getByTestId("chart-timeframe-bar");
-    fireEvent.click(within(tfBar).getByRole("button", { name: "1m" }));
-    await waitFor(
-      () => {
-        const btn1m = within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", {
-          name: "1m",
-        });
-        expect(btn1m.getAttribute("aria-pressed")).toBe("true");
-      },
-      { timeout: 10_000 },
-    );
+    await act(async () => {
+      harness.cell.setTimeframe?.("1");
+      await harness.chart.ready();
+    });
 
-    fireEvent.click(screen.getByTestId("bottom-tab-alerts"));
+    fireEvent.click(screen.getByTestId("vela-alerts-dock-toggle"));
+    fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-alerts"));
     const alertsPanel = await screen.findByTestId("panel-alerts-audit", {}, { timeout: 10_000 });
 
     const kindSelect = within(alertsPanel).getByLabelText("预警触发条件") as HTMLSelectElement;
@@ -354,19 +632,12 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       await within(alertsPanel).findByText("E2E FVG 跌破预警", {}, { timeout: 10_000 }),
     ).toBeTruthy();
 
-    // Switch live chart pane to 15m before triggering & entering replay
-    fireEvent.click(within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", {
-      name: "15m",
-    }));
-    await waitFor(
-      () => {
-        const btn15m = within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", {
-          name: "15m",
-        });
-        expect(btn15m.getAttribute("aria-pressed")).toBe("true");
-      },
-      { timeout: 10_000 },
-    );
+    // Switch live cell to 15m before triggering & entering replay
+    await act(async () => {
+      harness.cell.setTimeframe?.("15");
+      await harness.chart.ready();
+    });
+    expect(harness.cell.timeframe).toBe("15");
 
     // -----------------------------------------------------------------------
     // 3. Ingest 3-bar bullish FVG + closed bearish break bar through DeterministicCore to
@@ -429,7 +700,6 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     expect(signalTrigger).toBeDefined();
     expect(signalTrigger!.snapshotId).toMatch(/^snap-/);
 
-    // Verify frozen ALERT_TRIGGER EvidenceSnapshot carries pluginContext
     const frozenSnapshot = await client.getSnapshot(signalTrigger!.snapshotId);
     expect(frozenSnapshot).not.toBeNull();
     expect(frozenSnapshot!.reason).toBe("ALERT_TRIGGER");
@@ -442,8 +712,8 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       ]),
     );
 
-    // Verify trigger record appears in UI Trigger History tab via WebSocket alert.triggered event
-    fireEvent.click(screen.getByTestId("bottom-tab-triggers"));
+    // Verify trigger record appears in docked AlertsAuditPanel via WebSocket alert.triggered event
+    fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-triggers"));
     const trigPanel = await screen.findByTestId("panel-alerts-audit");
     const trigMeta = await within(trigPanel).findByTestId(
       `trigger-plugin-meta-${signalTrigger!.triggerId}`,
@@ -453,81 +723,54 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     expect(trigMeta.textContent).toContain("fvg_break_bearish");
 
     // -----------------------------------------------------------------------
-    // 4. Click snapshotId in trigger record -> enter read-only snapshot chart replay
+    // 4. Click snapshotId in trigger record -> enter read-only Vela Snapshot Chart Replay
     // -----------------------------------------------------------------------
     const snapBtn = within(trigPanel).getByRole("button", { name: signalTrigger!.snapshotId });
     fireEvent.click(snapBtn);
 
-    const banner = await screen.findByTestId("snapshot-replay-banner", {}, { timeout: 10_000 });
-    expect(within(banner).getByTestId("snapshot-replay-id").textContent).toBe(
+    const banner = await screen.findByTestId("vela-snapshot-replay-banner", {}, { timeout: 10_000 });
+    expect(within(banner).getByTestId("vela-snapshot-replay-id").textContent).toBe(
       signalTrigger!.snapshotId,
     );
-    expect(within(banner).getByTestId("snapshot-replay-param-source").textContent).toContain(
-      "快照当时参数",
+    expect(within(banner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
+      "Snapshot Plugin Context",
     );
+    expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
 
-    // Verify drawing toolbar & chart controls are disabled in read-only replay
-    expect((screen.getByTestId("instrument-picker-trigger") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    expect(screen.getByTestId("drawing-toolbar").getAttribute("data-disabled")).toBe("true");
-    expect((screen.getByTestId("drawing-tool-select") as HTMLButtonElement).disabled).toBe(true);
-    const tfButtonsDuringReplay = within(screen.getByTestId("chart-timeframe-bar")).getAllByRole(
-      "button",
-    );
-    expect(tfButtonsDuringReplay.every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+    // Locked cell blocks symbol/timeframe changes while in snapshot replay
+    expect(harness.cell.timeframe).toBe("1");
+    harness.cell.setTimeframe?.("240");
+    expect(harness.cell.timeframe).toBe("1");
 
-    // Verify frozen replay bars, recomputed plugin series/overlays, and trigger bar highlight marker
-    const chartPane = screen.getByTestId("panel-chart");
-    expect(within(chartPane).getByTestId("feed-status-badge").textContent).toBe("只读快照回放");
-    expect(
-      within(screen.getByTestId("chart-timeframe-bar"))
-        .getByRole("button", { name: "1m" })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
     await waitFor(
       () => {
-        expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 1m · 64 根 K 线");
-        expect(chartPane.querySelectorAll("[data-bar-idx]").length).toBe(64);
-        expect(chartPane.querySelector('[data-series^="indicator.orderflow-cvd:"]')).toBeTruthy();
-        const nonTriggerOverlays = Array.from(
-          chartPane.querySelectorAll<HTMLElement>("[data-overlay-id]"),
-        ).filter((el) => !(el.dataset.overlayId ?? "").startsWith("replay-trigger:"));
-        expect(nonTriggerOverlays.length).toBeGreaterThan(0);
-
-        const triggerAnnotation = chartPane.querySelector('[data-replay-trigger="true"]');
-        expect(triggerAnnotation).toBeTruthy();
-        expect(triggerAnnotation?.textContent).toContain("49300.0");
+        const models = Array.from(harness.getMountedModels().values());
+        const replayModel = models.find((m) => m.native?.type === SNAPSHOT_REPLAY_NATIVE_TYPE);
+        expect(replayModel).toBeDefined();
+        expect(
+          models.some((m) => m.series.some((s) => s.id.startsWith("core:indicator.orderflow-cvd:"))),
+        ).toBe(true);
+        expect(harness.getTimelineMarks().some((m) => m.id.includes(signalTrigger!.snapshotId))).toBe(
+          true,
+        );
       },
       { timeout: 10_000 },
     );
 
     // -----------------------------------------------------------------------
-    // 5. Click Exit Replay -> restore live state, original instrument & 15m timeframe, and interactive toolbar
+    // 5. Click Exit Replay -> restore live state and 15m timeframe
     // -----------------------------------------------------------------------
-    fireEvent.click(screen.getByTestId("snapshot-replay-exit-btn"));
+    fireEvent.click(screen.getByTestId("vela-snapshot-replay-exit-btn"));
 
     await waitFor(
       () => {
-        expect(screen.queryByTestId("snapshot-replay-banner")).toBeNull();
-        expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 15m · 60 根 K 线");
-        expect(chartPane.querySelector('[data-series^="indicator.orderflow-cvd:"]')).toBeTruthy();
-        expect(chartPane.querySelector('[data-replay-trigger="true"]')).toBeNull();
+        expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
+        expect(harness.cell.timeframe).toBe("15");
+        const models = Array.from(harness.getMountedModels().values());
+        expect(models.some((m) => m.native?.type === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+        expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
       },
       { timeout: 10_000 },
     );
-    expect(within(chartPane).getByTestId("feed-status-badge").textContent).not.toBe("只读快照回放");
-    expect((screen.getByTestId("instrument-picker-trigger") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
-    expect(screen.getByTestId("drawing-toolbar").getAttribute("data-disabled")).toBeNull();
-    expect((screen.getByTestId("drawing-tool-select") as HTMLButtonElement).disabled).toBe(false);
-    const pickerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
-    expect(pickerText).toContain("Binance");
-    expect(pickerText).toContain("BTC/USDT");
-    const restored15m = within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", {
-      name: "15m",
-    });
-    expect(restored15m.getAttribute("aria-pressed")).toBe("true");
   }, 45_000);
 });

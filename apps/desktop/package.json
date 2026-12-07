@@ -25,7 +25,6 @@
     "@luxalgo/vela": "0.10.17",
     "@talaria/daemon": "workspace:*",
     "@talaria/types": "workspace:*",
-    "dockview-react": "^8.10.0",
     "lucide-react": "^1.84.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
