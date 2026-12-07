@@ -47,6 +47,7 @@ import {
   type WorkbenchTheme,
 } from "../context/WorkbenchContext.js";
 import type { WorkbenchMessages } from "../lib/i18n.js";
+import { sanitizeMarketDataSubpanes } from "../lib/market-data-subpanes.js";
 import { ChartPane } from "./ChartPane.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { PluginsOverlaysPanel } from "./PluginsOverlaysPanel.js";
@@ -174,12 +175,14 @@ export function loadPersistedWorkspaceLayout(
           ? pane.priceScaleMode
           : undefined;
       const showVolume = typeof pane.showVolume === "boolean" ? pane.showVolume : undefined;
+      const marketDataSubpanes = sanitizeMarketDataSubpanes(pane.marketDataSubpanes);
       validPanes.push({
         id: pane.id,
         instrumentId: pane.instrumentId,
         timeframe: pane.timeframe,
         ...(priceScaleMode !== undefined ? { priceScaleMode } : {}),
         ...(showVolume !== undefined ? { showVolume } : {}),
+        ...(marketDataSubpanes.length > 0 ? { marketDataSubpanes } : {}),
       });
     }
     if (!isValidSerializedDockview(parsed.dockview)) {
@@ -793,6 +796,9 @@ export const ChartWorkspace = forwardRef<ChartWorkspaceHandle, ChartWorkspacePro
         timeframe: b.replay ? b.replay.previousTimeframe : b.timeframe,
         ...(b.priceScaleMode === "log" ? { priceScaleMode: "log" as const } : {}),
         ...(b.showVolume === false ? { showVolume: false } : {}),
+        ...(b.marketDataSubpanes && b.marketDataSubpanes.length > 0
+          ? { marketDataSubpanes: [...b.marketDataSubpanes] }
+          : {}),
       }));
       const dockviewJson = api.toJSON();
       onLayoutSnapshotRef.current?.(dockviewJson);

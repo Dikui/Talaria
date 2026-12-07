@@ -53,8 +53,9 @@ import type {
   ChartLinkageSettings,
   ChartSyncHub,
 } from "../../chart/chart-sync-hub.js";
+import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 
-export type { ChartPriceScaleMode };
+export type { ChartPriceScaleMode, MarketDataSubpaneKey };
 
 export type WorkbenchTheme = "dark" | "light";
 
@@ -97,6 +98,7 @@ export interface ChartPaneSlot {
   readonly timeframe: Timeframe;
   readonly priceScaleMode?: ChartPriceScaleMode;
   readonly showVolume?: boolean;
+  readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
 }
 
 export interface ChartPaneBinding {
@@ -130,6 +132,9 @@ export interface ChartPaneBinding {
   readonly onSetPriceScaleMode?: (mode: ChartPriceScaleMode) => void;
   readonly showVolume?: boolean;
   readonly onSetShowVolume?: (visible: boolean) => void;
+  readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
+  readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
+  readonly onClearMarketDataSubpanes?: () => void;
   readonly onOpenSymbolPicker: () => void;
   readonly onLoadMoreHistory: (beforeTs?: number) => Promise<void>;
   readonly onRefreshPane: () => Promise<void>;

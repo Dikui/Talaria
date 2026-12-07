@@ -15,6 +15,10 @@ import type {
   Timeframe,
 } from "@talaria/types";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
+import {
+  RAW_MARKET_DATA_PLUGIN_IDS,
+  type MarketDataSubpaneKey,
+} from "./market-data-subpanes.js";
 
 export type WorkbenchLocale = "zh-CN" | "en";
 
@@ -291,6 +295,13 @@ export interface WorkbenchMessages {
   readonly chartVolumeOffAria: string;
   readonly chartVolumeHideTooltip: string;
   readonly chartVolumeShowTooltip: string;
+  marketDataBtn(activeCount: number): string;
+  readonly marketDataBtnTooltip: string;
+  readonly marketDataPopoverTitle: string;
+  readonly marketDataClearBtn: string;
+  readonly marketDataPerpOnlyTooltip: string;
+  readonly marketDataOptions: Readonly<Record<MarketDataSubpaneKey, string>>;
+  readonly marketDataOptionTooltips: Readonly<Record<MarketDataSubpaneKey, string>>;
   readonly ohlc: {
     readonly open: string;
     readonly high: string;
@@ -310,6 +321,11 @@ export interface WorkbenchMessages {
   readonly pluginOn: string;
   readonly pluginOff: string;
   pluginToggleAria(pluginId: string): string;
+  readonly pluginGroupIndicators: string;
+  readonly pluginGroupStructures: string;
+  readonly pluginGroupSignals: string;
+  readonly pluginKindSignalMonitor: string;
+  readonly pluginMarketDataSeparationNote: string;
   readonly applyBtn: string;
   mustBeInteger(label: string): string;
   readonly overlaysTitle: string;
@@ -898,6 +914,25 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartVolumeOffAria: "主图底部成交量：已隐藏（点击显示）",
   chartVolumeHideTooltip: "主图底部成交量柱已开启 · 点击隐藏",
   chartVolumeShowTooltip: "主图底部成交量柱已隐藏 · 点击显示",
+  marketDataBtn: (activeCount) => (activeCount > 0 ? `市场数据 (${activeCount})` : "市场数据"),
+  marketDataBtnTooltip: "按分屏独立开关交易所原始衍生品与盘口/强平历史副图",
+  marketDataPopoverTitle: "市场数据副图",
+  marketDataClearBtn: "全部关闭",
+  marketDataPerpOnlyTooltip: "仅永续合约标的可查看",
+  marketDataOptions: {
+    oi: "OI 持仓量",
+    rates: "费率 / 基差",
+    ratio: "大户多空比",
+    liquidations: "强平流",
+    orderbook: "盘口失衡 OBI",
+  },
+  marketDataOptionTooltips: {
+    oi: "显示交易所未平仓合约名义价值 (USDT) 历史副图",
+    rates: "显示资金费率与基差 (bps) 历史副图",
+    ratio: "显示大户持仓多空比历史副图",
+    liquidations: "显示真实多空强平金额与净强平差副图",
+    orderbook: "显示 ±0.5% / ±2% 盘口深度失衡度 OBI 副图",
+  },
   ohlc: {
     open: "开",
     high: "高",
@@ -913,6 +948,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pluginOn: "启用",
   pluginOff: "停用",
   pluginToggleAria: (id) => `切换插件 ${id}`,
+  pluginGroupIndicators: "技术指标",
+  pluginGroupStructures: "市场结构",
+  pluginGroupSignals: "信号与异动监控",
+  pluginKindSignalMonitor: "信号/标记",
+  pluginMarketDataSeparationNote:
+    "原始历史副图（OI / 费率基差 / 多空比 / 强平 / 盘口）请从图表顶部「市场数据」独立开关。",
   applyBtn: "应用",
   mustBeInteger: (label) => `${label} 必须为整数`,
   overlaysTitle: "单层图表标记",
@@ -1619,6 +1660,25 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartVolumeOffAria: "Bottom volume bars: Hidden (click to show)",
   chartVolumeHideTooltip: "Bottom volume bars visible · Click to hide",
   chartVolumeShowTooltip: "Bottom volume bars hidden · Click to show",
+  marketDataBtn: (activeCount) => (activeCount > 0 ? `Data (${activeCount})` : "Data"),
+  marketDataBtnTooltip: "Toggle exchange derivative & microstructure historical subpanes per pane",
+  marketDataPopoverTitle: "Market Data Subpanes",
+  marketDataClearBtn: "Clear",
+  marketDataPerpOnlyTooltip: "Available for perpetual instruments only",
+  marketDataOptions: {
+    oi: "OI",
+    rates: "Funding / Basis",
+    ratio: "Top L/S",
+    liquidations: "Liquidations",
+    orderbook: "Order Book OBI",
+  },
+  marketDataOptionTooltips: {
+    oi: "Show historical Open Interest (USDT) subpane",
+    rates: "Show Funding Rate & Basis (bps) subpane",
+    ratio: "Show Top Trader Long/Short Ratio subpane",
+    liquidations: "Show real Long/Short Liquidations & Net Delta subpane",
+    orderbook: "Show ±0.5% / ±2% Order Book Imbalance (OBI) subpane",
+  },
   ohlc: {
     open: "O",
     high: "H",
@@ -1634,6 +1694,12 @@ const EN_MESSAGES: WorkbenchMessages = {
   pluginOn: "On",
   pluginOff: "Off",
   pluginToggleAria: (id) => `Toggle ${id}`,
+  pluginGroupIndicators: "Technical Indicators",
+  pluginGroupStructures: "Market Structures",
+  pluginGroupSignals: "Signals & Event Monitors",
+  pluginKindSignalMonitor: "monitor",
+  pluginMarketDataSeparationNote:
+    "Raw historical subpanes (OI / Funding / Basis / L-S / Liquidations / OBI) are toggled per pane from the chart toolbar's Data button.",
   applyBtn: "Apply",
   mustBeInteger: (label) => `${label} must be an integer`,
   overlaysTitle: "Single-Layer Chart Overlays",
@@ -1991,9 +2057,14 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.macd": "MACD 指数平滑异同移动平均线",
   "indicator.vwap": "VWAP 成交量加权平均价",
   "indicator.orderflow-cvd": "CVD 主动买卖量与累计成交量差",
-  "indicator.perp-derivatives": "OI 永续合约衍生品监控 (费率 / 基差 / 多空比)",
-  "indicator.orderbook-liquidity": "盘口深度与挂单墙",
-  "indicator.liquidation-flow": "真实强平流与爆仓标记",
+  "indicator.perp-derivatives": "永续衍生品异动信号 (OI / 费率)",
+  "indicator.orderbook-liquidity": "盘口异动信号与主图挂单墙",
+  "indicator.liquidation-flow": "强平连环信号与主图爆仓标记",
+  "market-data.oi": "OI 持仓量 (USDT)",
+  "market-data.rates": "基差 / 资金费率 (bps)",
+  "market-data.ratio": "大户多空比",
+  "market-data.liquidations": "强平流 ($)",
+  "market-data.orderbook": "盘口失衡度 OBI",
   "structure.swing-key-level": "波段高低关键位",
   "structure.bos-choch": "BOS / CHoCH 结构破坏与趋势转换",
   "structure.confluence-band": "MTF 多周期共振带",
@@ -2087,6 +2158,25 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
     fundingBps: "资金费率 (bps)",
     topTraderLsRatio: "大户多空比",
   },
+  "market-data.oi": {
+    openInterestUsd: "持仓量 (USDT)",
+  },
+  "market-data.rates": {
+    basisBps: "基差 (bps)",
+    fundingBps: "资金费率 (bps)",
+  },
+  "market-data.ratio": {
+    topTraderLsRatio: "大户多空比",
+  },
+  "market-data.liquidations": {
+    longLiqNotional: "多头强平 ($)",
+    shortLiqNotional: "空头强平 ($)",
+    netLiqDelta: "净强平差 ($)",
+  },
+  "market-data.orderbook": {
+    obi05: "失衡度 OBI (±0.5%)",
+    obi20: "失衡度 OBI (±2%)",
+  },
 };
 
 const PLUGIN_SUBPANE_GROUP_TITLE_ZH: Readonly<
@@ -2149,9 +2239,14 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.macd": "Moving Average Convergence Divergence (MACD)",
   "indicator.vwap": "Volume Weighted Average Price (VWAP)",
   "indicator.orderflow-cvd": "Taker Volume & CVD",
-  "indicator.perp-derivatives": "Perpetual Derivatives (OI / Funding / Basis / L/S)",
-  "indicator.orderbook-liquidity": "Order Book Depth & Liquidity Walls",
-  "indicator.liquidation-flow": "Real Liquidation Flow & Markers",
+  "indicator.perp-derivatives": "Perp Derivatives Signals (OI / Funding)",
+  "indicator.orderbook-liquidity": "Order Book Signals & Liquidity Walls",
+  "indicator.liquidation-flow": "Liquidation Cascade Signals & Markers",
+  "market-data.oi": "Open Interest (USDT)",
+  "market-data.rates": "Basis / Funding (bps)",
+  "market-data.ratio": "Top Trader L/S Ratio",
+  "market-data.liquidations": "Liquidation Flow ($)",
+  "market-data.orderbook": "Order Book Imbalance (OBI)",
   "structure.swing-key-level": "Swing Key Levels",
   "structure.bos-choch": "BOS / CHoCH",
   "structure.confluence-band": "MTF Confluence Bands",
@@ -2170,9 +2265,14 @@ export function localizePluginDisplayName(
   fallbackDisplayName: string,
 ): string {
   if (locale === "en") {
-    return fallbackDisplayName === pluginId
-      ? (PLUGIN_NAME_EN[pluginId] ?? fallbackDisplayName)
-      : fallbackDisplayName;
+    if (
+      fallbackDisplayName === pluginId ||
+      pluginId.startsWith("market-data.") ||
+      RAW_MARKET_DATA_PLUGIN_IDS.has(pluginId)
+    ) {
+      return PLUGIN_NAME_EN[pluginId] ?? fallbackDisplayName;
+    }
+    return fallbackDisplayName;
   }
   return PLUGIN_NAME_ZH[pluginId] ?? fallbackDisplayName;
 }

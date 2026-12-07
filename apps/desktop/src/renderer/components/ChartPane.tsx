@@ -37,6 +37,12 @@ import {
   formatSignedDecimal,
   formatUtcMinuteLabel,
 } from "../lib/format.js";
+import {
+  MARKET_DATA_SUBPANE_KEYS,
+  buildEffectiveChartSeries,
+  isMarketDataSubpaneAvailable,
+  type MarketDataSubpaneKey,
+} from "../lib/market-data-subpanes.js";
 
 const TIMEFRAME_GROUPS: ReadonlyArray<readonly Timeframe[]> = [
   ["1m", "3m", "5m", "15m", "30m"],
@@ -282,6 +288,60 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
+  const [marketDataOpen, setMarketDataOpen] = useState(false);
+  const [localMarketDataSubpanes, setLocalMarketDataSubpanes] = useState<
+    readonly MarketDataSubpaneKey[]
+  >([]);
+  const marketDataSubpanes = pane?.marketDataSubpanes ?? localMarketDataSubpanes;
+  const toggleMarketDataSubpane = useCallback(
+    (key: MarketDataSubpaneKey) => {
+      if (pane?.onToggleMarketDataSubpane) {
+        pane.onToggleMarketDataSubpane(key);
+      } else {
+        setLocalMarketDataSubpanes((prev) =>
+          prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
+        );
+      }
+    },
+    [pane],
+  );
+  const clearMarketDataSubpanes = useCallback(() => {
+    if (pane?.onClearMarketDataSubpanes) {
+      pane.onClearMarketDataSubpanes();
+    } else {
+      setLocalMarketDataSubpanes([]);
+    }
+  }, [pane]);
+  const activeApplicableMarketDataCount = useMemo(
+    () =>
+      marketDataSubpanes.filter((key) => isMarketDataSubpaneAvailable(key, contractType)).length,
+    [contractType, marketDataSubpanes],
+  );
+  const effectiveSeries = useMemo(
+    () =>
+      buildEffectiveChartSeries({
+        bars,
+        timeframe: surfaceTimeframe,
+        contractType,
+        pluginSeriesByPlugin: seriesByPlugin,
+        pluginSeriesMetaByPlugin: seriesMetaByPlugin,
+        enabledSubpanes: marketDataSubpanes,
+        derivatives: paneDerivatives,
+        liquidations: paneLiquidations,
+        orderBookSummaries: paneOrderBookSummaries,
+      }),
+    [
+      bars,
+      surfaceTimeframe,
+      contractType,
+      seriesByPlugin,
+      seriesMetaByPlugin,
+      marketDataSubpanes,
+      paneDerivatives,
+      paneLiquidations,
+      paneOrderBookSummaries,
+    ],
+  );
   const [localCrosshairTime, setLocalCrosshairTime] = useState<number | null>(null);
   const [externalCrosshairTime, setExternalCrosshairTime] = useState<number | null>(null);
   const activeCrosshairTime = localCrosshairTime ?? externalCrosshairTime;
@@ -301,8 +361,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       instrumentId: surfaceInstrumentId,
       timeframe: surfaceTimeframe,
       bars,
-      seriesByPlugin,
-      seriesMetaByPlugin,
+      seriesByPlugin: effectiveSeries.seriesByPlugin,
+      seriesMetaByPlugin: effectiveSeries.seriesMetaByPlugin,
       overlays: filteredOverlays,
       selectedOverlayIds,
       theme,
@@ -407,8 +467,8 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
       instrumentId: surfaceInstrumentId,
       timeframe: surfaceTimeframe,
       bars,
-      seriesByPlugin,
-      seriesMetaByPlugin,
+      seriesByPlugin: effectiveSeries.seriesByPlugin,
+      seriesMetaByPlugin: effectiveSeries.seriesMetaByPlugin,
       overlays: filteredOverlays,
       selectedOverlayIds,
       theme,
@@ -425,8 +485,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
     surfaceInstrumentId,
     surfaceTimeframe,
     bars,
-    seriesByPlugin,
-    seriesMetaByPlugin,
+    effectiveSeries,
     filteredOverlays,
     selectedOverlayIds,
     theme,
@@ -933,6 +992,21 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           </button>
           <button
             type="button"
+            className={`chart-scale-btn ${marketDataOpen || activeApplicableMarketDataCount > 0 ? "is-active" : ""}`}
+            data-testid="market-data-toggle-btn"
+            aria-expanded={marketDataOpen}
+            data-tooltip={t.marketDataBtnTooltip}
+            data-tooltip-placement="bottom"
+            onClick={() => {
+              setMarketDataOpen((v) => !v);
+              setCoverageOpen(false);
+              setPinnedListOpen(false);
+            }}
+          >
+            {t.marketDataBtn(activeApplicableMarketDataCount)}
+          </button>
+          <button
+            type="button"
             className="chart-history-btn"
             data-testid="load-more-history-btn"
             disabled={isReplay || loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
@@ -1058,6 +1132,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               onClick={() => {
                 setCoverageOpen((v) => !v);
                 setPinnedListOpen(false);
+                setMarketDataOpen(false);
               }}
             >
               {t.coverageSpotBadge(bars.length)}
@@ -1091,6 +1166,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                   onClick={() => {
                     setPinnedListOpen((v) => !v);
                     setCoverageOpen(false);
+                    setMarketDataOpen(false);
                   }}
                 >
                   {pinnedListOpen ? "▲" : "▾"}
@@ -1106,6 +1182,7 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 onClick={() => {
                   setCoverageOpen((v) => !v);
                   setPinnedListOpen(false);
+                  setMarketDataOpen(false);
                 }}
               >
                 {t.coveragePerpBadge(bars.length)}
@@ -1275,6 +1352,47 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               {t.coverageDownloadHistoryBtn}
             </button>
           </div>
+        </div>
+      )}
+
+      {marketDataOpen && (
+        <div className="micro-popover-bar market-data-popover" data-testid="market-data-popover">
+          <span className="micro-popover-title">{t.marketDataPopoverTitle}:</span>
+          <span className="micro-popover-chips">
+            {MARKET_DATA_SUBPANE_KEYS.map((key) => {
+              const available = isMarketDataSubpaneAvailable(key, contractType);
+              const active = available && marketDataSubpanes.includes(key);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={`market-data-chip ${active ? "is-active" : ""}`}
+                  data-testid={`market-data-chip-${key}`}
+                  aria-pressed={active}
+                  disabled={!available}
+                  data-tooltip={
+                    available ? t.marketDataOptionTooltips[key] : t.marketDataPerpOnlyTooltip
+                  }
+                  data-tooltip-placement="top"
+                  onClick={() => {
+                    if (available) toggleMarketDataSubpane(key);
+                  }}
+                >
+                  {t.marketDataOptions[key]}
+                </button>
+              );
+            })}
+          </span>
+          {activeApplicableMarketDataCount > 0 && (
+            <button
+              type="button"
+              className="market-data-clear-btn"
+              data-testid="market-data-clear-btn"
+              onClick={() => clearMarketDataSubpanes()}
+            >
+              {t.marketDataClearBtn}
+            </button>
+          )}
         </div>
       )}
 

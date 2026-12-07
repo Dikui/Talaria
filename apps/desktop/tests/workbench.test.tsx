@@ -5244,4 +5244,163 @@ describe("Workbench UI", () => {
       ).toBeTruthy();
     });
   });
+
+  it("separates raw Market Data subpanes onto chart toolbar and groups PluginsOverlaysPanel", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const sampleBars = makeSampleBars("BINANCE:BTC-USDT-PERP");
+    const derivs: DerivativeRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "open_interest_value",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("850000000"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "funding_rate",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("0.0001"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "premium_index",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("0.0005"),
+      },
+    ];
+    const extraPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "indicator.perp-derivatives",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Perpetual Derivatives & OI Signals",
+          description: "OI signals",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "indicator.perp-derivatives",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "structure.fvg",
+          version: "0.1.0",
+          kind: "structure",
+          displayName: "Fair Value Gap",
+          description: "FVG",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "structure.fvg",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "signal.ema-cross",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "EMA Cross",
+          description: "EMA Cross",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "signal.ema-cross",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient();
+    const baseListPlugins = client.listPlugins.bind(client);
+    client.listPlugins = async () => [...(await baseListPlugins()), ...extraPlugins];
+    const baseComputeChartState = client.computeChartState.bind(client);
+    client.computeChartState = async (instrumentId, timeframe) => {
+      const res = await baseComputeChartState(instrumentId, timeframe);
+      return {
+        ...res,
+        seriesByPlugin: {
+          ...res.seriesByPlugin,
+          "indicator.perp-derivatives": sampleBars.map((b) => ({
+            tsEvent: b.tsEvent,
+            values: { openInterestUsd: assertDecimalStr("850000000") },
+          })),
+        },
+      };
+    };
+    const baseQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instrumentId, timeframe, options) => {
+      const res = await baseQueryBars(instrumentId, timeframe, options);
+      return { ...res, derivatives: derivs };
+    };
+
+    const firstRender = render(
+      <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
+    );
+
+    const dataBtn = await screen.findByTestId("market-data-toggle-btn");
+    expect(dataBtn.textContent).toBe("Data");
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-price-svg")).toBeTruthy();
+    });
+    // Raw plugin series is NOT rendered as a duplicate subpane by default
+    expect(document.querySelector('[data-testid="chart-subpane-indicator.perp-derivatives"]')).toBeNull();
+    expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeNull();
+
+    fireEvent.click(dataBtn);
+    const popover = await screen.findByTestId("market-data-popover");
+    expect(popover).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("market-data-chip-oi"));
+    fireEvent.click(screen.getByTestId("market-data-chip-rates"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data (2)");
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeTruthy();
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeTruthy();
+      const saved = window.localStorage.getItem(WORKBENCH_LAYOUT_STORAGE_KEY);
+      expect(saved).toContain('"marketDataSubpanes":["oi","rates"]');
+    });
+
+    // Remount restores persisted Market Data subpanes
+    firstRender.unmount();
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data (2)");
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeTruthy();
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeTruthy();
+    });
+
+    // Clear resets all market-data subpanes
+    fireEvent.click(screen.getByTestId("market-data-toggle-btn"));
+    fireEvent.click(await screen.findByTestId("market-data-clear-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data");
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeNull();
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeNull();
+    });
+
+    // Open Plugins panel and verify separated groups
+    fireEvent.click(screen.getByTestId("right-rail-plugins"));
+    const indicatorsGroup = await screen.findByTestId("plugin-group-indicators");
+    const structuresGroup = screen.getByTestId("plugin-group-structures");
+    const signalsGroup = screen.getByTestId("plugin-group-signals");
+    expect(within(indicatorsGroup).getByLabelText(/toggle indicator\.ema/i)).toBeTruthy();
+    expect(within(structuresGroup).getByLabelText(/toggle structure\.fvg/i)).toBeTruthy();
+    expect(within(signalsGroup).getByLabelText(/toggle indicator\.perp-derivatives/i)).toBeTruthy();
+    expect(within(signalsGroup).getByLabelText(/toggle signal\.ema-cross/i)).toBeTruthy();
+    expect(screen.getByTestId("plugin-separation-note")).toBeTruthy();
+  });
 });

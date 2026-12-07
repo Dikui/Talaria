@@ -100,6 +100,7 @@ import {
   type ChartPaneSlot,
   type ChartPriceScaleMode,
   type CreateAlertRuleInput,
+  type MarketDataSubpaneKey,
   type OverlayKindFilterGroup,
   type RightInspectorTab,
   type SnapshotReplayTriggerMeta,
@@ -1009,6 +1010,34 @@ export function App({
     setPaneSlots((prev) => {
       const next = prev.map((slot) =>
         slot.id === paneId ? { ...slot, showVolume: nextShowVolume } : slot,
+      );
+      paneSlotsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const togglePaneMarketDataSubpane = useCallback(
+    (paneId: string, key: MarketDataSubpaneKey) => {
+      setPaneSlots((prev) => {
+        const next = prev.map((slot) => {
+          if (slot.id !== paneId) return slot;
+          const current = slot.marketDataSubpanes ?? [];
+          const nextKeys = current.includes(key)
+            ? current.filter((item) => item !== key)
+            : [...current, key];
+          return { ...slot, marketDataSubpanes: nextKeys };
+        });
+        paneSlotsRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const clearPaneMarketDataSubpanes = useCallback((paneId: string) => {
+    setPaneSlots((prev) => {
+      const next = prev.map((slot) =>
+        slot.id === paneId ? { ...slot, marketDataSubpanes: [] } : slot,
       );
       paneSlotsRef.current = next;
       return next;
@@ -3317,6 +3346,9 @@ export function App({
       onSetPriceScaleMode: (mode) => setPanePriceScaleMode(pane.id, mode),
       showVolume: pane.showVolume ?? true,
       onSetShowVolume: (visible) => setPaneShowVolume(pane.id, visible),
+      marketDataSubpanes: pane.marketDataSubpanes ?? [],
+      onToggleMarketDataSubpane: (key) => togglePaneMarketDataSubpane(pane.id, key),
+      onClearMarketDataSubpanes: () => clearPaneMarketDataSubpanes(pane.id),
       onOpenSymbolPicker: () => {
         if (paneReplayByIdRef.current[pane.id]) return;
         focusPane(pane.id);
