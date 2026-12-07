@@ -1,0 +1,1824 @@
+import type { SerializedDrawing, Vela } from "@luxalgo/vela";
+import {
+  msg,
+  registerDrawingAction,
+  type WidgetContext,
+} from "@luxalgo/vela/plugin";
+import type { VelaWorkspace, WorkspaceReplayStartOptions } from "@luxalgo/vela/workspace";
+import {
+  assertDecimalStr,
+  type AlertRule,
+  type BarRecord,
+  type ChartOverlay,
+  type ChartOverlayGeometry,
+  type ChartOverlayKind,
+  type CoreEvent,
+  type DecimalStr,
+  type DerivativeRecord,
+  type EvidenceSnapshot,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+  type OutputSource,
+  type ProposalDraft,
+  type SnapshotPluginContextEntry,
+  type SnapshotReplayPayload,
+  type SnapshotReplayParameterSource,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  OVERLAY_KIND_GROUP_MAP,
+  type OverlayKindFilterGroup,
+} from "../renderer/context/WorkbenchContext.js";
+import {
+  expectedBarCloseTs,
+  mergeLiquidationRecords,
+  mergeOrderBookSummaries,
+  upsertLiveDerivativeRecord,
+} from "../renderer/lib/chart-telemetry.js";
+import {
+  GatewayHttpError,
+  type PluginDescriptor,
+  type TalariaGatewayClient,
+} from "../renderer/lib/gateway-client.js";
+import type { MarketDataSubpaneKey } from "../renderer/lib/market-data-subpanes.js";
+import {
+  DrawingBridge,
+  type CreateCanvasOverlayInput,
+  type DrawingBridgeContext,
+} from "./drawing-bridge.js";
+import {
+  isEditableDrawingOverlay,
+  quantizePriceToDecimalStr,
+  velaTypeToOverlayKind,
+} from "./overlay-drawing-codec.js";
+import {
+  normalizeOhlcvBars,
+  stripVenuePrefix,
+  talariaTimeframeToVela,
+  velaTimeframeToTalaria,
+} from "./talaria-data-provider.js";
+import {
+  VelaCoreProjectionController,
+  resolveContractTypeForSymbol,
+  type MarketDataProjectionInput,
+} from "./vela-core-projections.js";
+
+export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
+  "talaria.drawing.create-structure-alert" as const;
+
+export const ALL_OUTPUT_SOURCES: readonly OutputSource[] = [
+  "HUMAN",
+  "DETERMINISTIC",
+  "AGENT",
+  "CO_PILOT",
+];
+
+export const ALL_OVERLAY_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
+  "KEY_LEVEL",
+  "MARKET_STRUCTURE",
+  "TRENDLINE",
+  "CHANNEL",
+  "ANNOTATION",
+  "DRAWING",
+];
+
+export interface VelaWorkspaceCellLike {
+  readonly id: string;
+  readonly chart: Vela;
+  readonly symbol: string;
+  readonly timeframe: string;
+  setSymbol?(symbol: string): void;
+  setTimeframe?(timeframe: string): void;
+}
+
+export interface VelaWorkspaceBridgeTarget {
+  readonly root?: HTMLElement;
+  readonly replay: VelaWorkspace["replay"];
+  cells(): readonly VelaWorkspaceCellLike[];
+  readonly active: VelaWorkspaceCellLike;
+  readonly chart: Vela;
+  on: VelaWorkspace["on"];
+  toast?(message: string, kind?: "info" | "success" | "error", durationMs?: number): void;
+  setActiveCell?(id: string | null): void;
+}
+
+export interface OverlayFilterCriteria {
+  readonly sources?: readonly OutputSource[];
+  readonly kinds?: readonly ChartOverlayKind[];
+  readonly kindGroups?: readonly OverlayKindFilterGroup[];
+  readonly includeInactive?: boolean;
+}
+
+export interface SnapshotReplayTriggerMeta {
+  readonly triggerTs?: number;
+  readonly triggerPrice?: DecimalStr;
+  readonly triggerLabel?: string;
+}
+
+export interface SnapshotReplayPreviousContext {
+  readonly cellId: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly instrumentId: string;
+}
+
+export interface SnapshotReplayState {
+  readonly active: boolean;
+  readonly cellId: string | null;
+  readonly snapshotId: string | null;
+  readonly snapshot: EvidenceSnapshot | null;
+  readonly parameterSource: SnapshotReplayParameterSource | null;
+  readonly pluginContext: readonly SnapshotPluginContextEntry[];
+  readonly pluginWarnings: readonly string[];
+  readonly triggerBarTs: number | null;
+  readonly triggerPrice: DecimalStr | null;
+  readonly triggerLabel: string | null;
+  readonly locked: boolean;
+  readonly previousContext: SnapshotReplayPreviousContext | null;
+}
+
+export interface EnterSnapshotReplayOptions {
+  readonly cellId?: string;
+  readonly triggerMeta?: SnapshotReplayTriggerMeta;
+  readonly ifBarReplayActive?: "stop" | "reject";
+}
+
+export interface StartBarReplayResult {
+  readonly started: boolean;
+  readonly blockedReason?: "snapshot_replay_active";
+}
+
+const INITIAL_SNAPSHOT_REPLAY_STATE: SnapshotReplayState = {
+  active: false,
+  cellId: null,
+  snapshotId: null,
+  snapshot: null,
+  parameterSource: null,
+  pluginContext: [],
+  pluginWarnings: [],
+  triggerBarTs: null,
+  triggerPrice: null,
+  triggerLabel: null,
+  locked: false,
+  previousContext: null,
+};
+
+const FIXED_TIMEFRAME_MS: Readonly<Record<Exclude<Timeframe, "1M">, number>> = {
+  "1m": 60_000,
+  "3m": 180_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "30m": 1_800_000,
+  "1h": 3_600_000,
+  "2h": 7_200_000,
+  "4h": 14_400_000,
+  "6h": 21_600_000,
+  "8h": 28_800_000,
+  "12h": 43_200_000,
+  "1d": 86_400_000,
+  "3d": 259_200_000,
+  "1w": 604_800_000,
+};
+
+function timeframeToMs(timeframe: Timeframe): number {
+  return timeframe === "1M" ? 30 * 86_400_000 : FIXED_TIMEFRAME_MS[timeframe];
+}
+
+function toWorkspaceTimeframe(timeframe: Timeframe): string {
+  switch (timeframe) {
+    case "1d":
+      return "D";
+    case "1w":
+      return "W";
+    case "1M":
+      return "M";
+    default:
+      return talariaTimeframeToVela(timeframe);
+  }
+}
+
+export function resolveInstrumentForSymbol(
+  rawSymbol: string,
+  instruments: readonly Instrument[],
+): Instrument | null {
+  const trimmed = rawSymbol.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  for (const inst of instruments) {
+    if (
+      inst.instrumentId === trimmed ||
+      inst.instrumentId.toUpperCase() === upper ||
+      inst.symbol.toUpperCase() === upper
+    ) {
+      return inst;
+    }
+  }
+  for (const inst of instruments) {
+    const stripped = stripVenuePrefix(inst.instrumentId, inst.venue).toUpperCase();
+    if (stripped === upper || `${inst.venue.toUpperCase()}:${stripped}` === upper) {
+      return inst;
+    }
+  }
+  return null;
+}
+
+export function filterChartOverlays(
+  overlays: readonly ChartOverlay[],
+  filter: OverlayFilterCriteria = {},
+): ChartOverlay[] {
+  const allowedSources = filter.sources ? new Set(filter.sources) : null;
+  const allowedKinds = new Set<ChartOverlayKind>();
+  const hasKindFilter = Boolean(filter.kinds || filter.kindGroups);
+
+  if (filter.kinds) {
+    for (const kind of filter.kinds) {
+      allowedKinds.add(kind);
+    }
+  }
+  if (filter.kindGroups) {
+    for (const group of filter.kindGroups) {
+      for (const kind of OVERLAY_KIND_GROUP_MAP[group]) {
+        allowedKinds.add(kind);
+      }
+    }
+  }
+
+  return overlays.filter((ov) => {
+    if (!filter.includeInactive && !ov.active) {
+      return false;
+    }
+    if (allowedSources && !allowedSources.has(ov.source)) {
+      return false;
+    }
+    if (hasKindFilter && !allowedKinds.has(ov.kind)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function isChartOverlayGeometryPayload(value: unknown): value is ChartOverlayGeometry {
+  if (!value || typeof value !== "object") return false;
+  const kind = (value as { kind?: unknown }).kind;
+  return (
+    kind === "key_level" ||
+    kind === "zone" ||
+    kind === "trendline" ||
+    kind === "channel" ||
+    kind === "confluence_band" ||
+    kind === "annotation" ||
+    kind === "drawing"
+  );
+}
+
+/**
+ * Converts a pending Category 5 AI `ProposalDraft` (`kind: "chart_overlay"`) into a
+ * read-only preview `ChartOverlay` tagged with its `OutputSource` (`AGENT` or `CO_PILOT`).
+ */
+export function proposalDraftToChartOverlay(draft: ProposalDraft): ChartOverlay | null {
+  if (draft.kind !== "chart_overlay" || draft.status !== "PENDING_REVIEW") {
+    return null;
+  }
+  if (!isChartOverlayGeometryPayload(draft.payload)) {
+    return null;
+  }
+  return {
+    overlayId: `draft:${draft.draftId}`,
+    instrumentId: draft.instrumentId,
+    kind: draft.payload.kind,
+    source: draft.source,
+    title: draft.title,
+    geometry: draft.payload,
+    lineage: [],
+    snapshotId: draft.snapshotId,
+    createdTs: draft.createdTs,
+    updatedTs: draft.createdTs,
+    active: true,
+  };
+}
+
+/**
+ * Reconciles persisted overlays, Core-projected overlays, and pending Category 5 AI drafts
+ * while dropping overlays superseded by active lineage entries.
+ */
+export function reconcileCellOverlays(
+  persisted: readonly ChartOverlay[],
+  projected: readonly ChartOverlay[],
+  drafts: readonly ProposalDraft[] = [],
+  instrumentId?: string,
+): ChartOverlay[] {
+  const byId = new Map<string, ChartOverlay>();
+  for (const ov of persisted) {
+    if (!instrumentId || ov.instrumentId === instrumentId) {
+      byId.set(ov.overlayId, ov);
+    }
+  }
+  for (const ov of projected) {
+    if (instrumentId && ov.instrumentId !== instrumentId) continue;
+    if (!byId.has(ov.overlayId)) {
+      byId.set(ov.overlayId, ov);
+    }
+  }
+  for (const draft of drafts) {
+    if (instrumentId && draft.instrumentId !== instrumentId) continue;
+    const draftOverlay = proposalDraftToChartOverlay(draft);
+    if (draftOverlay && !byId.has(draftOverlay.overlayId)) {
+      byId.set(draftOverlay.overlayId, draftOverlay);
+    }
+  }
+
+  const supersededIds = new Set<string>();
+  for (const ov of byId.values()) {
+    if (!ov.active) continue;
+    for (const link of ov.lineage) {
+      supersededIds.add(link.parentOverlayId);
+    }
+  }
+
+  const result: ChartOverlay[] = [];
+  for (const ov of byId.values()) {
+    if (!ov.active || supersededIds.has(ov.overlayId)) {
+      continue;
+    }
+    result.push(ov);
+  }
+  return result;
+}
+
+function resolveReplayMarkerBar(
+  sortedBars: readonly BarRecord[],
+  triggerTs?: number,
+): BarRecord | null {
+  if (sortedBars.length === 0) return null;
+  if (triggerTs === undefined) {
+    return sortedBars[sortedBars.length - 1] ?? null;
+  }
+  const exactEvent = sortedBars.find((b) => b.tsEvent === triggerTs);
+  if (exactEvent) return exactEvent;
+  const exactAvailable = sortedBars.find((b) => b.tsAvailable === triggerTs);
+  if (exactAvailable) return exactAvailable;
+
+  let latestPrior: BarRecord | null = null;
+  for (const b of sortedBars) {
+    if (b.tsEvent <= triggerTs) {
+      latestPrior = b;
+    } else {
+      break;
+    }
+  }
+  return latestPrior ?? sortedBars[sortedBars.length - 1] ?? null;
+}
+
+function buildTriggerOverlay(
+  payload: SnapshotReplayPayload,
+  markerBar: BarRecord | null,
+  triggerMeta?: SnapshotReplayTriggerMeta,
+): {
+  readonly overlay: ChartOverlay | null;
+  readonly triggerBarTs: number | null;
+  readonly triggerPrice: DecimalStr | null;
+  readonly triggerLabel: string | null;
+} {
+  if (!markerBar) {
+    return { overlay: null, triggerBarTs: null, triggerPrice: null, triggerLabel: null };
+  }
+  const triggerBarTs = markerBar.tsEvent;
+  const triggerPrice = triggerMeta?.triggerPrice ?? markerBar.close;
+  const triggerLabel = triggerMeta?.triggerLabel ?? `Trigger @ ${triggerPrice}`;
+  return {
+    triggerBarTs,
+    triggerPrice,
+    triggerLabel,
+    overlay: {
+      overlayId: `replay-trigger:${payload.snapshot.snapshotId}`,
+      instrumentId: payload.snapshot.instrumentId,
+      timeframe: payload.snapshot.timeframe,
+      kind: "annotation",
+      source: "DETERMINISTIC",
+      title: triggerLabel,
+      geometry: {
+        kind: "annotation",
+        anchor: { ts: triggerBarTs, price: triggerPrice },
+        text: triggerLabel,
+      },
+      lineage: [],
+      snapshotId: payload.snapshot.snapshotId,
+      createdTs: payload.snapshot.cutoffTs,
+      updatedTs: payload.snapshot.cutoffTs,
+      active: true,
+    },
+  };
+}
+
+interface CellBindingRecord {
+  readonly cell: VelaWorkspaceCellLike;
+  readonly drawingBridge: DrawingBridge;
+  readonly unsubs: Array<() => void>;
+  instrumentId: string;
+  timeframe: Timeframe;
+  fallbackEndTs?: number;
+  readOnly: boolean;
+  persistedOverlays: readonly ChartOverlay[];
+  projectedOverlays: readonly ChartOverlay[];
+  derivatives: readonly DerivativeRecord[];
+  liquidations: readonly LiquidationRecord[];
+  orderBookSummaries: readonly OrderBookSummaryRecord[];
+  bars: readonly BarRecord[];
+  lockedSetSymbol?: (symbol: string) => void;
+  lockedSetTimeframe?: (timeframe: string) => void;
+  hadOwnSetSymbol?: boolean;
+  hadOwnSetTimeframe?: boolean;
+  applyingSnapshotMarket?: boolean;
+}
+
+export interface VelaCellBridgeCoordinatorOptions {
+  readonly gatewayClient: TalariaGatewayClient;
+  readonly projectionController: VelaCoreProjectionController;
+  readonly instruments?: readonly Instrument[];
+  readonly defaultTimeframe?: Timeframe;
+  readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
+  readonly initialOverlayFilter?: OverlayFilterCriteria;
+  readonly autoRegisterDrawingAction?: boolean;
+  readonly autoSubscribeGatewayEvents?: boolean;
+  readonly onSnapshotReplayChange?: (state: SnapshotReplayState) => void;
+  readonly onWorkspaceReplayBlocked?: (state: SnapshotReplayState) => void;
+  readonly onSnapshotNavigationLocked?: (info: {
+    readonly cellId: string;
+    readonly attemptedSymbol?: string;
+    readonly attemptedTimeframe?: string;
+  }) => void;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
+  readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  readonly onAlertCreated?: (rule: AlertRule) => void;
+  readonly onCreateAlertRule?: (
+    rule: AlertRule,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<AlertRule | void> | AlertRule | void;
+  readonly onError?: (error: Error) => void;
+}
+
+/**
+ * Coordinates per-cell `DrawingBridge` lifecycles (`cell:created`/`cell:destroyed`),
+ * `Output Source × kind` overlay filtering, `registerDrawingAction` structure alerts,
+ * and strict dual-replay mutual exclusion (`workspace.replay` vs `Snapshot Chart Replay`).
+ */
+export class VelaCellBridgeCoordinator {
+  private readonly ws: VelaWorkspaceBridgeTarget;
+  private readonly gatewayClient: TalariaGatewayClient;
+  private readonly projectionController: VelaCoreProjectionController;
+  private readonly defaultTimeframe: Timeframe;
+  private readonly defaultMarketSubpanes: readonly MarketDataSubpaneKey[];
+  private readonly onSnapshotReplayChange?: (state: SnapshotReplayState) => void;
+  private readonly onWorkspaceReplayBlocked?: (state: SnapshotReplayState) => void;
+  private readonly onSnapshotNavigationLocked?: (info: {
+    readonly cellId: string;
+    readonly attemptedSymbol?: string;
+    readonly attemptedTimeframe?: string;
+  }) => void;
+  private readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
+  private readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  private readonly onAlertCreated?: (rule: AlertRule) => void;
+  private readonly onCreateAlertRule?: (
+    rule: AlertRule,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<AlertRule | void> | AlertRule | void;
+  private readonly onError?: (error: Error) => void;
+
+  private instruments: Instrument[];
+  private drafts: ProposalDraft[] = [];
+  private overlayFilter: OverlayFilterCriteria;
+  private readonly cellBindings = new Map<string, CellBindingRecord>();
+  private readonly workspaceUnsubs: Array<() => void> = [];
+  private readonly snapshotListeners = new Set<(state: SnapshotReplayState) => void>();
+  private unregisterDrawingActionFn: (() => void) | null = null;
+  private gatewayEventsUnsub: (() => void) | null = null;
+  private restoreReplayStartFn: (() => void) | null = null;
+
+  private snapshotReplayState: SnapshotReplayState = INITIAL_SNAPSHOT_REPLAY_STATE;
+  private activeSnapshotTriggerOverlay: ChartOverlay | null = null;
+  private activeSnapshotOverlays: readonly ChartOverlay[] = [];
+  private destroyed = false;
+
+  constructor(
+    ws: VelaWorkspaceBridgeTarget,
+    options: VelaCellBridgeCoordinatorOptions,
+  ) {
+    this.ws = ws;
+    this.gatewayClient = options.gatewayClient;
+    this.projectionController = options.projectionController;
+    this.instruments = [...(options.instruments ?? [])];
+    this.defaultTimeframe = options.defaultTimeframe ?? "1h";
+    this.defaultMarketSubpanes = [...(options.enabledMarketSubpanes ?? [])];
+    this.overlayFilter = {
+      sources: options.initialOverlayFilter?.sources ?? [...ALL_OUTPUT_SOURCES],
+      ...(options.initialOverlayFilter?.kinds
+        ? { kinds: [...options.initialOverlayFilter.kinds] }
+        : {}),
+      kindGroups: options.initialOverlayFilter?.kindGroups ?? [...ALL_OVERLAY_KIND_GROUPS],
+      ...(options.initialOverlayFilter?.includeInactive !== undefined
+        ? { includeInactive: options.initialOverlayFilter.includeInactive }
+        : {}),
+    };
+
+    this.onSnapshotReplayChange = options.onSnapshotReplayChange;
+    this.onWorkspaceReplayBlocked = options.onWorkspaceReplayBlocked;
+    this.onSnapshotNavigationLocked = options.onSnapshotNavigationLocked;
+    this.onProtectedDeleteBlocked = options.onProtectedDeleteBlocked;
+    this.onSelectionChanged = options.onSelectionChanged;
+    this.onAlertCreated = options.onAlertCreated;
+    this.onCreateAlertRule = options.onCreateAlertRule;
+    this.onError = options.onError;
+
+    this.attach();
+    if (options.autoRegisterDrawingAction !== false) {
+      this.registerStructureAlertDrawingAction();
+    }
+    if (options.autoSubscribeGatewayEvents !== false) {
+      this.subscribeGatewayEvents();
+    }
+  }
+
+  setInstruments(instruments: readonly Instrument[]): void {
+    this.instruments = [...instruments];
+    this.projectionController.setInstruments(instruments);
+    for (const binding of this.cellBindings.values()) {
+      const nextInstrumentId = this.resolveCellInstrumentId(binding.cell);
+      if (nextInstrumentId !== binding.instrumentId) {
+        binding.instrumentId = nextInstrumentId;
+        binding.drawingBridge.onInstrumentChanged(nextInstrumentId);
+        this.projectionController.setChartMarket(
+          binding.cell.id,
+          binding.instrumentId,
+          binding.timeframe,
+        );
+      }
+      this.syncBindingOverlays(binding);
+    }
+  }
+
+  setDrafts(drafts: readonly ProposalDraft[]): void {
+    this.drafts = [...drafts];
+    for (const binding of this.cellBindings.values()) {
+      this.syncBindingOverlays(binding);
+    }
+  }
+
+  setOverlayFilter(filter: OverlayFilterCriteria): void {
+    this.overlayFilter = {
+      ...(filter.sources ? { sources: [...filter.sources] } : {}),
+      ...(filter.kinds ? { kinds: [...filter.kinds] } : {}),
+      ...(filter.kindGroups ? { kindGroups: [...filter.kindGroups] } : {}),
+      ...(filter.includeInactive !== undefined
+        ? { includeInactive: filter.includeInactive }
+        : {}),
+    };
+    for (const binding of this.cellBindings.values()) {
+      this.syncBindingOverlays(binding);
+    }
+  }
+
+  getOverlayFilter(): OverlayFilterCriteria {
+    return {
+      ...(this.overlayFilter.sources ? { sources: [...this.overlayFilter.sources] } : {}),
+      ...(this.overlayFilter.kinds ? { kinds: [...this.overlayFilter.kinds] } : {}),
+      ...(this.overlayFilter.kindGroups
+        ? { kindGroups: [...this.overlayFilter.kindGroups] }
+        : {}),
+      ...(this.overlayFilter.includeInactive !== undefined
+        ? { includeInactive: this.overlayFilter.includeInactive }
+        : {}),
+    };
+  }
+
+  getDrawingBridge(cellId: string): DrawingBridge | undefined {
+    return this.cellBindings.get(cellId)?.drawingBridge;
+  }
+
+  getBoundCellIds(): readonly string[] {
+    return Array.from(this.cellBindings.keys());
+  }
+
+  getSnapshotReplayState(): SnapshotReplayState {
+    return this.snapshotReplayState;
+  }
+
+  subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void {
+    this.snapshotListeners.add(listener);
+    listener(this.snapshotReplayState);
+    return () => {
+      this.snapshotListeners.delete(listener);
+    };
+  }
+
+  async startBarReplay(opts: WorkspaceReplayStartOptions): Promise<StartBarReplayResult> {
+    if (this.snapshotReplayState.active) {
+      this.notifyWorkspaceReplayBlocked();
+      return { started: false, blockedReason: "snapshot_replay_active" };
+    }
+    await this.ws.replay.start(opts);
+    return { started: true };
+  }
+
+  async enterSnapshotReplay(
+    snapshotId: string,
+    options: EnterSnapshotReplayOptions = {},
+  ): Promise<SnapshotReplayState> {
+    if (this.destroyed) {
+      throw new Error("VelaCellBridgeCoordinator has been destroyed");
+    }
+    if (!this.gatewayClient.replaySnapshot) {
+      throw new Error("GatewayClient does not support replaySnapshot()");
+    }
+
+    if (this.ws.replay.state.active) {
+      if (options.ifBarReplayActive === "reject") {
+        throw new Error(
+          "Workspace bar replay is active; exit bar replay before entering Snapshot Chart Replay",
+        );
+      }
+      this.ws.replay.stop();
+    }
+
+    const payload = await this.gatewayClient.replaySnapshot(snapshotId);
+    const targetCell = this.resolveTargetCell(options.cellId);
+    if (!targetCell) {
+      throw new Error("No live workspace cell available for Snapshot Chart Replay");
+    }
+
+    const binding = this.cellBindings.get(targetCell.id) ?? this.bindCell(targetCell);
+
+    // If switching directly from one snapshot to another on the same cell, keep original live context.
+    // If moving from cell A's snapshot to cell B's snapshot, exit cell A first.
+    if (this.snapshotReplayState.active && this.snapshotReplayState.cellId !== targetCell.id) {
+      await this.exitSnapshotReplay();
+    }
+
+    const previousContext: SnapshotReplayPreviousContext =
+      this.snapshotReplayState.active &&
+      this.snapshotReplayState.cellId === targetCell.id &&
+      this.snapshotReplayState.previousContext
+        ? this.snapshotReplayState.previousContext
+        : {
+            cellId: targetCell.id,
+            symbol: targetCell.symbol,
+            timeframe: targetCell.timeframe,
+            instrumentId: binding.instrumentId,
+          };
+
+    const sortedBars = [...payload.bars].sort((a, b) => a.tsEvent - b.tsEvent);
+    const markerBar = resolveReplayMarkerBar(sortedBars, options.triggerMeta?.triggerTs);
+    const triggerInfo = buildTriggerOverlay(payload, markerBar, options.triggerMeta);
+    const highlightBarRange =
+      triggerInfo.triggerBarTs !== null
+        ? {
+            from: triggerInfo.triggerBarTs,
+            to: expectedBarCloseTs(triggerInfo.triggerBarTs, payload.snapshot.timeframe),
+          }
+        : null;
+
+    this.activeSnapshotTriggerOverlay = triggerInfo.overlay;
+    this.activeSnapshotOverlays = triggerInfo.overlay
+      ? [...payload.overlays, triggerInfo.overlay]
+      : [...payload.overlays];
+
+    this.updateSnapshotReplayState({
+      active: true,
+      cellId: targetCell.id,
+      snapshotId: payload.snapshot.snapshotId,
+      snapshot: payload.snapshot,
+      parameterSource: payload.parameterSource,
+      pluginContext: payload.snapshot.pluginContext ?? [],
+      pluginWarnings: payload.pluginWarnings ?? [],
+      triggerBarTs: triggerInfo.triggerBarTs,
+      triggerPrice: triggerInfo.triggerPrice,
+      triggerLabel: triggerInfo.triggerLabel,
+      locked: true,
+      previousContext,
+    });
+
+    binding.readOnly = true;
+    binding.drawingBridge.setReadOnly(true);
+    this.lockCellNavigation(binding);
+
+    const snapshotVelaTf = toWorkspaceTimeframe(payload.snapshot.timeframe);
+    const snapshotOhlcv = normalizeOhlcvBars(sortedBars);
+
+    binding.applyingSnapshotMarket = true;
+    try {
+      await targetCell.chart.setMarket({
+        symbol: payload.snapshot.instrumentId,
+        timeframe: snapshotVelaTf,
+        data: snapshotOhlcv,
+        force: true,
+      });
+    } finally {
+      binding.applyingSnapshotMarket = false;
+    }
+
+    binding.instrumentId = payload.snapshot.instrumentId;
+    binding.timeframe = payload.snapshot.timeframe;
+    binding.bars = sortedBars;
+    binding.fallbackEndTs = sortedBars[sortedBars.length - 1]?.tsEvent;
+    binding.derivatives = payload.derivatives ?? [];
+    binding.liquidations = payload.liquidations ?? [];
+    binding.orderBookSummaries = payload.orderBookSummaries ?? [];
+
+    this.projectionController.setChartReadOnly(targetCell.id, true, highlightBarRange);
+    this.projectionController.syncChartState(targetCell.id, {
+      ...payload,
+      overlays: filterChartOverlays(this.activeSnapshotOverlays, this.overlayFilter),
+    });
+    this.projectionController.syncMarketData(targetCell.id, {
+      bars: sortedBars,
+      timeframe: payload.snapshot.timeframe,
+      contractType: resolveContractTypeForSymbol(payload.snapshot.instrumentId, this.instruments),
+      derivatives: binding.derivatives,
+      liquidations: binding.liquidations,
+      orderBookSummaries: binding.orderBookSummaries,
+    });
+
+    this.syncBindingOverlays(binding);
+    this.centerViewportOnTriggerBar(
+      targetCell.chart,
+      sortedBars,
+      payload.snapshot.timeframe,
+      triggerInfo.triggerBarTs,
+    );
+    this.applyTriggerTimelineMark(
+      targetCell.chart,
+      payload.snapshot.snapshotId,
+      triggerInfo.triggerBarTs,
+      triggerInfo.triggerLabel,
+    );
+
+    const contextBadge =
+      payload.parameterSource === "SNAPSHOT_CONTEXT"
+        ? `Snapshot Plugin Context (${(payload.snapshot.pluginContext ?? []).length})`
+        : "Current Config Fallback";
+    this.ws.toast?.(
+      `Snapshot Replay [READ-ONLY]: ${payload.snapshot.snapshotId} · ${contextBadge}`,
+      "info",
+    );
+
+    return this.snapshotReplayState;
+  }
+
+  async exitSnapshotReplay(): Promise<SnapshotReplayState> {
+    if (!this.snapshotReplayState.active) {
+      return this.snapshotReplayState;
+    }
+
+    const prevState = this.snapshotReplayState;
+    const cellId = prevState.cellId;
+    const prevCtx = prevState.previousContext;
+    const binding = cellId ? this.cellBindings.get(cellId) : undefined;
+
+    this.activeSnapshotTriggerOverlay = null;
+    this.activeSnapshotOverlays = [];
+    this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+
+    if (binding) {
+      this.unlockCellNavigation(binding);
+      binding.readOnly = false;
+      binding.drawingBridge.setReadOnly(false);
+      this.clearTriggerTimelineMark(binding.cell.chart, prevState.snapshotId);
+      this.projectionController.setChartReadOnly(binding.cell.id, false, null);
+
+      if (prevCtx) {
+        const prevTalariaTf =
+          velaTimeframeToTalaria(prevCtx.timeframe) ?? this.defaultTimeframe;
+        binding.applyingSnapshotMarket = true;
+        try {
+          await binding.cell.chart.setMarket({
+            symbol: prevCtx.symbol,
+            timeframe: prevCtx.timeframe,
+            force: true,
+          });
+        } finally {
+          binding.applyingSnapshotMarket = false;
+        }
+        binding.instrumentId = prevCtx.instrumentId;
+        binding.timeframe = prevTalariaTf;
+        binding.drawingBridge.onInstrumentChanged(prevCtx.instrumentId);
+        this.projectionController.setChartMarket(
+          binding.cell.id,
+          prevCtx.instrumentId,
+          prevTalariaTf,
+        );
+        await this.syncCell(binding.cell.id);
+      } else {
+        this.syncBindingOverlays(binding);
+      }
+    }
+
+    return this.snapshotReplayState;
+  }
+
+  async syncCell(cellId: string): Promise<void> {
+    const binding = this.cellBindings.get(cellId);
+    if (!binding || binding.readOnly) return;
+
+    const { instrumentId, timeframe } = binding;
+    try {
+      const [chartState, overlayList, draftList] = await Promise.all([
+        this.gatewayClient.computeChartState(instrumentId, timeframe),
+        this.gatewayClient.listOverlays(instrumentId, timeframe),
+        this.gatewayClient.listDrafts(instrumentId, "PENDING_REVIEW"),
+      ]);
+      if (this.destroyed || binding.readOnly) return;
+
+      this.drafts = [
+        ...this.drafts.filter((d) => d.instrumentId !== instrumentId),
+        ...draftList,
+      ];
+      binding.persistedOverlays = overlayList;
+      binding.projectedOverlays = chartState.overlays;
+
+      this.projectionController.syncChartState(cellId, chartState);
+      this.syncBindingOverlays(binding);
+    } catch (error) {
+      this.reportError(error);
+    }
+  }
+
+  async refreshAll(): Promise<void> {
+    await Promise.all(
+      Array.from(this.cellBindings.keys()).map((cellId) => this.syncCell(cellId)),
+    );
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+
+    for (const binding of this.cellBindings.values()) {
+      this.unlockCellNavigation(binding);
+    }
+
+    if (this.restoreReplayStartFn) {
+      this.restoreReplayStartFn();
+      this.restoreReplayStartFn = null;
+    }
+
+    if (this.unregisterDrawingActionFn) {
+      this.unregisterDrawingActionFn();
+      this.unregisterDrawingActionFn = null;
+    }
+
+    if (this.gatewayEventsUnsub) {
+      this.gatewayEventsUnsub();
+      this.gatewayEventsUnsub = null;
+    }
+
+    for (const off of this.workspaceUnsubs.splice(0)) {
+      try {
+        off();
+      } catch {
+        // Ignore teardown failures
+      }
+    }
+
+    for (const cellId of Array.from(this.cellBindings.keys())) {
+      this.unbindCell(cellId);
+    }
+    this.snapshotListeners.clear();
+  }
+
+  private attach(): void {
+    for (const cell of this.ws.cells()) {
+      this.bindCell(cell);
+    }
+
+    this.workspaceUnsubs.push(
+      this.ws.on("cell:created", ({ id }) => {
+        const cell = this.ws.cells().find((c) => c.id === id);
+        if (cell) {
+          this.bindCell(cell);
+          void this.syncCell(cell.id);
+        }
+      }),
+      this.ws.on("cell:destroyed", ({ id }) => {
+        if (this.snapshotReplayState.active && this.snapshotReplayState.cellId === id) {
+          const prevBinding = this.cellBindings.get(id);
+          if (prevBinding) {
+            this.unlockCellNavigation(prevBinding);
+          }
+          this.activeSnapshotTriggerOverlay = null;
+          this.activeSnapshotOverlays = [];
+          this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+        }
+        this.unbindCell(id);
+      }),
+      this.ws.replay.on("replay:start", () => {
+        if (this.snapshotReplayState.active) {
+          this.ws.replay.stop();
+          this.notifyWorkspaceReplayBlocked();
+        }
+      }),
+    );
+
+    this.installReplayStartGuard();
+  }
+
+  private installReplayStartGuard(): void {
+    const replay = this.ws.replay;
+    if (!replay || typeof replay.start !== "function") return;
+    const hasOwn = Object.prototype.hasOwnProperty.call(replay, "start");
+    const originalStart = replay.start;
+    const coordinator = this;
+
+    const guardedStart: typeof originalStart = async (opts) => {
+      if (coordinator.snapshotReplayState.active) {
+        coordinator.notifyWorkspaceReplayBlocked();
+        return;
+      }
+      return originalStart.call(replay, opts);
+    };
+
+    try {
+      Object.defineProperty(replay, "start", {
+        configurable: true,
+        writable: true,
+        value: guardedStart,
+      });
+      this.restoreReplayStartFn = () => {
+        try {
+          if (hasOwn) {
+            Object.defineProperty(replay, "start", {
+              configurable: true,
+              writable: true,
+              value: originalStart,
+            });
+          } else {
+            delete (replay as unknown as Record<string, unknown>).start;
+          }
+        } catch {
+          // Ignore restore errors on non-configurable objects
+        }
+      };
+    } catch {
+      // Fallback relies on `replay:start` event listener
+    }
+  }
+
+  private bindCell(cell: VelaWorkspaceCellLike): CellBindingRecord {
+    const existing = this.cellBindings.get(cell.id);
+    if (existing) {
+      return existing;
+    }
+
+    const instrumentId = this.resolveCellInstrumentId(cell);
+    const timeframe = this.resolveCellTimeframe(cell);
+    const context = this.buildDrawingContext(instrumentId);
+
+    const drawingBridge = new DrawingBridge(context);
+    const record: CellBindingRecord = {
+      cell,
+      drawingBridge,
+      unsubs: [],
+      instrumentId,
+      timeframe,
+      readOnly: false,
+      persistedOverlays: [],
+      projectedOverlays: [],
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      bars: [],
+    };
+
+    drawingBridge.setCallbacks({
+      onCreateOverlay: (input) => this.handleCreateOverlay(record, input),
+      onEditOverlayGeometry: (overlayId, geometry, title) =>
+        this.handleEditOverlayGeometry(record, overlayId, geometry, title),
+      onDeactivateOverlay: (overlayId) => this.handleDeactivateOverlay(record, overlayId),
+      onRestoreOverlay: (overlay) => this.handleRestoreOverlay(record, overlay),
+      onProtectedDeleteBlocked: (overlay) => {
+        this.onProtectedDeleteBlocked?.(overlay);
+        this.ws.toast?.(`Protected Core structure cannot be deleted: ${overlay.title}`, "info");
+      },
+      onSelectionChanged: (overlayIds) => {
+        this.onSelectionChanged?.(cell.id, overlayIds);
+      },
+    });
+
+    drawingBridge.attach(cell.chart, context);
+    this.projectionController.bindChart(cell.id, cell.chart, {
+      instrumentId,
+      timeframe,
+      contractType: resolveContractTypeForSymbol(instrumentId, this.instruments),
+      enabledMarketSubpanes: this.defaultMarketSubpanes,
+    });
+
+    if (typeof cell.chart.on === "function") {
+      record.unsubs.push(
+        cell.chart.on("market:changed", () => {
+          this.handleCellMarketChanged(record);
+        }),
+      );
+    }
+
+    this.cellBindings.set(cell.id, record);
+    return record;
+  }
+
+  private unbindCell(cellId: string): void {
+    const record = this.cellBindings.get(cellId);
+    if (!record) return;
+
+    this.unlockCellNavigation(record);
+    for (const off of record.unsubs) {
+      try {
+        off();
+      } catch {
+        // Ignore unsubscribe failures
+      }
+    }
+    record.drawingBridge.detach();
+    this.projectionController.unbindChart(cellId);
+    this.cellBindings.delete(cellId);
+  }
+
+  private handleCellMarketChanged(record: CellBindingRecord): void {
+    if (record.applyingSnapshotMarket) {
+      return;
+    }
+
+    if (
+      this.snapshotReplayState.active &&
+      this.snapshotReplayState.cellId === record.cell.id &&
+      this.snapshotReplayState.snapshot
+    ) {
+      const snap = this.snapshotReplayState.snapshot;
+      const snapTf = toWorkspaceTimeframe(snap.timeframe);
+      const currentMarket = record.cell.chart.market;
+      const attemptedSymbol = currentMarket?.symbol ?? record.cell.symbol;
+      const attemptedTimeframe = currentMarket?.timeframe ?? record.cell.timeframe;
+
+      if (attemptedSymbol !== snap.instrumentId || attemptedTimeframe !== snapTf) {
+        this.notifyNavigationLocked(record.cell.id, attemptedSymbol, attemptedTimeframe);
+        record.applyingSnapshotMarket = true;
+        try {
+          void record.cell.chart.setMarket({
+            symbol: snap.instrumentId,
+            timeframe: snapTf,
+            data: normalizeOhlcvBars(record.bars),
+            force: true,
+          });
+        } finally {
+          record.applyingSnapshotMarket = false;
+        }
+      }
+      return;
+    }
+
+    const nextInstrumentId = this.resolveCellInstrumentId(record.cell);
+    const nextTimeframe = this.resolveCellTimeframe(record.cell);
+    const instrumentChanged = nextInstrumentId !== record.instrumentId;
+    const timeframeChanged = nextTimeframe !== record.timeframe;
+    if (!instrumentChanged && !timeframeChanged) {
+      return;
+    }
+
+    record.instrumentId = nextInstrumentId;
+    record.timeframe = nextTimeframe;
+    if (instrumentChanged) {
+      record.persistedOverlays = [];
+      record.projectedOverlays = [];
+      record.derivatives = [];
+      record.liquidations = [];
+      record.orderBookSummaries = [];
+      record.drawingBridge.onInstrumentChanged(nextInstrumentId);
+    }
+    this.projectionController.setChartMarket(record.cell.id, nextInstrumentId, nextTimeframe);
+    this.syncBindingOverlays(record);
+    void this.syncCell(record.cell.id);
+  }
+
+  private lockCellNavigation(record: CellBindingRecord): void {
+    const cell = record.cell;
+    const coordinator = this;
+
+    if (typeof cell.setSymbol === "function" && !record.lockedSetSymbol) {
+      const hadOwn = Object.prototype.hasOwnProperty.call(cell, "setSymbol");
+      const original = cell.setSymbol;
+      record.lockedSetSymbol = original;
+      record.hadOwnSetSymbol = hadOwn;
+      try {
+        Object.defineProperty(cell, "setSymbol", {
+          configurable: true,
+          writable: true,
+          value: (attemptedSymbol: string) => {
+            coordinator.notifyNavigationLocked(cell.id, attemptedSymbol, undefined);
+          },
+        });
+      } catch {
+        record.lockedSetSymbol = undefined;
+      }
+    }
+
+    if (typeof cell.setTimeframe === "function" && !record.lockedSetTimeframe) {
+      const hadOwn = Object.prototype.hasOwnProperty.call(cell, "setTimeframe");
+      const original = cell.setTimeframe;
+      record.lockedSetTimeframe = original;
+      record.hadOwnSetTimeframe = hadOwn;
+      try {
+        Object.defineProperty(cell, "setTimeframe", {
+          configurable: true,
+          writable: true,
+          value: (attemptedTimeframe: string) => {
+            coordinator.notifyNavigationLocked(cell.id, undefined, attemptedTimeframe);
+          },
+        });
+      } catch {
+        record.lockedSetTimeframe = undefined;
+      }
+    }
+  }
+
+  private unlockCellNavigation(record: CellBindingRecord): void {
+    const cell = record.cell;
+    if (record.lockedSetSymbol) {
+      try {
+        if (record.hadOwnSetSymbol) {
+          Object.defineProperty(cell, "setSymbol", {
+            configurable: true,
+            writable: true,
+            value: record.lockedSetSymbol,
+          });
+        } else {
+          delete (cell as unknown as Record<string, unknown>).setSymbol;
+        }
+      } catch {
+        // Ignore restore errors
+      }
+      record.lockedSetSymbol = undefined;
+      record.hadOwnSetSymbol = undefined;
+    }
+
+    if (record.lockedSetTimeframe) {
+      try {
+        if (record.hadOwnSetTimeframe) {
+          Object.defineProperty(cell, "setTimeframe", {
+            configurable: true,
+            writable: true,
+            value: record.lockedSetTimeframe,
+          });
+        } else {
+          delete (cell as unknown as Record<string, unknown>).setTimeframe;
+        }
+      } catch {
+        // Ignore restore errors
+      }
+      record.lockedSetTimeframe = undefined;
+      record.hadOwnSetTimeframe = undefined;
+    }
+  }
+
+  private notifyNavigationLocked(
+    cellId: string,
+    attemptedSymbol?: string,
+    attemptedTimeframe?: string,
+  ): void {
+    this.onSnapshotNavigationLocked?.({
+      cellId,
+      ...(attemptedSymbol !== undefined ? { attemptedSymbol } : {}),
+      ...(attemptedTimeframe !== undefined ? { attemptedTimeframe } : {}),
+    });
+    this.ws.toast?.(
+      "Snapshot Replay is read-only: exit Snapshot Replay before switching symbol or timeframe.",
+      "info",
+    );
+  }
+
+  private notifyWorkspaceReplayBlocked(): void {
+    this.onWorkspaceReplayBlocked?.(this.snapshotReplayState);
+    this.ws.toast?.(
+      "Bar Replay is blocked while Snapshot Chart Replay is active.",
+      "info",
+    );
+  }
+
+  private async handleCreateOverlay(
+    record: CellBindingRecord,
+    input: CreateCanvasOverlayInput,
+  ): Promise<ChartOverlay | null> {
+    if (record.readOnly) return null;
+    const nowTs = Date.now();
+    const overlay: ChartOverlay = {
+      overlayId: input.overlayId,
+      instrumentId: record.instrumentId,
+      timeframe: record.timeframe,
+      kind: input.kind,
+      source: "HUMAN",
+      title: input.title,
+      geometry: input.geometry,
+      lineage: [],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    };
+    const saved = await this.gatewayClient.upsertOverlay(overlay);
+    this.upsertLocalPersistedOverlay(record.instrumentId, saved);
+    return saved;
+  }
+
+  private async handleEditOverlayGeometry(
+    record: CellBindingRecord,
+    overlayId: string,
+    geometry: ChartOverlayGeometry,
+    title?: string,
+  ): Promise<ChartOverlay | null> {
+    if (record.readOnly) return null;
+    const patch = { geometry, ...(title !== undefined ? { title } : {}) };
+    const existing = this.findOverlayInRecord(record, overlayId);
+
+    if (overlayId.startsWith("draft:") && existing) {
+      const promoted = this.buildHumanLineagePromotion(existing, geometry, title);
+      const saved = await this.gatewayClient.upsertOverlay(promoted);
+      this.upsertLocalPersistedOverlay(record.instrumentId, saved);
+      return saved;
+    }
+
+    try {
+      const saved = await this.gatewayClient.editOverlayAsHuman(overlayId, patch);
+      this.upsertLocalPersistedOverlay(record.instrumentId, saved);
+      return saved;
+    } catch (error) {
+      const isNotFound = error instanceof GatewayHttpError && error.statusCode === 404;
+      if (!isNotFound || !existing || existing.source === "HUMAN") {
+        throw error;
+      }
+      const promoted = this.buildHumanLineagePromotion(existing, geometry, title);
+      const saved = await this.gatewayClient.upsertOverlay(promoted);
+      this.upsertLocalPersistedOverlay(record.instrumentId, saved);
+      return saved;
+    }
+  }
+
+  private buildHumanLineagePromotion(
+    existing: ChartOverlay,
+    geometry: ChartOverlayGeometry,
+    title?: string,
+  ): ChartOverlay {
+    const nowTs = Date.now();
+    const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+    return {
+      ...existing,
+      overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+      source: "HUMAN",
+      title: title ?? existing.title,
+      geometry,
+      lineage: [
+        ...existing.lineage,
+        {
+          parentOverlayId: existing.overlayId,
+          rootOverlayId,
+          previousSource: existing.source,
+          editedBy: "human",
+          editedTs: nowTs,
+        },
+      ],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    };
+  }
+
+  private async handleDeactivateOverlay(
+    record: CellBindingRecord,
+    overlayId: string,
+  ): Promise<ChartOverlay | null> {
+    if (record.readOnly) return null;
+    if (overlayId.startsWith("draft:")) {
+      return null;
+    }
+    if (this.gatewayClient.deactivateOverlay) {
+      const deactivated = await this.gatewayClient.deactivateOverlay(overlayId);
+      this.upsertLocalPersistedOverlay(record.instrumentId, deactivated);
+      return deactivated;
+    }
+    const existing = this.findOverlayInRecord(record, overlayId);
+    if (!existing) return null;
+    const deactivated = await this.gatewayClient.upsertOverlay({
+      ...existing,
+      active: false,
+      updatedTs: Date.now(),
+    });
+    this.upsertLocalPersistedOverlay(record.instrumentId, deactivated);
+    return deactivated;
+  }
+
+  private async handleRestoreOverlay(
+    record: CellBindingRecord,
+    overlay: ChartOverlay,
+  ): Promise<ChartOverlay | null> {
+    if (record.readOnly) return null;
+    const restored = await this.gatewayClient.upsertOverlay({
+      ...overlay,
+      active: true,
+      updatedTs: Date.now(),
+    });
+    this.upsertLocalPersistedOverlay(record.instrumentId, restored);
+    return restored;
+  }
+
+  private findOverlayInRecord(
+    record: CellBindingRecord,
+    overlayId: string,
+  ): ChartOverlay | undefined {
+    const all = reconcileCellOverlays(
+      record.persistedOverlays,
+      record.projectedOverlays,
+      this.drafts,
+      record.instrumentId,
+    );
+    return all.find((ov) => ov.overlayId === overlayId);
+  }
+
+  private upsertLocalPersistedOverlay(instrumentId: string, overlay: ChartOverlay): void {
+    for (const binding of this.cellBindings.values()) {
+      if (binding.instrumentId !== instrumentId || binding.readOnly) continue;
+      const next = binding.persistedOverlays.filter(
+        (ov) => ov.overlayId !== overlay.overlayId,
+      );
+      if (overlay.active) {
+        next.push(overlay);
+      }
+      binding.persistedOverlays = next;
+      this.syncBindingOverlays(binding);
+    }
+  }
+
+  private syncBindingOverlays(record: CellBindingRecord): void {
+    const context = this.buildDrawingContext(record.instrumentId, record.fallbackEndTs);
+    if (record.readOnly) {
+      const filteredSnapshot = filterChartOverlays(
+        this.activeSnapshotOverlays,
+        this.overlayFilter,
+      );
+      record.drawingBridge.syncOverlays([], context);
+      this.projectionController.syncOverlays(record.cell.id, filteredSnapshot);
+      return;
+    }
+
+    const combined = reconcileCellOverlays(
+      record.persistedOverlays,
+      record.projectedOverlays,
+      this.drafts,
+      record.instrumentId,
+    );
+    const filtered = filterChartOverlays(combined, this.overlayFilter);
+    const editable = filtered.filter((ov) => isEditableDrawingOverlay(ov));
+    const readOnlyProjected = filtered.filter((ov) => !isEditableDrawingOverlay(ov));
+
+    record.drawingBridge.syncOverlays(editable, context);
+    this.projectionController.syncOverlays(record.cell.id, readOnlyProjected);
+  }
+
+  private buildDrawingContext(
+    instrumentId: string,
+    fallbackEndTs?: number,
+  ): DrawingBridgeContext {
+    const inst = resolveInstrumentForSymbol(instrumentId, this.instruments);
+    return {
+      instrumentId,
+      ...(inst ? { priceTick: inst.priceTick, priceScale: inst.priceScale } : {}),
+      ...(fallbackEndTs !== undefined ? { fallbackEndTs } : {}),
+    };
+  }
+
+  private resolveTargetCell(explicitCellId?: string): VelaWorkspaceCellLike | null {
+    const cells = this.ws.cells();
+    if (explicitCellId) {
+      const found = cells.find((c) => c.id === explicitCellId);
+      if (found) return found;
+    }
+    return this.ws.active ?? cells[0] ?? null;
+  }
+
+  private resolveCellInstrumentId(cell: VelaWorkspaceCellLike): string {
+    const raw = cell.chart?.market?.symbol ?? cell.symbol;
+    const resolved = resolveInstrumentForSymbol(raw, this.instruments);
+    return resolved?.instrumentId ?? raw;
+  }
+
+  private resolveCellTimeframe(cell: VelaWorkspaceCellLike): Timeframe {
+    const raw = cell.chart?.market?.timeframe ?? cell.timeframe;
+    return velaTimeframeToTalaria(raw) ?? this.defaultTimeframe;
+  }
+
+  private centerViewportOnTriggerBar(
+    chart: Vela,
+    sortedBars: readonly BarRecord[],
+    timeframe: Timeframe,
+    triggerBarTs: number | null,
+  ): void {
+    if (sortedBars.length === 0 || typeof chart.setVisibleRange !== "function") return;
+    const targetTs = triggerBarTs ?? sortedBars[sortedBars.length - 1]!.tsEvent;
+    const tfMs = timeframeToMs(timeframe);
+    const span = tfMs * 60;
+    const earliestTs = sortedBars[0]!.tsEvent;
+    const latestTs = sortedBars[sortedBars.length - 1]!.tsEvent;
+
+    let from = targetTs - Math.round(span * 0.65);
+    let to = targetTs + Math.round(span * 0.35);
+    if (from < earliestTs - tfMs * 2) {
+      from = earliestTs - tfMs * 2;
+      to = Math.max(to, from + span);
+    }
+    if (to < targetTs + tfMs * 2) {
+      to = targetTs + tfMs * 2;
+    }
+    if (to > latestTs + tfMs * 6) {
+      to = latestTs + tfMs * 6;
+    }
+    chart.setVisibleRange({ from, to });
+  }
+
+  private applyTriggerTimelineMark(
+    chart: Vela,
+    snapshotId: string,
+    triggerBarTs: number | null,
+    triggerLabel: string | null,
+  ): void {
+    if (triggerBarTs === null || !chart.marks) return;
+    try {
+      chart.marks.defineGroup({ id: "snapshot-trigger", label: "Snapshot Trigger" });
+      chart.marks.add({
+        id: `snapshot-trigger:${snapshotId}`,
+        group: "snapshot-trigger",
+        time: triggerBarTs,
+        glyph: {
+          shape: "diamond",
+          color: "#f59e0b",
+          letter: "!",
+        },
+        title: triggerLabel ?? "Snapshot Trigger",
+      });
+    } catch {
+      // Ignore if marks are unsupported on a test mock
+    }
+  }
+
+  private clearTriggerTimelineMark(chart: Vela, snapshotId: string | null): void {
+    if (!snapshotId || !chart.marks) return;
+    try {
+      chart.marks.remove(`snapshot-trigger:${snapshotId}`);
+    } catch {
+      // Ignore if marks are unsupported on a test mock
+    }
+  }
+
+  private registerStructureAlertDrawingAction(): void {
+    const coordinator = this;
+    this.unregisterDrawingActionFn = registerDrawingAction({
+      id: TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID,
+      icon: "bell",
+      label: msg(TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID, "Create Structure Alert"),
+      order: 10,
+      surfaces: ["toolbar", "settings"],
+      when: (drawing) => {
+        if (velaTypeToOverlayKind(drawing.type) === null) {
+          return false;
+        }
+        const ownerBinding = coordinator.findBindingForDrawing(drawing.id);
+        if (ownerBinding?.readOnly) {
+          return false;
+        }
+        if (
+          !ownerBinding &&
+          coordinator.snapshotReplayState.active &&
+          coordinator.snapshotReplayState.cellId === coordinator.ws.active?.id
+        ) {
+          return false;
+        }
+        return true;
+      },
+      run: (ctx, drawing) => {
+        void coordinator.createAlertFromDrawing(ctx, drawing);
+      },
+    });
+  }
+
+  async createAlertFromDrawing(
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ): Promise<AlertRule | null> {
+    const binding =
+      this.findBindingByChart(ctx.chart) ??
+      this.findBindingForDrawing(drawing.id) ??
+      this.cellBindings.get(this.ws.active?.id ?? "");
+
+    if (!binding || binding.readOnly) {
+      return null;
+    }
+
+    await binding.drawingBridge.getPendingMutations();
+
+    const overlayId = binding.drawingBridge.getOverlayIdForDrawing(drawing.id);
+    const knownOverlay = overlayId
+      ? this.findOverlayInRecord(binding, overlayId)
+      : undefined;
+    const timeframe =
+      velaTimeframeToTalaria(ctx.timeframe) ?? binding.timeframe ?? this.defaultTimeframe;
+    const instrumentId = binding.instrumentId;
+    const nowTs = Date.now();
+    const title =
+      knownOverlay?.title ??
+      drawing.text?.value?.trim() ??
+      `${drawing.type.toUpperCase()} Alert`;
+
+    let condition: AlertRule["condition"];
+    if (overlayId && !overlayId.startsWith("draft:")) {
+      condition = { kind: "overlay_touch", overlayId };
+    } else if (drawing.anchors.length > 0 && Number.isFinite(drawing.anchors[0]!.price)) {
+      const inst = resolveInstrumentForSymbol(instrumentId, this.instruments);
+      const threshold = quantizePriceToDecimalStr(drawing.anchors[0]!.price, {
+        ...(inst ? { priceTick: inst.priceTick, priceScale: inst.priceScale } : {}),
+      });
+      condition = { kind: "price_cross_above", threshold };
+    } else {
+      return null;
+    }
+
+    const rule: AlertRule = {
+      alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
+      instrumentId,
+      timeframe,
+      name: `Structure: ${title}`.slice(0, 80),
+      condition,
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    };
+
+    try {
+      const saved = this.onCreateAlertRule
+        ? ((await this.onCreateAlertRule(rule, ctx, drawing)) ?? rule)
+        : await this.gatewayClient.upsertAlertRule(rule);
+      this.onAlertCreated?.(saved);
+      ctx.toast?.(`Created structure alert: ${saved.name}`, "success");
+      return saved;
+    } catch (error) {
+      this.reportError(error);
+      ctx.toast?.(
+        `Failed to create alert: ${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+      return null;
+    }
+  }
+
+  private findBindingByChart(chart: Vela | undefined): CellBindingRecord | undefined {
+    if (!chart) return undefined;
+    for (const binding of this.cellBindings.values()) {
+      if (binding.cell.chart === chart) {
+        return binding;
+      }
+    }
+    return undefined;
+  }
+
+  private findBindingForDrawing(drawingId: string): CellBindingRecord | undefined {
+    for (const binding of this.cellBindings.values()) {
+      if (binding.drawingBridge.getOverlayIdForDrawing(drawingId) !== null) {
+        return binding;
+      }
+      try {
+        if (binding.cell.chart.drawings.all().some((d) => d.id === drawingId)) {
+          return binding;
+        }
+      } catch {
+        // Ignore if drawings.all() is unavailable on a mock
+      }
+    }
+    return undefined;
+  }
+
+  private subscribeGatewayEvents(): void {
+    this.gatewayEventsUnsub = this.gatewayClient.subscribeEvents((event: CoreEvent) => {
+      if (this.destroyed) return;
+      this.handleCoreEvent(event);
+    });
+  }
+
+  private handleCoreEvent(event: CoreEvent): void {
+    switch (event.type) {
+      case "plugin.evaluated": {
+        for (const binding of this.cellBindings.values()) {
+          if (
+            binding.readOnly ||
+            binding.instrumentId !== event.instrumentId ||
+            binding.timeframe !== event.timeframe
+          ) {
+            continue;
+          }
+          const retainedOther = binding.projectedOverlays.filter(
+            (ov) => ov.pluginId !== event.pluginId,
+          );
+          binding.projectedOverlays = [...retainedOther, ...event.overlays];
+          this.projectionController.applyPluginEvaluated(binding.cell.id, event);
+          this.syncBindingOverlays(binding);
+        }
+        break;
+      }
+      case "overlay.updated": {
+        this.upsertLocalPersistedOverlay(event.overlay.instrumentId, event.overlay);
+        break;
+      }
+      case "market.derivative": {
+        for (const binding of this.cellBindings.values()) {
+          if (binding.readOnly || binding.instrumentId !== event.record.instrumentId) continue;
+          binding.derivatives = upsertLiveDerivativeRecord(
+            binding.derivatives,
+            event.record,
+          );
+          this.pushLiveMarketData(binding);
+        }
+        break;
+      }
+      case "market.liquidation": {
+        for (const binding of this.cellBindings.values()) {
+          if (binding.readOnly || binding.instrumentId !== event.record.instrumentId) continue;
+          binding.liquidations = mergeLiquidationRecords(
+            binding.liquidations,
+            [event.record],
+            (r) => r.eventId ?? `${r.instrumentId}|${r.tsEvent}|${r.side}|${r.price}|${r.qty}`,
+          );
+          this.pushLiveMarketData(binding);
+        }
+        break;
+      }
+      case "market.orderbook_summary": {
+        for (const binding of this.cellBindings.values()) {
+          if (binding.readOnly || binding.instrumentId !== event.record.instrumentId) continue;
+          binding.orderBookSummaries = mergeOrderBookSummaries(
+            binding.orderBookSummaries,
+            [event.record],
+          );
+          this.pushLiveMarketData(binding);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private pushLiveMarketData(binding: CellBindingRecord): void {
+    const input: MarketDataProjectionInput = {
+      bars: binding.bars,
+      timeframe: binding.timeframe,
+      contractType: resolveContractTypeForSymbol(binding.instrumentId, this.instruments),
+      derivatives: binding.derivatives,
+      liquidations: binding.liquidations,
+      orderBookSummaries: binding.orderBookSummaries,
+    };
+    this.projectionController.syncMarketData(binding.cell.id, input);
+  }
+
+  private updateSnapshotReplayState(next: SnapshotReplayState): void {
+    this.snapshotReplayState = next;
+    for (const listener of this.snapshotListeners) {
+      listener(next);
+    }
+    this.onSnapshotReplayChange?.(next);
+  }
+
+  private reportError(error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    this.onError?.(err);
+  }
+}
+
+export interface AttachVelaCoreBridgeDeps {
+  readonly gatewayClient: TalariaGatewayClient;
+  readonly instruments?: readonly Instrument[];
+  readonly plugins?: readonly PluginDescriptor[];
+  readonly defaultTimeframe?: Timeframe;
+  readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
+  readonly initialOverlayFilter?: OverlayFilterCriteria;
+  readonly autoRegisterNativeIndicators?: boolean;
+  readonly autoRegisterDrawingAction?: boolean;
+  readonly autoSubscribeGatewayEvents?: boolean;
+  readonly autoManageNativeHandles?: boolean;
+  readonly onSnapshotReplayChange?: (state: SnapshotReplayState) => void;
+  readonly onWorkspaceReplayBlocked?: (state: SnapshotReplayState) => void;
+  readonly onSnapshotNavigationLocked?: (info: {
+    readonly cellId: string;
+    readonly attemptedSymbol?: string;
+    readonly attemptedTimeframe?: string;
+  }) => void;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
+  readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  readonly onAlertCreated?: (rule: AlertRule) => void;
+  readonly onCreateAlertRule?: (
+    rule: AlertRule,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<AlertRule | void> | AlertRule | void;
+  readonly onMarketSubpaneToggle?: (
+    cellId: string,
+    key: MarketDataSubpaneKey,
+    visible: boolean,
+  ) => void;
+  readonly onPluginConfigSynced?: (
+    pluginId: string,
+    enabled: boolean,
+    params: Record<string, unknown>,
+  ) => void;
+  readonly onError?: (error: Error) => void;
+}
+
+export interface VelaCoreBridgeHandle {
+  readonly projectionController: VelaCoreProjectionController;
+  readonly cellBridge: VelaCellBridgeCoordinator;
+  enterSnapshotReplay(
+    snapshotId: string,
+    options?: EnterSnapshotReplayOptions,
+  ): Promise<SnapshotReplayState>;
+  exitSnapshotReplay(): Promise<SnapshotReplayState>;
+  getSnapshotReplayState(): SnapshotReplayState;
+  subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void;
+  startBarReplay(options: WorkspaceReplayStartOptions): Promise<StartBarReplayResult>;
+  setOverlayFilter(filter: OverlayFilterCriteria): void;
+  getOverlayFilter(): OverlayFilterCriteria;
+  setInstruments(instruments: readonly Instrument[]): void;
+  setPlugins(plugins: readonly PluginDescriptor[]): void;
+  setDrafts(drafts: readonly ProposalDraft[]): void;
+  setEnabledMarketSubpanes(cellId: string, keys: readonly MarketDataSubpaneKey[]): void;
+  syncCell(cellId: string): Promise<void>;
+  refreshAll(): Promise<void>;
+  getDrawingBridge(cellId: string): DrawingBridge | undefined;
+  detach(): void;
+}
+
+/**
+ * Single entrypoint attaching Core projections, raw market-data subpanes,
+ * per-cell `DrawingBridge` lifecycle, `registerDrawingAction`, and dual-replay
+ * mutual exclusion onto a `VelaWorkspaceLike` instance.
+ */
+export function attachVelaCoreBridge(
+  ws: VelaWorkspaceBridgeTarget,
+  deps: AttachVelaCoreBridgeDeps,
+): VelaCoreBridgeHandle {
+  const projectionController = new VelaCoreProjectionController({
+    gatewayClient: deps.gatewayClient,
+    instruments: deps.instruments,
+    plugins: deps.plugins,
+    autoRegister: deps.autoRegisterNativeIndicators,
+    autoManageNativeHandles: deps.autoManageNativeHandles,
+    onPluginConfigSynced: deps.onPluginConfigSynced,
+    onMarketSubpaneToggle: deps.onMarketSubpaneToggle,
+    onError: deps.onError,
+  });
+
+  const cellBridge = new VelaCellBridgeCoordinator(ws, {
+    gatewayClient: deps.gatewayClient,
+    projectionController,
+    instruments: deps.instruments,
+    defaultTimeframe: deps.defaultTimeframe,
+    enabledMarketSubpanes: deps.enabledMarketSubpanes,
+    initialOverlayFilter: deps.initialOverlayFilter,
+    autoRegisterDrawingAction: deps.autoRegisterDrawingAction,
+    autoSubscribeGatewayEvents: deps.autoSubscribeGatewayEvents,
+    onSnapshotReplayChange: deps.onSnapshotReplayChange,
+    onWorkspaceReplayBlocked: deps.onWorkspaceReplayBlocked,
+    onSnapshotNavigationLocked: deps.onSnapshotNavigationLocked,
+    onProtectedDeleteBlocked: deps.onProtectedDeleteBlocked,
+    onSelectionChanged: deps.onSelectionChanged,
+    onAlertCreated: deps.onAlertCreated,
+    onCreateAlertRule: deps.onCreateAlertRule,
+    onError: deps.onError,
+  });
+
+  return {
+    projectionController,
+    cellBridge,
+    enterSnapshotReplay: (snapshotId, options) =>
+      cellBridge.enterSnapshotReplay(snapshotId, options),
+    exitSnapshotReplay: () => cellBridge.exitSnapshotReplay(),
+    getSnapshotReplayState: () => cellBridge.getSnapshotReplayState(),
+    subscribeSnapshotReplay: (listener) => cellBridge.subscribeSnapshotReplay(listener),
+    startBarReplay: (options) => cellBridge.startBarReplay(options),
+    setOverlayFilter: (filter) => cellBridge.setOverlayFilter(filter),
+    getOverlayFilter: () => cellBridge.getOverlayFilter(),
+    setInstruments: (instruments) => cellBridge.setInstruments(instruments),
+    setPlugins: (plugins) => projectionController.setPlugins(plugins),
+    setDrafts: (drafts) => cellBridge.setDrafts(drafts),
+    setEnabledMarketSubpanes: (cellId, keys) =>
+      projectionController.setEnabledMarketSubpanes(cellId, keys),
+    syncCell: (cellId) => cellBridge.syncCell(cellId),
+    refreshAll: () => cellBridge.refreshAll(),
+    getDrawingBridge: (cellId) => cellBridge.getDrawingBridge(cellId),
+    detach: () => {
+      cellBridge.destroy();
+      projectionController.destroy();
+    },
+  };
+}

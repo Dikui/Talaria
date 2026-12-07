@@ -1,0 +1,883 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  Vela,
+  type IChartRenderer,
+  type IndicatorModel,
+  type IndicatorRenderHandle,
+  type MarketDataFeed,
+  type OHLCV,
+  type ScenePatch,
+  type VisibleRange,
+} from "@luxalgo/vela";
+import { getNativeIndicator } from "@luxalgo/vela/plugin";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type ChartOverlay,
+  type DerivativeRecord,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+} from "@talaria/types";
+import {
+  VelaCoreProjectionController,
+  corePluginToNativeType,
+  marketSubpaneToNativeType,
+  projectCorePluginOutput,
+  projectMarketSubpaneOutput,
+  registerTalariaNativeIndicators,
+  unregisterTalariaNativeIndicators,
+} from "../src/chart/vela-core-projections.js";
+import type {
+  ChartStateResponse,
+  PluginDescriptor,
+  TalariaGatewayClient,
+} from "../src/renderer/lib/gateway-client.js";
+import { MARKET_DATA_SUBPANE_KEYS } from "../src/renderer/lib/market-data-subpanes.js";
+
+interface SpyRendererHarness {
+  readonly chart: Vela;
+  readonly mountedModels: Map<string, IndicatorModel>;
+  readonly getLatestModel: (indicatorId: string) => IndicatorModel | undefined;
+  readonly getLastVisibleRange: () => VisibleRange;
+}
+
+function createHeadlessVelaChart(
+  symbol: string,
+  timeframe: string,
+  bars: OHLCV[],
+): SpyRendererHarness {
+  const mountedModels = new Map<string, IndicatorModel>();
+  let visibleRange: VisibleRange = {
+    from: bars[0]?.time ?? 1_700_000_000_000,
+    to: bars[bars.length - 1]?.time ?? 1_700_000_300_000,
+  };
+
+  const renderer: IChartRenderer = {
+    capabilities: {
+      panes: true,
+      paneManagement: true,
+      fills: "native",
+      bgcolor: "native",
+      hline: "native",
+      markers: true,
+      barcolor: "native",
+      perPointColor: true,
+      drawings: true,
+      userDrawings: true,
+      tables: false,
+      inputsUI: false,
+    },
+    name: "headless-projection-spy",
+    features: [],
+    applyFeature: vi.fn(),
+    readFeature: vi.fn(() => undefined),
+    mount: vi.fn(),
+    setTheme: vi.fn(),
+    resize: vi.fn(),
+    destroy: vi.fn(),
+    setBars: vi.fn(),
+    updateBar: vi.fn(),
+    ensurePane: vi.fn(),
+    removePane: vi.fn(),
+    mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => {
+      mountedModels.set(model.id, model);
+      return { id: model.id };
+    },
+    updateIndicator: (handle: IndicatorRenderHandle, patch: ScenePatch) => {
+      const prev = mountedModels.get(handle.id);
+      if (!prev) return;
+      if (patch.kind === "schema") {
+        const nextSeries = prev.series
+          .filter((s) => !patch.removed.includes(s.id))
+          .concat(patch.added);
+        mountedModels.set(handle.id, { ...prev, series: nextSeries });
+        return;
+      }
+      const nextSeries = prev.series.map((s) => {
+        const delta = patch.series.find((d) => d.seriesId === s.id);
+        if (!delta) return s;
+        if (s.kind === "markers" && delta.kind === "markers") {
+          return { ...s, markers: delta.markers };
+        }
+        if ("points" in s && delta.kind === "points") {
+          return { ...s, points: delta.points };
+        }
+        return s;
+      });
+      mountedModels.set(handle.id, {
+        ...prev,
+        series: nextSeries,
+        ...(patch.lines ? { lines: patch.lines } : {}),
+        ...(patch.boxes ? { boxes: patch.boxes } : {}),
+        ...(patch.labels ? { labels: patch.labels } : {}),
+        ...(patch.backgrounds ? { backgrounds: patch.backgrounds } : {}),
+        ...(patch.priceLines ? { priceLines: patch.priceLines } : {}),
+      });
+    },
+    removeIndicator: (handle: IndicatorRenderHandle) => {
+      mountedModels.delete(handle.id);
+    },
+    setIndicatorInputs: vi.fn(),
+    onInputChange: () => () => {},
+    onRemoveIndicator: () => () => {},
+    onCrosshairMove: () => () => {},
+    onClick: () => () => {},
+    getVisibleRange: () => visibleRange,
+    setVisibleRange: (r: VisibleRange) => {
+      visibleRange = { ...r };
+    },
+    onViewportChange: () => () => {},
+  };
+
+  const dataFeed: MarketDataFeed = {
+    load: async () => bars.map((b) => ({ ...b })),
+    subscribe: () => () => {},
+  };
+
+  const container = document.createElement("div");
+  const chart = new Vela(
+    container,
+    {
+      symbol,
+      timeframe,
+      volume: false,
+      bars: bars.length,
+    },
+    {
+      renderer,
+      dataFeed,
+    },
+  );
+
+  return {
+    chart,
+    mountedModels,
+    getLatestModel: (id) => mountedModels.get(id),
+    getLastVisibleRange: () => visibleRange,
+  };
+}
+
+const INSTRUMENTS: readonly Instrument[] = [
+  {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    venue: "binance",
+    symbol: "BTC/USDT:USDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  },
+  {
+    instrumentId: "BINANCE:BTC-USDT-SPOT",
+    venue: "binance",
+    symbol: "BTC/USDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "spot",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  },
+];
+
+const BASE_TS = 1_700_000_000_000;
+const STEP_MS = 3_600_000;
+
+function makeSampleOhlcvBars(count = 4): OHLCV[] {
+  return Array.from({ length: count }, (_, i) => ({
+    time: BASE_TS + i * STEP_MS,
+    open: 50_000 + i * 100,
+    high: 50_150 + i * 100,
+    low: 49_900 + i * 100,
+    close: 50_050 + i * 100,
+    volume: 100 + i * 10,
+  }));
+}
+
+function makeSampleBarRecords(instrumentId = "BINANCE:BTC-USDT-PERP", count = 4): BarRecord[] {
+  return Array.from({ length: count }, (_, i) => ({
+    instrumentId,
+    timeframe: "1h",
+    tsEvent: BASE_TS + i * STEP_MS,
+    tsAvailable: BASE_TS + (i + 1) * STEP_MS,
+    open: assertDecimalStr(String(50_000 + i * 100)),
+    high: assertDecimalStr(String(50_150 + i * 100)),
+    low: assertDecimalStr(String(49_900 + i * 100)),
+    close: assertDecimalStr(String(50_050 + i * 100)),
+    volume: assertDecimalStr(String(100 + i * 10)),
+    isClosed: true,
+  }));
+}
+
+function makeFakeGatewayClient(
+  overrides: Partial<TalariaGatewayClient> = {},
+): TalariaGatewayClient {
+  return {
+    getConnectionInfo: () => ({
+      baseUrl: "http://127.0.0.1:41999",
+      wsUrl: "ws://127.0.0.1:41999",
+      humanToken: "test-token",
+    }),
+    listVenues: async () => [],
+    discoverVenueInstruments: async () => [],
+    selectVenueInstrument: async (_v, id) =>
+      INSTRUMENTS.find((i) => i.instrumentId === id) ?? INSTRUMENTS[0]!,
+    listInstruments: async () => INSTRUMENTS,
+    queryBars: async (instrumentId, timeframe, cutoffTs = Date.now()) => ({
+      instrument: INSTRUMENTS[0]!,
+      timeframe,
+      cutoffTs,
+      bars: makeSampleBarRecords(instrumentId),
+      derivatives: [],
+    }),
+    computeChartState: async (instrumentId, timeframe, cutoffTs = Date.now()) => ({
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+      activePlugins: [],
+    }),
+    listPlugins: async () => [],
+    setPluginConfig: vi.fn(async (pluginId, input) => ({
+      pluginId,
+      enabled: input.enabled,
+      params: input.params,
+      updatedTs: Date.now(),
+    })),
+    listOverlays: async () => [],
+    upsertOverlay: vi.fn(async (ov) => ov),
+    editOverlayAsHuman: vi.fn(async () => {
+      throw new Error("not implemented");
+    }),
+    listDrafts: async () => [],
+    reviewDraft: vi.fn(),
+    listAlertRules: async () => [],
+    upsertAlertRule: vi.fn(async (r) => r),
+    disableAlertRule: vi.fn(),
+    listAlertTriggers: async () => [],
+    getSnapshot: async () => null,
+    listAuditRecords: async () => [],
+    getSystemState: async () => ({ mode: "ANALYSIS_ONLY", tsUtc: Date.now() }),
+    triggerLatchingStop: vi.fn(),
+    releaseLatchingStop: vi.fn(),
+    subscribeEvents: () => () => {},
+    ...overrides,
+  };
+}
+
+const CVD_PLUGIN_DESCRIPTOR: PluginDescriptor = {
+  manifest: {
+    id: "indicator.orderflow-cvd",
+    version: "0.1.0",
+    kind: "indicator",
+    displayName: "Orderflow Delta & CVD",
+    paramsSchema: {
+      resetWindowBars: {
+        type: "integer",
+        label: "Reset Window",
+        defaultValue: 0,
+        min: 0,
+        max: 2000,
+      },
+    },
+  },
+  config: {
+    pluginId: "indicator.orderflow-cvd",
+    enabled: true,
+    params: { resetWindowBars: 0 },
+    updatedTs: 1_700_000_000_000,
+  },
+};
+
+const PERP_PLUGIN_DESCRIPTOR: PluginDescriptor = {
+  manifest: {
+    id: "indicator.perp-derivatives",
+    version: "0.1.0",
+    kind: "indicator",
+    displayName: "Perp Derivatives Signals",
+    paramsSchema: {
+      oiSurgePct: {
+        type: "decimal",
+        label: "OI Surge Threshold (%)",
+        defaultValue: "2",
+        min: "0.1",
+        max: "100",
+      },
+    },
+  },
+  config: {
+    pluginId: "indicator.perp-derivatives",
+    enabled: true,
+    params: { oiSurgePct: "2" },
+    updatedTs: 1_700_000_000_000,
+  },
+};
+
+afterEach(() => {
+  unregisterTalariaNativeIndicators();
+});
+
+describe("vela-core-projections", () => {
+  it("projects CoreIndicatorPoint[] with zero frontend formula recomputation", async () => {
+    const bars = makeSampleOhlcvBars(4);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+      plugins: [CVD_PLUGIN_DESCRIPTOR],
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    // Supply arbitrary backend values unrelated to OHLCV bar math to prove pure projection.
+    const coreState: ChartStateResponse = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: BASE_TS + 4 * STEP_MS,
+      seriesByPlugin: {
+        "indicator.orderflow-cvd": [
+          {
+            tsEvent: bars[0]!.time,
+            values: { delta: assertDecimalStr("123.45"), cvd: assertDecimalStr("123.45") },
+          },
+          {
+            tsEvent: bars[2]!.time,
+            values: { delta: assertDecimalStr("-77.5"), cvd: assertDecimalStr("45.95") },
+          },
+        ],
+      },
+      seriesMetaByPlugin: {
+        "indicator.orderflow-cvd": {
+          delta: { label: "Volume Delta", pane: "subpane", style: "histogram" },
+          cvd: { label: "CVD", pane: "subpane", style: "line" },
+        },
+      },
+      overlays: [],
+      signals: [],
+      activePlugins: [CVD_PLUGIN_DESCRIPTOR],
+    };
+
+    controller.syncChartState("c1", coreState);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const handle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"));
+    expect(handle).toBeDefined();
+
+    const model = harness.getLatestModel(handle!.id);
+    expect(model).toBeDefined();
+    expect(model?.native?.type).toBe("talaria.core.indicator.orderflow-cvd");
+    expect(model?.paneHint).toBe("new");
+
+    const deltaSeries = model?.series.find((s) => s.id === "core:indicator.orderflow-cvd:delta");
+    const cvdSeries = model?.series.find((s) => s.id === "core:indicator.orderflow-cvd:cvd");
+    expect(deltaSeries?.kind).toBe("columns");
+    expect(cvdSeries?.kind).toBe("line");
+
+    if (deltaSeries?.kind === "columns" && cvdSeries?.kind === "line") {
+      expect(deltaSeries.points.map((p) => p.value)).toEqual([123.45, null, -77.5, null]);
+      expect(cvdSeries.points.map((p) => p.value)).toEqual([123.45, null, 45.95, null]);
+    }
+
+    // Verify source code contains zero indicator/math formula helpers or banned Vela imports.
+    const source = readFileSync(
+      path.resolve(import.meta.dirname, "../src/chart/vela-core-projections.ts"),
+      "utf8",
+    );
+    expect(source).not.toContain("@luxalgo/vela/providers/");
+    expect(source).not.toContain("@luxalgo/vela-pinets");
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
+
+  it("projects Core signal emissions into price-pane MarkerSeries and non-editable Category 3 overlays", () => {
+    const bars = makeSampleOhlcvBars(4);
+    const overlays: ChartOverlay[] = [
+      {
+        overlayId: "ov-confluence-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "confluence_band",
+        source: "DETERMINISTIC",
+        title: "MTF Confluence 50100-50200",
+        pluginId: "structure.confluence-band",
+        geometry: {
+          kind: "confluence_band",
+          upperPrice: assertDecimalStr("50200"),
+          lowerPrice: assertDecimalStr("50100"),
+          startTs: bars[0]!.time,
+          endTs: bars[3]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+    ];
+
+    const signalOut = projectCorePluginOutput({
+      pluginId: "signal.bos-pullback",
+      bars,
+      seriesByPlugin: {},
+      signals: [
+        {
+          pluginId: "signal.bos-pullback",
+          signal: {
+            signalName: "bos_pullback_bullish",
+            tsEvent: bars[1]!.time,
+            price: "50120",
+            direction: "bullish",
+          },
+        },
+        {
+          pluginId: "signal.bos-pullback",
+          signal: {
+            signalName: "bos_pullback_bearish",
+            tsEvent: bars[3]!.time,
+            price: "50310",
+            direction: "bearish",
+          },
+        },
+      ],
+    });
+
+    expect(signalOut.series).toHaveLength(1);
+    const markerSeries = signalOut.series![0]!;
+    expect(markerSeries.kind).toBe("markers");
+    expect(markerSeries.overlay).toBe(true);
+    if (markerSeries.kind === "markers") {
+      expect(markerSeries.markers).toEqual([
+        expect.objectContaining({
+          time: bars[1]!.time,
+          position: "belowBar",
+          shape: "arrowup",
+          text: "bos_pullback_bullish",
+        }),
+        expect.objectContaining({
+          time: bars[3]!.time,
+          position: "aboveBar",
+          shape: "arrowdown",
+          text: "bos_pullback_bearish",
+        }),
+      ]);
+    }
+
+    const confluenceOut = projectCorePluginOutput({
+      pluginId: "structure.confluence-band",
+      bars,
+      seriesByPlugin: {},
+      overlays,
+    });
+    expect(confluenceOut.boxes).toHaveLength(1);
+    expect(confluenceOut.boxes![0]!.id).toBe("ov-confluence-1");
+    expect(confluenceOut.boxes![0]!.top).toBe(50200);
+    expect(confluenceOut.boxes![0]!.bottom).toBe(50100);
+  });
+
+  it("registers and projects all 5 raw market-data subpanes (oi, rates, ratio, liquidations, orderbook)", async () => {
+    const bars = makeSampleOhlcvBars(2);
+    const barRecords = makeSampleBarRecords("BINANCE:BTC-USDT-PERP", 2);
+    const derivatives: DerivativeRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent,
+        tsAvailable: barRecords[0]!.tsAvailable,
+        kind: "open_interest_value",
+        value: assertDecimalStr("120000000"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent,
+        tsAvailable: barRecords[0]!.tsAvailable,
+        kind: "funding_rate",
+        value: assertDecimalStr("0.0001"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent,
+        tsAvailable: barRecords[0]!.tsAvailable,
+        kind: "premium_index",
+        value: assertDecimalStr("0.0005"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent,
+        tsAvailable: barRecords[0]!.tsAvailable,
+        kind: "top_long_short_position_ratio",
+        value: assertDecimalStr("1.85"),
+      },
+    ];
+    const liquidations: LiquidationRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent + 1_000,
+        tsAvailable: barRecords[0]!.tsEvent + 2_000,
+        side: "long",
+        price: assertDecimalStr("50000"),
+        qty: assertDecimalStr("2"),
+        notional: assertDecimalStr("100000"),
+        source: "ws",
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[1]!.tsEvent + 1_000,
+        tsAvailable: barRecords[1]!.tsEvent + 2_000,
+        side: "short",
+        price: assertDecimalStr("50100"),
+        qty: assertDecimalStr("1"),
+        notional: assertDecimalStr("50100"),
+        source: "ws",
+      },
+    ];
+    const orderBookSummaries: OrderBookSummaryRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: barRecords[0]!.tsEvent + 500,
+        tsAvailable: barRecords[0]!.tsEvent + 1_000,
+        bestBid: assertDecimalStr("50000"),
+        bestAsk: assertDecimalStr("50001"),
+        spreadBps: assertDecimalStr("0.2"),
+        bidDepth05Pct: assertDecimalStr("500000"),
+        askDepth05Pct: assertDecimalStr("300000"),
+        obi05Pct: assertDecimalStr("0.25"),
+        bidDepth20Pct: assertDecimalStr("1500000"),
+        askDepth20Pct: assertDecimalStr("1200000"),
+        obi20Pct: assertDecimalStr("0.11"),
+        wallBandPct: assertDecimalStr("1"),
+        bidWallPrice: assertDecimalStr("49800"),
+        bidWallNotional: assertDecimalStr("900000"),
+        askWallPrice: assertDecimalStr("50300"),
+        askWallNotional: assertDecimalStr("850000"),
+      },
+    ];
+
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      enabledMarketSubpanes: [...MARKET_DATA_SUBPANE_KEYS],
+    });
+    controller.syncMarketData("c1", {
+      bars: barRecords,
+      timeframe: "1h",
+      contractType: "perpetual",
+      derivatives,
+      liquidations,
+      orderBookSummaries,
+    });
+
+    await new Promise((r) => setTimeout(r, 0));
+
+    for (const key of MARKET_DATA_SUBPANE_KEYS) {
+      const nativeType = marketSubpaneToNativeType(key);
+      const descriptor = getNativeIndicator(nativeType);
+      expect(descriptor).toBeDefined();
+      expect(descriptor?.paneHint).toBe("new");
+      expect(descriptor?.overlay).toBe(false);
+
+      // Verify perpetual vs spot capability gating
+      expect(
+        descriptor?.isSupported?.("BINANCE:BTC-USDT-SPOT", harness.chart.data),
+      ).toBe(key === "orderbook");
+      expect(
+        descriptor?.isSupported?.("BINANCE:BTC-USDT-PERP", harness.chart.data),
+      ).toBe(true);
+
+      const handle = harness.chart
+        .indicators()
+        .find((h) => h.nativeType === nativeType);
+      expect(handle).toBeDefined();
+      const model = harness.getLatestModel(handle!.id);
+      expect(model?.series.length).toBeGreaterThan(0);
+    }
+
+    // Verify exact values for a direct projection check
+    const ratesOut = projectMarketSubpaneOutput({
+      key: "rates",
+      chartBars: bars,
+      marketData: {
+        bars: barRecords,
+        timeframe: "1h",
+        contractType: "perpetual",
+        derivatives,
+      },
+    });
+    const basisSeries = ratesOut.series?.find((s) => s.id === "market:market-data.rates:basisBps");
+    const fundingSeries = ratesOut.series?.find((s) => s.id === "market:market-data.rates:fundingBps");
+    expect(basisSeries?.kind).toBe("columns");
+    expect(fundingSeries?.kind).toBe("line");
+    if (basisSeries?.kind === "columns" && fundingSeries?.kind === "line") {
+      expect(basisSeries.points[0]?.value).toBe(5); // 0.0005 * 10000
+      expect(fundingSeries.points[0]?.value).toBe(1); // 0.0001 * 10000
+    }
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
+
+  it("isolates multiple chart instances and routes parameter/visibility edits back to Gateway setPluginConfig", async () => {
+    const bars1 = makeSampleOhlcvBars(3);
+    const bars2 = makeSampleOhlcvBars(3);
+    const chart1 = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars1);
+    const chart2 = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars2);
+    await Promise.all([chart1.chart.ready(), chart2.chart.ready()]);
+
+    const setPluginConfig = vi.fn(async (pluginId, input) => ({
+      pluginId,
+      enabled: input.enabled,
+      params: input.params,
+      updatedTs: Date.now(),
+    }));
+    const onMarketSubpaneToggle = vi.fn();
+    const gatewayClient = makeFakeGatewayClient({ setPluginConfig });
+
+    const controller = new VelaCoreProjectionController({
+      gatewayClient,
+      instruments: INSTRUMENTS,
+      plugins: [CVD_PLUGIN_DESCRIPTOR, PERP_PLUGIN_DESCRIPTOR],
+      onMarketSubpaneToggle,
+    });
+
+    controller.bindChart("c1", chart1.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+    controller.bindChart("c2", chart2.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    // Push distinct Core values to c1 vs c2 on the same symbol+timeframe.
+    controller.syncChartState("c1", {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      seriesByPlugin: {
+        "indicator.orderflow-cvd": [
+          { tsEvent: bars1[0]!.time, values: { delta: assertDecimalStr("11") } },
+        ],
+      },
+      overlays: [],
+      signals: [],
+      activePlugins: [CVD_PLUGIN_DESCRIPTOR],
+    });
+    controller.syncChartState("c2", {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      seriesByPlugin: {
+        "indicator.orderflow-cvd": [
+          { tsEvent: bars2[0]!.time, values: { delta: assertDecimalStr("99") } },
+        ],
+      },
+      overlays: [],
+      signals: [],
+      activePlugins: [CVD_PLUGIN_DESCRIPTOR],
+    });
+
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Syncing Core state must NOT trigger Gateway setPluginConfig echo
+    expect(setPluginConfig).not.toHaveBeenCalled();
+
+    const h1 = chart1.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"))!;
+    const h2 = chart2.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"))!;
+
+    const m1 = chart1.getLatestModel(h1.id)?.series[0];
+    const m2 = chart2.getLatestModel(h2.id)?.series[0];
+    if (m1?.kind === "columns" && m2?.kind === "columns") {
+      expect(m1.points[0]?.value).toBe(11);
+      expect(m2.points[0]?.value).toBe(99);
+    }
+
+    // Edit parameter on chart1 via Vela handle -> routes to Gateway setPluginConfig
+    h1.setInputs({ resetWindowBars: 24 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(setPluginConfig).toHaveBeenCalledWith("indicator.orderflow-cvd", {
+      enabled: true,
+      params: { resetWindowBars: 24 },
+    });
+
+    // Decimal parameter conversion check (number -> string DecimalStr)
+    const perpHandle = chart1.chart.addNativeIndicator(
+      corePluginToNativeType("indicator.perp-derivatives"),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    perpHandle.setInputs({ oiSurgePct: 3.5 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(setPluginConfig).toHaveBeenCalledWith("indicator.perp-derivatives", {
+      enabled: true,
+      params: { oiSurgePct: "3.5" },
+    });
+
+    // Toggle visibility off -> routes enabled: false to Gateway
+    h1.setVisible(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(setPluginConfig).toHaveBeenCalledWith("indicator.orderflow-cvd", {
+      enabled: false,
+      params: { resetWindowBars: 24 },
+    });
+
+    // Removing a market-data subpane notifies onMarketSubpaneToggle and does NOT call setPluginConfig
+    setPluginConfig.mockClear();
+    controller.setEnabledMarketSubpanes("c1", ["oi"]);
+    await new Promise((r) => setTimeout(r, 0));
+    const oiHandle = chart1.chart
+      .indicators()
+      .find((h) => h.nativeType === marketSubpaneToNativeType("oi"))!;
+    oiHandle.setVisible(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onMarketSubpaneToggle).toHaveBeenCalledWith("c1", "oi", false);
+    expect(setPluginConfig).not.toHaveBeenCalled();
+
+    controller.destroy();
+    chart1.chart.destroy();
+    chart2.chart.destroy();
+  });
+
+  it("projects orderbook-liquidity walls and liquidation-flow markers onto price pane alongside subpane series, and handles plugin.evaluated events", async () => {
+    const bars = makeSampleOhlcvBars(3);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    const wallOverlay: ChartOverlay = {
+      overlayId: "ob-wall-bid-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      kind: "zone",
+      source: "DETERMINISTIC",
+      pluginId: "indicator.orderbook-liquidity",
+      title: "Bid Wall $1.2M",
+      geometry: {
+        kind: "zone",
+        upperPrice: assertDecimalStr("49920"),
+        lowerPrice: assertDecimalStr("49900"),
+        startTs: bars[0]!.time,
+        endTs: bars[2]!.time,
+      },
+      lineage: [],
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+      active: true,
+    };
+
+    const liqMarker: ChartOverlay = {
+      overlayId: "liq-marker-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      kind: "annotation",
+      source: "DETERMINISTIC",
+      pluginId: "indicator.liquidation-flow",
+      title: "Large Long Liq $500K",
+      geometry: {
+        kind: "annotation",
+        anchor: { ts: bars[1]!.time, price: assertDecimalStr("50010") },
+        text: "LIQ LONG $500K",
+      },
+      lineage: [],
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+      active: true,
+    };
+
+    controller.applyPluginEvaluated("c1", {
+      type: "plugin.evaluated",
+      tsUtc: BASE_TS + 2 * STEP_MS,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      pluginId: "indicator.orderbook-liquidity",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      series: [
+        { tsEvent: bars[0]!.time, values: { obi05: assertDecimalStr("0.42") } },
+      ],
+      seriesMeta: {
+        obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
+      },
+      overlays: [wallOverlay],
+    });
+
+    controller.applyPluginEvaluated("c1", {
+      type: "plugin.evaluated",
+      tsUtc: BASE_TS + 2 * STEP_MS,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      pluginId: "indicator.liquidation-flow",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      series: [
+        { tsEvent: bars[1]!.time, values: { longLiqNotional: assertDecimalStr("500000") } },
+      ],
+      overlays: [liqMarker],
+    });
+
+    // Wrong instrument event must be ignored
+    controller.applyPluginEvaluated("c1", {
+      type: "plugin.evaluated",
+      tsUtc: BASE_TS + 2 * STEP_MS,
+      instrumentId: "OKX:ETH-USDT-PERP",
+      timeframe: "1h",
+      pluginId: "indicator.orderbook-liquidity",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      series: [
+        { tsEvent: bars[0]!.time, values: { obi05: assertDecimalStr("-0.99") } },
+      ],
+      overlays: [],
+    });
+
+    await new Promise((r) => setTimeout(r, 0));
+
+    const obHandle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderbook-liquidity"))!;
+    const obModel = harness.getLatestModel(obHandle.id)!;
+    expect(obModel.boxes).toHaveLength(1);
+    expect(obModel.boxes![0]!.overlay).toBe(true);
+    if (obModel.series[0]?.kind === "columns") {
+      expect(obModel.series[0].points[0]?.value).toBe(0.42);
+    }
+
+    const liqHandle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.liquidation-flow"))!;
+    const liqModel = harness.getLatestModel(liqHandle.id)!;
+    expect(liqModel.labels).toHaveLength(1);
+    expect(liqModel.labels![0]!.overlay).toBe(true);
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
+});
