@@ -3,24 +3,57 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+import {
+  Vela,
+  type DrawingIntent,
+  type IChartRenderer,
+  type IDrawingsRendererPort,
+  type IndicatorModel,
+  type IndicatorRenderHandle,
+  type MarketDataFeed,
+  type OHLCV,
+  type ScenePatch,
+  type SerializedDrawing,
+} from "@luxalgo/vela";
+import { drawingActions, type WidgetContext } from "@luxalgo/vela/plugin";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
 import {
   TIMEFRAMES,
   assertDecimalStr,
+  type AlertRule,
   type BarRecord,
+  type ChartOverlay,
+  type DerivativeRecord,
   type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
   type PointInTimeView,
+  type ProposalDraft,
+  type SnapshotReplayPayload,
   type Timeframe,
   type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
+import {
+  TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID,
+  type VelaWorkspaceCellLike,
+} from "../src/chart/vela-cell-bridge.js";
+import {
+  SNAPSHOT_REPLAY_NATIVE_TYPE,
+  unregisterTalariaNativeIndicators,
+} from "../src/chart/vela-core-projections.js";
 import { App } from "../src/renderer/App.js";
 import {
   VelaWorkbenchHost,
   toVelaLocale,
   type VelaWorkspaceLike,
 } from "../src/renderer/components/VelaWorkbenchHost.js";
-import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
+import {
+  WorkbenchContext,
+  type WorkbenchContextValue,
+} from "../src/renderer/context/WorkbenchContext.js";
+import type { PluginDescriptor, TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
+import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -34,6 +67,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  unregisterTalariaNativeIndicators();
   window.localStorage.clear();
 });
 
@@ -358,8 +392,20 @@ describe("VelaWorkbenchHost", () => {
       path.resolve(__dirname, "../src/renderer/components/VelaWorkbenchHost.tsx"),
       "utf8",
     );
+    const projectionsSrc = readFileSync(
+      path.resolve(__dirname, "../src/chart/vela-core-projections.ts"),
+      "utf8",
+    );
+    const bridgeSrc = readFileSync(
+      path.resolve(__dirname, "../src/chart/vela-cell-bridge.ts"),
+      "utf8",
+    );
+    const chromeSrc = readFileSync(
+      path.resolve(__dirname, "../src/chart/vela-workspace-chrome.ts"),
+      "utf8",
+    );
 
-    for (const src of [providerSrc, hostSrc]) {
+    for (const src of [providerSrc, hostSrc, projectionsSrc, bridgeSrc, chromeSrc]) {
       expect(src).not.toMatch(/@luxalgo\/vela\/providers\//);
       expect(src).not.toMatch(/@luxalgo\/vela-pinets/);
     }
@@ -545,5 +591,879 @@ describe("VelaWorkbenchHost", () => {
 
     unmount();
     expect(lifecycleCleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
+interface FullCellHarness {
+  readonly cell: VelaWorkspaceCellLike;
+  readonly emitIntent: (intent: DrawingIntent) => void;
+  readonly getSyncedDrawings: () => SerializedDrawing[];
+  readonly getMountedModels: () => Map<string, IndicatorModel>;
+  readonly setSymbolCalls: string[];
+  readonly setTimeframeCalls: string[];
+}
+
+function createHeadlessVelaCell(
+  id: string,
+  initialSymbol: string,
+  initialTimeframe: string,
+  bars: OHLCV[],
+): FullCellHarness {
+  let intentCb: ((intent: DrawingIntent) => void) | null = null;
+  let syncedDrawings: SerializedDrawing[] = [];
+  const mountedModels = new Map<string, IndicatorModel>();
+  const setSymbolCalls: string[] = [];
+  const setTimeframeCalls: string[] = [];
+  let visibleRange = {
+    from: bars[0]?.time ?? 1_700_000_000_000,
+    to: bars[bars.length - 1]?.time ?? 1_700_010_800_000,
+  };
+
+  const port: IDrawingsRendererPort = {
+    setToolbar: vi.fn(),
+    showToolbar: vi.fn(),
+    setActiveTool: vi.fn(),
+    syncDrawings: (docs) => {
+      syncedDrawings = docs.map((d) => ({ ...d, anchors: d.anchors.map((a) => ({ ...a })) }));
+    },
+    setSelection: vi.fn(),
+    openSettings: vi.fn(),
+    onDrawingIntent: (cb) => {
+      intentCb = cb;
+      return () => {
+        intentCb = null;
+      };
+    },
+  };
+
+  const renderer: IChartRenderer = {
+    capabilities: {
+      panes: true,
+      paneManagement: true,
+      fills: "native",
+      bgcolor: "native",
+      hline: "native",
+      markers: true,
+      barcolor: "native",
+      perPointColor: true,
+      drawings: true,
+      userDrawings: true,
+      timelineMarks: true,
+      tables: false,
+      inputsUI: false,
+    },
+    name: `host-cell-${id}`,
+    features: [],
+    applyFeature: vi.fn(),
+    readFeature: vi.fn(() => undefined),
+    mount: vi.fn(),
+    setTheme: vi.fn(),
+    resize: vi.fn(),
+    destroy: vi.fn(),
+    setBars: vi.fn(),
+    updateBar: vi.fn(),
+    ensurePane: vi.fn(),
+    removePane: vi.fn(),
+    mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => {
+      mountedModels.set(model.id, model);
+      return { id: model.id };
+    },
+    updateIndicator: (handle: IndicatorRenderHandle, patch: ScenePatch) => {
+      const prev = mountedModels.get(handle.id);
+      if (!prev) return;
+      if (patch.kind === "schema") {
+        const nextSeries = prev.series
+          .filter((s) => !patch.removed.includes(s.id))
+          .concat(patch.added);
+        mountedModels.set(handle.id, { ...prev, series: nextSeries });
+        return;
+      }
+      const nextSeries = prev.series.map((s) => {
+        const delta = patch.series.find((d) => d.seriesId === s.id);
+        if (!delta) return s;
+        if (s.kind === "markers" && delta.kind === "markers") {
+          return { ...s, markers: delta.markers };
+        }
+        if ("points" in s && delta.kind === "points") {
+          return { ...s, points: delta.points };
+        }
+        return s;
+      });
+      mountedModels.set(handle.id, {
+        ...prev,
+        series: nextSeries,
+        ...(patch.lines ? { lines: patch.lines } : {}),
+        ...(patch.boxes ? { boxes: patch.boxes } : {}),
+        ...(patch.labels ? { labels: patch.labels } : {}),
+        ...(patch.backgrounds ? { backgrounds: patch.backgrounds } : {}),
+        ...(patch.priceLines ? { priceLines: patch.priceLines } : {}),
+      });
+    },
+    removeIndicator: (handle: IndicatorRenderHandle) => {
+      mountedModels.delete(handle.id);
+    },
+    setIndicatorInputs: vi.fn(),
+    onInputChange: () => () => {},
+    onRemoveIndicator: () => () => {},
+    onCrosshairMove: () => () => {},
+    onClick: () => () => {},
+    getVisibleRange: () => visibleRange,
+    setVisibleRange: (r) => {
+      visibleRange = { ...r };
+    },
+    onViewportChange: () => () => {},
+    setTimelineMarks: vi.fn(),
+    userDrawingsPort: port,
+  };
+
+  const dataFeed: MarketDataFeed = {
+    load: async () => bars.map((b) => ({ ...b })),
+    subscribe: () => () => {},
+  };
+
+  const chart = new Vela(
+    document.createElement("div"),
+    {
+      symbol: initialSymbol,
+      timeframe: initialTimeframe,
+      volume: false,
+      bars: bars.length,
+    },
+    { renderer, dataFeed },
+  );
+
+  const cell: VelaWorkspaceCellLike = {
+    id,
+    chart,
+    get symbol() {
+      return chart.market.symbol ?? initialSymbol;
+    },
+    get timeframe() {
+      return chart.market.timeframe ?? initialTimeframe;
+    },
+    setSymbol(sym: string) {
+      setSymbolCalls.push(sym);
+      void chart.setMarket({ symbol: sym });
+    },
+    setTimeframe(tf: string) {
+      setTimeframeCalls.push(tf);
+      void chart.setMarket({ timeframe: tf });
+    },
+  };
+
+  return {
+    cell,
+    emitIntent: (intent) => intentCb?.(intent),
+    getSyncedDrawings: () => syncedDrawings,
+    getMountedModels: () => mountedModels,
+    setSymbolCalls,
+    setTimeframeCalls,
+  };
+}
+
+function createFullBridgeSpyWorkspace(initialCells: FullCellHarness[]) {
+  const cells = new Map<string, FullCellHarness>(initialCells.map((h) => [h.cell.id, h]));
+  let activeId = initialCells[0]?.cell.id ?? "";
+  const wsListeners = new Map<keyof WorkspaceEventMap, Set<(payload: unknown) => void>>();
+  const replayListeners = new Map<string, Set<(payload?: unknown) => void>>();
+  const toasts: Array<{ readonly message: string; readonly kind?: string }> = [];
+
+  let replayActive = false;
+  let replayPlaying = false;
+  let replayCursor: number | null = null;
+  let replayRemaining = 0;
+
+  const emitWs = <K extends keyof WorkspaceEventMap>(event: K, payload: WorkspaceEventMap[K]) => {
+    for (const cb of wsListeners.get(event) ?? []) {
+      cb(payload);
+    }
+  };
+  const emitReplay = (event: string, payload?: unknown) => {
+    for (const cb of replayListeners.get(event) ?? []) {
+      cb(payload);
+    }
+  };
+
+  const replayStartSpy = vi.fn(async ({ from }: { from: number }) => {
+    replayActive = true;
+    replayPlaying = false;
+    replayCursor = from;
+    replayRemaining = 3;
+    emitReplay("replay:start", { cursorTime: from, remaining: 3 });
+  });
+  const replayStopSpy = vi.fn(() => {
+    replayActive = false;
+    replayPlaying = false;
+    replayCursor = null;
+    replayRemaining = 0;
+    emitReplay("replay:end", { reason: "stopped" });
+  });
+
+  const replay = {
+    start: replayStartSpy,
+    step: vi.fn(() => true),
+    stepUpdate: vi.fn(() => true),
+    play: vi.fn(),
+    pause: vi.fn(),
+    stop: replayStopSpy,
+    get state() {
+      return {
+        active: replayActive,
+        playing: replayPlaying,
+        cursorTime: replayCursor,
+        remaining: replayRemaining,
+        nextTime: replayCursor ? replayCursor + 3_600_000 : null,
+        intervalMs: 1000,
+      };
+    },
+    get bounds() {
+      return { first: 1_700_000_000_000, last: 1_700_010_800_000 };
+    },
+    on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+      let set = replayListeners.get(event);
+      if (!set) {
+        set = new Set();
+        replayListeners.set(event, set);
+      }
+      set.add(cb);
+      return () => set.delete(cb);
+    }),
+  };
+
+  const createWorkspace = vi.fn(
+    (container: HTMLElement, _options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+      const root = document.createElement("div");
+      root.className = "vela-workspace";
+      container.appendChild(root);
+
+      const wsProxy: VelaWorkspaceLike = {
+        root,
+        replay: replay as unknown as VelaWorkspaceLike["replay"],
+        cells: () =>
+          Array.from(cells.values(), (h) => h.cell) as unknown as ReturnType<
+            VelaWorkspaceLike["cells"]
+          >,
+        get active() {
+          return (cells.get(activeId) ?? Array.from(cells.values())[0])!
+            .cell as unknown as VelaWorkspaceLike["active"];
+        },
+        get chart() {
+          return (cells.get(activeId) ?? Array.from(cells.values())[0])!.cell
+            .chart as unknown as VelaWorkspaceLike["chart"];
+        },
+        setTheme: vi.fn(),
+        setLocale: vi.fn(),
+        setLayout: vi.fn(),
+        on: ((event: keyof WorkspaceEventMap, handler: (payload: unknown) => void) => {
+          let set = wsListeners.get(event);
+          if (!set) {
+            set = new Set();
+            wsListeners.set(event, set);
+          }
+          set.add(handler);
+          return () => set.delete(handler);
+        }) as unknown as VelaWorkspaceLike["on"],
+        toast: (message, kind) => {
+          toasts.push({ message, kind });
+        },
+        destroy: vi.fn(() => {
+          for (const h of cells.values()) {
+            h.cell.chart.destroy();
+          }
+        }),
+      };
+      return wsProxy;
+    },
+  );
+
+  return {
+    createWorkspace,
+    replayStartSpy,
+    replayStopSpy,
+    toasts,
+    addCell: (harness: FullCellHarness) => {
+      cells.set(harness.cell.id, harness);
+      emitWs("cell:created", {
+        id: harness.cell.id,
+        chart: harness.cell.chart,
+      } as WorkspaceEventMap["cell:created"]);
+    },
+    destroyCell: (id: string) => {
+      const h = cells.get(id);
+      cells.delete(id);
+      emitWs("cell:destroyed", { id });
+      h?.cell.chart.destroy();
+    },
+  };
+}
+
+function makeWorkbenchContextForHost(
+  overrides: Partial<WorkbenchContextValue> = {},
+): WorkbenchContextValue {
+  const locale = overrides.locale ?? "en";
+  return {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    activeInstrument: INSTRUMENTS[0]!,
+    activeVenue: "binance",
+    timeframe: "1h",
+    venues: VENUES,
+    venueCapabilities: VENUE_CAPS,
+    instruments: INSTRUMENTS,
+    theme: "dark",
+    locale,
+    messages: getWorkbenchMessages(locale),
+    wsStatus: "connected",
+    systemMode: "ANALYSIS_ONLY",
+    keepDaemonOnClose: false,
+    loading: false,
+    errorBanner: null,
+    bars: makeSampleBars(),
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    latestDerivatives: {},
+    derivatives: [],
+    liquidations: [],
+    orderBookSummaries: [],
+    latestOrderBook: null,
+    recentLiquidations: [],
+    microstructureCoverage: null,
+    pinnedCollectors: [],
+    feedStatuses: [],
+    downloadJobs: [],
+    localDatasets: [],
+    viewingCacheStats: null,
+    overlays: [],
+    filteredOverlays: [],
+    activeSources: ["HUMAN", "DETERMINISTIC", "AGENT", "CO_PILOT"],
+    activeKindGroups: [
+      "KEY_LEVEL",
+      "MARKET_STRUCTURE",
+      "TRENDLINE",
+      "CHANNEL",
+      "ANNOTATION",
+      "DRAWING",
+    ],
+    plugins: [],
+    drafts: [],
+    alerts: [],
+    triggers: [],
+    snapshots: [],
+    audits: [],
+    inspectedSnapshot: null,
+    setInstrumentId: vi.fn(),
+    setTimeframe: vi.fn(),
+    discoverVenueInstruments: vi.fn(async () => []),
+    selectInstrumentFromVenue: vi.fn(async () => {}),
+    setLocale: vi.fn(),
+    toggleLocale: vi.fn(),
+    toggleTheme: vi.fn(),
+    toggleKeepDaemonOnClose: vi.fn(async () => {}),
+    toggleSourceFilter: vi.fn(),
+    toggleKindGroupFilter: vi.fn(),
+    togglePlugin: vi.fn(async () => {}),
+    addHumanKeyLevel: vi.fn(async () => {}),
+    editOverlayAsHuman: vi.fn(async () => {}),
+    reviewDraft: vi.fn(async () => {}),
+    createAlertRule: vi.fn(async () => {}),
+    disableAlertRule: vi.fn(async () => {}),
+    freezeCurrentSnapshot: vi.fn(async () => null),
+    inspectSnapshot: vi.fn(async () => {}),
+    exitSnapshotReplay: vi.fn(),
+    clearInspectedSnapshot: vi.fn(),
+    triggerLatchingStop: vi.fn(async () => {}),
+    releaseLatchingStop: vi.fn(async () => {}),
+    openDownloadsModal: vi.fn(),
+    enqueueDownloadJob: vi.fn(),
+    controlDownloadJob: vi.fn(async () => {}),
+    refreshLocalDatasets: vi.fn(async () => {}),
+    syncLocalDatasets: vi.fn(async () => ({ enqueuedCount: 0, upToDateIds: [] }) as never),
+    togglePinnedCollector: vi.fn(async () => {}),
+    refreshAll: vi.fn(async () => {}),
+    ...overrides,
+  };
+}
+
+describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay integration", () => {
+  it("projects Core plugins, all 5 raw market-data subpanes, pending drafts, and Output Source × kind filters", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+
+    const corePlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "indicator.orderflow-cvd",
+          displayName: "Orderflow CVD",
+          kind: "indicator",
+          version: "1.0.0",
+          paramsSchema: {},
+        },
+        config: { pluginId: "indicator.orderflow-cvd", enabled: true, params: {}, updatedTs: 0 },
+      },
+      {
+        manifest: {
+          id: "structure.fvg",
+          displayName: "Fair Value Gap",
+          kind: "structure",
+          version: "1.0.0",
+          paramsSchema: {},
+        },
+        config: { pluginId: "structure.fvg", enabled: true, params: {}, updatedTs: 0 },
+      },
+    ];
+
+    const humanOverlay: ChartOverlay = {
+      overlayId: "ov-human-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human Support",
+      geometry: { kind: "key_level", price: assertDecimalStr("50000"), startTs: sampleBars[0]!.tsEvent },
+      lineage: [],
+      createdTs: sampleBars[0]!.tsEvent,
+      updatedTs: sampleBars[0]!.tsEvent,
+      active: true,
+    };
+
+    const detZoneOverlay: ChartOverlay = {
+      overlayId: "ov-det-fvg-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      kind: "zone",
+      source: "DETERMINISTIC",
+      pluginId: "structure.fvg",
+      title: "Bullish FVG",
+      geometry: {
+        kind: "zone",
+        startTs: sampleBars[0]!.tsEvent,
+        endTs: sampleBars[2]!.tsEvent,
+        upperPrice: assertDecimalStr("50050"),
+        lowerPrice: assertDecimalStr("49990"),
+      },
+      lineage: [],
+      createdTs: sampleBars[0]!.tsEvent,
+      updatedTs: sampleBars[0]!.tsEvent,
+      active: true,
+    };
+
+    const pendingDraft: ProposalDraft = {
+      draftId: "draft-agent-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "chart_overlay",
+      source: "AGENT",
+      principal: "EXTERNAL_AGENT",
+      status: "PENDING_REVIEW",
+      title: "Agent Resistance",
+      rationale: "Key swing resistance",
+      payload: {
+        kind: "key_level",
+        price: assertDecimalStr("50250"),
+        startTs: sampleBars[0]!.tsEvent,
+      },
+      evidenceRefs: ["snap-1"],
+      snapshotId: "snap-1",
+      createdTs: sampleBars[0]!.tsEvent,
+    };
+
+    const derivatives: DerivativeRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "open_interest_value",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("120000000"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "funding_rate",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("0.0001"),
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "top_long_short_position_ratio",
+        tsEvent: sampleBars[0]!.tsEvent,
+        tsAvailable: sampleBars[0]!.tsAvailable,
+        value: assertDecimalStr("1.35"),
+      },
+    ];
+    const liquidations: LiquidationRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: sampleBars[0]!.tsEvent + 1000,
+        tsAvailable: sampleBars[0]!.tsEvent + 1000,
+        side: "long",
+        price: assertDecimalStr("50010"),
+        qty: assertDecimalStr("2.5"),
+        notional: assertDecimalStr("125025"),
+        source: "ws",
+      },
+    ];
+    const orderBookSummaries: OrderBookSummaryRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        tsEvent: sampleBars[0]!.tsEvent + 1000,
+        tsAvailable: sampleBars[0]!.tsEvent + 1000,
+        bestBid: assertDecimalStr("50009"),
+        bestAsk: assertDecimalStr("50011"),
+        spreadBps: assertDecimalStr("0.4"),
+        bidDepth05Pct: assertDecimalStr("500000"),
+        askDepth05Pct: assertDecimalStr("450000"),
+        obi05Pct: assertDecimalStr("5.2"),
+        bidDepth20Pct: assertDecimalStr("1200000"),
+        askDepth20Pct: assertDecimalStr("1100000"),
+        obi20Pct: assertDecimalStr("4.3"),
+        wallBandPct: assertDecimalStr("2"),
+        bidWallPrice: assertDecimalStr("49800"),
+        bidWallNotional: assertDecimalStr("800000"),
+        askWallPrice: assertDecimalStr("50400"),
+        askWallNotional: assertDecimalStr("900000"),
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient();
+    vi.mocked(client.computeChartState).mockResolvedValue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: Date.now(),
+      seriesByPlugin: {
+        "indicator.orderflow-cvd": [
+          { tsEvent: sampleBars[0]!.tsEvent, values: { delta: assertDecimalStr("12"), cvd: assertDecimalStr("12") } },
+        ],
+      },
+      seriesMetaByPlugin: {},
+      overlays: [detZoneOverlay],
+      signals: [],
+      activePlugins: corePlugins,
+    });
+    vi.mocked(client.listOverlays).mockResolvedValue([humanOverlay]);
+    vi.mocked(client.listDrafts).mockResolvedValue([pendingDraft]);
+
+    const ctxValue = makeWorkbenchContextForHost({
+      plugins: corePlugins,
+      drafts: [pendingDraft],
+      bars: sampleBars,
+      derivatives,
+      liquidations,
+      orderBookSummaries,
+    });
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          marketDataSubpanes={["oi", "rates", "ratio", "liquidations", "orderbook"]}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      const models = Array.from(c1.getMountedModels().values());
+      expect(models.some((m) => m.title.includes("Orderflow"))).toBe(true);
+      expect(models.some((m) => m.title.includes("Fair Value Gap"))).toBe(true);
+      expect(c1.getSyncedDrawings().length).toBe(3);
+    });
+
+    // All 5 raw market-data subpanes should be mounted via talaria.market.* native indicators
+    const mountedTitles = Array.from(c1.getMountedModels().values()).map((m) => m.title);
+    expect(mountedTitles.some((t) => /Open Interest/i.test(t))).toBe(true);
+    expect(mountedTitles.some((t) => /Funding|Basis/i.test(t))).toBe(true);
+    expect(mountedTitles.some((t) => /L\/S Ratio/i.test(t))).toBe(true);
+    expect(mountedTitles.some((t) => /Liquidation/i.test(t))).toBe(true);
+    expect(mountedTitles.some((t) => /Order Book/i.test(t))).toBe(true);
+
+    // Output Source × kind filter updates DrawingBridge immediately (hide AGENT and MARKET_STRUCTURE)
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextForHost({
+          plugins: corePlugins,
+          drafts: [pendingDraft],
+          bars: sampleBars,
+          derivatives,
+          liquidations,
+          orderBookSummaries,
+          activeSources: ["HUMAN", "DETERMINISTIC"],
+          activeKindGroups: ["KEY_LEVEL"],
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          marketDataSubpanes={["oi", "rates", "ratio", "liquidations", "orderbook"]}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(c1.getSyncedDrawings().length).toBe(1);
+      expect(c1.getSyncedDrawings()[0]?.type).toBe("hline");
+      expect(c1.getSyncedDrawings()[0]?.anchors[0]?.price).toBe(50000);
+    });
+  });
+
+  it("handles cell:created/cell:destroyed DrawingBridge persistence and registerDrawingAction alerts", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+
+    const { client } = makeFakeGatewayClient();
+    vi.mocked(client.upsertOverlay).mockImplementation(async (ov) => ov);
+    vi.mocked(client.upsertAlertRule).mockImplementation(async (rule) => rule);
+    const onAlertCreated = vi.fn<(rule: AlertRule) => void>();
+
+    render(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        onAlertCreated={onAlertCreated}
+        canMountWorkspace={() => true}
+        createWorkspace={wsHarness.createWorkspace}
+      />,
+    );
+
+    // Dynamically create cell c3 via cell:created
+    const c3 = createHeadlessVelaCell("c3", "BINANCE:BTC-USDT-PERP", "15", ohlcv);
+    await c3.cell.chart.ready();
+    await act(async () => {
+      wsHarness.addCell(c3);
+    });
+
+    // User draws a horizontal line in c3 -> persisted as HUMAN overlay via DrawingBridge
+    c3.emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp-c3-1",
+        type: "hline",
+        paneId: "price",
+        anchors: [{ time: sampleBars[0]!.tsEvent, price: 50123 }],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: sampleBars[0]!.tsEvent,
+      },
+    });
+
+    await waitFor(() => {
+      expect(client.upsertOverlay).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          source: "HUMAN",
+          kind: "key_level",
+        }),
+      );
+    });
+
+    // Trigger registerDrawingAction structure alert on the created drawing
+    const createdDoc = c3.cell.chart.drawings.all()[0]!;
+    const action = drawingActions().find(
+      (item) => item.id === TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID,
+    );
+    expect(action).toBeDefined();
+    const widgetCtx = {
+      chart: c3.cell.chart,
+      timeframe: "15",
+      toast: vi.fn(),
+    } as unknown as WidgetContext;
+    expect(action!.when?.(createdDoc)).toBe(true);
+    action!.run(widgetCtx, createdDoc);
+
+    await waitFor(() => {
+      expect(client.upsertAlertRule).toHaveBeenCalledTimes(1);
+      expect(onAlertCreated).toHaveBeenCalledTimes(1);
+    });
+
+    // Destroy c3 -> detaches cleanly without affecting c1
+    await act(async () => {
+      wsHarness.destroyCell("c3");
+    });
+    expect(c1.cell.chart.market.symbol).toBe("BINANCE:BTC-USDT-PERP");
+  });
+
+  it("renders read-only Snapshot Chart Replay lock banner, enforces workspace.replay mutual exclusion, and restores live context on exit", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+
+    const snapshotPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-replay-001",
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe: "15m",
+        cutoffTs: sampleBars[2]!.tsEvent,
+        reason: "ALERT_TRIGGER",
+        sha256: "a".repeat(64),
+        createdTs: sampleBars[2]!.tsEvent,
+        barCount: sampleBars.length,
+        derivativeCount: 0,
+        pluginContext: [
+          { pluginId: "structure.fvg", version: "1.0.0", enabled: true, params: { minGapBps: 5 } },
+        ],
+      },
+      parameterSource: "SNAPSHOT_CONTEXT",
+      pluginWarnings: ["Partial orderbook coverage"],
+      bars: makeSampleBars("OKX:BTC-USDT-PERP"),
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    };
+
+    const { client } = makeFakeGatewayClient();
+    (client as unknown as Record<string, unknown>).replaySnapshot = vi.fn(
+      async () => snapshotPayload,
+    );
+
+    const onExitSnapshotReplay = vi.fn();
+
+    const { rerender } = render(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        snapshotReplay={null}
+        onExitSnapshotReplay={onExitSnapshotReplay}
+        canMountWorkspace={() => true}
+        createWorkspace={wsHarness.createWorkspace}
+      />,
+    );
+
+    // 1. Start Vela Bar Replay first
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("vela-replay-toggle"));
+    });
+    expect(wsHarness.replayStartSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Enter Snapshot Chart Replay -> must auto-stop workspace.replay and lock UI
+    rerender(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        snapshotReplay={{
+          snapshotId: "snap-replay-001",
+          triggerMeta: {
+            triggerTs: sampleBars[2]!.tsEvent,
+            triggerPrice: assertDecimalStr("50050"),
+            triggerLabel: "Alert Trigger",
+          },
+        }}
+        onExitSnapshotReplay={onExitSnapshotReplay}
+        canMountWorkspace={() => true}
+        createWorkspace={wsHarness.createWorkspace}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vela-snapshot-replay-banner")).toBeTruthy();
+    });
+
+    expect(wsHarness.replayStopSpy).toHaveBeenCalledTimes(1);
+    expect(
+      (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("vela-snapshot-replay-id").textContent).toBe("snap-replay-001");
+    expect(screen.getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
+      "Snapshot Plugin Context (1)",
+    );
+    expect(screen.getByTestId("vela-snapshot-replay-trigger").textContent).toContain(
+      "Alert Trigger",
+    );
+    expect(screen.getByTestId("vela-snapshot-replay-warnings")).toBeTruthy();
+    expect(
+      c1.cell.chart.indicators().some((h) => h.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE),
+    ).toBe(true);
+
+    // Locked cell navigation must block symbol/timeframe changes
+    c1.cell.setSymbol?.("BINANCE:BTC-USDT-PERP");
+    c1.cell.setTimeframe?.("240");
+    expect(c1.cell.symbol).toBe("OKX:BTC-USDT-PERP");
+    expect(c1.cell.timeframe).toBe("15");
+
+    // Direct ws.replay.start must be blocked while snapshot replay is active
+    await c1.cell.chart.ready();
+    await wsHarness.createWorkspace.mock.results[0]!.value.replay.start({
+      from: sampleBars[0]!.tsEvent,
+    });
+    expect(wsHarness.replayStartSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Exit Snapshot Replay -> banner clears, bar replay re-enables, live context restores
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("vela-snapshot-replay-exit-btn"));
+    });
+    expect(onExitSnapshotReplay).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        snapshotReplay={null}
+        onExitSnapshotReplay={onExitSnapshotReplay}
+        canMountWorkspace={() => true}
+        createWorkspace={wsHarness.createWorkspace}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
+    });
+    expect(
+      (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(c1.cell.symbol).toBe("BINANCE:BTC-USDT-PERP");
+    expect(c1.cell.timeframe).toBe("60");
   });
 });

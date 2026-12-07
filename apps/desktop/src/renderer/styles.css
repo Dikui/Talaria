@@ -5392,3 +5392,25 @@ body,
   display: flex;
   justify-content: flex-end;
 }
+
+.vela-snapshot-replay-banner {
+  border-top: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.vela-snapshot-trigger-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.vela-workbench-host.theme-light .vela-snapshot-trigger-badge {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+}

@@ -2438,6 +2438,32 @@ export function App({
     [refreshPaneMarket, syncFocusedStreams],
   );
 
+  const refreshVelaAlertsAndAudits = useCallback(async () => {
+    try {
+      const [alertList, auditList] = await Promise.all([
+        gatewayClient.listAlertRules(focusedPaneRef.current.instrumentId),
+        gatewayClient.listAuditRecords(20),
+      ]);
+      setAlerts(alertList);
+      setAudits(auditList);
+    } catch {
+      // Non-fatal refresh error
+    }
+  }, [gatewayClient]);
+
+  const refreshVelaPluginsAndAudits = useCallback(async () => {
+    try {
+      const [pluginList, auditList] = await Promise.all([
+        gatewayClient.listPlugins(),
+        gatewayClient.listAuditRecords(20),
+      ]);
+      setPlugins(pluginList);
+      setAudits(auditList);
+    } catch {
+      // Non-fatal refresh error
+    }
+  }, [gatewayClient]);
+
   const clearInspectedSnapshot = useCallback(() => {
     setInspectedSnapshot(null);
   }, []);
@@ -3801,6 +3827,15 @@ export function App({
               locale={locale}
               initialSymbol={instrumentId}
               initialTimeframe={timeframe}
+              snapshotReplay={focusedReplay}
+              onExitSnapshotReplay={() => exitSnapshotReplay(focusedPane.id)}
+              onAlertCreated={() => {
+                void refreshVelaAlertsAndAudits();
+              }}
+              onPluginConfigSynced={() => {
+                void refreshVelaPluginsAndAudits();
+              }}
+              onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
               onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
             />
           ) : isMobile ? (

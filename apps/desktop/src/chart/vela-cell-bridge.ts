@@ -708,12 +708,14 @@ export class VelaCellBridgeCoordinator {
 
     binding.applyingSnapshotMarket = true;
     try {
-      await targetCell.chart.setMarket({
-        symbol: payload.snapshot.instrumentId,
-        timeframe: snapshotVelaTf,
-        data: snapshotOhlcv,
-        force: true,
-      });
+      if (typeof targetCell.chart.setMarket === "function") {
+        await targetCell.chart.setMarket({
+          symbol: payload.snapshot.instrumentId,
+          timeframe: snapshotVelaTf,
+          data: snapshotOhlcv,
+          force: true,
+        });
+      }
     } finally {
       binding.applyingSnapshotMarket = false;
     }
@@ -792,11 +794,13 @@ export class VelaCellBridgeCoordinator {
           velaTimeframeToTalaria(prevCtx.timeframe) ?? this.defaultTimeframe;
         binding.applyingSnapshotMarket = true;
         try {
-          await binding.cell.chart.setMarket({
-            symbol: prevCtx.symbol,
-            timeframe: prevCtx.timeframe,
-            force: true,
-          });
+          if (typeof binding.cell.chart.setMarket === "function") {
+            await binding.cell.chart.setMarket({
+              symbol: prevCtx.symbol,
+              timeframe: prevCtx.timeframe,
+              force: true,
+            });
+          }
         } finally {
           binding.applyingSnapshotMarket = false;
         }
@@ -820,13 +824,21 @@ export class VelaCellBridgeCoordinator {
   async syncCell(cellId: string): Promise<void> {
     const binding = this.cellBindings.get(cellId);
     if (!binding || binding.readOnly) return;
+    if (
+      typeof this.gatewayClient.computeChartState !== "function" ||
+      typeof this.gatewayClient.listOverlays !== "function"
+    ) {
+      return;
+    }
 
     const { instrumentId, timeframe } = binding;
     try {
       const [chartState, overlayList, draftList] = await Promise.all([
         this.gatewayClient.computeChartState(instrumentId, timeframe),
         this.gatewayClient.listOverlays(instrumentId, timeframe),
-        this.gatewayClient.listDrafts(instrumentId, "PENDING_REVIEW"),
+        typeof this.gatewayClient.listDrafts === "function"
+          ? this.gatewayClient.listDrafts(instrumentId, "PENDING_REVIEW")
+          : Promise.resolve([]),
       ]);
       if (this.destroyed || binding.readOnly) return;
 
@@ -930,13 +942,15 @@ export class VelaCellBridgeCoordinator {
     const originalStart = replay.start;
     const coordinator = this;
 
-    const guardedStart: typeof originalStart = async (opts) => {
-      if (coordinator.snapshotReplayState.active) {
-        coordinator.notifyWorkspaceReplayBlocked();
-        return;
-      }
-      return originalStart.call(replay, opts);
-    };
+    const guardedStart: typeof originalStart = new Proxy(originalStart, {
+      apply(target, thisArg, argArray) {
+        if (coordinator.snapshotReplayState.active) {
+          coordinator.notifyWorkspaceReplayBlocked();
+          return Promise.resolve();
+        }
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    });
 
     try {
       Object.defineProperty(replay, "start", {
@@ -1005,7 +1019,9 @@ export class VelaCellBridgeCoordinator {
       },
     });
 
-    drawingBridge.attach(cell.chart, context);
+    if ((cell.chart as { drawings?: unknown } | undefined)?.drawings) {
+      drawingBridge.attach(cell.chart, context);
+    }
     this.projectionController.bindChart(cell.id, cell.chart, {
       instrumentId,
       timeframe,
@@ -1601,6 +1617,7 @@ export class VelaCellBridgeCoordinator {
   }
 
   private subscribeGatewayEvents(): void {
+    if (typeof this.gatewayClient.subscribeEvents !== "function") return;
     this.gatewayEventsUnsub = this.gatewayClient.subscribeEvents((event: CoreEvent) => {
       if (this.destroyed) return;
       this.handleCoreEvent(event);
@@ -1667,6 +1684,29 @@ export class VelaCellBridgeCoordinator {
       }
       default:
         break;
+    }
+  }
+
+  syncMarketData(
+    instrumentId: string,
+    timeframe: Timeframe,
+    data: MarketDataProjectionInput,
+  ): void {
+    for (const binding of this.cellBindings.values()) {
+      if (binding.readOnly || binding.instrumentId !== instrumentId) continue;
+      if (data.bars && binding.timeframe === timeframe) {
+        binding.bars = data.bars;
+      }
+      if (data.derivatives) {
+        binding.derivatives = data.derivatives;
+      }
+      if (data.liquidations) {
+        binding.liquidations = data.liquidations;
+      }
+      if (data.orderBookSummaries) {
+        binding.orderBookSummaries = data.orderBookSummaries;
+      }
+      this.pushLiveMarketData(binding);
     }
   }
 
@@ -1752,6 +1792,11 @@ export interface VelaCoreBridgeHandle {
   setPlugins(plugins: readonly PluginDescriptor[]): void;
   setDrafts(drafts: readonly ProposalDraft[]): void;
   setEnabledMarketSubpanes(cellId: string, keys: readonly MarketDataSubpaneKey[]): void;
+  syncMarketData(
+    instrumentId: string,
+    timeframe: Timeframe,
+    data: MarketDataProjectionInput,
+  ): void;
   syncCell(cellId: string): Promise<void>;
   refreshAll(): Promise<void>;
   getDrawingBridge(cellId: string): DrawingBridge | undefined;
@@ -1813,6 +1858,8 @@ export function attachVelaCoreBridge(
     setDrafts: (drafts) => cellBridge.setDrafts(drafts),
     setEnabledMarketSubpanes: (cellId, keys) =>
       projectionController.setEnabledMarketSubpanes(cellId, keys),
+    syncMarketData: (instrumentId, timeframe, data) =>
+      cellBridge.syncMarketData(instrumentId, timeframe, data),
     syncCell: (cellId) => cellBridge.syncCell(cellId),
     refreshAll: () => cellBridge.refreshAll(),
     getDrawingBridge: (cellId) => cellBridge.getDrawingBridge(cellId),

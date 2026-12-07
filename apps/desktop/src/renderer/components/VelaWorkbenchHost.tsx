@@ -5,7 +5,11 @@ import { registerLocale } from "@luxalgo/vela/plugin";
 import enLocale from "@luxalgo/vela/locales/en";
 import zhHansLocale from "@luxalgo/vela/locales/zh-Hans";
 import type {
+  AlertRule,
+  ChartOverlay,
+  EvidenceSnapshot,
   Instrument,
+  ProposalDraft,
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
@@ -18,6 +22,15 @@ import {
   velaTimeframeToTalaria,
 } from "../../chart/talaria-data-provider.js";
 import {
+  ALL_OUTPUT_SOURCES,
+  ALL_OVERLAY_KIND_GROUPS,
+  attachVelaCoreBridge,
+  type OverlayFilterCriteria,
+  type SnapshotReplayState,
+  type SnapshotReplayTriggerMeta,
+  type VelaCoreBridgeHandle,
+} from "../../chart/vela-cell-bridge.js";
+import {
   bindTalariaWorkspaceChrome,
   ensureTalariaWorkspaceChromeRegistered,
   notifyTalariaAlertTrigger,
@@ -28,7 +41,8 @@ import {
   type TalariaChromeSnapshot,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import type { TalariaGatewayClient } from "../lib/gateway-client.js";
+import type { PluginDescriptor, TalariaGatewayClient } from "../lib/gateway-client.js";
+import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
@@ -47,7 +61,15 @@ export interface VelaWorkspaceLike {
   setLocale: VelaWorkspace["setLocale"];
   setLayout: VelaWorkspace["setLayout"];
   on: VelaWorkspace["on"];
+  toast?: VelaWorkspace["toast"];
+  setActiveCell?: VelaWorkspace["setActiveCell"];
   destroy: VelaWorkspace["destroy"];
+}
+
+export interface VelaSnapshotReplayRequest {
+  readonly snapshotId?: string;
+  readonly snapshot?: EvidenceSnapshot;
+  readonly triggerMeta?: SnapshotReplayTriggerMeta;
 }
 
 export interface VelaWorkbenchHostProps {
@@ -60,6 +82,19 @@ export interface VelaWorkbenchHostProps {
   readonly initialSymbol?: string;
   readonly initialTimeframe?: Timeframe;
   readonly initialLayout?: string;
+  readonly plugins?: readonly PluginDescriptor[];
+  readonly drafts?: readonly ProposalDraft[];
+  readonly overlayFilter?: OverlayFilterCriteria;
+  readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
+  readonly snapshotReplay?: VelaSnapshotReplayRequest | null;
+  readonly onExitSnapshotReplay?: () => void;
+  readonly onAlertCreated?: (rule: AlertRule) => void;
+  readonly onPluginConfigSynced?: (
+    pluginId: string,
+    enabled: boolean,
+    params: Record<string, unknown>,
+  ) => void;
+  readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onOpenDownloads?: () => void;
   readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
@@ -68,6 +103,25 @@ export interface VelaWorkbenchHostProps {
     options: VelaWorkspaceOptions,
   ) => VelaWorkspaceLike;
 }
+
+const EMPTY_PLUGINS: readonly PluginDescriptor[] = [];
+const EMPTY_DRAFTS: readonly ProposalDraft[] = [];
+const EMPTY_SUBPANES: readonly MarketDataSubpaneKey[] = [];
+
+const EMPTY_SNAPSHOT_REPLAY_STATE: SnapshotReplayState = {
+  active: false,
+  cellId: null,
+  snapshotId: null,
+  snapshot: null,
+  parameterSource: null,
+  pluginContext: [],
+  pluginWarnings: [],
+  triggerBarTs: null,
+  triggerPrice: null,
+  triggerLabel: null,
+  locked: false,
+  previousContext: null,
+};
 
 let localesRegistered = false;
 
@@ -159,6 +213,15 @@ export function VelaWorkbenchHost({
   initialSymbol,
   initialTimeframe = "1h",
   initialLayout = "4",
+  plugins: pluginsProp,
+  drafts: draftsProp,
+  overlayFilter: overlayFilterProp,
+  marketDataSubpanes: marketDataSubpanesProp,
+  snapshotReplay: snapshotReplayProp,
+  onExitSnapshotReplay,
+  onAlertCreated,
+  onPluginConfigSynced,
+  onProtectedDeleteBlocked,
   onOpenDownloads,
   onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
@@ -167,11 +230,55 @@ export function VelaWorkbenchHost({
   const workbenchCtx = useContext(WorkbenchContext);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<VelaWorkspaceLike | null>(null);
+  const bridgeRef = useRef<VelaCoreBridgeHandle | null>(null);
   const providersRef = useRef<Map<string, TalariaGatewayProvider>>(new Map());
   const registeredVenuesRef = useRef<Set<string>>(new Set());
   const prevInstrumentCountsRef = useRef<Map<string, number>>(new Map());
   const onWorkspaceLifecycleRef = useRef(onWorkspaceLifecycle);
   onWorkspaceLifecycleRef.current = onWorkspaceLifecycle;
+  const onExitSnapshotReplayRef = useRef(onExitSnapshotReplay);
+  onExitSnapshotReplayRef.current = onExitSnapshotReplay;
+  const onAlertCreatedRef = useRef(onAlertCreated);
+  onAlertCreatedRef.current = onAlertCreated;
+  const onPluginConfigSyncedRef = useRef(onPluginConfigSynced);
+  onPluginConfigSyncedRef.current = onPluginConfigSynced;
+  const onProtectedDeleteBlockedRef = useRef(onProtectedDeleteBlocked);
+  onProtectedDeleteBlockedRef.current = onProtectedDeleteBlocked;
+
+  const effectivePlugins = pluginsProp ?? workbenchCtx?.plugins ?? EMPTY_PLUGINS;
+  const effectiveDrafts = draftsProp ?? workbenchCtx?.drafts ?? EMPTY_DRAFTS;
+  const effectiveOverlayFilter = useMemo<OverlayFilterCriteria>(
+    () =>
+      overlayFilterProp ?? {
+        sources: workbenchCtx?.activeSources ?? ALL_OUTPUT_SOURCES,
+        kindGroups: workbenchCtx?.activeKindGroups ?? ALL_OVERLAY_KIND_GROUPS,
+      },
+    [overlayFilterProp, workbenchCtx?.activeSources, workbenchCtx?.activeKindGroups],
+  );
+  const effectiveSnapshotReplayRequest =
+    snapshotReplayProp !== undefined
+      ? snapshotReplayProp
+      : (workbenchCtx?.focusedReplay ?? null);
+  const effectiveSnapshotId = effectiveSnapshotReplayRequest
+    ? ("snapshotId" in effectiveSnapshotReplayRequest
+        ? effectiveSnapshotReplayRequest.snapshotId
+        : undefined) ??
+      effectiveSnapshotReplayRequest.snapshot?.snapshotId ??
+      null
+    : null;
+  const effectiveTriggerMeta = effectiveSnapshotReplayRequest?.triggerMeta;
+
+  const [activeCellId, setActiveCellId] = useState<string>("c1");
+  const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
+    Readonly<Record<string, readonly MarketDataSubpaneKey[]>>
+  >({});
+  const [snapshotReplayState, setSnapshotReplayState] = useState<SnapshotReplayState>(
+    EMPTY_SNAPSHOT_REPLAY_STATE,
+  );
+  const snapshotReplayStateRef = useRef<SnapshotReplayState>(snapshotReplayState);
+  snapshotReplayStateRef.current = snapshotReplayState;
+  const activeMarketSubpanes =
+    marketDataSubpanesProp ?? enabledSubpanesByCell[activeCellId] ?? EMPTY_SUBPANES;
 
   const [portals, setPortals] = useState<TalariaChromePortals>({
     drafts: null,
@@ -228,6 +335,20 @@ export function VelaWorkbenchHost({
       replayPlay: isZh ? "播放" : "Play",
       replayPause: isZh ? "暂停" : "Pause",
       replayStep: isZh ? "步进" : "Step",
+      replayBlockedTooltip: isZh
+        ? "只读快照回放激活时禁止盘感回放"
+        : "Bar Replay is blocked while Snapshot Chart Replay is active",
+      snapshotReplayBadge: isZh ? "只读快照回放" : "READ-ONLY REPLAY",
+      snapshotReplayLocked: isZh
+        ? "画线编辑与标的/周期切换已锁定"
+        : "Drawings & Symbol/Timeframe Locked",
+      snapshotReplayCutoff: isZh ? "截断" : "Cutoff",
+      snapshotReplayReason: isZh ? "原因" : "Reason",
+      snapshotReplayTriggerBar: isZh ? "触发 K 线高亮" : "Trigger Bar",
+      snapshotReplayFallback: isZh
+        ? "当前配置回退（无快照插件上下文）"
+        : "Current Config Fallback",
+      snapshotReplayExit: isZh ? "退出回放" : "Exit Replay",
       fallbackTitle: isZh
         ? "当前运行环境不支持画布渲染（Headless / 无 Canvas），已保留网关 Provider 与工作台配置"
         : "Canvas rendering is unavailable in this environment; Permission Gateway providers remain wired",
@@ -239,9 +360,13 @@ export function VelaWorkbenchHost({
   const syncFocusedStreams = useCallback(() => {
     const ws = workspaceRef.current;
     if (!ws || !gatewayClient.setFocusedStreams) return;
+    const snapState = snapshotReplayStateRef.current;
     const targets: Array<{ readonly instrumentId: string; readonly timeframe: Timeframe }> = [];
     const seen = new Set<string>();
     for (const cell of ws.cells()) {
+      if (snapState.active && snapState.cellId === cell.id) {
+        continue;
+      }
       const symbol = cell.symbol;
       const tf = velaTimeframeToTalaria(cell.timeframe);
       if (!symbol || !tf) continue;
@@ -270,8 +395,7 @@ export function VelaWorkbenchHost({
   }, []);
 
   const chromeSnapshot: TalariaChromeSnapshot = useMemo(() => {
-    const drafts = workbenchCtx?.drafts ?? [];
-    const pendingDraftCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
+    const pendingDraftCount = effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").length;
     const alerts = workbenchCtx?.alerts ?? [];
     const activeAlertCount = alerts.filter((a) => a.enabled).length;
     const bars = workbenchCtx?.bars ?? [];
@@ -291,13 +415,23 @@ export function VelaWorkbenchHost({
       triggerCount: workbenchCtx?.triggers.length ?? 0,
       snapshotCount: workbenchCtx?.snapshots?.length ?? 0,
       auditCount: workbenchCtx?.audits.length ?? 0,
-      plugins: workbenchCtx?.plugins ?? [],
-      marketDataSubpanes: [],
+      plugins: effectivePlugins,
+      marketDataSubpanes: activeMarketSubpanes,
       latestPrice,
-      inSnapshotReplay: Boolean(workbenchCtx?.focusedReplay),
+      inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
     };
-  }, [initialSymbol, locale, theme, workbenchCtx]);
+  }, [
+    activeMarketSubpanes,
+    effectiveDrafts,
+    effectivePlugins,
+    effectiveSnapshotId,
+    initialSymbol,
+    locale,
+    snapshotReplayState.active,
+    theme,
+    workbenchCtx,
+  ]);
 
   const chromeSnapshotRef = useRef<TalariaChromeSnapshot>(chromeSnapshot);
   chromeSnapshotRef.current = chromeSnapshot;
@@ -334,6 +468,18 @@ export function VelaWorkbenchHost({
     onTogglePlugin: async (pluginId, enabled, params) => {
       await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
     },
+    onToggleMarketDataSubpane: (key) => {
+      const targetCellId =
+        workspaceRef.current?.active?.id ?? workspaceRef.current?.cells()[0]?.id ?? activeCellId;
+      setEnabledSubpanesByCell((prev) => {
+        const current = prev[targetCellId] ?? marketDataSubpanesProp ?? [];
+        const nextKeys = current.includes(key)
+          ? current.filter((item) => item !== key)
+          : [...current, key];
+        bridgeRef.current?.setEnabledMarketSubpanes(targetCellId, nextKeys);
+        return { ...prev, [targetCellId]: nextKeys };
+      });
+    },
     onCreatePriceAlert: async (input) => {
       await workbenchCtxRef.current?.createAlertRule(input);
     },
@@ -348,7 +494,7 @@ export function VelaWorkbenchHost({
   const syncActiveMarketToContext = useCallback(() => {
     const ws = workspaceRef.current;
     const ctx = workbenchCtxRef.current;
-    if (!ws || !ctx || ctx.focusedReplay) return;
+    if (!ws || !ctx || ctx.focusedReplay || snapshotReplayStateRef.current.active) return;
     const activeCell = ws.active;
     if (!activeCell) return;
     if (activeCell.symbol && activeCell.symbol !== ctx.instrumentId) {
@@ -370,6 +516,10 @@ export function VelaWorkbenchHost({
     initialSymbol,
     initialTimeframe,
     initialLayout,
+    plugins: effectivePlugins,
+    drafts: effectiveDrafts,
+    overlayFilter: effectiveOverlayFilter,
+    marketDataSubpanes: marketDataSubpanesProp ?? EMPTY_SUBPANES,
     canMountWorkspace,
     createWorkspace,
   });
@@ -382,6 +532,10 @@ export function VelaWorkbenchHost({
     initialSymbol,
     initialTimeframe,
     initialLayout,
+    plugins: effectivePlugins,
+    drafts: effectiveDrafts,
+    overlayFilter: effectiveOverlayFilter,
+    marketDataSubpanes: marketDataSubpanesProp ?? EMPTY_SUBPANES,
     canMountWorkspace,
     createWorkspace,
   };
@@ -503,6 +657,52 @@ export function VelaWorkbenchHost({
       chromeSnapshotRef.current,
       stableChromeCallbacks,
     );
+    const bridge = attachVelaCoreBridge(ws, {
+      gatewayClient,
+      instruments: boot.instruments,
+      plugins: boot.plugins,
+      defaultTimeframe: boot.initialTimeframe,
+      enabledMarketSubpanes: boot.marketDataSubpanes,
+      initialOverlayFilter: boot.overlayFilter,
+      onSnapshotReplayChange: (nextState) => {
+        snapshotReplayStateRef.current = nextState;
+        setSnapshotReplayState(nextState);
+        refreshReplaySnapshot();
+      },
+      onWorkspaceReplayBlocked: () => {
+        refreshReplaySnapshot();
+      },
+      onMarketSubpaneToggle: (cellId, key, visible) => {
+        setEnabledSubpanesByCell((prev) => {
+          const current = prev[cellId] ?? [];
+          const next = visible
+            ? current.includes(key)
+              ? current
+              : [...current, key]
+            : current.filter((item) => item !== key);
+          return { ...prev, [cellId]: next };
+        });
+      },
+      onPluginConfigSynced: (pluginId, enabled, params) => {
+        void bridgeRef.current?.refreshAll();
+        onPluginConfigSyncedRef.current?.(pluginId, enabled, params);
+      },
+      onAlertCreated: (rule) => {
+        onAlertCreatedRef.current?.(rule);
+      },
+      onProtectedDeleteBlocked: (overlay) => {
+        onProtectedDeleteBlockedRef.current?.(overlay);
+      },
+      onError: (err) => {
+        ws?.toast?.(err.message, "error");
+      },
+    });
+    bridgeRef.current = bridge;
+    setActiveCellId(ws.active?.id ?? ws.cells()[0]?.id ?? "c1");
+    bridge.setDrafts(boot.drafts);
+    if (ws.cells().some((cell) => Boolean(cell.symbol))) {
+      void bridge.refreshAll();
+    }
     const lifecycleCleanup = onWorkspaceLifecycleRef.current?.(ws);
 
     const cellMarketUnsubs = new Map<string, () => void>();
@@ -538,6 +738,10 @@ export function VelaWorkbenchHost({
         syncFocusedStreams();
       }),
       ws.on("cell:active", () => {
+        const nextActiveId = ws?.active?.id;
+        if (nextActiveId) {
+          setActiveCellId(nextActiveId);
+        }
         syncFocusedStreams();
         syncActiveMarketToContext();
         refreshReplaySnapshot();
@@ -559,6 +763,10 @@ export function VelaWorkbenchHost({
       if (typeof lifecycleCleanup === "function") {
         lifecycleCleanup();
       }
+      bridge.detach();
+      bridgeRef.current = null;
+      snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
+      setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
       unbindChrome();
       setPortals({
         drafts: null,
@@ -683,18 +891,139 @@ export function VelaWorkbenchHost({
       }
     }
 
+    bridgeRef.current?.setInstruments(instruments);
+
     // If cells started empty because instruments hadn't arrived yet, seed active cell.
     if (ws && instruments.length > 0) {
       const { primary } = resolveInitialSymbols(instruments, venues, initialSymbol);
       if (primary && ws.cells().every((cell) => !cell.symbol)) {
         try {
           ws.active.setSymbol(primary);
+          void bridgeRef.current?.refreshAll();
         } catch {
           // Ignore if cell cannot accept symbol yet.
         }
       }
     }
   }, [gatewayClient, initialSymbol, instruments, refreshReplaySnapshot, venueCapabilities, venues]);
+
+  // Sync Output Source × kind filter into VelaCellBridgeCoordinator.
+  useEffect(() => {
+    bridgeRef.current?.setOverlayFilter(effectiveOverlayFilter);
+  }, [effectiveOverlayFilter]);
+
+  // Sync pending Category 5 ProposalDrafts and re-fetch overlays if a draft was promoted/discarded.
+  const prevPendingDraftIdsRef = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    bridge.setDrafts(effectiveDrafts);
+
+    const nextPending = new Set(
+      effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").map((d) => d.draftId),
+    );
+    const prevPending = prevPendingDraftIdsRef.current;
+    prevPendingDraftIdsRef.current = nextPending;
+    if (prevPending) {
+      for (const id of prevPending) {
+        if (!nextPending.has(id)) {
+          void bridge.refreshAll();
+          break;
+        }
+      }
+    }
+  }, [effectiveDrafts]);
+
+  // Sync Core plugin descriptors & refresh Core projections when configs/params change.
+  const prevPluginSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    bridge.setPlugins(effectivePlugins);
+    const sig = effectivePlugins
+      .map(
+        (p) =>
+          `${p.manifest.id}:${p.config?.enabled !== false}:${JSON.stringify(p.config?.params ?? {})}`,
+      )
+      .join("|");
+    const prevSig = prevPluginSigRef.current;
+    prevPluginSigRef.current = sig;
+    if (prevSig !== null && prevSig !== sig) {
+      void bridge.refreshAll();
+    }
+  }, [effectivePlugins]);
+
+  // Sync controlled raw market-data subpanes prop when provided.
+  useEffect(() => {
+    if (marketDataSubpanesProp !== undefined) {
+      bridgeRef.current?.setEnabledMarketSubpanes(activeCellId, marketDataSubpanesProp);
+    }
+  }, [activeCellId, marketDataSubpanesProp]);
+
+  // Sync live bars & Category 1 microstructure feeds from WorkbenchContext into raw market-data subpanes.
+  useEffect(() => {
+    if (!workbenchCtx || workbenchCtx.focusedReplay || snapshotReplayState.active) return;
+    bridgeRef.current?.syncMarketData(workbenchCtx.instrumentId, workbenchCtx.timeframe, {
+      bars: workbenchCtx.bars,
+      ...(workbenchCtx.derivatives ? { derivatives: workbenchCtx.derivatives } : {}),
+      ...(workbenchCtx.liquidations ? { liquidations: workbenchCtx.liquidations } : {}),
+      ...(workbenchCtx.orderBookSummaries
+        ? { orderBookSummaries: workbenchCtx.orderBookSummaries }
+        : {}),
+    });
+  }, [
+    snapshotReplayState.active,
+    workbenchCtx,
+    workbenchCtx?.bars,
+    workbenchCtx?.derivatives,
+    workbenchCtx?.focusedReplay,
+    workbenchCtx?.instrumentId,
+    workbenchCtx?.liquidations,
+    workbenchCtx?.orderBookSummaries,
+    workbenchCtx?.timeframe,
+  ]);
+
+  // Sync read-only Snapshot Chart Replay lifecycle (enter/exit) with strict Bar Replay mutual exclusion.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    let cancelled = false;
+
+    if (effectiveSnapshotId) {
+      const current = bridge.getSnapshotReplayState();
+      if (!current.active || current.snapshotId !== effectiveSnapshotId) {
+        void bridge
+          .enterSnapshotReplay(effectiveSnapshotId, {
+            ...(effectiveTriggerMeta ? { triggerMeta: effectiveTriggerMeta } : {}),
+            ifBarReplayActive: "stop",
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              workspaceRef.current?.toast?.(
+                err instanceof Error ? err.message : String(err),
+                "error",
+              );
+            }
+          });
+      }
+    } else if (bridge.getSnapshotReplayState().active) {
+      void bridge.exitSnapshotReplay().catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveSnapshotId, effectiveTriggerMeta]);
+
+  const handleExitSnapshotReplay = useCallback(async () => {
+    await bridgeRef.current?.exitSnapshotReplay();
+    refreshReplaySnapshot();
+    if (onExitSnapshotReplayRef.current) {
+      onExitSnapshotReplayRef.current();
+    } else {
+      workbenchCtxRef.current?.exitSnapshotReplay?.();
+    }
+  }, [refreshReplaySnapshot]);
 
   const handleToggleReplay = useCallback(async () => {
     const ws = workspaceRef.current;
@@ -704,12 +1033,19 @@ export function VelaWorkbenchHost({
       refreshReplaySnapshot();
       return;
     }
+    if (snapshotReplayStateRef.current.active || effectiveSnapshotId) {
+      return;
+    }
     const bounds = ws.replay.bounds;
     if (!bounds || bounds.last <= bounds.first) return;
     const midpoint = Math.floor((bounds.first + bounds.last) / 2);
-    await ws.replay.start({ from: midpoint });
+    if (bridgeRef.current) {
+      await bridgeRef.current.startBarReplay({ from: midpoint });
+    } else {
+      await ws.replay.start({ from: midpoint });
+    }
     refreshReplaySnapshot();
-  }, [refreshReplaySnapshot]);
+  }, [effectiveSnapshotId, refreshReplaySnapshot]);
 
   const handleToggleReplayPlay = useCallback(() => {
     const ws = workspaceRef.current;
@@ -750,6 +1086,7 @@ export function VelaWorkbenchHost({
       data-theme={theme}
       data-locale={toVelaLocale(locale)}
       data-mode={mountedMode}
+      data-snapshot-replay={snapshotReplayState.active ? "true" : "false"}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -805,7 +1142,16 @@ export function VelaWorkbenchHost({
             type="button"
             className="btn-secondary btn-xs"
             data-testid="vela-replay-toggle"
-            disabled={!replayState.active && !replayState.hasBounds}
+            disabled={
+              (!replayState.active && !replayState.hasBounds) ||
+              snapshotReplayState.active ||
+              Boolean(effectiveSnapshotId)
+            }
+            data-tooltip={
+              snapshotReplayState.active || effectiveSnapshotId
+                ? copy.replayBlockedTooltip
+                : undefined
+            }
             onClick={() => void handleToggleReplay()}
           >
             {replayState.active ? copy.replayStop : copy.replayStart}
@@ -837,6 +1183,84 @@ export function VelaWorkbenchHost({
           )}
         </div>
       </div>
+
+      {snapshotReplayState.active && snapshotReplayState.snapshot && (
+        <div
+          className={`vela-snapshot-replay-banner snapshot-replay-banner${
+            snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""
+          }`}
+          data-testid="vela-snapshot-replay-banner"
+          role="status"
+        >
+          <div className="snapshot-replay-info">
+            <span className="snapshot-replay-badge" data-testid="vela-snapshot-replay-badge">
+              {copy.snapshotReplayBadge}
+            </span>
+            <span className="mono-small snapshot-replay-id" data-testid="vela-snapshot-replay-id">
+              {snapshotReplayState.snapshot.snapshotId}
+            </span>
+            <span className="snapshot-replay-meta">
+              {copy.snapshotReplayCutoff}:{" "}
+              {new Date(snapshotReplayState.snapshot.cutoffTs).toISOString()}
+            </span>
+            <span className="snapshot-replay-meta">
+              {copy.snapshotReplayReason}:{" "}
+              {workbenchCtx?.messages.localizeSnapshotReason(
+                snapshotReplayState.snapshot.reason,
+              ) ?? snapshotReplayState.snapshot.reason}
+            </span>
+            <span
+              className={`snapshot-replay-param-badge ${
+                snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                  ? "is-fallback"
+                  : "is-recorded"
+              }`}
+              data-testid="vela-snapshot-replay-param-source"
+              data-parameter-source={snapshotReplayState.parameterSource ?? "SNAPSHOT_CONTEXT"}
+            >
+              {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                ? copy.snapshotReplayFallback
+                : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`}
+            </span>
+            {snapshotReplayState.triggerBarTs !== null && (
+              <span
+                className="vela-snapshot-trigger-badge"
+                data-testid="vela-snapshot-replay-trigger"
+              >
+                {copy.snapshotReplayTriggerBar}:{" "}
+                {new Date(snapshotReplayState.triggerBarTs).toISOString()}
+                {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
+              </span>
+            )}
+            <span
+              className="snapshot-replay-meta"
+              data-testid="vela-snapshot-replay-lock-status"
+            >
+              {copy.snapshotReplayLocked}
+            </span>
+            {snapshotReplayState.pluginWarnings.length > 0 && (
+              <span
+                className="snapshot-replay-warn-badge"
+                data-testid="vela-snapshot-replay-warnings"
+                data-tooltip={snapshotReplayState.pluginWarnings.join("\n")}
+                data-tooltip-placement="bottom"
+              >
+                {workbenchCtx?.messages.snapshotReplayPluginWarnings(
+                  snapshotReplayState.pluginWarnings.length,
+                ) ?? `${snapshotReplayState.pluginWarnings.length} warnings`}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-secondary btn-xs snapshot-replay-exit-btn"
+            data-testid="vela-snapshot-replay-exit-btn"
+            onClick={() => void handleExitSnapshotReplay()}
+          >
+            {copy.snapshotReplayExit}
+          </button>
+        </div>
+      )}
 
       {instruments.length === 0 && (
         <div
