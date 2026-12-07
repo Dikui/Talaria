@@ -1331,7 +1331,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         role="group"
         aria-label={t.marketDataPopoverTitle}
       >
-        <span className="market-data-bar-label">{t.marketDataBarLabel}</span>
         <span className="market-data-bar-chips">
           <button
             type="button"

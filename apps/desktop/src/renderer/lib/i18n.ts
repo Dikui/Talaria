@@ -295,7 +295,6 @@ export interface WorkbenchMessages {
   readonly chartVolumeOffAria: string;
   readonly chartVolumeHideTooltip: string;
   readonly chartVolumeShowTooltip: string;
-  readonly marketDataBarLabel: string;
   readonly marketDataPopoverTitle: string;
   readonly marketDataClearBtn: string;
   readonly marketDataPerpOnlyTooltip: string;
@@ -908,21 +907,20 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   priceScaleLinearAria: "价格轴：线性坐标（点击切换为对数坐标）",
   priceScaleSwitchToLogTooltip: "当前线性坐标 · 点击切换为对数坐标（Log）",
   priceScaleSwitchToLinearTooltip: "当前对数坐标（Log）· 点击切换为线性坐标",
-  chartVolumeBtn: "成交量",
+  chartVolumeBtn: "VOL/成交量",
   chartVolumeOnAria: "主图底部成交量：已显示（点击隐藏）",
   chartVolumeOffAria: "主图底部成交量：已隐藏（点击显示）",
   chartVolumeHideTooltip: "主图底部成交量柱已开启 · 点击隐藏",
   chartVolumeShowTooltip: "主图底部成交量柱已隐藏 · 点击显示",
-  marketDataBarLabel: "市场数据",
   marketDataPopoverTitle: "市场数据副图",
   marketDataClearBtn: "全部关闭",
   marketDataPerpOnlyTooltip: "仅永续合约标的可查看",
   marketDataOptions: {
-    oi: "OI 持仓量",
-    rates: "费率 / 基差",
-    ratio: "大户多空比",
-    liquidations: "强平流",
-    orderbook: "盘口失衡 OBI",
+    oi: "OI/持仓量",
+    rates: "FR/费率基差",
+    ratio: "LS/大户多空比",
+    liquidations: "LIQ/强平流",
+    orderbook: "OBI/盘口失衡",
   },
   marketDataOptionTooltips: {
     oi: "显示交易所未平仓合约名义价值 (USDT) 历史副图",
@@ -1658,7 +1656,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartVolumeOffAria: "Bottom volume bars: Hidden (click to show)",
   chartVolumeHideTooltip: "Bottom volume bars visible · Click to hide",
   chartVolumeShowTooltip: "Bottom volume bars hidden · Click to show",
-  marketDataBarLabel: "Market Data",
   marketDataPopoverTitle: "Market Data Subpanes",
   marketDataClearBtn: "Clear",
   marketDataPerpOnlyTooltip: "Available for perpetual instruments only",

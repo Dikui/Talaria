@@ -2022,13 +2022,6 @@ body,
   font-size: 11px;
 }
 
-.market-data-bar-label {
-  color: var(--talaria-muted);
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 .market-data-bar-chips {
   display: inline-flex;
   flex-wrap: wrap;

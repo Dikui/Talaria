@@ -148,10 +148,11 @@ export function swapAppBundleWithBackup(tmpAppPath, targetPath, options = {}) {
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let target = path.join(os.homedir(), "Applications", "Talaria.app");
   let mode = "live";
   let keepDaemon = false;
+  let launch = true;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -171,9 +172,13 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--keep-daemon") {
       keepDaemon = true;
+    } else if (arg === "--no-launch") {
+      launch = false;
+    } else if (arg === "--launch") {
+      launch = true;
     } else if (arg === "-h" || arg === "--help") {
       process.stdout.write(
-        "Usage: node scripts/install-macos-launcher.mjs [--target <path>] [--mode live|demo] [--keep-daemon]\n",
+        "Usage: node scripts/install-macos-launcher.mjs [--target <path>] [--mode live|demo] [--keep-daemon] [--launch|--no-launch]\n",
       );
       process.exit(0);
     } else {
@@ -181,7 +186,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { target, mode, keepDaemon };
+  return { target, mode, keepDaemon, launch };
 }
 
 function run(cmd, args) {
@@ -367,7 +372,7 @@ async function main() {
     throw new Error(`This launcher installer only supports macOS (current platform: ${process.platform})`);
   }
 
-  const { target: rawTarget, mode, keepDaemon } = parseArgs(process.argv.slice(2));
+  const { target: rawTarget, mode, keepDaemon, launch } = parseArgs(process.argv.slice(2));
   const target = validateLauncherTarget(rawTarget);
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..");
@@ -486,12 +491,17 @@ async function main() {
       }
     }
 
+    if (launch) {
+      run("open", [target]);
+    }
+
     process.stdout.write(
       [
         `Installed Talaria launcher app: ${target}`,
         `Mode: ${mode}${keepDaemon ? " (--keep-daemon)" : ""}`,
         `Repository: ${repoRoot}`,
         ...(stoppedCount > 0 ? [`Stopped existing instances: ${stoppedCount}`] : []),
+        `Launched: ${launch ? target : "skipped (--no-launch)"}`,
       ].join("\n") + "\n",
     );
   } catch (error) {

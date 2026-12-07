@@ -20,6 +20,7 @@ import viteConfig, {
   talariaConnectionPlugin,
 } from "../vite.config.js";
 import {
+  parseArgs,
   swapAppBundleWithBackup,
   TALARIA_LAUNCHER_BUNDLE_ID,
   validateLauncherTarget,
@@ -354,6 +355,12 @@ describe("P1-15 macOS launcher installer target protection", () => {
     expect(() => swapAppBundleWithBackup(missingTmp, targetApp)).toThrow();
     expect(readFileSync(path.join(targetApp, "Contents", "marker.txt"), "utf8")).toBe("new");
     expect(existsSync(`${targetApp}.bak`)).toBe(false);
+  });
+
+  it("defaults parseArgs to auto-launch after install and supports --no-launch", () => {
+    expect(parseArgs([]).launch).toBe(true);
+    expect(parseArgs(["--no-launch"]).launch).toBe(false);
+    expect(parseArgs(["--no-launch", "--launch"]).launch).toBe(true);
   });
 });
 
