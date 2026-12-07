@@ -70,6 +70,13 @@ function computeTimeBounds<T>(
   return { minTsEvent, maxTsEvent, minTsAvailable, maxTsAvailable };
 }
 
+function barCloseSql(col: string, timeframe: Timeframe): string {
+  if (timeframe === "1M") {
+    return `epoch_ms(make_timestamp(CAST(${col} AS BIGINT) * 1000) + INTERVAL 1 MONTH)`;
+  }
+  return `(${col} + ${timeframeToMs(timeframe)})`;
+}
+
 /**
  * DuckDB-backed Parquet cold-store exporter and bitemporal ASOF JOIN query engine.
  */
@@ -864,7 +871,7 @@ export class ColdStore {
     const maxBarTs = bars[bars.length - 1]!.tsEvent;
     const tfMs = timeframeToMs(options.timeframe);
     const windowStartTs = minBarTs - tfMs;
-    const rawUpper = Math.max(maxBarTs + tfMs, options.cutoffTs);
+    const rawUpper = Math.max(barCloseTs(maxBarTs, options.timeframe), options.cutoffTs);
     const upperBoundTs =
       options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
 
@@ -1224,7 +1231,7 @@ export class ColdStore {
         SELECT DISTINCT kind FROM dedup_derivs
       ),
       bar_kinds AS (
-        SELECT b.ts_event + ${tfMs} AS bar_close_ts, k.kind
+        SELECT ${barCloseSql("b.ts_event", options.timeframe)} AS bar_close_ts, k.kind
         FROM pit_bars b
         CROSS JOIN kinds k
       ),
@@ -1406,7 +1413,7 @@ export class ColdStore {
     const minBarTs = bars[0]!.tsEvent;
     const maxBarTs = bars[bars.length - 1]!.tsEvent;
     const tfMs = timeframeToMs(options.timeframe);
-    const rawUpper = Math.max(maxBarTs + tfMs - 1, options.cutoffTs);
+    const rawUpper = Math.max(barCloseTs(maxBarTs, options.timeframe) - 1, options.cutoffTs);
     const upperBoundTs =
       options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
     const maxEventClause =
@@ -1577,7 +1584,7 @@ export class ColdStore {
         SELECT MIN(ts_event) AS min_bar_ts FROM pit_bars
       ),
       bar_closes AS (
-        SELECT ts_event + ${tfMs} - 1 AS bar_close_ts FROM pit_bars
+        SELECT ${barCloseSql("ts_event", options.timeframe)} - 1 AS bar_close_ts FROM pit_bars
       ),
       aligned AS (
         SELECT

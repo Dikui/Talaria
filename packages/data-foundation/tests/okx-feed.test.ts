@@ -1031,6 +1031,50 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 
+  it("sets live funding_rate tsEvent <= tsAvailable and stores fundingTime as nextFundingTs", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+    const fundingTime = nowTs + 4 * 3_600_000; // +4h upcoming settlement
+    const nextFundingTime = nowTs + 12 * 3_600_000; // +12h settlement after next
+
+    const feed = new CcxtOkxFeed({
+      derivPollIntervalMs: 5,
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/public/funding-rate?")) {
+          return jsonResponse({
+            code: "0",
+            data: [
+              {
+                fundingRate: "0.00015",
+                fundingTime: String(fundingTime),
+                nextFundingTime: String(nextFundingTime),
+              },
+            ],
+          });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+
+    const ac = new AbortController();
+    let fundingRec: DerivativeRecord | undefined;
+    for await (const rec of feed.streamDerivatives(okxBtc, ["funding_rate"], ac.signal)) {
+      fundingRec = rec;
+      ac.abort();
+      break;
+    }
+    await feed.close();
+
+    expect(fundingRec).toBeDefined();
+    expect(fundingRec!.tsAvailable).toBe(nowTs);
+    expect(fundingRec!.tsEvent).toBeLessThanOrEqual(fundingRec!.tsAvailable);
+    expect(fundingRec!.nextFundingTs).toBe(fundingTime);
+    expect(fundingRec!.fundingIntervalHours).toBe(8);
+  });
+
   it("aborts hanging watchOHLCV promptly and closes wsClient only on STALE_STREAM_ABORT_REASON", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);

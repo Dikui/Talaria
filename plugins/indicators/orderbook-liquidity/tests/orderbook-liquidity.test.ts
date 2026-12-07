@@ -136,7 +136,7 @@ describe("indicator.orderbook-liquidity", () => {
 
     expect(res.overlays).toHaveLength(1);
     const bidWall = res.overlays![0]!;
-    expect(bidWall.key).toBe("bid-wall-active");
+    expect(bidWall.key).toBe(`bid-wall:${summaries[1]!.tsEvent}`);
     expect(bidWall.kind).toBe("zone");
     expect(bidWall.title).toBe("Bid Wall $1.5M (3m)");
     expect(bidWall.geometry).toEqual({
@@ -171,9 +171,11 @@ describe("indicator.orderbook-liquidity", () => {
       spreadAlertBps: assertDecimalStr("10"),
     });
 
-    expect(res.overlays?.some((o) => o.key === "ask-wall-active" && o.title === "Ask Wall $750K (2m)")).toBe(
-      true,
-    );
+    expect(
+      res.overlays?.some(
+        (o) => o.key === `ask-wall:${summaries[0]!.tsEvent}` && o.title === "Ask Wall $750K (2m)",
+      ),
+    ).toBe(true);
     expect(
       res.signals?.some(
         (s) => s.signalName === "liquidity_spread_widening" && s.direction === "bearish",
@@ -216,5 +218,76 @@ describe("indicator.orderbook-liquidity", () => {
     const staleCtx = createPluginReadonlyContext(makeView(bars, staleSummaries, T0 + 11 * 60_000));
     const staleRes = orderbookLiquidityPlugin.compute(staleCtx, { minPersistenceMinutes: 3 });
     expect(staleRes.overlays).toEqual([]);
+  });
+
+  it("assigns distinct overlay keys for two separate walls and exposes version 0.2.0", () => {
+    expect(orderbookLiquidityPlugin.manifest.version).toBe("0.2.0");
+
+    const bars = [
+      makeBar(0, "89900", "90100", "90000"),
+      makeBar(1, "89900", "90100", "90010"),
+      makeBar(2, "89900", "90100", "90020"),
+      makeBar(3, "89900", "90100", "90030"),
+      makeBar(4, "89900", "90100", "90040"),
+    ];
+    // Wall 1 at minutes 0..1 around 89000; gap / price jump at minute 2; Wall 2 at minutes 3..4 around 89800
+    const summaries = [
+      makeSummary(0, { bidWallPrice: assertDecimalStr("89000") }),
+      makeSummary(1, { bidWallPrice: assertDecimalStr("89000") }),
+      makeSummary(3, { bidWallPrice: assertDecimalStr("89800") }),
+      makeSummary(4, { bidWallPrice: assertDecimalStr("89800") }),
+    ];
+
+    const res1 = orderbookLiquidityPlugin.compute(
+      createPluginReadonlyContext(makeView(bars.slice(0, 2), summaries.slice(0, 2))),
+      { minPersistenceMinutes: 2 },
+    );
+    const res2 = orderbookLiquidityPlugin.compute(
+      createPluginReadonlyContext(makeView(bars, summaries)),
+      { minPersistenceMinutes: 2 },
+    );
+    const wall1 = res1.overlays?.find((o) => o.key.startsWith("bid-wall:"));
+    const wall2 = res2.overlays?.find((o) => o.key.startsWith("bid-wall:"));
+
+    expect(wall1).toBeDefined();
+    expect(wall2).toBeDefined();
+    expect(wall1!.key).toBe(`bid-wall:${summaries[0]!.tsEvent}`);
+    expect(wall2!.key).toBe(`bid-wall:${summaries[2]!.tsEvent}`);
+    expect(wall1!.key).not.toBe(wall2!.key);
+  });
+
+  it("ignores unclosed bars and future orderBookSummaries with tsAvailable > cutoffTs (PIT invariance)", () => {
+    const bars = [makeBar(0, "89900", "90100", "90000"), makeBar(1, "89900", "90100", "90010")];
+    const summaries = [
+      makeSummary(0, { askWallPrice: assertDecimalStr("90400") }),
+      makeSummary(1, { askWallPrice: assertDecimalStr("90400") }),
+    ];
+    const cutoffTs = bars[1]!.tsAvailable;
+    const baseView = makeView(bars, summaries, cutoffTs);
+    const leakyView: PointInTimeView = {
+      ...baseView,
+      bars: [
+        ...bars,
+        { ...makeBar(2, "89000", "92000", "91000"), tsAvailable: cutoffTs, isClosed: false },
+        { ...makeBar(3, "89000", "92000", "91000"), tsAvailable: cutoffTs + 1, isClosed: true },
+      ],
+      orderBookSummaries: [
+        ...summaries,
+        {
+          ...makeSummary(2, { spreadBps: assertDecimalStr("99") }),
+          tsAvailable: cutoffTs + 1,
+        },
+      ],
+    };
+
+    expect(
+      orderbookLiquidityPlugin.compute(createPluginReadonlyContext(leakyView), {
+        minPersistenceMinutes: 2,
+      }),
+    ).toEqual(
+      orderbookLiquidityPlugin.compute(createPluginReadonlyContext(baseView), {
+        minPersistenceMinutes: 2,
+      }),
+    );
   });
 });

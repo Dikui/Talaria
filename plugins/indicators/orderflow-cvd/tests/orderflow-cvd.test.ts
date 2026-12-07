@@ -286,4 +286,65 @@ describe("indicator.orderflow-cvd", () => {
     expect(res.series?.delta?.map((p) => p.value)).toEqual(["6", null]);
     expect(res.series?.cvd?.map((p) => p.value)).toEqual(["6", "6"]);
   });
+
+  it("ignores unclosed bars and future taker derivatives beyond cutoffTs (PIT invariance)", () => {
+    const t0 = 1_760_000_000_000;
+    const baseView: PointInTimeView = {
+      instrument: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        venue: "okx",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.0001"),
+        priceScale: 1,
+        qtyScale: 4,
+        active: true,
+      },
+      timeframe: "1m",
+      cutoffTs: t0 + 60_000,
+      bars: [
+        {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: t0,
+          tsAvailable: t0 + 60_000,
+          open: assertDecimalStr("90000"),
+          high: assertDecimalStr("90050"),
+          low: assertDecimalStr("89950"),
+          close: assertDecimalStr("90040"),
+          volume: assertDecimalStr("10"),
+          takerBuyVolume: assertDecimalStr("8"),
+          isClosed: true,
+        },
+      ],
+      derivatives: [],
+    };
+    const leakyView: PointInTimeView = {
+      ...baseView,
+      bars: [
+        ...baseView.bars,
+        {
+          ...baseView.bars[0]!,
+          tsEvent: t0 + 60_000,
+          tsAvailable: t0 + 60_000,
+          takerBuyVolume: assertDecimalStr("1"),
+          isClosed: false,
+        },
+        {
+          ...baseView.bars[0]!,
+          tsEvent: t0 + 120_000,
+          tsAvailable: t0 + 60_001,
+          takerBuyVolume: assertDecimalStr("9"),
+          isClosed: true,
+        },
+      ],
+    };
+
+    expect(orderflowCvdPlugin.compute(createPluginReadonlyContext(leakyView), {})).toEqual(
+      orderflowCvdPlugin.compute(createPluginReadonlyContext(baseView), {}),
+    );
+  });
 });

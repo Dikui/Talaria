@@ -228,4 +228,78 @@ describe("structure.liquidation-clusters", () => {
     expect(Date.now() - tStart).toBeLessThan(2000);
     expect((perfRes.overlays ?? []).length).toBeGreaterThan(0);
   });
+
+  it("ignores unclosed bars and records with tsAvailable > cutoffTs (PIT invariance)", () => {
+    const step = 900_000;
+    const t0 = 1_760_000_000_000;
+    const baseBars: BarRecord[] = Array.from({ length: 5 }, (_, i) => ({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0 + i * step,
+      tsAvailable: t0 + (i + 1) * step,
+      open: assertDecimalStr("90000"),
+      high: assertDecimalStr("90100"),
+      low: assertDecimalStr("89900"),
+      close: assertDecimalStr("90000"),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    }));
+    const cutoffTs = baseBars[4]!.tsAvailable;
+    const instrument = {
+      instrumentId: "OKX:BTC-USDT-PERP",
+      venue: "okx",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.0001"),
+      priceScale: 1,
+      qtyScale: 4,
+      active: true,
+    };
+
+    const baseOut = liquidationClustersPlugin.compute(
+      createPluginReadonlyContext({
+        instrument,
+        timeframe: "15m",
+        cutoffTs,
+        bars: baseBars,
+        derivatives: [],
+      }),
+      {},
+    );
+    const leakyOut = liquidationClustersPlugin.compute(
+      createPluginReadonlyContext({
+        instrument,
+        timeframe: "15m",
+        cutoffTs,
+        bars: [
+          ...baseBars,
+          {
+            ...baseBars[4]!,
+            tsEvent: t0 + 5 * step,
+            tsAvailable: cutoffTs,
+            high: assertDecimalStr("120000"),
+            low: assertDecimalStr("60000"),
+            close: assertDecimalStr("120000"),
+            isClosed: false,
+          },
+          {
+            ...baseBars[4]!,
+            tsEvent: t0 + 6 * step,
+            tsAvailable: cutoffTs + 1,
+            high: assertDecimalStr("120000"),
+            low: assertDecimalStr("60000"),
+            close: assertDecimalStr("120000"),
+            isClosed: true,
+          },
+        ],
+        derivatives: [],
+      }),
+      {},
+    );
+
+    expect(leakyOut).toEqual(baseOut);
+  });
 });

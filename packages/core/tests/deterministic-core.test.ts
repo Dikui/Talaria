@@ -1619,4 +1619,45 @@ describe("DeterministicCore", () => {
 
     core.close();
   });
+
+  it("passes strictCutoff=true on all queryPit calls during processMarketTick for closed bars", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const recordedCalls: PitQueryOptions[] = [];
+    const origQueryPit = df.queryPit.bind(df);
+    df.queryPit = async (options: PitQueryOptions) => {
+      recordedCalls.push(options);
+      return origQueryPit(options);
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.mtf-probe",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "MTF Probe",
+        paramsSchema: {},
+        dataRequirements: { extraTimeframes: ["5m"] },
+      },
+      compute: () => ({ series: {} }),
+    });
+
+    const core = new DeterministicCore({ dataFoundation: df, registry, now: () => b0.tsAvailable });
+    await core.processMarketTick({
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      tsEvent: b0.tsEvent,
+      tsAvailable: b0.tsAvailable,
+      bar: b0,
+      isBarClosed: true,
+    });
+
+    expect(recordedCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of recordedCalls) {
+      expect(call.strictCutoff).toBe(true);
+    }
+
+    core.close();
+  });
 });

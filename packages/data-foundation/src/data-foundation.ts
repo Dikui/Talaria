@@ -3128,6 +3128,12 @@ export class TalariaDataFoundation implements DataFoundation {
       if (b === undefined) return a;
       return Math.max(a, b);
     };
+    const resolveEffectiveCutoff = (maxTs: number | undefined): number => {
+      if (parsed.strictCutoff) {
+        return parsed.cutoffTs;
+      }
+      return maxTs !== undefined ? Math.max(parsed.cutoffTs, maxTs, this.now()) : parsed.cutoffTs;
+    };
 
     if (parsed.beforeTs !== undefined) {
       const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
@@ -3224,10 +3230,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       if (didHealGaps) {
-        const effectiveCutoffTs =
-          maxBackfilledTsAvailable !== undefined
-            ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-            : parsed.cutoffTs;
+        const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
       }
 
@@ -3277,10 +3280,7 @@ export class TalariaDataFoundation implements DataFoundation {
             maxBackfilledTsAvailable,
             olderRes.maxTsAvailable,
           );
-          const effectiveCutoffTs =
-            maxBackfilledTsAvailable !== undefined
-              ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-              : parsed.cutoffTs;
+          const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
           return this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         }
       }
@@ -3380,10 +3380,7 @@ export class TalariaDataFoundation implements DataFoundation {
           }
         }
 
-        let effectiveCutoffTs =
-          maxBackfilledTsAvailable !== undefined
-            ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-            : parsed.cutoffTs;
+        let effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         let refreshed = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         if (coalescedAny && view.bars.length === 0 && refreshed.bars.length === 0 && targetStartTs < targetEndTs) {
           const { result: retryRes } = await this.runSingleFlightBackfill(streamKey, async () => {
@@ -3411,10 +3408,7 @@ export class TalariaDataFoundation implements DataFoundation {
             }
           });
           maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, retryRes.maxTsAvailable);
-          effectiveCutoffTs =
-            maxBackfilledTsAvailable !== undefined
-              ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-              : parsed.cutoffTs;
+          effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
           refreshed = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         }
 
@@ -3448,7 +3442,7 @@ export class TalariaDataFoundation implements DataFoundation {
           }
         }
         if (maxBackfilledTsAvailable !== undefined && maxBackfilledTsAvailable > parsed.cutoffTs) {
-          const effectiveCutoffTs = Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now());
+          const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
           const refreshed = await this.readPitView(
             { ...parsed, cutoffTs: effectiveCutoffTs },
             instrument,
@@ -3558,10 +3552,7 @@ export class TalariaDataFoundation implements DataFoundation {
         };
         const { result, coalesced } = await this.runSingleFlightBackfill(streamKey, runQueryBackfill);
         maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, result.maxTsAvailable);
-        let effectiveCutoffTs =
-          maxBackfilledTsAvailable !== undefined
-            ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-            : parsed.cutoffTs;
+        let effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         if (
           coalesced &&
@@ -3571,10 +3562,7 @@ export class TalariaDataFoundation implements DataFoundation {
         ) {
           const { result: retryRes } = await this.runSingleFlightBackfill(streamKey, runQueryBackfill);
           maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, retryRes.maxTsAvailable);
-          effectiveCutoffTs =
-            maxBackfilledTsAvailable !== undefined
-              ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-              : parsed.cutoffTs;
+          effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
           currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         }
       }
@@ -3635,10 +3623,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
       if (healedInternal) {
-        const effectiveCutoffTs =
-          maxBackfilledTsAvailable !== undefined
-            ? Math.max(parsed.cutoffTs, maxBackfilledTsAvailable, this.now())
-            : parsed.cutoffTs;
+        const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
       }
     }
@@ -3661,7 +3646,7 @@ export class TalariaDataFoundation implements DataFoundation {
   ): Promise<EvidenceSnapshot> {
     this.assertWritable("freezeEvidenceSnapshot");
     const parsedReason = SnapshotReasonSchema.parse(reason);
-    const view = await this.queryPit(options);
+    const view = await this.queryPit({ ...options, strictCutoff: true });
     return this.snapshotStore.freeze(view, parsedReason, this.now(), freezeOptions);
   }
 

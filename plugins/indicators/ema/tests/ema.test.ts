@@ -79,4 +79,45 @@ describe("@talaria/plugin-ema", () => {
     expect(() => emaPlugin.compute(ctx, { period: 0 })).toThrow();
     expect(() => emaPlugin.compute(ctx, { period: 2.5 })).toThrow();
   });
+
+  it("ignores unclosed bars and records with tsAvailable > cutoffTs (PIT invariance)", () => {
+    const baseBars = makeBars(["10", "20", "30", "50"]);
+    const cutoffTs = baseBars[3]!.tsAvailable;
+    const baseOut = emaPlugin.compute(
+      createPluginReadonlyContext({
+        ...makeView(["10", "20", "30", "50"]),
+        cutoffTs,
+        bars: baseBars,
+      }),
+      { period: 3 },
+    );
+
+    const leakyBars: BarRecord[] = [
+      ...baseBars,
+      {
+        ...baseBars[3]!,
+        tsEvent: baseBars[3]!.tsEvent + 900_000,
+        tsAvailable: cutoffTs,
+        close: assertDecimalStr("999"),
+        isClosed: false,
+      },
+      {
+        ...baseBars[3]!,
+        tsEvent: baseBars[3]!.tsEvent + 1_800_000,
+        tsAvailable: cutoffTs + 1,
+        close: assertDecimalStr("999"),
+        isClosed: true,
+      },
+    ];
+    const leakyOut = emaPlugin.compute(
+      createPluginReadonlyContext({
+        ...makeView(["10", "20", "30", "50"]),
+        cutoffTs,
+        bars: leakyBars,
+      }),
+      { period: 3 },
+    );
+
+    expect(leakyOut).toEqual(baseOut);
+  });
 });

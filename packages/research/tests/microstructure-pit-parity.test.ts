@@ -260,8 +260,8 @@ describe("Microstructure Plugins Research PIT Parity (Ticket 03)", () => {
     }
 
     // Verify spoofing ask wall is filtered out, bid wall persisted (4m), and quiet bar 3 is "0"
-    expect(coreState.overlays.some((o) => o.overlayId.endsWith(":bid-wall-active"))).toBe(true);
-    expect(coreState.overlays.some((o) => o.overlayId.endsWith(":ask-wall-active"))).toBe(false);
+    expect(coreState.overlays.some((o) => o.overlayId.includes(":bid-wall:"))).toBe(true);
+    expect(coreState.overlays.some((o) => o.overlayId.includes(":ask-wall:"))).toBe(false);
     expect(
       coreState.overlays.filter(
         (o) => o.pluginId === "indicator.liquidation-flow" && o.kind === "annotation",

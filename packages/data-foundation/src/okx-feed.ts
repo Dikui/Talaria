@@ -1651,9 +1651,20 @@ export class CcxtOkxFeed implements MarketFeed {
                     fundingRate?: string;
                     fundingTime?: string;
                     nextFundingTime?: string;
+                    ts?: string;
                   };
-                  const tsEvent = parseSafeInt(row.fundingTime) ?? tsAvailable;
-                  const nextFundingTs = parseSafeInt(row.nextFundingTime) ?? undefined;
+                  const rawTs = parseSafeInt(row.ts);
+                  const tsEvent =
+                    rawTs !== null && rawTs <= tsAvailable ? rawTs : tsAvailable;
+                  const fundingTimeTs = parseSafeInt(row.fundingTime);
+                  const nextFundingTimeTs = parseSafeInt(row.nextFundingTime);
+                  const nextFundingTs = fundingTimeTs ?? undefined;
+                  const fundingIntervalHours =
+                    fundingTimeTs !== null &&
+                    nextFundingTimeTs !== null &&
+                    nextFundingTimeTs > fundingTimeTs
+                      ? Math.max(1, Math.round((nextFundingTimeTs - fundingTimeTs) / 3_600_000))
+                      : (instrument.fundingIntervalHours ?? 8);
                   if (row.fundingRate !== undefined) {
                     pushItem(
                       DerivativeRecordSchema.parse({
@@ -1663,10 +1674,7 @@ export class CcxtOkxFeed implements MarketFeed {
                         tsAvailable,
                         value: normalizeExchangeDecimal(row.fundingRate),
                         ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
-                        fundingIntervalHours:
-                          nextFundingTs !== undefined && nextFundingTs > tsEvent
-                            ? Math.max(1, Math.round((nextFundingTs - tsEvent) / 3_600_000))
-                            : (instrument.fundingIntervalHours ?? 8),
+                        fundingIntervalHours,
                       }),
                     );
                   }

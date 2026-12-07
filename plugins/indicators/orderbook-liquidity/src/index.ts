@@ -170,7 +170,7 @@ function evaluateWallSide(options: {
   }
 
   const startTs = snapStartTsToBars(bars, streakFirstTs);
-  const key = side === "bid" ? "bid-wall-active" : "ask-wall-active";
+  const key = `${side}-wall:${streakFirstTs}`;
   const labelPrefix = side === "bid" ? "Bid Wall" : "Ask Wall";
   const title = `${labelPrefix} $${formatCompactUsd(latestWall.notional)} (${streak}m)`;
 
@@ -210,7 +210,7 @@ function evaluateWallSide(options: {
 
 export const ORDERBOOK_LIQUIDITY_MANIFEST: PluginManifest = {
   id: PLUGIN_ORDERBOOK_LIQUIDITY_ID,
-  version: "0.1.0",
+  version: "0.2.0",
   kind: "indicator",
   displayName: "Order Book Depth & Liquidity Walls",
   description:

@@ -38,7 +38,7 @@ const MAX_MIN_GAP_PCT = assertDecimalStr("100");
 
 export const STRUCTURE_TOUCH_MANIFEST: PluginManifest = {
   id: PLUGIN_STRUCTURE_TOUCH_ID,
-  version: "0.1.0",
+  version: "0.2.0",
   kind: "signal",
   displayName: "Structure Touch & Break",
   description:
@@ -153,18 +153,36 @@ function findConfirmedSwings(
     }
 
     if (isHigh) {
-      swings.push({
-        kind: "high",
-        key: `swing-high:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
-        price: pivotHigh,
-      });
+      let broken = false;
+      for (let k = i + 1; k < priorBars.length; k += 1) {
+        if (cmpDec(assertDecimalStr(priorBars[k]!.close), pivotHigh) > 0) {
+          broken = true;
+          break;
+        }
+      }
+      if (!broken) {
+        swings.push({
+          kind: "high",
+          key: `swing-high:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
+          price: pivotHigh,
+        });
+      }
     }
     if (isLow) {
-      swings.push({
-        kind: "low",
-        key: `swing-low:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
-        price: pivotLow,
-      });
+      let broken = false;
+      for (let k = i + 1; k < priorBars.length; k += 1) {
+        if (cmpDec(assertDecimalStr(priorBars[k]!.close), pivotLow) < 0) {
+          broken = true;
+          break;
+        }
+      }
+      if (!broken) {
+        swings.push({
+          kind: "low",
+          key: `swing-low:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
+          price: pivotLow,
+        });
+      }
     }
   }
   return swings;
@@ -308,6 +326,7 @@ export const structureTouchPlugin: TalariaPlugin<StructureTouchParams, PluginCom
             },
           });
         } else if (
+          cmpDec(prevClose, swing.price) <= 0 &&
           cmpDec(lastHigh, lowerBand) >= 0 &&
           cmpDec(lastLow, upperBand) <= 0 &&
           cmpDec(lastClose, upperBand) <= 0
@@ -340,6 +359,7 @@ export const structureTouchPlugin: TalariaPlugin<StructureTouchParams, PluginCom
             },
           });
         } else if (
+          cmpDec(prevClose, swing.price) >= 0 &&
           cmpDec(lastLow, upperBand) <= 0 &&
           cmpDec(lastHigh, lowerBand) >= 0 &&
           cmpDec(lastClose, lowerBand) >= 0

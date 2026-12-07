@@ -95,4 +95,49 @@ describe("indicator.perp-derivatives", () => {
     expect(schema?.fundingBps?.subpaneGroup).toBe("rates");
     expect(schema?.topTraderLsRatio?.subpaneGroup).toBe("ratio");
   });
+
+  it("ignores unclosed bars and derivatives with tsAvailable > cutoffTs (PIT invariance)", () => {
+    const baseView = makePerpView("perpetual");
+    const cutoffTs = baseView.bars[1]!.tsAvailable;
+    const leakyView: PointInTimeView = {
+      ...baseView,
+      cutoffTs,
+      bars: [
+        ...baseView.bars,
+        {
+          ...baseView.bars[1]!,
+          tsEvent: baseView.bars[1]!.tsEvent + 300_000,
+          tsAvailable: cutoffTs,
+          close: assertDecimalStr("99999"),
+          isClosed: false,
+        },
+        {
+          ...baseView.bars[1]!,
+          tsEvent: baseView.bars[1]!.tsEvent + 600_000,
+          tsAvailable: cutoffTs + 1,
+          close: assertDecimalStr("99999"),
+          isClosed: true,
+        },
+      ],
+      derivatives: [
+        ...baseView.derivatives,
+        {
+          instrumentId: baseView.instrument.instrumentId,
+          kind: "funding_rate",
+          tsEvent: baseView.bars[1]!.tsEvent,
+          tsAvailable: cutoffTs + 1,
+          value: assertDecimalStr("0.05"),
+        },
+      ],
+    };
+
+    expect(
+      perpDerivativesPlugin.compute(createPluginReadonlyContext(leakyView), {}),
+    ).toEqual(
+      perpDerivativesPlugin.compute(
+        createPluginReadonlyContext({ ...baseView, cutoffTs }),
+        {},
+      ),
+    );
+  });
 });

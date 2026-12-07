@@ -69,6 +69,7 @@ export interface ChartStateOptions {
   readonly limitBars?: number;
   readonly includeDerivatives?: boolean;
   readonly persistOverlays?: boolean;
+  readonly strictCutoff?: boolean;
 }
 
 export interface EmittedPluginSignal {
@@ -847,6 +848,7 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     limitBars: number,
     extraTimeframesSet: ReadonlySet<Timeframe>,
+    strictCutoff?: boolean,
   ): Promise<PointInTimeView> {
     if (extraTimeframesSet.size === 0) {
       return baseView;
@@ -866,6 +868,7 @@ export class DeterministicCore implements DeterministicCorePort {
         includeDerivatives: false,
         includeLiquidations: false,
         includeOrderBookSummaries: false,
+        ...(strictCutoff ? { strictCutoff: true } : {}),
       });
       extraTimeframeBars[extraTf] = extraView.bars;
     }
@@ -952,6 +955,7 @@ export class DeterministicCore implements DeterministicCorePort {
       includeDerivatives,
       includeLiquidations: includeDerivatives,
       includeOrderBookSummaries: includeDerivatives,
+      ...(options.strictCutoff ? { strictCutoff: true } : {}),
     });
     const view = await this.attachExtraTimeframeBars(
       baseView,
@@ -959,6 +963,7 @@ export class DeterministicCore implements DeterministicCorePort {
       cutoffTs,
       limitBars,
       extraTimeframesSet,
+      options.strictCutoff,
     );
     const ctx = createPluginReadonlyContext(view);
 
@@ -1038,7 +1043,7 @@ export class DeterministicCore implements DeterministicCorePort {
           tick.instrumentId,
           tick.timeframe,
           tick.tsAvailable,
-          { persistOverlays: true },
+          { persistOverlays: true, strictCutoff: true },
         );
       }
 

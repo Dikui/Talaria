@@ -22,6 +22,8 @@ export const PitQueryOptionsSchema = z.object({
   includeDerivatives: z.boolean(),
   includeLiquidations: z.boolean().optional(),
   includeOrderBookSummaries: z.boolean().optional(),
+  /** When true, live auto-backfill must not raise the effective read cutoff past `cutoffTs`. */
+  strictCutoff: z.boolean().optional(),
 });
 
 export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;
