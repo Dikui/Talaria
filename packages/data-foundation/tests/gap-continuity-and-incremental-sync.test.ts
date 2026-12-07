@@ -1117,4 +1117,119 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     await foundation.close();
   });
+
+  // Scale: medium | Kind: spec | Provenance: dataset-pending-sync-distinction
+  it("distinguishes interior gaps from trailing lag (hasPendingSync & missingTailBars) across timeframes and derivatives", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const hMs = timeframeToMs("1h");
+    const endTs = Date.UTC(2025, 4, 15, 6, 30); // 2025-05-15T06:30:00Z
+    const spotId = "BINANCE:BTC-USDT-SPOT";
+    const perpId = "OKX:BTC-USDT-PERP";
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const start = opts?.sinceTs ?? 0;
+        const until = opts?.untilTs ?? endTs;
+        const out: BarRecord[] = [];
+        if (tf === "1M") {
+          for (let month = 0; month < 12; month += 1) {
+            const ts = Date.UTC(2025, month, 1);
+            if (ts >= start && ts <= until) {
+              out.push(makeBar(inst.instrumentId, "1M", ts, endTs));
+            }
+          }
+          return out;
+        }
+        const tfMs = timeframeToMs(tf);
+        const alignedStart = Math.ceil(start / tfMs) * tfMs;
+        for (let ts = alignedStart; ts <= until; ts += tfMs) {
+          out.push(makeBar(inst.instrumentId, tf, ts, endTs));
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives(inst, kinds, opts) {
+        return kinds.slice(0, 1).map((kind) => ({
+          instrumentId: inst.instrumentId,
+          kind,
+          tsEvent: opts?.untilTs ?? endTs,
+          tsAvailable: endTs,
+          value: assertDecimalStr("0.0001"),
+        }));
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      now: () => endTs,
+    });
+    const spotInst = BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === spotId)!;
+    foundation.registerInstrument(spotInst);
+
+    // 1) Spot dataset with contiguous bars but trailing lag across 1m (4 behind), 1h (2 behind), 1M (2 behind)
+    for (let m = 20; m <= 25; m += 1) {
+      await foundation.ingestBar(makeBar(spotId, "1m", Date.UTC(2025, 4, 15, 6, m), endTs));
+    }
+    for (let h = 0; h <= 3; h += 1) {
+      await foundation.ingestBar(makeBar(spotId, "1h", Date.UTC(2025, 4, 15, h, 0), endTs));
+    }
+    for (const month of [0, 1]) {
+      await foundation.ingestBar(makeBar(spotId, "1M", Date.UTC(2025, month, 1), endTs));
+    }
+
+    // 2) Perpetual dataset with up-to-date contiguous 1h bars (missingTailBars=0) but missing derivatives
+    const tPerpStart = Date.UTC(2025, 4, 15, 3, 0);
+    for (let i = 0; i < 3; i += 1) {
+      await foundation.ingestBar(makeBar(perpId, "1h", tPerpStart + i * hMs, endTs));
+    }
+
+    const before = await foundation.listLocalDatasets();
+    const spotBefore = before.find((d) => d.instrumentId === spotId)!;
+    expect(spotBefore.hasGaps).toBe(false);
+    expect(spotBefore.hasPendingSync).toBe(true);
+    expect(
+      spotBefore.timeframes.map((t) => [t.timeframe, t.missingTailBars]),
+    ).toEqual([
+      ["1m", 4],
+      ["1h", 2],
+      ["1M", 2],
+    ]);
+
+    const perpBefore = before.find((d) => d.instrumentId === perpId)!;
+    expect(perpBefore.hasGaps).toBe(false);
+    expect(perpBefore.hasPendingSync).toBe(true);
+    expect(perpBefore.timeframes[0]?.missingTailBars).toBe(0);
+
+    // Syncing both datasets catches up trailing bars & missing derivatives
+    const syncRes = await foundation.syncLocalDatasets({ endTs });
+    expect(syncRes.enqueuedJobs.length).toBeGreaterThanOrEqual(2);
+    await foundation.waitForDownloadsIdle();
+
+    const after = await foundation.listLocalDatasets();
+    const spotAfter = after.find((d) => d.instrumentId === spotId)!;
+    expect(spotAfter.hasGaps).toBe(false);
+    expect(spotAfter.hasPendingSync).toBe(false);
+    expect(
+      spotAfter.timeframes.map((t) => [t.timeframe, t.missingTailBars]),
+    ).toEqual([
+      ["1m", 0],
+      ["1h", 0],
+      ["1M", 0],
+    ]);
+
+    const perpAfter = after.find((d) => d.instrumentId === perpId)!;
+    expect(perpAfter.hasGaps).toBe(false);
+    expect(perpAfter.hasPendingSync).toBe(false);
+    expect(perpAfter.hasDerivatives).toBe(true);
+    expect(perpAfter.timeframes[0]?.missingTailBars).toBe(0);
+
+    // Verify 1m latest bar is 06:29 (only 06:30 open bar remains)
+    expect(spotAfter.timeframes.find((t) => t.timeframe === "1m")?.latestBarTs).toBe(
+      endTs - m1Ms,
+    );
+
+    await foundation.close();
+  });
 });

@@ -2172,6 +2172,126 @@ describe("Workbench UI", () => {
     });
   });
 
+  it("renders distinct complete, pending-sync, and gap badges across dataset cards and timeframe chips", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const datasets: LocalDatasetSummary[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 11,
+            gapWindows: [],
+            missingTailBars: 0,
+          },
+          {
+            timeframe: "15m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_000_000,
+            barCount: 5,
+            gapWindows: [],
+            missingTailBars: 12,
+          },
+        ],
+        hasDerivatives: true,
+        bytesOnDisk: 2_097_152,
+        hasGaps: false,
+        hasPendingSync: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-SPOT",
+        venue: "binance",
+        contractType: "spot",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 11,
+            gapWindows: [{ startTs: 1_700_000_180_000, endTs: 1_700_000_240_000 }],
+            missingTailBars: 8,
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 1_048_576,
+        hasGaps: true,
+        hasPendingSync: true,
+      },
+      {
+        instrumentId: "OKX:ETH-USDT-PERP",
+        venue: "okx",
+        contractType: "perpetual",
+        timeframes: [
+          {
+            timeframe: "1m",
+            earliestBarTs: 1_700_000_000_000,
+            latestBarTs: 1_700_000_600_000,
+            barCount: 11,
+            gapWindows: [],
+            missingTailBars: 0,
+          },
+        ],
+        hasDerivatives: false,
+        bytesOnDisk: 524_288,
+        hasGaps: false,
+        hasPendingSync: false,
+      },
+    ];
+    const { client } = makeFakeGatewayClient({ localDatasets: datasets });
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="zh-CN" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("open-downloads-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("open-downloads-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("data-downloads-dialog")).toBeTruthy();
+    });
+
+    const section = screen.getByTestId("local-datasets-section");
+
+    // 1) Contiguous but trailing behind -> only "有待续更", never "数据完整" or "存在断层"
+    const perpCard = within(section).getByTestId("local-dataset-BINANCE:BTC-USDT-PERP");
+    expect(
+      within(perpCard).getByTestId("dataset-pending-sync-badge-BINANCE:BTC-USDT-PERP").textContent,
+    ).toBe("有待续更");
+    expect(within(perpCard).queryByTestId("dataset-gap-badge-BINANCE:BTC-USDT-PERP")).toBeNull();
+    expect(within(perpCard).queryByTestId("dataset-ok-badge-BINANCE:BTC-USDT-PERP")).toBeNull();
+
+    // Expand to verify per-timeframe pending-sync chip vs up-to-date chip
+    fireEvent.click(within(perpCard).getByTestId("toggle-dataset-BINANCE:BTC-USDT-PERP"));
+    const tf1mChip = within(perpCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-1m");
+    const tf15mChip = within(perpCard).getByTestId("dataset-tf-BINANCE:BTC-USDT-PERP-15m");
+    expect(tf1mChip.className).not.toContain("is-pending-sync");
+    expect(tf1mChip.textContent).not.toContain("待续更");
+    expect(tf15mChip.className).toContain("is-pending-sync");
+    expect(tf15mChip.textContent).toContain("待续更");
+
+    // 2) Both interior gap and trailing lag -> renders both "存在断层" and "有待续更"
+    const spotCard = within(section).getByTestId("local-dataset-BINANCE:BTC-USDT-SPOT");
+    expect(within(spotCard).getByTestId("dataset-gap-badge-BINANCE:BTC-USDT-SPOT").textContent).toBe(
+      "存在断层",
+    );
+    expect(
+      within(spotCard).getByTestId("dataset-pending-sync-badge-BINANCE:BTC-USDT-SPOT").textContent,
+    ).toBe("有待续更");
+    expect(within(spotCard).queryByTestId("dataset-ok-badge-BINANCE:BTC-USDT-SPOT")).toBeNull();
+
+    // 3) Neither gap nor trailing lag -> renders "数据完整" only
+    const ethCard = within(section).getByTestId("local-dataset-OKX:ETH-USDT-PERP");
+    expect(within(ethCard).getByTestId("dataset-ok-badge-OKX:ETH-USDT-PERP").textContent).toBe(
+      "数据完整",
+    );
+    expect(within(ethCard).queryByTestId("dataset-gap-badge-OKX:ETH-USDT-PERP")).toBeNull();
+    expect(within(ethCard).queryByTestId("dataset-pending-sync-badge-OKX:ETH-USDT-PERP")).toBeNull();
+  });
+
   it("supports searching, keyboard selection, and exchange sync in DataDownloadsModal instrument combobox", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const { client, calls } = makeFakeGatewayClient();

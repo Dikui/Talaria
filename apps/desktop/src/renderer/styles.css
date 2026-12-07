@@ -2675,6 +2675,22 @@ body,
   color: #047857;
 }
 
+.dataset-pending-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.theme-light .dataset-pending-sync-badge {
+  color: #0369a1;
+}
+
 .local-dataset-details {
   padding: 10px 12px 12px;
   border-top: 1px solid var(--talaria-border);
@@ -2786,6 +2802,21 @@ body,
 
 .theme-light .dataset-tf-chip.has-gap {
   color: #b45309;
+}
+
+.dataset-tf-chip.is-pending-sync {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.11);
+  color: #38bdf8;
+}
+
+.dataset-tf-chip.is-pending-sync .dataset-tf-count {
+  color: inherit;
+  font-weight: 600;
+}
+
+.theme-light .dataset-tf-chip.is-pending-sync {
+  color: #0369a1;
 }
 
 .local-dataset-meta {

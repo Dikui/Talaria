@@ -1289,6 +1289,10 @@ export function DataDownloadsModal({
                       ds.timeframes.length > 0
                         ? Math.max(...ds.timeframes.map((tf) => tf.latestBarTs))
                         : null;
+                    const laggingTimeframeCount = ds.timeframes.filter(
+                      (tf) => (tf.missingTailBars ?? 0) > 0,
+                    ).length;
+                    const hasPendingSync = ds.hasPendingSync === true || laggingTimeframeCount > 0;
                     const toggleExpanded = () =>
                       setDatasetExpandOverrides((prev) => ({
                         ...prev,
@@ -1317,15 +1321,38 @@ export function DataDownloadsModal({
                               <span className={`contract-badge contract-${ds.contractType}`}>
                                 {t.contractTypes[ds.contractType]}
                               </span>
-                              {ds.hasGaps ? (
+                              {ds.hasGaps && (
                                 <span
                                   className="dataset-gap-badge"
                                   data-testid={`dataset-gap-badge-${ds.instrumentId}`}
+                                  data-tooltip={t.datasetGapBadgeTooltip}
+                                  data-tooltip-placement="top"
                                 >
                                   {t.datasetGapBadge}
                                 </span>
-                              ) : (
-                                <span className="dataset-ok-badge">{t.datasetCompleteBadge}</span>
+                              )}
+                              {hasPendingSync && (
+                                <span
+                                  className="dataset-pending-sync-badge"
+                                  data-testid={`dataset-pending-sync-badge-${ds.instrumentId}`}
+                                  data-tooltip={t.datasetPendingSyncTooltip(
+                                    laggingTimeframeCount,
+                                    ds.timeframes.length,
+                                  )}
+                                  data-tooltip-placement="top"
+                                >
+                                  {t.datasetPendingSyncBadge}
+                                </span>
+                              )}
+                              {!ds.hasGaps && !hasPendingSync && (
+                                <span
+                                  className="dataset-ok-badge"
+                                  data-testid={`dataset-ok-badge-${ds.instrumentId}`}
+                                  data-tooltip={t.datasetCompleteBadgeTooltip}
+                                  data-tooltip-placement="top"
+                                >
+                                  {t.datasetCompleteBadge}
+                                </span>
                               )}
                             </div>
 
@@ -1464,31 +1491,50 @@ export function DataDownloadsModal({
                                   </div>
                                 )}
                                 <div className="local-dataset-timeframes">
-                                  {ds.timeframes.map((tfSummary) => (
-                                    <span
-                                      key={tfSummary.timeframe}
-                                      className={`dataset-tf-chip ${tfSummary.gapWindows.length > 0 ? "has-gap" : ""}`}
-                                      data-testid={`dataset-tf-${ds.instrumentId}-${tfSummary.timeframe}`}
-                                      data-tooltip={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount})`}
-                                      data-tooltip-placement="top"
-                                    >
-                                      <span className="dataset-tf-top">
-                                        <span className="dataset-tf-label">
-                                          {tfSummary.timeframe}
+                                  {ds.timeframes.map((tfSummary) => {
+                                    const hasGap = tfSummary.gapWindows.length > 0;
+                                    const missingTailBars = tfSummary.missingTailBars ?? 0;
+                                    const isPendingSync = missingTailBars > 0;
+                                    const statusText = [
+                                      hasGap ? t.datasetGapBadge : null,
+                                      isPendingSync ? t.datasetTfPendingSyncTag : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ");
+                                    const countSuffix = statusText ? ` · ${statusText}` : "";
+                                    const tooltipSuffix = isPendingSync
+                                      ? ` · ${t.datasetTfBehindCount(missingTailBars)}`
+                                      : "";
+                                    return (
+                                      <span
+                                        key={tfSummary.timeframe}
+                                        className={`dataset-tf-chip${
+                                          hasGap
+                                            ? " has-gap"
+                                            : isPendingSync
+                                              ? " is-pending-sync"
+                                              : ""
+                                        }`}
+                                        data-testid={`dataset-tf-${ds.instrumentId}-${tfSummary.timeframe}`}
+                                        data-tooltip={`${formatDateYmd(tfSummary.earliestBarTs)} → ${formatDateYmd(tfSummary.latestBarTs)} (${tfSummary.barCount}${tooltipSuffix})`}
+                                        data-tooltip-placement="top"
+                                      >
+                                        <span className="dataset-tf-top">
+                                          <span className="dataset-tf-label">
+                                            {tfSummary.timeframe}
+                                          </span>
+                                          <span className="dataset-tf-count">
+                                            {t.datasetBarsChipCount(tfSummary.barCount)}
+                                            {countSuffix}
+                                          </span>
                                         </span>
-                                        <span className="dataset-tf-count">
-                                          {t.datasetBarsChipCount(tfSummary.barCount)}
-                                          {tfSummary.gapWindows.length > 0
-                                            ? ` · ${t.datasetGapBadge}`
-                                            : ""}
+                                        <span className="dataset-tf-range">
+                                          {formatDateYmd(tfSummary.earliestBarTs)} →{" "}
+                                          {formatDateYmd(tfSummary.latestBarTs)}
                                         </span>
                                       </span>
-                                      <span className="dataset-tf-range">
-                                        {formatDateYmd(tfSummary.earliestBarTs)} →{" "}
-                                        {formatDateYmd(tfSummary.latestBarTs)}
-                                      </span>
-                                    </span>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               </div>
                             )}

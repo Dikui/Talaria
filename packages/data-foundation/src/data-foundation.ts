@@ -897,6 +897,7 @@ export class TalariaDataFoundation implements DataFoundation {
 
   async listLocalDatasets(): Promise<readonly LocalDatasetSummary[]> {
     this.assertOpen();
+    const nowTs = this.now();
     const idSet = new Set<string>([
       ...this.manifestStore.listStoredInstrumentIds(),
       ...this.hotStore.listStoredInstrumentIds(),
@@ -956,6 +957,7 @@ export class TalariaDataFoundation implements DataFoundation {
           latestBarTs: tfCov.latestBarTs,
           barCount: tfCov.barCount,
           gapWindows,
+          missingTailBars: this.countMissingClosedTailBars(tfCov.latestBarTs, tf, nowTs),
         });
       }
 
@@ -1027,6 +1029,18 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
 
+      const pendingDerivWindows = this.computePendingDerivativeSyncWindows({
+        instrument,
+        timeframes: timeframeSummaries,
+        hasDerivatives,
+        earliestDerivativeTs,
+        latestDerivativeTs,
+        endTs: nowTs,
+      });
+      const hasPendingSync =
+        timeframeSummaries.some((tf) => (tf.missingTailBars ?? 0) > 0) ||
+        pendingDerivWindows.length > 0;
+
       datasets.push({
         instrumentId: instrument.instrumentId,
         venue: instrument.venue,
@@ -1038,10 +1052,30 @@ export class TalariaDataFoundation implements DataFoundation {
         derivativeCoverages,
         bytesOnDisk,
         hasGaps: timeframeSummaries.some((tf) => tf.gapWindows.length > 0),
+        hasPendingSync,
       });
     }
 
     return datasets;
+  }
+
+  private countMissingClosedTailBars(
+    latestBarTs: number,
+    timeframe: Timeframe,
+    endTs: number,
+  ): number {
+    if (timeframe === "1M") {
+      let cursor = barCloseTs(latestBarTs, "1M");
+      let count = 0;
+      while (barCloseTs(cursor, "1M") <= endTs) {
+        count += 1;
+        cursor = barCloseTs(cursor, "1M");
+      }
+      return count;
+    }
+    const tfMs = timeframeToMs(timeframe);
+    const steps = Math.floor((endTs - latestBarTs) / tfMs) - 1;
+    return steps > 0 ? steps : 0;
   }
 
   private computeLastClosedOpenTs(
@@ -1064,6 +1098,93 @@ export class TalariaDataFoundation implements DataFoundation {
       return null;
     }
     return latestBarTs + steps * tfMs;
+  }
+
+  private computePendingDerivativeSyncWindows(params: {
+    readonly instrument: Instrument;
+    readonly timeframes: readonly TimeframeCoverageSummary[];
+    readonly hasDerivatives: boolean;
+    readonly earliestDerivativeTs?: number;
+    readonly latestDerivativeTs?: number;
+    readonly endTs: number;
+    readonly maxQueuedEndTs?: number;
+  }): Array<{ readonly startTs: number; readonly endTs: number }> {
+    const {
+      instrument,
+      timeframes,
+      hasDerivatives,
+      earliestDerivativeTs,
+      latestDerivativeTs,
+      endTs,
+      maxQueuedEndTs,
+    } = params;
+    if (instrument.contractType !== "perpetual" || timeframes.length === 0) {
+      return [];
+    }
+
+    const minEarliestBarTs = Math.min(...timeframes.map((t) => t.earliestBarTs));
+    const maxLatestBarTs = Math.max(...timeframes.map((t) => t.latestBarTs));
+    let effectiveMaxEndTs = maxQueuedEndTs ?? maxLatestBarTs;
+    if (maxQueuedEndTs === undefined) {
+      for (const tfSummary of timeframes) {
+        const lastClosedOpenTs = this.computeLastClosedOpenTs(
+          tfSummary.latestBarTs,
+          tfSummary.timeframe,
+          endTs,
+        );
+        if (lastClosedOpenTs !== null && lastClosedOpenTs > effectiveMaxEndTs) {
+          effectiveMaxEndTs = lastClosedOpenTs;
+        }
+      }
+    }
+    const targetDerivEndTs = Math.min(endTs, Math.max(maxLatestBarTs, effectiveMaxEndTs));
+    const derivGaps: Array<{ readonly startTs: number; readonly endTs: number }> = [];
+
+    if (!hasDerivatives) {
+      derivGaps.push({ startTs: minEarliestBarTs, endTs: targetDerivEndTs });
+    } else {
+      if (earliestDerivativeTs !== undefined && earliestDerivativeTs > minEarliestBarTs) {
+        derivGaps.push({
+          startTs: minEarliestBarTs,
+          endTs: earliestDerivativeTs - 1,
+        });
+      }
+      if (latestDerivativeTs !== undefined && latestDerivativeTs < targetDerivEndTs) {
+        derivGaps.push({
+          startTs: latestDerivativeTs + 1,
+          endTs: targetDerivEndTs,
+        });
+      }
+    }
+
+    const pending: Array<{ readonly startTs: number; readonly endTs: number }> = [];
+    for (const rawGap of derivGaps) {
+      if (rawGap.endTs < rawGap.startTs) continue;
+      const clippedWindow = getVenueDownloadableDerivativeWindow(
+        instrument.venue,
+        rawGap.startTs,
+        rawGap.endTs,
+        endTs,
+      );
+      if (!clippedWindow || clippedWindow.eligibleKinds.length === 0) {
+        continue;
+      }
+      const gap = {
+        startTs: clippedWindow.earliestTs,
+        endTs: clippedWindow.latestTs,
+      };
+      if (
+        this.downloadManager.hasCompletedDerivativeRange(
+          instrument.instrumentId,
+          gap.startTs,
+          gap.endTs,
+        )
+      ) {
+        continue;
+      }
+      pending.push(gap);
+    }
+    return pending;
   }
 
   async syncLocalDatasets(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult> {
@@ -1163,7 +1284,6 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       if (instrument.contractType === "perpetual" && ds.timeframes.length > 0) {
-        const minEarliestBarTs = Math.min(...ds.timeframes.map((t) => t.earliestBarTs));
         const maxLatestBarTs = Math.max(...ds.timeframes.map((t) => t.latestBarTs));
         let maxQueuedEndTs = maxLatestBarTs;
         for (const bucket of grouped.values()) {
@@ -1171,7 +1291,6 @@ export class TalariaDataFoundation implements DataFoundation {
             maxQueuedEndTs = bucket.endTs;
           }
         }
-        const targetDerivEndTs = Math.min(endTs, Math.max(maxLatestBarTs, maxQueuedEndTs));
         const existingDerivGrans = new Set<string>();
         for (const cov of ds.derivativeCoverages ?? []) {
           for (const g of cov.granularities ?? []) {
@@ -1183,55 +1302,17 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         const syncDerivativeGranularities =
           existingDerivGrans.size > 0 ? Array.from(existingDerivGrans) : undefined;
-        const derivGaps: Array<{ readonly startTs: number; readonly endTs: number }> = [];
+        const pendingDerivWindows = this.computePendingDerivativeSyncWindows({
+          instrument,
+          timeframes: ds.timeframes,
+          hasDerivatives: ds.hasDerivatives,
+          earliestDerivativeTs: ds.earliestDerivativeTs,
+          latestDerivativeTs: ds.latestDerivativeTs,
+          endTs,
+          maxQueuedEndTs,
+        });
 
-        if (!ds.hasDerivatives) {
-          derivGaps.push({ startTs: minEarliestBarTs, endTs: targetDerivEndTs });
-        } else {
-          if (
-            ds.earliestDerivativeTs !== undefined &&
-            ds.earliestDerivativeTs > minEarliestBarTs
-          ) {
-            derivGaps.push({
-              startTs: minEarliestBarTs,
-              endTs: ds.earliestDerivativeTs - 1,
-            });
-          }
-          if (
-            ds.latestDerivativeTs !== undefined &&
-            ds.latestDerivativeTs < targetDerivEndTs
-          ) {
-            derivGaps.push({
-              startTs: ds.latestDerivativeTs + 1,
-              endTs: targetDerivEndTs,
-            });
-          }
-        }
-
-        for (const rawGap of derivGaps) {
-          if (rawGap.endTs < rawGap.startTs) continue;
-          const clippedWindow = getVenueDownloadableDerivativeWindow(
-            instrument.venue,
-            rawGap.startTs,
-            rawGap.endTs,
-            endTs,
-          );
-          if (!clippedWindow || clippedWindow.eligibleKinds.length === 0) {
-            continue;
-          }
-          const gap = {
-            startTs: clippedWindow.earliestTs,
-            endTs: clippedWindow.latestTs,
-          };
-          if (
-            this.downloadManager.hasCompletedDerivativeRange(
-              ds.instrumentId,
-              gap.startTs,
-              gap.endTs,
-            )
-          ) {
-            continue;
-          }
+        for (const gap of pendingDerivWindows) {
           const derivJob = await this.downloadManager.enqueue(
             {
               instrumentId: ds.instrumentId,

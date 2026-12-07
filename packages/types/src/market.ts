@@ -353,6 +353,7 @@ export const TimeframeCoverageSummarySchema = z.object({
   latestBarTs: z.number().int().nonnegative(),
   barCount: z.number().int().nonnegative(),
   gapWindows: z.array(BarGapWindowSchema),
+  missingTailBars: z.number().int().nonnegative().optional(),
 });
 export type TimeframeCoverageSummary = z.infer<typeof TimeframeCoverageSummarySchema>;
 
@@ -412,6 +413,7 @@ export const LocalDatasetSummarySchema = z.object({
   derivativeCoverages: z.array(DerivativeCoverageSummarySchema).optional(),
   bytesOnDisk: z.number().int().nonnegative(),
   hasGaps: z.boolean(),
+  hasPendingSync: z.boolean().optional(),
 });
 export type LocalDatasetSummary = z.infer<typeof LocalDatasetSummarySchema>;
 

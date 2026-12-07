@@ -111,7 +111,13 @@ export interface WorkbenchMessages {
   readonly syncingDatasetsBtn: string;
   readonly syncDatasetBtn: string;
   readonly datasetGapBadge: string;
+  readonly datasetGapBadgeTooltip: string;
   readonly datasetCompleteBadge: string;
+  readonly datasetCompleteBadgeTooltip: string;
+  readonly datasetPendingSyncBadge: string;
+  datasetPendingSyncTooltip(laggingTimeframes: number, totalTimeframes: number): string;
+  readonly datasetTfPendingSyncTag: string;
+  datasetTfBehindCount(missingBars: number): string;
   readonly expandDetailsBtn: string;
   readonly collapseDetailsBtn: string;
   readonly datasetDetailTabAll: string;
@@ -623,7 +629,16 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   syncingDatasetsBtn: "续更提交中...",
   syncDatasetBtn: "增量续更",
   datasetGapBadge: "存在断层",
+  datasetGapBadgeTooltip: "已存历史区间内部存在缺失 K 线断层，点击「增量续更」补齐",
   datasetCompleteBadge: "数据完整",
+  datasetCompleteBadgeTooltip: "已存区间无断层，且已更新至当前最新闭合 K 线",
+  datasetPendingSyncBadge: "有待续更",
+  datasetPendingSyncTooltip: (laggingTimeframes, totalTimeframes) =>
+    laggingTimeframes > 0
+      ? `${laggingTimeframes}/${totalTimeframes} 个周期落后于当前最新闭合 K 线，点击「增量续更」补齐`
+      : "衍生品归档落后于当前或存在缺失，点击「增量续更」补齐",
+  datasetTfPendingSyncTag: "待续更",
+  datasetTfBehindCount: (missingBars) => `落后 ${missingBars.toLocaleString()} 根`,
   expandDetailsBtn: "展开明细",
   collapseDetailsBtn: "收起明细",
   datasetDetailTabAll: "全部明细",
@@ -1320,7 +1335,17 @@ const EN_MESSAGES: WorkbenchMessages = {
   syncingDatasetsBtn: "Syncing...",
   syncDatasetBtn: "Sync Latest",
   datasetGapBadge: "Gap",
+  datasetGapBadgeTooltip:
+    "Interior missing bar gap(s) detected within the stored range. Click Sync Latest to heal.",
   datasetCompleteBadge: "Complete",
+  datasetCompleteBadgeTooltip: "No interior gaps and up to date with the latest closed bars.",
+  datasetPendingSyncBadge: "Behind Latest",
+  datasetPendingSyncTooltip: (laggingTimeframes, totalTimeframes) =>
+    laggingTimeframes > 0
+      ? `${laggingTimeframes}/${totalTimeframes} timeframe(s) lag behind the latest closed bar. Click Sync Latest to catch up.`
+      : "Archived derivatives lag behind the latest range or are missing. Click Sync Latest to catch up.",
+  datasetTfPendingSyncTag: "Behind",
+  datasetTfBehindCount: (missingBars) => `${missingBars.toLocaleString()} behind`,
   expandDetailsBtn: "Expand",
   collapseDetailsBtn: "Collapse",
   datasetDetailTabAll: "All",
