@@ -11,4 +11,8 @@ apps/desktop/src/renderer/lib/connection.ts  (const token = params\.get\("token"
 apps/desktop/tests/five-part-e2e.test.ts  const agentToken = daemon\.descriptor\.tokens\.EXTERNAL_AGENT;$
 apps/desktop/vite.config.ts  humanToken: (envToken|raw\.tokens\.HUMAN),$
 apps/desktop/tests/part3-e2e.test.tsx  humanToken: daemon\.descriptor\.tokens\.HUMAN,$
+apps/desktop/tests/vela-workbench-host.test.tsx  humanToken: "test-token",$
+apps/desktop/tests/vela-workspace-chrome.test.tsx  humanToken: "test-token",$
+apps/desktop/tests/vela-cell-bridge.test.ts  humanToken: "test-token",$
+apps/desktop/tests/vela-core-projections.test.ts  humanToken: "test-token",$
 ```
