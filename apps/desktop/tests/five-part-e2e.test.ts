@@ -180,12 +180,12 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     const loadedPluginIds = chartState.activePlugins.map((p) => p.manifest.id);
     expect(loadedPluginIds).toEqual(
       expect.arrayContaining([
-        "indicator.ema",
+        "indicator.orderflow-cvd",
         "structure.swing-key-level",
         "structure.fvg",
       ]),
     );
-    expect((chartState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
+    expect((chartState.seriesByPlugin["indicator.orderflow-cvd"] ?? []).length).toBeGreaterThan(0);
 
     const demoBundle = buildDefaultDemoFixtures();
     const alertRes = await fetch(`${baseUrl}/api/alerts`, {

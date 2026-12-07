@@ -1,9 +1,8 @@
 /**
  * Long-term regression tests verifying:
- * 1. Standard indicators (ema, rsi, macd, atr, vwap) match independent TA-Lib / TradingView reference math (< 1e-8).
- * 2. All plugins discovered in `plugins/` have zero lookahead / unclosed-bar / HTF-in-progress leakage across checkpoints.
- * 3. Non-repainting structure plugins (bos-choch, swing-key-level) preserve overlay keys and geometries across prefixes.
- * 4. All signal plugins satisfy per-bar causal replay without future leakage.
+ * 1. All plugins discovered in `plugins/` have zero lookahead / unclosed-bar / HTF-in-progress leakage across checkpoints.
+ * 2. Non-repainting structure plugins (bos-choch, swing-key-level) preserve overlay keys and geometries across prefixes.
+ * 3. All signal plugins satisfy per-bar causal replay without future leakage.
  *
  * Scale: medium | Kind: spec
  */
@@ -321,161 +320,6 @@ function makeView(data: SyntheticMarketData, cutoffTs: number, injectFutureLeak 
   };
 }
 
-// ============================================================================
-// Independent Reference Implementations (TA-Lib / TradingView Pine v5)
-// ============================================================================
-
-function refEmaSmaSeed(values: readonly number[], period: number): (number | null)[] {
-  const out: (number | null)[] = [];
-  const k = 2 / (period + 1);
-  let sum = 0;
-  let ema = 0;
-  for (let i = 0; i < values.length; i += 1) {
-    if (i < period - 1) {
-      sum += values[i]!;
-      out.push(null);
-    } else if (i === period - 1) {
-      sum += values[i]!;
-      ema = sum / period;
-      out.push(ema);
-    } else {
-      ema = (values[i]! - ema) * k + ema;
-      out.push(ema);
-    }
-  }
-  return out;
-}
-
-function refRsiWilder(closes: readonly number[], period: number): (number | null)[] {
-  const out: (number | null)[] = [];
-  if (closes.length === 0) return out;
-  out.push(null);
-  let sumGain = 0;
-  let sumLoss = 0;
-  let avgGain = 0;
-  let avgLoss = 0;
-  for (let i = 1; i < closes.length; i += 1) {
-    const diff = closes[i]! - closes[i - 1]!;
-    const g = diff > 0 ? diff : 0;
-    const l = diff < 0 ? -diff : 0;
-    if (i < period) {
-      sumGain += g;
-      sumLoss += l;
-      out.push(null);
-    } else if (i === period) {
-      sumGain += g;
-      sumLoss += l;
-      avgGain = sumGain / period;
-      avgLoss = sumLoss / period;
-      out.push(avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss));
-    } else {
-      avgGain = (avgGain * (period - 1) + g) / period;
-      avgLoss = (avgLoss * (period - 1) + l) / period;
-      out.push(avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss));
-    }
-  }
-  return out;
-}
-
-function refTradingViewMacd(
-  closes: readonly number[],
-  fast: number,
-  slow: number,
-  signal: number,
-): { macd: (number | null)[]; signal: (number | null)[]; hist: (number | null)[] } {
-  const fastEma = refEmaSmaSeed(closes, fast);
-  const slowEma = refEmaSmaSeed(closes, slow);
-  const macdLine = closes.map((_, i) =>
-    fastEma[i] !== null && slowEma[i] !== null ? fastEma[i]! - slowEma[i]! : null,
-  );
-  const validMacd = macdLine.slice(slow - 1).map((v) => v!);
-  const sigValid = refEmaSmaSeed(validMacd, signal);
-  const signalLine: (number | null)[] = Array(slow - 1).fill(null).concat(sigValid);
-  const histLine = macdLine.map((m, i) =>
-    m !== null && signalLine[i] !== null ? m - signalLine[i]! : null,
-  );
-  return { macd: macdLine, signal: signalLine, hist: histLine };
-}
-
-function refTradingViewAtr(bars: readonly BarRecord[], period: number): (number | null)[] {
-  const trs: number[] = [];
-  for (let i = 0; i < bars.length; i += 1) {
-    const h = Number(bars[i]!.high);
-    const l = Number(bars[i]!.low);
-    if (i === 0) {
-      trs.push(h - l);
-    } else {
-      const pc = Number(bars[i - 1]!.close);
-      trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
-    }
-  }
-  const out: (number | null)[] = [];
-  let sum = 0;
-  let atr = 0;
-  for (let i = 0; i < trs.length; i += 1) {
-    if (i < period - 1) {
-      sum += trs[i]!;
-      out.push(null);
-    } else if (i === period - 1) {
-      sum += trs[i]!;
-      atr = sum / period;
-      out.push(atr);
-    } else {
-      atr = (atr * (period - 1) + trs[i]!) / period;
-      out.push(atr);
-    }
-  }
-  return out;
-}
-
-function refVwapUtcDay(bars: readonly BarRecord[]): (number | null)[] {
-  const out: (number | null)[] = [];
-  let sumTpV = 0;
-  let sumV = 0;
-  let prevDay = -1;
-  for (const b of bars) {
-    const day = Math.floor(b.tsEvent / 86_400_000);
-    if (prevDay !== -1 && day !== prevDay) {
-      sumTpV = 0;
-      sumV = 0;
-    }
-    prevDay = day;
-    const tp = (Number(b.high) + Number(b.low) + Number(b.close)) / 3;
-    const v = Number(b.volume);
-    sumTpV += tp * v;
-    sumV += v;
-    out.push(sumV === 0 ? null : sumTpV / sumV);
-  }
-  return out;
-}
-
-function assertSeriesMatchesReference(
-  actualPoints: readonly { readonly value: DecimalStr | null }[],
-  refValues: readonly (number | null)[],
-  expectedLeadingNulls: number,
-): void {
-  expect(actualPoints).toHaveLength(refValues.length);
-  let leadingNulls = 0;
-  while (leadingNulls < actualPoints.length && actualPoints[leadingNulls]!.value === null) {
-    leadingNulls += 1;
-  }
-  expect(leadingNulls).toBe(expectedLeadingNulls);
-
-  let maxAbsDiff = 0;
-  for (let i = 0; i < actualPoints.length; i += 1) {
-    const a = actualPoints[i]!.value;
-    const r = refValues[i]!;
-    if (a === null || r === null) {
-      expect(a).toBeNull();
-      expect(r).toBeNull();
-    } else {
-      const diff = Math.abs(Number(a) - r);
-      if (diff > maxAbsDiff) maxAbsDiff = diff;
-    }
-  }
-  expect(maxAbsDiff).toBeLessThan(1e-8);
-}
-
 describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const pluginsDir = path.resolve(here, "../../../plugins");
@@ -485,48 +329,9 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
   const data = buildSyntheticMarketData(360);
   const endCutoffTs = data.bars15m[data.bars15m.length - 1]!.tsAvailable;
 
-  it("matches independent TA-Lib and TradingView references within 1e-8 for all 5 standard indicators", () => {
-    const ctx = createPluginReadonlyContext(makeView(data, endCutoffTs));
-    const closes = data.bars15m.map((b) => Number(b.close));
-
-    const emaPlugin = registry.get("indicator.ema")!;
-    const rsiPlugin = registry.get("indicator.rsi")!;
-    const macdPlugin = registry.get("indicator.macd")!;
-    const atrPlugin = registry.get("indicator.atr")!;
-    const vwapPlugin = registry.get("indicator.vwap")!;
-
-    assertSeriesMatchesReference(
-      emaPlugin.compute(ctx, { period: 20 }).series!.ema!,
-      refEmaSmaSeed(closes, 20),
-      19,
-    );
-    assertSeriesMatchesReference(
-      rsiPlugin.compute(ctx, { period: 14 }).series!.rsi!,
-      refRsiWilder(closes, 14),
-      14,
-    );
-
-    const macdOut = macdPlugin.compute(ctx, { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 }).series!;
-    const tvMacd = refTradingViewMacd(closes, 12, 26, 9);
-    assertSeriesMatchesReference(macdOut.macd!, tvMacd.macd, 25);
-    assertSeriesMatchesReference(macdOut.signal!, tvMacd.signal, 33);
-    assertSeriesMatchesReference(macdOut.histogram!, tvMacd.hist, 33);
-
-    assertSeriesMatchesReference(
-      atrPlugin.compute(ctx, { period: 14 }).series!.atr!,
-      refTradingViewAtr(data.bars15m, 14),
-      13,
-    );
-    assertSeriesMatchesReference(
-      vwapPlugin.compute(ctx, { resetMode: "utc_day" }).series!.vwap!,
-      refVwapUtcDay(data.bars15m),
-      0,
-    );
-  });
-
   it("enforces prefix-truncation & zero future-leak invariance across all discovered plugins", () => {
     const plugins = registry.list();
-    expect(plugins.length).toBeGreaterThanOrEqual(19);
+    expect(plugins.length).toBe(11);
 
     const fullCtx = createPluginReadonlyContext(makeView(data, endCutoffTs));
     const fullResults = new Map<string, PluginComputedResult>();
@@ -593,7 +398,7 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("verifies per-bar causal replay and zero future leakage across all signal plugins", { timeout: 15_000 }, () => {
     const signalPlugins = registry.list().filter((p) => p.manifest.kind === "signal");
-    expect(signalPlugins.length).toBeGreaterThanOrEqual(5);
+    expect(signalPlugins.length).toBe(2);
 
     const anyNeedsDeriv = signalPlugins.some((p) => (p.manifest.dataRequirements?.derivativeKinds?.length ?? 0) > 0);
     const anyNeedsLiq = signalPlugins.some((p) => p.manifest.dataRequirements?.microstructureKinds?.includes("liquidations"));

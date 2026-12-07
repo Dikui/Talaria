@@ -41,9 +41,9 @@ describe("CoreStateStore", () => {
     expect(store1.journalMode.toLowerCase()).toBe("wal");
 
     store1.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: true,
-      params: { period: 21 },
+      params: { resetWindowBars: 20 },
       updatedTs: 1_700_000_000_000,
     });
 
@@ -76,9 +76,9 @@ describe("CoreStateStore", () => {
     const store2 = new CoreStateStore({ dbPath });
     expect(store2.listPluginConfigs()).toEqual([
       {
-        pluginId: "indicator.ema",
+        pluginId: "indicator.orderflow-cvd",
         enabled: true,
-        params: { period: 21 },
+        params: { resetWindowBars: 20 },
         updatedTs: 1_700_000_000_000,
       },
     ]);

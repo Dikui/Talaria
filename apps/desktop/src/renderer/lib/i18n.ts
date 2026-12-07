@@ -2045,11 +2045,6 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 };
 
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
-  "indicator.ema": "EMA 指数移动平均线",
-  "indicator.rsi": "RSI 相对强弱指数",
-  "indicator.atr": "ATR 平均真实波幅",
-  "indicator.macd": "MACD 指数平滑异同移动平均线",
-  "indicator.vwap": "VWAP 成交量加权平均价",
   "indicator.orderflow-cvd": "CVD 主动买卖量与累计成交量差",
   "indicator.perp-derivatives": "永续衍生品异动信号 (OI / 费率)",
   "indicator.orderbook-liquidity": "盘口异动信号与主图挂单墙",
@@ -2065,9 +2060,6 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "structure.fvg": "FVG 公允价值缺口",
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
-  "signal.ema-cross": "EMA Cross 均线交叉信号",
-  "signal.macd-cross": "MACD Cross 交叉信号",
-  "signal.rsi-reversion": "RSI Reversion 超买超卖回归信号",
   "signal.bos-pullback": "BOS Pullback 回踩信号",
 };
 
@@ -2118,20 +2110,6 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  "indicator.rsi": {
-    rsi: "RSI",
-  },
-  "indicator.atr": {
-    atr: "ATR",
-  },
-  "indicator.macd": {
-    macd: "MACD",
-    signal: "信号线",
-    histogram: "柱状图",
-  },
-  "indicator.vwap": {
-    vwap: "VWAP",
-  },
   "indicator.orderbook-liquidity": {
     obi05: "失衡度 OBI (±0.5%)",
     bidDepth05: "买盘深度 ±0.5% ($)",
@@ -2227,11 +2205,6 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
 }
 
 const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
-  "indicator.ema": "Exponential Moving Average (EMA)",
-  "indicator.rsi": "Relative Strength Index (RSI)",
-  "indicator.atr": "Average True Range (ATR)",
-  "indicator.macd": "Moving Average Convergence Divergence (MACD)",
-  "indicator.vwap": "Volume Weighted Average Price (VWAP)",
   "indicator.orderflow-cvd": "Taker Volume & CVD",
   "indicator.perp-derivatives": "Perp Derivatives Signals (OI / Funding)",
   "indicator.orderbook-liquidity": "Order Book Signals & Liquidity Walls",
@@ -2247,9 +2220,6 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "structure.fvg": "Fair Value Gap (FVG)",
   "structure.liquidation-clusters": "Estimated Liquidation Clusters",
   "signal.structure-touch": "Structure Touch & Breakout Signals",
-  "signal.ema-cross": "EMA Cross Signals",
-  "signal.macd-cross": "MACD Cross Signals",
-  "signal.rsi-reversion": "RSI Mean Reversion Signals",
   "signal.bos-pullback": "BOS Pullback Signals",
 };
 

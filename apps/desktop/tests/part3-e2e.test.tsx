@@ -255,7 +255,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     fireEvent.click(screen.getByTestId("right-rail-research"));
     const researchPanel = await screen.findByTestId("panel-research", {}, { timeout: 10_000 });
     await within(researchPanel).findByTestId(
-      "research-plugin-check-signal.ema-cross",
+      "research-plugin-check-signal.structure-touch",
       {},
       { timeout: 10_000 },
     );
@@ -267,7 +267,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       target: { value: "1m" },
     });
 
-    // Narrow selected plugins to structure.fvg + signal.ema-cross so parameter comparison is fast and deterministic
+    // Narrow selected plugins to structure.fvg + signal.structure-touch so parameter comparison is fast and deterministic
     const pluginCheckboxes = within(researchPanel)
       .getByTestId("research-plugin-list")
       .querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
@@ -275,23 +275,23 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       const testId = cb.getAttribute("data-testid") ?? "";
       const wantChecked =
         testId === "research-plugin-check-structure.fvg" ||
-        testId === "research-plugin-check-signal.ema-cross";
+        testId === "research-plugin-check-signal.structure-touch";
       if (cb.checked !== wantChecked) {
         fireEvent.click(cb);
       }
     }
 
-    // Add a second parameter set and adjust fastPeriod on EMA Cross for comparison
+    // Add a second parameter set and adjust confirmBars on Structure Touch for comparison
     fireEvent.click(within(researchPanel).getByTestId("research-add-set-btn"));
     const labelInput1 = within(researchPanel).getByTestId(
       "research-param-set-label-1",
     ) as HTMLInputElement;
     fireEvent.change(labelInput1, { target: { value: "快速均线对比组" } });
 
-    const fastPeriodInput1 = within(researchPanel).getByTestId(
-      "research-param-input-1-signal.ema-cross-fastPeriod",
+    const confirmBarsInput1 = within(researchPanel).getByTestId(
+      "research-param-input-1-signal.structure-touch-confirmBars",
     ) as HTMLInputElement;
-    fireEvent.change(fastPeriodInput1, { target: { value: "5" } });
+    fireEvent.change(confirmBarsInput1, { target: { value: "2" } });
 
     fireEvent.click(within(researchPanel).getByTestId("research-submit-btn"));
 
@@ -339,19 +339,19 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     const pluginSelect = within(alertsPanel).getByTestId(
       "alert-plugin-select",
     ) as HTMLSelectElement;
-    fireEvent.change(pluginSelect, { target: { value: "signal.ema-cross" } });
+    fireEvent.change(pluginSelect, { target: { value: "signal.structure-touch" } });
 
     const signalSelect = within(alertsPanel).getByTestId(
       "alert-signal-select",
     ) as HTMLSelectElement;
-    fireEvent.change(signalSelect, { target: { value: "ema_cross_bearish" } });
+    fireEvent.change(signalSelect, { target: { value: "fvg_break_bearish" } });
 
     const alertNameInput = within(alertsPanel).getByLabelText("预警名称") as HTMLInputElement;
-    fireEvent.change(alertNameInput, { target: { value: "E2E EMA 死叉预警" } });
+    fireEvent.change(alertNameInput, { target: { value: "E2E FVG 跌破预警" } });
     fireEvent.submit(alertNameInput.closest("form")!);
 
     expect(
-      await within(alertsPanel).findByText("E2E EMA 死叉预警", {}, { timeout: 10_000 }),
+      await within(alertsPanel).findByText("E2E FVG 跌破预警", {}, { timeout: 10_000 }),
     ).toBeTruthy();
 
     // Switch live chart pane to 15m before triggering & entering replay
@@ -369,10 +369,37 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     );
 
     // -----------------------------------------------------------------------
-    // 3. Ingest closed 1m bar and process tick through DeterministicCore to trigger
-    //    ema_cross_bearish & freeze an ALERT_TRIGGER EvidenceSnapshot with pluginContext
+    // 3. Ingest 3-bar bullish FVG + closed bearish break bar through DeterministicCore to
+    //    trigger fvg_break_bearish & freeze an ALERT_TRIGGER EvidenceSnapshot with pluginContext
     // -----------------------------------------------------------------------
-    const nextBarTs = demoBundle.lastBtcBarTs + 60_000;
+    const makeClosed1mBar = (offsetIdx: number, open: string, high: string, low: string, close: string) => {
+      const tsEvent = demoBundle.lastBtcBarTs + offsetIdx * 60_000;
+      return BarRecordSchema.parse({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent,
+        tsAvailable: tsEvent + 60_000,
+        open: assertDecimalStr(open),
+        high: assertDecimalStr(high),
+        low: assertDecimalStr(low),
+        close: assertDecimalStr(close),
+        volume: assertDecimalStr("28.500"),
+        quoteVolume: assertDecimalStr("1436400"),
+        takerBuyVolume: assertDecimalStr("16.500"),
+        takerBuyQuoteVolume: assertDecimalStr("831600"),
+        isClosed: true,
+      });
+    };
+    const fvgBars = [
+      makeClosed1mBar(1, demoBundle.lastBtcClose, "50310.0", "50290.0", "50300.0"),
+      makeClosed1mBar(2, "50300.0", "50420.0", "50300.0", "50410.0"),
+      makeClosed1mBar(3, "50410.0", "50450.0", "50380.0", "50440.0"),
+    ];
+    for (const fvgBar of fvgBars) {
+      await daemon.dataFoundation.ingestBar(fvgBar);
+    }
+
+    const nextBarTs = demoBundle.lastBtcBarTs + 4 * 60_000;
     const bearishCrossTick: MarketTickEvent = {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
@@ -384,8 +411,8 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
         timeframe: "1m",
         tsEvent: nextBarTs,
         tsAvailable: nextBarTs + 60_000,
-        open: demoBundle.lastBtcClose,
-        high: assertDecimalStr("50300.0"),
+        open: "50440.0",
+        high: assertDecimalStr("50440.0"),
         low: assertDecimalStr("49280.0"),
         close: assertDecimalStr("49300.0"),
         volume: assertDecimalStr("28.500"),
@@ -398,7 +425,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
 
     await daemon.dataFoundation.ingestBar(bearishCrossTick.bar);
     const triggered = await daemon.core.processMarketTick(bearishCrossTick);
-    const signalTrigger = triggered.find((t) => t.pluginId === "signal.ema-cross");
+    const signalTrigger = triggered.find((t) => t.pluginId === "signal.structure-touch");
     expect(signalTrigger).toBeDefined();
     expect(signalTrigger!.snapshotId).toMatch(/^snap-/);
 
@@ -409,7 +436,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     expect(frozenSnapshot!.pluginContext).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pluginId: "signal.ema-cross",
+          pluginId: "signal.structure-touch",
           enabled: true,
         }),
       ]),
@@ -423,7 +450,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       {},
       { timeout: 10_000 },
     );
-    expect(trigMeta.textContent).toContain("ema_cross_bearish");
+    expect(trigMeta.textContent).toContain("fvg_break_bearish");
 
     // -----------------------------------------------------------------------
     // 4. Click snapshotId in trigger record -> enter read-only snapshot chart replay
@@ -460,9 +487,9 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
     ).toBe("true");
     await waitFor(
       () => {
-        expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 1m · 61 根 K 线");
-        expect(chartPane.querySelectorAll("[data-bar-idx]").length).toBe(61);
-        expect(chartPane.querySelector('[data-series^="indicator.ema:"]')).toBeTruthy();
+        expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 1m · 64 根 K 线");
+        expect(chartPane.querySelectorAll("[data-bar-idx]").length).toBe(64);
+        expect(chartPane.querySelector('[data-series^="indicator.orderflow-cvd:"]')).toBeTruthy();
         const nonTriggerOverlays = Array.from(
           chartPane.querySelectorAll<HTMLElement>("[data-overlay-id]"),
         ).filter((el) => !(el.dataset.overlayId ?? "").startsWith("replay-trigger:"));
@@ -484,7 +511,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Wor
       () => {
         expect(screen.queryByTestId("snapshot-replay-banner")).toBeNull();
         expect(chartPane.textContent).toContain("BINANCE:BTC-USDT-PERP · 15m · 60 根 K 线");
-        expect(chartPane.querySelector('[data-series^="indicator.ema:"]')).toBeTruthy();
+        expect(chartPane.querySelector('[data-series^="indicator.orderflow-cvd:"]')).toBeTruthy();
         expect(chartPane.querySelector('[data-replay-trigger="true"]')).toBeNull();
       },
       { timeout: 10_000 },

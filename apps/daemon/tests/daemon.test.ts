@@ -203,7 +203,7 @@ describe("TalariaDaemon", () => {
       const tfState = (await tfStateRes.json()) as {
         seriesByPlugin: Record<string, Array<{ value: string | null }>>;
       };
-      expect((tfState.seriesByPlugin["indicator.ema"] ?? []).length).toBeGreaterThan(0);
+      expect((tfState.seriesByPlugin["indicator.orderflow-cvd"] ?? []).length).toBeGreaterThan(0);
     }
 
     // Venue listing (OKX & Binance ACTIVE, Bybit RESERVED), market discovery, and HUMAN-only selection

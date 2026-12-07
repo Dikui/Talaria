@@ -546,7 +546,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       timeframe: "1h",
       startTs: baseTs,
       endTs: baseTs,
-      pluginIds: ["indicator.ema"],
+      pluginIds: ["indicator.orderflow-cvd"],
       warmupBars: 1,
     });
     expect(unarchivedReport.warnings.some((w) => w.code === "UNARCHIVED_INSTRUMENT")).toBe(true);

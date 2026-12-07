@@ -571,7 +571,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
   });
 
   // Provenance: Ticket 04 (Part 3), spec.md §4 | Scale: small | Kind: spec
-  it("scans composite signal plugins (ema-cross, macd-cross, rsi-reversion, bos-pullback) with real hits and MFE/MAE", async () => {
+  it("scans retained signal plugins (bos-pullback, structure-touch) with real hits and MFE/MAE", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const pluginsDir = path.resolve(here, "../../../plugins");
     const registry = new PluginRegistry({ pluginsDir });
@@ -582,8 +582,8 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       bar(1, "100", "110", "99", "105"), // swing high at 110 (confirmed at bar 2)
       bar(2, "105", "106", "101", "102"),
       bar(3, "102", "103", "98", "99"),
-      bar(4, "99", "100", "95", "96"), // oversold RSI <= 30, fast EMA < slow EMA, MACD < signal
-      bar(5, "96", "114", "95", "112"), // BOS > 110 + ema_cross_bullish + macd_cross_bullish + rsi_oversold_reversion
+      bar(4, "99", "100", "95", "96"),
+      bar(5, "96", "114", "95", "112"), // structure_break_up > 110
       bar(6, "112", "113", "110.1", "112"), // bos_pullback_bullish retesting 110 (±0.5%)
       bar(7, "112", "118", "111", "117"),
       bar(8, "117", "122", "116", "121"),
@@ -600,17 +600,10 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       timeframe: "15m",
       startTs: bars[0]!.tsEvent,
       endTs: bars[7]!.tsEvent,
-      pluginIds: [
-        "signal.ema-cross",
-        "signal.macd-cross",
-        "signal.rsi-reversion",
-        "signal.bos-pullback",
-      ],
+      pluginIds: ["signal.bos-pullback", "signal.structure-touch"],
       pluginParams: {
-        "signal.ema-cross": { fastPeriod: 2, slowPeriod: 3 },
-        "signal.macd-cross": { fastPeriod: 2, slowPeriod: 3, signalPeriod: 2 },
-        "signal.rsi-reversion": { period: 2, oversold: "30", overbought: "70" },
         "signal.bos-pullback": { confirmBars: 1, maxPullbackBars: 4, tolerancePct: "0.5" },
+        "signal.structure-touch": { confirmBars: 1, tolerancePct: "0.5", minGapPct: "0" },
       },
       horizonBars: 3,
       warmupBars: 20,
@@ -620,28 +613,21 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
 
     expect(Object.keys(report.byPlugin).sort()).toEqual([
       "signal.bos-pullback",
-      "signal.ema-cross",
-      "signal.macd-cross",
-      "signal.rsi-reversion",
+      "signal.structure-touch",
     ]);
 
-    for (const pluginId of [
-      "signal.ema-cross",
-      "signal.macd-cross",
-      "signal.rsi-reversion",
-      "signal.bos-pullback",
-    ] as const) {
+    for (const pluginId of ["signal.bos-pullback", "signal.structure-touch"] as const) {
       const stats = report.byPlugin[pluginId]!.summary;
       expect(stats.totalEvents).toBeGreaterThanOrEqual(1);
       expect(stats.touches).toBeGreaterThanOrEqual(1);
-      expect(stats.bounces).toBeGreaterThanOrEqual(1);
+      expect(stats.bounces + stats.breaks).toBeGreaterThanOrEqual(1);
       expect(Number(stats.meanMfePct)).toBeGreaterThan(0);
       expect(Number(stats.meanMaePct)).toBeGreaterThanOrEqual(0);
     }
+    expect(report.byPlugin["signal.bos-pullback"]!.summary.bounces).toBeGreaterThanOrEqual(1);
+    expect(report.byPlugin["signal.structure-touch"]!.summary.breaks).toBeGreaterThanOrEqual(1);
 
-    expect(report.hits.some((h) => h.pluginId === "signal.ema-cross" && h.title === "ema_cross_bullish")).toBe(true);
-    expect(report.hits.some((h) => h.pluginId === "signal.macd-cross" && h.title === "macd_cross_bullish")).toBe(true);
-    expect(report.hits.some((h) => h.pluginId === "signal.rsi-reversion" && h.title === "rsi_oversold_reversion")).toBe(true);
     expect(report.hits.some((h) => h.pluginId === "signal.bos-pullback" && h.title === "bos_pullback_bullish")).toBe(true);
+    expect(report.hits.some((h) => h.pluginId === "signal.structure-touch" && h.title === "structure_break_up")).toBe(true);
   });
 });

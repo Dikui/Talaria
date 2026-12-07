@@ -28,12 +28,12 @@ describe("@talaria/types research scan job schemas", () => {
     }
 
     const set = ResearchScanParameterSetSchema.parse({
-      label: "Fast EMA",
+      label: "Fast BOS",
       pluginParams: {
-        "indicator.ema": { fastPeriod: 9, slowPeriod: 21 },
+        "structure.bos-choch": { confirmBars: 2, maxEvents: 10 },
       },
     });
-    expect(set.label).toBe("Fast EMA");
+    expect(set.label).toBe("Fast BOS");
     expect(() => ResearchScanParameterSetSchema.parse({ label: "   " })).toThrow();
   });
 

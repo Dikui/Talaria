@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 19 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 11 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -34,19 +34,11 @@ describe("PluginRegistry", () => {
     const summary = await registry.reload();
 
     expect([...summary.loaded].sort()).toEqual([
-      "indicator.atr",
-      "indicator.ema",
       "indicator.liquidation-flow",
-      "indicator.macd",
       "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
-      "indicator.rsi",
-      "indicator.vwap",
       "signal.bos-pullback",
-      "signal.ema-cross",
-      "signal.macd-cross",
-      "signal.rsi-reversion",
       "signal.structure-touch",
       "structure.bos-choch",
       "structure.confluence-band",
@@ -54,17 +46,14 @@ describe("PluginRegistry", () => {
       "structure.liquidation-clusters",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(19);
-    expect(registry.get("indicator.ema")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.rsi")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.atr")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.macd")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.vwap")?.manifest.kind).toBe("indicator");
+    expect(registry.list()).toHaveLength(11);
+    expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.orderbook-liquidity")?.manifest.kind).toBe("indicator");
+    expect(registry.get("indicator.liquidation-flow")?.manifest.kind).toBe("indicator");
     expect(registry.get("structure.bos-choch")?.manifest.kind).toBe("structure");
     expect(registry.get("structure.confluence-band")?.manifest.kind).toBe("structure");
-    expect(registry.get("signal.ema-cross")?.manifest.kind).toBe("signal");
-    expect(registry.get("signal.macd-cross")?.manifest.kind).toBe("signal");
-    expect(registry.get("signal.rsi-reversion")?.manifest.kind).toBe("signal");
+    expect(registry.get("signal.structure-touch")?.manifest.kind).toBe("signal");
     expect(registry.get("signal.bos-pullback")?.manifest.kind).toBe("signal");
   });
 
@@ -75,21 +64,17 @@ describe("PluginRegistry", () => {
     const registry = new PluginRegistry({ pluginsDir: workspacePluginsDir });
     await registry.reload();
 
-    expect(registry.validateParams("indicator.ema", {})).toEqual({ period: 20 });
-    expect(registry.validateParams("indicator.ema", { period: 14 })).toEqual({ period: 14 });
+    expect(registry.validateParams("indicator.orderflow-cvd", {})).toEqual({
+      resetWindowBars: 0,
+    });
+    expect(registry.validateParams("indicator.orderflow-cvd", { resetWindowBars: 20 })).toEqual({
+      resetWindowBars: 20,
+    });
     expect(registry.validateParams("structure.fvg", {})).toEqual({
       minGapPct: "0",
       onlyUnfilled: true,
     });
 
-    expect(registry.validateParams("indicator.rsi", {})).toEqual({ period: 14 });
-    expect(registry.validateParams("indicator.atr", {})).toEqual({ period: 14 });
-    expect(registry.validateParams("indicator.macd", {})).toEqual({
-      fastPeriod: 12,
-      slowPeriod: 26,
-      signalPeriod: 9,
-    });
-    expect(registry.validateParams("indicator.vwap", {})).toEqual({ resetMode: "utc_day" });
     expect(registry.validateParams("structure.bos-choch", {})).toEqual({
       confirmBars: 3,
       maxEvents: 20,
@@ -101,34 +86,16 @@ describe("PluginRegistry", () => {
       minTimeframes: 2,
       maxBands: 8,
     });
-    expect(registry.validateParams("signal.ema-cross", {})).toEqual({
-      fastPeriod: 9,
-      slowPeriod: 21,
-    });
-    expect(registry.validateParams("signal.macd-cross", {})).toEqual({
-      fastPeriod: 12,
-      slowPeriod: 26,
-      signalPeriod: 9,
-    });
-    expect(registry.validateParams("signal.rsi-reversion", {})).toEqual({
-      period: 14,
-      oversold: "30",
-      overbought: "70",
-    });
     expect(registry.validateParams("signal.bos-pullback", {})).toEqual({
       confirmBars: 3,
       maxPullbackBars: 12,
       tolerancePct: "0.25",
     });
-    expect(() =>
-      registry.validateParams("signal.ema-cross", { fastPeriod: 21, slowPeriod: 9 }),
-    ).toThrow(RangeError);
-    expect(() =>
-      registry.validateParams("signal.macd-cross", { fastPeriod: 26, slowPeriod: 12, signalPeriod: 9 }),
-    ).toThrow(RangeError);
-    expect(() =>
-      registry.validateParams("signal.rsi-reversion", { oversold: "50" }),
-    ).toThrow(RangeError);
+    expect(registry.validateParams("signal.structure-touch", {})).toEqual({
+      confirmBars: 3,
+      tolerancePct: "0.05",
+      minGapPct: "0",
+    });
     expect(() =>
       registry.validateParams("signal.bos-pullback", { maxPullbackBars: 0 }),
     ).toThrow(RangeError);
@@ -138,17 +105,12 @@ describe("PluginRegistry", () => {
     expect(() =>
       registry.validateParams("structure.confluence-band", { clusterTolerancePct: "0.01" }),
     ).toThrow(RangeError);
-    expect(() => registry.validateParams("indicator.rsi", { period: 1 })).toThrow();
-    expect(() => registry.validateParams("indicator.atr", { period: 0 })).toThrow();
     expect(() =>
-      registry.validateParams("indicator.macd", { fastPeriod: 26, slowPeriod: 12, signalPeriod: 9 }),
-    ).toThrow(RangeError);
+      registry.validateParams("indicator.orderflow-cvd", { resetWindowBars: -1 }),
+    ).toThrow();
     expect(() =>
-      registry.validateParams("indicator.macd", { fastPeriod: 12, slowPeriod: 12 }),
-    ).toThrow(RangeError);
-    expect(() => registry.validateParams("indicator.vwap", { resetMode: "weekly" })).toThrow();
-    expect(() => registry.validateParams("indicator.ema", { period: 0 })).toThrow();
-    expect(() => registry.validateParams("indicator.ema", { period: 14, unknown: true })).toThrow();
+      registry.validateParams("indicator.orderflow-cvd", { resetWindowBars: 20, unknown: true }),
+    ).toThrow();
     expect(() =>
       registry.validateParams("structure.fvg", { minGapPct: "not-a-decimal" }),
     ).toThrow();

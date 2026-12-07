@@ -294,20 +294,20 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
           params: { onlyUnfilled: true, minGapPct: "0.05" },
         },
         {
-          pluginId: "indicator.ema",
+          pluginId: "indicator.orderflow-cvd",
           version: "0.1.0",
           enabled: true,
-          params: { period: 21 },
+          params: { resetWindowBars: 0 },
         },
       ],
     });
 
     expect(ctxSnap.pluginContext).toEqual([
       {
-        pluginId: "indicator.ema",
+        pluginId: "indicator.orderflow-cvd",
         version: "0.1.0",
         enabled: true,
-        params: { period: 21 },
+        params: { resetWindowBars: 0 },
       },
       {
         pluginId: "structure.fvg",
@@ -336,10 +336,10 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
       .run(
         JSON.stringify([
           {
-            pluginId: "indicator.ema",
+            pluginId: "indicator.orderflow-cvd",
             version: "0.1.0",
             enabled: false,
-            params: { period: 50 },
+            params: { resetWindowBars: 50 },
           },
         ]),
         ctxSnap.snapshotId,

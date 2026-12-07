@@ -229,10 +229,10 @@ describe("DeterministicCore", () => {
     await registry.reload();
 
     const dataFoundation = new FakeDataFoundation([
-      makeBar(0, "10", "12", "9", "10"),
-      makeBar(1, "10", "15", "10", "20"),
-      makeBar(2, "20", "32", "19", "30"),
-      makeBar(3, "30", "52", "29", "50"),
+      { ...makeBar(0, "10", "12", "9", "10"), takerBuyVolume: assertDecimalStr("60") },
+      { ...makeBar(1, "10", "15", "10", "20"), takerBuyVolume: assertDecimalStr("60") },
+      { ...makeBar(2, "20", "32", "19", "30"), takerBuyVolume: assertDecimalStr("70") },
+      { ...makeBar(3, "30", "52", "29", "50"), takerBuyVolume: assertDecimalStr("65") },
     ]);
 
     const core = new DeterministicCore({
@@ -247,9 +247,9 @@ describe("DeterministicCore", () => {
     expect(port.executionSeam.mode).toBe("ANALYSIS_ONLY");
 
     await core.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: true,
-      params: { period: 3 },
+      params: { resetWindowBars: 0 },
       updatedTs: 1_700_000_000_000,
     });
     await core.setPluginConfig({
@@ -276,18 +276,18 @@ describe("DeterministicCore", () => {
       "15m",
       1_700_003_600_000,
     );
-    expect(state.seriesByPlugin["indicator.ema"]?.map((p) => p.values.ema)).toEqual([
-      null,
-      null,
+    expect(state.seriesByPlugin["indicator.orderflow-cvd"]?.map((p) => p.values.cvd)).toEqual([
       "20",
-      "35",
+      "40",
+      "80",
+      "110",
     ]);
 
-    // Update EMA period at runtime to 2 -> immediately reflected without core code changes
+    // Update CVD resetWindowBars at runtime to 2 -> immediately reflected without core code changes
     await core.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: true,
-      params: { period: 2 },
+      params: { resetWindowBars: 2 },
       updatedTs: 1_700_004_000_000,
     });
     const updatedState = await core.computeChartState(
@@ -295,8 +295,8 @@ describe("DeterministicCore", () => {
       "15m",
       1_700_003_600_000,
     );
-    // SMA(10, 20) = 15; alpha = 2/3; idx 2: (2/3)*30 + (1/3)*15 = 25; idx 3: (2/3)*50 + (1/3)*25 = 41.666...
-    expect(updatedState.seriesByPlugin["indicator.ema"]?.[2]?.values.ema).toBe("25");
+    // Rolling 2-bar delta sum at idx 2 = 20 + 40 = 60
+    expect(updatedState.seriesByPlugin["indicator.orderflow-cvd"]?.[2]?.values.cvd).toBe("60");
     core.close();
   });
 
@@ -331,7 +331,7 @@ describe("DeterministicCore", () => {
       updatedTs: 1_700_000_000_000,
     });
     await core.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: false,
       params: {},
       updatedTs: 1_700_000_000_000,
@@ -1092,9 +1092,9 @@ describe("DeterministicCore", () => {
       now: () => 1_700_005_000_000,
     });
     await core.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: true,
-      params: { period: 2 },
+      params: { resetWindowBars: 2 },
       updatedTs: 1_700_000_000_000,
     });
 
@@ -1124,9 +1124,9 @@ describe("DeterministicCore", () => {
 
     // Subsequent setPluginConfig recomputes tracked live view at bar2.tsAvailable (NOT historical bar0.tsAvailable)
     await core.setPluginConfig({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       enabled: true,
-      params: { period: 3 },
+      params: { resetWindowBars: 3 },
       updatedTs: 1_700_001_000_000,
     });
     const evalEvents = events.filter(

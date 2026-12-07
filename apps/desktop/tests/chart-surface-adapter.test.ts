@@ -686,9 +686,9 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
       timeframe: "1m",
       bars,
       seriesByPlugin: {
-        "indicator.ema": bars.map((b) => ({
+        "indicator.orderflow-cvd": bars.map((b) => ({
           tsEvent: b.tsEvent,
-          values: { ema: b.close },
+          values: { cvd: b.close },
         })),
       },
       overlays: [overlay],
@@ -770,9 +770,9 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     document.body.appendChild(container);
     const spy = createSpyRenderer();
     const bars = makeBars(8);
-    const emaSeries = bars.map((b) => ({
+    const priceSeries = bars.map((b) => ({
       tsEvent: b.tsEvent,
-      values: { ema: b.close },
+      values: { cvd: b.close },
     }));
 
     const adapter = new ChartSurfaceAdapter(
@@ -781,9 +781,9 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         bars,
-        seriesByPlugin: { "indicator.ema": emaSeries },
+        seriesByPlugin: { "indicator.orderflow-cvd": priceSeries },
         seriesMetaByPlugin: {
-          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+          "indicator.orderflow-cvd": { cvd: { label: "CVD", pane: "price", style: "line" } },
         },
         overlays: [],
         theme: "dark",
@@ -800,10 +800,12 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
       spy.mountIndicatorCalls.filter((m) => m.overlay && m.shorttitle !== undefined);
 
     expect(getExecutedPriceMounts().length).toBe(1);
-    expect(getExecutedPriceMounts()[0]!.series.map((s) => s.id)).toEqual(["core:indicator.ema:ema"]);
+    expect(getExecutedPriceMounts()[0]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.orderflow-cvd:cvd",
+    ]);
     expect(getExecutedPriceMounts()[0]!.anchorTime).toBe(bars[0]!.tsEvent);
 
-    // Unchecking EMA removes the series -> must trigger structural remount instead of value patch
+    // Unchecking plugin removes the series -> must trigger structural remount instead of value patch
     adapter.update({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
@@ -819,14 +821,14 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     expect(getExecutedPriceMounts()[1]!.series).toEqual([]);
     expect(getExecutedPriceMounts()[1]!.anchorTime).toBeUndefined();
 
-    // Re-enabling EMA -> must structurally remount with the new series again
+    // Re-enabling plugin -> must structurally remount with the new series again
     adapter.update({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       bars,
-      seriesByPlugin: { "indicator.ema": emaSeries },
+      seriesByPlugin: { "indicator.orderflow-cvd": priceSeries },
       seriesMetaByPlugin: {
-        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "indicator.orderflow-cvd": { cvd: { label: "CVD", pane: "price", style: "line" } },
       },
       overlays: [],
       theme: "dark",
@@ -834,19 +836,21 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     await flushVelaReady();
 
     expect(getExecutedPriceMounts().length).toBe(3);
-    expect(getExecutedPriceMounts()[2]!.series.map((s) => s.id)).toEqual(["core:indicator.ema:ema"]);
+    expect(getExecutedPriceMounts()[2]!.series.map((s) => s.id)).toEqual([
+      "core:indicator.orderflow-cvd:cvd",
+    ]);
     expect(getExecutedPriceMounts()[2]!.anchorTime).toBe(bars[0]!.tsEvent);
   });
 
-  it("leaves no ghost price series on prepend after unchecking EMA and keeps anchorTime aligned when active", async () => {
+  it("leaves no ghost price series on prepend after unchecking plugin and keeps anchorTime aligned when active", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const spy = createSpyRenderer();
     const recentBars = Array.from({ length: 10 }, (_, i) => makeBar(10 + i));
     const olderBars = Array.from({ length: 10 }, (_, i) => makeBar(i));
-    const emaRecent = recentBars.map((b) => ({
+    const cvdRecent = recentBars.map((b) => ({
       tsEvent: b.tsEvent,
-      values: { ema: b.close },
+      values: { cvd: b.close },
     }));
 
     const adapter = new ChartSurfaceAdapter(
@@ -855,9 +859,9 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1m",
         bars: recentBars,
-        seriesByPlugin: { "indicator.ema": emaRecent },
+        seriesByPlugin: { "indicator.orderflow-cvd": cvdRecent },
         seriesMetaByPlugin: {
-          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+          "indicator.orderflow-cvd": { cvd: { label: "CVD", pane: "price", style: "line" } },
         },
         overlays: [],
         theme: "dark",
@@ -874,7 +878,7 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
       spy.mountIndicatorCalls.filter((m) => m.overlay && m.shorttitle !== undefined);
     expect(getExecutedPriceMounts()[0]!.series.length).toBe(1);
 
-    // Uncheck EMA, then prepend 10 older bars
+    // Uncheck plugin, then prepend 10 older bars
     adapter.update({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
@@ -901,19 +905,19 @@ describe("ChartSurfaceAdapter live streaming viewport preservation", () => {
     const latestMounted = spy.mountIndicatorCalls[spy.mountIndicatorCalls.length - 1]!;
     expect(latestMounted.series).toEqual([]);
 
-    // Re-enable EMA on the prepended bar array -> anchorTime must point to the prepended first bar
+    // Re-enable plugin on the prepended bar array -> anchorTime must point to the prepended first bar
     adapter.update({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       bars: combinedBars,
       seriesByPlugin: {
-        "indicator.ema": combinedBars.map((b) => ({
+        "indicator.orderflow-cvd": combinedBars.map((b) => ({
           tsEvent: b.tsEvent,
-          values: { ema: b.close },
+          values: { cvd: b.close },
         })),
       },
       seriesMetaByPlugin: {
-        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "indicator.orderflow-cvd": { cvd: { label: "CVD", pane: "price", style: "line" } },
       },
       overlays: [],
       theme: "dark",

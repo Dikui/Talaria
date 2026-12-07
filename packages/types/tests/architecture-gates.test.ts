@@ -59,11 +59,11 @@ describe("architecture and precision boundary gates", () => {
         import { query } from "@talaria/data-foundation";
         export { DuckDBInstance, DatabaseSync, query };
       `,
-      "plugins/indicators/ema/package.json": JSON.stringify({
-        name: "@talaria/plugin-ema",
+      "plugins/indicators/orderflow-cvd/package.json": JSON.stringify({
+        name: "@talaria/plugin-orderflow-cvd",
         dependencies: { "@talaria/types": "workspace:*", "@talaria/plugin-sdk": "workspace:*" },
       }),
-      "plugins/indicators/ema/src/bad.ts": `import { z } from "../../../packages/core/src/index.js";\nexport { z };\n`,
+      "plugins/indicators/orderflow-cvd/src/bad.ts": `import { z } from "../../../packages/core/src/index.js";\nexport { z };\n`,
     });
 
     const report = checkBoundaries(fixture);
@@ -72,7 +72,7 @@ describe("architecture and precision boundary gates", () => {
     expect(rules).toContain("BANNED_PACKAGE");
     expect(report.violations.some((v) => v.file.includes("packages/plugin-sdk/src/bad.ts"))).toBe(true);
     expect(report.violations.some((v) => v.file.includes("apps/desktop/src/bad.ts"))).toBe(true);
-    expect(report.violations.some((v) => v.file.includes("plugins/indicators/ema/src/bad.ts"))).toBe(true);
+    expect(report.violations.some((v) => v.file.includes("plugins/indicators/orderflow-cvd/src/bad.ts"))).toBe(true);
   });
 
   it("rejects Node I/O imports and Date.now() wall-clock calls in L0 packages and plugins", () => {

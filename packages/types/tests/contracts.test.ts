@@ -824,12 +824,12 @@ describe("@talaria/types domain contracts and schemas", () => {
   // Provenance: Ticket 01 (Part 3), spec.md §3.3 | Scale: small | Kind: spec
   it("validates SnapshotPluginContextEntrySchema and optional EvidenceSnapshot.pluginContext", () => {
     const entry = SnapshotPluginContextEntrySchema.parse({
-      pluginId: "indicator.ema",
+      pluginId: "indicator.orderflow-cvd",
       version: "0.1.0",
       enabled: true,
-      params: { period: 20 },
+      params: { resetWindowBars: 0 },
     });
-    expect(entry.pluginId).toBe("indicator.ema");
+    expect(entry.pluginId).toBe("indicator.orderflow-cvd");
 
     const snapWithCtx = EvidenceSnapshotSchema.parse({
       snapshotId: "snap-ctx-1",

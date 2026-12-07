@@ -68,7 +68,6 @@ describe("market-data-subpanes", () => {
       timeframe: "1m",
       contractType: "perpetual",
       pluginSeriesByPlugin: {
-        "indicator.ema": [{ tsEvent: bars[0]!.tsEvent, values: { ema: assertDecimalStr("50020") } }],
         "indicator.orderflow-cvd": [
           { tsEvent: bars[0]!.tsEvent, values: { delta: assertDecimalStr("2.5") } },
         ],
@@ -83,7 +82,9 @@ describe("market-data-subpanes", () => {
         ],
       },
       pluginSeriesMetaByPlugin: {
-        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "indicator.orderflow-cvd": {
+          delta: { label: "Delta", pane: "subpane", style: "histogram" },
+        },
         "indicator.perp-derivatives": {
           openInterestUsd: { label: "OI", pane: "subpane", style: "line" },
         },
@@ -94,8 +95,8 @@ describe("market-data-subpanes", () => {
       orderBookSummaries: [],
     });
 
-    expect(Object.keys(res.seriesByPlugin)).toEqual(["indicator.ema", "indicator.orderflow-cvd"]);
-    expect(Object.keys(res.seriesMetaByPlugin)).toEqual(["indicator.ema"]);
+    expect(Object.keys(res.seriesByPlugin)).toEqual(["indicator.orderflow-cvd"]);
+    expect(Object.keys(res.seriesMetaByPlugin)).toEqual(["indicator.orderflow-cvd"]);
   });
 
   it("builds OI, Rates, Ratio, Liquidations, and OrderBook subpanes from raw market records", () => {

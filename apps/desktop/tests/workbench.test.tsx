@@ -271,21 +271,24 @@ function makeFakeGatewayClient(overrides?: {
   let plugins: PluginDescriptor[] = overrides?.plugins ?? [
     {
       manifest: {
-        id: "indicator.ema",
+        id: "structure.swing-key-level",
         version: "0.1.0",
-        kind: "indicator",
-        displayName: "Exponential Moving Average",
+        kind: "structure",
+        displayName: "Swing Key Levels",
         paramsSchema: {
-          period: { type: "integer", label: "Period", defaultValue: 20, min: 1, max: 500 },
-        },
-        seriesSchema: {
-          ema: { label: "EMA", pane: "price", style: "line" },
+          confirmBars: {
+            type: "integer",
+            label: "Confirmation Bars",
+            defaultValue: 3,
+            min: 1,
+            max: 50,
+          },
         },
       },
       config: {
-        pluginId: "indicator.ema",
+        pluginId: "structure.swing-key-level",
         enabled: true,
-        params: { period: 20 },
+        params: { confirmBars: 3 },
         updatedTs: 1_700_000_000_000,
       },
     },
@@ -581,10 +584,6 @@ function makeFakeGatewayClient(overrides?: {
   ];
 
   const seriesByPlugin: Record<string, CoreIndicatorPoint[]> = {
-    "indicator.ema": bars.map((bar, idx) => ({
-      tsEvent: bar.tsEvent,
-      values: { ema: assertDecimalStr(String(50005 + idx * 8)) },
-    })),
     "indicator.orderflow-cvd": bars.map((bar, idx) => ({
       tsEvent: bar.tsEvent,
       values: {
@@ -748,7 +747,6 @@ function makeFakeGatewayClient(overrides?: {
       cutoffTs: bars[bars.length - 1]!.tsAvailable,
       seriesByPlugin,
       seriesMetaByPlugin: {
-        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
         "indicator.orderflow-cvd": {
           delta: { label: "Delta", pane: "subpane", style: "histogram" },
           cvd: { label: "CVD", pane: "subpane", style: "line" },
@@ -1147,9 +1145,9 @@ describe("ChartSurfaceAdapter", () => {
 
     const bars = makeSampleBars();
     const seriesByPlugin: Record<string, CoreIndicatorPoint[]> = {
-      "indicator.ema": bars.map((bar, idx) => ({
+      "indicator.orderflow-cvd": bars.map((bar, idx) => ({
         tsEvent: bar.tsEvent,
-        values: { ema: assertDecimalStr(String(50005 + idx * 8)) },
+        values: { cvd: assertDecimalStr(String(10 + idx * 8)) },
       })),
     };
     const overlays = makeSampleOverlays(bars);
@@ -1170,7 +1168,7 @@ describe("ChartSurfaceAdapter", () => {
 
     const snapshot = adapter.getRenderedSnapshot();
     expect(snapshot.barCount).toBe(5);
-    expect(snapshot.seriesKeys).toEqual(["indicator.ema:ema"]);
+    expect(snapshot.seriesKeys).toEqual(["indicator.orderflow-cvd:cvd"]);
     expect(snapshot.overlayIds).toEqual(["ov-key-1", "ov-zone-1", "ov-trend-1"]);
     expect(container.textContent).toContain("Human Support 50000");
     expect(container.textContent).toContain("Bullish FVG");
@@ -1200,9 +1198,9 @@ describe("ChartSurfaceAdapter", () => {
       timeframe: "1m",
       bars,
       seriesByPlugin: {
-        "indicator.ema": bars.map((b, i) => ({
+        "structure.swing-key-level": bars.map((b, i) => ({
           tsEvent: b.tsEvent,
-          values: { ema: assertDecimalStr(String(50005 + i * 8)) },
+          values: { level: assertDecimalStr(String(50005 + i * 8)) },
         })),
         "indicator.orderflow-cvd": bars.map((b, i) => ({
           tsEvent: b.tsEvent,
@@ -1213,7 +1211,7 @@ describe("ChartSurfaceAdapter", () => {
         })),
       },
       seriesMetaByPlugin: {
-        "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+        "structure.swing-key-level": { level: { label: "Level", pane: "price", style: "line" } },
         "indicator.orderflow-cvd": {
           delta: { label: "Delta", pane: "subpane", style: "histogram" },
           cvd: { label: "CVD", pane: "subpane", style: "line" },
@@ -1226,7 +1224,7 @@ describe("ChartSurfaceAdapter", () => {
 
     const priceSvg = container.querySelector('[data-testid="chart-price-svg"]');
     expect(priceSvg).not.toBeNull();
-    expect(priceSvg!.querySelector('[data-series="indicator.ema:ema"]')).not.toBeNull();
+    expect(priceSvg!.querySelector('[data-series="structure.swing-key-level:level"]')).not.toBeNull();
     expect(priceSvg!.querySelector('[data-series="indicator.orderflow-cvd:cvd"]')).toBeNull();
 
     const cvdSubpane = container.querySelector('[data-testid="chart-subpane-indicator.orderflow-cvd"]');
@@ -1384,19 +1382,23 @@ describe("Workbench UI", () => {
     // Switch to Plugins drawer via right rail: params are collapsed by default until gear/sliders icon is clicked
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i })).toBeTruthy();
+      expect(
+        screen.getByRole("checkbox", { name: /toggle structure\.swing-key-level/i }),
+      ).toBeTruthy();
     });
-    expect(screen.queryByLabelText("indicator.ema period")).toBeNull();
-    fireEvent.click(screen.getByTestId("plugin-params-btn-indicator.ema"));
-    expect(screen.getByLabelText("indicator.ema period")).toBeTruthy();
+    expect(screen.queryByLabelText("structure.swing-key-level confirmBars")).toBeNull();
+    fireEvent.click(screen.getByTestId("plugin-params-btn-structure.swing-key-level"));
+    expect(screen.getByLabelText("structure.swing-key-level confirmBars")).toBeTruthy();
 
     // Plugin toggle triggers core update
-    const pluginSwitch = screen.getByRole("checkbox", { name: /toggle indicator\.ema/i });
+    const pluginSwitch = screen.getByRole("checkbox", {
+      name: /toggle structure\.swing-key-level/i,
+    });
     fireEvent.click(pluginSwitch);
     await waitFor(() => {
-      expect(calls.setPluginConfig).toHaveBeenCalledWith("indicator.ema", {
+      expect(calls.setPluginConfig).toHaveBeenCalledWith("structure.swing-key-level", {
         enabled: false,
-        params: { period: 20 },
+        params: { confirmBars: 3 },
       });
     });
 
@@ -1556,34 +1558,34 @@ describe("Workbench UI", () => {
     const velaLink = attribution.querySelector('a[href="https://velacharts.dev"]');
     expect(velaLink?.textContent).toContain("Vela");
 
-    // Open Plugins drawer and expand EMA params -> verify Chinese plugin & param label
+    // Open Plugins drawer and expand Swing Key Levels params -> verify Chinese plugin & param label
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      const emaTitle = screen.getByText("EMA 指数移动平均线");
-      expect(emaTitle).toBeTruthy();
-      expect(emaTitle.getAttribute("title")).toBe("EMA 指数移动平均线");
-      expect(screen.getByTestId("plugin-params-btn-indicator.ema")).toBeTruthy();
+      const swingTitle = screen.getByText("波段高低关键位");
+      expect(swingTitle).toBeTruthy();
+      expect(swingTitle.getAttribute("title")).toBe("波段高低关键位");
+      expect(screen.getByTestId("plugin-params-btn-structure.swing-key-level")).toBeTruthy();
     });
-    expect(localizePluginDisplayName("zh-CN", "indicator.atr", "Average True Range")).toBe(
-      "ATR 平均真实波幅",
+    expect(localizePluginDisplayName("zh-CN", "indicator.orderflow-cvd", "Orderflow Delta & CVD")).toBe(
+      "CVD 主动买卖量与累计成交量差",
     );
     expect(
-      localizePluginDisplayName("zh-CN", "indicator.macd", "Moving Average Convergence Divergence"),
-    ).toBe("MACD 指数平滑异同移动平均线");
+      localizePluginDisplayName("zh-CN", "indicator.perp-derivatives", "Perp Derivatives"),
+    ).toBe("永续衍生品异动信号 (OI / 费率)");
     expect(localizePluginDisplayName("zh-CN", "structure.bos-choch", "BOS / CHoCH")).toBe(
       "BOS / CHoCH 结构破坏与趋势转换",
     );
     expect(
       localizePluginDisplayName("zh-CN", "structure.confluence-band", "MTF Confluence Bands"),
     ).toBe("MTF 多周期共振带");
-    expect(localizePluginDisplayName("zh-CN", "signal.ema-cross", "EMA Cross")).toBe(
-      "EMA Cross 均线交叉信号",
+    expect(localizePluginDisplayName("zh-CN", "signal.structure-touch", "Structure Touch & Break")).toBe(
+      "结构触及与突破信号",
     );
-    expect(localizePluginDisplayName("zh-CN", "signal.macd-cross", "MACD Cross")).toBe(
-      "MACD Cross 交叉信号",
+    expect(localizePluginDisplayName("zh-CN", "signal.bos-pullback", "BOS Pullback")).toBe(
+      "BOS Pullback 回踩信号",
     );
-    fireEvent.click(screen.getByTestId("plugin-params-btn-indicator.ema"));
-    expect(screen.getByText("周期")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("plugin-params-btn-structure.swing-key-level"));
+    expect(screen.getByText("两侧确认 K 线数")).toBeTruthy();
 
     // Switch to Overlays drawer -> verify OutputSource chips
     fireEvent.click(screen.getByTestId("right-rail-overlays"));
@@ -1623,13 +1625,13 @@ describe("Workbench UI", () => {
 
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByText("EMA 指数移动平均线")).toBeTruthy();
+      expect(screen.getByText("波段高低关键位")).toBeTruthy();
     });
     fireEvent.click(localeToggle);
 
     await waitFor(() => {
       expect(document.documentElement.lang).toBe("en");
-      expect(screen.getByText("Exponential Moving Average")).toBeTruthy();
+      expect(screen.getByText("Swing Key Levels")).toBeTruthy();
     });
 
     expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
@@ -1646,7 +1648,7 @@ describe("Workbench UI", () => {
 
     await waitFor(() => {
       expect(document.documentElement.lang).toBe("zh-CN");
-      expect(screen.getByText("EMA 指数移动平均线")).toBeTruthy();
+      expect(screen.getByText("波段高低关键位")).toBeTruthy();
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("zh-CN");
     expect(screen.getByTestId("docked-side-panel-plugins")).toBeTruthy();
@@ -3928,7 +3930,7 @@ describe("Workbench UI", () => {
       timeframe: "1h",
       kind: "key_level",
       source: "DETERMINISTIC",
-      pluginId: "indicator.ema",
+      pluginId: "structure.swing-key-level",
       title: "Live Level",
       geometry: {
         kind: "key_level",
@@ -3956,10 +3958,10 @@ describe("Workbench UI", () => {
         tsUtc: liveCutoffTs,
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1h",
-        pluginId: "indicator.ema",
+        pluginId: "structure.swing-key-level",
         cutoffTs: liveCutoffTs,
         overlays: [liveOverlay],
-        series: [{ tsEvent: baseTs + 4 * 60_000, values: { ema: assertDecimalStr("50100") } }],
+        series: [{ tsEvent: baseTs + 4 * 60_000, values: { level: assertDecimalStr("50100") } }],
       });
     });
 
@@ -3976,10 +3978,10 @@ describe("Workbench UI", () => {
         tsUtc: liveCutoffTs + 1_000,
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1h",
-        pluginId: "indicator.ema",
+        pluginId: "structure.swing-key-level",
         cutoffTs: staleCutoffTs,
         overlays: [staleOverlay],
-        series: [{ tsEvent: baseTs + 60_000, values: { ema: assertDecimalStr("49000") } }],
+        series: [{ tsEvent: baseTs + 60_000, values: { level: assertDecimalStr("49000") } }],
       });
     });
 
@@ -4332,14 +4334,14 @@ describe("Workbench UI", () => {
     const signalPlugins: PluginDescriptor[] = [
       {
         manifest: {
-          id: "indicator.ema",
+          id: "indicator.orderflow-cvd",
           version: "0.1.0",
           kind: "indicator",
-          displayName: "Exponential Moving Average",
+          displayName: "Orderflow Delta & CVD",
           paramsSchema: {},
         },
         config: {
-          pluginId: "indicator.ema",
+          pluginId: "indicator.orderflow-cvd",
           enabled: true,
           params: {},
           updatedTs: 1_700_000_000_000,
@@ -4373,20 +4375,20 @@ describe("Workbench UI", () => {
       },
       {
         manifest: {
-          id: "signal.rsi-reversion",
+          id: "signal.bos-pullback",
           version: "0.1.0",
           kind: "signal",
-          displayName: "RSI Mean Reversion",
+          displayName: "BOS Pullback",
           paramsSchema: {},
           signalsSchema: {
-            rsi_oversold_reclaim: {
-              label: "RSI Oversold Reclaim",
+            bos_pullback_bullish: {
+              label: "Bullish BOS Pullback",
               direction: "bullish",
             },
           },
         },
         config: {
-          pluginId: "signal.rsi-reversion",
+          pluginId: "signal.bos-pullback",
           enabled: false,
           params: {},
           updatedTs: 1_700_000_000_000,
@@ -4401,11 +4403,11 @@ describe("Workbench UI", () => {
           alertId: "alert-disabled-plugin",
           instrumentId: "BINANCE:BTC-USDT-PERP",
           timeframe: "1m",
-          name: "Disabled RSI Rule",
+          name: "Disabled BOS Pullback Rule",
           condition: {
             kind: "plugin_signal",
-            pluginId: "signal.rsi-reversion",
-            signalName: "rsi_oversold_reclaim",
+            pluginId: "signal.bos-pullback",
+            signalName: "bos_pullback_bullish",
           },
           enabled: true,
           cooldownMs: 60_000,
@@ -4439,10 +4441,10 @@ describe("Workbench UI", () => {
     const panel = await screen.findByTestId("panel-alerts-audit");
 
     // Existing active rule referencing disabled plugin shows disabled badge + plugin & signal info
-    expect(within(panel).getByText("Disabled RSI Rule")).toBeTruthy();
+    expect(within(panel).getByText("Disabled BOS Pullback Rule")).toBeTruthy();
     expect(within(panel).getByTestId("alert-plugin-disabled-alert-disabled-plugin")).toBeTruthy();
-    expect(within(panel).getByText(/signal\.rsi-reversion/)).toBeTruthy();
-    expect(within(panel).getByText(/rsi_oversold_reclaim/)).toBeTruthy();
+    expect(within(panel).getByText(/signal\.bos-pullback/)).toBeTruthy();
+    expect(within(panel).getByText(/bos_pullback_bullish/)).toBeTruthy();
 
     // Switch condition kind to plugin_signal
     const kindSelect = within(panel).getByLabelText("预警触发条件") as HTMLSelectElement;
@@ -4450,8 +4452,8 @@ describe("Workbench UI", () => {
 
     const pluginSelect = within(panel).getByTestId("alert-plugin-select") as HTMLSelectElement;
     const pluginOptionValues = Array.from(pluginSelect.options).map((o) => o.value);
-    expect(pluginOptionValues).toEqual(["signal.structure-touch", "signal.rsi-reversion"]);
-    expect(pluginOptionValues).not.toContain("indicator.ema");
+    expect(pluginOptionValues).toEqual(["signal.structure-touch", "signal.bos-pullback"]);
+    expect(pluginOptionValues).not.toContain("indicator.orderflow-cvd");
 
     // Signal select contains "*" plus declared signals of selected plugin
     const signalSelect = within(panel).getByTestId("alert-signal-select") as HTMLSelectElement;
@@ -4460,13 +4462,13 @@ describe("Workbench UI", () => {
     expect(within(panel).queryByTestId("alert-form-disabled-plugin-warning")).toBeNull();
 
     // Selecting disabled plugin shows explicit warning in the form
-    fireEvent.change(pluginSelect, { target: { value: "signal.rsi-reversion" } });
+    fireEvent.change(pluginSelect, { target: { value: "signal.bos-pullback" } });
     expect(within(panel).getByTestId("alert-form-disabled-plugin-warning")).toBeTruthy();
     expect(
       Array.from((within(panel).getByTestId("alert-signal-select") as HTMLSelectElement).options).map(
         (o) => o.value,
       ),
-    ).toEqual(["*", "rsi_oversold_reclaim"]);
+    ).toEqual(["*", "bos_pullback_bullish"]);
 
     // Switch back to enabled plugin, pick structure_break_up, and submit
     fireEvent.change(pluginSelect, { target: { value: "signal.structure-touch" } });
@@ -4541,7 +4543,7 @@ describe("Workbench UI", () => {
     }));
     const triggerBar = replayBars[3]!;
     const replayOverlay: ChartOverlay = {
-      overlayId: "indicator.ema:OKX:ETH-USDT-PERP:5m:zone-1",
+      overlayId: "structure.swing-key-level:OKX:ETH-USDT-PERP:5m:zone-1",
       instrumentId: "OKX:ETH-USDT-PERP",
       timeframe: "5m",
       kind: "key_level",
@@ -4553,7 +4555,7 @@ describe("Workbench UI", () => {
         startTs: replayBars[0]!.tsEvent,
       },
       lineage: [],
-      pluginId: "indicator.ema",
+      pluginId: "structure.swing-key-level",
       createdTs: triggerBar.tsAvailable,
       updatedTs: triggerBar.tsAvailable,
       active: true,
@@ -4573,7 +4575,12 @@ describe("Workbench UI", () => {
           barCount: replayBars.length,
           derivativeCount: 0,
           pluginContext: [
-            { pluginId: "indicator.ema", version: "0.1.0", enabled: true, params: { period: 9 } },
+            {
+              pluginId: "indicator.orderflow-cvd",
+              version: "0.1.0",
+              enabled: true,
+              params: { resetWindowBars: 0 },
+            },
           ],
         },
         parameterSource: "SNAPSHOT_CONTEXT",
@@ -4582,10 +4589,13 @@ describe("Workbench UI", () => {
         liquidations: [],
         orderBookSummaries: [],
         seriesByPlugin: {
-          "indicator.ema": replayBars.map((b) => ({ tsEvent: b.tsEvent, values: { ema: b.close } })),
+          "indicator.orderflow-cvd": replayBars.map((b) => ({
+            tsEvent: b.tsEvent,
+            values: { cvd: b.close },
+          })),
         },
         seriesMetaByPlugin: {
-          "indicator.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+          "indicator.orderflow-cvd": { cvd: { label: "CVD", pane: "subpane", style: "line" } },
         },
         overlays: [replayOverlay],
         signals: [],
@@ -5096,10 +5106,10 @@ describe("Workbench UI", () => {
     computeSpy.mockClear();
     fireEvent.click(screen.getByTestId("right-rail-plugins"));
     await waitFor(() => {
-      expect(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i })).toBeTruthy();
+      expect(screen.getByRole("checkbox", { name: /toggle structure\.swing-key-level/i })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("checkbox", { name: /toggle indicator\.ema/i }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /toggle structure\.swing-key-level/i }));
     await waitFor(() => {
       expect(computeSpy).toHaveBeenCalledWith(
         "BINANCE:BTC-USDT-PERP",
@@ -5307,15 +5317,15 @@ describe("Workbench UI", () => {
       },
       {
         manifest: {
-          id: "signal.ema-cross",
+          id: "signal.bos-pullback",
           version: "0.1.0",
           kind: "signal",
-          displayName: "EMA Cross",
-          description: "EMA Cross",
+          displayName: "BOS Pullback",
+          description: "BOS Pullback",
           paramsSchema: {},
         },
         config: {
-          pluginId: "signal.ema-cross",
+          pluginId: "signal.bos-pullback",
           enabled: true,
           params: {},
           updatedTs: 1_700_000_000_000,
@@ -5413,10 +5423,10 @@ describe("Workbench UI", () => {
     const indicatorsGroup = await screen.findByTestId("plugin-group-indicators");
     const structuresGroup = screen.getByTestId("plugin-group-structures");
     const signalsGroup = screen.getByTestId("plugin-group-signals");
-    expect(within(indicatorsGroup).getByLabelText(/toggle indicator\.ema/i)).toBeTruthy();
+    expect(within(indicatorsGroup).getByLabelText(/toggle indicator\.orderflow-cvd/i)).toBeTruthy();
     expect(within(structuresGroup).getByLabelText(/toggle structure\.fvg/i)).toBeTruthy();
     expect(within(signalsGroup).getByLabelText(/toggle indicator\.perp-derivatives/i)).toBeTruthy();
-    expect(within(signalsGroup).getByLabelText(/toggle signal\.ema-cross/i)).toBeTruthy();
+    expect(within(signalsGroup).getByLabelText(/toggle signal\.bos-pullback/i)).toBeTruthy();
     expect(screen.getByTestId("plugin-separation-note")).toBeTruthy();
   });
 
