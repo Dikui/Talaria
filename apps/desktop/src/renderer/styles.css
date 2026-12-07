@@ -2009,6 +2009,33 @@ body,
   line-height: 1;
 }
 
+.market-data-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  min-height: 30px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  font-size: 11px;
+}
+
+.market-data-bar-label {
+  color: var(--talaria-muted);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.market-data-bar-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
 .market-data-chip {
   display: inline-flex;
   align-items: center;
@@ -4337,6 +4364,11 @@ body,
   min-height: 24px;
   padding: 0 8px;
   gap: 10px;
+}
+
+.chart-panel.is-multi-pane .market-data-bar {
+  padding: 3px 8px;
+  gap: 4px;
 }
 
 /* ==========================================================================

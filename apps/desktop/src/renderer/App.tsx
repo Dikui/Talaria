@@ -854,7 +854,7 @@ export function App({
         const targetInstrumentId = pane.instrumentId;
         const targetTimeframe = pane.timeframe;
         void gatewayClient
-          .queryBars(targetInstrumentId, targetTimeframe, now, INITIAL_CHART_BARS)
+          .queryBars(targetInstrumentId, targetTimeframe, now, INITIAL_CHART_BARS, true)
           .then((barsView) => {
             if (reqSeq !== (paneReqSeqRef.current[pane.id] ?? 0)) {
               return;
@@ -889,53 +889,88 @@ export function App({
                 break;
               }
             }
-            if (!hasDelta) {
+            const incomingObs = barsView.orderBookSummaries ?? [];
+            const incomingLiqs = barsView.liquidations ?? [];
+            const hasPotentialAux =
+              barsView.derivatives.length > 0 ||
+              incomingObs.length > 0 ||
+              incomingLiqs.length > 0;
+            if (!hasDelta && !hasPotentialAux) {
               return;
             }
+            let auxChanged = false;
+            let nextBarCount = snapshot.length;
             updatePaneData(pane.id, (cur) => {
-              const byTs = new Map<number, BarRecord>();
-              for (const b of cur.bars) {
-                byTs.set(b.tsEvent, b);
+              const nextDerivatives = mergeDerivativeRecords(
+                cur.derivatives,
+                barsView.derivatives,
+              );
+              const nextObs = mergeOrderBookSummaries(cur.orderBookSummaries, incomingObs);
+              const nextLiqs = mergeLiquidationRecords(
+                cur.liquidations,
+                incomingLiqs,
+                liquidationDedupKey,
+              );
+              const derivChanged =
+                nextDerivatives !== cur.derivatives &&
+                (nextDerivatives.length !== cur.derivatives.length ||
+                  nextDerivatives.some((r, i) => r !== cur.derivatives[i]));
+              const obChanged =
+                nextObs !== cur.orderBookSummaries &&
+                (nextObs.length !== cur.orderBookSummaries.length ||
+                  nextObs.some((r, i) => r !== cur.orderBookSummaries[i]));
+              const liqChanged =
+                nextLiqs !== cur.liquidations &&
+                (nextLiqs.length !== cur.liquidations.length ||
+                  nextLiqs.some((r, i) => r !== cur.liquidations[i]));
+              if (derivChanged || obChanged || liqChanged) {
+                auxChanged = true;
               }
-              for (const b of barsView.bars) {
-                if (b.instrumentId !== targetInstrumentId || b.timeframe !== targetTimeframe) {
-                  continue;
-                }
-                const existing = byTs.get(b.tsEvent);
-                if (
-                  !existing ||
-                  (b.revision ?? 1) > (existing.revision ?? 1) ||
-                  (!existing.isClosed && b.isClosed) ||
-                  ((b.revision ?? 1) === (existing.revision ?? 1) &&
-                    b.tsAvailable > existing.tsAvailable)
-                ) {
+              if (!hasDelta && !derivChanged && !obChanged && !liqChanged) {
+                return cur;
+              }
+              let nextBars = cur.bars;
+              if (hasDelta) {
+                const byTs = new Map<number, BarRecord>();
+                for (const b of cur.bars) {
                   byTs.set(b.tsEvent, b);
                 }
+                for (const b of barsView.bars) {
+                  if (b.instrumentId !== targetInstrumentId || b.timeframe !== targetTimeframe) {
+                    continue;
+                  }
+                  const existing = byTs.get(b.tsEvent);
+                  if (
+                    !existing ||
+                    (b.revision ?? 1) > (existing.revision ?? 1) ||
+                    (!existing.isClosed && b.isClosed) ||
+                    ((b.revision ?? 1) === (existing.revision ?? 1) &&
+                      b.tsAvailable > existing.tsAvailable)
+                  ) {
+                    byTs.set(b.tsEvent, b);
+                  }
+                }
+                nextBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+                paneBarsRef.current[pane.id] = nextBars;
               }
-              const nextBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
-              paneBarsRef.current[pane.id] = nextBars;
+              nextBarCount = nextBars.length;
               return {
                 ...cur,
                 bars: nextBars,
-                derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
-                orderBookSummaries: mergeOrderBookSummaries(
-                  cur.orderBookSummaries,
-                  barsView.orderBookSummaries ?? [],
-                ),
-                liquidations: mergeLiquidationRecords(
-                  cur.liquidations,
-                  barsView.liquidations ?? [],
-                  liquidationDedupKey,
-                ),
+                derivatives: nextDerivatives,
+                orderBookSummaries: nextObs,
+                liquidations: nextLiqs,
               };
             });
-            schedulePaneChartStateRefresh(
-              pane.id,
-              targetInstrumentId,
-              targetTimeframe,
-              Math.max(snapshot.length, barsView.bars.length),
-              reqSeq,
-            );
+            if (hasDelta || auxChanged) {
+              schedulePaneChartStateRefresh(
+                pane.id,
+                targetInstrumentId,
+                targetTimeframe,
+                nextBarCount,
+                reqSeq,
+              );
+            }
           })
           .catch(() => {});
       }
@@ -1115,6 +1150,7 @@ export function App({
         targetTimeframe,
         cutoffTs,
         INITIAL_CHART_BARS,
+        true,
       );
       const secondaryPromise = Promise.all([
         gatewayClient.computeChartState(
@@ -1326,7 +1362,7 @@ export function App({
           ? gatewayClient.listVenueCapabilities().catch(() => [])
           : Promise.resolve([] as readonly VenueDataCapability[]),
         gatewayClient.listInstruments(),
-        gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200),
+        gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200, true),
         gatewayClient.computeChartState(targetInstrumentId, targetTimeframe, cutoffTs, 200),
         gatewayClient.listPlugins(),
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
@@ -1586,6 +1622,35 @@ export function App({
                   derivatives: upsertLiveDerivativeRecord(cur.derivatives, event.record),
                 };
               });
+            }
+          }
+        } else if (event.type === "market.derivatives_backfilled") {
+          for (const pane of currentVisible) {
+            if (paneReplayByIdRef.current[pane.id]) continue;
+            if (event.instrumentId === pane.instrumentId) {
+              updatePaneData(pane.id, (cur) => {
+                const nextLatest = { ...cur.latestDerivatives };
+                let latestChanged = false;
+                for (const rec of event.derivatives) {
+                  const existing = nextLatest[rec.kind];
+                  if (!existing || rec.tsEvent >= existing.tsEvent) {
+                    nextLatest[rec.kind] = rec;
+                    latestChanged = true;
+                  }
+                }
+                return {
+                  ...cur,
+                  ...(latestChanged ? { latestDerivatives: nextLatest } : {}),
+                  derivatives: mergeDerivativeRecords(cur.derivatives, event.derivatives),
+                };
+              });
+              schedulePaneChartStateRefresh(
+                pane.id,
+                pane.instrumentId,
+                pane.timeframe,
+                (paneBarsRef.current[pane.id] ?? []).length,
+                paneReqSeqRef.current[pane.id] ?? 0,
+              );
             }
           }
         } else if (event.type === "market.liquidation") {
@@ -2655,7 +2720,7 @@ export function App({
           targetTimeframe,
           Date.now(),
           HISTORY_PAGE_BARS,
-          false,
+          true,
           oldestTs,
         );
         if (reqSeq !== (paneReqSeqRef.current[paneId] ?? 0)) {
@@ -2679,7 +2744,20 @@ export function App({
           const merged = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
           mergedCount = merged.length;
           paneBarsRef.current[paneId] = merged;
-          return { ...cur, bars: merged };
+          return {
+            ...cur,
+            bars: merged,
+            derivatives: mergeDerivativeRecords(cur.derivatives, olderView.derivatives),
+            orderBookSummaries: mergeOrderBookSummaries(
+              cur.orderBookSummaries,
+              olderView.orderBookSummaries ?? [],
+            ),
+            liquidations: mergeLiquidationRecords(
+              cur.liquidations,
+              olderView.liquidations ?? [],
+              liquidationDedupKey,
+            ),
+          };
         });
 
         schedulePaneChartStateRefresh(
@@ -2851,7 +2929,7 @@ export function App({
           pending.timeframe,
           Date.now(),
           HISTORY_PAGE_BARS,
-          false,
+          true,
           targetBeforeTs,
         )
         .then((windowView) => {
@@ -2864,6 +2942,16 @@ export function App({
             updatePaneData(pending.paneId, (cur) => ({
               ...cur,
               bars: sorted,
+              derivatives: mergeDerivativeRecords(cur.derivatives, windowView.derivatives),
+              orderBookSummaries: mergeOrderBookSummaries(
+                cur.orderBookSummaries,
+                windowView.orderBookSummaries ?? [],
+              ),
+              liquidations: mergeLiquidationRecords(
+                cur.liquidations,
+                windowView.liquidations ?? [],
+                liquidationDedupKey,
+              ),
               hasMoreHistory: sorted.length >= HISTORY_PAGE_BARS,
               loadingMoreHistory: false,
             }));

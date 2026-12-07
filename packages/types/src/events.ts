@@ -55,6 +55,13 @@ export type CoreEvent =
       readonly reason: "gap_heal" | "catchup";
     }
   | {
+      readonly type: "market.derivatives_backfilled";
+      readonly tsUtc: number;
+      readonly instrumentId: string;
+      readonly derivatives: readonly DerivativeRecord[];
+      readonly reason: "warmup" | "history";
+    }
+  | {
       readonly type: "streams.pinned_updated";
       readonly tsUtc: number;
       readonly instrumentIds: readonly string[];

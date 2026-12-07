@@ -15,6 +15,7 @@ import {
   type ChartOverlay,
   type CoreEvent,
   type DataFoundationPort,
+  type DerivativeRecord,
   type DeterministicCorePort,
   type EvidenceSnapshot,
   type FreezeEvidenceSnapshotOptions,
@@ -93,6 +94,13 @@ class FakeDataFoundation implements DataFoundationPort {
       readonly timeframe: Timeframe;
       readonly bars: readonly BarRecord[];
       readonly reason: "gap_heal" | "catchup";
+    }) => void
+  >();
+  private readonly derivativesBackfilledListeners = new Set<
+    (event: {
+      readonly instrumentId: string;
+      readonly derivatives: readonly DerivativeRecord[];
+      readonly reason: "warmup" | "history";
     }) => void
   >();
 
@@ -186,6 +194,29 @@ class FakeDataFoundation implements DataFoundationPort {
     readonly reason: "gap_heal" | "catchup";
   }): void {
     for (const listener of this.barsBackfilledListeners) {
+      listener(event);
+    }
+  }
+
+  onDerivativesBackfilled(
+    listener: (event: {
+      readonly instrumentId: string;
+      readonly derivatives: readonly DerivativeRecord[];
+      readonly reason: "warmup" | "history";
+    }) => void,
+  ): () => void {
+    this.derivativesBackfilledListeners.add(listener);
+    return () => {
+      this.derivativesBackfilledListeners.delete(listener);
+    };
+  }
+
+  emitDerivativesBackfilled(event: {
+    readonly instrumentId: string;
+    readonly derivatives: readonly DerivativeRecord[];
+    readonly reason: "warmup" | "history";
+  }): void {
+    for (const listener of this.derivativesBackfilledListeners) {
       listener(event);
     }
   }
@@ -770,6 +801,57 @@ describe("DeterministicCore", () => {
       timeframe: "15m",
       bars: [healedBar],
       reason: "catchup",
+    });
+    expect(events).toHaveLength(1);
+  });
+
+  it("forwards DataFoundation onDerivativesBackfilled events onto core.eventStream", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      now: () => 1_700_009_500_000,
+    });
+
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((event) => events.push(event));
+
+    const warmedDeriv: DerivativeRecord = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      kind: "open_interest_value",
+      granularity: "15m",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_009_400_000,
+      value: assertDecimalStr("950000000"),
+    };
+    df.emitDerivativesBackfilled({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      derivatives: [warmedDeriv],
+      reason: "warmup",
+    });
+
+    expect(events).toEqual([
+      {
+        type: "market.derivatives_backfilled",
+        tsUtc: 1_700_009_500_000,
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        derivatives: [warmedDeriv],
+        reason: "warmup",
+      },
+    ]);
+
+    core.close();
+
+    df.emitDerivativesBackfilled({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      derivatives: [warmedDeriv],
+      reason: "history",
     });
     expect(events).toHaveLength(1);
   });

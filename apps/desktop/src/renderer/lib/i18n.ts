@@ -295,8 +295,7 @@ export interface WorkbenchMessages {
   readonly chartVolumeOffAria: string;
   readonly chartVolumeHideTooltip: string;
   readonly chartVolumeShowTooltip: string;
-  marketDataBtn(activeCount: number): string;
-  readonly marketDataBtnTooltip: string;
+  readonly marketDataBarLabel: string;
   readonly marketDataPopoverTitle: string;
   readonly marketDataClearBtn: string;
   readonly marketDataPerpOnlyTooltip: string;
@@ -914,8 +913,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartVolumeOffAria: "主图底部成交量：已隐藏（点击显示）",
   chartVolumeHideTooltip: "主图底部成交量柱已开启 · 点击隐藏",
   chartVolumeShowTooltip: "主图底部成交量柱已隐藏 · 点击显示",
-  marketDataBtn: (activeCount) => (activeCount > 0 ? `市场数据 (${activeCount})` : "市场数据"),
-  marketDataBtnTooltip: "按分屏独立开关交易所原始衍生品与盘口/强平历史副图",
+  marketDataBarLabel: "市场数据",
   marketDataPopoverTitle: "市场数据副图",
   marketDataClearBtn: "全部关闭",
   marketDataPerpOnlyTooltip: "仅永续合约标的可查看",
@@ -953,7 +951,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "信号与异动监控",
   pluginKindSignalMonitor: "信号/标记",
   pluginMarketDataSeparationNote:
-    "原始历史副图（OI / 费率基差 / 多空比 / 强平 / 盘口）请从图表顶部「市场数据」独立开关。",
+    "原始市场数据（成交量 / OI / 费率基差 / 多空比 / 强平 / 盘口）请从 K 线下方「市场数据」栏直接点击开关。",
   applyBtn: "应用",
   mustBeInteger: (label) => `${label} 必须为整数`,
   overlaysTitle: "单层图表标记",
@@ -1660,8 +1658,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartVolumeOffAria: "Bottom volume bars: Hidden (click to show)",
   chartVolumeHideTooltip: "Bottom volume bars visible · Click to hide",
   chartVolumeShowTooltip: "Bottom volume bars hidden · Click to show",
-  marketDataBtn: (activeCount) => (activeCount > 0 ? `Data (${activeCount})` : "Data"),
-  marketDataBtnTooltip: "Toggle exchange derivative & microstructure historical subpanes per pane",
+  marketDataBarLabel: "Market Data",
   marketDataPopoverTitle: "Market Data Subpanes",
   marketDataClearBtn: "Clear",
   marketDataPerpOnlyTooltip: "Available for perpetual instruments only",
@@ -1699,7 +1696,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "Signals & Event Monitors",
   pluginKindSignalMonitor: "monitor",
   pluginMarketDataSeparationNote:
-    "Raw historical subpanes (OI / Funding / Basis / L-S / Liquidations / OBI) are toggled per pane from the chart toolbar's Data button.",
+    "Raw market data (Volume / OI / Funding & Basis / L/S Ratio / Liquidations / Order Book) can be toggled directly from the Market Data bar below the chart.",
   applyBtn: "Apply",
   mustBeInteger: (label) => `${label} must be an integer`,
   overlaysTitle: "Single-Layer Chart Overlays",

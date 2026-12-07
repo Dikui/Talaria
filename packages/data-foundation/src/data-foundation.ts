@@ -79,7 +79,7 @@ import {
   STALE_STREAM_ABORT_REASON,
   sleepWithAbort,
 } from "./feed-microstructure-helpers.js";
-import { HotStore, type HotBarRow, type HotStoreStats } from "./hot-store.js";
+import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
 import { FixtureMarketFeed, type HistoricalQueryOptions, type MarketFeed } from "./market-feed.js";
 import { MultiVenueMarketFeed } from "./multi-venue-feed.js";
@@ -139,6 +139,8 @@ const DEFAULT_MAX_BACKOFF_MS = 15_000;
 const DEFAULT_MAX_GAP_BARS = 5_000;
 const DAY_MS = 86_400_000;
 const SESSION_HISTORY_MAX_BARS = 20_000;
+const SESSION_HISTORY_MAX_DERIVATIVES = 20_000;
+const DERIV_WARMUP_MAX_DAYS = 29;
 const DEFAULT_DEGRADED_FETCH_COOLDOWN_MS = 15_000;
 const DEGRADED_COOLDOWN_MAX_KEYS = 500;
 const DERIV_WARMUP_COOLDOWN_MS = 60_000;
@@ -153,6 +155,51 @@ export interface BarsBackfilledNotification {
   readonly timeframe: Timeframe;
   readonly bars: readonly BarRecord[];
   readonly reason: "gap_heal" | "catchup";
+}
+
+export interface DerivativesBackfilledNotification {
+  readonly instrumentId: string;
+  readonly derivatives: readonly DerivativeRecord[];
+  readonly reason: "warmup" | "history";
+}
+
+function resolveWarmupDerivativeGranularity(
+  timeframe: Timeframe,
+  sinceTs: number,
+  nowTs: number,
+): Timeframe {
+  let gran: Timeframe;
+  switch (timeframe) {
+    case "1m":
+    case "3m":
+      gran = "5m";
+      break;
+    case "8h":
+      gran = "4h";
+      break;
+    case "3d":
+    case "1w":
+    case "1M":
+      gran = "1d";
+      break;
+    default:
+      gran = timeframe;
+      break;
+  }
+  // Avoid triggering slow Binance Vision daily ZIP downloads during interactive 5m warmup/scroll.
+  if (gran === "5m" && sinceTs < nowTs - 28 * DAY_MS) {
+    return "1h";
+  }
+  return gran;
+}
+
+function computeDerivativeWarmupSpanMs(timeframe: Timeframe, limitBars: number): number {
+  const tfMs = timeframeToMs(timeframe);
+  const barSpanMs = Math.max(limitBars, 200) * tfMs;
+  if (timeframe === "1m" || timeframe === "3m" || timeframe === "5m") {
+    return Math.min(5 * DAY_MS, barSpanMs);
+  }
+  return Math.min(DERIV_WARMUP_MAX_DAYS * DAY_MS, barSpanMs);
 }
 
 interface InternalBackfillResult extends BackfillResult {
@@ -217,6 +264,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly autoBackfilledKeys = new Set<string>();
   private readonly autoBackfillInFlight = new Map<string, InFlightBackfillEntry>();
   private readonly sessionHistoryBars = new Map<string, Map<number, BarRecord>>();
+  private readonly sessionHistoryDerivatives = new Map<string, Map<string, DerivativeRecord>>();
   private readonly sessionHistoryCoverage = new Map<string, BarCoverageInterval[]>();
   private readonly historyGenesisTs = new Map<string, number>();
   private readonly degradedGapCooldownUntil = new Map<string, number>();
@@ -236,6 +284,9 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly downloadListeners = new Set<(job: DownloadJob) => void>();
   private readonly barsBackfilledListeners = new Set<
     (event: BarsBackfilledNotification) => void
+  >();
+  private readonly derivativesBackfilledListeners = new Set<
+    (event: DerivativesBackfilledNotification) => void
   >();
 
   private flushQueue: Promise<FlushResult> = Promise.resolve({
@@ -476,6 +527,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private clearSessionHistoryForInstrument(instrumentId?: string): void {
     if (!instrumentId) {
       this.sessionHistoryBars.clear();
+      this.sessionHistoryDerivatives.clear();
       this.sessionHistoryCoverage.clear();
       this.historyGenesisTs.clear();
       this.degradedGapCooldownUntil.clear();
@@ -483,6 +535,7 @@ export class TalariaDataFoundation implements DataFoundation {
       this.backgroundDerivWarmedAt.clear();
       return;
     }
+    this.sessionHistoryDerivatives.delete(instrumentId);
     const prefix = `${instrumentId}|`;
     for (const key of Array.from(this.sessionHistoryBars.keys())) {
       if (key.startsWith(prefix)) {
@@ -643,6 +696,136 @@ export class TalariaDataFoundation implements DataFoundation {
     return rows;
   }
 
+  private addSessionHistoryDerivatives(
+    instrumentId: string,
+    records: readonly DerivativeRecord[],
+  ): void {
+    if (records.length === 0) {
+      return;
+    }
+    let bucket = this.sessionHistoryDerivatives.get(instrumentId);
+    if (!bucket) {
+      bucket = new Map<string, DerivativeRecord>();
+    } else {
+      this.sessionHistoryDerivatives.delete(instrumentId);
+    }
+    this.sessionHistoryDerivatives.set(instrumentId, bucket);
+    for (const rec of records) {
+      const key = `${rec.kind}|${rec.granularity ?? ""}|${rec.tsEvent}`;
+      const existing = bucket.get(key);
+      if (
+        !existing ||
+        rec.tsAvailable > existing.tsAvailable ||
+        (rec.tsAvailable === existing.tsAvailable &&
+          (rec.revision ?? 1) >= (existing.revision ?? 1))
+      ) {
+        bucket.set(key, rec);
+      }
+    }
+
+    let totalDerivs = 0;
+    for (const map of this.sessionHistoryDerivatives.values()) {
+      totalDerivs += map.size;
+    }
+    while (totalDerivs > SESSION_HISTORY_MAX_DERIVATIVES) {
+      const oldestEntry = this.sessionHistoryDerivatives.entries().next().value;
+      if (!oldestEntry) {
+        break;
+      }
+      const [evictKey, evictMap] = oldestEntry;
+      if (evictKey === instrumentId && this.sessionHistoryDerivatives.size > 1) {
+        this.sessionHistoryDerivatives.delete(evictKey);
+        this.sessionHistoryDerivatives.set(evictKey, evictMap);
+        continue;
+      }
+      if (evictKey !== instrumentId) {
+        this.sessionHistoryDerivatives.delete(evictKey);
+        totalDerivs -= evictMap.size;
+      } else {
+        const excess = totalDerivs - SESSION_HISTORY_MAX_DERIVATIVES;
+        const sortedEntries = Array.from(evictMap.entries()).sort(
+          (a, b) => a[1].tsEvent - b[1].tsEvent,
+        );
+        for (let i = 0; i < excess && i < sortedEntries.length; i += 1) {
+          evictMap.delete(sortedEntries[i]![0]);
+          totalDerivs -= 1;
+        }
+        break;
+      }
+    }
+  }
+
+  private getSessionHistoryDerivativeRows(
+    instrumentId: string,
+    cutoffTs: number,
+    maxEventTs?: number,
+  ): readonly HotDerivativeRow[] {
+    const bucket = this.sessionHistoryDerivatives.get(instrumentId);
+    if (!bucket || bucket.size === 0) {
+      return [];
+    }
+    const rows: HotDerivativeRow[] = [];
+    for (const rec of bucket.values()) {
+      if (rec.tsAvailable > cutoffTs) {
+        continue;
+      }
+      if (maxEventTs !== undefined && rec.tsEvent > maxEventTs) {
+        continue;
+      }
+      rows.push({
+        rowId: 0,
+        revision: rec.revision ?? 1,
+        record: rec,
+      });
+    }
+    return rows;
+  }
+
+  private hasDerivativeCoverageForRange(
+    derivatives: readonly DerivativeRecord[],
+    desiredSinceTs: number,
+    timeframe: Timeframe,
+  ): boolean {
+    if (derivatives.length === 0) {
+      return false;
+    }
+    const tolMs = Math.max(timeframeToMs(timeframe) * 2, 4 * 3_600_000);
+    let earliestOiTs = Number.POSITIVE_INFINITY;
+    let earliestMarkOrFundingTs = Number.POSITIVE_INFINITY;
+    for (const rec of derivatives) {
+      if (rec.kind === "open_interest_value" || rec.kind === "open_interest") {
+        if (rec.tsEvent < earliestOiTs) earliestOiTs = rec.tsEvent;
+      } else if (rec.kind === "mark_price" || rec.kind === "funding_rate") {
+        if (rec.tsEvent < earliestMarkOrFundingTs) earliestMarkOrFundingTs = rec.tsEvent;
+      }
+    }
+    if (!Number.isFinite(earliestOiTs) || earliestOiTs > desiredSinceTs + tolMs) {
+      return false;
+    }
+    if (
+      !Number.isFinite(earliestMarkOrFundingTs) ||
+      earliestMarkOrFundingTs > desiredSinceTs + tolMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private needsDerivativeWarmup(
+    view: PointInTimeView,
+    timeframe: Timeframe,
+    cutoffTs: number,
+    limitBars: number,
+  ): boolean {
+    if (view.bars.length === 0 || view.derivatives.length === 0) {
+      return true;
+    }
+    const spanMs = computeDerivativeWarmupSpanMs(timeframe, limitBars);
+    const firstBarTs = view.bars[0]!.tsEvent;
+    const desiredSinceTs = Math.max(firstBarTs, cutoffTs - spanMs);
+    return !this.hasDerivativeCoverageForRange(view.derivatives, desiredSinceTs, timeframe);
+  }
+
   private computeBackwardHistorySince(
     untilPlusOneTs: number,
     timeframe: Timeframe,
@@ -675,16 +858,16 @@ export class TalariaDataFoundation implements DataFoundation {
     if (lastWarmed !== undefined && nowTs - lastWarmed < DERIV_WARMUP_COOLDOWN_MS) {
       return;
     }
-    const tfMs = timeframeToMs(timeframe);
-    const spanMs = Math.min(7 * DAY_MS, Math.max(limitBars, 200) * tfMs);
+    const spanMs = computeDerivativeWarmupSpanMs(timeframe, limitBars);
     const sinceTs = Math.max(0, cutoffTs - spanMs);
+    const warmupGran = resolveWarmupDerivativeGranularity(timeframe, sinceTs, nowTs);
     const task = (async () => {
       try {
         const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, DERIVATIVE_KINDS, {
           sinceTs,
           untilTs: cutoffTs,
-          limit: Math.min(limitBars, 200),
-          granularity: timeframe,
+          limit: Math.min(Math.max(limitBars, 200), 1000),
+          granularity: warmupGran,
         });
         if (this.closed) {
           return;
@@ -700,12 +883,20 @@ export class TalariaDataFoundation implements DataFoundation {
           this.hotStore.appendDerivativesBatch(derivs);
         } else if (derivs.length > 0) {
           this.viewingCache.appendDerivatives(derivs);
+          this.addSessionHistoryDerivatives(instrument.instrumentId, derivs);
         }
         if (target === "hot" && derivs.length > 0) {
           await this.maybeAutoFlush();
         }
         if (!this.closed) {
           this.backgroundDerivWarmedAt.set(streamKey, this.now());
+          if (derivs.length > 0) {
+            this.emitDerivativesBackfilled({
+              instrumentId: instrument.instrumentId,
+              derivatives: derivs,
+              reason: "warmup",
+            });
+          }
         }
       } catch {
         // Non-fatal: background derivative warmup never blocks chart bars
@@ -716,6 +907,71 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     });
     this.backgroundDerivWarmupInFlight.set(streamKey, task);
+  }
+
+  private scheduleBackgroundDerivativeRangeWarmup(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    rangeStartTs: number,
+    rangeEndTs: number,
+    cutoffTs: number,
+  ): void {
+    if (
+      this.closed ||
+      this.readOnly ||
+      instrument.contractType !== "perpetual" ||
+      rangeStartTs >= rangeEndTs
+    ) {
+      return;
+    }
+    const nowTs = this.now();
+    const clampedEnd = Math.min(rangeEndTs, cutoffTs);
+    const clampedStart = Math.max(rangeStartTs, clampedEnd - DERIV_WARMUP_MAX_DAYS * DAY_MS);
+    if (clampedStart >= clampedEnd) {
+      return;
+    }
+    const gran = resolveWarmupDerivativeGranularity(timeframe, clampedStart, nowTs);
+    const rangeKey = `${instrument.instrumentId}|range|${gran}|${Math.floor(clampedStart / DAY_MS)}|${Math.floor(clampedEnd / DAY_MS)}`;
+    if (this.backgroundDerivWarmupInFlight.has(rangeKey)) {
+      return;
+    }
+    const lastWarmed = this.backgroundDerivWarmedAt.get(rangeKey);
+    if (lastWarmed !== undefined && nowTs - lastWarmed < DERIV_WARMUP_COOLDOWN_MS) {
+      return;
+    }
+    const task = (async () => {
+      try {
+        const derivs = await this.feed.fetchHistoricalDerivatives(instrument, DERIVATIVE_KINDS, {
+          sinceTs: clampedStart,
+          untilTs: clampedEnd,
+          granularity: gran,
+        });
+        if (this.closed) {
+          return;
+        }
+        for (const deriv of derivs) {
+          this.recordLatestDerivative(deriv);
+        }
+        if (derivs.length > 0) {
+          this.addSessionHistoryDerivatives(instrument.instrumentId, derivs);
+        }
+        this.backgroundDerivWarmedAt.set(rangeKey, this.now());
+        if (derivs.length > 0) {
+          this.emitDerivativesBackfilled({
+            instrumentId: instrument.instrumentId,
+            derivatives: derivs,
+            reason: "history",
+          });
+        }
+      } catch {
+        // Non-fatal: background range warmup never blocks chart history pagination
+      }
+    })().finally(() => {
+      if (this.backgroundDerivWarmupInFlight.get(rangeKey) === task) {
+        this.backgroundDerivWarmupInFlight.delete(rangeKey);
+      }
+    });
+    this.backgroundDerivWarmupInFlight.set(rangeKey, task);
   }
 
   private resolveOrDiscoverInstrument(instrumentId: string): Instrument {
@@ -777,6 +1033,24 @@ export class TalariaDataFoundation implements DataFoundation {
       return;
     }
     for (const listener of this.barsBackfilledListeners) {
+      listener(event);
+    }
+  }
+
+  onDerivativesBackfilled(
+    listener: (event: DerivativesBackfilledNotification) => void,
+  ): () => void {
+    this.derivativesBackfilledListeners.add(listener);
+    return () => {
+      this.derivativesBackfilledListeners.delete(listener);
+    };
+  }
+
+  private emitDerivativesBackfilled(event: DerivativesBackfilledNotification): void {
+    if (event.derivatives.length === 0 || this.closed) {
+      return;
+    }
+    for (const listener of this.derivativesBackfilledListeners) {
       listener(event);
     }
   }
@@ -3035,6 +3309,14 @@ export class TalariaDataFoundation implements DataFoundation {
       parsed.maxEventTs,
     );
 
+    const sessionDerivs = parsed.includeDerivatives
+      ? this.getSessionHistoryDerivativeRows(
+          parsed.instrumentId,
+          parsed.cutoffTs,
+          parsed.maxEventTs,
+        )
+      : [];
+
     if (!archived) {
       const viewingBars = this.viewingCache.readBarsForQuery(
         parsed.instrumentId,
@@ -3046,6 +3328,8 @@ export class TalariaDataFoundation implements DataFoundation {
       const viewingDerivs = parsed.includeDerivatives
         ? this.viewingCache.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
         : [];
+      const mergedViewingDerivs =
+        sessionDerivs.length > 0 ? [...viewingDerivs, ...sessionDerivs] : viewingDerivs;
       const viewingLiqs = wantLiq
         ? this.viewingCache.readLiquidationsForQuery(parsed.instrumentId, parsed.cutoffTs)
         : [];
@@ -3059,7 +3343,7 @@ export class TalariaDataFoundation implements DataFoundation {
         [],
         [],
         mergedViewingBars,
-        viewingDerivs,
+        mergedViewingDerivs,
         [],
         [],
         viewingLiqs,
@@ -3104,6 +3388,8 @@ export class TalariaDataFoundation implements DataFoundation {
     const hotDerivs = parsed.includeDerivatives
       ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
+    const mergedHotDerivs =
+      sessionDerivs.length > 0 ? [...hotDerivs, ...sessionDerivs] : hotDerivs;
     const hotLiqs = wantLiq
       ? this.hotStore.readLiquidationsForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
@@ -3117,7 +3403,7 @@ export class TalariaDataFoundation implements DataFoundation {
       barPartitions,
       derivPartitions,
       mergedHotBars,
-      hotDerivs,
+      mergedHotDerivs,
       liqPartitions,
       obPartitions,
       hotLiqs,
@@ -3217,12 +3503,43 @@ export class TalariaDataFoundation implements DataFoundation {
     };
 
     if (parsed.beforeTs !== undefined) {
+      const maybeWarmBeforeRange = (resultView: PointInTimeView): PointInTimeView => {
+        if (
+          parsed.includeDerivatives &&
+          instrument.contractType === "perpetual" &&
+          resultView.bars.length > 0
+        ) {
+          const barStart = resultView.bars[0]!.tsEvent;
+          const barEnd = barCloseTs(
+            resultView.bars[resultView.bars.length - 1]!.tsEvent,
+            parsed.timeframe,
+          );
+          const checkSince = Math.max(barStart, barEnd - DERIV_WARMUP_MAX_DAYS * DAY_MS);
+          if (
+            !this.hasDerivativeCoverageForRange(
+              resultView.derivatives,
+              checkSince,
+              parsed.timeframe,
+            )
+          ) {
+            this.scheduleBackgroundDerivativeRangeWarmup(
+              instrument,
+              parsed.timeframe,
+              barStart,
+              barEnd,
+              resultView.cutoffTs,
+            );
+          }
+        }
+        return resultView;
+      };
+
       const streamKey = `${parsed.instrumentId}|${parsed.timeframe}`;
       const archived = this.isArchivedInstrument(parsed.instrumentId);
       const genesisTs = this.historyGenesisTs.get(streamKey);
       const targetEndTs = parsed.beforeTs;
       if (genesisTs !== undefined && targetEndTs - 1 <= genesisTs) {
-        return view;
+        return maybeWarmBeforeRange(view);
       }
 
       let currentView = view;
@@ -3362,10 +3679,12 @@ export class TalariaDataFoundation implements DataFoundation {
             olderRes.maxTsAvailable,
           );
           const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
-          return this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
+          return maybeWarmBeforeRange(
+            await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument),
+          );
         }
       }
-      return currentView;
+      return maybeWarmBeforeRange(currentView);
     }
 
     const archived = this.isArchivedInstrument(parsed.instrumentId);
@@ -3388,7 +3707,8 @@ export class TalariaDataFoundation implements DataFoundation {
       const shouldWarmDerivatives =
         parsed.includeDerivatives &&
         instrument.contractType === "perpetual" &&
-        (view.bars.length === 0 || missing.length > 0 || view.derivatives.length === 0);
+        (missing.length > 0 ||
+          this.needsDerivativeWarmup(view, parsed.timeframe, parsed.cutoffTs, parsed.limitBars ?? 200));
 
       let maxBackfilledTsAvailable: number | undefined;
       if (missing.length > 0) {
@@ -3558,7 +3878,9 @@ export class TalariaDataFoundation implements DataFoundation {
     const shouldWarmDerivatives =
       parsed.includeDerivatives &&
       instrument.contractType === "perpetual" &&
-      (needsEmptyFill || needsForwardCatchup || view.derivatives.length === 0);
+      (needsEmptyFill ||
+        needsForwardCatchup ||
+        this.needsDerivativeWarmup(view, parsed.timeframe, parsed.cutoffTs, parsed.limitBars ?? 200));
 
     let currentView = view;
     let maxBackfilledTsAvailable: number | undefined;

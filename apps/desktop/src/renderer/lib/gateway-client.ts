@@ -342,7 +342,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     timeframe: Timeframe,
     cutoffTs?: number,
     limitBars = 200,
-    includeDerivatives = false,
+    includeDerivatives = true,
     beforeTs?: number,
   ): Promise<PointInTimeView> {
     const params = new URLSearchParams({

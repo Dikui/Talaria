@@ -31,6 +31,8 @@ export {
   createDataFoundation,
   type BackfillOptions,
   type BackfillResult,
+  type BarsBackfilledNotification,
+  type DerivativesBackfilledNotification,
   type FlushResult,
   type TalariaDataFoundationOptions,
 } from "./data-foundation.js";

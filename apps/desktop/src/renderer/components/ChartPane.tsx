@@ -288,7 +288,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
 
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
-  const [marketDataOpen, setMarketDataOpen] = useState(false);
   const [localMarketDataSubpanes, setLocalMarketDataSubpanes] = useState<
     readonly MarketDataSubpaneKey[]
   >([]);
@@ -979,34 +978,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
           </button>
           <button
             type="button"
-            className={`chart-scale-btn ${showVolume ? "is-active" : ""}`}
-            data-testid="chart-volume-toggle-btn"
-            data-volume-visible={showVolume ? "true" : "false"}
-            aria-pressed={showVolume}
-            aria-label={showVolume ? t.chartVolumeOnAria : t.chartVolumeOffAria}
-            data-tooltip={showVolume ? t.chartVolumeHideTooltip : t.chartVolumeShowTooltip}
-            data-tooltip-placement="bottom"
-            onClick={() => setShowVolume(!showVolume)}
-          >
-            {t.chartVolumeBtn}
-          </button>
-          <button
-            type="button"
-            className={`chart-scale-btn ${marketDataOpen || activeApplicableMarketDataCount > 0 ? "is-active" : ""}`}
-            data-testid="market-data-toggle-btn"
-            aria-expanded={marketDataOpen}
-            data-tooltip={t.marketDataBtnTooltip}
-            data-tooltip-placement="bottom"
-            onClick={() => {
-              setMarketDataOpen((v) => !v);
-              setCoverageOpen(false);
-              setPinnedListOpen(false);
-            }}
-          >
-            {t.marketDataBtn(activeApplicableMarketDataCount)}
-          </button>
-          <button
-            type="button"
             className="chart-history-btn"
             data-testid="load-more-history-btn"
             disabled={isReplay || loading || loadingMoreHistory || !hasMoreHistory || bars.length === 0}
@@ -1132,7 +1103,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
               onClick={() => {
                 setCoverageOpen((v) => !v);
                 setPinnedListOpen(false);
-                setMarketDataOpen(false);
               }}
             >
               {t.coverageSpotBadge(bars.length)}
@@ -1166,7 +1136,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                   onClick={() => {
                     setPinnedListOpen((v) => !v);
                     setCoverageOpen(false);
-                    setMarketDataOpen(false);
                   }}
                 >
                   {pinnedListOpen ? "▲" : "▾"}
@@ -1182,7 +1151,6 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
                 onClick={() => {
                   setCoverageOpen((v) => !v);
                   setPinnedListOpen(false);
-                  setMarketDataOpen(false);
                 }}
               >
                 {t.coveragePerpBadge(bars.length)}
@@ -1355,48 +1323,64 @@ export function ChartPane({ pane, onRegisterResize }: ChartPaneProps = {}) {
         </div>
       )}
 
-      {marketDataOpen && (
-        <div className="micro-popover-bar market-data-popover" data-testid="market-data-popover">
-          <span className="micro-popover-title">{t.marketDataPopoverTitle}:</span>
-          <span className="micro-popover-chips">
-            {MARKET_DATA_SUBPANE_KEYS.map((key) => {
-              const available = isMarketDataSubpaneAvailable(key, contractType);
-              const active = available && marketDataSubpanes.includes(key);
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`market-data-chip ${active ? "is-active" : ""}`}
-                  data-testid={`market-data-chip-${key}`}
-                  aria-pressed={active}
-                  disabled={!available}
-                  data-tooltip={
-                    available ? t.marketDataOptionTooltips[key] : t.marketDataPerpOnlyTooltip
-                  }
-                  data-tooltip-placement="top"
-                  onClick={() => {
-                    if (available) toggleMarketDataSubpane(key);
-                  }}
-                >
-                  {t.marketDataOptions[key]}
-                </button>
-              );
-            })}
-          </span>
-          {activeApplicableMarketDataCount > 0 && (
-            <button
-              type="button"
-              className="market-data-clear-btn"
-              data-testid="market-data-clear-btn"
-              onClick={() => clearMarketDataSubpanes()}
-            >
-              {t.marketDataClearBtn}
-            </button>
-          )}
-        </div>
-      )}
-
       <div className="chart-surface-container" ref={containerRef} />
+
+      <div
+        className="market-data-bar"
+        data-testid="market-data-bar"
+        role="group"
+        aria-label={t.marketDataPopoverTitle}
+      >
+        <span className="market-data-bar-label">{t.marketDataBarLabel}</span>
+        <span className="market-data-bar-chips">
+          <button
+            type="button"
+            className={`market-data-chip ${showVolume ? "is-active" : ""}`}
+            data-testid="chart-volume-toggle-btn"
+            data-volume-visible={showVolume ? "true" : "false"}
+            aria-pressed={showVolume}
+            aria-label={showVolume ? t.chartVolumeOnAria : t.chartVolumeOffAria}
+            data-tooltip={showVolume ? t.chartVolumeHideTooltip : t.chartVolumeShowTooltip}
+            data-tooltip-placement="top"
+            onClick={() => setShowVolume(!showVolume)}
+          >
+            {t.chartVolumeBtn}
+          </button>
+          {MARKET_DATA_SUBPANE_KEYS.map((key) => {
+            const available = isMarketDataSubpaneAvailable(key, contractType);
+            const active = available && marketDataSubpanes.includes(key);
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`market-data-chip ${active ? "is-active" : ""}`}
+                data-testid={`market-data-chip-${key}`}
+                aria-pressed={active}
+                disabled={!available}
+                data-tooltip={
+                  available ? t.marketDataOptionTooltips[key] : t.marketDataPerpOnlyTooltip
+                }
+                data-tooltip-placement="top"
+                onClick={() => {
+                  if (available) toggleMarketDataSubpane(key);
+                }}
+              >
+                {t.marketDataOptions[key]}
+              </button>
+            );
+          })}
+        </span>
+        {activeApplicableMarketDataCount > 0 && (
+          <button
+            type="button"
+            className="market-data-clear-btn"
+            data-testid="market-data-clear-btn"
+            onClick={() => clearMarketDataSubpanes()}
+          >
+            {t.marketDataClearBtn}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

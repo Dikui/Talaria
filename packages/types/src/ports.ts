@@ -74,6 +74,13 @@ export interface DataFoundationPort {
       readonly reason: "gap_heal" | "catchup";
     }) => void,
   ): () => void;
+  onDerivativesBackfilled?(
+    listener: (event: {
+      readonly instrumentId: string;
+      readonly derivatives: readonly DerivativeRecord[];
+      readonly reason: "warmup" | "history";
+    }) => void,
+  ): () => void;
   subscribeLiquidations?(
     instrumentId: string,
     signal?: { readonly aborted: boolean },

@@ -1675,7 +1675,7 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "4h" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "4h", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "4h", expect.any(Number), 200, true);
       expect(computeStateSpy).toHaveBeenCalledWith(
         "BINANCE:BTC-USDT-PERP",
         "4h",
@@ -1687,7 +1687,7 @@ describe("Workbench UI", () => {
 
     fireEvent.click(within(chartTfBar).getByRole("button", { name: "1M" }));
     await waitFor(() => {
-      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "1M", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "1M", expect.any(Number), 200, true);
       expect(computeStateSpy).toHaveBeenCalledWith(
         "BINANCE:BTC-USDT-PERP",
         "1M",
@@ -1746,7 +1746,7 @@ describe("Workbench UI", () => {
     await waitFor(() => {
       expect(calls.selectVenueInstrument).toHaveBeenCalledWith("okx", "OKX:SOL-USDT-SPOT");
       expect(screen.queryByTestId("instrument-picker-dialog")).toBeNull();
-      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:SOL-USDT-SPOT", "1h", expect.any(Number), 200);
+      expect(queryBarsSpy).toHaveBeenCalledWith("OKX:SOL-USDT-SPOT", "1h", expect.any(Number), 200, true);
       const triggerText = screen.getByTestId("instrument-picker-trigger").textContent ?? "";
       expect(triggerText).toContain("OKX");
       expect(triggerText).toContain("现货");
@@ -2747,7 +2747,7 @@ describe("Workbench UI", () => {
         "1h",
         expect.any(Number),
         300,
-        false,
+        true,
         baseTs,
       );
       expect(container.querySelector(".talaria-chart-meta")?.textContent).toContain("1h · 8 bars");
@@ -3355,6 +3355,7 @@ describe("Workbench UI", () => {
         "1h",
         expect.any(Number),
         200,
+        true,
       );
       expect(calls.setFocusedStreams).toHaveBeenLastCalledWith([
         { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h" },
@@ -5245,7 +5246,7 @@ describe("Workbench UI", () => {
     });
   });
 
-  it("separates raw Market Data subpanes onto chart toolbar and groups PluginsOverlaysPanel", async () => {
+  it("separates raw Market Data subpanes into an always-visible bar below the chart and groups PluginsOverlaysPanel", async () => {
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
     const sampleBars = makeSampleBars("BINANCE:BTC-USDT-PERP");
     const derivs: DerivativeRecord[] = [
@@ -5340,8 +5341,22 @@ describe("Workbench UI", () => {
       };
     };
     const baseQueryBars = client.queryBars.bind(client);
-    client.queryBars = async (instrumentId, timeframe, options) => {
-      const res = await baseQueryBars(instrumentId, timeframe, options);
+    client.queryBars = async (
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      limitBars,
+      includeDerivatives,
+      beforeTs,
+    ) => {
+      const res = await baseQueryBars(
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        limitBars,
+        includeDerivatives,
+        beforeTs,
+      );
       return { ...res, derivatives: derivs };
     };
 
@@ -5349,8 +5364,12 @@ describe("Workbench UI", () => {
       <App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />,
     );
 
-    const dataBtn = await screen.findByTestId("market-data-toggle-btn");
-    expect(dataBtn.textContent).toBe("Data");
+    const marketDataBar = await screen.findByTestId("market-data-bar");
+    expect(marketDataBar).toBeTruthy();
+    expect(screen.queryByTestId("market-data-toggle-btn")).toBeNull();
+    expect(within(marketDataBar).getByTestId("chart-volume-toggle-btn")).toBeTruthy();
+    expect(within(marketDataBar).getByTestId("market-data-chip-oi")).toBeTruthy();
+
     await waitFor(() => {
       expect(screen.getByTestId("chart-price-svg")).toBeTruthy();
     });
@@ -5358,15 +5377,13 @@ describe("Workbench UI", () => {
     expect(document.querySelector('[data-testid="chart-subpane-indicator.perp-derivatives"]')).toBeNull();
     expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeNull();
 
-    fireEvent.click(dataBtn);
-    const popover = await screen.findByTestId("market-data-popover");
-    expect(popover).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId("market-data-chip-oi"));
-    fireEvent.click(screen.getByTestId("market-data-chip-rates"));
+    // Direct one-click toggle without opening a dropdown first
+    fireEvent.click(within(marketDataBar).getByTestId("market-data-chip-oi"));
+    fireEvent.click(within(marketDataBar).getByTestId("market-data-chip-rates"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data (2)");
+      expect(within(marketDataBar).getByTestId("market-data-chip-oi").getAttribute("aria-pressed")).toBe("true");
+      expect(within(marketDataBar).getByTestId("market-data-chip-rates").getAttribute("aria-pressed")).toBe("true");
       expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeTruthy();
       expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeTruthy();
       const saved = window.localStorage.getItem(WORKBENCH_LAYOUT_STORAGE_KEY);
@@ -5378,16 +5395,15 @@ describe("Workbench UI", () => {
     render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data (2)");
+      expect(screen.getByTestId("market-data-chip-oi").getAttribute("aria-pressed")).toBe("true");
       expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeTruthy();
       expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeTruthy();
     });
 
     // Clear resets all market-data subpanes
-    fireEvent.click(screen.getByTestId("market-data-toggle-btn"));
     fireEvent.click(await screen.findByTestId("market-data-clear-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("market-data-toggle-btn").textContent).toBe("Data");
+      expect(screen.getByTestId("market-data-chip-oi").getAttribute("aria-pressed")).toBe("false");
       expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeNull();
       expect(document.querySelector('[data-testid="chart-subpane-market-data.rates"]')).toBeNull();
     });
@@ -5402,5 +5418,110 @@ describe("Workbench UI", () => {
     expect(within(signalsGroup).getByLabelText(/toggle indicator\.perp-derivatives/i)).toBeTruthy();
     expect(within(signalsGroup).getByLabelText(/toggle signal\.ema-cross/i)).toBeTruthy();
     expect(screen.getByTestId("plugin-separation-note")).toBeTruthy();
+  });
+
+  it("passes includeDerivatives=true on initial, timeframe switch, and loadMoreHistory queries, and updates OI subpane on market.derivatives_backfilled", async () => {
+    Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1440 });
+    const { client, emitEvent } = makeFakeGatewayClient();
+    const baseQueryBars = client.queryBars.bind(client);
+    const queryCalls: Array<{
+      readonly tf: string;
+      readonly includeDerivatives: boolean | undefined;
+      readonly beforeTs: number | undefined;
+    }> = [];
+
+    const initialBars = makeSampleBars("BINANCE:BTC-USDT-PERP");
+    const olderBars: BarRecord[] = [
+      {
+        ...initialBars[0]!,
+        tsEvent: initialBars[0]!.tsEvent - 3_600_000,
+        tsAvailable: initialBars[0]!.tsEvent,
+      },
+    ];
+    const olderDeriv: DerivativeRecord = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "open_interest_value",
+      tsEvent: olderBars[0]!.tsEvent,
+      tsAvailable: olderBars[0]!.tsAvailable,
+      value: assertDecimalStr("777000000"),
+    };
+
+    client.getLatestDerivatives = async () => ({});
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      queryCalls.push({ tf, includeDerivatives, beforeTs });
+      if (beforeTs !== undefined) {
+        return {
+          instrument: (await client.listInstruments())[0]!,
+          timeframe: tf,
+          cutoffTs: cutoffTs ?? Date.now(),
+          bars: olderBars,
+          derivatives: [olderDeriv],
+        };
+      }
+      const res = await baseQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+      return { ...res, derivatives: [] };
+    };
+
+    render(<App gatewayClient={client} initialKeepDaemonOnClose={false} initialLocale="en" />);
+
+    const oiChip = await screen.findByTestId("market-data-chip-oi");
+    fireEvent.click(oiChip);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chart-price-svg")).toBeTruthy();
+    });
+    // Initially empty derivatives -> no OI subpane rendered yet
+    expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeNull();
+    expect(queryCalls.some((c) => c.beforeTs === undefined && c.includeDerivatives === true)).toBe(
+      true,
+    );
+
+    // Emit market.derivatives_backfilled -> OI subpane appears immediately without bar tick or reload
+    act(() => {
+      emitEvent({
+        type: "market.derivatives_backfilled",
+        tsUtc: Date.now(),
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        derivatives: [
+          {
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            kind: "open_interest_value",
+            tsEvent: initialBars[0]!.tsEvent,
+            tsAvailable: initialBars[0]!.tsAvailable,
+            value: assertDecimalStr("850000000"),
+          },
+          {
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            kind: "open_interest_value",
+            tsEvent: initialBars[initialBars.length - 1]!.tsEvent,
+            tsAvailable: initialBars[initialBars.length - 1]!.tsAvailable,
+            value: assertDecimalStr("910000000"),
+          },
+        ],
+        reason: "warmup",
+      });
+    });
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="chart-subpane-market-data.oi"]')).toBeTruthy();
+    });
+
+    // Switch timeframe -> passes includeDerivatives=true
+    fireEvent.click(within(screen.getByTestId("chart-timeframe-bar")).getByRole("button", { name: "4h" }));
+    await waitFor(() => {
+      expect(
+        queryCalls.some(
+          (c) => c.tf === "4h" && c.beforeTs === undefined && c.includeDerivatives === true,
+        ),
+      ).toBe(true);
+    });
+
+    // Load more history -> passes includeDerivatives=true with beforeTs
+    fireEvent.click(screen.getByTestId("load-more-history-btn"));
+    await waitFor(() => {
+      expect(
+        queryCalls.some((c) => c.beforeTs !== undefined && c.includeDerivatives === true),
+      ).toBe(true);
+    });
   });
 });

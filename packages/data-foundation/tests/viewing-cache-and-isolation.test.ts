@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
   type BarRecord,
+  type DerivativeRecord,
   type MarketTickEvent,
   type Timeframe,
 } from "@talaria/types";
@@ -1495,6 +1496,200 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       },
     ]);
 
+    await foundation.close();
+  });
+
+  it("triggers derivative warmup even when Viewing Cache has a live tick, keeps >7d in session history, maps 1m/1w granularity, and warms beforeTs history", async () => {
+    const dataDir = makeTempDir();
+    const h4Ms = timeframeToMs("4h");
+    const dayMs = 86_400_000;
+    const nowTs = Date.UTC(2026, 11, 7, 12, 5, 0);
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    const latestBarTs = Date.UTC(2026, 11, 7, 8, 0, 0);
+
+    // 220 bars of 4h (~36.7 days) so the oldest bars fall beyond the initial 29-day warmup window
+    const all4hBars: BarRecord[] = [];
+    for (let i = 220; i >= 1; i -= 1) {
+      const ts = latestBarTs - i * h4Ms;
+      all4hBars.push(makeClosedBar(targetId, "4h", ts, ts + h4Ms, String(100 + (220 - i))));
+    }
+    all4hBars.push(makeClosedBar(targetId, "4h", latestBarTs, latestBarTs + h4Ms, "320"));
+
+    const m1Ms = timeframeToMs("1m");
+    const m1Bars: BarRecord[] = [
+      makeClosedBar(targetId, "1m", nowTs - 10 * m1Ms, nowTs - 9 * m1Ms, "220"),
+    ];
+    const w1Ms = timeframeToMs("1w");
+    const w1Bars: BarRecord[] = [
+      makeClosedBar(targetId, "1w", Date.UTC(2026, 10, 30, 0, 0, 0), Date.UTC(2026, 11, 7, 0, 0, 0), "220"),
+    ];
+
+    const derivCalls: Array<{
+      readonly sinceTs?: number;
+      readonly untilTs?: number;
+      readonly granularity?: string;
+    }> = [];
+
+    const makeDerivPair = (ts: number, gran: string, oiVal: string): DerivativeRecord[] => [
+      {
+        instrumentId: targetId,
+        kind: "open_interest_value",
+        granularity: gran,
+        tsEvent: ts,
+        tsAvailable: nowTs,
+        value: assertDecimalStr(oiVal),
+      },
+      {
+        instrumentId: targetId,
+        kind: "mark_price",
+        granularity: gran,
+        tsEvent: ts,
+        tsAvailable: nowTs,
+        value: assertDecimalStr("220"),
+      },
+    ];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(_inst, tf, opts) {
+        if (tf === "1m") return m1Bars;
+        if (tf === "1w") return w1Bars;
+        return all4hBars.filter(
+          (b) =>
+            (opts?.sinceTs === undefined || b.tsEvent >= opts.sinceTs) &&
+            (opts?.untilTs === undefined || b.tsEvent <= opts.untilTs),
+        );
+      },
+      async fetchHistoricalDerivatives(_inst, _kinds, opts) {
+        derivCalls.push({
+          sinceTs: opts?.sinceTs,
+          untilTs: opts?.untilTs,
+          granularity: opts?.granularity,
+        });
+        const gran = opts?.granularity ?? "4h";
+        const since = opts?.sinceTs ?? nowTs - dayMs;
+        const until = opts?.untilTs ?? nowTs;
+        return [
+          ...makeDerivPair(since, gran, "500000000"),
+          ...makeDerivPair(Math.min(until, since + h4Ms), gran, "510000000"),
+        ];
+      },
+      async *streamDerivatives() {
+        yield {
+          instrumentId: targetId,
+          kind: "open_interest_value",
+          tsEvent: nowTs - 60_000,
+          tsAvailable: nowTs - 59_000,
+          value: assertDecimalStr("520000000"),
+        };
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    // Seed 1 live derivative tick via subscribeDerivatives into Viewing Cache (simulating live stream writing 1 point before history warmup)
+    const liveAc = new AbortController();
+    for await (const _tick of foundation.subscribeDerivatives(
+      targetId,
+      ["open_interest_value"],
+      liveAc.signal,
+    )) {
+      liveAc.abort();
+      break;
+    }
+
+    const backfilled: Array<{
+      readonly reason: string;
+      readonly count: number;
+      readonly minTs: number;
+    }> = [];
+    const unsub = foundation.onDerivativesBackfilled((ev) => {
+      backfilled.push({
+        reason: ev.reason,
+        count: ev.derivatives.length,
+        minTs: Math.min(...ev.derivatives.map((d) => d.tsEvent)),
+      });
+    });
+
+    // 1. Initial 4h query must still schedule warmup despite the 1 live tick, and keep >7d in session history
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "4h",
+      cutoffTs: nowTs,
+      limitBars: 90,
+      includeDerivatives: true,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(derivCalls.some((c) => c.granularity === "4h")).toBe(true);
+    expect(backfilled.some((b) => b.reason === "warmup" && b.count >= 2)).toBe(true);
+
+    // Re-querying 4h should return the warmed >7d historical derivatives from sessionHistoryDerivatives
+    const viewAfterWarmup = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "4h",
+      cutoffTs: nowTs,
+      limitBars: 90,
+      includeDerivatives: true,
+    });
+    const oiRecords = viewAfterWarmup.derivatives.filter(
+      (d) => d.kind === "open_interest_value",
+    );
+    expect(oiRecords.some((d) => d.tsEvent < nowTs - 7 * dayMs)).toBe(true);
+    // Viewing Cache must NOT promote the unarchived instrument
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+
+    // 2. Unsupported stats timeframes (1m -> 5m, 1w -> 1d) map warmup granularity properly
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1w",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(derivCalls.some((c) => c.granularity === "5m")).toBe(true);
+    expect(derivCalls.some((c) => c.granularity === "1d")).toBe(true);
+
+    // 3. beforeTs pagination past the initial 29d warmup warms older range derivatives into session history & emits reason="history"
+    const beforeCursorTs = latestBarTs - 29 * dayMs;
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "4h",
+      cutoffTs: nowTs,
+      limitBars: 40,
+      beforeTs: beforeCursorTs,
+      includeDerivatives: true,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(backfilled.some((b) => b.reason === "history")).toBe(true);
+    const olderPage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "4h",
+      cutoffTs: nowTs,
+      limitBars: 40,
+      beforeTs: beforeCursorTs,
+      includeDerivatives: true,
+    });
+    expect(olderPage.derivatives.some((d) => d.tsEvent < beforeCursorTs)).toBe(true);
+
+    unsub();
     await foundation.close();
   });
 });
