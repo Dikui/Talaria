@@ -90,6 +90,7 @@ import { InstrumentPickerModal } from "./components/InstrumentPickerModal.js";
 import { PluginsOverlaysPanel } from "./components/PluginsOverlaysPanel.js";
 import { ProposalDraftInboxPanel } from "./components/ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./components/ResearchPanel.js";
+import { VelaWorkbenchHost } from "./components/VelaWorkbenchHost.js";
 import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
 import {
   OVERLAY_KIND_GROUP_MAP,
@@ -408,17 +409,53 @@ function extendTsBounds(
   };
 }
 
+const WORKBENCH_SHELL_STORAGE_KEY = "talaria.workbench.shell.v1" as const;
+
+function resolveInitialVelaShellMode(explicit?: boolean): boolean {
+  if (explicit !== undefined) return explicit;
+  if (typeof window === "undefined") return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const param = params.get("vela") ?? params.get("shell");
+    if (param === "1" || param === "vela" || param === "true") return true;
+    if (param === "0" || param === "dockview" || param === "legacy" || param === "false") {
+      return false;
+    }
+    return window.localStorage.getItem(WORKBENCH_SHELL_STORAGE_KEY) === "vela";
+  } catch {
+    return false;
+  }
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
   readonly initialLocale?: WorkbenchLocale;
+  readonly initialUseVelaWorkspace?: boolean;
 }
 
 export function App({
   gatewayClient,
   initialKeepDaemonOnClose = false,
   initialLocale,
+  initialUseVelaWorkspace,
 }: AppProps) {
+  const [useVelaWorkspace, setUseVelaWorkspace] = useState<boolean>(() =>
+    resolveInitialVelaShellMode(initialUseVelaWorkspace),
+  );
+  const toggleVelaWorkspace = useCallback(() => {
+    setUseVelaWorkspace((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(WORKBENCH_SHELL_STORAGE_KEY, next ? "vela" : "dockview");
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+      return next;
+    });
+  }, []);
   const [initialWorkspace] = useState(() => loadPersistedWorkspaceLayout());
   const latestDockviewLayoutRef = useRef<SerializedDockview | null>(
     initialWorkspace?.dockview ?? null,
@@ -3492,113 +3529,135 @@ export function App({
           </div>
 
           <div className="header-controls">
-            <button
-              type="button"
-              className="instrument-picker-trigger"
-              data-testid="instrument-picker-trigger"
-              data-tooltip={focusedReplay ? messages.snapshotReplayReadonlyTooltip : instrumentId}
-              data-tooltip-placement="bottom"
-              aria-label={messages.venuePickerAria}
-              disabled={Boolean(focusedReplay)}
-              onClick={() => {
-                if (focusedReplay) return;
-                pickerIntentRef.current = { kind: "replace", paneId: null };
-                setPickerOpen(true);
-              }}
-            >
-              <Search size={12} className="picker-trigger-search" aria-hidden="true" />
-              <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
-              <span className="picker-trigger-divider" aria-hidden="true">|</span>
-              <span className="picker-trigger-instrument">{activePairLabel}</span>
-              <span className={`trigger-contract-tag contract-${activeContractType}`}>
-                {messages.contractTypes[activeContractType]}
-              </span>
-              {liveHeaderPrice !== "—" && (
-                <span className="picker-trigger-price">{liveHeaderPrice}</span>
-              )}
-              <span className="picker-trigger-caret" aria-hidden="true">▾</span>
-            </button>
-
-            {!isMobile && (
+            {!useVelaWorkspace && (
               <>
                 <button
                   type="button"
-                  className="btn-secondary btn-xs header-new-chart-btn"
-                  data-testid="add-chart-btn"
-                  data-tooltip={messages.newChartTitle}
+                  className="instrument-picker-trigger"
+                  data-testid="instrument-picker-trigger"
+                  data-tooltip={focusedReplay ? messages.snapshotReplayReadonlyTooltip : instrumentId}
                   data-tooltip-placement="bottom"
+                  aria-label={messages.venuePickerAria}
+                  disabled={Boolean(focusedReplay)}
                   onClick={() => {
-                    pickerIntentRef.current = { kind: "new-chart" };
+                    if (focusedReplay) return;
+                    pickerIntentRef.current = { kind: "replace", paneId: null };
                     setPickerOpen(true);
                   }}
                 >
-                  <Plus size={12} aria-hidden="true" />
-                  <span>{messages.newChartBtn}</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn-secondary btn-xs header-reset-layout-btn"
-                  data-testid="reset-layout-btn"
-                  data-tooltip={messages.resetLayoutTitle}
-                  data-tooltip-placement="bottom"
-                  onClick={resetWorkspaceLayout}
-                >
-                  <RotateCcw size={12} aria-hidden="true" />
-                  <span>{messages.resetLayoutBtn}</span>
-                </button>
-
-                <div className="header-link-menu-wrap" ref={linkMenuRef}>
-                  <button
-                    type="button"
-                    className={`header-link-menu-btn ${activeLinkCount > 0 ? "is-active" : ""} ${linkMenuOpen ? "is-open" : ""}`}
-                    data-testid="chart-link-menu-btn"
-                    aria-haspopup="menu"
-                    aria-expanded={linkMenuOpen}
-                    data-tooltip={messages.linkMenuTitle}
-                    data-tooltip-placement="bottom"
-                    onClick={() => setLinkMenuOpen((v) => !v)}
-                  >
-                    <Link2 size={12} aria-hidden="true" />
-                    <span>{messages.linkMenuLabel}</span>
-                    {activeLinkCount > 0 && (
-                      <span className="header-link-count">{activeLinkCount}</span>
-                    )}
-                    <span className="header-link-caret" aria-hidden="true">
-                      ▾
-                    </span>
-                  </button>
-                  {linkMenuOpen && (
-                    <div
-                      className="link-menu-popover"
-                      data-testid="chart-link-menu-popover"
-                      role="dialog"
-                      aria-label={messages.linkMenuAria}
-                    >
-                      {LINKAGE_KEYS.map((key) => (
-                        <label
-                          key={key}
-                          className="link-menu-item"
-                          data-tooltip={messages.linkageItems[key].title}
-                          data-tooltip-placement="left"
-                        >
-                          <input
-                            type="checkbox"
-                            data-testid={`link-toggle-${key}`}
-                            checked={linkageSettings[key]}
-                            onChange={() => toggleLinkage(key)}
-                          />
-                          <span>{messages.linkageItems[key].label}</span>
-                        </label>
-                      ))}
-                    </div>
+                  <Search size={12} className="picker-trigger-search" aria-hidden="true" />
+                  <span className="picker-trigger-venue">{activeVenueShortLabel}</span>
+                  <span className="picker-trigger-divider" aria-hidden="true">|</span>
+                  <span className="picker-trigger-instrument">{activePairLabel}</span>
+                  <span className={`trigger-contract-tag contract-${activeContractType}`}>
+                    {messages.contractTypes[activeContractType]}
+                  </span>
+                  {liveHeaderPrice !== "—" && (
+                    <span className="picker-trigger-price">{liveHeaderPrice}</span>
                   )}
-                </div>
+                  <span className="picker-trigger-caret" aria-hidden="true">▾</span>
+                </button>
+
+                {!isMobile && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs header-new-chart-btn"
+                      data-testid="add-chart-btn"
+                      data-tooltip={messages.newChartTitle}
+                      data-tooltip-placement="bottom"
+                      onClick={() => {
+                        pickerIntentRef.current = { kind: "new-chart" };
+                        setPickerOpen(true);
+                      }}
+                    >
+                      <Plus size={12} aria-hidden="true" />
+                      <span>{messages.newChartBtn}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs header-reset-layout-btn"
+                      data-testid="reset-layout-btn"
+                      data-tooltip={messages.resetLayoutTitle}
+                      data-tooltip-placement="bottom"
+                      onClick={resetWorkspaceLayout}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>{messages.resetLayoutBtn}</span>
+                    </button>
+
+                    <div className="header-link-menu-wrap" ref={linkMenuRef}>
+                      <button
+                        type="button"
+                        className={`header-link-menu-btn ${activeLinkCount > 0 ? "is-active" : ""} ${linkMenuOpen ? "is-open" : ""}`}
+                        data-testid="chart-link-menu-btn"
+                        aria-haspopup="menu"
+                        aria-expanded={linkMenuOpen}
+                        data-tooltip={messages.linkMenuTitle}
+                        data-tooltip-placement="bottom"
+                        onClick={() => setLinkMenuOpen((v) => !v)}
+                      >
+                        <Link2 size={12} aria-hidden="true" />
+                        <span>{messages.linkMenuLabel}</span>
+                        {activeLinkCount > 0 && (
+                          <span className="header-link-count">{activeLinkCount}</span>
+                        )}
+                        <span className="header-link-caret" aria-hidden="true">
+                          ▾
+                        </span>
+                      </button>
+                      {linkMenuOpen && (
+                        <div
+                          className="link-menu-popover"
+                          data-testid="chart-link-menu-popover"
+                          role="dialog"
+                          aria-label={messages.linkMenuAria}
+                        >
+                          {LINKAGE_KEYS.map((key) => (
+                            <label
+                              key={key}
+                              className="link-menu-item"
+                              data-tooltip={messages.linkageItems[key].title}
+                              data-tooltip-placement="left"
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid={`link-toggle-${key}`}
+                                checked={linkageSettings[key]}
+                                onChange={() => toggleLinkage(key)}
+                              />
+                              <span>{messages.linkageItems[key].label}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
               </>
             )}
           </div>
 
           <div className="header-status">
+            <button
+              type="button"
+              className={`btn-secondary btn-xs header-vela-toggle-btn ${useVelaWorkspace ? "is-active" : ""}`}
+              data-testid="vela-workspace-toggle"
+              aria-pressed={useVelaWorkspace}
+              onClick={toggleVelaWorkspace}
+            >
+              <Layers size={12} aria-hidden="true" />
+              <span>
+                {useVelaWorkspace
+                  ? locale === "zh-CN"
+                    ? "切回 Dockview"
+                    : "Legacy Dockview"
+                  : locale === "zh-CN"
+                    ? "Vela 工作台"
+                    : "Vela Workspace"}
+              </span>
+            </button>
             <button
               type="button"
               className="btn-secondary btn-xs header-downloads-btn"
@@ -3730,7 +3789,19 @@ export function App({
         )}
 
         <main className="workbench-main">
-          {isMobile ? (
+          {useVelaWorkspace ? (
+            <VelaWorkbenchHost
+              gatewayClient={gatewayClient}
+              venues={venues}
+              venueCapabilities={venueCapabilities}
+              instruments={instruments}
+              theme={theme}
+              locale={locale}
+              initialSymbol={instrumentId}
+              initialTimeframe={timeframe}
+              onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
+            />
+          ) : isMobile ? (
             <div className="mobile-workbench">
               <div className="mobile-tabs" role="tablist" aria-label={messages.mobileTabsAria}>
                 <button

@@ -1,0 +1,425 @@
+import { describe, expect, it, vi } from "vitest";
+import { isDataUnavailableError } from "@luxalgo/vela";
+import {
+  TIMEFRAMES,
+  assertDecimalStr,
+  type BarRecord,
+  type CoreEvent,
+  type Instrument,
+  type PointInTimeView,
+  type Timeframe,
+  type VenueDataCapability,
+  type VenueDescriptor,
+} from "@talaria/types";
+import {
+  TalariaGatewayProvider,
+  createTalariaGatewayProviders,
+  normalizeOhlcvBars,
+  talariaTimeframeToVela,
+  velaTimeframeToTalaria,
+} from "../src/chart/talaria-data-provider.js";
+import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
+
+const BINANCE_BTC: Instrument = {
+  instrumentId: "BINANCE:BTC-USDT-PERP",
+  venue: "binance",
+  symbol: "BTC/USDT:USDT",
+  baseAsset: "BTC",
+  quoteAsset: "USDT",
+  contractType: "perpetual",
+  priceTick: assertDecimalStr("0.1"),
+  qtyStep: assertDecimalStr("0.001"),
+  priceScale: 1,
+  qtyScale: 3,
+  active: true,
+};
+
+const OKX_BTC: Instrument = {
+  instrumentId: "OKX:BTC-USDT-PERP",
+  venue: "okx",
+  symbol: "BTC/USDT:USDT",
+  baseAsset: "BTC",
+  quoteAsset: "USDT",
+  contractType: "perpetual",
+  priceTick: assertDecimalStr("0.1"),
+  qtyStep: assertDecimalStr("0.001"),
+  priceScale: 1,
+  qtyScale: 3,
+  active: true,
+};
+
+const OKX_ETH: Instrument = {
+  instrumentId: "OKX:ETH-USDT-PERP",
+  venue: "okx",
+  symbol: "ETH/USDT:USDT",
+  baseAsset: "ETH",
+  quoteAsset: "USDT",
+  contractType: "perpetual",
+  priceTick: assertDecimalStr("0.01"),
+  qtyStep: assertDecimalStr("0.001"),
+  priceScale: 2,
+  qtyScale: 3,
+  active: true,
+};
+
+function makeBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  close = "50000",
+  revision?: number,
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable: tsEvent + 60_000,
+    open: assertDecimalStr("49990"),
+    high: assertDecimalStr("50020"),
+    low: assertDecimalStr("49980"),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("12.5"),
+    isClosed: true,
+    ...(revision !== undefined ? { revision } : {}),
+  };
+}
+
+function makeMockGatewayClient(options?: {
+  readonly instruments?: readonly Instrument[];
+  readonly barsByQuery?: (
+    instrumentId: string,
+    timeframe: Timeframe,
+  ) => readonly BarRecord[];
+}): {
+  readonly client: TalariaGatewayClient;
+  readonly queryBarsSpy: ReturnType<typeof vi.fn>;
+  readonly emitEvent: (event: CoreEvent) => void;
+  readonly unsubscribeSpy: ReturnType<typeof vi.fn>;
+  readonly subscribeEventsSpy: ReturnType<typeof vi.fn>;
+} {
+  const instruments = options?.instruments ?? [BINANCE_BTC, OKX_BTC, OKX_ETH];
+  const listeners = new Set<(event: CoreEvent) => void>();
+  const unsubscribeSpy = vi.fn();
+
+  const queryBarsSpy = vi.fn(
+    async (
+      instrumentId: string,
+      timeframe: Timeframe,
+      cutoffTs = Date.now(),
+    ): Promise<PointInTimeView> => {
+      const inst =
+        instruments.find((i) => i.instrumentId === instrumentId) ?? BINANCE_BTC;
+      const bars = options?.barsByQuery?.(instrumentId, timeframe) ?? [];
+      return {
+        instrument: inst,
+        timeframe,
+        cutoffTs,
+        bars,
+        derivatives: [],
+      };
+    },
+  );
+
+  const subscribeEventsSpy = vi.fn((onEvent: (event: CoreEvent) => void) => {
+    listeners.add(onEvent);
+    return () => {
+      listeners.delete(onEvent);
+      unsubscribeSpy();
+    };
+  });
+
+  const client = {
+    listInstruments: vi.fn(async () => instruments),
+    discoverVenueInstruments: vi.fn(async (venue: string) =>
+      instruments.filter((i) => i.venue === venue),
+    ),
+    selectVenueInstrument: vi.fn(
+      async (_venue: string, instrumentId: string) =>
+        instruments.find((i) => i.instrumentId === instrumentId) ?? BINANCE_BTC,
+    ),
+    queryBars: queryBarsSpy,
+    subscribeEvents: subscribeEventsSpy,
+  } as unknown as TalariaGatewayClient;
+
+  return {
+    client,
+    queryBarsSpy,
+    emitEvent: (event) => {
+      for (const listener of [...listeners]) {
+        listener(event);
+      }
+    },
+    unsubscribeSpy,
+    subscribeEventsSpy,
+  };
+}
+
+describe("TalariaGatewayProvider", () => {
+  it("maps Talaria timeframes <-> Vela canonical timeframes bidirectionally", () => {
+    const expectedPairs: ReadonlyArray<readonly [Timeframe, string]> = [
+      ["1m", "1"],
+      ["3m", "3"],
+      ["5m", "5"],
+      ["15m", "15"],
+      ["30m", "30"],
+      ["1h", "60"],
+      ["2h", "120"],
+      ["4h", "240"],
+      ["6h", "360"],
+      ["8h", "480"],
+      ["12h", "720"],
+      ["1d", "1D"],
+      ["3d", "3D"],
+      ["1w", "1W"],
+      ["1M", "1M"],
+    ];
+
+    expect(expectedPairs).toHaveLength(TIMEFRAMES.length);
+    for (const [talariaTf, velaTf] of expectedPairs) {
+      expect(talariaTimeframeToVela(talariaTf)).toBe(velaTf);
+      expect(velaTimeframeToTalaria(velaTf)).toBe(talariaTf);
+    }
+
+    // Vela canonical & shorthand aliases
+    expect(velaTimeframeToTalaria("D")).toBe("1d");
+    expect(velaTimeframeToTalaria("1440")).toBe("1d");
+    expect(velaTimeframeToTalaria("4320")).toBe("3d");
+    expect(velaTimeframeToTalaria("W")).toBe("1w");
+    expect(velaTimeframeToTalaria("10080")).toBe("1w");
+    expect(velaTimeframeToTalaria("M")).toBe("1M");
+    expect(velaTimeframeToTalaria("43200")).toBe("1M");
+
+    // 1m (minute) vs 1M (month) must remain strictly distinct
+    expect(velaTimeframeToTalaria("1m")).toBe("1m");
+    expect(velaTimeframeToTalaria("1M")).toBe("1M");
+
+    // Unsupported timeframes
+    expect(velaTimeframeToTalaria("45")).toBeNull();
+    expect(velaTimeframeToTalaria("2W")).toBeNull();
+    expect(velaTimeframeToTalaria("10T")).toBeNull();
+    expect(velaTimeframeToTalaria("")).toBeNull();
+  });
+
+  it("enforces strict per-venue isolation for listSymbols, getSymbolInfo, and getBars", async () => {
+    const { client, queryBarsSpy } = makeMockGatewayClient();
+    const venues: VenueDescriptor[] = [
+      {
+        venue: "binance",
+        displayName: "Binance",
+        shortName: "Binance",
+        category: "crypto",
+        supportedContractTypes: ["perpetual", "spot"],
+        status: "ACTIVE",
+      },
+      {
+        venue: "okx",
+        displayName: "OKX",
+        shortName: "OKX",
+        category: "crypto",
+        supportedContractTypes: ["perpetual", "spot"],
+        status: "ACTIVE",
+      },
+      {
+        venue: "bybit",
+        displayName: "Bybit",
+        shortName: "Bybit",
+        category: "crypto",
+        supportedContractTypes: ["perpetual"],
+        status: "RESERVED",
+      },
+    ];
+    const capabilities: VenueDataCapability[] = [
+      {
+        venue: "okx",
+        displayName: "OKX",
+        status: "ACTIVE",
+        supportedContractTypes: ["perpetual", "spot"],
+        bars: {
+          supportedTimeframes: TIMEFRAMES.filter((tf) => tf !== "8h"),
+          supportsTakerBuyInBars: false,
+          note: "OKX",
+        },
+        derivatives: [],
+        microstructure: [],
+        summaryNote: "OKX",
+      },
+    ];
+
+    const bundle = createTalariaGatewayProviders({
+      venues,
+      venueCapabilities: capabilities,
+      gatewayClient: client,
+    });
+
+    expect(Object.keys(bundle.factories).sort()).toEqual(["binance", "okx"]);
+
+    const binance = bundle.factories.binance!();
+    const okx = bundle.factories.okx!();
+
+    const binanceSymbols = await binance.listSymbols();
+    const okxSymbols = await okx.listSymbols();
+
+    expect(binanceSymbols.map((s) => `${s.prefix}:${s.ticker}`)).toEqual([
+      "BINANCE:BTC-USDT-PERP",
+    ]);
+    expect(okxSymbols.map((s) => `${s.prefix}:${s.ticker}`)).toEqual([
+      "OKX:BTC-USDT-PERP",
+      "OKX:ETH-USDT-PERP",
+    ]);
+
+    // Cross-venue queries must be blocked without invoking gateway queryBars
+    expect(await binance.getBars("OKX:BTC-USDT-PERP", "60", {})).toEqual([]);
+    expect(await binance.getBars("ETH-USDT-PERP", "60", {})).toEqual([]);
+    expect(await okx.getBars("BINANCE:BTC-USDT-PERP", "60", {})).toEqual([]);
+    expect(await binance.getSymbolInfo("OKX:ETH-USDT-PERP")).toBeUndefined();
+    expect(queryBarsSpy).not.toHaveBeenCalled();
+
+    // Same bare ticker routes to each venue's own instrumentId
+    await binance.getBars("BTC-USDT-PERP", "60", { limit: 10 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "BINANCE:BTC-USDT-PERP",
+      "1h",
+      expect.any(Number),
+      10,
+      false,
+    );
+
+    await okx.getBars("BTC-USDT-PERP", "1D", { limit: 5 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "OKX:BTC-USDT-PERP",
+      "1d",
+      expect.any(Number),
+      5,
+      false,
+    );
+
+    // Unsupported timeframe throws DataUnavailableError
+    await expect(okx.getBars("BTC-USDT-PERP", "480", {})).rejects.toSatisfy((err: unknown) =>
+      isDataUnavailableError(err),
+    );
+  });
+
+  it("sorts ascending, deduplicates by tsEvent revision, and filters range in getBars", async () => {
+    const t1 = 1_700_000_000_000;
+    const t2 = 1_700_000_060_000;
+    const t3 = 1_700_000_120_000;
+    const t4 = 1_700_000_180_000;
+
+    const rawBars: BarRecord[] = [
+      makeBar(BINANCE_BTC.instrumentId, "1m", t3, "50300", 1),
+      makeBar(BINANCE_BTC.instrumentId, "1m", t1, "50100", 1),
+      makeBar(BINANCE_BTC.instrumentId, "1m", t2, "50200", 1),
+      makeBar(BINANCE_BTC.instrumentId, "1m", t2, "50250", 2),
+      makeBar(BINANCE_BTC.instrumentId, "1m", t4, "50400", 1),
+    ];
+
+    expect(normalizeOhlcvBars(rawBars)).toEqual([
+      { time: t1, open: 49990, high: 50020, low: 49980, close: 50100, volume: 12.5 },
+      { time: t2, open: 49990, high: 50020, low: 49980, close: 50250, volume: 12.5 },
+      { time: t3, open: 49990, high: 50020, low: 49980, close: 50300, volume: 12.5 },
+      { time: t4, open: 49990, high: 50020, low: 49980, close: 50400, volume: 12.5 },
+    ]);
+
+    const { client } = makeMockGatewayClient({
+      barsByQuery: () => rawBars,
+    });
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+    });
+
+    const filtered = await provider.getBars("BTC-USDT-PERP", "1", {
+      from: t2,
+      to: t4,
+      limit: 2,
+    });
+    expect(filtered.map((b) => [b.time, b.close])).toEqual([
+      [t3, 50300],
+      [t4, 50400],
+    ]);
+  });
+
+  it("subscribes to matching gateway ticks and cleanly unsubscribes", () => {
+    const { client, emitEvent, subscribeEventsSpy, unsubscribeSpy } =
+      makeMockGatewayClient();
+
+    const binance = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+    });
+
+    const received: Array<{ time: number; close: number }> = [];
+    const unsubForeign = binance.subscribe("OKX:BTC-USDT-PERP", "1", (bar) => {
+      received.push({ time: bar.time, close: bar.close });
+    });
+    expect(subscribeEventsSpy).not.toHaveBeenCalled();
+    unsubForeign();
+
+    const unsub = binance.subscribe("BTC-USDT-PERP", "1", (bar) => {
+      received.push({ time: bar.time, close: bar.close });
+    });
+    expect(subscribeEventsSpy).toHaveBeenCalledTimes(1);
+
+    // Non-matching instrument / timeframe must be ignored
+    emitEvent({
+      type: "market.tick",
+      tsUtc: 1_700_000_060_000,
+      tick: {
+        instrumentId: OKX_BTC.instrumentId,
+        timeframe: "1m",
+        tsEvent: 1_700_000_060_000,
+        tsAvailable: 1_700_000_060_100,
+        bar: makeBar(OKX_BTC.instrumentId, "1m", 1_700_000_060_000, "99999"),
+        isBarClosed: false,
+      },
+    });
+    emitEvent({
+      type: "market.tick",
+      tsUtc: 1_700_000_060_000,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        tsEvent: 1_700_000_060_000,
+        tsAvailable: 1_700_000_060_100,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1h", 1_700_000_060_000, "88888"),
+        isBarClosed: false,
+      },
+    });
+    expect(received).toEqual([]);
+
+    // Matching tick delivers bar
+    emitEvent({
+      type: "market.tick",
+      tsUtc: 1_700_000_060_000,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1m",
+        tsEvent: 1_700_000_060_000,
+        tsAvailable: 1_700_000_060_100,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1m", 1_700_000_060_000, "50123"),
+        isBarClosed: false,
+      },
+    });
+    expect(received).toEqual([{ time: 1_700_000_060_000, close: 50123 }]);
+
+    // Unsubscribe closes underlying gateway listener and stops further deliveries
+    unsub();
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+
+    emitEvent({
+      type: "market.tick",
+      tsUtc: 1_700_000_120_000,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1m",
+        tsEvent: 1_700_000_120_000,
+        tsAvailable: 1_700_000_120_100,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1m", 1_700_000_120_000, "50999"),
+        isBarClosed: true,
+      },
+    });
+    expect(received).toEqual([{ time: 1_700_000_060_000, close: 50123 }]);
+  });
+});

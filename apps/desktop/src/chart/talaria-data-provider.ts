@@ -1,0 +1,678 @@
+import {
+  DataUnavailableError,
+  type BarRange,
+  type DataProvider,
+  type OHLCV,
+  type ProviderInfo,
+  type SymbolDescriptor,
+  type SymbolInfo,
+} from "@luxalgo/vela";
+import {
+  TIMEFRAMES,
+  type BarRecord,
+  type CoreEvent,
+  type Instrument,
+  type Timeframe,
+  type VenueDataCapability,
+  type VenueDescriptor,
+} from "@talaria/types";
+import { timeframeToMs as talariaTimeframeToMs } from "../renderer/lib/format.js";
+import type { TalariaGatewayClient } from "../renderer/lib/gateway-client.js";
+
+export const TALARIA_TO_VELA_TIMEFRAME: Readonly<Record<Timeframe, string>> = {
+  "1m": "1",
+  "3m": "3",
+  "5m": "5",
+  "15m": "15",
+  "30m": "30",
+  "1h": "60",
+  "2h": "120",
+  "4h": "240",
+  "6h": "360",
+  "8h": "480",
+  "12h": "720",
+  "1d": "1D",
+  "3d": "3D",
+  "1w": "1W",
+  "1M": "1M",
+};
+
+/**
+ * Timeframe chips/menu presets matching VelaWorkspace's internal canonical keys
+ * (D/W/M match RANGE_PRESETS so active range highlighting stays in sync).
+ */
+export const VELA_WORKSPACE_TIMEFRAMES: readonly string[] = [
+  "1",
+  "3",
+  "5",
+  "15",
+  "30",
+  "60",
+  "120",
+  "240",
+  "360",
+  "480",
+  "720",
+  "D",
+  "3D",
+  "W",
+  "M",
+];
+
+export const VELA_SUPPORTED_TIMEFRAMES: readonly string[] = TIMEFRAMES.map(
+  (tf) => TALARIA_TO_VELA_TIMEFRAME[tf],
+);
+
+const VELA_TO_TALARIA_CASE_SENSITIVE: Readonly<Record<string, Timeframe>> = {
+  "1": "1m",
+  "1m": "1m",
+  "3": "3m",
+  "3m": "3m",
+  "5": "5m",
+  "5m": "5m",
+  "15": "15m",
+  "15m": "15m",
+  "30": "30m",
+  "30m": "30m",
+  "60": "1h",
+  "1h": "1h",
+  "1H": "1h",
+  "120": "2h",
+  "2h": "2h",
+  "2H": "2h",
+  "240": "4h",
+  "4h": "4h",
+  "4H": "4h",
+  "360": "6h",
+  "6h": "6h",
+  "6H": "6h",
+  "480": "8h",
+  "8h": "8h",
+  "8H": "8h",
+  "720": "12h",
+  "12h": "12h",
+  "12H": "12h",
+  D: "1d",
+  d: "1d",
+  "1D": "1d",
+  "1d": "1d",
+  "1440": "1d",
+  "3D": "3d",
+  "3d": "3d",
+  "4320": "3d",
+  W: "1w",
+  w: "1w",
+  "1W": "1w",
+  "1w": "1w",
+  "10080": "1w",
+  M: "1M",
+  "1M": "1M",
+  "43200": "1M",
+};
+
+const DEFAULT_QUERY_LIMIT_BARS = 500;
+const MAX_QUERY_LIMIT_BARS = 10_000;
+
+export function talariaTimeframeToVela(timeframe: Timeframe): string {
+  return TALARIA_TO_VELA_TIMEFRAME[timeframe];
+}
+
+export function velaTimeframeToTalaria(timeframe: string): Timeframe | null {
+  const trimmed = timeframe.trim();
+  if (!trimmed) return null;
+  return VELA_TO_TALARIA_CASE_SENSITIVE[trimmed] ?? null;
+}
+
+export function stripVenuePrefix(instrumentId: string, venue: string): string {
+  const trimmedId = instrumentId.trim();
+  const normalizedVenue = venue.trim().toLowerCase();
+  const colonIdx = trimmedId.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = trimmedId.slice(0, colonIdx).trim().toLowerCase();
+    if (prefix === normalizedVenue) {
+      return trimmedId.slice(colonIdx + 1).trim();
+    }
+  }
+  return trimmedId;
+}
+
+export function barRecordToOhlcv(bar: BarRecord): OHLCV | null {
+  const open = Number(bar.open);
+  const high = Number(bar.high);
+  const low = Number(bar.low);
+  const close = Number(bar.close);
+  if (
+    !Number.isFinite(bar.tsEvent) ||
+    !Number.isFinite(open) ||
+    !Number.isFinite(high) ||
+    !Number.isFinite(low) ||
+    !Number.isFinite(close)
+  ) {
+    return null;
+  }
+  const volume = Number(bar.volume);
+  return Number.isFinite(volume)
+    ? { time: bar.tsEvent, open, high, low, close, volume }
+    : { time: bar.tsEvent, open, high, low, close };
+}
+
+export function normalizeOhlcvBars(bars: readonly BarRecord[]): OHLCV[] {
+  const byTime = new Map<number, { readonly rev: number; readonly bar: OHLCV }>();
+  for (const raw of bars) {
+    const ohlcv = barRecordToOhlcv(raw);
+    if (!ohlcv) continue;
+    const rev = raw.revision ?? 1;
+    const existing = byTime.get(ohlcv.time);
+    if (!existing || rev >= existing.rev) {
+      byTime.set(ohlcv.time, { rev, bar: ohlcv });
+    }
+  }
+  return Array.from(byTime.values(), (entry) => entry.bar).sort((a, b) => a.time - b.time);
+}
+
+function mapContractTypeToSymbolType(contractType: Instrument["contractType"]): string {
+  switch (contractType) {
+    case "perpetual":
+    case "futures":
+      return "futures";
+    case "equity":
+      return "stock";
+    case "spot":
+    default:
+      return "crypto";
+  }
+}
+
+function parseVenuePrefix(rawTicker: string): {
+  readonly prefix: string | null;
+  readonly ticker: string;
+} {
+  const trimmed = rawTicker.trim();
+  const match = /^([A-Za-z0-9_.]+):(.+)$/.exec(trimmed);
+  if (!match) {
+    return { prefix: null, ticker: trimmed };
+  }
+  return {
+    prefix: match[1]!.trim().toLowerCase(),
+    ticker: match[2]!.trim(),
+  };
+}
+
+interface ActiveSubscription {
+  readonly id: number;
+  readonly talariaTimeframe: Timeframe;
+  readonly onBar: (bar: OHLCV) => void;
+  instrumentId: string | null;
+  disposed: boolean;
+}
+
+export interface TalariaGatewayProviderOptions {
+  readonly venue: string;
+  readonly gatewayClient: TalariaGatewayClient;
+  readonly displayName?: string;
+  readonly supportedTimeframes?: readonly Timeframe[];
+  readonly instruments?: readonly Instrument[];
+  readonly onLoadingChange?: (loadingCount: number) => void;
+  readonly onBarsLoaded?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly barCount: number;
+  }) => void;
+}
+
+/**
+ * Vela DataProvider backed strictly by Talaria's Permission Gateway (`TalariaGatewayClient`).
+ * One instance serves exactly one venue (`binance`, `okx`, etc.) with strict venue isolation.
+ */
+export class TalariaGatewayProvider implements DataProvider {
+  readonly venue: string;
+  readonly displayName: string;
+
+  private readonly gatewayClient: TalariaGatewayClient;
+  private readonly onLoadingChange?: (loadingCount: number) => void;
+  private readonly onBarsLoaded?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly barCount: number;
+  }) => void;
+
+  private supportedTimeframes: readonly Timeframe[];
+  private supportedTimeframesSet: Set<Timeframe>;
+  private venueInstruments: Instrument[] = [];
+  private instrumentsByLookupKey = new Map<string, Instrument>();
+  private hasLoadedInstruments = false;
+  private inflightInstrumentsLoad: Promise<readonly Instrument[]> | null = null;
+  private activeLoadsCount = 0;
+
+  private nextSubId = 1;
+  private readonly subscriptions = new Map<number, ActiveSubscription>();
+  private gatewayEventUnsub: (() => void) | null = null;
+
+  constructor(options: TalariaGatewayProviderOptions) {
+    const normalizedVenue = options.venue.trim().toLowerCase();
+    if (!normalizedVenue) {
+      throw new Error("TalariaGatewayProvider requires a non-empty venue");
+    }
+    this.venue = normalizedVenue;
+    this.displayName = options.displayName?.trim() || normalizedVenue.toUpperCase();
+    this.gatewayClient = options.gatewayClient;
+    this.onLoadingChange = options.onLoadingChange;
+    this.onBarsLoaded = options.onBarsLoaded;
+    this.supportedTimeframes =
+      options.supportedTimeframes && options.supportedTimeframes.length > 0
+        ? [...options.supportedTimeframes]
+        : [...TIMEFRAMES];
+    this.supportedTimeframesSet = new Set(this.supportedTimeframes);
+
+    if (options.instruments) {
+      this.setInstruments(options.instruments);
+    }
+  }
+
+  setInstruments(instruments: readonly Instrument[]): void {
+    const filtered: Instrument[] = [];
+    const lookup = new Map<string, Instrument>();
+    for (const inst of instruments) {
+      if (inst.venue.trim().toLowerCase() !== this.venue || inst.active === false) {
+        continue;
+      }
+      filtered.push(inst);
+      this.registerLookupKeys(lookup, inst);
+    }
+    this.venueInstruments = filtered;
+    this.instrumentsByLookupKey = lookup;
+    this.hasLoadedInstruments = true;
+  }
+
+  setSupportedTimeframes(timeframes: readonly Timeframe[]): void {
+    if (timeframes.length === 0) return;
+    this.supportedTimeframes = [...timeframes];
+    this.supportedTimeframesSet = new Set(this.supportedTimeframes);
+  }
+
+  info(): ProviderInfo {
+    return {
+      name: this.venue,
+      displayName: this.displayName,
+      requiresApiKey: false,
+      supportedTimeframes: this.supportedTimeframes.map(talariaTimeframeToVela),
+      capabilities: {
+        enumerate: true,
+        stream: true,
+        symbolInfo: true,
+      },
+    };
+  }
+
+  async listSymbols(): Promise<SymbolDescriptor[]> {
+    const instruments = await this.refreshVenueInstruments();
+    const prefix = this.venue.toUpperCase();
+    return instruments.map((inst) => ({
+      ticker: stripVenuePrefix(inst.instrumentId, this.venue),
+      description: `${inst.baseAsset}/${inst.quoteAsset} · ${inst.contractType} (${inst.symbol})`,
+      type: mapContractTypeToSymbolType(inst.contractType),
+      prefix,
+      provider: this.venue,
+    }));
+  }
+
+  async getSymbolInfo(ticker: string): Promise<SymbolInfo | undefined> {
+    const inst = await this.resolveVenueInstrument(ticker);
+    if (!inst) return undefined;
+    const parsedTick = Number(inst.priceTick);
+    const mintick =
+      Number.isFinite(parsedTick) && parsedTick > 0
+        ? parsedTick
+        : Math.pow(10, -inst.priceScale);
+    const finest = this.supportedTimeframes[0] ?? "1m";
+    const defaultTf: Timeframe = this.supportedTimeframesSet.has("1h") ? "1h" : finest;
+
+    return {
+      ticker: stripVenuePrefix(inst.instrumentId, this.venue),
+      timezone: "Etc/UTC",
+      session: "24x7",
+      volume: true,
+      ohlc: true,
+      mintick,
+      pricescale: Math.pow(10, inst.priceScale),
+      timeframes: {
+        finest: talariaTimeframeToVela(finest),
+        default: talariaTimeframeToVela(defaultTf),
+        list: this.supportedTimeframes.map(talariaTimeframeToVela),
+      },
+    };
+  }
+
+  async getBars(ticker: string, timeframe: string, range: BarRange): Promise<OHLCV[]> {
+    const talariaTf = velaTimeframeToTalaria(timeframe);
+    if (!talariaTf || !this.supportedTimeframesSet.has(talariaTf)) {
+      const finest = this.supportedTimeframes[0] ?? "1m";
+      const fallbackDefault: Timeframe = this.supportedTimeframesSet.has("1h") ? "1h" : finest;
+      throw new DataUnavailableError({
+        reason: "timeframe",
+        symbol: ticker,
+        timeframe,
+        finest: talariaTimeframeToVela(finest),
+        default: talariaTimeframeToVela(fallbackDefault),
+      });
+    }
+
+    const inst = await this.resolveVenueInstrument(ticker);
+    if (!inst) {
+      return [];
+    }
+
+    const cutoffTs = range.to ?? Date.now();
+    const limitBars = this.resolveLimitBars(talariaTf, range, cutoffTs);
+
+    this.activeLoadsCount += 1;
+    this.onLoadingChange?.(this.activeLoadsCount);
+    try {
+      const view = await this.gatewayClient.queryBars(
+        inst.instrumentId,
+        talariaTf,
+        cutoffTs,
+        limitBars,
+        false,
+      );
+      if (view.instrument.venue.trim().toLowerCase() !== this.venue) {
+        return [];
+      }
+      let result = normalizeOhlcvBars(
+        view.bars.filter(
+          (bar) => bar.instrumentId === inst.instrumentId && bar.timeframe === talariaTf,
+        ),
+      );
+      if (range.from !== undefined) {
+        const fromTs = range.from;
+        result = result.filter((bar) => bar.time >= fromTs);
+      }
+      if (range.to !== undefined) {
+        const toTs = range.to;
+        result = result.filter((bar) => bar.time <= toTs);
+      }
+      if (range.limit !== undefined && result.length > range.limit) {
+        result = result.slice(-Math.max(1, Math.trunc(range.limit)));
+      }
+      this.onBarsLoaded?.({
+        instrumentId: inst.instrumentId,
+        timeframe: talariaTf,
+        barCount: result.length,
+      });
+      return result;
+    } finally {
+      this.activeLoadsCount = Math.max(0, this.activeLoadsCount - 1);
+      this.onLoadingChange?.(this.activeLoadsCount);
+    }
+  }
+
+  subscribe(
+    ticker: string,
+    timeframe: string,
+    onBar: (bar: OHLCV) => void,
+    _opts?: { session?: string },
+  ): () => void {
+    const talariaTf = velaTimeframeToTalaria(timeframe);
+    if (!talariaTf || !this.supportedTimeframesSet.has(talariaTf)) {
+      return () => {};
+    }
+    const { prefix } = parseVenuePrefix(ticker);
+    if (prefix !== null && prefix !== this.venue) {
+      return () => {};
+    }
+
+    const syncInst = this.lookupLocalInstrument(ticker);
+    const subId = this.nextSubId++;
+    const sub: ActiveSubscription = {
+      id: subId,
+      talariaTimeframe: talariaTf,
+      onBar,
+      instrumentId: syncInst?.instrumentId ?? null,
+      disposed: false,
+    };
+    this.subscriptions.set(subId, sub);
+    this.ensureGatewaySubscription();
+
+    if (sub.instrumentId === null) {
+      void this.resolveVenueInstrument(ticker)
+        .then((resolved) => {
+          if (sub.disposed || !resolved) return;
+          sub.instrumentId = resolved.instrumentId;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      sub.disposed = true;
+      this.subscriptions.delete(subId);
+      if (this.subscriptions.size === 0 && this.gatewayEventUnsub) {
+        this.gatewayEventUnsub();
+        this.gatewayEventUnsub = null;
+      }
+    };
+  }
+
+  destroy(): void {
+    for (const sub of this.subscriptions.values()) {
+      sub.disposed = true;
+    }
+    this.subscriptions.clear();
+    if (this.gatewayEventUnsub) {
+      this.gatewayEventUnsub();
+      this.gatewayEventUnsub = null;
+    }
+  }
+
+  private registerLookupKeys(lookup: Map<string, Instrument>, inst: Instrument): void {
+    lookup.set(inst.instrumentId.trim().toUpperCase(), inst);
+    lookup.set(stripVenuePrefix(inst.instrumentId, this.venue).toUpperCase(), inst);
+    lookup.set(inst.symbol.trim().toUpperCase(), inst);
+  }
+
+  private lookupLocalInstrument(rawTicker: string): Instrument | null {
+    const { prefix, ticker } = parseVenuePrefix(rawTicker);
+    if (prefix !== null && prefix !== this.venue) {
+      return null;
+    }
+    const candidates = [
+      rawTicker.trim().toUpperCase(),
+      ticker.toUpperCase(),
+      `${this.venue.toUpperCase()}:${ticker.toUpperCase()}`,
+    ];
+    for (const key of candidates) {
+      const hit = this.instrumentsByLookupKey.get(key);
+      if (hit && hit.venue.trim().toLowerCase() === this.venue) {
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  private async resolveVenueInstrument(rawTicker: string): Promise<Instrument | null> {
+    const { prefix } = parseVenuePrefix(rawTicker);
+    if (prefix !== null && prefix !== this.venue) {
+      return null;
+    }
+
+    const immediate = this.lookupLocalInstrument(rawTicker);
+    if (immediate) return immediate;
+
+    await this.refreshVenueInstruments();
+    const afterRefresh = this.lookupLocalInstrument(rawTicker);
+    if (afterRefresh) return afterRefresh;
+
+    // Try venue discovery if the instrument isn't in the active catalog yet.
+    try {
+      const discovered = await this.gatewayClient.discoverVenueInstruments(this.venue, {
+        search: parseVenuePrefix(rawTicker).ticker,
+      });
+      const venueMatched = discovered.filter(
+        (inst) => inst.venue.trim().toLowerCase() === this.venue && inst.active !== false,
+      );
+      if (venueMatched.length > 0) {
+        for (const inst of venueMatched) {
+          this.registerLookupKeys(this.instrumentsByLookupKey, inst);
+        }
+        const hit = this.lookupLocalInstrument(rawTicker);
+        if (hit) {
+          void this.gatewayClient.selectVenueInstrument(this.venue, hit.instrumentId).catch(() => {});
+          return hit;
+        }
+      }
+    } catch {
+      // Ignore discovery fallback failures; stay isolated to this venue.
+    }
+    return null;
+  }
+
+  private async refreshVenueInstruments(): Promise<readonly Instrument[]> {
+    if (this.inflightInstrumentsLoad) {
+      return this.inflightInstrumentsLoad;
+    }
+    const promise = this.gatewayClient
+      .listInstruments()
+      .then((all) => {
+        this.setInstruments(all);
+        return this.venueInstruments;
+      })
+      .finally(() => {
+        this.inflightInstrumentsLoad = null;
+      });
+    this.inflightInstrumentsLoad = promise;
+    return promise;
+  }
+
+  private resolveLimitBars(timeframe: Timeframe, range: BarRange, cutoffTs: number): number {
+    if (range.limit !== undefined && Number.isFinite(range.limit)) {
+      return Math.min(MAX_QUERY_LIMIT_BARS, Math.max(1, Math.trunc(range.limit)));
+    }
+    if (range.from !== undefined && Number.isFinite(range.from)) {
+      const span = Math.max(0, cutoffTs - range.from);
+      const tfMs = talariaTimeframeToMs(timeframe);
+      return Math.min(MAX_QUERY_LIMIT_BARS, Math.max(1, Math.ceil(span / tfMs) + 2));
+    }
+    return DEFAULT_QUERY_LIMIT_BARS;
+  }
+
+  private ensureGatewaySubscription(): void {
+    if (this.gatewayEventUnsub || this.subscriptions.size === 0) {
+      return;
+    }
+    this.gatewayEventUnsub = this.gatewayClient.subscribeEvents((event: CoreEvent) => {
+      if (event.type === "market.tick") {
+        const { tick } = event;
+        if (
+          tick.instrumentId !== tick.bar.instrumentId ||
+          tick.timeframe !== tick.bar.timeframe
+        ) {
+          return;
+        }
+        const ohlcv = barRecordToOhlcv(tick.bar);
+        if (!ohlcv) return;
+        for (const sub of this.subscriptions.values()) {
+          if (
+            !sub.disposed &&
+            sub.instrumentId === tick.instrumentId &&
+            sub.talariaTimeframe === tick.timeframe
+          ) {
+            sub.onBar(ohlcv);
+          }
+        }
+      } else if (event.type === "market.bars_backfilled") {
+        const matchingBars = normalizeOhlcvBars(
+          event.bars.filter(
+            (b) => b.instrumentId === event.instrumentId && b.timeframe === event.timeframe,
+          ),
+        );
+        if (matchingBars.length === 0) return;
+        for (const sub of this.subscriptions.values()) {
+          if (
+            !sub.disposed &&
+            sub.instrumentId === event.instrumentId &&
+            sub.talariaTimeframe === event.timeframe
+          ) {
+            for (const bar of matchingBars) {
+              sub.onBar(bar);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  get isInstrumentsLoaded(): boolean {
+    return this.hasLoadedInstruments;
+  }
+}
+
+export interface CreateTalariaProvidersOptions {
+  readonly venues: readonly VenueDescriptor[];
+  readonly gatewayClient: TalariaGatewayClient;
+  readonly instruments?: readonly Instrument[];
+  readonly venueCapabilities?: readonly VenueDataCapability[];
+  readonly onLoadingChange?: (venue: string, loadingCount: number) => void;
+  readonly onBarsLoaded?: (info: {
+    readonly venue: string;
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly barCount: number;
+  }) => void;
+}
+
+export interface TalariaProviderRegistryBundle {
+  readonly factories: Record<string, () => TalariaGatewayProvider>;
+  readonly instances: Map<string, TalariaGatewayProvider>;
+}
+
+export function createTalariaGatewayProviders(
+  options: CreateTalariaProvidersOptions,
+): TalariaProviderRegistryBundle {
+  const instances = new Map<string, TalariaGatewayProvider>();
+  const factories: Record<string, () => TalariaGatewayProvider> = {};
+
+  const capabilityByVenue = new Map<string, VenueDataCapability>();
+  for (const cap of options.venueCapabilities ?? []) {
+    capabilityByVenue.set(cap.venue.trim().toLowerCase(), cap);
+  }
+
+  const activeVenues = options.venues.filter((v) => v.status === "ACTIVE");
+  const venueNames = new Set<string>();
+  const displayNameByVenue = new Map<string, string>();
+
+  for (const v of activeVenues) {
+    const name = v.venue.trim().toLowerCase();
+    if (!name) continue;
+    venueNames.add(name);
+    displayNameByVenue.set(name, v.displayName);
+  }
+
+  if (venueNames.size === 0 && options.instruments) {
+    for (const inst of options.instruments) {
+      const name = inst.venue.trim().toLowerCase();
+      if (name) {
+        venueNames.add(name);
+      }
+    }
+  }
+
+  for (const venueName of venueNames) {
+    const cap = capabilityByVenue.get(venueName);
+    const provider = new TalariaGatewayProvider({
+      venue: venueName,
+      displayName: displayNameByVenue.get(venueName),
+      gatewayClient: options.gatewayClient,
+      instruments: options.instruments,
+      supportedTimeframes: cap?.bars.supportedTimeframes,
+      onLoadingChange: options.onLoadingChange
+        ? (count) => options.onLoadingChange?.(venueName, count)
+        : undefined,
+      onBarsLoaded: options.onBarsLoaded
+        ? (info) => options.onBarsLoaded?.({ venue: venueName, ...info })
+        : undefined,
+    });
+    instances.set(venueName, provider);
+    factories[venueName] = () => provider;
+  }
+
+  return { factories, instances };
+}
