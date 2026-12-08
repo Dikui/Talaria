@@ -125,6 +125,7 @@ export interface TalariaChromeCallbacks {
 interface DockStripElements {
   readonly rootEl: HTMLElement;
   readonly toggleBtn: HTMLButtonElement;
+  readonly chevronEl: HTMLElement;
   readonly titleEl: HTMLElement;
   readonly countsEl: HTMLElement;
   readonly highlightBadgeEl: HTMLElement;
@@ -384,6 +385,24 @@ function getAlertsDockSectionLabel(section: AlertsDockSection, locale: Workbench
   }
 }
 
+function getAlertsDockSectionCount(
+  section: AlertsDockSection,
+  snapshot: TalariaChromeSnapshot,
+): number | null {
+  switch (section) {
+    case "all":
+      return null;
+    case "alerts":
+      return snapshot.activeAlertCount;
+    case "triggers":
+      return snapshot.triggerCount;
+    case "snapshots":
+      return snapshot.snapshotCount;
+    case "audit":
+      return snapshot.auditCount;
+  }
+}
+
 function emitPortals(state: ChromeHostState): void {
   state.callbacks.onPortalsChange?.({ ...state.portals });
 }
@@ -451,9 +470,11 @@ function syncDockStripUI(state: ChromeHostState): void {
   strip.rootEl.classList.toggle("is-highlighted", state.alertsDockHighlighted);
 
   strip.toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  strip.chevronEl.textContent = open ? "▾" : "▸";
   strip.titleEl.textContent = isZh ? "预警与审计" : "Alerts & Audit";
 
   const { activeAlertCount, triggerCount, snapshotCount, auditCount } = state.snapshot;
+  strip.countsEl.hidden = open;
   strip.countsEl.textContent = isZh
     ? `规则 ${activeAlertCount} · 触发 ${triggerCount} · 快照 ${snapshotCount} · 审计 ${auditCount}`
     : `${activeAlertCount} alerts · ${triggerCount} triggers · ${snapshotCount} snapshots · ${auditCount} audit`;
@@ -477,7 +498,9 @@ function syncDockStripUI(state: ChromeHostState): void {
   for (const btn of Array.from(strip.sectionBarEl.querySelectorAll<HTMLButtonElement>("button"))) {
     const sec = btn.dataset.section as AlertsDockSection | undefined;
     if (!sec) continue;
-    btn.textContent = getAlertsDockSectionLabel(sec, state.snapshot.locale);
+    const label = getAlertsDockSectionLabel(sec, state.snapshot.locale);
+    const count = getAlertsDockSectionCount(sec, state.snapshot);
+    btn.textContent = count === null ? label : `${label} ${count}`;
     const active = sec === state.alertsDockSection;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
@@ -511,6 +534,12 @@ function createDockStripElements(state: ChromeHostState, ctx: WidgetContext): Do
   toggleBtn.className = "talaria-alerts-dock-toggle";
   toggleBtn.dataset.testid = "vela-alerts-dock-toggle";
 
+  const chevronEl = doc.createElement("span");
+  chevronEl.className = "talaria-alerts-dock-chevron";
+  chevronEl.dataset.testid = "vela-alerts-dock-chevron";
+  chevronEl.setAttribute("aria-hidden", "true");
+  chevronEl.textContent = "▸";
+
   const titleEl = doc.createElement("span");
   titleEl.className = "talaria-alerts-dock-title";
 
@@ -521,14 +550,17 @@ function createDockStripElements(state: ChromeHostState, ctx: WidgetContext): Do
 
   const countsEl = doc.createElement("span");
   countsEl.className = "talaria-alerts-dock-counts";
+  countsEl.dataset.testid = "vela-alerts-dock-counts";
 
-  toggleBtn.append(titleEl, highlightBadgeEl, countsEl);
+  toggleBtn.append(chevronEl, titleEl, highlightBadgeEl, countsEl);
 
   const controlsEl = doc.createElement("div");
   controlsEl.className = "talaria-alerts-dock-controls";
 
   const sectionBarEl = doc.createElement("div");
   sectionBarEl.className = "talaria-alerts-dock-sections";
+  sectionBarEl.dataset.testid = "vela-alerts-dock-sections";
+  sectionBarEl.hidden = true;
   const sections: readonly AlertsDockSection[] = ["all", "alerts", "triggers", "snapshots", "audit"];
   for (const sec of sections) {
     const secBtn = doc.createElement("button");
@@ -578,6 +610,7 @@ function createDockStripElements(state: ChromeHostState, ctx: WidgetContext): Do
   return {
     rootEl,
     toggleBtn,
+    chevronEl,
     titleEl,
     countsEl,
     highlightBadgeEl,

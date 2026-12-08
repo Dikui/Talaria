@@ -565,11 +565,18 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
 
     const dockEl = screen.getByTestId("vela-alerts-dock");
     const toggleBtn = screen.getByTestId("vela-alerts-dock-toggle");
+    const chevronEl = screen.getByTestId("vela-alerts-dock-chevron");
+    const countsEl = screen.getByTestId("vela-alerts-dock-counts");
+    const sectionsEl = screen.getByTestId("vela-alerts-dock-sections");
     const bodyEl = screen.getByTestId("vela-alerts-dock-body");
 
     expect(dockEl.getAttribute("data-open")).toBe("false");
     expect(dockEl.getAttribute("data-highlighted")).toBe("false");
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(chevronEl.textContent).toBe("▸");
+    expect(countsEl.hidden).toBe(false);
+    expect(sectionsEl.hidden).toBe(true);
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(true);
     expect(bodyEl.hidden).toBe(true);
 
     // New trigger arrives while collapsed -> highlights dockStrip
@@ -607,6 +614,12 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     fireEvent.click(toggleBtn);
     expect(dockEl.getAttribute("data-open")).toBe("true");
     expect(dockEl.getAttribute("data-highlighted")).toBe("false");
+    expect(chevronEl.textContent).toBe("▾");
+    expect(countsEl.hidden).toBe(true);
+    expect(sectionsEl.hidden).toBe(false);
+    expect(screen.getByTestId("vela-alerts-dock-sec-all").textContent).toBe("All");
+    expect(screen.getByTestId("vela-alerts-dock-sec-triggers").textContent).toBe("Triggers 1");
+    expect(screen.getByTestId("vela-alerts-dock-sec-alerts").textContent).toBe("Alerts 0");
     expect(bodyEl.hidden).toBe(false);
     expect(within(bodyEl).getByTestId("panel-alerts-audit").textContent).toContain("Crossed 70000");
 
@@ -617,6 +630,9 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     // Collapse again
     fireEvent.click(toggleBtn);
     expect(dockEl.getAttribute("data-open")).toBe("false");
+    expect(chevronEl.textContent).toBe("▸");
+    expect(countsEl.hidden).toBe(false);
+    expect(sectionsEl.hidden).toBe(true);
     expect(spy.coverSpy).toHaveBeenCalledWith(false);
   });
 

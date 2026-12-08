@@ -4828,6 +4828,15 @@ body,
   background: var(--talaria-hover);
 }
 
+.talaria-alerts-dock-chevron {
+  color: var(--talaria-muted);
+  font-size: 11px;
+  line-height: 1;
+  width: 10px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
 .talaria-alerts-dock-title {
   font-weight: 600;
 }
@@ -4835,6 +4844,7 @@ body,
 .talaria-alerts-dock-counts {
   color: var(--talaria-muted);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4873,6 +4883,7 @@ body,
   border-radius: 4px;
   padding: 2px 7px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
@@ -4888,6 +4899,10 @@ body,
   border-top: 1px solid var(--talaria-border);
   background: var(--talaria-surface);
   padding: 8px 10px;
+}
+
+.talaria-alerts-dock [hidden] {
+  display: none;
 }
 
 .talaria-alerts-dock[data-vela-cover] .talaria-alerts-dock-body {
