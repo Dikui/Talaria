@@ -25,7 +25,7 @@ _Avoid_: Admin console, chatbot window
 _Avoid_: Separate backtest codebase, ad-hoc scraper
 
 **External Agent（外部智能体）**:
-运行在系统边界之外、仅经权限与接口层受控接入的智能体客户端，权限严格限定为只读、提交提议草稿与预留的单向停止。
+运行在系统边界之外、仅经权限与接口层受控接入的智能体客户端；首期在非交易分析范围内按 `AI` 来源读取数据、调用下载器、绘制图表标记、管理盘面预警并校验热加载插件，未来交易执行与单向停止解锁保留人工门禁。
 _Avoid_: Built-in trading bot, autonomous order sender
 
 ## 数据与时点语义
@@ -81,7 +81,7 @@ _Avoid_: Hardcoded venue flag, guessed retention
 ## 插件、看盘与人机协同
 
 **Plugin（插件）**:
-遵循统一无副作用纯计算契约与可选图表渲染描述、可独立增删与动态启停的扩展单元，涵盖第 3 类特征/微结构与第 4 类策略信号（区别于仅作前端视觉参考的 Vela 原生第 2 类看盘辅助指标），由确定性核心与研究工具同源计算并向界面投影。
+遵循统一无副作用纯计算契约与可选图表渲染描述、由人工或外部智能体编写并经安全与防前视校验后可热加载的扩展单元，在前台按功能归入技术指标、市场结构或交易信号（与纯视觉看盘指标通过能力标签区分），由确定性核心与研究工具同源计算并向界面投影。
 _Avoid_: Dual-language operator, hardcoded study
 
 **Signal Schema（信号声明）**:
@@ -97,11 +97,11 @@ _Avoid_: Blocking scan request, auto grid optimizer
 _Avoid_: Live feed mutation, mutable replay mode
 
 **Output Source（产出来源）**:
-标识任一图表标记、预警、简报或草稿由谁直接产出的四类互斥标签：人工操作（`HUMAN`）、确定性插件产生（`DETERMINISTIC`）、智能体自主产生（`AGENT`）、人工交互驱动智能体产生（`CO_PILOT`）；同一领域概念不按来源另起名称。
-_Avoid_: AI level, AI trendline, author string
+标识任一图表标记、预警、简报、插件或草稿由谁直接产出的三类互斥标签：人工（`HUMAN`）、脚本（`SCRIPT`，指系统内置确定性插件与预警规则，不再单设外部脚本）、AI（`AI`，合并原自主智能体与人机协同）；三类彼此隔离、互相可读、非交易内容不跨来源互删，同一领域概念不按来源另起名称。
+_Avoid_: AI level, AI trendline, author string, CO_PILOT source split
 
 **Chart Overlay（图表标记）**:
-附着在交易标的时间-价格坐标系上的结构化图元集合（含市场结构与注释），处于单一图层并按“产出来源 × 类型”筛选；人工编辑非本人来源的标记时生成来源为人的新版本并保留原来源链。
+附着在交易标的时间-价格坐标系上的结构化图元集合（含市场结构与注释），处于单一图层并按三类产出来源与几何类型筛选；三类互相可读但不跨来源互删改，人工编辑非本人来源标记时生成来源为人的新版本并保留原来源链，停用操作均做软停用留痕。
 _Avoid_: Separate AI layer, raw canvas shape
 
 **Market Structure（市场结构）**:
@@ -125,11 +125,15 @@ _Avoid_: Spoof wall, single-tick peak, raw L2 book
 _Avoid_: AI trendline, repainted ray
 
 **Alert（盘面预警）**:
-绑定在交易标的、指标或市场结构上的确定性触发条件，触发时固化证据快照并向界面发送通知。
+绑定在交易标的、指标或市场结构上的确定性触发条件（支持按人工、脚本、AI 三类来源隔离管理新建、修改、暂停、恢复与软停用），触发时固化证据快照并向界面发送通知及唤醒事件。
 _Avoid_: Cron poll
 
+**Wakeup Event（唤醒事件）**:
+由人工图表选区（单根/多根 K 线或画线）或系统内置脚本盘面预警触发、绑定证据快照与分析口径（实盘全量看或回测不看未来）的统一协同事件，经剪贴板、主动查询、实时事件流与 Webhook 回调分发给外部智能体。
+_Avoid_: Ad-hoc prompt copy, alert-only log
+
 **Proposal Draft（提议草稿）**:
-外部智能体经权限与接口层提交的待人工审阅产物（如图表标记草稿、异动解读简报，或预留的交易计划草稿），未经人工在界面确认不得升格为正式指令。
+经权限与接口层提交的待人工审阅产物，现收敛为预留给未来高危指令（如二期交易计划草稿）的门禁队列，未经人工在界面确认不得升格执行。
 _Avoid_: Direct agent write, auto-executed order
 
 **Audit Record（审计记录）**:
