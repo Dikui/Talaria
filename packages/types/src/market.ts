@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assertDecimalStr, normalizeDecimalStr, type DecimalStr } from "./decimal.js";
+import { OutputSourceSchema, type OutputSource } from "./output-source.js";
 
 /**
  * Zod schema validating and branding finite base-10 decimal strings.
@@ -317,6 +318,7 @@ export const DownloadJobSchema = z.object({
   startTs: z.number().int().nonnegative(),
   endTs: z.number().int().nonnegative(),
   state: DownloadJobStateSchema,
+  source: OutputSourceSchema.optional(),
   progressPct: z.number().int().min(0).max(100),
   barsDownloaded: z.number().int().nonnegative(),
   derivativesDownloaded: z.number().int().nonnegative(),
@@ -329,6 +331,10 @@ export const DownloadJobSchema = z.object({
 
 export type DownloadJob = z.infer<typeof DownloadJobSchema>;
 
+export function resolveDownloadJobSource(job: Pick<DownloadJob, "source">): OutputSource {
+  return job.source ?? "HUMAN";
+}
+
 export const CreateDownloadJobInputSchema = z.object({
   instrumentId: z.string().min(1),
   timeframes: z.array(TimeframeSchema).min(1).optional(),
@@ -337,6 +343,7 @@ export const CreateDownloadJobInputSchema = z.object({
   rangePreset: DownloadRangePresetSchema.optional(),
   startTs: z.number().int().nonnegative().optional(),
   endTs: z.number().int().nonnegative().optional(),
+  source: OutputSourceSchema.optional(),
 });
 
 export type CreateDownloadJobInput = z.infer<typeof CreateDownloadJobInputSchema>;
@@ -346,6 +353,19 @@ export const BarGapWindowSchema = z.object({
   endTs: z.number().int().nonnegative(),
 });
 export type BarGapWindow = z.infer<typeof BarGapWindowSchema>;
+
+export const LocalTimeframeCoverageSchema = z.object({
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  isArchived: z.boolean(),
+  earliestBarTs: z.number().int().nonnegative().nullable(),
+  latestBarTs: z.number().int().nonnegative().nullable(),
+  barCount: z.number().int().nonnegative(),
+  coveredIntervals: z.array(BarGapWindowSchema),
+  gapWindows: z.array(BarGapWindowSchema),
+  venueEarliestBarTs: z.number().int().nonnegative().optional(),
+});
+export type LocalTimeframeCoverage = z.infer<typeof LocalTimeframeCoverageSchema>;
 
 export const TimeframeCoverageSummarySchema = z.object({
   timeframe: TimeframeSchema,

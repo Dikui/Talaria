@@ -1277,4 +1277,78 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     await foundation.close();
   });
+
+  // Provenance: Ticket 05 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("persists DownloadJob source, enforces VenueDataCapability bounds, and reports getLocalTimeframeCoverage", async () => {
+    const dataDir = makeTempDir();
+    const baseTs = Date.UTC(2026, 0, 10, 0, 0, 0);
+    const nowTs = baseTs + 600_000;
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const since = opts?.sinceTs ?? baseTs;
+        return [
+          { ...makeClosedBar(inst.instrumentId, since, since + 60_000, "50000"), timeframe: tf },
+        ];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      now: () => nowTs,
+    });
+
+    // Rejects unsupported OKX timeframe ("8h") per VenueDataCapability
+    await expect(
+      foundation.enqueueDownloadJob({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["8h"],
+        rangePreset: "7d",
+        source: "AI",
+      }),
+    ).rejects.toThrow(/Unsupported timeframe/i);
+
+    // Rejects range strictly preceding venue earliest history
+    await expect(
+      foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1h"],
+        startTs: Date.UTC(2016, 0, 1),
+        endTs: Date.UTC(2016, 1, 1),
+        source: "AI",
+      }),
+    ).rejects.toThrow(/earliest history/i);
+
+    // Persists AI source and clamps startTs to venue earliest history
+    const aiJob = await foundation.enqueueDownloadJob({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1m"],
+      startTs: baseTs,
+      endTs: baseTs + 120_000,
+      includeDerivatives: false,
+      source: "AI",
+    });
+    expect(aiJob.source).toBe("AI");
+    await foundation.waitForDownloadsIdle();
+
+    const persisted = foundation.listDownloadJobs().find((j) => j.jobId === aiJob.jobId);
+    expect(persisted?.source).toBe("AI");
+    expect(persisted?.state).toBe("COMPLETED");
+
+    const cov = await foundation.getLocalTimeframeCoverage("BINANCE:BTC-USDT-PERP", "1m");
+    expect(cov.isArchived).toBe(true);
+    expect(cov.barCount).toBeGreaterThanOrEqual(1);
+    expect(cov.coveredIntervals.length).toBeGreaterThanOrEqual(1);
+
+    const emptyCov = await foundation.getLocalTimeframeCoverage("OKX:ETH-USDT-PERP", "15m");
+    expect(emptyCov.isArchived).toBe(false);
+    expect(emptyCov.barCount).toBe(0);
+    expect(emptyCov.coveredIntervals).toEqual([]);
+
+    await foundation.close();
+  });
 });

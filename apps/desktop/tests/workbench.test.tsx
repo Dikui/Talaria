@@ -1060,11 +1060,30 @@ function makeFakeGatewayClient(overrides?: {
     },
     controlDownloadJob: async (jobId, action) => {
       calls.controlDownloadJob(jobId, action);
-      const existing = downloadJobs.find((j) => j.jobId === jobId)!;
+      const existing = downloadJobs.find((j) => j.jobId === jobId) ?? {
+        jobId,
+        venue: "okx",
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["15m"] as const,
+        includeDerivatives: false,
+        rangePreset: "7d" as const,
+        startTs: 1_699_400_000_000,
+        endTs: 1_700_000_240_000,
+        state: "RUNNING" as const,
+        source: "AI" as const,
+        progressPct: 30,
+        barsDownloaded: 120,
+        derivativesDownloaded: 0,
+        coverage: { bytesOnDisk: 1024 },
+        createdTs: 1_700_000_265_000,
+        updatedTs: 1_700_000_270_000,
+      };
       const nextState =
         action === "pause" ? "PAUSED" : action === "resume" ? "RUNNING" : "CANCELLED";
       const updated: DownloadJob = { ...existing, state: nextState };
-      downloadJobs = downloadJobs.map((j) => (j.jobId === jobId ? updated : j));
+      downloadJobs = downloadJobs.some((j) => j.jobId === jobId)
+        ? downloadJobs.map((j) => (j.jobId === jobId ? updated : j))
+        : [updated, ...downloadJobs];
       return updated;
     },
     listLocalDatasets: async () => {
@@ -1916,6 +1935,41 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(calls.deleteArchivedDataset).toHaveBeenCalledWith("OKX:ETH-USDT-PERP");
       expect(screen.queryByTestId("local-dataset-OKX:ETH-USDT-PERP")).toBeNull();
+    });
+
+    // AI-initiated DownloadJob shows AI source badge and is cancelable from DataDownloadsModal
+    await act(async () => {
+      emitEvent({
+        type: "download.updated",
+        tsUtc: 1_700_000_270_000,
+        job: {
+          jobId: "dl-ai-1",
+          venue: "okx",
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframes: ["15m"],
+          includeDerivatives: false,
+          rangePreset: "7d",
+          startTs: 1_699_400_000_000,
+          endTs: 1_700_000_240_000,
+          state: "RUNNING",
+          source: "AI",
+          progressPct: 30,
+          currentStep: "Bars 15m",
+          barsDownloaded: 120,
+          derivativesDownloaded: 0,
+          coverage: { bytesOnDisk: 1024 },
+          createdTs: 1_700_000_265_000,
+          updatedTs: 1_700_000_270_000,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("download-source-badge-dl-ai-1").textContent).toBe("AI 发起");
+    });
+    fireEvent.click(screen.getByTestId("cancel-job-dl-ai-1"));
+    await waitFor(() => {
+      expect(calls.controlDownloadJob).toHaveBeenCalledWith("dl-ai-1", "cancel");
     });
   });
 

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   CreateDownloadJobInputSchema,
   DownloadJobSchema,
+  resolveDownloadJobSource,
   type CreateDownloadJobInput,
   type DerivativeKind,
   type DownloadCoverageSummary,
@@ -12,6 +13,7 @@ import {
   type DownloadJobState,
   type DownloadRangePreset,
   type Instrument,
+  type OutputSource,
   type Timeframe,
 } from "@talaria/types";
 import { BINANCE_VENUE, OKX_VENUE, resolvePathInsideRoot } from "./catalog.js";
@@ -237,6 +239,7 @@ export class DownloadManager {
     this.ensureColumn("completed_keys_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("skip_bars", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("derivative_granularities_json", "TEXT");
+    this.ensureColumn("source", "TEXT NOT NULL DEFAULT 'HUMAN'");
 
     // Recover interrupted RUNNING jobs on restart
     db
@@ -333,10 +336,10 @@ export class DownloadManager {
         INSERT INTO download_jobs (
           job_id, venue, instrument_id, timeframes_json, include_derivatives,
           derivative_granularities_json,
-          range_preset, start_ts, end_ts, state, progress_pct,
+          range_preset, start_ts, end_ts, state, source, progress_pct,
           bars_downloaded, derivatives_downloaded, current_step, error_message,
           coverage_json, created_ts, updated_ts, skip_bars
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
           state = excluded.state,
           progress_pct = excluded.progress_pct,
@@ -361,6 +364,7 @@ export class DownloadManager {
         validated.startTs,
         validated.endTs,
         validated.state,
+        resolveDownloadJobSource(validated),
         validated.progressPct,
         validated.barsDownloaded,
         validated.derivativesDownloaded,
@@ -399,6 +403,9 @@ export class DownloadManager {
       startTs: row.start_ts,
       endTs: row.end_ts,
       state: row.state,
+      ...(row.source === "HUMAN" || row.source === "SCRIPT" || row.source === "AI"
+        ? { source: row.source }
+        : {}),
       progressPct: row.progress_pct,
       barsDownloaded: row.bars_downloaded,
       derivativesDownloaded: row.derivatives_downloaded,
@@ -461,6 +468,7 @@ export class DownloadManager {
     endTs: number,
     includeDerivatives: boolean,
     skipBars: boolean,
+    source: OutputSource,
     derivativeGranularities?: readonly string[],
     dedupCompletedAfterSeq?: number,
   ): DownloadJob | null {
@@ -479,6 +487,9 @@ export class DownloadManager {
       .all(instrumentId) as Record<string, unknown>[];
     for (const row of rows) {
       const existing = this.rowToJob(row);
+      if (resolveDownloadJobSource(existing) !== source) {
+        continue;
+      }
       if (existing.state === "COMPLETED") {
         const seq = this.completedSeqByJobId.get(existing.jobId) ?? 0;
         if (dedupCompletedAfterSeq === undefined || seq <= dedupCompletedAfterSeq) {
@@ -543,8 +554,9 @@ export class DownloadManager {
     const parsed = CreateDownloadJobInputSchema.parse(input);
     const instrument = this.runner.resolveInstrument(parsed.instrumentId);
     const nowTs = this.now();
+    const source: OutputSource = parsed.source ?? "HUMAN";
     const rangePreset: DownloadRangePreset = parsed.rangePreset ?? "30d";
-    const { startTs, endTs } = resolveRangeBounds(
+    const resolvedBounds = resolveRangeBounds(
       rangePreset,
       parsed.startTs,
       parsed.endTs,
@@ -552,8 +564,30 @@ export class DownloadManager {
       instrument.contractType,
       instrument.venue,
     );
+    let { startTs } = resolvedBounds;
+    const { endTs } = resolvedBounds;
     const timeframes: readonly Timeframe[] = parsed.timeframes ?? ["1m", "15m", "1h"];
     const venueCap = getVenueCapability(instrument.venue);
+    if (venueCap) {
+      const supportedSet = new Set<Timeframe>(venueCap.bars.supportedTimeframes);
+      const unsupportedTimeframes = timeframes.filter((tf) => !supportedSet.has(tf));
+      if (unsupportedTimeframes.length > 0) {
+        throw new Error(
+          `Unsupported timeframe(s) [${unsupportedTimeframes.join(", ")}] for venue ${instrument.venue} (supported: ${venueCap.bars.supportedTimeframes.join(", ")})`,
+        );
+      }
+      const capEarliest = getVenueEarliestBarHistoryTs(instrument.venue, instrument.contractType);
+      if (capEarliest !== undefined) {
+        if (parsed.endTs !== undefined && parsed.endTs < capEarliest) {
+          throw new Error(
+            `Requested endTs (${parsed.endTs}) precedes ${instrument.venue} ${instrument.contractType} earliest history (${capEarliest})`,
+          );
+        }
+        if (startTs < capEarliest) {
+          startTs = Math.min(endTs, capEarliest);
+        }
+      }
+    }
     const hasDownloadableDerivatives = venueCap
       ? venueCap.derivatives.some((d) => d.downloadable && d.tier !== "UNAVAILABLE")
       : true;
@@ -565,6 +599,21 @@ export class DownloadManager {
       includeDerivatives && parsed.derivativeGranularities && parsed.derivativeGranularities.length > 0
         ? Array.from(new Set(parsed.derivativeGranularities))
         : undefined;
+    if (venueCap && derivativeGranularities) {
+      const supportedGrans = new Set<string>();
+      for (const deriv of venueCap.derivatives) {
+        if (!deriv.downloadable || deriv.tier === "UNAVAILABLE") continue;
+        for (const g of deriv.granularities) {
+          supportedGrans.add(g.granularity);
+        }
+      }
+      const unsupportedGrans = derivativeGranularities.filter((g) => !supportedGrans.has(g));
+      if (unsupportedGrans.length > 0) {
+        throw new Error(
+          `Unsupported derivative granularity(ies) [${unsupportedGrans.join(", ")}] for venue ${instrument.venue}`,
+        );
+      }
+    }
     const skipBars = options?.skipBars === true;
 
     const existing = this.findCoveringActiveJob(
@@ -574,6 +623,7 @@ export class DownloadManager {
       endTs,
       includeDerivatives,
       skipBars,
+      source,
       derivativeGranularities,
       options?.dedupCompletedAfterSeq,
     );
@@ -592,6 +642,7 @@ export class DownloadManager {
       startTs,
       endTs,
       state: "QUEUED",
+      source,
       progressPct: 0,
       barsDownloaded: 0,
       derivativesDownloaded: 0,

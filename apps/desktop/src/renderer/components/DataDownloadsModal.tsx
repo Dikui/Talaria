@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TIMEFRAMES,
+  resolveDownloadJobSource,
   type DerivativeCoverageSummary,
   type DownloadJob,
   type DownloadRangePreset,
@@ -1079,7 +1080,9 @@ export function DataDownloadsModal({
                 {downloadJobs.length === 0 ? (
                   <div className="empty-state">{t.emptyDownloadJobs}</div>
                 ) : (
-                  downloadJobs.map((job) => (
+                  downloadJobs.map((job) => {
+                    const jobSource = resolveDownloadJobSource(job);
+                    return (
                     <div
                       key={job.jobId}
                       className="download-job-card"
@@ -1088,6 +1091,12 @@ export function DataDownloadsModal({
                       <div className="download-job-header">
                         <div className="download-job-title">
                           <strong>{job.instrumentId}</strong>
+                          <span
+                            className={`source-badge source-${jobSource.toLowerCase()}`}
+                            data-testid={`download-source-badge-${job.jobId}`}
+                          >
+                            {t.downloadSourceLabels[jobSource]}
+                          </span>
                           <span className="kind-badge">
                             {t.downloadRangePresets[job.rangePreset]} · {job.timeframes.join(", ")}
                           </span>
@@ -1138,7 +1147,8 @@ export function DataDownloadsModal({
 
                       {renderJobActions(job)}
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

@@ -35,6 +35,7 @@ import {
   type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
+  type LocalTimeframeCoverage,
   type MarketTickEvent,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
@@ -88,6 +89,7 @@ import { SnapshotStore } from "./snapshot-store.js";
 import {
   getVenueCapability,
   getVenueDownloadableDerivativeWindow,
+  getVenueEarliestBarHistoryTs,
   listVenueCapabilities,
 } from "./venue-capabilities.js";
 import { ViewingCacheStore } from "./viewing-cache-store.js";
@@ -1173,6 +1175,7 @@ export class TalariaDataFoundation implements DataFoundation {
         rangePreset: "incremental",
         startTs,
         endTs,
+        source: "SCRIPT",
       });
     } catch {
       // Non-fatal: background gap-bridge enqueue failure must not break foreground query/stream
@@ -1678,6 +1681,119 @@ export class TalariaDataFoundation implements DataFoundation {
     }
 
     return datasets;
+  }
+
+  async getLocalTimeframeCoverage(
+    instrumentId: string,
+    timeframe: Timeframe,
+  ): Promise<LocalTimeframeCoverage> {
+    this.assertOpen();
+    const instrument = this.tryResolveInstrument(instrumentId);
+    const venueEarliestBarTs = instrument
+      ? getVenueEarliestBarHistoryTs(instrument.venue, instrument.contractType)
+      : undefined;
+    const isArchived = this.isArchivedInstrument(instrumentId);
+    const streamKey = `${instrumentId}|${timeframe}`;
+    const sessionIntervals = this.sessionHistoryCoverage.get(streamKey) ?? [];
+
+    if (isArchived) {
+      const barPartitions = this.manifestStore.listActivePartitions({
+        dataKind: "bars",
+        instrumentId,
+        subKey: timeframe,
+      });
+      const hotTsEvents = this.hotStore.readBarTsEvents(instrumentId, timeframe);
+      const tfCov = await this.summarizeBarTimeframeCached(
+        instrumentId,
+        timeframe,
+        barPartitions,
+        hotTsEvents,
+      );
+      if (!tfCov) {
+        const mergedSession = mergeCoverageIntervals(sessionIntervals);
+        return {
+          instrumentId,
+          timeframe,
+          isArchived: true,
+          earliestBarTs: mergedSession[0]?.startTs ?? null,
+          latestBarTs:
+            mergedSession.length > 0
+              ? alignBarOpenFloor(mergedSession[mergedSession.length - 1]!.endTs - 1, timeframe)
+              : null,
+          barCount: 0,
+          coveredIntervals: mergedSession,
+          gapWindows: [],
+          ...(venueEarliestBarTs !== undefined ? { venueEarliestBarTs } : {}),
+        };
+      }
+      const verifiedCoverage = this.manifestStore.getBarCoverage(instrumentId, timeframe);
+      const gapWindows = subtractVerifiedGapWindows(
+        tfCov.gapWindows,
+        verifiedCoverage,
+        timeframe,
+      );
+      const gapIntervals = gapWindows.map((g) => ({
+        startTs: g.startTs,
+        endTs: barCloseTs(g.endTs, timeframe),
+      }));
+      const fullSpan = {
+        startTs: tfCov.earliestBarTs,
+        endTs: barCloseTs(tfCov.latestBarTs, timeframe),
+      };
+      const archiveIntervals = subtractCoverageIntervals(fullSpan, gapIntervals);
+      const coveredIntervals = mergeCoverageIntervals([...archiveIntervals, ...sessionIntervals]);
+      return {
+        instrumentId,
+        timeframe,
+        isArchived: true,
+        earliestBarTs: tfCov.earliestBarTs,
+        latestBarTs: tfCov.latestBarTs,
+        barCount: tfCov.barCount,
+        coveredIntervals,
+        gapWindows,
+        ...(venueEarliestBarTs !== undefined ? { venueEarliestBarTs } : {}),
+      };
+    }
+
+    const viewingRows = this.viewingCache.readBarsForQuery(
+      instrumentId,
+      timeframe,
+      Number.MAX_SAFE_INTEGER,
+    );
+    const sessionRows = this.getSessionHistoryHotRows(
+      instrumentId,
+      timeframe,
+      Number.MAX_SAFE_INTEGER,
+    );
+    const byTs = new Map<number, BarRecord>();
+    for (const row of [...viewingRows, ...sessionRows]) {
+      if (row.bar.isClosed) {
+        byTs.set(row.bar.tsEvent, row.bar);
+      }
+    }
+    const closedBars = Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+    const barIntervals = deriveCoverageFromBars(closedBars);
+    const viewingIntervals = this.viewingCache.getBarCoverage(instrumentId, timeframe);
+    const coveredIntervals = mergeCoverageIntervals([
+      ...barIntervals,
+      ...viewingIntervals,
+      ...sessionIntervals,
+    ]);
+    const gapWindows = findBarGaps(closedBars).map((g) => ({
+      startTs: g.startTs,
+      endTs: Math.max(g.startTs, alignBarOpenFloor(g.endTs - 1, timeframe)),
+    }));
+    return {
+      instrumentId,
+      timeframe,
+      isArchived: false,
+      earliestBarTs: closedBars[0]?.tsEvent ?? null,
+      latestBarTs: closedBars.length > 0 ? closedBars[closedBars.length - 1]!.tsEvent : null,
+      barCount: closedBars.length,
+      coveredIntervals,
+      gapWindows,
+      ...(venueEarliestBarTs !== undefined ? { venueEarliestBarTs } : {}),
+    };
   }
 
   private countMissingClosedTailBars(

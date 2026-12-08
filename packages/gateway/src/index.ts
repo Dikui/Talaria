@@ -29,6 +29,11 @@ export {
   type ServiceDescriptor,
 } from "./http-server.js";
 export {
+  MCP_PROMPT_NAMES,
+  MCP_RESOURCE_TEMPLATES,
+  MCP_RESOURCE_URIS,
+} from "./mcp-resources-prompts.js";
+export {
   MCP_TOOL_NAMES,
   createMcpServer,
   type CreateMcpServerOptions,
@@ -36,16 +41,25 @@ export {
 export {
   GatewayError,
   PermissionGateway,
+  type AggregatedContextResult,
+  type CoverageReport,
   type GatewayCallerContext,
   type GatewayHistoricalScanRequest,
+  type GetAggregatedContextInput,
   type HistoricalScanHandler,
   type HistoricalScanInput,
   type PatchAlertRuleInput,
   type PatchWatchlistInput,
   type PermissionGatewayOptions,
   type PluginDescriptor,
+  type QueryMarketDataInput,
+  type QueryMarketDataResult,
   type ReviewDraftInput,
-  type ReviewDraftResult,
+  type ScreenerCoverageGap,
+  type ScreenerDerivativeFilter,
+  type ScreenerMatchItem,
+  type ScreenInstrumentsInput,
+  type ScreenInstrumentsResult,
   type SubmitDraftInput,
   type UpsertAlertRuleInput,
   type UpsertWatchlistInput,

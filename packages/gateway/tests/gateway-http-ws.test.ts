@@ -606,9 +606,33 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
         authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
+      body: JSON.stringify({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["15m"],
+        rangePreset: "7d",
+        includeDerivatives: false,
+      }),
+    });
+    expect(agentDlRes.status).toBe(201);
+    const agentJob = (await agentDlRes.json()) as { jobId: string; source?: string };
+    expect(agentJob.source).toBe("AI");
+    await dataFoundation.waitForDownloadsIdle();
+
+    const agentInspectDlRes = await fetch(`${descriptor.baseUrl}/api/downloads/${agentJob.jobId}`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(agentInspectDlRes.status).toBe(200);
+    expect(((await agentInspectDlRes.json()) as { source?: string }).source).toBe("AI");
+
+    const scriptDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
       body: JSON.stringify({ instrumentId: "OKX:BTC-USDT-PERP", rangePreset: "7d" }),
     });
-    expect(agentDlRes.status).toBe(403);
+    expect(scriptDlRes.status).toBe(403);
 
     const humanFocusRes = await fetch(`${descriptor.baseUrl}/api/streams/focus`, {
       method: "POST",
@@ -627,22 +651,38 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        instrumentId: "OKX:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframes: ["15m"],
         rangePreset: "7d",
         includeDerivatives: false,
       }),
     });
     expect(humanDlRes.status).toBe(201);
-    const createdJob = (await humanDlRes.json()) as { jobId: string };
+    const createdJob = (await humanDlRes.json()) as { jobId: string; source?: string };
+    expect(createdJob.source).toBe("HUMAN");
     await dataFoundation.waitForDownloadsIdle();
+
+    // EXTERNAL_AGENT cannot control HUMAN-initiated DownloadJob
+    const crossControlRes = await fetch(
+      `${descriptor.baseUrl}/api/downloads/${createdJob.jobId}/control`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "cancel" }),
+      },
+    );
+    expect(crossControlRes.status).toBe(403);
 
     const listDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
       headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
     });
     expect(listDlRes.status).toBe(200);
-    const jobs = (await listDlRes.json()) as Array<{ jobId: string; state: string }>;
+    const jobs = (await listDlRes.json()) as Array<{ jobId: string; state: string; source?: string }>;
     expect(jobs.some((j) => j.jobId === createdJob.jobId)).toBe(true);
+    expect(jobs.some((j) => j.jobId === agentJob.jobId && j.source === "AI")).toBe(true);
   });
 
   it("serves microstructure latest + pinned collector REST routes and forwards WS microstructure/pinned events", async () => {
@@ -2082,5 +2122,181 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(wsEvents.some((e) => e.type === "alert.updated")).toBe(true);
     expect(wsEvents.some((e) => e.type === "watchlist.updated")).toBe(true);
     expect(wsEvents.some((e) => e.type === "streams.pinned_updated")).toBe(true);
+  });
+
+  // Provenance: Ticket 05 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("serves time-scoped /api/market-data, aggregated /api/context, and /api/research/screener with LIVE vs BACKTEST & gap reporting", async () => {
+    const { descriptor, dataFoundation, core, baseTs } = await setupServer({ withPlugins: true });
+
+    // Seed an extra bar with tsAvailable in (backtestCutoff, now()] to test BACKTEST cutoff vs LIVE visibility
+    const backtestCutoff = baseTs + 150_000;
+    await dataFoundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 180_000,
+      tsAvailable: baseTs + 200_000,
+      open: assertDecimalStr("50300.0"),
+      high: assertDecimalStr("51200.0"),
+      low: assertDecimalStr("50250.0"),
+      close: assertDecimalStr("51100.0"),
+      volume: assertDecimalStr("40.000"),
+      isClosed: true,
+    });
+    await dataFoundation.ingestBar({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs,
+      tsAvailable: baseTs + 60_000,
+      open: assertDecimalStr("49950.0"),
+      high: assertDecimalStr("50100.0"),
+      low: assertDecimalStr("49900.0"),
+      close: assertDecimalStr("50050.0"),
+      volume: assertDecimalStr("10.000"),
+      isClosed: true,
+    });
+    await dataFoundation.ingestDerivative({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      kind: "funding_rate",
+      tsEvent: baseTs,
+      tsAvailable: baseTs + 60_000,
+      value: assertDecimalStr("0.0025"),
+    });
+
+    // 1. BACKTEST query truncates/excludes tsAvailable > cutoffTs while serving lookback <= cutoffTs
+    const btMarketRes = await fetch(`${descriptor.baseUrl}/api/market-data/query`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs: backtestCutoff,
+        startTs: baseTs - 300_000,
+        endTs: baseTs + 300_000,
+      }),
+    });
+    expect(btMarketRes.status).toBe(200);
+    const btMarket = (await btMarketRes.json()) as {
+      bars: BarRecord[];
+      truncatedToCutoff: boolean;
+      coverage: { status: string; missingRanges: Array<{ startTs: number; endTs: number }> };
+    };
+    expect(btMarket.truncatedToCutoff).toBe(true);
+    expect(btMarket.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
+    expect(btMarket.bars.map((b) => b.tsEvent)).toEqual([baseTs, baseTs + 60_000]);
+    expect(btMarket.coverage.status).toBe("PARTIAL");
+    expect(btMarket.coverage.missingRanges.length).toBeGreaterThan(0);
+
+    // 2. BACKTEST rejects strictly future startTs > cutoffTs
+    const futureRes = await fetch(`${descriptor.baseUrl}/api/market-data/query`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs: backtestCutoff,
+        startTs: backtestCutoff + 60_000,
+      }),
+    });
+    expect(futureRes.status).toBe(403);
+
+    // 3. LIVE query accesses latest bar up to now
+    const liveMarketRes = await fetch(
+      `${descriptor.baseUrl}/api/market-data?instrumentId=BTC-USDT-PERP&timeframe=1m&analysisMode=LIVE`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(liveMarketRes.status).toBe(200);
+    const liveMarket = (await liveMarketRes.json()) as { bars: BarRecord[] };
+    expect(liveMarket.bars.some((b) => b.tsEvent === baseTs + 180_000)).toBe(true);
+
+    // 4. Aggregated context around a wakeupId
+    await core.upsertOverlay({
+      overlayId: "ov-ctx-human",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Ctx Human",
+      geometry: { kind: "key_level", price: assertDecimalStr("50000.0"), startTs: baseTs },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    const wakeupRes = await fetch(`${descriptor.baseUrl}/api/wakeups`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs: backtestCutoff,
+        anchor: {
+          kind: "single_bar",
+          startTs: baseTs + 60_000,
+          endTs: baseTs + 60_000,
+          label: "Selected candle",
+        },
+        note: "Check level",
+      }),
+    });
+    expect(wakeupRes.status).toBe(201);
+    const { wakeup } = (await wakeupRes.json()) as { wakeup: { wakeupId: string } };
+
+    const ctxRes = await fetch(
+      `${descriptor.baseUrl}/api/context?wakeupId=${encodeURIComponent(wakeup.wakeupId)}`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(ctxRes.status).toBe(200);
+    const ctxJson = (await ctxRes.json()) as {
+      analysisMode: string;
+      bars: BarRecord[];
+      annotations: { overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] } };
+      plugins: { activePlugins: unknown[] };
+      derivativesSummary: unknown;
+      microstructureSummary: unknown;
+    };
+    expect(ctxJson.analysisMode).toBe("BACKTEST");
+    expect(ctxJson.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
+    expect(ctxJson.annotations.overlaysBySource.HUMAN).toHaveLength(1);
+    expect(ctxJson.plugins.activePlugins.length).toBe(11);
+
+    // 5. Multi-instrument screener with derivative filter & gap reporting
+    const screenerRes = await fetch(`${descriptor.baseUrl}/api/research/screener`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentIds: ["OKX:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+        timeframe: "1m",
+        analysisMode: "LIVE",
+        derivativeFilters: { minFundingRate: "0.001" },
+      }),
+    });
+    expect(screenerRes.status).toBe(200);
+    const screenerJson = (await screenerRes.json()) as {
+      matchedCount: number;
+      matches: Array<{ instrumentId: string }>;
+      coverageGaps: Array<{ instrumentId: string; status: string }>;
+    };
+    expect(screenerJson.matchedCount).toBe(1);
+    expect(screenerJson.matches[0]?.instrumentId).toBe("OKX:BTC-USDT-PERP");
+    expect(
+      screenerJson.coverageGaps.some(
+        (g) => g.instrumentId === "BINANCE:ETH-USDT-PERP" && g.status === "MISSING",
+      ),
+    ).toBe(true);
   });
 });

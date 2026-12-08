@@ -17,6 +17,7 @@ import type {
   InstrumentCatalog,
   LiquidationRecord,
   LocalDatasetSummary,
+  LocalTimeframeCoverage,
   MarketTickEvent,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
@@ -103,6 +104,10 @@ export interface DataFoundationPort {
   ): Promise<DownloadJob | null>;
   onDownloadJobUpdated?(listener: (job: DownloadJob) => void): () => void;
   listLocalDatasets?(): Promise<readonly LocalDatasetSummary[]>;
+  getLocalTimeframeCoverage?(
+    instrumentId: string,
+    timeframe: Timeframe,
+  ): Promise<LocalTimeframeCoverage>;
   syncLocalDatasets?(input?: SyncLocalDatasetsInput): Promise<IncrementalSyncResult>;
   isArchivedInstrument?(instrumentId: string): boolean;
   promoteToArchivedDataset?(

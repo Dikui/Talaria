@@ -175,6 +175,7 @@ export interface WorkbenchMessages {
   readonly downloadStateLabels: Readonly<
     Record<"QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED", string>
   >;
+  readonly downloadSourceLabels: Readonly<Record<"HUMAN" | "SCRIPT" | "AI", string>>;
   readonly pauseJobBtn: string;
   readonly resumeJobBtn: string;
   readonly cancelJobBtn: string;
@@ -842,6 +843,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     COMPLETED: "已完成",
     FAILED: "失败",
     CANCELLED: "已取消",
+  },
+  downloadSourceLabels: {
+    HUMAN: "人工发起",
+    SCRIPT: "系统补缺",
+    AI: "AI 发起",
   },
   pauseJobBtn: "暂停",
   resumeJobBtn: "继续",
@@ -1694,6 +1700,11 @@ const EN_MESSAGES: WorkbenchMessages = {
     COMPLETED: "COMPLETED",
     FAILED: "FAILED",
     CANCELLED: "CANCELLED",
+  },
+  downloadSourceLabels: {
+    HUMAN: "HUMAN",
+    SCRIPT: "SCRIPT",
+    AI: "AI-initiated",
   },
   pauseJobBtn: "Pause",
   resumeJobBtn: "Resume",

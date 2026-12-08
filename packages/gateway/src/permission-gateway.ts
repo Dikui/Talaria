@@ -24,6 +24,7 @@ import {
   maxDec,
   minDec,
   mulDec,
+  resolveDownloadJobSource,
   roundToTick,
   type AlertRule,
   type AlertTriggerEvent,
@@ -142,6 +143,22 @@ import {
   WebhookValidationError,
   type WakeupListFilter,
 } from "./wakeup-hub.js";
+import {
+  getAggregatedContextForGateway,
+  queryMarketDataForGateway,
+  screenInstrumentsForGateway,
+  type AgentContextHost,
+  type AggregatedContextResult,
+  type CoverageReport,
+  type GetAggregatedContextInput,
+  type QueryMarketDataInput,
+  type QueryMarketDataResult,
+  type ScreenerCoverageGap,
+  type ScreenerDerivativeFilter,
+  type ScreenerMatchItem,
+  type ScreenInstrumentsInput,
+  type ScreenInstrumentsResult,
+} from "./agent-context-service.js";
 
 export interface GatewayHistoricalScanRequest {
   readonly instrumentId: string;
@@ -208,9 +225,19 @@ export interface AiOverlayPatchInput {
 }
 
 export type {
+  AggregatedContextResult,
+  CoverageReport,
+  GetAggregatedContextInput,
   PatchAlertRuleInput,
   PatchWatchlistInput,
   PluginDescriptor,
+  QueryMarketDataInput,
+  QueryMarketDataResult,
+  ScreenerCoverageGap,
+  ScreenerDerivativeFilter,
+  ScreenerMatchItem,
+  ScreenInstrumentsInput,
+  ScreenInstrumentsResult,
   UpsertAlertRuleInput,
   UpsertWatchlistInput,
 };
@@ -1053,7 +1080,7 @@ export class PermissionGateway {
     return payload;
   }
 
-  private async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
+  async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
     const configs = await this.core.listPluginConfigs();
     const configById = new Map(configs.map((c) => [c.pluginId, c]));
     return this.core.registry.listWithMetadata().map(({ plugin, origin, removable }) => ({
@@ -3325,9 +3352,63 @@ export class PermissionGateway {
     return parsed.data;
   }
 
+  private getAgentContextHost(): AgentContextHost {
+    return {
+      dataFoundation: this.dataFoundation,
+      core: this.core,
+      wakeupHub: this.wakeupHub,
+      now: this.now,
+      buildPluginDescriptors: () => this.buildPluginDescriptors(),
+      denyGate: (ctx, action, resource, code, statusCode, message, snapshotId) =>
+        this.denyGate(ctx, action, resource, code, statusCode, message, snapshotId),
+      authorizeOrThrow: (ctx, action, resource, snapshotId, skipAuditOnAllow) =>
+        this.authorizeOrThrow(ctx, action, resource, snapshotId, skipAuditOnAllow),
+      recordAudit: (ctx, action, resource, decision, reason, snapshotId) => {
+        this.recordAudit(ctx, action, resource, decision, reason, snapshotId);
+      },
+    };
+  }
+
+  async queryMarketData(
+    ctx: GatewayCallerContext,
+    input: QueryMarketDataInput,
+  ): Promise<QueryMarketDataResult> {
+    return queryMarketDataForGateway(this.getAgentContextHost(), ctx, input);
+  }
+
+  async getAggregatedContext(
+    ctx: GatewayCallerContext,
+    input: GetAggregatedContextInput,
+  ): Promise<AggregatedContextResult> {
+    return getAggregatedContextForGateway(this.getAgentContextHost(), ctx, input);
+  }
+
+  async screenInstruments(
+    ctx: GatewayCallerContext,
+    input: ScreenInstrumentsInput,
+  ): Promise<ScreenInstrumentsResult> {
+    return screenInstrumentsForGateway(this.getAgentContextHost(), ctx, input);
+  }
+
   async listDownloadJobs(ctx: GatewayCallerContext): Promise<readonly DownloadJob[]> {
     this.authorizeOrThrow(ctx, "core.read", "downloads:list");
     return this.dataFoundation.listDownloadJobs ? this.dataFoundation.listDownloadJobs() : [];
+  }
+
+  async getDownloadJob(ctx: GatewayCallerContext, jobId: string): Promise<DownloadJob> {
+    const normalizedId = typeof jobId === "string" ? jobId.trim() : "";
+    const resource = `downloads:get:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, "jobId is required");
+    }
+    const jobs = this.dataFoundation.listDownloadJobs ? this.dataFoundation.listDownloadJobs() : [];
+    const job = jobs.find((j) => j.jobId === normalizedId);
+    if (!job) {
+      this.denyGate(ctx, "core.read", resource, "NOT_FOUND", 404, `Download job not found: ${normalizedId}`);
+    }
+    this.recordAudit(ctx, "core.read", resource, "ALLOW", `Read download job ${normalizedId}`);
+    return job;
   }
 
   async enqueueDownloadJob(
@@ -3336,15 +3417,31 @@ export class PermissionGateway {
   ): Promise<DownloadJob> {
     const raw = (input && typeof input === "object" ? input : {}) as Partial<CreateDownloadJobInput>;
     const resource = `downloads:enqueue:${String(raw.instrumentId ?? "unknown")}`;
-    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    this.authorizeOrThrow(ctx, "download.write", resource, null, true);
     const parsed = CreateDownloadJobInputSchema.safeParse(input);
     if (!parsed.success) {
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyGate(ctx, "download.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
+    if (
+      ctx.principal === "EXTERNAL_AGENT" &&
+      parsed.data.source !== undefined &&
+      parsed.data.source !== "AI"
+    ) {
+      this.denyGate(
+        ctx,
+        "download.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `EXTERNAL_AGENT cannot enqueue DownloadJob with source '${parsed.data.source}'; must be AI`,
+      );
+    }
+    const resolvedSource: OutputSource =
+      ctx.principal === "EXTERNAL_AGENT" ? "AI" : (parsed.data.source ?? "HUMAN");
     if (!this.dataFoundation.enqueueDownloadJob) {
       this.denyGate(
         ctx,
-        "catalog.write",
+        "download.write",
         resource,
         "DOWNLOAD_UNAVAILABLE",
         503,
@@ -3352,18 +3449,21 @@ export class PermissionGateway {
       );
     }
     try {
-      const job = await this.dataFoundation.enqueueDownloadJob(parsed.data);
+      const job = await this.dataFoundation.enqueueDownloadJob({
+        ...parsed.data,
+        source: resolvedSource,
+      });
       this.recordAudit(
         ctx,
-        "catalog.write",
+        "download.write",
         resource,
         "ALLOW",
-        `Enqueued download job ${job.jobId} for ${job.instrumentId} (${job.rangePreset})`,
+        `Enqueued download job ${job.jobId} for ${job.instrumentId} (${job.rangePreset}, source=${resolveDownloadJobSource(job)})`,
       );
       return job;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+      this.denyGate(ctx, "download.write", resource, "BAD_REQUEST", 400, msg);
     }
   }
 
@@ -3373,26 +3473,54 @@ export class PermissionGateway {
     body: { readonly action: "pause" | "resume" | "cancel" },
   ): Promise<DownloadJob> {
     const resource = `downloads:control:${jobId}`;
-    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const actionName: GatewayAction =
+      ctx.principal === "EXTERNAL_AGENT" ? "download.write" : "catalog.write";
+    this.authorizeOrThrow(ctx, actionName, resource, null, true);
     const parsed = DownloadControlSchema.safeParse(body);
     if (!parsed.success) {
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyGate(ctx, actionName, resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     if (!this.dataFoundation.controlDownloadJob) {
       this.denyGate(
         ctx,
-        "catalog.write",
+        actionName,
         resource,
         "DOWNLOAD_UNAVAILABLE",
         503,
         "DataFoundation does not support background downloads",
       );
     }
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      const existing = (this.dataFoundation.listDownloadJobs?.() ?? []).find(
+        (j) => j.jobId === jobId,
+      );
+      if (!existing) {
+        this.denyGate(
+          ctx,
+          actionName,
+          resource,
+          "NOT_FOUND",
+          404,
+          `Download job not found: ${jobId}`,
+        );
+      }
+      const existingSource = resolveDownloadJobSource(existing);
+      if (existingSource !== "AI") {
+        this.denyGate(
+          ctx,
+          actionName,
+          resource,
+          "FORBIDDEN",
+          403,
+          `EXTERNAL_AGENT cannot control ${existingSource}-initiated download job ${jobId}`,
+        );
+      }
+    }
     const updated = await this.dataFoundation.controlDownloadJob(jobId, parsed.data.action);
     if (!updated) {
       this.denyGate(
         ctx,
-        "catalog.write",
+        actionName,
         resource,
         "NOT_FOUND",
         404,
@@ -3401,7 +3529,7 @@ export class PermissionGateway {
     }
     this.recordAudit(
       ctx,
-      "catalog.write",
+      actionName,
       resource,
       "ALLOW",
       `Download job ${jobId} action=${parsed.data.action} -> ${updated.state}`,
