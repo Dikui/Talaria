@@ -46,6 +46,10 @@ import type {
   WebhookState,
 } from "@talaria/types";
 import type {
+  DesktopDaemonStatus,
+  DesktopNotificationTarget,
+} from "../../shared/bridge.js";
+import type {
   HumanOverlayEditInput,
   PluginDescriptor,
   WsConnectionStatus,
@@ -117,6 +121,8 @@ export interface WorkbenchContextValue {
   readonly wsStatus: WsConnectionStatus;
   readonly systemMode: SystemTradingMode;
   readonly keepDaemonOnClose: boolean;
+  readonly daemonStatus?: DesktopDaemonStatus;
+  readonly lastNotificationTarget?: DesktopNotificationTarget | null;
   readonly loading: boolean;
   readonly loadingMoreHistory?: boolean;
   readonly hasMoreHistory?: boolean;
@@ -172,6 +178,7 @@ export interface WorkbenchContextValue {
   toggleLocale(): void;
   toggleTheme(): void;
   toggleKeepDaemonOnClose(): Promise<void>;
+  recoverDaemon?(): Promise<void>;
   toggleSourceFilter(source: OutputSource): void;
   toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
   togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;

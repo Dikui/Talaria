@@ -518,7 +518,11 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 : null;
 
               return (
-                <div className="item-card trigger-card" key={trig.triggerId}>
+                <div
+                  className="item-card trigger-card"
+                  key={trig.triggerId}
+                  data-testid={`trigger-card-${trig.triggerId}`}
+                >
                   <div className="item-row">
                     <span className="item-title wrap-anywhere">{trig.message}</span>
                     <span className="mono-small trigger-price-label">@ {trig.triggerPrice}</span>

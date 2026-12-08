@@ -2090,6 +2090,17 @@ export function setTalariaAlertsDockOpen(
   emitAlertsDockState(state);
 }
 
+export function openTalariaSidePanel(
+  host: HTMLElement,
+  panelId: string,
+  open = true,
+): boolean {
+  const state = hostStateMap.get(host);
+  if (!state?.lastCtx?.togglePanel) return false;
+  state.lastCtx.togglePanel(panelId, open);
+  return true;
+}
+
 export function getTalariaAlertsDockState(host: HTMLElement): TalariaAlertsDockState {
   const state = hostStateMap.get(host);
   if (!state) {

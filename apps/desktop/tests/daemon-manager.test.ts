@@ -3,7 +3,7 @@
  * Provenance: Ticket 06, docs/architecture.md §4.4, ADR-0001.
  * Scale: medium | Kind: spec
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -38,12 +38,19 @@ afterEach(async () => {
 });
 
 describe("DaemonManager", () => {
-  it("defaults Desktop CLI and DaemonManager to live mode while supporting --demo-fixtures", () => {
+  it("defaults Desktop CLI and DaemonManager to live mode and keepDaemonOnClose=true while supporting --demo-fixtures and --no-keep-daemon", () => {
     const dataDir = makeTempDir();
-    expect(new DaemonManager({ dataDir }).mode).toBe("live");
+    const manager = new DaemonManager({ dataDir });
+    expect(manager.mode).toBe("live");
+    expect(manager.getKeepDaemonOnClose()).toBe(true);
     expect(parseDesktopCliArgs([]).mode).toBe("live");
+    expect(parseDesktopCliArgs([]).keepDaemonOnClose).toBe(true);
+    expect(parseDesktopCliArgs(["--no-keep-daemon"]).keepDaemonOnClose).toBe(false);
     expect(parseDesktopCliArgs(["--demo-fixtures"]).mode).toBe("demo");
     expect(parseDesktopCliArgs(["--demo"]).mode).toBe("demo");
+
+    manager.setKeepDaemonOnClose(false);
+    expect(new DaemonManager({ dataDir }).getKeepDaemonOnClose()).toBe(false);
   });
 
   it("discovers an already-running daemon via service-descriptor.json when /health is live", async () => {
@@ -377,6 +384,103 @@ describe("acquireGlobalSingleInstance", () => {
     const second = await acquireGlobalSingleInstance({ lockPath });
     expect(second).not.toBeNull();
     cleanups.push(() => second!.release());
+  });
+
+  it("detects unexpected daemon child exit, recovers cleanly, and shuts down discovered daemons on forceStop({ includeDiscovered: true })", async () => {
+    const dataDir = makeTempDir();
+    const cliDir = makeTempDir();
+    const mockDaemonScript = path.join(cliDir, "mock-daemon.mjs");
+    writeFileSync(
+      mockDaemonScript,
+      `
+import { mkdirSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const dataDir = args[args.indexOf("--data-dir") + 1];
+const runtimeDir = path.join(dataDir, "runtime");
+mkdirSync(runtimeDir, { recursive: true });
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.statusCode = 200;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, mode: "demo" }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  writeFileSync(
+    path.join(runtimeDir, "service-descriptor.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port,
+      baseUrl: "http://127.0.0.1:" + port,
+      wsUrl: "ws://127.0.0.1:" + port + "/ws/events",
+      mcpUrl: "http://127.0.0.1:" + port + "/mcp",
+      mode: "demo",
+      startedTs: Date.now(),
+      tokens: { HUMAN: "tok-h-" + process.pid, EXTERNAL_AGENT: "tok-a", RESEARCH_SCRIPT: "tok-r" }
+    }),
+    "utf8",
+  );
+});
+
+process.once("SIGTERM", () => {
+  server.close(() => process.exit(0));
+});
+`,
+      "utf8",
+    );
+
+    const manager = new DaemonManager({
+      dataDir,
+      mode: "demo",
+      daemonCliPath: mockDaemonScript,
+      startupTimeoutMs: 5_000,
+    });
+    cleanups.push(() => manager.forceStop({ includeDiscovered: true }));
+
+    const unexpectedExits: Array<{ code: number | null; signal: NodeJS.Signals | null }> = [];
+    manager.onUnexpectedExit((info) => {
+      unexpectedExits.push(info);
+    });
+
+    const firstConn = await manager.ensureDaemon();
+    const firstDesc = JSON.parse(
+      readFileSync(manager.getDescriptorPath(), "utf8"),
+    ) as { pid: number };
+    expect(await manager.checkHealth()).toBe(true);
+
+    // Simulate unexpected daemon crash (SIGKILL)
+    process.kill(firstDesc.pid, "SIGKILL");
+    await vi.waitFor(() => {
+      expect(unexpectedExits.length).toBe(1);
+    });
+    expect(await manager.checkHealth()).toBe(false);
+
+    // Recover cleanly onto a fresh daemon child
+    const recoveredConn = await manager.recoverDaemon();
+    expect(recoveredConn.humanToken).not.toBe(firstConn.humanToken);
+    expect(await manager.checkHealth()).toBe(true);
+
+    // A second manager discovering the running daemon can shut it down via forceStop({ includeDiscovered: true })
+    await manager.handleAppQuit(); // detaches ownedProcess because keepDaemonOnClose defaults to true
+    const secondManager = new DaemonManager({
+      dataDir,
+      mode: "demo",
+      daemonCliPath: mockDaemonScript,
+    });
+    await secondManager.ensureDaemon();
+    expect(secondManager.isOwnedProcess()).toBe(false);
+    await secondManager.forceStop({ includeDiscovered: true });
+    await expect(fetch(`${recoveredConn.baseUrl}/health`)).rejects.toThrow();
   });
 });
 

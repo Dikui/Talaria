@@ -18,6 +18,7 @@ import type {
   WakeupStatus,
 } from "@talaria/types";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
+import type { DesktopDaemonState } from "../../shared/bridge.js";
 import {
   RAW_MARKET_DATA_PLUGIN_IDS,
   type MarketDataSubpaneKey,
@@ -532,6 +533,12 @@ export interface WorkbenchMessages {
   readonly quickSourcesLabel: string;
   readonly settingsBtnAria: string;
   daemonStatusLabel(on: boolean): string;
+  readonly backgroundModeOnBadge: string;
+  readonly backgroundModeOffBadge: string;
+  readonly backgroundModeHint: string;
+  readonly daemonStateLabels: Readonly<Record<DesktopDaemonState, string>>;
+  readonly recoverDaemonBtn: string;
+  readonly recoveringDaemonBtn: string;
   readonly spotDepthEmpty: string;
   readonly orderBookDepthTitle: string;
   readonly obi20Label: string;
@@ -940,7 +947,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     REDUCING: "只减仓模式",
     LATCHED_STOP: "单向停止已锁死",
   },
-  keepDaemon: "关窗保留后台",
+  keepDaemon: "关窗保留后台运行",
   newChartBtn: "新图表",
   newChartTitle: "打开标的选择器并在新面板打开图表",
   resetLayoutBtn: "重置布局",
@@ -1321,6 +1328,17 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
   daemonStatusLabel: (on) => (on ? "后台常驻: 开" : "后台常驻: 关"),
+  backgroundModeOnBadge: "后台常驻",
+  backgroundModeOffBadge: "关窗退出",
+  backgroundModeHint:
+    "开启后关闭窗口会最小化到菜单栏托盘，保持行情采集、预警盯盘与唤醒分发继续运行。",
+  daemonStateLabels: {
+    running: "守护进程：运行中",
+    recovering: "守护进程：恢复中...",
+    stopped: "守护进程：已停止",
+  },
+  recoverDaemonBtn: "重新启动守护进程",
+  recoveringDaemonBtn: "正在恢复...",
   spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
   orderBookDepthTitle: "盘口深度与微结构",
   obi20Label: "OBI (±2.0%)",
@@ -1798,7 +1816,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     REDUCING: "REDUCING",
     LATCHED_STOP: "LATCHED_STOP",
   },
-  keepDaemon: "Keep Daemon",
+  keepDaemon: "Keep Running When Window Closed",
   newChartBtn: "New Chart",
   newChartTitle: "Open symbol picker to add a chart panel",
   resetLayoutBtn: "Reset Layout",
@@ -2166,6 +2184,17 @@ const EN_MESSAGES: WorkbenchMessages = {
   quickSourcesLabel: "Source",
   settingsBtnAria: "Workbench settings",
   daemonStatusLabel: (on) => (on ? "Daemon: Keep" : "Daemon: Auto-exit"),
+  backgroundModeOnBadge: "Background On",
+  backgroundModeOffBadge: "Quit on Close",
+  backgroundModeHint:
+    "When enabled, closing the window hides it to the menu bar tray while keeping feeds, alerts, and wakeup dispatch active.",
+  daemonStateLabels: {
+    running: "Daemon: Running",
+    recovering: "Daemon: Recovering...",
+    stopped: "Daemon: Stopped",
+  },
+  recoverDaemonBtn: "Restart Daemon",
+  recoveringDaemonBtn: "Recovering...",
   spotDepthEmpty:
     "Order book microstructure is not supported for this contract type.",
   orderBookDepthTitle: "Order Book & Microstructure",

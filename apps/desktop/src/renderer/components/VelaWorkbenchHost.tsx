@@ -33,12 +33,16 @@ import {
   type SnapshotReplayTriggerMeta,
   type VelaCoreBridgeHandle,
 } from "../../chart/vela-cell-bridge.js";
+import type { DesktopNotificationPanel } from "../../shared/bridge.js";
 import {
   bindTalariaWorkspaceChrome,
   ensureTalariaWorkspaceChromeRegistered,
   notifyTalariaAlertTrigger,
+  openTalariaSidePanel,
+  setTalariaAlertsDockOpen,
   setTalariaIntradayRangeActive,
   updateTalariaWorkspaceChrome,
+  TALARIA_SIDE_PANEL_IDS,
   type TalariaAlertsDockState,
   type TalariaChromeCallbacks,
   type TalariaChromePortals,
@@ -117,6 +121,10 @@ export interface VelaWorkbenchHostProps {
       options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
     ) => Promise<void>,
   ) => () => void;
+  readonly onRegisterPanelNavigator?: (
+    panelNavigator: (panel: DesktopNotificationPanel) => void,
+  ) => () => void;
+  readonly onAlertsUnreadCountChange?: (count: number) => void;
   readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
   readonly createWorkspace?: (
@@ -245,6 +253,8 @@ export function VelaWorkbenchHost({
   onProtectedDeleteBlocked,
   onOpenDownloads,
   onRegisterNavigator,
+  onRegisterPanelNavigator,
+  onAlertsUnreadCountChange,
   onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
   createWorkspace = defaultCreateWorkspace,
@@ -269,6 +279,10 @@ export function VelaWorkbenchHost({
   onProtectedDeleteBlockedRef.current = onProtectedDeleteBlocked;
   const onRegisterNavigatorRef = useRef(onRegisterNavigator);
   onRegisterNavigatorRef.current = onRegisterNavigator;
+  const onRegisterPanelNavigatorRef = useRef(onRegisterPanelNavigator);
+  onRegisterPanelNavigatorRef.current = onRegisterPanelNavigator;
+  const onAlertsUnreadCountChangeRef = useRef(onAlertsUnreadCountChange);
+  onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
 
   const effectivePlugins = pluginsProp ?? workbenchCtx?.plugins ?? EMPTY_PLUGINS;
   const effectiveDrafts = draftsProp ?? workbenchCtx?.drafts ?? EMPTY_DRAFTS;
@@ -591,6 +605,7 @@ export function VelaWorkbenchHost({
     },
     onAlertsDockStateChange: (nextDockState) => {
       setAlertsDockState(nextDockState);
+      onAlertsUnreadCountChangeRef.current?.(nextDockState.unreadCount);
     },
     onSelectWakeupBar: (ts: number) => {
       bridgeRef.current?.selectBar(ts);
@@ -901,6 +916,15 @@ export function VelaWorkbenchHost({
       },
     );
 
+    const panelNavigatorCleanup = onRegisterPanelNavigatorRef.current?.(
+      (panel: DesktopNotificationPanel) => {
+        if (panel === "triggers" || panel === "alerts") {
+          setTalariaAlertsDockOpen(ws.root, true, panel);
+        } else {
+          openTalariaSidePanel(ws.root, TALARIA_SIDE_PANEL_IDS.drafts, true);
+        }
+      },
+    );
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
       const cell = ws?.cells().find((c) => c.id === cellId);
@@ -930,6 +954,7 @@ export function VelaWorkbenchHost({
     }
 
     const unsubs: Array<() => void> = [
+      ...(panelNavigatorCleanup ? [panelNavigatorCleanup] : []),
       ws.on("cell:created", ({ id }) => {
         bindCellEvents(id);
         syncFocusedStreams();

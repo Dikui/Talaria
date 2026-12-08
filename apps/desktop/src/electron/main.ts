@@ -1,10 +1,28 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, type BrowserWindowConstructorOptions } from "electron";
-import { TALARIA_IPC_CHANNELS, type TalariaConnectionConfig } from "../shared/bridge.js";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  Tray,
+  type BrowserWindowConstructorOptions,
+} from "electron";
+import {
+  TALARIA_IPC_CHANNELS,
+  type DesktopDaemonStatus,
+  type DesktopLocale,
+  type DesktopNotificationTarget,
+  type TalariaConnectionConfig,
+} from "../shared/bridge.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
+import { DesktopRuntimeMonitor } from "./desktop-monitor.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
+import { buildTalariaTrayIconPng, TrayController } from "./tray-controller.js";
 
 export function configureElectronSingleInstanceIdentity(): void {
   app.setName("Talaria");
@@ -20,12 +38,18 @@ export interface DesktopCliArgs {
   readonly mode: DaemonRunMode;
   readonly dataDir?: string;
   readonly keepDaemonOnClose: boolean;
+  readonly explicitKeepDaemonOnClose?: boolean;
+}
+
+export function resolveInitialDesktopLocale(systemLocale: string): DesktopLocale {
+  return systemLocale.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
 }
 
 export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
   let mode: DaemonRunMode = "live";
   let dataDir: string | undefined;
-  let keepDaemonOnClose = false;
+  let keepDaemonOnClose = true;
+  let explicitKeepDaemonOnClose: boolean | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -35,6 +59,10 @@ export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
       mode = "demo";
     } else if (arg === "--keep-daemon") {
       keepDaemonOnClose = true;
+      explicitKeepDaemonOnClose = true;
+    } else if (arg === "--no-keep-daemon") {
+      keepDaemonOnClose = false;
+      explicitKeepDaemonOnClose = false;
     } else if (arg === "--data-dir") {
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
@@ -48,6 +76,7 @@ export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
     mode,
     ...(dataDir !== undefined ? { dataDir } : {}),
     keepDaemonOnClose,
+    ...(explicitKeepDaemonOnClose !== undefined ? { explicitKeepDaemonOnClose } : {}),
   };
 }
 
@@ -138,6 +167,12 @@ export function registerWorkbenchIpcHandlers(
     readonly getConnection: () => TalariaConnectionConfig;
     readonly getKeepDaemonOnClose: () => boolean;
     readonly setKeepDaemonOnClose: (keep: boolean) => void;
+    readonly getLocale?: () => DesktopLocale;
+    readonly setLocale?: (locale: DesktopLocale) => void;
+    readonly setUnreadAlertCount?: (count: number) => void;
+    readonly getDaemonStatus?: () => DesktopDaemonStatus;
+    readonly recoverDaemon?: () => Promise<TalariaConnectionConfig>;
+    readonly consumePendingNotificationNavigation?: () => DesktopNotificationTarget | null;
   },
 ): void {
   const assertTrusted = (event: IpcEventSenderLike): void => {
@@ -151,6 +186,7 @@ export function registerWorkbenchIpcHandlers(
     return {
       ...deps.getConnection(),
       keepDaemonOnClose: deps.getKeepDaemonOnClose(),
+      ...(deps.getLocale ? { locale: deps.getLocale() } : {}),
     };
   });
 
@@ -162,6 +198,72 @@ export function registerWorkbenchIpcHandlers(
   ipc.handle(TALARIA_IPC_CHANNELS.GET_KEEP_DAEMON_ON_CLOSE, (event) => {
     assertTrusted(event);
     return deps.getKeepDaemonOnClose();
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.SET_LOCALE, (event, locale: unknown) => {
+    assertTrusted(event);
+    if (locale === "zh-CN" || locale === "en") {
+      deps.setLocale?.(locale);
+    }
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.SET_UNREAD_ALERT_COUNT, (event, count: unknown) => {
+    assertTrusted(event);
+    if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+      deps.setUnreadAlertCount?.(Math.floor(count));
+    }
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.GET_DAEMON_STATUS, (event) => {
+    assertTrusted(event);
+    return (
+      deps.getDaemonStatus?.() ?? {
+        state: "running",
+        restartAttempts: 0,
+      }
+    );
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.RECOVER_DAEMON, (event) => {
+    assertTrusted(event);
+    if (deps.recoverDaemon) {
+      return deps.recoverDaemon();
+    }
+    return Promise.resolve({
+      ...deps.getConnection(),
+      keepDaemonOnClose: deps.getKeepDaemonOnClose(),
+    });
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION, (event) => {
+    assertTrusted(event);
+    return deps.consumePendingNotificationNavigation?.() ?? null;
+  });
+}
+
+export interface BackgroundCloseWindowLike {
+  on(event: "close", listener: (event: { preventDefault(): void }) => void): unknown;
+  hide(): void;
+}
+
+/**
+ * Intercepts window close to hide into the menu bar tray when background mode is active
+ * and the user did not trigger an explicit quit.
+ */
+export function attachBackgroundCloseBehavior(
+  win: BackgroundCloseWindowLike,
+  deps: {
+    readonly isQuitting: () => boolean;
+    readonly getKeepDaemonOnClose: () => boolean;
+    readonly onWindowHidden?: () => void;
+  },
+): void {
+  win.on("close", (event) => {
+    if (!deps.isQuitting() && deps.getKeepDaemonOnClose()) {
+      event.preventDefault();
+      win.hide();
+      deps.onWindowHidden?.();
+    }
   });
 }
 
@@ -345,10 +447,21 @@ export async function startElectronWorkbench(
   const manager = new DaemonManager({
     dataDir: args.dataDir,
     mode: args.mode,
-    keepDaemonOnClose: args.keepDaemonOnClose,
+    ...(args.explicitKeepDaemonOnClose !== undefined
+      ? { keepDaemonOnClose: args.explicitKeepDaemonOnClose }
+      : {}),
   });
 
-  const connection = await manager.ensureDaemon();
+  let currentConnection = await manager.ensureDaemon();
+  let currentLocale: DesktopLocale = resolveInitialDesktopLocale(app.getLocale());
+  let daemonStatus: DesktopDaemonStatus = {
+    state: "running",
+    restartAttempts: 0,
+  };
+  let pendingNavigation: DesktopNotificationTarget | null = null;
+  let quitting = false;
+  let windowLoaded = false;
+  let recoveryInFlight: Promise<TalariaConnectionConfig> | null = null;
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.join(currentDir, "preload.js");
@@ -358,12 +471,166 @@ export async function startElectronWorkbench(
   let mainWindow: BrowserWindow | null = null;
   let originBridgeInstalled = false;
 
+  const sendToRenderer = (channel: string, payload: unknown): boolean => {
+    if (!mainWindow || mainWindow.isDestroyed() || !windowLoaded) {
+      return false;
+    }
+    mainWindow.webContents.send(channel, payload);
+    return true;
+  };
+
+  let trayController: TrayController;
+  let monitor: DesktopRuntimeMonitor;
+
+  const updateKeepDaemonPreference = (keep: boolean, fromTray = false): void => {
+    manager.setKeepDaemonOnClose(keep);
+    currentConnection = {
+      ...currentConnection,
+      keepDaemonOnClose: keep,
+    };
+    trayController.updateState({ keepDaemonOnClose: keep });
+    if (fromTray) {
+      sendToRenderer(TALARIA_IPC_CHANNELS.KEEP_DAEMON_ON_CLOSE_CHANGED, keep);
+    }
+  };
+
+  const setDaemonStatusState = (next: DesktopDaemonStatus): void => {
+    daemonStatus = next;
+    trayController.updateState({ daemonStatus: next.state });
+    sendToRenderer(TALARIA_IPC_CHANNELS.DAEMON_STATUS_CHANGED, next);
+  };
+
+  const triggerDaemonRecovery = (): Promise<TalariaConnectionConfig> => {
+    if (recoveryInFlight) {
+      return recoveryInFlight;
+    }
+    const attempt = daemonStatus.restartAttempts + 1;
+    setDaemonStatusState({ state: "recovering", restartAttempts: attempt });
+
+    recoveryInFlight = (async () => {
+      try {
+        const recovered = await manager.recoverDaemon();
+        currentConnection = {
+          ...recovered,
+          keepDaemonOnClose: manager.getKeepDaemonOnClose(),
+          locale: currentLocale,
+        };
+        setDaemonStatusState({ state: "running", restartAttempts: 0 });
+        sendToRenderer(TALARIA_IPC_CHANNELS.CONNECTION_UPDATED, currentConnection);
+        monitor.reconnectWithCurrentConnection();
+        return currentConnection;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setDaemonStatusState({
+          state: "stopped",
+          restartAttempts: attempt,
+          error: msg,
+        });
+        throw err;
+      } finally {
+        recoveryInFlight = null;
+      }
+    })();
+
+    return recoveryInFlight;
+  };
+
+  const quitTalaria = (): void => {
+    if (quitting) return;
+    quitting = true;
+    monitor.stop();
+    trayController.destroy();
+    void Promise.allSettled([
+      manager.forceStop({ includeDiscovered: true }),
+      instanceGuard.release(),
+    ]).finally(() => {
+      app.exit(0);
+    });
+  };
+
+  trayController = new TrayController({
+    createTray: (image) => new Tray(image as Electron.NativeImage),
+    buildMenu: (template) => Menu.buildFromTemplate(template),
+    createTemplateImage: () => nativeImage.createFromBuffer(buildTalariaTrayIconPng()),
+    initialState: {
+      locale: currentLocale,
+      daemonStatus: daemonStatus.state,
+      windowVisible: true,
+      keepDaemonOnClose: manager.getKeepDaemonOnClose(),
+    },
+    callbacks: {
+      onOpenWorkbench: () => {
+        focusHandler?.();
+      },
+      onToggleKeepDaemonOnClose: (next) => {
+        updateKeepDaemonPreference(next, true);
+      },
+      onRestartDaemon: () => {
+        void triggerDaemonRecovery().catch(() => {});
+      },
+      onQuitTalaria: () => {
+        quitTalaria();
+      },
+    },
+  });
+
+  monitor = new DesktopRuntimeMonitor({
+    getConnection: () => currentConnection,
+    getLocale: () => currentLocale,
+    getWindow: () => mainWindow,
+    showNotification: ({ title, body, onClick }) => {
+      if (!Notification.isSupported()) return;
+      const notification = new Notification({ title, body });
+      notification.on("click", onClick);
+      notification.show();
+    },
+    onNotificationClick: (target) => {
+      pendingNavigation = target;
+      if (target.panel === "triggers" || target.panel === "alerts") {
+        monitor.setUnreadAlertCount(0);
+      }
+      focusHandler?.();
+      if (sendToRenderer(TALARIA_IPC_CHANNELS.NOTIFICATION_NAVIGATE, target)) {
+        pendingNavigation = null;
+      }
+    },
+    onStateUpdate: (update) => {
+      trayController.updateState(update);
+    },
+    onDaemonHealthLost: () => {
+      if (!quitting) {
+        void triggerDaemonRecovery().catch(() => {});
+      }
+    },
+  });
+
+  manager.onUnexpectedExit(() => {
+    if (!quitting) {
+      void triggerDaemonRecovery().catch(() => {});
+    }
+  });
+
   registerWorkbenchIpcHandlers(ipcMain, {
     getMainWindow: () => mainWindow,
-    getConnection: () => connection,
+    getConnection: () => currentConnection,
     getKeepDaemonOnClose: () => manager.getKeepDaemonOnClose(),
     setKeepDaemonOnClose: (keep) => {
-      manager.setKeepDaemonOnClose(keep);
+      updateKeepDaemonPreference(keep, false);
+    },
+    getLocale: () => currentLocale,
+    setLocale: (locale) => {
+      currentLocale = locale;
+      trayController.updateState({ locale });
+    },
+    setUnreadAlertCount: (count) => {
+      monitor.setUnreadAlertCount(count);
+    },
+    getDaemonStatus: () => daemonStatus,
+    recoverDaemon: () => triggerDaemonRecovery(),
+    consumePendingNotificationNavigation: () => {
+      const target = pendingNavigation;
+      pendingNavigation = null;
+      return target;
     },
   });
 
@@ -372,18 +639,29 @@ export async function startElectronWorkbench(
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
       }
+      mainWindow.show();
+      app.focus({ steal: true });
       mainWindow.focus();
+      trayController.updateState({ windowVisible: true });
       return;
     }
 
     const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath));
+    windowLoaded = false;
     suppressNativeWindowTitle(win);
     attachWindowSecurityGuards(win, { rendererHtml, devUrl });
+    attachBackgroundCloseBehavior(win, {
+      isQuitting: () => quitting,
+      getKeepDaemonOnClose: () => manager.getKeepDaemonOnClose(),
+      onWindowHidden: () => {
+        trayController.updateState({ windowVisible: false });
+      },
+    });
     if (!devUrl && !originBridgeInstalled) {
       originBridgeInstalled = true;
       installDesktopRendererOriginBridge(win.webContents.session, {
-        baseUrl: connection.baseUrl,
-        wsUrl: connection.wsUrl,
+        baseUrl: currentConnection.baseUrl,
+        wsUrl: currentConnection.wsUrl,
         rendererHtml,
         getTrustedWebContents: () =>
           mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null,
@@ -391,13 +669,32 @@ export async function startElectronWorkbench(
     }
 
     mainWindow = win;
+    win.webContents.on("did-finish-load", () => {
+      if (mainWindow === win) {
+        windowLoaded = true;
+      }
+    });
+    win.on("show", () => {
+      trayController.updateState({ windowVisible: true });
+    });
+    win.on("restore", () => {
+      trayController.updateState({ windowVisible: true });
+    });
+    win.on("hide", () => {
+      trayController.updateState({ windowVisible: false });
+    });
+    win.on("minimize", () => {
+      trayController.updateState({ windowVisible: false });
+    });
     win.on("closed", () => {
       if (mainWindow === win) {
         mainWindow = null;
+        windowLoaded = false;
+        trayController.updateState({ windowVisible: false });
       }
     });
 
-    const loadTarget = buildRendererLoadTarget(connection, rendererHtml, devUrl);
+    const loadTarget = buildRendererLoadTarget(currentConnection, rendererHtml, devUrl);
     if (loadTarget.type === "url") {
       await win.loadURL(loadTarget.url);
     } else {
@@ -408,6 +705,7 @@ export async function startElectronWorkbench(
         query: { ...loadTarget.query },
       });
     }
+    trayController.updateState({ windowVisible: true });
   }
 
   focusHandler = () => {
@@ -418,6 +716,7 @@ export async function startElectronWorkbench(
       mainWindow.show();
       app.focus({ steal: true });
       mainWindow.focus();
+      trayController.updateState({ windowVisible: true });
     } else {
       void openWorkbenchWindow();
     }
@@ -428,25 +727,20 @@ export async function startElectronWorkbench(
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void openWorkbenchWindow();
-    }
+    focusHandler?.();
   });
 
+  trayController.init();
+  monitor.start();
   await openWorkbenchWindow();
 
-  let quitting = false;
   app.on("before-quit", (event) => {
-    if (quitting) return;
-    quitting = true;
     event.preventDefault();
-    void Promise.allSettled([manager.handleAppQuit(), instanceGuard.release()]).finally(() => {
-      app.exit(0);
-    });
+    quitTalaria();
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
+    if (!manager.getKeepDaemonOnClose()) {
       app.quit();
     }
   });
