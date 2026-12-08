@@ -151,16 +151,16 @@ function parseTextContent(result: { content: Array<{ type: string; text?: string
 }
 
 describe("Talaria MCP Server", () => {
-  it("exposes ONLY the 9 controlled tools and no forbidden mutation/execution tools", async () => {
+  it("exposes ONLY the 11 controlled tools and no forbidden execution tools", async () => {
     const { client } = await setupMcpTest();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(names).toHaveLength(9);
+    expect(names).toHaveLength(11);
   });
 
-  it("executes all 9 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
+  it("executes all 11 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
     const { client, gateway, core, baseTs } = await setupMcpTest();
 
     // 1. list_instruments
@@ -225,15 +225,15 @@ describe("Talaria MCP Server", () => {
       timeframe: "1m",
     });
 
-    // 5. propose_chart_overlay (valid and invalid)
-    const proposeOvRes = await client.callTool({
-      name: "propose_chart_overlay",
+    // 5. upsert_chart_overlay (create, update, invalid snapshot, and cross-source DENY)
+    const createOvRes = await client.callTool({
+      name: "upsert_chart_overlay",
       arguments: {
+        overlayId: "ov-mcp-ai-1",
         instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
         snapshotId: frozen.snapshotId,
-        title: "MCP Key Level",
-        rationale: "Confluence",
-        evidenceRefs: [`${frozen.snapshotId}#bar-1`],
+        title: "MCP AI Key Level",
         geometry: {
           kind: "key_level",
           price: "50200.0",
@@ -241,23 +241,44 @@ describe("Talaria MCP Server", () => {
         },
       },
     });
-    expect(proposeOvRes.isError).toBeFalsy();
-    const ovDraft = parseTextContent(proposeOvRes as never) as {
-      draftId: string;
-      status: string;
+    expect(createOvRes.isError).toBeFalsy();
+    const createdOv = parseTextContent(createOvRes as never) as {
+      overlayId: string;
       source: string;
+      active: boolean;
+      snapshotId: string;
     };
-    expect(ovDraft.status).toBe("PENDING_REVIEW");
-    expect(ovDraft.source).toBe("AGENT");
+    expect(createdOv.overlayId).toBe("ov-mcp-ai-1");
+    expect(createdOv.source).toBe("AI");
+    expect(createdOv.active).toBe(true);
+    expect(createdOv.snapshotId).toBe(frozen.snapshotId);
+
+    const updateOvRes = await client.callTool({
+      name: "upsert_chart_overlay",
+      arguments: {
+        overlayId: "ov-mcp-ai-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: frozen.snapshotId,
+        title: "MCP AI Key Level Updated",
+        geometry: {
+          kind: "key_level",
+          price: "50250.0",
+          startTs: baseTs,
+        },
+      },
+    });
+    expect(updateOvRes.isError).toBeFalsy();
+    expect((parseTextContent(updateOvRes as never) as { title: string }).title).toBe(
+      "MCP AI Key Level Updated",
+    );
 
     const badOvRes = await client.callTool({
-      name: "propose_chart_overlay",
+      name: "upsert_chart_overlay",
       arguments: {
         instrumentId: "BTC-USDT-PERP",
         snapshotId: "non-existent-snap",
         title: "Invalid",
-        rationale: "No snap",
-        evidenceRefs: ["ref:1"],
         geometry: {
           kind: "key_level",
           price: "50200.0",
@@ -267,11 +288,36 @@ describe("Talaria MCP Server", () => {
     });
     expect(badOvRes.isError).toBe(true);
 
-    // 6. propose_briefing
-    const briefRes = await client.callTool({
-      name: "propose_briefing",
+    // Cross-source mutation on HUMAN overlay is rejected with DENY audit
+    const crossOvRes = await client.callTool({
+      name: "upsert_chart_overlay",
       arguments: {
+        overlayId: "ov-human-1",
         instrumentId: "BTC-USDT-PERP",
+        snapshotId: frozen.snapshotId,
+        title: "Hijack Human Overlay",
+        geometry: {
+          kind: "key_level",
+          price: "50200.0",
+          startTs: baseTs,
+        },
+      },
+    });
+    expect(crossOvRes.isError).toBe(true);
+
+    const crossDeactivateRes = await client.callTool({
+      name: "deactivate_chart_overlay",
+      arguments: { overlayId: "ov-human-1" },
+    });
+    expect(crossDeactivateRes.isError).toBe(true);
+
+    // 6. publish_briefing + get_active_overlays_and_alerts + deactivate_briefing + deactivate_chart_overlay
+    const briefRes = await client.callTool({
+      name: "publish_briefing",
+      arguments: {
+        briefingId: "brief-mcp-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
         snapshotId: frozen.snapshotId,
         title: "1m Summary",
         rationale: "Higher highs",
@@ -281,6 +327,42 @@ describe("Talaria MCP Server", () => {
       },
     });
     expect(briefRes.isError).toBeFalsy();
+    const publishedBrief = parseTextContent(briefRes as never) as {
+      briefingId: string;
+      source: string;
+      active: boolean;
+      snapshotId: string;
+    };
+    expect(publishedBrief.source).toBe("AI");
+    expect(publishedBrief.active).toBe(true);
+    expect(publishedBrief.snapshotId).toBe(frozen.snapshotId);
+
+    const afterStateRes = await client.callTool({
+      name: "get_active_overlays_and_alerts",
+      arguments: { instrumentId: "BTC-USDT-PERP", timeframe: "1m" },
+    });
+    const afterState = parseTextContent(afterStateRes as never) as {
+      overlays: Array<{ overlayId: string }>;
+      briefings: Array<{ briefingId: string; source: string }>;
+    };
+    expect(afterState.overlays.some((o) => o.overlayId === "ov-mcp-ai-1")).toBe(true);
+    expect(afterState.briefings.some((b) => b.briefingId === "brief-mcp-1" && b.source === "AI")).toBe(
+      true,
+    );
+
+    const deactOvRes = await client.callTool({
+      name: "deactivate_chart_overlay",
+      arguments: { overlayId: "ov-mcp-ai-1" },
+    });
+    expect(deactOvRes.isError).toBeFalsy();
+    expect((parseTextContent(deactOvRes as never) as { active: boolean }).active).toBe(false);
+
+    const deactBriefRes = await client.callTool({
+      name: "deactivate_briefing",
+      arguments: { briefingId: "brief-mcp-1" },
+    });
+    expect(deactBriefRes.isError).toBeFalsy();
+    expect((parseTextContent(deactBriefRes as never) as { active: boolean }).active).toBe(false);
 
     // 7. trigger_latching_stop
     const stopRes = await client.callTool({

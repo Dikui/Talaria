@@ -15,6 +15,7 @@ import {
   type AuditRecord,
   type ChartOverlay,
   type EvidenceSnapshot,
+  type MarketBriefing,
   type ProposalDraft,
 } from "@talaria/types";
 
@@ -281,7 +282,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(toolsListRes.status).toBe(200);
     const toolsRpc = await parseMcpJsonRpc(toolsListRes);
     const tools = (toolsRpc.result?.tools ?? []) as Array<{ name: string }>;
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(11);
 
     const agentSnapshot = (await callMcpTool(
       daemon.descriptor.mcpUrl,
@@ -321,48 +322,49 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(scanReport.barsScanned).toBeGreaterThanOrEqual(20);
     expect(typeof scanReport.summary.totalEvents).toBe("number");
 
-    const overlayDraft = (await callMcpTool(
+    const aiOverlay = (await callMcpTool(
       daemon.descriptor.mcpUrl,
       agentToken,
       sessionId!,
       5,
-      "propose_chart_overlay",
+      "upsert_chart_overlay",
       {
+        overlayId: "ov-e2e-ai-1",
         instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
         snapshotId: agentSnapshot.snapshotId,
-        title: "Agent Resistance 50320",
-        rationale: "Swing high confluence aligned to demo tick",
-        evidenceRefs: [`snapshot:${agentSnapshot.snapshotId}`, "scan:demo-1"],
+        title: "AI Resistance 50320",
         geometry: {
           kind: "key_level",
           price: "50320.0",
           startTs: barsView.bars[0]!.tsEvent,
         },
-        source: "AGENT",
       },
-    )) as ProposalDraft;
-    expect(overlayDraft.status).toBe("PENDING_REVIEW");
-    expect(overlayDraft.source).toBe("AGENT");
+    )) as ChartOverlay;
+    expect(aiOverlay.active).toBe(true);
+    expect(aiOverlay.source).toBe("AI");
+    expect(aiOverlay.snapshotId).toBe(agentSnapshot.snapshotId);
 
-    const briefDraft = (await callMcpTool(
+    const aiBriefing = (await callMcpTool(
       daemon.descriptor.mcpUrl,
       agentToken,
       sessionId!,
       6,
-      "propose_briefing",
+      "publish_briefing",
       {
+        briefingId: "brief-e2e-ai-1",
         instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
         snapshotId: agentSnapshot.snapshotId,
         title: "BINANCE:BTC-USDT-PERP 1m Structure Brief",
         rationale: "EMA trend alignment with swing key level support",
         evidenceRefs: [`snapshot:${agentSnapshot.snapshotId}`],
         summary: "Price holding above EMA with higher lows.",
         keyFindings: ["EMA upward slope", "No bearish FVG overhead"],
-        source: "AGENT",
       },
-    )) as ProposalDraft;
-    expect(briefDraft.status).toBe("PENDING_REVIEW");
-    expect(briefDraft.kind).toBe("market_brief");
+    )) as MarketBriefing;
+    expect(aiBriefing.active).toBe(true);
+    expect(aiBriefing.source).toBe("AI");
 
     const latchRes = (await callMcpTool(
       daemon.descriptor.mcpUrl,
@@ -384,7 +386,30 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
       "content-type": "application/json",
     };
 
-    const denyReview = await fetch(`${baseUrl}/api/drafts/${overlayDraft.draftId}/review`, {
+    const humanSeedOverlayRes = await fetch(`${baseUrl}/api/overlays`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        overlayId: "ov-e2e-human-protected",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        kind: "key_level",
+        source: "HUMAN",
+        title: "Human Seed Support",
+        geometry: {
+          kind: "key_level",
+          price: "50010.0",
+          startTs: barsView.bars[0]!.tsEvent,
+        },
+        lineage: [],
+        createdTs: daemon.demoCutoffTs,
+        updatedTs: daemon.demoCutoffTs,
+        active: true,
+      }),
+    });
+    expect(humanSeedOverlayRes.status).toBe(201);
+
+    const denyReview = await fetch(`${baseUrl}/api/drafts/draft-nonexistent/review`, {
       method: "POST",
       headers: agentRestHeaders,
       body: JSON.stringify({ decision: "APPROVED" }),
@@ -398,12 +423,11 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     });
     expect(denyRelease.status).toBe(403);
 
-    const denyOverlay = await fetch(`${baseUrl}/api/overlays`, {
-      method: "POST",
+    const denyCrossOverlay = await fetch(`${baseUrl}/api/overlays/ov-e2e-human-protected`, {
+      method: "DELETE",
       headers: agentRestHeaders,
-      body: JSON.stringify({}),
     });
-    expect(denyOverlay.status).toBe(403);
+    expect(denyCrossOverlay.status).toBe(403);
 
     const denyAuditRes = await fetch(`${baseUrl}/api/audit?principal=EXTERNAL_AGENT&decision=DENY`, {
       headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` },
@@ -416,7 +440,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     );
 
     // -----------------------------------------------------------------------
-    // Part 5: Workbench (HUMAN) unlock, approve draft, and edit overlay lineage
+    // Part 5: Workbench (HUMAN) unlock, direct AI overlay check, and edit overlay lineage
     // -----------------------------------------------------------------------
     const unlockRes = await fetch(`${baseUrl}/api/system/release-stop`, {
       method: "POST",
@@ -426,34 +450,17 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(unlockRes.status).toBe(200);
     expect((await unlockRes.json()) as { mode: string }).toEqual({ mode: "ANALYSIS_ONLY" });
 
-    const approveRes = await fetch(`${baseUrl}/api/drafts/${overlayDraft.draftId}/review`, {
-      method: "POST",
-      headers: humanHeaders,
-      body: JSON.stringify({ decision: "APPROVED", reviewNote: "Verified on chart" }),
-    });
-    expect(approveRes.status).toBe(200);
-    const approveBody = (await approveRes.json()) as {
-      draft: ProposalDraft;
-      promotedOverlay?: ChartOverlay;
-    };
-    expect(approveBody.draft.status).toBe("APPROVED");
-    expect(approveBody.promotedOverlay).toBeDefined();
-
     const overlaysRes = await fetch(
       `${baseUrl}/api/overlays?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
     );
     expect(overlaysRes.status).toBe(200);
     const activeOverlays = (await overlaysRes.json()) as ChartOverlay[];
-    const promoted = activeOverlays.find(
-      (o) => o.overlayId === approveBody.promotedOverlay!.overlayId,
-    );
-    expect(promoted).toBeDefined();
-    expect(promoted!.source).toBe("AGENT");
-    expect(promoted!.lineage[0]?.parentOverlayId).toBe(overlayDraft.draftId);
-    expect(promoted!.lineage[0]?.rootOverlayId).toBe(overlayDraft.draftId);
+    const directAi = activeOverlays.find((o) => o.overlayId === aiOverlay.overlayId);
+    expect(directAi).toBeDefined();
+    expect(directAi!.source).toBe("AI");
 
-    const patchRes = await fetch(`${baseUrl}/api/overlays/${promoted!.overlayId}`, {
+    const patchRes = await fetch(`${baseUrl}/api/overlays/${directAi!.overlayId}`, {
       method: "PATCH",
       headers: humanHeaders,
       body: JSON.stringify({
@@ -470,8 +477,8 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(humanVersion.source).toBe("HUMAN");
     expect(humanVersion.active).toBe(true);
     const lastLineage = humanVersion.lineage[humanVersion.lineage.length - 1];
-    expect(lastLineage?.parentOverlayId).toBe(promoted!.overlayId);
-    expect(lastLineage?.previousSource).toBe("AGENT");
+    expect(lastLineage?.parentOverlayId).toBe(directAi!.overlayId);
+    expect(lastLineage?.previousSource).toBe("AI");
 
     const allOverlaysRes = await fetch(
       `${baseUrl}/api/overlays?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&includeInactive=true`,
@@ -479,7 +486,17 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     );
     expect(allOverlaysRes.status).toBe(200);
     const allOverlays = (await allOverlaysRes.json()) as ChartOverlay[];
-    const deactivatedOriginal = allOverlays.find((o) => o.overlayId === promoted!.overlayId);
+    const deactivatedOriginal = allOverlays.find((o) => o.overlayId === directAi!.overlayId);
     expect(deactivatedOriginal?.active).toBe(false);
+
+    const briefingsRes = await fetch(
+      `${baseUrl}/api/briefings?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(briefingsRes.status).toBe(200);
+    const activeBriefings = (await briefingsRes.json()) as MarketBriefing[];
+    expect(activeBriefings.some((b) => b.briefingId === aiBriefing.briefingId && b.source === "AI")).toBe(
+      true,
+    );
   }, 30_000);
 });

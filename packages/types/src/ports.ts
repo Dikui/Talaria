@@ -26,7 +26,7 @@ import type {
   VenueDescriptor,
   ViewingCacheStats,
 } from "./market.js";
-import type { ChartOverlay, PluginConfig } from "./overlay.js";
+import type { ChartOverlay, MarketBriefing, OutputSource, PluginConfig } from "./overlay.js";
 import type {
   EvidenceSnapshot,
   ListEvidenceSnapshotsFilter,
@@ -152,6 +152,13 @@ export interface DeterministicCorePort {
   setPluginConfig(config: PluginConfig): Promise<void>;
   listOverlays(instrumentId: string, timeframe?: Timeframe): Promise<readonly ChartOverlay[]>;
   upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay>;
+  listBriefings?(
+    instrumentId?: string,
+    timeframe?: Timeframe,
+    filter?: { readonly outputSources?: readonly OutputSource[]; readonly includeInactive?: boolean },
+  ): Promise<readonly MarketBriefing[]>;
+  upsertBriefing?(briefing: MarketBriefing): Promise<MarketBriefing>;
+  deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
   listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;

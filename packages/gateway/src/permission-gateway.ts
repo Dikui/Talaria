@@ -5,6 +5,8 @@ import {
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
   CreateDownloadJobInputSchema,
+  MarketBriefingSchema,
+  OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginConfigSchema,
   ProposalDraftKindSchema,
@@ -42,6 +44,7 @@ import {
   type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
+  type MarketBriefing,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type OutputSource,
@@ -66,8 +69,11 @@ import {
   type ViewingCacheStats,
 } from "@talaria/types";
 import {
-  DeterministicOverlayProtectedError,
+  BriefingNotFoundError,
+  CrossSourceMutationError,
   OverlayNotFoundError,
+  ScriptOverlayProtectedError,
+  type BriefingListFilter,
   type ChartStateOptions,
   type ChartStateProjection,
   type DeterministicCore,
@@ -133,6 +139,26 @@ export interface ReviewDraftResult {
   readonly promotedOverlay?: ChartOverlay;
 }
 
+export interface PublishBriefingInput {
+  readonly briefingId?: string;
+  readonly instrumentId: string;
+  readonly timeframe?: Timeframe;
+  readonly snapshotId: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly keyFindings: readonly string[];
+  readonly rationale?: string;
+  readonly evidenceRefs?: readonly string[];
+  readonly source?: OutputSource;
+}
+
+export interface AiOverlayPatchInput {
+  readonly title?: string;
+  readonly geometry?: ChartOverlayGeometry;
+  readonly timeframe?: Timeframe;
+  readonly snapshotId?: string;
+}
+
 export type { PluginDescriptor };
 
 const FocusStreamsInputSchema = z.object({
@@ -183,6 +209,26 @@ const HumanOverlayPatchSchema = z.object({
   geometry: ChartOverlayGeometrySchema.optional(),
   newOverlayId: z.string().min(1).optional(),
   editedTs: z.number().int().nonnegative().optional(),
+});
+
+const AiOverlayPatchSchema = z.object({
+  title: z.string().trim().min(1).optional(),
+  geometry: ChartOverlayGeometrySchema.optional(),
+  timeframe: TimeframeSchema.optional(),
+  snapshotId: z.string().min(1).optional(),
+});
+
+const PublishBriefingInputSchema = z.object({
+  briefingId: z.string().min(1).optional(),
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema.optional(),
+  snapshotId: z.string().min(1),
+  title: z.string().trim().min(1),
+  summary: z.string().trim().min(1),
+  keyFindings: z.array(z.string().trim().min(1)),
+  rationale: z.string().trim().min(1).optional(),
+  evidenceRefs: z.array(z.string().trim().min(1)).optional(),
+  source: OutputSourceSchema.optional(),
 });
 
 export class GatewayError extends Error {
@@ -893,6 +939,16 @@ export class PermissionGateway {
     const resource = `chart_state:${params.instrumentId}:${params.timeframe}`;
     if (params.options?.persistOverlays === true) {
       this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+      if (ctx.principal !== "HUMAN") {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "FORBIDDEN",
+          403,
+          `Principal ${ctx.principal} is not permitted to persist plugin overlays via computeChartState`,
+        );
+      }
     }
     this.authorizeOrThrow(ctx, "core.read", resource, null, true);
 
@@ -948,6 +1004,16 @@ export class PermissionGateway {
     const raw = (config && typeof config === "object" ? config : {}) as Partial<PluginConfig>;
     const resource = `plugin:${String(raw.pluginId ?? "unknown")}`;
     this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to modify plugin config`,
+      );
+    }
     const parsed = PluginConfigSchema.safeParse({
       ...raw,
       updatedTs: typeof raw.updatedTs === "number" && raw.updatedTs > 0 ? raw.updatedTs : this.now(),
@@ -988,39 +1054,249 @@ export class PermissionGateway {
   ): Promise<{
     readonly overlays: readonly ChartOverlay[];
     readonly alerts: readonly AlertRule[];
+    readonly briefings: readonly MarketBriefing[];
   }> {
     this.authorizeOrThrow(ctx, "core.read", `overlays_and_alerts:${instrumentId}`);
     const overlays = await this.core.listOverlays(instrumentId, timeframe);
     const alerts = (await this.core.listAlertRules(instrumentId)).filter(
       (rule) => rule.enabled && (timeframe === undefined || rule.timeframe === timeframe),
     );
-    return { overlays, alerts };
+    const briefings = await this.core.listBriefings(instrumentId, timeframe);
+    return { overlays, alerts, briefings };
   }
 
-  async upsertOverlay(ctx: GatewayCallerContext, overlay: ChartOverlay): Promise<ChartOverlay> {
-    const raw = (overlay && typeof overlay === "object" ? overlay : {}) as Partial<ChartOverlay>;
-    const resource = `overlay:${String(raw.overlayId ?? "unknown")}`;
-    this.authorizeOrThrow(
-      ctx,
-      "overlay.write",
-      resource,
-      typeof raw.snapshotId === "string" ? raw.snapshotId : null,
-      true,
-    );
+  private async requireInstrumentAndSnapshot(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    instrumentId: unknown,
+    snapshotId: unknown,
+  ): Promise<{ readonly instrument: Instrument; readonly snapshot: EvidenceSnapshot }> {
+    const snapRef = typeof snapshotId === "string" && snapshotId.trim() ? snapshotId.trim() : null;
+    const instrument =
+      typeof instrumentId === "string" ? this.dataFoundation.instruments.get(instrumentId) : null;
+    if (!instrument) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${String(instrumentId)}`,
+        snapRef,
+      );
+    }
+    if (!snapRef) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "MISSING_SNAPSHOT",
+        400,
+        `${action} requires a valid snapshotId bound to an EvidenceSnapshot`,
+        null,
+      );
+    }
+    let snapshot: EvidenceSnapshot | null = null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(snapRef);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_INVALID",
+        400,
+        `Failed to load EvidenceSnapshot ${snapRef}: ${msg}`,
+        snapRef,
+      );
+    }
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_NOT_FOUND",
+        400,
+        `Referenced EvidenceSnapshot not found: ${snapRef}`,
+        snapRef,
+      );
+    }
+    if (snapshot.instrumentId !== instrument.instrumentId) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_MISMATCH",
+        400,
+        `Snapshot ${snapshot.snapshotId} belongs to ${snapshot.instrumentId}, not ${instrument.instrumentId}`,
+        snapshot.snapshotId,
+      );
+    }
+    return { instrument, snapshot };
+  }
+
+  private async validateGeometryAgainstSnapshot(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    instrument: Instrument,
+    snapshot: EvidenceSnapshot,
+    geometry: ChartOverlayGeometry,
+  ): Promise<void> {
+    try {
+      await this.validateOverlayGeometryPrices(instrument, snapshot, geometry);
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        this.denyGate(ctx, action, resource, error.code, error.statusCode, error.message, snapshot.snapshotId);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, action, resource, "INVALID_GEOMETRY", 400, msg, snapshot.snapshotId);
+    }
+  }
+
+  async upsertOverlay(
+    ctx: GatewayCallerContext,
+    overlay: ChartOverlay | Record<string, unknown>,
+  ): Promise<ChartOverlay> {
+    const raw = (overlay && typeof overlay === "object" && !Array.isArray(overlay)
+      ? overlay
+      : {}) as Record<string, unknown>;
+    const snapRef = typeof raw.snapshotId === "string" && raw.snapshotId ? raw.snapshotId : null;
+    const rawOverlayId =
+      typeof raw.overlayId === "string" && raw.overlayId.trim().length > 0
+        ? raw.overlayId.trim()
+        : undefined;
+    const resource = `overlay:${rawOverlayId ?? "new"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, snapRef, true);
+
+    if (!overlay || typeof overlay !== "object" || Array.isArray(overlay)) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Overlay payload must be an object", snapRef);
+    }
+
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      if (raw.source !== undefined && raw.source !== "AI") {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "FORBIDDEN_SOURCE",
+          403,
+          `EXTERNAL_AGENT cannot write overlay with source '${String(raw.source)}'; must be AI`,
+          snapRef,
+        );
+      }
+      const nowTs = this.now();
+      const geomKind =
+        raw.geometry && typeof raw.geometry === "object"
+          ? (raw.geometry as { kind?: unknown }).kind
+          : undefined;
+      const candidate = {
+        ...raw,
+        overlayId: rawOverlayId ?? `ov-ai-${randomUUID()}`,
+        kind: raw.kind ?? geomKind,
+        source: "AI",
+        lineage: raw.lineage ?? [],
+        createdTs: typeof raw.createdTs === "number" ? raw.createdTs : nowTs,
+        updatedTs: typeof raw.updatedTs === "number" ? raw.updatedTs : nowTs,
+        active: typeof raw.active === "boolean" ? raw.active : true,
+      };
+      const parsed = ChartOverlaySchema.safeParse(candidate);
+      if (!parsed.success) {
+        this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+      }
+      const existing = this.core.getOverlay(parsed.data.overlayId);
+      if (existing && existing.source !== "AI") {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          `overlay:${existing.overlayId}`,
+          "CROSS_SOURCE_MUTATION_DENIED",
+          403,
+          `Cross-source mutation denied: EXTERNAL_AGENT (AI) cannot mutate ${existing.source} overlay ${existing.overlayId}`,
+          snapRef,
+        );
+      }
+      const { instrument, snapshot } = await this.requireInstrumentAndSnapshot(
+        ctx,
+        "overlay.write",
+        `overlay:${parsed.data.overlayId}`,
+        parsed.data.instrumentId,
+        parsed.data.snapshotId,
+      );
+      await this.validateGeometryAgainstSnapshot(
+        ctx,
+        "overlay.write",
+        `overlay:${parsed.data.overlayId}`,
+        instrument,
+        snapshot,
+        parsed.data.geometry,
+      );
+      const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        `overlay:${saved.overlayId}`,
+        "ALLOW",
+        `AI upserted overlay ${saved.overlayId}`,
+        snapshot.snapshotId,
+      );
+      return saved;
+    }
+
     const parsed = ChartOverlaySchema.safeParse(overlay);
     if (!parsed.success) {
-      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
     }
-    const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
-    this.recordAudit(
-      ctx,
-      "overlay.write",
-      `overlay:${saved.overlayId}`,
-      "ALLOW",
-      `Upserted official overlay ${saved.overlayId}`,
-      saved.snapshotId ?? null,
-    );
-    return saved;
+    const existing = this.core.getOverlay(parsed.data.overlayId);
+    if (existing && existing.source === "SCRIPT" && parsed.data.source === "SCRIPT") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `overlay:${existing.overlayId}`,
+        "SCRIPT_OVERLAY_PROTECTED",
+        403,
+        `Cannot directly overwrite SCRIPT overlay '${existing.overlayId}'`,
+        snapRef,
+      );
+    }
+    if (!existing && parsed.data.source !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `overlay:${parsed.data.overlayId}`,
+        "FORBIDDEN_SOURCE",
+        403,
+        `HUMAN cannot create new overlay with source '${parsed.data.source}'`,
+        snapRef,
+      );
+    }
+    try {
+      const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        `overlay:${saved.overlayId}`,
+        "ALLOW",
+        `Upserted official overlay ${saved.overlayId}`,
+        saved.snapshotId ?? null,
+      );
+      return saved;
+    } catch (error) {
+      if (error instanceof CrossSourceMutationError) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          `overlay:${parsed.data.overlayId}`,
+          "CROSS_SOURCE_MUTATION_DENIED",
+          403,
+          error.message,
+          snapRef,
+        );
+      }
+      throw error;
+    }
   }
 
   async editOverlayAsHuman(
@@ -1032,6 +1308,16 @@ export class PermissionGateway {
   ): Promise<ChartOverlay> {
     const resource = `overlay:${overlayId}`;
     this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to perform human overlay edits`,
+      );
+    }
     const parsedPatch = HumanOverlayPatchSchema.safeParse(patch);
     if (!parsedPatch.success) {
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsedPatch.error.message);
@@ -1065,38 +1351,352 @@ export class PermissionGateway {
     }
   }
 
-  /**
-   * Deactivates a non-DETERMINISTIC overlay for HUMAN callers, rejecting system overlays
-   * and non-HUMAN principals with explicit DENY audit records.
-   */
-  async deactivateOverlay(ctx: GatewayCallerContext, overlayId: string): Promise<ChartOverlay> {
+  async editOverlayAsAi(
+    ctx: GatewayCallerContext,
+    overlayId: string,
+    patch: AiOverlayPatchInput,
+  ): Promise<ChartOverlay> {
     const normalizedId = typeof overlayId === "string" ? overlayId.trim() : "";
     const resource = `overlay:${normalizedId || "unknown"}`;
-    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const rawPatch = (patch && typeof patch === "object" ? patch : {}) as Partial<AiOverlayPatchInput>;
+    const rawSnap = typeof rawPatch.snapshotId === "string" && rawPatch.snapshotId ? rawPatch.snapshotId : null;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, rawSnap, true);
+    if (ctx.principal !== "EXTERNAL_AGENT") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Only EXTERNAL_AGENT may call editOverlayAsAi`,
+        rawSnap,
+      );
+    }
     if (!normalizedId) {
-      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "overlayId is required");
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "overlayId is required", rawSnap);
+    }
+    const existing = this.core.getOverlay(normalizedId);
+    if (!existing) {
+      this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Overlay not found: ${normalizedId}`, rawSnap);
+    }
+    if (existing.source !== "AI") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "CROSS_SOURCE_MUTATION_DENIED",
+        403,
+        `Cross-source mutation denied: AI cannot edit ${existing.source} overlay ${normalizedId}`,
+        rawSnap ?? existing.snapshotId ?? null,
+      );
+    }
+    const parsedPatch = AiOverlayPatchSchema.safeParse(patch);
+    if (!parsedPatch.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsedPatch.error.message, rawSnap);
+    }
+    const effectiveSnapshotId = parsedPatch.data.snapshotId ?? existing.snapshotId;
+    const { instrument, snapshot } = await this.requireInstrumentAndSnapshot(
+      ctx,
+      "overlay.write",
+      resource,
+      existing.instrumentId,
+      effectiveSnapshotId,
+    );
+    const nextGeometry = parsedPatch.data.geometry ?? existing.geometry;
+    await this.validateGeometryAgainstSnapshot(
+      ctx,
+      "overlay.write",
+      resource,
+      instrument,
+      snapshot,
+      nextGeometry,
+    );
+    const updated = ChartOverlaySchema.parse({
+      ...existing,
+      ...(parsedPatch.data.title !== undefined ? { title: parsedPatch.data.title } : {}),
+      ...(parsedPatch.data.timeframe !== undefined ? { timeframe: parsedPatch.data.timeframe } : {}),
+      kind: nextGeometry.kind,
+      geometry: nextGeometry,
+      snapshotId: snapshot.snapshotId,
+      updatedTs: this.now(),
+    });
+    const saved = await this.core.upsertOverlay(updated, ctx.actorId);
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      `overlay:${saved.overlayId}`,
+      "ALLOW",
+      `AI updated overlay ${saved.overlayId}`,
+      snapshot.snapshotId,
+    );
+    return saved;
+  }
+
+  /**
+   * Soft-deactivates an overlay respecting 3-source isolation:
+   * - `SCRIPT` overlays are always protected (`403 SCRIPT_OVERLAY_PROTECTED`).
+   * - `EXTERNAL_AGENT` may deactivate only `AI` overlays (`403 CROSS_SOURCE_MUTATION_DENIED` on `HUMAN`/`SCRIPT`).
+   * - `HUMAN` may deactivate `HUMAN` or `AI` overlays.
+   */
+  async deactivateOverlay(
+    ctx: GatewayCallerContext,
+    overlayId: string,
+    snapshotId?: string,
+  ): Promise<ChartOverlay> {
+    const normalizedId = typeof overlayId === "string" ? overlayId.trim() : "";
+    const resource = `overlay:${normalizedId || "unknown"}`;
+    const reqSnap = typeof snapshotId === "string" && snapshotId.trim() ? snapshotId.trim() : null;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, reqSnap, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "overlayId is required", reqSnap);
     }
     try {
-      const deactivated = await this.core.deactivateOverlay(normalizedId);
+      const existing = this.core.getOverlay(normalizedId);
+      if (!existing) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "NOT_FOUND",
+          404,
+          `Overlay not found: ${normalizedId}`,
+          reqSnap,
+        );
+      }
+      if (existing.source === "SCRIPT") {
+        throw new ScriptOverlayProtectedError(normalizedId, existing.pluginId);
+      }
+      let auditSnapshotId: string | null = reqSnap ?? existing.snapshotId ?? null;
+      if (ctx.principal === "EXTERNAL_AGENT") {
+        if (existing.source !== "AI") {
+          throw new CrossSourceMutationError(normalizedId, existing.source, "AI");
+        }
+        if (reqSnap) {
+          const { snapshot } = await this.requireInstrumentAndSnapshot(
+            ctx,
+            "overlay.write",
+            resource,
+            existing.instrumentId,
+            reqSnap,
+          );
+          auditSnapshotId = snapshot.snapshotId;
+        }
+      }
+      const deactivated = await this.core.deactivateOverlay(
+        normalizedId,
+        ctx.principal === "EXTERNAL_AGENT" ? ["AI"] : undefined,
+      );
       this.recordAudit(
         ctx,
         "overlay.write",
         `overlay:${deactivated.overlayId}`,
         "ALLOW",
         `Deactivated ${deactivated.source} overlay ${deactivated.overlayId}`,
-        deactivated.snapshotId ?? null,
+        deactivated.snapshotId ?? auditSnapshotId,
+      );
+      return deactivated;
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        throw error;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      if (error instanceof OverlayNotFoundError || /Overlay not found/i.test(msg)) {
+        this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, msg, reqSnap);
+      }
+      if (error instanceof ScriptOverlayProtectedError) {
+        this.denyGate(ctx, "overlay.write", resource, "SCRIPT_OVERLAY_PROTECTED", 403, msg, reqSnap);
+      }
+      if (error instanceof CrossSourceMutationError) {
+        this.denyGate(ctx, "overlay.write", resource, "CROSS_SOURCE_MUTATION_DENIED", 403, msg, reqSnap);
+      }
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg, reqSnap);
+    }
+  }
+
+  async listBriefings(
+    ctx: GatewayCallerContext,
+    filter?: BriefingListFilter,
+  ): Promise<readonly MarketBriefing[]> {
+    this.authorizeOrThrow(ctx, "core.read", `briefings:${filter?.instrumentId ?? "*"}`);
+    return this.core.listBriefings(filter?.instrumentId, filter?.timeframe, {
+      ...(filter?.outputSources ? { outputSources: filter.outputSources } : {}),
+      ...(filter?.includeInactive ? { includeInactive: filter.includeInactive } : {}),
+      ...(filter?.limit !== undefined ? { limit: filter.limit } : {}),
+    });
+  }
+
+  async publishBriefing(
+    ctx: GatewayCallerContext,
+    input: PublishBriefingInput,
+  ): Promise<MarketBriefing> {
+    const raw = (input && typeof input === "object" && !Array.isArray(input)
+      ? input
+      : {}) as Partial<PublishBriefingInput>;
+    const rawId =
+      typeof raw.briefingId === "string" && raw.briefingId.trim().length > 0
+        ? raw.briefingId.trim()
+        : undefined;
+    const resource = `briefing:${rawId ?? String(raw.instrumentId ?? "unknown")}`;
+    const snapRef = typeof raw.snapshotId === "string" && raw.snapshotId.trim() ? raw.snapshotId.trim() : null;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, snapRef, true);
+
+    const parsed = PublishBriefingInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+    }
+
+    const resolvedSource: OutputSource =
+      parsed.data.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN");
+    if (ctx.principal === "EXTERNAL_AGENT" && resolvedSource !== "AI") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `EXTERNAL_AGENT cannot publish briefing with source '${resolvedSource}'; must be AI`,
+        snapRef,
+      );
+    }
+    if (ctx.principal === "HUMAN" && resolvedSource !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `HUMAN cannot publish briefing with source '${resolvedSource}'; must be HUMAN`,
+        snapRef,
+      );
+    }
+
+    const { snapshot } = await this.requireInstrumentAndSnapshot(
+      ctx,
+      "overlay.write",
+      resource,
+      parsed.data.instrumentId,
+      parsed.data.snapshotId,
+    );
+
+    const briefingId = rawId ?? `brief-${randomUUID()}`;
+    const existing = this.core.getBriefing(briefingId);
+    if (existing && existing.source !== resolvedSource) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `briefing:${briefingId}`,
+        "CROSS_SOURCE_MUTATION_DENIED",
+        403,
+        `Cross-source mutation denied: ${resolvedSource} cannot overwrite ${existing.source} briefing ${briefingId}`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const nowTs = this.now();
+    const briefing: MarketBriefing = MarketBriefingSchema.parse({
+      briefingId,
+      instrumentId: parsed.data.instrumentId,
+      ...(parsed.data.timeframe !== undefined ? { timeframe: parsed.data.timeframe } : {}),
+      source: resolvedSource,
+      title: parsed.data.title,
+      summary: parsed.data.summary,
+      keyFindings: parsed.data.keyFindings,
+      ...(parsed.data.rationale !== undefined ? { rationale: parsed.data.rationale } : {}),
+      evidenceRefs: parsed.data.evidenceRefs ?? [`snapshot:${snapshot.snapshotId}`],
+      snapshotId: snapshot.snapshotId,
+      createdBy: ctx.actorId,
+      createdTs: existing?.createdTs ?? nowTs,
+      updatedTs: nowTs,
+      active: true,
+    });
+
+    const saved = await this.core.upsertBriefing(briefing);
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      `briefing:${saved.briefingId}`,
+      "ALLOW",
+      `Published ${saved.source} market briefing ${saved.briefingId}`,
+      snapshot.snapshotId,
+    );
+    return saved;
+  }
+
+  async deactivateBriefing(
+    ctx: GatewayCallerContext,
+    briefingId: string,
+  ): Promise<MarketBriefing> {
+    const normalizedId = typeof briefingId === "string" ? briefingId.trim() : "";
+    const resource = `briefing:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "briefingId is required");
+    }
+    try {
+      const existing = this.core.getBriefing(normalizedId);
+      if (!existing) {
+        throw new BriefingNotFoundError(normalizedId);
+      }
+      if (ctx.principal === "EXTERNAL_AGENT" && existing.source !== "AI") {
+        throw new CrossSourceMutationError(normalizedId, existing.source, "AI");
+      }
+      const deactivated = await this.core.deactivateBriefing(
+        normalizedId,
+        ctx.principal === "EXTERNAL_AGENT" ? ["AI"] : undefined,
+      );
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        `briefing:${deactivated.briefingId}`,
+        "ALLOW",
+        `Deactivated ${deactivated.source} briefing ${deactivated.briefingId}`,
+        deactivated.snapshotId,
       );
       return deactivated;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (error instanceof OverlayNotFoundError || /Overlay not found/i.test(msg)) {
+      if (error instanceof BriefingNotFoundError) {
         this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, msg);
       }
-      if (error instanceof DeterministicOverlayProtectedError) {
-        this.denyGate(ctx, "overlay.write", resource, "DETERMINISTIC_OVERLAY_PROTECTED", 403, msg);
+      if (error instanceof CrossSourceMutationError) {
+        this.denyGate(ctx, "overlay.write", resource, "CROSS_SOURCE_MUTATION_DENIED", 403, msg);
       }
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg);
     }
+  }
+
+  async clearAiOutputs(
+    ctx: GatewayCallerContext,
+    input?: { readonly instrumentId?: string },
+  ): Promise<{
+    readonly overlays: readonly ChartOverlay[];
+    readonly briefings: readonly MarketBriefing[];
+  }> {
+    const instrumentId =
+      input && typeof input.instrumentId === "string" && input.instrumentId.trim().length > 0
+        ? input.instrumentId.trim()
+        : undefined;
+    const resource = `ai:cleanup:${instrumentId ?? "*"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Only HUMAN may trigger one-click AI cleanup`,
+      );
+    }
+    const res = await this.core.deactivateAiOutputs(instrumentId);
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      resource,
+      "ALLOW",
+      `Cleared ${res.overlays.length} AI overlay(s) and ${res.briefings.length} AI briefing(s)`,
+    );
+    return res;
   }
 
   async listAlertRules(
@@ -1111,6 +1711,16 @@ export class PermissionGateway {
     const raw = (rule && typeof rule === "object" ? rule : {}) as Partial<AlertRule>;
     const resource = `alert:${String(raw.alertId ?? "unknown")}`;
     this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to mutate alert rules`,
+      );
+    }
     const parsed = AlertRuleSchema.safeParse(rule);
     if (!parsed.success) {
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
@@ -1123,6 +1733,16 @@ export class PermissionGateway {
   async disableAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
     const resource = `alert:${alertId}`;
     this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to disable alert rules`,
+      );
+    }
     const rules = await this.core.listAlertRules();
     const existing = rules.find((r) => r.alertId === alertId);
     if (!existing) {
@@ -1325,19 +1945,15 @@ export class PermissionGateway {
     }
 
     const resolvedSource: OutputSource =
-      input.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AGENT" : "HUMAN");
-    if (
-      ctx.principal === "EXTERNAL_AGENT" &&
-      resolvedSource !== "AGENT" &&
-      resolvedSource !== "CO_PILOT"
-    ) {
+      input.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN");
+    if (ctx.principal === "EXTERNAL_AGENT" && resolvedSource !== "AI") {
       this.denyGate(
         ctx,
         "draft.submit",
         resource,
         "FORBIDDEN_SOURCE",
         403,
-        `EXTERNAL_AGENT cannot submit draft with source '${resolvedSource}'; must be AGENT or CO_PILOT`,
+        `EXTERNAL_AGENT cannot submit draft with source '${resolvedSource}'; must be AI`,
         snapshot.snapshotId,
       );
     }

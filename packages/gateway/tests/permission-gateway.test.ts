@@ -153,13 +153,14 @@ describe("PermissionGateway", () => {
   it("records ALLOW and DENY audit records synchronously for every request", async () => {
     const { gateway } = await setupGateway();
 
+    // EXTERNAL_AGENT cannot write HUMAN overlays (cross-source / forbidden source -> DENY audit)
     await expect(
       gateway.upsertOverlay(AGENT_CTX, {
         overlayId: "ov-illegit",
         instrumentId: "BTC-USDT-PERP",
         kind: "key_level",
-        source: "AGENT",
-        title: "Illegal direct write",
+        source: "HUMAN",
+        title: "Illegal source spoof",
         geometry: {
           kind: "key_level",
           price: assertDecimalStr("50000.0"),
@@ -300,9 +301,9 @@ describe("PermissionGateway", () => {
     const draft = await gateway.submitDraft(AGENT_CTX, {
       instrumentId: "BTC-USDT-PERP",
       snapshotId: snapshot.snapshotId,
-      source: "CO_PILOT",
+      source: "AI",
       kind: "chart_overlay",
-      title: "Co-pilot Support",
+      title: "AI Support",
       rationale: "Confirmed sweep",
       evidenceRefs: ["snap#0"],
       payload: {
@@ -327,7 +328,7 @@ describe("PermissionGateway", () => {
 
     expect(reviewed.draft.status).toBe("APPROVED");
     expect(reviewed.promotedOverlay).toBeDefined();
-    expect(reviewed.promotedOverlay?.source).toBe("CO_PILOT");
+    expect(reviewed.promotedOverlay?.source).toBe("AI");
     expect(reviewed.promotedOverlay?.snapshotId).toBe(snapshot.snapshotId);
     expect(reviewed.promotedOverlay?.lineage[0]?.parentOverlayId).toBe(draft.draftId);
     expect(reviewed.promotedOverlay?.lineage[0]?.rootOverlayId).toBe(draft.draftId);
@@ -1200,8 +1201,8 @@ describe("PermissionGateway", () => {
     ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
   });
 
-  it("allows HUMAN to deactivate HUMAN/AGENT/CO_PILOT overlays with ALLOW audit & event broadcast, protects DETERMINISTIC overlays, and denies non-HUMAN callers", async () => {
-    const { gateway, core, baseTs } = await setupGateway();
+  it("enforces 3-source isolation: AI direct overlays/briefings, HUMAN/AI soft-deactivation, SCRIPT protection, and cross-source DENY audits", async () => {
+    const { gateway, core, snapshot, baseTs } = await setupGateway();
 
     const mkOverlay = (
       overlayId: string,
@@ -1229,16 +1230,14 @@ describe("PermissionGateway", () => {
     const lineageEntry = {
       parentOverlayId: "draft-99",
       rootOverlayId: "draft-99",
-      previousSource: "AGENT" as const,
+      previousSource: "AI" as const,
       editedBy: "human",
       editedTs: baseTs + 500,
     };
 
     await core.upsertOverlay(mkOverlay("ov-human", "HUMAN", { lineage: [lineageEntry] }));
-    await core.upsertOverlay(mkOverlay("ov-agent", "AGENT"));
-    await core.upsertOverlay(mkOverlay("ov-copilot", "CO_PILOT"));
     await core.upsertOverlay(
-      mkOverlay("ov-det", "DETERMINISTIC", { pluginId: "structure.swing-key-level" }),
+      mkOverlay("ov-script", "SCRIPT", { pluginId: "structure.swing-key-level" }),
     );
 
     const emitted: Array<{ overlayId: string; active: boolean }> = [];
@@ -1248,9 +1247,56 @@ describe("PermissionGateway", () => {
       }
     });
 
-    // EXTERNAL_AGENT & RESEARCH_SCRIPT are always denied with DENY audits
+    // EXTERNAL_AGENT can directly create, update, and soft-deactivate AI overlays (bound to snapshot)
+    const aiCreated = await gateway.upsertOverlay(AGENT_CTX, {
+      overlayId: "ov-ai-direct",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "AI",
+      title: "AI Resistance",
+      geometry: { kind: "key_level", price: assertDecimalStr("50300.0"), startTs: baseTs },
+      snapshotId: snapshot.snapshotId,
+    });
+    expect(aiCreated.source).toBe("AI");
+    expect(aiCreated.snapshotId).toBe(snapshot.snapshotId);
+
+    const aiUpdated = await gateway.editOverlayAsAi(AGENT_CTX, "ov-ai-direct", {
+      title: "AI Resistance Updated",
+      geometry: { kind: "key_level", price: assertDecimalStr("50310.0"), startTs: baseTs },
+      snapshotId: snapshot.snapshotId,
+    });
+    expect(aiUpdated.title).toBe("AI Resistance Updated");
+
+    // EXTERNAL_AGENT can directly publish and soft-deactivate AI market briefings
+    const aiBrief = await gateway.publishBriefing(AGENT_CTX, {
+      briefingId: "brief-ai-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      snapshotId: snapshot.snapshotId,
+      title: "BTC 1m AI Brief",
+      summary: "Support holding at 50100",
+      keyFindings: ["Higher low formed"],
+    });
+    expect(aiBrief.source).toBe("AI");
+    expect(aiBrief.snapshotId).toBe(snapshot.snapshotId);
+
+    // Cross-source mutations by EXTERNAL_AGENT (on HUMAN or SCRIPT) & RESEARCH_SCRIPT -> 403 + DENY audit
     await expect(gateway.deactivateOverlay(AGENT_CTX, "ov-human")).rejects.toMatchObject({
-      code: "FORBIDDEN",
+      code: "CROSS_SOURCE_MUTATION_DENIED",
+      statusCode: 403,
+    });
+    await expect(gateway.deactivateOverlay(AGENT_CTX, "ov-script")).rejects.toMatchObject({
+      code: "SCRIPT_OVERLAY_PROTECTED",
+      statusCode: 403,
+    });
+    await expect(
+      gateway.editOverlayAsAi(AGENT_CTX, "ov-human", {
+        title: "Spoof",
+        snapshotId: snapshot.snapshotId,
+      }),
+    ).rejects.toMatchObject({
+      code: "CROSS_SOURCE_MUTATION_DENIED",
       statusCode: 403,
     });
     await expect(gateway.deactivateOverlay(SCRIPT_CTX, "ov-human")).rejects.toMatchObject({
@@ -1258,8 +1304,8 @@ describe("PermissionGateway", () => {
       statusCode: 403,
     });
     await expect(gateway.deactivateOverlay(AGENT_CTX, "ov-missing")).rejects.toMatchObject({
-      code: "FORBIDDEN",
-      statusCode: 403,
+      code: "NOT_FOUND",
+      statusCode: 404,
     });
 
     // HUMAN deactivating missing overlay -> 404 NOT_FOUND + DENY audit
@@ -1268,31 +1314,32 @@ describe("PermissionGateway", () => {
       statusCode: 404,
     });
 
-    // HUMAN deactivating DETERMINISTIC overlay -> 403 DETERMINISTIC_OVERLAY_PROTECTED + DENY audit
-    await expect(gateway.deactivateOverlay(HUMAN_CTX, "ov-det")).rejects.toMatchObject({
-      code: "DETERMINISTIC_OVERLAY_PROTECTED",
+    // HUMAN deactivating SCRIPT overlay -> 403 SCRIPT_OVERLAY_PROTECTED + DENY audit
+    await expect(gateway.deactivateOverlay(HUMAN_CTX, "ov-script")).rejects.toMatchObject({
+      code: "SCRIPT_OVERLAY_PROTECTED",
       statusCode: 403,
     });
 
-    // HUMAN deactivating HUMAN / AGENT / CO_PILOT overlays -> succeeds, preserves lineage, emits overlay.updated
-    for (const id of ["ov-human", "ov-agent", "ov-copilot"]) {
-      const deactivated = await gateway.deactivateOverlay(HUMAN_CTX, id);
-      expect(deactivated.active).toBe(false);
-    }
+    // EXTERNAL_AGENT soft-deactivates its own AI overlay and briefing
+    const aiDeact = await gateway.deactivateOverlay(AGENT_CTX, "ov-ai-direct");
+    expect(aiDeact.active).toBe(false);
+    const aiBriefDeact = await gateway.deactivateBriefing(AGENT_CTX, "brief-ai-1");
+    expect(aiBriefDeact.active).toBe(false);
 
-    expect(emitted).toEqual([
-      { overlayId: "ov-human", active: false },
-      { overlayId: "ov-agent", active: false },
-      { overlayId: "ov-copilot", active: false },
-    ]);
+    // HUMAN deactivates HUMAN overlay -> succeeds, preserves lineage, emits overlay.updated
+    const humanDeact = await gateway.deactivateOverlay(HUMAN_CTX, "ov-human");
+    expect(humanDeact.active).toBe(false);
+
+    expect(emitted).toContainEqual({ overlayId: "ov-ai-direct", active: false });
+    expect(emitted).toContainEqual({ overlayId: "ov-human", active: false });
 
     const active = await gateway.listOverlays(HUMAN_CTX, "BTC-USDT-PERP", "1m");
-    expect(active.map((o) => o.overlayId)).toEqual(["ov-det"]);
+    expect(active.map((o) => o.overlayId)).toEqual(["ov-script"]);
 
     const allWithInactive = await gateway.listOverlays(HUMAN_CTX, "BTC-USDT-PERP", "1m", {
       includeInactive: true,
     });
-    expect(allWithInactive).toHaveLength(4);
+    expect(allWithInactive).toHaveLength(3);
     expect(allWithInactive.find((o) => o.overlayId === "ov-human")?.lineage).toEqual([lineageEntry]);
 
     const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 50 });
@@ -1300,15 +1347,15 @@ describe("PermissionGateway", () => {
       (a) => a.action === "overlay.write" && a.decision === "ALLOW" && a.reason.startsWith("Deactivated "),
     );
     expect(allowDeactivates.map((a) => a.resource).sort()).toEqual([
-      "overlay:ov-agent",
-      "overlay:ov-copilot",
+      "briefing:brief-ai-1",
+      "overlay:ov-ai-direct",
       "overlay:ov-human",
     ]);
 
     const denyAudits = audits.filter((a) => a.action === "overlay.write" && a.decision === "DENY");
     expect(denyAudits.some((a) => a.principal === "EXTERNAL_AGENT" && a.resource === "overlay:ov-human")).toBe(true);
     expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.resource === "overlay:ov-human")).toBe(true);
-    expect(denyAudits.some((a) => a.principal === "HUMAN" && a.resource === "overlay:ov-det")).toBe(true);
+    expect(denyAudits.some((a) => a.principal === "HUMAN" && a.resource === "overlay:ov-script")).toBe(true);
     expect(denyAudits.some((a) => a.principal === "HUMAN" && a.resource === "overlay:ov-missing")).toBe(true);
 
     unsubscribe();

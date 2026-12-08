@@ -202,7 +202,7 @@ describe("DrawingBridge", () => {
     expect(onCreateOverlay).toHaveBeenCalledTimes(1);
   });
 
-  it("rebinds DETERMINISTIC drawing to HUMAN lineage version in place with HUMAN style and no flicker", async () => {
+  it("rebinds SCRIPT drawing to HUMAN lineage version in place with HUMAN style and no flicker", async () => {
     const { chart, emitIntent } = createInteractiveSpyVela();
     charts.push(chart);
 
@@ -210,7 +210,7 @@ describe("DrawingBridge", () => {
       overlayId: "det-lvl-1",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: "Det Support",
       pluginId: "structure.key-levels",
       geometry: {
@@ -237,7 +237,7 @@ describe("DrawingBridge", () => {
         {
           parentOverlayId: "det-lvl-1",
           rootOverlayId: "det-lvl-1",
-          previousSource: "DETERMINISTIC",
+          previousSource: "SCRIPT",
           editedBy: "human",
           editedTs: 1_700_000_120_000,
         },
@@ -346,7 +346,7 @@ describe("DrawingBridge", () => {
     expect(chart.drawings.all()).toHaveLength(0);
   });
 
-  it("deactivates HUMAN and AGENT drawings on delete while blocking DETERMINISTIC deletes without calling backend", async () => {
+  it("deactivates HUMAN and AI drawings on delete while blocking SCRIPT deletes without calling backend", async () => {
     const { chart, emitIntent } = createInteractiveSpyVela();
     charts.push(chart);
 
@@ -369,8 +369,8 @@ describe("DrawingBridge", () => {
     const agentOv: ChartOverlay = {
       ...humanOv,
       overlayId: "ov-agent-1",
-      source: "AGENT",
-      title: "Agent Level",
+      source: "AI",
+      title: "AI Level",
       geometry: {
         kind: "key_level",
         price: assertDecimalStr("50200"),
@@ -380,9 +380,9 @@ describe("DrawingBridge", () => {
     const detOv: ChartOverlay = {
       ...humanOv,
       overlayId: "ov-det-1",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.key-levels",
-      title: "Det Level",
+      title: "Script Level",
       geometry: {
         kind: "key_level",
         price: assertDecimalStr("50000"),
@@ -404,7 +404,7 @@ describe("DrawingBridge", () => {
       priceScale: 1,
     });
 
-    // 1. Selecting DETERMINISTIC drawing and calling tryDeleteSelected is blocked with 0 backend calls
+    // 1. Selecting SCRIPT drawing and calling tryDeleteSelected is blocked with 0 backend calls
     bridge.selectOverlay("ov-det-1");
     expect(bridge.tryDeleteSelected()).toBe(true);
     await bridge.getPendingMutations();
@@ -412,7 +412,7 @@ describe("DrawingBridge", () => {
     expect(onDeactivateOverlay).not.toHaveBeenCalled();
     expect(chart.drawings.all()).toHaveLength(3);
 
-    // 2. Removing DETERMINISTIC drawing via Vela eraser/trash intent is also blocked & restored
+    // 2. Removing SCRIPT drawing via Vela eraser/trash intent is also blocked & restored
     const detDrawingId = bridge.getDrawingIdForOverlay("ov-det-1")!;
     emitIntent({ kind: "delete", ids: [detDrawingId] });
     await bridge.getPendingMutations();
@@ -522,7 +522,7 @@ describe("DrawingBridge", () => {
     );
   });
 
-  it("does not promote untouched DETERMINISTIC open-ended zones during undo/redo of other drawings", async () => {
+  it("does not promote untouched SCRIPT open-ended zones during undo/redo of other drawings", async () => {
     const { chart, emitIntent } = createInteractiveSpyVela();
     charts.push(chart);
 
@@ -530,7 +530,7 @@ describe("DrawingBridge", () => {
       overlayId: "det-zone-open",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       kind: "zone",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.fvg",
       title: "Open Bullish FVG",
       geometry: {

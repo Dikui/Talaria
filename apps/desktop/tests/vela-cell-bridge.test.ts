@@ -585,7 +585,7 @@ describe("vela-cell-bridge", () => {
     c2.cell.chart.destroy();
   });
 
-  it("protects Category 3 DETERMINISTIC structures, renders Category 5 AI drafts with lineage promotion, and filters by Output Source x kind", async () => {
+  it("protects Category 3 SCRIPT structures, renders Category 5 AI drafts with lineage promotion, and filters by Output Source x kind", async () => {
     const c1 = createSpyCell("c1", "BINANCE:BTC-USDT-PERP", "60", makeOhlcvBars());
     await c1.cell.chart.ready();
 
@@ -594,7 +594,7 @@ describe("vela-cell-bridge", () => {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.swing-key-level",
       title: "Swing High 50200",
       geometry: {
@@ -631,7 +631,7 @@ describe("vela-cell-bridge", () => {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "confluence_band",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.confluence-band",
       title: "MTF Band",
       geometry: {
@@ -649,7 +649,7 @@ describe("vela-cell-bridge", () => {
 
     const agentDraft: ProposalDraft = {
       draftId: "draft-ai-1",
-      source: "AGENT",
+      source: "AI",
       principal: "EXTERNAL_AGENT",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       snapshotId: "snap-1",
@@ -713,7 +713,7 @@ describe("vela-cell-bridge", () => {
     expect(detDrawingId).toBeTruthy();
     expect(draftDrawingId).toBeTruthy();
 
-    // Attempt to delete protected Category 3 DETERMINISTIC overlay -> blocked & restored!
+    // Attempt to delete protected Category 3 SCRIPT overlay -> blocked & restored!
     c1Bridge.selectOverlay(detOverlayIdOrThrow(detLevel));
     const handled = c1Bridge.tryDeleteSelected();
     expect(handled).toBe(true);
@@ -722,7 +722,7 @@ describe("vela-cell-bridge", () => {
     );
     expect(deactivateOverlay).not.toHaveBeenCalled();
 
-    // Also test canvas removal of DETERMINISTIC drawing restores it
+    // Also test canvas removal of SCRIPT drawing restores it
     c1.emitIntent({ kind: "delete", ids: [detDrawingId] });
     expect(onProtectedDeleteBlocked).toHaveBeenCalledTimes(2);
     expect(c1Bridge.getDrawingIdForOverlay("ov-det-1")).toBeTruthy();
@@ -747,7 +747,7 @@ describe("vela-cell-bridge", () => {
           expect.objectContaining({
             parentOverlayId: "draft:draft-ai-1",
             rootOverlayId: "draft:draft-ai-1",
-            previousSource: "AGENT",
+            previousSource: "AI",
           }),
         ],
       }),
@@ -755,7 +755,7 @@ describe("vela-cell-bridge", () => {
 
     // Output Source x kind filtering
     bridgeHandle.setOverlayFilter({
-      sources: ["DETERMINISTIC"],
+      sources: ["SCRIPT"],
       kindGroups: ["KEY_LEVEL"],
     });
     expect(c1.getSyncedDrawings()).toHaveLength(1);
@@ -763,7 +763,7 @@ describe("vela-cell-bridge", () => {
 
     // Re-including MARKET_STRUCTURE shows confluence_band in native projection
     bridgeHandle.setOverlayFilter({
-      sources: ["DETERMINISTIC"],
+      sources: ["SCRIPT"],
       kindGroups: ["MARKET_STRUCTURE"],
     });
     expect(c1.getSyncedDrawings()).toHaveLength(0);
@@ -786,7 +786,7 @@ describe("vela-cell-bridge", () => {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.swing-key-level",
       title: "Key Support 49900",
       geometry: {
@@ -907,7 +907,7 @@ describe("vela-cell-bridge", () => {
           instrumentId: "OKX:ETH-USDT-PERP",
           timeframe: "1h",
           kind: "key_level",
-          source: "DETERMINISTIC",
+          source: "SCRIPT",
           pluginId: "structure.swing-key-level",
           title: "Snapshot Level 2550",
           geometry: {

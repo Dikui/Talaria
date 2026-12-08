@@ -169,7 +169,7 @@ function makeMockContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     viewingCacheStats: null,
     overlays: [],
     filteredOverlays: [],
-    activeSources: ["DETERMINISTIC"],
+    activeSources: ["SCRIPT"],
     activeKindGroups: ["KEY_LEVEL"],
     plugins: [],
     drafts: [],

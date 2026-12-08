@@ -29,8 +29,8 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import {
-  DeterministicOverlayProtectedError,
   OverlayNotFoundError,
+  ScriptOverlayProtectedError,
 } from "../src/core-state-store.js";
 import { DeterministicCore } from "../src/deterministic-core.js";
 import { PluginRegistry } from "../src/plugin-registry.js";
@@ -1184,7 +1184,7 @@ describe("DeterministicCore", () => {
     }
   });
 
-  it("deactivates non-DETERMINISTIC overlays with overlay.updated broadcast and rejects DETERMINISTIC overlays", async () => {
+  it("deactivates non-SCRIPT overlays with overlay.updated broadcast and rejects SCRIPT overlays", async () => {
     const baseTs = 1_700_000_000_000;
     let clock = baseTs;
     const df = new FakeDataFoundation([makeBar(0, "100", "105", "95", "102")]);
@@ -1225,12 +1225,12 @@ describe("DeterministicCore", () => {
     });
 
     await core.upsertOverlay(mkOverlay("ov-human", "HUMAN"));
-    await core.upsertOverlay(mkOverlay("ov-agent", "AGENT"));
-    await core.upsertOverlay(mkOverlay("ov-copilot", "CO_PILOT"));
-    await core.upsertOverlay(mkOverlay("ov-det", "DETERMINISTIC", "structure.swing"));
+    await core.upsertOverlay(mkOverlay("ov-ai-1", "AI"));
+    await core.upsertOverlay(mkOverlay("ov-ai-2", "AI"));
+    await core.upsertOverlay(mkOverlay("ov-script", "SCRIPT", "structure.swing"));
     events.length = 0;
 
-    for (const id of ["ov-human", "ov-agent", "ov-copilot"]) {
+    for (const id of ["ov-human", "ov-ai-1", "ov-ai-2"]) {
       const deactivated = await core.deactivateOverlay(id);
       expect(deactivated.active).toBe(false);
     }
@@ -1240,18 +1240,18 @@ describe("DeterministicCore", () => {
       .map((e) => ({ id: e.overlay.overlayId, active: e.overlay.active }));
     expect(updatedIds).toEqual([
       { id: "ov-human", active: false },
-      { id: "ov-agent", active: false },
-      { id: "ov-copilot", active: false },
+      { id: "ov-ai-1", active: false },
+      { id: "ov-ai-2", active: false },
     ]);
 
-    await expect(core.deactivateOverlay("ov-det")).rejects.toThrow(
-      DeterministicOverlayProtectedError,
+    await expect(core.deactivateOverlay("ov-script")).rejects.toThrow(
+      ScriptOverlayProtectedError,
     );
     await expect(core.deactivateOverlay("ov-missing")).rejects.toThrow(OverlayNotFoundError);
     expect(events).toHaveLength(3);
 
     expect((await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).map((o) => o.overlayId)).toEqual([
-      "ov-det",
+      "ov-script",
     ]);
     expect(
       await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { includeInactive: true }),

@@ -19,8 +19,10 @@ export const MCP_TOOL_NAMES = [
   "freeze_or_get_snapshot",
   "get_active_overlays_and_alerts",
   "run_historical_scan",
-  "propose_chart_overlay",
-  "propose_briefing",
+  "upsert_chart_overlay",
+  "deactivate_chart_overlay",
+  "publish_briefing",
+  "deactivate_briefing",
   "trigger_latching_stop",
 ] as const;
 
@@ -211,7 +213,8 @@ export function createMcpServer(
   server.registerTool(
     "get_active_overlays_and_alerts",
     {
-      description: "Read active official ChartOverlays and AlertRules for an instrument.",
+      description:
+        "Read active official ChartOverlays, AlertRules, and MarketBriefings across HUMAN, SCRIPT, and AI sources for an instrument.",
       inputSchema: {
         instrumentId: z.string().min(1),
         timeframe: TimeframeSchema.optional(),
@@ -250,67 +253,92 @@ export function createMcpServer(
   );
 
   server.registerTool(
-    "propose_chart_overlay",
+    "upsert_chart_overlay",
     {
       description:
-        "Submit a chart_overlay ProposalDraft bound to an existing EvidenceSnapshot for human review.",
+        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays).",
       inputSchema: {
+        overlayId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema.optional(),
         snapshotId: z.string().min(1),
         title: z.string().min(1),
-        rationale: z.string().min(1),
-        evidenceRefs: z.array(z.string().min(1)).min(1),
         geometry: ChartOverlayGeometrySchema,
-        source: z.enum(["AGENT", "CO_PILOT"]).optional(),
       },
     },
     async (args) =>
       runTool(() =>
-        gateway.submitDraft(ctxFor(), {
+        gateway.upsertOverlay(ctxFor(), {
+          ...(args.overlayId !== undefined ? { overlayId: args.overlayId } : {}),
           instrumentId: args.instrumentId,
+          ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
           snapshotId: args.snapshotId,
-          kind: "chart_overlay",
+          kind: args.geometry.kind,
+          source: "AI",
           title: args.title,
-          rationale: args.rationale,
-          evidenceRefs: args.evidenceRefs,
-          payload: args.geometry,
-          source: args.source ?? "AGENT",
+          geometry: args.geometry,
         }),
       ),
   );
 
   server.registerTool(
-    "propose_briefing",
+    "deactivate_chart_overlay",
     {
       description:
-        "Submit a market_brief ProposalDraft bound to an existing EvidenceSnapshot for human review.",
+        "Soft-deactivate an AI-sourced ChartOverlay while preserving history (rejects HUMAN and SCRIPT overlays).",
       inputSchema: {
+        overlayId: z.string().min(1),
+        snapshotId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() => gateway.deactivateOverlay(ctxFor(), args.overlayId, args.snapshotId)),
+  );
+
+  server.registerTool(
+    "publish_briefing",
+    {
+      description:
+        "Directly publish or update an AI-sourced MarketBriefing bound to an existing EvidenceSnapshot.",
+      inputSchema: {
+        briefingId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema.optional(),
         snapshotId: z.string().min(1),
         title: z.string().min(1),
-        rationale: z.string().min(1),
-        evidenceRefs: z.array(z.string().min(1)).min(1),
         summary: z.string().min(1),
         keyFindings: z.array(z.string().min(1)),
-        source: z.enum(["AGENT", "CO_PILOT"]).optional(),
+        rationale: z.string().min(1).optional(),
+        evidenceRefs: z.array(z.string().min(1)).optional(),
       },
     },
     async (args) =>
       runTool(() =>
-        gateway.submitDraft(ctxFor(), {
+        gateway.publishBriefing(ctxFor(), {
+          ...(args.briefingId !== undefined ? { briefingId: args.briefingId } : {}),
           instrumentId: args.instrumentId,
+          ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
           snapshotId: args.snapshotId,
-          kind: "market_brief",
           title: args.title,
-          rationale: args.rationale,
-          evidenceRefs: args.evidenceRefs,
-          payload: {
-            summary: args.summary,
-            keyFindings: args.keyFindings,
-          },
-          source: args.source ?? "AGENT",
+          summary: args.summary,
+          keyFindings: args.keyFindings,
+          ...(args.rationale !== undefined ? { rationale: args.rationale } : {}),
+          ...(args.evidenceRefs !== undefined ? { evidenceRefs: args.evidenceRefs } : {}),
+          source: "AI",
         }),
       ),
+  );
+
+  server.registerTool(
+    "deactivate_briefing",
+    {
+      description:
+        "Soft-deactivate an AI-sourced MarketBriefing while preserving history (rejects HUMAN and SCRIPT briefings).",
+      inputSchema: {
+        briefingId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.deactivateBriefing(ctxFor(), args.briefingId)),
   );
 
   server.registerTool(

@@ -11,7 +11,7 @@ import type {
   OrderBookSummaryRecord,
   Timeframe,
 } from "./market.js";
-import type { ChartOverlay } from "./overlay.js";
+import type { ChartOverlay, MarketBriefing } from "./overlay.js";
 
 export interface CoreIndicatorPoint {
   readonly tsEvent: number;
@@ -91,6 +91,11 @@ export type CoreEvent =
       readonly type: "overlay.updated";
       readonly tsUtc: number;
       readonly overlay: ChartOverlay;
+    }
+  | {
+      readonly type: "briefing.updated";
+      readonly tsUtc: number;
+      readonly briefing: MarketBriefing;
     }
   | {
       readonly type: "alert.triggered";

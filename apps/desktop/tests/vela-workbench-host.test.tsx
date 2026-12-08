@@ -1006,7 +1006,7 @@ function makeWorkbenchContextForHost(
     viewingCacheStats: null,
     overlays: [],
     filteredOverlays: [],
-    activeSources: ["HUMAN", "DETERMINISTIC", "AGENT", "CO_PILOT"],
+    activeSources: ["HUMAN", "SCRIPT", "AI"],
     activeKindGroups: [
       "KEY_LEVEL",
       "MARKET_STRUCTURE",
@@ -1112,7 +1112,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "zone",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.fvg",
       title: "Bullish FVG",
       geometry: {
@@ -1132,7 +1132,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       draftId: "draft-agent-1",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       kind: "chart_overlay",
-      source: "AGENT",
+      source: "AI",
       principal: "EXTERNAL_AGENT",
       status: "PENDING_REVIEW",
       title: "Agent Resistance",
@@ -1261,7 +1261,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     expect(mountedTitles.some((t) => /Liquidation/i.test(t))).toBe(true);
     expect(mountedTitles.some((t) => /Order Book/i.test(t))).toBe(true);
 
-    // Output Source × kind filter updates DrawingBridge immediately (hide AGENT and MARKET_STRUCTURE)
+    // Output Source × kind filter updates DrawingBridge immediately (hide AI and MARKET_STRUCTURE)
     rerender(
       <WorkbenchContext.Provider
         value={makeWorkbenchContextForHost({
@@ -1271,7 +1271,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
           derivatives,
           liquidations,
           orderBookSummaries,
-          activeSources: ["HUMAN", "DETERMINISTIC"],
+          activeSources: ["HUMAN", "SCRIPT"],
           activeKindGroups: ["KEY_LEVEL"],
         })}
       >

@@ -41,6 +41,7 @@ export const PRINCIPAL_ALLOWED_ACTIONS: Readonly<Record<Principal, ReadonlySet<G
   EXTERNAL_AGENT: new Set<GatewayAction>([
     "snapshot.read",
     "core.read",
+    "overlay.write",
     "draft.submit",
     "research.scan",
     "stop.latch",

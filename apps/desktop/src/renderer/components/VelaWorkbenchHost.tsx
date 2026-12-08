@@ -9,6 +9,7 @@ import type {
   ChartOverlay,
   EvidenceSnapshot,
   Instrument,
+  OutputSource,
   ProposalDraft,
   Timeframe,
   VenueDataCapability,
@@ -1308,6 +1309,50 @@ export function VelaWorkbenchHost({
             </span>
           )}
         </div>
+
+        {workbenchCtx && (
+          <div className="vela-source-filter-bar" data-testid="vela-source-filter-bar">
+            {ALL_OUTPUT_SOURCES.map((source: OutputSource) => {
+              const active = workbenchCtx.activeSources.includes(source);
+              const count = workbenchCtx.overlays.filter(
+                (ov) => ov.active && ov.source === source,
+              ).length;
+              return (
+                <button
+                  key={source}
+                  type="button"
+                  className={`source-filter-chip source-chip-${source.toLowerCase()}${active ? " is-active" : ""}`}
+                  data-testid={`source-toggle-${source}`}
+                  aria-pressed={active}
+                  aria-label={workbenchCtx.messages.sourceToggleAria(
+                    workbenchCtx.messages.outputSources[source],
+                    active,
+                  )}
+                  onClick={() => workbenchCtx.toggleSourceFilter(source)}
+                >
+                  <span className={`source-dot source-dot-${source.toLowerCase()}`} aria-hidden="true" />
+                  <span>{workbenchCtx.messages.outputSources[source]}</span>
+                  <span className="source-chip-count">{count}</span>
+                </button>
+              );
+            })}
+            {workbenchCtx.clearAiOutputs && (
+              <button
+                type="button"
+                className="btn-danger-outline btn-xs source-clear-ai-btn"
+                data-testid="clear-ai-outputs-btn"
+                disabled={
+                  snapshotReplayState.active ||
+                  (workbenchCtx.overlays.every((ov) => !ov.active || ov.source !== "AI") &&
+                    (workbenchCtx.briefings ?? []).every((b) => !b.active || b.source !== "AI"))
+                }
+                onClick={() => void workbenchCtx.clearAiOutputs?.()}
+              >
+                {workbenchCtx.messages.clearAiOutputsBtn}
+              </button>
+            )}
+          </div>
+        )}
 
         <div
           data-testid="vela-replay-controls"

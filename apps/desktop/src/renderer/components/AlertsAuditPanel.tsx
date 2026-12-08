@@ -394,7 +394,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                       className="badge-row"
                       data-testid={`trigger-plugin-meta-${trig.triggerId}`}
                     >
-                      <span className="source-badge source-deterministic" title={trig.pluginId}>
+                      <span className="source-badge source-script" title={trig.pluginId}>
                         {triggerPluginLabel}
                       </span>
                       {signalSummary && (

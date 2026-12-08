@@ -13,11 +13,13 @@ import {
   type AlertRule,
   type AlertTriggerEvent,
   type ChartOverlay,
+  type MarketBriefing,
 } from "@talaria/types";
 import {
   CoreStateStore,
-  DeterministicOverlayProtectedError,
+  CrossSourceMutationError,
   OverlayNotFoundError,
+  ScriptOverlayProtectedError,
 } from "../src/core-state-store.js";
 
 const tempDirs: string[] = [];
@@ -118,20 +120,20 @@ describe("CoreStateStore", () => {
       lineage: [],
     };
 
-    const detLevel: ChartOverlay = {
+    const scriptLevel: ChartOverlay = {
       ...base,
-      overlayId: "ov-det",
+      overlayId: "ov-script",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: "Swing High",
       geometry: { kind: "key_level", price: assertDecimalStr("50100"), startTs: 1_700_000_000_000 },
     };
-    const agentZone: ChartOverlay = {
+    const aiZone: ChartOverlay = {
       ...base,
-      overlayId: "ov-agent",
+      overlayId: "ov-ai",
       kind: "zone",
-      source: "AGENT",
-      title: "Agent Liquidity Zone",
+      source: "AI",
+      title: "AI Liquidity Zone",
       geometry: {
         kind: "zone",
         lowerPrice: assertDecimalStr("49500"),
@@ -152,30 +154,30 @@ describe("CoreStateStore", () => {
       },
     };
 
-    store.upsertOverlay(detLevel);
-    store.upsertOverlay(agentZone);
+    store.upsertOverlay(scriptLevel);
+    store.upsertOverlay(aiZone);
     store.upsertOverlay(humanNote);
 
     expect(
-      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { outputSources: ["AGENT"] }),
+      store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", { outputSources: ["AI"] }),
     ).toHaveLength(1);
     expect(
       store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
-        outputSources: ["DETERMINISTIC", "HUMAN"],
+        outputSources: ["SCRIPT", "HUMAN"],
         kinds: ["key_level"],
       }),
-    ).toEqual([detLevel]);
+    ).toEqual([scriptLevel]);
     store.close();
   });
 
   it("hides original non-HUMAN overlay and preserves lineage when edited into a HUMAN version", () => {
     const store = new CoreStateStore({ dbPath: ":memory:" });
     const original: ChartOverlay = {
-      overlayId: "ov-det-1",
+      overlayId: "ov-script-1",
       instrumentId: "binance_usdm:BTC/USDT:USDT",
       timeframe: "15m",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: "Swing High (50100)",
       geometry: {
         kind: "key_level",
@@ -190,7 +192,7 @@ describe("CoreStateStore", () => {
     };
     store.upsertOverlay(original);
 
-    const edited = store.editOverlayAsHuman("ov-det-1", {
+    const edited = store.editOverlayAsHuman("ov-script-1", {
       title: "Adjusted Resistance",
       geometry: {
         kind: "key_level",
@@ -207,9 +209,9 @@ describe("CoreStateStore", () => {
     expect(edited.active).toBe(true);
     expect(edited.lineage).toEqual([
       {
-        parentOverlayId: "ov-det-1",
-        rootOverlayId: "ov-det-1",
-        previousSource: "DETERMINISTIC",
+        parentOverlayId: "ov-script-1",
+        rootOverlayId: "ov-script-1",
+        previousSource: "SCRIPT",
         editedBy: "trader-1",
         editedTs: 1_700_000_900_000,
       },
@@ -225,28 +227,28 @@ describe("CoreStateStore", () => {
       includeInactive: true,
     });
     expect(allIncludingHidden).toHaveLength(2);
-    const hiddenOriginal = allIncludingHidden.find((o) => o.overlayId === "ov-det-1");
+    const hiddenOriginal = allIncludingHidden.find((o) => o.overlayId === "ov-script-1");
     expect(hiddenOriginal?.active).toBe(false);
 
-    // Editing via upsertOverlay with source: "HUMAN" on an AGENT overlay ID also creates a HUMAN child and hides the AGENT original
-    const agentOverlay: ChartOverlay = {
+    // Editing via upsertOverlay with source: "HUMAN" on an AI overlay ID also creates a HUMAN child and hides the AI original
+    const aiOverlay: ChartOverlay = {
       ...original,
-      overlayId: "ov-agent-1",
-      source: "AGENT",
+      overlayId: "ov-ai-1",
+      source: "AI",
       pluginId: undefined,
     };
-    store.upsertOverlay(agentOverlay);
+    store.upsertOverlay(aiOverlay);
     const viaUpsert = store.upsertOverlay({
-      ...agentOverlay,
+      ...aiOverlay,
       source: "HUMAN",
-      title: "Trader confirmed agent level",
+      title: "Trader confirmed AI level",
       updatedTs: 1_700_001_000_000,
     });
-    expect(viaUpsert.overlayId).not.toBe("ov-agent-1");
+    expect(viaUpsert.overlayId).not.toBe("ov-ai-1");
     expect(viaUpsert.source).toBe("HUMAN");
-    expect(viaUpsert.lineage[0]?.parentOverlayId).toBe("ov-agent-1");
-    expect(viaUpsert.lineage[0]?.previousSource).toBe("AGENT");
-    expect(store.getOverlay("ov-agent-1")?.active).toBe(false);
+    expect(viaUpsert.lineage[0]?.parentOverlayId).toBe("ov-ai-1");
+    expect(viaUpsert.lineage[0]?.previousSource).toBe("AI");
+    expect(store.getOverlay("ov-ai-1")?.active).toBe(false);
     store.close();
   });
 
@@ -319,7 +321,7 @@ describe("CoreStateStore", () => {
     reopened.close();
   });
 
-  it("deactivates HUMAN/AGENT/CO_PILOT overlays preserving lineage and protects DETERMINISTIC overlays", () => {
+  it("deactivates HUMAN/AI overlays preserving lineage, enforces cross-source protection, and protects SCRIPT overlays", () => {
     const store = new CoreStateStore({ dbPath: ":memory:" });
     const baseTs = 1_700_000_000_000;
     const makeOverlay = (
@@ -348,15 +350,23 @@ describe("CoreStateStore", () => {
     const lineageEntry = {
       parentOverlayId: "draft-1",
       rootOverlayId: "draft-1",
-      previousSource: "AGENT" as const,
+      previousSource: "AI" as const,
       editedBy: "trader-1",
       editedTs: baseTs + 1000,
     };
     store.upsertOverlay(makeOverlay("ov-human", "HUMAN", { lineage: [lineageEntry] }));
-    store.upsertOverlay(makeOverlay("ov-agent", "AGENT"));
-    store.upsertOverlay(makeOverlay("ov-copilot", "CO_PILOT"));
+    store.upsertOverlay(makeOverlay("ov-ai-1", "AI"));
+    store.upsertOverlay(makeOverlay("ov-ai-2", "AI"));
     store.upsertOverlay(
-      makeOverlay("ov-det", "DETERMINISTIC", { pluginId: "structure.swing-key-level" }),
+      makeOverlay("ov-script", "SCRIPT", { pluginId: "structure.swing-key-level" }),
+    );
+
+    // Cross-source upsert/deactivate is rejected
+    expect(() => store.upsertOverlay(makeOverlay("ov-human", "AI"))).toThrow(
+      CrossSourceMutationError,
+    );
+    expect(() => store.deactivateOverlay("ov-human", baseTs + 4500, ["AI"])).toThrow(
+      CrossSourceMutationError,
     );
 
     const deactivatedHuman = store.deactivateOverlay("ov-human", baseTs + 5000);
@@ -367,26 +377,26 @@ describe("CoreStateStore", () => {
     // Idempotent when already inactive
     expect(store.deactivateOverlay("ov-human", baseTs + 9000)).toEqual(deactivatedHuman);
 
-    expect(store.deactivateOverlay("ov-agent", baseTs + 5100).active).toBe(false);
-    expect(store.deactivateOverlay("ov-copilot", baseTs + 5200).active).toBe(false);
+    expect(store.deactivateOverlay("ov-ai-1", baseTs + 5100, ["AI"]).active).toBe(false);
+    expect(store.deactivateOverlay("ov-ai-2", baseTs + 5200).active).toBe(false);
 
-    // DETERMINISTIC overlay cannot be deactivated
-    expect(() => store.deactivateOverlay("ov-det", baseTs + 6000)).toThrow(
-      DeterministicOverlayProtectedError,
+    // SCRIPT overlay cannot be deactivated
+    expect(() => store.deactivateOverlay("ov-script", baseTs + 6000)).toThrow(
+      ScriptOverlayProtectedError,
     );
-    expect(() => store.deactivateOverlay("ov-det", baseTs + 6000)).toThrow(
+    expect(() => store.deactivateOverlay("ov-script", baseTs + 6000)).toThrow(
       /structure\.swing-key-level/,
     );
-    expect(store.getOverlay("ov-det")?.active).toBe(true);
+    expect(store.getOverlay("ov-script")?.active).toBe(true);
 
     // Missing overlay throws OverlayNotFoundError
     expect(() => store.deactivateOverlay("ov-missing", baseTs + 6000)).toThrow(
       OverlayNotFoundError,
     );
 
-    // Active list only shows ov-det; includeInactive returns all 4 with lineage preserved
+    // Active list only shows ov-script; includeInactive returns all 4 with lineage preserved
     const activeOnly = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
-    expect(activeOnly.map((o) => o.overlayId)).toEqual(["ov-det"]);
+    expect(activeOnly.map((o) => o.overlayId)).toEqual(["ov-script"]);
 
     const allOverlays = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
       includeInactive: true,
@@ -395,6 +405,120 @@ describe("CoreStateStore", () => {
     const archivedHuman = allOverlays.find((o) => o.overlayId === "ov-human");
     expect(archivedHuman?.active).toBe(false);
     expect(archivedHuman?.lineage).toEqual([lineageEntry]);
+    store.close();
+  });
+
+  it("deterministically migrates legacy 4-source overlays and lineage on open and supports MarketBriefing CRUD + AI cleanup", () => {
+    const dbPath = makeTempDbPath();
+    const baseTs = 1_700_000_000_000;
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE chart_overlays (
+        overlay_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        geometry_json TEXT NOT NULL,
+        lineage_json TEXT NOT NULL,
+        plugin_id TEXT,
+        snapshot_id TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        active INTEGER NOT NULL
+      );
+    `);
+    const geom = JSON.stringify({ kind: "key_level", price: "50100", startTs: baseTs });
+    const insert = legacyDb.prepare(`
+      INSERT INTO chart_overlays (
+        overlay_id, instrument_id, timeframe, kind, source, title,
+        geometry_json, lineage_json, plugin_id, snapshot_id, created_ts, updated_ts, active
+      ) VALUES (?, 'binance_usdm:BTC/USDT:USDT', '15m', 'key_level', ?, ?, ?, ?, NULL, NULL, ?, ?, 1)
+    `);
+    insert.run("legacy-det", "DETERMINISTIC", "Legacy Det", geom, "[]", baseTs, baseTs);
+    insert.run("legacy-agent", "AGENT", "Legacy Agent", geom, "[]", baseTs, baseTs);
+    insert.run(
+      "legacy-copilot",
+      "CO_PILOT",
+      "Legacy Copilot",
+      geom,
+      JSON.stringify([
+        {
+          parentOverlayId: "legacy-det",
+          rootOverlayId: "legacy-det",
+          previousSource: "DETERMINISTIC",
+          editedBy: "trader-1",
+          editedTs: baseTs + 100,
+        },
+        {
+          parentOverlayId: "legacy-agent",
+          rootOverlayId: "legacy-det",
+          previousSource: "CO_PILOT",
+          editedBy: "trader-1",
+          editedTs: baseTs + 200,
+        },
+      ]),
+      baseTs,
+      baseTs,
+    );
+    legacyDb.close();
+
+    const store = new CoreStateStore({ dbPath });
+    const migrated = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
+    expect(migrated).toHaveLength(3);
+    expect(migrated.find((o) => o.overlayId === "legacy-det")?.source).toBe("SCRIPT");
+    expect(migrated.find((o) => o.overlayId === "legacy-agent")?.source).toBe("AI");
+    const copilot = migrated.find((o) => o.overlayId === "legacy-copilot");
+    expect(copilot?.source).toBe("AI");
+    expect(copilot?.lineage[0]?.previousSource).toBe("SCRIPT");
+    expect(copilot?.lineage[1]?.previousSource).toBe("AI");
+
+    // MarketBriefing CRUD + cross-source isolation + one-click AI cleanup
+    const aiBrief: MarketBriefing = {
+      briefingId: "brief-ai-1",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      source: "AI",
+      title: "AI 15m Structure Brief",
+      summary: "Bullish reclaim above 50100.",
+      keyFindings: ["Sweep held", "Positive CVD"],
+      evidenceRefs: ["snap-1#bar-1"],
+      snapshotId: "snap-1",
+      createdBy: "claude-mcp",
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    };
+    const humanBrief: MarketBriefing = {
+      ...aiBrief,
+      briefingId: "brief-human-1",
+      source: "HUMAN",
+      title: "Human Desk Note",
+      createdBy: "trader-1",
+    };
+    store.upsertBriefing(aiBrief);
+    store.upsertBriefing(humanBrief);
+
+    expect(() => store.upsertBriefing({ ...humanBrief, source: "AI" })).toThrow(
+      CrossSourceMutationError,
+    );
+    expect(() => store.deactivateBriefing("brief-human-1", baseTs + 300, ["AI"])).toThrow(
+      CrossSourceMutationError,
+    );
+
+    const cleaned = store.deactivateAiOutputs(baseTs + 500, "binance_usdm:BTC/USDT:USDT");
+    expect(cleaned.overlays.map((o) => o.overlayId).sort()).toEqual([
+      "legacy-agent",
+      "legacy-copilot",
+    ]);
+    expect(cleaned.briefings.map((b) => b.briefingId)).toEqual(["brief-ai-1"]);
+
+    expect(store.listBriefings({ instrumentId: "binance_usdm:BTC/USDT:USDT" })).toHaveLength(1);
+    expect(
+      store.listBriefings({ instrumentId: "binance_usdm:BTC/USDT:USDT", includeInactive: true }),
+    ).toHaveLength(2);
+    expect(store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).toHaveLength(1);
     store.close();
   });
 });

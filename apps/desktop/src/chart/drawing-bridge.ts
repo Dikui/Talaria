@@ -489,7 +489,7 @@ export class DrawingBridge {
 
   /**
    * Attempts to delete the currently selected drawing(s).
-   * Intercepts `DETERMINISTIC` overlays before Vela removes them, triggers `onProtectedDeleteBlocked`,
+   * Intercepts `SCRIPT` overlays before Vela removes them, triggers `onProtectedDeleteBlocked`,
    * and returns `true` when the key press was handled.
    */
   tryDeleteSelected(): boolean {
@@ -502,7 +502,7 @@ export class DrawingBridge {
 
     for (const drawingId of this.selectedDrawingIds) {
       const known = this.knownOverlayByDrawingId.get(drawingId);
-      if (known?.source === "DETERMINISTIC") {
+      if (known?.source === "SCRIPT") {
         protectedOverlays.push(known);
       } else {
         deletableIds.push(drawingId);
@@ -891,7 +891,7 @@ export class DrawingBridge {
     this.overlayIdToDrawingId.delete(overlayId);
     this.syncedOverlayMeta.delete(overlayId);
 
-    if (known.source === "DETERMINISTIC") {
+    if (known.source === "SCRIPT") {
       this.callbacks.onProtectedDeleteBlocked?.(known);
       this.restoreProtectedDrawing(known);
       this.notifyToolbarListeners();
@@ -1014,7 +1014,7 @@ export class DrawingBridge {
         this.drawingIdToOverlayId.delete(drawingId);
       }
 
-      if (prevMeta.source === "DETERMINISTIC" && known) {
+      if (prevMeta.source === "SCRIPT" && known) {
         this.callbacks.onProtectedDeleteBlocked?.(known);
         this.restoreProtectedDrawing(known);
         continue;

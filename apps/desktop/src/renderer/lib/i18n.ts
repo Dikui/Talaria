@@ -346,6 +346,14 @@ export interface WorkbenchMessages {
   editTitleAria(overlayId: string): string;
   editPriceAria(overlayId: string): string;
   readonly editAsHumanBtn: string;
+  readonly briefingsTitle: string;
+  briefingsCount(count: number): string;
+  readonly emptyBriefings: string;
+  readonly clearAiOutputsBtn: string;
+  readonly clearingAiOutputsBtn: string;
+  readonly deactivateBtn: string;
+  readonly scriptProtectedBadge: string;
+  sourceToggleAria(label: string, active: boolean): string;
 
   readonly draftInboxTitle: string;
   pendingDraftsCount(count: number): string;
@@ -535,7 +543,7 @@ export interface WorkbenchMessages {
   drawingToolStayMode(on: boolean): string;
   readonly drawingToolUndo: string;
   readonly drawingToolRedo: string;
-  readonly deterministicOverlayProtectedNotice: string;
+  readonly scriptOverlayProtectedNotice: string;
   readonly externalAiConnect: {
     readonly triggerLabel: string;
     readonly modalTitle: string;
@@ -996,9 +1004,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   kindFilterLabel: "标记类型",
   outputSources: {
     HUMAN: "人工",
-    DETERMINISTIC: "确定性插件",
-    AGENT: "智能体",
-    CO_PILOT: "人机协同",
+    SCRIPT: "脚本",
+    AI: "AI",
   },
   kindGroups: {
     KEY_LEVEL: "关键位",
@@ -1031,6 +1038,14 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   editTitleAria: (overlayId) => `编辑标题 ${overlayId}`,
   editPriceAria: (overlayId) => `编辑价格 ${overlayId}`,
   editAsHumanBtn: "作为人工版本编辑",
+  briefingsTitle: "市场简报",
+  briefingsCount: (count) => `${count} 条简报`,
+  emptyBriefings: "当前筛选条件下暂无市场简报。外部 AI 或人工绑定证据快照发布的解读将显示于此。",
+  clearAiOutputsBtn: "清理 AI",
+  clearingAiOutputsBtn: "清理中...",
+  deactivateBtn: "软停用",
+  scriptProtectedBadge: "脚本只读",
+  sourceToggleAria: (label, active) => `${label} 图层${active ? "（显示中，点击隐藏）" : "（已隐藏，点击显示）"}`,
 
   draftInboxTitle: "提议草稿箱",
   pendingDraftsCount: (count) => `${count} 条待审阅`,
@@ -1311,7 +1326,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   drawingToolStayMode: (on) => (on ? "连续画线：开启（点击关闭）" : "连续画线：关闭（点击开启）"),
   drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
   drawingToolRedo: "重做画线 (Ctrl/Cmd+Shift+Z)",
-  deterministicOverlayProtectedNotice: "系统画的线不能删除，可关闭对应插件",
+  scriptOverlayProtectedNotice: "脚本画的线不能删除，可关闭对应插件",
   externalAiConnect: {
     triggerLabel: "外部 AI 接入",
     modalTitle: "外部 AI 接入与状态",
@@ -1778,9 +1793,8 @@ const EN_MESSAGES: WorkbenchMessages = {
   kindFilterLabel: "Kind",
   outputSources: {
     HUMAN: "HUMAN",
-    DETERMINISTIC: "DETERMINISTIC",
-    AGENT: "AGENT",
-    CO_PILOT: "CO_PILOT",
+    SCRIPT: "SCRIPT",
+    AI: "AI",
   },
   kindGroups: {
     KEY_LEVEL: "KEY_LEVEL",
@@ -1813,6 +1827,15 @@ const EN_MESSAGES: WorkbenchMessages = {
   editTitleAria: (overlayId) => `Edit title for ${overlayId}`,
   editPriceAria: (overlayId) => `Edit price for ${overlayId}`,
   editAsHumanBtn: "Edit as Human",
+  briefingsTitle: "Market Briefings",
+  briefingsCount: (count) => `${count} briefings`,
+  emptyBriefings:
+    "No market briefings match the current filters. Briefings published by AI or analysts bound to an EvidenceSnapshot will appear here.",
+  clearAiOutputsBtn: "Clear AI",
+  clearingAiOutputsBtn: "Clearing...",
+  deactivateBtn: "Deactivate",
+  scriptProtectedBadge: "Script Read-Only",
+  sourceToggleAria: (label, active) => `${label} layer ${active ? "visible (click to hide)" : "hidden (click to show)"}`,
 
   draftInboxTitle: "Proposal Draft Inbox",
   pendingDraftsCount: (count) => `${count} pending`,
@@ -2080,8 +2103,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     on ? "Stay in Drawing Mode: On (click to turn off)" : "Stay in Drawing Mode: Off (click to enable)",
   drawingToolUndo: "Undo Drawing (Ctrl/Cmd+Z)",
   drawingToolRedo: "Redo Drawing (Ctrl/Cmd+Shift+Z)",
-  deterministicOverlayProtectedNotice:
-    "System-drawn overlays cannot be deleted; disable the corresponding plugin instead.",
+  scriptOverlayProtectedNotice:
+    "Script-drawn overlays cannot be deleted; disable the corresponding plugin instead.",
   externalAiConnect: {
     triggerLabel: "External AI",
     modalTitle: "External AI Connect",

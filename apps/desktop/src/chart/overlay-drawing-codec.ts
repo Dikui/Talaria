@@ -119,25 +119,18 @@ const SOURCE_STYLE_MAP: Readonly<Record<OutputSource, DrawingStyle>> = {
     fillColor: "#f59e0b26",
     fillOpacity: 0.15,
   },
-  DETERMINISTIC: {
+  SCRIPT: {
     lineColor: "#06b6d4",
     lineWidth: 1.5,
     lineStyle: "dashed",
     fillColor: "#06b6d424",
     fillOpacity: 0.14,
   },
-  AGENT: {
+  AI: {
     lineColor: "#a855f7",
     lineWidth: 1.5,
     lineStyle: "dashed",
     fillColor: "#a855f724",
-    fillOpacity: 0.14,
-  },
-  CO_PILOT: {
-    lineColor: "#10b981",
-    lineWidth: 1.5,
-    lineStyle: "dashed",
-    fillColor: "#10b98124",
     fillOpacity: 0.14,
   },
 };

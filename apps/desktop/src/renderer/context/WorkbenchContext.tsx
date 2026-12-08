@@ -22,6 +22,7 @@ import type {
   Instrument,
   LiquidationRecord,
   LocalDatasetSummary,
+  MarketBriefing,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
   OutputSource,
@@ -136,6 +137,7 @@ export interface WorkbenchContextValue {
   readonly activeSources: readonly OutputSource[];
   readonly activeKindGroups: readonly OverlayKindFilterGroup[];
   readonly plugins: readonly PluginDescriptor[];
+  readonly briefings?: readonly MarketBriefing[];
   readonly drafts: readonly ProposalDraft[];
   readonly alerts: readonly AlertRule[];
   readonly triggers: readonly AlertTriggerEvent[];
@@ -169,6 +171,9 @@ export interface WorkbenchContextValue {
     titleOrPatch: string | HumanOverlayEditInput,
     price?: DecimalStr,
   ): Promise<void>;
+  deactivateOverlay?(overlayId: string): Promise<void>;
+  deactivateBriefing?(briefingId: string): Promise<void>;
+  clearAiOutputs?(): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;

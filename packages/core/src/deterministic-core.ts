@@ -20,7 +20,9 @@ import {
   type DecimalStr,
   type DeterministicCorePort,
   type EvidenceSnapshot,
+  type MarketBriefing,
   type MarketTickEvent,
+  type OutputSource,
   type PluginConfig,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
@@ -39,6 +41,7 @@ import {
 } from "@talaria/plugin-sdk";
 import {
   CoreStateStore,
+  type BriefingListFilter,
   type HumanOverlayEditPatch,
   type OverlayListFilter,
 } from "./core-state-store.js";
@@ -473,6 +476,10 @@ export class DeterministicCore implements DeterministicCorePort {
     }
   }
 
+  getOverlay(overlayId: string): ChartOverlay | null {
+    return this.store.getOverlay(overlayId);
+  }
+
   async listOverlays(
     instrumentId: string,
     timeframe?: Timeframe,
@@ -505,16 +512,81 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   /**
-   * Deactivates a non-DETERMINISTIC overlay and broadcasts an `overlay.updated` event.
+   * Soft-deactivates a non-SCRIPT overlay and broadcasts an `overlay.updated` event.
    */
-  async deactivateOverlay(overlayId: string): Promise<ChartOverlay> {
-    const deactivated = this.store.deactivateOverlay(overlayId, this.now());
+  async deactivateOverlay(
+    overlayId: string,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<ChartOverlay> {
+    const deactivated = this.store.deactivateOverlay(overlayId, this.now(), allowedSources);
     this.eventStreamImpl.emit({
       type: "overlay.updated",
       tsUtc: this.now(),
       overlay: deactivated,
     });
     return deactivated;
+  }
+
+  getBriefing(briefingId: string): MarketBriefing | null {
+    return this.store.getBriefing(briefingId);
+  }
+
+  async listBriefings(
+    instrumentId?: string,
+    timeframe?: Timeframe,
+    filter?: Omit<BriefingListFilter, "instrumentId" | "timeframe">,
+  ): Promise<readonly MarketBriefing[]> {
+    return this.store.listBriefings({
+      ...(instrumentId !== undefined ? { instrumentId } : {}),
+      ...(timeframe !== undefined ? { timeframe } : {}),
+      ...filter,
+    });
+  }
+
+  async upsertBriefing(briefing: MarketBriefing): Promise<MarketBriefing> {
+    const saved = this.store.upsertBriefing(briefing);
+    this.eventStreamImpl.emit({
+      type: "briefing.updated",
+      tsUtc: this.now(),
+      briefing: saved,
+    });
+    return saved;
+  }
+
+  async deactivateBriefing(
+    briefingId: string,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<MarketBriefing> {
+    const deactivated = this.store.deactivateBriefing(briefingId, this.now(), allowedSources);
+    this.eventStreamImpl.emit({
+      type: "briefing.updated",
+      tsUtc: this.now(),
+      briefing: deactivated,
+    });
+    return deactivated;
+  }
+
+  async deactivateAiOutputs(instrumentId?: string): Promise<{
+    readonly overlays: readonly ChartOverlay[];
+    readonly briefings: readonly MarketBriefing[];
+  }> {
+    const nowTs = this.now();
+    const res = this.store.deactivateAiOutputs(nowTs, instrumentId);
+    for (const overlay of res.overlays) {
+      this.eventStreamImpl.emit({
+        type: "overlay.updated",
+        tsUtc: nowTs,
+        overlay,
+      });
+    }
+    for (const briefing of res.briefings) {
+      this.eventStreamImpl.emit({
+        type: "briefing.updated",
+        tsUtc: nowTs,
+        briefing,
+      });
+    }
+    return res;
   }
 
   async listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
@@ -908,7 +980,7 @@ export class DeterministicCore implements DeterministicCorePort {
       instrumentId,
       timeframe: primitive.timeframe ?? timeframe,
       kind: primitive.kind,
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: primitive.title,
       geometry: primitive.geometry,
       lineage: [],
@@ -1041,7 +1113,7 @@ export class DeterministicCore implements DeterministicCorePort {
         cutoffTs,
       );
 
-      const activeProjected = this.store.syncDeterministicOverlays(
+      const activeProjected = this.store.syncScriptOverlays(
         instrumentId,
         timeframe,
         plugin.manifest.id,
