@@ -8,20 +8,27 @@ import { getWorkbenchMessages, resolveInitialLocale } from "./lib/i18n.js";
 
 function BootstrapRoot() {
   const [client, setClient] = useState<TalariaGatewayClient | null>(null);
-  const [keepDaemon, setKeepDaemon] = useState<boolean>(false);
+  const [keepDaemon, setKeepDaemon] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const t = getWorkbenchMessages(resolveInitialLocale());
 
   useEffect(() => {
     void resolveConnectionConfig()
       .then((conn) => {
-        setKeepDaemon(Boolean(conn.keepDaemonOnClose));
+        setKeepDaemon(conn.keepDaemonOnClose ?? true);
         setClient(new HttpGatewayClient(conn));
       })
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : String(err));
       });
   }, []);
+
+  useEffect(() => {
+    if (!client || typeof window === "undefined") return;
+    return window.talariaBridge?.onConnectionUpdated?.((nextConn) => {
+      client.updateConfig?.(nextConn);
+    });
+  }, [client]);
 
   if (error) {
     return (

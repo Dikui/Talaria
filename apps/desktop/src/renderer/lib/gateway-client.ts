@@ -401,6 +401,7 @@ export interface TalariaGatewayClient {
   updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
   getWebhookState?(limit?: number): Promise<WebhookState>;
   setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
+  updateConfig?(config: TalariaConnectionConfig): void;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -420,7 +421,7 @@ export class GatewayHttpError extends Error {
 }
 
 export class HttpGatewayClient implements TalariaGatewayClient {
-  private readonly config: TalariaConnectionConfig;
+  private config: TalariaConnectionConfig;
 
   constructor(config: TalariaConnectionConfig) {
     this.config = config;
@@ -428,6 +429,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   getConnectionInfo(): TalariaConnectionConfig {
     return this.config;
+  }
+
+  updateConfig(config: TalariaConnectionConfig): void {
+    this.config = config;
   }
 
   private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {

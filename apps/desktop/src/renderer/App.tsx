@@ -49,6 +49,11 @@ import {
   type WakeupFocusState,
   type WebhookState,
 } from "@talaria/types";
+import type {
+  DesktopDaemonStatus,
+  DesktopNotificationPanel,
+  DesktopNotificationTarget,
+} from "../shared/bridge.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { VelaWorkbenchHost, type VelaWorkbenchHostProps } from "./components/VelaWorkbenchHost.js";
 import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
@@ -350,7 +355,7 @@ export interface AppProps {
 
 export function App({
   gatewayClient,
-  initialKeepDaemonOnClose = false,
+  initialKeepDaemonOnClose = true,
   initialLocale,
   canMountWorkspace,
   createWorkspace,
@@ -374,6 +379,12 @@ export function App({
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
+  const [daemonStatus, setDaemonStatus] = useState<DesktopDaemonStatus>({
+    state: "running",
+    restartAttempts: 0,
+  });
+  const [lastNotificationTarget, setLastNotificationTarget] =
+    useState<DesktopNotificationTarget | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [drawingNotice, setDrawingNotice] = useState<string | null>(null);
   const drawingNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -479,6 +490,9 @@ export function App({
       ) => Promise<void>)
     | null
   >(null);
+  const panelNavigatorRef = useRef<((panel: DesktopNotificationPanel) => void) | null>(null);
+  const refreshAllRef = useRef<(() => Promise<void>) | null>(null);
+  const prevDaemonStateRef = useRef<DesktopDaemonStatus["state"]>("running");
 
   useEffect(() => {
     return () => {
@@ -1705,6 +1719,9 @@ export function App({
 
   useEffect(() => {
     syncDocumentLocale(locale, messages.documentTitle);
+    if (typeof window !== "undefined") {
+      void window.talariaBridge?.setLocale?.(locale)?.catch(() => {});
+    }
   }, [locale, messages.documentTitle]);
 
   const toggleTheme = useCallback(() => {
@@ -1718,6 +1735,28 @@ export function App({
       await window.talariaBridge.setKeepDaemonOnClose(next);
     }
   }, [keepDaemonOnClose]);
+
+  const recoverDaemon = useCallback(async () => {
+    if (typeof window === "undefined" || !window.talariaBridge?.recoverDaemon) {
+      return;
+    }
+    setDaemonStatus((cur) => ({
+      state: "recovering",
+      restartAttempts: cur.restartAttempts + 1,
+    }));
+    try {
+      const recovered = await window.talariaBridge.recoverDaemon();
+      gatewayClient.updateConfig?.(recovered);
+      setDaemonStatus({ state: "running", restartAttempts: 0 });
+      await refreshAllRef.current?.();
+    } catch (err) {
+      setDaemonStatus((cur) => ({
+        state: "stopped",
+        restartAttempts: cur.restartAttempts,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, [gatewayClient]);
 
   const toggleSourceFilter = useCallback((source: OutputSource) => {
     setActiveSources((prev) =>
@@ -2609,6 +2648,133 @@ export function App({
     [],
   );
 
+  const handleRegisterPanelNavigator = useCallback(
+    (panelNav: (panel: DesktopNotificationPanel) => void) => {
+      panelNavigatorRef.current = panelNav;
+      return () => {
+        if (panelNavigatorRef.current === panelNav) {
+          panelNavigatorRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
+  const handleAlertsUnreadCountChange = useCallback((count: number) => {
+    if (typeof window !== "undefined") {
+      void window.talariaBridge?.setUnreadAlertCount?.(count)?.catch(() => {});
+    }
+  }, []);
+
+  const handleNotificationNavigation = useCallback(
+    async (target: DesktopNotificationTarget) => {
+      setLastNotificationTarget(target);
+      if (focusedReplayRef.current) {
+        setFocusedReplay(null);
+        setInspectedSnapshot(null);
+      }
+      if (target.panel === "overlays" || target.panel === "briefings") {
+        setActiveSources((prev) => (prev.includes("AI") ? prev : [...prev, "AI"]));
+      }
+      if (target.ts !== undefined) {
+        await navigateToTimestamp(target.ts, {
+          instrumentId: target.instrumentId,
+          ...(target.timeframe !== undefined ? { timeframe: target.timeframe } : {}),
+        });
+      } else {
+        const targetTimeframe = target.timeframe ?? activeMarketRef.current.timeframe;
+        if (
+          target.instrumentId !== activeMarketRef.current.instrumentId ||
+          targetTimeframe !== activeMarketRef.current.timeframe
+        ) {
+          const instrumentChanged = target.instrumentId !== activeMarketRef.current.instrumentId;
+          const next = { instrumentId: target.instrumentId, timeframe: targetTimeframe };
+          activeMarketRef.current = next;
+          setActiveMarket(next);
+          if (instrumentChanged) {
+            void syncFocusedInstrumentMeta(target.instrumentId);
+          }
+        }
+      }
+      panelNavigatorRef.current?.(target.panel);
+      if ((target.panel === "triggers" || target.panel === "alerts") && typeof window !== "undefined") {
+        void window.talariaBridge?.setUnreadAlertCount?.(0)?.catch(() => {});
+      }
+    },
+    [navigateToTimestamp, syncFocusedInstrumentMeta],
+  );
+
+  refreshAllRef.current = refreshAll;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.talariaBridge) return;
+    const bridge = window.talariaBridge;
+    const unsubs: Array<() => void> = [];
+
+    if (bridge.onKeepDaemonOnCloseChanged) {
+      unsubs.push(
+        bridge.onKeepDaemonOnCloseChanged((keep) => {
+          setKeepDaemonOnClose(keep);
+        }),
+      );
+    }
+    if (bridge.onDaemonStatusChanged) {
+      unsubs.push(
+        bridge.onDaemonStatusChanged((nextStatus) => {
+          const prev = prevDaemonStateRef.current;
+          prevDaemonStateRef.current = nextStatus.state;
+          setDaemonStatus(nextStatus);
+          if (prev !== "running" && nextStatus.state === "running") {
+            void refreshAllRef.current?.();
+          }
+        }),
+      );
+    }
+    if (bridge.onConnectionUpdated) {
+      unsubs.push(
+        bridge.onConnectionUpdated((nextConn) => {
+          gatewayClient.updateConfig?.(nextConn);
+          if (nextConn.keepDaemonOnClose !== undefined) {
+            setKeepDaemonOnClose(nextConn.keepDaemonOnClose);
+          }
+          void refreshAllRef.current?.();
+        }),
+      );
+    }
+    if (bridge.onNotificationNavigate) {
+      unsubs.push(
+        bridge.onNotificationNavigate((target) => {
+          void handleNotificationNavigation(target);
+        }),
+      );
+    }
+    if (bridge.getDaemonStatus) {
+      void bridge
+        .getDaemonStatus()
+        .then((status) => {
+          prevDaemonStateRef.current = status.state;
+          setDaemonStatus(status);
+        })
+        .catch(() => {});
+    }
+    if (bridge.consumePendingNotificationNavigation) {
+      void bridge
+        .consumePendingNotificationNavigation()
+        .then((pending) => {
+          if (pending) {
+            void handleNotificationNavigation(pending);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, [gatewayClient, handleNotificationNavigation]);
+
   const refreshWakeupState = useCallback(async () => {
     const [focusRes, listRes, webhookRes] = await Promise.all([
       gatewayClient.getActiveWakeupFocus
@@ -2752,6 +2918,8 @@ export function App({
     wsStatus,
     systemMode,
     keepDaemonOnClose,
+    daemonStatus,
+    lastNotificationTarget,
     loading: focusedReplay ? false : loading,
     loadingMoreHistory: focusedReplay ? false : loadingMoreHistory,
     hasMoreHistory: focusedReplay ? false : hasMoreHistory,
@@ -2797,6 +2965,7 @@ export function App({
     toggleLocale,
     toggleTheme,
     toggleKeepDaemonOnClose,
+    recoverDaemon,
     toggleSourceFilter,
     toggleKindGroupFilter,
     togglePlugin,
@@ -2858,6 +3027,41 @@ export function App({
           <div className="header-status">
             <button
               type="button"
+              className={`background-mode-indicator ${
+                daemonStatus.state === "recovering"
+                  ? "is-recovering"
+                  : daemonStatus.state === "stopped"
+                    ? "is-stopped"
+                    : keepDaemonOnClose
+                      ? "is-on"
+                      : "is-off"
+              }`}
+              data-testid="background-mode-indicator"
+              data-background-mode={keepDaemonOnClose ? "on" : "off"}
+              data-daemon-state={daemonStatus.state}
+              aria-label={
+                daemonStatus.state !== "running"
+                  ? messages.daemonStateLabels[daemonStatus.state]
+                  : keepDaemonOnClose
+                    ? messages.backgroundModeOnBadge
+                    : messages.backgroundModeOffBadge
+              }
+              data-tooltip={messages.backgroundModeHint}
+              data-tooltip-placement="bottom"
+              onClick={() => setSettingsMenuOpen((v) => !v)}
+            >
+              <span className="background-mode-dot" aria-hidden="true" />
+              <span>
+                {daemonStatus.state !== "running"
+                  ? messages.daemonStateLabels[daemonStatus.state]
+                  : keepDaemonOnClose
+                    ? messages.backgroundModeOnBadge
+                    : messages.backgroundModeOffBadge}
+              </span>
+            </button>
+
+            <button
+              type="button"
               className="btn-icon header-theme-btn"
               data-testid="header-theme-btn"
               aria-label={theme === "dark" ? messages.lightMode : messages.darkMode}
@@ -2892,6 +3096,24 @@ export function App({
                   role="dialog"
                   aria-label={messages.settingsBtnAria}
                 >
+                  <div
+                    className="settings-daemon-status-row"
+                    data-testid="settings-daemon-status"
+                  >
+                    <span>{messages.daemonStateLabels[daemonStatus.state]}</span>
+                    {daemonStatus.state === "stopped" &&
+                      typeof window !== "undefined" &&
+                      window.talariaBridge?.recoverDaemon && (
+                        <button
+                          type="button"
+                          className="btn-primary btn-xs"
+                          data-testid="recover-daemon-btn"
+                          onClick={() => void recoverDaemon()}
+                        >
+                          {messages.recoverDaemonBtn}
+                        </button>
+                      )}
+                  </div>
                   <label className="keep-daemon-toggle">
                     <input
                       type="checkbox"
@@ -2900,6 +3122,7 @@ export function App({
                     />
                     <span>{messages.keepDaemon}</span>
                   </label>
+                  <p className="settings-background-hint">{messages.backgroundModeHint}</p>
                 </div>
               )}
             </div>
@@ -2984,6 +3207,8 @@ export function App({
             onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
             onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
             onRegisterNavigator={handleRegisterNavigator}
+            onRegisterPanelNavigator={handleRegisterPanelNavigator}
+            onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
             canMountWorkspace={canMountWorkspace}
             createWorkspace={createWorkspace}
           />

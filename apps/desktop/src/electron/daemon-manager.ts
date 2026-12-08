@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -126,6 +126,44 @@ function readDescriptorFile(descriptorPath: string): RawServiceDescriptor | null
   return null;
 }
 
+export interface DaemonUnexpectedExitInfo {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+export interface DaemonForceStopOptions {
+  readonly includeDiscovered?: boolean;
+}
+
+function readPersistedKeepDaemonOnClose(dataDir: string): boolean | undefined {
+  const prefsPath = path.join(dataDir, "runtime", "desktop-prefs.json");
+  if (!existsSync(prefsPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(prefsPath, "utf8")) as {
+      readonly keepDaemonOnClose?: unknown;
+    };
+    return typeof parsed.keepDaemonOnClose === "boolean"
+      ? parsed.keepDaemonOnClose
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writePersistedKeepDaemonOnClose(dataDir: string, keep: boolean): void {
+  try {
+    const runtimeDir = path.join(dataDir, "runtime");
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(runtimeDir, "desktop-prefs.json"),
+      JSON.stringify({ keepDaemonOnClose: keep }, null, 2),
+      { encoding: "utf8", mode: 0o600 },
+    );
+  } catch {
+    // Ignore preference persistence errors when dataDir is read-only
+  }
+}
+
 /**
  * Discovers an active Talaria daemon via `<data-dir>/runtime/service-descriptor.json`
  * or starts one (`--live` with Binance default venue by default, or `--demo-fixtures` in demo mode),
@@ -145,6 +183,9 @@ export class DaemonManager {
   private ownedProcess: ChildProcess | null = null;
   private ownedInProcess: TalariaDaemon | null = null;
   private activeConfig: TalariaConnectionConfig | null = null;
+  private intentionalStop = false;
+  private recoveryPromise: Promise<TalariaConnectionConfig> | null = null;
+  private readonly unexpectedExitListeners = new Set<(info: DaemonUnexpectedExitInfo) => void>();
 
   constructor(options: DaemonManagerOptions = {}) {
     this.mode = options.mode ?? "live";
@@ -156,7 +197,8 @@ export class DaemonManager {
       ? path.resolve(options.userPluginsDir)
       : path.join(this.dataDir, "user-plugins");
     this.port = options.port;
-    this.keepDaemonOnClose = options.keepDaemonOnClose ?? false;
+    this.keepDaemonOnClose =
+      options.keepDaemonOnClose ?? readPersistedKeepDaemonOnClose(this.dataDir) ?? true;
     this.inProcess = options.inProcess ?? false;
     this.daemonCliPath = resolveDaemonCliPath(options.daemonCliPath);
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
@@ -168,6 +210,38 @@ export class DaemonManager {
 
   setKeepDaemonOnClose(keep: boolean): void {
     this.keepDaemonOnClose = keep;
+    if (this.activeConfig) {
+      this.activeConfig = {
+        ...this.activeConfig,
+        keepDaemonOnClose: keep,
+      };
+    }
+    writePersistedKeepDaemonOnClose(this.dataDir, keep);
+  }
+
+  onUnexpectedExit(listener: (info: DaemonUnexpectedExitInfo) => void): () => void {
+    this.unexpectedExitListeners.add(listener);
+    return () => {
+      this.unexpectedExitListeners.delete(listener);
+    };
+  }
+
+  async checkHealth(): Promise<boolean> {
+    if (!this.activeConfig) return false;
+    return isHealthOk(this.activeConfig.baseUrl, this.mode);
+  }
+
+  async recoverDaemon(): Promise<TalariaConnectionConfig> {
+    if (this.recoveryPromise) {
+      return this.recoveryPromise;
+    }
+    this.recoveryPromise = (async () => {
+      this.activeConfig = null;
+      return this.ensureDaemon();
+    })().finally(() => {
+      this.recoveryPromise = null;
+    });
+    return this.recoveryPromise;
   }
 
   isOwnedProcess(): boolean {
@@ -196,6 +270,7 @@ export class DaemonManager {
   }
 
   async ensureDaemon(): Promise<TalariaConnectionConfig> {
+    this.intentionalStop = false;
     if (this.activeConfig && (await isHealthOk(this.activeConfig.baseUrl, this.mode))) {
       return {
         ...this.activeConfig,
@@ -266,6 +341,18 @@ export class DaemonManager {
       },
     });
     this.ownedProcess = child;
+    let startupCompleted = false;
+    child.once("exit", (code, signal) => {
+      if (this.ownedProcess === child) {
+        this.ownedProcess = null;
+      }
+      if (startupCompleted && !this.intentionalStop) {
+        this.activeConfig = null;
+        for (const listener of this.unexpectedExitListeners) {
+          listener({ code, signal });
+        }
+      }
+    });
 
     let stderrBuf = "";
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -288,6 +375,7 @@ export class DaemonManager {
         this.isMatchingModeDescriptor(descriptor) &&
         (await isHealthOk(descriptor.baseUrl, this.mode))
       ) {
+        startupCompleted = true;
         this.activeConfig = this.toConnectionConfig(
           descriptor.baseUrl,
           descriptor.wsUrl,
@@ -305,6 +393,7 @@ export class DaemonManager {
 
   async handleAppQuit(): Promise<void> {
     if (this.keepDaemonOnClose) {
+      this.intentionalStop = true;
       if (this.ownedProcess) {
         this.ownedProcess.stdout?.destroy();
         this.ownedProcess.stderr?.destroy();
@@ -316,7 +405,12 @@ export class DaemonManager {
     await this.forceStop();
   }
 
-  async forceStop(): Promise<void> {
+  async forceStop(options: DaemonForceStopOptions = {}): Promise<void> {
+    this.intentionalStop = true;
+    const discoveredDescriptor = options.includeDiscovered
+      ? readDescriptorFile(this.getDescriptorPath())
+      : null;
+
     if (this.ownedInProcess) {
       const daemon = this.ownedInProcess;
       this.ownedInProcess = null;
@@ -338,6 +432,28 @@ export class DaemonManager {
             }
           }),
         ]);
+      }
+    }
+
+    if (
+      options.includeDiscovered &&
+      discoveredDescriptor &&
+      Number.isInteger(discoveredDescriptor.pid) &&
+      discoveredDescriptor.pid > 0 &&
+      discoveredDescriptor.pid !== process.pid &&
+      (await isHealthOk(discoveredDescriptor.baseUrl, this.mode))
+    ) {
+      try {
+        process.kill(discoveredDescriptor.pid, "SIGTERM");
+        const stopDeadline = Date.now() + 3_000;
+        while (Date.now() < stopDeadline) {
+          if (!(await isHealthOk(discoveredDescriptor.baseUrl, this.mode))) {
+            break;
+          }
+          await delay(100);
+        }
+      } catch {
+        // Process already exited
       }
     }
 
