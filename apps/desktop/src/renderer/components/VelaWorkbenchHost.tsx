@@ -224,7 +224,7 @@ export function VelaWorkbenchHost({
   locale,
   initialSymbol,
   initialTimeframe = "1h",
-  initialLayout = "4",
+  initialLayout = "1",
   plugins: pluginsProp,
   drafts: draftsProp,
   overlayFilter: overlayFilterProp,

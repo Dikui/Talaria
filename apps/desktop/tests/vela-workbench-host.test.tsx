@@ -269,7 +269,7 @@ function createSpyWorkspace() {
   const setLayout = vi.fn();
   const destroy = vi.fn();
   const registerProvider = vi.fn();
-  const getState = vi.fn(() => ({ version: 1 as const, layout: "4", charts: [] }));
+  const getState = vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] }));
   const applyState = vi.fn();
 
   const replay = {
@@ -418,7 +418,7 @@ describe("VelaWorkbenchHost", () => {
     }
   });
 
-  it("mounts VelaWorkspace with gateway providers, multi-chart grid, sync, theme, and zh-Hans/en locale", async () => {
+  it("mounts VelaWorkspace with gateway providers, default single-view layout, sync, theme, and zh-Hans/en locale", async () => {
     const { client, queryBars } = makeFakeGatewayClient();
     const spy = createSpyWorkspace();
 
@@ -437,7 +437,7 @@ describe("VelaWorkbenchHost", () => {
 
     expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
     const opts = spy.getOptions()!;
-    expect(opts.layout).toBe("4");
+    expect(opts.layout).toBe("1");
     expect(opts.sidebar).toBe(true);
     expect(opts.drawingToolbar).toBe(true);
     expect(opts.sync).toEqual({ crosshair: true, drawings: true });
@@ -484,6 +484,28 @@ describe("VelaWorkbenchHost", () => {
     expect(attribution.textContent).toContain("Vela");
     expect(attribution.textContent).toContain("Apache-2.0");
     expect(spy.registerProvider).not.toHaveBeenCalled();
+  });
+
+  it("forwards explicit initialLayout prop to VelaWorkspace", () => {
+    const { client } = makeFakeGatewayClient();
+    const spy = createSpyWorkspace();
+
+    render(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        venueCapabilities={VENUE_CAPS}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        initialLayout="4"
+        canMountWorkspace={() => true}
+        createWorkspace={spy.createWorkspace}
+      />,
+    );
+
+    expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
+    expect(spy.getOptions()!.layout).toBe("4");
   });
 
   it("defers VelaWorkspace mount during initial bootstrap and registers loaded venues once without calling chart.data.registerProvider", () => {
