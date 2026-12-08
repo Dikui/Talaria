@@ -1,0 +1,950 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  AlertConditionSchema,
+  AlertRuleSchema,
+  AlertRuleStatusSchema,
+  ObservationWatchlistSchema,
+  OutputSourceSchema,
+  TimeframeSchema,
+  assertDecimalStr,
+  cmpDec,
+  resolveAlertSource,
+  resolveAlertStatus,
+  type AlertCondition,
+  type AlertRule,
+  type AlertRuleStatus,
+  type DataFoundationPort,
+  type GatewayAction,
+  type ObservationWatchlist,
+  type OutputSource,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  AlertRuleDeactivatedError,
+  AlertRuleNotFoundError,
+  CrossSourceMutationError,
+  WatchlistNotFoundError,
+  type AlertRuleListFilter,
+  type DeterministicCore,
+  type WatchlistListFilter,
+} from "@talaria/core";
+import type { GatewayCallerContext } from "./permission-gateway.js";
+
+export interface UpsertAlertRuleInput {
+  readonly alertId?: string;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly name: string;
+  readonly condition: AlertCondition;
+  readonly source?: OutputSource;
+  readonly status?: AlertRuleStatus;
+  readonly enabled?: boolean;
+  readonly cooldownMs?: number;
+  readonly snapshotId?: string;
+  readonly actorId?: string;
+  readonly traceRef?: string;
+  readonly createdTs?: number;
+  readonly updatedTs?: number;
+}
+
+export interface PatchAlertRuleInput {
+  readonly name?: string;
+  readonly timeframe?: Timeframe;
+  readonly condition?: AlertCondition;
+  readonly cooldownMs?: number;
+  readonly status?: "active" | "paused";
+  readonly source?: OutputSource;
+  readonly snapshotId?: string;
+  readonly traceRef?: string;
+}
+
+export interface UpsertWatchlistInput {
+  readonly watchlistId?: string;
+  readonly name: string;
+  readonly source?: OutputSource;
+  readonly instrumentIds: readonly string[];
+  readonly description?: string;
+  readonly snapshotId?: string;
+}
+
+export interface PatchWatchlistInput {
+  readonly name?: string;
+  readonly description?: string;
+  readonly instrumentIds?: readonly string[];
+  readonly addInstrumentIds?: readonly string[];
+  readonly removeInstrumentIds?: readonly string[];
+  readonly snapshotId?: string;
+  readonly source?: OutputSource;
+}
+
+export interface AlertWatchlistHost {
+  readonly dataFoundation: DataFoundationPort;
+  readonly core: DeterministicCore;
+  readonly now: () => number;
+  authorizeOrThrow(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    snapshotId?: string | null,
+    skipAuditOnAllow?: boolean,
+  ): void;
+  denyGate(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    code: string,
+    statusCode: number,
+    message: string,
+    snapshotId?: string | null,
+  ): never;
+  recordAudit(
+    ctx: GatewayCallerContext,
+    action: GatewayAction | string,
+    resource: string,
+    decision: "ALLOW" | "DENY",
+    reason: string,
+    snapshotId?: string | null,
+  ): void;
+}
+
+const UpsertAlertInputSchema = z.object({
+  alertId: z.string().min(1).optional(),
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  name: z.string().trim().min(1),
+  condition: AlertConditionSchema,
+  source: OutputSourceSchema.optional(),
+  status: AlertRuleStatusSchema.optional(),
+  enabled: z.boolean().optional(),
+  cooldownMs: z.number().int().nonnegative().optional(),
+  snapshotId: z.string().min(1).optional(),
+  actorId: z.string().min(1).optional(),
+  traceRef: z.string().min(1).optional(),
+  createdTs: z.number().int().nonnegative().optional(),
+  updatedTs: z.number().int().nonnegative().optional(),
+});
+
+const PatchAlertInputSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  timeframe: TimeframeSchema.optional(),
+  condition: AlertConditionSchema.optional(),
+  cooldownMs: z.number().int().nonnegative().optional(),
+  status: z.enum(["active", "paused"]).optional(),
+  source: OutputSourceSchema.optional(),
+  snapshotId: z.string().min(1).optional(),
+  traceRef: z.string().min(1).optional(),
+});
+
+const UpsertWatchlistInputSchema = z.object({
+  watchlistId: z.string().min(1).optional(),
+  name: z.string().trim().min(1).max(120),
+  source: OutputSourceSchema.optional(),
+  instrumentIds: z.array(z.string().min(1)),
+  description: z.string().trim().max(500).optional(),
+  snapshotId: z.string().min(1).optional(),
+});
+
+const PatchWatchlistInputSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  instrumentIds: z.array(z.string().min(1)).optional(),
+  addInstrumentIds: z.array(z.string().min(1)).optional(),
+  removeInstrumentIds: z.array(z.string().min(1)).optional(),
+  snapshotId: z.string().min(1).optional(),
+  source: OutputSourceSchema.optional(),
+});
+
+const PinnedIdsInputSchema = z.object({
+  instrumentIds: z.array(z.string().min(1)).min(1),
+});
+
+function expectedSourceForPrincipal(ctx: GatewayCallerContext): OutputSource {
+  return ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN";
+}
+
+function dedupeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function validateAlertConditionOrDeny(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  resource: string,
+  instrumentId: string,
+  condition: AlertCondition,
+  snapshotId: string | null,
+): void {
+  if (!host.dataFoundation.instruments.get(instrumentId)) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "UNKNOWN_INSTRUMENT",
+      404,
+      `Unknown instrumentId: ${instrumentId}`,
+      snapshotId,
+    );
+  }
+
+  if (condition.kind === "price_cross_above" || condition.kind === "price_cross_below") {
+    if (cmpDec(condition.threshold, assertDecimalStr("0")) <= 0) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Alert threshold must be positive, got: ${condition.threshold}`,
+        snapshotId,
+      );
+    }
+    return;
+  }
+
+  if (condition.kind === "overlay_touch") {
+    const overlay = host.core.getOverlay(condition.overlayId);
+    if (!overlay || !overlay.active) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Referenced overlay not found or inactive: ${condition.overlayId}`,
+        snapshotId,
+      );
+    }
+    if (overlay.instrumentId !== instrumentId) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Overlay ${condition.overlayId} belongs to ${overlay.instrumentId}, not ${instrumentId}`,
+        snapshotId,
+      );
+    }
+    return;
+  }
+
+  if (condition.kind === "plugin_signal") {
+    const plugin = host.core.registry.get(condition.pluginId);
+    if (!plugin) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Unknown pluginId for plugin_signal alert: ${condition.pluginId}`,
+        snapshotId,
+      );
+    }
+    if (
+      condition.signalName !== "*" &&
+      !plugin.manifest.signalsSchema?.[condition.signalName]
+    ) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Unknown signalName '${condition.signalName}' for plugin ${condition.pluginId}`,
+        snapshotId,
+      );
+    }
+  }
+}
+
+export async function listAlertRulesForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  instrumentId?: string,
+  filter?: AlertRuleListFilter,
+): Promise<readonly AlertRule[]> {
+  host.authorizeOrThrow(ctx, "core.read", `alerts:${instrumentId ?? "*"}`);
+  return host.core.listAlertRules(instrumentId, filter);
+}
+
+export async function upsertAlertRuleForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  input: AlertRule | UpsertAlertRuleInput,
+): Promise<AlertRule> {
+  const raw = (input && typeof input === "object" && !Array.isArray(input)
+    ? input
+    : {}) as Partial<UpsertAlertRuleInput>;
+  const rawId =
+    typeof raw.alertId === "string" && raw.alertId.trim().length > 0
+      ? raw.alertId.trim()
+      : undefined;
+  const snapRef =
+    typeof raw.snapshotId === "string" && raw.snapshotId.trim().length > 0
+      ? raw.snapshotId.trim()
+      : null;
+  const resource = `alert:${rawId ?? "new"}`;
+  host.authorizeOrThrow(ctx, "overlay.write", resource, snapRef, true);
+
+  if (ctx.principal !== "HUMAN" && ctx.principal !== "EXTERNAL_AGENT") {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Principal ${ctx.principal} is not permitted to mutate alert rules`,
+      snapRef,
+    );
+  }
+
+  const parsed = UpsertAlertInputSchema.safeParse(input);
+  if (!parsed.success) {
+    host.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  if (parsed.data.source !== undefined && parsed.data.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source alert mutation forbidden: ${ctx.principal} cannot write source '${parsed.data.source}' (must be ${expectedSource})`,
+      snapRef,
+    );
+  }
+
+  if (
+    parsed.data.status !== undefined &&
+    parsed.data.enabled !== undefined &&
+    (parsed.data.status === "active") !== parsed.data.enabled
+  ) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "BAD_REQUEST",
+      400,
+      `Conflicting AlertRule status '${parsed.data.status}' and enabled=${String(parsed.data.enabled)}`,
+      snapRef,
+    );
+  }
+
+  const alertId =
+    rawId ?? (expectedSource === "AI" ? `alert-ai-${randomUUID()}` : `alert-human-${randomUUID()}`);
+  const targetResource = `alert:${alertId}`;
+  const existing = host.core.getAlertRule(alertId);
+
+  if (existing) {
+    const existingSource = resolveAlertSource(existing);
+    if (existingSource !== expectedSource) {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        targetResource,
+        "FORBIDDEN",
+        403,
+        `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot modify ${existingSource} alert ${alertId}`,
+        snapRef ?? existing.snapshotId ?? null,
+      );
+    }
+    if (resolveAlertStatus(existing) === "deactivated") {
+      host.denyGate(
+        ctx,
+        "overlay.write",
+        targetResource,
+        "CONFLICT",
+        409,
+        `Alert rule '${alertId}' is soft-deactivated and cannot be modified`,
+        snapRef ?? existing.snapshotId ?? null,
+      );
+    }
+  }
+
+  validateAlertConditionOrDeny(
+    host,
+    ctx,
+    targetResource,
+    parsed.data.instrumentId,
+    parsed.data.condition,
+    snapRef,
+  );
+
+  const nowTs = host.now();
+  const resolvedStatus: AlertRuleStatus =
+    parsed.data.status ?? (parsed.data.enabled === false ? "paused" : "active");
+  const rule = AlertRuleSchema.parse({
+    alertId,
+    instrumentId: parsed.data.instrumentId,
+    timeframe: parsed.data.timeframe,
+    name: parsed.data.name,
+    condition: parsed.data.condition,
+    source: expectedSource,
+    status: resolvedStatus,
+    enabled: resolvedStatus === "active",
+    cooldownMs: parsed.data.cooldownMs ?? existing?.cooldownMs ?? 60_000,
+    ...(parsed.data.snapshotId !== undefined
+      ? { snapshotId: parsed.data.snapshotId }
+      : existing?.snapshotId !== undefined
+        ? { snapshotId: existing.snapshotId }
+        : {}),
+    actorId: parsed.data.actorId ?? existing?.actorId ?? ctx.reportedActor ?? ctx.actorId,
+    ...(parsed.data.traceRef !== undefined
+      ? { traceRef: parsed.data.traceRef }
+      : existing?.traceRef !== undefined
+        ? { traceRef: existing.traceRef }
+        : {}),
+    createdTs: existing?.createdTs ?? parsed.data.createdTs ?? nowTs,
+    updatedTs: parsed.data.updatedTs ?? nowTs,
+  });
+
+  const saved = await host.core.upsertAlertRule(rule);
+  host.recordAudit(
+    ctx,
+    "overlay.write",
+    targetResource,
+    "ALLOW",
+    `Upserted ${expectedSource} alert rule ${saved.alertId} (status=${saved.status})`,
+    saved.snapshotId ?? null,
+  );
+  return saved;
+}
+
+export async function patchAlertRuleForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  alertId: string,
+  patch: PatchAlertRuleInput,
+): Promise<AlertRule> {
+  const normalizedId = typeof alertId === "string" ? alertId.trim() : "";
+  const resource = `alert:${normalizedId || "unknown"}`;
+  const rawPatch = (patch && typeof patch === "object" ? patch : {}) as Partial<PatchAlertRuleInput>;
+  const snapRef =
+    typeof rawPatch.snapshotId === "string" && rawPatch.snapshotId.trim().length > 0
+      ? rawPatch.snapshotId.trim()
+      : null;
+
+  host.authorizeOrThrow(ctx, "overlay.write", resource, snapRef, true);
+
+  if (ctx.principal !== "HUMAN" && ctx.principal !== "EXTERNAL_AGENT") {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Principal ${ctx.principal} is not permitted to modify alert rules`,
+      snapRef,
+    );
+  }
+  if (!normalizedId) {
+    host.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "alertId is required", snapRef);
+  }
+
+  const existing = host.core.getAlertRule(normalizedId);
+  if (!existing) {
+    host.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Alert rule not found: ${normalizedId}`, snapRef);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  const existingSource = resolveAlertSource(existing);
+  if (existingSource !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot modify ${existingSource} alert ${normalizedId}`,
+      snapRef ?? existing.snapshotId ?? null,
+    );
+  }
+
+  const parsed = PatchAlertInputSchema.safeParse(patch);
+  if (!parsed.success) {
+    host.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+  }
+  if (parsed.data.source !== undefined && parsed.data.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source alert mutation forbidden: cannot change source to '${parsed.data.source}'`,
+      snapRef ?? existing.snapshotId ?? null,
+    );
+  }
+  if (resolveAlertStatus(existing) === "deactivated") {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "CONFLICT",
+      409,
+      `Alert rule '${normalizedId}' is soft-deactivated and cannot be modified`,
+      snapRef ?? existing.snapshotId ?? null,
+    );
+  }
+
+  const nextCondition = parsed.data.condition ?? existing.condition;
+  validateAlertConditionOrDeny(
+    host,
+    ctx,
+    resource,
+    existing.instrumentId,
+    nextCondition,
+    snapRef ?? existing.snapshotId ?? null,
+  );
+
+  const nextStatus = parsed.data.status ?? resolveAlertStatus(existing);
+  const updated = AlertRuleSchema.parse({
+    ...existing,
+    ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+    ...(parsed.data.timeframe !== undefined ? { timeframe: parsed.data.timeframe } : {}),
+    condition: nextCondition,
+    cooldownMs: parsed.data.cooldownMs ?? existing.cooldownMs,
+    source: existingSource,
+    status: nextStatus,
+    enabled: nextStatus === "active",
+    ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
+    ...(parsed.data.traceRef !== undefined ? { traceRef: parsed.data.traceRef } : {}),
+    updatedTs: host.now(),
+  });
+
+  const saved = await host.core.upsertAlertRule(updated);
+  host.recordAudit(
+    ctx,
+    "overlay.write",
+    resource,
+    "ALLOW",
+    `Modified ${existingSource} alert rule ${saved.alertId}`,
+    saved.snapshotId ?? null,
+  );
+  return saved;
+}
+
+export async function setAlertRuleStatusForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  alertId: string,
+  nextStatus: AlertRuleStatus,
+): Promise<AlertRule> {
+  const normalizedId = typeof alertId === "string" ? alertId.trim() : "";
+  const resource = `alert:${normalizedId || "unknown"}`;
+  host.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+
+  if (ctx.principal !== "HUMAN" && ctx.principal !== "EXTERNAL_AGENT") {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Principal ${ctx.principal} is not permitted to change alert rule status`,
+    );
+  }
+  if (!normalizedId) {
+    host.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "alertId is required");
+  }
+
+  const existing = host.core.getAlertRule(normalizedId);
+  if (!existing) {
+    host.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Alert rule not found: ${normalizedId}`);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  const existingSource = resolveAlertSource(existing);
+  if (existingSource !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "overlay.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot set status '${nextStatus}' on ${existingSource} alert ${normalizedId}`,
+      existing.snapshotId ?? null,
+    );
+  }
+
+  try {
+    const updated = await host.core.setAlertRuleStatus(normalizedId, nextStatus, [expectedSource]);
+    host.recordAudit(
+      ctx,
+      "overlay.write",
+      resource,
+      "ALLOW",
+      `Set ${existingSource} alert rule ${normalizedId} status=${nextStatus}`,
+      updated.snapshotId ?? null,
+    );
+    return updated;
+  } catch (error) {
+    if (error instanceof AlertRuleNotFoundError) {
+      host.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, error.message);
+    }
+    if (error instanceof CrossSourceMutationError) {
+      host.denyGate(ctx, "overlay.write", resource, "FORBIDDEN", 403, error.message, existing.snapshotId ?? null);
+    }
+    if (error instanceof AlertRuleDeactivatedError) {
+      host.denyGate(ctx, "overlay.write", resource, "CONFLICT", 409, error.message, existing.snapshotId ?? null);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    host.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg, existing.snapshotId ?? null);
+  }
+}
+
+function validateWatchlistInstrumentsOrDeny(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  resource: string,
+  instrumentIds: readonly string[],
+  snapshotId: string | null,
+): string[] {
+  const deduped = dedupeIds(instrumentIds);
+  for (const instrumentId of deduped) {
+    if (!host.dataFoundation.instruments.get(instrumentId)) {
+      host.denyGate(
+        ctx,
+        "watchlist.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        `Unknown instrumentId in watchlist: ${instrumentId}`,
+        snapshotId,
+      );
+    }
+  }
+  return deduped;
+}
+
+export async function listWatchlistsForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  filter?: WatchlistListFilter,
+): Promise<readonly ObservationWatchlist[]> {
+  host.authorizeOrThrow(ctx, "core.read", "watchlists:list");
+  return host.core.listWatchlists(filter);
+}
+
+export async function getWatchlistForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  watchlistId: string,
+): Promise<ObservationWatchlist> {
+  const normalizedId = typeof watchlistId === "string" ? watchlistId.trim() : "";
+  const resource = `watchlist:${normalizedId || "unknown"}`;
+  host.authorizeOrThrow(ctx, "core.read", resource, null, true);
+  if (!normalizedId) {
+    host.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, "watchlistId is required");
+  }
+  const found = host.core.getWatchlist(normalizedId);
+  if (!found) {
+    host.denyGate(ctx, "core.read", resource, "NOT_FOUND", 404, `Watchlist not found: ${normalizedId}`);
+  }
+  host.recordAudit(ctx, "core.read", resource, "ALLOW", `Read watchlist ${normalizedId}`);
+  return found;
+}
+
+export async function upsertWatchlistForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  input: UpsertWatchlistInput,
+): Promise<ObservationWatchlist> {
+  const raw = (input && typeof input === "object" && !Array.isArray(input)
+    ? input
+    : {}) as Partial<UpsertWatchlistInput>;
+  const rawId =
+    typeof raw.watchlistId === "string" && raw.watchlistId.trim().length > 0
+      ? raw.watchlistId.trim()
+      : undefined;
+  const snapRef =
+    typeof raw.snapshotId === "string" && raw.snapshotId.trim().length > 0
+      ? raw.snapshotId.trim()
+      : null;
+  const resource = `watchlist:${rawId ?? "new"}`;
+
+  host.authorizeOrThrow(ctx, "watchlist.write", resource, snapRef, true);
+
+  const parsed = UpsertWatchlistInputSchema.safeParse(input);
+  if (!parsed.success) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  if (parsed.data.source !== undefined && parsed.data.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source watchlist write forbidden: ${ctx.principal} cannot write source '${parsed.data.source}' (must be ${expectedSource})`,
+      snapRef,
+    );
+  }
+
+  const watchlistId =
+    rawId ?? (expectedSource === "AI" ? `wl-ai-${randomUUID()}` : `wl-human-${randomUUID()}`);
+  const targetResource = `watchlist:${watchlistId}`;
+  const existing = host.core.getWatchlist(watchlistId);
+  if (existing && existing.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      targetResource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot overwrite ${existing.source} watchlist ${watchlistId}`,
+      snapRef,
+    );
+  }
+
+  const validInstrumentIds = validateWatchlistInstrumentsOrDeny(
+    host,
+    ctx,
+    targetResource,
+    parsed.data.instrumentIds,
+    snapRef,
+  );
+  const nowTs = host.now();
+  const watchlist = ObservationWatchlistSchema.parse({
+    watchlistId,
+    name: parsed.data.name,
+    source: expectedSource,
+    instrumentIds: validInstrumentIds,
+    ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
+    ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
+    actorId: ctx.reportedActor ?? ctx.actorId,
+    createdTs: existing?.createdTs ?? nowTs,
+    updatedTs: nowTs,
+    active: true,
+  });
+
+  const saved = await host.core.upsertWatchlist(watchlist);
+  host.recordAudit(
+    ctx,
+    "watchlist.write",
+    targetResource,
+    "ALLOW",
+    `Upserted ${expectedSource} watchlist ${saved.watchlistId} (${saved.instrumentIds.length} instruments)`,
+    saved.snapshotId ?? null,
+  );
+  return saved;
+}
+
+export async function patchWatchlistForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  watchlistId: string,
+  patch: PatchWatchlistInput,
+): Promise<ObservationWatchlist> {
+  const normalizedId = typeof watchlistId === "string" ? watchlistId.trim() : "";
+  const resource = `watchlist:${normalizedId || "unknown"}`;
+  const rawPatch = (patch && typeof patch === "object" ? patch : {}) as Partial<PatchWatchlistInput>;
+  const snapRef =
+    typeof rawPatch.snapshotId === "string" && rawPatch.snapshotId.trim().length > 0
+      ? rawPatch.snapshotId.trim()
+      : null;
+
+  host.authorizeOrThrow(ctx, "watchlist.write", resource, snapRef, true);
+  if (!normalizedId) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, "watchlistId is required", snapRef);
+  }
+
+  const existing = host.core.getWatchlist(normalizedId);
+  if (!existing) {
+    host.denyGate(ctx, "watchlist.write", resource, "NOT_FOUND", 404, `Watchlist not found: ${normalizedId}`, snapRef);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  if (existing.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot update ${existing.source} watchlist ${normalizedId}`,
+      snapRef,
+    );
+  }
+
+  const parsed = PatchWatchlistInputSchema.safeParse(patch);
+  if (!parsed.success) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+  }
+  if (parsed.data.source !== undefined && parsed.data.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source watchlist mutation forbidden: cannot set source '${parsed.data.source}'`,
+      snapRef,
+    );
+  }
+
+  let nextInstrumentIds: readonly string[] = parsed.data.instrumentIds ?? existing.instrumentIds;
+  if (parsed.data.addInstrumentIds && parsed.data.addInstrumentIds.length > 0) {
+    nextInstrumentIds = [...nextInstrumentIds, ...parsed.data.addInstrumentIds];
+  }
+  if (parsed.data.removeInstrumentIds && parsed.data.removeInstrumentIds.length > 0) {
+    const removeSet = new Set(parsed.data.removeInstrumentIds);
+    nextInstrumentIds = nextInstrumentIds.filter((id) => !removeSet.has(id));
+  }
+
+  const validInstrumentIds = validateWatchlistInstrumentsOrDeny(
+    host,
+    ctx,
+    resource,
+    nextInstrumentIds,
+    snapRef,
+  );
+  const updated = ObservationWatchlistSchema.parse({
+    ...existing,
+    ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+    ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
+    ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
+    instrumentIds: validInstrumentIds,
+    actorId: ctx.reportedActor ?? ctx.actorId,
+    updatedTs: host.now(),
+    active: true,
+  });
+
+  const saved = await host.core.upsertWatchlist(updated);
+  host.recordAudit(
+    ctx,
+    "watchlist.write",
+    resource,
+    "ALLOW",
+    `Updated ${expectedSource} watchlist ${saved.watchlistId} (${saved.instrumentIds.length} instruments)`,
+    saved.snapshotId ?? null,
+  );
+  return saved;
+}
+
+export async function deactivateWatchlistForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  watchlistId: string,
+): Promise<ObservationWatchlist> {
+  const normalizedId = typeof watchlistId === "string" ? watchlistId.trim() : "";
+  const resource = `watchlist:${normalizedId || "unknown"}`;
+  host.authorizeOrThrow(ctx, "watchlist.write", resource, null, true);
+
+  if (!normalizedId) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, "watchlistId is required");
+  }
+
+  const existing = host.core.getWatchlist(normalizedId);
+  if (!existing) {
+    host.denyGate(ctx, "watchlist.write", resource, "NOT_FOUND", 404, `Watchlist not found: ${normalizedId}`);
+  }
+
+  const expectedSource = expectedSourceForPrincipal(ctx);
+  if (existing.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot deactivate ${existing.source} watchlist ${normalizedId}`,
+      existing.snapshotId ?? null,
+    );
+  }
+
+  try {
+    const deactivated = await host.core.deactivateWatchlist(normalizedId, [expectedSource]);
+    host.recordAudit(
+      ctx,
+      "watchlist.write",
+      resource,
+      "ALLOW",
+      `Deactivated ${expectedSource} watchlist ${deactivated.watchlistId}`,
+      deactivated.snapshotId ?? null,
+    );
+    return deactivated;
+  } catch (error) {
+    if (error instanceof WatchlistNotFoundError) {
+      host.denyGate(ctx, "watchlist.write", resource, "NOT_FOUND", 404, error.message);
+    }
+    if (error instanceof CrossSourceMutationError) {
+      host.denyGate(ctx, "watchlist.write", resource, "FORBIDDEN", 403, error.message);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, msg);
+  }
+}
+
+export async function addPinnedCollectorsForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  input: { readonly instrumentIds: readonly string[] },
+): Promise<{ readonly instrumentIds: readonly string[] }> {
+  const resource = "streams:pinned";
+  host.authorizeOrThrow(ctx, "watchlist.write", resource, null, true);
+  const parsed = PinnedIdsInputSchema.safeParse(input);
+  if (!parsed.success) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+  }
+  const current = await host.core.listPinnedCollectors();
+  const merged = dedupeIds([...current, ...parsed.data.instrumentIds]);
+  try {
+    const saved = await host.core.setPinnedCollectors(merged);
+    host.recordAudit(
+      ctx,
+      "watchlist.write",
+      resource,
+      "ALLOW",
+      `Added pinned collector(s) [${parsed.data.instrumentIds.join(", ")}] -> ${saved.join(", ") || "none"}`,
+    );
+    return { instrumentIds: saved };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, msg);
+  }
+}
+
+export async function removePinnedCollectorsForGateway(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  input: { readonly instrumentIds: readonly string[] },
+): Promise<{ readonly instrumentIds: readonly string[] }> {
+  const resource = "streams:pinned";
+  host.authorizeOrThrow(ctx, "watchlist.write", resource, null, true);
+  const parsed = PinnedIdsInputSchema.safeParse(input);
+  if (!parsed.success) {
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+  }
+  const removeSet = new Set(parsed.data.instrumentIds);
+  const current = await host.core.listPinnedCollectors();
+  const next = current.filter((id) => !removeSet.has(id));
+  try {
+    const saved = await host.core.setPinnedCollectors(next);
+    host.recordAudit(
+      ctx,
+      "watchlist.write",
+      resource,
+      "ALLOW",
+      `Removed pinned collector(s) [${parsed.data.instrumentIds.join(", ")}] -> ${saved.join(", ") || "none"}`,
+    );
+    return { instrumentIds: saved };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, msg);
+  }
+}

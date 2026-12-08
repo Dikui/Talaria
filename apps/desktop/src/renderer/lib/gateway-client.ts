@@ -1,5 +1,7 @@
 import type {
+  AlertCondition,
   AlertRule,
+  AlertRuleStatus,
   AlertTriggerEvent,
   AuditRecord,
   ChartOverlay,
@@ -23,6 +25,7 @@ import type {
   LocalDatasetSummary,
   MarketBriefing,
   MicrostructureCoverageNotice,
+  ObservationWatchlist,
   OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
@@ -35,14 +38,23 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SetWebhookConfigInput,
   SnapshotReason,
   SnapshotReplayPayload,
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
+  TriggerWakeupInput,
+  TriggerWakeupResult,
+  UpdateWakeupStatusInput,
   VenueDataCapability,
   VenueDescriptor,
   ViewingCacheStats,
+  WakeupEvent,
+  WakeupFocusState,
+  WakeupSource,
+  WakeupStatus,
+  WebhookState,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
 
@@ -150,6 +162,44 @@ export interface BriefingFilterInput {
   readonly outputSources?: readonly OutputSource[];
   readonly includeInactive?: boolean;
   readonly limit?: number;
+}
+
+export interface AlertRuleFilterInput {
+  readonly outputSources?: readonly OutputSource[];
+  readonly statuses?: readonly AlertRuleStatus[];
+  readonly includeDeactivated?: boolean;
+}
+
+export interface AlertRulePatchInput {
+  readonly name?: string;
+  readonly timeframe?: Timeframe;
+  readonly condition?: AlertCondition;
+  readonly cooldownMs?: number;
+  readonly status?: "active" | "paused";
+  readonly snapshotId?: string;
+  readonly traceRef?: string;
+}
+
+export interface WatchlistFilterInput {
+  readonly outputSources?: readonly OutputSource[];
+  readonly includeInactive?: boolean;
+}
+
+export interface UpsertWatchlistPayload {
+  readonly watchlistId?: string;
+  readonly name: string;
+  readonly instrumentIds: readonly string[];
+  readonly description?: string;
+  readonly snapshotId?: string;
+}
+
+export interface PatchWatchlistPayload {
+  readonly name?: string;
+  readonly description?: string;
+  readonly instrumentIds?: readonly string[];
+  readonly addInstrumentIds?: readonly string[];
+  readonly removeInstrumentIds?: readonly string[];
+  readonly snapshotId?: string;
 }
 
 export interface CleanupAiOutputsResponse {
@@ -287,8 +337,11 @@ export interface TalariaGatewayClient {
     decision: "APPROVED" | "REJECTED",
     reviewNote?: string,
   ): Promise<ReviewDraftResponse>;
-  listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
+  listAlertRules(instrumentId?: string, filter?: AlertRuleFilterInput): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
+  patchAlertRule?(alertId: string, patch: AlertRulePatchInput): Promise<AlertRule>;
+  pauseAlertRule?(alertId: string): Promise<AlertRule>;
+  resumeAlertRule?(alertId: string): Promise<AlertRule>;
   disableAlertRule(alertId: string): Promise<{ readonly deleted: boolean; readonly alert: AlertRule }>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
   freezeSnapshot?(input: FreezeSnapshotInput): Promise<EvidenceSnapshot>;
@@ -323,6 +376,12 @@ export interface TalariaGatewayClient {
   ): Promise<MicrostructureStateResponse>;
   listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
+  addPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
+  removePinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
+  listWatchlists?(filter?: WatchlistFilterInput): Promise<readonly ObservationWatchlist[]>;
+  upsertWatchlist?(input: UpsertWatchlistPayload): Promise<ObservationWatchlist>;
+  patchWatchlist?(watchlistId: string, patch: PatchWatchlistPayload): Promise<ObservationWatchlist>;
+  deactivateWatchlist?(watchlistId: string): Promise<ObservationWatchlist>;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
   listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
   getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
@@ -330,6 +389,18 @@ export interface TalariaGatewayClient {
   getExternalAgentActivity?(): Promise<ExternalAgentActivitySummary>;
   getExternalAgentConnectInfo?(): Promise<ExternalAgentConnectionInfo>;
   rotateExternalAgentToken?(): Promise<ExternalAgentConnectionInfo>;
+  triggerWakeup?(input: TriggerWakeupInput): Promise<TriggerWakeupResult>;
+  getActiveWakeupFocus?(markRead?: boolean): Promise<WakeupFocusState>;
+  clearActiveWakeupFocus?(): Promise<WakeupFocusState>;
+  listWakeupEvents?(filter?: {
+    readonly limit?: number;
+    readonly status?: WakeupStatus;
+    readonly source?: WakeupSource;
+    readonly instrumentId?: string;
+  }): Promise<readonly WakeupEvent[]>;
+  updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
+  getWebhookState?(limit?: number): Promise<WebhookState>;
+  setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -607,9 +678,21 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     });
   }
 
-  listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
+  listAlertRules(
+    instrumentId?: string,
+    filter?: AlertRuleFilterInput,
+  ): Promise<readonly AlertRule[]> {
     const params = new URLSearchParams();
     if (instrumentId) params.set("instrumentId", instrumentId);
+    if (filter?.outputSources && filter.outputSources.length > 0) {
+      params.set("outputSources", filter.outputSources.join(","));
+    }
+    if (filter?.statuses && filter.statuses.length > 0) {
+      params.set("statuses", filter.statuses.join(","));
+    }
+    if (filter?.includeDeactivated) {
+      params.set("includeDeactivated", "true");
+    }
     const qs = params.toString();
     return this.requestJson(`/api/alerts${qs ? `?${qs}` : ""}`);
   }
@@ -618,6 +701,27 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/alerts", {
       method: "POST",
       body: JSON.stringify(rule),
+    });
+  }
+
+  patchAlertRule(alertId: string, patch: AlertRulePatchInput): Promise<AlertRule> {
+    return this.requestJson(`/api/alerts/${encodeURIComponent(alertId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  pauseAlertRule(alertId: string): Promise<AlertRule> {
+    return this.requestJson(`/api/alerts/${encodeURIComponent(alertId)}/pause`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  resumeAlertRule(alertId: string): Promise<AlertRule> {
+    return this.requestJson(`/api/alerts/${encodeURIComponent(alertId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({}),
     });
   }
 
@@ -788,6 +892,55 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     });
   }
 
+  addPinnedCollectors(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned/add", {
+      method: "POST",
+      body: JSON.stringify({ instrumentIds }),
+    });
+  }
+
+  removePinnedCollectors(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse> {
+    return this.requestJson("/api/streams/pinned/remove", {
+      method: "POST",
+      body: JSON.stringify({ instrumentIds }),
+    });
+  }
+
+  listWatchlists(filter?: WatchlistFilterInput): Promise<readonly ObservationWatchlist[]> {
+    const params = new URLSearchParams();
+    if (filter?.outputSources && filter.outputSources.length > 0) {
+      params.set("outputSources", filter.outputSources.join(","));
+    }
+    if (filter?.includeInactive) {
+      params.set("includeInactive", "true");
+    }
+    const qs = params.toString();
+    return this.requestJson(`/api/watchlists${qs ? `?${qs}` : ""}`);
+  }
+
+  upsertWatchlist(input: UpsertWatchlistPayload): Promise<ObservationWatchlist> {
+    return this.requestJson("/api/watchlists", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  patchWatchlist(
+    watchlistId: string,
+    patch: PatchWatchlistPayload,
+  ): Promise<ObservationWatchlist> {
+    return this.requestJson(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  deactivateWatchlist(watchlistId: string): Promise<ObservationWatchlist> {
+    return this.requestJson(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
+      method: "DELETE",
+    });
+  }
+
   submitResearchJob(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> {
     return this.requestJson("/api/research/jobs", {
       method: "POST",
@@ -823,6 +976,59 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/external-agent/rotate", {
       method: "POST",
       body: JSON.stringify({}),
+    });
+  }
+
+  triggerWakeup(input: TriggerWakeupInput): Promise<TriggerWakeupResult> {
+    return this.requestJson("/api/wakeups", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  getActiveWakeupFocus(markRead?: boolean): Promise<WakeupFocusState> {
+    const query =
+      markRead !== undefined ? `?markRead=${markRead ? "true" : "false"}` : "";
+    return this.requestJson(`/api/wakeups/focus${query}`);
+  }
+
+  clearActiveWakeupFocus(): Promise<WakeupFocusState> {
+    return this.requestJson("/api/wakeups/focus", {
+      method: "DELETE",
+    });
+  }
+
+  listWakeupEvents(filter?: {
+    readonly limit?: number;
+    readonly status?: WakeupStatus;
+    readonly source?: WakeupSource;
+    readonly instrumentId?: string;
+  }): Promise<readonly WakeupEvent[]> {
+    const params = new URLSearchParams();
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    if (filter?.status !== undefined) params.set("status", filter.status);
+    if (filter?.source !== undefined) params.set("source", filter.source);
+    if (filter?.instrumentId !== undefined) params.set("instrumentId", filter.instrumentId);
+    const qs = params.toString();
+    return this.requestJson(qs ? `/api/wakeups?${qs}` : "/api/wakeups");
+  }
+
+  updateWakeupStatus(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent> {
+    return this.requestJson(`/api/wakeups/${encodeURIComponent(wakeupId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  getWebhookState(limit?: number): Promise<WebhookState> {
+    const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/wakeups/webhook${query}`);
+  }
+
+  setWebhookConfig(input: SetWebhookConfigInput): Promise<WebhookState> {
+    return this.requestJson("/api/wakeups/webhook", {
+      method: "PUT",
+      body: JSON.stringify(input),
     });
   }
 

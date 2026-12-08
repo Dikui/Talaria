@@ -7,9 +7,11 @@ import {
   assertDecimalStr,
   cmpDec,
   mulDec,
+  resolveAlertStatus,
   subDec,
   type AlertCondition,
   type AlertRule,
+  type AlertRuleStatus,
   type AlertTriggerEvent,
   type BarRecord,
   type ChartOverlay,
@@ -22,6 +24,7 @@ import {
   type EvidenceSnapshot,
   type MarketBriefing,
   type MarketTickEvent,
+  type ObservationWatchlist,
   type OutputSource,
   type PluginConfig,
   type PluginSeriesRenderMeta,
@@ -41,10 +44,12 @@ import {
 } from "@talaria/plugin-sdk";
 import {
   CoreStateStore,
+  type AlertRuleListFilter,
   type BriefingListFilter,
   type HumanOverlayEditPatch,
   type OverlayListFilter,
 } from "./core-state-store.js";
+import type { WatchlistListFilter } from "./watchlist-store.js";
 import { CoreEventStreamImpl } from "./event-stream.js";
 import { DisabledExecutionSeam } from "./execution-seam.js";
 import { PluginRegistry, type PluginReloadSummary } from "./plugin-registry.js";
@@ -425,7 +430,11 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
     for (const rule of this.store.listAlertRules()) {
-      if (rule.enabled && this.dataFoundation.instruments.get(rule.instrumentId)) {
+      if (
+        resolveAlertStatus(rule) === "active" &&
+        rule.enabled &&
+        this.dataFoundation.instruments.get(rule.instrumentId)
+      ) {
         await this.dataFoundation.promoteToArchivedDataset?.(rule.instrumentId, "alert_rule");
       }
     }
@@ -621,17 +630,86 @@ export class DeterministicCore implements DeterministicCorePort {
     return res;
   }
 
-  async listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]> {
-    return this.store.listAlertRules(instrumentId);
+  getAlertRule(alertId: string): AlertRule | null {
+    return this.store.getAlertRule(alertId);
+  }
+
+  async listAlertRules(
+    instrumentId?: string,
+    filter?: AlertRuleListFilter,
+  ): Promise<readonly AlertRule[]> {
+    return this.store.listAlertRules(instrumentId, filter);
   }
 
   async upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
     const saved = this.store.upsertAlertRule(rule);
-    if (saved.enabled && this.dataFoundation.instruments.get(saved.instrumentId)) {
+    if (
+      resolveAlertStatus(saved) === "active" &&
+      saved.enabled &&
+      this.dataFoundation.instruments.get(saved.instrumentId)
+    ) {
       await this.dataFoundation.promoteToArchivedDataset?.(saved.instrumentId, "alert_rule");
     }
+    this.eventStreamImpl.emit({
+      type: "alert.updated",
+      tsUtc: this.now(),
+      alert: saved,
+    });
     await this.refreshManagedStreams();
     return saved;
+  }
+
+  async setAlertRuleStatus(
+    alertId: string,
+    status: AlertRuleStatus,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<AlertRule> {
+    const updated = this.store.setAlertRuleStatus(alertId, status, this.now(), allowedSources);
+    if (
+      resolveAlertStatus(updated) === "active" &&
+      updated.enabled &&
+      this.dataFoundation.instruments.get(updated.instrumentId)
+    ) {
+      await this.dataFoundation.promoteToArchivedDataset?.(updated.instrumentId, "alert_rule");
+    }
+    this.eventStreamImpl.emit({
+      type: "alert.updated",
+      tsUtc: this.now(),
+      alert: updated,
+    });
+    await this.refreshManagedStreams();
+    return updated;
+  }
+
+  getWatchlist(watchlistId: string): ObservationWatchlist | null {
+    return this.store.getWatchlist(watchlistId);
+  }
+
+  async listWatchlists(filter?: WatchlistListFilter): Promise<readonly ObservationWatchlist[]> {
+    return this.store.listWatchlists(filter);
+  }
+
+  async upsertWatchlist(watchlist: ObservationWatchlist): Promise<ObservationWatchlist> {
+    const saved = this.store.upsertWatchlist(watchlist);
+    this.eventStreamImpl.emit({
+      type: "watchlist.updated",
+      tsUtc: this.now(),
+      watchlist: saved,
+    });
+    return saved;
+  }
+
+  async deactivateWatchlist(
+    watchlistId: string,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<ObservationWatchlist> {
+    const deactivated = this.store.deactivateWatchlist(watchlistId, this.now(), allowedSources);
+    this.eventStreamImpl.emit({
+      type: "watchlist.updated",
+      tsUtc: this.now(),
+      watchlist: deactivated,
+    });
+    return deactivated;
   }
 
   getManagedStreamKeys(): readonly string[] {
@@ -738,7 +816,11 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
     for (const rule of this.store.listAlertRules()) {
-      if (rule.enabled && this.dataFoundation.instruments.get(rule.instrumentId)) {
+      if (
+        resolveAlertStatus(rule) === "active" &&
+        rule.enabled &&
+        this.dataFoundation.instruments.get(rule.instrumentId)
+      ) {
         desiredBars.set(`${rule.instrumentId}:${rule.timeframe}`, {
           instrumentId: rule.instrumentId,
           timeframe: rule.timeframe,
@@ -1231,7 +1313,12 @@ export class DeterministicCore implements DeterministicCorePort {
   ): Promise<readonly AlertTriggerEvent[]> {
     const rules = this.store
       .listAlertRules(tick.instrumentId)
-      .filter((r) => r.enabled && r.timeframe === tick.timeframe);
+      .filter(
+        (r) =>
+          resolveAlertStatus(r) === "active" &&
+          r.enabled &&
+          r.timeframe === tick.timeframe,
+      );
 
     if (rules.length === 0) {
       return [];

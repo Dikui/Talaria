@@ -11,9 +11,14 @@ import {
   PluginConfigSchema,
   ProposalDraftKindSchema,
   ResearchScanJobRequestSchema,
+  SetWebhookConfigInputSchema,
   SnapshotReasonSchema,
   SyncLocalDatasetsInputSchema,
   TimeframeSchema,
+  TriggerWakeupInputSchema,
+  UpdateWakeupStatusInputSchema,
+  WakeupSourceSchema,
+  WakeupStatusSchema,
   assertDecimalStr,
   cmpDec,
   maxDec,
@@ -28,6 +33,8 @@ import {
   type ChartOverlayGeometry,
   type ClearViewingCacheResult,
   type ContractType,
+  type CoreEvent,
+  type CoreEventListener,
   type CoreEventStream,
   type CreateDownloadJobInput,
   type DataFoundationPort,
@@ -46,6 +53,7 @@ import {
   type LocalDatasetSummary,
   type MarketBriefing,
   type MicrostructureCoverageNotice,
+  type ObservationWatchlist,
   type OrderBookSummaryRecord,
   type OutputSource,
   type PitQueryOptions,
@@ -61,14 +69,23 @@ import {
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
+  type SetWebhookConfigInput,
   type SnapshotReason,
   type SnapshotReplayPayload,
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type Timeframe,
+  type TriggerWakeupInput,
+  type TriggerWakeupResult,
+  type UpdateWakeupStatusInput,
   type VenueDataCapability,
   type VenueDescriptor,
   type ViewingCacheStats,
+  type WakeupEvent,
+  type WakeupFocusState,
+  type WakeupSource,
+  type WakeupStatus,
+  type WebhookState,
 } from "@talaria/types";
 import {
   BriefingNotFoundError,
@@ -76,6 +93,7 @@ import {
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
   validateUserPluginSource,
+  type AlertRuleListFilter,
   type BriefingListFilter,
   type ChartStateOptions,
   type ChartStateProjection,
@@ -83,6 +101,7 @@ import {
   type HumanOverlayEditPatch,
   type OverlayListFilter,
   type PluginReloadSummary,
+  type WatchlistListFilter,
 } from "@talaria/core";
 import {
   ResearchJobManager,
@@ -91,6 +110,24 @@ import {
   type HistoricalScanReport,
   type ResearchJobScanner,
 } from "@talaria/research";
+import {
+  addPinnedCollectorsForGateway,
+  deactivateWatchlistForGateway,
+  getWatchlistForGateway,
+  listAlertRulesForGateway,
+  listWatchlistsForGateway,
+  patchAlertRuleForGateway,
+  patchWatchlistForGateway,
+  removePinnedCollectorsForGateway,
+  setAlertRuleStatusForGateway,
+  upsertAlertRuleForGateway,
+  upsertWatchlistForGateway,
+  type AlertWatchlistHost,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
+  type UpsertAlertRuleInput,
+  type UpsertWatchlistInput,
+} from "./alert-watchlist-service.js";
 import { authorizeAction } from "./authz.js";
 import {
   DraftReviewConflictError,
@@ -98,6 +135,13 @@ import {
   type AuditListFilter,
   type DraftListFilter,
 } from "./gateway-store.js";
+import {
+  WakeupHub,
+  WakeupNotFoundError,
+  WakeupTransitionConflictError,
+  WebhookValidationError,
+  type WakeupListFilter,
+} from "./wakeup-hub.js";
 
 export interface GatewayHistoricalScanRequest {
   readonly instrumentId: string;
@@ -163,7 +207,13 @@ export interface AiOverlayPatchInput {
   readonly snapshotId?: string;
 }
 
-export type { PluginDescriptor };
+export type {
+  PatchAlertRuleInput,
+  PatchWatchlistInput,
+  PluginDescriptor,
+  UpsertAlertRuleInput,
+  UpsertWatchlistInput,
+};
 
 const FocusStreamsInputSchema = z.object({
   targets: z.array(
@@ -189,7 +239,39 @@ export interface PermissionGatewayOptions {
   readonly researchScanner?: HistoricalScanInput;
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
+  readonly webhookFetch?: typeof fetch;
   readonly now?: () => number;
+}
+
+class GatewayEventStream implements CoreEventStream {
+  private readonly listeners = new Set<CoreEventListener>();
+  private coreUnsub: (() => void) | null = null;
+
+  constructor(coreStream: CoreEventStream, onCoreEvent?: (event: CoreEvent) => void) {
+    this.coreUnsub = coreStream.subscribe((event) => {
+      this.emit(event);
+      onCoreEvent?.(event);
+    });
+  }
+
+  subscribe(listener: CoreEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  emit(event: CoreEvent): void {
+    for (const listener of Array.from(this.listeners)) {
+      listener(event);
+    }
+  }
+
+  dispose(): void {
+    this.coreUnsub?.();
+    this.coreUnsub = null;
+    this.listeners.clear();
+  }
 }
 
 const DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT = 12;
@@ -426,6 +508,8 @@ export class PermissionGateway {
   readonly dataFoundation: DataFoundationPort;
   readonly core: DeterministicCore;
   readonly store: GatewayStore;
+  readonly wakeupHub: WakeupHub;
+  private readonly gatewayEventStream: GatewayEventStream;
   private researchScanner: HistoricalScanHandler | undefined;
   private researchJobManager: ResearchJobManager;
   private ownsResearchJobManager: boolean;
@@ -438,6 +522,32 @@ export class PermissionGateway {
     this.core = options.core;
     this.now = options.now ?? (() => Date.now());
     this.store = new GatewayStore({ dbPath: options.dbPath, now: this.now });
+    this.gatewayEventStream = new GatewayEventStream(this.core.eventStream, (event) => {
+      if (event.type === "alert.triggered") {
+        this.wakeupHub.handleAlertTriggered(event.trigger);
+      }
+    });
+    this.wakeupHub = new WakeupHub({
+      db: this.store.getDatabase(),
+      now: this.now,
+      emitEvent: (event) => this.gatewayEventStream.emit(event),
+      webhookFetch: options.webhookFetch,
+      onWebhookAudit: (delivery, wakeup) => {
+        this.recordAudit(
+          {
+            principal: wakeup.source === "HUMAN" ? "HUMAN" : "RESEARCH_SCRIPT",
+            actorId: "wakeup_webhook",
+          },
+          "wakeup.webhook",
+          `wakeup:${wakeup.wakeupId}:webhook`,
+          delivery.status === "DELIVERED" ? "ALLOW" : "DENY",
+          delivery.status === "DELIVERED"
+            ? `Webhook delivered (${delivery.statusCode ?? 200}) to ${delivery.targetUrl} in ${delivery.durationMs}ms`
+            : `Webhook delivery failed to ${delivery.targetUrl}: ${delivery.error ?? "unknown error"}`,
+          wakeup.snapshotId,
+        );
+      },
+    });
     this.researchScanner = normalizeScanner(options.researchScanner);
     if (options.researchJobManager) {
       this.researchJobManager = options.researchJobManager;
@@ -459,7 +569,7 @@ export class PermissionGateway {
   }
 
   get eventStream(): CoreEventStream {
-    return this.core.eventStream;
+    return this.gatewayEventStream;
   }
 
   setResearchScanner(scanner: HistoricalScanInput | undefined): void {
@@ -496,6 +606,8 @@ export class PermissionGateway {
   }
 
   async dispose(): Promise<void> {
+    this.wakeupHub.dispose();
+    this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       await this.researchJobManager.dispose();
     }
@@ -503,6 +615,8 @@ export class PermissionGateway {
   }
 
   close(): void {
+    this.wakeupHub.dispose();
+    this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       void this.researchJobManager.dispose();
     }
@@ -1331,9 +1445,9 @@ export class PermissionGateway {
   }> {
     this.authorizeOrThrow(ctx, "core.read", `overlays_and_alerts:${instrumentId}`);
     const overlays = await this.core.listOverlays(instrumentId, timeframe);
-    const alerts = (await this.core.listAlertRules(instrumentId)).filter(
-      (rule) => rule.enabled && (timeframe === undefined || rule.timeframe === timeframe),
-    );
+    const alerts = (
+      await this.core.listAlertRules(instrumentId, { statuses: ["active"] })
+    ).filter((rule) => timeframe === undefined || rule.timeframe === timeframe);
     const briefings = await this.core.listBriefings(instrumentId, timeframe);
     return { overlays, alerts, briefings };
   }
@@ -1972,62 +2086,94 @@ export class PermissionGateway {
     return res;
   }
 
+  private getAlertWatchlistHost(): AlertWatchlistHost {
+    return {
+      dataFoundation: this.dataFoundation,
+      core: this.core,
+      now: this.now,
+      authorizeOrThrow: (ctx, action, resource, snapshotId, skipAuditOnAllow) =>
+        this.authorizeOrThrow(ctx, action, resource, snapshotId, skipAuditOnAllow),
+      denyGate: (ctx, action, resource, code, statusCode, message, snapshotId) =>
+        this.denyGate(ctx, action, resource, code, statusCode, message, snapshotId),
+      recordAudit: (ctx, action, resource, decision, reason, snapshotId) => {
+        this.recordAudit(ctx, action, resource, decision, reason, snapshotId);
+      },
+    };
+  }
+
   async listAlertRules(
     ctx: GatewayCallerContext,
     instrumentId?: string,
+    filter?: AlertRuleListFilter,
   ): Promise<readonly AlertRule[]> {
-    this.authorizeOrThrow(ctx, "core.read", `alerts:${instrumentId ?? "*"}`);
-    return this.core.listAlertRules(instrumentId);
+    return listAlertRulesForGateway(this.getAlertWatchlistHost(), ctx, instrumentId, filter);
   }
 
-  async upsertAlertRule(ctx: GatewayCallerContext, rule: AlertRule): Promise<AlertRule> {
-    const raw = (rule && typeof rule === "object" ? rule : {}) as Partial<AlertRule>;
-    const resource = `alert:${String(raw.alertId ?? "unknown")}`;
-    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
-    if (ctx.principal !== "HUMAN") {
-      this.denyGate(
-        ctx,
-        "overlay.write",
-        resource,
-        "FORBIDDEN",
-        403,
-        `Principal ${ctx.principal} is not permitted to mutate alert rules`,
-      );
-    }
-    const parsed = AlertRuleSchema.safeParse(rule);
-    if (!parsed.success) {
-      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
-    }
-    const saved = await this.core.upsertAlertRule(parsed.data);
-    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Upserted alert rule ${saved.alertId}`);
-    return saved;
+  async upsertAlertRule(
+    ctx: GatewayCallerContext,
+    rule: AlertRule | UpsertAlertRuleInput,
+  ): Promise<AlertRule> {
+    return upsertAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, rule);
+  }
+
+  async patchAlertRule(
+    ctx: GatewayCallerContext,
+    alertId: string,
+    patch: PatchAlertRuleInput,
+  ): Promise<AlertRule> {
+    return patchAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, alertId, patch);
+  }
+
+  async pauseAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "paused");
+  }
+
+  async resumeAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "active");
+  }
+
+  async deactivateAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "deactivated");
   }
 
   async disableAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
-    const resource = `alert:${alertId}`;
-    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
-    if (ctx.principal !== "HUMAN") {
-      this.denyGate(
-        ctx,
-        "overlay.write",
-        resource,
-        "FORBIDDEN",
-        403,
-        `Principal ${ctx.principal} is not permitted to disable alert rules`,
-      );
-    }
-    const rules = await this.core.listAlertRules();
-    const existing = rules.find((r) => r.alertId === alertId);
-    if (!existing) {
-      this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Alert rule not found: ${alertId}`);
-    }
-    const updated = await this.core.upsertAlertRule({
-      ...existing,
-      enabled: false,
-      updatedTs: this.now(),
-    });
-    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Disabled alert rule ${alertId}`);
-    return updated;
+    return this.deactivateAlertRule(ctx, alertId);
+  }
+
+  async listWatchlists(
+    ctx: GatewayCallerContext,
+    filter?: WatchlistListFilter,
+  ): Promise<readonly ObservationWatchlist[]> {
+    return listWatchlistsForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async getWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+  ): Promise<ObservationWatchlist> {
+    return getWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId);
+  }
+
+  async upsertWatchlist(
+    ctx: GatewayCallerContext,
+    input: UpsertWatchlistInput,
+  ): Promise<ObservationWatchlist> {
+    return upsertWatchlistForGateway(this.getAlertWatchlistHost(), ctx, input);
+  }
+
+  async patchWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+    patch: PatchWatchlistInput,
+  ): Promise<ObservationWatchlist> {
+    return patchWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId, patch);
+  }
+
+  async deactivateWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+  ): Promise<ObservationWatchlist> {
+    return deactivateWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId);
   }
 
   async listAlertTriggers(
@@ -2036,6 +2182,356 @@ export class PermissionGateway {
   ): Promise<readonly AlertTriggerEvent[]> {
     this.authorizeOrThrow(ctx, "core.read", "alert_triggers:list");
     return this.core.listAlertTriggers(limit);
+  }
+
+  async triggerWakeup(
+    ctx: GatewayCallerContext,
+    input: TriggerWakeupInput,
+  ): Promise<TriggerWakeupResult> {
+    const raw = (input && typeof input === "object" ? input : {}) as Partial<TriggerWakeupInput>;
+    const resource = `wakeup:trigger:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to trigger manual chart wakeups`,
+      );
+    }
+
+    const parsed = TriggerWakeupInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+
+    const instrument = this.dataFoundation.instruments.get(parsed.data.instrumentId);
+    if (!instrument) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Instrument not found: ${parsed.data.instrumentId}`,
+      );
+    }
+
+    const anchorEndTs = parsed.data.anchor.endTs;
+    const requestedCutoffTs = parsed.data.cutoffTs;
+    const resolvedCutoffTs =
+      parsed.data.analysisMode === "BACKTEST"
+        ? anchorEndTs
+        : requestedCutoffTs !== undefined
+          ? Math.max(requestedCutoffTs, anchorEndTs)
+          : Math.max(this.now(), anchorEndTs);
+
+    let snapshot: EvidenceSnapshot | null = null;
+    if (parsed.data.snapshotId) {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(parsed.data.snapshotId);
+      if (!snapshot) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "SNAPSHOT_NOT_FOUND",
+          404,
+          `EvidenceSnapshot not found: ${parsed.data.snapshotId}`,
+        );
+      }
+      if (snapshot.instrumentId !== parsed.data.instrumentId) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "BAD_REQUEST",
+          400,
+          `Snapshot ${snapshot.snapshotId} belongs to ${snapshot.instrumentId}, not ${parsed.data.instrumentId}`,
+        );
+      }
+      if (parsed.data.analysisMode === "BACKTEST" && snapshot.cutoffTs > anchorEndTs) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "BAD_REQUEST",
+          400,
+          `BACKTEST wakeup requires snapshot cutoffTs (${snapshot.cutoffTs}) <= anchor endTs (${anchorEndTs})`,
+        );
+      }
+    } else {
+      const pluginContext = this.core.collectPluginContext();
+      snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+        {
+          instrumentId: parsed.data.instrumentId,
+          timeframe: parsed.data.timeframe,
+          cutoffTs: resolvedCutoffTs,
+          limitBars: 200,
+          includeDerivatives: true,
+          includeLiquidations: true,
+          includeOrderBookSummaries: true,
+          strictCutoff: true,
+        },
+        "MANUAL_VIEW",
+        { pluginContext },
+      );
+    }
+
+    const { wakeup, webhookQueued } = this.wakeupHub.createWakeup({
+      source: "HUMAN",
+      instrumentId: parsed.data.instrumentId,
+      timeframe: parsed.data.timeframe,
+      snapshotId: snapshot.snapshotId,
+      cutoffTs: snapshot.cutoffTs,
+      analysisMode: parsed.data.analysisMode,
+      anchor: parsed.data.anchor,
+      ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+    });
+
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      `wakeup:${wakeup.wakeupId}:trigger`,
+      "ALLOW",
+      `Triggered ${wakeup.analysisMode} chart wakeup ${wakeup.wakeupId} (${wakeup.anchor.kind})`,
+      snapshot.snapshotId,
+    );
+
+    return {
+      wakeup,
+      snapshotId: snapshot.snapshotId,
+      webhookQueued,
+    };
+  }
+
+  async getActiveWakeupFocus(
+    ctx: GatewayCallerContext,
+    options?: { readonly markRead?: boolean },
+  ): Promise<WakeupFocusState> {
+    this.authorizeOrThrow(ctx, "core.read", "wakeup:focus", null, true);
+    const focus = this.wakeupHub.getActiveFocus();
+    if (
+      ctx.principal === "EXTERNAL_AGENT" &&
+      options?.markRead !== false &&
+      focus.activeWakeup &&
+      focus.activeWakeup.status === "WAITING_AGENT"
+    ) {
+      const actor = ctx.reportedActor ?? ctx.actorId;
+      const updated = this.wakeupHub.updateWakeupStatus(
+        focus.activeWakeup.wakeupId,
+        "READ_BY_AGENT",
+        actor,
+      );
+      this.recordAudit(
+        ctx,
+        "core.read",
+        `wakeup:${updated.wakeup.wakeupId}:focus`,
+        "ALLOW",
+        `Read active wakeup focus ${updated.wakeup.wakeupId} (marked READ_BY_AGENT)`,
+        updated.wakeup.snapshotId,
+      );
+      return this.wakeupHub.getActiveFocus();
+    }
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      this.recordAudit(
+        ctx,
+        "core.read",
+        "wakeup:focus",
+        "ALLOW",
+        focus.activeWakeup
+          ? `Read active wakeup focus ${focus.activeWakeup.wakeupId} (${focus.activeWakeup.status})`
+          : "Read active wakeup focus (IDLE)",
+        focus.activeWakeup?.snapshotId ?? null,
+      );
+    }
+    return focus;
+  }
+
+  async clearActiveWakeupFocus(ctx: GatewayCallerContext): Promise<WakeupFocusState> {
+    const resource = "wakeup:focus:clear";
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to clear active wakeup focus`,
+      );
+    }
+    const cleared = this.wakeupHub.clearActiveFocus();
+    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", "Cleared active wakeup focus");
+    return cleared;
+  }
+
+  async listWakeupEvents(
+    ctx: GatewayCallerContext,
+    filter?: WakeupListFilter,
+  ): Promise<readonly WakeupEvent[]> {
+    this.authorizeOrThrow(ctx, "core.read", "wakeups:list", null, ctx.principal === "HUMAN");
+    if (filter?.status !== undefined) {
+      const parsedStatus = WakeupStatusSchema.safeParse(filter.status);
+      if (!parsedStatus.success) {
+        this.denyGate(
+          ctx,
+          "core.read",
+          "wakeups:list",
+          "BAD_REQUEST",
+          400,
+          parsedStatus.error.message,
+        );
+      }
+    }
+    if (filter?.source !== undefined) {
+      const parsedSource = WakeupSourceSchema.safeParse(filter.source);
+      if (!parsedSource.success) {
+        this.denyGate(
+          ctx,
+          "core.read",
+          "wakeups:list",
+          "BAD_REQUEST",
+          400,
+          parsedSource.error.message,
+        );
+      }
+    }
+    if (
+      filter?.limit !== undefined &&
+      (!Number.isInteger(filter.limit) || filter.limit <= 0)
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        "wakeups:list",
+        "BAD_REQUEST",
+        400,
+        "Wakeup list limit must be a positive integer",
+      );
+    }
+    return this.wakeupHub.listWakeups(filter);
+  }
+
+  async getWakeupEvent(ctx: GatewayCallerContext, wakeupId: string): Promise<WakeupEvent> {
+    const resource = `wakeup:${wakeupId}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, ctx.principal === "HUMAN");
+    const found = this.wakeupHub.getWakeup(wakeupId);
+    if (!found) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `WakeupEvent not found: ${wakeupId}`,
+      );
+    }
+    return found;
+  }
+
+  async updateWakeupStatus(
+    ctx: GatewayCallerContext,
+    wakeupId: string,
+    input: UpdateWakeupStatusInput,
+  ): Promise<WakeupEvent> {
+    const resource = `wakeup:${wakeupId}:status`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (ctx.principal !== "EXTERNAL_AGENT" && ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} cannot update wakeup status`,
+      );
+    }
+    const parsed = UpdateWakeupStatusInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      const actor = ctx.reportedActor ?? ctx.actorId;
+      const { wakeup } = this.wakeupHub.updateWakeupStatus(
+        wakeupId,
+        parsed.data.status,
+        actor,
+        parsed.data.resultSummary,
+      );
+      this.recordAudit(
+        ctx,
+        "overlay.write",
+        resource,
+        "ALLOW",
+        `Updated wakeup ${wakeup.wakeupId} status to ${wakeup.status}`,
+        wakeup.snapshotId,
+      );
+      return wakeup;
+    } catch (error) {
+      if (error instanceof WakeupNotFoundError) {
+        this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, error.message);
+      }
+      if (error instanceof WakeupTransitionConflictError) {
+        this.denyGate(ctx, "overlay.write", resource, "CONFLICT", 409, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async getWebhookState(ctx: GatewayCallerContext, limit = 20): Promise<WebhookState> {
+    const resource = "wakeup:webhook:config";
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to inspect webhook configuration`,
+      );
+    }
+    return this.wakeupHub.getWebhookState(limit);
+  }
+
+  async setWebhookConfig(
+    ctx: GatewayCallerContext,
+    input: SetWebhookConfigInput,
+  ): Promise<WebhookState> {
+    const resource = "wakeup:webhook:config";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to configure wakeup webhook`,
+      );
+    }
+    const parsed = SetWebhookConfigInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      const state = this.wakeupHub.setWebhookConfig(parsed.data);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Updated wakeup webhook config (enabled=${state.config.enabled})`,
+      );
+      return state;
+    } catch (error) {
+      if (error instanceof WebhookValidationError) {
+        this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      throw error;
+    }
   }
 
   async listDrafts(
@@ -2756,15 +3252,15 @@ export class PermissionGateway {
     input: { readonly instrumentIds: readonly string[] },
   ): Promise<{ readonly instrumentIds: readonly string[] }> {
     const resource = "streams:pinned";
-    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    this.authorizeOrThrow(ctx, "watchlist.write", resource, null, true);
     const parsed = PinnedCollectorsInputSchema.safeParse(input);
     if (!parsed.success) {
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     if (!this.core.setPinnedCollectors) {
       this.denyGate(
         ctx,
-        "catalog.write",
+        "watchlist.write",
         resource,
         "PINNED_COLLECTORS_UNAVAILABLE",
         503,
@@ -2775,7 +3271,7 @@ export class PermissionGateway {
       const saved = await this.core.setPinnedCollectors(parsed.data.instrumentIds);
       this.recordAudit(
         ctx,
-        "catalog.write",
+        "watchlist.write",
         resource,
         "ALLOW",
         `Pinned collectors updated: ${saved.join(", ") || "none"}`,
@@ -2783,8 +3279,22 @@ export class PermissionGateway {
       return { instrumentIds: saved };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+      this.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, msg);
     }
+  }
+
+  async addPinnedCollectors(
+    ctx: GatewayCallerContext,
+    input: { readonly instrumentIds: readonly string[] },
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    return addPinnedCollectorsForGateway(this.getAlertWatchlistHost(), ctx, input);
+  }
+
+  async removePinnedCollectors(
+    ctx: GatewayCallerContext,
+    input: { readonly instrumentIds: readonly string[] },
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    return removePinnedCollectorsForGateway(this.getAlertWatchlistHost(), ctx, input);
   }
 
   async setFocusedStreams(

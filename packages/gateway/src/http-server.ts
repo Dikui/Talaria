@@ -6,6 +6,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  AlertRuleStatusSchema,
   AuditDecisionSchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -14,6 +15,9 @@ import {
   ProposalDraftStatusSchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  WakeupSourceSchema,
+  WakeupStatusSchema,
+  type AlertRuleStatus,
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
@@ -22,9 +26,14 @@ import {
   type Principal,
   type ProposalDraftStatus,
   type ResearchScanJobRequest,
+  type SetWebhookConfigInput,
   type SnapshotReason,
   type SyncLocalDatasetsInput,
   type Timeframe,
+  type TriggerWakeupInput,
+  type UpdateWakeupStatusInput,
+  type WakeupSource,
+  type WakeupStatus,
 } from "@talaria/types";
 import { createMcpServer } from "./mcp-server.js";
 import {
@@ -32,10 +41,13 @@ import {
   type AiOverlayPatchInput,
   type GatewayCallerContext,
   type GatewayHistoricalScanRequest,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
   type PermissionGateway,
   type PublishBriefingInput,
   type ReviewDraftInput,
   type SubmitDraftInput,
+  type UpsertWatchlistInput,
 } from "./permission-gateway.js";
 
 export type GatewayServerMode = "live" | "demo";
@@ -1230,6 +1242,77 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/streams/pinned/add") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const instrumentIds = Array.isArray(body.instrumentIds)
+          ? body.instrumentIds
+          : typeof body.instrumentId === "string"
+            ? [body.instrumentId]
+            : body.instrumentIds;
+        const result = await this.gateway.addPinnedCollectors(ctx, {
+          instrumentIds: instrumentIds as readonly string[],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/streams/pinned/remove") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const instrumentIds = Array.isArray(body.instrumentIds)
+          ? body.instrumentIds
+          : typeof body.instrumentId === "string"
+            ? [body.instrumentId]
+            : body.instrumentIds;
+        const result = await this.gateway.removePinnedCollectors(ctx, {
+          instrumentIds: instrumentIds as readonly string[],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/watchlists") {
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const includeInactive = url.searchParams.get("includeInactive") === "true";
+        const watchlists = await this.gateway.listWatchlists(ctx, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(includeInactive ? { includeInactive } : {}),
+        });
+        sendJson(res, 200, watchlists);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/watchlists") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpsertWatchlistInput;
+        const saved = await this.gateway.upsertWatchlist(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      const watchlistDetailMatch = /^\/api\/watchlists\/([^/]+)$/.exec(pathname);
+      if (watchlistDetailMatch) {
+        const watchlistId = decodePathParam(watchlistDetailMatch[1]!);
+        if (method === "GET") {
+          const watchlist = await this.gateway.getWatchlist(ctx, watchlistId);
+          sendJson(res, 200, watchlist);
+          return;
+        }
+        if (method === "PATCH") {
+          const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PatchWatchlistInput;
+          const updated = await this.gateway.patchWatchlist(ctx, watchlistId, body);
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (method === "DELETE") {
+          const deactivated = await this.gateway.deactivateWatchlist(ctx, watchlistId);
+          sendJson(res, 200, deactivated);
+          return;
+        }
+      }
+
       if (method === "POST" && pathname === "/api/streams/focus") {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
           PermissionGateway["setFocusedStreams"]
@@ -1545,7 +1628,22 @@ export class GatewayServer {
 
       if (method === "GET" && pathname === "/api/alerts") {
         const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
-        const rules = await this.gateway.listAlertRules(ctx, instrumentId);
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const statuses = parseListParam<AlertRuleStatus>(
+          url.searchParams.get("statuses"),
+          "statuses",
+          AlertRuleStatusSchema,
+        );
+        const includeDeactivated = url.searchParams.get("includeDeactivated") === "true";
+        const rules = await this.gateway.listAlertRules(ctx, instrumentId, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(statuses ? { statuses } : {}),
+          ...(includeDeactivated ? { includeDeactivated } : {}),
+        });
         sendJson(res, 200, rules);
         return;
       }
@@ -1556,6 +1654,28 @@ export class GatewayServer {
         >[1];
         const saved = await this.gateway.upsertAlertRule(ctx, body);
         sendJson(res, 201, saved);
+        return;
+      }
+
+      const alertActionMatch = /^\/api\/alerts\/([^/]+)\/(pause|resume|deactivate)$/.exec(pathname);
+      if (method === "POST" && alertActionMatch) {
+        const alertId = decodePathParam(alertActionMatch[1]!);
+        const action = alertActionMatch[2]!;
+        const updated =
+          action === "pause"
+            ? await this.gateway.pauseAlertRule(ctx, alertId)
+            : action === "resume"
+              ? await this.gateway.resumeAlertRule(ctx, alertId)
+              : await this.gateway.deactivateAlertRule(ctx, alertId);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/alerts/")) {
+        const alertId = decodePathParam(pathname.slice("/api/alerts/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PatchAlertRuleInput;
+        const updated = await this.gateway.patchAlertRule(ctx, alertId, body);
+        sendJson(res, 200, updated);
         return;
       }
 
@@ -1570,6 +1690,82 @@ export class GatewayServer {
         const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
         const triggers = await this.gateway.listAlertTriggers(ctx, limit);
         sendJson(res, 200, triggers);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups/focus") {
+        const markReadParam = url.searchParams.get("markRead");
+        const markRead = markReadParam === null ? undefined : markReadParam !== "false";
+        const focus = await this.gateway.getActiveWakeupFocus(
+          ctx,
+          markRead !== undefined ? { markRead } : undefined,
+        );
+        sendJson(res, 200, focus);
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/wakeups/focus") {
+        const cleared = await this.gateway.clearActiveWakeupFocus(ctx);
+        sendJson(res, 200, cleared);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups/webhook") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 20;
+        const webhookState = await this.gateway.getWebhookState(ctx, limit);
+        sendJson(res, 200, webhookState);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/wakeups/webhook") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SetWebhookConfigInput;
+        const webhookState = await this.gateway.setWebhookConfig(ctx, body);
+        sendJson(res, 200, webhookState);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
+        const status = parseOptionalEnum<WakeupStatus>(
+          url.searchParams.get("status"),
+          "status",
+          WakeupStatusSchema,
+        );
+        const source = parseOptionalEnum<WakeupSource>(
+          url.searchParams.get("source"),
+          "source",
+          WakeupSourceSchema,
+        );
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const wakeups = await this.gateway.listWakeupEvents(ctx, {
+          limit,
+          ...(status !== undefined ? { status } : {}),
+          ...(source !== undefined ? { source } : {}),
+          ...(instrumentId ? { instrumentId } : {}),
+        });
+        sendJson(res, 200, wakeups);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/wakeups") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as TriggerWakeupInput;
+        const result = await this.gateway.triggerWakeup(ctx, body);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/wakeups/")) {
+        const wakeupId = decodePathParam(pathname.slice("/api/wakeups/".length));
+        const wakeup = await this.gateway.getWakeupEvent(ctx, wakeupId);
+        sendJson(res, 200, wakeup);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/wakeups/")) {
+        const wakeupId = decodePathParam(pathname.slice("/api/wakeups/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpdateWakeupStatusInput;
+        const updated = await this.gateway.updateWakeupStatus(ctx, wakeupId, body);
+        sendJson(res, 200, updated);
         return;
       }
 

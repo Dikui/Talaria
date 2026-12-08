@@ -2,9 +2,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
+  AlertConditionSchema,
+  AlertRuleStatusSchema,
   ChartOverlayGeometrySchema,
+  OutputSourceSchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  WakeupSourceSchema,
+  WakeupStatusSchema,
 } from "@talaria/types";
 import {
   GatewayError,
@@ -23,6 +28,15 @@ export const MCP_TOOL_NAMES = [
   "remove_user_plugin",
   "freeze_or_get_snapshot",
   "get_active_overlays_and_alerts",
+  "get_active_wakeup_focus",
+  "list_wakeup_events",
+  "update_wakeup_status",
+  "list_alerts",
+  "upsert_alert",
+  "control_alert",
+  "list_watchlists",
+  "update_watchlist",
+  "manage_pinned_collectors",
   "run_historical_scan",
   "upsert_chart_overlay",
   "deactivate_chart_overlay",
@@ -237,6 +251,77 @@ export function createMcpServer(
   );
 
   server.registerTool(
+    "get_active_wakeup_focus",
+    {
+      description:
+        "Read the current active WakeupEvent focus (set by manual HUMAN chart selection or built-in SCRIPT alert trigger) without pasting; optionally marks WAITING_AGENT focus as READ_BY_AGENT.",
+      inputSchema: {
+        markRead: z.boolean().optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.getActiveWakeupFocus(ctxFor(args.actorId), {
+          ...(args.markRead !== undefined ? { markRead: args.markRead } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_wakeup_events",
+    {
+      description:
+        "List recent WakeupEvents across HUMAN chart selections and SCRIPT alert triggers for catch-up or status inspection.",
+      inputSchema: {
+        limit: z.number().int().positive().optional(),
+        status: WakeupStatusSchema.optional(),
+        source: WakeupSourceSchema.optional(),
+        instrumentId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        const [wakeups, focus] = await Promise.all([
+          gateway.listWakeupEvents(ctx, {
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.source !== undefined ? { source: args.source } : {}),
+            ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
+          }),
+          gateway.getActiveWakeupFocus(ctx, { markRead: false }),
+        ]);
+        return {
+          wakeups,
+          activeWakeupId: focus.activeWakeup?.wakeupId ?? null,
+          waitingCount: focus.waitingCount,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "update_wakeup_status",
+    {
+      description:
+        "Advance a WakeupEvent lifecycle status to READ_BY_AGENT or COMPLETED with an optional concise result summary.",
+      inputSchema: {
+        wakeupId: z.string().min(1),
+        status: z.enum(["READ_BY_AGENT", "COMPLETED"]),
+        resultSummary: z.string().optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.updateWakeupStatus(ctxFor(args.actorId), args.wakeupId, {
+          status: args.status,
+          ...(args.resultSummary !== undefined ? { resultSummary: args.resultSummary } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
     "run_historical_scan",
     {
       description: "Execute a read-only historical scan via the configured ResearchTool scanner.",
@@ -423,6 +508,204 @@ export function createMcpServer(
       },
     },
     async (args) => runTool(() => gateway.removeUserPlugin(ctxFor(), args.pluginId)),
+  );
+
+  server.registerTool(
+    "list_alerts",
+    {
+      description:
+        "List AlertRules across HUMAN, SCRIPT, and AI sources (active and paused by default; soft-deactivated excluded unless includeDeactivated=true).",
+      inputSchema: {
+        instrumentId: z.string().min(1).optional(),
+        outputSources: z.array(OutputSourceSchema).optional(),
+        statuses: z.array(AlertRuleStatusSchema).optional(),
+        includeDeactivated: z.boolean().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listAlertRules(ctxFor(), args.instrumentId, {
+          ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
+          ...(args.statuses !== undefined ? { statuses: args.statuses } : {}),
+          ...(args.includeDeactivated !== undefined
+            ? { includeDeactivated: args.includeDeactivated }
+            : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "upsert_alert",
+    {
+      description:
+        "Create or modify an AI-sourced AlertRule (price cross, overlay touch, or plugin_signal). Cannot mutate HUMAN or SCRIPT alerts.",
+      inputSchema: {
+        alertId: z.string().min(1).optional(),
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        name: z.string().min(1),
+        condition: AlertConditionSchema,
+        status: z.enum(["active", "paused"]).optional(),
+        cooldownMs: z.number().int().nonnegative().optional(),
+        snapshotId: z.string().min(1).optional(),
+        traceRef: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.upsertAlertRule(ctxFor(), {
+          ...(args.alertId !== undefined ? { alertId: args.alertId } : {}),
+          instrumentId: args.instrumentId,
+          timeframe: args.timeframe,
+          name: args.name,
+          condition: args.condition,
+          source: "AI",
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.cooldownMs !== undefined ? { cooldownMs: args.cooldownMs } : {}),
+          ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+          ...(args.traceRef !== undefined ? { traceRef: args.traceRef } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "control_alert",
+    {
+      description:
+        "Pause, resume, or soft-deactivate an AI-sourced AlertRule (preserves deactivated alerts for audit; rejects HUMAN or SCRIPT alerts with FORBIDDEN).",
+      inputSchema: {
+        alertId: z.string().min(1),
+        action: z.enum(["pause", "resume", "deactivate"]),
+      },
+    },
+    async (args) =>
+      runTool(() => {
+        const ctx = ctxFor();
+        if (args.action === "pause") {
+          return gateway.pauseAlertRule(ctx, args.alertId);
+        }
+        if (args.action === "resume") {
+          return gateway.resumeAlertRule(ctx, args.alertId);
+        }
+        return gateway.deactivateAlertRule(ctx, args.alertId);
+      }),
+  );
+
+  server.registerTool(
+    "list_watchlists",
+    {
+      description:
+        "List observation watchlists across HUMAN, SCRIPT, and AI sources (active watchlists by default).",
+      inputSchema: {
+        outputSources: z.array(OutputSourceSchema).optional(),
+        includeInactive: z.boolean().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listWatchlists(ctxFor(), {
+          ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
+          ...(args.includeInactive !== undefined
+            ? { includeInactive: args.includeInactive }
+            : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "update_watchlist",
+    {
+      description:
+        "Create, update, add/remove instruments, or soft-deactivate an AI-owned observation watchlist (cannot mutate HUMAN or SCRIPT watchlists).",
+      inputSchema: {
+        watchlistId: z.string().min(1).optional(),
+        name: z.string().min(1).optional(),
+        description: z.string().optional(),
+        instrumentIds: z.array(z.string().min(1)).optional(),
+        addInstrumentIds: z.array(z.string().min(1)).optional(),
+        removeInstrumentIds: z.array(z.string().min(1)).optional(),
+        snapshotId: z.string().min(1).optional(),
+        deactivate: z.boolean().optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        if (args.deactivate) {
+          if (!args.watchlistId) {
+            throw new GatewayError(
+              "BAD_REQUEST",
+              400,
+              "watchlistId is required when deactivate=true",
+            );
+          }
+          return gateway.deactivateWatchlist(ctx, args.watchlistId);
+        }
+        if (
+          args.watchlistId &&
+          (args.addInstrumentIds !== undefined ||
+            args.removeInstrumentIds !== undefined ||
+            args.instrumentIds === undefined)
+        ) {
+          const existing = gateway.core.getWatchlist(args.watchlistId);
+          if (existing) {
+            return gateway.patchWatchlist(ctx, args.watchlistId, {
+              ...(args.name !== undefined ? { name: args.name } : {}),
+              ...(args.description !== undefined ? { description: args.description } : {}),
+              ...(args.instrumentIds !== undefined ? { instrumentIds: args.instrumentIds } : {}),
+              ...(args.addInstrumentIds !== undefined
+                ? { addInstrumentIds: args.addInstrumentIds }
+                : {}),
+              ...(args.removeInstrumentIds !== undefined
+                ? { removeInstrumentIds: args.removeInstrumentIds }
+                : {}),
+              ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+            });
+          }
+        }
+        if (!args.name) {
+          throw new GatewayError(
+            "BAD_REQUEST",
+            400,
+            "name is required when creating a new watchlist",
+          );
+        }
+        return gateway.upsertWatchlist(ctx, {
+          ...(args.watchlistId !== undefined ? { watchlistId: args.watchlistId } : {}),
+          name: args.name,
+          source: "AI",
+          instrumentIds: args.instrumentIds ?? args.addInstrumentIds ?? [],
+          ...(args.description !== undefined ? { description: args.description } : {}),
+          ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+        });
+      }),
+  );
+
+  server.registerTool(
+    "manage_pinned_collectors",
+    {
+      description:
+        "Read or update Pinned Collector perpetual subscriptions (action: list|set|add|remove; max 10 perpetual instruments).",
+      inputSchema: {
+        action: z.enum(["list", "set", "add", "remove"]),
+        instrumentIds: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        if (args.action === "list") {
+          return gateway.listPinnedCollectors(ctx);
+        }
+        const ids = args.instrumentIds ?? [];
+        if (args.action === "set") {
+          return gateway.setPinnedCollectors(ctx, { instrumentIds: ids });
+        }
+        if (args.action === "add") {
+          return gateway.addPinnedCollectors(ctx, { instrumentIds: ids });
+        }
+        return gateway.removePinnedCollectors(ctx, { instrumentIds: ids });
+      }),
   );
 
   server.registerTool(

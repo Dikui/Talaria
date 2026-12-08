@@ -4,24 +4,30 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   AlertRuleSchema,
+  AlertRuleStatusSchema,
   AlertTriggerEventSchema,
   ChartOverlaySchema,
   MarketBriefingSchema,
   migrateLegacyOutputSource,
   PluginConfigSchema,
+  resolveAlertSource,
+  resolveAlertStatus,
   SystemTradingModeSchema,
   type AlertRule,
+  type AlertRuleStatus,
   type AlertTriggerEvent,
   type ChartOverlay,
   type ChartOverlayGeometry,
   type ChartOverlayKind,
   type MarketBriefing,
+  type ObservationWatchlist,
   type OutputSource,
   type OverlayLineage,
   type PluginConfig,
   type SystemTradingMode,
   type Timeframe,
 } from "@talaria/types";
+import { WatchlistStore, type WatchlistListFilter } from "./watchlist-store.js";
 
 export interface CoreStateStoreOptions {
   readonly dbPath?: string;
@@ -39,6 +45,12 @@ export interface BriefingListFilter {
   readonly outputSources?: readonly OutputSource[];
   readonly includeInactive?: boolean;
   readonly limit?: number;
+}
+
+export interface AlertRuleListFilter {
+  readonly outputSources?: readonly OutputSource[];
+  readonly statuses?: readonly AlertRuleStatus[];
+  readonly includeDeactivated?: boolean;
 }
 
 export interface HumanOverlayEditPatch {
@@ -80,6 +92,44 @@ interface BriefingRow {
   readonly created_ts: number;
   readonly updated_ts: number;
   readonly active: number;
+}
+
+interface AlertRuleRow {
+  readonly alert_id: string;
+  readonly instrument_id: string;
+  readonly timeframe: string;
+  readonly name: string;
+  readonly condition_json: string;
+  readonly source: string;
+  readonly status: string;
+  readonly enabled: number;
+  readonly cooldown_ms: number;
+  readonly snapshot_id: string | null;
+  readonly actor_id: string | null;
+  readonly trace_ref: string | null;
+  readonly created_ts: number;
+  readonly updated_ts: number;
+}
+
+function rowToAlertRule(row: AlertRuleRow): AlertRule {
+  const source = migrateLegacyOutputSource(row.source);
+  const status = AlertRuleStatusSchema.parse(row.status);
+  return AlertRuleSchema.parse({
+    alertId: row.alert_id,
+    instrumentId: row.instrument_id,
+    timeframe: row.timeframe,
+    name: row.name,
+    condition: JSON.parse(row.condition_json),
+    source,
+    status,
+    enabled: status === "active",
+    cooldownMs: row.cooldown_ms,
+    ...(row.snapshot_id !== null ? { snapshotId: row.snapshot_id } : {}),
+    ...(row.actor_id !== null ? { actorId: row.actor_id } : {}),
+    ...(row.trace_ref !== null ? { traceRef: row.trace_ref } : {}),
+    createdTs: row.created_ts,
+    updatedTs: row.updated_ts,
+  });
 }
 
 function normalizeLineageEntries(rawLineage: unknown): unknown {
@@ -168,6 +218,26 @@ export class ScriptOverlayProtectedError extends Error {
   }
 }
 
+export class AlertRuleNotFoundError extends Error {
+  readonly alertId: string;
+
+  constructor(alertId: string) {
+    super(`Alert rule not found: ${alertId}`);
+    this.name = "AlertRuleNotFoundError";
+    this.alertId = alertId;
+  }
+}
+
+export class AlertRuleDeactivatedError extends Error {
+  readonly alertId: string;
+
+  constructor(alertId: string) {
+    super(`Alert rule '${alertId}' is soft-deactivated and cannot be modified or resumed`);
+    this.name = "AlertRuleDeactivatedError";
+    this.alertId = alertId;
+  }
+}
+
 export class CrossSourceMutationError extends Error {
   readonly entityId: string;
   readonly existingSource: OutputSource;
@@ -186,6 +256,7 @@ export class CrossSourceMutationError extends Error {
 
 export class CoreStateStore {
   private readonly db: DatabaseSync;
+  private readonly watchlists: WatchlistStore;
   readonly journalMode: string;
 
   constructor(options: CoreStateStoreOptions = {}) {
@@ -200,6 +271,7 @@ export class CoreStateStore {
     this.journalMode = modeRow?.journal_mode ?? "memory";
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
+    this.watchlists = new WatchlistStore(this.db, (fn) => this.runInTransaction(fn));
   }
 
   private initSchema(): void {
@@ -236,8 +308,13 @@ export class CoreStateStore {
         timeframe TEXT NOT NULL,
         name TEXT NOT NULL,
         condition_json TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'HUMAN',
+        status TEXT NOT NULL DEFAULT 'active',
         enabled INTEGER NOT NULL,
         cooldown_ms INTEGER NOT NULL,
+        snapshot_id TEXT,
+        actor_id TEXT,
+        trace_ref TEXT,
         created_ts INTEGER NOT NULL,
         updated_ts INTEGER NOT NULL
       );
@@ -295,8 +372,37 @@ export class CoreStateStore {
       );
     `);
 
+    this.ensureAlertRulesColumns();
     this.ensureAlertTriggersColumns();
     this.migrateLegacyOutputSources();
+  }
+
+  private ensureAlertRulesColumns(): void {
+    const cols = this.db.prepare("PRAGMA table_info(alert_rules)").all() as Array<{
+      name: string;
+    }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("source")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN source TEXT NOT NULL DEFAULT 'HUMAN';");
+    }
+    if (!colNames.has("status")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN status TEXT NOT NULL DEFAULT 'active';");
+      this.db.exec(
+        "UPDATE alert_rules SET status = CASE WHEN enabled = 1 THEN 'active' ELSE 'deactivated' END;",
+      );
+    }
+    if (!colNames.has("snapshot_id")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN snapshot_id TEXT;");
+    }
+    if (!colNames.has("actor_id")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN actor_id TEXT;");
+    }
+    if (!colNames.has("trace_ref")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN trace_ref TEXT;");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_alert_rules_source_status ON alert_rules (instrument_id, status, source);",
+    );
   }
 
   private migrateLegacyOutputSources(): void {
@@ -933,69 +1039,161 @@ export class CoreStateStore {
     return nextOverlay;
   }
 
-  listAlertRules(instrumentId?: string): readonly AlertRule[] {
-    const rows = (
-      instrumentId !== undefined
-        ? this.db
-            .prepare("SELECT * FROM alert_rules WHERE instrument_id = ? ORDER BY created_ts ASC")
-            .all(instrumentId)
-        : this.db.prepare("SELECT * FROM alert_rules ORDER BY created_ts ASC").all()
-    ) as Array<{
-      alert_id: string;
-      instrument_id: string;
-      timeframe: string;
-      name: string;
-      condition_json: string;
-      enabled: number;
-      cooldown_ms: number;
-      created_ts: number;
-      updated_ts: number;
-    }>;
-
-    return rows.map((row) =>
-      AlertRuleSchema.parse({
-        alertId: row.alert_id,
-        instrumentId: row.instrument_id,
-        timeframe: row.timeframe,
-        name: row.name,
-        condition: JSON.parse(row.condition_json),
-        enabled: row.enabled === 1,
-        cooldownMs: row.cooldown_ms,
-        createdTs: row.created_ts,
-        updatedTs: row.updated_ts,
-      }),
-    );
+  getAlertRule(alertId: string): AlertRule | null {
+    const row = this.db
+      .prepare("SELECT * FROM alert_rules WHERE alert_id = ?")
+      .get(alertId) as AlertRuleRow | undefined;
+    return row ? rowToAlertRule(row) : null;
   }
 
-  upsertAlertRule(rule: AlertRule): AlertRule {
-    const parsed = AlertRuleSchema.parse(rule);
+  listAlertRules(instrumentId?: string, filter: AlertRuleListFilter = {}): readonly AlertRule[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (instrumentId !== undefined) {
+      conditions.push("instrument_id = ?");
+      params.push(instrumentId);
+    }
+
+    if (filter.statuses && filter.statuses.length > 0) {
+      const placeholders = filter.statuses.map(() => "?").join(", ");
+      conditions.push(`status IN (${placeholders})`);
+      params.push(...filter.statuses);
+    } else if (!filter.includeDeactivated) {
+      conditions.push("status != 'deactivated'");
+    }
+
+    if (filter.outputSources && filter.outputSources.length > 0) {
+      const placeholders = filter.outputSources.map(() => "?").join(", ");
+      conditions.push(`source IN (${placeholders})`);
+      params.push(...filter.outputSources);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sql = `SELECT * FROM alert_rules ${where} ORDER BY created_ts ASC, alert_id ASC`;
+    const rows = this.db.prepare(sql).all(...params) as unknown as AlertRuleRow[];
+    return rows.map(rowToAlertRule);
+  }
+
+  private writeAlertRuleRow(rule: AlertRule, source: OutputSource, status: AlertRuleStatus): void {
     this.db
       .prepare(
         `INSERT INTO alert_rules (
            alert_id, instrument_id, timeframe, name, condition_json,
-           enabled, cooldown_ms, created_ts, updated_ts
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           source, status, enabled, cooldown_ms, snapshot_id, actor_id, trace_ref,
+           created_ts, updated_ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(alert_id) DO UPDATE SET
            instrument_id = excluded.instrument_id,
            timeframe = excluded.timeframe,
            name = excluded.name,
            condition_json = excluded.condition_json,
+           source = excluded.source,
+           status = excluded.status,
            enabled = excluded.enabled,
            cooldown_ms = excluded.cooldown_ms,
+           snapshot_id = excluded.snapshot_id,
+           actor_id = excluded.actor_id,
+           trace_ref = excluded.trace_ref,
            updated_ts = excluded.updated_ts`,
       )
       .run(
-        parsed.alertId,
-        parsed.instrumentId,
-        parsed.timeframe,
-        parsed.name,
-        JSON.stringify(parsed.condition),
-        parsed.enabled ? 1 : 0,
-        parsed.cooldownMs,
-        parsed.createdTs,
-        parsed.updatedTs,
+        rule.alertId,
+        rule.instrumentId,
+        rule.timeframe,
+        rule.name,
+        JSON.stringify(rule.condition),
+        source,
+        status,
+        status === "active" ? 1 : 0,
+        rule.cooldownMs,
+        rule.snapshotId ?? null,
+        rule.actorId ?? null,
+        rule.traceRef ?? null,
+        rule.createdTs,
+        rule.updatedTs,
       );
-    return parsed;
+  }
+
+  upsertAlertRule(rule: AlertRule): AlertRule {
+    const parsed = AlertRuleSchema.parse(rule);
+    return this.runInTransaction(() => {
+      const existing = this.getAlertRule(parsed.alertId);
+      const resolvedSource = resolveAlertSource(parsed);
+      if (existing) {
+        const existingSource = resolveAlertSource(existing);
+        if (existingSource !== resolvedSource) {
+          throw new CrossSourceMutationError(parsed.alertId, existingSource, resolvedSource);
+        }
+        if (resolveAlertStatus(existing) === "deactivated") {
+          throw new AlertRuleDeactivatedError(parsed.alertId);
+        }
+      }
+      const resolvedStatus = resolveAlertStatus(parsed);
+      const resolvedEnabled = resolvedStatus === "active";
+      const toWrite = AlertRuleSchema.parse({
+        ...parsed,
+        source: resolvedSource,
+        status: resolvedStatus,
+        enabled: resolvedEnabled,
+        createdTs: existing?.createdTs ?? parsed.createdTs,
+        ...(parsed.snapshotId !== undefined
+          ? { snapshotId: parsed.snapshotId }
+          : existing?.snapshotId !== undefined
+            ? { snapshotId: existing.snapshotId }
+            : {}),
+        ...(parsed.actorId !== undefined
+          ? { actorId: parsed.actorId }
+          : existing?.actorId !== undefined
+            ? { actorId: existing.actorId }
+            : {}),
+        ...(parsed.traceRef !== undefined
+          ? { traceRef: parsed.traceRef }
+          : existing?.traceRef !== undefined
+            ? { traceRef: existing.traceRef }
+            : {}),
+      });
+      this.writeAlertRuleRow(toWrite, resolvedSource, resolvedStatus);
+      return toWrite;
+    });
+  }
+
+  setAlertRuleStatus(
+    alertId: string,
+    nextStatus: AlertRuleStatus,
+    updatedTs: number,
+    allowedSources?: readonly OutputSource[],
+  ): AlertRule {
+    return this.runInTransaction(() => {
+      const existing = this.getAlertRule(alertId);
+      if (!existing) {
+        throw new AlertRuleNotFoundError(alertId);
+      }
+      const existingSource = resolveAlertSource(existing);
+      if (allowedSources && !allowedSources.includes(existingSource)) {
+        throw new CrossSourceMutationError(
+          alertId,
+          existingSource,
+          allowedSources[0] ?? "AI",
+        );
+      }
+      const currentStatus = resolveAlertStatus(existing);
+      if (currentStatus === "deactivated") {
+        if (nextStatus === "deactivated") {
+          return existing;
+        }
+        throw new AlertRuleDeactivatedError(alertId);
+      }
+      const updated = AlertRuleSchema.parse({
+        ...existing,
+        source: existingSource,
+        status: nextStatus,
+        enabled: nextStatus === "active",
+        updatedTs,
+      });
+      this.writeAlertRuleRow(updated, existingSource, nextStatus);
+      return updated;
+    });
   }
 
   recordAlertTrigger(trigger: AlertTriggerEvent): AlertTriggerEvent {
@@ -1121,5 +1319,25 @@ export class CoreStateStore {
       }
       return this.listPinnedCollectors();
     });
+  }
+
+  getWatchlist(watchlistId: string): ObservationWatchlist | null {
+    return this.watchlists.getWatchlist(watchlistId);
+  }
+
+  listWatchlists(filter?: WatchlistListFilter): readonly ObservationWatchlist[] {
+    return this.watchlists.listWatchlists(filter);
+  }
+
+  upsertWatchlist(watchlist: ObservationWatchlist): ObservationWatchlist {
+    return this.watchlists.upsertWatchlist(watchlist);
+  }
+
+  deactivateWatchlist(
+    watchlistId: string,
+    updatedTs: number,
+    allowedSources?: readonly OutputSource[],
+  ): ObservationWatchlist {
+    return this.watchlists.deactivateWatchlist(watchlistId, updatedTs, allowedSources);
   }
 }

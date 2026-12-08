@@ -1,10 +1,14 @@
 import { useMemo, useState, type FormEvent } from "react";
-import type {
-  AlertConditionKind,
-  AlertRule,
-  AlertTriggerEvent,
-  PluginSignalDirection,
-  SnapshotReason,
+import {
+  OUTPUT_SOURCES,
+  resolveAlertSource,
+  resolveAlertStatus,
+  type AlertConditionKind,
+  type AlertRule,
+  type AlertTriggerEvent,
+  type OutputSource,
+  type PluginSignalDirection,
+  type SnapshotReason,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import type { PluginDescriptor } from "../lib/gateway-client.js";
@@ -70,6 +74,8 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     audits,
     inspectedSnapshot,
     createAlertRule,
+    pauseAlertRule,
+    resumeAlertRule,
     disableAlertRule,
     freezeCurrentSnapshot,
     inspectSnapshot,
@@ -82,9 +88,24 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
   const [selectedPluginId, setSelectedPluginId] = useState("");
   const [selectedSignalName, setSelectedSignalName] = useState("*");
   const [alertError, setAlertError] = useState<string | null>(null);
+  const [alertSourceFilter, setAlertSourceFilter] = useState<"ALL" | OutputSource>("ALL");
   const [reasonFilter, setReasonFilter] = useState<"ALL" | SnapshotReason>("ALL");
 
-  const activeAlerts = alerts.filter((a) => a.enabled);
+  const nonDeactivatedAlerts = useMemo(
+    () => alerts.filter((a) => resolveAlertStatus(a) !== "deactivated"),
+    [alerts],
+  );
+  const activeAlertsCount = useMemo(
+    () => nonDeactivatedAlerts.filter((a) => resolveAlertStatus(a) === "active").length,
+    [nonDeactivatedAlerts],
+  );
+  const visibleAlerts = useMemo(
+    () =>
+      alertSourceFilter === "ALL"
+        ? nonDeactivatedAlerts
+        : nonDeactivatedAlerts.filter((a) => resolveAlertSource(a) === alertSourceFilter),
+    [nonDeactivatedAlerts, alertSourceFilter],
+  );
 
   const pluginById = useMemo(() => {
     const map = new Map<string, PluginDescriptor>();
@@ -177,7 +198,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
         {section === "all" && (
           <div className="section-header">
             <h3>{t.alertsTitle}</h3>
-            <span className="muted-count">{t.activeAlertsCount(activeAlerts.length)}</span>
+            <span className="muted-count">{t.activeAlertsCount(activeAlertsCount)}</span>
           </div>
         )}
 
@@ -291,13 +312,47 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
 
         {alertError && <div className="form-error">{alertError}</div>}
 
-        {activeAlerts.length === 0 ? (
+        <div className="source-filter-row alert-source-filter-row" data-testid="alert-source-filters">
+          <button
+            type="button"
+            className={`filter-chip${alertSourceFilter === "ALL" ? " is-active" : ""}`}
+            data-testid="alert-source-filter-ALL"
+            aria-pressed={alertSourceFilter === "ALL"}
+            onClick={() => setAlertSourceFilter("ALL")}
+          >
+            {t.alertSourceFilterAll}
+          </button>
+          {OUTPUT_SOURCES.map((source) => {
+            const active = alertSourceFilter === source;
+            const count = nonDeactivatedAlerts.filter(
+              (a) => resolveAlertSource(a) === source,
+            ).length;
+            return (
+              <button
+                key={source}
+                type="button"
+                className={`source-filter-chip source-chip-${source.toLowerCase()}${active ? " is-active" : ""}`}
+                data-testid={`alert-source-filter-${source}`}
+                aria-pressed={active}
+                onClick={() => setAlertSourceFilter(active ? "ALL" : source)}
+              >
+                <span className={`source-dot source-dot-${source.toLowerCase()}`} aria-hidden="true" />
+                <span>{t.outputSources[source]}</span>
+                <span className="source-chip-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {visibleAlerts.length === 0 ? (
           <div className="empty-state" data-testid="empty-alerts">
             {t.emptyAlerts}
           </div>
         ) : (
           <div className="card-stack">
-            {activeAlerts.map((rule) => {
+            {visibleAlerts.map((rule) => {
+              const source = resolveAlertSource(rule);
+              const status = resolveAlertStatus(rule);
               const pluginRuleCondition =
                 rule.condition.kind === "plugin_signal" ? rule.condition : null;
               const referencedPlugin = pluginRuleCondition
@@ -316,11 +371,26 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 : null;
 
               return (
-                <div className="item-card" key={rule.alertId}>
-                  <div className="item-row">
+                <div
+                  className={`item-card alert-card${status === "paused" ? " is-paused" : ""}`}
+                  key={rule.alertId}
+                  data-testid={`alert-card-${rule.alertId}`}
+                >
+                  <div className="alert-card-row">
                     <div className="alert-rule-main">
                       <div className="badge-row">
-                        <span className="item-title wrap-anywhere">{rule.name}</span>
+                        <span
+                          className={`source-badge source-${source.toLowerCase()}`}
+                          data-testid={`alert-source-badge-${rule.alertId}`}
+                        >
+                          {t.outputSources[source]}
+                        </span>
+                        <span
+                          className={`alert-status-badge status-${status}`}
+                          data-testid={`alert-status-badge-${rule.alertId}`}
+                        >
+                          {t.alertStatuses[status]}
+                        </span>
                         {isReferencedPluginDisabled && (
                           <span
                             className="alert-disabled-badge"
@@ -330,6 +400,12 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                           </span>
                         )}
                       </div>
+                      <div
+                        className="item-title wrap-anywhere"
+                        data-testid={`alert-name-${rule.alertId}`}
+                      >
+                        {rule.name}
+                      </div>
                       <div className="item-subtitle mono-small wrap-anywhere">
                         {rule.instrumentId} ({rule.timeframe}) · {t.alertConditions[rule.condition.kind]}
                         {"threshold" in rule.condition ? ` ${rule.condition.threshold}` : ""}
@@ -338,14 +414,72 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                           ? ` · ${localizedPluginName} (${pluginRuleCondition.pluginId}) · ${localizedSignalLabel}`
                           : ""}
                       </div>
+                      {(rule.snapshotId || rule.actorId || rule.traceRef) && (
+                        <div className="badge-row alert-attribution-row">
+                          {rule.snapshotId && (
+                            <button
+                              type="button"
+                              className="snapshot-link-btn"
+                              data-testid={`alert-snapshot-${rule.alertId}`}
+                              onClick={() =>
+                                void inspectSnapshot(rule.snapshotId!, {
+                                  triggerLabel: rule.name,
+                                })
+                              }
+                            >
+                              {t.snapshotBtn(rule.snapshotId)}
+                            </button>
+                          )}
+                          {rule.actorId && (
+                            <span className="mono-small wrap-anywhere">@{rule.actorId}</span>
+                          )}
+                          {rule.traceRef && (
+                            <span className="mono-small wrap-anywhere">#{rule.traceRef}</span>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      className="btn-secondary btn-xs"
-                      onClick={() => void disableAlertRule(rule.alertId)}
-                    >
-                      {t.disableBtn}
-                    </button>
+                    <div className="alert-rule-actions">
+                      {source === "HUMAN" ? (
+                        <>
+                          {status === "active" && pauseAlertRule && (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-xs"
+                              data-testid={`pause-alert-${rule.alertId}`}
+                              onClick={() => void pauseAlertRule(rule.alertId)}
+                            >
+                              {t.pauseBtn}
+                            </button>
+                          )}
+                          {status === "paused" && resumeAlertRule && (
+                            <button
+                              type="button"
+                              className="btn-primary btn-xs"
+                              data-testid={`resume-alert-${rule.alertId}`}
+                              onClick={() => void resumeAlertRule(rule.alertId)}
+                            >
+                              {t.resumeBtn}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            data-testid={`disable-alert-${rule.alertId}`}
+                            onClick={() => void disableAlertRule(rule.alertId)}
+                          >
+                            {t.disableBtn}
+                          </button>
+                        </>
+                      ) : (
+                        <span
+                          className="kind-badge alert-source-scope-hint"
+                          data-testid={`alert-scope-hint-${rule.alertId}`}
+                        >
+                          {t.alertSourceScopeHint(t.outputSources[source])}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               );

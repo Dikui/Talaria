@@ -27,6 +27,7 @@ import {
   ALL_OUTPUT_SOURCES,
   ALL_OVERLAY_KIND_GROUPS,
   attachVelaCoreBridge,
+  type ChartWakeupSelection,
   type OverlayFilterCriteria,
   type SnapshotReplayState,
   type SnapshotReplayTriggerMeta,
@@ -58,6 +59,7 @@ import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
+import { WakeupCollabBar } from "./WakeupCollabBar.js";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -322,6 +324,8 @@ export function VelaWorkbenchHost({
   const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
   const [externalAgentActivity, setExternalAgentActivity] =
     useState<ExternalAgentActivitySummary | null>(null);
+  const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
+  const [rangePickMode, setRangePickMode] = useState<boolean>(false);
   const [loadingCount, setLoadingCount] = useState<number>(0);
   const [lastBarsLoaded, setLastBarsLoaded] = useState<{
     readonly instrumentId: string;
@@ -588,6 +592,9 @@ export function VelaWorkbenchHost({
     onAlertsDockStateChange: (nextDockState) => {
       setAlertsDockState(nextDockState);
     },
+    onSelectWakeupBar: (ts: number) => {
+      bridgeRef.current?.selectBar(ts);
+    },
   };
 
   useEffect(() => {
@@ -809,6 +816,7 @@ export function VelaWorkbenchHost({
       onPortalsChange: (nextPortals) => chromeCallbacksRef.current.onPortalsChange?.(nextPortals),
       onAlertsDockStateChange: (nextDockState) =>
         chromeCallbacksRef.current.onAlertsDockStateChange?.(nextDockState),
+      onSelectWakeupBar: (ts) => chromeCallbacksRef.current.onSelectWakeupBar?.(ts),
     };
     const unbindChrome = bindTalariaWorkspaceChrome(
       ws.root,
@@ -949,6 +957,12 @@ export function VelaWorkbenchHost({
       ws.replay.on("replay:play", refreshReplaySnapshot),
       ws.replay.on("replay:pause", refreshReplaySnapshot),
       ws.replay.on("replay:end", refreshReplaySnapshot),
+      bridge.subscribeChartWakeupSelection((nextSel) => {
+        setWakeupSelection(nextSel);
+      }),
+      bridge.subscribeRangePickMode((active) => {
+        setRangePickMode(active);
+      }),
     ];
 
     syncFocusedStreams();
@@ -966,6 +980,8 @@ export function VelaWorkbenchHost({
       }
       bridge.detach();
       bridgeRef.current = null;
+      setWakeupSelection(null);
+      setRangePickMode(false);
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
       unbindChrome();
@@ -1436,6 +1452,54 @@ export function VelaWorkbenchHost({
           )}
         </div>
       </div>
+
+      {!snapshotReplayState.active && (
+        <WakeupCollabBar
+          locale={locale}
+          theme={theme}
+          instrumentId={
+            workbenchCtx?.instrumentId ??
+            workspaceRef.current?.active?.symbol ??
+            initialSymbol ??
+            instruments[0]?.instrumentId ??
+            ""
+          }
+          timeframe={
+            workbenchCtx?.timeframe ??
+            (workspaceRef.current?.active?.timeframe
+              ? velaTimeframeToTalaria(workspaceRef.current.active.timeframe)
+              : undefined) ??
+            initialTimeframe
+          }
+          latestBarTs={
+            workbenchCtx?.bars?.length
+              ? workbenchCtx.bars[workbenchCtx.bars.length - 1]!.tsEvent
+              : null
+          }
+          selection={wakeupSelection}
+          rangePickMode={rangePickMode}
+          onToggleRangePickMode={() => {
+            const bridge = bridgeRef.current;
+            if (!bridge) return;
+            bridge.setRangePickMode(!bridge.getRangePickMode());
+          }}
+          onClearSelection={() => {
+            bridgeRef.current?.clearWakeupSelection();
+          }}
+          disabled={snapshotReplayState.active}
+          gatewayClient={gatewayClient}
+          externalAgentActivity={externalAgentActivity}
+          wakeupFocus={workbenchCtx?.wakeupFocus}
+          recentWakeups={workbenchCtx?.recentWakeups}
+          webhookState={workbenchCtx?.webhookState}
+          onTriggerWakeup={workbenchCtx?.triggerWakeup}
+          onClearFocus={workbenchCtx?.clearActiveWakeupFocus}
+          onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
+          onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
+          onOpenConnectModal={() => setExternalAiConnectOpen(true)}
+          onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+        />
+      )}
 
       {snapshotReplayState.active && snapshotReplayState.snapshot && (
         <div

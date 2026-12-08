@@ -1,0 +1,768 @@
+// @vitest-environment jsdom
+/**
+ * Tests for Ticket 04: Workbench Chart Selection Trigger, Wake AI,
+ * LIVE vs BACKTEST snapshot cutoff, clipboard anchor, offline fallback guidance,
+ * Webhook config/toggle, and 1440px/390px, light/dark, zh-CN/en, long notes, empty focus.
+ */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type ChartOverlay,
+  type Instrument,
+  type SetWebhookConfigInput,
+  type TriggerWakeupInput,
+  type VenueDescriptor,
+  type WakeupEvent,
+  type WakeupFocusState,
+  type WebhookState,
+} from "@talaria/types";
+import { VelaWorkbenchHost, type VelaWorkspaceLike } from "../src/renderer/components/VelaWorkbenchHost.js";
+import { ExternalAiConnectModal } from "../src/renderer/components/ExternalAiConnectModal.js";
+import { buildWakeupClipboardPacket } from "../src/renderer/components/WakeupCollabBar.js";
+import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
+import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
+import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    globalThis.ResizeObserver = class ResizeObserver {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    };
+  }
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const VENUES: readonly VenueDescriptor[] = [
+  {
+    venue: "binance",
+    displayName: "Binance",
+    shortName: "Binance",
+    category: "crypto",
+    supportedContractTypes: ["perpetual"],
+    status: "ACTIVE",
+  },
+];
+
+const INSTRUMENTS: readonly Instrument[] = [
+  {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    venue: "binance",
+    symbol: "BTC/USDT:USDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  },
+];
+
+const BASE_TS = 1_700_000_000_000;
+const STEP_MS = 3_600_000;
+const SAMPLE_BARS: readonly BarRecord[] = [0, 1, 2, 3, 4].map((i) => ({
+  instrumentId: "BINANCE:BTC-USDT-PERP",
+  timeframe: "1h",
+  tsEvent: BASE_TS + i * STEP_MS,
+  tsAvailable: BASE_TS + (i + 1) * STEP_MS,
+  open: assertDecimalStr(String(95000 + i * 100)),
+  high: assertDecimalStr(String(95080 + i * 100)),
+  low: assertDecimalStr(String(94920 + i * 100)),
+  close: assertDecimalStr(String(95050 + i * 100)),
+  volume: assertDecimalStr("20.0"),
+  isClosed: true,
+}));
+
+function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
+  const chartClickListeners = new Set<(e: { time: number | null; paneKind?: string | null }) => void>();
+  const chartCrosshairListeners = new Set<(e: { time: number | null }) => void>();
+  const chartEventListeners = new Map<string, Set<(payload?: unknown) => void>>();
+  const rendererSet = vi.fn();
+  const drawingSelectionListeners = new Set<(payload: { ids: string[] }) => void>();
+
+  const serializedDrawings = overlays.map((ov, idx) => ({
+    id: `draw-${idx + 1}`,
+    type: "hline",
+    paneId: "price",
+    anchors: [{ time: BASE_TS, price: 95200 }],
+    style: {},
+    text: { value: ov.title },
+  }));
+
+  const createWorkspace = vi.fn(
+    (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+      const root = document.createElement("div");
+      root.className = "vela-workspace";
+      const cellHost = document.createElement("div");
+      cellHost.className = "vela-cell-host";
+      Object.defineProperty(cellHost, "getBoundingClientRect", {
+        value: () => ({ left: 0, top: 0, width: 500, height: 300, right: 500, bottom: 300 }),
+      });
+      root.appendChild(cellHost);
+      container.appendChild(root);
+
+      const chart = {
+        on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+          if (event === "drawing:selected") {
+            drawingSelectionListeners.add(cb as (payload: { ids: string[] }) => void);
+          }
+          let set = chartEventListeners.get(event);
+          if (!set) {
+            set = new Set();
+            chartEventListeners.set(event, set);
+          }
+          set.add(cb);
+          return () => {
+            set.delete(cb);
+            if (event === "drawing:selected") {
+              drawingSelectionListeners.delete(cb as (payload: { ids: string[] }) => void);
+            }
+          };
+        }),
+        bars: () =>
+          SAMPLE_BARS.map((b) => ({
+            time: b.tsEvent,
+            open: Number(b.open),
+            high: Number(b.high),
+            low: Number(b.low),
+            close: Number(b.close),
+            volume: Number(b.volume),
+          })),
+        setMarket: vi.fn(async () => {}),
+        setVisibleRange: vi.fn(),
+        ready: vi.fn(async () => {}),
+        data: { registerProvider: vi.fn() },
+        renderer: {
+          supports: vi.fn(() => true),
+          set: rendererSet,
+          getVisibleRange: () => ({ from: BASE_TS, to: BASE_TS + 4 * STEP_MS }),
+          onClick: (cb: (e: { time: number | null; paneKind?: string | null }) => void) => {
+            chartClickListeners.add(cb);
+            return () => chartClickListeners.delete(cb);
+          },
+          onCrosshairMove: (cb: (e: { time: number | null }) => void) => {
+            chartCrosshairListeners.add(cb);
+            return () => chartCrosshairListeners.delete(cb);
+          },
+        },
+        drawings: {
+          supported: true,
+          all: () => serializedDrawings,
+          add: vi.fn((_type: string, _opts: unknown) => serializedDrawings[0] ?? null),
+          update: vi.fn(),
+          remove: vi.fn(),
+          select: vi.fn(),
+          setSelection: vi.fn(),
+          getTool: () => null,
+          setTool: vi.fn(),
+          getMode: () => null,
+          setMode: vi.fn(),
+          getSnapMode: () => "off",
+          setSnapMode: vi.fn(),
+          getStayMode: () => false,
+          setStayMode: vi.fn(),
+          canUndo: () => false,
+          canRedo: () => false,
+          undo: vi.fn(),
+          redo: vi.fn(),
+          fromJSON: vi.fn(),
+          toJSON: () => ({ version: 1, drawings: serializedDrawings }),
+        },
+      };
+
+      const cell = {
+        id: "c1",
+        symbol: options.cells?.c1?.symbol ?? "BINANCE:BTC-USDT-PERP",
+        timeframe: options.cells?.c1?.timeframe ?? "60",
+        host: cellHost,
+        chart,
+      };
+
+      return {
+        root,
+        replay: {
+          start: vi.fn(async () => {}),
+          step: vi.fn(() => false),
+          stepUpdate: vi.fn(() => false),
+          play: vi.fn(),
+          pause: vi.fn(),
+          stop: vi.fn(),
+          state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+          bounds: null,
+          on: vi.fn(() => () => {}),
+        } as unknown as VelaWorkspaceLike["replay"],
+        cells: () => [cell as unknown as ReturnType<VelaWorkspaceLike["cells"]>[number]],
+        active: cell as unknown as VelaWorkspaceLike["active"],
+        chart: chart as unknown as VelaWorkspaceLike["chart"],
+        setTheme: vi.fn(),
+        setLocale: vi.fn(),
+        setLayout: vi.fn(),
+        on: vi.fn(() => () => {}),
+        getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
+        applyState: vi.fn(),
+        toast: vi.fn(),
+        destroy: vi.fn(),
+      };
+    },
+  );
+
+  return {
+    createWorkspace,
+    rendererSet,
+    emitBarClick: (time: number) => {
+      for (const cb of chartClickListeners) {
+        cb({ time, paneKind: "price" });
+      }
+    },
+    emitDrawingSelected: (drawingId: string) => {
+      for (const cb of drawingSelectionListeners) {
+        cb({ ids: [drawingId] });
+      }
+    },
+  };
+}
+
+function makeGatewayClientAndContext(options: {
+  readonly locale?: "zh-CN" | "en";
+  readonly theme?: "dark" | "light";
+  readonly overlays?: readonly ChartOverlay[];
+  readonly online?: boolean;
+  readonly initialWakeups?: readonly WakeupEvent[];
+  readonly initialFocus?: WakeupFocusState;
+  readonly initialWebhook?: WebhookState;
+} = {}) {
+  const locale = options.locale ?? "zh-CN";
+  const theme = options.theme ?? "dark";
+  const overlays = options.overlays ?? [
+    {
+      overlayId: "ov-human-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human Resistance",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("95200.0"),
+        startTs: BASE_TS,
+      },
+      lineage: [],
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+      active: true,
+    },
+  ];
+
+  const triggeredWakeups: TriggerWakeupInput[] = [];
+  const savedWebhooks: SetWebhookConfigInput[] = [];
+  let webhookState: WebhookState = options.initialWebhook ?? {
+    config: { enabled: false, targetUrl: "", timeoutMs: 5000, updatedTs: 0 },
+    deliveries: [],
+  };
+  let wakeupFocus: WakeupFocusState = options.initialFocus ?? {
+    status: "IDLE",
+    activeWakeup: null,
+    waitingCount: 0,
+  };
+  let recentWakeups: WakeupEvent[] = [...(options.initialWakeups ?? [])];
+
+  const triggerWakeup = vi.fn(async (input: TriggerWakeupInput) => {
+    triggeredWakeups.push(input);
+    const created: WakeupEvent = {
+      wakeupId: `wk-${triggeredWakeups.length}`,
+      seq: triggeredWakeups.length,
+      source: "HUMAN",
+      instrumentId: input.instrumentId,
+      timeframe: input.timeframe,
+      snapshotId: `snap-${triggeredWakeups.length}`,
+      cutoffTs: input.cutoffTs ?? input.anchor.endTs,
+      analysisMode: input.analysisMode,
+      anchor: input.anchor,
+      ...(input.note ? { note: input.note } : {}),
+      status: "WAITING_AGENT",
+      createdTs: BASE_TS + 5 * STEP_MS,
+      updatedTs: BASE_TS + 5 * STEP_MS,
+    };
+    recentWakeups = [created, ...recentWakeups];
+    wakeupFocus = {
+      status: "WAITING_AGENT",
+      activeWakeup: created,
+      waitingCount: recentWakeups.filter((w) => w.status === "WAITING_AGENT").length,
+    };
+    return {
+      wakeup: created,
+      snapshotId: created.snapshotId,
+      webhookQueued: webhookState.config.enabled,
+    };
+  });
+
+  const setWebhookConfig = vi.fn(async (input: SetWebhookConfigInput) => {
+    savedWebhooks.push(input);
+    webhookState = {
+      config: {
+        enabled: input.enabled,
+        targetUrl: input.targetUrl,
+        timeoutMs: input.timeoutMs ?? 5000,
+        updatedTs: BASE_TS + 6 * STEP_MS,
+      },
+      deliveries: webhookState.deliveries,
+    };
+    return webhookState;
+  });
+
+  const gatewayClient: TalariaGatewayClient = {
+    getConnectionInfo: () => ({
+      baseUrl: "http://127.0.0.1:47821",
+      wsUrl: "ws://127.0.0.1:47821/ws/events",
+      humanToken: "human-token",
+    }),
+    listVenues: async () => VENUES,
+    discoverVenueInstruments: async () => INSTRUMENTS,
+    selectVenueInstrument: async () => INSTRUMENTS[0]!,
+    listInstruments: async () => INSTRUMENTS,
+    queryBars: async (instrumentId, timeframe, cutoffTs = Date.now()) => ({
+      instrument: INSTRUMENTS[0]!,
+      timeframe,
+      cutoffTs,
+      bars: SAMPLE_BARS.map((b) => ({ ...b, instrumentId, timeframe })),
+      derivatives: [],
+    }),
+    computeChartState: async (instrumentId, timeframe, cutoffTs = Date.now()) => ({
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+      activePlugins: [],
+    }),
+    listPlugins: async () => [],
+    setPluginConfig: async (pluginId, input) => ({
+      pluginId,
+      enabled: input.enabled,
+      params: input.params,
+      updatedTs: Date.now(),
+    }),
+    listOverlays: async () => overlays,
+    upsertOverlay: async (ov) => ov,
+    editOverlayAsHuman: async () => overlays[0]!,
+    listDrafts: async () => [],
+    reviewDraft: async () => {
+      throw new Error("unused");
+    },
+    listAlertRules: async () => [],
+    upsertAlertRule: async (r) => r,
+    disableAlertRule: async (alertId) => {
+      throw new Error(`unused ${alertId}`);
+    },
+    listAlertTriggers: async () => [],
+    getSnapshot: async () => null,
+    listAuditRecords: async () => [],
+    getSystemState: async () => ({ mode: "ANALYSIS_ONLY", tsUtc: Date.now() }),
+    triggerLatchingStop: async () => ({ mode: "LATCHED_STOP" }),
+    releaseLatchingStop: async () => ({ mode: "ANALYSIS_ONLY" }),
+    getExternalAgentActivity: async () =>
+      options.online
+        ? {
+            status: "online",
+            activeMcpClients: 1,
+            activeWsClients: 0,
+            activeClientCount: 1,
+            latestActiveTs: BASE_TS,
+            latestActor: "Antigravity",
+            clients: [],
+          }
+        : {
+            status: "idle",
+            activeMcpClients: 0,
+            activeWsClients: 0,
+            activeClientCount: 0,
+            latestActiveTs: null,
+            latestActor: null,
+            clients: [],
+          },
+    getExternalAgentConnectInfo: async () => ({
+      daemonStatus: "running",
+      mode: "live",
+      tradingMode: "ANALYSIS_ONLY",
+      host: "127.0.0.1",
+      port: 47821,
+      baseUrl: "http://127.0.0.1:47821",
+      wsUrl: "ws://127.0.0.1:47821/ws/events",
+      mcpUrl: "http://127.0.0.1:47821/mcp",
+      externalAgentToken: "token-1234567890abcdef",
+      rotatedTs: BASE_TS,
+      persistedCredential: true,
+      activity: {
+        status: options.online ? "online" : "idle",
+        activeMcpClients: options.online ? 1 : 0,
+        activeWsClients: 0,
+        activeClientCount: options.online ? 1 : 0,
+        latestActiveTs: null,
+        latestActor: null,
+        clients: [],
+      },
+    }),
+    triggerWakeup,
+    getActiveWakeupFocus: async () => wakeupFocus,
+    listWakeupEvents: async () => recentWakeups,
+    getWebhookState: async () => webhookState,
+    setWebhookConfig,
+    subscribeEvents: () => () => {},
+  };
+
+  const ctx: WorkbenchContextValue = {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    activeInstrument: INSTRUMENTS[0]!,
+    activeVenue: "binance",
+    timeframe: "1h",
+    venues: VENUES,
+    venueCapabilities: [],
+    instruments: INSTRUMENTS,
+    theme,
+    locale,
+    messages: getWorkbenchMessages(locale),
+    wsStatus: "connected",
+    systemMode: "ANALYSIS_ONLY",
+    keepDaemonOnClose: true,
+    loading: false,
+    errorBanner: null,
+    bars: SAMPLE_BARS,
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    latestDerivatives: {},
+    latestOrderBook: null,
+    recentLiquidations: [],
+    microstructureCoverage: null,
+    pinnedCollectors: [],
+    feedStatuses: [],
+    downloadJobs: [],
+    localDatasets: [],
+    viewingCacheStats: null,
+    overlays,
+    filteredOverlays: overlays,
+    activeSources: ["HUMAN", "SCRIPT", "AI"],
+    activeKindGroups: ["KEY_LEVEL", "MARKET_STRUCTURE", "TRENDLINE", "CHANNEL", "ANNOTATION", "DRAWING"],
+    plugins: [],
+    drafts: [],
+    alerts: [],
+    triggers: [],
+    audits: [],
+    inspectedSnapshot: null,
+    wakeupFocus,
+    recentWakeups,
+    webhookState,
+    setInstrumentId: vi.fn(),
+    setTimeframe: vi.fn(),
+    discoverVenueInstruments: async () => INSTRUMENTS,
+    selectInstrumentFromVenue: async () => {},
+    setLocale: vi.fn(),
+    toggleLocale: vi.fn(),
+    toggleTheme: vi.fn(),
+    toggleKeepDaemonOnClose: async () => {},
+    toggleSourceFilter: vi.fn(),
+    toggleKindGroupFilter: vi.fn(),
+    togglePlugin: async () => {},
+    addHumanKeyLevel: async () => {},
+    editOverlayAsHuman: async () => {},
+    reviewDraft: async () => {},
+    createAlertRule: async () => {},
+    disableAlertRule: async () => {},
+    inspectSnapshot: async () => {},
+    clearInspectedSnapshot: vi.fn(),
+    triggerLatchingStop: async () => {},
+    releaseLatchingStop: async () => {},
+    openDownloadsModal: vi.fn(),
+    enqueueDownloadJob: async () => {
+      throw new Error("unused");
+    },
+    controlDownloadJob: async () => {},
+    refreshLocalDatasets: async () => {},
+    syncLocalDatasets: async () => ({ enqueuedJobs: [], skippedUpToDate: [] }),
+    togglePinnedCollector: async () => {},
+    refreshAll: async () => {},
+    triggerWakeup,
+    setWebhookConfig,
+  };
+
+  return {
+    gatewayClient,
+    ctx,
+    overlays,
+    triggeredWakeups,
+    savedWebhooks,
+  };
+}
+
+describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Webhook UI", () => {
+  it("supports single-bar click, Shift+drag range selection, Range-Pick click, and overlay selection with BACKTEST vs LIVE cutoff and clipboard anchor", async () => {
+    const clipboardSpy = vi.fn<(text: string) => Promise<void>>(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: clipboardSpy },
+      configurable: true,
+    });
+
+    const { gatewayClient, ctx, overlays, triggeredWakeups } = makeGatewayClientAndContext({
+      locale: "en",
+      theme: "dark",
+      online: false,
+    });
+    const wsMock = makeChartInteractiveWorkspace(overlays);
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    // 1. Single-bar click selects single_bar & highlights chart
+    act(() => {
+      wsMock.emitBarClick(BASE_TS + STEP_MS);
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
+    expect(wsMock.rendererSet).toHaveBeenCalledWith(
+      "highlights",
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: BASE_TS + STEP_MS,
+          to: BASE_TS + 2 * STEP_MS,
+        }),
+      ]),
+    );
+
+    // Switch to BACKTEST and add note, then trigger Wake AI
+    fireEvent.click(screen.getByTestId("wakeup-mode-backtest"));
+    fireEvent.change(screen.getByTestId("wakeup-note-input"), {
+      target: { value: "Check fake breakdown on bar 1" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
+    });
+
+    expect(triggeredWakeups).toHaveLength(1);
+    expect(triggeredWakeups[0]!.analysisMode).toBe("BACKTEST");
+    expect(triggeredWakeups[0]!.cutoffTs).toBe(BASE_TS + STEP_MS);
+    expect(triggeredWakeups[0]!.anchor.kind).toBe("single_bar");
+    expect(triggeredWakeups[0]!.note).toBe("Check fake breakdown on bar 1");
+    expect(clipboardSpy).toHaveBeenCalledTimes(1);
+    expect(clipboardSpy.mock.calls[0]![0]).toContain("BACKTEST");
+    expect(clipboardSpy.mock.calls[0]![0]).toContain("snap-1");
+
+    // Offline guidance shown because no external AI client is online
+    expect(screen.getByTestId("wakeup-offline-guidance")).toBeTruthy();
+    expect(screen.getByTestId("wakeup-open-connect-btn")).toBeTruthy();
+
+    // 2. Shift+drag range selection across bars 0..3
+    const cellHost = document.querySelector(".vela-cell-host") as HTMLElement;
+    expect(cellHost).toBeTruthy();
+    act(() => {
+      fireEvent.pointerDown(cellHost, { button: 0, clientX: 0, shiftKey: true });
+      fireEvent.pointerMove(document, { clientX: 375 });
+      fireEvent.pointerUp(document, { button: 0, clientX: 375 });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("4 Bars");
+
+    // Trigger in LIVE mode -> cutoffTs is latest bar timestamp (BASE_TS + 4 * STEP_MS)
+    fireEvent.click(screen.getByTestId("wakeup-mode-live"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
+    });
+    expect(triggeredWakeups).toHaveLength(2);
+    expect(triggeredWakeups[1]!.analysisMode).toBe("LIVE");
+    expect(triggeredWakeups[1]!.cutoffTs).toBe(BASE_TS + 4 * STEP_MS);
+    expect(triggeredWakeups[1]!.anchor.kind).toBe("bar_range");
+
+    // 3. Range-Pick toggle + two bar clicks
+    fireEvent.click(screen.getByTestId("wakeup-range-mode-btn"));
+    act(() => {
+      wsMock.emitBarClick(BASE_TS + STEP_MS);
+      wsMock.emitBarClick(BASE_TS + 2 * STEP_MS);
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("2 Bars");
+
+    // 4. Overlay selection via DrawingBridge selection event
+    await waitFor(() => {
+      act(() => {
+        wsMock.emitDrawingSelected("draw-1");
+      });
+      expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Human Resistance");
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
+    });
+    expect(triggeredWakeups[2]!.anchor.kind).toBe("overlay");
+  });
+
+  it("configures & toggles Webhook in both WakeupCollabBar and ExternalAiConnectModal and validates URL", async () => {
+    const { gatewayClient, ctx, savedWebhooks } = makeGatewayClientAndContext({
+      locale: "zh-CN",
+      theme: "light",
+      online: true,
+    });
+    const wsMock = makeChartInteractiveWorkspace(ctx.overlays);
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="light"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+        <ExternalAiConnectModal
+          open
+          onClose={() => {}}
+          locale="zh-CN"
+          theme="light"
+          gatewayClient={gatewayClient}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    // Open inline Webhook panel in WakeupCollabBar
+    fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
+    expect(screen.getByTestId("wakeup-webhook-panel")).toBeTruthy();
+
+    // Enabling without URL shows validation error
+    const toggles = screen.getAllByTestId("webhook-enabled-toggle");
+    const inputs = screen.getAllByTestId("webhook-url-input");
+    const saveBtns = screen.getAllByTestId("webhook-save-btn");
+
+    fireEvent.click(toggles[0]!);
+    fireEvent.click(saveBtns[0]!);
+    expect(screen.getByTestId("webhook-error")).toBeTruthy();
+
+    // Enter valid URL and save
+    fireEvent.change(inputs[0]!, { target: { value: "http://127.0.0.1:8787/hook" } });
+    await act(async () => {
+      fireEvent.click(saveBtns[0]!);
+    });
+    expect(savedWebhooks).toEqual([
+      { enabled: true, targetUrl: "http://127.0.0.1:8787/hook" },
+    ]);
+    expect(screen.getByTestId("webhook-saved-notice")).toBeTruthy();
+  });
+
+  it("renders cleanly across 1440px/390px, light/dark, zh-CN/en, long notes, and empty focus states", () => {
+    const longNote = "A".repeat(260) + " 观察前高假突破与流动性回补结构";
+    const sampleWakeup: WakeupEvent = {
+      wakeupId: "wk-long-1",
+      seq: 1,
+      source: "SCRIPT",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      snapshotId: "snap-script-1",
+      cutoffTs: BASE_TS,
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "single_bar",
+        startTs: BASE_TS,
+        endTs: BASE_TS,
+        barCount: 1,
+        price: assertDecimalStr("95100.0"),
+        label: "Alert: BOS Bullish @ 95100.0",
+      },
+      note: longNote,
+      status: "WAITING_AGENT",
+      alertId: "alert-1",
+      triggerId: "trig-1",
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+    };
+
+    const packet = buildWakeupClipboardPacket(sampleWakeup, "en");
+    expect(packet).toContain("wk-long-1");
+    expect(packet).toContain("snap-script-1");
+    expect(packet).toContain(longNote);
+
+    const combinations: Array<{
+      readonly width: number;
+      readonly locale: "zh-CN" | "en";
+      readonly theme: "dark" | "light";
+      readonly empty: boolean;
+    }> = [
+      { width: 1440, locale: "zh-CN", theme: "dark", empty: true },
+      { width: 390, locale: "en", theme: "light", empty: false },
+    ];
+
+    for (const combo of combinations) {
+      cleanup();
+      Object.defineProperty(window, "innerWidth", {
+        value: combo.width,
+        writable: true,
+        configurable: true,
+      });
+
+      const { gatewayClient, ctx } = makeGatewayClientAndContext({
+        locale: combo.locale,
+        theme: combo.theme,
+        initialWakeups: combo.empty ? [] : [sampleWakeup],
+        initialFocus: combo.empty
+          ? { status: "IDLE", activeWakeup: null, waitingCount: 0 }
+          : { status: "WAITING_AGENT", activeWakeup: sampleWakeup, waitingCount: 1 },
+      });
+
+      render(
+        <WorkbenchContext.Provider value={ctx}>
+          <VelaWorkbenchHost
+            gatewayClient={gatewayClient}
+            venues={VENUES}
+            instruments={INSTRUMENTS}
+            theme={combo.theme}
+            locale={combo.locale}
+            canMountWorkspace={() => false}
+          />
+        </WorkbenchContext.Provider>,
+      );
+
+      const bar = screen.getByTestId("wakeup-collab-bar");
+      expect(bar.getAttribute("data-theme")).toBe(combo.theme);
+      expect(bar.getAttribute("data-locale")).toBe(combo.locale);
+
+      const focusEl = screen.getByTestId("wakeup-focus-status");
+      expect(focusEl.getAttribute("data-status")).toBe(combo.empty ? "IDLE" : "WAITING_AGENT");
+
+      fireEvent.click(screen.getByTestId("wakeup-history-toggle"));
+      if (combo.empty) {
+        expect(screen.getByTestId("wakeup-empty-list")).toBeTruthy();
+      } else {
+        expect(screen.getByTestId("wakeup-item-wk-long-1")).toBeTruthy();
+        expect(screen.getByTestId("wakeup-focus-note").textContent).toContain(longNote);
+      }
+    }
+
+    // Verify responsive CSS rules exist for 390px mobile breakpoint and long-text wrapping
+    const css = readFileSync(
+      path.resolve(__dirname, "../src/renderer/styles.css"),
+      "utf8",
+    );
+    expect(css).toContain(".wakeup-collab-bar");
+    expect(css).toContain("overflow-wrap: anywhere");
+    expect(css).toContain("@media (max-width: 640px)");
+  });
+});

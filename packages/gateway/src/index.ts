@@ -40,9 +40,23 @@ export {
   type GatewayHistoricalScanRequest,
   type HistoricalScanHandler,
   type HistoricalScanInput,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
   type PermissionGatewayOptions,
   type PluginDescriptor,
   type ReviewDraftInput,
   type ReviewDraftResult,
   type SubmitDraftInput,
+  type UpsertAlertRuleInput,
+  type UpsertWatchlistInput,
 } from "./permission-gateway.js";
+export {
+  WakeupHub,
+  WakeupNotFoundError,
+  WakeupTransitionConflictError,
+  WebhookValidationError,
+  sanitizeWebhookUrlForAudit,
+  validateWebhookUrl,
+  type WakeupHubOptions,
+  type WakeupListFilter,
+} from "./wakeup-hub.js";

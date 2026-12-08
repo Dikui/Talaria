@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { WorkbenchContext } from "../context/WorkbenchContext.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import type {
   ExternalAgentActivitySummary,
   ExternalAgentConnectionInfo,
@@ -6,6 +8,7 @@ import type {
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import { getWorkbenchMessages, type WorkbenchLocale } from "../lib/i18n.js";
+import { WebhookConfigSection } from "./WebhookConfigSection.js";
 
 export type ExternalAiClientTarget = "antigravity" | "claude" | "cursor" | "vscode";
 
@@ -138,35 +141,6 @@ function formatUtcTimestamp(ts: number, locale: WorkbenchLocale): string {
   }
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall back below
-    }
-  }
-  if (typeof document !== "undefined" && document.body) {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      const ok = document.execCommand?.("copy") ?? false;
-      return ok;
-    } catch {
-      return false;
-    } finally {
-      textarea.remove();
-    }
-  }
-  return false;
-}
-
 export function ExternalAiConnectModal({
   open,
   onClose,
@@ -177,6 +151,7 @@ export function ExternalAiConnectModal({
   activity: activityProp,
   onActivityUpdated,
 }: ExternalAiConnectModalProps) {
+  const workbenchCtx = useContext(WorkbenchContext);
   const t = getWorkbenchMessages(locale).externalAiConnect;
   const [connectInfo, setConnectInfo] = useState<ExternalAgentConnectionInfo | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -544,6 +519,15 @@ export function ExternalAiConnectModal({
               </section>
             </>
           )}
+
+          <section className="external-ai-section" aria-label={getWorkbenchMessages(locale).wakeup.webhookTitle}>
+            <WebhookConfigSection
+              locale={locale}
+              gatewayClient={gatewayClient}
+              webhookState={workbenchCtx?.webhookState}
+              onSaveWebhookConfig={workbenchCtx?.setWebhookConfig}
+            />
+          </section>
         </div>
       </div>
     </div>

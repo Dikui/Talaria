@@ -482,11 +482,13 @@ describe("PermissionGateway", () => {
     expect(await gateway.listPinnedCollectors(AGENT_CTX)).toEqual({ instrumentIds: [] });
 
     await expect(
-      gateway.setPinnedCollectors(AGENT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
-    ).rejects.toThrow(GatewayError);
-    await expect(
       gateway.setPinnedCollectors(SCRIPT_CTX, { instrumentIds: ["OKX:BTC-USDT-PERP"] }),
-    ).rejects.toThrow(GatewayError);
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+
+    const agentPinned = await gateway.setPinnedCollectors(AGENT_CTX, {
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+    expect(agentPinned).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
 
     const saved = await gateway.setPinnedCollectors(HUMAN_CTX, {
       instrumentIds: ["OKX:BTC-USDT-PERP"],
@@ -511,8 +513,8 @@ describe("PermissionGateway", () => {
     expect(
       audits.some(
         (a) =>
-          a.principal === "EXTERNAL_AGENT" &&
-          a.action === "catalog.write" &&
+          a.principal === "RESEARCH_SCRIPT" &&
+          a.action === "watchlist.write" &&
           a.resource === "streams:pinned" &&
           a.decision === "DENY",
       ),
@@ -520,8 +522,17 @@ describe("PermissionGateway", () => {
     expect(
       audits.some(
         (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.action === "watchlist.write" &&
+          a.resource === "streams:pinned" &&
+          a.decision === "ALLOW",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
           a.principal === "HUMAN" &&
-          a.action === "catalog.write" &&
+          a.action === "watchlist.write" &&
           a.resource === "streams:pinned" &&
           a.decision === "ALLOW",
       ),
@@ -1406,5 +1417,234 @@ describe("PermissionGateway", () => {
     const loaded = await gateway.getSnapshot(HUMAN_CTX, frozen.snapshotId);
     expect(loaded?.sha256).toBe(frozen.sha256);
     expect(loaded?.pluginContext).toEqual(frozen.pluginContext);
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("enforces 3-source AlertRule lifecycle isolation, cross-source FORBIDDEN + DENY audits, and Watchlist + Pinned Collector management", async () => {
+    const { gateway, core, snapshot, baseTs } = await setupGateway();
+
+    core.registry.registerPlugin({
+      manifest: {
+        id: "signal.test-breakout",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "Test Breakout",
+        paramsSchema: {},
+        signalsSchema: {
+          break_up: { label: "Break Up", direction: "bullish", description: "Breakout" },
+        },
+      },
+      compute: () => ({}),
+    });
+
+    // Seed HUMAN, SCRIPT, and AI overlays/alerts
+    await gateway.upsertAlertRule(HUMAN_CTX, {
+      alertId: "alert-human-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Human Price Alert",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("52000") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "alert-script-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Script Signal Alert",
+      condition: { kind: "plugin_signal", pluginId: "signal.test-breakout", signalName: "break_up" },
+      source: "SCRIPT",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+
+    const aiOverlay = await gateway.upsertOverlay(AGENT_CTX, {
+      overlayId: "ov-ai-touch-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      kind: "key_level",
+      source: "AI",
+      title: "AI Level",
+      geometry: { kind: "key_level", price: assertDecimalStr("50200.0"), startTs: baseTs },
+      snapshotId: snapshot.snapshotId,
+    });
+
+    // EXTERNAL_AGENT creates AI alerts (price, overlay_touch, plugin_signal) with attribution
+    const aiPrice = await gateway.upsertAlertRule(AGENT_CTX, {
+      alertId: "alert-ai-price",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "AI Cross Above",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("51000") },
+      snapshotId: snapshot.snapshotId,
+      traceRef: "trace-ai-1",
+    });
+    expect(aiPrice.source).toBe("AI");
+    expect(aiPrice.status).toBe("active");
+    expect(aiPrice.snapshotId).toBe(snapshot.snapshotId);
+    expect(aiPrice.traceRef).toBe("trace-ai-1");
+
+    const aiTouch = await gateway.upsertAlertRule(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "AI Touch",
+      condition: { kind: "overlay_touch", overlayId: aiOverlay.overlayId },
+    });
+    expect(aiTouch.source).toBe("AI");
+
+    const aiSig = await gateway.upsertAlertRule(AGENT_CTX, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "AI Plugin Signal",
+      condition: { kind: "plugin_signal", pluginId: "signal.test-breakout", signalName: "break_up" },
+    });
+    expect(aiSig.source).toBe("AI");
+
+    // Readable across all sources
+    const allForAgent = await gateway.listAlertRules(AGENT_CTX, "BTC-USDT-PERP");
+    expect(allForAgent.map((r) => r.source).sort()).toEqual(["AI", "AI", "AI", "HUMAN", "SCRIPT"]);
+
+    // Modify, pause, resume, soft-deactivate AI alert
+    const patched = await gateway.patchAlertRule(AGENT_CTX, "alert-ai-price", {
+      name: "AI Cross Above Refined",
+      cooldownMs: 30_000,
+    });
+    expect(patched.name).toBe("AI Cross Above Refined");
+    expect(patched.cooldownMs).toBe(30_000);
+
+    const paused = await gateway.pauseAlertRule(AGENT_CTX, "alert-ai-price");
+    expect(paused.status).toBe("paused");
+    expect(paused.enabled).toBe(false);
+
+    const resumed = await gateway.resumeAlertRule(AGENT_CTX, "alert-ai-price");
+    expect(resumed.status).toBe("active");
+    expect(resumed.enabled).toBe(true);
+
+    const deactivated = await gateway.deactivateAlertRule(AGENT_CTX, "alert-ai-price");
+    expect(deactivated.status).toBe("deactivated");
+    expect(deactivated.enabled).toBe(false);
+    expect(
+      (await gateway.listAlertRules(AGENT_CTX, "BTC-USDT-PERP")).some(
+        (a) => a.alertId === "alert-ai-price",
+      ),
+    ).toBe(false);
+    expect(
+      (await gateway.listAlertRules(AGENT_CTX, "BTC-USDT-PERP", { includeDeactivated: true })).some(
+        (a) => a.alertId === "alert-ai-price" && a.status === "deactivated",
+      ),
+    ).toBe(true);
+
+    // Cross-source mutations rejected with FORBIDDEN + DENY audit
+    await expect(gateway.pauseAlertRule(AGENT_CTX, "alert-human-1")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.deactivateAlertRule(AGENT_CTX, "alert-script-1")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(
+      gateway.patchAlertRule(AGENT_CTX, "alert-human-1", { name: "Hijack" }),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.pauseAlertRule(HUMAN_CTX, aiTouch.alertId)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+    await expect(gateway.deactivateAlertRule(HUMAN_CTX, "alert-script-1")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      statusCode: 403,
+    });
+
+    // Watchlists + Pinned Collector management by EXTERNAL_AGENT
+    await gateway.selectVenueInstrument(HUMAN_CTX, {
+      venue: "okx",
+      instrumentId: "OKX:BTC-USDT-SPOT",
+    });
+
+    const humanWl = await gateway.upsertWatchlist(HUMAN_CTX, {
+      watchlistId: "wl-human-main",
+      name: "Human Core Watch",
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+    expect(humanWl.source).toBe("HUMAN");
+
+    const aiWl = await gateway.upsertWatchlist(AGENT_CTX, {
+      watchlistId: "wl-ai-scan",
+      name: "AI Scan Candidates",
+      instrumentIds: ["OKX:BTC-USDT-PERP", "OKX:BTC-USDT-SPOT"],
+      snapshotId: snapshot.snapshotId,
+    });
+    expect(aiWl.source).toBe("AI");
+
+    const patchedWl = await gateway.patchWatchlist(AGENT_CTX, "wl-ai-scan", {
+      addInstrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      removeInstrumentIds: ["OKX:BTC-USDT-SPOT"],
+    });
+    expect(patchedWl.instrumentIds).toEqual(["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP"]);
+
+    expect((await gateway.listWatchlists(AGENT_CTX)).map((w) => w.watchlistId).sort()).toEqual([
+      "wl-ai-scan",
+      "wl-human-main",
+    ]);
+
+    await expect(
+      gateway.patchWatchlist(AGENT_CTX, "wl-human-main", { addInstrumentIds: ["BINANCE:BTC-USDT-PERP"] }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+    await expect(
+      gateway.upsertWatchlist(AGENT_CTX, {
+        name: "Bad",
+        instrumentIds: ["UNKNOWN:INST"],
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    // Pinned collector add/remove + perpetual-only & 10-cap
+    const addedPins = await gateway.addPinnedCollectors(AGENT_CTX, {
+      instrumentIds: ["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP"],
+    });
+    expect(addedPins.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP"]);
+
+    const removedPins = await gateway.removePinnedCollectors(AGENT_CTX, {
+      instrumentIds: ["OKX:BTC-USDT-PERP"],
+    });
+    expect(removedPins.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP"]);
+
+    await expect(
+      gateway.addPinnedCollectors(AGENT_CTX, { instrumentIds: ["OKX:BTC-USDT-SPOT"] }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 100 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.resource === "alert:alert-human-1" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.resource === "alert:alert-script-1" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.resource === "watchlist:wl-human-main" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
   });
 });

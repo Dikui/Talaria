@@ -226,6 +226,10 @@ export class GatewayStore {
     this.db.close();
   }
 
+  getDatabase(): DatabaseSync {
+    return this.db;
+  }
+
   appendAuditRecord(record: AuditRecord): AuditRecord {
     const parsed = AuditRecordSchema.parse(record);
     this.db

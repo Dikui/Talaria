@@ -31,12 +31,19 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SetWebhookConfigInput,
   SnapshotReplayParameterSource,
   SystemTradingMode,
   Timeframe,
+  TriggerWakeupInput,
+  TriggerWakeupResult,
+  UpdateWakeupStatusInput,
   VenueDataCapability,
   VenueDescriptor,
   ViewingCacheStats,
+  WakeupEvent,
+  WakeupFocusState,
+  WebhookState,
 } from "@talaria/types";
 import type {
   HumanOverlayEditInput,
@@ -146,6 +153,9 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly focusedReplay?: ChartPaneReplayBinding | null;
+  readonly wakeupFocus?: WakeupFocusState;
+  readonly recentWakeups?: readonly WakeupEvent[];
+  readonly webhookState?: WebhookState | null;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -178,6 +188,8 @@ export interface WorkbenchContextValue {
   clearAiOutputs?(): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
+  pauseAlertRule?(alertId: string): Promise<void>;
+  resumeAlertRule?(alertId: string): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
   freezeCurrentSnapshot?(paneId?: string): Promise<EvidenceSnapshot | null>;
   inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
@@ -207,6 +219,11 @@ export interface WorkbenchContextValue {
     ts: number,
     options?: { readonly instrumentId?: string; readonly timeframe?: Timeframe },
   ): Promise<void>;
+  triggerWakeup?(input: TriggerWakeupInput): Promise<TriggerWakeupResult>;
+  clearActiveWakeupFocus?(): Promise<void>;
+  updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
+  setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
+  refreshWakeupState?(): Promise<void>;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
