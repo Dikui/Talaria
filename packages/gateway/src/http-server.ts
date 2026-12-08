@@ -29,9 +29,11 @@ import {
 import { createMcpServer } from "./mcp-server.js";
 import {
   GatewayError,
+  type AiOverlayPatchInput,
   type GatewayCallerContext,
   type GatewayHistoricalScanRequest,
   type PermissionGateway,
+  type PublishBriefingInput,
   type ReviewDraftInput,
   type SubmitDraftInput,
 } from "./permission-gateway.js";
@@ -983,18 +985,70 @@ export class GatewayServer {
 
       if (method === "PATCH" && pathname.startsWith("/api/overlays/")) {
         const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
-        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
-          PermissionGateway["editOverlayAsHuman"]
-        >[2];
-        const updated = await this.gateway.editOverlayAsHuman(ctx, overlayId, body);
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const updated =
+          ctx.principal === "EXTERNAL_AGENT"
+            ? await this.gateway.editOverlayAsAi(ctx, overlayId, body as unknown as AiOverlayPatchInput)
+            : await this.gateway.editOverlayAsHuman(
+                ctx,
+                overlayId,
+                body as unknown as Parameters<PermissionGateway["editOverlayAsHuman"]>[2],
+              );
         sendJson(res, 200, updated);
         return;
       }
 
       if (method === "DELETE" && pathname.startsWith("/api/overlays/")) {
         const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
-        const deactivated = await this.gateway.deactivateOverlay(ctx, overlayId);
+        const snapshotId = url.searchParams.get("snapshotId") ?? undefined;
+        const deactivated = await this.gateway.deactivateOverlay(ctx, overlayId, snapshotId);
         sendJson(res, 200, deactivated);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/briefings") {
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const timeframe = parseOptionalTimeframe(url.searchParams.get("timeframe"));
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const includeInactive = url.searchParams.get("includeInactive") === "true";
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const briefings = await this.gateway.listBriefings(ctx, {
+          ...(instrumentId ? { instrumentId } : {}),
+          ...(timeframe ? { timeframe } : {}),
+          ...(outputSources ? { outputSources } : {}),
+          ...(includeInactive ? { includeInactive } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, briefings);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/briefings") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PublishBriefingInput;
+        const saved = await this.gateway.publishBriefing(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/briefings/")) {
+        const briefingId = decodePathParam(pathname.slice("/api/briefings/".length));
+        const deactivated = await this.gateway.deactivateBriefing(ctx, briefingId);
+        sendJson(res, 200, deactivated);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/ai/cleanup") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const instrumentId = typeof body.instrumentId === "string" ? body.instrumentId : undefined;
+        const result = await this.gateway.clearAiOutputs(
+          ctx,
+          instrumentId ? { instrumentId } : undefined,
+        );
+        sendJson(res, 200, result);
         return;
       }
 

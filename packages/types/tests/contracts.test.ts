@@ -26,7 +26,9 @@ import {
   LIQUIDATION_SOURCES,
   LiquidationRecordSchema,
   LocalDatasetSummarySchema,
+  MarketBriefingSchema,
   MicrostructureCoverageNoticeSchema,
+  migrateLegacyOutputSource,
   OrderBookSummaryRecordSchema,
   OutputSourceSchema,
   PitQueryOptionsSchema,
@@ -135,8 +137,16 @@ describe("@talaria/types domain contracts and schemas", () => {
     expect(view.bars[0]?.tsAvailable).toBeLessThanOrEqual(view.cutoffTs);
   });
 
-  it("enforces mutually exclusive OutputSource values and ChartOverlay lineage", () => {
-    expect(OutputSourceSchema.options).toEqual(["HUMAN", "DETERMINISTIC", "AGENT", "CO_PILOT"]);
+  it("enforces mutually exclusive 3-source OutputSource values, legacy migration helper, and ChartOverlay lineage", () => {
+    expect(OutputSourceSchema.options).toEqual(["HUMAN", "SCRIPT", "AI"]);
+    expect(OutputSourceSchema.safeParse("DETERMINISTIC").success).toBe(false);
+    expect(OutputSourceSchema.safeParse("AGENT").success).toBe(false);
+    expect(OutputSourceSchema.safeParse("CO_PILOT").success).toBe(false);
+    expect(migrateLegacyOutputSource("DETERMINISTIC")).toBe("SCRIPT");
+    expect(migrateLegacyOutputSource("AGENT")).toBe("AI");
+    expect(migrateLegacyOutputSource("CO_PILOT")).toBe("AI");
+    expect(migrateLegacyOutputSource("HUMAN")).toBe("HUMAN");
+    expect(() => migrateLegacyOutputSource("UNKNOWN_SRC")).toThrow();
 
     const overlay = ChartOverlaySchema.parse({
       overlayId: "ov-2",
@@ -154,7 +164,7 @@ describe("@talaria/types domain contracts and schemas", () => {
         {
           parentOverlayId: "ov-1",
           rootOverlayId: "ov-1",
-          previousSource: "DETERMINISTIC",
+          previousSource: "SCRIPT",
           editedBy: "trader-1",
           editedTs: 1_700_003_600_000,
         },
@@ -165,7 +175,7 @@ describe("@talaria/types domain contracts and schemas", () => {
     });
 
     expect(overlay.source).toBe("HUMAN");
-    expect(overlay.lineage[0]?.previousSource).toBe("DETERMINISTIC");
+    expect(overlay.lineage[0]?.previousSource).toBe("SCRIPT");
 
     const fibDrawingOverlay = ChartOverlaySchema.parse({
       overlayId: "ov-drawing-fib",
@@ -229,7 +239,7 @@ describe("@talaria/types domain contracts and schemas", () => {
 
     const draft = ProposalDraftSchema.parse({
       draftId: "draft-001",
-      source: "AGENT",
+      source: "AI",
       principal: "EXTERNAL_AGENT",
       instrumentId: "binance_usdm:BTC/USDT:USDT",
       snapshotId: "snap-001",
@@ -246,6 +256,23 @@ describe("@talaria/types domain contracts and schemas", () => {
       createdTs: 1_700_000_902_000,
     });
     expect(draft.status).toBe("PENDING_REVIEW");
+
+    const briefing = MarketBriefingSchema.parse({
+      briefingId: "brief-001",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      source: "AI",
+      title: "BTC 15m Liquidity Sweep Brief",
+      summary: "Price reclaimed prior swing low with positive delta.",
+      keyFindings: ["49900 support defended", "Positive CVD divergence"],
+      evidenceRefs: ["snap-001#bar-1"],
+      snapshotId: "snap-001",
+      createdBy: "mcp-client",
+      createdTs: 1_700_000_902_000,
+      updatedTs: 1_700_000_902_000,
+      active: true,
+    });
+    expect(briefing.source).toBe("AI");
 
     const audit = AuditRecordSchema.parse({
       requestId: "req-001",

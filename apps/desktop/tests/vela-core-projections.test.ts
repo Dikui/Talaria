@@ -416,7 +416,7 @@ describe("vela-core-projections", () => {
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "1h",
         kind: "confluence_band",
-        source: "DETERMINISTIC",
+        source: "SCRIPT",
         title: "MTF Confluence 50100-50200",
         pluginId: "structure.confluence-band",
         geometry: {
@@ -780,7 +780,7 @@ describe("vela-core-projections", () => {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "zone",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "indicator.orderbook-liquidity",
       title: "Bid Wall $1.2M",
       geometry: {
@@ -801,7 +801,7 @@ describe("vela-core-projections", () => {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
       kind: "annotation",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "indicator.liquidation-flow",
       title: "Large Long Liq $500K",
       geometry: {

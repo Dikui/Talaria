@@ -141,7 +141,7 @@ describe("overlay-drawing-codec", () => {
     const wall = makeOverlay({
       overlayId: "wall-1",
       kind: "zone",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "indicator.orderbook-liquidity",
       geometry: {
         kind: "zone",
@@ -153,7 +153,7 @@ describe("overlay-drawing-codec", () => {
     const liq = makeOverlay({
       overlayId: "liq-1",
       kind: "annotation",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "indicator.liquidation-flow",
       geometry: {
         kind: "annotation",
@@ -164,7 +164,7 @@ describe("overlay-drawing-codec", () => {
     const band = makeOverlay({
       overlayId: "band-1",
       kind: "confluence_band",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       geometry: {
         kind: "confluence_band",
         upperPrice: assertDecimalStr("67100"),
@@ -175,7 +175,7 @@ describe("overlay-drawing-codec", () => {
     const detLevel = makeOverlay({
       overlayId: "det-1",
       kind: "key_level",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       pluginId: "structure.key-levels",
       geometry: {
         kind: "key_level",

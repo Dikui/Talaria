@@ -25,6 +25,7 @@ import {
   type Instrument,
   type LiquidationRecord,
   type LocalDatasetSummary,
+  type MarketBriefing,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type OutputSource,
@@ -176,7 +177,7 @@ function buildReplayState(
           instrumentId: payload.snapshot.instrumentId,
           timeframe: payload.snapshot.timeframe,
           kind: "annotation",
-          source: "DETERMINISTIC",
+          source: "SCRIPT",
           title: triggerMeta?.triggerLabel ?? `Trigger @ ${markerPrice}`,
           geometry: {
             kind: "annotation",
@@ -314,10 +315,10 @@ function reconcileOverlays(
   previous: readonly ChartOverlay[],
 ): ChartOverlay[] {
   const supersededIds = collectSupersededOverlayIds(persisted);
-  const unpersistedDeterministic = previous.filter(
-    (ov) => ov.active && ov.source === "DETERMINISTIC" && !supersededIds.has(ov.overlayId),
+  const unpersistedScript = previous.filter(
+    (ov) => ov.active && ov.source === "SCRIPT" && !supersededIds.has(ov.overlayId),
   );
-  return mergeOverlays(persisted, unpersistedDeterministic);
+  return mergeOverlays(persisted, unpersistedScript);
 }
 
 function extendTsBounds(
@@ -405,6 +406,7 @@ export function App({
     ...ALL_KIND_GROUPS,
   ]);
   const [plugins, setPlugins] = useState<readonly PluginDescriptor[]>([]);
+  const [briefings, setBriefings] = useState<readonly MarketBriefing[]>([]);
   const [drafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
   const [alerts, setAlerts] = useState<readonly AlertRule[]>([]);
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
@@ -1036,6 +1038,7 @@ export function App({
         instrumentList,
         pluginList,
         overlayList,
+        briefingList,
         draftList,
         alertList,
         triggerList,
@@ -1056,6 +1059,11 @@ export function App({
         gatewayClient.listInstruments(),
         gatewayClient.listPlugins(),
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
+        gatewayClient.listBriefings
+          ? gatewayClient
+              .listBriefings({ instrumentId: targetInstrumentId, timeframe: targetTimeframe })
+              .catch(() => [])
+          : Promise.resolve([] as readonly MarketBriefing[]),
         gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
         gatewayClient.listAlertRules(targetInstrumentId),
         gatewayClient.listAlertTriggers(50),
@@ -1111,6 +1119,7 @@ export function App({
       setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
       setPlugins(pluginList);
+      setBriefings(briefingList);
       setDrafts(draftList);
       setAlerts(alertList);
       setTriggers(triggerList);
@@ -1454,7 +1463,7 @@ export function App({
                   ? existingSeries
                   : event.series;
               const others = cur.overlays.filter(
-                (o) => !(o.source === "DETERMINISTIC" && o.pluginId === event.pluginId),
+                (o) => !(o.source === "SCRIPT" && o.pluginId === event.pluginId),
               );
               return {
                 ...cur,
@@ -1498,6 +1507,13 @@ export function App({
                 }));
               })
               .catch(() => {});
+          }
+        } else if (event.type === "briefing.updated") {
+          if (event.briefing.instrumentId === market.instrumentId) {
+            setBriefings((prev) => {
+              const filtered = prev.filter((b) => b.briefingId !== event.briefing.briefingId);
+              return event.briefing.active ? [event.briefing, ...filtered] : filtered;
+            });
           }
         } else if (event.type === "alert.triggered") {
           setTriggers((prev) => [event.trigger, ...prev].slice(0, 50));
@@ -1763,8 +1779,63 @@ export function App({
   );
 
   const handleProtectedDeleteBlocked = useCallback(() => {
-    showDrawingNotice(messages.deterministicOverlayProtectedNotice);
-  }, [messages.deterministicOverlayProtectedNotice, showDrawingNotice]);
+    showDrawingNotice(messages.scriptOverlayProtectedNotice);
+  }, [messages.scriptOverlayProtectedNotice, showDrawingNotice]);
+
+  const deactivateOverlay = useCallback(
+    async (overlayId: string) => {
+      if (focusedReplayRef.current || !gatewayClient.deactivateOverlay) return;
+      await runMutation(async () => {
+        const deactivated = await gatewayClient.deactivateOverlay!(overlayId);
+        await refreshOverlaysForInstrument(deactivated.instrumentId);
+      });
+    },
+    [gatewayClient, refreshOverlaysForInstrument, runMutation],
+  );
+
+  const deactivateBriefing = useCallback(
+    async (briefingId: string) => {
+      if (!gatewayClient.deactivateBriefing) return;
+      await runMutation(async () => {
+        const deactivated = await gatewayClient.deactivateBriefing!(briefingId);
+        setBriefings((prev) => prev.filter((b) => b.briefingId !== deactivated.briefingId));
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const clearAiOutputs = useCallback(async () => {
+    if (focusedReplayRef.current) return;
+    await runMutation(async () => {
+      const market = activeMarketRef.current;
+      if (gatewayClient.clearAiOutputs) {
+        await gatewayClient.clearAiOutputs(market.instrumentId);
+      } else {
+        const aiOverlays = overlays.filter((o) => o.active && o.source === "AI");
+        const aiBriefs = briefings.filter((b) => b.active && b.source === "AI");
+        await Promise.all([
+          ...aiOverlays.map((o) => gatewayClient.deactivateOverlay?.(o.overlayId)),
+          ...aiBriefs.map((b) => gatewayClient.deactivateBriefing?.(b.briefingId)),
+        ]);
+      }
+      const [overlayList, briefingList, auditList] = await Promise.all([
+        gatewayClient.listOverlays(market.instrumentId, market.timeframe),
+        gatewayClient.listBriefings
+          ? gatewayClient
+              .listBriefings({ instrumentId: market.instrumentId, timeframe: market.timeframe })
+              .catch(() => [])
+          : Promise.resolve([] as readonly MarketBriefing[]),
+        gatewayClient.listAuditRecords(20),
+      ]);
+      setMarketData((cur) => ({
+        ...cur,
+        overlays: reconcileOverlays(overlayList, cur.overlays),
+      }));
+      setBriefings(briefingList);
+      setAudits(auditList);
+    });
+  }, [briefings, gatewayClient, overlays, runMutation]);
 
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED") => {
@@ -2371,6 +2442,7 @@ export function App({
     activeSources,
     activeKindGroups,
     plugins,
+    briefings,
     drafts,
     alerts,
     triggers,
@@ -2392,6 +2464,9 @@ export function App({
     togglePlugin,
     addHumanKeyLevel,
     editOverlayAsHuman,
+    deactivateOverlay,
+    deactivateBriefing,
+    clearAiOutputs,
     reviewDraft,
     createAlertRule,
     disableAlertRule,

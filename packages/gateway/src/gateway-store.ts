@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   AuditRecordSchema,
+  migrateLegacyOutputSource,
   PRINCIPALS,
   ProposalDraftSchema,
   type AuditDecision,
@@ -96,7 +97,7 @@ function rowToAuditRecord(row: AuditRow): AuditRecord {
 function rowToProposalDraft(row: DraftRow): ProposalDraft {
   return ProposalDraftSchema.parse({
     draftId: row.draft_id,
-    source: row.source,
+    source: migrateLegacyOutputSource(row.source),
     principal: row.principal,
     instrumentId: row.instrument_id,
     snapshotId: row.snapshot_id,
@@ -198,6 +199,11 @@ export class GatewayStore {
 
       CREATE INDEX IF NOT EXISTS idx_proposal_drafts_lookup
         ON proposal_drafts (instrument_id, status, created_ts DESC);
+    `);
+
+    this.db.exec(`
+      UPDATE proposal_drafts SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
+      UPDATE proposal_drafts SET source = 'AI' WHERE source IN ('AGENT', 'CO_PILOT');
     `);
   }
 

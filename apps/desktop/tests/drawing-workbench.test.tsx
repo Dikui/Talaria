@@ -326,7 +326,7 @@ function makeMockGateway(options?: { readonly unpersistedDet?: boolean }): {
     instrumentId: "BINANCE:BTC-USDT-PERP",
     timeframe: "1h",
     kind: "key_level",
-    source: "DETERMINISTIC",
+    source: "SCRIPT",
     title: "Projected Unpersisted Level",
     pluginId: "structure.swing-key-level",
     geometry: {
@@ -490,7 +490,7 @@ describe("VelaWorkspace DrawingBridge & overlay preservation", () => {
     window.localStorage.clear();
   });
 
-  it("blocks protected DETERMINISTIC overlay delete with toast notice and keeps form inputs unaffected by drawing shortcuts", async () => {
+  it("blocks protected SCRIPT overlay delete with toast notice and keeps form inputs unaffected by drawing shortcuts", async () => {
     const bars = makeBars("BINANCE:BTC-USDT-PERP", "1h");
     const c1 = createHeadlessCell("c1", "BINANCE:BTC-USDT-PERP", "60", toOhlcv(bars));
     await c1.cell.chart.ready();
@@ -510,7 +510,7 @@ describe("VelaWorkspace DrawingBridge & overlay preservation", () => {
       expect(c1.getSyncedDrawings().length).toBe(1);
     });
 
-    // Attempting to delete DETERMINISTIC drawing restores it and shows App drawing-notice-toast
+    // Attempting to delete SCRIPT drawing restores it and shows App drawing-notice-toast
     const detDoc = c1.cell.chart.drawings.all()[0]!;
     await act(async () => {
       c1.emitIntent({ kind: "delete", ids: [detDoc.id] });
@@ -544,7 +544,7 @@ describe("VelaWorkspace DrawingBridge & overlay preservation", () => {
     expect(undoEvent.defaultPrevented).toBe(false);
   });
 
-  it("preserves unpersisted DETERMINISTIC projection overlays when adding a HUMAN drawing and replaces superseded parent on edit", async () => {
+  it("preserves unpersisted SCRIPT projection overlays when adding a HUMAN drawing and replaces superseded parent on edit", async () => {
     const bars = makeBars("BINANCE:BTC-USDT-PERP", "1h");
     const c1 = createHeadlessCell("c1", "BINANCE:BTC-USDT-PERP", "60", toOhlcv(bars));
     await c1.cell.chart.ready();
@@ -565,7 +565,7 @@ describe("VelaWorkspace DrawingBridge & overlay preservation", () => {
       expect(c1.getSyncedDrawings()[0]?.anchors[0]?.price).toBe(67100);
     });
 
-    // Draw a new HUMAN horizontal line via Vela canvas intent -> persisted & unpersisted DETERMINISTIC stays visible
+    // Draw a new HUMAN horizontal line via Vela canvas intent -> persisted & unpersisted SCRIPT stays visible
     await act(async () => {
       c1.emitIntent({
         kind: "create",
@@ -588,7 +588,7 @@ describe("VelaWorkspace DrawingBridge & overlay preservation", () => {
       expect(c1.getSyncedDrawings()).toHaveLength(2);
     });
 
-    // Editing the unpersisted DETERMINISTIC drawing promotes it to HUMAN with lineage & supersedes parent
+    // Editing the unpersisted SCRIPT drawing promotes it to HUMAN with lineage & supersedes parent
     const detDrawing = c1.cell.chart.drawings.all().find((d) => d.anchors[0]?.price === 67100)!;
     await act(async () => {
       c1.emitIntent({

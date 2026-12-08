@@ -1,9 +1,32 @@
 import { z } from "zod";
 import { DecimalStrSchema, TimeframeSchema } from "./market.js";
 
-export const OUTPUT_SOURCES = ["HUMAN", "DETERMINISTIC", "AGENT", "CO_PILOT"] as const;
+export const OUTPUT_SOURCES = ["HUMAN", "SCRIPT", "AI"] as const;
 export const OutputSourceSchema = z.enum(OUTPUT_SOURCES);
 export type OutputSource = z.infer<typeof OutputSourceSchema>;
+
+export const LEGACY_OUTPUT_SOURCE_MAP: Readonly<Record<string, OutputSource>> = {
+  HUMAN: "HUMAN",
+  SCRIPT: "SCRIPT",
+  DETERMINISTIC: "SCRIPT",
+  AI: "AI",
+  AGENT: "AI",
+  CO_PILOT: "AI",
+};
+
+/**
+ * Deterministically maps persisted 4-source values (`DETERMINISTIC -> SCRIPT`,
+ * `AGENT | CO_PILOT -> AI`) to the 3-source contract on read/migration.
+ */
+export function migrateLegacyOutputSource(raw: unknown): OutputSource {
+  if (typeof raw === "string") {
+    const mapped = LEGACY_OUTPUT_SOURCE_MAP[raw];
+    if (mapped) {
+      return mapped;
+    }
+  }
+  return OutputSourceSchema.parse(raw);
+}
 
 export const CHART_OVERLAY_KINDS = [
   "key_level",
@@ -137,6 +160,25 @@ export const ChartOverlaySchema = z.object({
 });
 
 export type ChartOverlay = z.infer<typeof ChartOverlaySchema>;
+
+export const MarketBriefingSchema = z.object({
+  briefingId: z.string().min(1),
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema.optional(),
+  source: OutputSourceSchema,
+  title: z.string().trim().min(1),
+  summary: z.string().trim().min(1),
+  keyFindings: z.array(z.string().trim().min(1)),
+  rationale: z.string().trim().min(1).optional(),
+  evidenceRefs: z.array(z.string().trim().min(1)).default([]),
+  snapshotId: z.string().min(1),
+  createdBy: z.string().min(1).optional(),
+  createdTs: z.number().int().nonnegative(),
+  updatedTs: z.number().int().nonnegative(),
+  active: z.boolean(),
+});
+
+export type MarketBriefing = z.infer<typeof MarketBriefingSchema>;
 
 export const PluginConfigSchema = z.object({
   pluginId: z.string().min(1),

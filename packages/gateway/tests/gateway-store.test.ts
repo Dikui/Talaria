@@ -86,7 +86,7 @@ describe("GatewayStore", () => {
 
     const draft: ProposalDraft = {
       draftId: "draft-1",
-      source: "AGENT",
+      source: "AI",
       principal: "EXTERNAL_AGENT",
       instrumentId: "BTC-USDT-PERP",
       snapshotId: "snap-1",
@@ -130,6 +130,42 @@ describe("GatewayStore", () => {
       }),
     ).toThrow(DraftReviewConflictError);
     expect(store.getDraft("draft-1")?.status).toBe("APPROVED");
+    store.close();
+  });
+
+  it("deterministically migrates legacy 4-source proposal drafts on store open", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "gateway.sqlite");
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE proposal_drafts (
+        draft_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        principal TEXT NOT NULL,
+        instrument_id TEXT NOT NULL,
+        snapshot_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        evidence_refs_json TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_ts INTEGER NOT NULL,
+        reviewed_ts INTEGER,
+        reviewed_by TEXT,
+        review_note TEXT
+      );
+      INSERT INTO proposal_drafts VALUES
+        ('d-agent', 'AGENT', 'EXTERNAL_AGENT', 'BTC-USDT-PERP', 'snap-1', 'chart_overlay', 'Agent', 'r', '["snap-1#1"]', '{"kind":"key_level","price":"50000","startTs":1700000000000}', 'PENDING_REVIEW', 1700000000000, NULL, NULL, NULL),
+        ('d-copilot', 'CO_PILOT', 'EXTERNAL_AGENT', 'BTC-USDT-PERP', 'snap-1', 'market_brief', 'Copilot', 'r', '["snap-1#2"]', '{"summary":"s","keyFindings":["k"]}', 'PENDING_REVIEW', 1700000000100, NULL, NULL, NULL),
+        ('d-det', 'DETERMINISTIC', 'RESEARCH_SCRIPT', 'BTC-USDT-PERP', 'snap-1', 'trade_plan', 'Det', 'r', '["snap-1#3"]', '{}', 'PENDING_REVIEW', 1700000000200, NULL, NULL, NULL);
+    `);
+    legacyDb.close();
+
+    const store = new GatewayStore({ dbPath });
+    expect(store.getDraft("d-agent")?.source).toBe("AI");
+    expect(store.getDraft("d-copilot")?.source).toBe("AI");
+    expect(store.getDraft("d-det")?.source).toBe("SCRIPT");
     store.close();
   });
 });

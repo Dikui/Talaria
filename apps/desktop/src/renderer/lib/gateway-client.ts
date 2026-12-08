@@ -21,6 +21,7 @@ import type {
   LiquidationRecord,
   ListEvidenceSnapshotsFilter,
   LocalDatasetSummary,
+  MarketBriefing,
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
   OutputSource,
@@ -116,6 +117,19 @@ export interface OverlayFilterInput {
   readonly includeInactive?: boolean;
 }
 
+export interface BriefingFilterInput {
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
+  readonly outputSources?: readonly OutputSource[];
+  readonly includeInactive?: boolean;
+  readonly limit?: number;
+}
+
+export interface CleanupAiOutputsResponse {
+  readonly overlays: readonly ChartOverlay[];
+  readonly briefings: readonly MarketBriefing[];
+}
+
 export interface HumanOverlayEditInput {
   readonly title?: string;
   readonly geometry?: ChartOverlayGeometry;
@@ -191,6 +205,9 @@ export interface TalariaGatewayClient {
   upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay>;
   editOverlayAsHuman(overlayId: string, patch: HumanOverlayEditInput): Promise<ChartOverlay>;
   deactivateOverlay?(overlayId: string): Promise<ChartOverlay>;
+  listBriefings?(filter?: BriefingFilterInput): Promise<readonly MarketBriefing[]>;
+  deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
+  clearAiOutputs?(instrumentId?: string): Promise<CleanupAiOutputsResponse>;
   listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]>;
   reviewDraft(
     draftId: string,
@@ -428,6 +445,32 @@ export class HttpGatewayClient implements TalariaGatewayClient {
   deactivateOverlay(overlayId: string): Promise<ChartOverlay> {
     return this.requestJson(`/api/overlays/${encodeURIComponent(overlayId)}`, {
       method: "DELETE",
+    });
+  }
+
+  listBriefings(filter?: BriefingFilterInput): Promise<readonly MarketBriefing[]> {
+    const params = new URLSearchParams();
+    if (filter?.instrumentId) params.set("instrumentId", filter.instrumentId);
+    if (filter?.timeframe) params.set("timeframe", filter.timeframe);
+    if (filter?.outputSources && filter.outputSources.length > 0) {
+      params.set("outputSources", filter.outputSources.join(","));
+    }
+    if (filter?.includeInactive) params.set("includeInactive", "true");
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/briefings${qs ? `?${qs}` : ""}`);
+  }
+
+  deactivateBriefing(briefingId: string): Promise<MarketBriefing> {
+    return this.requestJson(`/api/briefings/${encodeURIComponent(briefingId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  clearAiOutputs(instrumentId?: string): Promise<CleanupAiOutputsResponse> {
+    return this.requestJson("/api/ai/cleanup", {
+      method: "POST",
+      body: JSON.stringify(instrumentId ? { instrumentId } : {}),
     });
   }
 

@@ -41,6 +41,7 @@ import {
   type Instrument,
   type LiquidationRecord,
   type LocalDatasetSummary,
+  type MarketBriefing,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type PointInTimeView,
@@ -128,7 +129,7 @@ function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
       instrumentId: instId,
       timeframe: "1m",
       kind: "zone",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: "Bullish FVG",
       geometry: {
         kind: "zone",
@@ -148,8 +149,8 @@ function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
       instrumentId: instId,
       timeframe: "1m",
       kind: "trendline",
-      source: "AGENT",
-      title: "Agent Ascending Trendline",
+      source: "AI",
+      title: "AI Ascending Trendline",
       geometry: {
         kind: "trendline",
         start: { ts: baseTs, price: assertDecimalStr("49995.0") },
@@ -167,6 +168,7 @@ function makeSampleOverlays(bars: readonly BarRecord[]): ChartOverlay[] {
 function makeFakeGatewayClient(overrides?: {
   mode?: SystemTradingMode;
   drafts?: ProposalDraft[];
+  briefings?: MarketBriefing[];
   alerts?: AlertRule[];
   triggers?: AlertTriggerEvent[];
   plugins?: PluginDescriptor[];
@@ -244,11 +246,13 @@ function makeFakeGatewayClient(overrides?: {
       },
     ],
   };
+  let briefings: MarketBriefing[] = overrides?.briefings ?? [];
+
   let mode: SystemTradingMode = overrides?.mode ?? "ANALYSIS_ONLY";
   let drafts: ProposalDraft[] = overrides?.drafts ?? [
     {
       draftId: "draft-long-1",
-      source: "AGENT",
+      source: "AI",
       principal: "EXTERNAL_AGENT",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       snapshotId: "snap-1234",
@@ -831,6 +835,35 @@ function makeFakeGatewayClient(overrides?: {
       );
       overlays = [...overlays, nextOverlay];
       return nextOverlay;
+    },
+    deactivateOverlay: async (overlayId) => {
+      const existing = overlays.find((o) => o.overlayId === overlayId)!;
+      const updated: ChartOverlay = { ...existing, active: false, updatedTs: Date.now() };
+      overlays = overlays.map((o) => (o.overlayId === overlayId ? updated : o));
+      return updated;
+    },
+    listBriefings: async (filter) =>
+      briefings.filter((b) => {
+        if (!filter?.includeInactive && !b.active) return false;
+        if (filter?.outputSources && !filter.outputSources.includes(b.source)) return false;
+        return true;
+      }),
+    deactivateBriefing: async (briefingId) => {
+      const existing = briefings.find((b) => b.briefingId === briefingId)!;
+      const updated: MarketBriefing = { ...existing, active: false, updatedTs: Date.now() };
+      briefings = briefings.map((b) => (b.briefingId === briefingId ? updated : b));
+      return updated;
+    },
+    clearAiOutputs: async () => {
+      const deactivatedOverlays = overlays
+        .filter((o) => o.active && o.source === "AI")
+        .map((o) => ({ ...o, active: false }));
+      const deactivatedBriefings = briefings
+        .filter((b) => b.active && b.source === "AI")
+        .map((b) => ({ ...b, active: false }));
+      overlays = overlays.map((o) => (o.source === "AI" ? { ...o, active: false } : o));
+      briefings = briefings.map((b) => (b.source === "AI" ? { ...b, active: false } : b));
+      return { overlays: deactivatedOverlays, briefings: deactivatedBriefings };
     },
     listDrafts: async (_instrumentId, status) =>
       status ? drafts.filter((d) => d.status === status) : drafts,
@@ -2262,7 +2295,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
             instrumentId: "BINANCE:BTC-USDT-PERP",
             timeframe: "1h",
             kind: "key_level",
-            source: "DETERMINISTIC",
+            source: "SCRIPT",
             pluginId: "structure.swing-key-level",
             title: "Live Level",
             geometry: {
@@ -2294,5 +2327,126 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     expect(screen.getByTestId("workbench-statusbar").textContent).toContain("BINANCE:BTC-USDT-PERP");
+  });
+
+  it("renders HUMAN/SCRIPT/AI badges, per-source visibility toggles, briefings, one-click AI cleanup, long titles, empty states, themes, locales, and 1440/390 viewports", async () => {
+    const sampleBriefings: MarketBriefing[] = [
+      {
+        briefingId: "brief-ai-long",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        source: "AI",
+        title:
+          "VeryLongAIBriefingTitleWithoutSpacesToVerifyWrapAnywhereAndNoHorizontalOverflowInNarrowOrWideViewports",
+        summary: "AI detected liquidity sweep and bullish reclaim above 50000.",
+        keyFindings: ["Sweep below 49990 absorbed", "Positive delta divergence"],
+        evidenceRefs: ["snap-1234#bar-1"],
+        snapshotId: "snap-1234",
+        createdBy: "claude-mcp",
+        createdTs: 1_700_000_200_000,
+        updatedTs: 1_700_000_200_000,
+        active: true,
+      },
+      {
+        briefingId: "brief-human-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        source: "HUMAN",
+        title: "Human Desk Note",
+        summary: "Watch NY open liquidity.",
+        keyFindings: ["Hold 50000 support"],
+        evidenceRefs: ["snap-1234#bar-2"],
+        snapshotId: "snap-1234",
+        createdBy: "trader-1",
+        createdTs: 1_700_000_100_000,
+        updatedTs: 1_700_000_100_000,
+        active: true,
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient({ briefings: sampleBriefings });
+    const ws = createWorkbenchTestWorkspace();
+
+    const setViewportWidth = (width: number) => {
+      Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: width });
+      window.dispatchEvent(new Event("resize"));
+    };
+
+    setViewportWidth(1440);
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const panel = await screen.findByTestId("panel-draft-inbox");
+    const briefingsPanel = await screen.findByTestId("panel-briefings");
+    const overlaysPanel = await screen.findByTestId("panel-overlays");
+
+    await waitFor(() => {
+      expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(2);
+      expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(3);
+    });
+
+    // Distinct HUMAN / SCRIPT / AI badges exist
+    expect(overlaysPanel.querySelector(".source-badge.source-human")?.textContent).toBe("人工");
+    expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("脚本");
+    expect(overlaysPanel.querySelector(".source-badge.source-ai")?.textContent).toBe("AI");
+
+    // Long title has wrap-anywhere
+    const longTitleEl = within(briefingsPanel).getByText(
+      /VeryLongAIBriefingTitleWithoutSpacesToVerifyWrapAnywhereAndNoHorizontalOverflowInNarrowOrWideViewports/,
+    );
+    expect(longTitleEl.className).toContain("wrap-anywhere");
+
+    // Per-source visibility toggle hides AI overlays & briefings
+    const aiToggle = screen.getByTestId("source-toggle-AI");
+    expect(aiToggle.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(aiToggle);
+
+    await waitFor(() => {
+      expect(aiToggle.getAttribute("aria-pressed")).toBe("false");
+      expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(1);
+      expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(2);
+    });
+
+    // Toggle AI back on
+    fireEvent.click(aiToggle);
+    await waitFor(() => {
+      expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(2);
+      expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(3);
+    });
+
+    // Switch to light theme, English locale, and 390px viewport
+    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    setViewportWidth(390);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
+      expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
+      expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("SCRIPT");
+    });
+
+    // One-click AI cleanup clears AI overlays & AI briefings while keeping HUMAN and SCRIPT intact
+    fireEvent.click(screen.getByTestId("clear-ai-outputs-btn"));
+    await waitFor(() => {
+      expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(1);
+      expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(2);
+      expect(within(overlaysPanel).queryByText("AI Ascending Trendline")).toBeNull();
+      expect(within(briefingsPanel).getByText("Human Desk Note")).toBeTruthy();
+    });
+
+    // Toggle off HUMAN and SCRIPT to verify empty states render cleanly
+    fireEvent.click(screen.getByTestId("source-toggle-HUMAN"));
+    fireEvent.click(screen.getByTestId("source-toggle-SCRIPT"));
+    await waitFor(() => {
+      expect(within(panel).getByTestId("empty-briefings")).toBeTruthy();
+      expect(within(panel).getByTestId("empty-overlays")).toBeTruthy();
+    });
   });
 });

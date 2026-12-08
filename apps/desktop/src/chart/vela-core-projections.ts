@@ -61,9 +61,8 @@ export const SNAPSHOT_REPLAY_NATIVE_TYPE = "talaria.core.snapshot-replay" as con
 
 const SOURCE_COLORS: Readonly<Record<OutputSource, string>> = {
   HUMAN: "#f59e0b",
-  DETERMINISTIC: "#06b6d4",
-  AGENT: "#a855f7",
-  CO_PILOT: "#10b981",
+  SCRIPT: "#06b6d4",
+  AI: "#a855f7",
 };
 
 const SERIES_PALETTE = [

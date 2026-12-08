@@ -69,9 +69,8 @@ export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
 
 export const ALL_OUTPUT_SOURCES: readonly OutputSource[] = [
   "HUMAN",
-  "DETERMINISTIC",
-  "AGENT",
-  "CO_PILOT",
+  "SCRIPT",
+  "AI",
 ];
 
 export const ALL_OVERLAY_KIND_GROUPS: readonly OverlayKindFilterGroup[] = [
@@ -276,7 +275,7 @@ function isChartOverlayGeometryPayload(value: unknown): value is ChartOverlayGeo
 
 /**
  * Converts a pending Category 5 AI `ProposalDraft` (`kind: "chart_overlay"`) into a
- * read-only preview `ChartOverlay` tagged with its `OutputSource` (`AGENT` or `CO_PILOT`).
+ * read-only preview `ChartOverlay` tagged with its `OutputSource` (`AI`).
  */
 export function proposalDraftToChartOverlay(draft: ProposalDraft): ChartOverlay | null {
   if (draft.kind !== "chart_overlay" || draft.status !== "PENDING_REVIEW") {
@@ -397,7 +396,7 @@ function buildTriggerOverlay(
       instrumentId: payload.snapshot.instrumentId,
       timeframe: payload.snapshot.timeframe,
       kind: "annotation",
-      source: "DETERMINISTIC",
+      source: "SCRIPT",
       title: triggerLabel,
       geometry: {
         kind: "annotation",

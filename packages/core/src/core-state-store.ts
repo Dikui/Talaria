@@ -6,6 +6,8 @@ import {
   AlertRuleSchema,
   AlertTriggerEventSchema,
   ChartOverlaySchema,
+  MarketBriefingSchema,
+  migrateLegacyOutputSource,
   PluginConfigSchema,
   SystemTradingModeSchema,
   type AlertRule,
@@ -13,6 +15,7 @@ import {
   type ChartOverlay,
   type ChartOverlayGeometry,
   type ChartOverlayKind,
+  type MarketBriefing,
   type OutputSource,
   type OverlayLineage,
   type PluginConfig,
@@ -28,6 +31,14 @@ export interface OverlayListFilter {
   readonly outputSources?: readonly OutputSource[];
   readonly kinds?: readonly ChartOverlayKind[];
   readonly includeInactive?: boolean;
+}
+
+export interface BriefingListFilter {
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
+  readonly outputSources?: readonly OutputSource[];
+  readonly includeInactive?: boolean;
+  readonly limit?: number;
 }
 
 export interface HumanOverlayEditPatch {
@@ -54,18 +65,68 @@ interface OverlayRow {
   readonly active: number;
 }
 
+interface BriefingRow {
+  readonly briefing_id: string;
+  readonly instrument_id: string;
+  readonly timeframe: string | null;
+  readonly source: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly key_findings_json: string;
+  readonly rationale: string | null;
+  readonly evidence_refs_json: string;
+  readonly snapshot_id: string;
+  readonly created_by: string | null;
+  readonly created_ts: number;
+  readonly updated_ts: number;
+  readonly active: number;
+}
+
+function normalizeLineageEntries(rawLineage: unknown): unknown {
+  if (!Array.isArray(rawLineage)) return rawLineage;
+  return rawLineage.map((entry) => {
+    if (entry && typeof entry === "object" && "previousSource" in entry) {
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        previousSource: migrateLegacyOutputSource(rec.previousSource),
+      };
+    }
+    return entry;
+  });
+}
+
 function rowToOverlay(row: OverlayRow): ChartOverlay {
   return ChartOverlaySchema.parse({
     overlayId: row.overlay_id,
     instrumentId: row.instrument_id,
     ...(row.timeframe !== null ? { timeframe: row.timeframe } : {}),
     kind: row.kind,
-    source: row.source,
+    source: migrateLegacyOutputSource(row.source),
     title: row.title,
     geometry: JSON.parse(row.geometry_json),
-    lineage: JSON.parse(row.lineage_json),
+    lineage: normalizeLineageEntries(JSON.parse(row.lineage_json)),
     ...(row.plugin_id !== null ? { pluginId: row.plugin_id } : {}),
     ...(row.snapshot_id !== null ? { snapshotId: row.snapshot_id } : {}),
+    createdTs: row.created_ts,
+    updatedTs: row.updated_ts,
+    active: row.active === 1,
+  });
+}
+
+function rowToBriefing(row: BriefingRow): MarketBriefing {
+  return MarketBriefingSchema.parse({
+    briefingId: row.briefing_id,
+    instrumentId: row.instrument_id,
+    ...(row.timeframe !== null ? { timeframe: row.timeframe } : {}),
+    source: migrateLegacyOutputSource(row.source),
+    title: row.title,
+    summary: row.summary,
+    keyFindings: JSON.parse(row.key_findings_json),
+    ...(row.rationale !== null ? { rationale: row.rationale } : {}),
+    evidenceRefs: JSON.parse(row.evidence_refs_json),
+    snapshotId: row.snapshot_id,
+    ...(row.created_by !== null ? { createdBy: row.created_by } : {}),
     createdTs: row.created_ts,
     updatedTs: row.updated_ts,
     active: row.active === 1,
@@ -82,7 +143,17 @@ export class OverlayNotFoundError extends Error {
   }
 }
 
-export class DeterministicOverlayProtectedError extends Error {
+export class BriefingNotFoundError extends Error {
+  readonly briefingId: string;
+
+  constructor(briefingId: string) {
+    super(`Market briefing not found: ${briefingId}`);
+    this.name = "BriefingNotFoundError";
+    this.briefingId = briefingId;
+  }
+}
+
+export class ScriptOverlayProtectedError extends Error {
   readonly overlayId: string;
   readonly pluginId: string | undefined;
 
@@ -90,10 +161,26 @@ export class DeterministicOverlayProtectedError extends Error {
     const pluginHint = pluginId
       ? `disable plugin '${pluginId}' instead`
       : "disable the corresponding plugin instead";
-    super(`Cannot deactivate DETERMINISTIC overlay '${overlayId}'; ${pluginHint}`);
-    this.name = "DeterministicOverlayProtectedError";
+    super(`Cannot deactivate SCRIPT overlay '${overlayId}'; ${pluginHint}`);
+    this.name = "ScriptOverlayProtectedError";
     this.overlayId = overlayId;
     this.pluginId = pluginId;
+  }
+}
+
+export class CrossSourceMutationError extends Error {
+  readonly entityId: string;
+  readonly existingSource: OutputSource;
+  readonly attemptedSource: OutputSource;
+
+  constructor(entityId: string, existingSource: OutputSource, attemptedSource: OutputSource) {
+    super(
+      `Cross-source mutation denied on '${entityId}': ${attemptedSource} cannot mutate ${existingSource} item`,
+    );
+    this.name = "CrossSourceMutationError";
+    this.entityId = entityId;
+    this.existingSource = existingSource;
+    this.attemptedSource = attemptedSource;
   }
 }
 
@@ -181,6 +268,26 @@ export class CoreStateStore {
         created_ts INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS market_briefings (
+        briefing_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        key_findings_json TEXT NOT NULL,
+        rationale TEXT,
+        evidence_refs_json TEXT NOT NULL,
+        snapshot_id TEXT NOT NULL,
+        created_by TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        active INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_market_briefings_lookup
+        ON market_briefings (instrument_id, active, source, created_ts DESC);
+
       CREATE TABLE IF NOT EXISTS system_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -189,6 +296,43 @@ export class CoreStateStore {
     `);
 
     this.ensureAlertTriggersColumns();
+    this.migrateLegacyOutputSources();
+  }
+
+  private migrateLegacyOutputSources(): void {
+    this.db.exec(`
+      UPDATE chart_overlays SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
+      UPDATE chart_overlays SET source = 'AI' WHERE source IN ('AGENT', 'CO_PILOT');
+      UPDATE market_briefings SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
+      UPDATE market_briefings SET source = 'AI' WHERE source IN ('AGENT', 'CO_PILOT');
+    `);
+
+    const lineageRows = this.db
+      .prepare("SELECT overlay_id, lineage_json FROM chart_overlays WHERE lineage_json != '[]'")
+      .all() as Array<{ overlay_id: string; lineage_json: string }>;
+    if (lineageRows.length > 0) {
+      const updateStmt = this.db.prepare(
+        "UPDATE chart_overlays SET lineage_json = ? WHERE overlay_id = ?",
+      );
+      for (const row of lineageRows) {
+        const parsed = JSON.parse(row.lineage_json) as unknown;
+        const normalized = normalizeLineageEntries(parsed);
+        const nextJson = JSON.stringify(normalized);
+        if (nextJson !== row.lineage_json) {
+          updateStmt.run(nextJson, row.overlay_id);
+        }
+      }
+    }
+
+    const alertCols = this.db.prepare("PRAGMA table_info(alert_rules)").all() as Array<{
+      name: string;
+    }>;
+    if (alertCols.some((c) => c.name === "source")) {
+      this.db.exec(`
+        UPDATE alert_rules SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
+        UPDATE alert_rules SET source = 'AI' WHERE source IN ('AGENT', 'CO_PILOT');
+      `);
+    }
   }
 
   private ensureAlertTriggersColumns(): void {
@@ -380,7 +524,7 @@ export class CoreStateStore {
       );
   }
 
-  syncDeterministicOverlays(
+  syncScriptOverlays(
     instrumentId: string,
     timeframe: Timeframe,
     pluginId: string,
@@ -398,7 +542,7 @@ export class CoreStateStore {
           continue;
         }
         const existing = this.getOverlay(candidate.overlayId);
-        if (existing && existing.source === "HUMAN") {
+        if (existing && existing.source !== "SCRIPT") {
           continue;
         }
         const resolved = ChartOverlaySchema.parse({
@@ -414,14 +558,14 @@ export class CoreStateStore {
       }
 
       if (persist) {
-        const existingDetRows = this.db
+        const existingScriptRows = this.db
           .prepare(
             `SELECT * FROM chart_overlays
-             WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'DETERMINISTIC' AND active = 1`,
+             WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
           )
           .all(instrumentId, timeframe, pluginId) as unknown as OverlayRow[];
 
-        for (const row of existingDetRows) {
+        for (const row of existingScriptRows) {
           if (!activeIds.has(row.overlay_id)) {
             this.db
               .prepare("UPDATE chart_overlays SET active = 0, updated_ts = ? WHERE overlay_id = ?")
@@ -444,7 +588,7 @@ export class CoreStateStore {
       .prepare(
         `UPDATE chart_overlays
          SET active = 0, updated_ts = ?
-         WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'DETERMINISTIC' AND active = 1`,
+         WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
       )
       .run(updatedTs, instrumentId, timeframe, pluginId);
   }
@@ -486,6 +630,10 @@ export class CoreStateStore {
         });
       }
 
+      if (existing && existing.source !== parsed.source) {
+        throw new CrossSourceMutationError(parsed.overlayId, existing.source, parsed.source);
+      }
+
       if (parsed.source === "HUMAN" && parsed.lineage.length > 0) {
         const lastParentId = parsed.lineage[parsed.lineage.length - 1]!.parentOverlayId;
         const parent = this.getOverlay(lastParentId);
@@ -498,22 +646,39 @@ export class CoreStateStore {
         }
       }
 
-      this.writeOverlayRow(parsed);
-      return parsed;
+      const toWrite = existing
+        ? ChartOverlaySchema.parse({
+            ...parsed,
+            createdTs: existing.createdTs,
+          })
+        : parsed;
+      this.writeOverlayRow(toWrite);
+      return toWrite;
     });
   }
 
   /**
-   * Deactivates a non-DETERMINISTIC overlay while preserving its row and lineage.
+   * Soft-deactivates a non-SCRIPT overlay while preserving its row and lineage.
    */
-  deactivateOverlay(overlayId: string, updatedTs: number): ChartOverlay {
+  deactivateOverlay(
+    overlayId: string,
+    updatedTs: number,
+    allowedSources?: readonly OutputSource[],
+  ): ChartOverlay {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(overlayId);
       if (!existing) {
         throw new OverlayNotFoundError(overlayId);
       }
-      if (existing.source === "DETERMINISTIC") {
-        throw new DeterministicOverlayProtectedError(overlayId, existing.pluginId);
+      if (existing.source === "SCRIPT") {
+        throw new ScriptOverlayProtectedError(overlayId, existing.pluginId);
+      }
+      if (allowedSources && !allowedSources.includes(existing.source)) {
+        throw new CrossSourceMutationError(
+          overlayId,
+          existing.source,
+          allowedSources[0] ?? "AI",
+        );
       }
       if (!existing.active) {
         return existing;
@@ -525,6 +690,196 @@ export class CoreStateStore {
       });
       this.writeOverlayRow(deactivated);
       return deactivated;
+    });
+  }
+
+  getBriefing(briefingId: string): MarketBriefing | null {
+    const row = this.db
+      .prepare("SELECT * FROM market_briefings WHERE briefing_id = ?")
+      .get(briefingId) as BriefingRow | undefined;
+    return row ? rowToBriefing(row) : null;
+  }
+
+  listBriefings(filter: BriefingListFilter = {}): readonly MarketBriefing[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.instrumentId !== undefined) {
+      conditions.push("instrument_id = ?");
+      params.push(filter.instrumentId);
+    }
+    if (filter.timeframe !== undefined) {
+      conditions.push("(timeframe = ? OR timeframe IS NULL)");
+      params.push(filter.timeframe);
+    }
+    if (!filter.includeInactive) {
+      conditions.push("active = 1");
+    }
+    if (filter.outputSources && filter.outputSources.length > 0) {
+      const placeholders = filter.outputSources.map(() => "?").join(", ");
+      conditions.push(`source IN (${placeholders})`);
+      params.push(...filter.outputSources);
+    }
+
+    const limit = filter.limit ?? 200;
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`Briefing query limit must be a positive integer, got: ${limit}`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sql = `SELECT * FROM market_briefings ${where} ORDER BY updated_ts DESC, briefing_id DESC LIMIT ?`;
+    params.push(limit);
+    const rows = this.db.prepare(sql).all(...params) as unknown as BriefingRow[];
+    return rows.map(rowToBriefing);
+  }
+
+  private writeBriefingRow(briefing: MarketBriefing): void {
+    this.db
+      .prepare(
+        `INSERT INTO market_briefings (
+           briefing_id, instrument_id, timeframe, source, title, summary,
+           key_findings_json, rationale, evidence_refs_json, snapshot_id,
+           created_by, created_ts, updated_ts, active
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(briefing_id) DO UPDATE SET
+           instrument_id = excluded.instrument_id,
+           timeframe = excluded.timeframe,
+           source = excluded.source,
+           title = excluded.title,
+           summary = excluded.summary,
+           key_findings_json = excluded.key_findings_json,
+           rationale = excluded.rationale,
+           evidence_refs_json = excluded.evidence_refs_json,
+           snapshot_id = excluded.snapshot_id,
+           created_by = excluded.created_by,
+           updated_ts = excluded.updated_ts,
+           active = excluded.active`,
+      )
+      .run(
+        briefing.briefingId,
+        briefing.instrumentId,
+        briefing.timeframe ?? null,
+        briefing.source,
+        briefing.title,
+        briefing.summary,
+        JSON.stringify(briefing.keyFindings),
+        briefing.rationale ?? null,
+        JSON.stringify(briefing.evidenceRefs),
+        briefing.snapshotId,
+        briefing.createdBy ?? null,
+        briefing.createdTs,
+        briefing.updatedTs,
+        briefing.active ? 1 : 0,
+      );
+  }
+
+  upsertBriefing(briefing: MarketBriefing): MarketBriefing {
+    const parsed = MarketBriefingSchema.parse(briefing);
+    return this.runInTransaction(() => {
+      const existing = this.getBriefing(parsed.briefingId);
+      if (existing && existing.source !== parsed.source) {
+        throw new CrossSourceMutationError(parsed.briefingId, existing.source, parsed.source);
+      }
+      const toWrite = existing
+        ? MarketBriefingSchema.parse({
+            ...parsed,
+            createdTs: existing.createdTs,
+          })
+        : parsed;
+      this.writeBriefingRow(toWrite);
+      return toWrite;
+    });
+  }
+
+  deactivateBriefing(
+    briefingId: string,
+    updatedTs: number,
+    allowedSources?: readonly OutputSource[],
+  ): MarketBriefing {
+    return this.runInTransaction(() => {
+      const existing = this.getBriefing(briefingId);
+      if (!existing) {
+        throw new BriefingNotFoundError(briefingId);
+      }
+      if (existing.source === "SCRIPT") {
+        throw new CrossSourceMutationError(briefingId, "SCRIPT", allowedSources?.[0] ?? "HUMAN");
+      }
+      if (allowedSources && !allowedSources.includes(existing.source)) {
+        throw new CrossSourceMutationError(
+          briefingId,
+          existing.source,
+          allowedSources[0] ?? "AI",
+        );
+      }
+      if (!existing.active) {
+        return existing;
+      }
+      const deactivated = MarketBriefingSchema.parse({
+        ...existing,
+        updatedTs,
+        active: false,
+      });
+      this.writeBriefingRow(deactivated);
+      return deactivated;
+    });
+  }
+
+  deactivateAiOutputs(
+    updatedTs: number,
+    instrumentId?: string,
+  ): {
+    readonly overlays: readonly ChartOverlay[];
+    readonly briefings: readonly MarketBriefing[];
+  } {
+    return this.runInTransaction(() => {
+      const overlayRows = (
+        instrumentId !== undefined
+          ? this.db
+              .prepare(
+                "SELECT * FROM chart_overlays WHERE source = 'AI' AND active = 1 AND instrument_id = ?",
+              )
+              .all(instrumentId)
+          : this.db.prepare("SELECT * FROM chart_overlays WHERE source = 'AI' AND active = 1").all()
+      ) as unknown as OverlayRow[];
+
+      const deactivatedOverlays = overlayRows.map((row) => {
+        const parsed = rowToOverlay(row);
+        const next = ChartOverlaySchema.parse({
+          ...parsed,
+          active: false,
+          updatedTs,
+        });
+        this.writeOverlayRow(next);
+        return next;
+      });
+
+      const briefingRows = (
+        instrumentId !== undefined
+          ? this.db
+              .prepare(
+                "SELECT * FROM market_briefings WHERE source = 'AI' AND active = 1 AND instrument_id = ?",
+              )
+              .all(instrumentId)
+          : this.db
+              .prepare("SELECT * FROM market_briefings WHERE source = 'AI' AND active = 1")
+              .all()
+      ) as unknown as BriefingRow[];
+
+      const deactivatedBriefings = briefingRows.map((row) => {
+        const parsed = rowToBriefing(row);
+        const next = MarketBriefingSchema.parse({
+          ...parsed,
+          active: false,
+          updatedTs,
+        });
+        this.writeBriefingRow(next);
+        return next;
+      });
+
+      return {
+        overlays: deactivatedOverlays,
+        briefings: deactivatedBriefings,
+      };
     });
   }
 

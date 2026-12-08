@@ -1,4 +1,6 @@
-import { Bot } from "lucide-react";
+import { useState } from "react";
+import { Bot, Layers, Sparkles } from "lucide-react";
+import { OUTPUT_SOURCES } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
 
@@ -12,88 +14,286 @@ export function ProposalDraftInboxPanel({
   const {
     locale,
     messages: t,
+    overlays,
+    filteredOverlays,
+    activeSources,
+    briefings = [],
     drafts,
     inspectedSnapshot,
+    focusedReplay = null,
+    toggleSourceFilter,
+    deactivateOverlay,
+    deactivateBriefing,
+    clearAiOutputs,
     reviewDraft,
     inspectSnapshot,
     clearInspectedSnapshot,
   } = useWorkbench();
 
+  const [clearingAi, setClearingAi] = useState(false);
+
+  const visibleBriefings = briefings.filter(
+    (brief) => brief.active && activeSources.includes(brief.source),
+  );
+  const activeOverlays = overlays.filter((ov) => ov.active);
+  const aiOutputCount =
+    activeOverlays.filter((ov) => ov.source === "AI").length +
+    briefings.filter((b) => b.active && b.source === "AI").length;
   const pendingDrafts = drafts.filter((d) => d.status === "PENDING_REVIEW");
+
+  const handleClearAi = async () => {
+    if (!clearAiOutputs || clearingAi) return;
+    setClearingAi(true);
+    try {
+      await clearAiOutputs();
+    } finally {
+      setClearingAi(false);
+    }
+  };
 
   return (
     <div className="panel-body" data-testid="panel-draft-inbox">
-      <div className="section-header">
-        {!compactHeader && <h3>{t.draftInboxTitle}</h3>}
-        <span className="muted-count">{t.pendingDraftsCount(pendingDrafts.length)}</span>
-      </div>
-
-      {pendingDrafts.length === 0 ? (
-        <div className="empty-state empty-state-compact" data-testid="empty-drafts">
-          <Bot size={18} className="empty-state-icon" aria-hidden="true" />
-          <span>{t.emptyDrafts}</span>
+      <section className="panel-section" data-testid="panel-briefings">
+        <div className="section-header">
+          <h3>{t.briefingsTitle}</h3>
+          <div className="section-header-actions">
+            <span className="muted-count">{t.briefingsCount(visibleBriefings.length)}</span>
+            {clearAiOutputs && (
+              <button
+                type="button"
+                className="btn-danger-outline btn-xs"
+                data-testid="panel-clear-ai-btn"
+                disabled={Boolean(focusedReplay) || clearingAi || aiOutputCount === 0}
+                onClick={() => void handleClearAi()}
+              >
+                {clearingAi ? t.clearingAiOutputsBtn : t.clearAiOutputsBtn}
+              </button>
+            )}
+          </div>
         </div>
-      ) : (
-        <div className="card-stack">
-          {pendingDrafts.map((draft) => (
-            <article className="item-card draft-card" key={draft.draftId}>
-              <div className="item-row">
-                <div className="badge-row">
-                  <span className={`source-badge source-${draft.source.toLowerCase()}`}>
-                    {t.outputSources[draft.source]}
-                  </span>
-                  <span className="kind-badge">{t.draftKinds[draft.kind]}</span>
-                </div>
-                <span className="mono-small">{draft.instrumentId}</span>
-              </div>
 
-              <h4 className="item-title wrap-anywhere">{draft.title}</h4>
-              <p className="draft-rationale wrap-anywhere">{draft.rationale}</p>
-              <div className="mono-small wrap-anywhere">
-                {formatLocalizedDraftPayloadSummary(draft, locale)}
-              </div>
+        <div className="source-filter-row" data-testid="panel-source-filters">
+          {OUTPUT_SOURCES.map((source) => {
+            const active = activeSources.includes(source);
+            return (
+              <button
+                key={source}
+                type="button"
+                className={`source-filter-chip source-chip-${source.toLowerCase()}${active ? " is-active" : ""}`}
+                data-testid={`panel-source-toggle-${source}`}
+                aria-pressed={active}
+                onClick={() => toggleSourceFilter(source)}
+              >
+                <span className={`source-dot source-dot-${source.toLowerCase()}`} aria-hidden="true" />
+                <span>{t.outputSources[source]}</span>
+              </button>
+            );
+          })}
+        </div>
 
-              <div className="draft-meta">
-                <button
-                  type="button"
-                  className="snapshot-link-btn"
-                  onClick={() =>
-                    void inspectSnapshot(draft.snapshotId, {
-                      triggerLabel: draft.title,
-                    })
-                  }
-                >
-                  {t.snapshotBtn(draft.snapshotId)}
-                </button>
-                <div className="chip-row">
-                  {draft.evidenceRefs.map((ref) => (
-                    <span className="evidence-chip wrap-anywhere" key={ref}>
-                      {ref}
+        {visibleBriefings.length === 0 ? (
+          <div className="empty-state empty-state-compact" data-testid="empty-briefings">
+            <Sparkles size={16} className="empty-state-icon" aria-hidden="true" />
+            <span>{t.emptyBriefings}</span>
+          </div>
+        ) : (
+          <div className="card-stack">
+            {visibleBriefings.map((brief) => (
+              <article
+                className="item-card briefing-card"
+                key={brief.briefingId}
+                data-testid={`briefing-card-${brief.briefingId}`}
+              >
+                <div className="item-row">
+                  <div className="badge-row">
+                    <span className={`source-badge source-${brief.source.toLowerCase()}`}>
+                      {t.outputSources[brief.source]}
                     </span>
-                  ))}
+                    {brief.timeframe && <span className="kind-badge">{brief.timeframe}</span>}
+                  </div>
+                  <span className="mono-small">{brief.instrumentId}</span>
                 </div>
-              </div>
 
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn-primary btn-xs"
-                  onClick={() => void reviewDraft(draft.draftId, "APPROVED")}
-                >
-                  {t.confirmPromoteBtn}
-                </button>
-                <button
-                  type="button"
-                  className="btn-danger-outline btn-xs"
-                  onClick={() => void reviewDraft(draft.draftId, "REJECTED")}
-                >
-                  {t.discardBtn}
-                </button>
-              </div>
-            </article>
-          ))}
+                <h4 className="item-title wrap-anywhere">{brief.title}</h4>
+                <p className="draft-rationale wrap-anywhere">{brief.summary}</p>
+                {brief.keyFindings.length > 0 && (
+                  <ul className="briefing-findings">
+                    {brief.keyFindings.map((finding, idx) => (
+                      <li className="wrap-anywhere" key={`${brief.briefingId}-f-${idx}`}>
+                        {finding}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="item-row">
+                  <button
+                    type="button"
+                    className="snapshot-link-btn"
+                    onClick={() =>
+                      void inspectSnapshot(brief.snapshotId, {
+                        triggerLabel: brief.title,
+                      })
+                    }
+                  >
+                    {t.snapshotBtn(brief.snapshotId)}
+                  </button>
+                  {brief.source !== "SCRIPT" && deactivateBriefing && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      data-testid={`deactivate-briefing-${brief.briefingId}`}
+                      onClick={() => void deactivateBriefing(brief.briefingId)}
+                    >
+                      {t.deactivateBtn}
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="panel-section" data-testid="panel-overlays">
+        <div className="section-header">
+          <h3>{t.overlaysTitle}</h3>
+          <span className="muted-count">
+            {t.overlaysShownCount(filteredOverlays.length, activeOverlays.length)}
+          </span>
         </div>
-      )}
+
+        {filteredOverlays.length === 0 ? (
+          <div className="empty-state empty-state-compact" data-testid="empty-overlays">
+            <Layers size={16} className="empty-state-icon" aria-hidden="true" />
+            <span>{t.emptyOverlays}</span>
+          </div>
+        ) : (
+          <div className="card-stack">
+            {filteredOverlays.map((overlay) => {
+              const lastLineage =
+                overlay.lineage.length > 0 ? overlay.lineage[overlay.lineage.length - 1] : undefined;
+              return (
+                <article
+                  className="item-card overlay-card"
+                  key={overlay.overlayId}
+                  data-testid={`overlay-card-${overlay.overlayId}`}
+                >
+                  <div className="item-row">
+                    <div className="badge-row">
+                      <span className={`source-badge source-${overlay.source.toLowerCase()}`}>
+                        {t.outputSources[overlay.source]}
+                      </span>
+                      <span className="kind-badge">{t.overlayKinds[overlay.kind]}</span>
+                    </div>
+                    {overlay.source === "SCRIPT" ? (
+                      <span className="kind-badge">{t.scriptProtectedBadge}</span>
+                    ) : (
+                      deactivateOverlay &&
+                      !focusedReplay && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          data-testid={`deactivate-overlay-${overlay.overlayId}`}
+                          onClick={() => void deactivateOverlay(overlay.overlayId)}
+                        >
+                          {t.deactivateBtn}
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  <h4 className="item-title wrap-anywhere">{overlay.title}</h4>
+                  {lastLineage && (
+                    <div className="lineage-badge wrap-anywhere">
+                      {t.lineageSummary(
+                        t.outputSources[lastLineage.previousSource],
+                        t.outputSources[overlay.source],
+                        lastLineage.parentOverlayId,
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="panel-section">
+        <div className="section-header">
+          {!compactHeader && <h3>{t.draftInboxTitle}</h3>}
+          {compactHeader && <h3>{t.draftInboxTitle}</h3>}
+          <span className="muted-count">{t.pendingDraftsCount(pendingDrafts.length)}</span>
+        </div>
+
+        {pendingDrafts.length === 0 ? (
+          <div className="empty-state empty-state-compact" data-testid="empty-drafts">
+            <Bot size={18} className="empty-state-icon" aria-hidden="true" />
+            <span>{t.emptyDrafts}</span>
+          </div>
+        ) : (
+          <div className="card-stack">
+            {pendingDrafts.map((draft) => (
+              <article className="item-card draft-card" key={draft.draftId}>
+                <div className="item-row">
+                  <div className="badge-row">
+                    <span className={`source-badge source-${draft.source.toLowerCase()}`}>
+                      {t.outputSources[draft.source]}
+                    </span>
+                    <span className="kind-badge">{t.draftKinds[draft.kind]}</span>
+                  </div>
+                  <span className="mono-small">{draft.instrumentId}</span>
+                </div>
+
+                <h4 className="item-title wrap-anywhere">{draft.title}</h4>
+                <p className="draft-rationale wrap-anywhere">{draft.rationale}</p>
+                <div className="mono-small wrap-anywhere">
+                  {formatLocalizedDraftPayloadSummary(draft, locale)}
+                </div>
+
+                <div className="draft-meta">
+                  <button
+                    type="button"
+                    className="snapshot-link-btn"
+                    onClick={() =>
+                      void inspectSnapshot(draft.snapshotId, {
+                        triggerLabel: draft.title,
+                      })
+                    }
+                  >
+                    {t.snapshotBtn(draft.snapshotId)}
+                  </button>
+                  <div className="chip-row">
+                    {draft.evidenceRefs.map((ref) => (
+                      <span className="evidence-chip wrap-anywhere" key={ref}>
+                        {ref}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    onClick={() => void reviewDraft(draft.draftId, "APPROVED")}
+                  >
+                    {t.confirmPromoteBtn}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger-outline btn-xs"
+                    onClick={() => void reviewDraft(draft.draftId, "REJECTED")}
+                  >
+                    {t.discardBtn}
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
       {inspectedSnapshot && (
         <div className="snapshot-drawer" data-testid="draft-snapshot-inspector">

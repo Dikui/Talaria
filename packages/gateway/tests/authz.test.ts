@@ -23,6 +23,7 @@ const EXPECTED_ALLOW: Record<Principal, ReadonlySet<GatewayAction>> = {
   EXTERNAL_AGENT: new Set([
     "snapshot.read",
     "core.read",
+    "overlay.write",
     "draft.submit",
     "research.scan",
     "stop.latch",

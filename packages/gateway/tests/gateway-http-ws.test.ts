@@ -423,7 +423,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(9);
+    expect(tools).toHaveLength(11);
 
     const res = await client.callTool({
       name: "list_instruments",
@@ -1020,12 +1020,23 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(mcpPostDenials).toHaveLength(2);
   });
 
-  it("supports DELETE /api/overlays/:overlayId for HUMAN non-system overlays, protects DETERMINISTIC, returns 404 when missing, and rejects non-HUMAN callers", async () => {
-    const { descriptor, core, gateway, baseTs } = await setupServer();
+  it("supports 3-source overlay & briefing HTTP CRUD, protects SCRIPT, enforces cross-source 403, and supports HUMAN AI cleanup", async () => {
+    const { descriptor, core, gateway, dataFoundation, baseTs } = await setupServer();
+
+    const snap = await dataFoundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "AGENT_PROPOSAL",
+    );
 
     const mkOverlay = (
       overlayId: string,
-      source: "HUMAN" | "AGENT" | "CO_PILOT" | "DETERMINISTIC",
+      source: "HUMAN" | "SCRIPT" | "AI",
       pluginId?: string,
     ) => ({
       overlayId,
@@ -1047,32 +1058,96 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     await core.upsertOverlay(mkOverlay("ov-http-human/slash", "HUMAN"));
-    await core.upsertOverlay(mkOverlay("ov-http-agent", "AGENT"));
-    await core.upsertOverlay(mkOverlay("ov-http-copilot", "CO_PILOT"));
-    await core.upsertOverlay(mkOverlay("ov-http-det", "DETERMINISTIC", "structure.swing-key-level"));
+    await core.upsertOverlay(mkOverlay("ov-http-script", "SCRIPT", "structure.swing-key-level"));
 
-    // Non-HUMAN callers rejected with 403
-    const agentDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-agent`, {
+    // EXTERNAL_AGENT creates, updates, and soft-deactivates AI overlay + publishes AI briefing via HTTP
+    const aiPostRes = await fetch(`${descriptor.baseUrl}/api/overlays`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        overlayId: "ov-http-ai-direct",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: snap.snapshotId,
+        title: "HTTP AI Level",
+        geometry: {
+          kind: "key_level",
+          price: assertDecimalStr("50200.0"),
+          startTs: baseTs,
+        },
+      }),
+    });
+    expect(aiPostRes.status).toBe(201);
+    const aiCreated = (await aiPostRes.json()) as { overlayId: string; source: string };
+    expect(aiCreated.source).toBe("AI");
+
+    const aiPatchRes = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-ai-direct`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "HTTP AI Level Refined",
+        snapshotId: snap.snapshotId,
+      }),
+    });
+    expect(aiPatchRes.status).toBe(200);
+    expect(((await aiPatchRes.json()) as { title: string }).title).toBe("HTTP AI Level Refined");
+
+    const aiBriefRes = await fetch(`${descriptor.baseUrl}/api/briefings`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        briefingId: "brief-http-ai-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: snap.snapshotId,
+        title: "HTTP AI Market Briefing",
+        summary: "Uptrend intact above 50100",
+        keyFindings: ["Support held"],
+      }),
+    });
+    expect(aiBriefRes.status).toBe(201);
+
+    // Cross-source attempts by EXTERNAL_AGENT & RESEARCH_SCRIPT rejected with 403
+    const agentDelHuman = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent("ov-http-human/slash")}`, {
       method: "DELETE",
       headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
     });
-    expect(agentDel.status).toBe(403);
+    expect(agentDelHuman.status).toBe(403);
 
-    const scriptDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-copilot`, {
+    const agentPatchHuman = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent("ov-http-human/slash")}`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: "Cross Source Hijack", snapshotId: snap.snapshotId }),
+    });
+    expect(agentPatchHuman.status).toBe(403);
+
+    const scriptDelAi = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-ai-direct`, {
       method: "DELETE",
       headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
     });
-    expect(scriptDel.status).toBe(403);
+    expect(scriptDelAi.status).toBe(403);
 
-    // DETERMINISTIC overlay rejected with 403 and explicit reason
-    const detDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-det`, {
+    // SCRIPT overlay rejected with 403 and explicit reason
+    const scriptDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-script`, {
       method: "DELETE",
       headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
     });
-    expect(detDel.status).toBe(403);
-    const detErr = (await detDel.json()) as { code: string; error: string };
-    expect(detErr.code).toBe("DETERMINISTIC_OVERLAY_PROTECTED");
-    expect(detErr.error).toMatch(/DETERMINISTIC/);
+    expect(scriptDel.status).toBe(403);
+    const scriptErr = (await scriptDel.json()) as { code: string; error: string };
+    expect(scriptErr.code).toBe("SCRIPT_OVERLAY_PROTECTED");
+    expect(scriptErr.error).toMatch(/SCRIPT/);
 
     // Missing overlay returns 404
     const missingDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-does-not-exist`, {
@@ -1081,17 +1156,30 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(missingDel.status).toBe(404);
 
-    // HUMAN deactivates HUMAN (including URL-encoded slash), AGENT, CO_PILOT
-    for (const id of ["ov-http-human/slash", "ov-http-agent", "ov-http-copilot"]) {
-      const res = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
-      });
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { overlayId: string; active: boolean };
-      expect(body.overlayId).toBe(id);
-      expect(body.active).toBe(false);
-    }
+    // HUMAN one-click AI cleanup soft-deactivates AI overlay & briefing
+    const cleanupRes = await fetch(`${descriptor.baseUrl}/api/ai/cleanup`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP" }),
+    });
+    expect(cleanupRes.status).toBe(200);
+    const cleanupBody = (await cleanupRes.json()) as {
+      overlays: Array<{ overlayId: string; active: boolean }>;
+      briefings: Array<{ briefingId: string; active: boolean }>;
+    };
+    expect(cleanupBody.overlays.map((o) => o.overlayId)).toEqual(["ov-http-ai-direct"]);
+    expect(cleanupBody.briefings.map((b) => b.briefingId)).toEqual(["brief-http-ai-1"]);
+
+    // HUMAN deactivates HUMAN (including URL-encoded slash)
+    const humanDelRes = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent("ov-http-human/slash")}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(humanDelRes.status).toBe(200);
+    expect(((await humanDelRes.json()) as { active: boolean }).active).toBe(false);
 
     const activeRes = await fetch(
       `${descriptor.baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m`,
@@ -1099,7 +1187,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(activeRes.status).toBe(200);
     const activeBody = (await activeRes.json()) as Array<{ overlayId: string }>;
-    expect(activeBody.map((o) => o.overlayId)).toEqual(["ov-http-det"]);
+    expect(activeBody.map((o) => o.overlayId)).toEqual(["ov-http-script"]);
 
     const allRes = await fetch(
       `${descriptor.baseUrl}/api/overlays?instrumentId=BTC-USDT-PERP&timeframe=1m&includeInactive=true`,
@@ -1107,7 +1195,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(allRes.status).toBe(200);
     const allBody = (await allRes.json()) as Array<{ overlayId: string; active: boolean }>;
-    expect(allBody).toHaveLength(4);
+    expect(allBody).toHaveLength(3);
     expect(allBody.find((o) => o.overlayId === "ov-http-human/slash")?.active).toBe(false);
 
     const denyAudits = await gateway.listAuditRecords(
@@ -1116,7 +1204,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(denyAudits.some((a) => a.principal === "EXTERNAL_AGENT" && a.action === "overlay.write")).toBe(true);
     expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.action === "overlay.write")).toBe(true);
-    expect(denyAudits.some((a) => a.resource === "overlay:ov-http-det")).toBe(true);
+    expect(denyAudits.some((a) => a.resource === "overlay:ov-http-script")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-does-not-exist")).toBe(true);
   });
 
