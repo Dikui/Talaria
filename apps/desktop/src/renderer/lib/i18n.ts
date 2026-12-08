@@ -536,6 +536,44 @@ export interface WorkbenchMessages {
   readonly drawingToolUndo: string;
   readonly drawingToolRedo: string;
   readonly deterministicOverlayProtectedNotice: string;
+  readonly externalAiConnect: {
+    readonly triggerLabel: string;
+    readonly modalTitle: string;
+    readonly closeBtn: string;
+    readonly refreshBtn: string;
+    readonly retryBtn: string;
+    readonly daemonStatusLabel: string;
+    readonly daemonRunning: string;
+    readonly daemonDisconnected: string;
+    readonly daemonConnecting: string;
+    readonly activityHeading: string;
+    readonly statusOnline: (count: number) => string;
+    readonly statusIdle: string;
+    readonly statusDisconnected: string;
+    readonly mcpClientsLabel: string;
+    readonly wsClientsLabel: string;
+    readonly latestActivityLabel: string;
+    readonly noActivityYet: string;
+    readonly endpointHeading: string;
+    readonly mcpUrlLabel: string;
+    readonly copyUrlBtn: string;
+    readonly credentialLabel: string;
+    readonly showTokenBtn: string;
+    readonly hideTokenBtn: string;
+    readonly copyTokenBtn: string;
+    readonly rotateTokenBtn: string;
+    readonly rotatingTokenBtn: string;
+    readonly rotatedAtLabel: (timeStr: string) => string;
+    readonly rotateHint: string;
+    readonly rotateSuccess: string;
+    readonly snippetsHeading: string;
+    readonly configPathLabel: string;
+    readonly copySnippetBtn: string;
+    readonly copiedBadge: string;
+    readonly disconnectedNotice: string;
+    readonly unavailableNotice: string;
+    readonly activeClientsTitle: string;
+  };
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -1274,6 +1312,44 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   drawingToolUndo: "撤销画线 (Ctrl/Cmd+Z)",
   drawingToolRedo: "重做画线 (Ctrl/Cmd+Shift+Z)",
   deterministicOverlayProtectedNotice: "系统画的线不能删除，可关闭对应插件",
+  externalAiConnect: {
+    triggerLabel: "外部 AI 接入",
+    modalTitle: "外部 AI 接入与状态",
+    closeBtn: "关闭",
+    refreshBtn: "刷新状态",
+    retryBtn: "重新连接",
+    daemonStatusLabel: "守护进程",
+    daemonRunning: "运行中",
+    daemonDisconnected: "已断开",
+    daemonConnecting: "连接中",
+    activityHeading: "外部智能体活性",
+    statusOnline: (count) => `在线 (${count} 活跃)`,
+    statusIdle: "空闲（暂无连接）",
+    statusDisconnected: "未连接",
+    mcpClientsLabel: "MCP 会话",
+    wsClientsLabel: "WebSocket 客户端",
+    latestActivityLabel: "最近活动",
+    noActivityYet: "暂无外部 AI 调用记录",
+    endpointHeading: "固定本机回环端点与持久化凭据",
+    mcpUrlLabel: "MCP 端点地址",
+    copyUrlBtn: "复制地址",
+    credentialLabel: "EXTERNAL_AGENT 令牌 (0600)",
+    showTokenBtn: "显示",
+    hideTokenBtn: "隐藏",
+    copyTokenBtn: "复制令牌",
+    rotateTokenBtn: "轮换凭据",
+    rotatingTokenBtn: "轮换中...",
+    rotatedAtLabel: (timeStr) => `最近轮换：${timeStr}`,
+    rotateHint: "轮换后旧令牌立即失效，请重新复制下方客户端配置。",
+    rotateSuccess: "凭据已轮换并持久化保存，请更新外部宿主配置。",
+    snippetsHeading: "一键复制宿主 MCP 配置",
+    configPathLabel: "建议配置文件",
+    copySnippetBtn: "复制 JSON 配置",
+    copiedBadge: "已复制",
+    disconnectedNotice: "当前未连接到 Talaria 守护进程，无法读取实时连接状态或轮换凭据。",
+    unavailableNotice: "当前网关客户端未提供外部 AI 接入管理接口。",
+    activeClientsTitle: "当前在线客户端",
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -2006,6 +2082,44 @@ const EN_MESSAGES: WorkbenchMessages = {
   drawingToolRedo: "Redo Drawing (Ctrl/Cmd+Shift+Z)",
   deterministicOverlayProtectedNotice:
     "System-drawn overlays cannot be deleted; disable the corresponding plugin instead.",
+  externalAiConnect: {
+    triggerLabel: "External AI",
+    modalTitle: "External AI Connect",
+    closeBtn: "Close",
+    refreshBtn: "Refresh",
+    retryBtn: "Retry",
+    daemonStatusLabel: "Daemon Status",
+    daemonRunning: "Running",
+    daemonDisconnected: "Disconnected",
+    daemonConnecting: "Connecting",
+    activityHeading: "External Agent Activity",
+    statusOnline: (count) => `Online (${count} active)`,
+    statusIdle: "Idle (No clients)",
+    statusDisconnected: "Disconnected",
+    mcpClientsLabel: "MCP Sessions",
+    wsClientsLabel: "WS Clients",
+    latestActivityLabel: "Latest Activity",
+    noActivityYet: "No external AI activity recorded yet",
+    endpointHeading: "Fixed Loopback Endpoint & Persisted Credential",
+    mcpUrlLabel: "MCP Endpoint URL",
+    copyUrlBtn: "Copy URL",
+    credentialLabel: "EXTERNAL_AGENT Token (0600)",
+    showTokenBtn: "Show",
+    hideTokenBtn: "Hide",
+    copyTokenBtn: "Copy Token",
+    rotateTokenBtn: "Rotate Token",
+    rotatingTokenBtn: "Rotating...",
+    rotatedAtLabel: (timeStr) => `Last rotated: ${timeStr}`,
+    rotateHint: "Rotating immediately invalidates the previous token; re-copy host configs below.",
+    rotateSuccess: "Credential rotated and persisted (0600). Update external host configs.",
+    snippetsHeading: "One-Click Client Configuration",
+    configPathLabel: "Target config",
+    copySnippetBtn: "Copy JSON",
+    copiedBadge: "Copied",
+    disconnectedNotice: "Disconnected from Talaria daemon. Reconnect to inspect status or rotate credentials.",
+    unavailableNotice: "External AI connect API is unavailable on this gateway client.",
+    activeClientsTitle: "Connected Clients",
+  },
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {

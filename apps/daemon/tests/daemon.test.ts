@@ -605,4 +605,43 @@ describe("TalariaDaemon", () => {
     expect(status).toBe("completed");
     expect(setCount).toBe(2);
   });
+
+  it("uses TALARIA_GATEWAY_PORT when options.port is omitted and persists EXTERNAL_AGENT token across restarts", async () => {
+    const httpMod = await import("node:http");
+    const probe = httpMod.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const fixedPort = (probe.address() as { port: number }).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const dataDir = makeTempDir();
+    const prevEnv = process.env.TALARIA_GATEWAY_PORT;
+    process.env.TALARIA_GATEWAY_PORT = String(fixedPort);
+    try {
+      const daemon1 = await startTalariaDaemon({
+        dataDir,
+        pluginsDir: WORKSPACE_PLUGINS_DIR,
+        demoFixtures: true,
+        demoTickIntervalMs: 0,
+      });
+      expect(daemon1.descriptor.port).toBe(fixedPort);
+      const token1 = daemon1.descriptor.tokens.EXTERNAL_AGENT;
+      await daemon1.stop();
+
+      const daemon2 = await startTalariaDaemon({
+        dataDir,
+        pluginsDir: WORKSPACE_PLUGINS_DIR,
+        demoFixtures: true,
+        demoTickIntervalMs: 0,
+      });
+      cleanups.push(() => daemon2.stop());
+      expect(daemon2.descriptor.port).toBe(fixedPort);
+      expect(daemon2.descriptor.tokens.EXTERNAL_AGENT).toBe(token1);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.TALARIA_GATEWAY_PORT;
+      } else {
+        process.env.TALARIA_GATEWAY_PORT = prevEnv;
+      }
+    }
+  });
 });

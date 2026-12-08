@@ -5,6 +5,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -24,7 +25,16 @@ import {
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { PermissionGateway } from "../src/permission-gateway.js";
-import { GatewayServer, type ServiceDescriptor } from "../src/http-server.js";
+import {
+  DEFAULT_GATEWAY_PORT,
+  GATEWAY_PORT_ENV_VAR,
+  GatewayServer,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
+  type ExternalAgentActivitySummary,
+  type ExternalAgentConnectionInfo,
+  type ServiceDescriptor,
+} from "../src/http-server.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -457,7 +467,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(persistByAgent.status).toBe(403);
   });
 
-  it("allows loopback and null-origin CORS preflight while rejecting external origins", async () => {
+  it("allows explicit loopback origins and origin-less native clients while rejecting null, external, and DNS-rebinding probes with 403", async () => {
     const { descriptor } = await setupServer();
 
     const loopbackPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
@@ -469,18 +479,88 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       "http://127.0.0.1:5173",
     );
 
-    const electronPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
+    const localhostPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(localhostPreflight.status).toBe(204);
+    expect(localhostPreflight.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173",
+    );
+
+    // Ambiguous "null" origin (sandboxed iframe / local HTML probe) must be rejected with 403
+    const nullOriginPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
       method: "OPTIONS",
       headers: { origin: "null" },
     });
-    expect(electronPreflight.status).toBe(204);
-    expect(electronPreflight.headers.get("access-control-allow-origin")).toBe("null");
+    expect(nullOriginPreflight.status).toBe(403);
 
     const evilPreflight = await fetch(`${descriptor.baseUrl}/api/chart-state`, {
       method: "OPTIONS",
       headers: { origin: "https://evil.example" },
     });
     expect(evilPreflight.status).toBe(403);
+
+    // Spoofed/ambiguous origins rejected
+    expect(isAllowedLoopbackOrigin("null")).toBe(false);
+    expect(isAllowedLoopbackOrigin("http://127.0.0.1.evil.com:5173")).toBe(false);
+    expect(isAllowedLoopbackOrigin("http://user@127.0.0.1:5173")).toBe(false);
+    expect(isAllowedLoopbackOrigin("http://127.0.0.1:5173/path")).toBe(false);
+    expect(isAllowedLoopbackOrigin("file:///etc/passwd")).toBe(false);
+    expect(isAllowedLoopbackHost("rebind.evil.example:47821")).toBe(false);
+    expect(isAllowedLoopbackHost("127.0.0.1:47821")).toBe(true);
+
+    // Cross-site browser GET probe without Origin rejected with 403
+    const crossSiteRes = await fetch(`${descriptor.baseUrl}/health`, {
+      headers: { "sec-fetch-site": "cross-site" },
+    });
+    expect(crossSiteRes.status).toBe(403);
+
+    // DNS-rebinding Host header probe rejected with 403 even on /health or with valid bearer token
+    const dnsRebindStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: descriptor.port,
+          path: "/api/instruments",
+          method: "GET",
+          headers: {
+            host: `rebind.evil.example:${descriptor.port}`,
+            authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(dnsRebindStatus).toBe(403);
+
+    // Browser WS upgrade from untrusted origin or null origin rejected with 403
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.EXTERNAL_AGENT}`, {
+          headers: { origin: "https://evil.example" },
+        });
+        ws.once("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.once("unexpected-response", (_req, res) => {
+          reject(new Error(`WS_STATUS_${res.statusCode}`));
+        });
+        ws.once("error", reject);
+      }),
+    ).rejects.toThrow(/WS_STATUS_403/);
+
+    // Origin-less native MCP/CLI client with bearer token succeeds
+    const nativeRes = await fetch(`${descriptor.baseUrl}/api/instruments`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(nativeRes.status).toBe(200);
   });
 
   it("enforces HUMAN-only mutations for stream focus and download jobs while allowing read endpoints", async () => {
@@ -1383,5 +1463,169 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
     });
     expect(badRes.status).toBe(400);
+  });
+
+  it("binds deterministic fixed port (default 47821 / TALARIA_GATEWAY_PORT), fails loudly on EADDRINUSE, and persists 0600 rotatable EXTERNAL_AGENT credential", async () => {
+    // Reserve an available fixed port first to test deterministic port binding and EADDRINUSE conflict without clashing with global 47821
+    const blocker = http.createServer((_req, res) => {
+      res.statusCode = 200;
+      res.end("occupied");
+    });
+    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+    const fixedPort = (blocker.address() as { port: number }).port;
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+
+    const dir = makeTempDir();
+    const feed = new FixtureMarketFeed({ bars: [makeBar(1_700_000_000_000, "100", "105", "102")] });
+    const df = new TalariaDataFoundation({ dataDir: dir, feed });
+    const core = new DeterministicCore({ dataFoundation: df, dbPath: path.join(dir, "core_state.sqlite") });
+    const gateway = new PermissionGateway({ dataFoundation: df, core, dbPath: path.join(dir, "gateway.sqlite") });
+    cleanups.push(async () => {
+      gateway.close();
+      core.close();
+      await df.close();
+    });
+
+    expect(DEFAULT_GATEWAY_PORT).toBe(47821);
+    const prevEnv = process.env[GATEWAY_PORT_ENV_VAR];
+    process.env[GATEWAY_PORT_ENV_VAR] = String(fixedPort);
+    let server1: GatewayServer;
+    let server2: GatewayServer;
+    try {
+      server1 = new GatewayServer({ gateway, dataDir: dir });
+      const desc1 = await server1.start();
+      expect(desc1.port).toBe(fixedPort);
+      expect(desc1.mcpUrl).toBe(`http://127.0.0.1:${fixedPort}/mcp`);
+
+      const credPath = path.join(dir, "credentials", "external-agent.json");
+      expect(existsSync(credPath)).toBe(true);
+      expect(statSync(credPath).mode & 0o777).toBe(0o600);
+
+      // Port conflict must fail loudly with an actionable error instead of drifting
+      const conflictingServer = new GatewayServer({ gateway, dataDir: dir, port: fixedPort });
+      await expect(conflictingServer.start()).rejects.toThrow(/EADDRINUSE|already in use/i);
+
+      await server1.stop();
+
+      // Restarting on the same dataDir reuses the exact same fixed port and EXTERNAL_AGENT token
+      server2 = new GatewayServer({ gateway, dataDir: dir });
+      cleanups.push(() => server2.stop());
+      const desc2 = await server2.start();
+      expect(desc2.port).toBe(fixedPort);
+      expect(desc2.tokens.EXTERNAL_AGENT).toBe(desc1.tokens.EXTERNAL_AGENT);
+
+      // Non-HUMAN cannot read /api/external-agent/connect or rotate token
+      const agentConnectRes = await fetch(`${desc2.baseUrl}/api/external-agent/connect`, {
+        headers: { authorization: `Bearer ${desc2.tokens.EXTERNAL_AGENT}` },
+      });
+      expect(agentConnectRes.status).toBe(403);
+
+      const agentRotateRes = await fetch(`${desc2.baseUrl}/api/external-agent/rotate`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${desc2.tokens.EXTERNAL_AGENT}` },
+      });
+      expect(agentRotateRes.status).toBe(403);
+
+      // Connect an MCP client using the initial token
+      const transport = new StreamableHTTPClientTransport(new URL(desc2.mcpUrl), {
+        requestInit: {
+          headers: { authorization: `Bearer ${desc2.tokens.EXTERNAL_AGENT}` },
+        },
+      });
+      const mcpClient = new Client({ name: "antigravity-host", version: "1.0.0" });
+      await mcpClient.connect(transport);
+
+      const activityWhileConnectedRes = await fetch(`${desc2.baseUrl}/api/external-agent/activity`, {
+        headers: { authorization: `Bearer ${desc2.tokens.HUMAN}` },
+      });
+      expect(activityWhileConnectedRes.status).toBe(200);
+      const activityWhileConnected = (await activityWhileConnectedRes.json()) as ExternalAgentActivitySummary;
+      expect(activityWhileConnected.status).toBe("online");
+      expect(activityWhileConnected.activeMcpClients).toBe(1);
+      expect(activityWhileConnected.activeClientCount).toBe(1);
+      expect(activityWhileConnected.latestActor).toBe("antigravity-host");
+      expect(activityWhileConnected.latestActiveTs).toBeTypeOf("number");
+
+      // HUMAN rotates credential -> updates file (0600), descriptor, and invalidates old token immediately
+      const rotateRes = await fetch(`${desc2.baseUrl}/api/external-agent/rotate`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${desc2.tokens.HUMAN}` },
+      });
+      expect(rotateRes.status).toBe(200);
+      const rotatedInfo = (await rotateRes.json()) as ExternalAgentConnectionInfo;
+      expect(rotatedInfo.externalAgentToken).not.toBe(desc2.tokens.EXTERNAL_AGENT);
+      expect(statSync(credPath).mode & 0o777).toBe(0o600);
+      expect(rotatedInfo.activity.activeClientCount).toBe(0);
+
+      // Old token rejected immediately; new token works immediately
+      const oldTokenRes = await fetch(`${desc2.baseUrl}/api/instruments`, {
+        headers: { authorization: `Bearer ${desc2.tokens.EXTERNAL_AGENT}` },
+      });
+      expect(oldTokenRes.status).toBe(401);
+
+      const newTokenRes = await fetch(`${desc2.baseUrl}/api/instruments`, {
+        headers: { authorization: `Bearer ${rotatedInfo.externalAgentToken}` },
+      });
+      expect(newTokenRes.status).toBe(200);
+      await mcpClient.close().catch(() => {});
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env[GATEWAY_PORT_ENV_VAR];
+      } else {
+        process.env[GATEWAY_PORT_ENV_VAR] = prevEnv;
+      }
+    }
+  });
+
+  it("tracks read-only external-agent activity across MCP + WS clients while excluding HUMAN WS clients", async () => {
+    const { descriptor, server } = await setupServer();
+
+    // Connect a HUMAN WS client — must NOT count as an external agent client
+    const humanWs = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.HUMAN}`);
+    await new Promise<void>((resolve, reject) => {
+      humanWs.once("open", () => resolve());
+      humanWs.once("error", reject);
+    });
+    cleanups.push(() => {
+      humanWs.close();
+    });
+
+    const idleRes = await fetch(`${descriptor.baseUrl}/api/external-agent/activity`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(idleRes.status).toBe(200);
+    const idleSummary = (await idleRes.json()) as ExternalAgentActivitySummary;
+    expect(idleSummary.status).toBe("idle");
+    expect(idleSummary.activeClientCount).toBe(0);
+
+    // Connect an EXTERNAL_AGENT WS client with X-Talaria-Actor
+    const agentWs = new WebSocket(descriptor.wsUrl, {
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "x-talaria-actor": "cursor-listener",
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      agentWs.once("open", () => resolve());
+      agentWs.once("error", reject);
+    });
+
+    const onlineSummary = server.getExternalAgentActivity();
+    expect(onlineSummary.status).toBe("online");
+    expect(onlineSummary.activeWsClients).toBe(1);
+    expect(onlineSummary.activeClientCount).toBe(1);
+    expect(onlineSummary.latestActor).toBe("cursor-listener");
+
+    agentWs.close();
+    await new Promise<void>((resolve) => agentWs.once("close", () => resolve()));
+    for (let i = 0; i < 20 && server.getExternalAgentActivity().activeClientCount > 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const afterClose = server.getExternalAgentActivity();
+    expect(afterClose.status).toBe("idle");
+    expect(afterClose.activeClientCount).toBe(0);
+    expect(afterClose.latestActor).toBe("cursor-listener");
+    expect(afterClose.latestActiveTs).toBeTypeOf("number");
   });
 });

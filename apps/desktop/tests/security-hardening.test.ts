@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   attachWindowSecurityGuards,
   buildRendererLoadTarget,
+  installDesktopRendererOriginBridge,
   isAllowedRendererNavigation,
   isTrustedIpcSender,
   registerWorkbenchIpcHandlers,
@@ -194,6 +195,97 @@ describe("P1-13 Electron hardening", () => {
     expect(preventSelf).not.toHaveBeenCalled();
 
     expect(openHandler?.({ url: "https://velacharts.dev" })).toEqual({ action: "deny" });
+  });
+
+  it("bridges Origin: null ONLY for trusted file:// workbench webContents", () => {
+    const rendererHtml = "/opt/talaria/dist/renderer/index.html";
+    let beforeSendListener:
+      | ((
+          details: { url: string; webContentsId?: number; requestHeaders: Record<string, string> },
+          cb: (res: { requestHeaders?: Record<string, string> }) => void,
+        ) => void)
+      | undefined;
+    let headersReceivedListener:
+      | ((
+          details: { url: string; webContentsId?: number; responseHeaders?: Record<string, string[]> },
+          cb: (res: { responseHeaders?: Record<string, string[]> }) => void,
+        ) => void)
+      | undefined;
+
+    let currentUrl = "file:///opt/talaria/dist/renderer/index.html?baseUrl=http://127.0.0.1:47821";
+    installDesktopRendererOriginBridge(
+      {
+        webRequest: {
+          onBeforeSendHeaders: (_filter, listener) => {
+            beforeSendListener = listener;
+          },
+          onHeadersReceived: (_filter, listener) => {
+            headersReceivedListener = listener;
+          },
+        },
+      },
+      {
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        rendererHtml,
+        getTrustedWebContents: () => ({ id: 42, getURL: () => currentUrl }),
+      },
+    );
+
+    let bridgedReqHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        requestHeaders: { Origin: "null" },
+      },
+      (res) => {
+        bridgedReqHeaders = res.requestHeaders;
+      },
+    );
+    expect(bridgedReqHeaders?.Origin).toBe("http://127.0.0.1:47821");
+
+    // Untrusted webContentsId must NOT be bridged
+    let untrustedReqHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 99,
+        requestHeaders: { Origin: "null" },
+      },
+      (res) => {
+        untrustedReqHeaders = res.requestHeaders;
+      },
+    );
+    expect(untrustedReqHeaders?.Origin).toBe("null");
+
+    let bridgedRespHeaders: Record<string, string[]> | undefined;
+    headersReceivedListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        responseHeaders: { "access-control-allow-origin": ["http://127.0.0.1:47821"] },
+      },
+      (res) => {
+        bridgedRespHeaders = res.responseHeaders;
+      },
+    );
+    expect(bridgedRespHeaders?.["access-control-allow-origin"]).toEqual(["null"]);
+
+    // Navigated away from rendererHtml -> never bridge
+    currentUrl = "https://evil.example";
+    let evilReqHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        requestHeaders: { Origin: "null" },
+      },
+      (res) => {
+        evilReqHeaders = res.requestHeaders;
+      },
+    );
+    expect(evilReqHeaders?.Origin).toBe("null");
   });
 });
 

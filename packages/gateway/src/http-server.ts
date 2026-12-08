@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -50,6 +50,40 @@ export interface ServiceDescriptor {
   readonly tokens: Readonly<Record<Principal, string>>;
 }
 
+export interface ExternalAgentClientSummary {
+  readonly kind: "mcp" | "ws";
+  readonly sessionId: string;
+  readonly actorId: string;
+  readonly reportedActor?: string;
+  readonly connectedTs: number;
+  readonly lastActiveTs: number;
+}
+
+export interface ExternalAgentActivitySummary {
+  readonly status: "online" | "idle";
+  readonly activeMcpClients: number;
+  readonly activeWsClients: number;
+  readonly activeClientCount: number;
+  readonly latestActiveTs: number | null;
+  readonly latestActor: string | null;
+  readonly clients: readonly ExternalAgentClientSummary[];
+}
+
+export interface ExternalAgentConnectionInfo {
+  readonly daemonStatus: "running";
+  readonly mode: GatewayServerMode;
+  readonly tradingMode: string;
+  readonly host: "127.0.0.1";
+  readonly port: number;
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly mcpUrl: string;
+  readonly externalAgentToken: string;
+  readonly rotatedTs: number;
+  readonly persistedCredential: boolean;
+  readonly activity: ExternalAgentActivitySummary;
+}
+
 export interface GatewayServerOptions {
   readonly gateway: PermissionGateway;
   readonly dataDir?: string;
@@ -67,15 +101,163 @@ class HttpValidationError extends GatewayError {
 }
 
 interface McpHttpSession {
+  readonly sessionId: string;
+  readonly actorId: string;
+  readonly reportedActor?: string;
+  readonly connectedTs: number;
+  lastActiveTs: number;
   readonly transport: StreamableHTTPServerTransport;
   readonly close: () => Promise<void>;
 }
 
-const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
-const LOOPBACK_ORIGIN_PATTERN = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/;
+interface WsClientEntry {
+  readonly sessionId: string;
+  readonly principal: Principal;
+  readonly actorId: string;
+  readonly reportedActor?: string;
+  readonly connectedTs: number;
+  lastActiveTs: number;
+  readonly ws: WebSocket;
+  readonly unsubscribe: () => void;
+}
 
-function isAllowedLoopbackOrigin(origin: string): boolean {
-  return origin === "null" || LOOPBACK_ORIGIN_PATTERN.test(origin);
+interface PersistedExternalAgentCredential {
+  readonly token: string;
+  readonly createdTs: number;
+  readonly rotatedTs: number;
+}
+
+export const DEFAULT_GATEWAY_PORT = 47821;
+export const GATEWAY_PORT_ENV_VAR = "TALARIA_GATEWAY_PORT";
+
+const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+/** Resolves the configured loopback port (explicit option > TALARIA_GATEWAY_PORT env > 47821). */
+export function resolveGatewayPort(explicitPort?: number): number {
+  if (explicitPort !== undefined) {
+    if (!Number.isInteger(explicitPort) || explicitPort < 0 || explicitPort > 65535) {
+      throw new Error(
+        `Invalid gateway port: ${String(explicitPort)}; expected integer between 0 and 65535`,
+      );
+    }
+    return explicitPort;
+  }
+  const rawEnv = process.env[GATEWAY_PORT_ENV_VAR]?.trim();
+  if (rawEnv && rawEnv.length > 0) {
+    const parsed = Number(rawEnv);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+      throw new Error(
+        `Invalid ${GATEWAY_PORT_ENV_VAR}="${rawEnv}"; expected integer between 0 and 65535`,
+      );
+    }
+    return parsed;
+  }
+  return DEFAULT_GATEWAY_PORT;
+}
+
+function readSingleHeader(value: string | string[] | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    return value.length === 1 ? value[0] : undefined;
+  }
+  return value;
+}
+
+/** Validates Host header against strict loopback hostnames to block DNS-rebinding probes. */
+export function isAllowedLoopbackHost(hostHeader: string | string[] | undefined): boolean {
+  const single = readSingleHeader(hostHeader)?.trim();
+  if (!single) return false;
+  const match = LOOPBACK_HOST_RE.exec(single);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number(match[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates Origin header against explicit loopback HTTP(S) origins.
+ * Rejects `"null"`, non-loopback domains, non-HTTP schemes, userinfo, and path suffixes.
+ */
+export function isAllowedLoopbackOrigin(origin: string): boolean {
+  if (!origin || origin === "null") return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.origin !== origin) return false;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username !== "" || parsed.password !== "") return false;
+    if (!LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) return false;
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type OriginValidationResult =
+  | { readonly ok: true; readonly allowedOrigin?: string }
+  | { readonly ok: false; readonly statusCode: 403; readonly code: string; readonly error: string };
+
+function validateRequestOriginAndHost(req: IncomingMessage): OriginValidationResult {
+  if (!isAllowedLoopbackHost(req.headers.host)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: "FORBIDDEN_HOST",
+      error: "Host header rejected: only loopback hosts (127.0.0.1, localhost, [::1]) are permitted",
+    };
+  }
+
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin !== undefined) {
+    const singleOrigin = readSingleHeader(rawOrigin);
+    if (singleOrigin === undefined || !isAllowedLoopbackOrigin(singleOrigin)) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: "FORBIDDEN_ORIGIN",
+        error: `Cross-origin request rejected for origin: ${String(rawOrigin)}`,
+      };
+    }
+    if (req.headers["sec-fetch-site"] !== undefined) {
+      const singleSite = readSingleHeader(req.headers["sec-fetch-site"])?.trim();
+      if (!singleSite) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: "FORBIDDEN_ORIGIN",
+          error: "Ambiguous Sec-Fetch-Site header rejected",
+        };
+      }
+    }
+    return { ok: true, allowedOrigin: singleOrigin };
+  }
+
+  const rawSecFetchSite = req.headers["sec-fetch-site"];
+  if (rawSecFetchSite !== undefined) {
+    const singleSite = readSingleHeader(rawSecFetchSite)?.trim().toLowerCase();
+    if (
+      !singleSite ||
+      (singleSite !== "same-origin" && singleSite !== "same-site" && singleSite !== "none")
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: "FORBIDDEN_ORIGIN",
+        error: `Cross-site browser request rejected (Sec-Fetch-Site: ${String(rawSecFetchSite)})`,
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -219,32 +401,226 @@ export class GatewayServer {
 
   private readonly tokens: Record<Principal, string>;
   private readonly descriptorPath: string | null;
+  private readonly credentialPath: string | null;
   private readonly mcpSessions = new Map<string, McpHttpSession>();
-  private readonly wsClients = new Set<{ ws: WebSocket; unsubscribe: () => void }>();
+  private readonly wsClients = new Set<WsClientEntry>();
 
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private descriptor: ServiceDescriptor | null = null;
+  private externalAgentCreatedTs: number;
+  private externalAgentRotatedTs: number;
+  private latestExternalActiveTs: number | null = null;
+  private latestExternalActor: string | null = null;
 
   constructor(options: GatewayServerOptions) {
     this.gateway = options.gateway;
     this.dataDir = options.dataDir;
-    this.requestedPort = options.port ?? 0;
+    this.requestedPort = resolveGatewayPort(options.port);
     this.mode = options.mode ?? "live";
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.now = options.now ?? (() => Date.now());
-    this.tokens = {
-      HUMAN: randomBytes(24).toString("hex"),
-      EXTERNAL_AGENT: randomBytes(24).toString("hex"),
-      RESEARCH_SCRIPT: randomBytes(24).toString("hex"),
-    };
     this.descriptorPath = this.dataDir
       ? path.join(this.dataDir, "runtime", "service-descriptor.json")
       : null;
+    this.credentialPath = this.dataDir
+      ? path.join(this.dataDir, "credentials", "external-agent.json")
+      : null;
+    const persistedCred = this.loadOrInitExternalAgentCredential();
+    this.externalAgentCreatedTs = persistedCred.createdTs;
+    this.externalAgentRotatedTs = persistedCred.rotatedTs;
+    this.tokens = {
+      HUMAN: randomBytes(24).toString("hex"),
+      EXTERNAL_AGENT: persistedCred.token,
+      RESEARCH_SCRIPT: randomBytes(24).toString("hex"),
+    };
+  }
+
+  private loadOrInitExternalAgentCredential(): PersistedExternalAgentCredential {
+    if (!this.credentialPath) {
+      const ts = this.now();
+      return {
+        token: randomBytes(24).toString("hex"),
+        createdTs: ts,
+        rotatedTs: ts,
+      };
+    }
+
+    if (existsSync(this.credentialPath)) {
+      let parsed: Partial<PersistedExternalAgentCredential>;
+      try {
+        parsed = JSON.parse(readFileSync(this.credentialPath, "utf8")) as Partial<PersistedExternalAgentCredential>;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `Failed to read persisted EXTERNAL_AGENT credential at "${this.credentialPath}": ${msg}. Remove the corrupted file or rotate credentials to regenerate.`,
+        );
+      }
+      if (typeof parsed.token !== "string" || parsed.token.trim().length < 16) {
+        throw new Error(
+          `Invalid persisted EXTERNAL_AGENT credential at "${this.credentialPath}": missing valid token. Remove the corrupted file or rotate credentials to regenerate.`,
+        );
+      }
+      chmodSync(this.credentialPath, 0o600);
+      const ts = this.now();
+      return {
+        token: parsed.token.trim(),
+        createdTs: typeof parsed.createdTs === "number" ? parsed.createdTs : ts,
+        rotatedTs: typeof parsed.rotatedTs === "number" ? parsed.rotatedTs : ts,
+      };
+    }
+
+    const ts = this.now();
+    const initial: PersistedExternalAgentCredential = {
+      token: randomBytes(24).toString("hex"),
+      createdTs: ts,
+      rotatedTs: ts,
+    };
+    this.writeExternalAgentCredential(initial);
+    return initial;
+  }
+
+  private writeExternalAgentCredential(cred: PersistedExternalAgentCredential): void {
+    if (!this.credentialPath) return;
+    mkdirSync(path.dirname(this.credentialPath), { recursive: true, mode: 0o700 });
+    writeFileSync(this.credentialPath, `${JSON.stringify(cred, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    chmodSync(this.credentialPath, 0o600);
+  }
+
+  private writeServiceDescriptorFile(descriptor: ServiceDescriptor): void {
+    if (!this.descriptorPath) return;
+    mkdirSync(path.dirname(this.descriptorPath), { recursive: true });
+    writeFileSync(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    chmodSync(this.descriptorPath, 0o600);
+  }
+
+  private recordExternalActivity(actor: string, ts = this.now()): void {
+    this.latestExternalActiveTs = ts;
+    this.latestExternalActor = actor;
   }
 
   getDescriptor(): ServiceDescriptor | null {
     return this.descriptor;
+  }
+
+  /** Returns a read-only summary of connected external MCP/WS clients and latest activity. */
+  getExternalAgentActivity(): ExternalAgentActivitySummary {
+    const clients: ExternalAgentClientSummary[] = [];
+    for (const session of this.mcpSessions.values()) {
+      clients.push({
+        kind: "mcp",
+        sessionId: session.sessionId,
+        actorId: session.actorId,
+        ...(session.reportedActor !== undefined ? { reportedActor: session.reportedActor } : {}),
+        connectedTs: session.connectedTs,
+        lastActiveTs: session.lastActiveTs,
+      });
+    }
+    let activeWsClients = 0;
+    for (const entry of this.wsClients) {
+      if (entry.principal !== "EXTERNAL_AGENT") continue;
+      if (entry.ws.readyState !== WebSocket.OPEN) continue;
+      activeWsClients += 1;
+      clients.push({
+        kind: "ws",
+        sessionId: entry.sessionId,
+        actorId: entry.actorId,
+        ...(entry.reportedActor !== undefined ? { reportedActor: entry.reportedActor } : {}),
+        connectedTs: entry.connectedTs,
+        lastActiveTs: entry.lastActiveTs,
+      });
+    }
+    clients.sort((a, b) => b.lastActiveTs - a.lastActiveTs || a.sessionId.localeCompare(b.sessionId));
+
+    let latestActiveTs = this.latestExternalActiveTs;
+    let latestActor = this.latestExternalActor;
+    if (latestActiveTs === null) {
+      const peeked = this.gateway.peekLatestExternalAgentActivity();
+      if (peeked) {
+        latestActiveTs = peeked.tsUtc;
+        latestActor = peeked.actor;
+      }
+    }
+
+    const activeMcpClients = this.mcpSessions.size;
+    const activeClientCount = activeMcpClients + activeWsClients;
+    return {
+      status: activeClientCount > 0 ? "online" : "idle",
+      activeMcpClients,
+      activeWsClients,
+      activeClientCount,
+      latestActiveTs,
+      latestActor,
+      clients,
+    };
+  }
+
+  /** Returns HUMAN-facing external AI connection metadata and current activity summary. */
+  getExternalAgentConnectionInfo(): ExternalAgentConnectionInfo {
+    const port = this.descriptor?.port ?? this.requestedPort;
+    const baseUrl = this.descriptor?.baseUrl ?? `http://127.0.0.1:${port}`;
+    const wsUrl = this.descriptor?.wsUrl ?? `ws://127.0.0.1:${port}/ws/events`;
+    const mcpUrl = this.descriptor?.mcpUrl ?? `http://127.0.0.1:${port}/mcp`;
+    return {
+      daemonStatus: "running",
+      mode: this.mode,
+      tradingMode: this.gateway.core.executionSeam.mode,
+      host: "127.0.0.1",
+      port,
+      baseUrl,
+      wsUrl,
+      mcpUrl,
+      externalAgentToken: this.tokens.EXTERNAL_AGENT,
+      rotatedTs: this.externalAgentRotatedTs,
+      persistedCredential: this.credentialPath !== null,
+      activity: this.getExternalAgentActivity(),
+    };
+  }
+
+  /**
+   * Immediately rotates the persisted EXTERNAL_AGENT bearer credential, updates
+   * service-descriptor.json, and terminates active EXTERNAL_AGENT MCP/WS sessions.
+   */
+  rotateExternalAgentToken(): ExternalAgentConnectionInfo {
+    const nextToken = randomBytes(24).toString("hex");
+    const rotatedTs = this.now();
+    this.tokens.EXTERNAL_AGENT = nextToken;
+    this.externalAgentRotatedTs = rotatedTs;
+    this.writeExternalAgentCredential({
+      token: nextToken,
+      createdTs: this.externalAgentCreatedTs,
+      rotatedTs,
+    });
+
+    if (this.descriptor) {
+      this.descriptor = {
+        ...this.descriptor,
+        tokens: { ...this.tokens },
+      };
+      this.writeServiceDescriptorFile(this.descriptor);
+    }
+
+    const sessionsToClose = Array.from(this.mcpSessions.values());
+    this.mcpSessions.clear();
+    for (const session of sessionsToClose) {
+      void session.close().catch(() => {});
+    }
+
+    for (const entry of Array.from(this.wsClients)) {
+      if (entry.principal === "EXTERNAL_AGENT") {
+        entry.unsubscribe();
+        entry.ws.close(4001, "Credential rotated");
+        this.wsClients.delete(entry);
+      }
+    }
+
+    return this.getExternalAgentConnectionInfo();
   }
 
   private authenticateToken(rawToken: string | null | undefined, actorHeader?: string): GatewayCallerContext | null {
@@ -296,6 +672,9 @@ export class GatewayServer {
       );
       throw new GatewayError("UNAUTHORIZED", 401, "Missing or invalid bearer token");
     }
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      this.recordExternalActivity(ctx.reportedActor ?? ctx.actorId);
+    }
     return ctx;
   }
 
@@ -312,6 +691,13 @@ export class GatewayServer {
     });
 
     server.on("upgrade", (req, socket, head) => {
+      const originCheck = validateRequestOriginAndHost(req);
+      if (!originCheck.ok) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
       let url: URL;
       try {
         url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -358,13 +744,35 @@ export class GatewayServer {
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
+        const connectedTs = this.now();
         const unsubscribe = this.gateway.eventStream.subscribe((event) => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify(event));
           }
         });
-        const clientEntry = { ws, unsubscribe };
+        const clientEntry: WsClientEntry = {
+          sessionId: `ws-${randomUUID()}`,
+          principal: ctx.principal,
+          actorId: ctx.actorId,
+          ...(ctx.reportedActor !== undefined ? { reportedActor: ctx.reportedActor } : {}),
+          connectedTs,
+          lastActiveTs: connectedTs,
+          ws,
+          unsubscribe,
+        };
         this.wsClients.add(clientEntry);
+        if (ctx.principal === "EXTERNAL_AGENT") {
+          this.recordExternalActivity(ctx.reportedActor ?? ctx.actorId, connectedTs);
+        }
+        const touchExternalWs = () => {
+          const ts = this.now();
+          clientEntry.lastActiveTs = ts;
+          if (ctx.principal === "EXTERNAL_AGENT") {
+            this.recordExternalActivity(ctx.reportedActor ?? ctx.actorId, ts);
+          }
+        };
+        ws.on("message", touchExternalWs);
+        ws.on("pong", touchExternalWs);
         ws.on("close", () => {
           unsubscribe();
           this.wsClients.delete(clientEntry);
@@ -378,13 +786,40 @@ export class GatewayServer {
 
     this.httpServer = server;
 
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.requestedPort, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          if (err.code === "EADDRINUSE") {
+            reject(
+              new Error(
+                `GatewayServer failed to bind 127.0.0.1:${this.requestedPort}: port is already in use (EADDRINUSE). Stop the existing Talaria process or override the port via --port or ${GATEWAY_PORT_ENV_VAR}.`,
+              ),
+            );
+            return;
+          }
+          reject(err);
+        };
+        server.once("error", onError);
+        server.listen(this.requestedPort, "127.0.0.1", () => {
+          server.off("error", onError);
+          resolve();
+        });
       });
-    });
+    } catch (error) {
+      this.httpServer = null;
+      this.wss = null;
+      try {
+        wss.close();
+      } catch {
+        // ignore close error on failed bind
+      }
+      try {
+        server.close();
+      } catch {
+        // ignore close error on failed bind
+      }
+      throw error;
+    }
 
     const addr = server.address();
     if (!addr || typeof addr === "string") {
@@ -403,15 +838,7 @@ export class GatewayServer {
       tokens: { ...this.tokens },
     };
     this.descriptor = descriptor;
-
-    if (this.descriptorPath) {
-      mkdirSync(path.dirname(this.descriptorPath), { recursive: true });
-      writeFileSync(this.descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      chmodSync(this.descriptorPath, 0o600);
-    }
+    this.writeServiceDescriptorFile(descriptor);
 
     return descriptor;
   }
@@ -474,24 +901,49 @@ export class GatewayServer {
       const parsedBody = await readJsonBody(req, this.maxBodyBytes);
       const existing = sessionId ? this.mcpSessions.get(sessionId) : undefined;
       if (existing) {
+        const ts = this.now();
+        existing.lastActiveTs = ts;
+        this.recordExternalActivity(existing.reportedActor ?? existing.actorId, ts);
         await existing.transport.handleRequest(req, res, parsedBody);
         return;
       }
       if (!sessionId && isInitializeRequest(parsedBody)) {
+        const clientInfoName =
+          parsedBody &&
+          typeof parsedBody === "object" &&
+          "params" in parsedBody &&
+          parsedBody.params &&
+          typeof parsedBody.params === "object" &&
+          "clientInfo" in parsedBody.params &&
+          parsedBody.params.clientInfo &&
+          typeof parsedBody.params.clientInfo === "object" &&
+          "name" in parsedBody.params.clientInfo &&
+          typeof parsedBody.params.clientInfo.name === "string"
+            ? parsedBody.params.clientInfo.name.trim()
+            : undefined;
+        const resolvedReportedActor =
+          ctx.reportedActor ?? (clientInfoName && clientInfoName.length > 0 ? clientInfoName : undefined);
         const mcpServer = createMcpServer(this.gateway, {
           actorId: ctx.actorId,
-          ...(ctx.reportedActor !== undefined ? { reportedActor: ctx.reportedActor } : {}),
+          ...(resolvedReportedActor !== undefined ? { reportedActor: resolvedReportedActor } : {}),
         });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sid) => {
+            const ts = this.now();
             this.mcpSessions.set(sid, {
+              sessionId: sid,
+              actorId: ctx.actorId,
+              ...(resolvedReportedActor !== undefined ? { reportedActor: resolvedReportedActor } : {}),
+              connectedTs: ts,
+              lastActiveTs: ts,
               transport,
               close: async () => {
                 await transport.close();
                 await mcpServer.close();
               },
             });
+            this.recordExternalActivity(resolvedReportedActor ?? ctx.actorId, ts);
           },
           onsessionclosed: (sid) => {
             this.mcpSessions.delete(sid);
@@ -571,6 +1023,9 @@ export class GatewayServer {
         sendJson(res, 404, { error: "MCP session not found", code: "NOT_FOUND" });
         return;
       }
+      const ts = this.now();
+      existing.lastActiveTs = ts;
+      this.recordExternalActivity(existing.reportedActor ?? existing.actorId, ts);
       await existing.transport.handleRequest(req, res);
       return;
     }
@@ -593,20 +1048,21 @@ export class GatewayServer {
     let ctx: GatewayCallerContext | null = null;
 
     try {
-      const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-      if (originHeader !== undefined) {
-        if (!isAllowedLoopbackOrigin(originHeader)) {
-          sendJson(res, 403, {
-            error: `Cross-origin request rejected for origin: ${originHeader}`,
-            code: "FORBIDDEN_ORIGIN",
-          });
-          return;
-        }
-        res.setHeader("access-control-allow-origin", originHeader);
+      const originCheck = validateRequestOriginAndHost(req);
+      if (!originCheck.ok) {
+        sendJson(res, originCheck.statusCode, {
+          error: originCheck.error,
+          code: originCheck.code,
+        });
+        return;
+      }
+
+      if (originCheck.allowedOrigin !== undefined) {
+        res.setHeader("access-control-allow-origin", originCheck.allowedOrigin);
         res.setHeader("vary", "Origin");
         res.setHeader(
           "access-control-allow-headers",
-          "Authorization, Content-Type, Mcp-Session-Id",
+          "Authorization, Content-Type, Mcp-Session-Id, X-Talaria-Actor",
         );
         res.setHeader("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
       }
@@ -1114,6 +1570,25 @@ export class GatewayServer {
       if (method === "GET" && pathname === "/api/system/state") {
         const state = await this.gateway.getSystemState(ctx);
         sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/external-agent/activity") {
+        this.gateway.authorizeExternalAgentActivityRead(ctx);
+        sendJson(res, 200, this.getExternalAgentActivity());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/external-agent/connect") {
+        this.gateway.authorizeExternalAgentConnectRead(ctx);
+        sendJson(res, 200, this.getExternalAgentConnectionInfo());
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/external-agent/rotate") {
+        this.gateway.authorizeExternalAgentTokenRotate(ctx);
+        const updated = this.rotateExternalAgentToken();
+        sendJson(res, 200, updated);
         return;
       }
 

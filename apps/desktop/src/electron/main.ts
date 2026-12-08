@@ -236,6 +236,90 @@ export function attachWindowSecurityGuards(
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 }
 
+export interface WebRequestSessionLike {
+  readonly webRequest: {
+    onBeforeSendHeaders(
+      filter: { readonly urls: string[] },
+      listener: (
+        details: {
+          readonly url: string;
+          readonly webContentsId?: number;
+          readonly requestHeaders: Record<string, string>;
+        },
+        callback: (response: { cancel?: boolean; requestHeaders?: Record<string, string> }) => void,
+      ) => void,
+    ): void;
+    onHeadersReceived(
+      filter: { readonly urls: string[] },
+      listener: (
+        details: {
+          readonly url: string;
+          readonly webContentsId?: number;
+          readonly responseHeaders?: Record<string, string[]>;
+        },
+        callback: (response: {
+          cancel?: boolean;
+          responseHeaders?: Record<string, string[]>;
+        }) => void,
+      ) => void,
+    ): void;
+  };
+}
+
+/**
+ * Bridges `file://` renderer requests in Electron from ambiguous `Origin: null` to the
+ * daemon loopback origin ONLY for the active trusted workbench webContents.
+ */
+export function installDesktopRendererOriginBridge(
+  session: WebRequestSessionLike,
+  deps: {
+    readonly baseUrl: string;
+    readonly wsUrl: string;
+    readonly rendererHtml: string;
+    readonly getTrustedWebContents: () => { readonly id: number; getURL(): string } | null;
+  },
+): void {
+  const gatewayOrigin = new URL(deps.baseUrl).origin;
+  const urlPatterns = [`${deps.baseUrl}/*`, `${deps.wsUrl}*`];
+
+  const isTrustedFileRenderer = (webContentsId: number | undefined): boolean => {
+    const trusted = deps.getTrustedWebContents();
+    if (!trusted || webContentsId !== trusted.id) return false;
+    return isAllowedRendererNavigation(trusted.getURL(), { rendererHtml: deps.rendererHtml });
+  };
+
+  session.webRequest.onBeforeSendHeaders({ urls: urlPatterns }, (details, callback) => {
+    if (!isTrustedFileRenderer(details.webContentsId)) {
+      callback({ requestHeaders: details.requestHeaders });
+      return;
+    }
+    const headers = { ...details.requestHeaders };
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "origin" && headers[key] === "null") {
+        headers[key] = gatewayOrigin;
+      }
+    }
+    callback({ requestHeaders: headers });
+  });
+
+  session.webRequest.onHeadersReceived({ urls: urlPatterns }, (details, callback) => {
+    const responseHeaders = details.responseHeaders ? { ...details.responseHeaders } : undefined;
+    if (!responseHeaders || !isTrustedFileRenderer(details.webContentsId)) {
+      callback({ responseHeaders });
+      return;
+    }
+    for (const key of Object.keys(responseHeaders)) {
+      if (key.toLowerCase() === "access-control-allow-origin") {
+        const vals = responseHeaders[key] ?? [];
+        if (vals.includes(gatewayOrigin)) {
+          responseHeaders[key] = ["null"];
+        }
+      }
+    }
+    callback({ responseHeaders });
+  });
+}
+
 export async function startElectronWorkbench(
   argv: readonly string[] = process.argv.slice(1),
 ): Promise<void> {
@@ -272,6 +356,7 @@ export async function startElectronWorkbench(
   const rendererHtml = path.resolve(currentDir, "../renderer/index.html");
 
   let mainWindow: BrowserWindow | null = null;
+  let originBridgeInstalled = false;
 
   registerWorkbenchIpcHandlers(ipcMain, {
     getMainWindow: () => mainWindow,
@@ -294,6 +379,16 @@ export async function startElectronWorkbench(
     const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath));
     suppressNativeWindowTitle(win);
     attachWindowSecurityGuards(win, { rendererHtml, devUrl });
+    if (!devUrl && !originBridgeInstalled) {
+      originBridgeInstalled = true;
+      installDesktopRendererOriginBridge(win.webContents.session, {
+        baseUrl: connection.baseUrl,
+        wsUrl: connection.wsUrl,
+        rendererHtml,
+        getTrustedWebContents: () =>
+          mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null,
+      });
+    }
 
     mainWindow = win;
     win.on("closed", () => {

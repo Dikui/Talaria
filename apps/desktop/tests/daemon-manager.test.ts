@@ -164,6 +164,7 @@ describe("DaemonManager", () => {
     const liveManager = new DaemonManager({
       dataDir,
       pluginsDir,
+      port: 0,
       mode: "live",
       inProcess: true,
     });
@@ -202,6 +203,7 @@ describe("DaemonManager", () => {
     const liveManager2 = new DaemonManager({
       dataDir: dataDir2,
       pluginsDir,
+      port: 0,
       mode: "live",
       inProcess: true,
     });
@@ -223,6 +225,7 @@ describe("DaemonManager", () => {
     const manager = new DaemonManager({
       dataDir,
       pluginsDir,
+      port: 0,
       mode: "demo",
       inProcess: true,
       keepDaemonOnClose: false,
@@ -247,6 +250,38 @@ describe("DaemonManager", () => {
     manager.setKeepDaemonOnClose(false);
     await manager.handleAppQuit();
     await expect(fetch(`${conn.baseUrl}/health`)).rejects.toThrow();
+  });
+
+  it("uses fixed gateway port (TALARIA_GATEWAY_PORT / default 47821) when DaemonManager port is omitted", async () => {
+    const probe = http.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const fixedPort = (probe.address() as { port: number }).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const dataDir = makeTempDir();
+    const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");
+    const prevEnv = process.env.TALARIA_GATEWAY_PORT;
+    process.env.TALARIA_GATEWAY_PORT = String(fixedPort);
+    try {
+      const manager = new DaemonManager({
+        dataDir,
+        pluginsDir,
+        mode: "demo",
+        inProcess: true,
+        keepDaemonOnClose: false,
+      });
+      cleanups.push(() => manager.forceStop());
+
+      const conn = await manager.ensureDaemon();
+      expect(conn.baseUrl).toBe(`http://127.0.0.1:${fixedPort}`);
+      expect(conn.wsUrl).toBe(`ws://127.0.0.1:${fixedPort}/ws/events`);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.TALARIA_GATEWAY_PORT;
+      } else {
+        process.env.TALARIA_GATEWAY_PORT = prevEnv;
+      }
+    }
   });
 });
 

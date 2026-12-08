@@ -1023,4 +1023,76 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(screen.getByTestId("vela-bb-range-1H").dataset.active).toBeUndefined();
     expect(spy.toast).toHaveBeenCalledWith(expect.stringContaining("快照回放"), "info");
   });
+
+  it("registers External AI Connect topbar action with live status sync and opens modal", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gatewayClient = {
+      ...makeFakeGatewayClient(),
+      getExternalAgentActivity: vi.fn(async () => ({
+        status: "online" as const,
+        activeMcpClients: 1,
+        activeWsClients: 0,
+        activeClientCount: 1,
+        latestActiveTs: 1_700_000_000_000,
+        latestActor: "antigravity",
+        clients: [],
+      })),
+      getExternalAgentConnectInfo: vi.fn(async () => ({
+        daemonStatus: "running" as const,
+        mode: "live" as const,
+        tradingMode: "ANALYSIS_ONLY",
+        host: "127.0.0.1" as const,
+        port: 47821,
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        mcpUrl: "http://127.0.0.1:47821/mcp",
+        externalAgentToken: "tok-ext-1234567890abcdef",
+        rotatedTs: 1_700_000_000_000,
+        persistedCredential: true,
+        activity: {
+          status: "online" as const,
+          activeMcpClients: 1,
+          activeWsClients: 0,
+          activeClientCount: 1,
+          latestActiveTs: 1_700_000_000_000,
+          latestActor: "antigravity",
+          clients: [],
+        },
+      })),
+    } as unknown as TalariaGatewayClient;
+
+    render(
+      <WorkbenchContext.Provider value={makeWorkbenchContextValue({ locale: "en" })}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const ctx = spy.getContext();
+    const topbarList = widgetActions("topbar", ctx);
+    const connectAct = topbarList.find((a) => a.id === TALARIA_ACTION_IDS.externalAiConnect);
+    expect(connectAct).toBeDefined();
+
+    const trigger = screen.getByTestId("external-ai-connect-trigger");
+    await waitFor(() => {
+      expect(trigger.getAttribute("data-agent-status")).toBe("online");
+    });
+
+    await act(async () => {
+      connectAct!.run(ctx);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("external-ai-connect-dialog")).toBeTruthy();
+      expect(screen.getByTestId("external-ai-mcp-url").textContent).toBe(
+        "http://127.0.0.1:47821/mcp",
+      );
+    });
+  });
 });
