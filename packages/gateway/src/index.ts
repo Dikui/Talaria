@@ -50,3 +50,13 @@ export {
   type UpsertAlertRuleInput,
   type UpsertWatchlistInput,
 } from "./permission-gateway.js";
+export {
+  WakeupHub,
+  WakeupNotFoundError,
+  WakeupTransitionConflictError,
+  WebhookValidationError,
+  sanitizeWebhookUrlForAudit,
+  validateWebhookUrl,
+  type WakeupHubOptions,
+  type WakeupListFilter,
+} from "./wakeup-hub.js";

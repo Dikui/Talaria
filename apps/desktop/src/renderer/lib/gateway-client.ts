@@ -36,14 +36,23 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  SetWebhookConfigInput,
   SnapshotReason,
   SnapshotReplayPayload,
   SyncLocalDatasetsInput,
   SystemTradingMode,
   Timeframe,
+  TriggerWakeupInput,
+  TriggerWakeupResult,
+  UpdateWakeupStatusInput,
   VenueDataCapability,
   VenueDescriptor,
   ViewingCacheStats,
+  WakeupEvent,
+  WakeupFocusState,
+  WakeupSource,
+  WakeupStatus,
+  WebhookState,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
 
@@ -341,6 +350,18 @@ export interface TalariaGatewayClient {
   getExternalAgentActivity?(): Promise<ExternalAgentActivitySummary>;
   getExternalAgentConnectInfo?(): Promise<ExternalAgentConnectionInfo>;
   rotateExternalAgentToken?(): Promise<ExternalAgentConnectionInfo>;
+  triggerWakeup?(input: TriggerWakeupInput): Promise<TriggerWakeupResult>;
+  getActiveWakeupFocus?(markRead?: boolean): Promise<WakeupFocusState>;
+  clearActiveWakeupFocus?(): Promise<WakeupFocusState>;
+  listWakeupEvents?(filter?: {
+    readonly limit?: number;
+    readonly status?: WakeupStatus;
+    readonly source?: WakeupSource;
+    readonly instrumentId?: string;
+  }): Promise<readonly WakeupEvent[]>;
+  updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
+  getWebhookState?(limit?: number): Promise<WebhookState>;
+  setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -881,6 +902,59 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/external-agent/rotate", {
       method: "POST",
       body: JSON.stringify({}),
+    });
+  }
+
+  triggerWakeup(input: TriggerWakeupInput): Promise<TriggerWakeupResult> {
+    return this.requestJson("/api/wakeups", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  getActiveWakeupFocus(markRead?: boolean): Promise<WakeupFocusState> {
+    const query =
+      markRead !== undefined ? `?markRead=${markRead ? "true" : "false"}` : "";
+    return this.requestJson(`/api/wakeups/focus${query}`);
+  }
+
+  clearActiveWakeupFocus(): Promise<WakeupFocusState> {
+    return this.requestJson("/api/wakeups/focus", {
+      method: "DELETE",
+    });
+  }
+
+  listWakeupEvents(filter?: {
+    readonly limit?: number;
+    readonly status?: WakeupStatus;
+    readonly source?: WakeupSource;
+    readonly instrumentId?: string;
+  }): Promise<readonly WakeupEvent[]> {
+    const params = new URLSearchParams();
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    if (filter?.status !== undefined) params.set("status", filter.status);
+    if (filter?.source !== undefined) params.set("source", filter.source);
+    if (filter?.instrumentId !== undefined) params.set("instrumentId", filter.instrumentId);
+    const qs = params.toString();
+    return this.requestJson(qs ? `/api/wakeups?${qs}` : "/api/wakeups");
+  }
+
+  updateWakeupStatus(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent> {
+    return this.requestJson(`/api/wakeups/${encodeURIComponent(wakeupId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  getWebhookState(limit?: number): Promise<WebhookState> {
+    const query = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/wakeups/webhook${query}`);
+  }
+
+  setWebhookConfig(input: SetWebhookConfigInput): Promise<WebhookState> {
+    return this.requestJson("/api/wakeups/webhook", {
+      method: "PUT",
+      body: JSON.stringify(input),
     });
   }
 

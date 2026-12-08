@@ -47,6 +47,7 @@ export const TALARIA_ACTION_IDS = {
   latchingStop: "talaria.latching-stop",
   contextPriceAlertBody: "talaria.context.price-alert-body",
   contextPriceAlertAxis: "talaria.context.price-alert-axis",
+  contextWakeAiBody: "talaria.context.wake-ai-body",
 } as const;
 
 export const TALARIA_ATTACHMENT_IDS = {
@@ -127,6 +128,7 @@ export interface TalariaChromeCallbacks {
   readonly onApplyIntradayRange?: (preset: TalariaIntradayRangePreset) => Promise<void> | void;
   readonly onPortalsChange?: (portals: TalariaChromePortals) => void;
   readonly onAlertsDockStateChange?: (state: TalariaAlertsDockState) => void;
+  readonly onSelectWakeupBar?: (ts: number) => void;
 }
 
 interface DockStripElements {
@@ -219,6 +221,10 @@ const MSG_ACTION_PRICE_ALERT = msg(
   "talaria.action.createPriceAlert",
   "Create Price Alert at Cursor",
 );
+const MSG_ACTION_WAKE_AI_BAR = msg(
+  "talaria.action.wakeAiBar",
+  "Select Bar for Wake AI",
+);
 
 const TALARIA_LOCALE_EN: LocalePack = {
   locale: "en",
@@ -232,6 +238,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
     "talaria.action.latchingStop": "Latching Stop",
     "talaria.action.createPriceAlert": "Create Price Alert",
+    "talaria.action.wakeAiBar": "Select Bar for Wake AI",
   },
 };
 
@@ -247,6 +254,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.freezeSnapshot": "冻结证据快照",
     "talaria.action.latchingStop": "紧急停机",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
+    "talaria.action.wakeAiBar": "选中 K 线用于唤醒 AI",
   },
 };
 
@@ -1853,6 +1861,25 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
     run: (ctx) => {
       const state = getOrCreateHostState(ctx.host);
       handleQuickPriceAlertAction(state, ctx);
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.contextWakeAiBody,
+    target: "context:body",
+    label: MSG_ACTION_WAKE_AI_BAR,
+    icon: "talaria-connect",
+    order: -45,
+    when: (ctx) =>
+      ctx.pointer?.paneKind === "price" &&
+      ctx.pointer.time !== null &&
+      Number.isFinite(ctx.pointer.time),
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      const time = ctx.pointer?.time;
+      if (time !== null && time !== undefined && Number.isFinite(time)) {
+        state.callbacks.onSelectWakeupBar?.(time);
+      }
     },
   });
 

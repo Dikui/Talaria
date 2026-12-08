@@ -12,6 +12,7 @@ import type {
   Timeframe,
 } from "./market.js";
 import type { ChartOverlay, MarketBriefing } from "./overlay.js";
+import type { WakeupEvent } from "./wakeup.js";
 import type { ObservationWatchlist } from "./watchlist.js";
 
 export interface CoreIndicatorPoint {
@@ -102,6 +103,16 @@ export type CoreEvent =
       readonly type: "alert.triggered";
       readonly tsUtc: number;
       readonly trigger: AlertTriggerEvent;
+    }
+  | {
+      readonly type: "wakeup.created";
+      readonly tsUtc: number;
+      readonly wakeup: WakeupEvent;
+    }
+  | {
+      readonly type: "wakeup.updated";
+      readonly tsUtc: number;
+      readonly wakeup: WakeupEvent;
     }
   | {
       readonly type: "alert.updated";

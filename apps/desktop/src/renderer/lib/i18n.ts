@@ -14,6 +14,8 @@ import type {
   ProposalDraftKind,
   SystemTradingMode,
   Timeframe,
+  WakeupSource,
+  WakeupStatus,
 } from "@talaria/types";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
 import {
@@ -587,6 +589,51 @@ export interface WorkbenchMessages {
     readonly disconnectedNotice: string;
     readonly unavailableNotice: string;
     readonly activeClientsTitle: string;
+  };
+  readonly wakeup: {
+    readonly barLabel: string;
+    readonly selectHint: string;
+    readonly rangePickBtn: string;
+    readonly rangePickActive: string;
+    readonly clearSelectionBtn: string;
+    readonly modeLive: string;
+    readonly modeBacktest: string;
+    readonly modeLiveHint: string;
+    readonly modeBacktestHint: string;
+    readonly notePlaceholder: string;
+    readonly wakeAiBtn: string;
+    readonly wakingBtn: string;
+    readonly focusLabel: string;
+    readonly focusIdle: string;
+    readonly statusLabels: Readonly<Record<WakeupStatus, string>>;
+    readonly sourceLabels: Readonly<Record<WakeupSource, string>>;
+    readonly offlineGuidance: string;
+    readonly onlineSuccess: (wakeupId: string, webhookQueued: boolean) => string;
+    readonly clipboardCopiedSuffix: string;
+    readonly clipboardFallbackNotice: string;
+    readonly openConnectBtn: string;
+    readonly webhookBtn: string;
+    readonly webhookOn: string;
+    readonly webhookOff: string;
+    readonly webhookTitle: string;
+    readonly webhookEnabledLabel: string;
+    readonly webhookUrlLabel: string;
+    readonly webhookUrlPlaceholder: string;
+    readonly webhookSaveBtn: string;
+    readonly webhookSavingBtn: string;
+    readonly webhookSavedNotice: string;
+    readonly webhookDeliveriesTitle: string;
+    readonly webhookNoDeliveries: string;
+    readonly historyToggle: (count: number) => string;
+    readonly historyTitle: string;
+    readonly emptyWakeups: string;
+    readonly clearFocusBtn: string;
+    readonly markCompletedBtn: string;
+    readonly inspectSnapshotBtn: string;
+    readonly singleBarTag: string;
+    readonly barRangeTag: (count: number) => string;
+    readonly overlayTag: string;
+    readonly cutoffLabel: string;
   };
 }
 
@@ -1380,6 +1427,62 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     unavailableNotice: "当前网关客户端未提供外部 AI 接入管理接口。",
     activeClientsTitle: "当前在线客户端",
   },
+  wakeup: {
+    barLabel: "协同唤醒",
+    selectHint: "单击 K 线、Shift+拖拽区间或选中画线",
+    rangePickBtn: "框选区间",
+    rangePickActive: "拖拽或依次点两根 K 线",
+    clearSelectionBtn: "清除",
+    modeLive: "实盘·全量",
+    modeBacktest: "回测·防前视",
+    modeLiveHint: "允许 AI 读取选中前后直至最新实盘全量数据",
+    modeBacktestHint: "严格截断至选区末端，禁止偷看未来数据",
+    notePlaceholder: "可选备注（如：确认假跌破收回与流动性支撑）...",
+    wakeAiBtn: "唤醒 AI",
+    wakingBtn: "发送中...",
+    focusLabel: "当前焦点",
+    focusIdle: "空闲（暂无唤醒焦点）",
+    statusLabels: {
+      WAITING_AGENT: "等待 AI 读取",
+      READ_BY_AGENT: "AI 已读取",
+      COMPLETED: "已完成",
+    },
+    sourceLabels: {
+      HUMAN: "人工",
+      SCRIPT: "脚本预警",
+    },
+    offlineGuidance:
+      "当前未检测到在线外部 AI 客户端：锚点包已复制到剪贴板，可直接粘贴到 Antigravity / Claude / Cursor 对话框，或启用 Webhook 回调推送。",
+    onlineSuccess: (wakeupId, webhookQueued) =>
+      webhookQueued
+        ? `已写入网关焦点 (${wakeupId}) 并排队 Webhook 推送。`
+        : `已写入网关焦点 (${wakeupId})，在线外部 AI 可免粘贴直读。`,
+    clipboardCopiedSuffix: "剪贴板锚点包已就绪。",
+    clipboardFallbackNotice: "剪贴板写入受限，但已成功更新网关当前焦点。",
+    openConnectBtn: "外部 AI / Webhook",
+    webhookBtn: "Webhook",
+    webhookOn: "开",
+    webhookOff: "关",
+    webhookTitle: "Webhook HTTP POST 回调",
+    webhookEnabledLabel: "启用 Webhook 唤醒推送（异步非阻塞、记录审计）",
+    webhookUrlLabel: "目标 URL (http / https)",
+    webhookUrlPlaceholder: "http://127.0.0.1:8787/talaria-wakeup",
+    webhookSaveBtn: "保存 Webhook",
+    webhookSavingBtn: "保存中...",
+    webhookSavedNotice: "Webhook 配置已保存。",
+    webhookDeliveriesTitle: "最近投递记录",
+    webhookNoDeliveries: "暂无 Webhook 投递记录",
+    historyToggle: (count) => `唤醒记录 (${count})`,
+    historyTitle: "近期唤醒事件",
+    emptyWakeups: "暂无唤醒事件记录。在图表选择 K 线/区间/画线后点击“唤醒 AI”，或等待脚本预警触发。",
+    clearFocusBtn: "清空焦点",
+    markCompletedBtn: "标记完成",
+    inspectSnapshotBtn: "回放快照",
+    singleBarTag: "单根 K 线",
+    barRangeTag: (count) => `${count} 根区间`,
+    overlayTag: "图表画线",
+    cutoffLabel: "截断",
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -2166,6 +2269,62 @@ const EN_MESSAGES: WorkbenchMessages = {
     disconnectedNotice: "Disconnected from Talaria daemon. Reconnect to inspect status or rotate credentials.",
     unavailableNotice: "External AI connect API is unavailable on this gateway client.",
     activeClientsTitle: "Connected Clients",
+  },
+  wakeup: {
+    barLabel: "Wake AI",
+    selectHint: "Click bar, Shift+drag range, or select overlay",
+    rangePickBtn: "Select Range",
+    rangePickActive: "Drag or click 2 bars",
+    clearSelectionBtn: "Clear",
+    modeLive: "LIVE",
+    modeBacktest: "BACKTEST",
+    modeLiveHint: "AI can read full history up to latest live bar",
+    modeBacktestHint: "Strict cutoff locked to selection end (no lookahead)",
+    notePlaceholder: "Optional note (e.g. inspect sweep & liquidity)...",
+    wakeAiBtn: "Wake AI",
+    wakingBtn: "Sending...",
+    focusLabel: "Focus",
+    focusIdle: "Idle (no active focus)",
+    statusLabels: {
+      WAITING_AGENT: "Waiting AI",
+      READ_BY_AGENT: "Read by AI",
+      COMPLETED: "Completed",
+    },
+    sourceLabels: {
+      HUMAN: "HUMAN",
+      SCRIPT: "SCRIPT",
+    },
+    offlineGuidance:
+      "No external AI client connected: anchor packet copied to clipboard—paste it into Antigravity / Claude / Cursor, or enable Webhook delivery.",
+    onlineSuccess: (wakeupId, webhookQueued) =>
+      webhookQueued
+        ? `Gateway focus updated (${wakeupId}) and Webhook queued.`
+        : `Gateway focus updated (${wakeupId}); connected AI can read without pasting.`,
+    clipboardCopiedSuffix: "Clipboard anchor packet copied.",
+    clipboardFallbackNotice: "Clipboard unavailable; gateway active focus was still updated.",
+    openConnectBtn: "Connect / Webhook",
+    webhookBtn: "Webhook",
+    webhookOn: "ON",
+    webhookOff: "OFF",
+    webhookTitle: "Webhook HTTP POST Callback",
+    webhookEnabledLabel: "Enable async HTTP POST Webhook delivery (audited, non-blocking)",
+    webhookUrlLabel: "Target URL (http / https)",
+    webhookUrlPlaceholder: "http://127.0.0.1:8787/talaria-wakeup",
+    webhookSaveBtn: "Save Webhook",
+    webhookSavingBtn: "Saving...",
+    webhookSavedNotice: "Webhook settings saved.",
+    webhookDeliveriesTitle: "Recent Deliveries",
+    webhookNoDeliveries: "No webhook deliveries yet",
+    historyToggle: (count) => `Wakeups (${count})`,
+    historyTitle: "Recent Wakeup Events",
+    emptyWakeups: "No wakeup events yet. Select a bar, range, or overlay and click Wake AI, or wait for a SCRIPT alert.",
+    clearFocusBtn: "Clear Focus",
+    markCompletedBtn: "Complete",
+    inspectSnapshotBtn: "Replay Snapshot",
+    singleBarTag: "Single Bar",
+    barRangeTag: (count) => `${count} Bars`,
+    overlayTag: "Overlay",
+    cutoffLabel: "Cutoff",
   },
 };
 

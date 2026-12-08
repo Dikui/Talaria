@@ -151,13 +151,13 @@ function parseTextContent(result: { content: Array<{ type: string; text?: string
 }
 
 describe("Talaria MCP Server", () => {
-  it("exposes ONLY the 11 controlled tools and no forbidden execution tools", async () => {
+  it("exposes ONLY the 20 controlled tools and no forbidden execution tools", async () => {
     const { client } = await setupMcpTest();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(names).toHaveLength(17);
+    expect(names).toHaveLength(20);
   });
 
   it("executes all 11 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
@@ -409,6 +409,66 @@ describe("Talaria MCP Server", () => {
     };
     expect(datasetsPayload.datasets.length).toBeGreaterThanOrEqual(1);
     expect(datasetsPayload.datasets[0]?.derivativeCoverages?.length).toBeGreaterThan(0);
+
+    // 10. get_active_wakeup_focus, list_wakeup_events, update_wakeup_status
+    const triggerRes = await gateway.triggerWakeup(
+      { principal: "HUMAN", actorId: "trader-1" },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        anchor: {
+          kind: "single_bar",
+          startTs: baseTs + 60_000,
+          endTs: baseTs + 60_000,
+          barCount: 1,
+          label: "Bar 2 @ 50300.0",
+        },
+        note: "Check bar 2",
+      },
+    );
+    const focusRes = await client.callTool({
+      name: "get_active_wakeup_focus",
+      arguments: {},
+    });
+    expect(focusRes.isError).toBeFalsy();
+    const focusPayload = parseTextContent(focusRes as never) as {
+      status: string;
+      activeWakeup: { wakeupId: string; status: string; snapshotId: string };
+    };
+    expect(focusPayload.status).toBe("READ_BY_AGENT");
+    expect(focusPayload.activeWakeup.wakeupId).toBe(triggerRes.wakeup.wakeupId);
+    expect(focusPayload.activeWakeup.snapshotId).toBe(triggerRes.snapshotId);
+
+    const listWakeupsRes = await client.callTool({
+      name: "list_wakeup_events",
+      arguments: { limit: 10 },
+    });
+    expect(listWakeupsRes.isError).toBeFalsy();
+    const listWakeupsPayload = parseTextContent(listWakeupsRes as never) as {
+      wakeups: Array<{ wakeupId: string }>;
+      activeWakeupId: string | null;
+    };
+    expect(listWakeupsPayload.activeWakeupId).toBe(triggerRes.wakeup.wakeupId);
+    expect(
+      listWakeupsPayload.wakeups.some((w) => w.wakeupId === triggerRes.wakeup.wakeupId),
+    ).toBe(true);
+
+    const completeRes = await client.callTool({
+      name: "update_wakeup_status",
+      arguments: {
+        wakeupId: triggerRes.wakeup.wakeupId,
+        status: "COMPLETED",
+        resultSummary: "Analyzed structure and verified level",
+      },
+    });
+    expect(completeRes.isError).toBeFalsy();
+    const completedWakeup = parseTextContent(completeRes as never) as {
+      status: string;
+      resultSummary?: string;
+    };
+    expect(completedWakeup.status).toBe("COMPLETED");
+    expect(completedWakeup.resultSummary).toBe("Analyzed structure and verified level");
 
     // Verify audit records exist for EXTERNAL_AGENT (both ALLOW and DENY)
     const audits = await gateway.listAuditRecords({ principal: "HUMAN", actorId: "auditor" });
