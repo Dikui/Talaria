@@ -34,12 +34,19 @@ import {
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
+  type SetWebhookConfigInput,
   type SnapshotReplayPayload,
   type SystemTradingMode,
   type Timeframe,
+  type TriggerWakeupInput,
+  type TriggerWakeupResult,
+  type UpdateWakeupStatusInput,
   type VenueDataCapability,
   type VenueDescriptor,
   type ViewingCacheStats,
+  type WakeupEvent,
+  type WakeupFocusState,
+  type WebhookState,
 } from "@talaria/types";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { VelaWorkbenchHost, type VelaWorkbenchHostProps } from "./components/VelaWorkbenchHost.js";
@@ -417,6 +424,13 @@ export function App({
   const [focusedReplay, setFocusedReplay] = useState<ReplayRuntimeState | null>(null);
   const focusedReplayRef = useRef<ReplayRuntimeState | null>(null);
   focusedReplayRef.current = focusedReplay;
+  const [wakeupFocus, setWakeupFocus] = useState<WakeupFocusState>({
+    status: "IDLE",
+    activeWakeup: null,
+    waitingCount: 0,
+  });
+  const [recentWakeups, setRecentWakeups] = useState<readonly WakeupEvent[]>([]);
+  const [webhookState, setWebhookState] = useState<WebhookState | null>(null);
 
   const [settingsMenuOpen, setSettingsMenuOpen] = useState<boolean>(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
@@ -1051,6 +1065,9 @@ export function App({
         viewingCacheStatsRes,
         microState,
         pinnedState,
+        wakeupFocusRes,
+        wakeupListRes,
+        webhookStateRes,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1100,6 +1117,23 @@ export function App({
         gatewayClient.listPinnedCollectors
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
+        gatewayClient.getActiveWakeupFocus
+          ? gatewayClient.getActiveWakeupFocus(false).catch(() => ({
+              status: "IDLE" as const,
+              activeWakeup: null,
+              waitingCount: 0,
+            }))
+          : Promise.resolve({
+              status: "IDLE" as const,
+              activeWakeup: null,
+              waitingCount: 0,
+            }),
+        gatewayClient.listWakeupEvents
+          ? gatewayClient.listWakeupEvents({ limit: 30 }).catch(() => [] as readonly WakeupEvent[])
+          : Promise.resolve([] as readonly WakeupEvent[]),
+        gatewayClient.getWebhookState
+          ? gatewayClient.getWebhookState(20).catch(() => null)
+          : Promise.resolve(null as WebhookState | null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1118,6 +1152,9 @@ export function App({
       setRecentLiquidations(microState.recentLiquidations);
       setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
+      setWakeupFocus(wakeupFocusRes);
+      setRecentWakeups(wakeupListRes);
+      setWebhookState(webhookStateRes);
       setPlugins(pluginList);
       setBriefings(briefingList);
       setDrafts(draftList);
@@ -1520,6 +1557,41 @@ export function App({
           if (gatewayClient.listSnapshots) {
             void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
           }
+        } else if (event.type === "wakeup.created") {
+          setRecentWakeups((prev) => {
+            const next = [event.wakeup, ...prev.filter((w) => w.wakeupId !== event.wakeup.wakeupId)].slice(
+              0,
+              50,
+            );
+            setWakeupFocus({
+              status: event.wakeup.status,
+              activeWakeup: event.wakeup,
+              waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+            });
+            return next;
+          });
+          if (gatewayClient.getWebhookState) {
+            void gatewayClient.getWebhookState(20).then(setWebhookState).catch(() => {});
+          }
+        } else if (event.type === "wakeup.updated") {
+          setRecentWakeups((prev) => {
+            const exists = prev.some((w) => w.wakeupId === event.wakeup.wakeupId);
+            const next = exists
+              ? prev.map((w) => (w.wakeupId === event.wakeup.wakeupId ? event.wakeup : w))
+              : [event.wakeup, ...prev].slice(0, 50);
+            setWakeupFocus((cur) => {
+              const nextActive =
+                cur.activeWakeup?.wakeupId === event.wakeup.wakeupId
+                  ? event.wakeup
+                  : cur.activeWakeup;
+              return {
+                status: nextActive ? nextActive.status : cur.status,
+                activeWakeup: nextActive,
+                waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+              };
+            });
+            return next;
+          });
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
         }
@@ -2370,6 +2442,102 @@ export function App({
     [],
   );
 
+  const refreshWakeupState = useCallback(async () => {
+    const [focusRes, listRes, webhookRes] = await Promise.all([
+      gatewayClient.getActiveWakeupFocus
+        ? gatewayClient.getActiveWakeupFocus(false).catch(() => null)
+        : Promise.resolve(null),
+      gatewayClient.listWakeupEvents
+        ? gatewayClient.listWakeupEvents({ limit: 30 }).catch(() => null)
+        : Promise.resolve(null),
+      gatewayClient.getWebhookState
+        ? gatewayClient.getWebhookState(20).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (focusRes) setWakeupFocus(focusRes);
+    if (listRes) setRecentWakeups(listRes);
+    if (webhookRes) setWebhookState(webhookRes);
+  }, [gatewayClient]);
+
+  const triggerWakeup = useCallback(
+    async (input: TriggerWakeupInput): Promise<TriggerWakeupResult> => {
+      if (!gatewayClient.triggerWakeup) {
+        throw new Error("Wakeup trigger API not configured");
+      }
+      const res = await gatewayClient.triggerWakeup(input);
+      setRecentWakeups((prev) => {
+        const next = [res.wakeup, ...prev.filter((w) => w.wakeupId !== res.wakeup.wakeupId)].slice(
+          0,
+          50,
+        );
+        setWakeupFocus({
+          status: res.wakeup.status,
+          activeWakeup: res.wakeup,
+          waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+        });
+        return next;
+      });
+      if (gatewayClient.listSnapshots) {
+        void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
+      }
+      if (gatewayClient.listAuditRecords) {
+        void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      }
+      if (res.webhookQueued && gatewayClient.getWebhookState) {
+        setTimeout(() => {
+          void gatewayClient.getWebhookState?.(20).then(setWebhookState).catch(() => {});
+        }, 250);
+      }
+      return res;
+    },
+    [gatewayClient],
+  );
+
+  const clearActiveWakeupFocus = useCallback(async () => {
+    if (!gatewayClient.clearActiveWakeupFocus) return;
+    const next = await gatewayClient.clearActiveWakeupFocus();
+    setWakeupFocus(next);
+  }, [gatewayClient]);
+
+  const updateWakeupStatus = useCallback(
+    async (wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent> => {
+      if (!gatewayClient.updateWakeupStatus) {
+        throw new Error("Wakeup update API not configured");
+      }
+      const updated = await gatewayClient.updateWakeupStatus(wakeupId, input);
+      setRecentWakeups((prev) => {
+        const next = prev.map((w) => (w.wakeupId === updated.wakeupId ? updated : w));
+        setWakeupFocus((cur) => {
+          const nextActive =
+            cur.activeWakeup?.wakeupId === updated.wakeupId ? updated : cur.activeWakeup;
+          return {
+            status: nextActive ? nextActive.status : cur.status,
+            activeWakeup: nextActive,
+            waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+          };
+        });
+        return next;
+      });
+      return updated;
+    },
+    [gatewayClient],
+  );
+
+  const setWebhookConfig = useCallback(
+    async (input: SetWebhookConfigInput): Promise<WebhookState> => {
+      if (!gatewayClient.setWebhookConfig) {
+        throw new Error("Webhook configuration API not configured");
+      }
+      const next = await gatewayClient.setWebhookConfig(input);
+      setWebhookState(next);
+      if (gatewayClient.listAuditRecords) {
+        void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      }
+      return next;
+    },
+    [gatewayClient],
+  );
+
   const focusedEffectiveTimeframe = focusedReplay
     ? focusedReplay.snapshot.timeframe
     : timeframe;
@@ -2451,6 +2619,9 @@ export function App({
     audits,
     inspectedSnapshot,
     focusedReplay,
+    wakeupFocus,
+    recentWakeups,
+    webhookState,
     setInstrumentId,
     setTimeframe,
     discoverVenueInstruments,
@@ -2492,6 +2663,11 @@ export function App({
     getResearchJob,
     cancelResearchJob,
     navigateToTimestamp,
+    triggerWakeup,
+    clearActiveWakeupFocus,
+    updateWakeupStatus,
+    setWebhookConfig,
+    refreshWakeupState,
   };
 
   const enabledPluginCount = plugins.filter((p) => p.config?.enabled ?? true).length;

@@ -433,7 +433,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(14);
 
     const res = await client.callTool({
       name: "list_instruments",

@@ -14,6 +14,8 @@ import {
   ProposalDraftStatusSchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  WakeupSourceSchema,
+  WakeupStatusSchema,
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
@@ -22,9 +24,14 @@ import {
   type Principal,
   type ProposalDraftStatus,
   type ResearchScanJobRequest,
+  type SetWebhookConfigInput,
   type SnapshotReason,
   type SyncLocalDatasetsInput,
   type Timeframe,
+  type TriggerWakeupInput,
+  type UpdateWakeupStatusInput,
+  type WakeupSource,
+  type WakeupStatus,
 } from "@talaria/types";
 import { createMcpServer } from "./mcp-server.js";
 import {
@@ -1535,6 +1542,82 @@ export class GatewayServer {
         const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
         const triggers = await this.gateway.listAlertTriggers(ctx, limit);
         sendJson(res, 200, triggers);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups/focus") {
+        const markReadParam = url.searchParams.get("markRead");
+        const markRead = markReadParam === null ? undefined : markReadParam !== "false";
+        const focus = await this.gateway.getActiveWakeupFocus(
+          ctx,
+          markRead !== undefined ? { markRead } : undefined,
+        );
+        sendJson(res, 200, focus);
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/wakeups/focus") {
+        const cleared = await this.gateway.clearActiveWakeupFocus(ctx);
+        sendJson(res, 200, cleared);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups/webhook") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 20;
+        const webhookState = await this.gateway.getWebhookState(ctx, limit);
+        sendJson(res, 200, webhookState);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/wakeups/webhook") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SetWebhookConfigInput;
+        const webhookState = await this.gateway.setWebhookConfig(ctx, body);
+        sendJson(res, 200, webhookState);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/wakeups") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
+        const status = parseOptionalEnum<WakeupStatus>(
+          url.searchParams.get("status"),
+          "status",
+          WakeupStatusSchema,
+        );
+        const source = parseOptionalEnum<WakeupSource>(
+          url.searchParams.get("source"),
+          "source",
+          WakeupSourceSchema,
+        );
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const wakeups = await this.gateway.listWakeupEvents(ctx, {
+          limit,
+          ...(status !== undefined ? { status } : {}),
+          ...(source !== undefined ? { source } : {}),
+          ...(instrumentId ? { instrumentId } : {}),
+        });
+        sendJson(res, 200, wakeups);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/wakeups") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as TriggerWakeupInput;
+        const result = await this.gateway.triggerWakeup(ctx, body);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/wakeups/")) {
+        const wakeupId = decodePathParam(pathname.slice("/api/wakeups/".length));
+        const wakeup = await this.gateway.getWakeupEvent(ctx, wakeupId);
+        sendJson(res, 200, wakeup);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/wakeups/")) {
+        const wakeupId = decodePathParam(pathname.slice("/api/wakeups/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpdateWakeupStatusInput;
+        const updated = await this.gateway.updateWakeupStatus(ctx, wakeupId, body);
+        sendJson(res, 200, updated);
         return;
       }
 

@@ -46,3 +46,13 @@ export {
   type ReviewDraftResult,
   type SubmitDraftInput,
 } from "./permission-gateway.js";
+export {
+  WakeupHub,
+  WakeupNotFoundError,
+  WakeupTransitionConflictError,
+  WebhookValidationError,
+  sanitizeWebhookUrlForAudit,
+  validateWebhookUrl,
+  type WakeupHubOptions,
+  type WakeupListFilter,
+} from "./wakeup-hub.js";

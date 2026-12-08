@@ -25,6 +25,7 @@ import {
   type SnapshotReplayPayload,
   type SnapshotReplayParameterSource,
   type Timeframe,
+  type WakeupAnchor,
 } from "@talaria/types";
 import {
   OVERLAY_KIND_GROUP_MAP,
@@ -67,6 +68,15 @@ import {
 export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
   "talaria.drawing.create-structure-alert" as const;
 
+export const TALARIA_WAKE_AI_DRAWING_ACTION_ID = "talaria.drawing.wake-ai" as const;
+
+export interface ChartWakeupSelection {
+  readonly cellId: string;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly anchor: WakeupAnchor;
+}
+
 export const ALL_OUTPUT_SOURCES: readonly OutputSource[] = [
   "HUMAN",
   "SCRIPT",
@@ -87,6 +97,7 @@ export interface VelaWorkspaceCellLike {
   readonly chart: Vela;
   readonly symbol: string;
   readonly timeframe: string;
+  readonly host?: HTMLElement;
   activeRangeId?: string | null;
   setSymbol?(symbol: string): void;
   setTimeframe?(timeframe: string): void;
@@ -495,14 +506,22 @@ export class VelaCellBridgeCoordinator {
   private overlayFilter: OverlayFilterCriteria;
   private readonly cellBindings = new Map<string, CellBindingRecord>();
   private readonly workspaceUnsubs: Array<() => void> = [];
-  private readonly snapshotListeners = new Set<(state: SnapshotReplayState) => void>();
+  readonly snapshotListeners = new Set<(state: SnapshotReplayState) => void>();
+  private readonly wakeupSelectionListeners = new Set<
+    (selection: ChartWakeupSelection | null) => void
+  >();
+  private readonly rangePickModeListeners = new Set<(active: boolean) => void>();
   private unregisterDrawingActionFn: (() => void) | null = null;
+  private unregisterWakeAiDrawingActionFn: (() => void) | null = null;
   private gatewayEventsUnsub: (() => void) | null = null;
   private restoreReplayStartFn: (() => void) | null = null;
 
   private snapshotReplayState: SnapshotReplayState = INITIAL_SNAPSHOT_REPLAY_STATE;
   private activeSnapshotTriggerOverlay: ChartOverlay | null = null;
   private activeSnapshotOverlays: readonly ChartOverlay[] = [];
+  private wakeupSelection: ChartWakeupSelection | null = null;
+  private rangePickMode = false;
+  private rangePickAnchorTs: number | null = null;
   private destroyed = false;
 
   constructor(
@@ -538,6 +557,7 @@ export class VelaCellBridgeCoordinator {
     this.attach();
     if (options.autoRegisterDrawingAction !== false) {
       this.registerStructureAlertDrawingAction();
+      this.registerWakeAiDrawingAction();
     }
     if (options.autoSubscribeGatewayEvents !== false) {
       this.subscribeGatewayEvents();
@@ -606,6 +626,98 @@ export class VelaCellBridgeCoordinator {
 
   getSnapshotReplayState(): SnapshotReplayState {
     return this.snapshotReplayState;
+  }
+
+  getChartWakeupSelection(): ChartWakeupSelection | null {
+    return this.wakeupSelection;
+  }
+
+  subscribeChartWakeupSelection(
+    listener: (selection: ChartWakeupSelection | null) => void,
+  ): () => void {
+    this.wakeupSelectionListeners.add(listener);
+    listener(this.wakeupSelection);
+    return () => {
+      this.wakeupSelectionListeners.delete(listener);
+    };
+  }
+
+  getRangePickMode(): boolean {
+    return this.rangePickMode;
+  }
+
+  setRangePickMode(active: boolean): void {
+    if (this.rangePickMode === active) return;
+    this.rangePickMode = active;
+    if (!active) {
+      this.rangePickAnchorTs = null;
+    }
+    for (const listener of this.rangePickModeListeners) {
+      listener(this.rangePickMode);
+    }
+    for (const binding of this.cellBindings.values()) {
+      const renderer = binding.cell.chart?.renderer as
+        | { set?: (k: string, v: unknown) => void }
+        | undefined;
+      if (typeof renderer?.set === "function") {
+        try {
+          renderer.set("drawingsInteractive", !active);
+        } catch {
+          // Ignore on mock renderers
+        }
+      }
+    }
+  }
+
+  subscribeRangePickMode(listener: (active: boolean) => void): () => void {
+    this.rangePickModeListeners.add(listener);
+    listener(this.rangePickMode);
+    return () => {
+      this.rangePickModeListeners.delete(listener);
+    };
+  }
+
+  clearWakeupSelection(): void {
+    this.rangePickAnchorTs = null;
+    this.updateWakeupSelection(null);
+    for (const binding of this.cellBindings.values()) {
+      this.applyWakeupHighlight(binding, null);
+    }
+  }
+
+  selectBar(ts: number, cellId?: string): ChartWakeupSelection | null {
+    const binding = this.resolveCellBinding(cellId);
+    if (!binding || binding.readOnly || this.snapshotReplayState.active) {
+      return null;
+    }
+    return this.selectBarInCell(binding, ts);
+  }
+
+  selectBarRange(startTs: number, endTs: number, cellId?: string): ChartWakeupSelection | null {
+    const binding = this.resolveCellBinding(cellId);
+    if (!binding || binding.readOnly || this.snapshotReplayState.active) {
+      return null;
+    }
+    return this.selectBarRangeInCell(binding, startTs, endTs);
+  }
+
+  selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null {
+    const binding = this.resolveCellBinding(cellId);
+    if (!binding || binding.readOnly || this.snapshotReplayState.active) {
+      return null;
+    }
+    return this.selectOverlayInCell(binding, overlayId);
+  }
+
+  private resolveCellBinding(cellId?: string): CellBindingRecord | undefined {
+    if (cellId) {
+      return this.cellBindings.get(cellId);
+    }
+    const activeId = this.ws.active?.id;
+    if (activeId && this.cellBindings.has(activeId)) {
+      return this.cellBindings.get(activeId);
+    }
+    return this.cellBindings.values().next().value;
   }
 
   subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void {
@@ -883,6 +995,11 @@ export class VelaCellBridgeCoordinator {
       this.unregisterDrawingActionFn = null;
     }
 
+    if (this.unregisterWakeAiDrawingActionFn) {
+      this.unregisterWakeAiDrawingActionFn();
+      this.unregisterWakeAiDrawingActionFn = null;
+    }
+
     if (this.gatewayEventsUnsub) {
       this.gatewayEventsUnsub();
       this.gatewayEventsUnsub = null;
@@ -900,6 +1017,8 @@ export class VelaCellBridgeCoordinator {
       this.unbindCell(cellId);
     }
     this.snapshotListeners.clear();
+    this.wakeupSelectionListeners.clear();
+    this.rangePickModeListeners.clear();
   }
 
   private attach(): void {
@@ -1019,6 +1138,13 @@ export class VelaCellBridgeCoordinator {
       },
       onSelectionChanged: (overlayIds) => {
         this.onSelectionChanged?.(cell.id, overlayIds);
+        if (!record.readOnly && !this.snapshotReplayState.active) {
+          if (overlayIds.length > 0) {
+            this.selectOverlayInCell(record, overlayIds[0]!);
+          } else if (this.wakeupSelection?.anchor.kind === "overlay") {
+            this.clearWakeupSelection();
+          }
+        }
       },
     });
 
@@ -1039,6 +1165,7 @@ export class VelaCellBridgeCoordinator {
         }),
       );
     }
+    this.bindWakeupInteractionListeners(record);
 
     this.cellBindings.set(cell.id, record);
     return record;
@@ -1104,6 +1231,9 @@ export class VelaCellBridgeCoordinator {
 
     record.instrumentId = nextInstrumentId;
     record.timeframe = nextTimeframe;
+    if (this.wakeupSelection?.cellId === record.cell.id) {
+      this.clearWakeupSelection();
+    }
     if (instrumentChanged) {
       record.persistedOverlays = [];
       record.projectedOverlays = [];
@@ -1563,6 +1693,414 @@ export class VelaCellBridgeCoordinator {
     });
   }
 
+  private registerWakeAiDrawingAction(): void {
+    const coordinator = this;
+    this.unregisterWakeAiDrawingActionFn = registerDrawingAction({
+      id: TALARIA_WAKE_AI_DRAWING_ACTION_ID,
+      icon: "talaria-connect",
+      label: msg(TALARIA_WAKE_AI_DRAWING_ACTION_ID, "Wake AI"),
+      order: 12,
+      surfaces: ["toolbar", "settings"],
+      when: (drawing) => {
+        if (velaTypeToOverlayKind(drawing.type) === null) {
+          return false;
+        }
+        const ownerBinding = coordinator.findBindingForDrawing(drawing.id);
+        if (ownerBinding?.readOnly) {
+          return false;
+        }
+        if (
+          !ownerBinding &&
+          coordinator.snapshotReplayState.active &&
+          coordinator.snapshotReplayState.cellId === coordinator.ws.active?.id
+        ) {
+          return false;
+        }
+        return true;
+      },
+      run: (ctx, drawing) => {
+        const binding =
+          coordinator.findBindingByChart(ctx.chart) ??
+          coordinator.findBindingForDrawing(drawing.id) ??
+          coordinator.cellBindings.get(coordinator.ws.active?.id ?? "");
+        if (!binding || binding.readOnly) return;
+        const overlayId = binding.drawingBridge.getOverlayIdForDrawing(drawing.id);
+        if (overlayId) {
+          coordinator.selectOverlayInCell(binding, overlayId);
+        }
+      },
+    });
+  }
+
+  private getCellBarsForWakeup(
+    record: CellBindingRecord,
+  ): ReadonlyArray<{ readonly time: number; readonly close?: number }> {
+    const chartWithBars = record.cell.chart as unknown as {
+      bars?: () => ReadonlyArray<{ readonly time: number; readonly close?: number }>;
+    };
+    if (typeof chartWithBars.bars === "function") {
+      try {
+        const liveBars = chartWithBars.bars();
+        if (Array.isArray(liveBars) && liveBars.length > 0) {
+          return liveBars;
+        }
+      } catch {
+        // Fallback to cached bars
+      }
+    }
+    return record.bars.map((b) => ({
+      time: b.tsEvent,
+      close: Number(b.close),
+    }));
+  }
+
+  private resolveNearestBarTime(record: CellBindingRecord, rawTime: number): number {
+    const bars = this.getCellBarsForWakeup(record);
+    if (bars.length === 0) return rawTime;
+    let best = bars[0]!.time;
+    let bestDiff = Math.abs(best - rawTime);
+    for (let i = 1; i < bars.length; i += 1) {
+      const candidate = bars[i]!.time;
+      const diff = Math.abs(candidate - rawTime);
+      if (diff < bestDiff) {
+        best = candidate;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  private resolvePointerBarTime(
+    record: CellBindingRecord,
+    clientX: number,
+    fallbackCrossTime: number | null,
+  ): number | null {
+    if (fallbackCrossTime !== null && Number.isFinite(fallbackCrossTime)) {
+      return this.resolveNearestBarTime(record, fallbackCrossTime);
+    }
+    const host = record.cell.host;
+    const renderer = record.cell.chart?.renderer as
+      | { getVisibleRange?: () => { readonly from: number; readonly to: number } | null }
+      | undefined;
+    const visible = typeof renderer?.getVisibleRange === "function" ? renderer.getVisibleRange() : null;
+    const bars = this.getCellBarsForWakeup(record);
+    const fromTs = visible?.from ?? bars[0]?.time;
+    const toTs = visible?.to ?? bars[bars.length - 1]?.time;
+    if (fromTs === undefined || toTs === undefined) return null;
+    if (host && typeof host.getBoundingClientRect === "function") {
+      const rect = host.getBoundingClientRect();
+      if (rect.width > 0) {
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        const approxTs = Math.round(fromTs + (toTs - fromTs) * ratio);
+        return this.resolveNearestBarTime(record, approxTs);
+      }
+    }
+    return bars[bars.length - 1]?.time ?? null;
+  }
+
+  private formatBarStamp(ts: number): string {
+    const d = new Date(ts);
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const min = String(d.getUTCMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${min}`;
+  }
+
+  private applyWakeupHighlight(
+    record: CellBindingRecord,
+    range: { readonly from: number; readonly to: number } | null,
+  ): void {
+    const renderer = record.cell.chart?.renderer as
+      | {
+          supports?: (feature: string) => boolean;
+          set?: (feature: string, value: unknown) => void;
+        }
+      | undefined;
+    if (!renderer || typeof renderer.set !== "function") return;
+    if (typeof renderer.supports === "function" && !renderer.supports("highlights")) {
+      return;
+    }
+    try {
+      if (!range) {
+        renderer.set("highlights", []);
+      } else {
+        const tfMs = timeframeToMs(record.timeframe);
+        renderer.set("highlights", [
+          {
+            from: range.from,
+            to: range.to + tfMs,
+            color: "rgba(56, 189, 248, 0.22)",
+          },
+        ]);
+      }
+    } catch {
+      // Ignore on mock renderers
+    }
+  }
+
+  private selectBarInCell(record: CellBindingRecord, ts: number): ChartWakeupSelection {
+    const resolvedTs = this.resolveNearestBarTime(record, ts);
+    const bars = this.getCellBarsForWakeup(record);
+    const matchedBar = bars.find((b) => b.time === resolvedTs);
+    const inst = resolveInstrumentForSymbol(record.instrumentId, this.instruments);
+    const price =
+      matchedBar?.close !== undefined && Number.isFinite(matchedBar.close)
+        ? quantizePriceToDecimalStr(matchedBar.close, {
+            ...(inst ? { priceTick: inst.priceTick, priceScale: inst.priceScale } : {}),
+          })
+        : undefined;
+    const selection: ChartWakeupSelection = {
+      cellId: record.cell.id,
+      instrumentId: record.instrumentId,
+      timeframe: record.timeframe,
+      anchor: {
+        kind: "single_bar",
+        startTs: resolvedTs,
+        endTs: resolvedTs,
+        barCount: 1,
+        ...(price !== undefined ? { price } : {}),
+        label:
+          price !== undefined
+            ? `${this.formatBarStamp(resolvedTs)} @ ${price}`
+            : this.formatBarStamp(resolvedTs),
+      },
+    };
+    this.applyWakeupHighlight(record, { from: resolvedTs, to: resolvedTs });
+    this.updateWakeupSelection(selection);
+    return selection;
+  }
+
+  private selectBarRangeInCell(
+    record: CellBindingRecord,
+    rawStartTs: number,
+    rawEndTs: number,
+  ): ChartWakeupSelection {
+    const a = this.resolveNearestBarTime(record, rawStartTs);
+    const b = this.resolveNearestBarTime(record, rawEndTs);
+    const startTs = Math.min(a, b);
+    const endTs = Math.max(a, b);
+    if (startTs === endTs) {
+      return this.selectBarInCell(record, startTs);
+    }
+    const bars = this.getCellBarsForWakeup(record);
+    const countInBars = bars.filter((bar) => bar.time >= startTs && bar.time <= endTs).length;
+    const barCount =
+      countInBars > 0
+        ? countInBars
+        : Math.max(2, Math.round((endTs - startTs) / timeframeToMs(record.timeframe)) + 1);
+    const selection: ChartWakeupSelection = {
+      cellId: record.cell.id,
+      instrumentId: record.instrumentId,
+      timeframe: record.timeframe,
+      anchor: {
+        kind: "bar_range",
+        startTs,
+        endTs,
+        barCount,
+        label: `${this.formatBarStamp(startTs)} ~ ${this.formatBarStamp(endTs)} (${barCount})`,
+      },
+    };
+    this.applyWakeupHighlight(record, { from: startTs, to: endTs });
+    this.updateWakeupSelection(selection);
+    return selection;
+  }
+
+  private selectOverlayInCell(
+    record: CellBindingRecord,
+    overlayId: string,
+  ): ChartWakeupSelection | null {
+    const overlay = this.findOverlayInRecord(record, overlayId);
+    if (!overlay) return null;
+    const bars = this.getCellBarsForWakeup(record);
+    const fallbackTs = bars[bars.length - 1]?.time ?? overlay.updatedTs;
+    let startTs = fallbackTs;
+    let endTs = fallbackTs;
+    let price: DecimalStr | undefined;
+    if (overlay.geometry.kind === "key_level") {
+      startTs = overlay.geometry.startTs;
+      endTs = overlay.geometry.endTs ?? fallbackTs;
+      price = overlay.geometry.price;
+    } else if (overlay.geometry.kind === "zone" || overlay.geometry.kind === "confluence_band") {
+      startTs = overlay.geometry.startTs;
+      endTs = overlay.geometry.endTs ?? fallbackTs;
+      price = overlay.geometry.upperPrice;
+    } else if (overlay.geometry.kind === "trendline") {
+      startTs = overlay.geometry.start.ts;
+      endTs = overlay.geometry.end.ts;
+      price = overlay.geometry.end.price;
+    } else if (overlay.geometry.kind === "channel") {
+      startTs = Math.min(overlay.geometry.upperStart.ts, overlay.geometry.lowerStart.ts);
+      endTs = Math.max(overlay.geometry.upperEnd.ts, overlay.geometry.lowerEnd.ts);
+      price = overlay.geometry.upperEnd.price;
+    } else if (overlay.geometry.kind === "annotation") {
+      startTs = overlay.geometry.anchor.ts;
+      endTs = overlay.geometry.anchor.ts;
+      price = overlay.geometry.anchor.price;
+    } else if (overlay.geometry.kind === "drawing" && overlay.geometry.anchors.length > 0) {
+      const times = overlay.geometry.anchors.map((a) => a.ts);
+      startTs = Math.min(...times);
+      endTs = Math.max(...times);
+      price = overlay.geometry.anchors[0]!.price;
+    }
+    const normalizedStart = Math.min(startTs, endTs);
+    const normalizedEnd = Math.max(startTs, endTs);
+    const selection: ChartWakeupSelection = {
+      cellId: record.cell.id,
+      instrumentId: record.instrumentId,
+      timeframe: record.timeframe,
+      anchor: {
+        kind: "overlay",
+        overlayId: overlay.overlayId,
+        overlayTitle: overlay.title,
+        overlaySource: overlay.source,
+        overlayKind: overlay.kind,
+        startTs: normalizedStart,
+        endTs: normalizedEnd,
+        ...(price !== undefined ? { price } : {}),
+        label:
+          price !== undefined
+            ? `[${overlay.source}] ${overlay.title} @ ${price}`
+            : `[${overlay.source}] ${overlay.title}`,
+      },
+    };
+    this.applyWakeupHighlight(record, null);
+    this.updateWakeupSelection(selection);
+    return selection;
+  }
+
+  private bindWakeupInteractionListeners(record: CellBindingRecord): void {
+    const renderer = record.cell.chart?.renderer as
+      | {
+          onClick?: (cb: (e: { time: number | null; paneKind?: string | null }) => void) => () => void;
+          onCrosshairMove?: (cb: (e: { time: number | null }) => void) => () => void;
+        }
+      | undefined;
+
+    let lastCrossTime: number | null = null;
+    if (typeof renderer?.onCrosshairMove === "function") {
+      record.unsubs.push(
+        renderer.onCrosshairMove((e) => {
+          lastCrossTime = e.time;
+        }),
+      );
+    }
+
+    if (typeof renderer?.onClick === "function") {
+      record.unsubs.push(
+        renderer.onClick((e) => {
+          if (record.readOnly || this.snapshotReplayState.active || e.time === null) {
+            return;
+          }
+          if (this.rangePickMode) {
+            if (this.rangePickAnchorTs === null) {
+              this.rangePickAnchorTs = this.resolveNearestBarTime(record, e.time);
+              this.selectBarInCell(record, this.rangePickAnchorTs);
+            } else {
+              const firstTs = this.rangePickAnchorTs;
+              this.rangePickAnchorTs = null;
+              this.setRangePickMode(false);
+              this.selectBarRangeInCell(record, firstTs, e.time);
+            }
+            return;
+          }
+          this.selectBarInCell(record, e.time);
+        }),
+      );
+    }
+
+    const host = record.cell.host;
+    if (!host || typeof host.addEventListener !== "function") {
+      return;
+    }
+
+    let dragState: {
+      readonly downX: number;
+      readonly startTs: number;
+      currentTs: number;
+    } | null = null;
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (record.readOnly || this.snapshotReplayState.active) return;
+      if (e.button !== 0) return;
+      if (!e.shiftKey && !this.rangePickMode) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, textarea, select, [role="dialog"], [role="menu"]')) {
+        return;
+      }
+      const startTs = this.resolvePointerBarTime(record, e.clientX, lastCrossTime);
+      if (startTs === null) return;
+      e.stopPropagation();
+      e.preventDefault();
+      dragState = {
+        downX: e.clientX,
+        startTs,
+        currentTs: startTs,
+      };
+      this.applyWakeupHighlight(record, { from: startTs, to: startTs });
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!dragState) return;
+      const nextTs = this.resolvePointerBarTime(
+        record,
+        e.clientX,
+        lastCrossTime !== null && lastCrossTime !== dragState.currentTs ? null : null,
+      );
+      if (nextTs === null) return;
+      dragState.currentTs = nextTs;
+      this.applyWakeupHighlight(record, {
+        from: Math.min(dragState.startTs, nextTs),
+        to: Math.max(dragState.startTs, nextTs),
+      });
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!dragState) return;
+      const activeDrag = dragState;
+      dragState = null;
+      const endTs =
+        this.resolvePointerBarTime(record, e.clientX, null) ?? activeDrag.currentTs;
+      const movedPx = Math.abs(e.clientX - activeDrag.downX);
+      if (movedPx >= 5 || endTs !== activeDrag.startTs) {
+        this.rangePickAnchorTs = null;
+        if (this.rangePickMode) {
+          this.setRangePickMode(false);
+        }
+        this.selectBarRangeInCell(record, activeDrag.startTs, endTs);
+      } else if (this.rangePickMode) {
+        if (this.rangePickAnchorTs === null) {
+          this.rangePickAnchorTs = activeDrag.startTs;
+          this.selectBarInCell(record, activeDrag.startTs);
+        } else {
+          const firstTs = this.rangePickAnchorTs;
+          this.rangePickAnchorTs = null;
+          this.setRangePickMode(false);
+          this.selectBarRangeInCell(record, firstTs, activeDrag.startTs);
+        }
+      } else {
+        this.selectBarInCell(record, activeDrag.startTs);
+      }
+    };
+
+    const doc = host.ownerDocument;
+    host.addEventListener("pointerdown", onPointerDown, true);
+    doc.addEventListener("pointermove", onPointerMove, true);
+    doc.addEventListener("pointerup", onPointerUp, true);
+    record.unsubs.push(() => {
+      host.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("pointermove", onPointerMove, true);
+      doc.removeEventListener("pointerup", onPointerUp, true);
+    });
+  }
+
+  private updateWakeupSelection(next: ChartWakeupSelection | null): void {
+    this.wakeupSelection = next;
+    for (const listener of this.wakeupSelectionListeners) {
+      listener(next);
+    }
+  }
+
   async createAlertFromDrawing(
     ctx: WidgetContext,
     drawing: SerializedDrawing,
@@ -1843,6 +2381,17 @@ export interface VelaCoreBridgeHandle {
   syncCell(cellId: string): Promise<void>;
   refreshAll(): Promise<void>;
   getDrawingBridge(cellId: string): DrawingBridge | undefined;
+  getChartWakeupSelection(): ChartWakeupSelection | null;
+  subscribeChartWakeupSelection(
+    listener: (selection: ChartWakeupSelection | null) => void,
+  ): () => void;
+  getRangePickMode(): boolean;
+  setRangePickMode(active: boolean): void;
+  subscribeRangePickMode(listener: (active: boolean) => void): () => void;
+  selectBar(ts: number, cellId?: string): ChartWakeupSelection | null;
+  selectBarRange(startTs: number, endTs: number, cellId?: string): ChartWakeupSelection | null;
+  selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null;
+  clearWakeupSelection(): void;
   detach(): void;
 }
 
@@ -1906,6 +2455,17 @@ export function attachVelaCoreBridge(
     syncCell: (cellId) => cellBridge.syncCell(cellId),
     refreshAll: () => cellBridge.refreshAll(),
     getDrawingBridge: (cellId) => cellBridge.getDrawingBridge(cellId),
+    getChartWakeupSelection: () => cellBridge.getChartWakeupSelection(),
+    subscribeChartWakeupSelection: (listener) =>
+      cellBridge.subscribeChartWakeupSelection(listener),
+    getRangePickMode: () => cellBridge.getRangePickMode(),
+    setRangePickMode: (active) => cellBridge.setRangePickMode(active),
+    subscribeRangePickMode: (listener) => cellBridge.subscribeRangePickMode(listener),
+    selectBar: (ts, cellId) => cellBridge.selectBar(ts, cellId),
+    selectBarRange: (startTs, endTs, cellId) =>
+      cellBridge.selectBarRange(startTs, endTs, cellId),
+    selectOverlayById: (overlayId, cellId) => cellBridge.selectOverlayById(overlayId, cellId),
+    clearWakeupSelection: () => cellBridge.clearWakeupSelection(),
     detach: () => {
       cellBridge.destroy();
       projectionController.destroy();

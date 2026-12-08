@@ -5,6 +5,8 @@ import {
   ChartOverlayGeometrySchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  WakeupSourceSchema,
+  WakeupStatusSchema,
 } from "@talaria/types";
 import {
   GatewayError,
@@ -18,6 +20,9 @@ export const MCP_TOOL_NAMES = [
   "list_local_datasets",
   "freeze_or_get_snapshot",
   "get_active_overlays_and_alerts",
+  "get_active_wakeup_focus",
+  "list_wakeup_events",
+  "update_wakeup_status",
   "run_historical_scan",
   "upsert_chart_overlay",
   "deactivate_chart_overlay",
@@ -223,6 +228,77 @@ export function createMcpServer(
     async (args) =>
       runTool(() =>
         gateway.getActiveOverlaysAndAlerts(ctxFor(), args.instrumentId, args.timeframe),
+      ),
+  );
+
+  server.registerTool(
+    "get_active_wakeup_focus",
+    {
+      description:
+        "Read the current active WakeupEvent focus (set by manual HUMAN chart selection or built-in SCRIPT alert trigger) without pasting; optionally marks WAITING_AGENT focus as READ_BY_AGENT.",
+      inputSchema: {
+        markRead: z.boolean().optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.getActiveWakeupFocus(ctxFor(args.actorId), {
+          ...(args.markRead !== undefined ? { markRead: args.markRead } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_wakeup_events",
+    {
+      description:
+        "List recent WakeupEvents across HUMAN chart selections and SCRIPT alert triggers for catch-up or status inspection.",
+      inputSchema: {
+        limit: z.number().int().positive().optional(),
+        status: WakeupStatusSchema.optional(),
+        source: WakeupSourceSchema.optional(),
+        instrumentId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        const [wakeups, focus] = await Promise.all([
+          gateway.listWakeupEvents(ctx, {
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.source !== undefined ? { source: args.source } : {}),
+            ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
+          }),
+          gateway.getActiveWakeupFocus(ctx, { markRead: false }),
+        ]);
+        return {
+          wakeups,
+          activeWakeupId: focus.activeWakeup?.wakeupId ?? null,
+          waitingCount: focus.waitingCount,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "update_wakeup_status",
+    {
+      description:
+        "Advance a WakeupEvent lifecycle status to READ_BY_AGENT or COMPLETED with an optional concise result summary.",
+      inputSchema: {
+        wakeupId: z.string().min(1),
+        status: z.enum(["READ_BY_AGENT", "COMPLETED"]),
+        resultSummary: z.string().optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.updateWakeupStatus(ctxFor(args.actorId), args.wakeupId, {
+          status: args.status,
+          ...(args.resultSummary !== undefined ? { resultSummary: args.resultSummary } : {}),
+        }),
       ),
   );
 

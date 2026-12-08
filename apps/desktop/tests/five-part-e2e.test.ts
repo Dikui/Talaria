@@ -282,7 +282,7 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     expect(toolsListRes.status).toBe(200);
     const toolsRpc = await parseMcpJsonRpc(toolsListRes);
     const tools = (toolsRpc.result?.tools ?? []) as Array<{ name: string }>;
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(14);
 
     const agentSnapshot = (await callMcpTool(
       daemon.descriptor.mcpUrl,

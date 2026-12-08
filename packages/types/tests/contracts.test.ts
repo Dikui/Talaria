@@ -33,6 +33,12 @@ import {
   OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginDescriptorSchema,
+  SetWebhookConfigInputSchema,
+  TriggerWakeupInputSchema,
+  UpdateWakeupStatusInputSchema,
+  WakeupEventSchema,
+  WebhookConfigSchema,
+  WebhookDeliveryRecordSchema,
   PluginManifestSchema,
   PluginSignalSpecSchema,
   ProposalDraftSchema,
@@ -871,5 +877,88 @@ describe("@talaria/types domain contracts and schemas", () => {
       pluginContext: [entry],
     });
     expect(snapWithCtx.pluginContext).toEqual([entry]);
+  });
+
+  // Provenance: Ticket 04 (Part 4), spec.md §2, ADR-0009 | Scale: small | Kind: spec
+  it("validates WakeupEventSchema, TriggerWakeupInputSchema, and Webhook schemas", () => {
+    const wakeup = WakeupEventSchema.parse({
+      wakeupId: "wk-1",
+      seq: 1,
+      source: "HUMAN",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      snapshotId: "snap-1",
+      cutoffTs: 1_700_000_900_000,
+      analysisMode: "BACKTEST",
+      anchor: {
+        kind: "bar_range",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_900_000,
+        barCount: 2,
+        label: "12-08 00:00 ~ 12-08 00:15 (2)",
+      },
+      note: "Check sweep and liquidity",
+      status: "WAITING_AGENT",
+      createdTs: 1_700_000_901_000,
+      updatedTs: 1_700_000_901_000,
+    });
+    expect(wakeup.source).toBe("HUMAN");
+    expect(wakeup.analysisMode).toBe("BACKTEST");
+
+    expect(() =>
+      WakeupEventSchema.parse({
+        ...wakeup,
+        source: "AI",
+      }),
+    ).toThrow();
+
+    const triggerInput = TriggerWakeupInputSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "overlay",
+        overlayId: "ov-1",
+        overlayTitle: "Support",
+        overlaySource: "HUMAN",
+        overlayKind: "key_level",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_900_000,
+        price: assertDecimalStr("95000.0"),
+        label: "[HUMAN] Support @ 95000.0",
+      },
+    });
+    expect(triggerInput.anchor.kind).toBe("overlay");
+
+    const statusUpdate = UpdateWakeupStatusInputSchema.parse({
+      status: "COMPLETED",
+      resultSummary: "Drew confirmation support level",
+    });
+    expect(statusUpdate.status).toBe("COMPLETED");
+
+    const whConfig = WebhookConfigSchema.parse({
+      enabled: true,
+      targetUrl: "http://127.0.0.1:8787/webhook",
+      timeoutMs: 5000,
+      updatedTs: 1_700_000_901_000,
+    });
+    expect(whConfig.enabled).toBe(true);
+
+    const whInput = SetWebhookConfigInputSchema.parse({
+      enabled: false,
+      targetUrl: "",
+    });
+    expect(whInput.enabled).toBe(false);
+
+    const delivery = WebhookDeliveryRecordSchema.parse({
+      deliveryId: "whd-1",
+      wakeupId: "wk-1",
+      targetUrl: "http://127.0.0.1:8787/webhook",
+      status: "DELIVERED",
+      statusCode: 200,
+      attemptedTs: 1_700_000_901_000,
+      durationMs: 12,
+    });
+    expect(delivery.status).toBe("DELIVERED");
   });
 });
