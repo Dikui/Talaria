@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import {
@@ -57,7 +58,7 @@ import {
   resolvePathInsideRoot,
   type InstrumentInput,
 } from "./catalog.js";
-import { ColdStore } from "./cold-store.js";
+import { ColdStore, type ColdDerivativeSubKeyStatEntry } from "./cold-store.js";
 import {
   alignBarOpenFloor,
   computeEligibleClosedEndTs,
@@ -138,7 +139,9 @@ const DEFAULT_INITIAL_BACKOFF_MS = 500;
 const DEFAULT_MAX_BACKOFF_MS = 15_000;
 const DEFAULT_MAX_GAP_BARS = 5_000;
 const DAY_MS = 86_400_000;
-const SESSION_HISTORY_MAX_BARS = 20_000;
+const SESSION_HISTORY_MAX_BARS = 30_000;
+const MAX_LIVE_SESSION_QUERY_BARS = 5_000;
+const MAX_SESSION_BACKFILL_CHUNKS = 6;
 const SESSION_HISTORY_MAX_DERIVATIVES = 20_000;
 const DERIV_WARMUP_MAX_DAYS = 29;
 const DEFAULT_DEGRADED_FETCH_COOLDOWN_MS = 15_000;
@@ -268,6 +271,10 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly sessionHistoryCoverage = new Map<string, BarCoverageInterval[]>();
   private readonly historyGenesisTs = new Map<string, number>();
   private readonly degradedGapCooldownUntil = new Map<string, number>();
+  private readonly coldCoverageMemCache = new Map<
+    string,
+    { readonly fingerprint: string; readonly payload: unknown }
+  >();
   private readonly backgroundDerivWarmupInFlight = new Map<string, Promise<void>>();
   private readonly backgroundDerivWarmedAt = new Map<string, number>();
   private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
@@ -297,6 +304,9 @@ export class TalariaDataFoundation implements DataFoundation {
     partitions: [],
   });
   private promotionQueue: Promise<unknown> = Promise.resolve();
+  private activeColdQueryCount = 0;
+  private readonly pendingUnlinkPaths = new Set<string>();
+  private compactionScheduled = false;
   private readonly closeAbortController = new AbortController();
   private closed = false;
 
@@ -352,7 +362,7 @@ export class TalariaDataFoundation implements DataFoundation {
       0,
       options.barStreamMaxSilenceMs ?? DEFAULT_BAR_STREAM_MAX_SILENCE_MS,
     );
-    this.manifestStore = new ManifestStore(this.dataDir);
+    this.manifestStore = new ManifestStore(this.dataDir, { readOnly: this.readOnly });
     if (!this.readOnly) {
       this.reconcileLegacyArchivedInstruments();
     }
@@ -1169,6 +1179,337 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
+  private computePartitionsFingerprint(partitions: readonly ColdPartitionEntry[]): string {
+    const ids = partitions.map((p) => p.partitionId).sort().join("\n");
+    return createHash("sha256").update(ids).digest("hex");
+  }
+
+  private async getOrComputeColdCoverage<T>(
+    cacheKey: string,
+    fingerprint: string,
+    computeFn: () => Promise<T>,
+  ): Promise<T> {
+    const mem = this.coldCoverageMemCache.get(cacheKey);
+    if (mem && mem.fingerprint === fingerprint) {
+      return mem.payload as T;
+    }
+    const persisted = this.manifestStore.getColdCoverageCache(cacheKey, fingerprint);
+    if (persisted !== null) {
+      try {
+        const parsed = JSON.parse(persisted) as T;
+        this.coldCoverageMemCache.set(cacheKey, { fingerprint, payload: parsed });
+        return parsed;
+      } catch {
+        // Fall through to recompute on corrupt cache payload
+      }
+    }
+    const computed = await computeFn();
+    this.coldCoverageMemCache.set(cacheKey, { fingerprint, payload: computed });
+    if (!this.readOnly) {
+      this.manifestStore.setColdCoverageCache(
+        cacheKey,
+        fingerprint,
+        JSON.stringify(computed),
+        this.now(),
+      );
+    }
+    return computed;
+  }
+
+  private async summarizeBarTimeframeCached(
+    instrumentId: string,
+    tf: Timeframe,
+    barPartitions: readonly ColdPartitionEntry[],
+    hotTsEvents: readonly number[],
+  ): Promise<{
+    readonly earliestBarTs: number;
+    readonly latestBarTs: number;
+    readonly barCount: number;
+    readonly gapWindows: readonly BarGapWindow[];
+  } | null> {
+    if (barPartitions.length === 0) {
+      return this.coldStore.summarizeBarTimeframeCoverage(instrumentId, tf, [], hotTsEvents);
+    }
+    const fp = this.computePartitionsFingerprint(barPartitions);
+    const coldSummary = await this.getOrComputeColdCoverage(`bars:${instrumentId}:${tf}`, fp, () =>
+      this.coldStore.summarizeBarTimeframeCoverage(instrumentId, tf, barPartitions, []),
+    );
+    if (hotTsEvents.length === 0) {
+      return coldSummary;
+    }
+    if (!coldSummary) {
+      return this.coldStore.summarizeBarTimeframeCoverage(instrumentId, tf, [], hotTsEvents);
+    }
+    if (tf !== "1M" && hotTsEvents[0]! > coldSummary.latestBarTs) {
+      const tfMs = timeframeToMs(tf);
+      const gapWindows: BarGapWindow[] = [...coldSummary.gapWindows];
+      let prev = coldSummary.latestBarTs;
+      for (const ts of hotTsEvents) {
+        if (ts > prev + tfMs) {
+          gapWindows.push({
+            startTs: prev + tfMs,
+            endTs: Math.max(prev + tfMs, ts - tfMs),
+          });
+        }
+        prev = ts;
+      }
+      return {
+        earliestBarTs: coldSummary.earliestBarTs,
+        latestBarTs: prev,
+        barCount: coldSummary.barCount + hotTsEvents.length,
+        gapWindows,
+      };
+    }
+    return this.coldStore.summarizeBarTimeframeCoverage(instrumentId, tf, barPartitions, hotTsEvents);
+  }
+
+  private async listDerivativeCoverageStatsCached(
+    instrumentId: string,
+    derivPartitions: readonly ColdPartitionEntry[],
+    hotPairs: ReadonlyArray<{
+      readonly kind: DerivativeKind;
+      readonly granularity?: string;
+      readonly tsEvent: number;
+    }>,
+  ): Promise<
+    ReadonlyMap<
+      DerivativeKind,
+      {
+        readonly earliestTs: number;
+        readonly latestTs: number;
+        readonly recordCount: number;
+        readonly granularities: readonly string[];
+      }
+    >
+  > {
+    if (derivPartitions.length === 0) {
+      return this.coldStore.listDerivativeCoverageStatsByKind(instrumentId, [], hotPairs);
+    }
+
+    const partsBySubKey = new Map<string, ColdPartitionEntry[]>();
+    for (const part of derivPartitions) {
+      let list = partsBySubKey.get(part.subKey);
+      if (!list) {
+        list = [];
+        partsBySubKey.set(part.subKey, list);
+      }
+      list.push(part);
+    }
+
+    type HotPair = (typeof hotPairs)[number];
+    const hotBySubKey = new Map<string, HotPair[]>();
+    for (const pair of hotPairs) {
+      const exactSubKey =
+        pair.granularity && pair.granularity !== "settlement"
+          ? `${pair.kind}__${pair.granularity}`
+          : pair.kind;
+      const targetSubKey = partsBySubKey.has(exactSubKey)
+        ? exactSubKey
+        : partsBySubKey.has(pair.kind)
+          ? pair.kind
+          : exactSubKey;
+      let list = hotBySubKey.get(targetSubKey);
+      if (!list) {
+        list = [];
+        hotBySubKey.set(targetSubKey, list);
+      }
+      list.push(pair);
+    }
+
+    const tfOrder = new Map<string, number>(TIMEFRAMES.map((tf, idx) => [tf, idx]));
+    const sortGrans = (grans: Iterable<string>): readonly string[] =>
+      Array.from(new Set(grans))
+        .filter((g) => g.length > 0)
+        .sort((a, b) => {
+          if (a === b) return 0;
+          if (a === "settlement") return -1;
+          if (b === "settlement") return 1;
+          const ia = tfOrder.get(a);
+          const ib = tfOrder.get(b);
+          if (ia !== undefined && ib !== undefined) return ia - ib;
+          if (ia !== undefined) return -1;
+          if (ib !== undefined) return 1;
+          return a.localeCompare(b);
+        });
+
+    const accByKind = new Map<
+      DerivativeKind,
+      {
+        earliestTs: number;
+        latestTs: number;
+        recordCount: number;
+        readonly granularities: Set<string>;
+      }
+    >();
+    const mergeKindStat = (
+      kind: DerivativeKind,
+      gran: string,
+      minTs: number,
+      maxTs: number,
+      cnt: number,
+    ): void => {
+      if (cnt <= 0) return;
+      let acc = accByKind.get(kind);
+      if (!acc) {
+        acc = {
+          earliestTs: minTs,
+          latestTs: maxTs,
+          recordCount: cnt,
+          granularities: new Set<string>(),
+        };
+        accByKind.set(kind, acc);
+      } else {
+        if (minTs < acc.earliestTs) acc.earliestTs = minTs;
+        if (maxTs > acc.latestTs) acc.latestTs = maxTs;
+        acc.recordCount += cnt;
+      }
+      if (gran.length > 0) {
+        acc.granularities.add(gran);
+      }
+    };
+
+    const allSubKeys = Array.from(
+      new Set<string>([...partsBySubKey.keys(), ...hotBySubKey.keys()]),
+    );
+
+    for (const subKey of allSubKeys) {
+      const subParts = partsBySubKey.get(subKey) ?? [];
+      const subHot = hotBySubKey.get(subKey) ?? [];
+
+      if (subParts.length === 0) {
+        const hotOnly = await this.coldStore.listDerivativeCoverageStatsByKind(
+          instrumentId,
+          [],
+          subHot,
+        );
+        for (const [kind, stat] of hotOnly) {
+          if (stat.granularities.length === 0) {
+            mergeKindStat(kind, "", stat.earliestTs, stat.latestTs, stat.recordCount);
+          } else {
+            // Preserve exact per-granularity counts when multiple exist in hot
+            const sepIdx = subKey.indexOf("__");
+            if (sepIdx > 0) {
+              mergeKindStat(
+                kind,
+                subKey.slice(sepIdx + 2),
+                stat.earliestTs,
+                stat.latestTs,
+                stat.recordCount,
+              );
+            } else {
+              mergeKindStat(kind, "", stat.earliestTs, stat.latestTs, stat.recordCount);
+              for (const g of stat.granularities) {
+                accByKind.get(kind)?.granularities.add(g);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      const fp = this.computePartitionsFingerprint(subParts);
+      const coldEntries = await this.getOrComputeColdCoverage<
+        readonly ColdDerivativeSubKeyStatEntry[]
+      >(`deriv:${instrumentId}:${subKey}`, fp, () =>
+        this.coldStore.summarizeColdDerivativeSubKeyStats(instrumentId, subKey, subParts),
+      );
+
+      if (subHot.length === 0) {
+        for (const entry of coldEntries) {
+          mergeKindStat(
+            entry.kind,
+            entry.gran,
+            entry.earliestTs,
+            entry.latestTs,
+            entry.recordCount,
+          );
+        }
+        continue;
+      }
+
+      let maxColdLatestTs = Number.NEGATIVE_INFINITY;
+      for (const entry of coldEntries) {
+        if (entry.latestTs > maxColdLatestTs) {
+          maxColdLatestTs = entry.latestTs;
+        }
+      }
+      const allHotStrictlyNewer = subHot.every((pair) => pair.tsEvent > maxColdLatestTs);
+      if (allHotStrictlyNewer) {
+        for (const entry of coldEntries) {
+          mergeKindStat(
+            entry.kind,
+            entry.gran,
+            entry.earliestTs,
+            entry.latestTs,
+            entry.recordCount,
+          );
+        }
+        const seenByKindGran = new Map<string, Set<number>>();
+        const boundsByKindGran = new Map<
+          string,
+          { kind: DerivativeKind; gran: string; minTs: number; maxTs: number }
+        >();
+        for (const pair of subHot) {
+          const gran = pair.granularity ?? "";
+          const mapKey = `${pair.kind}|${gran}`;
+          let set = seenByKindGran.get(mapKey);
+          if (!set) {
+            set = new Set<number>();
+            seenByKindGran.set(mapKey, set);
+          }
+          set.add(pair.tsEvent);
+          const cur = boundsByKindGran.get(mapKey);
+          if (!cur) {
+            boundsByKindGran.set(mapKey, {
+              kind: pair.kind,
+              gran,
+              minTs: pair.tsEvent,
+              maxTs: pair.tsEvent,
+            });
+          } else {
+            if (pair.tsEvent < cur.minTs) cur.minTs = pair.tsEvent;
+            if (pair.tsEvent > cur.maxTs) cur.maxTs = pair.tsEvent;
+          }
+        }
+        for (const [mapKey, set] of seenByKindGran) {
+          const b = boundsByKindGran.get(mapKey)!;
+          mergeKindStat(b.kind, b.gran, b.minTs, b.maxTs, set.size);
+        }
+      } else {
+        const mergedSub = await this.coldStore.listDerivativeCoverageStatsByKind(
+          instrumentId,
+          subParts,
+          subHot,
+        );
+        for (const [kind, stat] of mergedSub) {
+          mergeKindStat(kind, "", stat.earliestTs, stat.latestTs, stat.recordCount);
+          for (const g of stat.granularities) {
+            accByKind.get(kind)?.granularities.add(g);
+          }
+        }
+      }
+    }
+
+    const out = new Map<
+      DerivativeKind,
+      {
+        readonly earliestTs: number;
+        readonly latestTs: number;
+        readonly recordCount: number;
+        readonly granularities: readonly string[];
+      }
+    >();
+    for (const [kind, acc] of accByKind) {
+      out.set(kind, {
+        earliestTs: acc.earliestTs,
+        latestTs: acc.latestTs,
+        recordCount: acc.recordCount,
+        granularities: sortGrans(acc.granularities),
+      });
+    }
+    return out;
+  }
+
   async listLocalDatasets(): Promise<readonly LocalDatasetSummary[]> {
     this.assertOpen();
     const nowTs = this.now();
@@ -1210,7 +1551,7 @@ export class TalariaDataFoundation implements DataFoundation {
           subKey: tf,
         });
         const hotTsEvents = this.hotStore.readBarTsEvents(instrumentId, tf);
-        const tfCov = await this.coldStore.summarizeBarTimeframeCoverage(
+        const tfCov = await this.summarizeBarTimeframeCached(
           instrumentId,
           tf,
           barPartitions,
@@ -1243,7 +1584,7 @@ export class TalariaDataFoundation implements DataFoundation {
       const derivStatsByKind =
         derivPartitions.length === 0
           ? this.hotStore.getHotDerivativeStatsByKind(instrumentId)
-          : await this.coldStore.listDerivativeCoverageStatsByKind(
+          : await this.listDerivativeCoverageStatsCached(
               instrumentId,
               derivPartitions,
               this.hotStore.readDerivativeKindTsEvents(instrumentId),
@@ -1296,11 +1637,17 @@ export class TalariaDataFoundation implements DataFoundation {
           : [];
 
       let bytesOnDisk = coldCoverage.knownBytesOnDisk;
-      for (const relPath of coldCoverage.unknownSizeFilePaths) {
-        const absPath = resolvePathInsideRoot(this.dataDir, relPath);
+      const sizeBackfills: Array<{ readonly partitionId: string; readonly fileSizeBytes: number }> = [];
+      for (const item of coldCoverage.unknownSizeFiles) {
+        const absPath = resolvePathInsideRoot(this.dataDir, item.filePath);
         if (existsSync(absPath)) {
-          bytesOnDisk += statSync(absPath).size;
+          const size = statSync(absPath).size;
+          bytesOnDisk += size;
+          sizeBackfills.push({ partitionId: item.partitionId, fileSizeBytes: size });
         }
+      }
+      if (!this.readOnly && sizeBackfills.length > 0) {
+        this.manifestStore.backfillPartitionFileSizes(sizeBackfills);
       }
 
       const pendingDerivWindows = this.computePendingDerivativeSyncWindows({
@@ -3284,6 +3631,20 @@ export class TalariaDataFoundation implements DataFoundation {
       flushedObRowIds,
     );
 
+    if (!this.closed && createdPartitions.length > 0 && !this.compactionScheduled) {
+      const compactable = this.manifestStore.listCompactableBuckets(8);
+      if (compactable.length > 0) {
+        this.compactionScheduled = true;
+        setImmediate(() => {
+          void this.compactColdPartitions({ minPartitions: 8, maxBuckets: 10 })
+            .catch(() => {})
+            .finally(() => {
+              this.compactionScheduled = false;
+            });
+        });
+      }
+    }
+
     return {
       flushedBars: flushedBarRowIds.length,
       flushedDerivatives: flushedDerivRowIds.length,
@@ -3291,6 +3652,121 @@ export class TalariaDataFoundation implements DataFoundation {
       flushedOrderBookSummaries: flushedObRowIds.length,
       partitions: createdPartitions,
     };
+  }
+
+  private drainPendingUnlinkPaths(): void {
+    for (const absPath of Array.from(this.pendingUnlinkPaths)) {
+      try {
+        if (existsSync(absPath)) {
+          unlinkSync(absPath);
+        }
+      } catch {
+        // Ignore transient unlink errors; will retry on next drain or close
+      }
+      this.pendingUnlinkPaths.delete(absPath);
+    }
+  }
+
+  private scheduleOrUnlinkPartitionFiles(relPaths: readonly string[]): void {
+    for (const relPath of relPaths) {
+      const absPath = resolvePathInsideRoot(this.dataDir, relPath);
+      this.pendingUnlinkPaths.add(absPath);
+    }
+    if (this.activeColdQueryCount === 0) {
+      this.drainPendingUnlinkPaths();
+    }
+  }
+
+  async compactColdPartitions(options?: {
+    readonly minPartitions?: number;
+    readonly maxBuckets?: number;
+  }): Promise<{ readonly bucketsCompacted: number; readonly partitionsRemoved: number }> {
+    this.assertWritable("compactColdPartitions");
+    const minPartitions = Math.max(2, options?.minPartitions ?? 8);
+    const maxBuckets = options?.maxBuckets ?? Number.POSITIVE_INFINITY;
+    const run = this.flushQueue.then(() => this.performCompaction(minPartitions, maxBuckets));
+    this.flushQueue = run.then(
+      () => ({
+        flushedBars: 0,
+        flushedDerivatives: 0,
+        flushedLiquidations: 0,
+        flushedOrderBookSummaries: 0,
+        partitions: [],
+      }),
+      () => ({
+        flushedBars: 0,
+        flushedDerivatives: 0,
+        flushedLiquidations: 0,
+        flushedOrderBookSummaries: 0,
+        partitions: [],
+      }),
+    );
+    return run;
+  }
+
+  private async performCompaction(
+    minPartitions: number,
+    maxBuckets: number,
+  ): Promise<{ readonly bucketsCompacted: number; readonly partitionsRemoved: number }> {
+    const candidates = this.manifestStore.listCompactableBuckets(minPartitions);
+    let bucketsCompacted = 0;
+    let partitionsRemoved = 0;
+
+    for (const bucket of candidates) {
+      if (this.closed || bucketsCompacted >= maxBuckets) {
+        break;
+      }
+      const instrument = this.instruments.get(bucket.instrumentId);
+      if (!instrument) {
+        continue;
+      }
+      const partitions = this.manifestStore.listBucketPartitions(
+        bucket.dataKind,
+        bucket.instrumentId,
+        bucket.subKey,
+        bucket.monthKey,
+      );
+      if (partitions.length < minPartitions) {
+        continue;
+      }
+
+      const newPartition = await this.coldStore.compactPartitionGroup(
+        instrument,
+        bucket.dataKind,
+        bucket.subKey,
+        bucket.monthKey,
+        partitions,
+        this.now(),
+      );
+      const replaced = this.manifestStore.replaceCompactedPartitions(
+        partitions.map((p) => p.partitionId),
+        newPartition,
+      );
+      if (!replaced.replaced) {
+        try {
+          const orphanPath = resolvePathInsideRoot(this.dataDir, newPartition.filePath);
+          if (existsSync(orphanPath)) {
+            unlinkSync(orphanPath);
+          }
+        } catch {
+          // Ignore orphan cleanup errors
+        }
+        continue;
+      }
+
+      this.scheduleOrUnlinkPartitionFiles(replaced.oldFilePaths);
+      if (bucket.dataKind === "bars") {
+        this.coldCoverageMemCache.delete(`bars:${bucket.instrumentId}:${bucket.subKey}`);
+      } else if (bucket.dataKind === "derivatives") {
+        this.coldCoverageMemCache.delete(`deriv:${bucket.instrumentId}:${bucket.subKey}`);
+      }
+      bucketsCompacted += 1;
+      partitionsRemoved += partitions.length - 1;
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    return { bucketsCompacted, partitionsRemoved };
   }
 
   private async readPitView(
@@ -3397,18 +3873,26 @@ export class TalariaDataFoundation implements DataFoundation {
       ? this.hotStore.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
 
-    return this.coldStore.queryPit(
-      parsed,
-      instrument,
-      barPartitions,
-      derivPartitions,
-      mergedHotBars,
-      mergedHotDerivs,
-      liqPartitions,
-      obPartitions,
-      hotLiqs,
-      hotObs,
-    );
+    this.activeColdQueryCount += 1;
+    try {
+      return await this.coldStore.queryPit(
+        parsed,
+        instrument,
+        barPartitions,
+        derivPartitions,
+        mergedHotBars,
+        mergedHotDerivs,
+        liqPartitions,
+        obPartitions,
+        hotLiqs,
+        hotObs,
+      );
+    } finally {
+      this.activeColdQueryCount = Math.max(0, this.activeColdQueryCount - 1);
+      if (this.activeColdQueryCount === 0) {
+        this.drainPendingUnlinkPaths();
+      }
+    }
   }
 
   private async fetchAndStoreSessionHistory(
@@ -3451,15 +3935,15 @@ export class TalariaDataFoundation implements DataFoundation {
       if (closedBars.length > 0) {
         this.addSessionHistoryBars(instrument.instrumentId, timeframe, closedBars);
       }
-      return {
-        barsIngested: closedBars.length,
-        derivativesIngested: 0,
-        closedBars,
-        coveredRanges: fetched.coveredRanges,
-        degraded: fetched.degraded,
-        ...(maxTsAvailable !== undefined ? { maxTsAvailable } : {}),
-      };
-    } catch {
+    return {
+      barsIngested: closedBars.length,
+      derivativesIngested: 0,
+      closedBars,
+      coveredRanges: fetched.coveredRanges,
+      degraded: fetched.degraded,
+      ...(maxTsAvailable !== undefined ? { maxTsAvailable } : {}),
+    };
+  } catch {
       return {
         barsIngested: 0,
         derivativesIngested: 0,
@@ -3468,6 +3952,138 @@ export class TalariaDataFoundation implements DataFoundation {
         degraded: true,
       };
     }
+  }
+
+  private async fillDeepSessionHistory(params: {
+    readonly instrument: Instrument;
+    readonly timeframe: Timeframe;
+    readonly targetEndTs: number;
+    readonly targetLimit: number;
+    readonly initialView: PointInTimeView;
+    readonly parsed: PitQueryOptions;
+    readonly maxBackfilledTsAvailable: number | undefined;
+    readonly resolveEffectiveCutoff: (maxTs: number | undefined) => number;
+    readonly archived: boolean;
+    readonly maxChunks?: number;
+  }): Promise<{
+    readonly view: PointInTimeView;
+    readonly maxBackfilledTsAvailable: number | undefined;
+  }> {
+    const streamKey = `${params.instrument.instrumentId}|${params.timeframe}`;
+    const maxChunks = params.maxChunks ?? MAX_SESSION_BACKFILL_CHUNKS;
+    let currentView = params.initialView;
+    let maxBackfilledTsAvailable = params.maxBackfilledTsAvailable;
+    const nowTs = this.now();
+
+    for (let chunk = 0; chunk < maxChunks; chunk += 1) {
+      if (currentView.bars.length >= params.targetLimit) {
+        break;
+      }
+      const genesisTs = this.historyGenesisTs.get(streamKey);
+      const oldestLoadedTs = currentView.bars[0]?.tsEvent;
+      const chunkEndTs =
+        oldestLoadedTs !== undefined
+          ? Math.min(params.targetEndTs, oldestLoadedTs)
+          : params.targetEndTs;
+      if (genesisTs !== undefined && chunkEndTs - 1 <= genesisTs) {
+        break;
+      }
+
+      const remaining = params.targetLimit - currentView.bars.length;
+      const rawChunkStartTs = stepBarWindowStart(
+        chunkEndTs,
+        params.timeframe,
+        Math.min(1_000, remaining) + 2,
+      );
+      const chunkStartTs =
+        genesisTs !== undefined ? Math.max(rawChunkStartTs, genesisTs + 1) : rawChunkStartTs;
+      if (chunkStartTs >= chunkEndTs) {
+        break;
+      }
+
+      const covered = mergeCoverageIntervals([
+        ...(params.archived
+          ? deriveCoverageFromBars(currentView.bars)
+          : this.viewingCache.getBarCoverage(params.instrument.instrumentId, params.timeframe)),
+        ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
+      ]);
+      const missing = subtractCoverageIntervals(
+        { startTs: chunkStartTs, endTs: chunkEndTs },
+        covered,
+      );
+      if (missing.length === 0) {
+        break;
+      }
+
+      const gap = missing[missing.length - 1]!;
+      const gapStart = Math.max(
+        gap.startTs,
+        stepBarWindowStart(gap.endTs, params.timeframe, Math.min(1_000, remaining + 2)),
+      );
+      if (gapStart >= gap.endTs) {
+        break;
+      }
+      const gapKey = `${streamKey}|${gapStart}|${gap.endTs}`;
+      if (this.isGapInCooldown(gapKey, nowTs)) {
+        break;
+      }
+
+      const estBars = estimateBarsInInterval({ startTs: gapStart, endTs: gap.endTs }, params.timeframe);
+      const fetchLimit = Math.min(1_000, Math.max(estBars + 2, 1));
+      const prevOldestTs = oldestLoadedTs;
+      const { result: res } = await this.runSingleFlightBackfill(
+        `${streamKey}|deep|${gapStart}|${gap.endTs}`,
+        () =>
+          this.fetchAndStoreSessionHistory(
+            params.instrument,
+            params.timeframe,
+            gapStart,
+            gap.endTs - 1,
+            fetchLimit,
+            gapStart,
+            (closedBars, meta) => {
+              if (meta.degraded) {
+                this.markGapCooldown(gapKey, this.now());
+                return;
+              }
+              if (meta.coveredRanges.length > 0) {
+                this.addSessionHistoryCoverage(streamKey, meta.coveredRanges);
+              } else {
+                this.addSessionHistoryCoverage(streamKey, [
+                  { startTs: gapStart, endTs: gap.endTs },
+                ]);
+              }
+              if (closedBars.length === 0 && gap.endTs <= chunkEndTs) {
+                this.historyGenesisTs.set(streamKey, gap.endTs - 1);
+              }
+            },
+          ),
+      );
+      if (res.degraded) {
+        this.markGapCooldown(gapKey, this.now());
+        break;
+      }
+      if (res.maxTsAvailable !== undefined) {
+        maxBackfilledTsAvailable =
+          maxBackfilledTsAvailable === undefined
+            ? res.maxTsAvailable
+            : Math.max(maxBackfilledTsAvailable, res.maxTsAvailable);
+      }
+      if (res.barsIngested === 0) {
+        break;
+      }
+      const effectiveCutoffTs = params.resolveEffectiveCutoff(maxBackfilledTsAvailable);
+      currentView = await this.readPitView(
+        { ...params.parsed, cutoffTs: effectiveCutoffTs },
+        params.instrument,
+      );
+      const nextOldestTs = currentView.bars[0]?.tsEvent;
+      if (prevOldestTs !== undefined && nextOldestTs !== undefined && nextOldestTs >= prevOldestTs) {
+        break;
+      }
+    }
+
+    return { view: currentView, maxBackfilledTsAvailable };
   }
 
   async queryPit(options: PitQueryOptions): Promise<PointInTimeView> {
@@ -3568,7 +4184,7 @@ export class TalariaDataFoundation implements DataFoundation {
       let filledCount = 0;
 
       for (let i = missing.length - 1; i >= 0; i -= 1) {
-        if (filledCount >= 3) {
+        if (filledCount >= MAX_SESSION_BACKFILL_CHUNKS) {
           break;
         }
         const gap = missing[i]!;
@@ -3630,6 +4246,28 @@ export class TalariaDataFoundation implements DataFoundation {
       if (didHealGaps) {
         const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
+      }
+
+      const cappedBeforeLimit = Math.min(parsed.limitBars, MAX_LIVE_SESSION_QUERY_BARS);
+      if (
+        parsed.limitBars > 1_000 &&
+        filledCount < MAX_SESSION_BACKFILL_CHUNKS &&
+        currentView.bars.length < cappedBeforeLimit
+      ) {
+        const deepResult = await this.fillDeepSessionHistory({
+          instrument,
+          timeframe: parsed.timeframe,
+          targetEndTs,
+          targetLimit: cappedBeforeLimit,
+          initialView: currentView,
+          parsed,
+          maxBackfilledTsAvailable,
+          resolveEffectiveCutoff,
+          archived,
+          maxChunks: MAX_SESSION_BACKFILL_CHUNKS - filledCount,
+        });
+        currentView = deepResult.view;
+        maxBackfilledTsAvailable = deepResult.maxBackfilledTsAvailable;
       }
 
       // If the window was pre-covered with genuine downtime gaps and bars remain short of limitBars,
@@ -3813,6 +4451,28 @@ export class TalariaDataFoundation implements DataFoundation {
           refreshed = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
         }
 
+        const requestedLimit = Math.min(parsed.limitBars ?? 200, MAX_LIVE_SESSION_QUERY_BARS);
+        const fullTargetStartTs = stepBarWindowStart(targetEndTs, parsed.timeframe, requestedLimit);
+        const retentionFloorTs = targetEndTs - this.viewingCache.getBarRetentionSpanMs(parsed.timeframe);
+        const exceedsViewingRetention =
+          requestedLimit > this.viewingCacheMaxBars || fullTargetStartTs < retentionFloorTs;
+        if (exceedsViewingRetention && refreshed.bars.length > 0 && refreshed.bars.length < requestedLimit) {
+          const deepRes = await this.fillDeepSessionHistory({
+            instrument,
+            timeframe: parsed.timeframe,
+            targetEndTs,
+            targetLimit: requestedLimit,
+            initialView: refreshed,
+            parsed,
+            maxBackfilledTsAvailable,
+            resolveEffectiveCutoff,
+            archived: false,
+          });
+          refreshed = deepRes.view;
+          maxBackfilledTsAvailable = deepRes.maxBackfilledTsAvailable;
+          effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
+        }
+
         if (shouldWarmDerivatives) {
           this.scheduleBackgroundDerivativeWarmup(
             instrument,
@@ -3824,7 +4484,8 @@ export class TalariaDataFoundation implements DataFoundation {
         return refreshed;
       }
 
-      if (view.bars.length === 0) {
+      let currentView = view;
+      if (currentView.bars.length === 0) {
         if (inFlight) {
           const inFlightRes = await inFlight.promise.catch(() => undefined);
           maxBackfilledTsAvailable = maxDefinedTs(
@@ -3844,31 +4505,43 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         if (maxBackfilledTsAvailable !== undefined && maxBackfilledTsAvailable > parsed.cutoffTs) {
           const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
-          const refreshed = await this.readPitView(
+          currentView = await this.readPitView(
             { ...parsed, cutoffTs: effectiveCutoffTs },
             instrument,
           );
-          if (shouldWarmDerivatives) {
-            this.scheduleBackgroundDerivativeWarmup(
-              instrument,
-              parsed.timeframe,
-              effectiveCutoffTs,
-              parsed.limitBars ?? 200,
-            );
-          }
-          return refreshed;
         }
+      }
+
+      const requestedLimit = Math.min(parsed.limitBars ?? 200, MAX_LIVE_SESSION_QUERY_BARS);
+      const fullTargetStartTs = stepBarWindowStart(targetEndTs, parsed.timeframe, requestedLimit);
+      const retentionFloorTs = targetEndTs - this.viewingCache.getBarRetentionSpanMs(parsed.timeframe);
+      const exceedsViewingRetention =
+        requestedLimit > this.viewingCacheMaxBars || fullTargetStartTs < retentionFloorTs;
+      if (exceedsViewingRetention && currentView.bars.length > 0 && currentView.bars.length < requestedLimit) {
+        const deepRes = await this.fillDeepSessionHistory({
+          instrument,
+          timeframe: parsed.timeframe,
+          targetEndTs,
+          targetLimit: requestedLimit,
+          initialView: currentView,
+          parsed,
+          maxBackfilledTsAvailable,
+          resolveEffectiveCutoff,
+          archived: false,
+        });
+        currentView = deepRes.view;
+        maxBackfilledTsAvailable = deepRes.maxBackfilledTsAvailable;
       }
 
       if (shouldWarmDerivatives) {
         this.scheduleBackgroundDerivativeWarmup(
           instrument,
           parsed.timeframe,
-          parsed.cutoffTs,
+          resolveEffectiveCutoff(maxBackfilledTsAvailable),
           parsed.limitBars ?? 200,
         );
       }
-      return view;
+      return currentView;
     }
 
     const maxPersisted = this.getMaxPersistedBarTs(parsed.instrumentId, parsed.timeframe);
@@ -4031,6 +4704,38 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
 
+    const archivedRequestedLimit = Math.min(parsed.limitBars ?? 200, MAX_LIVE_SESSION_QUERY_BARS);
+    const archivedEndTs = latestClosedBarEndTs(parsed.cutoffTs, parsed.timeframe);
+    const archivedTargetStartTs = stepBarWindowStart(
+      archivedEndTs,
+      parsed.timeframe,
+      archivedRequestedLimit,
+    );
+    const archivedRetentionFloorTs =
+      archivedEndTs - this.viewingCache.getBarRetentionSpanMs(parsed.timeframe);
+    const archivedExceedsRetention =
+      archivedRequestedLimit > this.viewingCacheMaxBars ||
+      archivedTargetStartTs < archivedRetentionFloorTs;
+    if (
+      archivedExceedsRetention &&
+      currentView.bars.length > 0 &&
+      currentView.bars.length < archivedRequestedLimit
+    ) {
+      const deepArchived = await this.fillDeepSessionHistory({
+        instrument,
+        timeframe: parsed.timeframe,
+        targetEndTs: archivedEndTs,
+        targetLimit: archivedRequestedLimit,
+        initialView: currentView,
+        parsed,
+        maxBackfilledTsAvailable,
+        resolveEffectiveCutoff,
+        archived: true,
+      });
+      currentView = deepArchived.view;
+      maxBackfilledTsAvailable = deepArchived.maxBackfilledTsAvailable;
+    }
+
     if (shouldWarmDerivatives) {
       this.scheduleBackgroundDerivativeWarmup(
         instrument,
@@ -4091,6 +4796,7 @@ export class TalariaDataFoundation implements DataFoundation {
     await Promise.allSettled(this.backgroundDerivWarmupInFlight.values());
     await this.flushQueue.catch(() => {});
     await this.promotionQueue.catch(() => {});
+    this.drainPendingUnlinkPaths();
     await this.feed.close?.();
     this.clearSessionHistoryForInstrument();
     this.snapshotStore.close();

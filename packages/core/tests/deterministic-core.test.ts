@@ -1742,4 +1742,108 @@ describe("DeterministicCore", () => {
 
     core.close();
   });
+
+  it("skips queryPit when 0 plugins are enabled and trims aux flags for pure-OHLCV plugins", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const recordedCalls: PitQueryOptions[] = [];
+    const origQueryPit = df.queryPit.bind(df);
+    df.queryPit = async (options: PitQueryOptions) => {
+      recordedCalls.push(options);
+      return origQueryPit(options);
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "structure.pure-ohlcv",
+        version: "1.0.0",
+        kind: "structure",
+        displayName: "Pure OHLCV",
+        paramsSchema: {},
+        dataRequirements: {},
+      },
+      compute: () => ({ overlays: [] }),
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      defaultPluginEnabled: false,
+      now: () => b0.tsAvailable,
+    });
+
+    const emptyState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    expect(emptyState.seriesByPlugin).toEqual({});
+    expect(recordedCalls).toHaveLength(0);
+
+    await core.setPluginConfig({
+      pluginId: "structure.pure-ohlcv",
+      enabled: true,
+      params: {},
+      updatedTs: b0.tsAvailable,
+    });
+
+    await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    expect(recordedCalls).toHaveLength(1);
+    expect(recordedCalls[0]).toMatchObject({
+      includeDerivatives: false,
+      includeLiquidations: false,
+      includeOrderBookSummaries: false,
+    });
+
+    core.close();
+  });
+
+  it("does not serialize read-only computeChartState behind persist/tick queueTail", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    let releaseReadQuery: () => void = () => {};
+    const origQueryPit = df.queryPit.bind(df);
+    df.queryPit = async (options: PitQueryOptions) => {
+      if (!options.strictCutoff) {
+        await new Promise<void>((resolve) => {
+          releaseReadQuery = resolve;
+        });
+      }
+      return origQueryPit(options);
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.test",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "Test",
+        paramsSchema: {},
+        dataRequirements: {},
+      },
+      compute: () => ({ series: {} }),
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      now: () => b0.tsAvailable,
+    });
+
+    const slowReadPromise = core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // processMarketTick (live stream) must finish even while slowReadPromise is blocked in queryPit
+    const tickRes = await core.processMarketTick({
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      tsEvent: b0.tsEvent,
+      tsAvailable: b0.tsAvailable,
+      bar: b0,
+      isBarClosed: false,
+    });
+    expect(tickRes).toEqual([]);
+
+    releaseReadQuery?.();
+    await slowReadPromise;
+    core.close();
+  });
 });

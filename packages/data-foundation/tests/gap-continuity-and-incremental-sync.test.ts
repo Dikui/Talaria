@@ -1232,4 +1232,70 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     await foundation.close();
   });
+
+  it("caches cold coverage stats in ManifestStore across reopen and invalidates on hot append or cold flush", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const hMs = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / hMs) * hMs;
+    const instrumentId = "OKX:BTC-USDT-PERP";
+
+    const foundation1 = new TalariaDataFoundation({ dataDir, flushThreshold: 100 });
+    for (let i = 0; i < 6; i += 1) {
+      if (i === 3) continue; // intentional interior gap at index 3
+      await foundation1.ingestBar(makeBar(instrumentId, "1m", t0 + i * m1Ms, t0 + (i + 1) * m1Ms));
+    }
+    await foundation1.ingestDerivative({
+      instrumentId,
+      kind: "open_interest",
+      granularity: "5m",
+      tsEvent: t0,
+      tsAvailable: t0 + 300_000,
+      value: assertDecimalStr("1234"),
+    });
+    await foundation1.flushColdStore();
+
+    const first = await foundation1.listLocalDatasets();
+    expect(first[0]?.timeframes[0]?.barCount).toBe(5);
+    expect(first[0]?.timeframes[0]?.gapWindows).toEqual([
+      { startTs: t0 + 3 * m1Ms, endTs: t0 + 3 * m1Ms },
+    ]);
+    expect(first[0]?.derivativeCoverages?.find((d) => d.kind === "open_interest")?.recordCount).toBe(1);
+
+    // Append a strictly newer hot bar + hot derivative while cold cache is warm
+    await foundation1.ingestBar(makeBar(instrumentId, "1m", t0 + 8 * m1Ms, t0 + 9 * m1Ms));
+    await foundation1.ingestDerivative({
+      instrumentId,
+      kind: "open_interest",
+      granularity: "5m",
+      tsEvent: t0 + 300_000,
+      tsAvailable: t0 + 600_000,
+      value: assertDecimalStr("1235"),
+    });
+
+    const withHot = await foundation1.listLocalDatasets();
+    expect(withHot[0]?.timeframes[0]?.barCount).toBe(6);
+    expect(withHot[0]?.timeframes[0]?.gapWindows).toEqual([
+      { startTs: t0 + 3 * m1Ms, endTs: t0 + 3 * m1Ms },
+      { startTs: t0 + 6 * m1Ms, endTs: t0 + 7 * m1Ms },
+    ]);
+    expect(withHot[0]?.derivativeCoverages?.find((d) => d.kind === "open_interest")?.recordCount).toBe(2);
+    await foundation1.close();
+
+    // Reopen fresh instance (new memory cache, persistent SQLite cold_coverage_cache hit)
+    const foundation2 = new TalariaDataFoundation({ dataDir, flushThreshold: 100 });
+    const reopened = await foundation2.listLocalDatasets();
+    expect(reopened[0]?.timeframes[0]?.barCount).toBe(6);
+    expect(reopened[0]?.timeframes[0]?.gapWindows).toEqual([
+      { startTs: t0 + 3 * m1Ms, endTs: t0 + 3 * m1Ms },
+      { startTs: t0 + 6 * m1Ms, endTs: t0 + 7 * m1Ms },
+    ]);
+
+    // Flush the hot rows into a new cold partition -> fingerprint changes -> cache invalidates cleanly
+    await foundation2.flushColdStore();
+    const afterFlush = await foundation2.listLocalDatasets();
+    expect(afterFlush[0]?.timeframes[0]?.barCount).toBe(6);
+    expect(afterFlush[0]?.derivativeCoverages?.find((d) => d.kind === "open_interest")?.recordCount).toBe(2);
+    await foundation2.close();
+  });
 });

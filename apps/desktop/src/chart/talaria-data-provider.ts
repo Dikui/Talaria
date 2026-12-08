@@ -59,6 +59,17 @@ export const VELA_WORKSPACE_TIMEFRAMES: readonly string[] = [
   "M",
 ];
 
+export const DEFAULT_VELA_TIMEFRAME_FAVORITES: readonly string[] = [
+  "1",
+  "5",
+  "15",
+  "30",
+  "60",
+  "240",
+  "D",
+  "W",
+];
+
 export const VELA_SUPPORTED_TIMEFRAMES: readonly string[] = TIMEFRAMES.map(
   (tf) => TALARIA_TO_VELA_TIMEFRAME[tf],
 );
@@ -307,13 +318,26 @@ export class TalariaGatewayProvider implements DataProvider {
   async listSymbols(): Promise<SymbolDescriptor[]> {
     const instruments = await this.refreshVenueInstruments();
     const prefix = this.venue.toUpperCase();
-    return instruments.map((inst) => ({
-      ticker: stripVenuePrefix(inst.instrumentId, this.venue),
-      description: `${inst.baseAsset}/${inst.quoteAsset} · ${inst.contractType} (${inst.symbol})`,
-      type: mapContractTypeToSymbolType(inst.contractType),
-      prefix,
-      provider: this.venue,
-    }));
+    const byTicker = new Map<string, { readonly canonical: boolean; readonly item: SymbolDescriptor }>();
+    for (const inst of instruments) {
+      const ticker = stripVenuePrefix(inst.instrumentId, this.venue);
+      const key = ticker.toUpperCase();
+      const canonical = this.isCanonicalVenueInstrument(inst);
+      const existing = byTicker.get(key);
+      if (!existing || (!existing.canonical && canonical)) {
+        byTicker.set(key, {
+          canonical,
+          item: {
+            ticker,
+            description: `${inst.baseAsset}/${inst.quoteAsset} · ${inst.contractType} (${inst.symbol})`,
+            type: mapContractTypeToSymbolType(inst.contractType),
+            prefix,
+            provider: this.venue,
+          },
+        });
+      }
+    }
+    return Array.from(byTicker.values(), (entry) => entry.item);
   }
 
   async getSymbolInfo(ticker: string): Promise<SymbolInfo | undefined> {
@@ -362,19 +386,32 @@ export class TalariaGatewayProvider implements DataProvider {
       return [];
     }
 
-    const cutoffTs = range.to ?? Date.now();
-    const limitBars = this.resolveLimitBars(talariaTf, range, cutoffTs);
+    const hasToBound = range.to !== undefined && Number.isFinite(range.to);
+    const toTs = hasToBound ? Math.trunc(range.to!) : undefined;
+    const cutoffTs = toTs !== undefined ? Math.max(Date.now(), toTs) : Date.now();
+    const limitBars = this.resolveLimitBars(talariaTf, range, toTs ?? cutoffTs);
+    const beforeTs = toTs !== undefined ? toTs + 1 : undefined;
 
     this.activeLoadsCount += 1;
     this.onLoadingChange?.(this.activeLoadsCount);
     try {
-      const view = await this.gatewayClient.queryBars(
-        inst.instrumentId,
-        talariaTf,
-        cutoffTs,
-        limitBars,
-        false,
-      );
+      const view =
+        beforeTs !== undefined
+          ? await this.gatewayClient.queryBars(
+              inst.instrumentId,
+              talariaTf,
+              cutoffTs,
+              limitBars,
+              false,
+              beforeTs,
+            )
+          : await this.gatewayClient.queryBars(
+              inst.instrumentId,
+              talariaTf,
+              cutoffTs,
+              limitBars,
+              false,
+            );
       if (view.instrument.venue.trim().toLowerCase() !== this.venue) {
         return [];
       }
@@ -463,10 +500,23 @@ export class TalariaGatewayProvider implements DataProvider {
     }
   }
 
+  private isCanonicalVenueInstrument(inst: Instrument): boolean {
+    return inst.instrumentId.trim().toUpperCase().startsWith(`${this.venue.toUpperCase()}:`);
+  }
+
   private registerLookupKeys(lookup: Map<string, Instrument>, inst: Instrument): void {
+    const canonical = this.isCanonicalVenueInstrument(inst);
     lookup.set(inst.instrumentId.trim().toUpperCase(), inst);
-    lookup.set(stripVenuePrefix(inst.instrumentId, this.venue).toUpperCase(), inst);
-    lookup.set(inst.symbol.trim().toUpperCase(), inst);
+    const secondaryKeys = [
+      stripVenuePrefix(inst.instrumentId, this.venue).toUpperCase(),
+      inst.symbol.trim().toUpperCase(),
+    ];
+    for (const key of secondaryKeys) {
+      const existing = lookup.get(key);
+      if (!existing || !this.isCanonicalVenueInstrument(existing) || canonical) {
+        lookup.set(key, inst);
+      }
+    }
   }
 
   private lookupLocalInstrument(rawTicker: string): Instrument | null {
@@ -474,11 +524,18 @@ export class TalariaGatewayProvider implements DataProvider {
     if (prefix !== null && prefix !== this.venue) {
       return null;
     }
-    const candidates = [
-      rawTicker.trim().toUpperCase(),
-      ticker.toUpperCase(),
-      `${this.venue.toUpperCase()}:${ticker.toUpperCase()}`,
-    ];
+    const candidates =
+      prefix === null
+        ? [
+            `${this.venue.toUpperCase()}:${ticker.toUpperCase()}`,
+            rawTicker.trim().toUpperCase(),
+            ticker.toUpperCase(),
+          ]
+        : [
+            rawTicker.trim().toUpperCase(),
+            `${this.venue.toUpperCase()}:${ticker.toUpperCase()}`,
+            ticker.toUpperCase(),
+          ];
     for (const key of candidates) {
       const hit = this.instrumentsByLookupKey.get(key);
       if (hit && hit.venue.trim().toLowerCase() === this.venue) {

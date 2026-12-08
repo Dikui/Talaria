@@ -77,6 +77,223 @@ function barCloseSql(col: string, timeframe: Timeframe): string {
   return `(${col} + ${timeframeToMs(timeframe)})`;
 }
 
+const VALID_TIMEFRAMES_SET: ReadonlySet<string> = new Set(TIMEFRAMES);
+
+interface ParsedDerivSubKey {
+  readonly kind: string;
+  readonly gran: string | null;
+}
+
+function parseDerivativeSubKey(subKey: string): ParsedDerivSubKey {
+  const sepIdx = subKey.indexOf("__");
+  if (sepIdx > 0) {
+    return {
+      kind: subKey.slice(0, sepIdx),
+      gran: subKey.slice(sepIdx + 2),
+    };
+  }
+  return { kind: subKey, gran: null };
+}
+
+function derivativeGranularityMs(gran: string | null): number {
+  if (gran !== null && VALID_TIMEFRAMES_SET.has(gran)) {
+    return timeframeToMs(gran as Timeframe);
+  }
+  return 300_000;
+}
+
+interface FallbackGranRank {
+  readonly tier: number;
+  readonly secondary: number;
+  readonly nullTieBreak: number;
+}
+
+function fallbackGranularityRank(gran: string | null, tfMs: number): FallbackGranRank {
+  const granMs = derivativeGranularityMs(gran);
+  return {
+    tier: granMs <= tfMs ? 0 : 1,
+    secondary: granMs <= tfMs ? -granMs : granMs,
+    nullTieBreak: gran === null || gran === "" ? 1 : 0,
+  };
+}
+
+function compareFallbackRank(a: FallbackGranRank, b: FallbackGranRank): number {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+  if (a.secondary !== b.secondary) return a.secondary - b.secondary;
+  return a.nullTieBreak - b.nullTieBreak;
+}
+
+/**
+ * Prunes derivative cold partitions before DuckDB `read_parquet` using exact-granularity
+ * manifest coverage bounds and SQL fallback ranking without weakening bitemporal PIT semantics.
+ */
+export function selectDerivativePartitionsForQuery(
+  derivPartitions: readonly ColdPartitionEntry[],
+  timeframe: Timeframe,
+  windowStartTs: number,
+  upperBoundTs: number,
+  cutoffTs: number,
+): {
+  readonly inWindowPartitions: readonly ColdPartitionEntry[];
+  readonly anchorPartitions: readonly ColdPartitionEntry[];
+} {
+  const tfMs = timeframeToMs(timeframe);
+  const byKind = new Map<string, ColdPartitionEntry[]>();
+  for (const p of derivPartitions) {
+    if (p.minTsEvent > upperBoundTs) continue;
+    const { kind } = parseDerivativeSubKey(p.subKey);
+    let list = byKind.get(kind);
+    if (!list) {
+      list = [];
+      byKind.set(kind, list);
+    }
+    list.push(p);
+  }
+
+  const inWindowPartitions: ColdPartitionEntry[] = [];
+  const anchorPartitions: ColdPartitionEntry[] = [];
+
+  for (const [kind, kindParts] of byKind) {
+    let surviving = kindParts;
+    let skipNonExactAnchors = false;
+
+    if (kind !== "funding_rate") {
+      let exactAnchorMin = false;
+      let exactMin = Number.POSITIVE_INFINITY;
+      let exactMax = Number.NEGATIVE_INFINITY;
+
+      for (const p of kindParts) {
+        const { gran } = parseDerivativeSubKey(p.subKey);
+        if (gran !== timeframe || p.maxTsAvailable > cutoffTs) {
+          continue;
+        }
+        if (p.minTsEvent < windowStartTs) {
+          exactAnchorMin = true;
+        }
+        if (p.minTsEvent >= windowStartTs && p.minTsEvent <= upperBoundTs) {
+          if (p.minTsEvent < exactMin) exactMin = p.minTsEvent;
+        }
+        if (p.maxTsEvent >= windowStartTs && p.maxTsEvent <= upperBoundTs) {
+          if (p.maxTsEvent > exactMax) exactMax = p.maxTsEvent;
+        }
+      }
+
+      if (exactAnchorMin && Number.isFinite(exactMax)) {
+        exactMin = Math.min(exactMin, windowStartTs);
+      }
+
+      const hasGuaranteedExact =
+        Number.isFinite(exactMin) && Number.isFinite(exactMax) && exactMin <= exactMax;
+      if (hasGuaranteedExact && exactMin <= windowStartTs) {
+        skipNonExactAnchors = true;
+      }
+
+      const isFlowKind = kind === "taker_buy_volume" || kind === "taker_sell_volume";
+      surviving = kindParts.filter((p) => {
+        const { gran } = parseDerivativeSubKey(p.subKey);
+        if (gran === timeframe) {
+          return true;
+        }
+        if (hasGuaranteedExact && p.minTsEvent >= exactMin && p.maxTsEvent < exactMax + tfMs) {
+          return false;
+        }
+        if (
+          !isFlowKind &&
+          hasGuaranteedExact &&
+          p.minTsEvent >= exactMax + tfMs &&
+          gran !== null &&
+          derivativeGranularityMs(gran) > tfMs
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      if (isFlowKind) {
+        const effectiveCutoffUpper = Math.min(upperBoundTs, cutoffTs);
+        let bestRank: FallbackGranRank | null = null;
+        for (const p of surviving) {
+          const { gran } = parseDerivativeSubKey(p.subKey);
+          if (gran === timeframe || p.maxTsAvailable > cutoffTs) {
+            continue;
+          }
+          const hasUncoveredStart =
+            p.minTsEvent >= windowStartTs &&
+            p.minTsEvent <= effectiveCutoffUpper &&
+            (!hasGuaranteedExact || p.minTsEvent < exactMin);
+          const hasUncoveredEnd =
+            p.maxTsEvent >= windowStartTs &&
+            p.maxTsEvent <= effectiveCutoffUpper &&
+            (!hasGuaranteedExact || p.maxTsEvent >= exactMax + tfMs);
+          if (!hasUncoveredStart && !hasUncoveredEnd) {
+            continue;
+          }
+          const rank = fallbackGranularityRank(gran, tfMs);
+          if (!bestRank || compareFallbackRank(rank, bestRank) < 0) {
+            bestRank = rank;
+          }
+        }
+        if (bestRank !== null) {
+          const winningRank = bestRank;
+          surviving = surviving.filter((p) => {
+            const { gran } = parseDerivativeSubKey(p.subKey);
+            if (gran === timeframe) {
+              return true;
+            }
+            return compareFallbackRank(fallbackGranularityRank(gran, tfMs), winningRank) <= 0;
+          });
+        }
+      }
+    }
+
+    const bySubKey = new Map<string, ColdPartitionEntry[]>();
+    for (const p of surviving) {
+      let list = bySubKey.get(p.subKey);
+      if (!list) {
+        list = [];
+        bySubKey.set(p.subKey, list);
+      }
+      list.push(p);
+    }
+
+    for (const [subKey, subParts] of bySubKey) {
+      const { gran } = parseDerivativeSubKey(subKey);
+      const isNonExact = kind !== "funding_rate" && gran !== timeframe;
+      const preWindow: ColdPartitionEntry[] = [];
+      for (const p of subParts) {
+        if (p.maxTsEvent >= windowStartTs) {
+          inWindowPartitions.push(p);
+        } else if (!isNonExact || !skipNonExactAnchors) {
+          preWindow.push(p);
+        }
+      }
+      if (preWindow.length > 0) {
+        preWindow.sort((a, b) => b.maxTsEvent - a.maxTsEvent || b.createdTs - a.createdTs);
+        const anchorTop = preWindow.find((p) => p.maxTsAvailable <= cutoffTs);
+        if (anchorTop) {
+          for (const p of preWindow) {
+            if (p.maxTsEvent >= anchorTop.minTsEvent) {
+              anchorPartitions.push(p);
+            }
+          }
+        } else {
+          anchorPartitions.push(...preWindow);
+        }
+      }
+    }
+  }
+
+  return { inWindowPartitions, anchorPartitions };
+}
+
+export interface ColdDerivativeSubKeyStatEntry {
+  readonly kind: DerivativeKind;
+  readonly gran: string;
+  readonly earliestTs: number;
+  readonly latestTs: number;
+  readonly recordCount: number;
+}
+
 /**
  * DuckDB-backed Parquet cold-store exporter and bitemporal ASOF JOIN query engine.
  */
@@ -212,7 +429,10 @@ export class ColdStore {
     subKey: string,
     monthKey: string,
     createdTs: number,
-    writeTableAndCopy: (conn: DuckDBConnection, tmpAbsPath: string) => Promise<void>,
+    writeTableAndCopy: (conn: DuckDBConnection, tmpAbsPath: string) => Promise<{
+      readonly rowCount: number;
+      readonly bounds: ReturnType<typeof computeTimeBounds>;
+    } | void>,
     rowCount: number,
     bounds: ReturnType<typeof computeTimeBounds>,
   ): Promise<ColdPartitionEntry> {
@@ -244,14 +464,25 @@ export class ColdStore {
     const finalAbsPath = resolvePathInsideRoot(this.dataDir, relPath);
     const tmpAbsPath = resolvePathInsideRoot(this.dataDir, path.posix.join(relDir, `.${fileName}.tmp`));
 
+    let actualMeta:
+      | {
+          readonly rowCount: number;
+          readonly bounds: ReturnType<typeof computeTimeBounds>;
+        }
+      | undefined;
     await this.session.withConnection(async (conn) => {
-      await writeTableAndCopy(conn, tmpAbsPath);
+      const res = await writeTableAndCopy(conn, tmpAbsPath);
+      if (res) {
+        actualMeta = res;
+      }
     });
 
     renameSync(tmpAbsPath, finalAbsPath);
     const fileBuf = readFileSync(finalAbsPath);
     const sha256 = sha256Buffer(fileBuf);
     const fileSizeBytes = fileBuf.byteLength;
+    const finalRowCount = actualMeta ? actualMeta.rowCount : rowCount;
+    const finalBounds = actualMeta ? actualMeta.bounds : bounds;
 
     return {
       partitionId,
@@ -261,13 +492,198 @@ export class ColdStore {
       subKey,
       monthKey,
       filePath: relPath,
-      rowCount,
-      ...bounds,
+      rowCount: finalRowCount,
+      ...finalBounds,
       fileSizeBytes,
       sha256,
       createdTs,
       active: true,
     };
+  }
+
+  /**
+   * Compacts multiple active cold Parquet partitions in a single `(instrument, dataKind, subKey, monthKey)`
+   * bucket into one sorted ZSTD Parquet file without deduplicating or mutating bitemporal revisions.
+   */
+  async compactPartitionGroup(
+    instrument: Instrument,
+    dataKind: PartitionDataKind,
+    subKey: string,
+    monthKey: string,
+    partitions: readonly ColdPartitionEntry[],
+    createdTs: number,
+  ): Promise<ColdPartitionEntry> {
+    if (partitions.length === 0) {
+      throw new Error("Cannot compact empty partition group");
+    }
+    const parquetFilesSql = partitions
+      .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+      .join(", ");
+    const fallbackBounds = {
+      minTsEvent: Math.min(...partitions.map((p) => p.minTsEvent)),
+      maxTsEvent: Math.max(...partitions.map((p) => p.maxTsEvent)),
+      minTsAvailable: Math.min(...partitions.map((p) => p.minTsAvailable)),
+      maxTsAvailable: Math.max(...partitions.map((p) => p.maxTsAvailable)),
+    };
+    const fallbackCount = partitions.reduce((sum, p) => sum + p.rowCount, 0);
+
+    return this.exportParquetAtomic(
+      dataKind,
+      instrument,
+      subKey,
+      monthKey,
+      createdTs,
+      async (conn, tmpAbsPath) => {
+        const descRes = await conn.run(
+          `DESCRIBE SELECT * FROM read_parquet([${parquetFilesSql}], union_by_name = true)`,
+        );
+        const descRows = await descRes.getRowObjectsJS();
+        const colNames = new Set(descRows.map((r) => String(r.column_name)));
+
+        let selectSql: string;
+        if (dataKind === "bars") {
+          const priceScale = instrument.priceScale;
+          const qtyScale = instrument.qtyScale;
+          const qScale = barQuoteStorageScale(instrument);
+          const qvExpr = colNames.has("quote_volume")
+            ? `CAST(quote_volume AS DECIMAL(38, ${qScale}))`
+            : `CAST(NULL AS DECIMAL(38, ${qScale}))`;
+          const tbvExpr = colNames.has("taker_buy_volume")
+            ? `CAST(taker_buy_volume AS DECIMAL(18, ${qtyScale}))`
+            : `CAST(NULL AS DECIMAL(18, ${qtyScale}))`;
+          const tbqvExpr = colNames.has("taker_buy_quote_volume")
+            ? `CAST(taker_buy_quote_volume AS DECIMAL(38, ${qScale}))`
+            : `CAST(NULL AS DECIMAL(38, ${qScale}))`;
+          selectSql = `
+            SELECT
+              CAST(instrument_id AS VARCHAR) AS instrument_id,
+              CAST(timeframe AS VARCHAR) AS timeframe,
+              CAST(ts_event AS BIGINT) AS ts_event,
+              CAST(ts_available AS BIGINT) AS ts_available,
+              CAST(open AS DECIMAL(18, ${priceScale})) AS open,
+              CAST(high AS DECIMAL(18, ${priceScale})) AS high,
+              CAST(low AS DECIMAL(18, ${priceScale})) AS low,
+              CAST(close AS DECIMAL(18, ${priceScale})) AS close,
+              CAST(volume AS DECIMAL(18, ${qtyScale})) AS volume,
+              ${qvExpr} AS quote_volume,
+              ${tbvExpr} AS taker_buy_volume,
+              ${tbqvExpr} AS taker_buy_quote_volume,
+              CAST(is_closed AS BOOLEAN) AS is_closed,
+              CAST(revision AS INTEGER) AS revision
+            FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+            ORDER BY ts_event ASC, ts_available ASC, revision ASC
+          `;
+        } else if (dataKind === "derivatives") {
+          const { kind } = parseDerivativeSubKey(subKey);
+          const scale = derivativeScaleForKind(instrument, kind as DerivativeKind);
+          const granExpr = colNames.has("granularity")
+            ? "CAST(granularity AS VARCHAR)"
+            : "CAST(NULL AS VARCHAR)";
+          const nftExpr = colNames.has("next_funding_ts")
+            ? "CAST(next_funding_ts AS BIGINT)"
+            : "CAST(NULL AS BIGINT)";
+          const fihExpr = colNames.has("funding_interval_hours")
+            ? "CAST(funding_interval_hours AS INTEGER)"
+            : "CAST(NULL AS INTEGER)";
+          selectSql = `
+            SELECT
+              CAST(instrument_id AS VARCHAR) AS instrument_id,
+              CAST(kind AS VARCHAR) AS kind,
+              ${granExpr} AS granularity,
+              CAST(ts_event AS BIGINT) AS ts_event,
+              CAST(ts_available AS BIGINT) AS ts_available,
+              CAST(value AS DECIMAL(18, ${scale})) AS value,
+              ${nftExpr} AS next_funding_ts,
+              ${fihExpr} AS funding_interval_hours,
+              CAST(revision AS INTEGER) AS revision
+            FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+            ORDER BY ts_event ASC, ts_available ASC, revision ASC
+          `;
+        } else if (dataKind === "liquidations") {
+          const priceScale = instrument.priceScale;
+          const qtyScale = instrument.qtyScale;
+          const eventIdExpr = colNames.has("event_id")
+            ? "CAST(event_id AS VARCHAR)"
+            : "CAST(NULL AS VARCHAR)";
+          selectSql = `
+            SELECT
+              CAST(instrument_id AS VARCHAR) AS instrument_id,
+              CAST(ts_event AS BIGINT) AS ts_event,
+              CAST(ts_available AS BIGINT) AS ts_available,
+              CAST(side AS VARCHAR) AS side,
+              CAST(price AS DECIMAL(28, ${priceScale})) AS price,
+              CAST(qty AS DECIMAL(28, ${qtyScale})) AS qty,
+              CAST(notional AS DECIMAL(38, 8)) AS notional,
+              CAST(source AS VARCHAR) AS source,
+              ${eventIdExpr} AS event_id,
+              CAST(revision AS INTEGER) AS revision
+            FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+            ORDER BY ts_event ASC, ts_available ASC, revision ASC
+          `;
+        } else {
+          const priceScale = instrument.priceScale;
+          selectSql = `
+            SELECT
+              CAST(instrument_id AS VARCHAR) AS instrument_id,
+              CAST(ts_event AS BIGINT) AS ts_event,
+              CAST(ts_available AS BIGINT) AS ts_available,
+              CAST(best_bid AS DECIMAL(28, ${priceScale})) AS best_bid,
+              CAST(best_ask AS DECIMAL(28, ${priceScale})) AS best_ask,
+              CAST(spread_bps AS DECIMAL(38, 8)) AS spread_bps,
+              CAST(bid_depth_05_pct AS DECIMAL(38, 8)) AS bid_depth_05_pct,
+              CAST(ask_depth_05_pct AS DECIMAL(38, 8)) AS ask_depth_05_pct,
+              CAST(obi_05_pct AS DECIMAL(38, 8)) AS obi_05_pct,
+              CAST(bid_depth_20_pct AS DECIMAL(38, 8)) AS bid_depth_20_pct,
+              CAST(ask_depth_20_pct AS DECIMAL(38, 8)) AS ask_depth_20_pct,
+              CAST(obi_20_pct AS DECIMAL(38, 8)) AS obi_20_pct,
+              CAST(wall_band_pct AS DECIMAL(38, 8)) AS wall_band_pct,
+              CAST(bid_wall_price AS DECIMAL(28, ${priceScale})) AS bid_wall_price,
+              CAST(bid_wall_notional AS DECIMAL(38, 8)) AS bid_wall_notional,
+              CAST(ask_wall_price AS DECIMAL(28, ${priceScale})) AS ask_wall_price,
+              CAST(ask_wall_notional AS DECIMAL(38, 8)) AS ask_wall_notional,
+              CAST(revision AS INTEGER) AS revision
+            FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+            ORDER BY ts_event ASC, ts_available ASC, revision ASC
+          `;
+        }
+
+        await conn.run(`CREATE TEMP TABLE compact_stage AS ${selectSql}`);
+        const statsRes = await conn.run(`
+          SELECT
+            COUNT(*) AS cnt,
+            MIN(ts_event) AS min_te,
+            MAX(ts_event) AS max_te,
+            MIN(ts_available) AS min_ta,
+            MAX(ts_available) AS max_ta
+          FROM compact_stage
+        `);
+        const statsRows = await statsRes.getRowObjectsJS();
+        const stats = statsRows[0];
+        const actualRowCount = stats ? bigintToSafeInt(stats.cnt, "compact_cnt") : fallbackCount;
+        const actualBounds =
+          stats &&
+          stats.min_te !== null &&
+          stats.max_te !== null &&
+          stats.min_ta !== null &&
+          stats.max_ta !== null
+            ? {
+                minTsEvent: bigintToSafeInt(stats.min_te, "compact_min_te"),
+                maxTsEvent: bigintToSafeInt(stats.max_te, "compact_max_te"),
+                minTsAvailable: bigintToSafeInt(stats.min_ta, "compact_min_ta"),
+                maxTsAvailable: bigintToSafeInt(stats.max_ta, "compact_max_ta"),
+              }
+            : fallbackBounds;
+
+        await conn.run(
+          `COPY compact_stage TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD);
+           DROP TABLE compact_stage;`,
+        );
+
+        return { rowCount: actualRowCount, bounds: actualBounds };
+      },
+      fallbackCount,
+      fallbackBounds,
+    );
   }
 
   async exportBarsPartition(
@@ -875,39 +1291,13 @@ export class ColdStore {
     const upperBoundTs =
       options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
 
-    const bySubKey = new Map<string, ColdPartitionEntry[]>();
-    for (const p of derivPartitions) {
-      if (p.minTsEvent > upperBoundTs) continue;
-      const list = bySubKey.get(p.subKey) ?? [];
-      list.push(p);
-      bySubKey.set(p.subKey, list);
-    }
-
-    const inWindowPartitions: ColdPartitionEntry[] = [];
-    const anchorPartitions: ColdPartitionEntry[] = [];
-    for (const subParts of bySubKey.values()) {
-      const preWindow: ColdPartitionEntry[] = [];
-      for (const p of subParts) {
-        if (p.maxTsEvent >= windowStartTs) {
-          inWindowPartitions.push(p);
-        } else {
-          preWindow.push(p);
-        }
-      }
-      if (preWindow.length > 0) {
-        preWindow.sort((a, b) => b.maxTsEvent - a.maxTsEvent || b.createdTs - a.createdTs);
-        const anchorTop = preWindow.find((p) => p.maxTsAvailable <= options.cutoffTs);
-        if (anchorTop) {
-          for (const p of preWindow) {
-            if (p.maxTsEvent >= anchorTop.minTsEvent) {
-              anchorPartitions.push(p);
-            }
-          }
-        } else {
-          anchorPartitions.push(...preWindow);
-        }
-      }
-    }
+    const { inWindowPartitions, anchorPartitions } = selectDerivativePartitionsForQuery(
+      derivPartitions,
+      options.timeframe,
+      windowStartTs,
+      upperBoundTs,
+      options.cutoffTs,
+    );
 
     if (inWindowPartitions.length > 0 || anchorPartitions.length > 0) {
       await conn.run(`
@@ -1261,9 +1651,30 @@ export class ColdStore {
           d.funding_interval_hours,
           d.revision
         FROM dedup_derivs d, bar_bounds bb
-        WHERE d.ts_event >= bb.min_bar_ts
+        WHERE d.kind IN ('taker_buy_volume', 'taker_sell_volume', 'funding_rate')
+          AND d.ts_event >= bb.min_bar_ts
           AND d.ts_event <= ${options.cutoffTs}
           ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
+        UNION
+        SELECT
+          d.instrument_id,
+          d.kind,
+          d.granularity,
+          d.ts_event,
+          d.ts_available,
+          CAST(d.value AS VARCHAR) AS value,
+          d.next_funding_ts,
+          d.funding_interval_hours,
+          d.revision
+        FROM dedup_derivs d, bar_bounds bb
+        WHERE d.kind NOT IN ('taker_buy_volume', 'taker_sell_volume', 'funding_rate')
+          AND d.ts_event >= bb.min_bar_ts
+          AND d.ts_event <= ${options.cutoffTs}
+          ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY d.kind
+          ORDER BY d.ts_event DESC
+        ) = 1
       )
       SELECT DISTINCT
         instrument_id, kind, granularity, ts_event, ts_available,
@@ -1969,6 +2380,81 @@ export class ColdStore {
         barCount,
         gapWindows,
       };
+    });
+  }
+
+  async summarizeColdDerivativeSubKeyStats(
+    instrumentId: string,
+    subKey: string,
+    subParts: readonly ColdPartitionEntry[],
+  ): Promise<readonly ColdDerivativeSubKeyStatEntry[]> {
+    if (subParts.length === 0) {
+      return [];
+    }
+    return this.session.withConnection(async (conn) => {
+      const sepIdx = subKey.indexOf("__");
+      const parquetFilesSql = subParts
+        .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+        .join(", ");
+
+      if (sepIdx > 0) {
+        const kind = subKey.slice(0, sepIdx) as DerivativeKind;
+        const gran = subKey.slice(sepIdx + 2);
+        const res = await conn.run(`
+          SELECT
+            MIN(ts_event) AS min_ts,
+            MAX(ts_event) AS max_ts,
+            COUNT(DISTINCT ts_event) AS cnt
+          FROM read_parquet([${parquetFilesSql}])
+          WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+        `);
+        const rows = await res.getRowObjectsJS();
+        const row = rows[0];
+        if (!row || row.min_ts === null || row.max_ts === null) {
+          return [];
+        }
+        return [
+          {
+            kind,
+            gran,
+            earliestTs: bigintToSafeInt(row.min_ts, "deriv_sub_min_ts"),
+            latestTs: bigintToSafeInt(row.max_ts, "deriv_sub_max_ts"),
+            recordCount: bigintToSafeInt(row.cnt, "deriv_sub_cnt"),
+          },
+        ];
+      }
+
+      const descRes = await conn.run(
+        `DESCRIBE SELECT * FROM read_parquet([${parquetFilesSql}], union_by_name = true)`,
+      );
+      const descRows = await descRes.getRowObjectsJS();
+      const hasGranCol = descRows.some((r) => r.column_name === "granularity");
+      const granExpr = hasGranCol ? "COALESCE(granularity, '')" : "''";
+
+      const res = await conn.run(`
+        SELECT
+          kind,
+          ${granExpr} AS gran,
+          MIN(ts_event) AS min_ts,
+          MAX(ts_event) AS max_ts,
+          COUNT(DISTINCT ts_event) AS cnt
+        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+        WHERE instrument_id = ${sqlStringLiteral(instrumentId)}
+        GROUP BY kind, gran
+      `);
+      const rows = await res.getRowObjectsJS();
+      const entries: ColdDerivativeSubKeyStatEntry[] = [];
+      for (const row of rows) {
+        if (row.min_ts === null || row.max_ts === null) continue;
+        entries.push({
+          kind: row.kind as DerivativeKind,
+          gran: (row.gran as string) ?? "",
+          earliestTs: bigintToSafeInt(row.min_ts, "deriv_kind_min_ts"),
+          latestTs: bigintToSafeInt(row.max_ts, "deriv_kind_max_ts"),
+          recordCount: bigintToSafeInt(row.cnt, "deriv_kind_cnt"),
+        });
+      }
+      return entries;
     });
   }
 

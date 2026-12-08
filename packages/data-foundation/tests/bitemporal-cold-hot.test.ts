@@ -19,6 +19,7 @@ import {
   ManifestStore,
   TalariaDataFoundation,
   instrumentStorageSlug,
+  selectDerivativePartitionsForQuery,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -426,8 +427,20 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     const oiHour0 = view1h.derivatives.filter(
       (d) => d.kind === "open_interest" && d.tsEvent >= tHour0 && d.tsEvent < tHour1,
     );
-    expect(oiHour0).toHaveLength(12);
-    expect(oiHour0.every((d) => d.granularity === "5m")).toBe(true);
+    expect(oiHour0).toEqual([
+      expect.objectContaining({
+        kind: "open_interest",
+        granularity: "5m",
+        tsEvent: tHour0 + 11 * fiveMinMs,
+        value: "1011",
+      }),
+    ]);
+
+    const takerHour0 = view1h.derivatives.filter(
+      (d) => d.kind === "taker_buy_volume" && d.tsEvent >= tHour0 && d.tsEvent < tHour1,
+    );
+    expect(takerHour0).toHaveLength(12);
+    expect(takerHour0.every((d) => d.granularity === "5m")).toBe(true);
 
     const takerHour1 = view1h.derivatives.filter(
       (d) => d.kind === "taker_buy_volume" && d.tsEvent >= tHour1 && d.tsEvent < tHour1 + hourMs,
@@ -1064,5 +1077,281 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     coldStore.close();
     manifestStore.close();
     hotStore.close();
+  });
+
+  it("prunes superseded derivative partitions before DuckDB read_parquet and caps coarse-timeframe snapshots to O(bars)", async () => {
+    const dataDir = makeTempDataDir();
+    const hotStore = new HotStore(dataDir);
+    const manifestStore = new ManifestStore(dataDir);
+    const coldStore = new ColdStore(dataDir);
+
+    const dayMs = 86_400_000;
+    const fiveMinMs = 300_000;
+    const tDay0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const tDay1 = tDay0 + dayMs;
+    const cutoff = tDay1 + dayMs;
+
+    const validInst = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    };
+
+    hotStore.appendBarsBatch([
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1d",
+        tsEvent: tDay0,
+        tsAvailable: tDay0 + dayMs,
+      }),
+      makeBar({
+        instrumentId: validInst.instrumentId,
+        timeframe: "1d",
+        tsEvent: tDay1,
+        tsAvailable: tDay1 + dayMs,
+      }),
+    ]);
+    const hotBars = hotStore.readAllBarsForFlush();
+    const barPart = await coldStore.exportBarsPartition(validInst, "1d", "2025-01", hotBars, cutoff);
+
+    // Seed 5m open_interest_value across both days (24 points in day0, 24 points in day1)
+    // and exact 1d open_interest_value for day1 (and a future-cutoff exact 1d partition for day0)
+    const derivs5mDay0: DerivativeRecord[] = [];
+    const derivs5mDay1: DerivativeRecord[] = [];
+    for (let i = 0; i < 24; i += 1) {
+      const ts0 = tDay0 + i * fiveMinMs * 12;
+      derivs5mDay0.push(
+        makeDeriv({
+          instrumentId: validInst.instrumentId,
+          kind: "open_interest_value",
+          granularity: "5m",
+          tsEvent: ts0,
+          tsAvailable: ts0 + fiveMinMs,
+          value: String(1000 + i),
+        }),
+      );
+      const ts1 = tDay1 + i * fiveMinMs * 12;
+      derivs5mDay1.push(
+        makeDeriv({
+          instrumentId: validInst.instrumentId,
+          kind: "open_interest_value",
+          granularity: "5m",
+          tsEvent: ts1,
+          tsAvailable: ts1 + fiveMinMs,
+          value: String(2000 + i),
+        }),
+      );
+    }
+
+    hotStore.appendDerivativesBatch(derivs5mDay0);
+    const h5m0 = hotStore.readAllDerivativesForFlush();
+    const part5mDay0 = await coldStore.exportDerivativesPartition(
+      validInst,
+      "open_interest_value",
+      "2025-01",
+      h5m0,
+      tDay0 + dayMs,
+      "5m",
+    );
+    hotStore.commitFlushWithManifest(
+      manifestStore.dbPath,
+      [barPart, part5mDay0],
+      hotBars.map((r) => r.rowId),
+      h5m0.map((r) => r.rowId),
+    );
+
+    hotStore.appendDerivativesBatch(derivs5mDay1);
+    const h5m1 = hotStore.readAllDerivativesForFlush();
+    const part5mDay1 = await coldStore.exportDerivativesPartition(
+      validInst,
+      "open_interest_value",
+      "2025-01",
+      h5m1,
+      tDay1 + dayMs,
+      "5m",
+    );
+    hotStore.commitFlushWithManifest(manifestStore.dbPath, [part5mDay1], [], h5m1.map((r) => r.rowId));
+
+    hotStore.appendDerivativesBatch([
+      makeDeriv({
+        instrumentId: validInst.instrumentId,
+        kind: "open_interest_value",
+        granularity: "1d",
+        tsEvent: tDay1,
+        tsAvailable: tDay1 + dayMs,
+        value: "9999",
+      }),
+    ]);
+    const h1d1 = hotStore.readAllDerivativesForFlush();
+    const part1dDay1 = await coldStore.exportDerivativesPartition(
+      validInst,
+      "open_interest_value",
+      "2025-01",
+      h1d1,
+      tDay1 + dayMs,
+      "1d",
+    );
+    hotStore.commitFlushWithManifest(manifestStore.dbPath, [part1dDay1], [], h1d1.map((r) => r.rowId));
+
+    // Exact 1d partition for day0 available AFTER cutoff -> must NOT prune day0 5m fallback at cutoff!
+    hotStore.appendDerivativesBatch([
+      makeDeriv({
+        instrumentId: validInst.instrumentId,
+        kind: "open_interest_value",
+        granularity: "1d",
+        tsEvent: tDay0,
+        tsAvailable: cutoff + 60_000,
+        value: "8888",
+      }),
+    ]);
+    const h1d0Future = hotStore.readAllDerivativesForFlush();
+    const part1dDay0Future = await coldStore.exportDerivativesPartition(
+      validInst,
+      "open_interest_value",
+      "2025-01",
+      h1d0Future,
+      cutoff + 60_000,
+      "1d",
+    );
+    hotStore.commitFlushWithManifest(manifestStore.dbPath, [part1dDay0Future], [], h1d0Future.map((r) => r.rowId));
+
+    const allParts = [part5mDay0, part5mDay1, part1dDay1, part1dDay0Future];
+    const selected = selectDerivativePartitionsForQuery(allParts, "1d", tDay0 - dayMs, cutoff, cutoff);
+    expect(selected.inWindowPartitions.map((p) => p.partitionId)).not.toContain(part5mDay1.partitionId);
+    expect(selected.inWindowPartitions.map((p) => p.partitionId)).toContain(part5mDay0.partitionId);
+
+    const pit = await coldStore.queryPit(
+      {
+        instrumentId: validInst.instrumentId,
+        timeframe: "1d",
+        cutoffTs: cutoff,
+        limitBars: 10,
+        includeDerivatives: true,
+      },
+      validInst,
+      [barPart],
+      allParts,
+      [],
+      [],
+    );
+    const oi = pit.derivatives.filter((d) => d.kind === "open_interest_value");
+    expect(oi).toHaveLength(2);
+    expect(oi[0]).toMatchObject({ granularity: "5m", value: "1023" });
+    expect(oi[1]).toMatchObject({ granularity: "1d", value: "9999" });
+
+    coldStore.close();
+    manifestStore.close();
+    hotStore.close();
+  });
+
+  it("compacts fragmented cold partitions while preserving all bitemporal revisions and PIT outputs", async () => {
+    const dataDir = makeTempDataDir();
+    const hMs = 3_600_000;
+    const baseTs = Date.UTC(2025, 2, 1, 0, 0, 0);
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const foundation = new TalariaDataFoundation({ dataDir, flushThreshold: 100 });
+
+    // Create 6 separate cold partitions in 2025-03 (below auto-compaction threshold 8, including a bitemporal revision on bar 2)
+    for (let i = 0; i < 5; i += 1) {
+      const tsEvent = baseTs + i * hMs;
+      await foundation.ingestBar(
+        makeBar({
+          instrumentId,
+          timeframe: "1h",
+          tsEvent,
+          tsAvailable: tsEvent + hMs,
+          close: assertDecimalStr(String(80_000 + i)),
+        }),
+      );
+      await foundation.ingestDerivative(
+        makeDeriv({
+          instrumentId,
+          kind: "mark_price",
+          granularity: "1h",
+          tsEvent,
+          tsAvailable: tsEvent + hMs,
+          value: String(80_000 + i),
+        }),
+      );
+      await foundation.flushColdStore();
+    }
+
+    // 6th flush: late revision for bar 2 at a later tsAvailable
+    const revTsAvailable = baseTs + 20 * hMs;
+    await foundation.ingestBar(
+      makeBar({
+        instrumentId,
+        timeframe: "1h",
+        tsEvent: baseTs + 2 * hMs,
+        tsAvailable: revTsAvailable,
+        close: assertDecimalStr("89999.5"),
+        revision: 2,
+      }),
+    );
+    await foundation.flushColdStore();
+
+    const partsBefore = foundation.getManifestPartitions();
+    const barPartsBefore = partsBefore.filter((p) => p.dataKind === "bars");
+    expect(barPartsBefore).toHaveLength(6);
+
+    const viewEarlyBefore = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: baseTs + 10 * hMs,
+      limitBars: 20,
+      includeDerivatives: true,
+    });
+    const viewLateBefore = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: revTsAvailable,
+      limitBars: 20,
+      includeDerivatives: true,
+    });
+    expect(viewEarlyBefore.bars[2]?.close).toBe("80002");
+    expect(viewLateBefore.bars[2]?.close).toBe("89999.5");
+
+    const compactRes = await foundation.compactColdPartitions({ minPartitions: 5 });
+    expect(compactRes.bucketsCompacted).toBe(2);
+    expect(compactRes.partitionsRemoved).toBe(9);
+
+    const partsAfter = foundation.getManifestPartitions();
+    expect(partsAfter.filter((p) => p.dataKind === "bars")).toHaveLength(1);
+    expect(partsAfter.filter((p) => p.dataKind === "derivatives")).toHaveLength(1);
+
+    // Old files should be unlinked from disk
+    for (const oldPart of barPartsBefore) {
+      expect(existsSync(path.join(dataDir, oldPart.filePath))).toBe(false);
+    }
+
+    const viewEarlyAfter = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: baseTs + 10 * hMs,
+      limitBars: 20,
+      includeDerivatives: true,
+    });
+    const viewLateAfter = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: revTsAvailable,
+      limitBars: 20,
+      includeDerivatives: true,
+    });
+
+    expect(viewEarlyAfter.bars).toEqual(viewEarlyBefore.bars);
+    expect(viewEarlyAfter.derivatives).toEqual(viewEarlyBefore.derivatives);
+    expect(viewLateAfter.bars).toEqual(viewLateBefore.bars);
+    expect(viewLateAfter.derivatives).toEqual(viewLateBefore.derivatives);
+
+    await foundation.close();
   });
 });

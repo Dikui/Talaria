@@ -74,6 +74,7 @@ export const BOS_CHOCH_MANIFEST: PluginManifest = {
         "Latest closed bar closes below a confirmed swing low, reversing bullish structure.",
     },
   },
+  dataRequirements: {},
 };
 
 function validateIntParam(name: string, value: number, min: number, max: number): void {

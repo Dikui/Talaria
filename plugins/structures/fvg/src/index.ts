@@ -46,6 +46,7 @@ export const FVG_MANIFEST: PluginManifest = {
       defaultValue: DEFAULT_ONLY_UNFILLED,
     },
   },
+  dataRequirements: {},
 };
 
 function computeGapPct(

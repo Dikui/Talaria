@@ -111,6 +111,7 @@ export const STRUCTURE_TOUCH_MANIFEST: PluginManifest = {
       description: "Latest closed bar tests an unfilled bearish FVG zone.",
     },
   },
+  dataRequirements: {},
 };
 
 interface ConfirmedSwing {

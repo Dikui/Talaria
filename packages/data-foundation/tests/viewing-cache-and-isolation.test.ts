@@ -1692,4 +1692,176 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     unsub();
     await foundation.close();
   });
+
+  it("backfills deep range presets (>1,000 bars and >7d/220-bar retention) via sessionHistoryBars while keeping viewing_cache.sqlite bounded", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const h1Ms = timeframeToMs("1h");
+    const d1Ms = timeframeToMs("1d");
+    const w1Ms = timeframeToMs("1w");
+    const tNow = Date.UTC(2026, 11, 5, 0, 0, 0);
+    const targetId = "BINANCE:SOL-USDT-PERP";
+
+    const makeSeries = (tf: Timeframe, stepMs: number, count: number): BarRecord[] =>
+      Array.from({ length: count }, (_, i) => {
+        const ts = tNow - (count - i) * stepMs;
+        return makeClosedBar(targetId, tf, ts, ts + stepMs, String(100 + (i % 50)));
+      });
+
+    const barsByTf = new Map<Timeframe, readonly BarRecord[]>([
+      ["1m", makeSeries("1m", m1Ms, 1_600)],
+      ["1h", makeSeries("1h", h1Ms, 2_300)],
+      ["1d", makeSeries("1d", d1Ms, 420)],
+      ["1w", makeSeries("1w", w1Ms, 320)],
+    ]);
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const source = (barsByTf.get(tf) ?? []).filter(
+          (b) =>
+            b.instrumentId === inst.instrumentId &&
+            (opts?.sinceTs === undefined || b.tsEvent >= opts.sinceTs) &&
+            (opts?.untilTs === undefined || b.tsEvent <= opts.untilTs),
+        );
+        return opts?.limit !== undefined && source.length > opts.limit
+          ? source.slice(source.length - opts.limit)
+          : source;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => tNow + 1_000,
+    });
+
+    const view1d = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: tNow + 1_000,
+      limitBars: 1_500,
+      includeDerivatives: false,
+    });
+    expect(view1d.bars).toHaveLength(1_500);
+
+    const view3m = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: tNow + 1_000,
+      limitBars: 2_200,
+      includeDerivatives: false,
+    });
+    expect(view3m.bars).toHaveLength(2_200);
+
+    const view1y = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1d",
+      cutoffTs: tNow + 1_000,
+      limitBars: 400,
+      includeDerivatives: false,
+    });
+    expect(view1y.bars).toHaveLength(400);
+
+    const view5y = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1w",
+      cutoffTs: tNow + 1_000,
+      limitBars: 300,
+      includeDerivatives: false,
+    });
+    expect(view5y.bars).toHaveLength(300);
+
+    // Disk ViewingCache remains strictly bounded per ADR-0006
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+    expect(foundation.getHotStats().totalHotCount).toBe(0);
+    const vcDb = new DatabaseSync(path.join(dataDir, "viewing_cache.sqlite"));
+    const count1m = vcDb
+      .prepare("SELECT COUNT(*) AS cnt FROM viewing_bars WHERE instrument_id = ? AND timeframe = '1m'")
+      .get(targetId) as { cnt: number };
+    const count1h = vcDb
+      .prepare("SELECT COUNT(*) AS cnt FROM viewing_bars WHERE instrument_id = ? AND timeframe = '1h'")
+      .get(targetId) as { cnt: number };
+    const count1d = vcDb
+      .prepare("SELECT COUNT(*) AS cnt FROM viewing_bars WHERE instrument_id = ? AND timeframe = '1d'")
+      .get(targetId) as { cnt: number };
+    const count1w = vcDb
+      .prepare("SELECT COUNT(*) AS cnt FROM viewing_bars WHERE instrument_id = ? AND timeframe = '1w'")
+      .get(targetId) as { cnt: number };
+    vcDb.close();
+    expect(count1m.cnt).toBeLessThanOrEqual(1_000);
+    expect(count1h.cnt).toBeLessThanOrEqual(225);
+    expect(count1d.cnt).toBeLessThanOrEqual(225);
+    expect(count1w.cnt).toBeLessThanOrEqual(85);
+
+    await foundation.close();
+  });
+
+  it("walks >1,000 bars backward on deep beforeTs queries and stops cleanly at genesis", async () => {
+    const dataDir = makeTempDir();
+    const w1Ms = timeframeToMs("1w");
+    const tNow = Date.UTC(2026, 11, 5, 0, 0, 0);
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    const totalBars = 1_450;
+    const allBars = Array.from({ length: totalBars }, (_, i) => {
+      const ts = tNow - (totalBars - i) * w1Ms;
+      return makeClosedBar(targetId, "1w", ts, ts + w1Ms, String(200 + i));
+    });
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const filtered = allBars.filter(
+          (b) =>
+            b.instrumentId === inst.instrumentId &&
+            b.timeframe === tf &&
+            (opts?.sinceTs === undefined || b.tsEvent >= opts.sinceTs) &&
+            (opts?.untilTs === undefined || b.tsEvent <= opts.untilTs),
+        );
+        return opts?.limit !== undefined && filtered.length > opts.limit
+          ? filtered.slice(filtered.length - opts.limit)
+          : filtered;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => tNow + 1_000,
+    });
+
+    // Seed initial 5Y window (300 bars)
+    const initial = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1w",
+      cutoffTs: tNow + 1_000,
+      limitBars: 300,
+      includeDerivatives: false,
+    });
+    expect(initial.bars).toHaveLength(300);
+
+    // Fetch ALL remaining history older than initial[0] with limitBars=2500
+    const older = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1w",
+      cutoffTs: tNow + 1_000,
+      limitBars: 2_500,
+      beforeTs: initial.bars[0]!.tsEvent,
+      includeDerivatives: false,
+    });
+    expect(older.bars).toHaveLength(1_150);
+    expect(older.bars[0]!.tsEvent).toBe(allBars[0]!.tsEvent);
+
+    await foundation.close();
+  });
 });

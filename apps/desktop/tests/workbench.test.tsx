@@ -1627,7 +1627,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       "BOS Pullback 回踩信号",
     );
 
-    expect(screen.getByRole("button", { name: "确认并升格" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "确认并升格" })).toBeTruthy();
 
     // Switch live to English and verify persistence
     const localeToggle = screen.getByTestId("locale-toggle");

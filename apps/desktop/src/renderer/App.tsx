@@ -817,12 +817,14 @@ export function App({
         true,
       );
       const secondaryPromise = Promise.all([
-        gatewayClient.computeChartState(
-          targetInstrumentId,
-          targetTimeframe,
-          cutoffTs,
-          INITIAL_CHART_BARS,
-        ),
+        workspaceMountedRef.current
+          ? Promise.resolve(null)
+          : gatewayClient.computeChartState(
+              targetInstrumentId,
+              targetTimeframe,
+              cutoffTs,
+              INITIAL_CHART_BARS,
+            ),
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         instrumentChanged
           ? gatewayClient.listAlertRules(targetInstrumentId)
@@ -930,9 +932,15 @@ export function App({
             : [];
           return {
             ...cur,
-            seriesByPlugin: chartState.seriesByPlugin,
-            seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
-            overlays: mergeOverlays(overlayList, chartState.overlays),
+            ...(chartState !== null
+              ? {
+                  seriesByPlugin: chartState.seriesByPlugin,
+                  seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+                  overlays: mergeOverlays(overlayList, chartState.overlays),
+                }
+              : {
+                  overlays: reconcileOverlays(overlayList, cur.overlays),
+                }),
             ...(latestDerivMap !== null
               ? {
                   latestDerivatives: { ...cur.latestDerivatives, ...latestDerivMap },
@@ -993,12 +1001,39 @@ export function App({
 
     try {
       const cutoffTs = Date.now();
+
+      // Fire slow analytical/dataset queries in parallel without blocking lightweight bootstrap metadata.
+      const barsPromise = gatewayClient.queryBars(
+        targetInstrumentId,
+        targetTimeframe,
+        cutoffTs,
+        200,
+        true,
+      );
+      const chartStatePromise = gatewayClient.computeChartState(
+        targetInstrumentId,
+        targetTimeframe,
+        cutoffTs,
+        200,
+      );
+      void barsPromise.catch(() => {});
+      void chartStatePromise.catch(() => {});
+      const localDatasetsPromise = gatewayClient.listLocalDatasets
+        ? gatewayClient
+            .listLocalDatasets()
+            .then((datasets) => {
+              if (reqSeq === marketReqSeqRef.current) {
+                setLocalDatasets(datasets);
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve();
+      void localDatasetsPromise;
+
       const [
         venueList,
         venueCapabilityList,
         instrumentList,
-        barsView,
-        chartState,
         pluginList,
         overlayList,
         draftList,
@@ -1010,7 +1045,6 @@ export function App({
         latestDerivMap,
         feedStatusList,
         downloadJobList,
-        localDatasetList,
         viewingCacheStatsRes,
         microState,
         pinnedState,
@@ -1020,8 +1054,6 @@ export function App({
           ? gatewayClient.listVenueCapabilities().catch(() => [])
           : Promise.resolve([] as readonly VenueDataCapability[]),
         gatewayClient.listInstruments(),
-        gatewayClient.queryBars(targetInstrumentId, targetTimeframe, cutoffTs, 200, true),
-        gatewayClient.computeChartState(targetInstrumentId, targetTimeframe, cutoffTs, 200),
         gatewayClient.listPlugins(),
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
@@ -1041,9 +1073,6 @@ export function App({
         gatewayClient.listDownloadJobs
           ? gatewayClient.listDownloadJobs().catch(() => [])
           : Promise.resolve([] as readonly DownloadJob[]),
-        gatewayClient.listLocalDatasets
-          ? gatewayClient.listLocalDatasets().catch(() => [])
-          : Promise.resolve([] as readonly LocalDatasetSummary[]),
         gatewayClient.getViewingCacheStats
           ? gatewayClient.getViewingCacheStats().catch(() => null)
           : Promise.resolve(null as ViewingCacheStats | null),
@@ -1076,6 +1105,27 @@ export function App({
         !instrumentList.some((item) => item.instrumentId === targetInstrumentId)
       ) {
         setInstrumentId(instrumentList[0]!.instrumentId);
+      }
+      setLatestOrderBook(microState.latestOrderBook);
+      setRecentLiquidations(microState.recentLiquidations);
+      setMicrostructureCoverage(microState.coverage);
+      setPinnedCollectors(pinnedState.instrumentIds);
+      setPlugins(pluginList);
+      setDrafts(draftList);
+      setAlerts(alertList);
+      setTriggers(triggerList);
+      setSnapshots(snapshotList);
+      setAudits(auditList);
+      setSystemMode(sysState.mode);
+      setFeedStatuses(feedStatusList);
+      knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
+      setDownloadJobs(downloadJobList);
+      setViewingCacheStats(viewingCacheStatsRes);
+      bootstrappedRef.current = true;
+
+      const [barsView, chartState] = await Promise.all([barsPromise, chartStatePromise]);
+      if (reqSeq !== marketReqSeqRef.current) {
+        return;
       }
 
       const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
@@ -1122,23 +1172,6 @@ export function App({
         overlays: mergeOverlays(overlayList, chartState.overlays),
         lastPluginCutoffTs: {},
       }));
-      setLatestOrderBook(microState.latestOrderBook);
-      setRecentLiquidations(microState.recentLiquidations);
-      setMicrostructureCoverage(microState.coverage);
-      setPinnedCollectors(pinnedState.instrumentIds);
-      setPlugins(pluginList);
-      setDrafts(draftList);
-      setAlerts(alertList);
-      setTriggers(triggerList);
-      setSnapshots(snapshotList);
-      setAudits(auditList);
-      setSystemMode(sysState.mode);
-      setFeedStatuses(feedStatusList);
-      knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
-      setDownloadJobs(downloadJobList);
-      setLocalDatasets(localDatasetList);
-      setViewingCacheStats(viewingCacheStatsRes);
-      bootstrappedRef.current = true;
       syncFallbackFocusedStream();
     } catch (error) {
       if (reqSeq === marketReqSeqRef.current) {

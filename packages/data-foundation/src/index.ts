@@ -12,7 +12,7 @@ export {
   type InstrumentInput,
   type VenueSymbolResolution,
 } from "./catalog.js";
-export { ColdStore } from "./cold-store.js";
+export { ColdStore, selectDerivativePartitionsForQuery } from "./cold-store.js";
 export {
   alignBarOpenFloor,
   clipCoverageIntervalsLower,

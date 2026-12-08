@@ -88,8 +88,10 @@ export interface VelaWorkspaceCellLike {
   readonly chart: Vela;
   readonly symbol: string;
   readonly timeframe: string;
+  activeRangeId?: string | null;
   setSymbol?(symbol: string): void;
   setTimeframe?(timeframe: string): void;
+  applyRange?(preset: unknown): void;
 }
 
 export interface VelaWorkspaceBridgeTarget {
@@ -427,8 +429,10 @@ interface CellBindingRecord {
   bars: readonly BarRecord[];
   lockedSetSymbol?: (symbol: string) => void;
   lockedSetTimeframe?: (timeframe: string) => void;
+  lockedApplyRange?: (preset: unknown) => void;
   hadOwnSetSymbol?: boolean;
   hadOwnSetTimeframe?: boolean;
+  hadOwnApplyRange?: boolean;
   applyingSnapshotMarket?: boolean;
 }
 
@@ -1153,6 +1157,28 @@ export class VelaCellBridgeCoordinator {
         record.lockedSetTimeframe = undefined;
       }
     }
+
+    if (typeof cell.applyRange === "function" && !record.lockedApplyRange) {
+      const hadOwn = Object.prototype.hasOwnProperty.call(cell, "applyRange");
+      const original = cell.applyRange;
+      record.lockedApplyRange = original;
+      record.hadOwnApplyRange = hadOwn;
+      try {
+        Object.defineProperty(cell, "applyRange", {
+          configurable: true,
+          writable: true,
+          value: (preset: unknown) => {
+            const tf =
+              preset && typeof preset === "object" && typeof (preset as { tf?: unknown }).tf === "string"
+                ? (preset as { tf: string }).tf
+                : undefined;
+            coordinator.notifyNavigationLocked(cell.id, undefined, tf);
+          },
+        });
+      } catch {
+        record.lockedApplyRange = undefined;
+      }
+    }
   }
 
   private unlockCellNavigation(record: CellBindingRecord): void {
@@ -1191,6 +1217,24 @@ export class VelaCellBridgeCoordinator {
       }
       record.lockedSetTimeframe = undefined;
       record.hadOwnSetTimeframe = undefined;
+    }
+
+    if (record.lockedApplyRange) {
+      try {
+        if (record.hadOwnApplyRange) {
+          Object.defineProperty(cell, "applyRange", {
+            configurable: true,
+            writable: true,
+            value: record.lockedApplyRange,
+          });
+        } else {
+          delete (cell as unknown as Record<string, unknown>).applyRange;
+        }
+      } catch {
+        // Ignore restore errors
+      }
+      record.lockedApplyRange = undefined;
+      record.hadOwnApplyRange = undefined;
     }
   }
 

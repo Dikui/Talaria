@@ -718,9 +718,12 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     options: ChartStateOptions = {},
   ): Promise<ChartStateProjection> {
-    return this.enqueue(() =>
-      this.computeChartStateInternal(instrumentId, timeframe, cutoffTs, options),
-    );
+    if (options.persistOverlays === true) {
+      return this.enqueue(() =>
+        this.computeChartStateInternal(instrumentId, timeframe, cutoffTs, options),
+      );
+    }
+    return this.computeChartStateInternal(instrumentId, timeframe, cutoffTs, options);
   }
 
   /**
@@ -922,6 +925,10 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     options: ChartStateOptions = {},
   ): Promise<ChartStateProjection> {
+    if (!this.dataFoundation.instruments.get(instrumentId)) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+
     const isLivePersist = options.persistOverlays === true;
     if (isLivePersist) {
       this.trackedViews.set(`${instrumentId}:${timeframe}`, {
@@ -955,17 +962,52 @@ export class DeterministicCore implements DeterministicCorePort {
       enabledPlugins.push({ plugin, params });
     }
 
+    if (enabledPlugins.length === 0) {
+      return {
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [],
+        signals: [],
+      };
+    }
+
     const extraTimeframesSet = this.collectExtraTimeframes(enabledPlugins, timeframe);
     const limitBars = options.limitBars ?? this.defaultLimitBars;
-    const includeDerivatives = options.includeDerivatives ?? true;
+    const allowAux = options.includeDerivatives ?? true;
+    let needDerivatives = false;
+    let needLiquidations = false;
+    let needOrderBook = false;
+    if (allowAux) {
+      for (const { plugin, params } of enabledPlugins) {
+        const reqs = resolveEffectivePluginDataRequirements(plugin, params, timeframe);
+        if (reqs === undefined) {
+          needDerivatives = true;
+          needLiquidations = true;
+          needOrderBook = true;
+          break;
+        }
+        if ((reqs.derivativeKinds?.length ?? 0) > 0) {
+          needDerivatives = true;
+        }
+        if (reqs.microstructureKinds?.includes("liquidations")) {
+          needLiquidations = true;
+        }
+        if (reqs.microstructureKinds?.includes("orderbook_summary")) {
+          needOrderBook = true;
+        }
+      }
+    }
     const baseView = await this.dataFoundation.queryPit({
       instrumentId,
       timeframe,
       cutoffTs,
       limitBars,
-      includeDerivatives,
-      includeLiquidations: includeDerivatives,
-      includeOrderBookSummaries: includeDerivatives,
+      includeDerivatives: needDerivatives,
+      includeLiquidations: needLiquidations,
+      includeOrderBookSummaries: needOrderBook,
       ...(options.strictCutoff ? { strictCutoff: true } : {}),
     });
     const view = await this.attachExtraTimeframeBars(

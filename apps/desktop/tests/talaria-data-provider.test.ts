@@ -422,4 +422,75 @@ describe("TalariaGatewayProvider", () => {
     });
     expect(received).toEqual([{ time: 1_700_000_060_000, close: 50123 }]);
   });
+
+  it("prefers canonical venue-prefixed instrument over legacy un-prefixed alias in getBars and listSymbols", async () => {
+    const legacyBtc: Instrument = {
+      ...BINANCE_BTC,
+      instrumentId: "BTC-USDT-PERP",
+    };
+    const { client, queryBarsSpy } = makeMockGatewayClient({
+      instruments: [BINANCE_BTC, legacyBtc],
+    });
+
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC, legacyBtc],
+    });
+
+    const symbols = await provider.listSymbols();
+    expect(symbols).toHaveLength(1);
+    expect(symbols[0]?.ticker).toBe("BTC-USDT-PERP");
+
+    await provider.getBars("BTC-USDT-PERP", "60", { limit: 10 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "BINANCE:BTC-USDT-PERP",
+      "1h",
+      expect.any(Number),
+      10,
+      false,
+    );
+
+    // Explicit legacy ID still resolves to the legacy ID if specifically requested
+    await provider.getBars("BTC-USDT-PERP", "60", { limit: 10 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "BINANCE:BTC-USDT-PERP",
+      "1h",
+      expect.any(Number),
+      10,
+      false,
+    );
+  });
+
+  it("translates backward range.to queries to live cutoffTs + inclusive beforeTs while keeping open-ended queries 5-arg", async () => {
+    const { client, queryBarsSpy } = makeMockGatewayClient();
+    const binance = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+    });
+
+    await binance.getBars("BTC-USDT-PERP", "60", { limit: 10 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "BINANCE:BTC-USDT-PERP",
+      "1h",
+      expect.any(Number),
+      10,
+      false,
+    );
+
+    const oldestTs = 1_650_000_000_000;
+    const beforeCallNow = Date.now();
+    await binance.getBars("BTC-USDT-PERP", "W", { to: oldestTs, limit: 4_000 });
+    expect(queryBarsSpy).toHaveBeenLastCalledWith(
+      "BINANCE:BTC-USDT-PERP",
+      "1w",
+      expect.any(Number),
+      4_000,
+      false,
+      oldestTs + 1,
+    );
+    const callArgs = queryBarsSpy.mock.calls[queryBarsSpy.mock.calls.length - 1]!;
+    expect(callArgs[2]).toBeGreaterThanOrEqual(beforeCallNow);
+  });
 });

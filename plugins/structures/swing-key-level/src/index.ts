@@ -46,6 +46,7 @@ export const SWING_KEY_LEVEL_MANIFEST: PluginManifest = {
       max: MAX_MAX_LEVELS,
     },
   },
+  dataRequirements: {},
 };
 
 function validateIntParam(name: string, value: number, min: number, max: number): void {

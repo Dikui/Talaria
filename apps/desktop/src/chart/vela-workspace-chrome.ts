@@ -92,6 +92,19 @@ export interface TalariaQuickPriceAlertInput {
   readonly value: string;
 }
 
+export interface TalariaIntradayRangePreset {
+  readonly id: "1H" | "4H" | "12H";
+  readonly tf: "1" | "5";
+  readonly bars: number;
+  readonly spanMs: number;
+}
+
+export const TALARIA_INTRADAY_RANGE_PRESETS: readonly TalariaIntradayRangePreset[] = [
+  { id: "1H", tf: "1", bars: 200, spanMs: 60 * 60_000 },
+  { id: "4H", tf: "1", bars: 320, spanMs: 4 * 60 * 60_000 },
+  { id: "12H", tf: "5", bars: 200, spanMs: 12 * 60 * 60_000 },
+];
+
 export interface TalariaChromeCallbacks {
   readonly onOpenDownloads?: () => void;
   readonly onFreezeSnapshot?: () => Promise<unknown>;
@@ -104,6 +117,7 @@ export interface TalariaChromeCallbacks {
   ) => Promise<void>;
   readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
   readonly onCreatePriceAlert?: (input: TalariaQuickPriceAlertInput) => Promise<void>;
+  readonly onApplyIntradayRange?: (preset: TalariaIntradayRangePreset) => Promise<void> | void;
   readonly onPortalsChange?: (portals: TalariaChromePortals) => void;
   readonly onAlertsDockStateChange?: (state: TalariaAlertsDockState) => void;
 }
@@ -150,6 +164,8 @@ interface ChromeHostState {
   alertsDockCovered: boolean;
   indicatorsDialog: IndicatorsDialogController | null;
   priceAlertDialog: Dialog | null;
+  intradayRangeButtons: Map<string, HTMLButtonElement>;
+  activeIntradayRangeId: string | null;
 }
 
 const DEFAULT_SNAPSHOT: TalariaChromeSnapshot = {
@@ -281,6 +297,8 @@ function getOrCreateHostState(host: HTMLElement): ChromeHostState {
     alertsDockCovered: false,
     indicatorsDialog: null,
     priceAlertDialog: null,
+    intradayRangeButtons: new Map(),
+    activeIntradayRangeId: null,
   };
   hostStateMap.set(host, existing);
   return existing;
@@ -1439,6 +1457,100 @@ function registerPortalSidePanel(
  * - Topbar actions (Downloads, Freeze Snapshot, Latching Stop) & context price-alert actions
  * - Unified `/` Indicators & Plugins 4-tab dialog overriding built-in `indicators` slot
  */
+function mountBottombarIntradayRanges(
+  state: ChromeHostState,
+  ctx: WidgetContext,
+): () => void {
+  const bottombar = ctx.host.querySelector<HTMLElement>(".vela-widget-bottombar");
+  if (!bottombar) return () => {};
+
+  const doc = bottombar.ownerDocument;
+  for (const stale of Array.from(bottombar.querySelectorAll("[data-talaria-range-id]"))) {
+    stale.remove();
+  }
+  state.intradayRangeButtons.clear();
+
+  const firstBuiltIn = bottombar.querySelector<HTMLButtonElement>(
+    ".vela-bb-range:not([data-talaria-range-id])",
+  );
+  const created: HTMLButtonElement[] = [];
+
+  for (const preset of TALARIA_INTRADAY_RANGE_PRESETS) {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "vela-bb-range";
+    btn.dataset.talariaRangeId = preset.id;
+    btn.dataset.testid = `vela-bb-range-${preset.id}`;
+    btn.textContent = preset.id;
+    btn.addEventListener("click", () => {
+      if (state.snapshot.inSnapshotReplay) {
+        const isZh = state.snapshot.locale === "zh-CN";
+        ctx.toast(
+          isZh
+            ? "快照回放只读模式下不可切换周期范围"
+            : "Cannot change range during read-only snapshot replay",
+          "info",
+        );
+        return;
+      }
+      setTalariaIntradayRangeActive(state.host, preset.id);
+      void state.callbacks.onApplyIntradayRange?.(preset);
+    });
+    if (firstBuiltIn) {
+      bottombar.insertBefore(btn, firstBuiltIn);
+    } else {
+      bottombar.appendChild(btn);
+    }
+    state.intradayRangeButtons.set(preset.id, btn);
+    created.push(btn);
+  }
+
+  if (state.activeIntradayRangeId) {
+    setTalariaIntradayRangeActive(state.host, state.activeIntradayRangeId);
+  }
+
+  const onBottombarClick = (ev: MouseEvent) => {
+    const target = ev.target;
+    if (!(target instanceof Element)) return;
+    const builtInBtn = target.closest<HTMLButtonElement>(
+      ".vela-bb-range:not([data-talaria-range-id])",
+    );
+    if (builtInBtn) {
+      setTalariaIntradayRangeActive(state.host, null);
+    }
+  };
+  bottombar.addEventListener("click", onBottombarClick);
+
+  return () => {
+    bottombar.removeEventListener("click", onBottombarClick);
+    for (const btn of created) {
+      btn.remove();
+    }
+    state.intradayRangeButtons.clear();
+  };
+}
+
+export function setTalariaIntradayRangeActive(host: HTMLElement, rangeId: string | null): void {
+  const state = hostStateMap.get(host);
+  if (state) {
+    state.activeIntradayRangeId = rangeId;
+    for (const [id, btn] of state.intradayRangeButtons) {
+      if (rangeId !== null && id === rangeId) {
+        btn.dataset.active = "1";
+      } else {
+        delete btn.dataset.active;
+      }
+    }
+  }
+  if (rangeId !== null) {
+    for (const btn of Array.from(
+      host.querySelectorAll<HTMLButtonElement>(".vela-widget-bottombar .vela-bb-range:not([data-talaria-range-id])"),
+    )) {
+      delete btn.dataset.active;
+    }
+  }
+}
+
 export function ensureTalariaWorkspaceChromeRegistered(): void {
   ensureIconsAndLocales();
   if (chromeRegistered) return;
@@ -1588,6 +1700,7 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       syncSidebarBadge(state);
 
       const dockStrip = createDockStripElements(state, ctx);
+      const cleanupIntradayRanges = mountBottombarIntradayRanges(state, ctx);
       state.dockStrip = dockStrip;
       state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
       syncDockStripUI(state);
@@ -1596,6 +1709,7 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       emitAlertsDockState(state);
 
       return () => {
+        cleanupIntradayRanges();
         dockStrip.dockedStrip();
         if (state.dockStrip === dockStrip) {
           state.dockStrip = null;

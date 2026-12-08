@@ -272,12 +272,17 @@ export async function startTalariaDaemon(
 
   const streamStops: Array<() => void> = [];
   let demoTimer: NodeJS.Timeout | null = null;
+  let compactionTimer: NodeJS.Timeout | null = null;
   let demoCutoffTs = now();
   let stopped = false;
 
   const stopAll = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
+    if (compactionTimer) {
+      clearTimeout(compactionTimer);
+      compactionTimer = null;
+    }
     if (demoTimer) {
       clearInterval(demoTimer);
       demoTimer = null;
@@ -394,6 +399,23 @@ export async function startTalariaDaemon(
       }
     } else if (options.live) {
       await core.setFocusedStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
+      const scheduleStartupCompaction = (delayMs: number): void => {
+        if (stopped) return;
+        compactionTimer = setTimeout(() => {
+          compactionTimer = null;
+          if (stopped) return;
+          void dataFoundation
+            .compactColdPartitions({ minPartitions: 8, maxBuckets: 25 })
+            .then((res) => {
+              if (!stopped && res.bucketsCompacted >= 25) {
+                scheduleStartupCompaction(1_000);
+              }
+            })
+            .catch(() => {});
+        }, delayMs);
+        compactionTimer.unref();
+      };
+      scheduleStartupCompaction(3_000);
     }
 
     const descriptor = await server.start();

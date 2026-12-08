@@ -15,6 +15,7 @@ import type {
   VenueDescriptor,
 } from "@talaria/types";
 import {
+  DEFAULT_VELA_TIMEFRAME_FAVORITES,
   VELA_WORKSPACE_TIMEFRAMES,
   TalariaGatewayProvider,
   createTalariaGatewayProviders,
@@ -34,11 +35,13 @@ import {
   bindTalariaWorkspaceChrome,
   ensureTalariaWorkspaceChromeRegistered,
   notifyTalariaAlertTrigger,
+  setTalariaIntradayRangeActive,
   updateTalariaWorkspaceChrome,
   type TalariaAlertsDockState,
   type TalariaChromeCallbacks,
   type TalariaChromePortals,
   type TalariaChromeSnapshot,
+  type TalariaIntradayRangePreset,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import { timeframeToMs } from "../lib/format.js";
@@ -62,6 +65,8 @@ export interface VelaWorkspaceLike {
   setLocale: VelaWorkspace["setLocale"];
   setLayout: VelaWorkspace["setLayout"];
   on: VelaWorkspace["on"];
+  getState?: VelaWorkspace["getState"];
+  applyState?: VelaWorkspace["applyState"];
   toast?: VelaWorkspace["toast"];
   setActiveCell?: VelaWorkspace["setActiveCell"];
   destroy: VelaWorkspace["destroy"];
@@ -240,6 +245,9 @@ export function VelaWorkbenchHost({
   const workspaceRef = useRef<VelaWorkspaceLike | null>(null);
   const bridgeRef = useRef<VelaCoreBridgeHandle | null>(null);
   const providersRef = useRef<Map<string, TalariaGatewayProvider>>(new Map());
+  const intradayRangeByCellRef = useRef<Map<string, string | null>>(new Map());
+  const applyingIntradayCellRef = useRef<Map<string, number>>(new Map());
+  const intradaySeqCounterRef = useRef<number>(0);
   const onWorkspaceLifecycleRef = useRef(onWorkspaceLifecycle);
   onWorkspaceLifecycleRef.current = onWorkspaceLifecycle;
   const onExitSnapshotReplayRef = useRef(onExitSnapshotReplay);
@@ -491,6 +499,67 @@ export function VelaWorkbenchHost({
     onCreatePriceAlert: async (input) => {
       await workbenchCtxRef.current?.createAlertRule(input);
     },
+    onApplyIntradayRange: async (preset: TalariaIntradayRangePreset) => {
+      const ws = workspaceRef.current;
+      if (!ws || snapshotReplayStateRef.current.active) return;
+      const activeCell = ws.active ?? ws.cells()[0];
+      if (!activeCell) return;
+
+      const seq = ++intradaySeqCounterRef.current;
+      applyingIntradayCellRef.current.set(activeCell.id, seq);
+      (activeCell as { activeRangeId?: string | null }).activeRangeId = null;
+      intradayRangeByCellRef.current.set(activeCell.id, preset.id);
+      setTalariaIntradayRangeActive(ws.root, preset.id);
+
+      try {
+        const readBars = () => {
+          const chartWithBars = activeCell.chart as unknown as {
+            bars?: () => ReadonlyArray<{ readonly time: number }>;
+          };
+          return typeof chartWithBars.bars === "function" ? chartWithBars.bars() : [];
+        };
+
+        const currentBars = readBars();
+        if (activeCell.timeframe !== preset.tf || currentBars.length < preset.bars) {
+          if (typeof activeCell.chart.setMarket === "function") {
+            await activeCell.chart.setMarket({ timeframe: preset.tf, bars: preset.bars });
+          } else if (typeof activeCell.setTimeframe === "function") {
+            activeCell.setTimeframe(preset.tf);
+          }
+        }
+        if (
+          workspaceRef.current !== ws ||
+          applyingIntradayCellRef.current.get(activeCell.id) !== seq ||
+          snapshotReplayStateRef.current.active
+        ) {
+          return;
+        }
+        const loaded = readBars();
+        if (loaded.length > 0) {
+          const first = loaded[0]!.time;
+          const last = loaded[loaded.length - 1]!.time;
+          const visibleRange = { from: Math.max(first, last - preset.spanMs), to: last };
+          const chartWithRenderer = activeCell.chart as unknown as {
+            renderer?: {
+              setVisibleRange?: (
+                range: { readonly from: number; readonly to: number },
+                opts?: { readonly rightMargin?: boolean },
+              ) => void;
+            };
+          };
+          if (typeof chartWithRenderer.renderer?.setVisibleRange === "function") {
+            chartWithRenderer.renderer.setVisibleRange(visibleRange, { rightMargin: true });
+          } else if (typeof activeCell.chart.setVisibleRange === "function") {
+            activeCell.chart.setVisibleRange(visibleRange);
+          }
+        }
+        setTalariaIntradayRangeActive(ws.root, preset.id);
+      } finally {
+        if (applyingIntradayCellRef.current.get(activeCell.id) === seq) {
+          applyingIntradayCellRef.current.delete(activeCell.id);
+        }
+      }
+    },
     onPortalsChange: (nextPortals) => {
       setPortals(nextPortals);
     },
@@ -652,6 +721,15 @@ export function VelaWorkbenchHost({
     let ws: VelaWorkspaceLike | null = null;
     try {
       ws = boot.createWorkspace(host, wsOptions);
+      if (typeof ws.getState === "function" && typeof ws.applyState === "function") {
+        const currentState = ws.getState();
+        if (!currentState.timeframeFavorites || currentState.timeframeFavorites.length === 0) {
+          ws.applyState({
+            ...currentState,
+            timeframeFavorites: [...DEFAULT_VELA_TIMEFRAME_FAVORITES],
+          });
+        }
+      }
       workspaceRef.current = ws;
       setMountedMode("vela");
       setMountError(null);
@@ -678,6 +756,8 @@ export function VelaWorkbenchHost({
       onToggleMarketDataSubpane: (key) => chromeCallbacksRef.current.onToggleMarketDataSubpane?.(key),
       onCreatePriceAlert: (input) =>
         chromeCallbacksRef.current.onCreatePriceAlert?.(input) ?? Promise.resolve(),
+      onApplyIntradayRange: (preset) =>
+        chromeCallbacksRef.current.onApplyIntradayRange?.(preset) ?? Promise.resolve(),
       onPortalsChange: (nextPortals) => chromeCallbacksRef.current.onPortalsChange?.(nextPortals),
       onAlertsDockStateChange: (nextDockState) =>
         chromeCallbacksRef.current.onAlertsDockStateChange?.(nextDockState),
@@ -770,6 +850,12 @@ export function VelaWorkbenchHost({
       const cell = ws?.cells().find((c) => c.id === cellId);
       if (!cell || cellMarketUnsubs.has(cellId)) return;
       const offMarket = cell.chart.on("market:changed", () => {
+        if (!applyingIntradayCellRef.current.has(cellId)) {
+          intradayRangeByCellRef.current.set(cellId, null);
+          if (ws?.active?.id === cellId) {
+            setTalariaIntradayRangeActive(ws.root, null);
+          }
+        }
         syncFocusedStreams();
         syncActiveMarketToContext();
         refreshReplaySnapshot();
@@ -801,6 +887,10 @@ export function VelaWorkbenchHost({
         const nextActiveId = ws?.active?.id;
         if (nextActiveId) {
           setActiveCellId(nextActiveId);
+          setTalariaIntradayRangeActive(
+            ws.root,
+            intradayRangeByCellRef.current.get(nextActiveId) ?? null,
+          );
         }
         syncFocusedStreams();
         syncActiveMarketToContext();
@@ -831,6 +921,8 @@ export function VelaWorkbenchHost({
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
       unbindChrome();
+      intradayRangeByCellRef.current.clear();
+      applyingIntradayCellRef.current.clear();
       setPortals({
         drafts: null,
         research: null,

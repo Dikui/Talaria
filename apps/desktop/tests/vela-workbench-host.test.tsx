@@ -269,6 +269,8 @@ function createSpyWorkspace() {
   const setLayout = vi.fn();
   const destroy = vi.fn();
   const registerProvider = vi.fn();
+  const getState = vi.fn(() => ({ version: 1 as const, layout: "4", charts: [] }));
+  const applyState = vi.fn();
 
   const replay = {
     start: vi.fn(async ({ from }: { from: number }) => {
@@ -366,6 +368,8 @@ function createSpyWorkspace() {
         setTheme,
         setLocale,
         setLayout,
+        getState,
+        applyState,
         on: vi.fn(() => () => {}),
         destroy,
       };
@@ -377,6 +381,8 @@ function createSpyWorkspace() {
     getOptions: () => capturedOptions,
     setTheme,
     setLocale,
+    getState,
+    applyState,
     replay,
     registerProvider,
     destroy,
@@ -1509,5 +1515,29 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     ).toBe(false);
     expect(c1.cell.symbol).toBe("BINANCE:BTC-USDT-PERP");
     expect(c1.cell.timeframe).toBe("60");
+  });
+
+  it("seeds default topbar favorite timeframe chips via applyState when timeframeFavorites is empty", () => {
+    const { client } = makeFakeGatewayClient();
+    const spy = createSpyWorkspace();
+
+    render(
+      <VelaWorkbenchHost
+        gatewayClient={client}
+        venues={VENUES}
+        instruments={INSTRUMENTS}
+        theme="dark"
+        locale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={spy.createWorkspace}
+      />,
+    );
+
+    expect(spy.getState).toHaveBeenCalledTimes(1);
+    expect(spy.applyState).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timeframeFavorites: ["1", "5", "15", "30", "60", "240", "D", "W"],
+      }),
+    );
   });
 });

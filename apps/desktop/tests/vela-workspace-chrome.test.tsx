@@ -326,7 +326,16 @@ function createChromeIntegratedWorkspace() {
       stripsHost.className = "vela-ws-strips";
       const panelsHost = document.createElement("div");
       panelsHost.className = "vela-ws-panels";
-      root.append(panelsHost, stripsHost);
+      const bottombarHost = document.createElement("div");
+      bottombarHost.className = "vela-widget-bottombar";
+      for (const rangeId of ["1D", "7D", "ALL"]) {
+        const rb = document.createElement("button");
+        rb.type = "button";
+        rb.className = "vela-bb-range";
+        rb.textContent = rangeId === "ALL" ? "全部" : rangeId;
+        bottombarHost.appendChild(rb);
+      }
+      root.append(panelsHost, stripsHost, bottombarHost);
       container.appendChild(root);
 
       const chartStub = {
@@ -847,5 +856,103 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     // Empty search result handling
     fireEvent.change(searchInput, { target: { value: "nonexistent-indicator-xyz" } });
     expect(within(dialog).getByTestId("talaria-indicators-empty")).toBeTruthy();
+  });
+
+  it("prepends 1H/4H/12H intraday range presets to bottombar, toggles active state exclusively, and blocks during Snapshot Replay", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gatewayClient = makeFakeGatewayClient();
+    (gatewayClient as unknown as Record<string, unknown>).replaySnapshot = vi.fn(async () => ({
+      snapshot: {
+        snapshotId: "snap-bb-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: 1_700_000_000_000,
+        reason: "MANUAL_VIEW",
+        sha256: "a".repeat(64),
+        createdTs: 1_700_000_000_000,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          tsEvent: 1_700_000_000_000,
+          tsAvailable: 1_700_003_600_000,
+          open: "69000",
+          high: "69200",
+          low: "68900",
+          close: "69100",
+          volume: "10",
+          isClosed: true,
+        },
+      ],
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    }));
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={makeWorkbenchContextValue({ locale: "zh-CN" })}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={null}
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const rangeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".vela-widget-bottombar .vela-bb-range"));
+    expect(rangeButtons.map((b) => b.textContent)).toEqual(["1H", "4H", "12H", "1D", "7D", "全部"]);
+
+    const btn1H = screen.getByTestId("vela-bb-range-1H");
+    const btn4H = screen.getByTestId("vela-bb-range-4H");
+    const builtIn1D = rangeButtons.find((b) => b.textContent === "1D")!;
+
+    await act(async () => {
+      fireEvent.click(btn4H);
+    });
+    expect(btn4H.dataset.active).toBe("1");
+    expect(btn1H.dataset.active).toBeUndefined();
+
+    // Clicking a built-in range clears intraday active state
+    await act(async () => {
+      fireEvent.click(builtIn1D);
+    });
+    expect(btn4H.dataset.active).toBeUndefined();
+
+    rerender(
+      <WorkbenchContext.Provider value={makeWorkbenchContextValue({ locale: "zh-CN" })}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={{ snapshotId: "snap-bb-1" }}
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vela-snapshot-replay-banner")).toBeTruthy();
+    });
+
+    spy.toast.mockClear();
+    fireEvent.click(screen.getByTestId("vela-bb-range-1H"));
+    expect(screen.getByTestId("vela-bb-range-1H").dataset.active).toBeUndefined();
+    expect(spy.toast).toHaveBeenCalledWith(expect.stringContaining("快照回放"), "info");
   });
 });

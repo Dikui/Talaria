@@ -136,6 +136,7 @@ export const BOS_PULLBACK_MANIFEST: PluginManifest = {
         "Latest closed bar retests and holds below a recent bearish Break of Structure level.",
     },
   },
+  dataRequirements: {},
 };
 
 export const bosPullbackPlugin: TalariaPlugin<BosPullbackParams, PluginComputedResult> = {

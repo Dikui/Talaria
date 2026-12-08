@@ -103,6 +103,7 @@ function createSpyCell(
   };
   const setSymbolCalls: string[] = [];
   const setTimeframeCalls: string[] = [];
+  const applyRangeCalls: unknown[] = [];
 
   const port: IDrawingsRendererPort = {
     setToolbar: vi.fn(),
@@ -234,6 +235,14 @@ function createSpyCell(
     },
     setTimeframe(tf: string) {
       setTimeframeCalls.push(tf);
+      void chart.setMarket({ timeframe: tf });
+    },
+    applyRange(preset: unknown) {
+      applyRangeCalls.push(preset);
+      const tf =
+        preset && typeof preset === "object" && typeof (preset as { tf?: unknown }).tf === "string"
+          ? (preset as { tf: string }).tf
+          : "60";
       void chart.setMarket({ timeframe: tf });
     },
   };
@@ -1030,11 +1039,12 @@ describe("vela-cell-bridge", () => {
       }),
     ]);
 
-    // 5. Symbol/timeframe switching on locked cell is blocked
+    // 5. Symbol/timeframe/range switching on locked cell is blocked
     c1.setMarketSpy.mockClear();
     c1.cell.setSymbol?.("BINANCE:BTC-USDT-PERP");
     c1.cell.setTimeframe?.("15");
-    expect(onSnapshotNavigationLocked).toHaveBeenCalledTimes(2);
+    c1.cell.applyRange?.({ id: "1D", tf: "1", preset: "1D", bars: 1500 });
+    expect(onSnapshotNavigationLocked).toHaveBeenCalledTimes(3);
     expect(c1.setMarketSpy).not.toHaveBeenCalled();
 
     // 6. Exit Snapshot Replay restores live symbol, timeframe, DrawingBridge, and unblocks bar replay
@@ -1048,6 +1058,11 @@ describe("vela-cell-bridge", () => {
     });
     expect(c1.cell.symbol).toBe("BINANCE:BTC-USDT-PERP");
     expect(c1.cell.timeframe).toBe("60");
+
+    // applyRange is restored after exit
+    c1.setMarketSpy.mockClear();
+    c1.cell.applyRange?.({ id: "1D", tf: "1", preset: "1D", bars: 1500 });
+    expect(c1.setMarketSpy).toHaveBeenCalledWith({ timeframe: "1" });
 
     // Workspace replay is unblocked again after exit
     const resumedReplay = await bridgeHandle.startBarReplay({ from: BASE_TS + STEP_MS });

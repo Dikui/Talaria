@@ -431,7 +431,7 @@ export class ViewingCacheStore {
     return typeof row?.max_ts === "number" ? row.max_ts : null;
   }
 
-  private getBarRetentionSpanMs(timeframe: Timeframe): number {
+  getBarRetentionSpanMs(timeframe: Timeframe): number {
     const baseMs = this.maxRetentionDays * DAY_MS;
     if (timeframe === "1M") {
       return Math.max(baseMs, 28 * 31 * DAY_MS);
