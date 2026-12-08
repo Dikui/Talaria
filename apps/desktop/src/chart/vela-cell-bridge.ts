@@ -2148,6 +2148,8 @@ export class VelaCellBridgeCoordinator {
       timeframe,
       name: `Structure: ${title}`.slice(0, 80),
       condition,
+      source: "HUMAN",
+      status: "active",
       enabled: true,
       cooldownMs: 60_000,
       createdTs: nowTs,

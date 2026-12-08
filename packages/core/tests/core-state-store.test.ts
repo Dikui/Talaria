@@ -16,6 +16,7 @@ import {
   type MarketBriefing,
 } from "@talaria/types";
 import {
+  AlertRuleDeactivatedError,
   CoreStateStore,
   CrossSourceMutationError,
   OverlayNotFoundError,
@@ -84,7 +85,13 @@ describe("CoreStateStore", () => {
         updatedTs: 1_700_000_000_000,
       },
     ]);
-    expect(store2.listAlertRules("binance_usdm:BTC/USDT:USDT")).toEqual([rule]);
+    expect(store2.listAlertRules("binance_usdm:BTC/USDT:USDT")).toEqual([
+      {
+        ...rule,
+        source: "HUMAN",
+        status: "active",
+      },
+    ]);
     expect(store2.listAlertTriggers(10)).toEqual([trigger]);
     store2.close();
   });
@@ -520,5 +527,158 @@ describe("CoreStateStore", () => {
     ).toHaveLength(2);
     expect(store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).toHaveLength(1);
     store.close();
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("migrates legacy alert_rules, enforces 3-source AlertRule lifecycle + soft-deactivation, and persists ObservationWatchlists", () => {
+    const dbPath = makeTempDbPath();
+    const baseTs = 1_700_000_000_000;
+
+    // Seed a legacy pre-Part-4 alert_rules table (no source/status/attribution columns)
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE alert_rules (
+        alert_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        name TEXT NOT NULL,
+        condition_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        cooldown_ms INTEGER NOT NULL,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
+    `);
+    legacyDb
+      .prepare("INSERT INTO alert_rules VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "legacy-enabled",
+        "BINANCE:BTC-USDT-PERP",
+        "1m",
+        "Legacy Active",
+        JSON.stringify({ kind: "price_cross_above", threshold: "50000" }),
+        1,
+        60_000,
+        baseTs,
+        baseTs,
+      );
+    legacyDb
+      .prepare("INSERT INTO alert_rules VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "legacy-disabled",
+        "BINANCE:BTC-USDT-PERP",
+        "1m",
+        "Legacy Disabled",
+        JSON.stringify({ kind: "price_cross_below", threshold: "49000" }),
+        0,
+        60_000,
+        baseTs,
+        baseTs,
+      );
+    legacyDb.close();
+
+    const store = new CoreStateStore({ dbPath });
+    const migratedDefault = store.listAlertRules("BINANCE:BTC-USDT-PERP");
+    expect(migratedDefault.map((r) => [r.alertId, r.source, r.status, r.enabled])).toEqual([
+      ["legacy-enabled", "HUMAN", "active", true],
+    ]);
+
+    const migratedAll = store.listAlertRules("BINANCE:BTC-USDT-PERP", {
+      includeDeactivated: true,
+    });
+    expect(migratedAll.map((r) => [r.alertId, r.source, r.status, r.enabled])).toEqual([
+      ["legacy-disabled", "HUMAN", "deactivated", false],
+      ["legacy-enabled", "HUMAN", "active", true],
+    ]);
+
+    // Create AI alert with attribution
+    const aiAlert = store.upsertAlertRule({
+      alertId: "alert-ai-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      name: "AI Breakout",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("51000") },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      snapshotId: "snap-1",
+      actorId: "antigravity",
+      traceRef: "trace-1",
+      createdTs: baseTs + 1000,
+      updatedTs: baseTs + 1000,
+    });
+    expect(aiAlert.source).toBe("AI");
+    expect(aiAlert.snapshotId).toBe("snap-1");
+    expect(aiAlert.traceRef).toBe("trace-1");
+
+    // Cross-source mutation rejected
+    expect(() => store.upsertAlertRule({ ...aiAlert, source: "HUMAN" })).toThrow(
+      CrossSourceMutationError,
+    );
+    expect(() =>
+      store.setAlertRuleStatus("alert-ai-1", "paused", baseTs + 2000, ["HUMAN"]),
+    ).toThrow(CrossSourceMutationError);
+
+    // Pause -> Resume -> Soft-deactivate
+    const paused = store.setAlertRuleStatus("alert-ai-1", "paused", baseTs + 2000, ["AI"]);
+    expect(paused.status).toBe("paused");
+    expect(paused.enabled).toBe(false);
+    expect(
+      store.listAlertRules("BINANCE:BTC-USDT-PERP", { outputSources: ["AI"] }).map((a) => a.status),
+    ).toEqual(["paused"]);
+
+    const resumed = store.setAlertRuleStatus("alert-ai-1", "active", baseTs + 3000, ["AI"]);
+    expect(resumed.status).toBe("active");
+    expect(resumed.enabled).toBe(true);
+
+    const deactivated = store.setAlertRuleStatus(
+      "alert-ai-1",
+      "deactivated",
+      baseTs + 4000,
+      ["AI"],
+    );
+    expect(deactivated.status).toBe("deactivated");
+    expect(deactivated.enabled).toBe(false);
+    expect(store.listAlertRules("BINANCE:BTC-USDT-PERP", { outputSources: ["AI"] })).toHaveLength(0);
+    expect(
+      store.listAlertRules("BINANCE:BTC-USDT-PERP", {
+        outputSources: ["AI"],
+        includeDeactivated: true,
+      }),
+    ).toHaveLength(1);
+    expect(() =>
+      store.setAlertRuleStatus("alert-ai-1", "active", baseTs + 5000, ["AI"]),
+    ).toThrow(AlertRuleDeactivatedError);
+
+    // Watchlist persistence & cross-source isolation
+    const wlAi = store.upsertWatchlist({
+      watchlistId: "wl-ai-1",
+      name: "AI Watchlist",
+      source: "AI",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP", "BINANCE:BTC-USDT-PERP"],
+      snapshotId: "snap-1",
+      actorId: "antigravity",
+      createdTs: baseTs + 1000,
+      updatedTs: baseTs + 1000,
+      active: true,
+    });
+    expect(wlAi.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"]);
+    expect(() => store.upsertWatchlist({ ...wlAi, source: "HUMAN" })).toThrow(
+      CrossSourceMutationError,
+    );
+    expect(() => store.deactivateWatchlist("wl-ai-1", baseTs + 2000, ["HUMAN"])).toThrow(
+      CrossSourceMutationError,
+    );
+
+    store.close();
+
+    const store2 = new CoreStateStore({ dbPath });
+    expect(store2.listWatchlists({ outputSources: ["AI"] })).toHaveLength(1);
+    const deactWl = store2.deactivateWatchlist("wl-ai-1", baseTs + 3000, ["AI"]);
+    expect(deactWl.active).toBe(false);
+    expect(store2.listWatchlists()).toHaveLength(0);
+    expect(store2.listWatchlists({ includeInactive: true })).toHaveLength(1);
+    store2.close();
   });
 });

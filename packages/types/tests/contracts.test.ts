@@ -6,6 +6,8 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  AlertRuleSchema,
+  AlertRuleStatusSchema,
   assertDecimalStr,
   AuditRecordSchema,
   BarGapWindowSchema,
@@ -29,6 +31,7 @@ import {
   MarketBriefingSchema,
   MicrostructureCoverageNoticeSchema,
   migrateLegacyOutputSource,
+  ObservationWatchlistSchema,
   OrderBookSummaryRecordSchema,
   OutputSourceSchema,
   PitQueryOptionsSchema,
@@ -43,6 +46,8 @@ import {
   PluginSignalSpecSchema,
   ProposalDraftSchema,
   ResearchCoverageWarningSchema,
+  resolveAlertSource,
+  resolveAlertStatus,
   SnapshotPluginContextEntrySchema,
   SyncLocalDatasetsInputSchema,
   TimeframeCoverageSummarySchema,
@@ -960,5 +965,59 @@ describe("@talaria/types domain contracts and schemas", () => {
       durationMs: 12,
     });
     expect(delivery.status).toBe("DELIVERED");
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: small | Kind: spec
+  it("validates AlertRule 3-source lifecycle, attribution, and ObservationWatchlistSchema", () => {
+    expect(AlertRuleStatusSchema.options).toEqual(["active", "paused", "deactivated"]);
+
+    const legacyRule = AlertRuleSchema.parse({
+      alertId: "alert-legacy",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Legacy rule",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50000") },
+      enabled: false,
+      cooldownMs: 60_000,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+    expect(resolveAlertSource(legacyRule)).toBe("HUMAN");
+    expect(resolveAlertStatus(legacyRule)).toBe("paused");
+
+    const aiRule = AlertRuleSchema.parse({
+      alertId: "alert-ai-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      name: "AI Support Touch",
+      condition: { kind: "overlay_touch", overlayId: "ov-ai-1" },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 30_000,
+      snapshotId: "snap-123",
+      actorId: "antigravity",
+      traceRef: "trace-456",
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    });
+    expect(resolveAlertSource(aiRule)).toBe("AI");
+    expect(resolveAlertStatus(aiRule)).toBe("active");
+    expect(aiRule.traceRef).toBe("trace-456");
+
+    const watchlist = ObservationWatchlistSchema.parse({
+      watchlistId: "wl-ai-1",
+      name: "Momentum Candidates",
+      source: "AI",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+      description: "High OI expansion",
+      snapshotId: "snap-123",
+      actorId: "antigravity",
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    });
+    expect(watchlist.source).toBe("AI");
+    expect(watchlist.instrumentIds).toHaveLength(2);
   });
 });

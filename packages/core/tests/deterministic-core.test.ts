@@ -1574,6 +1574,7 @@ describe("DeterministicCore", () => {
       limitBars: 100,
       includeDerivatives: true,
     });
+    events.length = 0;
     const snapshot: EvidenceSnapshot = {
       snapshotId: "snap-replay-1",
       instrumentId: b1.instrumentId,
@@ -1844,6 +1845,102 @@ describe("DeterministicCore", () => {
 
     releaseReadQuery?.();
     await slowReadPromise;
+    core.close();
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("prevents paused and soft-deactivated alerts from firing and emits alert.updated/watchlist.updated events", async () => {
+    const b0 = makeBar(0, "99", "101", "98", "100");
+    const df = new FakeDataFoundation([b0]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      now: () => b0.tsAvailable + 10_000,
+    });
+
+    const events: CoreEvent[] = [];
+    const unsub = core.eventStream.subscribe((ev) => events.push(ev));
+
+    await core.upsertAlertRule({
+      alertId: "alert-lifecycle-1",
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      name: "Break 105",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("105") },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+    });
+
+    // Pause rule -> tick crossing 105 must NOT fire
+    const paused = await core.setAlertRuleStatus("alert-lifecycle-1", "paused", ["AI"]);
+    expect(paused.status).toBe("paused");
+    expect(paused.enabled).toBe(false);
+
+    const crossTick = {
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      tsEvent: b0.tsEvent + 60_000,
+      tsAvailable: b0.tsAvailable + 60_000,
+      bar: makeBar(60_000, "100", "108", "99", "107"),
+      isBarClosed: true,
+    };
+    const triggersWhilePaused = await core.processMarketTick(crossTick);
+    expect(triggersWhilePaused).toHaveLength(0);
+
+    // Resume rule -> next crossing tick MUST fire
+    const resumed = await core.setAlertRuleStatus("alert-lifecycle-1", "active", ["AI"]);
+    expect(resumed.status).toBe("active");
+    expect(resumed.enabled).toBe(true);
+
+    const dropTick = {
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      tsEvent: b0.tsEvent + 120_000,
+      tsAvailable: b0.tsAvailable + 120_000,
+      bar: makeBar(120_000, "107", "107", "101", "102"),
+      isBarClosed: true,
+    };
+    expect(await core.processMarketTick(dropTick)).toHaveLength(0);
+
+    const crossAgainTick = {
+      instrumentId: b0.instrumentId,
+      timeframe: b0.timeframe,
+      tsEvent: b0.tsEvent + 180_000,
+      tsAvailable: b0.tsAvailable + 180_000,
+      bar: makeBar(180_000, "102", "109", "101", "108"),
+      isBarClosed: true,
+    };
+    const triggersAfterResume = await core.processMarketTick(crossAgainTick);
+    expect(triggersAfterResume).toHaveLength(1);
+
+    // Soft-deactivate -> must NOT fire and stays preserved in audit listing
+    const deactivated = await core.setAlertRuleStatus("alert-lifecycle-1", "deactivated", ["AI"]);
+    expect(deactivated.status).toBe("deactivated");
+    expect(await core.listAlertRules(b0.instrumentId)).toHaveLength(0);
+    expect(
+      await core.listAlertRules(b0.instrumentId, { includeDeactivated: true }),
+    ).toHaveLength(1);
+
+    await core.processMarketTick(dropTick);
+    expect(await core.processMarketTick(crossAgainTick)).toHaveLength(0);
+
+    await core.upsertWatchlist({
+      watchlistId: "wl-core-1",
+      name: "Core WL",
+      source: "HUMAN",
+      instrumentIds: [b0.instrumentId],
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+      active: true,
+    });
+
+    expect(events.filter((e) => e.type === "alert.updated").length).toBeGreaterThanOrEqual(4);
+    expect(events.some((e) => e.type === "watchlist.updated")).toBe(true);
+
+    unsub();
     core.close();
   });
 });

@@ -1,4 +1,5 @@
 import type {
+  AlertRuleStatus,
   AuditDecision,
   ChartOverlayKind,
   ContractType,
@@ -414,7 +415,12 @@ export interface WorkbenchMessages {
   readonly alertRequiredError: string;
   readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
+  readonly alertStatuses: Readonly<Record<AlertRuleStatus, string>>;
+  readonly pauseBtn: string;
+  readonly resumeBtn: string;
   readonly disableBtn: string;
+  alertSourceScopeHint(sourceLabel: string): string;
+  readonly alertSourceFilterAll: string;
   readonly triggersTitle: string;
   readonly emptyTriggers: string;
   readonly auditTitle: string;
@@ -1171,7 +1177,16 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   alertRequiredError: "请输入预警名称和目标值。",
   alertSignalRequiredError: "请输入预警名称并选择插件信号。",
   emptyAlerts: "暂无生效中的盘面预警。",
+  alertStatuses: {
+    active: "监控中",
+    paused: "已暂停",
+    deactivated: "已停用",
+  },
+  pauseBtn: "暂停",
+  resumeBtn: "恢复",
   disableBtn: "停用",
+  alertSourceScopeHint: (sourceLabel) => `${sourceLabel} 来源托管`,
+  alertSourceFilterAll: "全部来源",
   triggersTitle: "预警触发与证据快照",
   emptyTriggers: "暂无盘面预警触发记录。",
   auditTitle: "权限与接口层审计记录",
@@ -2009,7 +2024,16 @@ const EN_MESSAGES: WorkbenchMessages = {
   alertRequiredError: "Alert name and target value are required.",
   alertSignalRequiredError: "Alert name and plugin signal are required.",
   emptyAlerts: "No active alerts configured.",
+  alertStatuses: {
+    active: "Active",
+    paused: "Paused",
+    deactivated: "Deactivated",
+  },
+  pauseBtn: "Pause",
+  resumeBtn: "Resume",
   disableBtn: "Disable",
+  alertSourceScopeHint: (sourceLabel) => `${sourceLabel}-owned`,
+  alertSourceFilterAll: "All sources",
   triggersTitle: "Alert Triggers & EvidenceSnapshots",
   emptyTriggers: "No alert triggers recorded yet.",
   auditTitle: "Gateway Audit Log",

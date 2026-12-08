@@ -186,6 +186,8 @@ export interface WorkbenchContextValue {
   clearAiOutputs?(): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
+  pauseAlertRule?(alertId: string): Promise<void>;
+  resumeAlertRule?(alertId: string): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
   freezeCurrentSnapshot?(paneId?: string): Promise<EvidenceSnapshot | null>;
   inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;

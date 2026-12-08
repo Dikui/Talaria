@@ -1,4 +1,4 @@
-import type { AlertRule, AlertTriggerEvent } from "./alert.js";
+import type { AlertRule, AlertRuleStatus, AlertTriggerEvent } from "./alert.js";
 import type { CoreEventStream } from "./events.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
@@ -27,6 +27,7 @@ import type {
   ViewingCacheStats,
 } from "./market.js";
 import type { ChartOverlay, MarketBriefing, OutputSource, PluginConfig } from "./overlay.js";
+import type { ObservationWatchlist } from "./watchlist.js";
 import type {
   EvidenceSnapshot,
   ListEvidenceSnapshotsFilter,
@@ -159,9 +160,30 @@ export interface DeterministicCorePort {
   ): Promise<readonly MarketBriefing[]>;
   upsertBriefing?(briefing: MarketBriefing): Promise<MarketBriefing>;
   deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
-  listAlertRules(instrumentId?: string): Promise<readonly AlertRule[]>;
+  listAlertRules(
+    instrumentId?: string,
+    filter?: {
+      readonly outputSources?: readonly OutputSource[];
+      readonly statuses?: readonly AlertRuleStatus[];
+      readonly includeDeactivated?: boolean;
+    },
+  ): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
+  setAlertRuleStatus?(
+    alertId: string,
+    status: AlertRuleStatus,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<AlertRule>;
   listAlertTriggers(limit?: number): Promise<readonly AlertTriggerEvent[]>;
+  listWatchlists?(filter?: {
+    readonly outputSources?: readonly OutputSource[];
+    readonly includeInactive?: boolean;
+  }): Promise<readonly ObservationWatchlist[]>;
+  upsertWatchlist?(watchlist: ObservationWatchlist): Promise<ObservationWatchlist>;
+  deactivateWatchlist?(
+    watchlistId: string,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<ObservationWatchlist>;
   setFocusedStreams?(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void>;
