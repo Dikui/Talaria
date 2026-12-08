@@ -46,6 +46,7 @@ import {
   type LocalDatasetSummary,
   type MarketBriefing,
   type MicrostructureCoverageNotice,
+  type ObservationWatchlist,
   type OrderBookSummaryRecord,
   type OutputSource,
   type PitQueryOptions,
@@ -73,12 +74,14 @@ import {
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
+  type AlertRuleListFilter,
   type BriefingListFilter,
   type ChartStateOptions,
   type ChartStateProjection,
   type DeterministicCore,
   type HumanOverlayEditPatch,
   type OverlayListFilter,
+  type WatchlistListFilter,
 } from "@talaria/core";
 import {
   ResearchJobManager,
@@ -87,6 +90,24 @@ import {
   type HistoricalScanReport,
   type ResearchJobScanner,
 } from "@talaria/research";
+import {
+  addPinnedCollectorsForGateway,
+  deactivateWatchlistForGateway,
+  getWatchlistForGateway,
+  listAlertRulesForGateway,
+  listWatchlistsForGateway,
+  patchAlertRuleForGateway,
+  patchWatchlistForGateway,
+  removePinnedCollectorsForGateway,
+  setAlertRuleStatusForGateway,
+  upsertAlertRuleForGateway,
+  upsertWatchlistForGateway,
+  type AlertWatchlistHost,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
+  type UpsertAlertRuleInput,
+  type UpsertWatchlistInput,
+} from "./alert-watchlist-service.js";
 import { authorizeAction } from "./authz.js";
 import {
   DraftReviewConflictError,
@@ -159,7 +180,13 @@ export interface AiOverlayPatchInput {
   readonly snapshotId?: string;
 }
 
-export type { PluginDescriptor };
+export type {
+  PatchAlertRuleInput,
+  PatchWatchlistInput,
+  PluginDescriptor,
+  UpsertAlertRuleInput,
+  UpsertWatchlistInput,
+};
 
 const FocusStreamsInputSchema = z.object({
   targets: z.array(
@@ -1058,9 +1085,9 @@ export class PermissionGateway {
   }> {
     this.authorizeOrThrow(ctx, "core.read", `overlays_and_alerts:${instrumentId}`);
     const overlays = await this.core.listOverlays(instrumentId, timeframe);
-    const alerts = (await this.core.listAlertRules(instrumentId)).filter(
-      (rule) => rule.enabled && (timeframe === undefined || rule.timeframe === timeframe),
-    );
+    const alerts = (
+      await this.core.listAlertRules(instrumentId, { statuses: ["active"] })
+    ).filter((rule) => timeframe === undefined || rule.timeframe === timeframe);
     const briefings = await this.core.listBriefings(instrumentId, timeframe);
     return { overlays, alerts, briefings };
   }
@@ -1699,62 +1726,94 @@ export class PermissionGateway {
     return res;
   }
 
+  private getAlertWatchlistHost(): AlertWatchlistHost {
+    return {
+      dataFoundation: this.dataFoundation,
+      core: this.core,
+      now: this.now,
+      authorizeOrThrow: (ctx, action, resource, snapshotId, skipAuditOnAllow) =>
+        this.authorizeOrThrow(ctx, action, resource, snapshotId, skipAuditOnAllow),
+      denyGate: (ctx, action, resource, code, statusCode, message, snapshotId) =>
+        this.denyGate(ctx, action, resource, code, statusCode, message, snapshotId),
+      recordAudit: (ctx, action, resource, decision, reason, snapshotId) => {
+        this.recordAudit(ctx, action, resource, decision, reason, snapshotId);
+      },
+    };
+  }
+
   async listAlertRules(
     ctx: GatewayCallerContext,
     instrumentId?: string,
+    filter?: AlertRuleListFilter,
   ): Promise<readonly AlertRule[]> {
-    this.authorizeOrThrow(ctx, "core.read", `alerts:${instrumentId ?? "*"}`);
-    return this.core.listAlertRules(instrumentId);
+    return listAlertRulesForGateway(this.getAlertWatchlistHost(), ctx, instrumentId, filter);
   }
 
-  async upsertAlertRule(ctx: GatewayCallerContext, rule: AlertRule): Promise<AlertRule> {
-    const raw = (rule && typeof rule === "object" ? rule : {}) as Partial<AlertRule>;
-    const resource = `alert:${String(raw.alertId ?? "unknown")}`;
-    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
-    if (ctx.principal !== "HUMAN") {
-      this.denyGate(
-        ctx,
-        "overlay.write",
-        resource,
-        "FORBIDDEN",
-        403,
-        `Principal ${ctx.principal} is not permitted to mutate alert rules`,
-      );
-    }
-    const parsed = AlertRuleSchema.safeParse(rule);
-    if (!parsed.success) {
-      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
-    }
-    const saved = await this.core.upsertAlertRule(parsed.data);
-    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Upserted alert rule ${saved.alertId}`);
-    return saved;
+  async upsertAlertRule(
+    ctx: GatewayCallerContext,
+    rule: AlertRule | UpsertAlertRuleInput,
+  ): Promise<AlertRule> {
+    return upsertAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, rule);
+  }
+
+  async patchAlertRule(
+    ctx: GatewayCallerContext,
+    alertId: string,
+    patch: PatchAlertRuleInput,
+  ): Promise<AlertRule> {
+    return patchAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, alertId, patch);
+  }
+
+  async pauseAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "paused");
+  }
+
+  async resumeAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "active");
+  }
+
+  async deactivateAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
+    return setAlertRuleStatusForGateway(this.getAlertWatchlistHost(), ctx, alertId, "deactivated");
   }
 
   async disableAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
-    const resource = `alert:${alertId}`;
-    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
-    if (ctx.principal !== "HUMAN") {
-      this.denyGate(
-        ctx,
-        "overlay.write",
-        resource,
-        "FORBIDDEN",
-        403,
-        `Principal ${ctx.principal} is not permitted to disable alert rules`,
-      );
-    }
-    const rules = await this.core.listAlertRules();
-    const existing = rules.find((r) => r.alertId === alertId);
-    if (!existing) {
-      this.denyGate(ctx, "overlay.write", resource, "NOT_FOUND", 404, `Alert rule not found: ${alertId}`);
-    }
-    const updated = await this.core.upsertAlertRule({
-      ...existing,
-      enabled: false,
-      updatedTs: this.now(),
-    });
-    this.recordAudit(ctx, "overlay.write", resource, "ALLOW", `Disabled alert rule ${alertId}`);
-    return updated;
+    return this.deactivateAlertRule(ctx, alertId);
+  }
+
+  async listWatchlists(
+    ctx: GatewayCallerContext,
+    filter?: WatchlistListFilter,
+  ): Promise<readonly ObservationWatchlist[]> {
+    return listWatchlistsForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async getWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+  ): Promise<ObservationWatchlist> {
+    return getWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId);
+  }
+
+  async upsertWatchlist(
+    ctx: GatewayCallerContext,
+    input: UpsertWatchlistInput,
+  ): Promise<ObservationWatchlist> {
+    return upsertWatchlistForGateway(this.getAlertWatchlistHost(), ctx, input);
+  }
+
+  async patchWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+    patch: PatchWatchlistInput,
+  ): Promise<ObservationWatchlist> {
+    return patchWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId, patch);
+  }
+
+  async deactivateWatchlist(
+    ctx: GatewayCallerContext,
+    watchlistId: string,
+  ): Promise<ObservationWatchlist> {
+    return deactivateWatchlistForGateway(this.getAlertWatchlistHost(), ctx, watchlistId);
   }
 
   async listAlertTriggers(
@@ -2483,15 +2542,15 @@ export class PermissionGateway {
     input: { readonly instrumentIds: readonly string[] },
   ): Promise<{ readonly instrumentIds: readonly string[] }> {
     const resource = "streams:pinned";
-    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    this.authorizeOrThrow(ctx, "watchlist.write", resource, null, true);
     const parsed = PinnedCollectorsInputSchema.safeParse(input);
     if (!parsed.success) {
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     if (!this.core.setPinnedCollectors) {
       this.denyGate(
         ctx,
-        "catalog.write",
+        "watchlist.write",
         resource,
         "PINNED_COLLECTORS_UNAVAILABLE",
         503,
@@ -2502,7 +2561,7 @@ export class PermissionGateway {
       const saved = await this.core.setPinnedCollectors(parsed.data.instrumentIds);
       this.recordAudit(
         ctx,
-        "catalog.write",
+        "watchlist.write",
         resource,
         "ALLOW",
         `Pinned collectors updated: ${saved.join(", ") || "none"}`,
@@ -2510,8 +2569,22 @@ export class PermissionGateway {
       return { instrumentIds: saved };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, msg);
+      this.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, msg);
     }
+  }
+
+  async addPinnedCollectors(
+    ctx: GatewayCallerContext,
+    input: { readonly instrumentIds: readonly string[] },
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    return addPinnedCollectorsForGateway(this.getAlertWatchlistHost(), ctx, input);
+  }
+
+  async removePinnedCollectors(
+    ctx: GatewayCallerContext,
+    input: { readonly instrumentIds: readonly string[] },
+  ): Promise<{ readonly instrumentIds: readonly string[] }> {
+    return removePinnedCollectorsForGateway(this.getAlertWatchlistHost(), ctx, input);
   }
 
   async setFocusedStreams(

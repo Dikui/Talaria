@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { BarRecordSchema, DecimalStrSchema, TimeframeSchema } from "./market.js";
+import { OutputSourceSchema, type OutputSource } from "./overlay.js";
 
 export const ALERT_CONDITION_KINDS = [
   "price_cross_above",
@@ -10,6 +11,10 @@ export const ALERT_CONDITION_KINDS = [
 
 export const AlertConditionKindSchema = z.enum(ALERT_CONDITION_KINDS);
 export type AlertConditionKind = z.infer<typeof AlertConditionKindSchema>;
+
+export const ALERT_RULE_STATUSES = ["active", "paused", "deactivated"] as const;
+export const AlertRuleStatusSchema = z.enum(ALERT_RULE_STATUSES);
+export type AlertRuleStatus = z.infer<typeof AlertRuleStatusSchema>;
 
 export const AlertConditionSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -40,13 +45,31 @@ export const AlertRuleSchema = z.object({
   timeframe: TimeframeSchema,
   name: z.string().min(1),
   condition: AlertConditionSchema,
+  source: OutputSourceSchema.optional(),
+  status: AlertRuleStatusSchema.optional(),
   enabled: z.boolean(),
   cooldownMs: z.number().int().nonnegative(),
+  snapshotId: z.string().min(1).optional(),
+  actorId: z.string().min(1).optional(),
+  traceRef: z.string().min(1).optional(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),
 });
 
 export type AlertRule = z.infer<typeof AlertRuleSchema>;
+
+export function resolveAlertSource(rule: Pick<AlertRule, "source">): OutputSource {
+  return rule.source ?? "HUMAN";
+}
+
+export function resolveAlertStatus(
+  rule: Pick<AlertRule, "status" | "enabled">,
+): AlertRuleStatus {
+  if (rule.status !== undefined) {
+    return rule.status;
+  }
+  return rule.enabled ? "active" : "paused";
+}
 
 export const AlertTriggerEventSchema = z.object({
   triggerId: z.string().min(1),

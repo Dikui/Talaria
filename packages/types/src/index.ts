@@ -7,3 +7,4 @@ export * from "./overlay.js";
 export * from "./pit.js";
 export * from "./ports.js";
 export * from "./research.js";
+export * from "./watchlist.js";

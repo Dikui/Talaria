@@ -157,7 +157,7 @@ describe("Talaria MCP Server", () => {
     const names = tools.map((t) => t.name).sort();
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(names).toHaveLength(11);
+    expect(names).toHaveLength(17);
   });
 
   it("executes all 11 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
@@ -431,5 +431,215 @@ describe("Talaria MCP Server", () => {
     expect(latchAudit?.principal).toBe("EXTERNAL_AGENT");
     expect(latchAudit?.actorId).toBe("test-mcp-agent");
     expect(latchAudit?.reason).toContain("reportedActor=human");
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("supports MCP alert lifecycle (AI-scoped, cross-source FORBIDDEN) and watchlist + pinned collector tools", async () => {
+    const { client, gateway, core, baseTs } = await setupMcpTest();
+
+    core.registry.registerPlugin({
+      manifest: {
+        id: "signal.mcp-test",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "MCP Signal",
+        paramsSchema: {},
+        signalsSchema: {
+          bull_cross: { label: "Bull Cross", direction: "bullish", description: "Bullish" },
+        },
+      },
+      compute: () => ({}),
+    });
+
+    await core.upsertAlertRule({
+      alertId: "alert-script-mcp",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Script Rule",
+      condition: { kind: "plugin_signal", pluginId: "signal.mcp-test", signalName: "bull_cross" },
+      source: "SCRIPT",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+
+    const snap = parseTextContent(
+      (await client.callTool({
+        name: "freeze_or_get_snapshot",
+        arguments: {
+          instrumentId: "BTC-USDT-PERP",
+          timeframe: "1m",
+          cutoffTs: baseTs + 180_000,
+          limitBars: 10,
+        },
+      })) as never,
+    ) as { snapshotId: string };
+
+    const aiOv = parseTextContent(
+      (await client.callTool({
+        name: "upsert_chart_overlay",
+        arguments: {
+          overlayId: "ov-mcp-touch",
+          instrumentId: "BTC-USDT-PERP",
+          timeframe: "1m",
+          snapshotId: snap.snapshotId,
+          title: "Touch Level",
+          geometry: { kind: "key_level", price: "50150.0", startTs: baseTs },
+        },
+      })) as never,
+    ) as { overlayId: string };
+
+    // Create price, overlay_touch, and plugin_signal AI alerts
+    const createdPrice = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        alertId: "alert-mcp-ai-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "MCP AI Price",
+        condition: { kind: "price_cross_above", threshold: "50600.0" },
+        snapshotId: snap.snapshotId,
+        traceRef: "mcp-trace-1",
+      },
+    });
+    expect(createdPrice.isError).toBeFalsy();
+    expect((parseTextContent(createdPrice as never) as AlertRule).source).toBe("AI");
+
+    const createdTouch = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "MCP AI Touch",
+        condition: { kind: "overlay_touch", overlayId: aiOv.overlayId },
+      },
+    });
+    expect(createdTouch.isError).toBeFalsy();
+
+    const createdSig = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "MCP AI Signal",
+        condition: {
+          kind: "plugin_signal",
+          pluginId: "signal.mcp-test",
+          signalName: "bull_cross",
+        },
+      },
+    });
+    expect(createdSig.isError).toBeFalsy();
+
+    // Pause -> List -> Resume -> Deactivate AI alert
+    const pauseRes = await client.callTool({
+      name: "control_alert",
+      arguments: { alertId: "alert-mcp-ai-1", action: "pause" },
+    });
+    expect(pauseRes.isError).toBeFalsy();
+    expect((parseTextContent(pauseRes as never) as AlertRule).status).toBe("paused");
+
+    const listRes = await client.callTool({
+      name: "list_alerts",
+      arguments: { instrumentId: "BTC-USDT-PERP" },
+    });
+    expect(listRes.isError).toBeFalsy();
+    const listed = parseTextContent(listRes as never) as AlertRule[];
+    expect(listed.some((a) => a.alertId === "alert-1" && a.source === "HUMAN")).toBe(true);
+    expect(listed.some((a) => a.alertId === "alert-script-mcp" && a.source === "SCRIPT")).toBe(true);
+    expect(
+      listed.some((a) => a.alertId === "alert-mcp-ai-1" && a.source === "AI" && a.status === "paused"),
+    ).toBe(true);
+
+    const resumeRes = await client.callTool({
+      name: "control_alert",
+      arguments: { alertId: "alert-mcp-ai-1", action: "resume" },
+    });
+    expect(resumeRes.isError).toBeFalsy();
+    expect((parseTextContent(resumeRes as never) as AlertRule).status).toBe("active");
+
+    const deactRes = await client.callTool({
+      name: "control_alert",
+      arguments: { alertId: "alert-mcp-ai-1", action: "deactivate" },
+    });
+    expect(deactRes.isError).toBeFalsy();
+    expect((parseTextContent(deactRes as never) as AlertRule).status).toBe("deactivated");
+
+    // Cross-source FORBIDDEN on HUMAN and SCRIPT alerts
+    const crossHuman = await client.callTool({
+      name: "control_alert",
+      arguments: { alertId: "alert-1", action: "pause" },
+    });
+    expect(crossHuman.isError).toBe(true);
+    expect((parseTextContent(crossHuman as never) as { code: string }).code).toBe("FORBIDDEN");
+
+    const crossScript = await client.callTool({
+      name: "control_alert",
+      arguments: { alertId: "alert-script-mcp", action: "deactivate" },
+    });
+    expect(crossScript.isError).toBe(true);
+    expect((parseTextContent(crossScript as never) as { code: string }).code).toBe("FORBIDDEN");
+
+    // Watchlists + Pinned Collectors
+    const createWl = await client.callTool({
+      name: "update_watchlist",
+      arguments: {
+        watchlistId: "wl-mcp-1",
+        name: "MCP AI Watchlist",
+        instrumentIds: ["OKX:BTC-USDT-PERP"],
+      },
+    });
+    expect(createWl.isError).toBeFalsy();
+
+    const addWl = await client.callTool({
+      name: "update_watchlist",
+      arguments: {
+        watchlistId: "wl-mcp-1",
+        addInstrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      },
+    });
+    expect(addWl.isError).toBeFalsy();
+    expect((parseTextContent(addWl as never) as { instrumentIds: string[] }).instrumentIds).toEqual([
+      "OKX:BTC-USDT-PERP",
+      "BINANCE:BTC-USDT-PERP",
+    ]);
+
+    const listWl = await client.callTool({ name: "list_watchlists", arguments: {} });
+    expect(listWl.isError).toBeFalsy();
+    expect((parseTextContent(listWl as never) as Array<{ watchlistId: string }>).length).toBe(1);
+
+    const addPin = await client.callTool({
+      name: "manage_pinned_collectors",
+      arguments: { action: "add", instrumentIds: ["OKX:BTC-USDT-PERP"] },
+    });
+    expect(addPin.isError).toBeFalsy();
+    expect(parseTextContent(addPin as never)).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
+
+    const badPin = await client.callTool({
+      name: "manage_pinned_collectors",
+      arguments: { action: "add", instrumentIds: ["OKX:BTC-USDT-SPOT"] },
+    });
+    expect(badPin.isError).toBe(true);
+
+    const tooManyPin = await client.callTool({
+      name: "manage_pinned_collectors",
+      arguments: {
+        action: "set",
+        instrumentIds: Array.from({ length: 11 }, (_, i) => `OKX:INST-${i}-PERP`),
+      },
+    });
+    expect(tooManyPin.isError).toBe(true);
+
+    const audits = await gateway.listAuditRecords({ principal: "HUMAN", actorId: "auditor" }, { limit: 100 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.resource === "alert:alert-1" &&
+          a.decision === "DENY",
+      ),
+    ).toBe(true);
   });
 });

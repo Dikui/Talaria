@@ -4,6 +4,7 @@ import {
   OUTPUT_SOURCES,
   assertDecimalStr,
   liquidationDedupKey,
+  resolveAlertStatus,
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
@@ -1520,6 +1521,16 @@ export function App({
           if (gatewayClient.listSnapshots) {
             void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
           }
+        } else if (event.type === "alert.updated") {
+          if (event.alert.instrumentId === market.instrumentId) {
+            setAlerts((prev) => {
+              const filtered = prev.filter((a) => a.alertId !== event.alert.alertId);
+              if (resolveAlertStatus(event.alert) === "deactivated") {
+                return filtered;
+              }
+              return [...filtered, event.alert].sort((a, b) => a.createdTs - b.createdTs);
+            });
+          }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
         }
@@ -1879,6 +1890,8 @@ export function App({
           timeframe,
           name: input.name,
           condition,
+          source: "HUMAN",
+          status: "active",
           enabled: true,
           cooldownMs: 60_000,
           createdTs: nowTs,
@@ -1894,6 +1907,60 @@ export function App({
       });
     },
     [gatewayClient, instrumentId, runMutation, timeframe],
+  );
+
+  const pauseAlertRule = useCallback(
+    async (alertId: string) => {
+      await runMutation(async () => {
+        if (gatewayClient.pauseAlertRule) {
+          await gatewayClient.pauseAlertRule(alertId);
+        } else {
+          const existing = alerts.find((a) => a.alertId === alertId);
+          if (existing) {
+            await gatewayClient.upsertAlertRule({
+              ...existing,
+              status: "paused",
+              enabled: false,
+              updatedTs: Date.now(),
+            });
+          }
+        }
+        const [alertList, auditList] = await Promise.all([
+          gatewayClient.listAlertRules(instrumentId),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setAlerts(alertList);
+        setAudits(auditList);
+      });
+    },
+    [alerts, gatewayClient, instrumentId, runMutation],
+  );
+
+  const resumeAlertRule = useCallback(
+    async (alertId: string) => {
+      await runMutation(async () => {
+        if (gatewayClient.resumeAlertRule) {
+          await gatewayClient.resumeAlertRule(alertId);
+        } else {
+          const existing = alerts.find((a) => a.alertId === alertId);
+          if (existing) {
+            await gatewayClient.upsertAlertRule({
+              ...existing,
+              status: "active",
+              enabled: true,
+              updatedTs: Date.now(),
+            });
+          }
+        }
+        const [alertList, auditList] = await Promise.all([
+          gatewayClient.listAlertRules(instrumentId),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setAlerts(alertList);
+        setAudits(auditList);
+      });
+    },
+    [alerts, gatewayClient, instrumentId, runMutation],
   );
 
   const disableAlertRule = useCallback(
@@ -2469,6 +2536,8 @@ export function App({
     clearAiOutputs,
     reviewDraft,
     createAlertRule,
+    pauseAlertRule,
+    resumeAlertRule,
     disableAlertRule,
     freezeCurrentSnapshot,
     inspectSnapshot,
