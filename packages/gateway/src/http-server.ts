@@ -7,6 +7,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   AlertRuleStatusSchema,
+  AnalysisModeSchema,
   AuditDecisionSchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -18,6 +19,7 @@ import {
   WakeupSourceSchema,
   WakeupStatusSchema,
   type AlertRuleStatus,
+  type AnalysisMode,
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
@@ -41,11 +43,14 @@ import {
   type AiOverlayPatchInput,
   type GatewayCallerContext,
   type GatewayHistoricalScanRequest,
+  type GetAggregatedContextInput,
   type PatchAlertRuleInput,
   type PatchWatchlistInput,
   type PermissionGateway,
   type PublishBriefingInput,
+  type QueryMarketDataInput,
   type ReviewDraftInput,
+  type ScreenInstrumentsInput,
   type SubmitDraftInput,
   type UpsertWatchlistInput,
 } from "./permission-gateway.js";
@@ -1187,6 +1192,93 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/market-data") {
+        const instrumentId = parseRequiredStringParam(url, "instrumentId");
+        const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
+        const analysisMode = parseOptionalEnum<AnalysisMode>(
+          url.searchParams.get("analysisMode"),
+          "analysisMode",
+          AnalysisModeSchema,
+        );
+        const wakeupId = url.searchParams.get("wakeupId") ?? undefined;
+        const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs");
+        const startTs = parseOptionalInt(url.searchParams.get("startTs"), "startTs");
+        const endTs = parseOptionalInt(url.searchParams.get("endTs"), "endTs");
+        const beforeTs = parseOptionalInt(url.searchParams.get("beforeTs"), "beforeTs");
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
+        const includeDerivativesParam = url.searchParams.get("includeDerivatives");
+        const includeLiquidationsParam = url.searchParams.get("includeLiquidations");
+        const includeOrderBookParam = url.searchParams.get("includeOrderBookSummaries");
+        const result = await this.gateway.queryMarketData(ctx, {
+          instrumentId,
+          timeframe,
+          ...(analysisMode !== undefined ? { analysisMode } : {}),
+          ...(wakeupId !== undefined ? { wakeupId } : {}),
+          ...(cutoffTs !== undefined ? { cutoffTs } : {}),
+          ...(startTs !== undefined ? { startTs } : {}),
+          ...(endTs !== undefined ? { endTs } : {}),
+          ...(beforeTs !== undefined ? { beforeTs } : {}),
+          ...(limitBars !== undefined ? { limitBars } : {}),
+          ...(includeDerivativesParam !== null
+            ? { includeDerivatives: includeDerivativesParam !== "false" }
+            : {}),
+          ...(includeLiquidationsParam !== null
+            ? { includeLiquidations: includeLiquidationsParam === "true" }
+            : {}),
+          ...(includeOrderBookParam !== null
+            ? { includeOrderBookSummaries: includeOrderBookParam === "true" }
+            : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/market-data/query") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as QueryMarketDataInput;
+        const result = await this.gateway.queryMarketData(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/context") {
+        const wakeupId = url.searchParams.get("wakeupId") ?? undefined;
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const timeframe = parseOptionalTimeframe(url.searchParams.get("timeframe"));
+        const anchorTs = parseOptionalInt(url.searchParams.get("anchorTs"), "anchorTs");
+        const analysisMode = parseOptionalEnum<AnalysisMode>(
+          url.searchParams.get("analysisMode"),
+          "analysisMode",
+          AnalysisModeSchema,
+        );
+        const cutoffTs = parseOptionalInt(url.searchParams.get("cutoffTs"), "cutoffTs");
+        const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
+        const beforeBars = parseOptionalPositiveInt(url.searchParams.get("beforeBars"), "beforeBars");
+        const afterBars = parseOptionalInt(url.searchParams.get("afterBars"), "afterBars");
+        const result = await this.gateway.getAggregatedContext(ctx, {
+          ...(wakeupId !== undefined ? { wakeupId } : {}),
+          ...(instrumentId !== undefined ? { instrumentId } : {}),
+          ...(timeframe !== undefined ? { timeframe } : {}),
+          ...(anchorTs !== undefined ? { anchorTs } : {}),
+          ...(analysisMode !== undefined ? { analysisMode } : {}),
+          ...(cutoffTs !== undefined ? { cutoffTs } : {}),
+          ...(limitBars !== undefined ? { limitBars } : {}),
+          ...(beforeBars !== undefined ? { beforeBars } : {}),
+          ...(afterBars !== undefined ? { afterBars } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/context") {
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as GetAggregatedContextInput;
+        const result = await this.gateway.getAggregatedContext(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/bars") {
         const instrumentId = parseRequiredStringParam(url, "instrumentId");
         const timeframe = parseRequiredTimeframe(url.searchParams.get("timeframe"));
@@ -1380,6 +1472,14 @@ export class GatewayServer {
         };
         const updated = await this.gateway.controlDownloadJob(ctx, jobId, body);
         sendJson(res, 200, updated);
+        return;
+      }
+
+      const downloadDetailMatch = /^\/api\/downloads\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && downloadDetailMatch) {
+        const jobId = decodePathParam(downloadDetailMatch[1]!);
+        const job = await this.gateway.getDownloadJob(ctx, jobId);
+        sendJson(res, 200, job);
         return;
       }
 
@@ -1801,6 +1901,16 @@ export class GatewayServer {
       if (method === "POST" && pathname === "/api/research/scan") {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as GatewayHistoricalScanRequest;
         const result = await this.gateway.runHistoricalScan(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/research/screener") {
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as ScreenInstrumentsInput;
+        const result = await this.gateway.screenInstruments(ctx, body);
         sendJson(res, 200, result);
         return;
       }

@@ -79,6 +79,7 @@ export interface ChartStateOptions {
   readonly includeDerivatives?: boolean;
   readonly persistOverlays?: boolean;
   readonly strictCutoff?: boolean;
+  readonly pluginIds?: readonly string[];
 }
 
 export interface EmittedPluginSignal {
@@ -1116,6 +1117,11 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const isLivePersist = options.persistOverlays === true;
+    const pluginIdFilter =
+      options.pluginIds !== undefined ? new Set(options.pluginIds) : null;
+    if (isLivePersist && pluginIdFilter !== null) {
+      throw new Error("pluginIds filter cannot be combined with persistOverlays=true");
+    }
     if (isLivePersist) {
       this.trackedViews.set(`${instrumentId}:${timeframe}`, {
         instrumentId,
@@ -1131,17 +1137,23 @@ export class DeterministicCore implements DeterministicCorePort {
 
     for (const plugin of this.registry.list()) {
       const config = this.store.getPluginConfig(plugin.manifest.id);
-      const enabled = config ? config.enabled : this.defaultPluginEnabled;
-      if (!enabled) {
-        if (options.persistOverlays) {
-          this.store.deactivatePluginOverlays(
-            instrumentId,
-            timeframe,
-            plugin.manifest.id,
-            cutoffTs,
-          );
+      if (pluginIdFilter !== null) {
+        if (!pluginIdFilter.has(plugin.manifest.id)) {
+          continue;
         }
-        continue;
+      } else {
+        const enabled = config ? config.enabled : this.defaultPluginEnabled;
+        if (!enabled) {
+          if (options.persistOverlays) {
+            this.store.deactivatePluginOverlays(
+              instrumentId,
+              timeframe,
+              plugin.manifest.id,
+              cutoffTs,
+            );
+          }
+          continue;
+        }
       }
 
       const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});

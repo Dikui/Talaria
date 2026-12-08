@@ -9,12 +9,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr, type AlertRule, type BarRecord } from "@talaria/types";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { PermissionGateway } from "../src/permission-gateway.js";
 import { createMcpServer, MCP_TOOL_NAMES } from "../src/mcp-server.js";
+import { MCP_PROMPT_NAMES, MCP_RESOURCE_URIS } from "../src/mcp-resources-prompts.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -143,7 +145,7 @@ async function setupMcpTest() {
     await dataFoundation.close();
   });
 
-  return { client, gateway, core, baseTs };
+  return { client, gateway, core, dataFoundation, baseTs };
 }
 
 function parseTextContent(result: { content: Array<{ type: string; text?: string }> }): unknown {
@@ -155,7 +157,7 @@ function parseTextContent(result: { content: Array<{ type: string; text?: string
 }
 
 describe("Talaria MCP Server", () => {
-  it("exposes ONLY the 25 controlled tools and no forbidden execution tools", async () => {
+  it("exposes ONLY the controlled MCP_TOOL_NAMES and no forbidden execution tools", async () => {
     const { client } = await setupMcpTest();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
@@ -837,5 +839,439 @@ describe("Talaria MCP Server", () => {
           a.decision === "DENY",
       ),
     ).toBe(true);
+  });
+
+  // Provenance: Ticket 05 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("supports get_aggregated_context, LIVE vs BACKTEST query_market_data, explicit gap reporting, AI DownloadJobs, and screen_instruments", async () => {
+    const { client, gateway, core, dataFoundation, baseTs } = await setupMcpTest();
+
+    // Seed future bar (tsAvailable > cutoffTs), OKX bars/derivatives, and microstructure
+    const cutoffTs = baseTs + 150_000;
+    await dataFoundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 180_000,
+      tsAvailable: baseTs + 240_000,
+      open: assertDecimalStr("50300.0"),
+      high: assertDecimalStr("51000.0"),
+      low: assertDecimalStr("50200.0"),
+      close: assertDecimalStr("50900.0"),
+      volume: assertDecimalStr("20.000"),
+      isClosed: true,
+    });
+    await dataFoundation.ingestDerivative({
+      instrumentId: "BTC-USDT-PERP",
+      kind: "funding_rate",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 65_000,
+      value: assertDecimalStr("0.0005"),
+    });
+    await dataFoundation.ingestDerivative({
+      instrumentId: "BTC-USDT-PERP",
+      kind: "funding_rate",
+      tsEvent: baseTs + 180_000,
+      tsAvailable: baseTs + 240_000,
+      value: assertDecimalStr("0.0099"),
+    });
+    await dataFoundation.ingestLiquidation({
+      instrumentId: "BTC-USDT-PERP",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 65_000,
+      side: "short",
+      price: assertDecimalStr("50300.0"),
+      qty: assertDecimalStr("2.000"),
+      notional: assertDecimalStr("100600.0"),
+      source: "ws",
+      eventId: "liq-1",
+    });
+
+    await dataFoundation.ingestBar({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs,
+      tsAvailable: baseTs + 60_000,
+      open: assertDecimalStr("49900.0"),
+      high: assertDecimalStr("50100.0"),
+      low: assertDecimalStr("49850.0"),
+      close: assertDecimalStr("50050.0"),
+      volume: assertDecimalStr("10.000"),
+      isClosed: true,
+    });
+    await dataFoundation.ingestDerivative({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      kind: "funding_rate",
+      tsEvent: baseTs,
+      tsAvailable: baseTs + 60_000,
+      value: assertDecimalStr("0.0030"),
+    });
+
+    // Save an AI signal plugin and enable it for screening & context tests
+    await gateway.saveUserPlugin(
+      { principal: "HUMAN", actorId: "trader" },
+      {
+        code: `import { assertDecimalStr, cmpDec } from "@talaria/types";
+export const plugin = {
+  manifest: {
+    id: "signal.mcp-screener-test",
+    version: "0.1.0",
+    kind: "signal",
+    displayName: "MCP Screener Signal",
+    paramsSchema: {},
+    signalsSchema: {
+      breakout: { label: "Breakout", direction: "bullish", description: "Close above 50200" }
+    }
+  },
+  compute(ctx) {
+    const threshold = assertDecimalStr("50200");
+    const signals = [];
+    for (const bar of ctx.bars) {
+      if (cmpDec(bar.close, threshold) > 0) {
+        signals.push({
+          signalName: "breakout",
+          tsEvent: bar.tsEvent,
+          price: bar.close,
+          direction: "bullish"
+        });
+      }
+    }
+    return { signals };
+  }
+};`,
+        enabled: true,
+      },
+    );
+
+    // 1. Create a BACKTEST WakeupEvent (anchor endTs at bar 2 close = baseTs + 120_000)
+    const backtestCutoff = baseTs + 120_000;
+    const { wakeup } = await gateway.triggerWakeup(
+      { principal: "HUMAN", actorId: "trader" },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs: backtestCutoff,
+        anchor: {
+          kind: "single_bar",
+          startTs: baseTs + 60_000,
+          endTs: backtestCutoff,
+          label: "Bar 2",
+        },
+        note: "Audit breakout without lookahead",
+      },
+    );
+
+    // 2. get_aggregated_context around wakeupId enforces BACKTEST cutoff and returns 3-source annotations + plugins + derivatives + microstructure
+    const ctxRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: { wakeupId: wakeup.wakeupId },
+    });
+    expect(ctxRes.isError).toBeFalsy();
+    const ctxPayload = parseTextContent(ctxRes as never) as {
+      analysisMode: string;
+      cutoffTs: number;
+      bars: BarRecord[];
+      plugins: { signals: Array<{ pluginId: string; signal: { signalName: string } }> };
+      annotations: {
+        overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
+        alertsBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
+      };
+      derivativesSummary: { latestByKind: { funding_rate?: { value: string } } };
+      microstructureSummary: { liquidationsSummary: { count: number; totalShortNotional: string } };
+    };
+    expect(ctxPayload.analysisMode).toBe("BACKTEST");
+    expect(ctxPayload.cutoffTs).toBe(backtestCutoff);
+    expect(ctxPayload.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
+    expect(ctxPayload.bars.some((b) => b.tsEvent === baseTs + 180_000)).toBe(false);
+    expect(
+      ctxPayload.plugins.signals.some(
+        (s) => s.pluginId === "signal.mcp-screener-test" && s.signal.signalName === "breakout",
+      ),
+    ).toBe(true);
+    expect(ctxPayload.annotations.overlaysBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
+    expect(ctxPayload.annotations.alertsBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
+    // In BACKTEST mode, future funding_rate (0.0099 at tsAvailable > cutoffTs) MUST NOT leak
+    expect(ctxPayload.derivativesSummary.latestByKind.funding_rate?.value).toBe("0.0005");
+    expect(ctxPayload.microstructureSummary.liquidationsSummary.count).toBe(1);
+    expect(ctxPayload.microstructureSummary.liquidationsSummary.totalShortNotional).toBe("100600");
+
+    // Attempting to override a BACKTEST wakeup to LIVE mode is rejected
+    const bypassRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: { wakeupId: wakeup.wakeupId, analysisMode: "LIVE" },
+    });
+    expect(bypassRes.isError).toBe(true);
+    expect((parseTextContent(bypassRes as never) as { code: string }).code).toBe("LOOKAHEAD_FORBIDDEN");
+
+    // 3. query_market_data: explicit gap reporting when requested history is outside local coverage
+    const gapRes = await client.callTool({
+      name: "query_market_data",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs,
+        startTs: baseTs - 3_600_000,
+        endTs: cutoffTs,
+      },
+    });
+    expect(gapRes.isError).toBeFalsy();
+    const gapPayload = parseTextContent(gapRes as never) as {
+      bars: BarRecord[];
+      coverage: {
+        status: string;
+        missingRanges: Array<{ startTs: number; endTs: number }>;
+        suggestedDownload?: { instrumentId: string; startTs: number; endTs: number };
+      };
+    };
+    expect(gapPayload.coverage.status).toBe("PARTIAL");
+    expect(gapPayload.coverage.missingRanges[0]?.startTs).toBe(baseTs - 3_600_000);
+    expect(gapPayload.coverage.missingRanges[0]?.endTs).toBe(baseTs);
+    expect(gapPayload.coverage.suggestedDownload?.instrumentId).toBe("BTC-USDT-PERP");
+
+    // Uncached timeframe reports MISSING instead of silent empty array
+    const emptyRes = await client.callTool({
+      name: "query_market_data",
+      arguments: {
+        instrumentId: "OKX:ETH-USDT-PERP",
+        timeframe: "1h",
+        analysisMode: "LIVE",
+      },
+    });
+    expect(emptyRes.isError).toBeFalsy();
+    const emptyPayload = parseTextContent(emptyRes as never) as {
+      bars: BarRecord[];
+      coverage: { status: string; missingRanges: unknown[]; message: string };
+    };
+    expect(emptyPayload.bars).toEqual([]);
+    expect(emptyPayload.coverage.status).toBe("MISSING");
+    expect(emptyPayload.coverage.missingRanges.length).toBeGreaterThan(0);
+
+    // LIVE mode sees the latest bar at baseTs + 180_000
+    const liveRes = await client.callTool({
+      name: "query_market_data",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "LIVE",
+      },
+    });
+    expect(liveRes.isError).toBeFalsy();
+    const livePayload = parseTextContent(liveRes as never) as { bars: BarRecord[] };
+    expect(livePayload.bars.some((b) => b.tsEvent === baseTs + 180_000)).toBe(true);
+
+    // 4. AI-initiated DownloadJob via MCP, bounded by VenueDataCapability
+    const badDl = await client.callTool({
+      name: "enqueue_download_job",
+      arguments: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["8h"],
+        rangePreset: "7d",
+      },
+    });
+    expect(badDl.isError).toBe(true);
+
+    const goodDl = await client.callTool({
+      name: "enqueue_download_job",
+      arguments: {
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframes: ["15m"],
+        rangePreset: "7d",
+        includeDerivatives: false,
+      },
+    });
+    expect(goodDl.isError).toBeFalsy();
+    const dlJob = parseTextContent(goodDl as never) as { jobId: string; source: string };
+    expect(dlJob.source).toBe("AI");
+
+    const listDl = await client.callTool({
+      name: "list_download_jobs",
+      arguments: { source: "AI" },
+    });
+    expect(listDl.isError).toBeFalsy();
+    expect((parseTextContent(listDl as never) as Array<{ jobId: string }>).some((j) => j.jobId === dlJob.jobId)).toBe(
+      true,
+    );
+
+    const getDl = await client.callTool({
+      name: "get_download_job",
+      arguments: { jobId: dlJob.jobId },
+    });
+    expect(getDl.isError).toBeFalsy();
+    expect((parseTextContent(getDl as never) as { jobId: string }).jobId).toBe(dlJob.jobId);
+    await dataFoundation.waitForDownloadsIdle();
+
+    // 5. screen_instruments: evaluates multiple instruments in a single call and respects BACKTEST cutoff
+    const screenSignalRes = await client.callTool({
+      name: "screen_instruments",
+      arguments: {
+        instrumentIds: ["BTC-USDT-PERP", "OKX:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs,
+        pluginIds: ["signal.mcp-screener-test"],
+        signalNames: ["breakout"],
+        signalDirection: "bullish",
+      },
+    });
+    expect(screenSignalRes.isError).toBeFalsy();
+    const screenSignal = parseTextContent(screenSignalRes as never) as {
+      matchedCount: number;
+      matches: Array<{ instrumentId: string; score: number }>;
+      coverageGaps: Array<{ instrumentId: string; status: string }>;
+    };
+    expect(screenSignal.matchedCount).toBe(1);
+    expect(screenSignal.matches[0]?.instrumentId).toBe("BTC-USDT-PERP");
+    expect(
+      screenSignal.coverageGaps.some(
+        (g) => g.instrumentId === "BINANCE:ETH-USDT-PERP" && g.status === "MISSING",
+      ),
+    ).toBe(true);
+
+    // Derivative filter in BACKTEST mode does NOT leak future 0.0099 funding_rate for BTC-USDT-PERP
+    const screenBtDerivRes = await client.callTool({
+      name: "screen_instruments",
+      arguments: {
+        instrumentIds: ["BTC-USDT-PERP", "OKX:BTC-USDT-PERP"],
+        timeframe: "1m",
+        analysisMode: "BACKTEST",
+        cutoffTs,
+        derivativeFilters: { minFundingRate: "0.0020" },
+      },
+    });
+    expect(screenBtDerivRes.isError).toBeFalsy();
+    const screenBtDeriv = parseTextContent(screenBtDerivRes as never) as {
+      matches: Array<{ instrumentId: string }>;
+    };
+    expect(screenBtDeriv.matches.map((m) => m.instrumentId)).toEqual(["OKX:BTC-USDT-PERP"]);
+  });
+
+  // Provenance: Ticket 05 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("exposes async research scan job MCP tools, MCP Resources with resources/subscribe notifications, and MCP Prompts", async () => {
+    const { client, gateway, baseTs } = await setupMcpTest();
+    // Use real ResearchScanner-backed ResearchJobManager for async job lifecycle
+    gateway.setResearchJobManager(undefined);
+
+    // 1. Async ResearchScanJob submit / list / get / cancel via MCP
+    const submitRes = await client.callTool({
+      name: "submit_research_scan_job",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 120_000,
+      },
+    });
+    expect(submitRes.isError).toBeFalsy();
+    const submittedJob = parseTextContent(submitRes as never) as { jobId: string };
+    expect(submittedJob.jobId).toBeTruthy();
+
+    const listJobsRes = await client.callTool({
+      name: "list_research_scan_jobs",
+      arguments: { limit: 10 },
+    });
+    expect(listJobsRes.isError).toBeFalsy();
+    expect(
+      (parseTextContent(listJobsRes as never) as Array<{ jobId: string }>).some(
+        (j) => j.jobId === submittedJob.jobId,
+      ),
+    ).toBe(true);
+
+    const getJobRes = await client.callTool({
+      name: "get_research_scan_job",
+      arguments: { jobId: submittedJob.jobId },
+    });
+    expect(getJobRes.isError).toBeFalsy();
+
+    const cancelJobRes = await client.callTool({
+      name: "cancel_research_scan_job",
+      arguments: { jobId: submittedJob.jobId },
+    });
+    expect(cancelJobRes.isError).toBeFalsy();
+
+    // 2. MCP Resources: list, templates, read
+    const { resources } = await client.listResources();
+    for (const uri of MCP_RESOURCE_URIS) {
+      expect(resources.some((r) => r.uri === uri)).toBe(true);
+    }
+    const { resourceTemplates } = await client.listResourceTemplates();
+    expect(resourceTemplates.length).toBeGreaterThanOrEqual(5);
+
+    const focusRead = await client.readResource({ uri: "talaria://focus/active" });
+    expect(focusRead.contents[0]?.mimeType).toBe("application/json");
+
+    const overlaysRead = await client.readResource({
+      uri: "talaria://instruments/BTC-USDT-PERP/overlays",
+    });
+    const overlaysContent = overlaysRead.contents[0] as { text: string };
+    const overlaysJson = JSON.parse(overlaysContent.text) as {
+      overlays: Array<{ overlayId: string }>;
+    };
+    expect(overlaysJson.overlays.some((o) => o.overlayId === "ov-human-1")).toBe(true);
+
+    // 3. resources/subscribe receives notifications/resources/updated when state changes
+    const updatedUris: string[] = [];
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, (notif) => {
+      updatedUris.push(notif.params.uri);
+    });
+    await client.subscribeResource({ uri: "talaria://focus/active" });
+    await client.subscribeResource({ uri: "talaria://instruments/BTC-USDT-PERP/overlays" });
+
+    const { wakeup, snapshotId } = await gateway.triggerWakeup(
+      { principal: "HUMAN", actorId: "trader" },
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: baseTs,
+          endTs: baseTs,
+          label: "Bar 1",
+        },
+      },
+    );
+    await gateway.upsertOverlay(
+      { principal: "EXTERNAL_AGENT", actorId: "agent" },
+      {
+        overlayId: "ov-sub-ai-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId,
+        kind: "key_level",
+        source: "AI",
+        title: "Subscribed Level",
+        geometry: { kind: "key_level", price: assertDecimalStr("50100.0"), startTs: baseTs },
+      },
+    );
+
+    for (let i = 0; i < 30 && updatedUris.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(updatedUris).toContain("talaria://focus/active");
+    expect(updatedUris).toContain("talaria://instruments/BTC-USDT-PERP/overlays");
+
+    // Dynamic wakeup resource read
+    const wakeupRead = await client.readResource({ uri: `talaria://wakeups/${wakeup.wakeupId}` });
+    const wakeupContent = wakeupRead.contents[0] as { text: string };
+    expect((JSON.parse(wakeupContent.text) as { wakeupId: string }).wakeupId).toBe(
+      wakeup.wakeupId,
+    );
+
+    // 4. MCP Prompts: list and get
+    const { prompts } = await client.listPrompts();
+    expect(prompts.map((p) => p.name).sort()).toEqual([...MCP_PROMPT_NAMES].sort());
+
+    const wakeupPrompt = await client.getPrompt({
+      name: "analyze_wakeup_context",
+      arguments: { wakeupId: wakeup.wakeupId, focusQuestion: "Is support holding?" },
+    });
+    expect(wakeupPrompt.messages[0]?.role).toBe("user");
+    expect((wakeupPrompt.messages[0]?.content as { text: string }).text).toContain(wakeup.wakeupId);
+
+    const alertPrompt = await client.getPrompt({
+      name: "review_alert_trigger",
+      arguments: { alertId: "alert-1", instrumentId: "BTC-USDT-PERP" },
+    });
+    expect((alertPrompt.messages[0]?.content as { text: string }).text).toContain("alert-1");
   });
 });

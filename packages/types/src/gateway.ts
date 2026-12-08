@@ -79,6 +79,7 @@ export type GatewayAction =
   | "core.read"
   | "overlay.write"
   | "watchlist.write"
+  | "download.write"
   | "catalog.write"
   | "draft.submit"
   | "draft.review"

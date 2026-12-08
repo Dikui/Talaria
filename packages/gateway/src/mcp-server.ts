@@ -4,13 +4,25 @@ import { z } from "zod";
 import {
   AlertConditionSchema,
   AlertRuleStatusSchema,
+  AnalysisModeSchema,
   ChartOverlayGeometrySchema,
+  ChartOverlayKindSchema,
+  ContractTypeSchema,
+  DecimalStrSchema,
+  DownloadJobStateSchema,
+  DownloadRangePresetSchema,
+  MAX_RESEARCH_PARAMETER_SETS,
   OutputSourceSchema,
+  PluginSignalDirectionSchema,
+  ResearchScanParameterSetSchema,
   SnapshotReasonSchema,
   TimeframeSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
+  resolveDownloadJobSource,
 } from "@talaria/types";
+import { ScreenerDerivativeFilterSchema } from "./agent-context-service.js";
+import { registerMcpResourcesAndPrompts } from "./mcp-resources-prompts.js";
 import {
   GatewayError,
   type GatewayCallerContext,
@@ -21,6 +33,12 @@ export const MCP_TOOL_NAMES = [
   "list_instruments",
   "list_venue_capabilities",
   "list_local_datasets",
+  "query_market_data",
+  "get_aggregated_context",
+  "screen_instruments",
+  "enqueue_download_job",
+  "list_download_jobs",
+  "get_download_job",
   "list_plugins",
   "validate_user_plugin",
   "save_user_plugin",
@@ -38,6 +56,10 @@ export const MCP_TOOL_NAMES = [
   "update_watchlist",
   "manage_pinned_collectors",
   "run_historical_scan",
+  "submit_research_scan_job",
+  "list_research_scan_jobs",
+  "get_research_scan_job",
+  "cancel_research_scan_job",
   "upsert_chart_overlay",
   "deactivate_chart_overlay",
   "publish_briefing",
@@ -113,10 +135,21 @@ export function createMcpServer(
     };
   };
 
-  const server = new McpServer({
-    name: options.name ?? "talaria-gateway-mcp",
-    version: options.version ?? "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: options.name ?? "talaria-gateway-mcp",
+      version: options.version ?? "0.1.0",
+    },
+    {
+      capabilities: {
+        tools: { listChanged: true },
+        resources: { subscribe: true, listChanged: true },
+        prompts: { listChanged: true },
+      },
+    },
+  );
+
+  registerMcpResourcesAndPrompts(server, gateway, ctxFor);
 
   server.registerTool(
     "list_instruments",
@@ -706,6 +739,204 @@ export function createMcpServer(
         }
         return gateway.removePinnedCollectors(ctx, { instrumentIds: ids });
       }),
+  );
+
+  server.registerTool(
+    "query_market_data",
+    {
+      description:
+        "Time-scoped market data query enforcing LIVE (latest + history) vs BACKTEST (hard tsAvailable <= cutoffTs cutoff, historical lookback permitted) with explicit local coverage & missing-range gap reporting.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        analysisMode: AnalysisModeSchema.optional(),
+        wakeupId: z.string().min(1).optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        startTs: z.number().int().nonnegative().optional(),
+        endTs: z.number().int().nonnegative().optional(),
+        beforeTs: z.number().int().nonnegative().optional(),
+        limitBars: z.number().int().positive().max(2_000).optional(),
+        includeDerivatives: z.boolean().optional(),
+        includeLiquidations: z.boolean().optional(),
+        includeOrderBookSummaries: z.boolean().optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.queryMarketData(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "get_aggregated_context",
+    {
+      description:
+        "Single-call aggregated context returning bars, local coverage/gaps, online/snapshot plugin indicator & structure outputs, 3-source (HUMAN/SCRIPT/AI) overlays & alerts, and derivatives/microstructure summaries around a wakeupId or timestamp/instrument/timeframe.",
+      inputSchema: {
+        wakeupId: z.string().min(1).optional(),
+        instrumentId: z.string().min(1).optional(),
+        timeframe: TimeframeSchema.optional(),
+        anchorTs: z.number().int().nonnegative().optional(),
+        timestamp: z.number().int().nonnegative().optional(),
+        analysisMode: AnalysisModeSchema.optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        limitBars: z.number().int().positive().max(2_000).optional(),
+        beforeBars: z.number().int().positive().max(2_000).optional(),
+        afterBars: z.number().int().nonnegative().max(2_000).optional(),
+        includePlugins: z.boolean().optional(),
+        includeDerivatives: z.boolean().optional(),
+        includeMicrostructure: z.boolean().optional(),
+        includeOverlaysAndAlerts: z.boolean().optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.getAggregatedContext(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "screen_instruments",
+    {
+      description:
+        "Single-call multi-instrument screener evaluating archived, pinned, watchlist, or specified instruments against plugin signals/structures or derivative filters with LIVE/BACKTEST time scoping.",
+      inputSchema: {
+        pool: z.enum(["archived", "pinned", "watchlist", "all"]).optional(),
+        watchlistId: z.string().min(1).optional(),
+        instrumentIds: z.array(z.string().min(1)).optional(),
+        venue: z.string().min(1).optional(),
+        contractType: ContractTypeSchema.optional(),
+        timeframe: TimeframeSchema.optional(),
+        analysisMode: AnalysisModeSchema.optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        lookbackBars: z.number().int().positive().max(1_000).optional(),
+        signalLookbackBars: z.number().int().positive().max(200).optional(),
+        pluginIds: z.array(z.string().min(1)).optional(),
+        signalNames: z.array(z.string().min(1)).optional(),
+        signalDirection: PluginSignalDirectionSchema.optional(),
+        structureKinds: z.array(ChartOverlayKindSchema).optional(),
+        derivativeFilters: ScreenerDerivativeFilterSchema.optional(),
+        requireAllFilters: z.boolean().optional(),
+        limit: z.number().int().positive().max(100).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.screenInstruments(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "enqueue_download_job",
+    {
+      description:
+        "Enqueue an AI-initiated background DownloadJob to backfill missing historical bars/derivatives bounded by VenueDataCapability (visible and cancelable by the user in DataDownloadsModal).",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframes: z.array(TimeframeSchema).min(1).optional(),
+        includeDerivatives: z.boolean().optional(),
+        derivativeGranularities: z.array(z.string().min(1)).min(1).optional(),
+        rangePreset: DownloadRangePresetSchema.optional(),
+        startTs: z.number().int().nonnegative().optional(),
+        endTs: z.number().int().nonnegative().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.enqueueDownloadJob(ctxFor(), {
+          ...args,
+          source: "AI",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_download_jobs",
+    {
+      description: "List background DownloadJobs across HUMAN, SCRIPT, and AI sources.",
+      inputSchema: {
+        instrumentId: z.string().min(1).optional(),
+        state: DownloadJobStateSchema.optional(),
+        source: OutputSourceSchema.optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const jobs = await gateway.listDownloadJobs(ctxFor());
+        return jobs.filter((job) => {
+          if (args.instrumentId !== undefined && job.instrumentId !== args.instrumentId) {
+            return false;
+          }
+          if (args.state !== undefined && job.state !== args.state) {
+            return false;
+          }
+          if (args.source !== undefined && resolveDownloadJobSource(job) !== args.source) {
+            return false;
+          }
+          return true;
+        });
+      }),
+  );
+
+  server.registerTool(
+    "get_download_job",
+    {
+      description: "Inspect progress, coverage, and status of a specific DownloadJob by jobId.",
+      inputSchema: {
+        jobId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.getDownloadJob(ctxFor(), args.jobId)),
+  );
+
+  server.registerTool(
+    "submit_research_scan_job",
+    {
+      description:
+        "Submit an asynchronous background ResearchScanJob (supporting multi-parameter comparison) managed by ResearchJobManager.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        startTs: z.number().int().nonnegative(),
+        endTs: z.number().int().nonnegative(),
+        pluginIds: z.array(z.string().min(1)).optional(),
+        pluginParams: z.record(z.string().min(1), z.record(z.string(), z.unknown())).optional(),
+        parameterSets: z
+          .array(ResearchScanParameterSetSchema)
+          .min(1)
+          .max(MAX_RESEARCH_PARAMETER_SETS)
+          .optional(),
+        horizonBars: z.number().int().positive().optional(),
+        warmupBars: z.number().int().nonnegative().optional(),
+        touchTolerancePct: DecimalStrSchema.optional(),
+        referenceTs: z.number().int().nonnegative().optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.submitResearchJob(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "list_research_scan_jobs",
+    {
+      description: "List background ResearchScanJob summaries.",
+      inputSchema: {
+        limit: z.number().int().positive().max(100).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.listResearchJobs(ctxFor(), args.limit)),
+  );
+
+  server.registerTool(
+    "get_research_scan_job",
+    {
+      description: "Poll status, progress, and results of an asynchronous ResearchScanJob by jobId.",
+      inputSchema: {
+        jobId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.getResearchJob(ctxFor(), args.jobId)),
+  );
+
+  server.registerTool(
+    "cancel_research_scan_job",
+    {
+      description: "Cancel a queued or running background ResearchScanJob by jobId.",
+      inputSchema: {
+        jobId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.cancelResearchJob(ctxFor(), args.jobId)),
   );
 
   server.registerTool(
