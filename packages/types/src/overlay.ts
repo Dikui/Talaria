@@ -225,9 +225,47 @@ export const PluginManifestSchema = z.object({
 
 export type PluginManifestDescriptor = z.infer<typeof PluginManifestSchema>;
 
+export const PLUGIN_ORIGINS = ["BUILTIN", "HUMAN", "AI"] as const;
+export const PluginOriginSchema = z.enum(PLUGIN_ORIGINS);
+export type PluginOrigin = z.infer<typeof PluginOriginSchema>;
+
+export const PLUGIN_VALIDATION_GATES = [
+  "schema_and_purity",
+  "sample_run",
+  "pit_lookahead",
+] as const;
+export const PluginValidationGateSchema = z.enum(PLUGIN_VALIDATION_GATES);
+export type PluginValidationGate = z.infer<typeof PluginValidationGateSchema>;
+
+export const PluginValidationDiagnosticSchema = z.object({
+  gate: PluginValidationGateSchema,
+  code: z.string().min(1),
+  message: z.string().min(1),
+  line: z.number().int().positive().optional(),
+  column: z.number().int().positive().optional(),
+});
+
+export type PluginValidationDiagnostic = z.infer<typeof PluginValidationDiagnosticSchema>;
+
+export const PluginValidationReportSchema = z.object({
+  valid: z.boolean(),
+  pluginId: z.string().min(1).optional(),
+  manifest: PluginManifestSchema.optional(),
+  diagnostics: z.array(PluginValidationDiagnosticSchema),
+  gates: z.object({
+    schemaAndPurity: z.enum(["pass", "fail"]),
+    sampleRun: z.enum(["pass", "fail", "skipped"]),
+    pitLookahead: z.enum(["pass", "fail", "skipped"]),
+  }),
+});
+
+export type PluginValidationReport = z.infer<typeof PluginValidationReportSchema>;
+
 export const PluginDescriptorSchema = z.object({
   manifest: PluginManifestSchema,
   config: PluginConfigSchema.nullable(),
+  origin: PluginOriginSchema.optional(),
+  removable: z.boolean().optional(),
 });
 
 export type PluginDescriptor = z.infer<typeof PluginDescriptorSchema>;

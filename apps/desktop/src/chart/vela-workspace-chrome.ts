@@ -15,6 +15,7 @@ import { Dialog, Tooltip, ensureUIHost } from "@luxalgo/vela/ui";
 import {
   assertDecimalStr,
   type Instrument,
+  type PluginOrigin,
   type SystemTradingMode,
 } from "@talaria/types";
 import type {
@@ -54,7 +55,7 @@ export const TALARIA_ATTACHMENT_IDS = {
   indicatorsDialog: "talaria.indicators-dialog",
 } as const;
 
-export type TalariaIndicatorTabId = "classic" | "microstructure" | "structure" | "signal";
+export type TalariaIndicatorTabId = "market-data" | "technical" | "structure" | "signal";
 
 export type AlertsDockSection = "all" | "alerts" | "triggers" | "snapshots" | "audit";
 
@@ -122,6 +123,8 @@ export interface TalariaChromeCallbacks {
     enabled: boolean,
     params: Record<string, unknown>,
   ) => Promise<void>;
+  readonly onRemoveUserPlugin?: (pluginId: string) => Promise<void>;
+  readonly onReloadPlugins?: () => Promise<void>;
   readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
   readonly onCreatePriceAlert?: (input: TalariaQuickPriceAlertInput) => Promise<void>;
   readonly onApplyIntradayRange?: (preset: TalariaIntradayRangePreset) => Promise<void> | void;
@@ -149,7 +152,6 @@ interface IndicatorsDialogController {
   expandedPluginIds: Set<string>;
   paramDrafts: Map<string, Record<string, string>>;
   nativeStudies: readonly NativeIndicatorInfo[];
-  marketNativeStudies: readonly NativeIndicatorInfo[];
   loadingNatives: boolean;
   lastCtx: WidgetContext | null;
   show(ctx: WidgetContext): void;
@@ -378,26 +380,47 @@ export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocal
   }
 }
 
-export function isNativeStudyEligibleForClassicTab(info: Pick<NativeIndicatorInfo, "type">): boolean {
+export const VELA_MARKET_DATA_NATIVE_TYPES: ReadonlySet<string> = new Set(["volume"]);
+
+export const VELA_STRUCTURE_NATIVE_TYPES: ReadonlySet<string> = new Set([
+  "pivot-points",
+  "52-week-high-low",
+  "zigzag",
+  "williams-fractal",
+]);
+
+export function isVelaNativeStudy(info: Pick<NativeIndicatorInfo, "type">): boolean {
   return !info.type.startsWith("talaria.");
+}
+
+export function classifyNativeStudyTab(
+  info: Pick<NativeIndicatorInfo, "type">,
+): "market-data" | "technical" | "structure" {
+  if (VELA_MARKET_DATA_NATIVE_TYPES.has(info.type)) {
+    return "market-data";
+  }
+  if (VELA_STRUCTURE_NATIVE_TYPES.has(info.type)) {
+    return "structure";
+  }
+  return "technical";
 }
 
 export function classifyTalariaPluginTab(
   plugin: PluginDescriptor,
-): Exclude<TalariaIndicatorTabId, "classic"> {
+): Exclude<TalariaIndicatorTabId, "market-data"> {
   const kind = plugin.manifest.kind;
   if (kind === "structure") return "structure";
   if (kind === "signal") return "signal";
-  return "microstructure";
+  return "technical";
 }
 
 function getTabLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): string {
   const isZh = locale === "zh-CN";
   switch (tabId) {
-    case "classic":
-      return isZh ? "经典技术指标" : "Classic Studies";
-    case "microstructure":
-      return isZh ? "永续微结构" : "Perp Microstructure";
+    case "market-data":
+      return isZh ? "市场数据" : "Market Data";
+    case "technical":
+      return isZh ? "技术指标" : "Technical Indicators";
     case "structure":
       return isZh ? "市场结构" : "Market Structure";
     case "signal":
@@ -405,11 +428,39 @@ function getTabLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): str
   }
 }
 
-function getTabBadgeLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): string {
-  if (tabId === "classic") {
-    return locale === "zh-CN" ? "看盘" : "Chart";
+function getCapabilityBadgeText(
+  kind: "view-only" | "core-alertable",
+  locale: WorkbenchLocale,
+): string {
+  const isZh = locale === "zh-CN";
+  if (kind === "view-only") {
+    return isZh ? "仅看盘" : "View Only";
   }
-  return "Core";
+  return isZh ? "核心 · 可预警" : "Core · Alertable";
+}
+
+function getOriginBadgeText(origin: PluginOrigin, locale: WorkbenchLocale): string {
+  const isZh = locale === "zh-CN";
+  switch (origin) {
+    case "BUILTIN":
+      return isZh ? "内置" : "Built-in";
+    case "HUMAN":
+      return isZh ? "人工" : "HUMAN";
+    case "AI":
+      return "AI";
+  }
+}
+
+function createOriginBadgeElement(
+  doc: Document,
+  origin: PluginOrigin,
+  locale: WorkbenchLocale,
+): HTMLElement {
+  const el = doc.createElement("span");
+  el.className = `talaria-indicator-badge badge-origin-${origin.toLowerCase()}`;
+  el.dataset.origin = origin;
+  el.textContent = getOriginBadgeText(origin, locale);
+  return el;
 }
 
 function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): string {
@@ -888,7 +939,19 @@ function createIndicatorsDialogController(
   searchInput.type = "search";
   searchInput.className = "talaria-vela-input talaria-indicators-search";
   searchInput.dataset.testid = "talaria-indicator-search";
-  searchWrap.appendChild(searchInput);
+  const reloadBtn = doc.createElement("button");
+  reloadBtn.type = "button";
+  reloadBtn.className = "talaria-vela-btn talaria-vela-btn-ghost talaria-indicators-reload-btn";
+  reloadBtn.dataset.testid = "talaria-reload-plugins-btn";
+  reloadBtn.addEventListener("click", () => {
+    if (!state.callbacks.onReloadPlugins) return;
+    reloadBtn.disabled = true;
+    void state.callbacks.onReloadPlugins().finally(() => {
+      reloadBtn.disabled = false;
+      renderDialog();
+    });
+  });
+  searchWrap.append(searchInput, reloadBtn);
 
   const tabsBar = doc.createElement("div");
   tabsBar.className = "talaria-indicators-tabs";
@@ -900,6 +963,7 @@ function createIndicatorsDialogController(
 
   root.append(searchWrap, tabsBar, listEl);
 
+  let dialogOpen = false;
   const dialog = new Dialog({
     title: getTalariaIndicatorsDialogTitle(state.snapshot.locale),
     host: mountCtx.host,
@@ -908,31 +972,35 @@ function createIndicatorsDialogController(
     closeOnEscape: true,
     className: "talaria-indicators-dialog",
     content: root,
+    onOpenChange: (open) => {
+      dialogOpen = open;
+    },
   });
 
   const controller: IndicatorsDialogController = {
     dialog,
-    activeTab: "classic",
+    activeTab: "market-data",
     searchQuery: "",
     expandedPluginIds: new Set(),
     paramDrafts: new Map(),
     nativeStudies: [],
-    marketNativeStudies: [],
     loadingNatives: false,
     lastCtx: mountCtx,
     show(ctx: WidgetContext) {
       controller.lastCtx = ctx;
+      dialogOpen = true;
       dialog.setI18n(ctx.i18n);
       void loadNativeStudies(ctx);
       renderDialog();
       dialog.show();
     },
     refresh() {
-      if (dialog.open) {
+      if (dialog.open || dialogOpen) {
         renderDialog();
       }
     },
     destroy() {
+      dialogOpen = false;
       dialog.destroy();
     },
   };
@@ -943,7 +1011,6 @@ function createIndicatorsDialogController(
     };
     if (typeof chartAny?.availableNativeIndicators !== "function") {
       controller.nativeStudies = [];
-      controller.marketNativeStudies = [];
       controller.loadingNatives = false;
       renderDialog();
       return;
@@ -953,11 +1020,9 @@ function createIndicatorsDialogController(
     try {
       const list = await chartAny.availableNativeIndicators();
       const all = Array.isArray(list) ? list : [];
-      controller.nativeStudies = all.filter((item) => isNativeStudyEligibleForClassicTab(item));
-      controller.marketNativeStudies = all.filter((item) => item.type.startsWith("talaria.market."));
+      controller.nativeStudies = all.filter((item) => isVelaNativeStudy(item));
     } catch {
       controller.nativeStudies = [];
-      controller.marketNativeStudies = [];
     } finally {
       controller.loadingNatives = false;
       renderDialog();
@@ -969,27 +1034,43 @@ function createIndicatorsDialogController(
     const isZh = locale === "zh-CN";
     dialog.titleEl.textContent = getTalariaIndicatorsDialogTitle(locale);
     searchInput.placeholder = isZh
-      ? "搜索经典指标、永续微结构、市场结构或交易信号…"
-      : "Search classic studies, microstructure, structure, or signals…";
+      ? "搜索市场数据、技术指标、市场结构或交易信号…"
+      : "Search market data, technical indicators, structure, or signals…";
     searchInput.setAttribute(
       "aria-label",
       isZh ? "搜索指标与插件" : "Search indicators and plugins",
     );
+    reloadBtn.hidden = !state.callbacks.onReloadPlugins;
+    reloadBtn.textContent = isZh ? "热重载" : "Reload";
+    reloadBtn.title = isZh ? "重新加载内置核心插件与用户插件" : "Reload built-in and user plugins";
 
     const query = controller.searchQuery.trim();
     const isSearching = query.length > 0;
 
-    const classicMatches = controller.nativeStudies.filter((item) =>
+    const matchNative = (item: NativeIndicatorInfo, tabId: "market-data" | "technical" | "structure"): boolean =>
       matchesSearch(query, [
         item.title,
         item.type,
-        getTabLabel("classic", locale),
-        getTabBadgeLabel("classic", locale),
-      ]),
+        getTabLabel(tabId, "zh-CN"),
+        getTabLabel(tabId, "en"),
+        getCapabilityBadgeText("view-only", "zh-CN"),
+        getCapabilityBadgeText("view-only", "en"),
+        getOriginBadgeText("BUILTIN", "zh-CN"),
+        getOriginBadgeText("BUILTIN", "en"),
+      ]);
+
+    const marketNativeMatches = controller.nativeStudies.filter(
+      (item) => classifyNativeStudyTab(item) === "market-data" && matchNative(item, "market-data"),
+    );
+    const technicalNativeMatches = controller.nativeStudies.filter(
+      (item) => classifyNativeStudyTab(item) === "technical" && matchNative(item, "technical"),
+    );
+    const structureNativeMatches = controller.nativeStudies.filter(
+      (item) => classifyNativeStudyTab(item) === "structure" && matchNative(item, "structure"),
     );
 
-    const microPlugins = state.snapshot.plugins.filter(
-      (p) => classifyTalariaPluginTab(p) === "microstructure",
+    const technicalPlugins = state.snapshot.plugins.filter(
+      (p) => classifyTalariaPluginTab(p) === "technical",
     );
     const structurePlugins = state.snapshot.plugins.filter(
       (p) => classifyTalariaPluginTab(p) === "structure",
@@ -1008,38 +1089,48 @@ function createIndicatorsDialogController(
             `market-data.${k}`,
             getSubpaneLabel(k, "zh-CN"),
             getSubpaneLabel(k, "en"),
+            getTabLabel("market-data", "zh-CN"),
+            getTabLabel("market-data", "en"),
+            getCapabilityBadgeText("view-only", "zh-CN"),
+            getCapabilityBadgeText("view-only", "en"),
+            getOriginBadgeText("BUILTIN", "zh-CN"),
+            getOriginBadgeText("BUILTIN", "en"),
           ]),
         )
       : [];
 
-    const matchPlugin = (p: PluginDescriptor): boolean =>
-      matchesSearch(query, [
+    const matchPlugin = (p: PluginDescriptor): boolean => {
+      const origin: PluginOrigin = p.origin ?? "BUILTIN";
+      const tabId = classifyTalariaPluginTab(p);
+      return matchesSearch(query, [
         p.manifest.id,
         p.manifest.displayName,
         localizePluginDisplayName("zh-CN", p.manifest.id, p.manifest.displayName),
         localizePluginDisplayName("en", p.manifest.id, p.manifest.displayName),
         p.manifest.description,
+        getTabLabel(tabId, "zh-CN"),
+        getTabLabel(tabId, "en"),
+        getCapabilityBadgeText("core-alertable", "zh-CN"),
+        getCapabilityBadgeText("core-alertable", "en"),
+        getOriginBadgeText(origin, "zh-CN"),
+        getOriginBadgeText(origin, "en"),
       ]);
+    };
 
-    const microPluginMatches = microPlugins.filter(matchPlugin);
-    const structureMatches = structurePlugins.filter(matchPlugin);
-    const signalMatches = signalPlugins.filter(matchPlugin);
-
-    const marketNativeMatches = controller.marketNativeStudies.filter((item) =>
-      matchesSearch(query, [item.title, item.type, getTabLabel("microstructure", locale), "Core"]),
-    );
+    const technicalPluginMatches = technicalPlugins.filter(matchPlugin);
+    const structurePluginMatches = structurePlugins.filter(matchPlugin);
+    const signalPluginMatches = signalPlugins.filter(matchPlugin);
 
     const counts: Record<TalariaIndicatorTabId, number> = {
-      classic: classicMatches.length,
-      microstructure:
-        microPluginMatches.length + subpaneKeys.length + marketNativeMatches.length,
-      structure: structureMatches.length,
-      signal: signalMatches.length,
+      "market-data": subpaneKeys.length + marketNativeMatches.length,
+      technical: technicalNativeMatches.length + technicalPluginMatches.length,
+      structure: structureNativeMatches.length + structurePluginMatches.length,
+      signal: signalPluginMatches.length,
     };
 
     const tabOrder: readonly TalariaIndicatorTabId[] = [
-      "classic",
-      "microstructure",
+      "market-data",
+      "technical",
       "structure",
       "signal",
     ];
@@ -1098,126 +1189,84 @@ function createIndicatorsDialogController(
         listEl.appendChild(groupHeader);
       }
 
-      if (tabId === "classic") {
-        if (controller.loadingNatives && classicMatches.length === 0) {
-          const loadingEl = doc.createElement("div");
-          loadingEl.className = "talaria-indicators-empty";
-          loadingEl.textContent = isZh ? "正在加载内置技术指标…" : "Loading classic studies…";
-          listEl.appendChild(loadingEl);
-          continue;
-        }
-        if (classicMatches.length === 0) {
+      if (tabId === "market-data") {
+        if (subpaneKeys.length === 0 && marketNativeMatches.length === 0) {
+          if (controller.loadingNatives) {
+            const loadingEl = doc.createElement("div");
+            loadingEl.className = "talaria-indicators-empty";
+            loadingEl.textContent = isZh ? "正在加载市场数据组件…" : "Loading market data items…";
+            listEl.appendChild(loadingEl);
+            continue;
+          }
           const emptyEl = doc.createElement("div");
           emptyEl.className = "talaria-indicators-empty";
-          emptyEl.dataset.testid = "talaria-indicators-empty-classic";
+          emptyEl.dataset.testid = "talaria-indicators-empty-market-data";
           emptyEl.textContent = isZh
-            ? "当前无可添加的 Vela 经典技术指标"
-            : "No Vela classic studies available";
+            ? "当前暂无可用市场数据序列"
+            : "No market data series available";
           listEl.appendChild(emptyEl);
           continue;
         }
-        for (const study of classicMatches) {
-          listEl.appendChild(buildClassicStudyRow(study, locale));
+        for (const key of subpaneKeys) {
+          const available = isMarketDataSubpaneAvailable(key, contractType);
+          const active = available && state.snapshot.marketDataSubpanes.includes(key);
+          listEl.appendChild(buildRawSubpaneRow(key, available, active, locale));
+        }
+        for (const study of marketNativeMatches) {
+          listEl.appendChild(buildNativeStudyRow(study, "market-data", locale));
         }
       } else {
-        const pluginList =
-          tabId === "microstructure"
-            ? microPluginMatches
+        const nativeList =
+          tabId === "technical"
+            ? technicalNativeMatches
             : tabId === "structure"
-              ? structureMatches
-              : signalMatches;
+              ? structureNativeMatches
+              : [];
+        const pluginList =
+          tabId === "technical"
+            ? technicalPluginMatches
+            : tabId === "structure"
+              ? structurePluginMatches
+              : signalPluginMatches;
 
-        const hasSubpanes = tabId === "microstructure" && subpaneKeys.length > 0;
-        const hasMarketNatives = tabId === "microstructure" && marketNativeMatches.length > 0;
-        if (pluginList.length === 0 && !hasSubpanes && !hasMarketNatives) {
+        if (nativeList.length === 0 && pluginList.length === 0) {
+          if (controller.loadingNatives && (tabId === "technical" || tabId === "structure")) {
+            const loadingEl = doc.createElement("div");
+            loadingEl.className = "talaria-indicators-empty";
+            loadingEl.textContent = isZh ? "正在加载内置指标…" : "Loading built-in studies…";
+            listEl.appendChild(loadingEl);
+            continue;
+          }
           const emptyEl = doc.createElement("div");
           emptyEl.className = "talaria-indicators-empty";
           emptyEl.dataset.testid = `talaria-indicators-empty-${tabId}`;
           emptyEl.textContent = isZh
-            ? "当前分类暂无 Core 插件"
-            : "No Core plugins in this category";
+            ? "当前分类暂无指标或插件"
+            : "No studies or plugins in this category";
           listEl.appendChild(emptyEl);
           continue;
         }
 
-        if (hasMarketNatives) {
-          for (const marketStudy of marketNativeMatches) {
-            listEl.appendChild(buildMarketNativeRow(marketStudy, locale));
-          }
-        }
-        if (hasSubpanes) {
-          for (const key of subpaneKeys) {
-            const available = isMarketDataSubpaneAvailable(key, contractType);
-            const active = available && state.snapshot.marketDataSubpanes.includes(key);
-            listEl.appendChild(buildRawSubpaneRow(key, available, active, locale));
-          }
-        }
         for (const plugin of pluginList) {
           listEl.appendChild(buildCorePluginRow(plugin, tabId, locale));
+        }
+        for (const study of nativeList) {
+          listEl.appendChild(buildNativeStudyRow(study, tabId, locale));
         }
       }
     }
   }
 
-  function buildMarketNativeRow(study: NativeIndicatorInfo, locale: WorkbenchLocale): HTMLElement {
+  function buildNativeStudyRow(
+    study: NativeIndicatorInfo,
+    tabId: TalariaIndicatorTabId,
+    locale: WorkbenchLocale,
+  ): HTMLElement {
     const isZh = locale === "zh-CN";
     const row = doc.createElement("div");
     row.className = "talaria-indicator-row";
-    row.dataset.testid = `talaria-market-native-row-${study.type}`;
-    row.dataset.route = "gateway";
-
-    const infoCol = doc.createElement("div");
-    infoCol.className = "talaria-indicator-info";
-    const titleEl = doc.createElement("span");
-    titleEl.className = "talaria-indicator-title";
-    titleEl.textContent = study.title;
-    titleEl.title = study.title;
-
-    const metaRow = doc.createElement("div");
-    metaRow.className = "talaria-indicator-meta";
-    const badge = doc.createElement("span");
-    badge.className = "talaria-indicator-badge badge-core";
-    badge.dataset.badge = "Core";
-    badge.textContent = "Core";
-    const idLabel = doc.createElement("span");
-    idLabel.className = "talaria-indicator-id";
-    idLabel.textContent = study.type;
-    metaRow.append(badge, idLabel);
-    infoCol.append(titleEl, metaRow);
-
-    const btn = doc.createElement("button");
-    btn.type = "button";
-    btn.className = "talaria-vela-btn talaria-vela-btn-primary";
-    btn.dataset.testid = `talaria-add-market-native-${study.type}`;
-    const alreadySingle = study.present && !study.multiInstance;
-    btn.disabled = !study.supported || alreadySingle;
-    btn.textContent = !study.supported
-      ? isZh
-        ? "不支持"
-        : "Unsupported"
-      : alreadySingle
-        ? isZh
-          ? "已添加"
-          : "Added"
-        : isZh
-          ? "添加"
-          : "Add";
-
-    btn.addEventListener("click", () => {
-      const ctx = controller.lastCtx ?? mountCtx;
-      ctx.addNativeIndicator(study.type);
-      void loadNativeStudies(ctx);
-    });
-
-    row.append(infoCol, btn);
-    return row;
-  }
-
-  function buildClassicStudyRow(study: NativeIndicatorInfo, locale: WorkbenchLocale): HTMLElement {
-    const isZh = locale === "zh-CN";
-    const row = doc.createElement("div");
-    row.className = "talaria-indicator-row";
-    row.dataset.testid = `talaria-classic-row-${study.type}`;
+    row.dataset.testid = `talaria-native-row-${study.type}`;
+    row.dataset.tab = tabId;
     row.dataset.route = "native";
 
     const infoCol = doc.createElement("div");
@@ -1229,15 +1278,19 @@ function createIndicatorsDialogController(
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const badge = doc.createElement("span");
-    badge.className = "talaria-indicator-badge badge-visual";
-    badge.dataset.badge = "看盘";
-    badge.textContent = getTabBadgeLabel("classic", locale);
+    const capBadge = doc.createElement("span");
+    capBadge.className = "talaria-indicator-badge badge-visual";
+    capBadge.dataset.badge = "view-only";
+    capBadge.textContent = getCapabilityBadgeText("view-only", locale);
+    const originBadge = createOriginBadgeElement(doc, "BUILTIN", locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = study.type;
-    metaRow.append(badge, idLabel);
+    metaRow.append(capBadge, originBadge, idLabel);
     infoCol.append(titleEl, metaRow);
+
+    const actionsEl = doc.createElement("div");
+    actionsEl.className = "talaria-indicator-actions";
 
     const btn = doc.createElement("button");
     btn.type = "button";
@@ -1263,7 +1316,8 @@ function createIndicatorsDialogController(
       void loadNativeStudies(ctx);
     });
 
-    row.append(infoCol, btn);
+    actionsEl.appendChild(btn);
+    row.append(infoCol, actionsEl);
     return row;
   }
 
@@ -1277,6 +1331,7 @@ function createIndicatorsDialogController(
     const row = doc.createElement("div");
     row.className = `talaria-indicator-row ${active ? "is-enabled" : ""}`;
     row.dataset.testid = `talaria-raw-subpane-row-${key}`;
+    row.dataset.tab = "market-data";
     row.dataset.route = "gateway";
 
     const infoCol = doc.createElement("div");
@@ -1289,15 +1344,19 @@ function createIndicatorsDialogController(
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const badge = doc.createElement("span");
-    badge.className = "talaria-indicator-badge badge-core";
-    badge.dataset.badge = "Core";
-    badge.textContent = "Core";
+    const capBadge = doc.createElement("span");
+    capBadge.className = "talaria-indicator-badge badge-visual";
+    capBadge.dataset.badge = "view-only";
+    capBadge.textContent = getCapabilityBadgeText("view-only", locale);
+    const originBadge = createOriginBadgeElement(doc, "BUILTIN", locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = `market-data.${key}`;
-    metaRow.append(badge, idLabel);
+    metaRow.append(capBadge, originBadge, idLabel);
     infoCol.append(titleEl, metaRow);
+
+    const actionsEl = doc.createElement("div");
+    actionsEl.className = "talaria-indicator-actions";
 
     const btn = doc.createElement("button");
     btn.type = "button";
@@ -1321,13 +1380,14 @@ function createIndicatorsDialogController(
       renderDialog();
     });
 
-    row.append(infoCol, btn);
+    actionsEl.appendChild(btn);
+    row.append(infoCol, actionsEl);
     return row;
   }
 
   function buildCorePluginRow(
     plugin: PluginDescriptor,
-    tabId: Exclude<TalariaIndicatorTabId, "classic">,
+    tabId: Exclude<TalariaIndicatorTabId, "market-data">,
     locale: WorkbenchLocale,
   ): HTMLElement {
     const isZh = locale === "zh-CN";
@@ -1335,11 +1395,14 @@ function createIndicatorsDialogController(
     const enabled = plugin.config?.enabled ?? true;
     const currentParams = plugin.config?.params ?? {};
     const displayName = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
+    const origin: PluginOrigin = plugin.origin ?? "BUILTIN";
+    const isRemovable = plugin.removable === true && origin !== "BUILTIN";
 
     const wrapper = doc.createElement("div");
     wrapper.className = `talaria-indicator-card ${enabled ? "is-enabled" : "is-disabled"}`;
     wrapper.dataset.testid = `talaria-core-row-${id}`;
     wrapper.dataset.tab = tabId;
+    wrapper.dataset.origin = origin;
     wrapper.dataset.route = "gateway";
 
     const row = doc.createElement("div");
@@ -1354,14 +1417,15 @@ function createIndicatorsDialogController(
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const badge = doc.createElement("span");
-    badge.className = "talaria-indicator-badge badge-core";
-    badge.dataset.badge = "Core";
-    badge.textContent = "Core";
+    const capBadge = doc.createElement("span");
+    capBadge.className = "talaria-indicator-badge badge-core";
+    capBadge.dataset.badge = "core-alertable";
+    capBadge.textContent = getCapabilityBadgeText("core-alertable", locale);
+    const originBadge = createOriginBadgeElement(doc, origin, locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = id;
-    metaRow.append(badge, idLabel);
+    metaRow.append(capBadge, originBadge, idLabel);
     infoCol.append(titleEl, metaRow);
 
     const actionsEl = doc.createElement("div");
@@ -1397,6 +1461,22 @@ function createIndicatorsDialogController(
       });
     });
     actionsEl.appendChild(toggleBtn);
+
+    if (isRemovable && state.callbacks.onRemoveUserPlugin) {
+      const removeBtn = doc.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "talaria-vela-btn talaria-vela-btn-danger";
+      removeBtn.dataset.testid = `talaria-remove-user-plugin-${id}`;
+      removeBtn.textContent = isZh ? "移除" : "Remove";
+      removeBtn.addEventListener("click", () => {
+        removeBtn.disabled = true;
+        void state.callbacks.onRemoveUserPlugin?.(id).finally(() => {
+          renderDialog();
+        });
+      });
+      actionsEl.appendChild(removeBtn);
+    }
+
     row.append(infoCol, actionsEl);
     wrapper.appendChild(row);
 

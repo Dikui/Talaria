@@ -4,6 +4,7 @@ import { startTalariaDaemon } from "./daemon.js";
 export interface DaemonCliArgs {
   readonly dataDir?: string;
   readonly pluginsDir?: string;
+  readonly userPluginsDir?: string;
   readonly port?: number;
   readonly demoFixtures: boolean;
   readonly live: boolean;
@@ -13,6 +14,7 @@ export interface DaemonCliArgs {
 export function parseDaemonCliArgs(argv: readonly string[]): DaemonCliArgs {
   let dataDir: string | undefined;
   let pluginsDir: string | undefined;
+  let userPluginsDir: string | undefined;
   let port: number | undefined;
   let demoFixtures = false;
   let live = false;
@@ -49,6 +51,15 @@ export function parseDaemonCliArgs(argv: readonly string[]): DaemonCliArgs {
         i += 1;
         break;
       }
+      case "--user-plugins-dir": {
+        const val = argv[i + 1];
+        if (!val || val.startsWith("--")) {
+          throw new Error("--user-plugins-dir requires a path argument");
+        }
+        userPluginsDir = val;
+        i += 1;
+        break;
+      }
       case "--port": {
         const raw = argv[i + 1];
         if (!raw || raw.startsWith("--")) {
@@ -74,6 +85,7 @@ export function parseDaemonCliArgs(argv: readonly string[]): DaemonCliArgs {
   return {
     ...(dataDir !== undefined ? { dataDir } : {}),
     ...(pluginsDir !== undefined ? { pluginsDir } : {}),
+    ...(userPluginsDir !== undefined ? { userPluginsDir } : {}),
     ...(port !== undefined ? { port } : {}),
     demoFixtures,
     live,
@@ -88,7 +100,8 @@ function printUsage(): void {
       "",
       "Options:",
       "  --data-dir <path>      Override data directory (default: TALARIA_DATA_DIR or ~/.talaria/v2-data; ~/.talaria/v2-demo-data with --demo-fixtures)",
-      "  --plugins-dir <path>   Override plugins directory",
+      "  --plugins-dir <path>   Override built-in plugins directory",
+      "  --user-plugins-dir <path>  Override isolated user plugins directory (default: <data-dir>/user-plugins)",
       "  --port <number>        Loopback HTTP/WS/MCP port (default: 47821 or TALARIA_GATEWAY_PORT; pass 0 for ephemeral)",
       "  --demo-fixtures        Run offline with deterministic sample bars & derivatives",
       "  --live                 Start Binance USDT-M live feed stream",
@@ -108,6 +121,7 @@ export async function runDaemonCli(argv: readonly string[] = process.argv.slice(
   const daemon = await startTalariaDaemon({
     dataDir: args.dataDir,
     pluginsDir: args.pluginsDir,
+    userPluginsDir: args.userPluginsDir,
     port: args.port,
     demoFixtures: args.demoFixtures,
     live: args.live,

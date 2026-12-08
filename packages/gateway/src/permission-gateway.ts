@@ -51,7 +51,9 @@ import {
   type PitQueryOptions,
   type PluginConfig,
   type PluginDescriptor,
+  type PluginOrigin,
   type PluginSeriesRenderMeta,
+  type PluginValidationReport,
   type PointInTimeView,
   type Principal,
   type ProposalDraft,
@@ -73,12 +75,14 @@ import {
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
+  validateUserPluginSource,
   type BriefingListFilter,
   type ChartStateOptions,
   type ChartStateProjection,
   type DeterministicCore,
   type HumanOverlayEditPatch,
   type OverlayListFilter,
+  type PluginReloadSummary,
 } from "@talaria/core";
 import {
   ResearchJobManager,
@@ -234,13 +238,33 @@ const PublishBriefingInputSchema = z.object({
 export class GatewayError extends Error {
   readonly code: string;
   readonly statusCode: number;
+  readonly details?: unknown;
 
-  constructor(code: string, statusCode: number, message: string) {
+  constructor(code: string, statusCode: number, message: string, details?: unknown) {
     super(message);
     this.name = "GatewayError";
     this.code = code;
     this.statusCode = statusCode;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
+}
+
+export interface SaveUserPluginResult {
+  readonly saved: true;
+  readonly pluginId: string;
+  readonly origin: "HUMAN" | "AI";
+  readonly entryPath: string;
+  readonly validation: PluginValidationReport;
+  readonly reload: PluginReloadSummary | null;
+}
+
+export interface RemoveUserPluginResult {
+  readonly removed: true;
+  readonly pluginId: string;
+  readonly previousOrigin: PluginOrigin;
+  readonly reload: PluginReloadSummary;
 }
 
 function normalizeScanner(
@@ -565,9 +589,10 @@ export class PermissionGateway {
     statusCode: number,
     message: string,
     snapshotId: string | null = null,
+    details?: unknown,
   ): never {
     this.recordAudit(ctx, action, resource, "DENY", message, snapshotId);
-    throw new GatewayError(code, statusCode, message);
+    throw new GatewayError(code, statusCode, message, details);
   }
 
   async listVenues(ctx: GatewayCallerContext): Promise<readonly VenueDescriptor[]> {
@@ -917,9 +942,11 @@ export class PermissionGateway {
   private async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
     const configs = await this.core.listPluginConfigs();
     const configById = new Map(configs.map((c) => [c.pluginId, c]));
-    return this.core.registry.list().map((plugin) => ({
+    return this.core.registry.listWithMetadata().map(({ plugin, origin, removable }) => ({
       manifest: plugin.manifest,
       config: configById.get(plugin.manifest.id) ?? null,
+      origin,
+      removable,
     }));
   }
 
@@ -1002,17 +1029,21 @@ export class PermissionGateway {
 
   async setPluginConfig(ctx: GatewayCallerContext, config: PluginConfig): Promise<PluginConfig> {
     const raw = (config && typeof config === "object" ? config : {}) as Partial<PluginConfig>;
-    const resource = `plugin:${String(raw.pluginId ?? "unknown")}`;
+    const pluginId = typeof raw.pluginId === "string" ? raw.pluginId.trim() : "";
+    const resource = `plugin:${pluginId || "unknown"}`;
     this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
     if (ctx.principal !== "HUMAN") {
-      this.denyGate(
-        ctx,
-        "overlay.write",
-        resource,
-        "FORBIDDEN",
-        403,
-        `Principal ${ctx.principal} is not permitted to modify plugin config`,
-      );
+      const meta = pluginId ? this.core.registry.getMetadata(pluginId) : undefined;
+      if (ctx.principal !== "EXTERNAL_AGENT" || meta?.origin !== "AI") {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "FORBIDDEN",
+          403,
+          `Principal ${ctx.principal} is not permitted to modify ${meta?.origin ?? "builtin"} plugin config`,
+        );
+      }
     }
     const parsed = PluginConfigSchema.safeParse({
       ...raw,
@@ -1035,6 +1066,248 @@ export class PermissionGateway {
       const msg = error instanceof Error ? error.message : String(error);
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, msg);
     }
+  }
+
+  async validateUserPlugin(
+    ctx: GatewayCallerContext,
+    input: { readonly code: string; readonly timeoutMs?: number },
+  ): Promise<PluginValidationReport> {
+    const resource = "plugins:validate";
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    if (!input || typeof input.code !== "string") {
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, "code string is required");
+    }
+    if (
+      input.timeoutMs !== undefined &&
+      (!Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0 || input.timeoutMs > 30_000)
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "timeoutMs must be an integer between 1 and 30000",
+      );
+    }
+    const report = await validateUserPluginSource(input.code, {
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      builtinPluginIds: this.core.registry.getBuiltinIds(),
+    });
+    this.recordAudit(
+      ctx,
+      "core.read",
+      resource,
+      "ALLOW",
+      `Validated user plugin ${report.pluginId ?? "(unknown)"} (valid=${report.valid})`,
+    );
+    return report;
+  }
+
+  async saveUserPlugin(
+    ctx: GatewayCallerContext,
+    input: {
+      readonly code: string;
+      readonly enabled?: boolean;
+      readonly hotReload?: boolean;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<SaveUserPluginResult> {
+    const resource = "plugins:user";
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (!input || typeof input.code !== "string") {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "code string is required");
+    }
+    if (
+      input.timeoutMs !== undefined &&
+      (!Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0 || input.timeoutMs > 30_000)
+    ) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "timeoutMs must be an integer between 1 and 30000",
+      );
+    }
+    if (!this.core.registry.getUserPluginsDir()) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "USER_PLUGINS_DIR_NOT_CONFIGURED",
+        500,
+        "Isolated user plugins directory is not configured on this runtime",
+      );
+    }
+
+    const validation = await validateUserPluginSource(input.code, {
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      builtinPluginIds: this.core.registry.getBuiltinIds(),
+    });
+
+    if (!validation.valid || !validation.pluginId || !validation.manifest) {
+      const summaryMsg = validation.diagnostics
+        .map((d) => (d.line ? `L${d.line}: ${d.message}` : d.message))
+        .join("; ");
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `plugin:${validation.pluginId ?? "user"}`,
+        "PLUGIN_VALIDATION_FAILED",
+        422,
+        summaryMsg || "User plugin failed validation gates",
+        null,
+        validation,
+      );
+    }
+
+    const pluginId = validation.pluginId;
+    const pluginResource = `plugin:${pluginId}`;
+    const existingMeta = this.core.registry.getMetadata(pluginId);
+    if (existingMeta?.origin === "BUILTIN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        pluginResource,
+        "BUILTIN_PLUGIN_PROTECTED",
+        403,
+        `Cannot overwrite built-in plugin '${pluginId}'`,
+      );
+    }
+    if (ctx.principal === "EXTERNAL_AGENT" && existingMeta && existingMeta.origin !== "AI") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        pluginResource,
+        "CROSS_SOURCE_MUTATION_DENIED",
+        403,
+        `EXTERNAL_AGENT cannot overwrite ${existingMeta.origin}-authored user plugin '${pluginId}'`,
+      );
+    }
+
+    const origin: "HUMAN" | "AI" = ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN";
+    const { entryPath } = this.core.registry.saveUserPluginFiles({
+      pluginId,
+      version: validation.manifest.version,
+      source: input.code,
+      origin,
+      nowTs: this.now(),
+    });
+
+    const reload = input.hotReload === false ? null : await this.core.reloadPlugins();
+    if (input.enabled !== undefined) {
+      await this.core.setPluginConfig({
+        pluginId,
+        enabled: input.enabled,
+        params: {},
+        updatedTs: this.now(),
+      });
+    }
+
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      pluginResource,
+      "ALLOW",
+      `Saved and ${reload ? "hot-reloaded" : "staged"} ${origin} user plugin ${pluginId}`,
+    );
+
+    return {
+      saved: true,
+      pluginId,
+      origin,
+      entryPath,
+      validation,
+      reload,
+    };
+  }
+
+  async reloadPlugins(ctx: GatewayCallerContext): Promise<PluginReloadSummary> {
+    const resource = "plugins:reload";
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    const summary = await this.core.reloadPlugins();
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      resource,
+      "ALLOW",
+      `Reloaded plugins (builtin=${summary.builtinCount}, user=${summary.userCount}, removed=${summary.removed.length})`,
+    );
+    return summary;
+  }
+
+  async removeUserPlugin(
+    ctx: GatewayCallerContext,
+    pluginId: string,
+  ): Promise<RemoveUserPluginResult> {
+    const normalizedId = typeof pluginId === "string" ? pluginId.trim() : "";
+    const resource = `plugin:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "pluginId is required");
+    }
+
+    const meta = this.core.registry.getMetadata(normalizedId);
+    if (!meta) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Plugin not found: ${normalizedId}`,
+      );
+    }
+    if (meta.origin === "BUILTIN" || !meta.removable) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BUILTIN_PLUGIN_PROTECTED",
+        403,
+        `Built-in plugin '${normalizedId}' cannot be removed`,
+      );
+    }
+    if (ctx.principal === "EXTERNAL_AGENT" && meta.origin !== "AI") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "CROSS_SOURCE_MUTATION_DENIED",
+        403,
+        `EXTERNAL_AGENT cannot remove ${meta.origin}-authored user plugin '${normalizedId}'`,
+      );
+    }
+
+    const archived = this.core.registry.archiveUserPluginDir(normalizedId, this.now());
+    if (!archived.archived) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "NOT_FOUND",
+        404,
+        `User plugin directory not found for '${normalizedId}'`,
+      );
+    }
+
+    const reload = await this.core.reloadPlugins();
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      resource,
+      "ALLOW",
+      `Removed ${meta.origin} user plugin ${normalizedId}`,
+    );
+
+    return {
+      removed: true,
+      pluginId: normalizedId,
+      previousOrigin: meta.origin,
+      reload,
+    };
   }
 
   async listOverlays(

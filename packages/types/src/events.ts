@@ -88,6 +88,14 @@ export type CoreEvent =
       readonly seriesMeta?: Readonly<Record<string, PluginSeriesRenderMeta>>;
     }
   | {
+      readonly type: "plugin.reloaded";
+      readonly tsUtc: number;
+      readonly loaded: readonly string[];
+      readonly removed: readonly string[];
+      readonly builtinCount: number;
+      readonly userCount: number;
+    }
+  | {
       readonly type: "overlay.updated";
       readonly tsUtc: number;
       readonly overlay: ChartOverlay;

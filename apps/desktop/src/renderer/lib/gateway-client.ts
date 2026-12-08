@@ -26,8 +26,10 @@ import type {
   OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
+  PluginOrigin,
   PluginSeriesRenderMeta,
   PluginSignalSpec,
+  PluginValidationReport,
   PointInTimeView,
   ProposalDraft,
   ResearchScanJobRecord,
@@ -93,6 +95,31 @@ export interface PluginDescriptor {
     readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
   };
   readonly config: PluginConfig | null;
+  readonly origin?: PluginOrigin;
+  readonly removable?: boolean;
+}
+
+export interface PluginReloadSummaryResponse {
+  readonly loaded: readonly string[];
+  readonly removed: readonly string[];
+  readonly builtinCount: number;
+  readonly userCount: number;
+}
+
+export interface SaveUserPluginResponse {
+  readonly saved: true;
+  readonly pluginId: string;
+  readonly origin: "HUMAN" | "AI";
+  readonly entryPath: string;
+  readonly validation: PluginValidationReport;
+  readonly reload: PluginReloadSummaryResponse | null;
+}
+
+export interface RemoveUserPluginResponse {
+  readonly removed: true;
+  readonly pluginId: string;
+  readonly previousOrigin: PluginOrigin;
+  readonly reload: PluginReloadSummaryResponse;
 }
 
 export interface ChartStateResponse {
@@ -231,6 +258,18 @@ export interface TalariaGatewayClient {
     pluginId: string,
     input: { readonly enabled: boolean; readonly params: Record<string, unknown> },
   ): Promise<PluginConfig>;
+  validateUserPlugin?(input: {
+    readonly code: string;
+    readonly timeoutMs?: number;
+  }): Promise<PluginValidationReport>;
+  saveUserPlugin?(input: {
+    readonly code: string;
+    readonly enabled?: boolean;
+    readonly hotReload?: boolean;
+    readonly timeoutMs?: number;
+  }): Promise<SaveUserPluginResponse>;
+  reloadPlugins?(): Promise<PluginReloadSummaryResponse>;
+  removeUserPlugin?(pluginId: string): Promise<RemoveUserPluginResponse>;
   listOverlays(
     instrumentId: string,
     timeframe?: Timeframe,
@@ -443,6 +482,41 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/plugins/${encodeURIComponent(pluginId)}`, {
       method: "PUT",
       body: JSON.stringify(input),
+    });
+  }
+
+  validateUserPlugin(input: {
+    readonly code: string;
+    readonly timeoutMs?: number;
+  }): Promise<PluginValidationReport> {
+    return this.requestJson("/api/plugins/validate", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  saveUserPlugin(input: {
+    readonly code: string;
+    readonly enabled?: boolean;
+    readonly hotReload?: boolean;
+    readonly timeoutMs?: number;
+  }): Promise<SaveUserPluginResponse> {
+    return this.requestJson("/api/plugins/user", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  reloadPlugins(): Promise<PluginReloadSummaryResponse> {
+    return this.requestJson("/api/plugins/reload", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  removeUserPlugin(pluginId: string): Promise<RemoveUserPluginResponse> {
+    return this.requestJson(`/api/plugins/user/${encodeURIComponent(pluginId)}`, {
+      method: "DELETE",
     });
   }
 

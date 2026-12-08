@@ -161,9 +161,15 @@ const SAMPLE_DRAFTS: readonly ProposalDraft[] = [
 ];
 
 const SAMPLE_NATIVE_STUDIES: readonly NativeIndicatorInfo[] = [
+  { type: "volume", title: "Volume", supported: true, present: false },
   { type: "ema", title: "Exponential Moving Average", supported: true, present: false, multiInstance: true },
   { type: "rsi", title: "Relative Strength Index", supported: true, present: false },
+  { type: "pivot-points", title: "Pivot Points", supported: true, present: false },
+  { type: "52-week-high-low", title: "52 Week High Low", supported: true, present: false },
+  { type: "zigzag", title: "ZigZag", supported: true, present: false },
+  { type: "williams-fractal", title: "Williams Fractal", supported: true, present: false },
   { type: "talaria.core.structure.fvg", title: "Internal Core FVG Projection", supported: true, present: true },
+  { type: "talaria.market.oi", title: "Internal Raw OI Subpane", supported: true, present: false },
 ];
 
 function makeFakeGatewayClient(): TalariaGatewayClient {
@@ -786,19 +792,61 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     );
   });
 
-  it("overrides Vela `indicators` slot with unified 4-tab `/` dialog, cross-tab search, bilingual labels, and strict native vs Gateway routing", async () => {
+  it("overrides Vela `indicators` slot with functional 4-tab `/` dialog, native routing, capability/origin badges, user removal, responsive 1440/390 & light/dark/zh-en", async () => {
     const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
     const togglePlugin = vi.fn(async () => {});
+    const removeUserPlugin = vi.fn(async () => {});
+    const userPlugins: readonly PluginDescriptor[] = [
+      ...SAMPLE_PLUGINS,
+      {
+        manifest: {
+          id: "indicator.human-custom-ma",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Human Custom Ultra Long Adaptive Moving Average For Narrow Viewport Testing",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "indicator.human-custom-ma",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+        origin: "HUMAN",
+        removable: true,
+      },
+      {
+        manifest: {
+          id: "signal.ai-momentum",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "AI Momentum Signal",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "signal.ai-momentum",
+          enabled: true,
+          params: {},
+          updatedTs: 1_700_000_000_000,
+        },
+        origin: "AI",
+        removable: true,
+      },
+    ];
 
-    render(
+    const { rerender } = render(
       <WorkbenchContext.Provider
         value={makeWorkbenchContextValue({
           locale: "zh-CN",
+          theme: "dark",
+          plugins: userPlugins,
           togglePlugin,
+          removeUserPlugin,
         })}
       >
         <VelaWorkbenchHost
-          gatewayClient={makeFakeGatewayClient()}
+          gatewayClient={gw}
           venues={VENUES}
           instruments={INSTRUMENTS}
           theme="dark"
@@ -821,30 +869,65 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     const dialog = screen.getByTestId("talaria-indicators-dialog");
     expect(dialog).toBeTruthy();
 
-    // Tab 1: Classic Studies (badge `看盘`, excludes talaria.core.*)
-    await waitFor(() => {
-      expect(within(dialog).getByTestId("talaria-classic-row-ema")).toBeTruthy();
-    });
-    expect(within(dialog).queryByTestId("talaria-classic-row-talaria.core.structure.fvg")).toBeNull();
-    expect(within(dialog).getByTestId("talaria-classic-row-ema").textContent).toContain("看盘");
+    // Verify 4 functional tabs in zh-CN with accurate counts
+    const marketTab = within(dialog).getByTestId("talaria-indicator-tab-market-data");
+    const techTab = within(dialog).getByTestId("talaria-indicator-tab-technical");
+    const structTab = within(dialog).getByTestId("talaria-indicator-tab-structure");
+    const sigTab = within(dialog).getByTestId("talaria-indicator-tab-signal");
+    expect(marketTab.textContent).toContain("市场数据");
+    expect(techTab.textContent).toContain("技术指标");
+    expect(structTab.textContent).toContain("市场结构");
+    expect(sigTab.textContent).toContain("交易信号");
 
-    // Clicking Classic Study routes strictly to ctx.addNativeIndicator (not Gateway)
+    await waitFor(() => {
+      // Market Data has 5 raw subpanes + 1 native volume = 6 (no duplicated talaria.market.* rows!)
+      expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-raw-subpane-row-oi")).toBeTruthy();
+    });
+    expect(within(dialog).queryByTestId("talaria-market-native-row-talaria.market.oi")).toBeNull();
+    expect(marketTab.textContent).toContain("6");
+    expect(within(dialog).getByTestId("talaria-native-row-volume").textContent).toContain("仅看盘");
+    expect(within(dialog).getByTestId("talaria-native-row-volume").textContent).toContain("内置");
+
+    // Tab 2: Technical Indicators (2 remaining natives + 3 Core plugins = 5; excludes talaria.core.*)
+    expect(techTab.textContent).toContain("5");
+    fireEvent.click(techTab);
+    expect(within(dialog).getByTestId("talaria-native-row-ema")).toBeTruthy();
+    expect(within(dialog).queryByTestId("talaria-native-row-volume")).toBeNull();
+    expect(within(dialog).queryByTestId("talaria-native-row-talaria.core.structure.fvg")).toBeNull();
+    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("仅看盘");
+
+    // Clicking native study routes strictly to ctx.addNativeIndicator (not Gateway)
     fireEvent.click(within(dialog).getByTestId("talaria-add-native-ema"));
     expect(spy.addNativeIndicator).toHaveBeenCalledWith("ema");
     expect(togglePlugin).not.toHaveBeenCalled();
 
-    // Tab 2: Perp Microstructure (badge `Core`, routes to Gateway)
-    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-microstructure"));
-    const microRow = within(dialog).getByTestId("talaria-core-row-indicator.orderflow-cvd");
-    expect(microRow.textContent).toContain("Core");
+    // Core indicator plugin has `核心 · 可预警` + `内置` (no remove button for built-in)
+    const cvdRow = within(dialog).getByTestId("talaria-core-row-indicator.orderflow-cvd");
+    expect(cvdRow.textContent).toContain("核心 · 可预警");
+    expect(cvdRow.textContent).toContain("内置");
+    expect(within(dialog).queryByTestId("talaria-remove-user-plugin-indicator.orderflow-cvd")).toBeNull();
     await act(async () => {
       fireEvent.click(within(dialog).getByTestId("talaria-toggle-core-indicator.orderflow-cvd"));
     });
     expect(togglePlugin).toHaveBeenCalledWith("indicator.orderflow-cvd", true, {});
 
-    // Tab 3: Market Structure (badge `Core`, routes to Gateway + param edit)
-    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-structure"));
-    expect(within(dialog).getByTestId("talaria-core-row-structure.fvg").textContent).toContain("Core");
+    // HUMAN user plugin has `人工` origin badge and one-click Remove button
+    const humanRow = within(dialog).getByTestId("talaria-core-row-indicator.human-custom-ma");
+    expect(humanRow.textContent).toContain("核心 · 可预警");
+    expect(humanRow.textContent).toContain("人工");
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-remove-user-plugin-indicator.human-custom-ma"));
+    });
+    expect(removeUserPlugin).toHaveBeenCalledWith("indicator.human-custom-ma");
+
+    // Tab 3: Market Structure (4 Vela structure studies + 1 Core structure plugin = 5)
+    expect(structTab.textContent).toContain("5");
+    fireEvent.click(structTab);
+    for (const nativeStruct of ["pivot-points", "52-week-high-low", "zigzag", "williams-fractal"]) {
+      expect(within(dialog).getByTestId(`talaria-native-row-${nativeStruct}`)).toBeTruthy();
+    }
+    expect(within(dialog).getByTestId("talaria-core-row-structure.fvg").textContent).toContain("核心 · 可预警");
     fireEvent.click(within(dialog).getByTestId("talaria-params-toggle-structure.fvg"));
     const updatedStructRow = within(dialog).getByTestId("talaria-core-row-structure.fvg");
     const lookbackInput = updatedStructRow.querySelector(
@@ -856,22 +939,64 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(togglePlugin).toHaveBeenCalledWith("structure.fvg", true, { lookbackBars: 150 });
 
-    // Tab 4: Trading Signals (long name + Core badge)
-    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-signal"));
-    const sigRow = within(dialog).getByTestId("talaria-core-row-signal.bos-pullback");
-    expect(sigRow.textContent).toContain("Core");
+    // Tab 4: Trading Signals (long name + AI origin badge + remove button)
+    fireEvent.click(sigTab);
+    expect(within(dialog).getByTestId("talaria-core-row-signal.bos-pullback").textContent).toContain("核心 · 可预警");
+    expect(within(dialog).getByTestId("talaria-core-row-signal.ai-momentum").textContent).toContain("AI");
+    expect(within(dialog).getByTestId("talaria-remove-user-plugin-signal.ai-momentum")).toBeTruthy();
 
-    // Cross-tab search: while on Tab 4, searching "EMA" finds Tab 1's Classic study AND searching "FVG" finds Tab 3's Structure plugin
+    // Cross-tab search: while on Tab 4, searching "FVG" finds Structure plugin AND "Exponential" finds Technical native study
     const searchInput = within(dialog).getByTestId("talaria-indicator-search") as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: "FVG" } });
     expect(within(dialog).getByTestId("talaria-core-row-structure.fvg")).toBeTruthy();
 
     fireEvent.change(searchInput, { target: { value: "Exponential" } });
-    expect(within(dialog).getByTestId("talaria-classic-row-ema")).toBeTruthy();
+    expect(within(dialog).getByTestId("talaria-native-row-ema")).toBeTruthy();
 
     // Empty search result handling
     fireEvent.change(searchInput, { target: { value: "nonexistent-indicator-xyz" } });
     expect(within(dialog).getByTestId("talaria-indicators-empty")).toBeTruthy();
+
+    // Switch to English, Light theme, and 390px viewport + empty Trading Signals tab
+    fireEvent.change(searchInput, { target: { value: "" } });
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "en",
+          theme: "light",
+          plugins: [],
+          togglePlugin,
+          removeUserPlugin,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="light"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    const marketTabEn = within(dialog).getByTestId("talaria-indicator-tab-market-data");
+    const techTabEn = within(dialog).getByTestId("talaria-indicator-tab-technical");
+    const structTabEn = within(dialog).getByTestId("talaria-indicator-tab-structure");
+    const sigTabEn = within(dialog).getByTestId("talaria-indicator-tab-signal");
+    expect(marketTabEn.textContent).toContain("Market Data");
+    expect(techTabEn.textContent).toContain("Technical Indicators");
+    expect(structTabEn.textContent).toContain("Market Structure");
+    expect(sigTabEn.textContent).toContain("Trading Signals");
+    fireEvent.click(techTabEn);
+    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("View Only");
+    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("Built-in");
+    fireEvent.click(sigTabEn);
+    expect(within(dialog).getByTestId("talaria-indicators-empty-signal")).toBeTruthy();
+
+    // Restore 1440px
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
   });
 
   it("prepends 1H/4H/12H intraday range presets to bottombar, toggles active state exclusively, and blocks during Snapshot Replay", async () => {

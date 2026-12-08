@@ -17,6 +17,7 @@ export type DaemonRunMode = "demo" | "live";
 export interface DaemonManagerOptions {
   readonly dataDir?: string;
   readonly pluginsDir?: string;
+  readonly userPluginsDir?: string;
   readonly port?: number;
   readonly mode?: DaemonRunMode;
   readonly keepDaemonOnClose?: boolean;
@@ -133,6 +134,7 @@ function readDescriptorFile(descriptorPath: string): RawServiceDescriptor | null
 export class DaemonManager {
   readonly dataDir: string;
   readonly pluginsDir: string | undefined;
+  readonly userPluginsDir: string;
   readonly port: number | undefined;
   readonly mode: DaemonRunMode;
   private keepDaemonOnClose: boolean;
@@ -150,6 +152,9 @@ export class DaemonManager {
     this.pluginsDir = options.pluginsDir
       ? path.resolve(options.pluginsDir)
       : resolveDefaultPluginsDir();
+    this.userPluginsDir = options.userPluginsDir
+      ? path.resolve(options.userPluginsDir)
+      : path.join(this.dataDir, "user-plugins");
     this.port = options.port;
     this.keepDaemonOnClose = options.keepDaemonOnClose ?? false;
     this.inProcess = options.inProcess ?? false;
@@ -216,6 +221,7 @@ export class DaemonManager {
       const daemon = await startTalariaDaemon({
         dataDir: this.dataDir,
         pluginsDir: this.pluginsDir,
+        userPluginsDir: this.userPluginsDir,
         ...(this.port !== undefined ? { port: this.port } : {}),
         demoFixtures: this.mode === "demo",
         live: this.mode === "live",
@@ -245,6 +251,9 @@ export class DaemonManager {
     }
     if (this.pluginsDir) {
       args.push("--plugins-dir", this.pluginsDir);
+    }
+    if (this.userPluginsDir) {
+      args.push("--user-plugins-dir", this.userPluginsDir);
     }
 
     const child = spawn(process.execPath, args, {

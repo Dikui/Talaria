@@ -593,6 +593,20 @@ export class CoreStateStore {
       .run(updatedTs, instrumentId, timeframe, pluginId);
   }
 
+  deactivateAllOverlaysForPlugin(pluginId: string, updatedTs: number): void {
+    this.db
+      .prepare(
+        `UPDATE chart_overlays
+         SET active = 0, updated_ts = ?
+         WHERE plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
+      )
+      .run(updatedTs, pluginId);
+  }
+
+  deletePluginConfig(pluginId: string): void {
+    this.db.prepare("DELETE FROM plugin_configs WHERE plugin_id = ?").run(pluginId);
+  }
+
   editOverlayAsHuman(targetOverlayId: string, patch: HumanOverlayEditPatch): ChartOverlay {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(targetOverlayId);
