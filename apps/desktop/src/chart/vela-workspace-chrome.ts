@@ -11,7 +11,7 @@ import {
   type SidebarControl,
   type WidgetContext,
 } from "@luxalgo/vela/plugin";
-import { Dialog, ensureUIHost } from "@luxalgo/vela/ui";
+import { Dialog, Tooltip, ensureUIHost } from "@luxalgo/vela/ui";
 import {
   assertDecimalStr,
   type Instrument,
@@ -166,6 +166,7 @@ interface ChromeHostState {
   indicatorsDialog: IndicatorsDialogController | null;
   priceAlertDialog: Dialog | null;
   intradayRangeButtons: Map<string, HTMLButtonElement>;
+  rangeTooltips: Map<string, { readonly btn: HTMLButtonElement; readonly tip: Tooltip }>;
   activeIntradayRangeId: string | null;
 }
 
@@ -299,10 +300,54 @@ function getOrCreateHostState(host: HTMLElement): ChromeHostState {
     indicatorsDialog: null,
     priceAlertDialog: null,
     intradayRangeButtons: new Map(),
+    rangeTooltips: new Map(),
     activeIntradayRangeId: null,
   };
   hostStateMap.set(host, existing);
   return existing;
+}
+
+const BOTTOMBAR_RANGE_TOOLTIPS: Readonly<Record<string, { readonly zh: string; readonly en: string }>> = {
+  "1H": { zh: "近 1 小时（切换至 1m 周期）", en: "Last 1 hour (1m)" },
+  "4H": { zh: "近 4 小时（切换至 1m 周期）", en: "Last 4 hours (1m)" },
+  "12H": { zh: "近 12 小时（切换至 5m 周期）", en: "Last 12 hours (5m)" },
+  "1D": { zh: "近 1 天（切换至 1m 周期）", en: "Last 1 day (1m)" },
+  "7D": { zh: "近 7 天（切换至 5m 周期）", en: "Last 7 days (5m)" },
+  "1M": { zh: "近 1 个月（切换至 30m 周期）", en: "Last 1 month (30m)" },
+  "3M": { zh: "近 3 个月（切换至 1h 周期）", en: "Last 3 months (1h)" },
+  "6M": { zh: "近 6 个月（切换至 4h 周期）", en: "Last 6 months (4h)" },
+  YTD: { zh: "今年以来（切换至 1D 周期）", en: "Year to date (1D)" },
+  "1Y": { zh: "近 1 年（切换至 1D 周期）", en: "Last 1 year (1D)" },
+  "5Y": { zh: "近 5 年（切换至 1W 周期）", en: "Last 5 years (1W)" },
+  ALL: { zh: "全部历史（切换至 1W 周期）", en: "All available history (1W)" },
+};
+
+export function getBottombarRangeTooltip(
+  rangeId: string,
+  locale: WorkbenchLocale,
+): string | null {
+  const entry = BOTTOMBAR_RANGE_TOOLTIPS[rangeId];
+  if (!entry) return null;
+  return locale === "zh-CN" ? entry.zh : entry.en;
+}
+
+function resolveBottombarRangeId(btn: HTMLButtonElement): string | null {
+  const explicit = btn.dataset.talariaRangeId ?? btn.dataset.talariaRangeKey;
+  if (explicit && BOTTOMBAR_RANGE_TOOLTIPS[explicit]) return explicit;
+  const label = (btn.textContent ?? "").trim();
+  if (label === "全部") return "ALL";
+  if (label === "年初至今") return "YTD";
+  const upper = label.toUpperCase();
+  return BOTTOMBAR_RANGE_TOOLTIPS[upper] ? upper : null;
+}
+
+function syncBottombarRangeTooltips(state: ChromeHostState): void {
+  for (const [rangeId, entry] of state.rangeTooltips) {
+    const text = getBottombarRangeTooltip(rangeId, state.snapshot.locale);
+    if (!text) continue;
+    entry.tip.setContent(text);
+    entry.btn.setAttribute("aria-label", text);
+  }
 }
 
 export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocale): string {
@@ -1498,6 +1543,10 @@ function mountBottombarIntradayRanges(
   if (!bottombar) return () => {};
 
   const doc = bottombar.ownerDocument;
+  for (const entry of state.rangeTooltips.values()) {
+    entry.tip.destroy();
+  }
+  state.rangeTooltips.clear();
   for (const stale of Array.from(bottombar.querySelectorAll("[data-talaria-range-id]"))) {
     stale.remove();
   }
@@ -1542,6 +1591,23 @@ function mountBottombarIntradayRanges(
     setTalariaIntradayRangeActive(state.host, state.activeIntradayRangeId);
   }
 
+  ensureUIHost(state.host);
+  for (const btn of Array.from(bottombar.querySelectorAll<HTMLButtonElement>(".vela-bb-range"))) {
+    const rangeId = resolveBottombarRangeId(btn);
+    const text = rangeId ? getBottombarRangeTooltip(rangeId, state.snapshot.locale) : null;
+    if (!rangeId || !text) continue;
+    btn.dataset.talariaRangeKey = rangeId;
+    btn.setAttribute("aria-label", text);
+    const tip = new Tooltip(btn, {
+      content: text,
+      host: state.host,
+      openDelay: 120,
+      closeDelay: 0,
+      placement: "top",
+    });
+    state.rangeTooltips.set(rangeId, { btn, tip });
+  }
+
   const onBottombarClick = (ev: MouseEvent) => {
     const target = ev.target;
     if (!(target instanceof Element)) return;
@@ -1556,6 +1622,10 @@ function mountBottombarIntradayRanges(
 
   return () => {
     bottombar.removeEventListener("click", onBottombarClick);
+    for (const entry of state.rangeTooltips.values()) {
+      entry.tip.destroy();
+    }
+    state.rangeTooltips.clear();
     for (const btn of created) {
       btn.remove();
     }
@@ -1788,6 +1858,7 @@ export function bindTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncLatchingStopButton(state);
+  syncBottombarRangeTooltips(state);
   emitPortals(state);
   emitAlertsDockState(state);
 
@@ -1810,6 +1881,7 @@ export function updateTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncLatchingStopButton(state);
+  syncBottombarRangeTooltips(state);
   state.indicatorsDialog?.refresh();
 }
 

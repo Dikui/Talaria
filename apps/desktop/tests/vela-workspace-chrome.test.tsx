@@ -933,7 +933,30 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
 
     const btn1H = screen.getByTestId("vela-bb-range-1H");
     const btn4H = screen.getByTestId("vela-bb-range-4H");
+    const btn12H = screen.getByTestId("vela-bb-range-12H");
     const builtIn1D = rangeButtons.find((b) => b.textContent === "1D")!;
+    const builtIn7D = rangeButtons.find((b) => b.textContent === "7D")!;
+    const builtInALL = rangeButtons.find((b) => b.textContent === "全部")!;
+
+    expect(btn1H.getAttribute("aria-label")).toBe("近 1 小时（切换至 1m 周期）");
+    expect(btn4H.getAttribute("aria-label")).toBe("近 4 小时（切换至 1m 周期）");
+    expect(btn12H.getAttribute("aria-label")).toBe("近 12 小时（切换至 5m 周期）");
+    expect(builtIn1D.getAttribute("aria-label")).toBe("近 1 天（切换至 1m 周期）");
+    expect(builtIn7D.getAttribute("aria-label")).toBe("近 7 天（切换至 5m 周期）");
+    expect(builtInALL.getAttribute("aria-label")).toBe("全部历史（切换至 1W 周期）");
+    for (const btn of rangeButtons) {
+      expect(btn.getAttribute("title")).toBeNull();
+    }
+    const tooltipContentsZh = Array.from(
+      document.querySelectorAll<HTMLElement>(".vela-tooltip"),
+    ).map((el) => el.textContent);
+    expect(tooltipContentsZh).toEqual(
+      expect.arrayContaining([
+        "近 1 小时（切换至 1m 周期）",
+        "近 1 天（切换至 1m 周期）",
+        "全部历史（切换至 1W 周期）",
+      ]),
+    );
 
     await act(async () => {
       fireEvent.click(btn4H);
@@ -946,6 +969,35 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       fireEvent.click(builtIn1D);
     });
     expect(btn4H.dataset.active).toBeUndefined();
+
+    rerender(
+      <WorkbenchContext.Provider value={makeWorkbenchContextValue({ locale: "en" })}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          snapshotReplay={null}
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(btn1H.getAttribute("aria-label")).toBe("Last 1 hour (1m)");
+    expect(builtIn1D.getAttribute("aria-label")).toBe("Last 1 day (1m)");
+    expect(builtInALL.getAttribute("aria-label")).toBe("All available history (1W)");
+    const tooltipContentsEn = Array.from(
+      document.querySelectorAll<HTMLElement>(".vela-tooltip"),
+    ).map((el) => el.textContent);
+    expect(tooltipContentsEn).toEqual(
+      expect.arrayContaining([
+        "Last 1 hour (1m)",
+        "Last 1 day (1m)",
+        "All available history (1W)",
+      ]),
+    );
 
     rerender(
       <WorkbenchContext.Provider value={makeWorkbenchContextValue({ locale: "zh-CN" })}>
