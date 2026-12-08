@@ -1496,6 +1496,9 @@ export class VelaCoreProjectionController {
     }
     for (const entry of projectionRegistry.charts.values()) {
       this.syncNativeInputsFromDescriptors(entry);
+      if (this.autoManageNativeHandles) {
+        this.reconcileCoreHandles(entry, plugins);
+      }
     }
   }
 
@@ -1852,6 +1855,16 @@ export class VelaCoreProjectionController {
   private ensureCoreNativeHandle(entry: ChartProjectionEntry, pluginId: string): void {
     if (typeof entry.chart.addNativeIndicator !== "function") return;
     const nativeType = corePluginToNativeType(pluginId);
+    const desc = projectionRegistry.pluginDescriptors.get(pluginId);
+    if (!projectionRegistry.registeredNativeTypes.has(nativeType)) {
+      if (!desc) {
+        // Wait for setPlugins() to register the newly hot-reloaded plugin descriptor before
+        // calling Vela addNativeIndicator, which otherwise leaves a dead stub handle.
+        return;
+      }
+      registerNativeIndicator(buildCoreNativeDescriptor(pluginId, desc));
+      projectionRegistry.registeredNativeTypes.add(nativeType);
+    }
     const existing = this.findChartHandleByNativeType(entry.chart, nativeType);
     if (existing) {
       if (!existing.visible) {
@@ -1859,7 +1872,6 @@ export class VelaCoreProjectionController {
       }
       return;
     }
-    const desc = projectionRegistry.pluginDescriptors.get(pluginId);
     const inputs = desc
       ? pluginParamsToDefaultInputs(desc.manifest.paramsSchema, desc.config?.params)
       : undefined;
