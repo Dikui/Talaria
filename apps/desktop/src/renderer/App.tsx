@@ -1534,7 +1534,38 @@ export function App({
               );
             }
           }
-        } else if (event.type === "overlay.updated") {
+          } else if (event.type === "plugin.reloaded") {
+            void (async () => {
+              try {
+                const pluginList = await gatewayClient.listPlugins();
+                setPlugins(pluginList);
+                if (!replaying && !focusedReplayRef.current) {
+                  const curMarket = activeMarketRef.current;
+                  const computeLimit = Math.min(
+                    Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
+                    MAX_COMPUTE_STATE_BARS,
+                  );
+                  const [chartState, overlayList] = await Promise.all([
+                    gatewayClient.computeChartState(
+                      curMarket.instrumentId,
+                      curMarket.timeframe,
+                      Date.now(),
+                      computeLimit,
+                    ),
+                    gatewayClient.listOverlays(curMarket.instrumentId, curMarket.timeframe),
+                  ]);
+                  setMarketData((cur) => ({
+                    ...cur,
+                    seriesByPlugin: chartState.seriesByPlugin,
+                    seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+                    overlays: mergeOverlays(overlayList, chartState.overlays),
+                  }));
+                }
+              } catch {
+                // Keep UI responsive if transient reload fetch fails
+              }
+            })();
+          } else if (event.type === "overlay.updated") {
           if (!replaying && event.overlay.instrumentId === market.instrumentId) {
             void gatewayClient
               .listOverlays(market.instrumentId, market.timeframe)
@@ -1713,6 +1744,75 @@ export function App({
     async (pluginId: string, enabled: boolean, params: Record<string, unknown>) => {
       await runMutation(async () => {
         await gatewayClient.setPluginConfig(pluginId, { enabled, params });
+        const market = activeMarketRef.current;
+        const computeLimit = Math.min(
+          Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
+          MAX_COMPUTE_STATE_BARS,
+        );
+        const [pluginList, auditList, chartState, overlayList] = await Promise.all([
+          gatewayClient.listPlugins(),
+          gatewayClient.listAuditRecords(20),
+          gatewayClient.computeChartState(
+            market.instrumentId,
+            market.timeframe,
+            Date.now(),
+            computeLimit,
+          ),
+          gatewayClient.listOverlays(market.instrumentId, market.timeframe),
+        ]);
+        setPlugins(pluginList);
+        setAudits(auditList);
+        if (!focusedReplayRef.current) {
+          setMarketData((cur) => ({
+            ...cur,
+            seriesByPlugin: chartState.seriesByPlugin,
+            seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+            overlays: mergeOverlays(overlayList, chartState.overlays),
+          }));
+        }
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const reloadPlugins = useCallback(async () => {
+    if (!gatewayClient.reloadPlugins) return;
+    await runMutation(async () => {
+      await gatewayClient.reloadPlugins!();
+      const market = activeMarketRef.current;
+      const computeLimit = Math.min(
+        Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
+        MAX_COMPUTE_STATE_BARS,
+      );
+      const [pluginList, auditList, chartState, overlayList] = await Promise.all([
+        gatewayClient.listPlugins(),
+        gatewayClient.listAuditRecords(20),
+        gatewayClient.computeChartState(
+          market.instrumentId,
+          market.timeframe,
+          Date.now(),
+          computeLimit,
+        ),
+        gatewayClient.listOverlays(market.instrumentId, market.timeframe),
+      ]);
+      setPlugins(pluginList);
+      setAudits(auditList);
+      if (!focusedReplayRef.current) {
+        setMarketData((cur) => ({
+          ...cur,
+          seriesByPlugin: chartState.seriesByPlugin,
+          seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+          overlays: mergeOverlays(overlayList, chartState.overlays),
+        }));
+      }
+    });
+  }, [gatewayClient, runMutation]);
+
+  const removeUserPlugin = useCallback(
+    async (pluginId: string) => {
+      if (!gatewayClient.removeUserPlugin) return;
+      await runMutation(async () => {
+        await gatewayClient.removeUserPlugin!(pluginId);
         const market = activeMarketRef.current;
         const computeLimit = Math.min(
           Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
@@ -2700,6 +2800,8 @@ export function App({
     toggleSourceFilter,
     toggleKindGroupFilter,
     togglePlugin,
+    reloadPlugins,
+    removeUserPlugin,
     addHumanKeyLevel,
     editOverlayAsHuman,
     deactivateOverlay,

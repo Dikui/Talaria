@@ -21,6 +21,11 @@ export const MCP_TOOL_NAMES = [
   "list_instruments",
   "list_venue_capabilities",
   "list_local_datasets",
+  "list_plugins",
+  "validate_user_plugin",
+  "save_user_plugin",
+  "reload_plugins",
+  "remove_user_plugin",
   "freeze_or_get_snapshot",
   "get_active_overlays_and_alerts",
   "get_active_wakeup_focus",
@@ -61,7 +66,12 @@ function toToolSuccess(payload: unknown): CallToolResult {
 function toToolError(error: unknown): CallToolResult {
   const payload =
     error instanceof GatewayError
-      ? { error: error.message, code: error.code, statusCode: error.statusCode }
+      ? {
+          error: error.message,
+          code: error.code,
+          statusCode: error.statusCode,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        }
       : { error: error instanceof Error ? error.message : String(error), code: "INTERNAL_ERROR" };
   return {
     isError: true,
@@ -424,6 +434,80 @@ export function createMcpServer(
       },
     },
     async (args) => runTool(() => gateway.deactivateBriefing(ctxFor(), args.briefingId)),
+  );
+
+  server.registerTool(
+    "list_plugins",
+    {
+      description:
+        "List registered Core plugins (indicator, structure, signal) with origin (BUILTIN | HUMAN | AI), removable flag, and active config.",
+      inputSchema: {},
+    },
+    async () => runTool(() => gateway.listPlugins(ctxFor())),
+  );
+
+  server.registerTool(
+    "validate_user_plugin",
+    {
+      description:
+        "Validate TypeScript plugin source through all 3 gates (schema + static AST/import purity & zero-bare-float check, bounded-timeout sample run, PIT lookahead invariance) returning exact diagnostics without saving.",
+      inputSchema: {
+        code: z.string().min(1),
+        timeoutMs: z.number().int().positive().max(30_000).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.validateUserPlugin(ctxFor(), {
+          code: args.code,
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "save_user_plugin",
+    {
+      description:
+        "Validate, save an AI-authored TypeScript plugin into the isolated user plugins directory, and hot-reload DeterministicCore (cannot overwrite BUILTIN or HUMAN plugins).",
+      inputSchema: {
+        code: z.string().min(1),
+        enabled: z.boolean().optional(),
+        hotReload: z.boolean().optional(),
+        timeoutMs: z.number().int().positive().max(30_000).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.saveUserPlugin(ctxFor(), {
+          code: args.code,
+          ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+          ...(args.hotReload !== undefined ? { hotReload: args.hotReload } : {}),
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "reload_plugins",
+    {
+      description:
+        "Hot-reload both the built-in core plugins directory and the isolated user plugins directory into DeterministicCore and broadcast plugin.reloaded over /ws/events.",
+      inputSchema: {},
+    },
+    async () => runTool(() => gateway.reloadPlugins(ctxFor())),
+  );
+
+  server.registerTool(
+    "remove_user_plugin",
+    {
+      description:
+        "Remove and deactivate an AI-authored plugin from the isolated user plugins directory and hot-reload DeterministicCore (rejects BUILTIN and HUMAN plugins).",
+      inputSchema: {
+        pluginId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.removeUserPlugin(ctxFor(), args.pluginId)),
   );
 
   server.registerTool(

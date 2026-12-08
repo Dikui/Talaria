@@ -6,6 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -79,9 +80,12 @@ async function setupMcpTest() {
 
   const core = new DeterministicCore({
     dataFoundation,
+    pluginsDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../plugins"),
+    userPluginsDir: path.join(dir, "user-plugins"),
     dbPath: path.join(dir, "core_state.sqlite"),
     now,
   });
+  await core.initialize();
 
   const alertRule: AlertRule = {
     alertId: "alert-1",
@@ -151,13 +155,13 @@ function parseTextContent(result: { content: Array<{ type: string; text?: string
 }
 
 describe("Talaria MCP Server", () => {
-  it("exposes ONLY the 20 controlled tools and no forbidden execution tools", async () => {
+  it("exposes ONLY the 25 controlled tools and no forbidden execution tools", async () => {
     const { client } = await setupMcpTest();
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(names).toHaveLength(20);
+    expect(names).toHaveLength(MCP_TOOL_NAMES.length);
   });
 
   it("executes all 11 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {
@@ -491,6 +495,138 @@ describe("Talaria MCP Server", () => {
     expect(latchAudit?.principal).toBe("EXTERNAL_AGENT");
     expect(latchAudit?.actorId).toBe("test-mcp-agent");
     expect(latchAudit?.reason).toContain("reportedActor=human");
+  });
+
+  it("validates, saves, hot-reloads, and removes AI user plugins via MCP while enforcing 3-gate safety and source isolation", async () => {
+    const { client, gateway } = await setupMcpTest();
+
+    // Reject unsafe plugin with node:fs via validate_user_plugin
+    const badValidate = await client.callTool({
+      name: "validate_user_plugin",
+      arguments: {
+        code: `import fs from "node:fs";\nexport const plugin = { manifest: { id: "indicator.bad-fs", version: "0.1.0", kind: "indicator", displayName: "Bad FS", paramsSchema: {} }, compute: () => ({}) };`,
+      },
+    });
+    expect(badValidate.isError).toBeFalsy();
+    const badReport = parseTextContent(badValidate as never) as {
+      valid: boolean;
+      diagnostics: Array<{ code: string; line?: number }>;
+    };
+    expect(badReport.valid).toBe(false);
+    expect(badReport.diagnostics[0]).toMatchObject({ code: "FORBIDDEN_IMPORT", line: 1 });
+
+    // Reject save_user_plugin when lookahead gate fails
+    const leakySave = await client.callTool({
+      name: "save_user_plugin",
+      arguments: {
+        code: `
+          import { assertDecimalStr } from "@talaria/types";
+          export const plugin = {
+            manifest: { id: "indicator.mcp-leaky", version: "0.1.0", kind: "indicator", displayName: "Leaky", paramsSchema: {} },
+            compute(ctx) {
+              const future = ctx.bars[ctx.bars.length - 1]?.close ?? "0";
+              return { series: { s: ctx.bars.map((b) => ({ tsEvent: b.tsEvent, value: assertDecimalStr(future) })) } };
+            },
+          };
+        `,
+      },
+    });
+    expect(leakySave.isError).toBe(true);
+    const leakyErr = parseTextContent(leakySave as never) as { code: string };
+    expect(leakyErr.code).toBe("PLUGIN_VALIDATION_FAILED");
+
+    // Save valid AI plugin -> hot-reloads into Core immediately
+    const validCode = `
+      import { assertDecimalStr } from "@talaria/types";
+      export const plugin = {
+        manifest: {
+          id: "indicator.mcp-ai-hl2",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "AI HL2",
+          paramsSchema: {},
+          seriesSchema: { hl2: { label: "HL2", pane: "price", style: "line" } },
+        },
+        compute(ctx) {
+          return {
+            series: {
+              hl2: ctx.bars.map((b) => ({ tsEvent: b.tsEvent, value: assertDecimalStr(b.close) })),
+            },
+          };
+        },
+      };
+    `;
+    const saveRes = await client.callTool({
+      name: "save_user_plugin",
+      arguments: { code: validCode },
+    });
+    expect(saveRes.isError).toBeFalsy();
+    const saved = parseTextContent(saveRes as never) as {
+      saved: boolean;
+      pluginId: string;
+      origin: string;
+      reload: { builtinCount: number; userCount: number };
+    };
+    expect(saved.saved).toBe(true);
+    expect(saved.pluginId).toBe("indicator.mcp-ai-hl2");
+    expect(saved.origin).toBe("AI");
+    expect(saved.reload.builtinCount).toBe(11);
+    expect(saved.reload.userCount).toBe(1);
+
+    // list_plugins reflects BUILTIN and AI user plugin
+    const listRes = await client.callTool({ name: "list_plugins", arguments: {} });
+    const listed = parseTextContent(listRes as never) as Array<{
+      manifest: { id: string };
+      origin: string;
+      removable: boolean;
+    }>;
+    expect(listed.find((p) => p.manifest.id === "indicator.mcp-ai-hl2")).toMatchObject({
+      origin: "AI",
+      removable: true,
+    });
+    expect(listed.find((p) => p.manifest.id === "structure.fvg")).toMatchObject({
+      origin: "BUILTIN",
+      removable: false,
+    });
+
+    // Cannot remove BUILTIN plugin
+    const removeBuiltin = await client.callTool({
+      name: "remove_user_plugin",
+      arguments: { pluginId: "structure.fvg" },
+    });
+    expect(removeBuiltin.isError).toBe(true);
+    expect((parseTextContent(removeBuiltin as never) as { code: string }).code).toBe(
+      "BUILTIN_PLUGIN_PROTECTED",
+    );
+
+    // HUMAN saves a HUMAN plugin -> EXTERNAL_AGENT cannot remove or overwrite it
+    await gateway.saveUserPlugin(
+      { principal: "HUMAN", actorId: "human-ui" },
+      {
+        code: validCode.replace("indicator.mcp-ai-hl2", "indicator.human-owned"),
+      },
+    );
+    const crossRemove = await client.callTool({
+      name: "remove_user_plugin",
+      arguments: { pluginId: "indicator.human-owned" },
+    });
+    expect(crossRemove.isError).toBe(true);
+    expect((parseTextContent(crossRemove as never) as { code: string }).code).toBe(
+      "CROSS_SOURCE_MUTATION_DENIED",
+    );
+
+    // EXTERNAL_AGENT can remove its own AI plugin
+    const removeAi = await client.callTool({
+      name: "remove_user_plugin",
+      arguments: { pluginId: "indicator.mcp-ai-hl2" },
+    });
+    expect(removeAi.isError).toBeFalsy();
+    const removed = parseTextContent(removeAi as never) as {
+      removed: boolean;
+      reload: { userCount: number };
+    };
+    expect(removed.removed).toBe(true);
+    expect(removed.reload.userCount).toBe(1); // indicator.human-owned still present
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec

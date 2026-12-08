@@ -5107,6 +5107,12 @@ body,
 
 .talaria-indicators-search-wrap {
   display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.talaria-indicators-reload-btn[hidden] {
+  display: none;
 }
 
 .talaria-vela-input {
@@ -5183,6 +5189,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
   padding: 4px 6px;
@@ -5247,9 +5254,40 @@ body,
   color: var(--vela-accent, var(--talaria-accent));
 }
 
+.talaria-indicator-badge.badge-origin-builtin {
+  background: rgba(6, 182, 212, 0.16);
+  color: #0e7490;
+}
+
+.theme-dark .talaria-indicator-badge.badge-origin-builtin,
+[data-theme="dark"] .talaria-indicator-badge.badge-origin-builtin {
+  color: #22d3ee;
+}
+
+.talaria-indicator-badge.badge-origin-human {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+}
+
+.theme-dark .talaria-indicator-badge.badge-origin-human,
+[data-theme="dark"] .talaria-indicator-badge.badge-origin-human {
+  color: #fbbf24;
+}
+
+.talaria-indicator-badge.badge-origin-ai {
+  background: rgba(168, 85, 247, 0.18);
+  color: #7e22ce;
+}
+
+.theme-dark .talaria-indicator-badge.badge-origin-ai,
+[data-theme="dark"] .talaria-indicator-badge.badge-origin-ai {
+  color: #c084fc;
+}
+
 .talaria-indicator-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex-shrink: 0;
 }
@@ -5279,6 +5317,29 @@ body,
 
 .talaria-vela-btn-secondary {
   background: var(--vela-hover, var(--talaria-hover));
+}
+
+.talaria-vela-btn-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--talaria-danger, #ef4444);
+}
+
+.talaria-vela-btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.14);
+}
+
+@media (max-width: 520px) {
+  .talaria-indicators-dialog .vela-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+  }
+  .talaria-indicator-id {
+    max-width: 100%;
+  }
+  .talaria-indicator-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 .talaria-core-params-form {

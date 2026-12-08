@@ -1,4 +1,12 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -6,6 +14,7 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
+  type PluginOrigin,
 } from "@talaria/types";
 import type {
   ParamFieldSpec,
@@ -13,20 +22,47 @@ import type {
   PluginManifest,
   TalariaPlugin,
 } from "@talaria/plugin-sdk";
+import {
+  loadPluginFromTypeScriptSource,
+  runStaticPurityChecks,
+} from "./plugin-validator.js";
+
+export const USER_PLUGIN_META_FILE = ".talaria-plugin-meta.json" as const;
 
 export interface PluginRegistryOptions {
   readonly pluginsDir?: string;
+  readonly userPluginsDir?: string;
 }
 
 export interface PluginReloadSummary {
   readonly loaded: readonly string[];
   readonly removed: readonly string[];
+  readonly builtinCount: number;
+  readonly userCount: number;
+}
+
+export interface PluginRegistryEntryMetadata {
+  readonly origin: PluginOrigin;
+  readonly removable: boolean;
+  readonly entryPath?: string;
+  readonly packageDir?: string;
+}
+
+interface UserPluginSidecarMeta {
+  readonly pluginId: string;
+  readonly origin: "HUMAN" | "AI";
+  readonly createdTs: number;
+  readonly updatedTs: number;
+  readonly entryFile?: string;
 }
 
 interface RegisteredPluginEntry {
   readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
-  readonly origin: "manual" | "dir";
+  readonly loadKind: "manual" | "builtin_dir" | "user_dir";
+  readonly origin: PluginOrigin;
+  readonly removable: boolean;
   readonly entryPath?: string;
+  readonly packageDir?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -256,12 +292,54 @@ function validateField(key: string, spec: ParamFieldSpec, raw: unknown): unknown
   }
 }
 
+function resolveUserPluginPackageDir(userPluginsRoot: string, entryPath: string): string {
+  const rel = path.relative(userPluginsRoot, entryPath);
+  const firstSegment = rel.split(path.sep)[0];
+  if (!firstSegment || firstSegment.startsWith("..")) {
+    return path.dirname(entryPath);
+  }
+  return path.join(userPluginsRoot, firstSegment);
+}
+
+function readUserPluginMeta(packageDir: string): UserPluginSidecarMeta | null {
+  const metaPath = path.join(packageDir, USER_PLUGIN_META_FILE);
+  if (!existsSync(metaPath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<UserPluginSidecarMeta>;
+    if (
+      typeof parsed.pluginId === "string" &&
+      (parsed.origin === "HUMAN" || parsed.origin === "AI")
+    ) {
+      return {
+        pluginId: parsed.pluginId,
+        origin: parsed.origin,
+        createdTs: typeof parsed.createdTs === "number" ? parsed.createdTs : 0,
+        updatedTs: typeof parsed.updatedTs === "number" ? parsed.updatedTs : 0,
+        ...(typeof parsed.entryFile === "string" ? { entryFile: parsed.entryFile } : {}),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function sanitizePluginDirSlug(pluginId: string): string {
+  return pluginId.replace(/[^a-zA-Z0-9._-]+/g, "_");
+}
+
 export class PluginRegistry {
   private readonly plugins = new Map<string, RegisteredPluginEntry>();
   private pluginsDir: string | undefined;
+  private userPluginsDir: string | undefined;
 
   constructor(options: PluginRegistryOptions = {}) {
     this.pluginsDir = options.pluginsDir ? path.resolve(options.pluginsDir) : undefined;
+    this.userPluginsDir = options.userPluginsDir
+      ? path.resolve(options.userPluginsDir)
+      : undefined;
   }
 
   getPluginsDir(): string | undefined {
@@ -272,15 +350,61 @@ export class PluginRegistry {
     this.pluginsDir = pluginsDir ? path.resolve(pluginsDir) : undefined;
   }
 
+  getUserPluginsDir(): string | undefined {
+    return this.userPluginsDir;
+  }
+
+  setUserPluginsDir(userPluginsDir: string | undefined): void {
+    this.userPluginsDir = userPluginsDir ? path.resolve(userPluginsDir) : undefined;
+  }
+
+  getBuiltinIds(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const [id, entry] of this.plugins.entries()) {
+      if (entry.origin === "BUILTIN") {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  getMetadata(pluginId: string): PluginRegistryEntryMetadata | undefined {
+    const entry = this.plugins.get(pluginId);
+    if (!entry) return undefined;
+    return {
+      origin: entry.origin,
+      removable: entry.removable,
+      ...(entry.entryPath !== undefined ? { entryPath: entry.entryPath } : {}),
+      ...(entry.packageDir !== undefined ? { packageDir: entry.packageDir } : {}),
+    };
+  }
+
+  listWithMetadata(): ReadonlyArray<{
+    readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+    readonly origin: PluginOrigin;
+    readonly removable: boolean;
+  }> {
+    return Array.from(this.plugins.values())
+      .map((entry) => ({
+        plugin: entry.plugin,
+        origin: entry.origin,
+        removable: entry.removable,
+      }))
+      .sort((a, b) => a.plugin.manifest.id.localeCompare(b.plugin.manifest.id));
+  }
+
   registerPlugin<TParams = Record<string, unknown>, TOutput extends PluginComputedResult = PluginComputedResult>(
     plugin: TalariaPlugin<TParams, TOutput>,
+    origin: PluginOrigin = "BUILTIN",
   ): void {
     if (!isTalariaPlugin(plugin)) {
       throw new TypeError("Invalid TalariaPlugin instance");
     }
     this.plugins.set(plugin.manifest.id, {
       plugin: plugin as unknown as TalariaPlugin<Record<string, unknown>, PluginComputedResult>,
-      origin: "manual",
+      loadKind: "manual",
+      origin,
+      removable: origin !== "BUILTIN",
     });
   }
 
@@ -326,37 +450,178 @@ export class PluginRegistry {
     return resolved;
   }
 
-  async reload(pluginsDir?: string): Promise<PluginReloadSummary> {
-    const targetDir = pluginsDir ? path.resolve(pluginsDir) : this.pluginsDir;
-    if (!targetDir) {
-      return { loaded: [], removed: [] };
+  saveUserPluginFiles(input: {
+    readonly pluginId: string;
+    readonly version: string;
+    readonly source: string;
+    readonly origin: "HUMAN" | "AI";
+    readonly nowTs: number;
+  }): { readonly packageDir: string; readonly entryPath: string } {
+    if (!this.userPluginsDir) {
+      throw new Error("Isolated userPluginsDir is not configured");
     }
-    this.pluginsDir = targetDir;
+    mkdirSync(this.userPluginsDir, { recursive: true });
+    const existing = this.plugins.get(input.pluginId);
+    const slug = sanitizePluginDirSlug(input.pluginId);
+    const packageDir = existing?.packageDir && existing.loadKind === "user_dir"
+      ? existing.packageDir
+      : path.join(this.userPluginsDir, slug);
+    const srcDir = path.join(packageDir, "src");
+    mkdirSync(srcDir, { recursive: true });
 
-    const entryFiles = discoverPluginEntries(targetDir);
+    const prevMeta = readUserPluginMeta(packageDir);
+    const createdTs = prevMeta?.createdTs && prevMeta.createdTs > 0 ? prevMeta.createdTs : input.nowTs;
+    const entryPath = path.join(srcDir, "index.ts");
+
+    writeFileSync(entryPath, input.source, "utf8");
+    writeFileSync(
+      path.join(packageDir, "package.json"),
+      `${JSON.stringify(
+        {
+          name: `@talaria-user/${slug}`,
+          version: input.version,
+          private: true,
+          type: "module",
+          main: "./src/index.ts",
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const meta: UserPluginSidecarMeta = {
+      pluginId: input.pluginId,
+      origin: input.origin,
+      createdTs,
+      updatedTs: input.nowTs,
+      entryFile: "src/index.ts",
+    };
+    writeFileSync(
+      path.join(packageDir, USER_PLUGIN_META_FILE),
+      `${JSON.stringify(meta, null, 2)}\n`,
+      "utf8",
+    );
+    return { packageDir, entryPath };
+  }
+
+  archiveUserPluginDir(
+    pluginId: string,
+    nowTs: number,
+  ): { readonly archived: boolean; readonly archivedPath?: string; readonly origin?: PluginOrigin } {
+    if (!this.userPluginsDir) {
+      return { archived: false };
+    }
+    const existing = this.plugins.get(pluginId);
+    const candidateDir =
+      existing?.packageDir && existing.loadKind === "user_dir"
+        ? existing.packageDir
+        : path.join(this.userPluginsDir, sanitizePluginDirSlug(pluginId));
+    if (!existsSync(candidateDir)) {
+      return { archived: false };
+    }
+    const trashDir = path.join(this.userPluginsDir, ".trash");
+    mkdirSync(trashDir, { recursive: true });
+    const archivedPath = path.join(
+      trashDir,
+      `${sanitizePluginDirSlug(pluginId)}-${nowTs}`,
+    );
+    renameSync(candidateDir, archivedPath);
+    return {
+      archived: true,
+      archivedPath,
+      ...(existing ? { origin: existing.origin } : {}),
+    };
+  }
+
+  async reload(pluginsDir?: string, userPluginsDir?: string): Promise<PluginReloadSummary> {
+    const targetBuiltinDir = pluginsDir ? path.resolve(pluginsDir) : this.pluginsDir;
+    const targetUserDir = userPluginsDir ? path.resolve(userPluginsDir) : this.userPluginsDir;
+    if (pluginsDir) {
+      this.pluginsDir = targetBuiltinDir;
+    }
+    if (userPluginsDir) {
+      this.userPluginsDir = targetUserDir;
+    }
+    if (!targetBuiltinDir && !targetUserDir) {
+      return { loaded: [], removed: [], builtinCount: 0, userCount: 0 };
+    }
+
     const loadedIds: string[] = [];
     const discoveredIds = new Set<string>();
+    const builtinIds = new Set<string>();
+    let builtinCount = 0;
+    let userCount = 0;
 
-    for (const entryPath of entryFiles) {
-      const mtimeMs = Math.trunc(statSync(entryPath).mtimeMs);
-      const url = `${pathToFileURL(entryPath).href}?v=${mtimeMs}`;
-      const mod = (await import(url)) as Record<string, unknown>;
-      const plugin = extractPluginFromModule(mod);
-      if (!plugin) {
-        continue;
+    if (targetBuiltinDir) {
+      const entryFiles = discoverPluginEntries(targetBuiltinDir);
+      for (const entryPath of entryFiles) {
+        const mtimeMs = Math.trunc(statSync(entryPath).mtimeMs);
+        const url = `${pathToFileURL(entryPath).href}?v=${mtimeMs}`;
+        const mod = (await import(url)) as Record<string, unknown>;
+        const plugin = extractPluginFromModule(mod);
+        if (!plugin) {
+          continue;
+        }
+        discoveredIds.add(plugin.manifest.id);
+        builtinIds.add(plugin.manifest.id);
+        this.plugins.set(plugin.manifest.id, {
+          plugin,
+          loadKind: "builtin_dir",
+          origin: "BUILTIN",
+          removable: false,
+          entryPath,
+        });
+        loadedIds.push(plugin.manifest.id);
+        builtinCount += 1;
       }
-      discoveredIds.add(plugin.manifest.id);
-      this.plugins.set(plugin.manifest.id, {
-        plugin,
-        origin: "dir",
-        entryPath,
-      });
-      loadedIds.push(plugin.manifest.id);
+    }
+
+    if (targetUserDir) {
+      const userEntries = discoverPluginEntries(targetUserDir);
+      for (const entryPath of userEntries) {
+        try {
+          const source = readFileSync(entryPath, "utf8");
+          const purityIssues = runStaticPurityChecks(source);
+          if (purityIssues.length > 0) {
+            continue;
+          }
+          const loaded = loadPluginFromTypeScriptSource(source);
+          const plugin = loaded.plugin;
+          if (!isTalariaPlugin(plugin)) {
+            continue;
+          }
+          // Protect built-in plugins and manual built-in registrations from user shadowing
+          const existing = this.plugins.get(plugin.manifest.id);
+          if (builtinIds.has(plugin.manifest.id) || existing?.origin === "BUILTIN") {
+            continue;
+          }
+          const packageDir = resolveUserPluginPackageDir(targetUserDir, entryPath);
+          const meta = readUserPluginMeta(packageDir);
+          const origin: PluginOrigin = meta?.origin ?? "HUMAN";
+          discoveredIds.add(plugin.manifest.id);
+          this.plugins.set(plugin.manifest.id, {
+            plugin,
+            loadKind: "user_dir",
+            origin,
+            removable: true,
+            entryPath,
+            packageDir,
+          });
+          loadedIds.push(plugin.manifest.id);
+          userCount += 1;
+        } catch {
+          // Skip invalid user plugin entry without crashing reload
+          continue;
+        }
+      }
     }
 
     const removedIds: string[] = [];
     for (const [id, entry] of this.plugins.entries()) {
-      if (entry.origin === "dir" && !discoveredIds.has(id)) {
+      if (
+        (entry.loadKind === "builtin_dir" || entry.loadKind === "user_dir") &&
+        !discoveredIds.has(id)
+      ) {
         this.plugins.delete(id);
         removedIds.push(id);
       }
@@ -365,6 +630,8 @@ export class PluginRegistry {
     return {
       loaded: loadedIds,
       removed: removedIds,
+      builtinCount,
+      userCount,
     };
   }
 }

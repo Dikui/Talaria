@@ -2263,7 +2263,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     // Turn on OI raw market-data subpane via unified `/` dialog
     fireEvent.click(await screen.findByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.indicators}`));
     const dialog = await screen.findByTestId("talaria-indicators-dialog");
-    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-microstructure"));
+    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-market-data"));
     fireEvent.click(within(dialog).getByTestId("talaria-toggle-subpane-oi"));
 
     // Emit market.derivatives_backfilled -> projects OI subpane via talaria.market.oi
@@ -2475,6 +2475,87 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(within(panel).getByTestId("empty-briefings")).toBeTruthy();
       expect(within(panel).getByTestId("empty-overlays")).toBeTruthy();
+    });
+  });
+
+  it("updates the open 4-tab modal and chart live on WS plugin.reloaded and supports one-click user plugin removal", async () => {
+    const { client, emitEvent } = makeFakeGatewayClient();
+    const ws = createWorkbenchTestWorkspace();
+    let currentPlugins = await client.listPlugins();
+    client.listPlugins = vi.fn(async () => currentPlugins);
+    client.removeUserPlugin = vi.fn(async (pluginId: string) => {
+      currentPlugins = currentPlugins.filter((p) => p.manifest.id !== pluginId);
+      return {
+        removed: true as const,
+        pluginId,
+        previousOrigin: "AI" as const,
+        reload: { loaded: [], removed: [pluginId], builtinCount: 1, userCount: 0 },
+      };
+    });
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.indicators}`));
+    const dialog = await screen.findByTestId("talaria-indicators-dialog");
+    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-technical"));
+    expect(within(dialog).queryByTestId("talaria-core-row-indicator.ai-hot-sma")).toBeNull();
+
+    // Hot-reload adds a new AI-authored technical indicator via WS plugin.reloaded
+    currentPlugins = [
+      ...currentPlugins,
+      {
+        manifest: {
+          id: "indicator.ai-hot-sma",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "AI Hot-Reloaded SMA",
+          paramsSchema: {},
+          seriesSchema: { sma: { label: "SMA", pane: "price", style: "line" } },
+        },
+        config: {
+          pluginId: "indicator.ai-hot-sma",
+          enabled: true,
+          params: {},
+          updatedTs: Date.now(),
+        },
+        origin: "AI",
+        removable: true,
+      },
+    ];
+
+    act(() => {
+      emitEvent({
+        type: "plugin.reloaded",
+        tsUtc: Date.now(),
+        loaded: ["indicator.ai-hot-sma"],
+        removed: [],
+        builtinCount: 1,
+        userCount: 1,
+      });
+    });
+
+    await waitFor(() => {
+      const row = within(dialog).getByTestId("talaria-core-row-indicator.ai-hot-sma");
+      expect(row.textContent).toContain("Core · Alertable");
+      expect(row.textContent).toContain("AI");
+    });
+
+    // One-click removal removes the AI user plugin without touching built-ins
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-remove-user-plugin-indicator.ai-hot-sma"));
+    });
+
+    await waitFor(() => {
+      expect(client.removeUserPlugin).toHaveBeenCalledWith("indicator.ai-hot-sma");
+      expect(within(dialog).queryByTestId("talaria-core-row-indicator.ai-hot-sma")).toBeNull();
     });
   });
 

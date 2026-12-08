@@ -281,7 +281,7 @@ export function corePluginToNativeType(pluginId: string): string {
 }
 
 export function nativeTypeToCorePlugin(nativeType: string): string | null {
-  if (!nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX)) {
+  if (!nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX) || nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE) {
     return null;
   }
   const pluginId = nativeType.slice(TALARIA_CORE_NATIVE_PREFIX.length).trim();
@@ -1479,6 +1479,15 @@ export class VelaCoreProjectionController {
   }
 
   setPlugins(plugins: readonly PluginDescriptor[]): void {
+    const nextPluginIds = new Set(plugins.map((d) => d.manifest.id));
+    const builtinIds = new Set(BUILTIN_CORE_PLUGINS.map((p) => p.pluginId));
+    for (const nativeType of Array.from(projectionRegistry.registeredNativeTypes)) {
+      const pluginId = nativeTypeToCorePlugin(nativeType);
+      if (pluginId && !nextPluginIds.has(pluginId) && !builtinIds.has(pluginId)) {
+        unregisterNativeIndicator(nativeType);
+        projectionRegistry.registeredNativeTypes.delete(nativeType);
+      }
+    }
     projectionRegistry.setPluginDescriptors(plugins);
     for (const desc of plugins) {
       const nativeType = corePluginToNativeType(desc.manifest.id);
@@ -1895,14 +1904,21 @@ export class VelaCoreProjectionController {
       this.ensureCoreNativeHandle(entry, pluginId);
     }
 
-    // Suspend/remove disabled Core indicators when activePlugins list explicitly disables them
+    // Suspend/remove disabled or uninstalled non-builtin Core indicators
     if (activePlugins) {
+      const activeIds = new Set(activePlugins.map((d) => d.manifest.id));
       const disabledIds = new Set(
         activePlugins.filter((d) => d.config?.enabled === false).map((d) => d.manifest.id),
       );
       for (const handle of entry.chart.indicators()) {
         const pluginId = handle.nativeType ? nativeTypeToCorePlugin(handle.nativeType) : null;
-        if (pluginId && disabledIds.has(pluginId)) {
+        if (
+          pluginId &&
+          (disabledIds.has(pluginId) ||
+            (!activeIds.has(pluginId) &&
+              !BUILTIN_CORE_PLUGIN_MAP.has(pluginId) &&
+              !desiredPluginIds.has(pluginId)))
+        ) {
           this.withSyncGuard(entry, () => {
             handle.remove();
           });

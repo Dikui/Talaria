@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +26,7 @@ import {
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { PermissionGateway } from "../src/permission-gateway.js";
+import { MCP_TOOL_NAMES } from "../src/mcp-server.js";
 import {
   DEFAULT_GATEWAY_PORT,
   GATEWAY_PORT_ENV_VAR,
@@ -76,6 +78,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 async function setupServer(options?: {
   dataFoundationOverrides?: Partial<DataFoundationPort>;
   mode?: "live" | "demo";
+  withPlugins?: boolean;
 }) {
   const dir = makeTempDir();
   const baseTs = 1_700_000_000_000;
@@ -104,11 +107,21 @@ async function setupServer(options?: {
     ? Object.assign(Object.create(baseDataFoundation), options.dataFoundationOverrides)
     : baseDataFoundation;
 
+  const pluginsDir = options?.withPlugins
+    ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../plugins")
+    : undefined;
+  const userPluginsDir = options?.withPlugins ? path.join(dir, "user-plugins") : undefined;
+
   const core = new DeterministicCore({
     dataFoundation,
+    ...(pluginsDir ? { pluginsDir } : {}),
+    ...(userPluginsDir ? { userPluginsDir } : {}),
     dbPath: path.join(dir, "core_state.sqlite"),
     now,
   });
+  if (options?.withPlugins) {
+    await core.initialize();
+  }
 
   const gateway = new PermissionGateway({
     dataFoundation,
@@ -433,7 +446,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(20);
+    expect(tools).toHaveLength(MCP_TOOL_NAMES.length);
 
     const res = await client.callTool({
       name: "list_instruments",
@@ -1726,6 +1739,161 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(afterClose.activeClientCount).toBe(0);
     expect(afterClose.latestActor).toBe("cursor-listener");
     expect(afterClose.latestActiveTs).toBeTypeOf("number");
+  });
+
+  // Provenance: Ticket 06 (Part 4), spec.md §5, ADR-0009 §3 | Scale: medium | Kind: spec
+  it("supports HTTP user-plugin validate, save, hot-reload (both dirs), /ws/events plugin.reloaded broadcast, and removal", async () => {
+    const { descriptor } = await setupServer({ withPlugins: true });
+
+    const ws = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.HUMAN}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    cleanups.push(() => ws.close());
+
+    const receivedEvents: CoreEvent[] = [];
+    ws.on("message", (raw) => {
+      receivedEvents.push(JSON.parse(raw.toString()) as CoreEvent);
+    });
+
+    // 1. Validate invalid bare-float plugin -> returns 200 with valid=false and line diagnostic
+    const invalidRes = await fetch(`${descriptor.baseUrl}/api/plugins/validate`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        code: `export const plugin = {
+  manifest: { id: "indicator.http-bad", version: "0.1.0", kind: "indicator", displayName: "Bad", paramsSchema: {} },
+  compute(ctx) { return { series: { s: ctx.bars.map((b) => ({ tsEvent: b.tsEvent, value: String(b.close * 1.1) })) } }; },
+};`,
+      }),
+    });
+    expect(invalidRes.status).toBe(200);
+    const invalidBody = (await invalidRes.json()) as {
+      valid: boolean;
+      diagnostics: Array<{ code: string; line?: number }>;
+    };
+    expect(invalidBody.valid).toBe(false);
+    expect(invalidBody.diagnostics.some((d) => d.code === "BARE_FLOAT_ARITHMETIC")).toBe(true);
+
+    // 2. Save invalid plugin -> 422 PLUGIN_VALIDATION_FAILED with details
+    const failSaveRes = await fetch(`${descriptor.baseUrl}/api/plugins/user`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        code: `import net from "node:net";\nexport const plugin = { manifest: { id: "indicator.bad-net", version: "0.1.0", kind: "indicator", displayName: "Bad", paramsSchema: {} }, compute: () => ({}) };`,
+      }),
+    });
+    expect(failSaveRes.status).toBe(422);
+    const failSaveBody = (await failSaveRes.json()) as { code: string; details?: { valid: boolean } };
+    expect(failSaveBody.code).toBe("PLUGIN_VALIDATION_FAILED");
+    expect(failSaveBody.details?.valid).toBe(false);
+
+    // 3. Save valid user plugin as HUMAN -> hot-reloads both dirs and broadcasts plugin.reloaded
+    const validCode = `
+      import { assertDecimalStr } from "@talaria/types";
+      export const plugin = {
+        manifest: {
+          id: "structure.http-user-level",
+          version: "0.1.0",
+          kind: "structure",
+          displayName: "HTTP User Level",
+          paramsSchema: {},
+        },
+        compute(ctx) {
+          const last = ctx.bars[ctx.bars.length - 1];
+          if (!last) return { overlays: [] };
+          return {
+            overlays: [{
+              key: "last-close",
+              kind: "key_level",
+              title: "Last Close",
+              geometry: { kind: "key_level", price: assertDecimalStr(last.close), startTs: last.tsEvent },
+            }],
+          };
+        },
+      };
+    `;
+    const saveRes = await fetch(`${descriptor.baseUrl}/api/plugins/user`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ code: validCode }),
+    });
+    expect(saveRes.status).toBe(201);
+    const saveBody = (await saveRes.json()) as {
+      saved: boolean;
+      pluginId: string;
+      origin: string;
+      reload: { builtinCount: number; userCount: number };
+    };
+    expect(saveBody).toMatchObject({
+      saved: true,
+      pluginId: "structure.http-user-level",
+      origin: "HUMAN",
+      reload: { builtinCount: 11, userCount: 1 },
+    });
+
+    for (let i = 0; i < 30 && !receivedEvents.some((e) => e.type === "plugin.reloaded"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const reloadEvent = receivedEvents.find((e) => e.type === "plugin.reloaded");
+    expect(reloadEvent).toBeDefined();
+    if (reloadEvent && reloadEvent.type === "plugin.reloaded") {
+      expect(reloadEvent.builtinCount).toBe(11);
+      expect(reloadEvent.userCount).toBe(1);
+      expect(reloadEvent.loaded).toContain("structure.http-user-level");
+    }
+
+    // 4. Explicit POST /api/plugins/reload reloads both built-in and user plugins
+    const reloadRes = await fetch(`${descriptor.baseUrl}/api/plugins/reload`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(reloadRes.status).toBe(200);
+    const reloadBody = (await reloadRes.json()) as { builtinCount: number; userCount: number };
+    expect(reloadBody).toMatchObject({ builtinCount: 11, userCount: 1 });
+
+    // 5. Built-in plugin cannot be deleted (403 BUILTIN_PLUGIN_PROTECTED)
+    const delBuiltinRes = await fetch(`${descriptor.baseUrl}/api/plugins/user/structure.fvg`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    expect(delBuiltinRes.status).toBe(403);
+
+    // 6. EXTERNAL_AGENT cannot delete HUMAN plugin (403 CROSS_SOURCE_MUTATION_DENIED)
+    const crossDelRes = await fetch(
+      `${descriptor.baseUrl}/api/plugins/user/structure.http-user-level`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+      },
+    );
+    expect(crossDelRes.status).toBe(403);
+
+    // 7. HUMAN removes user plugin -> succeeds & removes from GET /api/plugins
+    const delUserRes = await fetch(
+      `${descriptor.baseUrl}/api/plugins/user/structure.http-user-level`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+      },
+    );
+    expect(delUserRes.status).toBe(200);
+    const listAfter = await fetch(`${descriptor.baseUrl}/api/plugins`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    const listAfterJson = (await listAfter.json()) as Array<{ manifest: { id: string } }>;
+    expect(listAfterJson.some((p) => p.manifest.id === "structure.http-user-level")).toBe(false);
+    expect(listAfterJson).toHaveLength(11);
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec

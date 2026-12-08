@@ -32,6 +32,7 @@ export interface StreamTarget {
 export interface TalariaDaemonOptions {
   readonly dataDir?: string;
   readonly pluginsDir?: string;
+  readonly userPluginsDir?: string;
   readonly port?: number;
   readonly demoFixtures?: boolean;
   readonly live?: boolean;
@@ -196,6 +197,9 @@ export async function startTalariaDaemon(
   const mode: DaemonRunMode = options.demoFixtures ? "demo" : "live";
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveDefaultDataDir(mode);
   const pluginsDir = resolvePluginsDir(options.pluginsDir);
+  const userPluginsDir = options.userPluginsDir
+    ? path.resolve(options.userPluginsDir)
+    : path.join(dataDir, "user-plugins");
   const now = options.now ?? (() => Date.now());
   assertAndRecordDataDirMode(dataDir, mode, now());
 
@@ -226,7 +230,7 @@ export async function startTalariaDaemon(
     now,
   });
 
-  const registry = new PluginRegistry({ pluginsDir });
+  const registry = new PluginRegistry({ pluginsDir, userPluginsDir });
   const core = new DeterministicCore({
     dataFoundation,
     registry,

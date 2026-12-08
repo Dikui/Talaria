@@ -636,6 +636,7 @@ describe("TalariaDaemon", () => {
       cleanups.push(() => daemon2.stop());
       expect(daemon2.descriptor.port).toBe(fixedPort);
       expect(daemon2.descriptor.tokens.EXTERNAL_AGENT).toBe(token1);
+      expect(daemon2.registry.getUserPluginsDir()).toBe(path.join(dataDir, "user-plugins"));
     } finally {
       if (prevEnv === undefined) {
         delete process.env.TALARIA_GATEWAY_PORT;

@@ -175,6 +175,8 @@ export interface WorkbenchContextValue {
   toggleSourceFilter(source: OutputSource): void;
   toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
   togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;
+  reloadPlugins?(): Promise<void>;
+  removeUserPlugin?(pluginId: string): Promise<void>;
   addHumanKeyLevel(title: string, price: DecimalStr): Promise<void>;
   editOverlayAsHuman(
     overlayId: string,

@@ -52,7 +52,7 @@ import {
 import type { WatchlistListFilter } from "./watchlist-store.js";
 import { CoreEventStreamImpl } from "./event-stream.js";
 import { DisabledExecutionSeam } from "./execution-seam.js";
-import { PluginRegistry } from "./plugin-registry.js";
+import { PluginRegistry, type PluginReloadSummary } from "./plugin-registry.js";
 
 const FinDecimal = Decimal.clone({
   precision: 34,
@@ -65,6 +65,7 @@ export interface DeterministicCoreOptions {
   readonly dataFoundation: DataFoundationPort;
   readonly registry?: PluginRegistry;
   readonly pluginsDir?: string;
+  readonly userPluginsDir?: string;
   readonly dbPath?: string;
   readonly defaultLimitBars?: number;
   readonly defaultPluginEnabled?: boolean;
@@ -274,7 +275,11 @@ export class DeterministicCore implements DeterministicCorePort {
   constructor(options: DeterministicCoreOptions) {
     this.dataFoundation = options.dataFoundation;
     this.registry =
-      options.registry ?? new PluginRegistry({ pluginsDir: options.pluginsDir });
+      options.registry ??
+      new PluginRegistry({
+        pluginsDir: options.pluginsDir,
+        userPluginsDir: options.userPluginsDir,
+      });
     this.store = new CoreStateStore({ dbPath: options.dbPath });
     this.eventStreamImpl = new CoreEventStreamImpl();
     this.eventStream = this.eventStreamImpl;
@@ -415,7 +420,7 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   async initialize(): Promise<void> {
-    if (this.registry.getPluginsDir()) {
+    if (this.registry.getPluginsDir() || this.registry.getUserPluginsDir()) {
       await this.registry.reload();
     }
     const pinned = this.store.listPinnedCollectors();
@@ -483,6 +488,33 @@ export class DeterministicCore implements DeterministicCorePort {
         );
       }
     }
+  }
+
+  async reloadPlugins(): Promise<PluginReloadSummary> {
+    return this.enqueue(async () => {
+      const summary = await this.registry.reload();
+      const tsUtc = this.now();
+      for (const removedId of summary.removed) {
+        this.store.deactivateAllOverlaysForPlugin(removedId, tsUtc);
+        this.store.deletePluginConfig(removedId);
+      }
+      if (this.trackedViews.size > 0) {
+        for (const view of this.trackedViews.values()) {
+          await this.computeChartStateInternal(view.instrumentId, view.timeframe, view.cutoffTs, {
+            persistOverlays: true,
+          });
+        }
+      }
+      this.eventStreamImpl.emit({
+        type: "plugin.reloaded",
+        tsUtc,
+        loaded: summary.loaded,
+        removed: summary.removed,
+        builtinCount: summary.builtinCount,
+        userCount: summary.userCount,
+      });
+      return summary;
+    });
   }
 
   getOverlay(overlayId: string): ChartOverlay | null {

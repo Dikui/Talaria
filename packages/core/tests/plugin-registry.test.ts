@@ -244,4 +244,76 @@ describe("PluginRegistry", () => {
       }),
     ).toThrow(TypeError);
   });
+
+  it("reloads both built-in pluginsDir and isolated userPluginsDir while protecting built-in IDs", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const workspacePluginsDir = path.resolve(here, "../../../plugins");
+    const userPluginsDir = makeTempDir("talaria-user-plugins-");
+
+    const registry = new PluginRegistry({
+      pluginsDir: workspacePluginsDir,
+      userPluginsDir,
+    });
+    const first = await registry.reload();
+    expect(first.builtinCount).toBe(11);
+    expect(first.userCount).toBe(0);
+
+    registry.saveUserPluginFiles({
+      pluginId: "indicator.user-custom-ts",
+      version: "0.1.0",
+      origin: "AI",
+      nowTs: 1_700_000_000_000,
+      source: `
+        import { assertDecimalStr } from "@talaria/types";
+        export const plugin = {
+          manifest: {
+            id: "indicator.user-custom-ts",
+            version: "0.1.0",
+            kind: "indicator",
+            displayName: "User Custom TS",
+            paramsSchema: {},
+          },
+          compute(ctx) {
+            return {
+              series: {
+                closeCopy: ctx.bars.map((b) => ({ tsEvent: b.tsEvent, value: assertDecimalStr(b.close) })),
+              },
+            };
+          },
+        };
+      `,
+    });
+
+    // Attempt to shadow a built-in plugin inside userPluginsDir -> must be ignored
+    const shadowDir = path.join(userPluginsDir, "shadow-fvg");
+    mkdirSync(shadowDir, { recursive: true });
+    writeFileSync(
+      path.join(shadowDir, "index.ts"),
+      `export const plugin = {
+        manifest: { id: "structure.fvg", version: "9.9.9", kind: "structure", displayName: "Shadow", paramsSchema: {} },
+        compute: () => ({ overlays: [] }),
+      };`,
+    );
+
+    const second = await registry.reload();
+    expect(second.builtinCount).toBe(11);
+    expect(second.userCount).toBe(1);
+    expect(registry.getMetadata("structure.fvg")).toMatchObject({
+      origin: "BUILTIN",
+      removable: false,
+    });
+    expect(registry.get("structure.fvg")?.manifest.version).not.toBe("9.9.9");
+    expect(registry.getMetadata("indicator.user-custom-ts")).toMatchObject({
+      origin: "AI",
+      removable: true,
+    });
+
+    const archived = registry.archiveUserPluginDir("indicator.user-custom-ts", 1_700_000_005_000);
+    expect(archived.archived).toBe(true);
+
+    const third = await registry.reload();
+    expect(third.removed).toContain("indicator.user-custom-ts");
+    expect(third.userCount).toBe(0);
+    expect(registry.get("indicator.user-custom-ts")).toBeUndefined();
+  });
 });

@@ -504,6 +504,12 @@ export function VelaWorkbenchHost({
     onTogglePlugin: async (pluginId, enabled, params) => {
       await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
     },
+    onRemoveUserPlugin: async (pluginId) => {
+      await workbenchCtxRef.current?.removeUserPlugin?.(pluginId);
+    },
+    onReloadPlugins: async () => {
+      await workbenchCtxRef.current?.reloadPlugins?.();
+    },
     onToggleMarketDataSubpane: (key) => {
       const targetCellId =
         workspaceRef.current?.active?.id ?? workspaceRef.current?.cells()[0]?.id ?? activeCellId;
@@ -798,6 +804,10 @@ export function VelaWorkbenchHost({
       onTogglePlugin: (pluginId, enabled, params) =>
         chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
         Promise.resolve(),
+      onRemoveUserPlugin: (pluginId) =>
+        chromeCallbacksRef.current.onRemoveUserPlugin?.(pluginId) ?? Promise.resolve(),
+      onReloadPlugins: () =>
+        chromeCallbacksRef.current.onReloadPlugins?.() ?? Promise.resolve(),
       onToggleMarketDataSubpane: (key) => chromeCallbacksRef.current.onToggleMarketDataSubpane?.(key),
       onCreatePriceAlert: (input) =>
         chromeCallbacksRef.current.onCreatePriceAlert?.(input) ?? Promise.resolve(),
@@ -1135,7 +1145,7 @@ export function VelaWorkbenchHost({
     const sig = effectivePlugins
       .map(
         (p) =>
-          `${p.manifest.id}:${p.config?.enabled !== false}:${JSON.stringify(p.config?.params ?? {})}`,
+          `${p.manifest.id}:${p.manifest.version}:${p.origin ?? "BUILTIN"}:${p.removable ? 1 : 0}:${p.config?.enabled !== false}:${JSON.stringify(p.config?.params ?? {})}`,
       )
       .join("|");
     const prevSig = prevPluginSigRef.current;

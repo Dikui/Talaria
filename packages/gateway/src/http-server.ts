@@ -1474,6 +1474,41 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/plugins/validate") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const report = await this.gateway.validateUserPlugin(ctx, {
+          code: typeof body.code === "string" ? body.code : (undefined as unknown as string),
+          ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/plugins/user") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const result = await this.gateway.saveUserPlugin(ctx, {
+          code: typeof body.code === "string" ? body.code : (undefined as unknown as string),
+          ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+          ...(typeof body.hotReload === "boolean" ? { hotReload: body.hotReload } : {}),
+          ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/plugins/reload") {
+        const summary = await this.gateway.reloadPlugins(ctx);
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/plugins/user/")) {
+        const pluginId = decodePathParam(pathname.slice("/api/plugins/user/".length));
+        const result = await this.gateway.removeUserPlugin(ctx, pluginId);
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (method === "PUT" && pathname.startsWith("/api/plugins/")) {
         const pluginId = decodePathParam(pathname.slice("/api/plugins/".length));
         const body = await readJsonObject(req, this.maxBodyBytes);
@@ -1882,7 +1917,11 @@ export class GatewayServer {
           );
         }
         if (!res.headersSent) {
-          sendJson(res, error.statusCode, { error: error.message, code: error.code });
+          sendJson(res, error.statusCode, {
+            error: error.message,
+            code: error.code,
+            ...(error.details !== undefined ? { details: error.details } : {}),
+          });
         }
         return;
       }
