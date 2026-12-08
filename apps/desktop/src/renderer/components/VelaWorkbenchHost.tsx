@@ -45,9 +45,15 @@ import {
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import { timeframeToMs } from "../lib/format.js";
-import type { PluginDescriptor, TalariaGatewayClient } from "../lib/gateway-client.js";
+import type {
+  ExternalAgentActivitySummary,
+  PluginDescriptor,
+  TalariaGatewayClient,
+} from "../lib/gateway-client.js";
+import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
+import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
@@ -312,6 +318,9 @@ export function VelaWorkbenchHost({
 
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountedMode, setMountedMode] = useState<"vela" | "fallback">("vela");
+  const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
+  const [externalAgentActivity, setExternalAgentActivity] =
+    useState<ExternalAgentActivitySummary | null>(null);
   const [loadingCount, setLoadingCount] = useState<number>(0);
   const [lastBarsLoaded, setLastBarsLoaded] = useState<{
     readonly instrumentId: string;
@@ -332,6 +341,7 @@ export function VelaWorkbenchHost({
   });
 
   const isZh = locale === "zh-CN";
+  const connectT = useMemo(() => getWorkbenchMessages(locale).externalAiConnect, [locale]);
   const copy = useMemo(
     () => ({
       badge: isZh ? "Vela 工作台" : "Vela Workspace",
@@ -436,12 +446,14 @@ export function VelaWorkbenchHost({
       latestPrice,
       inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
+      externalAgentActivity,
     };
   }, [
     activeMarketSubpanes,
     effectiveDrafts,
     effectivePlugins,
     effectiveSnapshotId,
+    externalAgentActivity,
     initialSymbol,
     locale,
     snapshotReplayState.active,
@@ -467,6 +479,9 @@ export function VelaWorkbenchHost({
       }
       const ctx = workbenchCtxRef.current;
       ctx?.openDownloadsModal(ctx.activeInstrument ?? undefined);
+    },
+    onOpenExternalAiConnect: () => {
+      setExternalAiConnectOpen(true);
     },
     onFreezeSnapshot: async () => {
       const ctx = workbenchCtxRef.current;
@@ -567,6 +582,27 @@ export function VelaWorkbenchHost({
       setAlertsDockState(nextDockState);
     },
   };
+
+  useEffect(() => {
+    if (!gatewayClient.getExternalAgentActivity) return;
+    let active = true;
+    const poll = () => {
+      void gatewayClient
+        .getExternalAgentActivity!()
+        .then((summary) => {
+          if (active) {
+            setExternalAgentActivity(summary);
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 10_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [gatewayClient]);
 
   const syncActiveMarketToContext = useCallback(() => {
     const ws = workspaceRef.current;
@@ -744,6 +780,7 @@ export function VelaWorkbenchHost({
 
     const stableChromeCallbacks: TalariaChromeCallbacks = {
       onOpenDownloads: () => chromeCallbacksRef.current.onOpenDownloads?.(),
+      onOpenExternalAiConnect: () => chromeCallbacksRef.current.onOpenExternalAiConnect?.(),
       onFreezeSnapshot: () =>
         chromeCallbacksRef.current.onFreezeSnapshot?.() ?? Promise.resolve(null),
       onTriggerLatchingStop: (reason) =>
@@ -1278,6 +1315,29 @@ export function VelaWorkbenchHost({
         >
           <button
             type="button"
+            className={`btn-secondary btn-xs external-ai-trigger-btn ${
+              externalAgentActivity?.status === "online" ? "is-online" : "is-idle"
+            }`}
+            data-testid="external-ai-connect-trigger"
+            data-agent-status={
+              workbenchCtx?.wsStatus === "disconnected"
+                ? "disconnected"
+                : externalAgentActivity?.status === "online"
+                  ? "online"
+                  : "idle"
+            }
+            onClick={() => setExternalAiConnectOpen(true)}
+          >
+            <span className="external-ai-trigger-dot" aria-hidden="true" />
+            <span>{connectT.triggerLabel}</span>
+            {externalAgentActivity && externalAgentActivity.activeClientCount > 0 && (
+              <span className="external-ai-trigger-count">
+                {externalAgentActivity.activeClientCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             className="btn-secondary btn-xs"
             data-testid="vela-replay-toggle"
             disabled={
@@ -1546,6 +1606,16 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}
+      <ExternalAiConnectModal
+        open={externalAiConnectOpen}
+        onClose={() => setExternalAiConnectOpen(false)}
+        locale={locale}
+        theme={theme}
+        gatewayClient={gatewayClient}
+        wsStatus={workbenchCtx?.wsStatus}
+        activity={externalAgentActivity}
+        onActivityUpdated={setExternalAgentActivity}
+      />
     </section>
   );
 }

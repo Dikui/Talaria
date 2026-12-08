@@ -2189,6 +2189,56 @@ export class PermissionGateway {
     };
   }
 
+  /** Authorizes read-only external-agent activity polling without flooding ALLOW audits. */
+  authorizeExternalAgentActivityRead(ctx: GatewayCallerContext): void {
+    this.authorizeOrThrow(ctx, "core.read", "system:external_agent_activity", null, true);
+  }
+
+  /** Authorizes HUMAN-only access to the external-agent connection & credential summary. */
+  authorizeExternalAgentConnectRead(ctx: GatewayCallerContext): void {
+    const resource = "system:external_agent_connect";
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to read external-agent credentials`,
+      );
+    }
+    this.authorizeOrThrow(ctx, "core.read", resource);
+  }
+
+  /** Authorizes HUMAN-only rotation of the persisted EXTERNAL_AGENT credential. */
+  authorizeExternalAgentTokenRotate(ctx: GatewayCallerContext): void {
+    const resource = "credential:external_agent";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Human ${ctx.actorId} rotated EXTERNAL_AGENT credential`,
+    );
+  }
+
+  /** Reads the latest recorded ALLOW audit for EXTERNAL_AGENT without writing an audit entry. */
+  peekLatestExternalAgentActivity(): { readonly tsUtc: number; readonly actor: string } | null {
+    const [latest] = this.store.listAuditRecords({
+      principal: "EXTERNAL_AGENT",
+      decision: "ALLOW",
+      limit: 1,
+    });
+    if (!latest) return null;
+    const reportedMatch = /\[reportedActor=([^\]]+)\]/.exec(latest.reason);
+    const actor = reportedMatch?.[1]?.trim() || latest.actorId;
+    return {
+      tsUtc: latest.tsUtc,
+      actor,
+    };
+  }
+
   async triggerLatchingStop(
     ctx: GatewayCallerContext,
     reason: string,

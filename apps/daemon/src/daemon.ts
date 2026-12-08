@@ -265,7 +265,7 @@ export async function startTalariaDaemon(
   const server = new GatewayServer({
     gateway,
     dataDir,
-    port: options.port ?? 0,
+    ...(options.port !== undefined ? { port: options.port } : {}),
     mode,
     now,
   });

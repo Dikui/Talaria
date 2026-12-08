@@ -148,6 +148,40 @@ export interface PinnedCollectorsResponse {
   readonly instrumentIds: readonly string[];
 }
 
+export interface ExternalAgentClientSummary {
+  readonly kind: "mcp" | "ws";
+  readonly sessionId: string;
+  readonly actorId: string;
+  readonly reportedActor?: string;
+  readonly connectedTs: number;
+  readonly lastActiveTs: number;
+}
+
+export interface ExternalAgentActivitySummary {
+  readonly status: "online" | "idle";
+  readonly activeMcpClients: number;
+  readonly activeWsClients: number;
+  readonly activeClientCount: number;
+  readonly latestActiveTs: number | null;
+  readonly latestActor: string | null;
+  readonly clients: readonly ExternalAgentClientSummary[];
+}
+
+export interface ExternalAgentConnectionInfo {
+  readonly daemonStatus: "running";
+  readonly mode: "live" | "demo";
+  readonly tradingMode: string;
+  readonly host: "127.0.0.1";
+  readonly port: number;
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly mcpUrl: string;
+  readonly externalAgentToken: string;
+  readonly rotatedTs: number;
+  readonly persistedCredential: boolean;
+  readonly activity: ExternalAgentActivitySummary;
+}
+
 export type WsConnectionStatus = "connected" | "connecting" | "disconnected";
 
 export interface TalariaGatewayClient {
@@ -237,6 +271,9 @@ export interface TalariaGatewayClient {
   listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
   getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
   cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  getExternalAgentActivity?(): Promise<ExternalAgentActivitySummary>;
+  getExternalAgentConnectInfo?(): Promise<ExternalAgentConnectionInfo>;
+  rotateExternalAgentToken?(): Promise<ExternalAgentConnectionInfo>;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
     onStatus?: (status: WsConnectionStatus) => void,
@@ -652,6 +689,21 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   cancelResearchJob(jobId: string): Promise<ResearchScanJobRecord> {
     return this.requestJson(`/api/research/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  getExternalAgentActivity(): Promise<ExternalAgentActivitySummary> {
+    return this.requestJson("/api/external-agent/activity");
+  }
+
+  getExternalAgentConnectInfo(): Promise<ExternalAgentConnectionInfo> {
+    return this.requestJson("/api/external-agent/connect");
+  }
+
+  rotateExternalAgentToken(): Promise<ExternalAgentConnectionInfo> {
+    return this.requestJson("/api/external-agent/rotate", {
       method: "POST",
       body: JSON.stringify({}),
     });

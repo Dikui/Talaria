@@ -10,6 +10,13 @@ export {
   type VelaWorkspaceLike,
 } from "./renderer/components/VelaWorkbenchHost.js";
 export {
+  ExternalAiConnectModal,
+  buildExternalAiClientConfigs,
+  type ExternalAiClientConfigSnippet,
+  type ExternalAiClientTarget,
+  type ExternalAiConnectModalProps,
+} from "./renderer/components/ExternalAiConnectModal.js";
+export {
   DaemonManager,
   type DaemonManagerOptions,
   type DaemonRunMode,
@@ -24,6 +31,9 @@ export {
   GatewayHttpError,
   HttpGatewayClient,
   type ChartStateResponse,
+  type ExternalAgentActivitySummary,
+  type ExternalAgentClientSummary,
+  type ExternalAgentConnectionInfo,
   type HumanOverlayEditInput,
   type OverlayFilterInput,
   type PluginDescriptor,

@@ -15,7 +15,15 @@ export {
   type GatewayStoreOptions,
 } from "./gateway-store.js";
 export {
+  DEFAULT_GATEWAY_PORT,
+  GATEWAY_PORT_ENV_VAR,
   GatewayServer,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
+  resolveGatewayPort,
+  type ExternalAgentActivitySummary,
+  type ExternalAgentClientSummary,
+  type ExternalAgentConnectionInfo,
   type GatewayServerMode,
   type GatewayServerOptions,
   type ServiceDescriptor,

@@ -89,7 +89,7 @@ function printUsage(): void {
       "Options:",
       "  --data-dir <path>      Override data directory (default: TALARIA_DATA_DIR or ~/.talaria/v2-data; ~/.talaria/v2-demo-data with --demo-fixtures)",
       "  --plugins-dir <path>   Override plugins directory",
-      "  --port <number>        Loopback HTTP/WS/MCP port (default: 0 for ephemeral)",
+      "  --port <number>        Loopback HTTP/WS/MCP port (default: 47821 or TALARIA_GATEWAY_PORT; pass 0 for ephemeral)",
       "  --demo-fixtures        Run offline with deterministic sample bars & derivatives",
       "  --live                 Start Binance USDT-M live feed stream",
       "  -h, --help             Show help",
