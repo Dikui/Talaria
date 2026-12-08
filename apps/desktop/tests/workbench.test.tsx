@@ -710,6 +710,9 @@ function makeFakeGatewayClient(overrides?: {
     editOverlayAsHuman: vi.fn(),
     reviewDraft: vi.fn(),
     upsertAlertRule: vi.fn(),
+    pauseAlertRule: vi.fn(),
+    resumeAlertRule: vi.fn(),
+    disableAlertRule: vi.fn(),
     releaseLatchingStop: vi.fn(),
     triggerLatchingStop: vi.fn(),
     freezeSnapshot: vi.fn(),
@@ -900,14 +903,39 @@ function makeFakeGatewayClient(overrides?: {
       }
       return { draft: updated };
     },
-    listAlertRules: async () => alerts,
+    listAlertRules: async () => alerts.filter((a) => (a.status ?? (a.enabled ? "active" : "paused")) !== "deactivated"),
     upsertAlertRule: async (rule) => {
       calls.upsertAlertRule(rule);
-      alerts = [...alerts, rule];
-      return rule;
+      const nextRule: AlertRule = {
+        ...rule,
+        source: rule.source ?? "HUMAN",
+        status: rule.status ?? (rule.enabled ? "active" : "paused"),
+      };
+      const exists = alerts.some((a) => a.alertId === nextRule.alertId);
+      alerts = exists
+        ? alerts.map((a) => (a.alertId === nextRule.alertId ? nextRule : a))
+        : [...alerts, nextRule];
+      return nextRule;
+    },
+    pauseAlertRule: async (alertId) => {
+      calls.pauseAlertRule(alertId);
+      alerts = alerts.map((a) =>
+        a.alertId === alertId ? { ...a, status: "paused", enabled: false } : a,
+      );
+      return alerts.find((a) => a.alertId === alertId)!;
+    },
+    resumeAlertRule: async (alertId) => {
+      calls.resumeAlertRule(alertId);
+      alerts = alerts.map((a) =>
+        a.alertId === alertId ? { ...a, status: "active", enabled: true } : a,
+      );
+      return alerts.find((a) => a.alertId === alertId)!;
     },
     disableAlertRule: async (alertId) => {
-      alerts = alerts.map((a) => (a.alertId === alertId ? { ...a, enabled: false } : a));
+      calls.disableAlertRule(alertId);
+      alerts = alerts.map((a) =>
+        a.alertId === alertId ? { ...a, status: "deactivated", enabled: false } : a,
+      );
       return {
         deleted: true,
         alert: alerts.find((a) => a.alertId === alertId)!,
@@ -2447,6 +2475,143 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(within(panel).getByTestId("empty-briefings")).toBeTruthy();
       expect(within(panel).getByTestId("empty-overlays")).toBeTruthy();
+    });
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("renders HUMAN/SCRIPT/AI alert origins, pause/resume/soft-deactivate lifecycle, long names, and empty states across 1440/390, light/dark, and zh-CN/en", async () => {
+    const setViewportWidth = (width: number) => {
+      Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: width });
+      window.dispatchEvent(new Event("resize"));
+    };
+    setViewportWidth(1440);
+    const { client, calls } = makeFakeGatewayClient({
+      alerts: [
+        {
+          alertId: "alert-human-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          name: "VeryLongHumanAlertNameWithoutSpacesToVerifyWrapAnywhereAt390pxAnd1440pxViewports",
+          condition: { kind: "price_cross_above", threshold: assertDecimalStr("52000") },
+          source: "HUMAN",
+          status: "active",
+          enabled: true,
+          cooldownMs: 60_000,
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+        {
+          alertId: "alert-script-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          name: "Script BOS Trigger",
+          condition: { kind: "price_cross_below", threshold: assertDecimalStr("48000") },
+          source: "SCRIPT",
+          status: "active",
+          enabled: true,
+          cooldownMs: 60_000,
+          createdTs: 1_700_000_001_000,
+          updatedTs: 1_700_000_001_000,
+        },
+        {
+          alertId: "alert-ai-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          name: "AI Sweep Reclaim Watch",
+          condition: { kind: "price_cross_above", threshold: assertDecimalStr("50800") },
+          source: "AI",
+          status: "paused",
+          enabled: false,
+          snapshotId: "snap-1",
+          actorId: "antigravity",
+          traceRef: "trace-ui-1",
+          cooldownMs: 60_000,
+          createdTs: 1_700_000_002_000,
+          updatedTs: 1_700_000_002_000,
+        },
+      ],
+    });
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("vela-alerts-dock-toggle"));
+    fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-alerts"));
+    const panel = await screen.findByTestId("panel-alerts-audit");
+
+    await waitFor(() => {
+      expect(within(panel).getByTestId("alert-card-alert-human-1")).toBeTruthy();
+      expect(within(panel).getByTestId("alert-card-alert-script-1")).toBeTruthy();
+      expect(within(panel).getByTestId("alert-card-alert-ai-1")).toBeTruthy();
+    });
+
+    // Origin and status badges in zh-CN
+    expect(within(panel).getByTestId("alert-source-badge-alert-human-1").textContent).toBe("人工");
+    expect(within(panel).getByTestId("alert-source-badge-alert-script-1").textContent).toBe("脚本");
+    expect(within(panel).getByTestId("alert-source-badge-alert-ai-1").textContent).toBe("AI");
+    expect(within(panel).getByTestId("alert-status-badge-alert-human-1").textContent).toBe("监控中");
+    expect(within(panel).getByTestId("alert-status-badge-alert-ai-1").textContent).toBe("已暂停");
+
+    // Long name wraps safely
+    expect(within(panel).getByTestId("alert-name-alert-human-1").className).toContain("wrap-anywhere");
+
+    // Non-HUMAN alerts show source-scoped isolation hint without cross-source buttons
+    expect(within(panel).getByTestId("alert-scope-hint-alert-ai-1").textContent).toContain("AI");
+    expect(within(panel).queryByTestId("disable-alert-alert-ai-1")).toBeNull();
+    expect(within(panel).queryByTestId("disable-alert-alert-script-1")).toBeNull();
+
+    // Pause -> Resume HUMAN alert
+    fireEvent.click(within(panel).getByTestId("pause-alert-alert-human-1"));
+    await waitFor(() => {
+      expect(calls.pauseAlertRule).toHaveBeenCalledWith("alert-human-1");
+      expect(within(panel).getByTestId("alert-status-badge-alert-human-1").textContent).toBe("已暂停");
+      expect(within(panel).getByTestId("resume-alert-alert-human-1")).toBeTruthy();
+    });
+
+    fireEvent.click(within(panel).getByTestId("resume-alert-alert-human-1"));
+    await waitFor(() => {
+      expect(calls.resumeAlertRule).toHaveBeenCalledWith("alert-human-1");
+      expect(within(panel).getByTestId("alert-status-badge-alert-human-1").textContent).toBe("监控中");
+    });
+
+    // Switch to light theme, English locale, and 390px viewport
+    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    setViewportWidth(390);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
+      expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
+      expect(within(panel).getByTestId("alert-source-badge-alert-script-1").textContent).toBe("SCRIPT");
+      expect(within(panel).getByTestId("alert-status-badge-alert-ai-1").textContent).toBe("Paused");
+    });
+
+    // Filter by AI source chip, then reset to ALL and soft-deactivate HUMAN alert
+    fireEvent.click(within(panel).getByTestId("alert-source-filter-AI"));
+    await waitFor(() => {
+      expect(within(panel).queryByTestId("alert-card-alert-human-1")).toBeNull();
+      expect(within(panel).getByTestId("alert-card-alert-ai-1")).toBeTruthy();
+    });
+
+    fireEvent.click(within(panel).getByTestId("alert-source-filter-ALL"));
+    fireEvent.click(within(panel).getByTestId("disable-alert-alert-human-1"));
+    await waitFor(() => {
+      expect(calls.disableAlertRule).toHaveBeenCalledWith("alert-human-1");
+      expect(within(panel).queryByTestId("alert-card-alert-human-1")).toBeNull();
+    });
+
+    // Filter to HUMAN when none left -> renders empty state cleanly
+    fireEvent.click(within(panel).getByTestId("alert-source-filter-HUMAN"));
+    await waitFor(() => {
+      expect(within(panel).getByTestId("empty-alerts")).toBeTruthy();
     });
   });
 });

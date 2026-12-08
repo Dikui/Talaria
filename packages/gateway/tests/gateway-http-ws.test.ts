@@ -433,7 +433,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(17);
 
     const res = await client.callTool({
       name: "list_instruments",
@@ -692,6 +692,16 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(microBody.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-http-1"]);
     expect(microBody.coverage?.venue).toBe("okx");
 
+    const scriptPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(scriptPinRes.status).toBe(403);
+
     const agentPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
       method: "POST",
       headers: {
@@ -700,7 +710,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       },
       body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
     });
-    expect(agentPinRes.status).toBe(403);
+    expect(agentPinRes.status).toBe(200);
+    expect(await agentPinRes.json()).toEqual({ instrumentIds: ["OKX:BTC-USDT-PERP"] });
 
     const badPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
       method: "POST",
@@ -1715,5 +1726,193 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(afterClose.activeClientCount).toBe(0);
     expect(afterClose.latestActor).toBe("cursor-listener");
     expect(afterClose.latestActiveTs).toBeTypeOf("number");
+  });
+
+  // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
+  it("supports 3-source AlertRule HTTP lifecycle, Watchlists, Pinned Collector add/remove, and WS alert.updated/watchlist.updated", async () => {
+    const { descriptor, core, baseTs } = await setupServer();
+
+    const ws = new WebSocket(descriptor.wsUrl, {
+      headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    cleanups.push(() => ws.close());
+
+    const wsEvents: CoreEvent[] = [];
+    ws.on("message", (data) => {
+      wsEvents.push(JSON.parse(data.toString("utf8")) as CoreEvent);
+    });
+
+    // Seed HUMAN & SCRIPT alerts
+    const humanAlertRes = await fetch(`${descriptor.baseUrl}/api/alerts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        alertId: "http-human-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Human HTTP Alert",
+        condition: { kind: "price_cross_above", threshold: "52000.0" },
+        enabled: true,
+        cooldownMs: 60_000,
+        createdTs: baseTs,
+        updatedTs: baseTs,
+      }),
+    });
+    expect(humanAlertRes.status).toBe(201);
+
+    await core.upsertAlertRule({
+      alertId: "http-script-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Script HTTP Alert",
+      condition: { kind: "price_cross_below", threshold: assertDecimalStr("48000.0") },
+      source: "SCRIPT",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+
+    // EXTERNAL_AGENT creates AI alert, patches, pauses, resumes, soft-deactivates
+    const aiCreateRes = await fetch(`${descriptor.baseUrl}/api/alerts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        alertId: "http-ai-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "AI HTTP Alert",
+        condition: { kind: "price_cross_above", threshold: "51000.0" },
+        traceRef: "trace-http-1",
+      }),
+    });
+    expect(aiCreateRes.status).toBe(201);
+    const createdAi = (await aiCreateRes.json()) as AlertRule;
+    expect(createdAi.source).toBe("AI");
+    expect(createdAi.status).toBe("active");
+
+    const aiPatchRes = await fetch(`${descriptor.baseUrl}/api/alerts/http-ai-1`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ name: "AI HTTP Alert Updated" }),
+    });
+    expect(aiPatchRes.status).toBe(200);
+    expect(((await aiPatchRes.json()) as AlertRule).name).toBe("AI HTTP Alert Updated");
+
+    const aiPauseRes = await fetch(`${descriptor.baseUrl}/api/alerts/http-ai-1/pause`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(aiPauseRes.status).toBe(200);
+    expect(((await aiPauseRes.json()) as AlertRule).status).toBe("paused");
+
+    // Cross-source pause on HUMAN alert -> 403 FORBIDDEN
+    const crossPauseRes = await fetch(`${descriptor.baseUrl}/api/alerts/http-human-1/pause`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(crossPauseRes.status).toBe(403);
+    expect(((await crossPauseRes.json()) as { code: string }).code).toBe("FORBIDDEN");
+
+    const aiResumeRes = await fetch(`${descriptor.baseUrl}/api/alerts/http-ai-1/resume`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(aiResumeRes.status).toBe(200);
+    expect(((await aiResumeRes.json()) as AlertRule).status).toBe("active");
+
+    const aiDelRes = await fetch(`${descriptor.baseUrl}/api/alerts/http-ai-1`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    expect(aiDelRes.status).toBe(200);
+
+    // Default listing excludes deactivated; includeDeactivated=true includes it
+    const activeListRes = await fetch(`${descriptor.baseUrl}/api/alerts?instrumentId=BTC-USDT-PERP`, {
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
+    });
+    const activeList = (await activeListRes.json()) as AlertRule[];
+    expect(activeList.map((a) => a.alertId).sort()).toEqual(["http-human-1", "http-script-1"]);
+
+    const auditListRes = await fetch(
+      `${descriptor.baseUrl}/api/alerts?instrumentId=BTC-USDT-PERP&includeDeactivated=true`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    const auditList = (await auditListRes.json()) as AlertRule[];
+    expect(auditList.some((a) => a.alertId === "http-ai-1" && a.status === "deactivated")).toBe(
+      true,
+    );
+
+    // Watchlists + Pinned Collector add/remove via HTTP
+    const wlCreateRes = await fetch(`${descriptor.baseUrl}/api/watchlists`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        watchlistId: "wl-http-ai",
+        name: "AI HTTP Watch",
+        instrumentIds: ["OKX:BTC-USDT-PERP"],
+      }),
+    });
+    expect(wlCreateRes.status).toBe(201);
+
+    const wlPatchRes = await fetch(`${descriptor.baseUrl}/api/watchlists/wl-http-ai`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ addInstrumentIds: ["BINANCE:BTC-USDT-PERP"] }),
+    });
+    expect(wlPatchRes.status).toBe(200);
+    expect(((await wlPatchRes.json()) as { instrumentIds: string[] }).instrumentIds).toEqual([
+      "OKX:BTC-USDT-PERP",
+      "BINANCE:BTC-USDT-PERP",
+    ]);
+
+    const addPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned/add`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP", "BINANCE:BTC-USDT-PERP"] }),
+    });
+    expect(addPinRes.status).toBe(200);
+    expect(await addPinRes.json()).toEqual({
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP"],
+    });
+
+    const removePinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned/remove`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
+    });
+    expect(removePinRes.status).toBe(200);
+    expect(await removePinRes.json()).toEqual({ instrumentIds: ["BINANCE:BTC-USDT-PERP"] });
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(wsEvents.some((e) => e.type === "alert.updated")).toBe(true);
+    expect(wsEvents.some((e) => e.type === "watchlist.updated")).toBe(true);
+    expect(wsEvents.some((e) => e.type === "streams.pinned_updated")).toBe(true);
   });
 });

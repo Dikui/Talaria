@@ -6,6 +6,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  AlertRuleStatusSchema,
   AuditDecisionSchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -14,6 +15,7 @@ import {
   ProposalDraftStatusSchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  type AlertRuleStatus,
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
@@ -32,10 +34,13 @@ import {
   type AiOverlayPatchInput,
   type GatewayCallerContext,
   type GatewayHistoricalScanRequest,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
   type PermissionGateway,
   type PublishBriefingInput,
   type ReviewDraftInput,
   type SubmitDraftInput,
+  type UpsertWatchlistInput,
 } from "./permission-gateway.js";
 
 export type GatewayServerMode = "live" | "demo";
@@ -1230,6 +1235,77 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/streams/pinned/add") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const instrumentIds = Array.isArray(body.instrumentIds)
+          ? body.instrumentIds
+          : typeof body.instrumentId === "string"
+            ? [body.instrumentId]
+            : body.instrumentIds;
+        const result = await this.gateway.addPinnedCollectors(ctx, {
+          instrumentIds: instrumentIds as readonly string[],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/streams/pinned/remove") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const instrumentIds = Array.isArray(body.instrumentIds)
+          ? body.instrumentIds
+          : typeof body.instrumentId === "string"
+            ? [body.instrumentId]
+            : body.instrumentIds;
+        const result = await this.gateway.removePinnedCollectors(ctx, {
+          instrumentIds: instrumentIds as readonly string[],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/watchlists") {
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const includeInactive = url.searchParams.get("includeInactive") === "true";
+        const watchlists = await this.gateway.listWatchlists(ctx, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(includeInactive ? { includeInactive } : {}),
+        });
+        sendJson(res, 200, watchlists);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/watchlists") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpsertWatchlistInput;
+        const saved = await this.gateway.upsertWatchlist(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      const watchlistDetailMatch = /^\/api\/watchlists\/([^/]+)$/.exec(pathname);
+      if (watchlistDetailMatch) {
+        const watchlistId = decodePathParam(watchlistDetailMatch[1]!);
+        if (method === "GET") {
+          const watchlist = await this.gateway.getWatchlist(ctx, watchlistId);
+          sendJson(res, 200, watchlist);
+          return;
+        }
+        if (method === "PATCH") {
+          const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PatchWatchlistInput;
+          const updated = await this.gateway.patchWatchlist(ctx, watchlistId, body);
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (method === "DELETE") {
+          const deactivated = await this.gateway.deactivateWatchlist(ctx, watchlistId);
+          sendJson(res, 200, deactivated);
+          return;
+        }
+      }
+
       if (method === "POST" && pathname === "/api/streams/focus") {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
           PermissionGateway["setFocusedStreams"]
@@ -1510,7 +1586,22 @@ export class GatewayServer {
 
       if (method === "GET" && pathname === "/api/alerts") {
         const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
-        const rules = await this.gateway.listAlertRules(ctx, instrumentId);
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const statuses = parseListParam<AlertRuleStatus>(
+          url.searchParams.get("statuses"),
+          "statuses",
+          AlertRuleStatusSchema,
+        );
+        const includeDeactivated = url.searchParams.get("includeDeactivated") === "true";
+        const rules = await this.gateway.listAlertRules(ctx, instrumentId, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(statuses ? { statuses } : {}),
+          ...(includeDeactivated ? { includeDeactivated } : {}),
+        });
         sendJson(res, 200, rules);
         return;
       }
@@ -1521,6 +1612,28 @@ export class GatewayServer {
         >[1];
         const saved = await this.gateway.upsertAlertRule(ctx, body);
         sendJson(res, 201, saved);
+        return;
+      }
+
+      const alertActionMatch = /^\/api\/alerts\/([^/]+)\/(pause|resume|deactivate)$/.exec(pathname);
+      if (method === "POST" && alertActionMatch) {
+        const alertId = decodePathParam(alertActionMatch[1]!);
+        const action = alertActionMatch[2]!;
+        const updated =
+          action === "pause"
+            ? await this.gateway.pauseAlertRule(ctx, alertId)
+            : action === "resume"
+              ? await this.gateway.resumeAlertRule(ctx, alertId)
+              : await this.gateway.deactivateAlertRule(ctx, alertId);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/alerts/")) {
+        const alertId = decodePathParam(pathname.slice("/api/alerts/".length));
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PatchAlertRuleInput;
+        const updated = await this.gateway.patchAlertRule(ctx, alertId, body);
+        sendJson(res, 200, updated);
         return;
       }
 

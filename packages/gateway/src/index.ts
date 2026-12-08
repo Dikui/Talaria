@@ -40,9 +40,13 @@ export {
   type GatewayHistoricalScanRequest,
   type HistoricalScanHandler,
   type HistoricalScanInput,
+  type PatchAlertRuleInput,
+  type PatchWatchlistInput,
   type PermissionGatewayOptions,
   type PluginDescriptor,
   type ReviewDraftInput,
   type ReviewDraftResult,
   type SubmitDraftInput,
+  type UpsertAlertRuleInput,
+  type UpsertWatchlistInput,
 } from "./permission-gateway.js";
