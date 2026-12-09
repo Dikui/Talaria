@@ -1385,4 +1385,142 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     await foundation.close();
   });
+
+  it("refreshMarketData clears gap cooldowns, heals internal gaps + tail lag, and immediately wakes reconnecting realtime stream", async () => {
+    const dataDir = makeTempDir();
+    const hMs = timeframeToMs("1h");
+    const t0 = Date.UTC(2025, 0, 10, 0, 0, 0);
+    const nowTs = t0 + 5 * hMs + 15 * 60_000; // latest closed bar is t0 + 4*hMs
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+
+    let historicalHealthy = false;
+    let streamAttempts = 0;
+    let deliveredSecondStreamTick = false;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const res = await this.fetchHistoricalBarsWithMeta!(inst, tf, opts);
+        return res.bars;
+      },
+      async fetchHistoricalBarsWithMeta(inst, tf, opts): Promise<HistoricalBarsFetchResult> {
+        if (!historicalHealthy) {
+          return { bars: [], coveredRanges: [], degraded: true };
+        }
+        const since = opts?.sinceTs ?? t0;
+        const until = opts?.untilTs ?? t0 + 4 * hMs;
+        const out: BarRecord[] = [];
+        for (let ts = since; ts <= until; ts += hMs) {
+          if (ts >= t0 && ts <= t0 + 4 * hMs) {
+            out.push(makeBar(inst.instrumentId, tf, ts, ts + hMs));
+          }
+        }
+        return {
+          bars: out,
+          coveredRanges: since <= until ? [{ startTs: since, endTs: until + hMs }] : [],
+          degraded: false,
+        };
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        streamAttempts += 1;
+        if (streamAttempts === 1) {
+          throw new Error("Simulated stream disconnect");
+        }
+        deliveredSecondStreamTick = true;
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0 + 5 * hMs,
+          tsAvailable: nowTs,
+          bar: makeBar(inst.instrumentId, tf, t0 + 5 * hMs, nowTs, "90100"),
+          isBarClosed: false,
+        };
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 60_000,
+      initialBackoffMs: 60_000,
+      maxBackoffMs: 60_000,
+      now: () => nowTs,
+    });
+
+    await foundation.promoteToArchivedDataset(instrumentId, "manual_ingest");
+    // Seed t0 and t0+2h (1 internal gap at t0+1h, plus tail lag for t0+3h and t0+4h)
+    await foundation.ingestBar(makeBar(instrumentId, "1h", t0, t0 + hMs));
+    await foundation.ingestBar(makeBar(instrumentId, "1h", t0 + 2 * hMs, t0 + 3 * hMs));
+
+    // Trigger queryPit while unhealthy so degraded gap cooldown is armed
+    await foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+
+    // Start realtime stream -> fails once and enters 60s RECONNECTING backoff
+    const backfilledEvents: number[] = [];
+    const unsubBackfill = foundation.onBarsBackfilled((ev) => {
+      for (const b of ev.bars) {
+        backfilledEvents.push(b.tsEvent);
+      }
+    });
+
+    const iter = foundation.subscribeRealtime(instrumentId, "1h")[Symbol.asyncIterator]();
+    const nextTickPromise = iter.next();
+
+    const deadline = Date.now() + 2_000;
+    while (
+      Date.now() < deadline &&
+      !foundation
+        .getFeedStatuses()
+        .some((s) => s.streamKey === `${instrumentId}:1h` && s.mode === "RECONNECTING")
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(streamAttempts).toBe(1);
+
+    // Recover exchange and invoke refreshMarketData without waiting out the 60s backoff/cooldown
+    historicalHealthy = true;
+    const refreshRes = await foundation.refreshMarketData(instrumentId, "1h", 200);
+    expect(refreshRes.instrumentId).toBe(instrumentId);
+    expect(refreshRes.timeframe).toBe("1h");
+    expect(refreshRes.barsIngested).toBe(3); // t0+1h internal gap + t0+3h + t0+4h tail
+    expect(refreshRes.gapsHealed).toBe(1);
+    expect(refreshRes.remainingGaps).toBe(0);
+    expect(refreshRes.reconnectedStream).toBe(true);
+    expect(refreshRes.degraded).toBe(false);
+    expect(backfilledEvents.sort((a, b) => a - b)).toEqual([
+      t0 + hMs,
+      t0 + 3 * hMs,
+      t0 + 4 * hMs,
+    ]);
+
+    const firstLive = await Promise.race([
+      nextTickPromise,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("Timed out waiting for woken realtime stream")), 3_000),
+      ),
+    ]);
+    expect(firstLive.done).toBe(false);
+    expect(deliveredSecondStreamTick).toBe(true);
+    expect(streamAttempts).toBe(2);
+
+    unsubBackfill();
+    await iter.return?.();
+    await foundation.close();
+  });
 });

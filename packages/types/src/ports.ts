@@ -42,6 +42,16 @@ export interface FreezeEvidenceSnapshotOptions {
   readonly pluginContext?: readonly SnapshotPluginContextEntry[];
 }
 
+export interface MarketDataRefreshResult {
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly barsIngested: number;
+  readonly gapsHealed: number;
+  readonly remainingGaps: number;
+  readonly reconnectedStream: boolean;
+  readonly degraded: boolean;
+}
+
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
   listVenues?(): readonly VenueDescriptor[];
@@ -118,6 +128,11 @@ export interface DataFoundationPort {
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
+  refreshMarketData?(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars?: number,
+  ): Promise<MarketDataRefreshResult>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
   freezeEvidenceSnapshot(
     options: PitQueryOptions,

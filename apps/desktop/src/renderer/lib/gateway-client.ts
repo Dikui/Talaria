@@ -24,6 +24,7 @@ import type {
   ListEvidenceSnapshotsFilter,
   LocalDatasetSummary,
   MarketBriefing,
+  MarketDataRefreshResult,
   MicrostructureCoverageNotice,
   ObservationWatchlist,
   OrderBookSummaryRecord,
@@ -359,6 +360,11 @@ export interface TalariaGatewayClient {
   setFocusedStreams?(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<{ readonly targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[] }>;
+  refreshMarketData?(input: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly limitBars?: number;
+  }): Promise<MarketDataRefreshResult>;
   listDownloadJobs?(): Promise<readonly DownloadJob[]>;
   enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
   controlDownloadJob?(
@@ -819,6 +825,17 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson("/api/streams/focus", {
       method: "POST",
       body: JSON.stringify({ targets }),
+    });
+  }
+
+  refreshMarketData(input: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly limitBars?: number;
+  }): Promise<MarketDataRefreshResult> {
+    return this.requestJson("/api/market/refresh", {
+      method: "POST",
+      body: JSON.stringify(input),
     });
   }
 

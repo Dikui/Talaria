@@ -53,6 +53,7 @@ import {
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type MarketBriefing,
+  type MarketDataRefreshResult,
   type MicrostructureCoverageNotice,
   type ObservationWatchlist,
   type OrderBookSummaryRecord,
@@ -249,6 +250,12 @@ const FocusStreamsInputSchema = z.object({
       timeframe: TimeframeSchema,
     }),
   ),
+});
+
+const RefreshMarketDataInputSchema = z.object({
+  instrumentId: z.string().min(1),
+  timeframe: TimeframeSchema,
+  limitBars: z.number().int().min(10).max(1_000).optional(),
 });
 
 const PinnedCollectorsInputSchema = z.object({
@@ -454,6 +461,7 @@ function createReadOnlyResearchDataFoundation(
     clearViewingCache: () => forbidWrite("clearViewingCache"),
     deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
     freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
     getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
@@ -3350,6 +3358,76 @@ export class PermissionGateway {
       `Focused streams set to ${parsed.data.targets.map((t) => `${t.instrumentId}:${t.timeframe}`).join(", ") || "none"}`,
     );
     return parsed.data;
+  }
+
+  async refreshMarketData(
+    ctx: GatewayCallerContext,
+    input: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly limitBars?: number;
+    },
+  ): Promise<MarketDataRefreshResult> {
+    const rawInst = typeof input?.instrumentId === "string" && input.instrumentId.trim()
+      ? input.instrumentId.trim()
+      : "unknown";
+    const rawTf = typeof input?.timeframe === "string" && input.timeframe.trim()
+      ? input.timeframe.trim()
+      : "unknown";
+    const resource = `market:refresh:${rawInst}:${rawTf}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    const parsed = RefreshMarketDataInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+
+    let result: MarketDataRefreshResult;
+    try {
+      if (this.dataFoundation.refreshMarketData) {
+        result = await this.dataFoundation.refreshMarketData(
+          parsed.data.instrumentId,
+          parsed.data.timeframe,
+          parsed.data.limitBars,
+        );
+      } else if (this.dataFoundation.ensureRecentHistory) {
+        await this.dataFoundation.ensureRecentHistory(
+          parsed.data.instrumentId,
+          parsed.data.timeframe,
+          parsed.data.limitBars,
+        );
+        result = {
+          instrumentId: parsed.data.instrumentId,
+          timeframe: parsed.data.timeframe,
+          barsIngested: 0,
+          gapsHealed: 0,
+          remainingGaps: 0,
+          reconnectedStream: false,
+          degraded: false,
+        };
+      } else {
+        result = {
+          instrumentId: parsed.data.instrumentId,
+          timeframe: parsed.data.timeframe,
+          barsIngested: 0,
+          gapsHealed: 0,
+          remainingGaps: 0,
+          reconnectedStream: false,
+          degraded: false,
+        };
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, msg);
+    }
+
+    this.recordAudit(
+      ctx,
+      "catalog.write",
+      resource,
+      "ALLOW",
+      `Refreshed ${result.instrumentId}:${result.timeframe} (bars=${result.barsIngested}, healed=${result.gapsHealed}, remainingGaps=${result.remainingGaps}, reconnected=${result.reconnectedStream}, degraded=${result.degraded})`,
+    );
+    return result;
   }
 
   private getAgentContextHost(): AgentContextHost {

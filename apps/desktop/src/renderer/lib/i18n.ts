@@ -252,6 +252,9 @@ export interface WorkbenchMessages {
   gapHudTooltip(lines: readonly string[]): string;
   tailLagBadge(durationLabel: string, latestLabel: string): string;
   tailLagTooltip(latestLabel: string, expectedLabel: string, missingClosedBars: number): string;
+  readonly statusbarRefreshBtn: string;
+  readonly statusbarRefreshing: string;
+  readonly statusbarRefreshTooltip: string;
   readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
   readonly keepDaemon: string;
   readonly newChartBtn: string;
@@ -1003,6 +1006,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     `当前最新 K 线停留在 ${latestLabel}（应于 ${expectedLabel} 后更新${
       missingClosedBars > 0 ? `，已滞后 ${missingClosedBars} 根已闭合周期` : ""
     }），请检查左下角上游行情状态或网络连通性`,
+  statusbarRefreshBtn: "刷新",
+  statusbarRefreshing: "刷新中...",
+  statusbarRefreshTooltip: "向交易所补拉缺失与最新 K 线、尝试重连上游流并刷新图表",
   systemMode: {
     ANALYSIS_ONLY: "仅分析模式",
     ACTIVE: "运行中",
@@ -1920,6 +1926,10 @@ const EN_MESSAGES: WorkbenchMessages = {
     `Latest candle is ${latestLabel} (expected update after ${expectedLabel}${
       missingClosedBars > 0 ? `, ${missingClosedBars} closed periods behind` : ""
     }). Check Upstream status in the bottom-left statusbar.`,
+  statusbarRefreshBtn: "Refresh",
+  statusbarRefreshing: "Refreshing...",
+  statusbarRefreshTooltip:
+    "Backfill missing & latest candles from exchange, reconnect stalled upstream stream, and reload chart",
   systemMode: {
     ANALYSIS_ONLY: "ANALYSIS_ONLY",
     ACTIVE: "ACTIVE",

@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { sharedBarStore } from "@luxalgo/vela";
 import { VelaWorkspace, type VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
 import { registerLocale } from "@luxalgo/vela/plugin";
 import enLocale from "@luxalgo/vela/locales/en";
@@ -124,6 +125,7 @@ export interface VelaWorkbenchHostProps {
   readonly onRegisterPanelNavigator?: (
     panelNavigator: (panel: DesktopNotificationPanel) => void,
   ) => () => void;
+  readonly onRegisterChartReloader?: (reloader: () => Promise<void>) => () => void;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
   readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
@@ -254,6 +256,7 @@ export function VelaWorkbenchHost({
   onOpenDownloads,
   onRegisterNavigator,
   onRegisterPanelNavigator,
+  onRegisterChartReloader,
   onAlertsUnreadCountChange,
   onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
@@ -281,6 +284,8 @@ export function VelaWorkbenchHost({
   onRegisterNavigatorRef.current = onRegisterNavigator;
   const onRegisterPanelNavigatorRef = useRef(onRegisterPanelNavigator);
   onRegisterPanelNavigatorRef.current = onRegisterPanelNavigator;
+  const onRegisterChartReloaderRef = useRef(onRegisterChartReloader);
+  onRegisterChartReloaderRef.current = onRegisterChartReloader;
   const onAlertsUnreadCountChangeRef = useRef(onAlertsUnreadCountChange);
   onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
 
@@ -925,6 +930,20 @@ export function VelaWorkbenchHost({
         }
       },
     );
+    const chartReloaderCleanup = onRegisterChartReloaderRef.current?.(async () => {
+      if (snapshotReplayStateRef.current.active || !ws) return;
+      sharedBarStore.clear();
+      const targetCells = ws.cells();
+      await Promise.all(
+        targetCells.map(async (cell) => {
+          const chartLike = cell.chart as { setMarket?: (next: { force?: boolean }) => Promise<void> } | undefined;
+          if (typeof chartLike?.setMarket === "function") {
+            await chartLike.setMarket({ force: true }).catch(() => {});
+          }
+        }),
+      );
+      await bridgeRef.current?.refreshAll().catch(() => {});
+    });
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
       const cell = ws?.cells().find((c) => c.id === cellId);
@@ -955,6 +974,7 @@ export function VelaWorkbenchHost({
 
     const unsubs: Array<() => void> = [
       ...(panelNavigatorCleanup ? [panelNavigatorCleanup] : []),
+      ...(chartReloaderCleanup ? [chartReloaderCleanup] : []),
       ws.on("cell:created", ({ id }) => {
         bindCellEvents(id);
         syncFocusedStreams();

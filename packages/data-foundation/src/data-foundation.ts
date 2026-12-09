@@ -37,6 +37,7 @@ import {
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type LocalTimeframeCoverage,
+  type MarketDataRefreshResult,
   type MarketTickEvent,
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
@@ -153,6 +154,7 @@ const DERIV_WARMUP_COOLDOWN_MS = 60_000;
 const DEFAULT_BAR_STREAM_WATCHDOG_INTERVAL_MS = 5_000;
 const DEFAULT_BAR_STREAM_INITIAL_TICK_TIMEOUT_MS = 15_000;
 const DEFAULT_BAR_STREAM_CLOSE_GRACE_MS = 15_000;
+const MANUAL_RECONNECT_ABORT_REASON = "talaria_manual_reconnect";
 const DEFAULT_BAR_STREAM_MID_BAR_STALE_MS = 60_000;
 const DEFAULT_BAR_STREAM_MAX_SILENCE_MS = 180_000;
 
@@ -226,6 +228,8 @@ interface ChannelState {
   pumpStarted: boolean;
   pumpEnded?: boolean;
   latestTick?: MarketTickEvent;
+  wakeBackoff?: () => void;
+  abortAttempt?: () => void;
 }
 
 interface ThrottleEntry {
@@ -584,6 +588,20 @@ export class TalariaDataFoundation implements DataFoundation {
     for (const key of Array.from(this.backgroundDerivWarmedAt.keys())) {
       if (key.startsWith(prefix)) {
         this.backgroundDerivWarmedAt.delete(key);
+      }
+    }
+  }
+
+  private clearCooldownsForStream(instrumentId: string, timeframe: Timeframe): void {
+    const streamPrefix = `${instrumentId}|${timeframe}`;
+    for (const key of Array.from(this.degradedGapCooldownUntil.keys())) {
+      if (key === streamPrefix || key.startsWith(`${streamPrefix}|`)) {
+        this.degradedGapCooldownUntil.delete(key);
+      }
+    }
+    for (const key of Array.from(this.autoBackfilledKeys)) {
+      if (key === streamPrefix || key.startsWith(`${streamPrefix}|`)) {
+        this.autoBackfilledKeys.delete(key);
       }
     }
   }
@@ -3008,6 +3026,243 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
+  async refreshMarketData(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars = 200,
+  ): Promise<MarketDataRefreshResult> {
+    this.assertOpen();
+    if (this.readOnly) {
+      return {
+        instrumentId,
+        timeframe,
+        barsIngested: 0,
+        gapsHealed: 0,
+        remainingGaps: 0,
+        reconnectedStream: false,
+        degraded: false,
+      };
+    }
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+
+    this.clearCooldownsForStream(instrumentId, timeframe);
+
+    const nowTs = this.now();
+    const effectiveLimit = Math.max(10, Math.min(limitBars, 1_000));
+    const archived = this.isArchivedInstrument(instrumentId);
+    const target: "hot" | "viewing" = archived ? "hot" : "viewing";
+    const includeDerivatives = instrument.contractType === "perpetual";
+    const streamKey = `${instrumentId}|${timeframe}`;
+    const targetEndTs = latestClosedBarEndTs(nowTs, timeframe);
+    const untilTs = targetEndTs > 0 ? targetEndTs - 1 : nowTs;
+
+    let currentView = await this.readPitView(
+      {
+        instrumentId,
+        timeframe,
+        cutoffTs: nowTs,
+        limitBars: effectiveLimit,
+        includeDerivatives: false,
+      },
+      instrument,
+    );
+
+    let barsIngested = 0;
+    let gapsHealed = 0;
+    let degraded = false;
+    const healedBarsByTs = new Map<number, BarRecord>();
+
+    const runBoundedBackfill = async (
+      flightKey: string,
+      opts: BackfillOptions,
+    ): Promise<InternalBackfillResult> => {
+      try {
+        const { result } = await this.runSingleFlightBackfill(flightKey, () =>
+          this.backfillIntoTarget(opts, target),
+        );
+        barsIngested += result.barsIngested;
+        for (const bar of result.closedBars) {
+          healedBarsByTs.set(bar.tsEvent, bar);
+        }
+        if (result.degraded) {
+          degraded = true;
+        }
+        return result;
+      } catch {
+        degraded = true;
+        return {
+          barsIngested: 0,
+          derivativesIngested: 0,
+          closedBars: [],
+          coveredRanges: [],
+          degraded: true,
+        };
+      }
+    };
+
+    if (currentView.bars.length === 0) {
+      const limit = archived ? effectiveLimit : Math.min(effectiveLimit, this.viewingCacheMaxBars);
+      const sinceTs = archived
+        ? this.computeDefaultBackfillSince(nowTs, timeframe, effectiveLimit)
+        : this.computeViewingWindowSince(nowTs, timeframe, limit);
+      const res = await runBoundedBackfill(`${streamKey}|manual|empty`, {
+        instrumentId,
+        timeframe,
+        sinceTs,
+        untilTs,
+        limit,
+        granularity: timeframe,
+        includeDerivatives,
+      });
+      if (res.barsIngested > 0) {
+        currentView = await this.readPitView(
+          {
+            instrumentId,
+            timeframe,
+            cutoffTs: nowTs,
+            limitBars: effectiveLimit,
+            includeDerivatives: false,
+          },
+          instrument,
+        );
+      }
+    } else {
+      const latestTs = currentView.bars[currentView.bars.length - 1]!.tsEvent;
+      const nextExpectedStart = barCloseTs(latestTs, timeframe);
+      if (targetEndTs > nextExpectedStart) {
+        let sinceTs: number;
+        let bridgeJobRange: { readonly startTs: number; readonly endTs: number } | null = null;
+        if (archived) {
+          const bounds = this.computeGapBridgeBounds(nextExpectedStart, nowTs, timeframe);
+          sinceTs = bounds.clampedStart;
+          bridgeJobRange = bounds.bridgeJobRange;
+        } else {
+          const viewingLimit = Math.min(effectiveLimit, this.viewingCacheMaxBars);
+          sinceTs = Math.max(
+            nextExpectedStart,
+            this.computeViewingWindowSince(nowTs, timeframe, viewingLimit),
+          );
+        }
+        const tailLimit = archived
+          ? this.maxGapBars
+          : Math.min(this.maxGapBars, this.viewingCacheMaxBars);
+        const tailRes = await runBoundedBackfill(`${streamKey}|manual|tail`, {
+          instrumentId,
+          timeframe,
+          sinceTs,
+          untilTs,
+          limit: tailLimit,
+          granularity: timeframe,
+          includeDerivatives,
+          strictSince: true,
+        });
+        if (bridgeJobRange) {
+          await this.enqueueGapBridgeJob(
+            instrument,
+            timeframe,
+            bridgeJobRange.startTs,
+            bridgeJobRange.endTs,
+          );
+        }
+        if (tailRes.barsIngested > 0) {
+          currentView = await this.readPitView(
+            {
+              instrumentId,
+              timeframe,
+              cutoffTs: nowTs,
+              limitBars: effectiveLimit,
+              includeDerivatives: false,
+            },
+            instrument,
+          );
+        }
+      }
+
+      const internalGaps = findBarGaps(currentView.bars);
+      let attemptedGaps = 0;
+      const gapLimit = archived
+        ? this.maxGapBars
+        : Math.min(this.maxGapBars, this.viewingCacheMaxBars);
+      for (let i = internalGaps.length - 1; i >= 0 && attemptedGaps < 6; i -= 1) {
+        const gap = internalGaps[i]!;
+        if (estimateBarsInInterval(gap, timeframe) > this.maxGapBars) {
+          continue;
+        }
+        attemptedGaps += 1;
+        const gapRes = await runBoundedBackfill(
+          `${streamKey}|manual|gap|${gap.startTs}|${gap.endTs}`,
+          {
+            instrumentId,
+            timeframe,
+            sinceTs: gap.startTs,
+            untilTs: gap.endTs - 1,
+            limit: gapLimit,
+            granularity: timeframe,
+            includeDerivatives: false,
+            strictSince: true,
+          },
+        );
+        if (gapRes.barsIngested > 0) {
+          gapsHealed += 1;
+        }
+      }
+    }
+
+    if (healedBarsByTs.size > 0) {
+      this.emitBarsBackfilled({
+        instrumentId,
+        timeframe,
+        bars: Array.from(healedBarsByTs.values()).sort((a, b) => a.tsEvent - b.tsEvent),
+        reason: "gap_heal",
+      });
+    }
+
+    const channelKey = `${instrumentId}:${timeframe}`;
+    const channel = this.channels.get(channelKey);
+    const feedStatus = this.feedStatuses.get(channelKey);
+    let reconnectedStream = false;
+    if (channel && !channel.abortController.signal.aborted && !channel.pumpEnded) {
+      if (channel.wakeBackoff) {
+        channel.wakeBackoff();
+        reconnectedStream = true;
+      } else if (
+        feedStatus &&
+        (feedStatus.mode === "RECONNECTING" ||
+          feedStatus.mode === "STALE" ||
+          feedStatus.mode === "OFFLINE") &&
+        channel.abortAttempt
+      ) {
+        channel.abortAttempt();
+        reconnectedStream = true;
+      }
+    }
+
+    const finalView = await this.readPitView(
+      {
+        instrumentId,
+        timeframe,
+        cutoffTs: nowTs,
+        limitBars: effectiveLimit,
+        includeDerivatives: false,
+      },
+      instrument,
+    );
+    const remainingGaps = findBarGaps(finalView.bars).length;
+
+    return {
+      instrumentId,
+      timeframe,
+      barsIngested,
+      gapsHealed,
+      remainingGaps,
+      reconnectedStream,
+      degraded,
+    };
+  }
+
   async *subscribeDerivatives(
     instrumentId: string,
     kinds: readonly DerivativeKind[] = DERIVATIVE_KINDS,
@@ -3358,6 +3613,35 @@ export class TalariaDataFoundation implements DataFoundation {
             };
 
             try {
+              const sleepBackoff = async (ms: number): Promise<boolean> => {
+                if (ms <= 0) {
+                  return false;
+                }
+                const wakeController = new AbortController();
+                let woken = false;
+                const forwardParentAbort = (): void => {
+                  wakeController.abort();
+                };
+                if (channel.abortController.signal.aborted) {
+                  wakeController.abort();
+                } else {
+                  channel.abortController.signal.addEventListener("abort", forwardParentAbort, {
+                    once: true,
+                  });
+                }
+                channel.wakeBackoff = () => {
+                  woken = true;
+                  wakeController.abort();
+                };
+                try {
+                  await sleepWithAbort(ms, wakeController.signal);
+                } finally {
+                  channel.wakeBackoff = undefined;
+                  channel.abortController.signal.removeEventListener("abort", forwardParentAbort);
+                }
+                return woken;
+              };
+
               while (!channel.abortController.signal.aborted && !self.closed) {
                 const mode: FeedConnectionMode =
                   reconnectAttempt > 0 ? "RECONNECTING" : self.feedMode;
@@ -3372,6 +3656,11 @@ export class TalariaDataFoundation implements DataFoundation {
                 });
 
                 const attemptController = new AbortController();
+                let manualReconnectRequested = false;
+                channel.abortAttempt = () => {
+                  manualReconnectRequested = true;
+                  attemptController.abort(MANUAL_RECONNECT_ABORT_REASON);
+                };
                 const forwardAbort = (): void => {
                   attemptController.abort();
                 };
@@ -3600,6 +3889,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 } catch (error) {
                   attemptError = error;
                 } finally {
+                  channel.abortAttempt = undefined;
                   if (watchdogTimer !== null) {
                     clearInterval(watchdogTimer);
                     watchdogTimer = null;
@@ -3609,6 +3899,17 @@ export class TalariaDataFoundation implements DataFoundation {
 
                 if (channel.abortController.signal.aborted || self.closed) {
                   break;
+                }
+
+                if (manualReconnectRequested) {
+                  reconnectAttempt = 0;
+                  const refreshedMaxTs = self.isArchivedInstrument(instrumentId)
+                    ? self.getMaxPersistedBarTs(instrumentId, timeframe)
+                    : self.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
+                  if (refreshedMaxTs !== null && refreshedMaxTs > lastClosedTsEvent) {
+                    lastClosedTsEvent = refreshedMaxTs;
+                  }
+                  continue;
                 }
 
                 if (stalledByWatchdog) {
@@ -3624,7 +3925,16 @@ export class TalariaDataFoundation implements DataFoundation {
                     self.maxBackoffMs,
                     self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                   );
-                  await sleepWithAbort(backoff, channel.abortController.signal);
+                  const woken = await sleepBackoff(backoff);
+                  if (woken) {
+                    reconnectAttempt = 0;
+                    const wokenMaxTs = self.isArchivedInstrument(instrumentId)
+                      ? self.getMaxPersistedBarTs(instrumentId, timeframe)
+                      : self.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
+                    if (wokenMaxTs !== null && wokenMaxTs > lastClosedTsEvent) {
+                      lastClosedTsEvent = wokenMaxTs;
+                    }
+                  }
                   continue;
                 }
 
@@ -3649,7 +3959,16 @@ export class TalariaDataFoundation implements DataFoundation {
                   self.maxBackoffMs,
                   self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                 );
-                await sleepWithAbort(backoff, channel.abortController.signal);
+                const woken = await sleepBackoff(backoff);
+                if (woken) {
+                  reconnectAttempt = 0;
+                  const wokenMaxTs = self.isArchivedInstrument(instrumentId)
+                    ? self.getMaxPersistedBarTs(instrumentId, timeframe)
+                    : self.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
+                  if (wokenMaxTs !== null && wokenMaxTs > lastClosedTsEvent) {
+                    lastClosedTsEvent = wokenMaxTs;
+                  }
+                }
               }
             } finally {
               streamDone = true;

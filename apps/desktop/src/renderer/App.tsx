@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Languages, Moon, Settings, Sun } from "lucide-react";
+import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   OUTPUT_SOURCES,
   assertDecimalStr,
@@ -496,6 +496,7 @@ export function App({
     | null
   >(null);
   const panelNavigatorRef = useRef<((panel: DesktopNotificationPanel) => void) | null>(null);
+  const chartReloaderRef = useRef<(() => Promise<void>) | null>(null);
   const refreshAllRef = useRef<(() => Promise<void>) | null>(null);
   const prevDaemonStateRef = useRef<DesktopDaemonStatus["state"]>("running");
 
@@ -2665,6 +2666,18 @@ export function App({
     [],
   );
 
+  const handleRegisterChartReloader = useCallback(
+    (reloader: () => Promise<void>) => {
+      chartReloaderRef.current = reloader;
+      return () => {
+        if (chartReloaderRef.current === reloader) {
+          chartReloaderRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
   const handleAlertsUnreadCountChange = useCallback((count: number) => {
     if (typeof window !== "undefined") {
       void window.talariaBridge?.setUnreadAlertCount?.(count)?.catch(() => {});
@@ -3090,6 +3103,60 @@ export function App({
     statusbarNowTs,
   ]);
 
+  const [refreshingDataAnomaly, setRefreshingDataAnomaly] = useState(false);
+  const refreshingDataAnomalyRef = useRef(false);
+  const hasDataAnomaly =
+    !focusedReplay &&
+    (wsStatus === "disconnected" ||
+      upstreamHealth.isAlert ||
+      focusedBarGaps.length > 0 ||
+      focusedTailLag !== null);
+
+  const handleRefreshDataAnomaly = useCallback(async () => {
+    if (refreshingDataAnomalyRef.current) return;
+    refreshingDataAnomalyRef.current = true;
+    setRefreshingDataAnomaly(true);
+    try {
+      if (gatewayClient.refreshMarketData) {
+        await gatewayClient
+          .refreshMarketData({
+            instrumentId: focusedEffectiveInstrumentId,
+            timeframe: focusedEffectiveTimeframe,
+            limitBars: Math.max(200, focusedEffectiveBars.length),
+          })
+          .catch(() => null);
+      }
+      if (gatewayClient.getFeedStatuses) {
+        const nextStatuses = await gatewayClient.getFeedStatuses().catch(() => null);
+        if (nextStatuses) {
+          setFeedStatuses(nextStatuses);
+        }
+      }
+      setStatusbarNowTs(Date.now());
+      if (wsStatus === "connected") {
+        await refreshActiveMarket(
+          focusedEffectiveInstrumentId,
+          focusedEffectiveTimeframe,
+          true,
+        );
+      } else {
+        await refreshAll();
+      }
+      await chartReloaderRef.current?.();
+    } finally {
+      refreshingDataAnomalyRef.current = false;
+      setRefreshingDataAnomaly(false);
+    }
+  }, [
+    focusedEffectiveBars.length,
+    focusedEffectiveInstrumentId,
+    focusedEffectiveTimeframe,
+    gatewayClient,
+    refreshActiveMarket,
+    refreshAll,
+    wsStatus,
+  ]);
+
   return (
     <WorkbenchContext.Provider value={contextValue}>
       <div
@@ -3286,6 +3353,7 @@ export function App({
             onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
             onRegisterNavigator={handleRegisterNavigator}
             onRegisterPanelNavigator={handleRegisterPanelNavigator}
+            onRegisterChartReloader={handleRegisterChartReloader}
             onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
             canMountWorkspace={canMountWorkspace}
             createWorkspace={createWorkspace}
@@ -3348,6 +3416,28 @@ export function App({
                   formatUtcMinuteLabel(focusedTailLag.latestBarTs),
                 )}
               </span>
+            )}
+            {hasDataAnomaly && (
+              <button
+                type="button"
+                className={`statusbar-refresh-btn${refreshingDataAnomaly ? " is-loading" : ""}`}
+                data-testid="statusbar-refresh-btn"
+                disabled={refreshingDataAnomaly}
+                data-tooltip={messages.statusbarRefreshTooltip}
+                data-tooltip-placement="top"
+                onClick={() => void handleRefreshDataAnomaly()}
+              >
+                <RefreshCw
+                  size={11}
+                  className={refreshingDataAnomaly ? "spin-icon" : undefined}
+                  aria-hidden="true"
+                />
+                <span>
+                  {refreshingDataAnomaly
+                    ? messages.statusbarRefreshing
+                    : messages.statusbarRefreshBtn}
+                </span>
+              </button>
             )}
             <span
               className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}

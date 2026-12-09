@@ -1414,6 +1414,15 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/market/refresh") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["refreshMarketData"]
+        >[1];
+        const result = await this.gateway.refreshMarketData(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/downloads") {
         const jobs = await this.gateway.listDownloadJobs(ctx);
         sendJson(res, 200, jobs);

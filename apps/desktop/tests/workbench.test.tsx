@@ -2840,4 +2840,100 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
     expect(screen.queryByTestId("vela-data-integrity-hud")).toBeNull();
   });
+
+  it("shows statusbar refresh button only on data anomalies and triggers backend backfill + chart reload", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const healthyBars: BarRecord[] = [0, 1, 2].map((idx) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: latestClosedTs - (2 - idx) * hMs,
+      tsAvailable: latestClosedTs - (1 - idx) * hMs,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49200"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49100"),
+      volume: assertDecimalStr("1000"),
+      isClosed: true,
+    }));
+
+    const gappedBars: BarRecord[] = [
+      {
+        ...healthyBars[0]!,
+        tsEvent: latestClosedTs - 5 * hMs,
+        tsAvailable: latestClosedTs - 4 * hMs,
+      },
+      healthyBars[2]!,
+    ];
+
+    let repaired = false;
+    const { client } = makeFakeGatewayClient();
+    const origQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+      return {
+        ...view,
+        bars: repaired ? healthyBars : gappedBars,
+      };
+    };
+    const refreshMarketDataSpy = vi.fn(async (input) => {
+      repaired = true;
+      return {
+        instrumentId: input.instrumentId,
+        timeframe: input.timeframe,
+        barsIngested: 4,
+        gapsHealed: 1,
+        remainingGaps: 0,
+        reconnectedStream: true,
+        degraded: false,
+      };
+    });
+    client.refreshMarketData = refreshMarketDataSpy;
+    client.getFeedStatuses = async (): Promise<FeedStreamStatus[]> => [
+      {
+        streamKey: "BINANCE:BTC-USDT-PERP:1h",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "bars",
+        mode: repaired ? "LIVE" : "RECONNECTING",
+        reconnectAttempt: repaired ? 0 : 4,
+        gapCount: 0,
+        message: repaired ? undefined : "read ECONNRESET",
+        updatedTs: Date.now(),
+      },
+    ];
+
+    const ws = createWorkbenchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const refreshBtn = await screen.findByTestId("statusbar-refresh-btn");
+    expect(refreshBtn.textContent).toContain("刷新");
+
+    const chart = ws.getChart()!;
+    const setMarketSpy = vi.spyOn(chart, "setMarket");
+
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(refreshMarketDataSpy).toHaveBeenCalledWith({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        limitBars: 200,
+      });
+      expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
+      expect(screen.queryByTestId("statusbar-refresh-btn")).toBeNull();
+      expect(screen.queryByTestId("statusbar-gap-indicator")).toBeNull();
+      expect(screen.getByTestId("statusbar-upstream-feed").getAttribute("data-upstream-state")).toBe(
+        "LIVE",
+      );
+    });
+  });
 });

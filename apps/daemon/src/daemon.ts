@@ -131,6 +131,7 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     clearViewingCache: () => forbidWrite("clearViewingCache"),
     deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
     freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
     getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),

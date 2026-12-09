@@ -2299,4 +2299,72 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       ),
     ).toBe(true);
   });
+
+  it("POST /api/market/refresh validates params, delegates to DataFoundation.refreshMarketData, and audits", async () => {
+    const { descriptor, gateway, dataFoundation, baseTs } = await setupServer();
+
+    await dataFoundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs,
+      tsAvailable: baseTs + 60_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49950"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const badRes = await fetch(`${descriptor.baseUrl}/api/market/refresh`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP", timeframe: "bad-tf" }),
+    });
+    expect(badRes.status).toBe(400);
+
+    const missingRes = await fetch(`${descriptor.baseUrl}/api/market/refresh`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "NO-SUCH-INSTRUMENT", timeframe: "1m" }),
+    });
+    expect(missingRes.status).toBe(404);
+
+    const okRes = await fetch(`${descriptor.baseUrl}/api/market/refresh`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP", timeframe: "1m", limitBars: 200 }),
+    });
+    expect(okRes.status).toBe(200);
+    const json = (await okRes.json()) as {
+      instrumentId: string;
+      timeframe: string;
+      barsIngested: number;
+      gapsHealed: number;
+      remainingGaps: number;
+      reconnectedStream: boolean;
+      degraded: boolean;
+    };
+    expect(json.instrumentId).toBe("BTC-USDT-PERP");
+    expect(json.timeframe).toBe("1m");
+    expect(json.remainingGaps).toBeTypeOf("number");
+    expect(json.reconnectedStream).toBeTypeOf("boolean");
+
+    const audits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "http-caller" },
+      { decision: "ALLOW", limit: 30 },
+    );
+    expect(
+      audits.some((a) => a.resource === "market:refresh:BTC-USDT-PERP:1m"),
+    ).toBe(true);
+  });
 });
