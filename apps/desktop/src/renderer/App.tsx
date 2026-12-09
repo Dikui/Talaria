@@ -71,6 +71,7 @@ import {
   mergeDerivativeRecords,
   mergeLiquidationRecords,
   mergeOrderBookSummaries,
+  summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
 import {
@@ -3011,6 +3012,16 @@ export function App({
   };
 
   const enabledPluginCount = plugins.filter((p) => p.config?.enabled ?? true).length;
+  const upstreamHealth = useMemo(
+    () =>
+      summarizeUpstreamFeedHealth({
+        feedStatuses,
+        activeInstrumentId: focusedEffectiveInstrumentId,
+        activeTimeframe: focusedEffectiveTimeframe,
+        wsStatus,
+      }),
+    [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe, wsStatus],
+  );
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
@@ -3216,12 +3227,33 @@ export function App({
 
         <footer className="workbench-statusbar" data-testid="workbench-statusbar">
           <div className="statusbar-left">
-            <span className={`ws-pill ws-${wsStatus}`}>
+            <span
+              className={`ws-pill ws-${wsStatus}`}
+              data-testid="statusbar-local-conn"
+              data-tooltip={messages.localConnTooltip(wsStatus)}
+              data-tooltip-placement="top"
+            >
               {wsStatus === "connected"
-                ? messages.wsLive
+                ? messages.localConnLive
                 : wsStatus === "connecting"
-                  ? messages.wsConnecting
-                  : messages.wsHttp}
+                  ? messages.localConnConnecting
+                  : messages.localConnOffline}
+            </span>
+            <span
+              className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
+              data-testid="statusbar-upstream-feed"
+              data-upstream-state={upstreamHealth.state}
+              data-tooltip={messages.upstreamTooltip(upstreamHealth)}
+              data-tooltip-placement="top"
+            >
+              {upstreamHealth.isAlert ? "⚠ " : ""}
+              {messages.upstreamLabels[upstreamHealth.state]}
+              {upstreamHealth.maxReconnectAttempt > 0
+                ? ` (${upstreamHealth.maxReconnectAttempt})`
+                : ""}
+              {upstreamHealth.isAlert && upstreamHealth.reason
+                ? ` · ${upstreamHealth.reason}`
+                : ""}
             </span>
             <span
               className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}

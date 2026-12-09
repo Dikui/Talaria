@@ -2330,6 +2330,7 @@ export interface AttachVelaCoreBridgeDeps {
   readonly autoRegisterDrawingAction?: boolean;
   readonly autoSubscribeGatewayEvents?: boolean;
   readonly autoManageNativeHandles?: boolean;
+  readonly locale?: "zh" | "en";
   readonly onSnapshotReplayChange?: (state: SnapshotReplayState) => void;
   readonly onWorkspaceReplayBlocked?: (state: SnapshotReplayState) => void;
   readonly onSnapshotNavigationLocked?: (info: {
@@ -2373,6 +2374,7 @@ export interface VelaCoreBridgeHandle {
   getOverlayFilter(): OverlayFilterCriteria;
   setInstruments(instruments: readonly Instrument[]): void;
   setPlugins(plugins: readonly PluginDescriptor[]): void;
+  setLocale(locale: "zh" | "en"): void;
   setDrafts(drafts: readonly ProposalDraft[]): void;
   setEnabledMarketSubpanes(cellId: string, keys: readonly MarketDataSubpaneKey[]): void;
   syncMarketData(
@@ -2410,6 +2412,7 @@ export function attachVelaCoreBridge(
     gatewayClient: deps.gatewayClient,
     instruments: deps.instruments,
     plugins: deps.plugins,
+    locale: deps.locale,
     autoRegister: deps.autoRegisterNativeIndicators,
     autoManageNativeHandles: deps.autoManageNativeHandles,
     onPluginConfigSynced: deps.onPluginConfigSynced,
@@ -2449,6 +2452,7 @@ export function attachVelaCoreBridge(
     getOverlayFilter: () => cellBridge.getOverlayFilter(),
     setInstruments: (instruments) => cellBridge.setInstruments(instruments),
     setPlugins: (plugins) => projectionController.setPlugins(plugins),
+    setLocale: (locale) => projectionController.setLocale(locale),
     setDrafts: (drafts) => cellBridge.setDrafts(drafts),
     setEnabledMarketSubpanes: (cellId, keys) =>
       projectionController.setEnabledMarketSubpanes(cellId, keys),

@@ -228,6 +228,7 @@ export interface TalariaGatewayProviderOptions {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
     readonly barCount: number;
+    readonly bars?: readonly OHLCV[];
   }) => void;
 }
 
@@ -241,11 +242,7 @@ export class TalariaGatewayProvider implements DataProvider {
 
   private readonly gatewayClient: TalariaGatewayClient;
   private readonly onLoadingChange?: (loadingCount: number) => void;
-  private readonly onBarsLoaded?: (info: {
-    readonly instrumentId: string;
-    readonly timeframe: Timeframe;
-    readonly barCount: number;
-  }) => void;
+  private readonly onBarsLoaded?: TalariaGatewayProviderOptions["onBarsLoaded"];
 
   private supportedTimeframes: readonly Timeframe[];
   private supportedTimeframesSet: Set<Timeframe>;
@@ -435,6 +432,7 @@ export class TalariaGatewayProvider implements DataProvider {
         instrumentId: inst.instrumentId,
         timeframe: talariaTf,
         barCount: result.length,
+        bars: result,
       });
       return result;
     } finally {
@@ -673,6 +671,7 @@ export interface CreateTalariaProvidersOptions {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
     readonly barCount: number;
+    readonly bars?: readonly OHLCV[];
   }) => void;
 }
 

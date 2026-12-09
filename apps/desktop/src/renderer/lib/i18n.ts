@@ -23,6 +23,10 @@ import {
   RAW_MARKET_DATA_PLUGIN_IDS,
   type MarketDataSubpaneKey,
 } from "./market-data-subpanes.js";
+import type {
+  UpstreamFeedHealthState,
+  UpstreamFeedHealthSummary,
+} from "./chart-telemetry.js";
 
 export type WorkbenchLocale = "zh-CN" | "en";
 
@@ -238,6 +242,16 @@ export interface WorkbenchMessages {
   readonly wsLive: string;
   readonly wsConnecting: string;
   readonly wsHttp: string;
+  readonly localConnLive: string;
+  readonly localConnConnecting: string;
+  readonly localConnOffline: string;
+  localConnTooltip(status: "connected" | "connecting" | "disconnected"): string;
+  readonly upstreamLabels: Readonly<Record<UpstreamFeedHealthState, string>>;
+  upstreamTooltip(summary: UpstreamFeedHealthSummary): string;
+  gapHudBadge(gapCount: number, missingBars: number): string;
+  gapHudTooltip(lines: readonly string[]): string;
+  tailLagBadge(durationLabel: string, latestLabel: string): string;
+  tailLagTooltip(latestLabel: string, expectedLabel: string, missingClosedBars: number): string;
   readonly systemMode: Readonly<Record<SystemTradingMode, string>>;
   readonly keepDaemon: string;
   readonly newChartBtn: string;
@@ -941,6 +955,54 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   wsLive: "实时连接",
   wsConnecting: "连接中",
   wsHttp: "HTTP 快照",
+  localConnLive: "本地连接",
+  localConnConnecting: "本地连接中",
+  localConnOffline: "本地离线",
+  localConnTooltip: (status) =>
+    status === "connected"
+      ? "本地连接正常：界面已连接本地 Permission Gateway 守护进程（不代表交易所上游行情状态）"
+      : status === "connecting"
+        ? "本地连接中：正在连接本地 Permission Gateway 守护进程"
+        : "本地连接已断开：未连上本地 Permission Gateway 守护进程",
+  upstreamLabels: {
+    LIVE: "上游行情: 实时",
+    DEMO: "上游行情: 演示流",
+    BACKFILLING: "上游行情: 补齐中",
+    RECONNECTING: "上游重连中",
+    STALE: "上游无推送",
+    OFFLINE: "上游已断开",
+    IDLE: "上游待机",
+  },
+  upstreamTooltip: (summary) => {
+    const title =
+      summary.state === "LIVE"
+        ? "交易所上游实时行情流正常"
+        : summary.state === "DEMO"
+          ? "当前为离线演示行情流"
+          : summary.state === "BACKFILLING"
+            ? "正在向交易所回补历史与断层 K 线"
+            : summary.state === "RECONNECTING"
+              ? `交易所上游行情连接中断，正在重连（累计重试 ${summary.maxReconnectAttempt} 次）`
+              : summary.state === "STALE"
+                ? "交易所上游长时间无新推送，当前图表数据可能滞后"
+                : summary.state === "OFFLINE"
+                  ? "交易所上游行情流已断开"
+                  : "当前暂无活跃的上游采集流";
+    if (summary.detailLines.length === 0) {
+      return summary.reason ? `${title}：${summary.reason}` : title;
+    }
+    return `${title}\n${summary.detailLines.join("\n")}`;
+  },
+  gapHudBadge: (gapCount, missingBars) =>
+    `⚠ 断层 ${gapCount} 处 · 缺 ${missingBars} 根`,
+  gapHudTooltip: (lines) =>
+    `主图存在未补齐的 K 线断层（横轴按连续索引排列，非真实跳空）\n${lines.join("\n")}\n点击可打开历史数据下载管理`,
+  tailLagBadge: (durationLabel, latestLabel) =>
+    `⏱ 行情滞后 ${durationLabel} · 最新 ${latestLabel}`,
+  tailLagTooltip: (latestLabel, expectedLabel, missingClosedBars) =>
+    `当前最新 K 线停留在 ${latestLabel}（应于 ${expectedLabel} 后更新${
+      missingClosedBars > 0 ? `，已滞后 ${missingClosedBars} 根已闭合周期` : ""
+    }），请检查左下角上游行情状态或网络连通性`,
   systemMode: {
     ANALYSIS_ONLY: "仅分析模式",
     ACTIVE: "运行中",
@@ -1810,6 +1872,54 @@ const EN_MESSAGES: WorkbenchMessages = {
   wsLive: "WS LIVE",
   wsConnecting: "WS CONNECTING",
   wsHttp: "HTTP",
+  localConnLive: "Local Gateway",
+  localConnConnecting: "Local Connecting",
+  localConnOffline: "Local Offline",
+  localConnTooltip: (status) =>
+    status === "connected"
+      ? "Local Gateway connected: Workbench is connected to the local Permission Gateway daemon (independent of upstream exchange feeds)"
+      : status === "connecting"
+        ? "Local Connecting: connecting to the local Permission Gateway daemon"
+        : "Local Offline: disconnected from the local Permission Gateway daemon",
+  upstreamLabels: {
+    LIVE: "Upstream: LIVE",
+    DEMO: "Upstream: DEMO",
+    BACKFILLING: "Upstream: BACKFILL",
+    RECONNECTING: "Upstream Reconnecting",
+    STALE: "Upstream Stale",
+    OFFLINE: "Upstream Offline",
+    IDLE: "Upstream Idle",
+  },
+  upstreamTooltip: (summary) => {
+    const title =
+      summary.state === "LIVE"
+        ? "Upstream exchange feeds are healthy"
+        : summary.state === "DEMO"
+          ? "Running on offline demo fixture stream"
+          : summary.state === "BACKFILLING"
+            ? "Backfilling historical or missing bars from exchange"
+            : summary.state === "RECONNECTING"
+              ? `Upstream exchange stream interrupted; reconnecting (max ${summary.maxReconnectAttempt} attempts)`
+              : summary.state === "STALE"
+                ? "Upstream exchange stream is silent; bars may be stale"
+                : summary.state === "OFFLINE"
+                  ? "Upstream exchange stream is offline"
+                  : "No active upstream exchange stream";
+    if (summary.detailLines.length === 0) {
+      return summary.reason ? `${title}: ${summary.reason}` : title;
+    }
+    return `${title}\n${summary.detailLines.join("\n")}`;
+  },
+  gapHudBadge: (gapCount, missingBars) =>
+    `⚠ ${gapCount} ${gapCount === 1 ? "gap" : "gaps"} · ${missingBars} bars missing`,
+  gapHudTooltip: (lines) =>
+    `Chart contains missing candle intervals (ordinal X-axis draws adjacent bars without horizontal space)\n${lines.join("\n")}\nClick to open Data Downloads`,
+  tailLagBadge: (durationLabel, latestLabel) =>
+    `⏱ Lagging ${durationLabel} · Last ${latestLabel}`,
+  tailLagTooltip: (latestLabel, expectedLabel, missingClosedBars) =>
+    `Latest candle is ${latestLabel} (expected update after ${expectedLabel}${
+      missingClosedBars > 0 ? `, ${missingClosedBars} closed periods behind` : ""
+    }). Check Upstream status in the bottom-left statusbar.`,
   systemMode: {
     ANALYSIS_ONLY: "ANALYSIS_ONLY",
     ACTIVE: "ACTIVE",

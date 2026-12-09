@@ -50,7 +50,13 @@ import {
   type TalariaIntradayRangePreset,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import { timeframeToMs } from "../lib/format.js";
+import {
+  computeTailLagSummary,
+  detectOhlcvBarGaps,
+  formatCompactDuration,
+  type DetectedChartGap,
+} from "../lib/chart-telemetry.js";
+import { formatUtcMinuteLabel, timeframeToMs } from "../lib/format.js";
 import type {
   ExternalAgentActivitySummary,
   PluginDescriptor,
@@ -345,6 +351,24 @@ export function VelaWorkbenchHost({
     readonly instrumentId: string;
     readonly barCount: number;
   } | null>(null);
+  const [chartBarIntegrity, setChartBarIntegrity] = useState<{
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly gaps: readonly DetectedChartGap[];
+    readonly latestBarTs: number | null;
+  } | null>(null);
+  const [integrityNowTs, setIntegrityNowTs] = useState<number>(() => Date.now());
+  const barsSnapshotByMarketRef = useRef<
+    Map<
+      string,
+      {
+        readonly instrumentId: string;
+        readonly timeframe: Timeframe;
+        readonly gaps: readonly DetectedChartGap[];
+        readonly latestBarTs: number | null;
+      }
+    >
+  >(new Map());
   const [replayState, setReplayState] = useState<{
     readonly active: boolean;
     readonly playing: boolean;
@@ -646,7 +670,56 @@ export function VelaWorkbenchHost({
     if (tf && tf !== ctx.timeframe) {
       ctx.setTimeframe(tf);
     }
+    if (activeCell.symbol && tf) {
+      const cached = barsSnapshotByMarketRef.current.get(`${activeCell.symbol}|${tf}`);
+      if (cached) {
+        setChartBarIntegrity(cached);
+      } else {
+        const chartWithBars = activeCell.chart as unknown as {
+          bars?: () => ReadonlyArray<{ readonly time: number }>;
+        };
+        const currentBars = typeof chartWithBars.bars === "function" ? chartWithBars.bars() : null;
+        if (currentBars && currentBars.length > 0) {
+          setChartBarIntegrity({
+            instrumentId: activeCell.symbol,
+            timeframe: tf,
+            gaps: detectOhlcvBarGaps(currentBars, tf),
+            latestBarTs: currentBars[currentBars.length - 1]!.time,
+          });
+        }
+      }
+    }
   }, []);
+
+  const recordLoadedBarsForIntegrity = useCallback(
+    (
+      instrumentId: string,
+      timeframe: Timeframe,
+      bars?: readonly { readonly time: number }[],
+    ) => {
+      if (!bars) return;
+      const snapshot = {
+        instrumentId,
+        timeframe,
+        gaps: detectOhlcvBarGaps(bars, timeframe),
+        latestBarTs: bars.length > 0 ? bars[bars.length - 1]!.time : null,
+      };
+      barsSnapshotByMarketRef.current.set(`${instrumentId}|${timeframe}`, snapshot);
+      const activeCell = workspaceRef.current?.active ?? workspaceRef.current?.cells()[0];
+      const activeTf = activeCell?.timeframe
+        ? velaTimeframeToTalaria(activeCell.timeframe)
+        : undefined;
+      if (
+        !activeCell ||
+        (activeCell.symbol === instrumentId && (!activeTf || activeTf === timeframe))
+      ) {
+        setChartBarIntegrity(snapshot);
+      }
+    },
+    [],
+  );
+  const recordLoadedBarsForIntegrityRef = useRef(recordLoadedBarsForIntegrity);
+  recordLoadedBarsForIntegrityRef.current = recordLoadedBarsForIntegrity;
 
   const providerVenuesKey = useMemo(() => {
     const activeNames = Array.from(
@@ -730,8 +803,9 @@ export function VelaWorkbenchHost({
         for (const c of loadingByVenue.values()) total += c;
         setLoadingCount(total);
       },
-      onBarsLoaded: ({ instrumentId, barCount }) => {
+      onBarsLoaded: ({ instrumentId, timeframe, barCount, bars }) => {
         setLastBarsLoaded({ instrumentId, barCount });
+        recordLoadedBarsForIntegrityRef.current(instrumentId, timeframe, bars);
         refreshReplaySnapshot();
       },
     });
@@ -842,6 +916,7 @@ export function VelaWorkbenchHost({
       gatewayClient,
       instruments: boot.instruments,
       plugins: boot.plugins,
+      locale: boot.locale === "zh-CN" ? "zh" : "en",
       defaultTimeframe: boot.initialTimeframe,
       enabledMarketSubpanes: boot.marketDataSubpanes,
       initialOverlayFilter: boot.overlayFilter,
@@ -1078,7 +1153,39 @@ export function VelaWorkbenchHost({
   useEffect(() => {
     ensureVelaLocalesRegistered();
     workspaceRef.current?.setLocale(toVelaLocale(locale));
+    bridgeRef.current?.setLocale(locale === "zh-CN" ? "zh" : "en");
   }, [locale]);
+
+  // Keep tail-lag timer fresh and sync live WorkbenchContext bar updates for the active market.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIntegrityNowTs(Date.now());
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!workbenchCtx || workbenchCtx.focusedReplay || snapshotReplayState.active) {
+      return;
+    }
+    if (workbenchCtx.bars.length === 0) {
+      return;
+    }
+    const liveOhlcv = workbenchCtx.bars.map((b) => ({ time: b.tsEvent }));
+    recordLoadedBarsForIntegrity(
+      workbenchCtx.instrumentId,
+      workbenchCtx.timeframe,
+      liveOhlcv,
+    );
+  }, [
+    recordLoadedBarsForIntegrity,
+    snapshotReplayState.active,
+    workbenchCtx,
+    workbenchCtx?.bars,
+    workbenchCtx?.focusedReplay,
+    workbenchCtx?.instrumentId,
+    workbenchCtx?.timeframe,
+  ]);
 
   // Propagate asynchronously loaded venues/instruments into registered providers.
   useEffect(() => {
@@ -1104,8 +1211,9 @@ export function VelaWorkbenchHost({
           instruments,
           supportedTimeframes: cap?.bars.supportedTimeframes,
           onLoadingChange: (count) => setLoadingCount(count),
-          onBarsLoaded: ({ instrumentId, barCount }) => {
+          onBarsLoaded: ({ instrumentId, timeframe, barCount, bars }) => {
             setLastBarsLoaded({ instrumentId, barCount });
+            recordLoadedBarsForIntegrityRef.current(instrumentId, timeframe, bars);
             refreshReplaySnapshot();
           },
         });
@@ -1305,6 +1413,44 @@ export function VelaWorkbenchHost({
   const textColor = isDark ? "#e2e8f0" : "#0f172a";
   const mutedColor = isDark ? "#94a3b8" : "#475569";
   const surfaceBg = isDark ? "#0b1120" : "#ffffff";
+
+  const shortLocale: "zh" | "en" = isZh ? "zh" : "en";
+  const uiMessages = useMemo(() => getWorkbenchMessages(locale), [locale]);
+  const integrityGaps = chartBarIntegrity?.gaps ?? [];
+  const totalMissingGapBars = integrityGaps.reduce((sum, g) => sum + g.missingBars, 0);
+  const integrityGapLines = integrityGaps
+    .slice(-5)
+    .map(
+      (g) =>
+        `• ${formatUtcMinuteLabel(g.gapStartTs)} ~ ${formatUtcMinuteLabel(g.gapEndTs)} (${g.missingBars} ${isZh ? "根" : "bars"}, ${formatCompactDuration(g.durationMs, shortLocale)})`,
+    );
+  const activeFeedStatuses = workbenchCtx?.feedStatuses ?? [];
+  const isDemoStream = activeFeedStatuses.some((s) => s.mode === "DEMO");
+  const activeIntegrityFeedMode = chartBarIntegrity
+    ? (
+        activeFeedStatuses.find(
+          (s) =>
+            s.instrumentId === chartBarIntegrity.instrumentId &&
+            s.timeframe === chartBarIntegrity.timeframe &&
+            s.kind === "bars",
+        ) ??
+        activeFeedStatuses.find(
+          (s) => s.instrumentId === chartBarIntegrity.instrumentId && s.kind === "bars",
+        )
+      )?.mode
+    : undefined;
+  const tailLag = chartBarIntegrity
+    ? computeTailLagSummary({
+        latestBarTs: chartBarIntegrity.latestBarTs,
+        timeframe: chartBarIntegrity.timeframe,
+        nowTs: integrityNowTs,
+        isDemoMode: isDemoStream,
+        isReplayActive:
+          replayState.active || snapshotReplayState.active || Boolean(effectiveSnapshotId),
+        feedMode: activeIntegrityFeedMode,
+      })
+    : null;
+  const handleIntegrityAction = onOpenDownloads ?? (() => workbenchCtx?.openDownloadsModal(workbenchCtx.activeInstrument ?? undefined));
 
   return (
     <section
@@ -1680,6 +1826,49 @@ export function VelaWorkbenchHost({
           data-testid="vela-workspace-container"
           style={{ width: "100%", height: "100%", minWidth: 0, minHeight: 0 }}
         />
+
+        {(integrityGaps.length > 0 || tailLag !== null) && (
+          <div
+            className="vela-data-integrity-hud"
+            data-testid="vela-data-integrity-hud"
+            style={{
+              position: "absolute",
+              top: 8,
+              right: 76,
+              zIndex: 6,
+            }}
+          >
+            {integrityGaps.length > 0 && (
+              <button
+                type="button"
+                className="vela-integrity-pill is-gap"
+                data-testid="vela-gap-warning-badge"
+                data-tooltip={uiMessages.gapHudTooltip(integrityGapLines)}
+                data-tooltip-placement="bottom"
+                onClick={handleIntegrityAction}
+              >
+                {uiMessages.gapHudBadge(integrityGaps.length, totalMissingGapBars)}
+              </button>
+            )}
+            {tailLag !== null && (
+              <span
+                className="vela-integrity-pill is-lag"
+                data-testid="vela-tail-lag-badge"
+                data-tooltip={uiMessages.tailLagTooltip(
+                  formatUtcMinuteLabel(tailLag.latestBarTs),
+                  formatUtcMinuteLabel(tailLag.expectedCloseTs),
+                  tailLag.missingClosedBars,
+                )}
+                data-tooltip-placement="bottom"
+              >
+                {uiMessages.tailLagBadge(
+                  formatCompactDuration(tailLag.lagMs, shortLocale),
+                  formatUtcMinuteLabel(tailLag.latestBarTs),
+                )}
+              </span>
+            )}
+          </div>
+        )}
 
         {mountedMode === "fallback" && (
           <div

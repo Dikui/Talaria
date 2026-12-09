@@ -19,13 +19,17 @@ import {
 import {
   alignDerivativesToBar,
   buildDerivativeIndex,
+  computeTailLagSummary,
+  detectOhlcvBarGaps,
   ensureSortedBars,
+  formatCompactDuration,
   formatOpenInterestReadout,
   mergeOrderBookSummaries,
   resolveBarLiquidations,
   resolveBarOrderBookSummary,
   resolveBasisRatioRaw,
   resolveHoveredBar,
+  summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "../src/renderer/lib/chart-telemetry.js";
 import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
@@ -406,5 +410,110 @@ describe("PerpMicrostructurePanel telemetry readout", () => {
     expect(panel.textContent).toContain("0.9896");
     expect(panel.textContent).toContain("46839.3 / 46839.4");
     expect(panel.textContent).toContain("$300.0K");
+  });
+});
+
+describe("Chart data integrity & upstream feed health helpers", () => {
+  it("detects missing bar intervals and computes compact durations", () => {
+    const t0 = Date.UTC(2026, 11, 8, 22, 0, 0);
+    const bars = [
+      { time: t0 },
+      { time: t0 + HOUR_MS }, // 23:00
+      { time: t0 + 14 * HOUR_MS }, // 12:00 next day -> missing 00:00..11:00 (12 bars)
+    ];
+    const gaps = detectOhlcvBarGaps(bars, "1h");
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toMatchObject({
+      prevBarIndex: 1,
+      nextBarIndex: 2,
+      gapStartTs: t0 + 2 * HOUR_MS,
+      gapEndTs: t0 + 14 * HOUR_MS,
+      missingBars: 12,
+      durationMs: 12 * HOUR_MS,
+    });
+    expect(formatCompactDuration(12 * HOUR_MS, "zh")).toBe("12小时");
+    expect(formatCompactDuration(12 * HOUR_MS, "en")).toBe("12h");
+    expect(formatCompactDuration(26 * HOUR_MS + 15 * 60_000, "zh")).toBe("1天2小时");
+  });
+
+  it("computes tail lag only outside DEMO/replay and honors degraded vs live thresholds", () => {
+    const latestBarTs = Date.UTC(2026, 11, 9, 12, 0, 0); // closes at 13:00Z
+    // 2m31s past 13:00Z -> LIVE threshold (1h) does NOT warn, RECONNECTING threshold (60s) DOES warn
+    const now2m = latestBarTs + HOUR_MS + 151_000;
+    expect(
+      computeTailLagSummary({
+        latestBarTs,
+        timeframe: "1h",
+        nowTs: now2m,
+        feedMode: "LIVE",
+      }),
+    ).toBeNull();
+
+    const degradedLag = computeTailLagSummary({
+      latestBarTs,
+      timeframe: "1h",
+      nowTs: now2m,
+      feedMode: "RECONNECTING",
+    });
+    expect(degradedLag).not.toBeNull();
+    expect(degradedLag!.missingClosedBars).toBe(0);
+    expect(degradedLag!.lagMs).toBe(151_000);
+
+    // Suppressed in DEMO mode or replay
+    expect(
+      computeTailLagSummary({
+        latestBarTs,
+        timeframe: "1h",
+        nowTs: now2m,
+        isDemoMode: true,
+        feedMode: "RECONNECTING",
+      }),
+    ).toBeNull();
+    expect(
+      computeTailLagSummary({
+        latestBarTs,
+        timeframe: "1h",
+        nowTs: now2m,
+        isReplayActive: true,
+        feedMode: "RECONNECTING",
+      }),
+    ).toBeNull();
+  });
+
+  it("aggregates upstream health and falls back to sibling failing stream error when bars stream message is empty", () => {
+    const summary = summarizeUpstreamFeedHealth({
+      wsStatus: "connected",
+      activeInstrumentId: "BINANCE:BTC-USDT-PERP",
+      activeTimeframe: "1h",
+      feedStatuses: [
+        {
+          streamKey: "BINANCE:BTC-USDT-PERP:1h",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          kind: "bars",
+          mode: "RECONNECTING",
+          reconnectAttempt: 22,
+          gapCount: 0,
+          message: "",
+          updatedTs: 1000,
+        },
+        {
+          streamKey: "deriv:BINANCE:BTC-USDT-PERP",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          kind: "derivatives",
+          mode: "RECONNECTING",
+          reconnectAttempt: 480,
+          gapCount: 0,
+          message: "binanceusdm GET https://fapi.binance.com/fapi/v1/exchangeInfo fetch failed: read ECONNRESET",
+          updatedTs: 1000,
+        },
+      ],
+    });
+
+    expect(summary.state).toBe("RECONNECTING");
+    expect(summary.isAlert).toBe(true);
+    expect(summary.maxReconnectAttempt).toBe(480);
+    expect(summary.reason).toBe("read ECONNRESET");
+    expect(summary.detailLines).toHaveLength(2);
   });
 });

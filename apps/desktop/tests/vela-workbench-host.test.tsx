@@ -1562,4 +1562,102 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       }),
     );
   });
+
+  it("renders main-chart gap warning and tail-lag HUD badges and routes gap click to downloads", async () => {
+    const hMs = 3_600_000;
+    const nowAligned = Math.floor((Date.now() - 2 * hMs) / hMs) * hMs;
+    const gappedBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: nowAligned - 14 * hMs,
+        tsAvailable: nowAligned - 13 * hMs,
+        open: assertDecimalStr("47400"),
+        high: assertDecimalStr("47600"),
+        low: assertDecimalStr("47200"),
+        close: assertDecimalStr("47300"),
+        volume: assertDecimalStr("5000"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: nowAligned - hMs, // 12 missing 1h bars in between, and 1 closed bar lagging at tail
+        tsAvailable: nowAligned,
+        open: assertDecimalStr("48555"),
+        high: assertDecimalStr("49728"),
+        low: assertDecimalStr("48494"),
+        close: assertDecimalStr("49594"),
+        volume: assertDecimalStr("27000"),
+        isClosed: true,
+      },
+    ];
+
+    const { client } = makeFakeGatewayClient();
+    const spy = createSpyWorkspace();
+    const onOpenDownloads = vi.fn();
+
+    const ctxValue = {
+      locale: "zh-CN",
+      messages: getWorkbenchMessages("zh-CN"),
+      theme: "dark",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      activeInstrument: INSTRUMENTS[0]!,
+      timeframe: "1h",
+      bars: gappedBars,
+      feedStatuses: [
+        {
+          streamKey: "BINANCE:BTC-USDT-PERP:1h",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          kind: "bars",
+          mode: "RECONNECTING",
+          reconnectAttempt: 12,
+          gapCount: 0,
+          message: "read ECONNRESET",
+          updatedTs: Date.now(),
+        },
+      ],
+      plugins: [],
+      drafts: [],
+      alerts: [],
+      triggers: [],
+      snapshots: [],
+      audits: [],
+      overlays: [],
+      filteredOverlays: [],
+      activeSources: ["HUMAN", "SCRIPT", "AI"],
+      activeKindGroups: ["KEY_LEVEL", "MARKET_STRUCTURE", "TRENDLINE", "CHANNEL", "ANNOTATION", "DRAWING"],
+      focusedReplay: null,
+      loading: false,
+      wsStatus: "connected",
+      systemMode: "ANALYSIS_ONLY",
+      openDownloadsModal: onOpenDownloads,
+    } as unknown as WorkbenchContextValue;
+
+    render(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          onOpenDownloads={onOpenDownloads}
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const hud = await screen.findByTestId("vela-data-integrity-hud");
+    expect(hud).toBeTruthy();
+    const gapBadge = screen.getByTestId("vela-gap-warning-badge");
+    expect(gapBadge.textContent).toContain("⚠ 断层 1 处 · 缺 12 根");
+    const lagBadge = screen.getByTestId("vela-tail-lag-badge");
+    expect(lagBadge.textContent).toContain("⏱ 行情滞后");
+
+    fireEvent.click(gapBadge);
+    expect(onOpenDownloads).toHaveBeenCalledTimes(1);
+  });
 });

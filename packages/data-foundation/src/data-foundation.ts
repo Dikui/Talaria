@@ -14,6 +14,7 @@ import {
   SyncLocalDatasetsInputSchema,
   TIMEFRAMES,
   liquidationDedupKey,
+  normalizeDecimalStr,
   type ArchivePromotionReason,
   type BarGapWindow,
   type BarRecord,
@@ -385,9 +386,15 @@ export class TalariaDataFoundation implements DataFoundation {
           const fetched = await this.fetchBarsWithCoverage(instrument, timeframe, {
             sinceTs,
             untilTs,
+            strictSince: true,
           });
-          const closedBars = fetched.bars.filter(
-            (bar) => bar.isClosed && bar.tsEvent <= untilTs,
+          const rawClosedBars = fetched.bars.filter(
+            (bar) => bar.isClosed && bar.tsEvent >= sinceTs && bar.tsEvent <= untilTs,
+          );
+          const closedBars = await this.filterUnchangedPersistedHotBars(
+            instrument,
+            timeframe,
+            rawClosedBars,
           );
           const inserted = this.hotStore.appendBarsBatch(closedBars);
           if (!fetched.degraded && fetched.coveredRanges.length > 0) {
@@ -2563,6 +2570,92 @@ export class TalariaDataFoundation implements DataFoundation {
     };
   }
 
+  private static barsEqualValues(a: BarRecord, b: BarRecord): boolean {
+    const normOpt = (v: string | undefined): string | undefined =>
+      v === undefined ? undefined : normalizeDecimalStr(v);
+    return (
+      normalizeDecimalStr(a.open) === normalizeDecimalStr(b.open) &&
+      normalizeDecimalStr(a.high) === normalizeDecimalStr(b.high) &&
+      normalizeDecimalStr(a.low) === normalizeDecimalStr(b.low) &&
+      normalizeDecimalStr(a.close) === normalizeDecimalStr(b.close) &&
+      normalizeDecimalStr(a.volume) === normalizeDecimalStr(b.volume) &&
+      normOpt(a.quoteVolume) === normOpt(b.quoteVolume) &&
+      normOpt(a.takerBuyVolume) === normOpt(b.takerBuyVolume) &&
+      normOpt(a.takerBuyQuoteVolume) === normOpt(b.takerBuyQuoteVolume)
+    );
+  }
+
+  private async filterUnchangedPersistedHotBars(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    closedBars: readonly BarRecord[],
+  ): Promise<readonly BarRecord[]> {
+    if (closedBars.length === 0) {
+      return closedBars;
+    }
+    let minTs = closedBars[0]!.tsEvent;
+    let maxTs = minTs;
+    let maxAvail = this.now();
+    for (const bar of closedBars) {
+      if (bar.tsEvent < minTs) minTs = bar.tsEvent;
+      if (bar.tsEvent > maxTs) maxTs = bar.tsEvent;
+      if (bar.tsAvailable > maxAvail) maxAvail = bar.tsAvailable;
+    }
+
+    const existingByTs = new Map<number, BarRecord>();
+    if (this.isArchivedInstrument(instrument.instrumentId)) {
+      const spanBars =
+        timeframe === "1M"
+          ? closedBars.length + 16
+          : Math.min(
+              100_000,
+              Math.max(
+                closedBars.length + 16,
+                Math.ceil((maxTs - minTs) / timeframeToMs(timeframe)) + 16,
+              ),
+            );
+      const existingView = await this.readPitView(
+        {
+          instrumentId: instrument.instrumentId,
+          timeframe,
+          cutoffTs: maxAvail,
+          limitBars: spanBars,
+          beforeTs: maxTs + 1,
+          includeDerivatives: false,
+          strictCutoff: true,
+        },
+        instrument,
+      );
+      for (const bar of existingView.bars) {
+        if (bar.tsEvent >= minTs && bar.tsEvent <= maxTs) {
+          existingByTs.set(bar.tsEvent, bar);
+        }
+      }
+    } else {
+      const hotRows = this.hotStore.readBarsForQuery(
+        instrument.instrumentId,
+        timeframe,
+        maxAvail,
+      );
+      for (const row of hotRows) {
+        if (row.bar.tsEvent >= minTs && row.bar.tsEvent <= maxTs) {
+          existingByTs.set(row.bar.tsEvent, row.bar);
+        }
+      }
+    }
+
+    const filtered: BarRecord[] = [];
+    for (const bar of closedBars) {
+      const existing = existingByTs.get(bar.tsEvent);
+      if (existing && TalariaDataFoundation.barsEqualValues(existing, bar)) {
+        continue;
+      }
+      existingByTs.set(bar.tsEvent, bar);
+      filtered.push(bar);
+    }
+    return filtered;
+  }
+
   private async backfillIntoTarget(
     options: BackfillOptions,
     target: "hot" | "viewing",
@@ -2574,10 +2667,18 @@ export class TalariaDataFoundation implements DataFoundation {
     const fetched = await this.fetchBarsWithCoverage(instrument, options.timeframe, options);
     const bars = fetched.bars;
     const untilBound = options.untilTs;
+    const sinceBound = options.strictSince ? options.sinceTs : undefined;
     // Preserve true received tsAvailable (never backdate/clamp down to cutoffTs/untilTs).
-    const closedBars = bars.filter(
-      (bar) => bar.isClosed && (untilBound === undefined || bar.tsEvent <= untilBound),
+    const rawClosedBars = bars.filter(
+      (bar) =>
+        bar.isClosed &&
+        (untilBound === undefined || bar.tsEvent <= untilBound) &&
+        (sinceBound === undefined || bar.tsEvent >= sinceBound),
     );
+    const closedBars =
+      target === "hot" && rawClosedBars.length > 0
+        ? await this.filterUnchangedPersistedHotBars(instrument, options.timeframe, rawClosedBars)
+        : rawClosedBars;
     let maxTsAvailable: number | undefined;
     for (const bar of closedBars) {
       if (maxTsAvailable === undefined || bar.tsAvailable > maxTsAvailable) {
@@ -2653,7 +2754,7 @@ export class TalariaDataFoundation implements DataFoundation {
       await this.maybeAutoFlush();
     }
     return {
-      barsIngested: bars.length,
+      barsIngested: closedBars.length,
       derivativesIngested,
       closedBars,
       coveredRanges: fetched.coveredRanges,
@@ -2822,6 +2923,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 limit: gapLimit,
                 granularity: timeframe,
                 includeDerivatives: includeDerivatives && i === missing.length - 1,
+                strictSince: true,
               },
               "viewing",
             ),
@@ -2882,6 +2984,7 @@ export class TalariaDataFoundation implements DataFoundation {
             limit: this.maxGapBars,
             granularity: timeframe,
             includeDerivatives,
+            strictSince: true,
           },
           "hot",
         ),
@@ -3176,6 +3279,7 @@ export class TalariaDataFoundation implements DataFoundation {
                         ? self.maxGapBars
                         : Math.min(self.maxGapBars, self.viewingCacheMaxBars),
                       includeDerivatives: instrument.contractType === "perpetual",
+                      strictSince: true,
                     },
                     archived ? "hot" : "viewing",
                   );
@@ -4031,6 +4135,7 @@ export class TalariaDataFoundation implements DataFoundation {
         sinceTs,
         untilTs,
         limit,
+        ...(minTsEvent !== undefined ? { strictSince: true } : {}),
       });
       const closedBars = fetched.bars.filter(
         (bar) =>
@@ -4499,6 +4604,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   limit: gapLimit,
                   granularity: parsed.timeframe,
                   includeDerivatives: false,
+                  ...(maxPersistedBefore !== null ? { strictSince: true } : {}),
                 },
                 "viewing",
               );
@@ -4709,6 +4815,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 limit,
                 granularity: parsed.timeframe,
                 includeDerivatives: false,
+                ...(needsForwardCatchup ? { strictSince: true } : {}),
               },
               "hot",
             );
@@ -4790,6 +4897,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   limit: this.maxGapBars,
                   granularity: parsed.timeframe,
                   includeDerivatives: false,
+                  strictSince: true,
                 },
                 "hot",
               );

@@ -51,6 +51,8 @@ export interface HistoricalQueryOptions {
   readonly untilTs?: number;
   readonly limit?: number;
   readonly granularity?: string;
+  /** When true, fallback/backfill paths must not widen queries earlier than `sinceTs`. */
+  readonly strictSince?: boolean;
 }
 
 export interface HistoricalBarsFetchResult {
@@ -871,6 +873,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               initialUntilTs,
               queryNowTs,
               options.limit,
+              options.strictSince === true,
             );
             for (const bar of fallbackBars) {
               if (!byTs.has(bar.tsEvent)) {
@@ -1021,6 +1024,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     untilTs: number,
     fetchTs: number,
     limit: number | undefined,
+    strictSince = false,
   ): Promise<readonly BarRecord[]> {
     const rawSymbol = toBinanceRawSymbol(instrument);
     const marketPath = instrument.contractType === "spot" ? "spot" : "futures/um";
@@ -1111,7 +1115,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       const effectiveLimit = limit ?? 200;
       const tfMs = timeframeToMs(timeframe);
       let windowStart: number;
-      if (limit !== undefined) {
+      if (strictSince && sinceBound !== undefined) {
+        if (sinceBound >= currentUtcDayStartTs) {
+          return [];
+        }
+        windowStart = sinceBound;
+      } else if (limit !== undefined) {
         const latestCompletedAnchor = Math.max(
           0,
           Math.min(untilTs, currentUtcDayStartTs - DAY_MS),
@@ -1142,13 +1151,19 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
     };
 
+    if (strictSince && sinceBound !== undefined && sinceBound >= currentUtcDayStartTs) {
+      return [];
+    }
+
     const maxBars = Math.min(limit ?? 200, 72);
     const daysPerBar = timeframe === "3d" ? 3 : timeframe === "1w" ? 7 : 31;
     const defaultStart = Math.max(0, untilTs - (maxBars + 2) * daysPerBar * DAY_MS);
     const rawStart =
-      limit !== undefined && sinceBound !== undefined
-        ? Math.min(sinceBound, defaultStart)
-        : (sinceBound ?? defaultStart);
+      strictSince && sinceBound !== undefined
+        ? sinceBound
+        : limit !== undefined && sinceBound !== undefined
+          ? Math.min(sinceBound, defaultStart)
+          : (sinceBound ?? defaultStart);
     const alignedStart = bucketOpenForDaily(rawStart);
     const dailyBars = await loadDirectVisionBars("1d", alignedStart, untilTs);
     if (dailyBars.length === 0) {
@@ -1170,7 +1185,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const rolledUp: BarRecord[] = [];
     const sortedBucketKeys = Array.from(grouped.keys()).sort((a, b) => a - b);
     for (const bucketOpen of sortedBucketKeys) {
-      if (limit === undefined && sinceBound !== undefined && bucketOpen < sinceBound) continue;
+      if ((strictSince || limit === undefined) && sinceBound !== undefined && bucketOpen < sinceBound) continue;
       if (bucketOpen > untilTs) continue;
       const closeTs = barCloseTs(bucketOpen, timeframe);
       if (closeTs > rollupReceiptTs) continue;

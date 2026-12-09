@@ -683,4 +683,79 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
       }),
     ).rejects.toThrow(/418/);
   });
+
+  it("does not query data.binance.vision for today's UTC day or widen before sinceTs when strictSince=true", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const nowTs = Date.UTC(2025, 10, 2, 12, 30, 0);
+    const todayStart = Date.UTC(2025, 10, 2, 0, 0, 0);
+    const yesterday18 = Date.UTC(2025, 10, 1, 18, 0, 0);
+
+    const header =
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore";
+    const lines = [header];
+    for (let h = 0; h < 24; h += 1) {
+      const ts = Date.UTC(2025, 10, 1, h, 0, 0);
+      lines.push(
+        `${ts},90000.0,90100.0,89900.0,${(90000 + h).toFixed(1)},10.0,${ts + 3_599_999},900000.0,100,5.0,450000.0,0`,
+      );
+    }
+    const nov01Zip = buildTestZip("BTCUSDT-1h-2025-11-01.csv", lines.join("\n"));
+
+    const visionCalls: string[] = [];
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        return {
+          ok: false,
+          status: 500,
+          async text() {
+            return "ECONNRESET";
+          },
+          async json() {
+            return { msg: "ECONNRESET" };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url.startsWith("https://data.binance.vision/")) {
+        visionCalls.push(url);
+        if (
+          url ===
+          "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2025-11-01.zip"
+        ) {
+          return binaryResponse(nov01Zip);
+        }
+      }
+      return notFoundResponse();
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
+
+    // Today-only gap with limit=200 and strictSince=true must make 0 Vision requests instead of widening to yesterday
+    await expect(
+      feed.fetchHistoricalBarsWithMeta(binancePerp, "1h", {
+        sinceTs: todayStart,
+        untilTs: nowTs - 1,
+        limit: 200,
+        strictSince: true,
+      }),
+    ).rejects.toThrow(/500/);
+    expect(visionCalls).toHaveLength(0);
+
+    // Bounded window starting at yesterday 18:00Z with limit=200 and strictSince=true must not return bars before 18:00Z
+    const bounded = await feed.fetchHistoricalBarsWithMeta(binancePerp, "1h", {
+      sinceTs: yesterday18,
+      untilTs: nowTs - 1,
+      limit: 200,
+      strictSince: true,
+    });
+    expect(bounded.degraded).toBe(true);
+    expect(bounded.bars).toHaveLength(6);
+    expect(bounded.bars[0]!.tsEvent).toBe(yesterday18);
+    expect(bounded.bars[5]!.tsEvent).toBe(Date.UTC(2025, 10, 1, 23, 0, 0));
+  });
 });

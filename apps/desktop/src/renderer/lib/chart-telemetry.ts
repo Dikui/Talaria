@@ -2,6 +2,8 @@ import type {
   BarRecord,
   DerivativeKind,
   DerivativeRecord,
+  FeedConnectionMode,
+  FeedStreamStatus,
   LiquidationRecord,
   OrderBookSummaryRecord,
   Timeframe,
@@ -390,4 +392,290 @@ export function mergeLiquidationRecords(
     (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
   );
   return sorted.length > maxRecords ? sorted.slice(-maxRecords) : sorted;
+}
+
+export interface DetectedChartGap {
+  readonly prevBarTs: number;
+  readonly nextBarTs: number;
+  readonly prevBarIndex: number;
+  readonly nextBarIndex: number;
+  readonly gapStartTs: number;
+  readonly gapEndTs: number;
+  readonly missingBars: number;
+  readonly durationMs: number;
+}
+
+/**
+ * Detects time gaps between adjacent ascending bars relative to `timeframe`.
+ */
+export function detectOhlcvBarGaps(
+  bars: readonly { readonly time: number }[],
+  timeframe: Timeframe,
+): readonly DetectedChartGap[] {
+  if (bars.length < 2) {
+    return [];
+  }
+  const gaps: DetectedChartGap[] = [];
+  for (let i = 1; i < bars.length; i += 1) {
+    const prev = bars[i - 1]!;
+    const curr = bars[i]!
+    if (!Number.isFinite(prev.time) || !Number.isFinite(curr.time) || curr.time <= prev.time) {
+      continue;
+    }
+    const expectedNext = expectedBarCloseTs(prev.time, timeframe);
+    if (curr.time <= expectedNext) {
+      continue;
+    }
+    let missingBars = 1;
+    if (timeframe === "1M") {
+      let cursor = expectedNext;
+      let count = 0;
+      while (cursor < curr.time && count < 1200) {
+        count += 1;
+        cursor = expectedBarCloseTs(cursor, "1M");
+      }
+      missingBars = Math.max(1, count);
+    } else {
+      const tfMs = FIXED_TIMEFRAME_MS[timeframe];
+      missingBars = Math.max(1, Math.round((curr.time - expectedNext) / tfMs));
+    }
+    gaps.push({
+      prevBarTs: prev.time,
+      nextBarTs: curr.time,
+      prevBarIndex: i - 1,
+      nextBarIndex: i,
+      gapStartTs: expectedNext,
+      gapEndTs: curr.time,
+      missingBars,
+      durationMs: curr.time - expectedNext,
+    });
+  }
+  return gaps;
+}
+
+export function formatCompactDuration(durationMs: number, locale: "zh" | "en"): string {
+  const totalMinutes = Math.max(1, Math.floor(Math.max(0, durationMs) / 60_000));
+  const days = Math.floor(totalMinutes / 1_440);
+  const hours = Math.floor((totalMinutes % 1_440) / 60);
+  const minutes = totalMinutes % 60;
+  if (locale === "zh") {
+    if (days > 0) {
+      return hours > 0 ? `${days}天${hours}小时` : `${days}天`;
+    }
+    if (hours > 0) {
+      return minutes > 0 ? `${hours}小时${minutes}分钟` : `${hours}小时`;
+    }
+    return `${minutes}分钟`;
+  }
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${minutes}m`;
+}
+
+export interface TailLagSummary {
+  readonly lagMs: number;
+  readonly missingClosedBars: number;
+  readonly latestBarTs: number;
+  readonly expectedCloseTs: number;
+}
+
+export function computeTailLagSummary(input: {
+  readonly latestBarTs: number | null;
+  readonly timeframe: Timeframe;
+  readonly nowTs: number;
+  readonly isDemoMode?: boolean;
+  readonly isReplayActive?: boolean;
+  readonly feedMode?: FeedConnectionMode;
+}): TailLagSummary | null {
+  if (input.latestBarTs === null || input.isDemoMode || input.isReplayActive) {
+    return null;
+  }
+  if (!Number.isFinite(input.latestBarTs) || !Number.isFinite(input.nowTs)) {
+    return null;
+  }
+  const expectedCloseTs = expectedBarCloseTs(input.latestBarTs, input.timeframe);
+  const lagMs = input.nowTs - expectedCloseTs;
+  if (lagMs <= 0) {
+    return null;
+  }
+  const tfMs =
+    input.timeframe === "1M"
+      ? expectedCloseTs - input.latestBarTs
+      : FIXED_TIMEFRAME_MS[input.timeframe];
+  const isFeedDegraded =
+    input.feedMode === "RECONNECTING" ||
+    input.feedMode === "STALE" ||
+    input.feedMode === "OFFLINE";
+  const thresholdMs = isFeedDegraded ? 60_000 : Math.max(tfMs, 90_000);
+  if (lagMs < thresholdMs) {
+    return null;
+  }
+
+  let missingClosedBars = 0;
+  if (input.timeframe === "1M") {
+    let cursor = expectedCloseTs;
+    while (expectedBarCloseTs(cursor, "1M") <= input.nowTs && missingClosedBars < 1200) {
+      missingClosedBars += 1;
+      cursor = expectedBarCloseTs(cursor, "1M");
+    }
+  } else {
+    missingClosedBars = Math.max(0, Math.floor(lagMs / tfMs));
+  }
+
+  return {
+    lagMs,
+    missingClosedBars,
+    latestBarTs: input.latestBarTs,
+    expectedCloseTs,
+  };
+}
+
+export type UpstreamFeedHealthState =
+  | "LIVE"
+  | "DEMO"
+  | "BACKFILLING"
+  | "RECONNECTING"
+  | "STALE"
+  | "OFFLINE"
+  | "IDLE";
+
+export interface UpstreamFeedHealthSummary {
+  readonly state: UpstreamFeedHealthState;
+  readonly isAlert: boolean;
+  readonly affectedCount: number;
+  readonly totalCount: number;
+  readonly maxReconnectAttempt: number;
+  readonly reason: string | null;
+  readonly detailLines: readonly string[];
+}
+
+const FEED_MODE_SEVERITY: Readonly<Record<FeedConnectionMode, number>> = {
+  OFFLINE: 5,
+  RECONNECTING: 4,
+  STALE: 3,
+  BACKFILLING: 2,
+  DEMO: 1,
+  LIVE: 0,
+};
+
+function isUnhealthyFeedMode(mode: FeedConnectionMode): boolean {
+  return mode === "OFFLINE" || mode === "RECONNECTING" || mode === "STALE";
+}
+
+function compactUpstreamErrorMessage(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed) return "";
+  const fetchFailedIdx = collapsed.indexOf("fetch failed:");
+  let concise =
+    fetchFailedIdx >= 0
+      ? collapsed.slice(fetchFailedIdx + "fetch failed:".length).trim()
+      : collapsed.replace(/^[a-z0-9_-]+\s+(?:GET|POST)\s+https?:\/\/\S+\s*/i, "").trim();
+  if (!concise) {
+    concise = collapsed;
+  }
+  return concise.length > 44 ? `${concise.slice(0, 41)}...` : concise;
+}
+
+/**
+ * Aggregates upstream exchange feed stream statuses for the active instrument/timeframe.
+ */
+export function summarizeUpstreamFeedHealth(input: {
+  readonly feedStatuses: readonly FeedStreamStatus[];
+  readonly activeInstrumentId?: string;
+  readonly activeTimeframe?: Timeframe;
+  readonly wsStatus: "connected" | "connecting" | "disconnected";
+}): UpstreamFeedHealthSummary {
+  if (input.wsStatus === "disconnected") {
+    return {
+      state: "OFFLINE",
+      isAlert: true,
+      affectedCount: 0,
+      totalCount: input.feedStatuses.length,
+      maxReconnectAttempt: 0,
+      reason: null,
+      detailLines: [],
+    };
+  }
+
+  const scoped = input.activeInstrumentId
+    ? input.feedStatuses.filter((s) => s.instrumentId === input.activeInstrumentId)
+    : [];
+  const targetStreams = scoped.length > 0 ? scoped : input.feedStatuses;
+  if (targetStreams.length === 0) {
+    return {
+      state: "IDLE",
+      isAlert: false,
+      affectedCount: 0,
+      totalCount: 0,
+      maxReconnectAttempt: 0,
+      reason: null,
+      detailLines: [],
+    };
+  }
+
+  const activeBarsStream = targetStreams.find(
+    (s) =>
+      s.instrumentId === input.activeInstrumentId &&
+      s.timeframe === input.activeTimeframe &&
+      s.kind === "bars",
+  );
+  const unhealthy = targetStreams.filter((s) => isUnhealthyFeedMode(s.mode));
+
+  let primaryMode: FeedConnectionMode = targetStreams[0]!.mode;
+  if (activeBarsStream && isUnhealthyFeedMode(activeBarsStream.mode)) {
+    primaryMode = activeBarsStream.mode;
+  } else {
+    for (const stream of targetStreams) {
+      if (FEED_MODE_SEVERITY[stream.mode] > FEED_MODE_SEVERITY[primaryMode]) {
+        primaryMode = stream.mode;
+      }
+    }
+  }
+
+  const isAlert = isUnhealthyFeedMode(primaryMode);
+  const maxReconnectAttempt = targetStreams.reduce(
+    (max, s) => Math.max(max, s.reconnectAttempt ?? 0),
+    0,
+  );
+
+  let rawReason = "";
+  if (activeBarsStream && isUnhealthyFeedMode(activeBarsStream.mode) && activeBarsStream.message?.trim()) {
+    rawReason = activeBarsStream.message.trim();
+  }
+  if (!rawReason) {
+    const sortedUnhealthy = [...unhealthy].sort(
+      (a, b) =>
+        FEED_MODE_SEVERITY[b.mode] - FEED_MODE_SEVERITY[a.mode] ||
+        (b.reconnectAttempt ?? 0) - (a.reconnectAttempt ?? 0),
+    );
+    rawReason = sortedUnhealthy.find((s) => Boolean(s.message?.trim()))?.message?.trim() ?? "";
+  }
+  if (!rawReason) {
+    rawReason =
+      input.feedStatuses
+        .filter((s) => isUnhealthyFeedMode(s.mode))
+        .find((s) => Boolean(s.message?.trim()))
+        ?.message?.trim() ?? "";
+  }
+
+  const reason = rawReason ? compactUpstreamErrorMessage(rawReason) : null;
+  const detailLines = targetStreams.map((s) => {
+    const attemptSuffix = s.reconnectAttempt > 0 ? ` #${s.reconnectAttempt}` : "";
+    const msgSuffix = s.message?.trim() ? `: ${s.message.trim()}` : "";
+    return `${s.streamKey} [${s.mode}${attemptSuffix}]${msgSuffix}`;
+  });
+
+  return {
+    state: primaryMode,
+    isAlert,
+    affectedCount: unhealthy.length,
+    totalCount: targetStreams.length,
+    maxReconnectAttempt,
+    reason,
+    detailLines,
+  };
 }

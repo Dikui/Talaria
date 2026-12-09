@@ -1298,4 +1298,91 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     expect(afterFlush[0]?.derivativeCoverages?.find((d) => d.kind === "open_interest")?.recordCount).toBe(2);
     await foundation2.close();
   });
+
+  it("does not duplicate unchanged persisted bars or widen strictSince on repeated degraded gap retries", async () => {
+    const dataDir = makeTempDir();
+    const hMs = timeframeToMs("1h");
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const yesterdayStart = Date.UTC(2026, 11, 8, 0, 0, 0);
+    const today00 = Date.UTC(2026, 11, 9, 0, 0, 0);
+    const today12 = Date.UTC(2026, 11, 9, 12, 0, 0);
+    let clockTs = today12 + hMs + 60_000;
+
+    // Yesterday 00:00..23:00 (24 bars) + today 12:00 (1 bar), leaving 12h internal gap [today 00:00 .. 11:00]
+    const yesterdayBars: BarRecord[] = [];
+    for (let h = 0; h < 24; h += 1) {
+      const ts = yesterdayStart + h * hMs;
+      yesterdayBars.push(makeBar(instrumentId, "1h", ts, ts + hMs, String(47_000 + h)));
+    }
+    const today12Bar = makeBar(instrumentId, "1h", today12, today12 + hMs, "49594.3");
+
+    const observedStrictSince: Array<boolean | undefined> = [];
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const res = await this.fetchHistoricalBarsWithMeta!(inst, tf, opts);
+        return res.bars;
+      },
+      async fetchHistoricalBarsWithMeta(_inst, _tf, opts): Promise<HistoricalBarsFetchResult> {
+        observedStrictSince.push(opts?.strictSince);
+        // Simulate a degraded Vision fallback that would return yesterday's bars unless strictSince prevents it
+        if (opts?.strictSince) {
+          return { bars: [], coveredRanges: [], degraded: true };
+        }
+        return {
+          bars: yesterdayBars.map((b) => ({ ...b, tsAvailable: clockTs })),
+          coveredRanges: [],
+          degraded: true,
+        };
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 15_000,
+      now: () => clockTs,
+    });
+
+    await foundation.promoteToArchivedDataset(instrumentId, "manual_ingest");
+    for (const bar of yesterdayBars) {
+      await foundation.ingestBar(bar);
+    }
+    await foundation.ingestBar(today12Bar);
+    expect(foundation.getHotStats().hotBarCount).toBe(25);
+
+    // Repeat queryPit across multiple cooldown cycles (simulating 15s polling while FAPI is down)
+    for (let round = 0; round < 3; round += 1) {
+      clockTs += 20_000;
+      const view = await foundation.queryPit({
+        instrumentId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 200,
+        includeDerivatives: false,
+      });
+      expect(view.bars).toHaveLength(25);
+      expect(foundation.getHotStats().hotBarCount).toBe(25);
+    }
+
+    expect(observedStrictSince.length).toBeGreaterThanOrEqual(3);
+    expect(observedStrictSince.every((flag) => flag === true)).toBe(true);
+
+    // Also verify direct backfillIntoTarget / DownloadManager path dedups unchanged hot bars
+    const dupRes = await foundation.backfill({
+      instrumentId,
+      timeframe: "1h",
+      sinceTs: yesterdayStart,
+      untilTs: today00 - 1,
+      includeDerivatives: false,
+    });
+    expect(dupRes.barsIngested).toBe(0);
+    expect(foundation.getHotStats().hotBarCount).toBe(25);
+
+    await foundation.close();
+  });
 });

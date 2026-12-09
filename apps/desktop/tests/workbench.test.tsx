@@ -2749,4 +2749,53 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(within(panel).getByTestId("empty-alerts")).toBeTruthy();
     });
   });
+
+  it("distinguishes Local Gateway connection from Upstream Exchange stream alert in bottom-left statusbar", async () => {
+    const { client } = makeFakeGatewayClient();
+    client.getFeedStatuses = async () => [
+      {
+        streamKey: "BINANCE:BTC-USDT-PERP:1h",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "bars",
+        mode: "RECONNECTING",
+        reconnectAttempt: 22,
+        gapCount: 0,
+        message: "",
+        updatedTs: Date.now(),
+      },
+      {
+        streamKey: "deriv:BINANCE:BTC-USDT-PERP",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "derivatives",
+        mode: "RECONNECTING",
+        reconnectAttempt: 480,
+        gapCount: 0,
+        message: "binanceusdm GET https://fapi.binance.com/fapi/v1/exchangeInfo fetch failed: read ECONNRESET",
+        updatedTs: Date.now(),
+      },
+    ];
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const localBadge = await screen.findByTestId("statusbar-local-conn");
+    const upstreamBadge = await screen.findByTestId("statusbar-upstream-feed");
+
+    await waitFor(() => {
+      expect(localBadge.textContent).toBe("本地连接");
+      expect(upstreamBadge.getAttribute("data-upstream-state")).toBe("RECONNECTING");
+      expect(upstreamBadge.className).toContain("is-alert");
+      expect(upstreamBadge.textContent).toContain("⚠ 上游重连中 (480)");
+      expect(upstreamBadge.textContent).toContain("read ECONNRESET");
+    });
+  });
 });
