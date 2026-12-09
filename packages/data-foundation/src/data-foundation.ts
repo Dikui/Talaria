@@ -4962,10 +4962,6 @@ export class TalariaDataFoundation implements DataFoundation {
       this.compactionTimer = null;
       this.compactionScheduled = false;
     }
-    if (this.clockSkewTimer !== null) {
-      clearInterval(this.clockSkewTimer);
-      this.clockSkewTimer = null;
-    }
     if (this.compactionScheduled) {
       return;
     }
@@ -5034,10 +5030,6 @@ export class TalariaDataFoundation implements DataFoundation {
       clearTimeout(this.compactionTimer);
       this.compactionTimer = null;
       this.compactionScheduled = false;
-    }
-    if (this.clockSkewTimer !== null) {
-      clearInterval(this.clockSkewTimer);
-      this.clockSkewTimer = null;
     }
     const minPartitions = Math.max(
       2,

@@ -1001,4 +1001,248 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     hot.close();
     manifest.close();
   });
+
+  it("preserves TalariaDataFoundation clockSkewTimer across flushColdStore and compactColdPartitions", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let clockChecks = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+      async checkClockSkew() {
+        clockChecks += 1;
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      now: () => clock,
+      clockSkewCheckIntervalMs: 25,
+    });
+
+    await foundation.ingestBar(makeBar("BINANCE:BTC-USDT-PERP", "1m", Date.UTC(2025, 0, 1), clock));
+    await foundation.flushColdStore();
+    await foundation.compactColdPartitions();
+
+    const checksAfterFlush = clockChecks;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(clockChecks).toBeGreaterThan(checksAfterFlush);
+
+    await foundation.close();
+  });
+
+  it("resolves both RATE_LIMIT_EXCEEDED and RATE_LIMIT_IP_BANNED when Binance transitions 429 -> 418 -> 200", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let mode: "429" | "418" | "clean" = "429";
+
+    const mockFetch: BinanceFetchLike = async () => {
+      if (mode === "429") {
+        return makeResponse({
+          ok: false,
+          status: 429,
+          headers: { "Retry-After": "5" },
+          textBody: "Rate limit",
+        });
+      }
+      if (mode === "418") {
+        return makeResponse({
+          ok: false,
+          status: 418,
+          jsonBody: { msg: `IP banned until ${clock + 10_000}.` },
+        });
+      }
+      return makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: [
+          [
+            clock - 60_000,
+            "50000",
+            "50100",
+            "49900",
+            "50050",
+            "5",
+            clock - 1,
+            "250000",
+            10,
+            "3",
+            "150000",
+            "0",
+          ],
+        ],
+      });
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      fetchFn: mockFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/429/);
+    clock += 6_000;
+    mode = "418";
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/418/);
+
+    clock += 12_000;
+    mode = "clean";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_EXCEEDED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_IP_BANNED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    await feed.close();
+  });
+
+  it("resolves OKX DATA_GAP_OR_DEGRADED across partial candle, series, funding-history, and Rubik recovery", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    const clock = 1_700_000_000_000;
+    let shouldFail = true;
+    let candleCall = 0;
+
+    const okxFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/market/history-candles") || url.includes("/api/v5/market/candles")) {
+        candleCall += 1;
+        if (shouldFail) {
+          if (candleCall === 1) {
+            const page1 = Array.from({ length: 100 }, (_, i) => [
+              String(clock - (i + 1) * 60_000),
+              "50000",
+              "50100",
+              "49900",
+              "50050",
+              "1",
+              "0.01",
+              "500",
+              "1",
+            ]);
+            return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: page1 } });
+          }
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 60_000), "50000", "50100", "49900", "50050", "1", "0.01", "500", "1"]],
+          },
+        });
+      }
+      if (url.includes("/api/v5/market/history-mark-price-candles")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 300_000), "50000", "50100", "49900", "50050"]],
+          },
+        });
+      }
+      if (url.includes("/api/v5/public/funding-rate-history")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [{ fundingRate: "0.0001", fundingTime: String(clock - 3_600_000) }],
+          },
+        });
+      }
+      if (url.includes("/api/v5/rubik/stat/")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 300_000), "1000", "1000", "50000000"]],
+          },
+        });
+      }
+      return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: [] } });
+    };
+
+    const feed = new CcxtOkxFeed({
+      fetchFn: okxFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // Degraded calls
+    const degradedBars = await feed.fetchHistoricalBarsWithMeta(okxPerp, "1m", { limit: 200 });
+    expect(degradedBars.degraded).toBe(true);
+    await feed.fetchHistoricalDerivatives(
+      okxPerp,
+      ["mark_price", "funding_rate", "open_interest"],
+      { sinceTs: clock - 3_600_000, untilTs: clock },
+    );
+
+    const expectedKeys = [
+      "OKX:BTC-USDT-PERP:1m",
+      "okx:series:BTC-USDT-SWAP:/api/v5/market/history-mark-price-candles",
+      "okx:funding:BTC-USDT-SWAP",
+      "okx:rubik:/api/v5/rubik/stat/contracts/open-interest-history?instId=BTC-USDT-SWAP",
+    ];
+    for (const key of expectedKeys) {
+      expect(
+        spy.reports.some((r) => r.code === "DATA_GAP_OR_DEGRADED" && r.streamKey === key),
+      ).toBe(true);
+    }
+
+    // Recovery calls -> resolve all 4 streamKeys
+    shouldFail = false;
+    const cleanBars = await feed.fetchHistoricalBarsWithMeta(okxPerp, "1m", { limit: 1 });
+    expect(cleanBars.degraded).toBe(false);
+    await feed.fetchHistoricalDerivatives(
+      okxPerp,
+      ["mark_price", "funding_rate", "open_interest"],
+      { sinceTs: clock - 3_600_000, untilTs: clock },
+    );
+
+    for (const key of expectedKeys) {
+      expect(
+        spy.resolves.some((r) => r.code === "DATA_GAP_OR_DEGRADED" && r.streamKey === key),
+      ).toBe(true);
+      expect(
+        spy.checks.some((c) => c.componentId === `feed:${key}` && c.status === "pass"),
+      ).toBe(true);
+    }
+
+    await feed.close();
+  });
 });

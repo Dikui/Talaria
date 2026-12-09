@@ -992,6 +992,7 @@ export class CcxtOkxFeed implements MarketFeed {
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           if (page === 0 && byTs.size === 0) {
+            this.okxRestWarnOrFail = true;
             this.health.recordComponentCheck({
               componentId: "feed:okx:rest",
               sourceLayer: "data-foundation",
@@ -1105,6 +1106,8 @@ export class CcxtOkxFeed implements MarketFeed {
       coveredRanges = deriveCoverageFromBars(result);
     }
 
+    this.resolveDegradedFetch(`${instrument.instrumentId}:${timeframe}`, instrument.instrumentId);
+
     return {
       bars: result,
       coveredRanges,
@@ -1124,6 +1127,7 @@ export class CcxtOkxFeed implements MarketFeed {
     let afterCursor: number | undefined = untilTs !== undefined ? untilTs + 60_000 : undefined;
 
     const seriesKey = `okx:series:${instId}:${endpoint}`;
+    let hadSeriesError = false;
     for (let page = 0; page < maxPages; page += 1) {
       const qs = new URLSearchParams({ instId, bar, limit: "100" });
       if (afterCursor !== undefined) {
@@ -1133,6 +1137,7 @@ export class CcxtOkxFeed implements MarketFeed {
       try {
         rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
       } catch (err) {
+        hadSeriesError = true;
         const detail = err instanceof Error ? err.message : String(err);
         this.reportDegradedFetch(
           seriesKey,
@@ -1160,6 +1165,9 @@ export class CcxtOkxFeed implements MarketFeed {
       if (sinceTs !== undefined && oldest <= sinceTs) break;
       if (afterCursor !== undefined && oldest >= afterCursor) break;
       afterCursor = oldest;
+    }
+    if (!hadSeriesError) {
+      this.resolveDegradedFetch(seriesKey);
     }
     return out;
   }
@@ -1324,6 +1332,7 @@ export class CcxtOkxFeed implements MarketFeed {
 
       if (untilTs >= fetchTs - 90 * 86_400_000) {
         let afterTs: number | undefined = untilTs + 1;
+        let hadFundingHistoryError = false;
         for (let page = 0; page < 30; page += 1) {
           const qs = new URLSearchParams({ instId, limit: "100" });
           if (afterTs !== undefined) qs.set("after", String(afterTs));
@@ -1331,6 +1340,7 @@ export class CcxtOkxFeed implements MarketFeed {
           try {
             rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
           } catch (err) {
+            hadFundingHistoryError = true;
             const detail = err instanceof Error ? err.message : String(err);
             this.reportDegradedFetch(
               `okx:funding:${instId}`,
@@ -1362,6 +1372,9 @@ export class CcxtOkxFeed implements MarketFeed {
           if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
           if (afterTs !== undefined && oldest >= afterTs) break;
           afterTs = oldest;
+        }
+        if (!hadFundingHistoryError) {
+          this.resolveDegradedFetch(`okx:funding:${instId}`, instrument.instrumentId);
         }
       }
     }
@@ -1722,6 +1735,8 @@ export class CcxtOkxFeed implements MarketFeed {
     let endCursor = untilTs + 1;
     const beginParam = Math.max(0, sinceTs - 1);
 
+    const rubikKey = `okx:rubik:${basePathWithParam}`;
+    let hadRubikError = false;
     for (let page = 0; page < maxPages; page += 1) {
       const qs = new URLSearchParams({
         period,
@@ -1734,9 +1749,10 @@ export class CcxtOkxFeed implements MarketFeed {
       try {
         rows = await this.fetchOkxJson(`${basePathWithParam}${sep}${qs.toString()}`);
       } catch (err) {
+        hadRubikError = true;
         const detail = err instanceof Error ? err.message : String(err);
         this.reportDegradedFetch(
-          `okx:rubik:${basePathWithParam}`,
+          rubikKey,
           `OKX Rubik stats fetch failed (${basePathWithParam}): ${detail}`,
         );
         break;
@@ -1762,6 +1778,9 @@ export class CcxtOkxFeed implements MarketFeed {
         break;
       }
       endCursor = oldestTs;
+    }
+    if (!hadRubikError) {
+      this.resolveDegradedFetch(rubikKey);
     }
 
     return collected;
@@ -2019,6 +2038,7 @@ export class CcxtOkxFeed implements MarketFeed {
     if (shouldPollRest) {
       tasks.push(
         (async () => {
+          let derivPollWarned = false;
           while (!streamSignal.aborted) {
             const pollStartTs = this.now();
             try {
@@ -2127,7 +2147,20 @@ export class CcxtOkxFeed implements MarketFeed {
                   pushItem(item);
                 }
               }
+              if (derivPollWarned) {
+                derivPollWarned = false;
+                this.health.recordComponentCheck({
+                  componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
+                  sourceLayer: "data-foundation",
+                  status: "pass",
+                  venue: OKX_VENUE,
+                  instrumentId: instrument.instrumentId,
+                  streamKey: `deriv:${instrument.instrumentId}`,
+                  checkedTs: this.now(),
+                });
+              }
             } catch (err) {
+              derivPollWarned = true;
               const detail = err instanceof Error ? err.message : String(err);
               this.health.recordComponentCheck({
                 componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,

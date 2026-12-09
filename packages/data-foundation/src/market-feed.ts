@@ -456,13 +456,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     spot: 0,
     spot_vision: 0,
   };
-  private readonly activeRateLimitCodeByScope: Record<
+  private readonly activeRateLimitCodesByScope: Record<
     "fapi" | "spot" | "spot_vision",
-    "RATE_LIMIT_EXCEEDED" | "RATE_LIMIT_IP_BANNED" | null
+    Set<"RATE_LIMIT_EXCEEDED" | "RATE_LIMIT_IP_BANNED">
   > = {
-    fapi: null,
-    spot: null,
-    spot_vision: null,
+    fapi: new Set(),
+    spot: new Set(),
+    spot_vision: new Set(),
   };
   private readonly activeWeightWarnByScope: Record<"fapi" | "spot", boolean> = {
     fapi: false,
@@ -741,7 +741,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const streamKey = `binance:${scope}`;
           const componentId = `feed:binance:${scope}`;
           const code = res.status === 418 ? "RATE_LIMIT_IP_BANNED" : "RATE_LIMIT_EXCEEDED";
-          this.activeRateLimitCodeByScope[scope] = code;
+          this.activeRateLimitCodesByScope[scope].add(code);
           this.health.reportAnomaly({
             code,
             category: "rate_limit",
@@ -783,19 +783,21 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             : `Binance HTTP ${res.status} for ${url}`,
         );
       }
-      if (scope !== null && this.activeRateLimitCodeByScope[scope] !== null) {
+      if (scope !== null && this.activeRateLimitCodesByScope[scope].size > 0) {
         const nowTs = this.now();
-        const prevCode = this.activeRateLimitCodeByScope[scope]!;
-        this.activeRateLimitCodeByScope[scope] = null;
+        const codesToResolve = Array.from(this.activeRateLimitCodesByScope[scope]);
+        this.activeRateLimitCodesByScope[scope].clear();
         const streamKey = `binance:${scope}`;
         const componentId = `feed:binance:${scope}`;
-        this.health.resolveAnomaly({
-          code: prevCode,
-          venue: BINANCE_VENUE,
-          streamKey,
-          ts: nowTs,
-          reason: "clean_response",
-        });
+        for (const prevCode of codesToResolve) {
+          this.health.resolveAnomaly({
+            code: prevCode,
+            venue: BINANCE_VENUE,
+            streamKey,
+            ts: nowTs,
+            reason: "clean_response",
+          });
+        }
         this.health.recordComponentCheck({
           componentId,
           sourceLayer: "data-foundation",
@@ -2826,6 +2828,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       tasks.push(
         (async () => {
           const rawSymbol = toBinanceRawSymbol(instrument);
+          let derivPollWarned = false;
           while (!streamSignal.aborted) {
             const pollStartTs = this.now();
             if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
@@ -2870,8 +2873,31 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     pushItem(item);
                   }
                 }
-              } catch {
-                // Resilient polling
+                if (derivPollWarned) {
+                  derivPollWarned = false;
+                  this.health.recordComponentCheck({
+                    componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
+                    sourceLayer: "data-foundation",
+                    status: "pass",
+                    venue: BINANCE_VENUE,
+                    instrumentId: instrument.instrumentId,
+                    streamKey: `deriv:${instrument.instrumentId}`,
+                    checkedTs: this.now(),
+                  });
+                }
+              } catch (err) {
+                derivPollWarned = true;
+                const detail = err instanceof Error ? err.message : String(err);
+                this.health.recordComponentCheck({
+                  componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
+                  sourceLayer: "data-foundation",
+                  status: "warn",
+                  venue: BINANCE_VENUE,
+                  instrumentId: instrument.instrumentId,
+                  streamKey: `deriv:${instrument.instrumentId}`,
+                  checkedTs: this.now(),
+                  message: `Binance derivative REST poll failed: ${detail}`,
+                });
               }
             }
             if (streamSignal.aborted) break;
