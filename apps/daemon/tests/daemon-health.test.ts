@@ -257,10 +257,7 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
   it("flushes health.sqlite on shutdown and restores active & resolved anomaly history across daemon restarts", async () => {
     const dataDir = makeTempDir();
     let clock = 1_700_000_000_000;
-    const now = () => {
-      clock += 1_000;
-      return clock;
-    };
+    const now = () => clock;
 
     const daemon1 = await startTalariaDaemon({
       dataDir,
