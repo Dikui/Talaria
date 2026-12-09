@@ -3,6 +3,8 @@ import { Decimal } from "decimal.js";
 import {
   DEFAULT_OVERLAY_EXTEND_RIGHT,
   MAX_PINNED_COLLECTORS,
+  NOOP_HEALTH_READER,
+  NOOP_HEALTH_REPORTER,
   addDec,
   assertDecimalStr,
   cmpDec,
@@ -22,6 +24,8 @@ import {
   type DecimalStr,
   type DeterministicCorePort,
   type EvidenceSnapshot,
+  type HealthReader,
+  type HealthReporter,
   type MarketBriefing,
   type MarketTickEvent,
   type ObservationWatchlist,
@@ -72,6 +76,45 @@ export interface DeterministicCoreOptions {
   readonly now?: () => number;
   readonly streamRetryBaseMs?: number;
   readonly maxStreamRetries?: number;
+  readonly healthReporter?: HealthReporter;
+  readonly healthReader?: HealthReader;
+  readonly health?: HealthReporter & Partial<HealthReader>;
+}
+
+function resolveHealthReader(
+  explicitReader?: HealthReader,
+  combinedHealth?: HealthReporter & Partial<HealthReader>,
+): HealthReader {
+  if (explicitReader) {
+    return explicitReader;
+  }
+  if (!combinedHealth) {
+    return NOOP_HEALTH_READER;
+  }
+  if (
+    typeof combinedHealth.getSummary === "function" &&
+    typeof combinedHealth.listAnomalies === "function" &&
+    typeof combinedHealth.getInstrumentHealth === "function" &&
+    typeof combinedHealth.subscribe === "function"
+  ) {
+    return combinedHealth as HealthReader;
+  }
+  return {
+    getSummary: () =>
+      combinedHealth.getSummary ? combinedHealth.getSummary() : NOOP_HEALTH_READER.getSummary(),
+    listAnomalies: (filter) =>
+      combinedHealth.listAnomalies
+        ? combinedHealth.listAnomalies(filter)
+        : NOOP_HEALTH_READER.listAnomalies(filter),
+    getInstrumentHealth: (instrumentId) =>
+      combinedHealth.getInstrumentHealth
+        ? combinedHealth.getInstrumentHealth(instrumentId)
+        : NOOP_HEALTH_READER.getInstrumentHealth(instrumentId),
+    subscribe: (listener) =>
+      combinedHealth.subscribe
+        ? combinedHealth.subscribe(listener)
+        : NOOP_HEALTH_READER.subscribe(listener),
+  };
 }
 
 export interface ChartStateOptions {
@@ -248,8 +291,13 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly now: () => number;
   private readonly streamRetryBaseMs: number;
   private readonly maxStreamRetries: number;
+  private readonly healthReporter: HealthReporter;
+  private readonly healthReader: HealthReader;
 
   private isClosed = false;
+  private healthUnsubscribe: (() => void) | null = null;
+  private readonly failingPluginKeys = new Set<string>();
+  private readonly alertPausedInstruments = new Set<string>();
   private queueTail: Promise<void> = Promise.resolve();
   private readonly lastCloseByStream = new Map<string, DecimalStr>();
   private readonly lastBarExtremeByStream = new Map<
@@ -287,6 +335,8 @@ export class DeterministicCore implements DeterministicCorePort {
     this.now = options.now ?? (() => Date.now());
     this.streamRetryBaseMs = options.streamRetryBaseMs ?? 100;
     this.maxStreamRetries = options.maxStreamRetries ?? 5;
+    this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
+    this.healthReader = resolveHealthReader(options.healthReader, options.health);
     this.executionSeam = new DisabledExecutionSeam({
       eventStream: this.eventStreamImpl,
       initialMode: this.store.getSystemTradingMode(),
@@ -387,8 +437,61 @@ export class DeterministicCore implements DeterministicCorePort {
     return run;
   }
 
+  /**
+   * Starts health event forwarding from `HealthReader` onto `CoreEventStream`.
+   * Idempotent; safe to call multiple times or via `initialize()`.
+   */
+  start(): void {
+    if (this.isClosed || this.healthUnsubscribe !== null) {
+      return;
+    }
+    this.healthUnsubscribe = this.healthReader.subscribe((event) => {
+      if (this.isClosed) {
+        return;
+      }
+      try {
+        if (event.type === "system.anomaly") {
+          this.eventStreamImpl.emit({
+            type: "system.anomaly",
+            tsUtc: event.tsUtc,
+            action: event.action,
+            anomaly: event.anomaly,
+          });
+          if (event.action !== "resolved" && event.anomaly.severity === "critical") {
+            void this.executionSeam.onCriticalHealthAnomaly(event.anomaly).catch(() => {});
+          }
+        } else if (event.type === "system.health") {
+          this.eventStreamImpl.emit({
+            type: "system.health",
+            tsUtc: event.tsUtc,
+            summary: event.summary,
+          });
+        }
+      } catch {
+        // Health forwarding must never block or disrupt the core loop.
+      }
+    });
+  }
+
+  /**
+   * Stops health event forwarding without closing the core state store.
+   */
+  stop(): void {
+    if (this.healthUnsubscribe !== null) {
+      try {
+        this.healthUnsubscribe();
+      } finally {
+        this.healthUnsubscribe = null;
+      }
+    }
+  }
+
   close(): void {
+    if (this.isClosed) {
+      return;
+    }
     this.isClosed = true;
+    this.stop();
     for (const timer of this.streamRetryTimers) {
       clearTimeout(timer);
     }
@@ -421,6 +524,7 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   async initialize(): Promise<void> {
+    this.start();
     if (this.registry.getPluginsDir() || this.registry.getUserPluginsDir()) {
       await this.registry.reload();
     }
@@ -498,6 +602,7 @@ export class DeterministicCore implements DeterministicCorePort {
       for (const removedId of summary.removed) {
         this.store.deactivateAllOverlaysForPlugin(removedId, tsUtc);
         this.store.deletePluginConfig(removedId);
+        this.resolveRemovedPluginErrors(removedId, tsUtc);
       }
       if (this.trackedViews.size > 0) {
         for (const view of this.trackedViews.values()) {
@@ -972,12 +1077,46 @@ export class DeterministicCore implements DeterministicCorePort {
           if (!enabled) {
             continue;
           }
-          const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+          let params: Record<string, unknown>;
+          try {
+            params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            pluginWarnings.push(
+              `Plugin '${plugin.manifest.id}' current params failed validation (${msg}); falling back to defaults.`,
+            );
+            params = this.registry.validateParams(plugin.manifest.id, {});
+          }
           enabledPlugins.push({ plugin, params });
         }
       }
 
-      const extraTimeframesSet = this.collectExtraTimeframes(enabledPlugins, timeframe);
+      const extraTimeframesSet = new Set<Timeframe>();
+      const validReplayPlugins: Array<{
+        readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+        readonly params: Record<string, unknown>;
+      }> = [];
+      for (const entry of enabledPlugins) {
+        try {
+          const reqs = resolveEffectivePluginDataRequirements(
+            entry.plugin,
+            entry.params,
+            timeframe,
+          );
+          for (const extraTf of reqs?.extraTimeframes ?? []) {
+            if (extraTf !== timeframe) {
+              extraTimeframesSet.add(extraTf);
+            }
+          }
+          validReplayPlugins.push(entry);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          pluginWarnings.push(
+            `Plugin '${entry.plugin.manifest.id}' failed data requirements resolution during snapshot replay: ${msg}`,
+          );
+        }
+      }
+
       const limitBars = Math.max(baseView.bars.length, this.defaultLimitBars);
       const view = await this.attachExtraTimeframeBars(
         baseView,
@@ -994,17 +1133,30 @@ export class DeterministicCore implements DeterministicCorePort {
       const overlays: ChartOverlay[] = [];
       const signals: SnapshotReplaySignal[] = [];
 
-      for (const { plugin, params } of enabledPlugins) {
-        const result = plugin.compute(ctx, params);
-        seriesByPlugin[plugin.manifest.id] = buildCoreSeriesPoints(result);
-        if (plugin.manifest.seriesSchema) {
-          seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
-        }
-        overlays.push(
-          ...this.buildPluginCandidateOverlays(plugin, result, instrumentId, timeframe, cutoffTs),
-        );
-        for (const signal of result.signals ?? []) {
-          signals.push({ pluginId: plugin.manifest.id, signal });
+      for (const { plugin, params } of validReplayPlugins) {
+        try {
+          const result = plugin.compute(ctx, params);
+          const series = buildCoreSeriesPoints(result);
+          const candidateOverlays = this.buildPluginCandidateOverlays(
+            plugin,
+            result,
+            instrumentId,
+            timeframe,
+            cutoffTs,
+          );
+          seriesByPlugin[plugin.manifest.id] = series;
+          if (plugin.manifest.seriesSchema) {
+            seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
+          }
+          overlays.push(...candidateOverlays);
+          for (const signal of result.signals ?? []) {
+            signals.push({ pluginId: plugin.manifest.id, signal });
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          pluginWarnings.push(
+            `Plugin '${plugin.manifest.id}' failed during snapshot replay: ${msg}`,
+          );
         }
       }
 
@@ -1024,23 +1176,85 @@ export class DeterministicCore implements DeterministicCorePort {
     });
   }
 
-  private collectExtraTimeframes(
-    enabledPlugins: ReadonlyArray<{
-      readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
-      readonly params: Record<string, unknown>;
-    }>,
-    primaryTimeframe: Timeframe,
-  ): Set<Timeframe> {
-    const extraTimeframesSet = new Set<Timeframe>();
-    for (const { plugin, params } of enabledPlugins) {
-      const reqs = resolveEffectivePluginDataRequirements(plugin, params, primaryTimeframe);
-      for (const extraTf of reqs?.extraTimeframes ?? []) {
-        if (extraTf !== primaryTimeframe) {
-          extraTimeframesSet.add(extraTf);
-        }
+  private reportPluginComputeError(
+    pluginId: string,
+    instrumentId: string,
+    error: unknown,
+    contextLabel: string,
+  ): void {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    this.failingPluginKeys.add(`${pluginId}|${instrumentId}`);
+    this.healthReporter.reportAnomaly({
+      code: "PLUGIN_COMPUTE_ERROR",
+      category: "plugin",
+      severity: "error",
+      sourceLayer: "core",
+      pluginId,
+      instrumentId,
+      ts: this.now(),
+      message: `Plugin '${pluginId}' failed during ${contextLabel}: ${errorMessage}`,
+    });
+  }
+
+  private resolvePluginComputeErrorIfNeeded(
+    pluginId: string,
+    instrumentId: string,
+    reason: string,
+    ts?: number,
+  ): void {
+    const key = `${pluginId}|${instrumentId}`;
+    if (!this.failingPluginKeys.delete(key)) {
+      return;
+    }
+    this.healthReporter.resolveAnomaly({
+      code: "PLUGIN_COMPUTE_ERROR",
+      pluginId,
+      instrumentId,
+      immediate: true,
+      reason,
+      ts: ts ?? this.now(),
+    });
+  }
+
+  private resolveRemovedPluginErrors(pluginId: string, ts: number): void {
+    const prefix = `${pluginId}|`;
+    for (const key of Array.from(this.failingPluginKeys)) {
+      if (key.startsWith(prefix)) {
+        const instrumentId = key.slice(prefix.length);
+        this.failingPluginKeys.delete(key);
+        this.healthReporter.resolveAnomaly({
+          code: "PLUGIN_COMPUTE_ERROR",
+          pluginId,
+          instrumentId,
+          immediate: true,
+          reason: "plugin_removed",
+          ts,
+        });
       }
     }
-    return extraTimeframesSet;
+  }
+
+  private recordAlertEvaluatorCheck(
+    instrumentId: string,
+    paused: boolean,
+    degradedNotice?: string | null,
+  ): void {
+    this.healthReporter.recordComponentCheck({
+      componentId: `core:alerts:${instrumentId}`,
+      sourceLayer: "core",
+      status: paused ? "warn" : "pass",
+      checkedTs: this.now(),
+      message: paused
+        ? (degradedNotice ??
+          `Alert evaluation paused for ${instrumentId} due to active health anomaly`)
+        : `Alert evaluation active for ${instrumentId}`,
+      // Keep instrumentId in details rather than top-level field so health check scope
+      // never interferes with Data Foundation's network/freshness auto-resolve timers.
+      details: {
+        instrumentId,
+        paused,
+      },
+    });
   }
 
   private async attachExtraTimeframeBars(
@@ -1152,12 +1366,26 @@ export class DeterministicCore implements DeterministicCorePort {
               cutoffTs,
             );
           }
+          this.resolvePluginComputeErrorIfNeeded(
+            plugin.manifest.id,
+            instrumentId,
+            "plugin_disabled",
+          );
           continue;
         }
       }
 
-      const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
-      enabledPlugins.push({ plugin, params });
+      try {
+        const params = this.registry.validateParams(plugin.manifest.id, config?.params ?? {});
+        enabledPlugins.push({ plugin, params });
+      } catch (error) {
+        this.reportPluginComputeError(
+          plugin.manifest.id,
+          instrumentId,
+          error,
+          `chart parameter validation (${timeframe})`,
+        );
+      }
     }
 
     if (enabledPlugins.length === 0) {
@@ -1172,32 +1400,65 @@ export class DeterministicCore implements DeterministicCorePort {
       };
     }
 
-    const extraTimeframesSet = this.collectExtraTimeframes(enabledPlugins, timeframe);
-    const limitBars = options.limitBars ?? this.defaultLimitBars;
+    const extraTimeframesSet = new Set<Timeframe>();
+    const computablePlugins: Array<{
+      readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
+      readonly params: Record<string, unknown>;
+    }> = [];
     const allowAux = options.includeDerivatives ?? true;
     let needDerivatives = false;
     let needLiquidations = false;
     let needOrderBook = false;
-    if (allowAux) {
-      for (const { plugin, params } of enabledPlugins) {
-        const reqs = resolveEffectivePluginDataRequirements(plugin, params, timeframe);
-        if (reqs === undefined) {
-          needDerivatives = true;
-          needLiquidations = true;
-          needOrderBook = true;
-          break;
+
+    for (const entry of enabledPlugins) {
+      try {
+        const reqs = resolveEffectivePluginDataRequirements(entry.plugin, entry.params, timeframe);
+        for (const extraTf of reqs?.extraTimeframes ?? []) {
+          if (extraTf !== timeframe) {
+            extraTimeframesSet.add(extraTf);
+          }
         }
-        if ((reqs.derivativeKinds?.length ?? 0) > 0) {
-          needDerivatives = true;
+        if (allowAux) {
+          if (reqs === undefined) {
+            needDerivatives = true;
+            needLiquidations = true;
+            needOrderBook = true;
+          } else {
+            if ((reqs.derivativeKinds?.length ?? 0) > 0) {
+              needDerivatives = true;
+            }
+            if (reqs.microstructureKinds?.includes("liquidations")) {
+              needLiquidations = true;
+            }
+            if (reqs.microstructureKinds?.includes("orderbook_summary")) {
+              needOrderBook = true;
+            }
+          }
         }
-        if (reqs.microstructureKinds?.includes("liquidations")) {
-          needLiquidations = true;
-        }
-        if (reqs.microstructureKinds?.includes("orderbook_summary")) {
-          needOrderBook = true;
-        }
+        computablePlugins.push(entry);
+      } catch (error) {
+        this.reportPluginComputeError(
+          entry.plugin.manifest.id,
+          instrumentId,
+          error,
+          `chart data requirements (${timeframe})`,
+        );
       }
     }
+
+    if (computablePlugins.length === 0) {
+      return {
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [],
+        signals: [],
+      };
+    }
+
+    const limitBars = options.limitBars ?? this.defaultLimitBars;
     const baseView = await this.dataFoundation.queryPit({
       instrumentId,
       timeframe,
@@ -1223,49 +1484,62 @@ export class DeterministicCore implements DeterministicCorePort {
     const allOverlays: ChartOverlay[] = [];
     const allSignals: EmittedPluginSignal[] = [];
 
-    for (const { plugin, params } of enabledPlugins) {
-      const result = plugin.compute(ctx, params);
-      const series = buildCoreSeriesPoints(result);
-      seriesByPlugin[plugin.manifest.id] = series;
-      if (plugin.manifest.seriesSchema) {
-        seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
-      }
-
-      const candidateOverlays = this.buildPluginCandidateOverlays(
-        plugin,
-        result,
-        instrumentId,
-        timeframe,
-        cutoffTs,
-      );
-
-      const activeProjected = this.store.syncScriptOverlays(
-        instrumentId,
-        timeframe,
-        plugin.manifest.id,
-        candidateOverlays,
-        cutoffTs,
-        options.persistOverlays ?? false,
-      );
-
-      allOverlays.push(...activeProjected);
-
-      for (const signal of result.signals ?? []) {
-        allSignals.push({ pluginId: plugin.manifest.id, signal });
-      }
-
-      if (isLivePersist) {
-        this.eventStreamImpl.emit({
-          type: "plugin.evaluated",
-          tsUtc: this.now(),
+    for (const { plugin, params } of computablePlugins) {
+      try {
+        const result = plugin.compute(ctx, params);
+        const series = buildCoreSeriesPoints(result);
+        const candidateOverlays = this.buildPluginCandidateOverlays(
+          plugin,
+          result,
           instrumentId,
           timeframe,
-          pluginId: plugin.manifest.id,
           cutoffTs,
-          overlays: activeProjected,
-          series,
-          ...(plugin.manifest.seriesSchema ? { seriesMeta: plugin.manifest.seriesSchema } : {}),
-        });
+        );
+        const activeProjected = this.store.syncScriptOverlays(
+          instrumentId,
+          timeframe,
+          plugin.manifest.id,
+          candidateOverlays,
+          cutoffTs,
+          options.persistOverlays ?? false,
+        );
+
+        seriesByPlugin[plugin.manifest.id] = series;
+        if (plugin.manifest.seriesSchema) {
+          seriesMetaByPlugin[plugin.manifest.id] = plugin.manifest.seriesSchema;
+        }
+        allOverlays.push(...activeProjected);
+
+        for (const signal of result.signals ?? []) {
+          allSignals.push({ pluginId: plugin.manifest.id, signal });
+        }
+
+        if (isLivePersist) {
+          this.eventStreamImpl.emit({
+            type: "plugin.evaluated",
+            tsUtc: this.now(),
+            instrumentId,
+            timeframe,
+            pluginId: plugin.manifest.id,
+            cutoffTs,
+            overlays: activeProjected,
+            series,
+            ...(plugin.manifest.seriesSchema ? { seriesMeta: plugin.manifest.seriesSchema } : {}),
+          });
+        }
+
+        this.resolvePluginComputeErrorIfNeeded(
+          plugin.manifest.id,
+          instrumentId,
+          "plugin_compute_succeeded",
+        );
+      } catch (error) {
+        this.reportPluginComputeError(
+          plugin.manifest.id,
+          instrumentId,
+          error,
+          `chart evaluation (${timeframe})`,
+        );
       }
     }
 
@@ -1333,7 +1607,30 @@ export class DeterministicCore implements DeterministicCorePort {
       );
 
     if (rules.length === 0) {
+      if (this.alertPausedInstruments.has(tick.instrumentId)) {
+        const instrumentHealth = this.healthReader.getInstrumentHealth(tick.instrumentId);
+        if (!instrumentHealth.pauseAlerts) {
+          this.alertPausedInstruments.delete(tick.instrumentId);
+          this.recordAlertEvaluatorCheck(tick.instrumentId, false);
+        }
+      }
       return [];
+    }
+
+    const instrumentHealth = this.healthReader.getInstrumentHealth(tick.instrumentId);
+    if (instrumentHealth.pauseAlerts) {
+      if (!this.alertPausedInstruments.has(tick.instrumentId)) {
+        this.alertPausedInstruments.add(tick.instrumentId);
+        this.recordAlertEvaluatorCheck(
+          tick.instrumentId,
+          true,
+          instrumentHealth.degradedNotice,
+        );
+      }
+      return [];
+    }
+    if (this.alertPausedInstruments.delete(tick.instrumentId)) {
+      this.recordAlertEvaluatorCheck(tick.instrumentId, false);
     }
 
     const streamKey = `${tick.instrumentId}:${tick.timeframe}`;

@@ -2,6 +2,7 @@ import type {
   ExecutionRiskResult,
   ExecutionSeam,
   Principal,
+  SystemAnomalyRecord,
   SystemTradingMode,
 } from "@talaria/types";
 import type { CoreEventStreamImpl } from "./event-stream.js";
@@ -46,6 +47,14 @@ export class DisabledExecutionSeam implements ExecutionSeam {
 
   async reconcileWithVenue(): Promise<void> {
     // Phase-1 no-op placeholder.
+  }
+
+  /**
+   * Phase-1 no-op hook reserved for Phase-2 critical health anomaly response
+   * (e.g., risk reduction or Latching Stop coordination per ADR-0005 and ADR-0010).
+   */
+  async onCriticalHealthAnomaly(_anomaly: SystemAnomalyRecord): Promise<ExecutionRiskResult> {
+    return { status: "DISABLED_IN_PHASE1" };
   }
 
   async triggerLatchingStop(reason: string, actorId: string): Promise<void> {

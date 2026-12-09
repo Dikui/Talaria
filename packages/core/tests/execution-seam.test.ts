@@ -55,6 +55,22 @@ describe("DisabledExecutionSeam", () => {
       /PHASE1_EXECUTION_DISABLED/,
     );
     await expect(seam.reconcileWithVenue()).resolves.toBeUndefined();
+    await expect(
+      seam.onCriticalHealthAnomaly({
+        anomalyId: "anom-1",
+        fingerprint: "DATA_BAR_OHLC_INVALID||BTC||",
+        code: "DATA_BAR_OHLC_INVALID",
+        category: "data_integrity",
+        severity: "critical",
+        status: "active",
+        sourceLayer: "data-foundation",
+        message: "Corrupted OHLC bar",
+        occurrenceCount: 1,
+        firstSeenTs: 1_700_000_000_000,
+        lastSeenTs: 1_700_000_000_000,
+      }),
+    ).resolves.toEqual({ status: "DISABLED_IN_PHASE1" });
+    expect(seam.mode).toBe("ANALYSIS_ONLY");
   });
 
   it("enforces LatchingStop transitions and allows unlock ONLY by HUMAN", async () => {
