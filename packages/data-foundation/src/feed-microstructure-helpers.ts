@@ -1,11 +1,13 @@
 import { Decimal } from "decimal.js";
 import {
   LiquidationRecordSchema,
+  NOOP_HEALTH_REPORTER,
   assertDecimalStr,
   cmpDec,
   liquidationDedupKey,
   normalizeDecimalStr,
   type DecimalStr,
+  type HealthReporter,
   type Instrument,
   type LiquidationRecord,
   type LiquidationSide,
@@ -19,8 +21,9 @@ import {
   multiplyExchangeDecimal,
   normalizeExchangeDecimal,
 } from "./decimal-normalize.js";
+import type { OrderBookIntegrityTracker } from "./data-integrity.js";
 import type { RawLiquidationEntry, RawOrderBookSnapshot } from "./market-feed.js";
-import { extractOrderBookSummary } from "./orderbook-summary.js";
+import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 
 const SafeDecimal = Decimal.clone({
   precision: 34,
@@ -333,6 +336,8 @@ export async function* streamOrderBookSummariesWithFallback(params: {
   readonly now: () => number;
   readonly convertContractSize: boolean;
   readonly limit: number;
+  readonly health?: HealthReporter;
+  readonly orderBookIntegrity?: OrderBookIntegrityTracker;
   readonly watchOrderBook?: (symbol: string, limit: number) => Promise<RawOrderBookSnapshot>;
   readonly fetchSummary: (
     instrument: Instrument,
@@ -346,6 +351,8 @@ export async function* streamOrderBookSummariesWithFallback(params: {
     now,
     convertContractSize,
     limit,
+    health,
+    orderBookIntegrity,
     watchOrderBook,
     fetchSummary,
   } = params;
@@ -360,14 +367,25 @@ export async function* streamOrderBookSummariesWithFallback(params: {
         typeof snap.timestamp === "number" && Number.isSafeInteger(snap.timestamp) && snap.timestamp >= 0
           ? snap.timestamp
           : tsAvailable;
-      summary = extractOrderBookSummary({
+      const result = extractOrderBookSummaryWithReason({
         instrument,
         bids: snap.bids ?? [],
         asks: snap.asks ?? [],
         tsEvent,
         tsAvailable,
         convertContractSize,
+        ...(health && !orderBookIntegrity ? { health } : {}),
       });
+      summary = orderBookIntegrity
+        ? orderBookIntegrity.handleExtractionResult(
+            result,
+            instrument,
+            health ?? NOOP_HEALTH_REPORTER,
+            tsAvailable,
+          )
+        : result.ok
+          ? result.summary
+          : null;
     } else {
       summary = await fetchSummary(instrument, signal);
       if (signal?.aborted) break;

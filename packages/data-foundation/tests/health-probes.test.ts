@@ -832,8 +832,8 @@ describe("Ticket 02 — Data Foundation health probes", () => {
   it("reports DATA_GAP_OR_DEGRADED, STORAGE_FLUSH_FAILED, STORAGE_HOT_BACKLOG, and DOWNLOAD_JOB_FAILED with recovery", async () => {
     const dataDir = makeTempDir();
     const spy = new SpyHealthReporter();
-    let clock = 1_700_000_000_000;
     const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    let clock = t0 + 180_000;
     let returnDegraded = true;
 
     const mockFeed: MarketFeed = {
@@ -1005,7 +1005,7 @@ describe("Ticket 02 — Data Foundation health probes", () => {
   it("preserves TalariaDataFoundation clockSkewTimer across flushColdStore and compactColdPartitions", async () => {
     const dataDir = makeTempDir();
     const spy = new SpyHealthReporter();
-    let clock = 1_700_000_000_000;
+    let clock = Date.UTC(2025, 0, 1, 1, 0, 0);
     let clockChecks = 0;
 
     const mockFeed: MarketFeed = {

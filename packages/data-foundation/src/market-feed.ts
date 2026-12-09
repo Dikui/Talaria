@@ -53,7 +53,8 @@ import {
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
-import { extractOrderBookSummary } from "./orderbook-summary.js";
+import { OrderBookIntegrityTracker } from "./data-integrity.js";
+import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   MIN_RATE_LIMIT_BACKOFF_MS,
@@ -471,6 +472,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
   private readonly health: HealthReporter;
+  private readonly orderBookIntegrity = new OrderBookIntegrityTracker();
   private readonly fapiWeightLimit1m: number;
   private readonly spotWeightLimit1m: number;
   private readonly weightWarnThresholdPct: number;
@@ -3149,7 +3151,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       E?: unknown;
     };
     const tsEvent = parseSafeInt(book.T) ?? parseSafeInt(book.E) ?? tsAvailable;
-    return extractOrderBookSummary({
+    const result = extractOrderBookSummaryWithReason({
       instrument,
       bids: book.bids ?? [],
       asks: book.asks ?? [],
@@ -3157,6 +3159,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       tsAvailable,
       convertContractSize: false,
     });
+    return this.orderBookIntegrity.handleExtractionResult(
+      result,
+      instrument,
+      this.health,
+      tsAvailable,
+    );
   }
 
   async *streamOrderBookSummaries(
@@ -3171,6 +3179,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       now: this.now,
       convertContractSize: false,
       limit: 500,
+      health: this.health,
+      orderBookIntegrity: this.orderBookIntegrity,
       watchOrderBook: ws?.watchOrderBook
         ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
         : undefined,

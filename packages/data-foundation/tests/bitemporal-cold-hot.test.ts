@@ -11,6 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { afterEach, describe, expect, it } from "vitest";
+import { Decimal } from "decimal.js";
 import { assertDecimalStr, type BarRecord, type DerivativeRecord } from "@talaria/types";
 import {
   ColdStore,
@@ -31,13 +32,19 @@ function makeTempDataDir(): string {
 }
 
 function makeBar(overrides: Partial<BarRecord> & { tsEvent: number; tsAvailable: number }): BarRecord {
+  const open = overrides.open ?? assertDecimalStr("50000");
+  const close = overrides.close ?? assertDecimalStr("50080.2");
+  const maxOc = Decimal.max(new Decimal(open), new Decimal(close));
+  const minOc = Decimal.min(new Decimal(open), new Decimal(close));
+  const defaultHigh = Decimal.max(new Decimal("50100.5"), maxOc);
+  const defaultLow = Decimal.min(new Decimal("49950.1"), minOc);
   return {
     instrumentId: "BTC-USDT-PERP",
     timeframe: "15m",
-    open: assertDecimalStr("50000"),
-    high: assertDecimalStr("50100.5"),
-    low: assertDecimalStr("49950.1"),
-    close: assertDecimalStr("50080.2"),
+    open,
+    high: overrides.high ?? assertDecimalStr(defaultHigh.toFixed()),
+    low: overrides.low ?? assertDecimalStr(defaultLow.toFixed()),
+    close,
     volume: assertDecimalStr("12.345"),
     isClosed: true,
     ...overrides,

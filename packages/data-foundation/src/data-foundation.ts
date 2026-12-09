@@ -78,6 +78,10 @@ import {
   subtractVerifiedGapWindows,
   type BarCoverageInterval,
 } from "./coverage-intervals.js";
+import {
+  DataIntegrityGuard,
+  type DataIntegrityThresholds,
+} from "./data-integrity.js";
 import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
@@ -131,6 +135,7 @@ export interface TalariaDataFoundationOptions {
   readonly orderBookStaleTimeoutMs?: number;
   readonly auxStreamWatchdogIntervalMs?: number;
   readonly clockSkewCheckIntervalMs?: number;
+  readonly integrityThresholds?: DataIntegrityThresholds;
 }
 
 export interface FlushResult {
@@ -296,6 +301,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly orderBookStaleTimeoutMs: number;
   private readonly auxStreamWatchdogIntervalMs: number;
   private readonly clockSkewCheckIntervalMs: number;
+  private readonly integrityGuard: DataIntegrityGuard;
   private readonly manifestStore: ManifestStore;
   private readonly duckSession: DuckDbSession;
   private readonly coldStore: ColdStore;
@@ -401,6 +407,12 @@ export class TalariaDataFoundation implements DataFoundation {
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.maxGapBars = options.maxGapBars ?? DEFAULT_MAX_GAP_BARS;
     this.now = options.now ?? (() => Date.now());
+    this.integrityGuard = new DataIntegrityGuard({
+      health: this.health,
+      now: this.now,
+      getLatestDerivatives: (id) => this.latestDerivativesByInstrument.get(id),
+      ...(options.integrityThresholds ?? {}),
+    });
     this.hotStore = new HotStore(this.dataDir);
     this.viewingCache = new ViewingCacheStore(this.dataDir, {
       maxRetentionDays: options.viewingCacheMaxDays,
@@ -477,8 +489,12 @@ export class TalariaDataFoundation implements DataFoundation {
             untilTs,
             strictSince: true,
           });
-          const rawClosedBars = fetched.bars.filter(
-            (bar) => bar.isClosed && bar.tsEvent >= sinceTs && bar.tsEvent <= untilTs,
+          const rawClosedBars = this.integrityGuard.filterValidBarsForBatch(
+            fetched.bars.filter(
+              (bar) => bar.isClosed && bar.tsEvent >= sinceTs && bar.tsEvent <= untilTs,
+            ),
+            instrument,
+            { seedLatestClose: true },
           );
           const closedBars = await this.filterUnchangedPersistedHotBars(
             instrument,
@@ -504,11 +520,12 @@ export class TalariaDataFoundation implements DataFoundation {
             return 0;
           }
           const targetKinds = kinds && kinds.length > 0 ? kinds : DERIVATIVE_KINDS;
-          const derivs = await this.feed.fetchHistoricalDerivatives(
+          const rawDerivs = await this.feed.fetchHistoricalDerivatives(
             instrument,
             targetKinds,
             { sinceTs, untilTs, ...(granularity ? { granularity } : {}) },
           );
+          const derivs = this.integrityGuard.filterValidDerivativesForBatch(rawDerivs, instrument);
           for (const d of derivs) {
             this.recordLatestDerivative(d);
           }
@@ -1055,7 +1072,7 @@ export class TalariaDataFoundation implements DataFoundation {
         const target: "hot" | "viewing" = this.isArchivedInstrument(instrument.instrumentId)
           ? "hot"
           : "viewing";
-        const derivs = rawDerivs;
+        const derivs = this.integrityGuard.filterValidDerivativesForBatch(rawDerivs, instrument);
         for (const deriv of derivs) {
           this.recordLatestDerivative(deriv);
         }
@@ -1121,7 +1138,7 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const task = (async () => {
       try {
-        const derivs = await this.feed.fetchHistoricalDerivatives(instrument, DERIVATIVE_KINDS, {
+        const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, DERIVATIVE_KINDS, {
           sinceTs: clampedStart,
           untilTs: clampedEnd,
           granularity: gran,
@@ -1129,6 +1146,7 @@ export class TalariaDataFoundation implements DataFoundation {
         if (this.closed) {
           return;
         }
+        const derivs = this.integrityGuard.filterValidDerivativesForBatch(rawDerivs, instrument);
         for (const deriv of derivs) {
           this.recordLatestDerivative(deriv);
         }
@@ -2790,6 +2808,10 @@ export class TalariaDataFoundation implements DataFoundation {
   async ingestTick(tick: MarketTickEvent): Promise<void> {
     this.assertWritable("ingestTick");
     const parsedBar = BarRecordSchema.parse(tick.bar);
+    const instrument = this.instruments.get(parsedBar.instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${parsedBar.instrumentId}`);
+    }
     const normalizedTick: MarketTickEvent = {
       instrumentId: tick.instrumentId,
       timeframe: tick.timeframe,
@@ -2798,9 +2820,13 @@ export class TalariaDataFoundation implements DataFoundation {
       bar: parsedBar,
       isBarClosed: tick.isBarClosed,
     };
+    if (!this.integrityGuard.validateBarTick(normalizedTick, instrument)) {
+      return;
+    }
 
     if (normalizedTick.isBarClosed && parsedBar.isClosed) {
-      await this.ingestBar(parsedBar);
+      await this.promoteToArchivedDataset(parsedBar.instrumentId, "manual_ingest");
+      await this.persistClosedBarForTier(parsedBar, "hot");
     }
     this.broadcastTick(normalizedTick);
   }
@@ -2911,13 +2937,22 @@ export class TalariaDataFoundation implements DataFoundation {
   async ingestBar(bar: BarRecord): Promise<void> {
     this.assertWritable("ingestBar");
     const parsed = BarRecordSchema.parse(bar);
-    if (!this.instruments.get(parsed.instrumentId)) {
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
       throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
     }
     if (!parsed.isClosed) {
       throw new Error(
         "Unclosed intra-bar updates must remain in memory; only closed bars may be persisted",
       );
+    }
+    if (
+      !this.integrityGuard.validateBar(parsed, instrument, {
+        isRealtime: false,
+        evaluateSpike: true,
+      })
+    ) {
+      return;
     }
     await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
     await this.persistClosedBarForTier(parsed, "hot");
@@ -2929,8 +2964,16 @@ export class TalariaDataFoundation implements DataFoundation {
   ): Promise<void> {
     this.assertWritable("ingestDerivative");
     const parsed = DerivativeRecordSchema.parse(record);
-    if (!this.instruments.get(parsed.instrumentId)) {
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
       throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    if (
+      !this.integrityGuard.validateDerivative(parsed, instrument, {
+        isRealtime: options.throttleStream === true,
+      })
+    ) {
+      return;
     }
     await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
     await this.persistDerivativeForTier(parsed, options.throttleStream === true, "hot");
@@ -2962,8 +3005,16 @@ export class TalariaDataFoundation implements DataFoundation {
   async ingestLiquidation(record: LiquidationRecord): Promise<void> {
     this.assertWritable("ingestLiquidation");
     const parsed = LiquidationRecordSchema.parse(record);
-    if (!this.instruments.get(parsed.instrumentId)) {
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
       throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    if (
+      !this.integrityGuard.validateLiquidation(parsed, instrument, {
+        isRealtime: false,
+      })
+    ) {
+      return;
     }
     await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
     await this.persistLiquidationForTier(parsed, "hot");
@@ -2975,8 +3026,16 @@ export class TalariaDataFoundation implements DataFoundation {
   ): Promise<void> {
     this.assertWritable("ingestOrderBookSummary");
     const parsed = OrderBookSummaryRecordSchema.parse(record);
-    if (!this.instruments.get(parsed.instrumentId)) {
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
       throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    if (
+      !this.integrityGuard.validateOrderBookSummary(parsed, instrument, {
+        isRealtime: options.throttleStream === true,
+      })
+    ) {
+      return;
     }
     await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
     await this.persistOrderBookSummaryForTier(parsed, options.throttleStream === true, "hot");
@@ -3169,11 +3228,15 @@ export class TalariaDataFoundation implements DataFoundation {
     const untilBound = options.untilTs;
     const sinceBound = options.strictSince ? options.sinceTs : undefined;
     // Preserve true received tsAvailable (never backdate/clamp down to cutoffTs/untilTs).
-    const rawClosedBars = bars.filter(
-      (bar) =>
-        bar.isClosed &&
-        (untilBound === undefined || bar.tsEvent <= untilBound) &&
-        (sinceBound === undefined || bar.tsEvent >= sinceBound),
+    const rawClosedBars = this.integrityGuard.filterValidBarsForBatch(
+      bars.filter(
+        (bar) =>
+          bar.isClosed &&
+          (untilBound === undefined || bar.tsEvent <= untilBound) &&
+          (sinceBound === undefined || bar.tsEvent >= sinceBound),
+      ),
+      instrument,
+      { seedLatestClose: true },
     );
     const closedBars =
       target === "hot" && rawClosedBars.length > 0
@@ -3210,7 +3273,8 @@ export class TalariaDataFoundation implements DataFoundation {
     let derivativesIngested = 0;
     if (options.includeDerivatives && instrument.contractType !== "spot") {
       const kinds = options.derivativeKinds ?? DERIVATIVE_KINDS;
-      const derivs = await this.feed.fetchHistoricalDerivatives(instrument, kinds, options);
+      const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, kinds, options);
+      const derivs = this.integrityGuard.filterValidDerivativesForBatch(rawDerivs, instrument);
       for (const deriv of derivs) {
         if (maxTsAvailable === undefined || deriv.tsAvailable > maxTsAvailable) {
           maxTsAvailable = deriv.tsAvailable;
@@ -3230,7 +3294,13 @@ export class TalariaDataFoundation implements DataFoundation {
             const liqs = await this.feed.fetchRecentLiquidations(instrument, options);
             for (const liq of liqs) {
               const parsedLiq = LiquidationRecordSchema.parse(liq);
-              await this.persistLiquidationForTier(parsedLiq, target);
+              if (
+                this.integrityGuard.validateLiquidation(parsedLiq, instrument, {
+                  isRealtime: false,
+                })
+              ) {
+                await this.persistLiquidationForTier(parsedLiq, target);
+              }
             }
           } catch {
             // Non-fatal: liquidation REST backfill may be unavailable
@@ -3241,7 +3311,13 @@ export class TalariaDataFoundation implements DataFoundation {
             const summary = await this.feed.fetchOrderBookSummary(instrument);
             if (summary) {
               const parsedOb = OrderBookSummaryRecordSchema.parse(summary);
-              await this.persistOrderBookSummaryForTier(parsedOb, true, target);
+              if (
+                this.integrityGuard.validateOrderBookSummary(parsedOb, instrument, {
+                  isRealtime: false,
+                })
+              ) {
+                await this.persistOrderBookSummaryForTier(parsedOb, true, target);
+              }
             }
           } catch {
             // Non-fatal: orderbook REST snapshot may be unavailable
@@ -3882,6 +3958,10 @@ export class TalariaDataFoundation implements DataFoundation {
           this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
         ),
       signal,
+      (record) =>
+        this.integrityGuard.validateDerivative(DerivativeRecordSchema.parse(record), instrument, {
+          isRealtime: true,
+        }),
     );
   }
 
@@ -3987,12 +4067,12 @@ export class TalariaDataFoundation implements DataFoundation {
             return;
           }
           lastActivityTs = this.now();
-          lastEventTs = record.tsEvent;
-          lastAvailableTs = record.tsAvailable;
           reconnectAttempt = 0;
           if (!shouldAccept(record)) {
             continue;
           }
+          lastEventTs = record.tsEvent;
+          lastAvailableTs = record.tsAvailable;
           await onRecord(record);
           this.updateFeedStatus(streamKey, {
             instrumentId: instrument.instrumentId,
@@ -4071,9 +4151,15 @@ export class TalariaDataFoundation implements DataFoundation {
           if (signal?.aborted || this.closed) {
             return;
           }
-          if (seenKeys.add(liquidationDedupKey(rec))) {
+          const parsedRec = LiquidationRecordSchema.parse(rec);
+          if (
+            this.integrityGuard.validateLiquidation(parsedRec, instrument, {
+              isRealtime: false,
+            }) &&
+            seenKeys.add(liquidationDedupKey(parsedRec))
+          ) {
             await this.persistLiquidationForTier(
-              LiquidationRecordSchema.parse(rec),
+              parsedRec,
               this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
             );
           }
@@ -4098,7 +4184,14 @@ export class TalariaDataFoundation implements DataFoundation {
           this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
         ),
       signal,
-      (record) => seenKeys.add(liquidationDedupKey(record)),
+      (record) => {
+        const parsedRec = LiquidationRecordSchema.parse(record);
+        return (
+          this.integrityGuard.validateLiquidation(parsedRec, instrument, {
+            isRealtime: true,
+          }) && seenKeys.add(liquidationDedupKey(parsedRec))
+        );
+      },
     );
   }
 
@@ -4116,11 +4209,18 @@ export class TalariaDataFoundation implements DataFoundation {
       try {
         const initial = await this.feed.fetchOrderBookSummary(instrument);
         if (initial && !signal?.aborted && !this.closed) {
-          await this.persistOrderBookSummaryForTier(
-            OrderBookSummaryRecordSchema.parse(initial),
-            true,
-            this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
-          );
+          const parsedOb = OrderBookSummaryRecordSchema.parse(initial);
+          if (
+            this.integrityGuard.validateOrderBookSummary(parsedOb, instrument, {
+              isRealtime: false,
+            })
+          ) {
+            await this.persistOrderBookSummaryForTier(
+              parsedOb,
+              true,
+              this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
+            );
+          }
         }
       } catch {
         // Non-fatal: live stream proceeds even if initial REST snapshot fails
@@ -4143,6 +4243,12 @@ export class TalariaDataFoundation implements DataFoundation {
           this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
         ),
       signal,
+      (record) =>
+        this.integrityGuard.validateOrderBookSummary(
+          OrderBookSummaryRecordSchema.parse(record),
+          instrument,
+          { isRealtime: true },
+        ),
     );
   }
 
@@ -4555,6 +4661,9 @@ export class TalariaDataFoundation implements DataFoundation {
                     lastTickMarkPriceValue = self.latestDerivativesByInstrument
                       .get(instrumentId)
                       ?.get("mark_price")?.value;
+                    if (!self.integrityGuard.validateBarTick(tick, instrument)) {
+                      continue;
+                    }
                     if (tick.tsEvent > highestSeenBarTsEvent) {
                       highestSeenBarTsEvent = tick.tsEvent;
                     }
@@ -5272,11 +5381,15 @@ export class TalariaDataFoundation implements DataFoundation {
         limit,
         ...(minTsEvent !== undefined ? { strictSince: true } : {}),
       });
-      const closedBars = fetched.bars.filter(
-        (bar) =>
-          bar.isClosed &&
-          bar.tsEvent <= untilTs &&
-          (minTsEvent === undefined || bar.tsEvent >= minTsEvent),
+      const closedBars = this.integrityGuard.filterValidBarsForBatch(
+        fetched.bars.filter(
+          (bar) =>
+            bar.isClosed &&
+            bar.tsEvent <= untilTs &&
+            (minTsEvent === undefined || bar.tsEvent >= minTsEvent),
+        ),
+        instrument,
+        { seedLatestClose: true },
       );
       let maxTsAvailable: number | undefined;
       for (const bar of closedBars) {

@@ -4,8 +4,19 @@
  * Scale: small | Kind: spec
  */
 import { describe, expect, it } from "vitest";
-import { assertDecimalStr, type Instrument } from "@talaria/types";
-import { extractOrderBookSummary } from "../src/index.js";
+import {
+  assertDecimalStr,
+  type AnomalyReportInput,
+  type AnomalyResolveInput,
+  type ComponentHealthCheckInput,
+  type HealthReporter,
+  type Instrument,
+} from "@talaria/types";
+import {
+  extractOrderBookSummary,
+  extractOrderBookSummaryWithReason,
+  type OrderBookRejectionDetail,
+} from "../src/index.js";
 
 const BINANCE_BTC_PERP: Instrument = {
   instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -199,5 +210,54 @@ describe("extractOrderBookSummary (Ticket 02)", () => {
         tsAvailable: 1_700_000_000_010,
       }),
     ).toBeNull();
+  });
+
+  it("emits structured rejection details and DATA_BOOK_CROSSED_OR_EMPTY anomaly when requested", () => {
+    const rejections: OrderBookRejectionDetail[] = [];
+    const reports: AnomalyReportInput[] = [];
+    const resolves: AnomalyResolveInput[] = [];
+    const checks: ComponentHealthCheckInput[] = [];
+    const spy: HealthReporter = {
+      reportAnomaly: (input) => reports.push(input),
+      resolveAnomaly: (input) => resolves.push(input),
+      recordComponentCheck: (check) => checks.push(check),
+    };
+
+    const emptyRes = extractOrderBookSummaryWithReason({
+      instrument: BINANCE_BTC_PERP,
+      bids: [],
+      asks: [["10000", "1"]],
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_000_010,
+      onReject: (r) => rejections.push(r),
+      health: spy,
+    });
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) {
+      expect(emptyRes.rejection.reason).toBe("empty_bids");
+    }
+
+    const crossedRes = extractOrderBookSummaryWithReason({
+      instrument: BINANCE_BTC_PERP,
+      bids: [["10005", "1"]],
+      asks: [["10000", "1"]],
+      tsEvent: 1_700_000_000_020,
+      tsAvailable: 1_700_000_000_030,
+      onReject: (r) => rejections.push(r),
+      health: spy,
+    });
+    expect(crossedRes.ok).toBe(false);
+    if (!crossedRes.ok) {
+      expect(crossedRes.rejection.reason).toBe("crossed_book");
+      expect(crossedRes.rejection.bestBid).toBe("10005");
+      expect(crossedRes.rejection.bestAsk).toBe("10000");
+    }
+
+    expect(rejections).toHaveLength(2);
+    expect(reports).toHaveLength(2);
+    expect(reports.every((r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY")).toBe(true);
+    expect(reports.every((r) => r.severity === "error" && r.category === "data_integrity")).toBe(
+      true,
+    );
   });
 });

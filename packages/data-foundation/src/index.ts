@@ -97,8 +97,31 @@ export {
   type OkxFetchLike,
 } from "./okx-feed.js";
 export {
+  DataIntegrityGuard,
+  DEFAULT_CLEAN_RECORDS_TO_RESOLVE_HARD,
+  DEFAULT_CLEAN_RECORDS_TO_RESOLVE_SOFT,
+  DEFAULT_FUTURE_EVENT_TS_TOLERANCE_MS,
+  DEFAULT_INGEST_LAG_CONSECUTIVE_COUNT,
+  DEFAULT_INGEST_LAG_WARN_MS,
+  DEFAULT_SPIKE_MARK_DIVERGENCE_PCT,
+  DEFAULT_SPIKE_MOVE_THRESHOLD_PCT,
+  OrderBookIntegrityTracker,
+  checkBarHardOhlcInvariants,
+  checkBarUnconfirmedPriceSpike,
+  checkBarVolumeInconsistent,
+  checkFutureEventTs,
+  checkOrderBookHardInvariants,
+  type DataIntegrityGuardOptions,
+  type DataIntegrityThresholds,
+  type PriceSpikeCheckResult,
+} from "./data-integrity.js";
+export {
   extractOrderBookSummary,
+  extractOrderBookSummaryWithReason,
   type ExtractOrderBookSummaryParams,
+  type OrderBookRejectionDetail,
+  type OrderBookRejectionReason,
+  type OrderBookSummaryResult,
 } from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export {

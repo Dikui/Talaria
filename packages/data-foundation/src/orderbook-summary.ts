@@ -5,6 +5,7 @@ import {
   normalizeDecimalStr,
   roundToTick,
   type DecimalStr,
+  type HealthReporter,
   type Instrument,
   type OrderBookSummaryRecord,
 } from "@talaria/types";
@@ -15,6 +16,7 @@ import {
   multiplyExchangeDecimal,
   normalizeExchangeDecimal,
 } from "./decimal-normalize.js";
+import { extractVenueFromInstrumentId } from "./health-probes.js";
 
 const SafeDecimal = Decimal.clone({
   precision: 34,
@@ -192,6 +194,26 @@ function selectWallForSide(params: {
   };
 }
 
+export type OrderBookRejectionReason =
+  | "empty_bids"
+  | "empty_asks"
+  | "empty_both"
+  | "crossed_book";
+
+export interface OrderBookRejectionDetail {
+  readonly reason: OrderBookRejectionReason;
+  readonly instrumentId: string;
+  readonly tsEvent: number;
+  readonly tsAvailable: number;
+  readonly bestBid?: DecimalStr;
+  readonly bestAsk?: DecimalStr;
+  readonly message: string;
+}
+
+export type OrderBookSummaryResult =
+  | { readonly ok: true; readonly summary: OrderBookSummaryRecord }
+  | { readonly ok: false; readonly rejection: OrderBookRejectionDetail };
+
 export interface ExtractOrderBookSummaryParams {
   readonly instrument: Instrument;
   readonly bids: readonly (readonly [unknown, unknown])[];
@@ -201,15 +223,48 @@ export interface ExtractOrderBookSummaryParams {
   readonly wallBandPct?: DecimalStr;
   readonly convertContractSize?: boolean;
   readonly revision?: number;
+  readonly onReject?: (rejection: OrderBookRejectionDetail) => void;
+  readonly health?: HealthReporter;
+}
+
+function emitOrderBookRejection(
+  params: ExtractOrderBookSummaryParams,
+  rejection: OrderBookRejectionDetail,
+): OrderBookSummaryResult {
+  params.onReject?.(rejection);
+  if (params.health) {
+    const venue =
+      params.instrument.venue || extractVenueFromInstrumentId(params.instrument.instrumentId);
+    params.health.reportAnomaly({
+      code: "DATA_BOOK_CROSSED_OR_EMPTY",
+      category: "data_integrity",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      ...(venue ? { venue } : {}),
+      instrumentId: params.instrument.instrumentId,
+      streamKey: `ob:${params.instrument.instrumentId}`,
+      ts: params.tsAvailable,
+      message: rejection.message,
+      metadata: {
+        reason: rejection.reason,
+        tsEvent: rejection.tsEvent,
+        tsAvailable: rejection.tsAvailable,
+        ...(rejection.bestBid !== undefined ? { bestBid: rejection.bestBid } : {}),
+        ...(rejection.bestAsk !== undefined ? { bestAsk: rejection.bestAsk } : {}),
+      },
+    });
+  }
+  return { ok: false, rejection };
 }
 
 /**
  * Deterministically extracts a compact BBO/depth/OBI/wall-bucketed `OrderBookSummaryRecord`
- * from raw L2 bid/ask levels using `decimal.js` without any native IEEE-754 arithmetic.
+ * from raw L2 bid/ask levels using `decimal.js`, returning a structured rejection reason
+ * (`DATA_BOOK_CROSSED_OR_EMPTY`) instead of silently dropping empty or crossed books.
  */
-export function extractOrderBookSummary(
+export function extractOrderBookSummaryWithReason(
   params: ExtractOrderBookSummaryParams,
-): OrderBookSummaryRecord | null {
+): OrderBookSummaryResult {
   const { instrument, tsEvent, tsAvailable, convertContractSize = false, revision } = params;
   const wallBandPct = params.wallBandPct ?? DEFAULT_WALL_BAND_PCT;
   const wallBandPctDec = new SafeDecimal(assertDecimalStr(wallBandPct));
@@ -220,13 +275,35 @@ export function extractOrderBookSummary(
   const bids = parseBookSide(params.bids, instrument, convertContractSize, true);
   const asks = parseBookSide(params.asks, instrument, convertContractSize, false);
   if (bids.length === 0 || asks.length === 0) {
-    return null;
+    const reason: OrderBookRejectionReason =
+      bids.length === 0 && asks.length === 0
+        ? "empty_both"
+        : bids.length === 0
+          ? "empty_bids"
+          : "empty_asks";
+    return emitOrderBookRejection(params, {
+      reason,
+      instrumentId: instrument.instrumentId,
+      tsEvent,
+      tsAvailable,
+      message: `Empty order book side (${reason}) for ${instrument.instrumentId}`,
+    });
   }
 
   const bestBid = bids[0]!.price;
   const bestAsk = asks[0]!.price;
   if (bestAsk.lessThan(bestBid)) {
-    return null;
+    const bestBidStr = toCanonicalDecimalStr(bestBid);
+    const bestAskStr = toCanonicalDecimalStr(bestAsk);
+    return emitOrderBookRejection(params, {
+      reason: "crossed_book",
+      instrumentId: instrument.instrumentId,
+      tsEvent,
+      tsAvailable,
+      bestBid: bestBidStr,
+      bestAsk: bestAskStr,
+      message: `Crossed order book for ${instrument.instrumentId}: bestAsk (${bestAskStr}) < bestBid (${bestBidStr})`,
+    });
   }
 
   const mid = bestBid.plus(bestAsk).dividedBy(TWO_DEC);
@@ -275,7 +352,7 @@ export function extractOrderBookSummary(
     quoteScale,
   });
 
-  return OrderBookSummaryRecordSchema.parse({
+  const summary = OrderBookSummaryRecordSchema.parse({
     instrumentId: instrument.instrumentId,
     tsEvent,
     tsAvailable,
@@ -295,4 +372,16 @@ export function extractOrderBookSummary(
     askWallNotional: askWall.wallNotional,
     ...(revision !== undefined ? { revision } : {}),
   });
+  return { ok: true, summary };
+}
+
+/**
+ * Deterministically extracts a compact BBO/depth/OBI/wall-bucketed `OrderBookSummaryRecord`
+ * from raw L2 bid/ask levels using `decimal.js` without any native IEEE-754 arithmetic.
+ */
+export function extractOrderBookSummary(
+  params: ExtractOrderBookSummaryParams,
+): OrderBookSummaryRecord | null {
+  const res = extractOrderBookSummaryWithReason(params);
+  return res.ok ? res.summary : null;
 }

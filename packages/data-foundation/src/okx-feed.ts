@@ -52,7 +52,8 @@ import type {
   RawFundingRateEntry,
   RawOhlcvTuple,
 } from "./market-feed.js";
-import { extractOrderBookSummary } from "./orderbook-summary.js";
+import { OrderBookIntegrityTracker } from "./data-integrity.js";
+import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
   BoundedDedupSet,
   isStaleStreamAbort,
@@ -313,6 +314,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
   private readonly health: HealthReporter;
+  private readonly orderBookIntegrity = new OrderBookIntegrityTracker();
   private readonly okxOverloadThreshold: number;
   private readonly okxRateLimitBackoffMs: number;
   private readonly clockSkewCheckIntervalMs: number;
@@ -2381,7 +2383,7 @@ export class CcxtOkxFeed implements MarketFeed {
       return null;
     }
     const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
-    return extractOrderBookSummary({
+    const result = extractOrderBookSummaryWithReason({
       instrument,
       bids: row.bids ?? [],
       asks: row.asks ?? [],
@@ -2389,6 +2391,12 @@ export class CcxtOkxFeed implements MarketFeed {
       tsAvailable,
       convertContractSize: true,
     });
+    return this.orderBookIntegrity.handleExtractionResult(
+      result,
+      instrument,
+      this.health,
+      tsAvailable,
+    );
   }
 
   async *streamOrderBookSummaries(
@@ -2403,6 +2411,8 @@ export class CcxtOkxFeed implements MarketFeed {
       now: this.now,
       convertContractSize: true,
       limit: 400,
+      health: this.health,
+      orderBookIntegrity: this.orderBookIntegrity,
       watchOrderBook: ws?.watchOrderBook
         ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
         : undefined,
