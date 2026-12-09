@@ -28,4 +28,6 @@ packages/data-foundation/tests/proxy-support.test.ts  (expect\(normalizeHttpProx
 packages/vela/tests/candle-series-gaps.test.ts  return Promise\.resolve\(\{ language: 'gaps', inputs: \[\], meta: \{ title: 'Gaps', overlay: true \}, reactsToViewport: false, token: instanceId \}\);$
 packages/vela/tests/orchestrator.test.ts  const token = (req\.prepared|prepared)\.token as \{ instanceId: string(; overlay: boolean(; runtimeBroken\?: 'sync' \| 'async' \| null)?)? \};$
 packages/vela/tests/pane-management.test.ts  const token = req\.prepared\.token as \{ instanceId: string; overlay: boolean \};$
+apps/desktop/tests/system-health-e2e.test.tsx  humanToken: daemon[12]\.descriptor\.tokens\.HUMAN,$
+apps/desktop/tests/system-health-ui.test.tsx  humanToken: "(tok-human|human-tok)",$
 ```
