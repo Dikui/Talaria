@@ -137,6 +137,12 @@ importers:
         specifier: ^8.18.2
         version: 8.18.2
 
+  packages/health:
+    dependencies:
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../types
+
   packages/plugin-sdk:
     dependencies:
       '@talaria/types':

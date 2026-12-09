@@ -127,4 +127,54 @@ describe("architecture and precision boundary gates", () => {
     expect(badViolations.every((v) => v.rule === "PRECISION_VIOLATION")).toBe(true);
     expect(goodViolations).toEqual([]);
   });
+
+  it("enforces @talaria/health isolation: only @talaria/types allowed, no network/decimal.js, and business modules cannot import @talaria/health", () => {
+    const fixture = createFixtureWorkspace({
+      "packages/health/package.json": JSON.stringify({
+        name: "@talaria/health",
+        dependencies: {
+          "@talaria/types": "workspace:*",
+          "decimal.js": "^10.6.0",
+          ccxt: "^4.5.94",
+        },
+      }),
+      "packages/health/src/bad.ts": `
+        import net from "node:net";
+        import { something } from "@talaria/core";
+        export async function badProbe() {
+          const price = 0.25;
+          await fetch("https://example.com");
+          return { net, something, price };
+        }
+      `,
+      "packages/core/package.json": JSON.stringify({
+        name: "@talaria/core",
+        dependencies: { "@talaria/types": "workspace:*", "@talaria/health": "workspace:*" },
+      }),
+      "packages/data-foundation/package.json": JSON.stringify({
+        name: "@talaria/data-foundation",
+        dependencies: { "@talaria/types": "workspace:*", "@talaria/health": "workspace:*" },
+      }),
+      "packages/gateway/package.json": JSON.stringify({
+        name: "@talaria/gateway",
+        dependencies: { "@talaria/types": "workspace:*", "@talaria/health": "workspace:*" },
+      }),
+      "apps/daemon/package.json": JSON.stringify({
+        name: "@talaria/daemon",
+        dependencies: { "@talaria/types": "workspace:*", "@talaria/health": "workspace:*" },
+      }),
+      "apps/daemon/src/ok.ts": `import { SystemHealthMonitor } from "@talaria/health";\nexport { SystemHealthMonitor };\n`,
+    });
+
+    const report = checkBoundaries(fixture);
+    const healthViolations = report.violations.filter((v) => v.file.startsWith("packages/health/"));
+    expect(healthViolations.some((v) => v.rule === "DAG_VIOLATION")).toBe(true);
+    expect(healthViolations.some((v) => v.rule === "ZERO_IO_VIOLATION")).toBe(true);
+    expect(healthViolations.some((v) => v.rule === "PRECISION_VIOLATION")).toBe(true);
+
+    expect(report.violations.some((v) => v.file.startsWith("packages/core/") && v.rule === "DAG_VIOLATION")).toBe(true);
+    expect(report.violations.some((v) => v.file.startsWith("packages/data-foundation/") && v.rule === "DAG_VIOLATION")).toBe(true);
+    expect(report.violations.some((v) => v.file.startsWith("packages/gateway/") && v.rule === "DAG_VIOLATION")).toBe(true);
+    expect(report.violations.some((v) => v.file.startsWith("apps/daemon/"))).toBe(false);
+  });
 });

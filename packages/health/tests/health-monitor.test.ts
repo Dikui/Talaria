@@ -1,0 +1,544 @@
+/**
+ * Unit & persistence tests for @talaria/health SystemHealthMonitor and HealthStore.
+ * Provenance: Ticket 01, ADR-0010, docs/architecture.md §4.5.
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildAnomalyFingerprint, type SystemHealthEvent } from "@talaria/types";
+import { SystemHealthMonitor } from "../src/index.js";
+
+const tempDirs: string[] = [];
+const monitors: SystemHealthMonitor[] = [];
+
+function makeTempDbPath(filename = "health.sqlite"): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-health-test-"));
+  tempDirs.push(dir);
+  return path.join(dir, filename);
+}
+
+function createMonitor(
+  opts: ConstructorParameters<typeof SystemHealthMonitor>[0] = {},
+): SystemHealthMonitor {
+  const m = new SystemHealthMonitor(opts);
+  monitors.push(m);
+  return m;
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  while (monitors.length > 0) {
+    const m = monitors.pop();
+    if (m) {
+      await m.close();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("@talaria/health SystemHealthMonitor", () => {
+  it("deduplicates active anomalies by fingerprint, escalates severity, and preserves history on re-open", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock });
+    const events: SystemHealthEvent[] = [];
+    monitor.subscribe((ev) => events.push(ev));
+
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Weight at 82%",
+      venue: "binance",
+    });
+
+    clock += 500;
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Weight at 98%",
+      venue: "binance",
+      metadata: { usedWeightPct: 98 },
+    });
+
+    clock += 500;
+    // Lower severity report while active must NOT downgrade severity
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "info",
+      sourceLayer: "data-foundation",
+      message: "Weight still elevated",
+      venue: "binance",
+    });
+
+    const active = monitor.listAnomalies({ status: "active" });
+    expect(active).toHaveLength(1);
+    expect(active[0]?.fingerprint).toBe("RATE_LIMIT_APPROACHING|binance|||");
+    expect(active[0]?.occurrenceCount).toBe(3);
+    expect(active[0]?.severity).toBe("error");
+    expect(active[0]?.firstSeenTs).toBe(1_700_000_000_000);
+    expect(active[0]?.lastSeenTs).toBe(1_700_000_001_000);
+    expect(active[0]?.metadata).toEqual({ usedWeightPct: 98 });
+
+    // Resolve immediately and re-open -> creates a distinct second record while keeping resolved history
+    monitor.resolveAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      venue: "binance",
+      immediate: true,
+      reason: "weight_dropped",
+    });
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(0);
+    expect(monitor.listAnomalies({ status: "resolved" })).toHaveLength(1);
+
+    clock += 1_000;
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Weight at 85%",
+      venue: "binance",
+    });
+
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(1);
+    expect(monitor.listAnomalies({ status: "resolved" })).toHaveLength(1);
+    expect(monitor.listAnomalies()).toHaveLength(2);
+    expect(events.some((e) => e.type === "system.anomaly" && e.action === "opened")).toBe(true);
+    expect(events.some((e) => e.type === "system.anomaly" && e.action === "resolved")).toBe(true);
+  });
+
+  it("suppresses transient <10s jitter from escalation while activating immediate severe faults and >10s persistent blips", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock, jitterSuppressionMs: 10_000 });
+    const anomalyEvents: SystemHealthEvent[] = [];
+    monitor.subscribe((ev) => {
+      if (ev.type === "system.anomaly") {
+        anomalyEvents.push(ev);
+      }
+    });
+
+    // Routine 24h reconnect recovering within 4 seconds
+    monitor.reportAnomaly({
+      code: "NET_WS_RECONNECT",
+      category: "network",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Binance 24h WS reconnect",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@kline_1m",
+    });
+
+    clock += 4_000;
+    expect(monitor.getSummary().status).toBe("healthy");
+    expect(monitor.listAnomalies()).toHaveLength(0);
+    expect(monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP").pauseAlerts).toBe(false);
+
+    monitor.resolveAnomaly({
+      code: "NET_WS_RECONNECT",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@kline_1m",
+    });
+
+    clock += 20_000;
+    monitor.tick();
+    expect(anomalyEvents).toHaveLength(0);
+    expect(monitor.listAnomalies()).toHaveLength(0);
+    expect(monitor.getSummary().status).toBe("healthy");
+
+    // Transient anomaly persisting >= 10s must escalate to active
+    monitor.reportAnomaly({
+      code: "NET_WS_RECONNECT",
+      category: "network",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "WS reconnect stuck",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@kline_1m",
+    });
+    expect(monitor.listAnomalies()).toHaveLength(0);
+
+    clock += 10_000;
+    const summaryAfter10s = monitor.getSummary();
+    expect(summaryAfter10s.status).toBe("unhealthy");
+    expect(summaryAfter10s.counts.activeTotal).toBe(1);
+    expect(anomalyEvents).toHaveLength(1);
+    expect(anomalyEvents[0]?.type === "system.anomaly" && anomalyEvents[0].action).toBe("opened");
+
+    // Severe immediate faults (418 IP ban / hard data reject) activate at t=0
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_IP_BANNED",
+      category: "rate_limit",
+      severity: "critical",
+      sourceLayer: "data-foundation",
+      message: "HTTP 418 IP ban",
+      venue: "binance",
+    });
+    monitor.reportAnomaly({
+      code: "DATA_BAR_OHLC_INVALID",
+      category: "data_integrity",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "high < low",
+      venue: "okx",
+      instrumentId: "OKX:BTC-USDT-PERP",
+    });
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(3);
+  });
+
+  it("aggregates >=2 concurrent venue connectivity failures into a single NET_VENUE_UNREACHABLE anomaly and recovers cleanly", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({
+      now: () => clock,
+      autoResolveMs: 30_000,
+      venueOutageThreshold: 2,
+    });
+
+    monitor.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Kline stream stale",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@kline_1m",
+    });
+
+    // Only 1 stream failing -> no venue-wide unreachable rollup yet
+    expect(
+      monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" }),
+    ).toHaveLength(0);
+
+    // 2nd distinct probe/stream fails on same venue -> triggers NET_VENUE_UNREACHABLE
+    monitor.recordComponentCheck({
+      componentId: "feed:binance:rest",
+      sourceLayer: "data-foundation",
+      status: "fail",
+      venue: "binance",
+      message: "REST timeout",
+    });
+
+    const venueOutages = monitor.listAnomalies({
+      code: "NET_VENUE_UNREACHABLE",
+      status: "active",
+    });
+    expect(venueOutages).toHaveLength(1);
+    expect(venueOutages[0]?.venue).toBe("binance");
+
+    // Another instrument on binance inherits pauseAlerts from NET_VENUE_UNREACHABLE
+    const ethHealth = monitor.getInstrumentHealth("BINANCE:ETH-USDT-PERP");
+    expect(ethHealth.status).toBe("unhealthy");
+    expect(ethHealth.pauseAlerts).toBe(true);
+    expect(ethHealth.degradedNotice).toContain("NET_VENUE_UNREACHABLE");
+
+    // Instrument on OKX remains unaffected
+    expect(monitor.getInstrumentHealth("OKX:BTC-USDT-PERP").status).toBe("healthy");
+    expect(monitor.getInstrumentHealth("OKX:BTC-USDT-PERP").pauseAlerts).toBe(false);
+
+    // Recover the component probe -> count drops below 2, enters 30s stable recovery window
+    clock += 5_000;
+    monitor.recordComponentCheck({
+      componentId: "feed:binance:rest",
+      sourceLayer: "data-foundation",
+      status: "pass",
+      venue: "binance",
+    });
+    expect(
+      monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" }),
+    ).toHaveLength(1);
+
+    clock += 30_000;
+    expect(
+      monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" }),
+    ).toHaveLength(0);
+    expect(monitor.getInstrumentHealth("BINANCE:ETH-USDT-PERP").pauseAlerts).toBe(false);
+  });
+
+  it("enforces 30s continuous stable-window auto-resolve and resets window on recurrence", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock, autoResolveMs: 30_000 });
+
+    monitor.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Mark price stalled",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@markPrice",
+    });
+
+    // Signal recovery at t=5s
+    clock += 5_000;
+    monitor.resolveAnomaly({
+      code: "STREAM_STALE",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@markPrice",
+    });
+
+    // Still active at +20s (< 30s)
+    clock += 20_000;
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(1);
+
+    // Recurrence at +20s breaks stable window!
+    monitor.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Mark price stalled again",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@markPrice",
+    });
+
+    // Advance 25s -> still active because stable window was cancelled
+    clock += 25_000;
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(1);
+
+    // Re-signal recovery and wait full 30s continuously
+    monitor.resolveAnomaly({
+      code: "STREAM_STALE",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "btcusdt@markPrice",
+    });
+    clock += 29_999;
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(1);
+
+    clock += 1;
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(0);
+    const resolved = monitor.listAnomalies({ status: "resolved" });
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.resolvedTs).toBe(clock);
+  });
+
+  it("evaluates getInstrumentHealth pauseAlerts strictly for severe freshness/connectivity/hard-integrity anomalies", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock });
+
+    // Warn-level rate limit approaching -> degraded, pauseAlerts: false
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Binance weight at 82%",
+      venue: "binance",
+    });
+    const warnStatus = monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP");
+    expect(warnStatus.status).toBe("degraded");
+    expect(warnStatus.pauseAlerts).toBe(false);
+    expect(warnStatus.degradedNotice).toContain("RATE_LIMIT_APPROACHING");
+
+    // Soft data integrity warn -> pauseAlerts: false
+    monitor.reportAnomaly({
+      code: "DATA_PRICE_SPIKE_UNCONFIRMED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Unconfirmed spike vs mark_price",
+      venue: "okx",
+      instrumentId: "OKX:ETH-USDT-PERP",
+    });
+    expect(monitor.getInstrumentHealth("OKX:ETH-USDT-PERP").pauseAlerts).toBe(false);
+
+    // Plugin error -> unhealthy, but NOT connectivity/freshness/hard-integrity -> pauseAlerts: false
+    monitor.reportAnomaly({
+      code: "PLUGIN_COMPUTE_ERROR",
+      category: "plugin",
+      severity: "error",
+      sourceLayer: "core",
+      message: "Plugin threw TypeError",
+      instrumentId: "OKX:ETH-USDT-PERP",
+      pluginId: "fvg",
+    });
+    const pluginErrStatus = monitor.getInstrumentHealth("OKX:ETH-USDT-PERP");
+    expect(pluginErrStatus.status).toBe("unhealthy");
+    expect(pluginErrStatus.pauseAlerts).toBe(false);
+    expect(pluginErrStatus.activeAnomalyCount).toBe(2);
+
+    // Hard data integrity error -> pauseAlerts: true
+    monitor.reportAnomaly({
+      code: "DATA_BOOK_CROSSED_OR_EMPTY",
+      category: "data_integrity",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "bestAsk < bestBid",
+      venue: "okx",
+      instrumentId: "OKX:ETH-USDT-PERP",
+    });
+    expect(monitor.getInstrumentHealth("OKX:ETH-USDT-PERP").pauseAlerts).toBe(true);
+  });
+
+  it("throttles burst subscriber broadcasts and supports fake-timer promotion/auto-resolve", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(1_700_000_000_000));
+
+    const monitor = createMonitor({
+      jitterSuppressionMs: 10_000,
+      autoResolveMs: 30_000,
+      broadcastThrottleMs: 250,
+    });
+
+    const events: SystemHealthEvent[] = [];
+    monitor.subscribe((ev) => events.push(ev));
+
+    // Burst 100 updates for same active anomaly at t=0
+    for (let i = 0; i < 100; i += 1) {
+      monitor.reportAnomaly({
+        code: "STREAM_STALE",
+        category: "data_freshness",
+        severity: "error",
+        sourceLayer: "data-foundation",
+        message: `Stale #${i}`,
+        venue: "binance",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+      });
+    }
+
+    const updatedCount = events.filter(
+      (e) => e.type === "system.anomaly" && e.action === "updated",
+    ).length;
+    expect(updatedCount).toBe(0);
+
+    // Transient blip promoted by timer after 10s
+    monitor.reportAnomaly({
+      code: "NET_WS_BLIP",
+      category: "network",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Brief WS blip",
+      venue: "okx",
+    });
+    expect(monitor.listAnomalies({ code: "NET_WS_BLIP" })).toHaveLength(0);
+
+    vi.advanceTimersByTime(10_000);
+    expect(monitor.listAnomalies({ code: "NET_WS_BLIP", status: "active" })).toHaveLength(1);
+  });
+
+  it("persists asynchronously to WAL health.sqlite, restores across restarts, and prunes by 7d retention and maxRows", async () => {
+    let clock = 1_700_000_000_000;
+    const dbPath = makeTempDbPath();
+
+    const m1 = createMonitor({
+      dbPath,
+      now: () => clock,
+      maxRows: 4,
+      retentionMs: 7 * 24 * 60 * 60 * 1000,
+    });
+    expect(m1.journalMode).toBe("wal");
+
+    // Hot-path reportAnomaly returns immediately without writing SQLite synchronously
+    m1.reportAnomaly({
+      code: "DATA_FUTURE_EVENT_TS",
+      category: "data_integrity",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Future timestamp",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+    });
+    const inspectBeforeFlush = new DatabaseSync(dbPath, { readOnly: true });
+    const countBeforeFlush = inspectBeforeFlush
+      .prepare("SELECT COUNT(*) AS cnt FROM system_anomalies")
+      .get() as { cnt: number };
+    inspectBeforeFlush.close();
+    expect(countBeforeFlush.cnt).toBe(0);
+
+    // Let setImmediate / flush persist asynchronously
+    await m1.flush();
+
+    // Add an old resolved record (> 7 days before final clock) + 5 more records to test age & maxRows pruning
+    m1.reportAnomaly({
+      code: "OLD_ANOMALY",
+      category: "storage",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Old fault",
+      suppressTransientMs: 0,
+    });
+    m1.resolveAnomaly({ code: "OLD_ANOMALY", immediate: true });
+    await m1.flush();
+
+    // Advance 8 days -> OLD_ANOMALY is now older than 7 days
+    clock += 8 * 24 * 60 * 60 * 1000;
+
+    for (let i = 1; i <= 5; i += 1) {
+      clock += 1_000;
+      m1.reportAnomaly({
+        code: `STORAGE_ERR_${i}`,
+        category: "storage",
+        severity: "error",
+        sourceLayer: "data-foundation",
+        message: `Disk err ${i}`,
+      });
+      if (i <= 3) {
+        m1.resolveAnomaly({ code: `STORAGE_ERR_${i}`, immediate: true });
+      }
+    }
+    await m1.close();
+
+    // Re-open in a fresh SystemHealthMonitor instance (simulating daemon restart)
+    const m2 = createMonitor({
+      dbPath,
+      now: () => clock,
+      maxRows: 4,
+      retentionMs: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    const restored = m2.listAnomalies();
+    expect(restored.length).toBeLessThanOrEqual(4);
+    expect(restored.some((r) => r.code === "OLD_ANOMALY")).toBe(false);
+    expect(restored.some((r) => r.code === "STORAGE_ERR_5" && r.status === "active")).toBe(true);
+    expect(restored.some((r) => r.code === "STORAGE_ERR_3" && r.status === "resolved")).toBe(true);
+    expect(m2.getSummary().status).toBe("unhealthy");
+  });
+
+  it("never throws on malformed hot-path calls or throwing subscribers", () => {
+    const monitor = createMonitor();
+    monitor.subscribe(() => {
+      throw new Error("subscriber boom");
+    });
+
+    expect(() =>
+      monitor.reportAnomaly({
+        code: "",
+        category: "network",
+        severity: "error",
+        sourceLayer: "data-foundation",
+        message: "invalid",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      monitor.reportAnomaly({
+        code: "PLUGIN_COMPUTE_ERROR",
+        category: "plugin",
+        severity: "error",
+        sourceLayer: "core",
+        message: "Plugin crashed",
+        pluginId: "orderflow",
+        fingerprint: buildAnomalyFingerprint({ code: "PLUGIN_COMPUTE_ERROR", pluginId: "orderflow" }),
+      }),
+    ).not.toThrow();
+
+    expect(() => monitor.getInstrumentHealth("")).not.toThrow();
+    expect(monitor.getInstrumentHealth("").status).toBe("healthy");
+  });
+});

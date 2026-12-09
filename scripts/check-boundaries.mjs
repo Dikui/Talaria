@@ -30,6 +30,37 @@ const MODULE_RULES = [
     noRawFloat: true,
   },
   {
+    id: "health",
+    pkgName: "@talaria/health",
+    relPrefix: "packages/health",
+    allowedInternal: new Set(["@talaria/types"]),
+    forbiddenExternal: new Set([
+      "net",
+      "node:net",
+      "http",
+      "node:http",
+      "https",
+      "node:https",
+      "dgram",
+      "node:dgram",
+      "tls",
+      "node:tls",
+      "child_process",
+      "node:child_process",
+      "worker_threads",
+      "node:worker_threads",
+      "@duckdb/node-api",
+      "@duckdb/node-bindings",
+      "ccxt",
+      "ws",
+      "decimal.js",
+      "@luxalgo/vela",
+    ]),
+    zeroIo: false,
+    noNetwork: true,
+    noRawFloat: true,
+  },
+  {
     id: "plugins",
     pkgPrefix: "@talaria/plugin-",
     relPrefix: "plugins/",
@@ -85,6 +116,7 @@ const MODULE_RULES = [
     relPrefix: "apps/daemon",
     allowedInternal: new Set([
       "@talaria/types",
+      "@talaria/health",
       "@talaria/data-foundation",
       "@talaria/core",
       "@talaria/gateway",
@@ -538,6 +570,11 @@ export function checkBoundaries(workspaceRoot) {
               message: `Zero-I/O module '${rule.id}' must not call non-deterministic wall-clock APIs`,
             });
           }
+        });
+      }
+
+      if (rule.zeroIo || rule.noNetwork) {
+        maskedLines.forEach((lineText, idx) => {
           if (
             /(?:(?<![.\w$])|\b(?:globalThis|window|self)\.)(?:fetch\s*\(|WebSocket\b|XMLHttpRequest\b|EventSource\b)|\bnavigator\s*\.\s*sendBeacon\b/.test(
               lineText,
@@ -547,7 +584,7 @@ export function checkBoundaries(workspaceRoot) {
               rule: "ZERO_IO_VIOLATION",
               file: relFile,
               line: idx + 1,
-              message: `Zero-I/O module '${rule.id}' must not use global network APIs`,
+              message: `Module '${rule.id}' must not use global network APIs`,
             });
           }
         });

@@ -11,6 +11,7 @@ import type {
   OrderBookSummaryRecord,
   Timeframe,
 } from "./market.js";
+import type { SystemAnomalyAction, SystemAnomalyRecord, SystemHealthSummary } from "./health.js";
 import type { ChartOverlay, MarketBriefing } from "./overlay.js";
 import type { WakeupEvent } from "./wakeup.js";
 import type { ObservationWatchlist } from "./watchlist.js";
@@ -139,6 +140,17 @@ export type CoreEvent =
       readonly nextMode: SystemTradingMode;
       readonly actorId: string;
       readonly reason: string;
+    }
+  | {
+      readonly type: "system.anomaly";
+      readonly tsUtc: number;
+      readonly action: SystemAnomalyAction;
+      readonly anomaly: SystemAnomalyRecord;
+    }
+  | {
+      readonly type: "system.health";
+      readonly tsUtc: number;
+      readonly summary: SystemHealthSummary;
     };
 
 export type CoreEventListener = (event: CoreEvent) => void;
