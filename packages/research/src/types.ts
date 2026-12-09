@@ -1,6 +1,7 @@
 import type {
   DataFoundationPort,
   DecimalStr,
+  HealthReporter,
   HistoricalScanReport,
   PluginScanBreakdown,
   ReactionMetricsSummary,
@@ -21,6 +22,7 @@ export interface ResearchScannerOptions {
   readonly dataFoundation?: DataFoundationPort;
   readonly pluginsDir?: string;
   readonly registry?: PluginRegistry;
+  readonly healthReporter?: HealthReporter;
   readonly now?: () => number;
   readonly discoveryPageSize?: number;
   readonly maxDiscoveryBars?: number;

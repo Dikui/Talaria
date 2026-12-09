@@ -5,6 +5,10 @@ import {
   AlertConditionSchema,
   AlertRuleStatusSchema,
   AnalysisModeSchema,
+  AnomalyCategorySchema,
+  AnomalySeveritySchema,
+  AnomalySourceLayerSchema,
+  AnomalyStatusSchema,
   ChartOverlayGeometrySchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -30,6 +34,7 @@ import {
 } from "./permission-gateway.js";
 
 export const MCP_TOOL_NAMES = [
+  "get_system_health",
   "list_instruments",
   "list_venue_capabilities",
   "list_local_datasets",
@@ -150,6 +155,49 @@ export function createMcpServer(
   );
 
   registerMcpResourcesAndPrompts(server, gateway, ctxFor);
+
+  server.registerTool(
+    "get_system_health",
+    {
+      description:
+        "Inspect tri-state system health summary (healthy/degraded/unhealthy), component checks, and filtered SystemAnomalies.",
+      inputSchema: {
+        status: AnomalyStatusSchema.optional(),
+        category: AnomalyCategorySchema.optional(),
+        severity: AnomalySeveritySchema.optional(),
+        sourceLayer: AnomalySourceLayerSchema.optional(),
+        venue: z.string().min(1).optional(),
+        instrumentId: z.string().min(1).optional(),
+        code: z.string().min(1).optional(),
+        limit: z.number().int().positive().max(500).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const ctx = ctxFor();
+        const [summary, anomalies] = await Promise.all([
+          gateway.getSystemHealth(ctx),
+          gateway.listSystemAnomalies(ctx, {
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.category !== undefined ? { category: args.category } : {}),
+            ...(args.severity !== undefined ? { severity: args.severity } : {}),
+            ...(args.sourceLayer !== undefined ? { sourceLayer: args.sourceLayer } : {}),
+            ...(args.venue !== undefined ? { venue: args.venue } : {}),
+            ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
+            ...(args.code !== undefined ? { code: args.code } : {}),
+            limit: args.limit ?? 50,
+          }),
+        ]);
+        const instrumentHealth = args.instrumentId
+          ? gateway.getInstrumentHealthSnapshot(args.instrumentId)
+          : undefined;
+        return {
+          summary,
+          anomalies,
+          ...(instrumentHealth !== undefined ? { instrumentHealth } : {}),
+        };
+      }),
+  );
 
   server.registerTool(
     "list_instruments",

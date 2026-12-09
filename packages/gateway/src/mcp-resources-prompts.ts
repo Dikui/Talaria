@@ -11,6 +11,7 @@ import type { CoreEvent } from "@talaria/types";
 import type { GatewayCallerContext, PermissionGateway } from "./permission-gateway.js";
 
 export const MCP_RESOURCE_URIS = [
+  "talaria://system/health",
   "talaria://focus/active",
   "talaria://wakeups/recent",
   "talaria://instruments",
@@ -106,6 +107,9 @@ function affectedResourceUrisForEvent(event: CoreEvent): readonly string[] {
       return ["talaria://plugins"];
     case "streams.pinned_updated":
       return ["talaria://instruments"];
+    case "system.anomaly":
+    case "system.health":
+      return ["talaria://system/health"];
     default:
       return [];
   }
@@ -123,6 +127,25 @@ export function registerMcpResourcesAndPrompts(
   const subscribedUris = new Set<string>();
 
   // 1. Static / concrete resources
+  server.registerResource(
+    "system-health",
+    "talaria://system/health",
+    {
+      title: "System Health Summary & Active Anomalies",
+      description:
+        "Tri-state system health summary (healthy, degraded, unhealthy), component checks, and active SystemAnomalies.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const ctx = ctxFor();
+      const [summary, activeAnomalies] = await Promise.all([
+        gateway.getSystemHealth(ctx),
+        gateway.listSystemAnomalies(ctx, { status: "active", limit: 100 }),
+      ]);
+      return jsonResource(uri, { summary, activeAnomalies });
+    },
+  );
+
   server.registerResource(
     "active-wakeup-focus",
     "talaria://focus/active",

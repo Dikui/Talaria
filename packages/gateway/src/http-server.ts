@@ -8,6 +8,10 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   AlertRuleStatusSchema,
   AnalysisModeSchema,
+  AnomalyCategorySchema,
+  AnomalySeveritySchema,
+  AnomalySourceLayerSchema,
+  AnomalyStatusSchema,
   AuditDecisionSchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -20,6 +24,10 @@ import {
   WakeupStatusSchema,
   type AlertRuleStatus,
   type AnalysisMode,
+  type AnomalyCategory,
+  type AnomalySeverity,
+  type AnomalySourceLayer,
+  type AnomalyStatus,
   type AuditDecision,
   type ChartOverlayKind,
   type ContractType,
@@ -348,6 +356,12 @@ function parseOptionalPositiveInt(raw: string | null, name: string): number | un
     throw new HttpValidationError("BAD_REQUEST", 400, `Query parameter '${name}' must be >= 1`);
   }
   return value;
+}
+
+function parseOptionalNonEmptyString(raw: string | null): string | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function parseOptionalInt(raw: string | null, name: string): number | undefined {
@@ -1101,11 +1115,18 @@ export class GatewayServer {
       pathname = url.pathname;
 
       if (method === "GET" && pathname === "/health") {
+        const summary = this.gateway.peekSystemHealthSummary();
         sendJson(res, 200, {
           ok: true,
           mode: this.mode,
           tradingMode: this.gateway.core.executionSeam.mode,
           tsUtc: this.now(),
+          status: summary.status,
+          updatedTs: summary.updatedTs,
+          counts: summary.counts,
+          checks: summary.checks,
+          affectedInstruments: summary.affectedInstruments,
+          summaryNotice: summary.summaryNotice,
         });
         return;
       }
@@ -1974,6 +1995,51 @@ export class GatewayServer {
       if (method === "GET" && pathname === "/api/system/state") {
         const state = await this.gateway.getSystemState(ctx);
         sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/system/health") {
+        const summary = await this.gateway.getSystemHealth(ctx);
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/system/anomalies") {
+        const status = parseOptionalEnum<AnomalyStatus>(
+          url.searchParams.get("status"),
+          "status",
+          AnomalyStatusSchema,
+        );
+        const category = parseOptionalEnum<AnomalyCategory>(
+          url.searchParams.get("category"),
+          "category",
+          AnomalyCategorySchema,
+        );
+        const severity = parseOptionalEnum<AnomalySeverity>(
+          url.searchParams.get("severity"),
+          "severity",
+          AnomalySeveritySchema,
+        );
+        const sourceLayer = parseOptionalEnum<AnomalySourceLayer>(
+          url.searchParams.get("sourceLayer"),
+          "sourceLayer",
+          AnomalySourceLayerSchema,
+        );
+        const venue = parseOptionalNonEmptyString(url.searchParams.get("venue"));
+        const instrumentId = parseOptionalNonEmptyString(url.searchParams.get("instrumentId"));
+        const code = parseOptionalNonEmptyString(url.searchParams.get("code"));
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const anomalies = await this.gateway.listSystemAnomalies(ctx, {
+          ...(status !== undefined ? { status } : {}),
+          ...(category !== undefined ? { category } : {}),
+          ...(severity !== undefined ? { severity } : {}),
+          ...(sourceLayer !== undefined ? { sourceLayer } : {}),
+          ...(venue !== undefined ? { venue } : {}),
+          ...(instrumentId !== undefined ? { instrumentId } : {}),
+          ...(code !== undefined ? { code } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, anomalies);
         return;
       }
 

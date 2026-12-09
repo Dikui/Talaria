@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  NOOP_HEALTH_REPORTER,
   WakeupAnchorSchema,
   WakeupEventSchema,
   WebhookConfigSchema,
@@ -8,6 +9,7 @@ import {
   type AlertTriggerEvent,
   type AnalysisMode,
   type CoreEvent,
+  type HealthReporter,
   type SetWebhookConfigInput,
   type Timeframe,
   type WakeupAnchor,
@@ -25,6 +27,8 @@ const META_WEBHOOK_CONFIG = "webhook_config_json";
 const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
 const MIN_WEBHOOK_TIMEOUT_MS = 500;
 const MAX_WEBHOOK_TIMEOUT_MS = 30_000;
+const WEBHOOK_FAILURE_ANOMALY_THRESHOLD = 3;
+const WEBHOOK_COMPONENT_ID = "gateway:webhook";
 
 interface WakeupRow {
   readonly seq: number;
@@ -94,6 +98,7 @@ export interface WakeupHubOptions {
   readonly now?: () => number;
   readonly emitEvent?: (event: CoreEvent) => void;
   readonly webhookFetch?: typeof fetch;
+  readonly healthReporter?: HealthReporter;
   readonly onWebhookAudit?: (
     delivery: WebhookDeliveryRecord,
     wakeup: WakeupEvent,
@@ -240,11 +245,13 @@ export class WakeupHub {
   private readonly now: () => number;
   private readonly emitEvent?: (event: CoreEvent) => void;
   private readonly webhookFetch: typeof fetch;
+  private readonly healthReporter: HealthReporter;
   private readonly onWebhookAudit?: (
     delivery: WebhookDeliveryRecord,
     wakeup: WakeupEvent,
   ) => void;
   private readonly inFlightWebhooks = new Set<AbortController>();
+  private consecutiveWebhookFailures = 0;
   private disposed = false;
 
   constructor(options: WakeupHubOptions) {
@@ -252,6 +259,7 @@ export class WakeupHub {
     this.now = options.now ?? (() => Date.now());
     this.emitEvent = options.emitEvent;
     this.webhookFetch = options.webhookFetch ?? globalThis.fetch;
+    this.healthReporter = options.healthReporter ?? NOOP_HEALTH_REPORTER;
     this.onWebhookAudit = options.onWebhookAudit;
     initWakeupSchema(this.db);
   }
@@ -531,6 +539,9 @@ export class WakeupHub {
            updated_ts = excluded.updated_ts`,
       )
       .run(META_WEBHOOK_CONFIG, JSON.stringify(config), ts);
+    if (!config.enabled) {
+      this.consecutiveWebhookFailures = 0;
+    }
     return this.getWebhookState();
   }
 
@@ -647,6 +658,68 @@ export class WakeupHub {
       this.onWebhookAudit?.(delivery, wakeup);
     } catch {
       // Ignore SQLite writes if store was closed concurrently during teardown
+    }
+
+    this.reportWebhookDeliveryHealth(delivery, errorMessage, finishedTs);
+  }
+
+  private reportWebhookDeliveryHealth(
+    delivery: WebhookDeliveryRecord,
+    errorMessage: string | undefined,
+    ts: number,
+  ): void {
+    if (delivery.status === "DELIVERED") {
+      const hadFailures = this.consecutiveWebhookFailures > 0;
+      this.consecutiveWebhookFailures = 0;
+      this.healthReporter.recordComponentCheck({
+        componentId: WEBHOOK_COMPONENT_ID,
+        sourceLayer: "gateway",
+        status: "pass",
+        checkedTs: ts,
+        message: `Webhook delivered (${delivery.statusCode ?? 200}) to ${delivery.targetUrl}`,
+      });
+      this.healthReporter.resolveAnomaly({
+        code: "GATEWAY_WEBHOOK_FAILED",
+        streamKey: WEBHOOK_COMPONENT_ID,
+        immediate: true,
+        reason: hadFailures ? "webhook_delivered" : "webhook_healthy",
+        ts,
+      });
+      return;
+    }
+
+    this.consecutiveWebhookFailures += 1;
+    const isDegraded = this.consecutiveWebhookFailures >= WEBHOOK_FAILURE_ANOMALY_THRESHOLD;
+    this.healthReporter.recordComponentCheck({
+      componentId: WEBHOOK_COMPONENT_ID,
+      sourceLayer: "gateway",
+      status: isDegraded ? "warn" : "pass",
+      checkedTs: ts,
+      message: isDegraded
+        ? `Webhook delivery failed ${this.consecutiveWebhookFailures} consecutive times (${errorMessage ?? "unknown error"})`
+        : `Webhook delivery failed (${this.consecutiveWebhookFailures}/${WEBHOOK_FAILURE_ANOMALY_THRESHOLD})`,
+      details: {
+        consecutiveFailures: this.consecutiveWebhookFailures,
+        targetUrl: delivery.targetUrl,
+        ...(delivery.statusCode !== undefined ? { statusCode: delivery.statusCode } : {}),
+      },
+    });
+    if (isDegraded) {
+      this.healthReporter.reportAnomaly({
+        code: "GATEWAY_WEBHOOK_FAILED",
+        category: "gateway",
+        severity: "warn",
+        sourceLayer: "gateway",
+        streamKey: WEBHOOK_COMPONENT_ID,
+        ts,
+        message: `Webhook delivery failed ${this.consecutiveWebhookFailures} consecutive times to ${delivery.targetUrl}: ${errorMessage ?? "unknown error"}`,
+        metadata: {
+          componentId: WEBHOOK_COMPONENT_ID,
+          consecutiveFailures: this.consecutiveWebhookFailures,
+          targetUrl: delivery.targetUrl,
+          ...(delivery.statusCode !== undefined ? { statusCode: delivery.statusCode } : {}),
+        },
+      });
     }
   }
 }

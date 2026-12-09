@@ -29,6 +29,9 @@ importers:
       '@talaria/gateway':
         specifier: workspace:*
         version: link:../../packages/gateway
+      '@talaria/health':
+        specifier: workspace:*
+        version: link:../../packages/health
       '@talaria/research':
         specifier: workspace:*
         version: link:../../packages/research

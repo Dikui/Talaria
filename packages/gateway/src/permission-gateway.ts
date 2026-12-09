@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   AlertRuleSchema,
+  AnomalyListFilterSchema,
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
   CreateDownloadJobInputSchema,
   MarketBriefingSchema,
+  NOOP_HEALTH_READER,
+  NOOP_HEALTH_REPORTER,
   OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginConfigSchema,
@@ -28,6 +31,7 @@ import {
   roundToTick,
   type AlertRule,
   type AlertTriggerEvent,
+  type AnomalyListFilter,
   type AuditDecision,
   type AuditRecord,
   type ChartOverlay,
@@ -47,8 +51,11 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type GatewayAction,
+  type HealthReader,
+  type HealthReporter,
   type IncrementalSyncResult,
   type Instrument,
+  type InstrumentHealthStatus,
   type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
@@ -75,6 +82,8 @@ import {
   type SnapshotReason,
   type SnapshotReplayPayload,
   type SyncLocalDatasetsInput,
+  type SystemAnomalyRecord,
+  type SystemHealthSummary,
   type SystemTradingMode,
   type Timeframe,
   type TriggerWakeupInput,
@@ -274,7 +283,46 @@ export interface PermissionGatewayOptions {
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
   readonly webhookFetch?: typeof fetch;
+  readonly healthReporter?: HealthReporter;
+  readonly healthReader?: HealthReader;
+  readonly health?: HealthReporter & Partial<HealthReader>;
   readonly now?: () => number;
+}
+
+function resolveGatewayHealthReader(
+  explicitReader?: HealthReader,
+  combinedHealth?: HealthReporter & Partial<HealthReader>,
+): HealthReader {
+  if (explicitReader) {
+    return explicitReader;
+  }
+  if (!combinedHealth) {
+    return NOOP_HEALTH_READER;
+  }
+  if (
+    typeof combinedHealth.getSummary === "function" &&
+    typeof combinedHealth.listAnomalies === "function" &&
+    typeof combinedHealth.getInstrumentHealth === "function" &&
+    typeof combinedHealth.subscribe === "function"
+  ) {
+    return combinedHealth as HealthReader;
+  }
+  return {
+    getSummary: () =>
+      combinedHealth.getSummary ? combinedHealth.getSummary() : NOOP_HEALTH_READER.getSummary(),
+    listAnomalies: (filter) =>
+      combinedHealth.listAnomalies
+        ? combinedHealth.listAnomalies(filter)
+        : NOOP_HEALTH_READER.listAnomalies(filter),
+    getInstrumentHealth: (instrumentId) =>
+      combinedHealth.getInstrumentHealth
+        ? combinedHealth.getInstrumentHealth(instrumentId)
+        : NOOP_HEALTH_READER.getInstrumentHealth(instrumentId),
+    subscribe: (listener) =>
+      combinedHealth.subscribe
+        ? combinedHealth.subscribe(listener)
+        : NOOP_HEALTH_READER.subscribe(listener),
+  };
 }
 
 class GatewayEventStream implements CoreEventStream {
@@ -476,6 +524,7 @@ function buildJobScannerFromInput(
   dataFoundation: DataFoundationPort,
   core: DeterministicCore,
   now: () => number,
+  healthReporter: HealthReporter,
 ): ResearchJobScanner {
   if (isResearchJobScannerCandidate(input)) {
     return input;
@@ -500,6 +549,7 @@ function buildJobScannerFromInput(
   return createResearchScanner({
     dataFoundation: createReadOnlyResearchDataFoundation(dataFoundation),
     registry: core.registry,
+    healthReporter,
     now,
   });
 }
@@ -545,6 +595,8 @@ export class PermissionGateway {
   readonly store: GatewayStore;
   readonly wakeupHub: WakeupHub;
   private readonly gatewayEventStream: GatewayEventStream;
+  private readonly healthReporter: HealthReporter;
+  private readonly healthReader: HealthReader;
   private researchScanner: HistoricalScanHandler | undefined;
   private researchJobManager: ResearchJobManager;
   private ownsResearchJobManager: boolean;
@@ -556,6 +608,8 @@ export class PermissionGateway {
     this.dataFoundation = options.dataFoundation;
     this.core = options.core;
     this.now = options.now ?? (() => Date.now());
+    this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
+    this.healthReader = resolveGatewayHealthReader(options.healthReader, options.health);
     this.store = new GatewayStore({ dbPath: options.dbPath, now: this.now });
     this.gatewayEventStream = new GatewayEventStream(this.core.eventStream, (event) => {
       if (event.type === "alert.triggered") {
@@ -567,6 +621,7 @@ export class PermissionGateway {
       now: this.now,
       emitEvent: (event) => this.gatewayEventStream.emit(event),
       webhookFetch: options.webhookFetch,
+      healthReporter: this.healthReporter,
       onWebhookAudit: (delivery, wakeup) => {
         this.recordAudit(
           {
@@ -594,7 +649,9 @@ export class PermissionGateway {
           this.dataFoundation,
           this.core,
           this.now,
+          this.healthReporter,
         ),
+        healthReporter: this.healthReporter,
         now: this.now,
       });
       this.ownsResearchJobManager = true;
@@ -611,7 +668,14 @@ export class PermissionGateway {
     this.researchScanner = normalizeScanner(scanner);
     const prev = this.ownsResearchJobManager ? this.researchJobManager : null;
     this.researchJobManager = new ResearchJobManager({
-      scanner: buildJobScannerFromInput(scanner, this.dataFoundation, this.core, this.now),
+      scanner: buildJobScannerFromInput(
+        scanner,
+        this.dataFoundation,
+        this.core,
+        this.now,
+        this.healthReporter,
+      ),
+      healthReporter: this.healthReporter,
       now: this.now,
     });
     this.ownsResearchJobManager = true;
@@ -630,7 +694,9 @@ export class PermissionGateway {
           this.dataFoundation,
           this.core,
           this.now,
+          this.healthReporter,
         ),
+        healthReporter: this.healthReporter,
         now: this.now,
       });
       this.ownsResearchJobManager = true;
@@ -3435,6 +3501,7 @@ export class PermissionGateway {
       dataFoundation: this.dataFoundation,
       core: this.core,
       wakeupHub: this.wakeupHub,
+      healthReader: this.healthReader,
       now: this.now,
       buildPluginDescriptors: () => this.buildPluginDescriptors(),
       denyGate: (ctx, action, resource, code, statusCode, message, snapshotId) =>
@@ -3782,6 +3849,46 @@ export class PermissionGateway {
   ): Promise<readonly AuditRecord[]> {
     this.authorizeOrThrow(ctx, "core.read", "audit:list");
     return this.store.listAuditRecords(filter);
+  }
+
+  /** Reads current SystemHealthSummary for the unauthenticated `/health` probe without creating audit records. */
+  peekSystemHealthSummary(): SystemHealthSummary {
+    return this.healthReader.getSummary();
+  }
+
+  /** Reads per-instrument health status (used internally by MCP/context tools after authz). */
+  getInstrumentHealthSnapshot(instrumentId: string): InstrumentHealthStatus {
+    return this.healthReader.getInstrumentHealth(instrumentId);
+  }
+
+  async getSystemHealth(ctx: GatewayCallerContext): Promise<SystemHealthSummary> {
+    this.authorizeOrThrow(ctx, "core.read", "system:health");
+    return this.healthReader.getSummary();
+  }
+
+  async listSystemAnomalies(
+    ctx: GatewayCallerContext,
+    filter?: AnomalyListFilter,
+  ): Promise<readonly SystemAnomalyRecord[]> {
+    const resource = "system:anomalies";
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    let parsedFilter: AnomalyListFilter | undefined;
+    if (filter !== undefined) {
+      const parsed = AnomalyListFilterSchema.safeParse(filter);
+      if (!parsed.success) {
+        this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, parsed.error.message);
+      }
+      parsedFilter = parsed.data;
+    }
+    const anomalies = this.healthReader.listAnomalies(parsedFilter);
+    this.recordAudit(
+      ctx,
+      "core.read",
+      resource,
+      "ALLOW",
+      `Listed ${anomalies.length} system anomaly record(s)`,
+    );
+    return anomalies;
   }
 
   async getSystemState(

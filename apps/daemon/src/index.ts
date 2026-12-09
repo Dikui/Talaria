@@ -13,7 +13,11 @@ export {
   DEMO_BASE_TS,
   buildDefaultDemoFixtures,
   buildDemoTick,
+  createDemoHealthFaultController,
+  type DemoFaultInjectionOptions,
   type DemoFixturesBundle,
+  type DemoHealthFaultController,
+  type DemoHealthFaultScenario,
 } from "./demo-fixtures.js";
 export {
   buildDaemonProxyEnv,

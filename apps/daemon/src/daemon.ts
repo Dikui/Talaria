@@ -10,6 +10,7 @@ import {
   type MarketFeed,
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
+import { SystemHealthMonitor, type SystemHealthMonitorOptions } from "@talaria/health";
 import { ResearchJobManager, createResearchScanner } from "@talaria/research";
 import {
   GatewayServer,
@@ -22,6 +23,9 @@ import {
   buildDemoLiquidation,
   buildDemoOrderBookSummary,
   buildDemoTick,
+  createDemoHealthFaultController,
+  type DemoHealthFaultController,
+  type DemoHealthFaultScenario,
 } from "./demo-fixtures.js";
 
 export interface StreamTarget {
@@ -43,11 +47,18 @@ export interface TalariaDaemonOptions {
   readonly streamInstruments?: readonly StreamTarget[];
   readonly maxPendingDraftsPerInstrument?: number;
   readonly demoTickIntervalMs?: number;
+  readonly healthMonitor?: SystemHealthMonitor;
+  readonly healthOptions?: Omit<SystemHealthMonitorOptions, "dbPath" | "now"> & {
+    readonly dbPath?: string | null;
+  };
+  readonly demoFaultScenario?: DemoHealthFaultScenario;
   readonly now?: () => number;
 }
 
 export interface TalariaDaemon {
   readonly dataDir: string;
+  readonly healthMonitor: SystemHealthMonitor;
+  readonly demoFaults: DemoHealthFaultController;
   readonly dataFoundation: TalariaDataFoundation;
   readonly registry: PluginRegistry;
   readonly core: DeterministicCore;
@@ -204,6 +215,21 @@ export async function startTalariaDaemon(
   const now = options.now ?? (() => Date.now());
   assertAndRecordDataDirMode(dataDir, mode, now());
 
+  const ownsHealthMonitor = !options.healthMonitor;
+  const { dbPath: configuredHealthDbPath, ...restHealthOptions } = options.healthOptions ?? {};
+  const resolvedHealthDbPath =
+    configuredHealthDbPath === null
+      ? undefined
+      : (configuredHealthDbPath ?? path.join(dataDir, "health.sqlite"));
+  const healthMonitor =
+    options.healthMonitor ??
+    new SystemHealthMonitor({
+      ...restHealthOptions,
+      ...(resolvedHealthDbPath !== undefined ? { dbPath: resolvedHealthDbPath } : {}),
+      now,
+    });
+  const demoFaults = createDemoHealthFaultController(healthMonitor, now);
+
   const demoBundle = options.demoFixtures ? buildDefaultDemoFixtures() : null;
   let fixtureFeed: FixtureMarketFeed | null = null;
   let feed: MarketFeed;
@@ -226,6 +252,7 @@ export async function startTalariaDaemon(
   const dataFoundation = new TalariaDataFoundation({
     dataDir,
     feed,
+    health: healthMonitor,
     flushThreshold: options.demoFixtures ? 5_000 : undefined,
     autoBackfillOnEmpty: Boolean(options.demoFixtures || options.live),
     now,
@@ -236,6 +263,8 @@ export async function startTalariaDaemon(
     dataFoundation,
     registry,
     dbPath: path.join(dataDir, "core_state.sqlite"),
+    healthReporter: healthMonitor,
+    healthReader: healthMonitor,
     now,
   });
   await core.initialize();
@@ -245,12 +274,14 @@ export async function startTalariaDaemon(
     : createResearchScanner({
         dataFoundation: createReadOnlyScanDataFoundation(dataFoundation),
         registry,
+        healthReporter: healthMonitor,
         now,
       });
 
   const researchJobManager = defaultResearchScanner
     ? new ResearchJobManager({
         scanner: defaultResearchScanner,
+        healthReporter: healthMonitor,
         now,
       })
     : undefined;
@@ -259,6 +290,8 @@ export async function startTalariaDaemon(
     dataFoundation,
     core,
     dbPath: path.join(dataDir, "gateway.sqlite"),
+    healthReporter: healthMonitor,
+    healthReader: healthMonitor,
     researchScanner:
       options.researchScanner ??
       ((request) => defaultResearchScanner!.scan(request)),
@@ -302,6 +335,10 @@ export async function startTalariaDaemon(
     await gateway.dispose();
     core.close();
     await dataFoundation.close();
+    await healthMonitor.flush();
+    if (ownsHealthMonitor) {
+      await healthMonitor.close();
+    }
   };
 
   try {
@@ -361,6 +398,10 @@ export async function startTalariaDaemon(
       });
 
       await core.setFocusedStreams(options.streamInstruments ?? DEFAULT_STREAM_TARGETS);
+
+      if (options.demoFaultScenario) {
+        demoFaults.inject(options.demoFaultScenario);
+      }
 
       const tickIntervalMs = options.demoTickIntervalMs ?? 0;
       if (fixtureFeed && tickIntervalMs > 0 && demoBundle) {
@@ -427,6 +468,8 @@ export async function startTalariaDaemon(
 
     return {
       dataDir,
+      healthMonitor,
+      demoFaults,
       dataFoundation,
       registry,
       core,
