@@ -1099,4 +1099,465 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("3 Bars");
   });
+
+  // [medium][regression] Source: user report "我的鼠标移到无K线区域，框图会反向"
+  // Fake workspace replaces browser WebGL/2D canvas while modeling real Vela + RendererControl
+  // surface (`chart.getVisibleRange()`, `chart.on("viewport:changed")`, right-offset whitespace).
+  it("clamps range selection box to the boundary bar without reversing when pointer moves into barless whitespace", async () => {
+    const DAY_MS = 86_400_000;
+    const T0 = Date.UTC(2026, 9, 11); // 2026-10-11 .. 2026-12-09 (60 daily bars)
+    const sixtyBars = Array.from({ length: 60 }, (_, i) => ({
+      time: T0 + i * DAY_MS,
+      open: 50_000 + i * 10,
+      high: 50_100 + i * 10,
+      low: 49_900 + i * 10,
+      close: 50_050 + i * 10,
+      volume: 100 + i,
+    }));
+
+    const crosshairListeners = new Set<
+      (e: { time: number | null; paneKind?: string | null; logical?: number | null }) => void
+    >();
+    const chartEventListeners = new Map<string, Set<(payload?: unknown) => void>>();
+    const rendererSet = vi.fn();
+    let canvasEl!: HTMLCanvasElement;
+    // Mutable viewport: logical index at x = 0 (`leftLogical`), 10px per bar, plot width 800, price axis 800..900
+    let leftLogical = -20; // initially bars 0..59 sit at x = 200..790
+    const pxPerBar = 10;
+    const plotWidth = 800;
+
+    const xToLogical = (x: number) => leftLogical + x / pxPerBar;
+
+    const createWorkspace = vi.fn(
+      (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+        const root = document.createElement("div");
+        const cellHostEl = document.createElement("div");
+        Object.defineProperty(cellHostEl, "getBoundingClientRect", {
+          value: () => ({ left: 0, top: 0, width: 900, height: 300, right: 900, bottom: 300 }),
+        });
+
+        canvasEl = document.createElement("canvas");
+        Object.defineProperty(canvasEl, "getBoundingClientRect", {
+          value: () => ({ left: 0, top: 0, width: 900, height: 300, right: 900, bottom: 300 }),
+        });
+        canvasEl.addEventListener("pointermove", (e) => {
+          const x = e.clientX;
+          if (x > plotWidth) {
+            for (const cb of crosshairListeners) cb({ time: null, paneKind: null, logical: null });
+            return;
+          }
+          const logical = Math.round(xToLogical(x));
+          const onBar = logical >= 0 && logical < sixtyBars.length;
+          const time = onBar ? sixtyBars[logical]!.time : null;
+          for (const cb of crosshairListeners) {
+            cb({ time, paneKind: "price", logical });
+          }
+        });
+
+        cellHostEl.appendChild(canvasEl);
+        root.appendChild(cellHostEl);
+        container.appendChild(root);
+
+        const chart = {
+          on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+            if (!chartEventListeners.has(event)) chartEventListeners.set(event, new Set());
+            chartEventListeners.get(event)!.add(cb);
+            return () => chartEventListeners.get(event)?.delete(cb);
+          }),
+          bars: () => sixtyBars,
+          getVisibleRange: () => {
+            const fromIdx = Math.max(0, Math.ceil(xToLogical(0)));
+            const toIdx = Math.min(sixtyBars.length - 1, Math.floor(xToLogical(plotWidth)));
+            return toIdx >= fromIdx
+              ? { from: sixtyBars[fromIdx]!.time, to: sixtyBars[toIdx]!.time }
+              : null;
+          },
+          setMarket: vi.fn(async () => {}),
+          setVisibleRange: vi.fn(),
+          ready: vi.fn(async () => {}),
+          data: { registerProvider: vi.fn() },
+          // Mirrors real RendererControl (no getVisibleRange / onViewportChange on renderer itself)
+          renderer: {
+            supports: vi.fn(() => true),
+            set: rendererSet,
+            clientXToLogical: (clientX: number) => xToLogical(clientX),
+            onClick: vi.fn(() => () => {}),
+            onCrosshairMove: (
+              cb: (e: {
+                time: number | null;
+                paneKind?: string | null;
+                logical?: number | null;
+              }) => void,
+            ) => {
+              crosshairListeners.add(cb);
+              return () => crosshairListeners.delete(cb);
+            },
+          },
+          drawings: {
+            supported: true,
+            all: () => [],
+            add: vi.fn(),
+            update: vi.fn(),
+            remove: vi.fn(),
+            select: vi.fn(),
+            setSelection: vi.fn(),
+            getTool: () => null,
+            setTool: vi.fn(),
+            getMode: () => null,
+            setMode: vi.fn(),
+            getSnapMode: () => "off",
+            setSnapMode: vi.fn(),
+            getStayMode: () => false,
+            setStayMode: vi.fn(),
+            canUndo: () => false,
+            canRedo: () => false,
+            undo: vi.fn(),
+            redo: vi.fn(),
+            fromJSON: vi.fn(),
+            toJSON: () => ({ version: 1, drawings: [] }),
+          },
+        };
+
+        const cell = {
+          id: "c1",
+          symbol: options.cells?.c1?.symbol ?? "BINANCE:BTC-USDT-PERP",
+          timeframe: "1D",
+          host: cellHostEl,
+          chart,
+        };
+
+        return {
+          root,
+          replay: {
+            start: vi.fn(async () => {}),
+            step: vi.fn(() => false),
+            stepUpdate: vi.fn(() => false),
+            play: vi.fn(),
+            pause: vi.fn(),
+            stop: vi.fn(),
+            state: {
+              active: false,
+              playing: false,
+              cursorTime: null,
+              remaining: 0,
+              nextTime: null,
+              intervalMs: 1000,
+            },
+            bounds: null,
+            on: vi.fn(() => () => {}),
+          } as unknown as VelaWorkspaceLike["replay"],
+          cells: () => [cell as unknown as ReturnType<VelaWorkspaceLike["cells"]>[number]],
+          active: cell as unknown as VelaWorkspaceLike["active"],
+          chart: chart as unknown as VelaWorkspaceLike["chart"],
+          setTheme: vi.fn(),
+          setLocale: vi.fn(),
+          setLayout: vi.fn(),
+          on: vi.fn(() => () => {}),
+          getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
+          applyState: vi.fn(),
+          toast: vi.fn(),
+          destroy: vi.fn(),
+        };
+      },
+    );
+
+    const { gatewayClient, ctx } = makeGatewayClientAndContext({
+      locale: "en",
+      theme: "dark",
+      online: false,
+    });
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
+
+    // Pre-pan hover at x = 620 when bar 42 (11-22) is at x = 620 (seeds calibration before pan)
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 620 });
+    });
+
+    // User pans chart left so bars 20..59 occupy x = 0..390 and x = 400..800 is empty future whitespace!
+    leftLogical = 20;
+    for (const cb of chartEventListeners.get("viewport:changed") ?? []) {
+      cb({ from: sixtyBars[20]!.time, to: sixtyBars[59]!.time });
+    }
+
+    // 1. Two-click range pick: 1st click on bar 42 (11-22 at x = 220), then move & click into empty whitespace (12-25 at x = 550)
+    fireEvent.click(rangeBtn);
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 220 });
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 220, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 220, pointerType: "mouse" });
+    });
+
+    rendererSet.mockClear();
+    // Fast move straight from bar 42 (x = 220) into empty future whitespace (x = 550 -> logical 75 >= 60)
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 550 });
+    });
+    expect(rendererSet).toHaveBeenCalledWith("highlights", [
+      expect.objectContaining({
+        from: sixtyBars[42]!.time,
+        to: sixtyBars[59]!.time + DAY_MS,
+      }),
+    ]);
+
+    // 2nd click inside empty future whitespace (x = 550) must commit [bar 42 .. bar 59] (18 Bars), NEVER reversing left of bar 42
+    act(() => {
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 550, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 550, pointerType: "mouse" });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+
+    // 2. Shift-drag from bar 42 (x = 220) into right whitespace (x = 550) and past plot onto price axis (x = 860)
+    rendererSet.mockClear();
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 220 });
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 220, shiftKey: true, pointerType: "mouse" });
+      fireEvent.pointerMove(canvasEl, { clientX: 550 });
+      fireEvent.pointerMove(canvasEl, { clientX: 860 });
+      fireEvent.pointerUp(document, { button: 0, clientX: 860, pointerType: "mouse" });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+
+    // 3. Pan right so left pre-history whitespace occupies x = 0..250 (`leftLogical = -25`), drag left into pre-history whitespace
+    leftLogical = -25;
+    for (const cb of chartEventListeners.get("viewport:changed") ?? []) {
+      cb({ from: sixtyBars[0]!.time, to: sixtyBars[54]!.time });
+    }
+    act(() => {
+      // Bar 5 is at x = 300; drag left into pre-history whitespace x = 80 (logical = -17 < 0)
+      fireEvent.pointerMove(canvasEl, { clientX: 300 });
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 300, shiftKey: true, pointerType: "mouse" });
+      fireEvent.pointerMove(canvasEl, { clientX: 80 });
+      fireEvent.pointerUp(document, { button: 0, clientX: 80, pointerType: "mouse" });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("6 Bars");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("10-11 00:00 ~ 10-16 00:00");
+  });
+
+  // [medium][regression] Source: user report "我的鼠标移到无K线区域，框图会反向"
+  // Fake minimal renderer omits `clientXToLogical` and `CrosshairEvent.logical` to verify
+  // viewport-pan calibration invalidation and single-anchor whitespace directional clamping.
+  it("preserves range direction in barless whitespace after a viewport pan even on renderers without logical coordinate hooks", () => {
+    const DAY_MS = 86_400_000;
+    const T0 = Date.UTC(2026, 9, 11); // 60 daily bars: 10-11 .. 12-09
+    const sixtyBars = Array.from({ length: 60 }, (_, i) => ({
+      time: T0 + i * DAY_MS,
+      open: 50_000 + i * 10,
+      high: 50_100 + i * 10,
+      low: 49_900 + i * 10,
+      close: 50_050 + i * 10,
+      volume: 100 + i,
+    }));
+
+    const crosshairListeners = new Set<
+      (e: { time: number | null; paneKind?: string | null }) => void
+    >();
+    const chartEventListeners = new Map<string, Set<(payload?: unknown) => void>>();
+    const rendererSet = vi.fn();
+    let canvasEl!: HTMLCanvasElement;
+    let leftLogical = -15; // before pan: bar 22 (11-02) is at x = 370, bar 42 (11-22) is at x = 570
+    const pxPerBar = 10;
+    const plotWidth = 800;
+    const xToLogical = (x: number) => leftLogical + x / pxPerBar;
+
+    const createWorkspace = vi.fn(
+      (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+        const root = document.createElement("div");
+        const cellHostEl = document.createElement("div");
+        Object.defineProperty(cellHostEl, "getBoundingClientRect", {
+          value: () => ({ left: 0, top: 0, width: 950, height: 300, right: 950, bottom: 300 }),
+        });
+
+        canvasEl = document.createElement("canvas");
+        Object.defineProperty(canvasEl, "getBoundingClientRect", {
+          value: () => ({ left: 0, top: 0, width: 950, height: 300, right: 950, bottom: 300 }),
+        });
+        canvasEl.addEventListener("pointermove", (e) => {
+          const x = e.clientX;
+          if (x > plotWidth) {
+            for (const cb of crosshairListeners) cb({ time: null, paneKind: null });
+            return;
+          }
+          const logical = Math.round(xToLogical(x));
+          const onBar = logical >= 0 && logical < sixtyBars.length;
+          const time = onBar ? sixtyBars[logical]!.time : null;
+          for (const cb of crosshairListeners) cb({ time, paneKind: "price" });
+        });
+
+        cellHostEl.appendChild(canvasEl);
+        root.appendChild(cellHostEl);
+        container.appendChild(root);
+
+        const chart = {
+          on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+            if (!chartEventListeners.has(event)) chartEventListeners.set(event, new Set());
+            chartEventListeners.get(event)!.add(cb);
+            return () => chartEventListeners.get(event)?.delete(cb);
+          }),
+          bars: () => sixtyBars,
+          getVisibleRange: () => {
+            const fromIdx = Math.max(0, Math.ceil(xToLogical(0)));
+            const toIdx = Math.min(sixtyBars.length - 1, Math.floor(xToLogical(plotWidth)));
+            return toIdx >= fromIdx
+              ? { from: sixtyBars[fromIdx]!.time, to: sixtyBars[toIdx]!.time }
+              : null;
+          },
+          setMarket: vi.fn(async () => {}),
+          setVisibleRange: vi.fn(),
+          ready: vi.fn(async () => {}),
+          data: { registerProvider: vi.fn() },
+          renderer: {
+            supports: vi.fn(() => true),
+            set: rendererSet,
+            onClick: vi.fn(() => () => {}),
+            onCrosshairMove: (
+              cb: (e: { time: number | null; paneKind?: string | null }) => void,
+            ) => {
+              crosshairListeners.add(cb);
+              return () => crosshairListeners.delete(cb);
+            },
+          },
+          drawings: {
+            supported: true,
+            all: () => [],
+            add: vi.fn(),
+            update: vi.fn(),
+            remove: vi.fn(),
+            select: vi.fn(),
+            setSelection: vi.fn(),
+            getTool: () => null,
+            setTool: vi.fn(),
+            getMode: () => null,
+            setMode: vi.fn(),
+            getSnapMode: () => "off",
+            setSnapMode: vi.fn(),
+            getStayMode: () => false,
+            setStayMode: vi.fn(),
+            canUndo: () => false,
+            canRedo: () => false,
+            undo: vi.fn(),
+            redo: vi.fn(),
+            fromJSON: vi.fn(),
+            toJSON: () => ({ version: 1, drawings: [] }),
+          },
+        };
+
+        const cell = {
+          id: "c1",
+          symbol: options.cells?.c1?.symbol ?? "BINANCE:BTC-USDT-PERP",
+          timeframe: "1D",
+          host: cellHostEl,
+          chart,
+        };
+
+        return {
+          root,
+          replay: {
+            start: vi.fn(async () => {}),
+            step: vi.fn(() => false),
+            stepUpdate: vi.fn(() => false),
+            play: vi.fn(),
+            pause: vi.fn(),
+            stop: vi.fn(),
+            state: {
+              active: false,
+              playing: false,
+              cursorTime: null,
+              remaining: 0,
+              nextTime: null,
+              intervalMs: 1000,
+            },
+            bounds: null,
+            on: vi.fn(() => () => {}),
+          } as unknown as VelaWorkspaceLike["replay"],
+          cells: () => [cell as unknown as ReturnType<VelaWorkspaceLike["cells"]>[number]],
+          active: cell as unknown as VelaWorkspaceLike["active"],
+          chart: chart as unknown as VelaWorkspaceLike["chart"],
+          setTheme: vi.fn(),
+          setLocale: vi.fn(),
+          setLayout: vi.fn(),
+          on: vi.fn(() => () => {}),
+          getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
+          applyState: vi.fn(),
+          toast: vi.fn(),
+          destroy: vi.fn(),
+        };
+      },
+    );
+
+    const { gatewayClient, ctx } = makeGatewayClientAndContext({
+      locale: "en",
+      theme: "dark",
+      online: false,
+    });
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    // Seed pre-pan calibration at x = 370 (bar 22 = 11-02) and x = 670 (bar 52 = 12-02)
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 370 });
+      fireEvent.pointerMove(canvasEl, { clientX: 670 });
+    });
+
+    // Pan chart left so bars 0..59 sit at x = 0..590 and x = 600..800 is barless future whitespace
+    leftLogical = 0;
+    for (const cb of chartEventListeners.get("viewport:changed") ?? []) {
+      cb({ from: sixtyBars[0]!.time, to: sixtyBars[59]!.time });
+    }
+
+    // Enter rangePickMode, touch ONLY bar 42 (11-22 at x = 420), then move directly into future whitespace (x = 700)
+    const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
+    fireEvent.click(rangeBtn);
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 420 });
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 420, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 420, pointerType: "mouse" });
+    });
+
+    rendererSet.mockClear();
+    act(() => {
+      fireEvent.pointerMove(canvasEl, { clientX: 700 });
+    });
+    expect(rendererSet).toHaveBeenCalledWith("highlights", [
+      expect.objectContaining({
+        from: sixtyBars[42]!.time,
+        to: sixtyBars[59]!.time + DAY_MS,
+      }),
+    ]);
+
+    act(() => {
+      fireEvent.pointerDown(canvasEl, { button: 0, clientX: 700, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 700, pointerType: "mouse" });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+  });
 });

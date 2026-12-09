@@ -2714,6 +2714,14 @@ export class NativeRenderer implements IChartRenderer {
         return { from: vr.from, to: vr.to };
     }
 
+    clientXToLogical(clientX: number): number | null {
+        if (!Number.isFinite(clientX) || this.coords.barCount === 0 || this.coords.width === 0 || !this.dataCanvas) {
+            return null;
+        }
+        const rect = this.dataCanvas.getBoundingClientRect();
+        return this.coords.xToLogical(clientX - rect.left);
+    }
+
     setVisibleRange(range: VisibleRange, opts?: VisibleRangeOptions): void {
         const fromL = this.coords.timeToLogical(range.from);
         const toL = this.coords.timeToLogical(range.to);
@@ -2943,7 +2951,7 @@ export class NativeRenderer implements IChartRenderer {
             this.setMarkHover(null);
             this.scheduler.invalidate(InvalidateLevel.Cursor);
             this.hoverLogical = null; // off the plot ⇒ the readout falls back to the latest bar
-            const empty: CrosshairEvent = { time: null, price: null, paneKind: null, paneId: null, values: new Map(), ohlc: null };
+            const empty: CrosshairEvent = { time: null, price: null, paneKind: null, paneId: null, values: new Map(), ohlc: null, logical: null };
             for (const cb of this.crosshairCbs) cb(empty);
             return;
         }
@@ -2984,7 +2992,8 @@ export class NativeRenderer implements IChartRenderer {
             : null;
         this.hoverLogical = onBar ? logical : null;
         const onPane = inData && pane ? pane : null;
-        const event: CrosshairEvent = { time, price, paneKind: onPane?.kind ?? null, paneId: onPane?.id ?? null, values, ohlc };
+        const plotLogical = inData && this.coords.barCount > 0 ? logical : null;
+        const event: CrosshairEvent = { time, price, paneKind: onPane?.kind ?? null, paneId: onPane?.id ?? null, values, ohlc, logical: plotLogical };
         for (const cb of this.crosshairCbs) cb(event);
     }
 
@@ -2999,6 +3008,7 @@ export class NativeRenderer implements IChartRenderer {
             price: pane ? this.coords.yToPrice(y, pane.scale, pane.bounds) : null,
             paneKind: pane?.kind ?? null,
             paneId: pane?.id ?? null,
+            logical: inData && this.coords.barCount > 0 ? logical : null,
         };
         for (const cb of this.clickCbs) cb(event);
     }

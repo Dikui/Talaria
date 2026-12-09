@@ -1921,6 +1921,32 @@ export class VelaCellBridgeCoordinator {
     return best;
   }
 
+  private resolveLogicalBarTime(record: CellBindingRecord, logical: number): number | null {
+    if (!Number.isFinite(logical)) return null;
+    const logicalBars = this.getCellLogicalBarsForWakeup(record);
+    if (logicalBars.length === 0) return null;
+    const clampedIdx = Math.min(logicalBars.length - 1, Math.max(0, Math.round(logical)));
+    const slot = logicalBars[clampedIdx];
+    if (!slot) return null;
+    return this.resolveNearestBarTime(record, slot.time);
+  }
+
+  private getCellVisibleRange(
+    record: CellBindingRecord,
+  ): { readonly from: number; readonly to: number } | null {
+    const chartWithRange = record.cell.chart as
+      | { getVisibleRange?: () => { readonly from: number; readonly to: number } | null }
+      | undefined;
+    if (typeof chartWithRange?.getVisibleRange === "function") {
+      const chartVisible = chartWithRange.getVisibleRange();
+      if (chartVisible) return chartVisible;
+    }
+    const renderer = record.cell.chart?.renderer as
+      | { getVisibleRange?: () => { readonly from: number; readonly to: number } | null }
+      | undefined;
+    return typeof renderer?.getVisibleRange === "function" ? renderer.getVisibleRange() : null;
+  }
+
   private resolvePointerBarTime(
     record: CellBindingRecord,
     clientX: number,
@@ -1929,11 +1955,21 @@ export class VelaCellBridgeCoordinator {
     if (fallbackCrossTime !== null && Number.isFinite(fallbackCrossTime)) {
       return this.resolveNearestBarTime(record, fallbackCrossTime);
     }
-    const host = record.cell.host;
     const renderer = record.cell.chart?.renderer as
-      | { getVisibleRange?: () => { readonly from: number; readonly to: number } | null }
+      | {
+          clientXToLogical?: (x: number) => number | null;
+          getVisibleRange?: () => { readonly from: number; readonly to: number } | null;
+        }
       | undefined;
-    const visible = typeof renderer?.getVisibleRange === "function" ? renderer.getVisibleRange() : null;
+    if (typeof renderer?.clientXToLogical === "function" && Number.isFinite(clientX)) {
+      const logical = renderer.clientXToLogical(clientX);
+      if (logical !== null && Number.isFinite(logical)) {
+        const byLogical = this.resolveLogicalBarTime(record, logical);
+        if (byLogical !== null) return byLogical;
+      }
+    }
+    const host = record.cell.host;
+    const visible = this.getCellVisibleRange(record);
     const bars = this.getCellBarsForWakeup(record);
     const fromTs = visible?.from ?? bars[0]?.time;
     const toTs = visible?.to ?? bars[bars.length - 1]?.time;
@@ -2132,19 +2168,31 @@ export class VelaCellBridgeCoordinator {
   private bindWakeupInteractionListeners(record: CellBindingRecord): void {
     const renderer = record.cell.chart?.renderer as
       | {
-          onClick?: (cb: (e: { time: number | null; paneKind?: string | null }) => void) => () => void;
+          onClick?: (
+            cb: (e: {
+              time: number | null;
+              paneKind?: string | null;
+              logical?: number | null;
+            }) => void,
+          ) => () => void;
           onCrosshairMove?: (
-            cb: (e: { time: number | null; paneKind?: string | null }) => void,
+            cb: (e: {
+              time: number | null;
+              paneKind?: string | null;
+              logical?: number | null;
+            }) => void,
           ) => () => void;
           onViewportChange?: (
             cb: (range: { readonly from: number; readonly to: number }) => void,
           ) => () => void;
           getVisibleRange?: () => { readonly from: number; readonly to: number } | null;
+          clientXToLogical?: (clientX: number) => number | null;
         }
       | undefined;
 
     let hasReceivedCrosshair = false;
     let lastCrossTime: number | null = null;
+    let lastCrossLogical: number | null = null;
     let lastCrossPaneKind: string | null = null;
     let lastCrossSeq = 0;
     let seenCrossSeq = 0;
@@ -2166,6 +2214,15 @@ export class VelaCellBridgeCoordinator {
     const recordCalibration = (clientX: number, time: number): void => {
       if (!Number.isFinite(clientX) || !Number.isFinite(time)) return;
       if (!calibration) {
+        calibration = { minX: clientX, minTime: time, maxX: clientX, maxTime: time };
+        return;
+      }
+      if (
+        (clientX > calibration.minX && time < calibration.minTime) ||
+        (clientX < calibration.maxX && time > calibration.maxTime) ||
+        (clientX <= calibration.minX && time > calibration.minTime) ||
+        (clientX >= calibration.maxX && time < calibration.maxTime)
+      ) {
         calibration = { minX: clientX, minTime: time, maxX: clientX, maxTime: time };
         return;
       }
@@ -2196,8 +2253,7 @@ export class VelaCellBridgeCoordinator {
       if (!Number.isFinite(pxPerBar) || pxPerBar <= 0) return null;
 
       const estLogical = minIdx + (clientX - calibration.minX) / pxPerBar;
-      const visible =
-        typeof renderer?.getVisibleRange === "function" ? renderer.getVisibleRange() : null;
+      const visible = this.getCellVisibleRange(record);
       let minVisibleIdx = 0;
       let maxVisibleIdx = logicalBars.length - 1;
       if (visible && Number.isFinite(visible.from) && Number.isFinite(visible.to)) {
@@ -2221,14 +2277,48 @@ export class VelaCellBridgeCoordinator {
       clientX: number,
       preferCrosshair: boolean,
     ): number | null => {
-      if (preferCrosshair && lastCrossTime !== null && Number.isFinite(lastCrossTime)) {
-        return this.resolveNearestBarTime(record, lastCrossTime);
+      if (preferCrosshair) {
+        if (lastCrossTime !== null && Number.isFinite(lastCrossTime)) {
+          return this.resolveNearestBarTime(record, lastCrossTime);
+        }
+        if (lastCrossLogical !== null && Number.isFinite(lastCrossLogical)) {
+          const byCrossLogical = this.resolveLogicalBarTime(record, lastCrossLogical);
+          if (byCrossLogical !== null) return byCrossLogical;
+        }
+      }
+      if (typeof renderer?.clientXToLogical === "function" && Number.isFinite(clientX)) {
+        const logical = renderer.clientXToLogical(clientX);
+        if (logical !== null && Number.isFinite(logical)) {
+          const byLogical = this.resolveLogicalBarTime(record, logical);
+          if (byLogical !== null) return byLogical;
+        }
       }
       const calibrated = resolveByCalibration(clientX);
       if (calibrated !== null) {
         return calibrated;
       }
-      return this.resolvePointerBarTime(record, clientX, null);
+      if (hasReceivedCrosshair && lastCrossTime === null && Number.isFinite(clientX)) {
+        const bars = this.getCellBarsForWakeup(record);
+        if (bars.length > 0) {
+          if (dragState) {
+            if (clientX > dragState.downX) return bars[bars.length - 1]!.time;
+            if (clientX < dragState.downX) return bars[0]!.time;
+          } else if (calibration && lastCrossPaneKind !== null) {
+            if (clientX > calibration.maxX) return bars[bars.length - 1]!.time;
+            if (clientX < calibration.minX) return bars[0]!.time;
+          }
+        }
+      }
+      const fallback = this.resolvePointerBarTime(record, clientX, null);
+      if (fallback !== null && dragState && Number.isFinite(clientX)) {
+        if (clientX > dragState.downX && fallback < dragState.startTs) {
+          return Math.max(dragState.startTs, dragState.currentTs);
+        }
+        if (clientX < dragState.downX && fallback > dragState.startTs) {
+          return Math.min(dragState.startTs, dragState.currentTs);
+        }
+      }
+      return fallback;
     };
 
     if (typeof renderer?.onViewportChange === "function") {
@@ -2245,6 +2335,16 @@ export class VelaCellBridgeCoordinator {
           calibration = null;
         }),
       );
+      record.unsubs.push(
+        (
+          record.cell.chart.on as (
+            event: string,
+            handler: (payload: unknown) => void,
+          ) => () => void
+        )("viewport:changed", () => {
+          calibration = null;
+        }),
+      );
     }
 
     if (typeof renderer?.onCrosshairMove === "function") {
@@ -2252,28 +2352,34 @@ export class VelaCellBridgeCoordinator {
         renderer.onCrosshairMove((e) => {
           hasReceivedCrosshair = true;
           lastCrossTime = e.time;
+          lastCrossLogical =
+            typeof e.logical === "number" && Number.isFinite(e.logical) ? e.logical : null;
           lastCrossPaneKind = e.paneKind ?? (e.time !== null ? "price" : null);
           lastCrossSeq += 1;
 
-          if (dragState?.hasDragged && e.time !== null && Number.isFinite(e.time)) {
-            const nextTs = this.resolveNearestBarTime(record, e.time);
-            dragState.currentTs = nextTs;
+          const crossBarTs =
+            e.time !== null && Number.isFinite(e.time)
+              ? this.resolveNearestBarTime(record, e.time)
+              : lastCrossLogical !== null
+                ? this.resolveLogicalBarTime(record, lastCrossLogical)
+                : null;
+
+          if (dragState?.hasDragged && crossBarTs !== null) {
+            dragState.currentTs = crossBarTs;
             this.applyWakeupHighlight(record, {
-              from: Math.min(dragState.startTs, nextTs),
-              to: Math.max(dragState.startTs, nextTs),
+              from: Math.min(dragState.startTs, crossBarTs),
+              to: Math.max(dragState.startTs, crossBarTs),
             });
           } else if (
             !dragState &&
             this.rangePickMode &&
             this.rangePickAnchorTs !== null &&
             this.rangePickAnchorCellId === record.cell.id &&
-            e.time !== null &&
-            Number.isFinite(e.time)
+            crossBarTs !== null
           ) {
-            const hoverTs = this.resolveNearestBarTime(record, e.time);
             this.applyWakeupHighlight(record, {
-              from: Math.min(this.rangePickAnchorTs, hoverTs),
-              to: Math.max(this.rangePickAnchorTs, hoverTs),
+              from: Math.min(this.rangePickAnchorTs, crossBarTs),
+              to: Math.max(this.rangePickAnchorTs, crossBarTs),
             });
           }
         }),
@@ -2283,12 +2389,21 @@ export class VelaCellBridgeCoordinator {
     if (typeof renderer?.onClick === "function") {
       record.unsubs.push(
         renderer.onClick((e) => {
-          if (record.readOnly || this.snapshotReplayState.active || e.time === null) {
+          if (record.readOnly || this.snapshotReplayState.active) {
+            return;
+          }
+          const clickTs =
+            e.time !== null && Number.isFinite(e.time)
+              ? e.time
+              : this.rangePickMode && typeof e.logical === "number" && Number.isFinite(e.logical)
+                ? this.resolveLogicalBarTime(record, e.logical)
+                : null;
+          if (clickTs === null) {
             return;
           }
           if (this.rangePickMode) {
             if (this.rangePickAnchorTs === null || this.rangePickAnchorCellId !== record.cell.id) {
-              this.rangePickAnchorTs = this.resolveNearestBarTime(record, e.time);
+              this.rangePickAnchorTs = this.resolveNearestBarTime(record, clickTs);
               this.rangePickAnchorCellId = record.cell.id;
               this.selectBarInCell(record, this.rangePickAnchorTs);
             } else {
@@ -2296,11 +2411,11 @@ export class VelaCellBridgeCoordinator {
               this.rangePickAnchorTs = null;
               this.rangePickAnchorCellId = null;
               this.setRangePickMode(false);
-              this.selectBarRangeInCell(record, firstTs, e.time);
+              this.selectBarRangeInCell(record, firstTs, clickTs);
             }
             return;
           }
-          this.selectBarInCell(record, e.time);
+          this.selectBarInCell(record, clickTs);
         }),
       );
     }
@@ -2377,7 +2492,26 @@ export class VelaCellBridgeCoordinator {
         recordCalibration(e.clientX, lastCrossTime);
       }
 
-      if (!dragState) return;
+      if (!dragState) {
+        if (
+          this.rangePickMode &&
+          this.rangePickAnchorTs !== null &&
+          this.rangePickAnchorCellId === record.cell.id &&
+          lastCrossTime === null &&
+          lastCrossLogical === null &&
+          lastCrossPaneKind !== null &&
+          host.contains(e.target as Node | null)
+        ) {
+          const hoverTs = resolveInteractiveBarTime(e.clientX, false);
+          if (hoverTs !== null) {
+            this.applyWakeupHighlight(record, {
+              from: Math.min(this.rangePickAnchorTs, hoverTs),
+              to: Math.max(this.rangePickAnchorTs, hoverTs),
+            });
+          }
+        }
+        return;
+      }
       dragState.lastClientX = e.clientX;
       if (Math.abs(e.clientX - dragState.downX) >= 5) {
         dragState.hasDragged = true;
@@ -2387,7 +2521,9 @@ export class VelaCellBridgeCoordinator {
       const nextTs =
         crosshairUpdated && lastCrossTime !== null && Number.isFinite(lastCrossTime)
           ? this.resolveNearestBarTime(record, lastCrossTime)
-          : resolveInteractiveBarTime(e.clientX, false);
+          : crosshairUpdated && lastCrossLogical !== null && Number.isFinite(lastCrossLogical)
+            ? this.resolveLogicalBarTime(record, lastCrossLogical)
+            : resolveInteractiveBarTime(e.clientX, false);
       if (nextTs === null) return;
       dragState.currentTs = nextTs;
       this.applyWakeupHighlight(record, {
@@ -2407,7 +2543,8 @@ export class VelaCellBridgeCoordinator {
             ? activeDrag.currentTs
             : (resolveInteractiveBarTime(
                 e.clientX,
-                lastCrossTime !== null && host.contains(e.target as Node | null),
+                (lastCrossTime !== null || lastCrossLogical !== null) &&
+                  host.contains(e.target as Node | null),
               ) ?? activeDrag.currentTs);
         this.rangePickAnchorTs = null;
         this.rangePickAnchorCellId = null;

@@ -177,6 +177,14 @@ export class RendererControl {
     }
 
     /**
+     * Map a viewport `clientX` coordinate to a fractional logical bar index on the plot's X axis,
+     * or `null` before bars/layout are ready or on a renderer without the seam.
+     */
+    clientXToLogical(clientX: number): number | null {
+        return this.renderer.clientXToLogical?.(clientX) ?? null;
+    }
+
+    /**
      * The current data-window readout — the hovered bar's date/time and OHLCV plus every
      * indicator's value there, each already formatted on its pane's scale (the latest bar when
      * the cursor is off the plot). Pair it with {@link onCrosshairMove} to drive a data-window

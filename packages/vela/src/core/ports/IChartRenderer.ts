@@ -164,6 +164,9 @@ export interface CrosshairEvent {
     values: ReadonlyMap<string, number>;
     /** The hovered price bar's OHLCV (null when the cursor is off any bar). */
     ohlc: CrosshairOHLC | null;
+    /** Snapped logical bar index under the cursor when inside the data plot (may be `< 0`
+     *  or `>= barCount` in pre-history / right-offset whitespace), or `null` off the plot. */
+    logical?: number | null;
 }
 
 export interface ClickEvent {
@@ -174,6 +177,9 @@ export interface ClickEvent {
     paneKind?: 'price' | 'study' | null;
     /** The id of the pane clicked (as `chart.panes.list()` reports it); null off the plot. Optional. */
     paneId?: string | null;
+    /** Snapped logical bar index at the click when inside the data plot (may be `< 0`
+     *  or `>= barCount` in pre-history / right-offset whitespace), or `null` off the plot. */
+    logical?: number | null;
 }
 
 /** A touch long-press on an axis strip — the mobile substitute for a right-click menu. */
@@ -507,6 +513,8 @@ export interface IChartRenderer {
     getVisibleRange(): VisibleRange | null;
     /** Exact visible logical bar range (may be negative or past `barCount - 1` when panned into whitespace). */
     getVisibleLogicalRange?(): { from: number; to: number } | null;
+    /** Map a viewport `clientX` coordinate to a fractional logical bar index on the plot's X axis. */
+    clientXToLogical?(clientX: number): number | null;
     /**
      * Frame `range` across the plot width. With `opts.rightMargin`, the renderer also
      * leaves its configured right margin (whitespace past `range.to`, in bars) inside the
