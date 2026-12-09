@@ -765,4 +765,338 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     expect(css).toContain("overflow-wrap: anywhere");
     expect(css).toContain("@media (max-width: 640px)");
   });
+
+  it("handles realistic canvas crosshair-driven range selection, two-click mode, pass-through guards, cancel/Escape, and gap slot filtering", () => {
+    function makeRealisticCanvasWorkspace(
+      customBars: ReadonlyArray<{
+        readonly time: number;
+        readonly open: number;
+        readonly high: number;
+        readonly low: number;
+        readonly close: number;
+        readonly volume?: number;
+      }>,
+    ) {
+      const crosshairListeners = new Set<
+        (e: { time: number | null; paneKind?: string | null }) => void
+      >();
+      const rendererSet = vi.fn();
+      let canvasEl!: HTMLCanvasElement;
+      let cellHostEl!: HTMLElement;
+      let legendEl!: HTMLElement;
+
+      const emitCrosshair = (e: { time: number | null; paneKind?: string | null }) => {
+        for (const cb of crosshairListeners) {
+          cb(e);
+        }
+      };
+
+      const createWorkspace = vi.fn(
+        (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+          const root = document.createElement("div");
+          root.className = "vela-workspace";
+          cellHostEl = document.createElement("div");
+          cellHostEl.className = "vela-cell";
+          Object.defineProperty(cellHostEl, "getBoundingClientRect", {
+            value: () => ({ left: 0, top: 0, width: 1000, height: 300, right: 1000, bottom: 300 }),
+          });
+
+          canvasEl = document.createElement("canvas");
+          Object.defineProperty(canvasEl, "getBoundingClientRect", {
+            value: () => ({ left: 0, top: 0, width: 800, height: 300, right: 800, bottom: 300 }),
+          });
+          // Simulate Vela InputController.onMove firing on canvas in target/bubble phase
+          canvasEl.addEventListener("pointermove", (e) => {
+            const x = e.clientX;
+            if (x > 800) {
+              emitCrosshair({ time: null, paneKind: null });
+              return;
+            }
+            if (x > 550) {
+              emitCrosshair({ time: null, paneKind: "price" });
+              return;
+            }
+            const idx = Math.max(0, Math.min(4, Math.round((x - 100) / 100)));
+            const bar = customBars[idx];
+            emitCrosshair({ time: bar ? bar.time : null, paneKind: "price" });
+          });
+
+          legendEl = document.createElement("div");
+          legendEl.className = "vela-legend";
+          legendEl.textContent = "BTCUSDT";
+
+          cellHostEl.appendChild(canvasEl);
+          cellHostEl.appendChild(legendEl);
+          root.appendChild(cellHostEl);
+          container.appendChild(root);
+
+          const realBars = customBars.filter(
+            (b) =>
+              !(
+                b.volume === undefined &&
+                b.open === b.high &&
+                b.high === b.low &&
+                b.low === b.close
+              ),
+          );
+          const visibleFrom = realBars[0]?.time ?? BASE_TS;
+          const visibleTo = realBars[realBars.length - 1]?.time ?? BASE_TS;
+
+          const chart = {
+            on: vi.fn(() => () => {}),
+            bars: () => customBars,
+            setMarket: vi.fn(async () => {}),
+            setVisibleRange: vi.fn(),
+            ready: vi.fn(async () => {}),
+            data: { registerProvider: vi.fn() },
+            renderer: {
+              supports: vi.fn(() => true),
+              set: rendererSet,
+              getVisibleRange: () => ({ from: visibleFrom, to: visibleTo }),
+              onClick: vi.fn(() => () => {}),
+              onCrosshairMove: (
+                cb: (e: { time: number | null; paneKind?: string | null }) => void,
+              ) => {
+                crosshairListeners.add(cb);
+                return () => crosshairListeners.delete(cb);
+              },
+              onViewportChange: vi.fn(() => () => {}),
+            },
+            drawings: {
+              supported: true,
+              all: () => [],
+              add: vi.fn(),
+              update: vi.fn(),
+              remove: vi.fn(),
+              select: vi.fn(),
+              setSelection: vi.fn(),
+              getTool: () => null,
+              setTool: vi.fn(),
+              getMode: () => null,
+              setMode: vi.fn(),
+              getSnapMode: () => "off",
+              setSnapMode: vi.fn(),
+              getStayMode: () => false,
+              setStayMode: vi.fn(),
+              canUndo: () => false,
+              canRedo: () => false,
+              undo: vi.fn(),
+              redo: vi.fn(),
+              fromJSON: vi.fn(),
+              toJSON: () => ({ version: 1, drawings: [] }),
+            },
+          };
+
+          const cell = {
+            id: "c1",
+            symbol: options.cells?.c1?.symbol ?? "BINANCE:BTC-USDT-PERP",
+            timeframe: options.cells?.c1?.timeframe ?? "60",
+            host: cellHostEl,
+            chart,
+          };
+
+          return {
+            root,
+            replay: {
+              start: vi.fn(async () => {}),
+              step: vi.fn(() => false),
+              stepUpdate: vi.fn(() => false),
+              play: vi.fn(),
+              pause: vi.fn(),
+              stop: vi.fn(),
+              state: {
+                active: false,
+                playing: false,
+                cursorTime: null,
+                remaining: 0,
+                nextTime: null,
+                intervalMs: 1000,
+              },
+              bounds: null,
+              on: vi.fn(() => () => {}),
+            } as unknown as VelaWorkspaceLike["replay"],
+            cells: () => [cell as unknown as ReturnType<VelaWorkspaceLike["cells"]>[number]],
+            active: cell as unknown as VelaWorkspaceLike["active"],
+            chart: chart as unknown as VelaWorkspaceLike["chart"],
+            setTheme: vi.fn(),
+            setLocale: vi.fn(),
+            setLayout: vi.fn(),
+            on: vi.fn(() => () => {}),
+            getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
+            applyState: vi.fn(),
+            toast: vi.fn(),
+            destroy: vi.fn(),
+          };
+        },
+      );
+
+      return {
+        createWorkspace,
+        rendererSet,
+        emitCrosshair,
+        getCanvas: () => canvasEl,
+        getHost: () => cellHostEl,
+        getLegend: () => legendEl,
+      };
+    }
+
+    // Standard 5 bars mapped at x = 100, 200, 300, 400, 500 (right whitespace 550..800, price axis 800..1000)
+    const ohlcvBars = SAMPLE_BARS.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+
+    const { gatewayClient, ctx } = makeGatewayClientAndContext({
+      locale: "en",
+      theme: "dark",
+      online: false,
+    });
+    const ws = makeRealisticCanvasWorkspace(ohlcvBars);
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={ws.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const canvas = ws.getCanvas();
+    const cellHost = ws.getHost();
+    const legend = ws.getLegend();
+    const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
+
+    // 1. Two-click mode with movedPx === 0 (at x=400 where hostRect linear ratio would disagree with crosshair)
+    fireEvent.click(rangeBtn);
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(cellHost.classList.contains("is-range-picking")).toBe(true);
+    expect(ws.rendererSet).toHaveBeenCalledWith(
+      "crosshairOverride",
+      expect.objectContaining({ vertical: true, horizontal: false }),
+    );
+
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 400 });
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 400, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 400, pointerType: "mouse" });
+    });
+    // Must stay in rangePickMode after 1st click and select bar 3
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
+
+    // Hover to x=100 (bar 0) -> live preview highlight spans bar 0..bar 3
+    ws.rendererSet.mockClear();
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 100 });
+    });
+    expect(ws.rendererSet).toHaveBeenCalledWith(
+      "highlights",
+      [expect.objectContaining({ from: BASE_TS, to: BASE_TS + 4 * STEP_MS })],
+    );
+
+    // 2nd click at x=100 -> completes 4 Bars (0..3) and exits rangePickMode
+    act(() => {
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 100, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 100, pointerType: "mouse" });
+    });
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(cellHost.classList.contains("is-range-picking")).toBe(false);
+    expect(ws.rendererSet).toHaveBeenCalledWith("crosshairOverride", null);
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("4 Bars");
+
+    // 2. Range-Pick drag across calibrated canvas into right whitespace (x=200 bar 1 -> x=700 whitespace)
+    fireEvent.click(rangeBtn);
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 200 });
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 200, pointerType: "mouse" });
+      fireEvent.pointerMove(canvas, { clientX: 400 });
+      fireEvent.pointerMove(canvas, { clientX: 700 });
+      fireEvent.pointerUp(document, { button: 0, clientX: 700, pointerType: "mouse" });
+    });
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("4 Bars");
+    expect(ws.rendererSet).toHaveBeenCalledWith(
+      "highlights",
+      [expect.objectContaining({ from: BASE_TS + STEP_MS, to: BASE_TS + 5 * STEP_MS })],
+    );
+
+    // 3. Guards: non-canvas legend click & price-axis click do not trigger selection; Escape & pointercancel cancel cleanly
+    fireEvent.click(rangeBtn);
+    fireEvent.click(screen.getByTestId("wakeup-clear-selection-btn"));
+    act(() => {
+      fireEvent.pointerDown(legend, { button: 0, clientX: 200, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 200, pointerType: "mouse" });
+    });
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Single Bar");
+
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 900 });
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 900, pointerType: "mouse" });
+      fireEvent.pointerUp(document, { button: 0, clientX: 900, pointerType: "mouse" });
+    });
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Single Bar");
+
+    // Start drag then fire pointercancel -> subsequent pointerMove must not mutate highlights
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 100 });
+      fireEvent.pointerDown(canvas, { button: 0, clientX: 100, pointerType: "mouse" });
+      fireEvent.pointerCancel(document);
+    });
+    ws.rendererSet.mockClear();
+    act(() => {
+      fireEvent.pointerMove(canvas, { clientX: 400 });
+    });
+    expect(ws.rendererSet).not.toHaveBeenCalledWith("highlights", expect.anything());
+
+    // Escape exits rangePickMode
+    act(() => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(rangeBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // 4. Invisible gap slots inside chart.bars() are ignored when computing barCount
+    cleanup();
+    const barsWithGapSlots = [
+      ohlcvBars[0]!,
+      { time: BASE_TS + STEP_MS, open: 95050, high: 95050, low: 95050, close: 95050 },
+      { time: BASE_TS + 2 * STEP_MS, open: 95050, high: 95050, low: 95050, close: 95050 },
+      { ...ohlcvBars[3]!, time: BASE_TS + 3 * STEP_MS },
+      { ...ohlcvBars[4]!, time: BASE_TS + 4 * STEP_MS },
+    ];
+    const wsGap = makeRealisticCanvasWorkspace(barsWithGapSlots);
+    const gapSetup = makeGatewayClientAndContext({ locale: "en", theme: "dark", online: false });
+    render(
+      <WorkbenchContext.Provider value={gapSetup.ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gapSetup.gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={wsGap.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    const gapCanvas = wsGap.getCanvas();
+    act(() => {
+      fireEvent.pointerMove(gapCanvas, { clientX: 100 });
+      fireEvent.pointerDown(gapCanvas, { button: 0, clientX: 100, shiftKey: true, pointerType: "mouse" });
+      fireEvent.pointerMove(gapCanvas, { clientX: 500 });
+      fireEvent.pointerUp(document, { button: 0, clientX: 500, pointerType: "mouse" });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("3 Bars");
+  });
 });

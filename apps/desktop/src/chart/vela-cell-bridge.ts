@@ -423,6 +423,48 @@ function buildTriggerOverlay(
   };
 }
 
+function isInvisibleGapSlot(bar: {
+  readonly open?: number;
+  readonly high?: number;
+  readonly low?: number;
+  readonly close?: number;
+  readonly volume?: number;
+}): boolean {
+  return (
+    bar.volume === undefined &&
+    bar.open !== undefined &&
+    bar.high !== undefined &&
+    bar.low !== undefined &&
+    bar.close !== undefined &&
+    bar.open === bar.high &&
+    bar.high === bar.low &&
+    bar.low === bar.close
+  );
+}
+
+function findNearestLogicalIndex(
+  bars: ReadonlyArray<{ readonly time: number }>,
+  targetTime: number,
+): number {
+  if (bars.length === 0 || !Number.isFinite(targetTime)) return -1;
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid]!.time < targetTime) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo > 0) {
+    const prevDiff = Math.abs(bars[lo - 1]!.time - targetTime);
+    const currDiff = Math.abs(bars[lo]!.time - targetTime);
+    if (prevDiff < currDiff) return lo - 1;
+  }
+  return lo;
+}
+
 interface CellBindingRecord {
   readonly cell: VelaWorkspaceCellLike;
   readonly drawingBridge: DrawingBridge;
@@ -522,6 +564,7 @@ export class VelaCellBridgeCoordinator {
   private wakeupSelection: ChartWakeupSelection | null = null;
   private rangePickMode = false;
   private rangePickAnchorTs: number | null = null;
+  private rangePickAnchorCellId: string | null = null;
   private destroyed = false;
 
   constructor(
@@ -651,20 +694,76 @@ export class VelaCellBridgeCoordinator {
     this.rangePickMode = active;
     if (!active) {
       this.rangePickAnchorTs = null;
+      this.rangePickAnchorCellId = null;
     }
     for (const listener of this.rangePickModeListeners) {
       listener(this.rangePickMode);
     }
     for (const binding of this.cellBindings.values()) {
-      const renderer = binding.cell.chart?.renderer as
-        | { set?: (k: string, v: unknown) => void }
-        | undefined;
-      if (typeof renderer?.set === "function") {
+      this.applyRangePickModeToCell(binding, active);
+    }
+    if (!active) {
+      this.syncWakeupHighlightsToSelection();
+    }
+  }
+
+  private applyRangePickModeToCell(record: CellBindingRecord, active: boolean): void {
+    const renderer = record.cell.chart?.renderer as
+      | {
+          supports?: (k: string) => boolean;
+          set?: (k: string, v: unknown) => void;
+        }
+      | undefined;
+    if (typeof renderer?.set === "function") {
+      if (typeof renderer.supports !== "function" || renderer.supports("drawingsInteractive")) {
         try {
           renderer.set("drawingsInteractive", !active);
         } catch {
           // Ignore on mock renderers
         }
+      }
+      if (typeof renderer.supports !== "function" || renderer.supports("crosshairOverride")) {
+        try {
+          renderer.set(
+            "crosshairOverride",
+            active
+              ? {
+                  vertical: true,
+                  horizontal: false,
+                  color: "#38bdf8",
+                  style: "dashed",
+                }
+              : null,
+          );
+        } catch {
+          // Ignore on mock renderers
+        }
+      }
+    }
+    try {
+      record.cell.host?.classList?.toggle("is-range-picking", active);
+    } catch {
+      // Ignore on mock hosts
+    }
+  }
+
+  private syncWakeupHighlightsToSelection(): void {
+    const activeSelection = this.wakeupSelection;
+    const range =
+      activeSelection &&
+      (activeSelection.anchor.kind === "single_bar" ||
+        activeSelection.anchor.kind === "bar_range")
+        ? {
+            from: activeSelection.anchor.startTs,
+            to: activeSelection.anchor.endTs,
+          }
+        : null;
+
+    for (const binding of this.cellBindings.values()) {
+      if (range && binding.cell.id === activeSelection?.cellId) {
+        this.applyWakeupHighlight(binding, range);
+      } else {
+        this.applyWakeupHighlight(binding, null);
       }
     }
   }
@@ -679,6 +778,7 @@ export class VelaCellBridgeCoordinator {
 
   clearWakeupSelection(): void {
     this.rangePickAnchorTs = null;
+    this.rangePickAnchorCellId = null;
     this.updateWakeupSelection(null);
     for (const binding of this.cellBindings.values()) {
       this.applyWakeupHighlight(binding, null);
@@ -981,6 +1081,10 @@ export class VelaCellBridgeCoordinator {
     if (this.destroyed) return;
     this.destroyed = true;
 
+    this.setRangePickMode(false);
+    this.rangePickAnchorTs = null;
+    this.rangePickAnchorCellId = null;
+
     for (const binding of this.cellBindings.values()) {
       this.unlockCellNavigation(binding);
     }
@@ -1168,6 +1272,9 @@ export class VelaCellBridgeCoordinator {
     this.bindWakeupInteractionListeners(record);
 
     this.cellBindings.set(cell.id, record);
+    if (this.rangePickMode) {
+      this.applyRangePickModeToCell(record, true);
+    }
     return record;
   }
 
@@ -1175,6 +1282,13 @@ export class VelaCellBridgeCoordinator {
     const record = this.cellBindings.get(cellId);
     if (!record) return;
 
+    if (this.rangePickAnchorCellId === cellId) {
+      this.rangePickAnchorTs = null;
+      this.rangePickAnchorCellId = null;
+    }
+    if (this.rangePickMode) {
+      this.applyRangePickModeToCell(record, false);
+    }
     this.unlockCellNavigation(record);
     for (const off of record.unsubs) {
       try {
@@ -1231,6 +1345,10 @@ export class VelaCellBridgeCoordinator {
 
     record.instrumentId = nextInstrumentId;
     record.timeframe = nextTimeframe;
+    if (this.rangePickAnchorCellId === record.cell.id) {
+      this.rangePickAnchorTs = null;
+      this.rangePickAnchorCellId = null;
+    }
     if (this.wakeupSelection?.cellId === record.cell.id) {
       this.clearWakeupSelection();
     }
@@ -1732,11 +1850,25 @@ export class VelaCellBridgeCoordinator {
     });
   }
 
-  private getCellBarsForWakeup(
+  private getCellLogicalBarsForWakeup(
     record: CellBindingRecord,
-  ): ReadonlyArray<{ readonly time: number; readonly close?: number }> {
+  ): ReadonlyArray<{
+    readonly time: number;
+    readonly open?: number;
+    readonly high?: number;
+    readonly low?: number;
+    readonly close?: number;
+    readonly volume?: number;
+  }> {
     const chartWithBars = record.cell.chart as unknown as {
-      bars?: () => ReadonlyArray<{ readonly time: number; readonly close?: number }>;
+      bars?: () => ReadonlyArray<{
+        readonly time: number;
+        readonly open?: number;
+        readonly high?: number;
+        readonly low?: number;
+        readonly close?: number;
+        readonly volume?: number;
+      }>;
     };
     if (typeof chartWithBars.bars === "function") {
       try {
@@ -1750,8 +1882,27 @@ export class VelaCellBridgeCoordinator {
     }
     return record.bars.map((b) => ({
       time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
       close: Number(b.close),
+      volume: Number(b.volume),
     }));
+  }
+
+  private getCellBarsForWakeup(
+    record: CellBindingRecord,
+  ): ReadonlyArray<{
+    readonly time: number;
+    readonly open?: number;
+    readonly high?: number;
+    readonly low?: number;
+    readonly close?: number;
+    readonly volume?: number;
+  }> {
+    const logicalBars = this.getCellLogicalBarsForWakeup(record);
+    const realBars = logicalBars.filter((bar) => !isInvisibleGapSlot(bar));
+    return realBars.length > 0 ? realBars : logicalBars;
   }
 
   private resolveNearestBarTime(record: CellBindingRecord, rawTime: number): number {
@@ -1787,13 +1938,22 @@ export class VelaCellBridgeCoordinator {
     const fromTs = visible?.from ?? bars[0]?.time;
     const toTs = visible?.to ?? bars[bars.length - 1]?.time;
     if (fromTs === undefined || toTs === undefined) return null;
-    if (host && typeof host.getBoundingClientRect === "function") {
-      const rect = host.getBoundingClientRect();
-      if (rect.width > 0) {
-        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-        const approxTs = Math.round(fromTs + (toTs - fromTs) * ratio);
-        return this.resolveNearestBarTime(record, approxTs);
-      }
+    const canvasEl =
+      host && typeof host.querySelector === "function" ? host.querySelector("canvas") : null;
+    const canvasRect =
+      canvasEl && typeof canvasEl.getBoundingClientRect === "function"
+        ? canvasEl.getBoundingClientRect()
+        : null;
+    const rect =
+      canvasRect && canvasRect.width > 0
+        ? canvasRect
+        : host && typeof host.getBoundingClientRect === "function"
+          ? host.getBoundingClientRect()
+          : null;
+    if (rect && rect.width > 0) {
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const approxTs = Math.round(fromTs + (toTs - fromTs) * ratio);
+      return this.resolveNearestBarTime(record, approxTs);
     }
     return bars[bars.length - 1]?.time ?? null;
   }
@@ -1866,8 +2026,8 @@ export class VelaCellBridgeCoordinator {
             : this.formatBarStamp(resolvedTs),
       },
     };
-    this.applyWakeupHighlight(record, { from: resolvedTs, to: resolvedTs });
     this.updateWakeupSelection(selection);
+    this.syncWakeupHighlightsToSelection();
     return selection;
   }
 
@@ -1901,8 +2061,8 @@ export class VelaCellBridgeCoordinator {
         label: `${this.formatBarStamp(startTs)} ~ ${this.formatBarStamp(endTs)} (${barCount})`,
       },
     };
-    this.applyWakeupHighlight(record, { from: startTs, to: endTs });
     this.updateWakeupSelection(selection);
+    this.syncWakeupHighlightsToSelection();
     return selection;
   }
 
@@ -1964,8 +2124,8 @@ export class VelaCellBridgeCoordinator {
             : `[${overlay.source}] ${overlay.title}`,
       },
     };
-    this.applyWakeupHighlight(record, null);
     this.updateWakeupSelection(selection);
+    this.syncWakeupHighlightsToSelection();
     return selection;
   }
 
@@ -1973,15 +2133,149 @@ export class VelaCellBridgeCoordinator {
     const renderer = record.cell.chart?.renderer as
       | {
           onClick?: (cb: (e: { time: number | null; paneKind?: string | null }) => void) => () => void;
-          onCrosshairMove?: (cb: (e: { time: number | null }) => void) => () => void;
+          onCrosshairMove?: (
+            cb: (e: { time: number | null; paneKind?: string | null }) => void,
+          ) => () => void;
+          onViewportChange?: (
+            cb: (range: { readonly from: number; readonly to: number }) => void,
+          ) => () => void;
+          getVisibleRange?: () => { readonly from: number; readonly to: number } | null;
         }
       | undefined;
 
+    let hasReceivedCrosshair = false;
     let lastCrossTime: number | null = null;
+    let lastCrossPaneKind: string | null = null;
+    let lastCrossSeq = 0;
+    let seenCrossSeq = 0;
+    let calibration: {
+      minX: number;
+      minTime: number;
+      maxX: number;
+      maxTime: number;
+    } | null = null;
+
+    let dragState: {
+      readonly downX: number;
+      lastClientX: number;
+      readonly startTs: number;
+      currentTs: number;
+      hasDragged: boolean;
+    } | null = null;
+
+    const recordCalibration = (clientX: number, time: number): void => {
+      if (!Number.isFinite(clientX) || !Number.isFinite(time)) return;
+      if (!calibration) {
+        calibration = { minX: clientX, minTime: time, maxX: clientX, maxTime: time };
+        return;
+      }
+      if (clientX < calibration.minX) {
+        calibration.minX = clientX;
+        calibration.minTime = time;
+      } else if (clientX === calibration.minX) {
+        calibration.minTime = time;
+      }
+      if (clientX > calibration.maxX) {
+        calibration.maxX = clientX;
+        calibration.maxTime = time;
+      } else if (clientX === calibration.maxX) {
+        calibration.maxTime = time;
+      }
+    };
+
+    const resolveByCalibration = (clientX: number): number | null => {
+      if (!calibration) return null;
+      if (calibration.minTime === calibration.maxTime) return null;
+      if (Math.abs(calibration.maxX - calibration.minX) < 4) return null;
+      const logicalBars = this.getCellLogicalBarsForWakeup(record);
+      if (logicalBars.length < 2) return null;
+      const minIdx = findNearestLogicalIndex(logicalBars, calibration.minTime);
+      const maxIdx = findNearestLogicalIndex(logicalBars, calibration.maxTime);
+      if (minIdx < 0 || maxIdx < 0 || maxIdx === minIdx) return null;
+      const pxPerBar = (calibration.maxX - calibration.minX) / (maxIdx - minIdx);
+      if (!Number.isFinite(pxPerBar) || pxPerBar <= 0) return null;
+
+      const estLogical = minIdx + (clientX - calibration.minX) / pxPerBar;
+      const visible =
+        typeof renderer?.getVisibleRange === "function" ? renderer.getVisibleRange() : null;
+      let minVisibleIdx = 0;
+      let maxVisibleIdx = logicalBars.length - 1;
+      if (visible && Number.isFinite(visible.from) && Number.isFinite(visible.to)) {
+        const visFrom = findNearestLogicalIndex(logicalBars, visible.from);
+        const visTo = findNearestLogicalIndex(logicalBars, visible.to);
+        if (visFrom >= 0 && visTo >= 0) {
+          minVisibleIdx = Math.max(0, Math.min(visFrom, visTo));
+          maxVisibleIdx = Math.min(logicalBars.length - 1, Math.max(visFrom, visTo));
+        }
+      }
+      const clampedIdx = Math.min(
+        maxVisibleIdx,
+        Math.max(minVisibleIdx, Math.round(estLogical)),
+      );
+      const slot = logicalBars[clampedIdx];
+      if (!slot) return null;
+      return this.resolveNearestBarTime(record, slot.time);
+    };
+
+    const resolveInteractiveBarTime = (
+      clientX: number,
+      preferCrosshair: boolean,
+    ): number | null => {
+      if (preferCrosshair && lastCrossTime !== null && Number.isFinite(lastCrossTime)) {
+        return this.resolveNearestBarTime(record, lastCrossTime);
+      }
+      const calibrated = resolveByCalibration(clientX);
+      if (calibrated !== null) {
+        return calibrated;
+      }
+      return this.resolvePointerBarTime(record, clientX, null);
+    };
+
+    if (typeof renderer?.onViewportChange === "function") {
+      record.unsubs.push(
+        renderer.onViewportChange(() => {
+          calibration = null;
+        }),
+      );
+    }
+
+    if (typeof record.cell.chart?.on === "function") {
+      record.unsubs.push(
+        record.cell.chart.on("market:changed", () => {
+          calibration = null;
+        }),
+      );
+    }
+
     if (typeof renderer?.onCrosshairMove === "function") {
       record.unsubs.push(
         renderer.onCrosshairMove((e) => {
+          hasReceivedCrosshair = true;
           lastCrossTime = e.time;
+          lastCrossPaneKind = e.paneKind ?? (e.time !== null ? "price" : null);
+          lastCrossSeq += 1;
+
+          if (dragState?.hasDragged && e.time !== null && Number.isFinite(e.time)) {
+            const nextTs = this.resolveNearestBarTime(record, e.time);
+            dragState.currentTs = nextTs;
+            this.applyWakeupHighlight(record, {
+              from: Math.min(dragState.startTs, nextTs),
+              to: Math.max(dragState.startTs, nextTs),
+            });
+          } else if (
+            !dragState &&
+            this.rangePickMode &&
+            this.rangePickAnchorTs !== null &&
+            this.rangePickAnchorCellId === record.cell.id &&
+            e.time !== null &&
+            Number.isFinite(e.time)
+          ) {
+            const hoverTs = this.resolveNearestBarTime(record, e.time);
+            this.applyWakeupHighlight(record, {
+              from: Math.min(this.rangePickAnchorTs, hoverTs),
+              to: Math.max(this.rangePickAnchorTs, hoverTs),
+            });
+          }
         }),
       );
     }
@@ -1993,12 +2287,14 @@ export class VelaCellBridgeCoordinator {
             return;
           }
           if (this.rangePickMode) {
-            if (this.rangePickAnchorTs === null) {
+            if (this.rangePickAnchorTs === null || this.rangePickAnchorCellId !== record.cell.id) {
               this.rangePickAnchorTs = this.resolveNearestBarTime(record, e.time);
+              this.rangePickAnchorCellId = record.cell.id;
               this.selectBarInCell(record, this.rangePickAnchorTs);
             } else {
               const firstTs = this.rangePickAnchorTs;
               this.rangePickAnchorTs = null;
+              this.rangePickAnchorCellId = null;
               this.setRangePickMode(false);
               this.selectBarRangeInCell(record, firstTs, e.time);
             }
@@ -2014,39 +2310,84 @@ export class VelaCellBridgeCoordinator {
       return;
     }
 
-    let dragState: {
-      readonly downX: number;
-      readonly startTs: number;
-      currentTs: number;
-    } | null = null;
-
     const onPointerDown = (e: PointerEvent) => {
       if (record.readOnly || this.snapshotReplayState.active) return;
       if (e.button !== 0) return;
       if (!e.shiftKey && !this.rangePickMode) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('button, input, textarea, select, [role="dialog"], [role="menu"]')) {
+      if (
+        target?.closest(
+          'button, input, textarea, select, a, [role="dialog"], [role="menu"], [role="menuitem"], [role="option"], [role="toolbar"]',
+        )
+      ) {
         return;
       }
-      const startTs = this.resolvePointerBarTime(record, e.clientX, lastCrossTime);
+      const hasCanvas =
+        typeof host.querySelector === "function" && host.querySelector("canvas") !== null;
+      const isCanvasTarget =
+        typeof HTMLCanvasElement !== "undefined"
+          ? target instanceof HTMLCanvasElement
+          : target?.tagName?.toUpperCase() === "CANVAS";
+      if (hasCanvas && !isCanvasTarget) {
+        return;
+      }
+      if (
+        hasReceivedCrosshair &&
+        e.pointerType !== "touch" &&
+        e.pointerType !== "pen" &&
+        lastCrossPaneKind === null &&
+        lastCrossTime === null
+      ) {
+        return;
+      }
+      const startTs = resolveInteractiveBarTime(e.clientX, true);
       if (startTs === null) return;
       e.stopPropagation();
       e.preventDefault();
       dragState = {
         downX: e.clientX,
+        lastClientX: e.clientX,
         startTs,
         currentTs: startTs,
+        hasDragged: false,
       };
-      this.applyWakeupHighlight(record, { from: startTs, to: startTs });
+      if (
+        this.rangePickMode &&
+        this.rangePickAnchorTs !== null &&
+        this.rangePickAnchorCellId === record.cell.id
+      ) {
+        this.applyWakeupHighlight(record, {
+          from: Math.min(this.rangePickAnchorTs, startTs),
+          to: Math.max(this.rangePickAnchorTs, startTs),
+        });
+      } else {
+        this.applyWakeupHighlight(record, { from: startTs, to: startTs });
+      }
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      const crosshairUpdated = lastCrossSeq !== seenCrossSeq;
+      seenCrossSeq = lastCrossSeq;
+      if (
+        crosshairUpdated &&
+        lastCrossTime !== null &&
+        Number.isFinite(lastCrossTime) &&
+        host.contains(e.target as Node | null)
+      ) {
+        recordCalibration(e.clientX, lastCrossTime);
+      }
+
       if (!dragState) return;
-      const nextTs = this.resolvePointerBarTime(
-        record,
-        e.clientX,
-        lastCrossTime !== null && lastCrossTime !== dragState.currentTs ? null : null,
-      );
+      dragState.lastClientX = e.clientX;
+      if (Math.abs(e.clientX - dragState.downX) >= 5) {
+        dragState.hasDragged = true;
+      }
+      if (!dragState.hasDragged) return;
+
+      const nextTs =
+        crosshairUpdated && lastCrossTime !== null && Number.isFinite(lastCrossTime)
+          ? this.resolveNearestBarTime(record, lastCrossTime)
+          : resolveInteractiveBarTime(e.clientX, false);
       if (nextTs === null) return;
       dragState.currentTs = nextTs;
       this.applyWakeupHighlight(record, {
@@ -2059,22 +2400,30 @@ export class VelaCellBridgeCoordinator {
       if (!dragState) return;
       const activeDrag = dragState;
       dragState = null;
-      const endTs =
-        this.resolvePointerBarTime(record, e.clientX, null) ?? activeDrag.currentTs;
-      const movedPx = Math.abs(e.clientX - activeDrag.downX);
-      if (movedPx >= 5 || endTs !== activeDrag.startTs) {
+      const isDrag = activeDrag.hasDragged || Math.abs(e.clientX - activeDrag.downX) >= 5;
+      if (isDrag) {
+        const endTs =
+          Math.abs(e.clientX - activeDrag.lastClientX) < 1 && activeDrag.hasDragged
+            ? activeDrag.currentTs
+            : (resolveInteractiveBarTime(
+                e.clientX,
+                lastCrossTime !== null && host.contains(e.target as Node | null),
+              ) ?? activeDrag.currentTs);
         this.rangePickAnchorTs = null;
+        this.rangePickAnchorCellId = null;
         if (this.rangePickMode) {
           this.setRangePickMode(false);
         }
         this.selectBarRangeInCell(record, activeDrag.startTs, endTs);
       } else if (this.rangePickMode) {
-        if (this.rangePickAnchorTs === null) {
+        if (this.rangePickAnchorTs === null || this.rangePickAnchorCellId !== record.cell.id) {
           this.rangePickAnchorTs = activeDrag.startTs;
+          this.rangePickAnchorCellId = record.cell.id;
           this.selectBarInCell(record, activeDrag.startTs);
         } else {
           const firstTs = this.rangePickAnchorTs;
           this.rangePickAnchorTs = null;
+          this.rangePickAnchorCellId = null;
           this.setRangePickMode(false);
           this.selectBarRangeInCell(record, firstTs, activeDrag.startTs);
         }
@@ -2083,14 +2432,45 @@ export class VelaCellBridgeCoordinator {
       }
     };
 
+    const cancelActiveDrag = () => {
+      if (!dragState) return;
+      dragState = null;
+      this.syncWakeupHighlightsToSelection();
+    };
+
+    const onPointerCancel = () => {
+      cancelActiveDrag();
+    };
+
+    const onWindowBlur = () => {
+      cancelActiveDrag();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (dragState === null && !this.rangePickMode) return;
+      dragState = null;
+      if (this.rangePickMode) {
+        this.setRangePickMode(false);
+      }
+      this.syncWakeupHighlightsToSelection();
+    };
+
     const doc = host.ownerDocument;
+    const win = doc.defaultView;
     host.addEventListener("pointerdown", onPointerDown, true);
-    doc.addEventListener("pointermove", onPointerMove, true);
+    doc.addEventListener("pointermove", onPointerMove, false);
     doc.addEventListener("pointerup", onPointerUp, true);
+    doc.addEventListener("pointercancel", onPointerCancel, true);
+    doc.addEventListener("keydown", onKeyDown, false);
+    win?.addEventListener("blur", onWindowBlur);
     record.unsubs.push(() => {
       host.removeEventListener("pointerdown", onPointerDown, true);
-      doc.removeEventListener("pointermove", onPointerMove, true);
+      doc.removeEventListener("pointermove", onPointerMove, false);
       doc.removeEventListener("pointerup", onPointerUp, true);
+      doc.removeEventListener("pointercancel", onPointerCancel, true);
+      doc.removeEventListener("keydown", onKeyDown, false);
+      win?.removeEventListener("blur", onWindowBlur);
     });
   }
 
