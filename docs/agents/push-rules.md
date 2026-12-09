@@ -15,4 +15,12 @@ apps/desktop/tests/vela-workbench-host.test.tsx  humanToken: "test-token",$
 apps/desktop/tests/vela-workspace-chrome.test.tsx  humanToken: "test-token",$
 apps/desktop/tests/vela-cell-bridge.test.ts  humanToken: "test-token",$
 apps/desktop/tests/vela-core-projections.test.ts  humanToken: "test-token",$
+packages/gateway/src/http-server.ts  token: (randomBytes\(24\)\.toString\("hex"\)|parsed\.token\.trim\(\)|nextToken),$
+packages/gateway/src/http-server.ts  (externalAgentToken: this\.tokens\.EXTERNAL_AGENT,|const nextToken = randomBytes\(24\)\.toString\("hex"\);)$
+apps/desktop/tests/external-ai-connect.test.tsx  externalAgentToken: ("(initial-token-abcdef1234567890|rotated-token-9999888877776666)"|longToken),$
+apps/desktop/tests/vela-workspace-chrome.test.tsx  externalAgentToken: "tok-ext-1234567890abcdef",$
+apps/desktop/tests/wakeup-collab.test.tsx  (humanToken: "human-token"|externalAgentToken: "token-1234567890abcdef"),$
+packages/gateway/tests/wakeup-hub.test.ts  const webhookUrl = `http://127\.0\.0\.1:\$\{whAddr\.port\}/talaria-hook\?secret=topsecret`;$
+apps/desktop/tests/tray-and-notifications.test.tsx  humanToken: "tok-(human|recovered)",$
+apps/desktop/tests/part4-e2e.test.tsx  (const firstToken = daemon1\.descriptor\.tokens\.EXTERNAL_AGENT;|humanToken: daemon\.descriptor\.tokens\.HUMAN,)$
 ```
