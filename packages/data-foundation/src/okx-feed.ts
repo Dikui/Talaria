@@ -6,10 +6,12 @@ import {
   assertDecimalStr,
   cmpDec,
   liquidationDedupKey,
+  NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
+  type HealthReporter,
   type Instrument,
   type LiquidationRecord,
   type MarketTickEvent,
@@ -60,6 +62,13 @@ import {
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
+import {
+  DEFAULT_CLOCK_SKEW_INTERVAL_MS,
+  DEFAULT_RATE_LIMIT_BACKOFF_MS,
+  parseRetryAfterUntilTs,
+  reportClockSkewCheck,
+  type HeadersLike,
+} from "./health-probes.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 const OKX_API_BASE = "https://www.okx.com";
@@ -76,8 +85,10 @@ export type OkxFetchLike = (
 ) => Promise<{
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: HeadersLike;
   json(): Promise<unknown>;
   arrayBuffer(): Promise<ArrayBuffer>;
+  text?(): Promise<string>;
 }>;
 
 export interface CcxtOkxFeedOptions {
@@ -90,6 +101,10 @@ export interface CcxtOkxFeedOptions {
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
+  readonly health?: HealthReporter;
+  readonly okxOverloadThreshold?: number;
+  readonly okxRateLimitBackoffMs?: number;
+  readonly clockSkewCheckIntervalMs?: number;
 }
 
 const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
@@ -297,6 +312,20 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
+  private readonly health: HealthReporter;
+  private readonly okxOverloadThreshold: number;
+  private readonly okxRateLimitBackoffMs: number;
+  private readonly clockSkewCheckIntervalMs: number;
+  private okxRateLimitedUntilTs = 0;
+  private consecutive50001Count = 0;
+  private okxRateLimitAnomalyActive = false;
+  private okxRestWarnOrFail = false;
+  private readonly degradedOkxFetchKeys = new Set<string>();
+  private lastClockSkewCheckTs = 0;
+  private clockSkewCheckInFlight: Promise<void> | null = null;
+  private clockSkewActive = false;
+  private clockSkewTimer: ReturnType<typeof setInterval> | null = null;
+  private closed = false;
 
   constructor(options: CcxtOkxFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -306,6 +335,16 @@ export class CcxtOkxFeed implements MarketFeed {
     this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.explicitProxyUrl = options.proxyUrl;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
+    this.health = options.health ?? NOOP_HEALTH_REPORTER;
+    this.okxOverloadThreshold = Math.max(1, options.okxOverloadThreshold ?? 2);
+    this.okxRateLimitBackoffMs = Math.max(
+      1,
+      options.okxRateLimitBackoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS,
+    );
+    this.clockSkewCheckIntervalMs = Math.max(
+      0,
+      options.clockSkewCheckIntervalMs ?? DEFAULT_CLOCK_SKEW_INTERVAL_MS,
+    );
     this.fetchFn =
       options.fetchFn ??
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as OkxFetchLike);
@@ -314,6 +353,9 @@ export class CcxtOkxFeed implements MarketFeed {
     this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
+    if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
+      this.ensureClockSkewTimerStarted();
+    }
   }
 
   private resolveCcxtProxyOptions(targetUrl = OKX_API_BASE): Record<string, unknown> {
@@ -351,17 +393,289 @@ export class CcxtOkxFeed implements MarketFeed {
     }
   }
 
+  private ensureClockSkewTimerStarted(): void {
+    if (
+      this.clockSkewTimer !== null ||
+      this.closed ||
+      this.clockSkewCheckIntervalMs <= 0 ||
+      this.injectedRestOnly ||
+      (this.injectedWsClient && !this.hasCustomFetchFn)
+    ) {
+      return;
+    }
+    this.clockSkewTimer = setInterval(() => {
+      this.maybeTriggerClockSkewCheck();
+    }, this.clockSkewCheckIntervalMs);
+    this.clockSkewTimer.unref?.();
+  }
+
+  private maybeTriggerClockSkewCheck(): void {
+    if (
+      this.closed ||
+      this.clockSkewCheckIntervalMs <= 0 ||
+      this.clockSkewCheckInFlight !== null ||
+      this.injectedRestOnly ||
+      (this.injectedWsClient && !this.hasCustomFetchFn)
+    ) {
+      return;
+    }
+    const nowTs = this.now();
+    if (
+      this.lastClockSkewCheckTs !== 0 &&
+      nowTs - this.lastClockSkewCheckTs < this.clockSkewCheckIntervalMs
+    ) {
+      return;
+    }
+    this.lastClockSkewCheckTs = nowTs;
+    const task = this.checkClockSkew()
+      .catch(() => {})
+      .finally(() => {
+        if (this.clockSkewCheckInFlight === task) {
+          this.clockSkewCheckInFlight = null;
+        }
+      });
+    this.clockSkewCheckInFlight = task;
+  }
+
+  async checkClockSkew(signal?: AbortSignal): Promise<void> {
+    if (this.closed || signal?.aborted) {
+      return;
+    }
+    this.lastClockSkewCheckTs = this.now();
+    try {
+      const body = await runWithRequestTimeout(
+        this.restTimeoutMs,
+        signal,
+        async (effectiveSignal) => {
+          const res = await this.fetchFn(`${OKX_API_BASE}/api/v5/public/time`, {
+            signal: effectiveSignal,
+          });
+          if (!res.ok) {
+            return null;
+          }
+          return res.json();
+        },
+      );
+      if (!body || typeof body !== "object") {
+        return;
+      }
+      const envelope = body as { code?: unknown; data?: unknown };
+      if (envelope.code !== undefined && envelope.code !== "0") {
+        return;
+      }
+      const rows = Array.isArray(envelope.data) ? envelope.data : Array.isArray(body) ? body : null;
+      const first = rows?.[0] as { ts?: unknown } | undefined;
+      const serverTs = parseSafeInt(first?.ts);
+      if (serverTs === null) {
+        return;
+      }
+      const localTs = this.now();
+      this.clockSkewActive = reportClockSkewCheck({
+        health: this.health,
+        venue: OKX_VENUE,
+        serverTimeMs: serverTs,
+        localTs,
+        wasActive: this.clockSkewActive,
+      });
+    } catch {
+      // Non-blocking periodic clock check ignores transient transport errors
+    }
+  }
+
+  private reportDegradedFetch(streamKey: string, message: string, instrumentId?: string): void {
+    const nowTs = this.now();
+    this.degradedOkxFetchKeys.add(streamKey);
+    this.health.reportAnomaly({
+      code: "DATA_GAP_OR_DEGRADED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: OKX_VENUE,
+      ...(instrumentId !== undefined ? { instrumentId } : {}),
+      streamKey,
+      ts: nowTs,
+      message,
+    });
+    this.health.recordComponentCheck({
+      componentId: `feed:${streamKey}`,
+      sourceLayer: "data-foundation",
+      status: "warn",
+      venue: OKX_VENUE,
+      ...(instrumentId !== undefined ? { instrumentId } : {}),
+      streamKey,
+      checkedTs: nowTs,
+      message,
+    });
+  }
+
+  private resolveDegradedFetch(streamKey: string, instrumentId?: string): void {
+    if (!this.degradedOkxFetchKeys.delete(streamKey)) {
+      return;
+    }
+    const nowTs = this.now();
+    this.health.resolveAnomaly({
+      code: "DATA_GAP_OR_DEGRADED",
+      venue: OKX_VENUE,
+      ...(instrumentId !== undefined ? { instrumentId } : {}),
+      streamKey,
+      ts: nowTs,
+      reason: "fetch_succeeded",
+    });
+    this.health.recordComponentCheck({
+      componentId: `feed:${streamKey}`,
+      sourceLayer: "data-foundation",
+      status: "pass",
+      venue: OKX_VENUE,
+      ...(instrumentId !== undefined ? { instrumentId } : {}),
+      streamKey,
+      checkedTs: nowTs,
+    });
+  }
+
   private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
+    if (this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs) {
+      throw new Error(
+        `OKX rate-limited until ${new Date(this.okxRateLimitedUntilTs).toISOString()} (${this.okxRateLimitedUntilTs}) for ${pathWithQuery}`,
+      );
+    }
     return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
       const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, {
         signal: effectiveSignal,
       });
       if (!res.ok) {
+        if (res.status === 429) {
+          const nowTs = this.now();
+          const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
+          this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+          this.okxRateLimitAnomalyActive = true;
+          this.okxRestWarnOrFail = true;
+          this.health.reportAnomaly({
+            code: "RATE_LIMIT_EXCEEDED",
+            category: "rate_limit",
+            severity: "error",
+            sourceLayer: "data-foundation",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            ts: nowTs,
+            message: `OKX HTTP 429 rate limit exceeded for ${pathWithQuery}`,
+            metadata: {
+              componentId: "feed:okx:rest",
+              status: 429,
+              path: pathWithQuery,
+              retryUntilTs: this.okxRateLimitedUntilTs,
+            },
+          });
+          this.health.recordComponentCheck({
+            componentId: "feed:okx:rest",
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            checkedTs: nowTs,
+            message: `OKX HTTP 429 rate limit`,
+            details: { status: 429, retryUntilTs: this.okxRateLimitedUntilTs },
+          });
+        }
         throw new Error(`OKX HTTP ${res.status} for ${pathWithQuery}`);
       }
       const body = (await res.json()) as { code?: string; msg?: string; data?: unknown };
       if (body && typeof body === "object" && body.code !== undefined && body.code !== "0") {
+        if (body.code === "50011") {
+          const nowTs = this.now();
+          const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
+          this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+          this.okxRateLimitAnomalyActive = true;
+          this.okxRestWarnOrFail = true;
+          this.health.reportAnomaly({
+            code: "RATE_LIMIT_EXCEEDED",
+            category: "rate_limit",
+            severity: "error",
+            sourceLayer: "data-foundation",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            ts: nowTs,
+            message: `OKX rate limit (50011): ${body.msg ?? "Too many requests"} (${pathWithQuery})`,
+            metadata: {
+              componentId: "feed:okx:rest",
+              okxCode: "50011",
+              path: pathWithQuery,
+              retryUntilTs: this.okxRateLimitedUntilTs,
+            },
+          });
+          this.health.recordComponentCheck({
+            componentId: "feed:okx:rest",
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            checkedTs: nowTs,
+            message: `OKX rate limit 50011`,
+            details: { okxCode: "50011", retryUntilTs: this.okxRateLimitedUntilTs },
+          });
+        } else if (body.code === "50001") {
+          const nowTs = this.now();
+          this.consecutive50001Count += 1;
+          this.okxRestWarnOrFail = true;
+          if (this.consecutive50001Count >= this.okxOverloadThreshold) {
+            const untilTs = nowTs + this.okxRateLimitBackoffMs;
+            this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+            this.okxRateLimitAnomalyActive = true;
+            this.health.reportAnomaly({
+              code: "RATE_LIMIT_EXCEEDED",
+              category: "rate_limit",
+              severity: "error",
+              sourceLayer: "data-foundation",
+              venue: OKX_VENUE,
+              streamKey: "okx:rest",
+              ts: nowTs,
+              message: `OKX repeated service overload (50001 x${this.consecutive50001Count}): ${body.msg ?? "Service temporarily unavailable"}`,
+              metadata: {
+                componentId: "feed:okx:rest",
+                okxCode: "50001",
+                consecutiveFailures: this.consecutive50001Count,
+                path: pathWithQuery,
+                retryUntilTs: this.okxRateLimitedUntilTs,
+              },
+            });
+          }
+          this.health.recordComponentCheck({
+            componentId: "feed:okx:rest",
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            checkedTs: nowTs,
+            message: `OKX service overload 50001 (${this.consecutive50001Count}/${this.okxOverloadThreshold})`,
+            details: { okxCode: "50001", consecutiveFailures: this.consecutive50001Count },
+          });
+        }
         throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
+      }
+
+      this.consecutive50001Count = 0;
+      if (this.okxRateLimitAnomalyActive || this.okxRestWarnOrFail) {
+        const nowTs = this.now();
+        if (this.okxRateLimitAnomalyActive) {
+          this.okxRateLimitAnomalyActive = false;
+          this.health.resolveAnomaly({
+            code: "RATE_LIMIT_EXCEEDED",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            ts: nowTs,
+            reason: "clean_response",
+          });
+        }
+        if (this.okxRestWarnOrFail) {
+          this.okxRestWarnOrFail = false;
+          this.health.recordComponentCheck({
+            componentId: "feed:okx:rest",
+            sourceLayer: "data-foundation",
+            status: "pass",
+            venue: OKX_VENUE,
+            streamKey: "okx:rest",
+            checkedTs: nowTs,
+          });
+        }
       }
       return body?.data ?? body;
     });
@@ -374,7 +688,8 @@ export class CcxtOkxFeed implements MarketFeed {
     sinceTs: number,
     untilTs: number,
     dateAggrType: "daily" | "monthly" = "monthly",
-  ): Promise<readonly (readonly string[])[]> {
+  ): Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }> {
+    const archiveStreamKey = `okx:archive:${instId}`;
     try {
       const qs = new URLSearchParams({
         module: moduleCode,
@@ -385,8 +700,12 @@ export class CcxtOkxFeed implements MarketFeed {
         dateAggrType,
       });
       const data = await this.fetchOkxJson(`/api/v5/public/market-data-history?${qs.toString()}`);
-      if (!Array.isArray(data)) return [];
+      if (!Array.isArray(data)) {
+        this.resolveDegradedFetch(archiveStreamKey);
+        return { rows: [], failed: false };
+      }
       const rows: (readonly string[])[] = [];
+      let anyZipFailed = false;
       for (const item of data) {
         if (!item || typeof item !== "object") continue;
         const details = (item as { details?: unknown }).details;
@@ -402,18 +721,27 @@ export class CcxtOkxFeed implements MarketFeed {
               rows.push(...cached);
               continue;
             }
-            const buf = await runWithRequestTimeout(
+            const zipFetch = await runWithRequestTimeout(
               this.restTimeoutMs,
               undefined,
               async (effectiveSignal) => {
                 const zipRes = await this.fetchFn(url, { signal: effectiveSignal });
-                if (!zipRes.ok) return null;
-                return Buffer.from(await zipRes.arrayBuffer());
+                if (!zipRes.ok) {
+                  return { buf: null as Buffer | null, status: zipRes.status };
+                }
+                return { buf: Buffer.from(await zipRes.arrayBuffer()), status: zipRes.status };
               },
             );
-            if (!buf) continue;
+            if (!zipFetch.buf) {
+              anyZipFailed = true;
+              this.reportDegradedFetch(
+                archiveStreamKey,
+                `OKX archive ZIP fetch failed (HTTP ${zipFetch.status}) for ${instId}`,
+              );
+              continue;
+            }
             const parsedRows: (readonly string[])[] = [];
-            for (const entry of extractZipTextEntries(buf)) {
+            for (const entry of extractZipTextEntries(zipFetch.buf)) {
               parsedRows.push(...parseCsvRows(entry.text));
             }
             if (this.zipRowCache.size >= 4) {
@@ -427,9 +755,17 @@ export class CcxtOkxFeed implements MarketFeed {
           }
         }
       }
-      return rows;
-    } catch {
-      return [];
+      if (!anyZipFailed) {
+        this.resolveDegradedFetch(archiveStreamKey);
+      }
+      return { rows, failed: anyZipFailed };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.reportDegradedFetch(
+        archiveStreamKey,
+        `OKX archive fetch failed for ${instId}: ${detail}`,
+      );
+      return { rows: [], failed: true };
     }
   }
 
@@ -581,6 +917,7 @@ export class CcxtOkxFeed implements MarketFeed {
     // For 1m ranges extending older than 30 days ago, ingest OKX official module=2 archives first
     let minArchiveTs = Number.MAX_SAFE_INTEGER;
     let maxArchiveTs = -1;
+    let archiveDegraded = false;
     if (
       timeframe === "1m" &&
       !(options.limit !== undefined && options.limit <= 1000) &&
@@ -590,7 +927,7 @@ export class CcxtOkxFeed implements MarketFeed {
     ) {
       const archiveUntil = Math.min(initialUntilBound, initialFetchTs - 86_400_000);
       if (archiveUntil >= sinceBound) {
-        const archiveRows = await this.fetchArchiveRows(
+        const archiveRes = await this.fetchArchiveRows(
           "2",
           instrument.contractType === "perpetual" ? "SWAP" : "SPOT",
           instId,
@@ -598,8 +935,9 @@ export class CcxtOkxFeed implements MarketFeed {
           archiveUntil,
           "monthly",
         );
+        archiveDegraded = archiveRes.failed;
         const archiveReceiptTs = this.now();
-        for (const cols of archiveRows) {
+        for (const cols of archiveRes.rows) {
           const tsOpen = parseSafeInt(cols[0]);
           if (tsOpen === null) continue;
           if (tsOpen < sinceBound || tsOpen > initialUntilBound) continue;
@@ -632,7 +970,7 @@ export class CcxtOkxFeed implements MarketFeed {
         ? maxArchiveTs + oneMinMs
         : sinceBound;
 
-    let degraded = false;
+    let degraded = archiveDegraded;
     if (!archiveFullyCovered) {
       let cursorAfter: number | undefined = initialUntilBound + timeframeToMs(timeframe);
       let completedNormally = false;
@@ -652,12 +990,27 @@ export class CcxtOkxFeed implements MarketFeed {
         try {
           rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
         } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
           if (page === 0 && byTs.size === 0) {
-            const detail = err instanceof Error ? err.message : String(err);
+            this.health.recordComponentCheck({
+              componentId: "feed:okx:rest",
+              sourceLayer: "data-foundation",
+              status: "fail",
+              venue: OKX_VENUE,
+              instrumentId: instrument.instrumentId,
+              streamKey: `${instrument.instrumentId}:${timeframe}`,
+              checkedTs: this.now(),
+              message: `Failed to fetch OKX candles for ${instId}: ${detail}`,
+            });
             throw new Error(`Failed to fetch OKX candles for ${instId}: ${detail}`, {
               cause: err,
             });
           }
+          this.reportDegradedFetch(
+            `${instrument.instrumentId}:${timeframe}`,
+            `Partial OKX candle fetch degradation for ${instId}: ${detail}`,
+            instrument.instrumentId,
+          );
           degraded = true;
           completedNormally = true;
           break;
@@ -770,6 +1123,7 @@ export class CcxtOkxFeed implements MarketFeed {
     const out = new Map<number, DecimalStr>();
     let afterCursor: number | undefined = untilTs !== undefined ? untilTs + 60_000 : undefined;
 
+    const seriesKey = `okx:series:${instId}:${endpoint}`;
     for (let page = 0; page < maxPages; page += 1) {
       const qs = new URLSearchParams({ instId, bar, limit: "100" });
       if (afterCursor !== undefined) {
@@ -778,7 +1132,12 @@ export class CcxtOkxFeed implements MarketFeed {
       let rows: unknown;
       try {
         rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
-      } catch {
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.reportDegradedFetch(
+          seriesKey,
+          `OKX paginated candle series fetch failed (${endpoint} ${instId}): ${detail}`,
+        );
         break;
       }
       if (!Array.isArray(rows) || rows.length === 0) break;
@@ -922,12 +1281,21 @@ export class CcxtOkxFeed implements MarketFeed {
             );
           }
         }
-      } catch {
-        // Non-fatal
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.health.recordComponentCheck({
+          componentId: `feed:okx:funding_rate:${instId}`,
+          sourceLayer: "data-foundation",
+          status: "warn",
+          venue: OKX_VENUE,
+          instrumentId: instrument.instrumentId,
+          checkedTs: this.now(),
+          message: `OKX current funding-rate fetch failed for ${instId}: ${detail}`,
+        });
       }
 
       if (fetchTs - sinceTs > EIGHTY_FIVE_DAYS_MS) {
-        const zipRows = await this.fetchArchiveRows(
+        const zipRes = await this.fetchArchiveRows(
           "3",
           "SWAP",
           instId,
@@ -935,7 +1303,7 @@ export class CcxtOkxFeed implements MarketFeed {
           untilTs,
           "monthly",
         );
-        for (const cols of zipRows) {
+        for (const cols of zipRes.rows) {
           // CSV header or data: instrument_name, funding_rate, realized_rate, funding_time
           const tsEvent = parseSafeInt(cols[cols.length - 1]);
           const rateRaw = cols[1];
@@ -962,7 +1330,13 @@ export class CcxtOkxFeed implements MarketFeed {
           let rows: unknown;
           try {
             rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
-          } catch {
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            this.reportDegradedFetch(
+              `okx:funding:${instId}`,
+              `OKX funding-rate-history fetch failed for ${instId}: ${detail}`,
+              instrument.instrumentId,
+            );
             break;
           }
           if (!Array.isArray(rows) || rows.length === 0) break;
@@ -1359,7 +1733,12 @@ export class CcxtOkxFeed implements MarketFeed {
       let rows: unknown;
       try {
         rows = await this.fetchOkxJson(`${basePathWithParam}${sep}${qs.toString()}`);
-      } catch {
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.reportDegradedFetch(
+          `okx:rubik:${basePathWithParam}`,
+          `OKX Rubik stats fetch failed (${basePathWithParam}): ${detail}`,
+        );
         break;
       }
       if (!Array.isArray(rows) || rows.length === 0) {
@@ -1393,6 +1772,7 @@ export class CcxtOkxFeed implements MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent> {
+    this.ensureClockSkewTimerStarted();
     const ws = this.getWs();
     let currentOpenBar: BarRecord | null = null;
     let lastClosedTsEvent = -1;
@@ -1747,8 +2127,18 @@ export class CcxtOkxFeed implements MarketFeed {
                   pushItem(item);
                 }
               }
-            } catch {
-              // Keep polling loop resilient on transient HTTP failures
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              this.health.recordComponentCheck({
+                componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
+                sourceLayer: "data-foundation",
+                status: "warn",
+                venue: OKX_VENUE,
+                instrumentId: instrument.instrumentId,
+                streamKey: `deriv:${instrument.instrumentId}`,
+                checkedTs: this.now(),
+                message: `OKX derivative REST poll failed: ${detail}`,
+              });
             }
 
             if (streamSignal.aborted) break;
@@ -2054,8 +2444,30 @@ export class CcxtOkxFeed implements MarketFeed {
       return count;
     };
 
-    const swapCount = await parseOkxInstruments("SWAP").catch(() => 0);
-    const spotCount = await parseOkxInstruments("SPOT").catch(() => 0);
+    const swapCount = await parseOkxInstruments("SWAP").catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.health.recordComponentCheck({
+        componentId: "feed:okx:instruments",
+        sourceLayer: "data-foundation",
+        status: "warn",
+        venue: OKX_VENUE,
+        checkedTs: this.now(),
+        message: `OKX SWAP instrument discovery failed, falling back to static catalog: ${detail}`,
+      });
+      return 0;
+    });
+    const spotCount = await parseOkxInstruments("SPOT").catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.health.recordComponentCheck({
+        componentId: "feed:okx:instruments",
+        sourceLayer: "data-foundation",
+        status: "warn",
+        venue: OKX_VENUE,
+        checkedTs: this.now(),
+        message: `OKX SPOT instrument discovery failed, falling back to static catalog: ${detail}`,
+      });
+      return 0;
+    });
 
     if (swapCount === 0) {
       for (const inst of OKX_EXCHANGE_MARKETS) {
@@ -2072,6 +2484,11 @@ export class CcxtOkxFeed implements MarketFeed {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.clockSkewTimer !== null) {
+      clearInterval(this.clockSkewTimer);
+      this.clockSkewTimer = null;
+    }
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
   }

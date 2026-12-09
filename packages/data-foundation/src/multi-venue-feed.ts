@@ -2,6 +2,7 @@ import type {
   BarRecord,
   DerivativeKind,
   DerivativeRecord,
+  HealthReporter,
   Instrument,
   LiquidationRecord,
   MarketTickEvent,
@@ -23,6 +24,7 @@ export interface MultiVenueMarketFeedOptions {
   readonly okxOptions?: CcxtOkxFeedOptions;
   readonly binanceOptions?: CcxtBinanceUsdmFeedOptions;
   readonly now?: () => number;
+  readonly health?: HealthReporter;
 }
 
 /**
@@ -38,12 +40,14 @@ export class MultiVenueMarketFeed implements MarketFeed {
       options.okx ??
       new CcxtOkxFeed({
         ...(options.now ? { now: options.now } : {}),
+        ...(options.health ? { health: options.health } : {}),
         ...(options.okxOptions ?? {}),
       });
     this.binanceFeed =
       options.binance ??
       new CcxtBinanceUsdmFeed({
         ...(options.now ? { now: options.now } : {}),
+        ...(options.health ? { health: options.health } : {}),
         ...(options.binanceOptions ?? {}),
       });
   }
@@ -152,6 +156,13 @@ export class MultiVenueMarketFeed implements MarketFeed {
 
   discoverInstruments(venue: string): Promise<readonly Instrument[]> {
     return this.feedForVenue(venue).discoverInstruments?.(venue) ?? Promise.resolve([]);
+  }
+
+  async checkClockSkew(signal?: AbortSignal): Promise<void> {
+    await Promise.allSettled([
+      this.okxFeed.checkClockSkew?.(signal),
+      this.binanceFeed.checkClockSkew?.(signal),
+    ]);
   }
 
   async close(): Promise<void> {

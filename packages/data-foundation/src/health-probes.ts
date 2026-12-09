@@ -1,0 +1,240 @@
+import type { ComponentCheckStatus, HealthReporter } from "@talaria/types";
+
+export const CLOCK_SKEW_WARN_MS = 2_000;
+export const CLOCK_SKEW_ERROR_MS = 5_000;
+export const DEFAULT_CLOCK_SKEW_INTERVAL_MS = 300_000;
+export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
+export const MIN_RATE_LIMIT_BACKOFF_MS = 5_000;
+
+export interface HeadersLike {
+  get?(name: string): string | null;
+  entries?(): IterableIterator<[string, string]>;
+  forEach?(callbackfn: (value: string, key: string) => void): void;
+}
+
+export function parseNonNegativeInt(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function getHeaderCaseInsensitive(
+  headers: HeadersLike | undefined,
+  name: string,
+): string | null {
+  if (!headers) {
+    return null;
+  }
+  if (typeof headers.get === "function") {
+    const lower = headers.get(name.toLowerCase());
+    if (lower !== null && lower !== undefined) {
+      return lower;
+    }
+    const exact = headers.get(name);
+    if (exact !== null && exact !== undefined) {
+      return exact;
+    }
+    const upper = headers.get(name.toUpperCase());
+    if (upper !== null && upper !== undefined) {
+      return upper;
+    }
+  }
+  const target = name.toLowerCase();
+  if (typeof headers.entries === "function") {
+    for (const [k, v] of headers.entries()) {
+      if (k.toLowerCase() === target) {
+        return v;
+      }
+    }
+  }
+  if (typeof headers.forEach === "function") {
+    let found: string | null = null;
+    headers.forEach((v, k) => {
+      if (found === null && k.toLowerCase() === target) {
+        found = v;
+      }
+    });
+    return found;
+  }
+  return null;
+}
+
+export function parseRetryAfterUntilTs(
+  headers: HeadersLike | undefined,
+  nowTs: number,
+  fallbackBackoffMs = DEFAULT_RATE_LIMIT_BACKOFF_MS,
+): number {
+  const raw = getHeaderCaseInsensitive(headers, "retry-after");
+  const retryAfterSec = parseNonNegativeInt(raw);
+  if (retryAfterSec !== null && retryAfterSec > 0) {
+    return nowTs + Math.max(retryAfterSec * 1_000, MIN_RATE_LIMIT_BACKOFF_MS);
+  }
+  return nowTs + Math.max(fallbackBackoffMs, MIN_RATE_LIMIT_BACKOFF_MS);
+}
+
+export interface ParsedBinanceWeightHeader {
+  readonly headerName: string;
+  readonly windowSuffix: string;
+  readonly usedWeight: number;
+}
+
+/**
+ * Extracts `X-MBX-USED-WEIGHT-1M` and any `X-MBX-USED-WEIGHT-*` headers from a Binance HTTP response.
+ */
+export function parseBinanceUsedWeightHeaders(
+  headers: HeadersLike | undefined,
+): readonly ParsedBinanceWeightHeader[] {
+  if (!headers) {
+    return [];
+  }
+  const byHeader = new Map<string, ParsedBinanceWeightHeader>();
+  const recordEntry = (rawKey: string, rawVal: string | null | undefined): void => {
+    if (rawVal === null || rawVal === undefined) {
+      return;
+    }
+    const lower = rawKey.toLowerCase();
+    if (!lower.startsWith("x-mbx-used-weight-")) {
+      return;
+    }
+    const parsed = parseNonNegativeInt(rawVal);
+    if (parsed === null) {
+      return;
+    }
+    const suffix = lower.slice("x-mbx-used-weight-".length);
+    if (!suffix) {
+      return;
+    }
+    byHeader.set(lower, {
+      headerName: lower,
+      windowSuffix: suffix,
+      usedWeight: parsed,
+    });
+  };
+
+  if (typeof headers.entries === "function") {
+    for (const [k, v] of headers.entries()) {
+      recordEntry(k, v);
+    }
+  } else if (typeof headers.forEach === "function") {
+    headers.forEach((v, k) => {
+      recordEntry(k, v);
+    });
+  }
+
+  for (const candidate of [
+    "x-mbx-used-weight-1m",
+    "X-MBX-USED-WEIGHT-1M",
+    "x-mbx-used-weight-5m",
+    "X-MBX-USED-WEIGHT-5M",
+    "x-mbx-used-weight-1h",
+    "X-MBX-USED-WEIGHT-1H",
+  ]) {
+    const val = headers.get?.(candidate);
+    if (val !== null && val !== undefined) {
+      recordEntry(candidate, val);
+    }
+  }
+
+  return Array.from(byHeader.values());
+}
+
+/**
+ * Evaluates local vs exchange clock drift and emits or resolves `NET_CLOCK_SKEW`.
+ * Returns whether `NET_CLOCK_SKEW` is currently active after this evaluation.
+ */
+export function reportClockSkewCheck(params: {
+  readonly health: HealthReporter;
+  readonly venue: string;
+  readonly serverTimeMs: number;
+  readonly localTs: number;
+  readonly wasActive: boolean;
+}): boolean {
+  const { health, venue, serverTimeMs, localTs, wasActive } = params;
+  const driftMs = Math.abs(serverTimeMs - localTs);
+  const streamKey = `${venue}:clock`;
+  const componentId = `clock:${venue}`;
+
+  if (driftMs > CLOCK_SKEW_ERROR_MS) {
+    health.reportAnomaly({
+      code: "NET_CLOCK_SKEW",
+      category: "network",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue,
+      streamKey,
+      ts: localTs,
+      message: `Clock skew ${driftMs}ms exceeds 5000ms threshold against ${venue} server time`,
+      metadata: { componentId, driftMs, serverTimeMs, localTs },
+    });
+    health.recordComponentCheck({
+      componentId,
+      sourceLayer: "data-foundation",
+      status: "warn",
+      venue,
+      streamKey,
+      checkedTs: localTs,
+      message: `Clock skew ${driftMs}ms (>5000ms)`,
+      details: { driftMs, severity: "error" },
+    });
+    return true;
+  }
+
+  if (driftMs > CLOCK_SKEW_WARN_MS) {
+    health.reportAnomaly({
+      code: "NET_CLOCK_SKEW",
+      category: "network",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue,
+      streamKey,
+      ts: localTs,
+      message: `Clock skew ${driftMs}ms exceeds 2000ms threshold against ${venue} server time`,
+      metadata: { componentId, driftMs, serverTimeMs, localTs },
+    });
+    health.recordComponentCheck({
+      componentId,
+      sourceLayer: "data-foundation",
+      status: "warn",
+      venue,
+      streamKey,
+      checkedTs: localTs,
+      message: `Clock skew ${driftMs}ms (>2000ms)`,
+      details: { driftMs, severity: "warn" },
+    });
+    return true;
+  }
+
+  if (wasActive) {
+    health.resolveAnomaly({
+      code: "NET_CLOCK_SKEW",
+      venue,
+      streamKey,
+      ts: localTs,
+      reason: "clock_skew_within_threshold",
+    });
+  }
+  const passStatus: ComponentCheckStatus = "pass";
+  health.recordComponentCheck({
+    componentId,
+    sourceLayer: "data-foundation",
+    status: passStatus,
+    venue,
+    streamKey,
+    checkedTs: localTs,
+    details: { driftMs },
+  });
+  return false;
+}
+
+export function extractVenueFromInstrumentId(instrumentId: string): string | undefined {
+  const idx = instrumentId.indexOf(":");
+  if (idx <= 0) {
+    return undefined;
+  }
+  return instrumentId.slice(0, idx).toLowerCase();
+}

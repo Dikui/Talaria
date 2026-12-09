@@ -8,10 +8,12 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
+  NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
+  type HealthReporter,
   type Instrument,
   type LiquidationRecord,
   type MarketTickEvent,
@@ -52,6 +54,14 @@ import {
   streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
 import { extractOrderBookSummary } from "./orderbook-summary.js";
+import {
+  DEFAULT_CLOCK_SKEW_INTERVAL_MS,
+  MIN_RATE_LIMIT_BACKOFF_MS,
+  parseBinanceUsedWeightHeaders,
+  parseRetryAfterUntilTs,
+  reportClockSkewCheck,
+  type HeadersLike,
+} from "./health-probes.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 export interface HistoricalQueryOptions {
@@ -112,6 +122,7 @@ export interface MarketFeed {
     signal?: AbortSignal,
   ): AsyncIterable<OrderBookSummaryRecord>;
   discoverInstruments?(venue: string): Promise<readonly Instrument[]>;
+  checkClockSkew?(signal?: AbortSignal): Promise<void>;
   close?(): Promise<void>;
 }
 
@@ -199,7 +210,7 @@ export type BinanceFetchLike = (
 ) => Promise<{
   readonly ok: boolean;
   readonly status: number;
-  readonly headers?: { get?(name: string): string | null };
+  readonly headers?: HeadersLike;
   json(): Promise<unknown>;
   arrayBuffer(): Promise<ArrayBuffer>;
   text?(): Promise<string>;
@@ -230,6 +241,11 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
+  readonly health?: HealthReporter;
+  readonly fapiWeightLimit1m?: number;
+  readonly spotWeightLimit1m?: number;
+  readonly weightWarnThresholdPct?: number;
+  readonly clockSkewCheckIntervalMs?: number;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
@@ -251,6 +267,9 @@ const VISION_ZIP_CONCURRENCY = 4;
 const VISION_METRICS_CONCURRENCY = 8;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
+const DEFAULT_FAPI_WEIGHT_LIMIT_1M = 2_400;
+const DEFAULT_SPOT_WEIGHT_LIMIT_1M = 6_000;
+const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 80;
 const BINANCE_VISION_DIRECT_TIMEFRAMES = new Set<Timeframe>([
   "1m",
   "3m",
@@ -432,9 +451,34 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     string,
     Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }>
   >();
-  private fapiRateLimitedUntilTs = 0;
+  private readonly rateLimitedUntilByScope: Record<"fapi" | "spot" | "spot_vision", number> = {
+    fapi: 0,
+    spot: 0,
+    spot_vision: 0,
+  };
+  private readonly activeRateLimitCodeByScope: Record<
+    "fapi" | "spot" | "spot_vision",
+    "RATE_LIMIT_EXCEEDED" | "RATE_LIMIT_IP_BANNED" | null
+  > = {
+    fapi: null,
+    spot: null,
+    spot_vision: null,
+  };
+  private readonly activeWeightWarnByScope: Record<"fapi" | "spot", boolean> = {
+    fapi: false,
+    spot: false,
+  };
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
+  private readonly health: HealthReporter;
+  private readonly fapiWeightLimit1m: number;
+  private readonly spotWeightLimit1m: number;
+  private readonly weightWarnThresholdPct: number;
+  private readonly clockSkewCheckIntervalMs: number;
+  private lastClockSkewCheckTs = 0;
+  private clockSkewCheckInFlight: Promise<void> | null = null;
+  private clockSkewActive = false;
+  private clockSkewTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -451,6 +495,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.explicitProxyUrl = options.proxyUrl;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
+    this.health = options.health ?? NOOP_HEALTH_REPORTER;
+    this.fapiWeightLimit1m = Math.max(
+      1,
+      options.fapiWeightLimit1m ?? DEFAULT_FAPI_WEIGHT_LIMIT_1M,
+    );
+    this.spotWeightLimit1m = Math.max(
+      1,
+      options.spotWeightLimit1m ?? DEFAULT_SPOT_WEIGHT_LIMIT_1M,
+    );
+    this.weightWarnThresholdPct = Math.max(
+      1,
+      Math.min(100, options.weightWarnThresholdPct ?? DEFAULT_WEIGHT_WARN_THRESHOLD_PCT),
+    );
+    this.clockSkewCheckIntervalMs = Math.max(
+      0,
+      options.clockSkewCheckIntervalMs ?? DEFAULT_CLOCK_SKEW_INTERVAL_MS,
+    );
     this.fetchFn =
       options.fetchFn ??
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
@@ -460,20 +521,198 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
+    if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
+      this.ensureClockSkewTimerStarted();
+    }
+  }
+
+  private resolveBinanceScope(url: string): "fapi" | "spot" | "spot_vision" | null {
+    if (url.startsWith(BINANCE_FAPI_BASE)) {
+      return "fapi";
+    }
+    if (url.startsWith(BINANCE_SPOT_BASE)) {
+      return "spot";
+    }
+    if (url.startsWith(BINANCE_SPOT_VISION_API_BASE)) {
+      return "spot_vision";
+    }
+    return null;
+  }
+
+  private evaluateWeightHeaders(
+    scope: "fapi" | "spot",
+    headers: HeadersLike | undefined,
+  ): void {
+    const parsed = parseBinanceUsedWeightHeaders(headers);
+    if (parsed.length === 0) {
+      return;
+    }
+    const primary = parsed.find((h) => h.windowSuffix === "1m") ?? parsed[0]!;
+    const limit = scope === "fapi" ? this.fapiWeightLimit1m : this.spotWeightLimit1m;
+    const streamKey = `binance:${scope}`;
+    const componentId = `feed:binance:${scope}:weight`;
+    const isApproaching = primary.usedWeight * 100 >= limit * this.weightWarnThresholdPct;
+
+    if (isApproaching) {
+      const nowTs = this.now();
+      const usedPct = Math.floor((primary.usedWeight * 100) / limit);
+      this.activeWeightWarnByScope[scope] = true;
+      this.health.reportAnomaly({
+        code: "RATE_LIMIT_APPROACHING",
+        category: "rate_limit",
+        severity: "warn",
+        sourceLayer: "data-foundation",
+        venue: BINANCE_VENUE,
+        streamKey,
+        ts: nowTs,
+        message: `Binance ${scope.toUpperCase()} request weight ${primary.usedWeight}/${limit} (${usedPct}%) approaching limit`,
+        metadata: {
+          componentId,
+          market: scope,
+          headerName: primary.headerName,
+          usedWeight: primary.usedWeight,
+          limit,
+          usedPct,
+        },
+      });
+      this.health.recordComponentCheck({
+        componentId,
+        sourceLayer: "data-foundation",
+        status: "warn",
+        venue: BINANCE_VENUE,
+        streamKey,
+        checkedTs: nowTs,
+        message: `Weight ${primary.usedWeight}/${limit} (${usedPct}%)`,
+        details: { usedWeight: primary.usedWeight, limit, usedPct },
+      });
+    } else if (this.activeWeightWarnByScope[scope]) {
+      const nowTs = this.now();
+      this.activeWeightWarnByScope[scope] = false;
+      this.health.resolveAnomaly({
+        code: "RATE_LIMIT_APPROACHING",
+        venue: BINANCE_VENUE,
+        streamKey,
+        ts: nowTs,
+        reason: "weight_below_threshold",
+      });
+      this.health.recordComponentCheck({
+        componentId,
+        sourceLayer: "data-foundation",
+        status: "pass",
+        venue: BINANCE_VENUE,
+        streamKey,
+        checkedTs: nowTs,
+        details: { usedWeight: primary.usedWeight, limit },
+      });
+    }
+  }
+
+  private ensureClockSkewTimerStarted(): void {
+    if (
+      this.clockSkewTimer !== null ||
+      this.closed ||
+      this.clockSkewCheckIntervalMs <= 0 ||
+      this.injectedRestOnly ||
+      (this.injectedWsClient && !this.hasCustomFetchFn)
+    ) {
+      return;
+    }
+    this.clockSkewTimer = setInterval(() => {
+      this.maybeTriggerClockSkewCheck();
+    }, this.clockSkewCheckIntervalMs);
+    this.clockSkewTimer.unref?.();
+  }
+
+  private maybeTriggerClockSkewCheck(): void {
+    if (
+      this.closed ||
+      this.clockSkewCheckIntervalMs <= 0 ||
+      this.clockSkewCheckInFlight !== null ||
+      this.injectedRestOnly ||
+      (this.injectedWsClient && !this.hasCustomFetchFn)
+    ) {
+      return;
+    }
+    const nowTs = this.now();
+    if (
+      this.lastClockSkewCheckTs !== 0 &&
+      nowTs - this.lastClockSkewCheckTs < this.clockSkewCheckIntervalMs
+    ) {
+      return;
+    }
+    this.lastClockSkewCheckTs = nowTs;
+    const task = this.checkClockSkew()
+      .catch(() => {})
+      .finally(() => {
+        if (this.clockSkewCheckInFlight === task) {
+          this.clockSkewCheckInFlight = null;
+        }
+      });
+    this.clockSkewCheckInFlight = task;
+  }
+
+  async checkClockSkew(signal?: AbortSignal): Promise<void> {
+    if (this.closed || signal?.aborted) {
+      return;
+    }
+    const nowBefore = this.now();
+    this.lastClockSkewCheckTs = nowBefore;
+    try {
+      const payload = await runWithRequestTimeout(
+        this.restTimeoutMs,
+        signal,
+        async (effectiveSignal) => {
+          const res = await this.fetchFn(`${BINANCE_FAPI_BASE}/fapi/v1/time`, {
+            signal: effectiveSignal,
+          });
+          if (!res.ok) {
+            return null;
+          }
+          return res.json();
+        },
+      );
+      if (!payload || typeof payload !== "object") {
+        return;
+      }
+      const serverTime = parseSafeInt((payload as { serverTime?: unknown }).serverTime);
+      if (serverTime === null) {
+        return;
+      }
+      const localTs = this.now();
+      this.clockSkewActive = reportClockSkewCheck({
+        health: this.health,
+        venue: BINANCE_VENUE,
+        serverTimeMs: serverTime,
+        localTs,
+        wasActive: this.clockSkewActive,
+      });
+    } catch {
+      // Non-blocking periodic clock check ignores transient transport errors
+    }
   }
 
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
-    const isFapi = url.startsWith(BINANCE_FAPI_BASE);
-    if (isFapi && this.now() < this.fapiRateLimitedUntilTs) {
+    const scope = this.resolveBinanceScope(url);
+    if (
+      scope !== null &&
+      this.rateLimitedUntilByScope[scope] > 0 &&
+      this.now() < this.rateLimitedUntilByScope[scope]
+    ) {
+      const untilTs = this.rateLimitedUntilByScope[scope];
+      const scopeLabel =
+        scope === "fapi" ? "FAPI" : scope === "spot" ? "Spot" : "Spot Vision";
       throw new Error(
-        `Binance FAPI rate-limited until ${new Date(this.fapiRateLimitedUntilTs).toISOString()} (${this.fapiRateLimitedUntilTs}) for ${url}`,
+        `Binance ${scopeLabel} rate-limited until ${new Date(untilTs).toISOString()} (${untilTs}) for ${url}`,
       );
     }
     return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
       const res = await this.fetchFn(url, { signal: effectiveSignal });
+      if ((scope === "fapi" || scope === "spot") && res.headers) {
+        this.evaluateWeightHeaders(scope, res.headers);
+      }
       if (!res.ok) {
         let bodyText = "";
-        if (isFapi && (res.status === 418 || res.status === 429)) {
+        if (scope !== null && (res.status === 418 || res.status === 429)) {
           const nowTs = this.now();
           if (typeof res.text === "function") {
             bodyText = await res.text().catch(() => "");
@@ -493,17 +732,49 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           if (parsedBanTs !== null && parsedBanTs > nowTs) {
             untilTs = parsedBanTs;
           } else {
-            const retryAfterRaw = res.headers?.get?.("retry-after") ?? undefined;
-            const retryAfterSec = parseSafeInt(retryAfterRaw);
-            untilTs =
-              retryAfterSec !== null && retryAfterSec > 0
-                ? nowTs + retryAfterSec * 1_000
-                : nowTs + 60_000;
+            untilTs = parseRetryAfterUntilTs(res.headers, nowTs, 60_000);
           }
-          this.fapiRateLimitedUntilTs = Math.max(
-            this.fapiRateLimitedUntilTs,
-            Math.max(untilTs, nowTs + 5_000),
+          this.rateLimitedUntilByScope[scope] = Math.max(
+            this.rateLimitedUntilByScope[scope],
+            Math.max(untilTs, nowTs + MIN_RATE_LIMIT_BACKOFF_MS),
           );
+          const streamKey = `binance:${scope}`;
+          const componentId = `feed:binance:${scope}`;
+          const code = res.status === 418 ? "RATE_LIMIT_IP_BANNED" : "RATE_LIMIT_EXCEEDED";
+          this.activeRateLimitCodeByScope[scope] = code;
+          this.health.reportAnomaly({
+            code,
+            category: "rate_limit",
+            severity: res.status === 418 ? "critical" : "error",
+            sourceLayer: "data-foundation",
+            venue: BINANCE_VENUE,
+            streamKey,
+            ts: nowTs,
+            message:
+              res.status === 418
+                ? `Binance ${scope.toUpperCase()} IP banned (HTTP 418) until ${new Date(this.rateLimitedUntilByScope[scope]).toISOString()}`
+                : `Binance ${scope.toUpperCase()} rate limit exceeded (HTTP 429)`,
+            metadata: {
+              componentId,
+              market: scope,
+              status: res.status,
+              retryUntilTs: this.rateLimitedUntilByScope[scope],
+            },
+          });
+          this.health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: BINANCE_VENUE,
+            streamKey,
+            checkedTs: nowTs,
+            message: `HTTP ${res.status} rate limit`,
+            details: {
+              market: scope,
+              status: res.status,
+              retryUntilTs: this.rateLimitedUntilByScope[scope],
+            },
+          });
         }
         const snippet = bodyText.trim().slice(0, 200);
         throw new Error(
@@ -511,6 +782,28 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
             : `Binance HTTP ${res.status} for ${url}`,
         );
+      }
+      if (scope !== null && this.activeRateLimitCodeByScope[scope] !== null) {
+        const nowTs = this.now();
+        const prevCode = this.activeRateLimitCodeByScope[scope]!;
+        this.activeRateLimitCodeByScope[scope] = null;
+        const streamKey = `binance:${scope}`;
+        const componentId = `feed:binance:${scope}`;
+        this.health.resolveAnomaly({
+          code: prevCode,
+          venue: BINANCE_VENUE,
+          streamKey,
+          ts: nowTs,
+          reason: "clean_response",
+        });
+        this.health.recordComponentCheck({
+          componentId,
+          sourceLayer: "data-foundation",
+          status: "pass",
+          venue: BINANCE_VENUE,
+          streamKey,
+          checkedTs: nowTs,
+        });
       }
       return res.json();
     });
@@ -2091,6 +2384,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (signal?.aborted || this.closed) {
       return;
     }
+    this.ensureClockSkewTimerStarted();
 
     const useInjectedCcxtWs =
       !this.klineWsFactory &&
@@ -2534,7 +2828,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const rawSymbol = toBinanceRawSymbol(instrument);
           while (!streamSignal.aborted) {
             const pollStartTs = this.now();
-            if (pollStartTs >= this.fapiRateLimitedUntilTs) {
+            if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
               try {
                 if (want.has("open_interest") || want.has("open_interest_value")) {
                   const oiRes = (await this.fetchBinanceJson(
@@ -2810,7 +3104,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   ): Promise<OrderBookSummaryRecord | null> {
     const rawSymbol = toBinanceRawSymbol(instrument);
     const isSpot = instrument.contractType === "spot";
-    if (!isSpot && this.now() < this.fapiRateLimitedUntilTs) {
+    const obScope = isSpot ? "spot" : "fapi";
+    if (this.now() < this.rateLimitedUntilByScope[obScope]) {
       return null;
     }
     const url = isSpot
@@ -2945,6 +3240,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
   async close(): Promise<void> {
     this.closed = true;
+    if (this.clockSkewTimer !== null) {
+      clearInterval(this.clockSkewTimer);
+      this.clockSkewTimer = null;
+    }
     for (const socket of this.activeForceOrderSockets) {
       try {
         socket.close();
