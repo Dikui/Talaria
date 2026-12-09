@@ -292,6 +292,12 @@ export interface TalariaGatewayProviderOptions {
     readonly barCount: number;
     readonly bars?: readonly OHLCV[];
   }) => void;
+  readonly onBackfillNeedsReload?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly reason: "gap_heal" | "catchup";
+    readonly barCount: number;
+  }) => void;
 }
 
 /**
@@ -305,6 +311,7 @@ export class TalariaGatewayProvider implements DataProvider {
   private readonly gatewayClient: TalariaGatewayClient;
   private readonly onLoadingChange?: (loadingCount: number) => void;
   private readonly onBarsLoaded?: TalariaGatewayProviderOptions["onBarsLoaded"];
+  private readonly onBackfillNeedsReload?: TalariaGatewayProviderOptions["onBackfillNeedsReload"];
 
   private supportedTimeframes: readonly Timeframe[];
   private supportedTimeframesSet: Set<Timeframe>;
@@ -320,6 +327,7 @@ export class TalariaGatewayProvider implements DataProvider {
     string,
     { readonly time: number; readonly close: number }
   >();
+  private readonly marketsWithGapSlots = new Set<string>();
   private gatewayEventUnsub: (() => void) | null = null;
 
   constructor(options: TalariaGatewayProviderOptions) {
@@ -332,6 +340,7 @@ export class TalariaGatewayProvider implements DataProvider {
     this.gatewayClient = options.gatewayClient;
     this.onLoadingChange = options.onLoadingChange;
     this.onBarsLoaded = options.onBarsLoaded;
+    this.onBackfillNeedsReload = options.onBackfillNeedsReload;
     this.supportedTimeframes =
       options.supportedTimeframes && options.supportedTimeframes.length > 0
         ? [...options.supportedTimeframes]
@@ -494,9 +503,9 @@ export class TalariaGatewayProvider implements DataProvider {
       if (range.limit !== undefined && result.length > range.limit) {
         result = result.slice(-Math.max(1, Math.trunc(range.limit)));
       }
+      const marketKey = `${inst.instrumentId}|${talariaTf}`;
       if (result.length > 0) {
         const latest = result[result.length - 1]!;
-        const marketKey = `${inst.instrumentId}|${talariaTf}`;
         const prevLatest = this.lastRealBarByMarket.get(marketKey);
         if (!prevLatest || latest.time >= prevLatest.time) {
           this.lastRealBarByMarket.set(marketKey, {
@@ -511,7 +520,13 @@ export class TalariaGatewayProvider implements DataProvider {
         barCount: result.length,
         bars: result,
       });
-      return expandOhlcvGapSlots(result, talariaTf);
+      const expanded = expandOhlcvGapSlots(result, talariaTf);
+      if (expanded.length > result.length) {
+        this.marketsWithGapSlots.add(marketKey);
+      } else if (range.to === undefined) {
+        this.marketsWithGapSlots.delete(marketKey);
+      }
+      return expanded;
     } finally {
       this.activeLoadsCount = Math.max(0, this.activeLoadsCount - 1);
       this.onLoadingChange?.(this.activeLoadsCount);
@@ -724,6 +739,9 @@ export class TalariaGatewayProvider implements DataProvider {
                 slotsInGap += 1;
                 cursor = expectedBarCloseTs(cursor, sub.talariaTimeframe);
               }
+              if (slotsInGap > 0) {
+                this.marketsWithGapSlots.add(`${tick.instrumentId}|${tick.timeframe}`);
+              }
             }
             if (!sub.lastBar || ohlcv.time >= sub.lastBar.time) {
               sub.lastBar = { time: ohlcv.time, close: ohlcv.close };
@@ -739,18 +757,58 @@ export class TalariaGatewayProvider implements DataProvider {
           ),
         );
         if (matchingBars.length === 0) return;
+        const marketKey = `${event.instrumentId}|${event.timeframe}`;
+        const matchingSubs: ActiveSubscription[] = [];
         for (const sub of this.subscriptions.values()) {
           if (
             !sub.disposed &&
             sub.instrumentId === event.instrumentId &&
             sub.talariaTimeframe === event.timeframe
           ) {
-            for (const bar of matchingBars) {
-              if (!sub.lastBar || bar.time >= sub.lastBar.time) {
-                sub.lastBar = { time: bar.time, close: bar.close };
-              }
-              sub.onBar(bar);
+            matchingSubs.push(sub);
+          }
+        }
+        if (matchingSubs.length === 0) return;
+
+        const firstBar = matchingBars[0]!;
+        const lastBar = matchingBars[matchingBars.length - 1]!;
+        const fallbackLastBar = this.lastRealBarByMarket.get(marketKey) ?? null;
+        const needsReload =
+          this.marketsWithGapSlots.has(marketKey) ||
+          matchingSubs.some((sub) => {
+            const refLastBar = sub.lastBar ?? fallbackLastBar;
+            return (
+              refLastBar !== null &&
+              (firstBar.time <= refLastBar.time ||
+                (matchingBars.length >= 2 &&
+                  firstBar.time > expectedBarCloseTs(refLastBar.time, sub.talariaTimeframe)))
+            );
+          });
+
+        const prevLatest = this.lastRealBarByMarket.get(marketKey);
+        if (!prevLatest || lastBar.time >= prevLatest.time) {
+          this.lastRealBarByMarket.set(marketKey, {
+            time: lastBar.time,
+            close: lastBar.close,
+          });
+        }
+
+        if (needsReload) {
+          this.onBackfillNeedsReload?.({
+            instrumentId: event.instrumentId,
+            timeframe: event.timeframe,
+            reason: event.reason,
+            barCount: matchingBars.length,
+          });
+          return;
+        }
+
+        for (const sub of matchingSubs) {
+          for (const bar of matchingBars) {
+            if (!sub.lastBar || bar.time >= sub.lastBar.time) {
+              sub.lastBar = { time: bar.time, close: bar.close };
             }
+            sub.onBar(bar);
           }
         }
       }
@@ -774,6 +832,13 @@ export interface CreateTalariaProvidersOptions {
     readonly timeframe: Timeframe;
     readonly barCount: number;
     readonly bars?: readonly OHLCV[];
+  }) => void;
+  readonly onBackfillNeedsReload?: (info: {
+    readonly venue: string;
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly reason: "gap_heal" | "catchup";
+    readonly barCount: number;
   }) => void;
 }
 
@@ -826,6 +891,9 @@ export function createTalariaGatewayProviders(
         : undefined,
       onBarsLoaded: options.onBarsLoaded
         ? (info) => options.onBarsLoaded?.({ venue: venueName, ...info })
+        : undefined,
+      onBackfillNeedsReload: options.onBackfillNeedsReload
+        ? (info) => options.onBackfillNeedsReload?.({ venue: venueName, ...info })
         : undefined,
     });
     instances.set(venueName, provider);

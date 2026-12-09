@@ -19,6 +19,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
+import { buildCcxtProxyOptions, resolveUpstreamProxyUrl } from "./proxy-support.js";
 import {
   computeEligibleClosedEndTs,
   deriveCoverageFromBars,
@@ -220,6 +221,7 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
+  readonly proxyUrl?: string | null;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
@@ -423,6 +425,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }>
   >();
   private fapiRateLimitedUntilTs = 0;
+  private readonly explicitProxyUrl: string | null | undefined;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -447,6 +450,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
+    this.explicitProxyUrl = options.proxyUrl;
   }
 
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
@@ -621,9 +625,18 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.zipRowCache.set(zipUrl, rows);
   }
 
+  private resolveCcxtProxyOptions(): Record<string, unknown> {
+    return buildCcxtProxyOptions(
+      resolveUpstreamProxyUrl({ explicitProxy: this.explicitProxyUrl }),
+    );
+  }
+
   private getRest(): CcxtRestLike {
     if (!this.restClient) {
-      this.restClient = new ccxt.binanceusdm({ enableRateLimit: true }) as unknown as CcxtRestLike;
+      this.restClient = new ccxt.binanceusdm({
+        enableRateLimit: true,
+        ...this.resolveCcxtProxyOptions(),
+      }) as unknown as CcxtRestLike;
     }
     return this.restClient;
   }
@@ -633,7 +646,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (this.injectedRestOnly && this.restClient) {
         return this.restClient;
       }
-      this.spotRestClient = new ccxt.binance({ enableRateLimit: true }) as unknown as CcxtRestLike;
+      this.spotRestClient = new ccxt.binance({
+        enableRateLimit: true,
+        ...this.resolveCcxtProxyOptions(),
+      }) as unknown as CcxtRestLike;
     }
     return this.spotRestClient;
   }
@@ -644,7 +660,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
   private getWs(): CcxtWsLike {
     if (!this.wsClient) {
-      this.wsClient = new ccxt.pro.binanceusdm({ enableRateLimit: true }) as unknown as CcxtWsLike;
+      this.wsClient = new ccxt.pro.binanceusdm({
+        enableRateLimit: true,
+        ...this.resolveCcxtProxyOptions(),
+      }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
   }
@@ -655,7 +674,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         if (this.injectedWsOnly && this.wsClient) {
           return this.wsClient;
         }
-        this.spotWsClient = new ccxt.pro.binance({ enableRateLimit: true }) as unknown as CcxtWsLike;
+        this.spotWsClient = new ccxt.pro.binance({
+          enableRateLimit: true,
+          ...this.resolveCcxtProxyOptions(),
+        }) as unknown as CcxtWsLike;
       }
       return this.spotWsClient;
     }

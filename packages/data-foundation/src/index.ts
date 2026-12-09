@@ -102,6 +102,21 @@ export {
 } from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export {
+  ConnectProxyAgent,
+  buildCcxtProxyOptions,
+  buildDaemonProxyEnv,
+  detectSystemHttpProxy,
+  mergeNoProxyList,
+  normalizeHttpProxyUrl,
+  parseElectronProxyString,
+  parseScutilProxyOutput,
+  resetSystemProxyCacheForTests,
+  resolveUpstreamProxyUrl,
+  type BuildDaemonProxyEnvOptions,
+  type DetectSystemHttpProxyOptions,
+  type ResolveUpstreamProxyUrlOptions,
+} from "./proxy-support.js";
+export {
   DEFAULT_VIEWING_CACHE_MAX_BARS,
   DEFAULT_VIEWING_CACHE_MAX_DAYS,
   ViewingCacheStore,

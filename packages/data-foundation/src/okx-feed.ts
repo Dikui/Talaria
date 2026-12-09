@@ -17,6 +17,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
+import { buildCcxtProxyOptions, resolveUpstreamProxyUrl } from "./proxy-support.js";
 import {
   alignBarOpenFloor,
   computeEligibleClosedEndTs,
@@ -81,6 +82,7 @@ export interface CcxtOkxFeedOptions {
   readonly derivPollIntervalMs?: number;
   readonly liqPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
+  readonly proxyUrl?: string | null;
 }
 
 const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
@@ -286,6 +288,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly liqPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
+  private readonly explicitProxyUrl: string | null | undefined;
 
   constructor(options: CcxtOkxFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -302,18 +305,31 @@ export class CcxtOkxFeed implements MarketFeed {
     this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
+    this.explicitProxyUrl = options.proxyUrl;
+  }
+
+  private resolveCcxtProxyOptions(): Record<string, unknown> {
+    return buildCcxtProxyOptions(
+      resolveUpstreamProxyUrl({ explicitProxy: this.explicitProxyUrl }),
+    );
   }
 
   private getRest(): CcxtRestLike {
     if (!this.restClient) {
-      this.restClient = new ccxt.okx({ enableRateLimit: true }) as unknown as CcxtRestLike;
+      this.restClient = new ccxt.okx({
+        enableRateLimit: true,
+        ...this.resolveCcxtProxyOptions(),
+      }) as unknown as CcxtRestLike;
     }
     return this.restClient;
   }
 
   private getWs(): CcxtWsLike {
     if (!this.wsClient) {
-      this.wsClient = new ccxt.pro.okx({ enableRateLimit: true }) as unknown as CcxtWsLike;
+      this.wsClient = new ccxt.pro.okx({
+        enableRateLimit: true,
+        ...this.resolveCcxtProxyOptions(),
+      }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
   }

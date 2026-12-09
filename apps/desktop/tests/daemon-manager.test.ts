@@ -482,6 +482,84 @@ process.once("SIGTERM", () => {
     await secondManager.forceStop({ includeDiscovered: true });
     await expect(fetch(`${recoveredConn.baseUrl}/health`)).rejects.toThrow();
   });
+
+  it("injects NODE_USE_ENV_PROXY=1, HTTP_PROXY, HTTPS_PROXY, and loopback-safe NO_PROXY into spawned daemon child env", async () => {
+    const dataDir = makeTempDir();
+    const envOutputPath = path.join(dataDir, "captured-env.json");
+    const mockDaemonScript = path.join(dataDir, "mock-daemon-proxy.mjs");
+    writeFileSync(
+      mockDaemonScript,
+      `
+import http from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const dataDirArgIdx = process.argv.indexOf("--data-dir");
+const dataDir = dataDirArgIdx >= 0 ? process.argv[dataDirArgIdx + 1] : process.env.TALARIA_DATA_DIR;
+writeFileSync(${JSON.stringify(envOutputPath)}, JSON.stringify({
+  NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? null,
+  HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+  NO_PROXY: process.env.NO_PROXY ?? null,
+}), "utf8");
+
+const runtimeDir = path.join(dataDir, "runtime");
+mkdirSync(runtimeDir, { recursive: true });
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, mode: "demo" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  writeFileSync(
+    path.join(runtimeDir, "service-descriptor.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port,
+      baseUrl: "http://127.0.0.1:" + port,
+      wsUrl: "ws://127.0.0.1:" + port + "/ws/events",
+      mcpUrl: "http://127.0.0.1:" + port + "/mcp",
+      mode: "demo",
+      startedTs: Date.now(),
+      tokens: { HUMAN: "tok-h-" + process.pid, EXTERNAL_AGENT: "tok-a", RESEARCH_SCRIPT: "tok-r" }
+    }),
+    "utf8",
+  );
+});
+process.once("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+      "utf8",
+    );
+
+    const manager = new DaemonManager({
+      dataDir,
+      mode: "demo",
+      daemonCliPath: mockDaemonScript,
+      startupTimeoutMs: 5_000,
+      resolveSystemProxy: async () => "http://127.0.0.1:7897",
+    });
+    cleanups.push(() => manager.forceStop({ includeDiscovered: true }));
+
+    await manager.ensureDaemon();
+    const captured = JSON.parse(readFileSync(envOutputPath, "utf8")) as {
+      NODE_USE_ENV_PROXY: string | null;
+      HTTP_PROXY: string | null;
+      HTTPS_PROXY: string | null;
+      NO_PROXY: string | null;
+    };
+    expect(captured.NODE_USE_ENV_PROXY).toBe("1");
+    expect(captured.HTTP_PROXY).toBe("http://127.0.0.1:7897");
+    expect(captured.HTTPS_PROXY).toBe("http://127.0.0.1:7897");
+    expect(captured.NO_PROXY).toContain("127.0.0.1");
+    expect(captured.NO_PROXY).toContain("localhost");
+    expect(captured.NO_PROXY).toContain("::1");
+  });
 });
 
 describe("workbench window title", () => {

@@ -9,9 +9,11 @@ import {
   Menu,
   nativeImage,
   Notification,
+  session,
   Tray,
   type BrowserWindowConstructorOptions,
 } from "electron";
+import { parseElectronProxyString } from "@talaria/daemon";
 import {
   TALARIA_IPC_CHANNELS,
   type DesktopDaemonStatus,
@@ -468,6 +470,14 @@ export async function startElectronWorkbench(
     ...(args.explicitKeepDaemonOnClose !== undefined
       ? { keepDaemonOnClose: args.explicitKeepDaemonOnClose }
       : {}),
+    resolveSystemProxy: async () => {
+      try {
+        const raw = await session.defaultSession.resolveProxy("https://fapi.binance.com");
+        return parseElectronProxyString(raw);
+      } catch {
+        return null;
+      }
+    },
   });
 
   let currentConnection = await manager.ensureDaemon();

@@ -580,4 +580,76 @@ describe("TalariaGatewayProvider", () => {
     );
     expect(capped).toHaveLength(7);
   });
+
+  it("calls onBackfillNeedsReload when market.bars_backfilled heals gap slots or older bars, but skips for contiguous forward catchup", async () => {
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 8, 20, 0, 0);
+    const t1 = t0 + hMs;
+    const t2 = t0 + 2 * hMs;
+    const t3 = t0 + 3 * hMs;
+
+    const onBackfillNeedsReload = vi.fn();
+    const { client, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => [makeBar(BINANCE_BTC.instrumentId, "1h", t0, "49000")],
+    });
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onBackfillNeedsReload,
+    });
+
+    const received: Array<{ time: number; volume?: number }> = [];
+    const unsub = provider.subscribe("BTC-USDT-PERP", "60", (bar) => {
+      received.push({ time: bar.time, volume: bar.volume });
+    });
+    await provider.getBars("BTC-USDT-PERP", "60", {});
+
+    // 1. Contiguous forward catchup (t1 right after t0) -> forwarded directly without reload
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t1 + 5_000,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "catchup",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "1h", t1, "49100")],
+    });
+    expect(onBackfillNeedsReload).not.toHaveBeenCalled();
+    expect(received.map((b) => b.time)).toEqual([t1]);
+
+    // 2. Live tick jumps from t1 to t3 -> gap slot injected at t2; subsequent backfill of t2 triggers reload
+    emitEvent({
+      type: "market.tick",
+      tsUtc: t3 + 5_000,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        tsEvent: t3,
+        tsAvailable: t3 + 5_000,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1h", t3, "49300"),
+        isBarClosed: false,
+      },
+    });
+    expect(received).toHaveLength(3); // t1, invisible slot t2, t3
+
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t3 + 6_000,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "gap_heal",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "1h", t2, "49200")],
+    });
+    expect(onBackfillNeedsReload).toHaveBeenCalledTimes(1);
+    expect(onBackfillNeedsReload).toHaveBeenCalledWith({
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "gap_heal",
+      barCount: 1,
+    });
+    // Must not push duplicate/stale t2 via sub.onBar when reload is requested
+    expect(received).toHaveLength(3);
+
+    unsub();
+  });
 });

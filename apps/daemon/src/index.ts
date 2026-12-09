@@ -15,3 +15,11 @@ export {
   buildDemoTick,
   type DemoFixturesBundle,
 } from "./demo-fixtures.js";
+export {
+  buildDaemonProxyEnv,
+  mergeNoProxyList,
+  normalizeHttpProxyUrl,
+  parseElectronProxyString,
+  parseScutilProxyOutput,
+  resolveUpstreamProxyUrl,
+} from "@talaria/data-foundation";

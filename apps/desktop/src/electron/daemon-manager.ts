@@ -6,6 +6,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
+  buildDaemonProxyEnv,
   resolveDefaultDataDir,
   startTalariaDaemon,
   type TalariaDaemon,
@@ -24,6 +25,7 @@ export interface DaemonManagerOptions {
   readonly inProcess?: boolean;
   readonly daemonCliPath?: string;
   readonly startupTimeoutMs?: number;
+  readonly resolveSystemProxy?: () => Promise<string | null> | string | null;
 }
 
 interface RawServiceDescriptor {
@@ -179,6 +181,7 @@ export class DaemonManager {
   private readonly inProcess: boolean;
   private readonly daemonCliPath: string;
   private readonly startupTimeoutMs: number;
+  private readonly resolveSystemProxy?: () => Promise<string | null> | string | null;
 
   private ownedProcess: ChildProcess | null = null;
   private ownedInProcess: TalariaDaemon | null = null;
@@ -202,6 +205,7 @@ export class DaemonManager {
     this.inProcess = options.inProcess ?? false;
     this.daemonCliPath = resolveDaemonCliPath(options.daemonCliPath);
     this.startupTimeoutMs = options.startupTimeoutMs ?? 15_000;
+    this.resolveSystemProxy = options.resolveSystemProxy;
   }
 
   getKeepDaemonOnClose(): boolean {
@@ -331,11 +335,22 @@ export class DaemonManager {
       args.push("--user-plugins-dir", this.userPluginsDir);
     }
 
+    let detectedSystemProxy: string | null = null;
+    if (this.resolveSystemProxy) {
+      try {
+        detectedSystemProxy = await Promise.resolve(this.resolveSystemProxy());
+      } catch {
+        detectedSystemProxy = null;
+      }
+    }
+    const proxyEnv = buildDaemonProxyEnv(process.env, detectedSystemProxy);
+
     const child = spawn(process.execPath, args, {
       detached: true,
       stdio: ["ignore", "ignore", "pipe"],
       env: {
         ...process.env,
+        ...proxyEnv,
         ELECTRON_RUN_AS_NODE: "1",
         TALARIA_DATA_DIR: this.dataDir,
       },
