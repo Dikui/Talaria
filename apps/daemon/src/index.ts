@@ -19,7 +19,9 @@ export {
   buildDaemonProxyEnv,
   mergeNoProxyList,
   normalizeHttpProxyUrl,
+  normalizeProxyUrl,
   parseElectronProxyString,
   parseScutilProxyOutput,
   resolveUpstreamProxyUrl,
+  shouldBypassProxy,
 } from "@talaria/data-foundation";

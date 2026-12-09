@@ -129,6 +129,29 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     await foundation.ingestBar(allBars[0]!);
 
+    const catchupPromise = new Promise<number[]>((resolve) => {
+      const unsub = foundation.onBarsBackfilled((ev) => {
+        if (ev.reason === "catchup") {
+          unsub();
+          resolve(ev.bars.map((b) => b.tsEvent));
+        }
+      });
+    });
+
+    const swrView = await foundation.queryPit({
+      instrumentId,
+      timeframe: "1m",
+      cutoffTs,
+      limitBars: 50,
+      includeDerivatives: false,
+    });
+    // SWR returns the local 1 bar immediately while catching up 600 bars asynchronously
+    expect(swrView.bars).toHaveLength(1);
+    expect(swrView.bars[0]!.tsEvent).toBe(t0);
+
+    const caughtUpTs = await catchupPromise;
+    expect(caughtUpTs).toHaveLength(600);
+
     const view = await foundation.queryPit({
       instrumentId,
       timeframe: "1m",
@@ -1358,6 +1381,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     // Repeat queryPit across multiple cooldown cycles (simulating 15s polling while FAPI is down)
     for (let round = 0; round < 3; round += 1) {
       clockTs += 20_000;
+      const beforeCount = observedStrictSince.length;
       const view = await foundation.queryPit({
         instrumentId,
         timeframe: "1h",
@@ -1366,6 +1390,11 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
         includeDerivatives: false,
       });
       expect(view.bars).toHaveLength(25);
+      for (let i = 0; i < 40 && observedStrictSince.length === beforeCount; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      // Allow background catchup + deep session history probe to settle before advancing next round
+      await new Promise((r) => setTimeout(r, 20));
       expect(foundation.getHotStats().hotBarCount).toBe(25);
     }
 
@@ -1462,7 +1491,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     await foundation.ingestBar(makeBar(instrumentId, "1h", t0, t0 + hMs));
     await foundation.ingestBar(makeBar(instrumentId, "1h", t0 + 2 * hMs, t0 + 3 * hMs));
 
-    // Trigger queryPit while unhealthy so degraded gap cooldown is armed
+    // Trigger queryPit while unhealthy so background degraded gap cooldown is armed
     await foundation.queryPit({
       instrumentId,
       timeframe: "1h",
@@ -1470,6 +1499,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       limitBars: 200,
       includeDerivatives: false,
     });
+    await new Promise((r) => setTimeout(r, 30));
 
     // Start realtime stream -> fails once and enters 60s RECONNECTING backoff
     const backfilledEvents: number[] = [];
@@ -1521,6 +1551,240 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     unsubBackfill();
     await iter.return?.();
+    await foundation.close();
+  });
+
+  // Provenance: Ticket 01 (SWR + Stale-If-Error + Cooldown + Single-Flight) | Scale: medium | Kind: spec
+  it("returns local bars immediately via SWR while upstream blocks, emits catchup notification, and cools down repeated catchup/empty failures", async () => {
+    const dataDir = makeTempDir();
+    const h1Ms = timeframeToMs("1h");
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Date.UTC(2026, 11, 8, 0, 0, 0);
+    let clockTs = t0 + 5 * h1Ms + 10_000;
+
+    const archivedId = "BINANCE:BTC-USDT-PERP";
+    const unarchivedId = "BINANCE:SOL-USDT-PERP";
+
+    let releaseBlockedFetch!: () => void;
+    const blockedGate = new Promise<void>((resolve) => {
+      releaseBlockedFetch = resolve;
+    });
+    let archivedFetchCalls = 0;
+    let emptyFetchCalls = 0;
+    let upstreamShouldFail = false;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        if (inst.instrumentId === archivedId) {
+          archivedFetchCalls += 1;
+          if (archivedFetchCalls === 1) {
+            await blockedGate;
+          }
+          if (upstreamShouldFail) {
+            throw new Error("Simulated upstream timeout");
+          }
+          const since = opts?.sinceTs ?? t0;
+          const until = opts?.untilTs ?? clockTs;
+          const out: BarRecord[] = [];
+          for (let ts = since; ts <= until; ts += h1Ms) {
+            if (ts <= t0 + 4 * h1Ms) {
+              out.push(makeBar(inst.instrumentId, tf, ts, clockTs, "92000"));
+            }
+          }
+          return out;
+        }
+        emptyFetchCalls += 1;
+        throw new Error("Simulated empty store upstream timeout");
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 30_000,
+      now: () => clockTs,
+    });
+
+    await foundation.promoteToArchivedDataset(archivedId, "manual_ingest");
+    await foundation.ingestBar(makeBar(archivedId, "1h", t0, t0 + h1Ms, "91000"));
+
+    const backfilledEvents: Array<{ reason: string; tsList: number[] }> = [];
+    const unsub = foundation.onBarsBackfilled((ev) => {
+      backfilledEvents.push({
+        reason: ev.reason,
+        tsList: ev.bars.map((b) => b.tsEvent),
+      });
+    });
+
+    // 1. Archived dataset has 1 local bar -> queryPit returns immediately even while upstream REST is blocked
+    const startMs = Date.now();
+    const swrArchived = await foundation.queryPit({
+      instrumentId: archivedId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(Date.now() - startMs).toBeLessThan(500);
+    expect(swrArchived.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+    // Unblock upstream catchup -> emits bars_backfilled(catchup) and subsequent queryPit sees all 5 bars
+    releaseBlockedFetch();
+    for (let i = 0; i < 40 && backfilledEvents.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(backfilledEvents).toEqual([
+      {
+        reason: "catchup",
+        tsList: [t0 + h1Ms, t0 + 2 * h1Ms, t0 + 3 * h1Ms, t0 + 4 * h1Ms],
+      },
+    ]);
+
+    const afterCatchup = await foundation.queryPit({
+      instrumentId: archivedId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(afterCatchup.bars).toHaveLength(5);
+
+    // 2. Archived needsForwardCatchup failure cooldown: advance 4h so catchup is needed again while upstream fails
+    upstreamShouldFail = true;
+    clockTs += 4 * h1Ms;
+    const callsBeforeCooldown = archivedFetchCalls;
+    await foundation.queryPit({
+      instrumentId: archivedId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    for (let i = 0; i < 40 && archivedFetchCalls === callsBeforeCooldown; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(archivedFetchCalls).toBe(callsBeforeCooldown + 1);
+
+    // Repeated query within 30s cooldown must NOT re-trigger upstream fetch
+    clockTs += 10_000;
+    await foundation.queryPit({
+      instrumentId: archivedId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(archivedFetchCalls).toBe(callsBeforeCooldown + 1);
+
+    // After 30s cooldown expires and upstream recovers, background catchup runs again
+    upstreamShouldFail = false;
+    clockTs += 25_000;
+    await foundation.queryPit({
+      instrumentId: archivedId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    for (let i = 0; i < 40 && archivedFetchCalls === callsBeforeCooldown + 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(archivedFetchCalls).toBe(callsBeforeCooldown + 2);
+
+    // 3. Empty store first-screen fill failure cooldown (including across 1m bar rollover)
+    clockTs = Math.floor(clockTs / m1Ms) * m1Ms + 50_000;
+    const empty1 = await foundation.queryPit({
+      instrumentId: unarchivedId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(empty1.bars).toEqual([]);
+    expect(emptyFetchCalls).toBe(1);
+
+    // Advance 20s across a 1m bar boundary while still within 30s cooldown -> must stay cooled down
+    clockTs += 20_000;
+    const empty2 = await foundation.queryPit({
+      instrumentId: unarchivedId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(empty2.bars).toEqual([]);
+    expect(emptyFetchCalls).toBe(1);
+    expect(foundation.isArchivedInstrument(unarchivedId)).toBe(false);
+
+    unsub();
+    await foundation.close();
+  });
+
+  // Provenance: Ticket 01 (ensureRecentHistory single-flight exception isolation) | Scale: small | Kind: regression
+  it("catches upstream errors inside ensureRecentHistory single-flight tasks so concurrent queryPit degrades cleanly without rejecting", async () => {
+    const dataDir = makeTempDir();
+    const t0 = Date.UTC(2026, 11, 8, 12, 0, 0);
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    let releaseFetch!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    let fetchCalls = 0;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        fetchCalls += 1;
+        await gate;
+        throw new Error("Simulated ECONNREFUSED / proxy failure");
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 30_000,
+      now: () => t0,
+    });
+
+    const ensurePromise = foundation.ensureRecentHistory(targetId, "15m", 200);
+    await Promise.resolve();
+    const queryPromise = foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: t0,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    await Promise.resolve();
+    releaseFetch();
+
+    // Neither ensureRecentHistory nor the coalesced queryPit may throw/reject
+    const [, view] = await Promise.all([ensurePromise, queryPromise]);
+    expect(view.bars).toEqual([]);
+    expect(fetchCalls).toBe(1);
+
+    // Subsequent queryPit within cooldown stays degraded cleanly without retrying upstream
+    const afterView = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: t0 + 5_000,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(afterView.bars).toEqual([]);
+    expect(fetchCalls).toBe(1);
+
     await foundation.close();
   });
 });

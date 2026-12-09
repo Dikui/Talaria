@@ -19,7 +19,14 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
-import { buildCcxtProxyOptions, resolveUpstreamProxyUrl } from "./proxy-support.js";
+import {
+  DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
+  buildCcxtProxyOptions,
+  createProxiedFetch,
+  createProxiedWebSocket,
+  resolveUpstreamProxyUrl,
+  runWithRequestTimeout,
+} from "./proxy-support.js";
 import {
   computeEligibleClosedEndTs,
   deriveCoverageFromBars,
@@ -222,6 +229,7 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly derivPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
+  readonly restTimeoutMs?: number;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
@@ -426,6 +434,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   >();
   private fapiRateLimitedUntilTs = 0;
   private readonly explicitProxyUrl: string | null | undefined;
+  private readonly restTimeoutMs: number;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -440,17 +449,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       options.restClient || options.wsClient || options.spotRestClient || options.spotWsClient,
     );
     this.hasCustomFetchFn = Boolean(options.fetchFn);
+    this.explicitProxyUrl = options.proxyUrl;
+    this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
     this.fetchFn =
       options.fetchFn ??
-      ((input, init) =>
-        fetch(input, init) as unknown as ReturnType<BinanceFetchLike>);
+      (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
     this.forceOrderWsFactory = options.forceOrderWsFactory;
     this.klineWsFactory = options.klineWsFactory;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
-    this.explicitProxyUrl = options.proxyUrl;
   }
 
   private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
@@ -460,49 +469,51 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         `Binance FAPI rate-limited until ${new Date(this.fapiRateLimitedUntilTs).toISOString()} (${this.fapiRateLimitedUntilTs}) for ${url}`,
       );
     }
-    const res = await this.fetchFn(url, { signal });
-    if (!res.ok) {
-      let bodyText = "";
-      if (isFapi && (res.status === 418 || res.status === 429)) {
-        const nowTs = this.now();
-        if (typeof res.text === "function") {
-          bodyText = await res.text().catch(() => "");
-        }
-        if (!bodyText) {
-          const parsedBody = await res.json().catch(() => null);
-          if (parsedBody && typeof parsedBody === "object") {
-            const msgVal = (parsedBody as { msg?: unknown }).msg;
-            if (typeof msgVal === "string") {
-              bodyText = msgVal;
+    return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
+      const res = await this.fetchFn(url, { signal: effectiveSignal });
+      if (!res.ok) {
+        let bodyText = "";
+        if (isFapi && (res.status === 418 || res.status === 429)) {
+          const nowTs = this.now();
+          if (typeof res.text === "function") {
+            bodyText = await res.text().catch(() => "");
+          }
+          if (!bodyText) {
+            const parsedBody = await res.json().catch(() => null);
+            if (parsedBody && typeof parsedBody === "object") {
+              const msgVal = (parsedBody as { msg?: unknown }).msg;
+              if (typeof msgVal === "string") {
+                bodyText = msgVal;
+              }
             }
           }
+          let untilTs = 0;
+          const banMatch = /banned until (\d+)/.exec(bodyText);
+          const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
+          if (parsedBanTs !== null && parsedBanTs > nowTs) {
+            untilTs = parsedBanTs;
+          } else {
+            const retryAfterRaw = res.headers?.get?.("retry-after") ?? undefined;
+            const retryAfterSec = parseSafeInt(retryAfterRaw);
+            untilTs =
+              retryAfterSec !== null && retryAfterSec > 0
+                ? nowTs + retryAfterSec * 1_000
+                : nowTs + 60_000;
+          }
+          this.fapiRateLimitedUntilTs = Math.max(
+            this.fapiRateLimitedUntilTs,
+            Math.max(untilTs, nowTs + 5_000),
+          );
         }
-        let untilTs = 0;
-        const banMatch = /banned until (\d+)/.exec(bodyText);
-        const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
-        if (parsedBanTs !== null && parsedBanTs > nowTs) {
-          untilTs = parsedBanTs;
-        } else {
-          const retryAfterRaw = res.headers?.get?.("retry-after") ?? undefined;
-          const retryAfterSec = parseSafeInt(retryAfterRaw);
-          untilTs =
-            retryAfterSec !== null && retryAfterSec > 0
-              ? nowTs + retryAfterSec * 1_000
-              : nowTs + 60_000;
-        }
-        this.fapiRateLimitedUntilTs = Math.max(
-          this.fapiRateLimitedUntilTs,
-          Math.max(untilTs, nowTs + 5_000),
+        const snippet = bodyText.trim().slice(0, 200);
+        throw new Error(
+          snippet
+            ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
+            : `Binance HTTP ${res.status} for ${url}`,
         );
       }
-      const snippet = bodyText.trim().slice(0, 200);
-      throw new Error(
-        snippet
-          ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
-          : `Binance HTTP ${res.status} for ${url}`,
-      );
-    }
-    return res.json();
+      return res.json();
+    });
   }
 
   private async fetchBinanceVisionZipRowsWithStatus(
@@ -523,21 +534,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       readonly failed: boolean;
     }> => {
       try {
-        const res = await this.fetchFn(zipUrl);
-        if (!res.ok) {
-          if (res.status === 404) {
-            this.putZipRowCache(zipUrl, []);
-            return { rows: [], failed: false };
+        return await runWithRequestTimeout(this.restTimeoutMs, undefined, async (effectiveSignal) => {
+          const res = await this.fetchFn(zipUrl, { signal: effectiveSignal });
+          if (!res.ok) {
+            if (res.status === 404) {
+              this.putZipRowCache(zipUrl, []);
+              return { rows: [], failed: false };
+            }
+            return { rows: [], failed: true };
           }
-          return { rows: [], failed: true };
-        }
-        const buf = Buffer.from(await res.arrayBuffer());
-        const parsedRows: (readonly string[])[] = [];
-        for (const entry of extractZipTextEntries(buf)) {
-          parsedRows.push(...parseCsvRows(entry.text));
-        }
-        this.putZipRowCache(zipUrl, parsedRows);
-        return { rows: parsedRows, failed: false };
+          const buf = Buffer.from(await res.arrayBuffer());
+          const parsedRows: (readonly string[])[] = [];
+          for (const entry of extractZipTextEntries(buf)) {
+            parsedRows.push(...parseCsvRows(entry.text));
+          }
+          this.putZipRowCache(zipUrl, parsedRows);
+          return { rows: parsedRows, failed: false };
+        });
       } catch {
         return { rows: [], failed: true };
       }
@@ -625,9 +638,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.zipRowCache.set(zipUrl, rows);
   }
 
-  private resolveCcxtProxyOptions(): Record<string, unknown> {
+  private resolveCcxtProxyOptions(targetUrl: string): Record<string, unknown> {
     return buildCcxtProxyOptions(
       resolveUpstreamProxyUrl({ explicitProxy: this.explicitProxyUrl }),
+      { targetUrl },
     );
   }
 
@@ -635,7 +649,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (!this.restClient) {
       this.restClient = new ccxt.binanceusdm({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(),
+        timeout: this.restTimeoutMs,
+        ...this.resolveCcxtProxyOptions(BINANCE_FAPI_BASE),
       }) as unknown as CcxtRestLike;
     }
     return this.restClient;
@@ -648,7 +663,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
       this.spotRestClient = new ccxt.binance({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(),
+        timeout: this.restTimeoutMs,
+        ...this.resolveCcxtProxyOptions(BINANCE_SPOT_BASE),
       }) as unknown as CcxtRestLike;
     }
     return this.spotRestClient;
@@ -662,7 +678,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (!this.wsClient) {
       this.wsClient = new ccxt.pro.binanceusdm({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(),
+        ...this.resolveCcxtProxyOptions(BINANCE_FSTREAM_WS_BASE),
       }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
@@ -676,7 +692,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
         this.spotWsClient = new ccxt.pro.binance({
           enableRateLimit: true,
-          ...this.resolveCcxtProxyOptions(),
+          ...this.resolveCcxtProxyOptions(BINANCE_SPOT_WS_BASE),
         }) as unknown as CcxtWsLike;
       }
       return this.spotWsClient;
@@ -1702,11 +1718,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const batchPayloads = await Promise.all(
             batch.map(async (zipUrl) => {
               try {
-                const zipRes = await this.fetchFn(zipUrl);
-                if (!zipRes.ok) return null;
-                const buf = Buffer.from(await zipRes.arrayBuffer());
-                const receiptTs = this.now();
-                return { buf, receiptTs };
+                return await runWithRequestTimeout(this.restTimeoutMs, undefined, async (effectiveSignal) => {
+                  const zipRes = await this.fetchFn(zipUrl, { signal: effectiveSignal });
+                  if (!zipRes.ok) return null;
+                  const buf = Buffer.from(await zipRes.arrayBuffer());
+                  const receiptTs = this.now();
+                  return { buf, receiptTs };
+                });
               } catch {
                 return null;
               }
@@ -2188,7 +2206,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const url = `${baseWs}/${rawSymbol.toLowerCase()}@kline_${timeframe}`;
     const factory =
       this.klineWsFactory ??
-      ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
+      ((wsUrl: string) =>
+        createProxiedWebSocket(wsUrl, {
+          explicitProxy: this.explicitProxyUrl,
+        }) as unknown as WebSocketLike);
     const socket = factory(url);
     this.activeKlineSockets.add(socket);
 
@@ -2653,7 +2674,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@forceOrder`;
     const factory =
       this.forceOrderWsFactory ??
-      ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
+      ((wsUrl: string) =>
+        createProxiedWebSocket(wsUrl, {
+          explicitProxy: this.explicitProxyUrl,
+        }) as unknown as WebSocketLike);
     const socket = factory(url);
     this.activeForceOrderSockets.add(socket);
     const queue: LiquidationRecord[] = [];

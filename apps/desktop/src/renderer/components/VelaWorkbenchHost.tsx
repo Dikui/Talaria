@@ -7,6 +7,7 @@ import enLocale from "@luxalgo/vela/locales/en";
 import zhHansLocale from "@luxalgo/vela/locales/zh-Hans";
 import type {
   AlertRule,
+  BarRecord,
   ChartOverlay,
   EvidenceSnapshot,
   Instrument,
@@ -133,6 +134,11 @@ export interface VelaWorkbenchHostProps {
   ) => () => void;
   readonly onRegisterChartReloader?: (reloader: () => Promise<void>) => () => void;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
+  readonly onActiveBarsLoaded?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly bars: readonly BarRecord[];
+  }) => void;
   readonly onWorkspaceLifecycle?: (ws: VelaWorkspaceLike) => (() => void) | void;
   readonly canMountWorkspace?: () => boolean;
   readonly createWorkspace?: (
@@ -267,6 +273,7 @@ export function VelaWorkbenchHost({
   onRegisterPanelNavigator,
   onRegisterChartReloader,
   onAlertsUnreadCountChange,
+  onActiveBarsLoaded,
   onWorkspaceLifecycle,
   canMountWorkspace = defaultCanMountVelaWorkspace,
   createWorkspace = defaultCreateWorkspace,
@@ -297,6 +304,11 @@ export function VelaWorkbenchHost({
   onRegisterChartReloaderRef.current = onRegisterChartReloader;
   const onAlertsUnreadCountChangeRef = useRef(onAlertsUnreadCountChange);
   onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
+  const onActiveBarsLoadedRef = useRef(onActiveBarsLoaded);
+  onActiveBarsLoadedRef.current = onActiveBarsLoaded;
+  const scheduleBackfillReloadRef = useRef<
+    ((instrumentId: string, timeframe: Timeframe, delayMs?: number) => void) | null
+  >(null);
 
   const effectivePlugins = pluginsProp ?? workbenchCtx?.plugins ?? EMPTY_PLUGINS;
   const effectiveDrafts = draftsProp ?? workbenchCtx?.drafts ?? EMPTY_DRAFTS;
@@ -647,16 +659,64 @@ export function VelaWorkbenchHost({
     };
   }, [gatewayClient]);
 
+  const notifyActiveBarsFromProvider = useCallback(
+    (venueName: string, instrumentId: string, timeframe: Timeframe) => {
+      const ws = workspaceRef.current;
+      const latestInstruments = initialConfigRef.current.instruments;
+      if (ws?.active) {
+        const resolvedActive = resolveInstrumentForSymbol(ws.active.symbol, latestInstruments);
+        const activeInstId = resolvedActive?.instrumentId ?? ws.active.symbol;
+        const activeTf = velaTimeframeToTalaria(ws.active.timeframe);
+        if ((activeInstId && activeInstId !== instrumentId) || (activeTf && activeTf !== timeframe)) {
+          return;
+        }
+      }
+      const cachedRecords = providersRef.current
+        .get(venueName)
+        ?.getCachedBarRecords(instrumentId, timeframe);
+      if (cachedRecords !== undefined) {
+        onActiveBarsLoadedRef.current?.({
+          instrumentId,
+          timeframe,
+          bars: cachedRecords,
+        });
+      }
+    },
+    [],
+  );
+
   const syncActiveMarketToContext = useCallback(() => {
     const ws = workspaceRef.current;
     const ctx = workbenchCtxRef.current;
     if (!ws || !ctx || ctx.focusedReplay || snapshotReplayStateRef.current.active) return;
     const activeCell = ws.active;
     if (!activeCell) return;
+    const tf = velaTimeframeToTalaria(activeCell.timeframe);
+    if (activeCell.symbol && tf) {
+      const resolvedActive = resolveInstrumentForSymbol(
+        activeCell.symbol,
+        initialConfigRef.current.instruments,
+      );
+      const activeInstId = resolvedActive?.instrumentId ?? activeCell.symbol;
+      const venueName =
+        resolvedActive?.venue.trim().toLowerCase() ??
+        (activeInstId.includes(":") ? activeInstId.split(":")[0]!.toLowerCase() : "");
+      if (venueName) {
+        const cachedRecords = providersRef.current
+          .get(venueName)
+          ?.getCachedBarRecords(activeInstId, tf);
+        if (cachedRecords !== undefined) {
+          onActiveBarsLoadedRef.current?.({
+            instrumentId: activeInstId,
+            timeframe: tf,
+            bars: cachedRecords,
+          });
+        }
+      }
+    }
     if (activeCell.symbol && activeCell.symbol !== ctx.instrumentId) {
       ctx.setInstrumentId(activeCell.symbol);
     }
-    const tf = velaTimeframeToTalaria(activeCell.timeframe);
     if (tf && tf !== ctx.timeframe) {
       ctx.setTimeframe(tf);
     }
@@ -771,6 +831,7 @@ export function VelaWorkbenchHost({
       }, delayMs);
       backfillTimers.set(marketKey, timer);
     };
+    scheduleBackfillReloadRef.current = scheduleMarketBackfillReload;
 
     const flushMarketBackfillReload = async (marketKey: string): Promise<void> => {
       const target = queuedBackfillInfoByMarket.get(marketKey);
@@ -905,8 +966,9 @@ export function VelaWorkbenchHost({
         for (const c of loadingByVenue.values()) total += c;
         setLoadingCount(total);
       },
-      onBarsLoaded: ({ instrumentId, barCount }) => {
+      onBarsLoaded: ({ venue, instrumentId, timeframe, barCount }) => {
         setLastBarsLoaded({ instrumentId, barCount });
+        notifyActiveBarsFromProvider(venue, instrumentId, timeframe);
         refreshReplaySnapshot();
       },
       onBackfillNeedsReload: ({ instrumentId, timeframe }) => {
@@ -919,6 +981,7 @@ export function VelaWorkbenchHost({
       setMountedMode("fallback");
       return () => {
         disposed = true;
+        scheduleBackfillReloadRef.current = null;
         clearAllBackfillTimers();
         for (const p of providersRef.current.values()) p.destroy();
         providersRef.current.clear();
@@ -1202,6 +1265,7 @@ export function VelaWorkbenchHost({
 
     return () => {
       disposed = true;
+      scheduleBackfillReloadRef.current = null;
       clearAllBackfillTimers();
       for (const off of unsubs) off();
       for (const off of cellMarketUnsubs.values()) off();
@@ -1239,6 +1303,7 @@ export function VelaWorkbenchHost({
   }, [
     gatewayClient,
     mountUnlocked,
+    notifyActiveBarsFromProvider,
     refreshReplaySnapshot,
     syncActiveMarketToContext,
     syncFocusedStreams,
@@ -1316,9 +1381,13 @@ export function VelaWorkbenchHost({
           instruments,
           supportedTimeframes: cap?.bars.supportedTimeframes,
           onLoadingChange: (count) => setLoadingCount(count),
-          onBarsLoaded: ({ instrumentId, barCount }) => {
+          onBarsLoaded: ({ instrumentId, timeframe, barCount }) => {
             setLastBarsLoaded({ instrumentId, barCount });
+            notifyActiveBarsFromProvider(venueName, instrumentId, timeframe);
             refreshReplaySnapshot();
+          },
+          onBackfillNeedsReload: ({ instrumentId, timeframe }) => {
+            scheduleBackfillReloadRef.current?.(instrumentId, timeframe);
           },
         });
         providersRef.current.set(venueName, provider);
@@ -1344,7 +1413,15 @@ export function VelaWorkbenchHost({
         }
       }
     }
-  }, [gatewayClient, initialSymbol, instruments, refreshReplaySnapshot, venueCapabilities, venues]);
+  }, [
+    gatewayClient,
+    initialSymbol,
+    instruments,
+    notifyActiveBarsFromProvider,
+    refreshReplaySnapshot,
+    venueCapabilities,
+    venues,
+  ]);
 
   // Sync Output Source × kind filter into VelaCellBridgeCoordinator.
   useEffect(() => {
@@ -1847,7 +1924,11 @@ export function VelaWorkbenchHost({
       {instruments.length > 0 &&
         loadingCount === 0 &&
         lastBarsLoaded !== null &&
-        lastBarsLoaded.barCount === 0 && (
+        lastBarsLoaded.barCount === 0 &&
+        !(
+          workbenchCtx?.loadedMarket?.instrumentId === lastBarsLoaded.instrumentId &&
+          workbenchCtx.bars.length > 0
+        ) && (
           <div
             data-testid="vela-empty-bars"
             role="status"

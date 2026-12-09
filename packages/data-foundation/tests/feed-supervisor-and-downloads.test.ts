@@ -187,8 +187,28 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     });
     expect(earlyBaseline.bars).toHaveLength(1);
 
-    // Advance clock simulating restart 5 minutes later
+    // Advance clock simulating restart 5 minutes later: SWR returns local t0 immediately and catches up [t1, t2] asynchronously
     currentNow = t5;
+    const backfilledPromise = new Promise<number[]>((resolve) => {
+      const unsub = foundation.onBarsBackfilled((ev) => {
+        if (ev.reason === "catchup") {
+          unsub();
+          resolve(ev.bars.map((b) => b.tsEvent));
+        }
+      });
+    });
+    const swrInitial = await foundation.queryPit({
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: t5,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    expect(swrInitial.bars.map((b) => [b.tsEvent, b.tsAvailable])).toEqual([[t0, t0 + 60_000]]);
+
+    const caughtUpTs = await backfilledPromise;
+    expect(caughtUpTs).toEqual([t1, t2]);
+
     const liveCaughtUp = await foundation.queryPit({
       instrumentId: "OKX:BTC-USDT-PERP",
       timeframe: "1m",

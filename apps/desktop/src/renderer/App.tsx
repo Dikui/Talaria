@@ -31,6 +31,7 @@ import {
   type OrderBookSummaryRecord,
   type OutputSource,
   type PluginSeriesRenderMeta,
+  type PointInTimeView,
   type ProposalDraft,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -350,6 +351,14 @@ function extendTsBounds(
   };
 }
 
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const candidate = error as { readonly name?: unknown; readonly code?: unknown };
+  return candidate.name === "AbortError" || candidate.code === "ABORT_ERR";
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
@@ -472,6 +481,10 @@ export function App({
   const activeMarketRef = useRef(activeMarket);
   activeMarketRef.current = activeMarket;
   const marketReqSeqRef = useRef<number>(0);
+  const marketAbortRef = useRef<AbortController | null>(null);
+  const velaLoadedBarsRef = useRef<
+    Map<string, { readonly bars: readonly BarRecord[]; readonly receivedAt: number }>
+  >(new Map());
   const loadedMarketRef = useRef<ActiveMarket | null>(null);
   const marketLoadingRef = useRef<boolean>(marketData.loading);
   marketLoadingRef.current = marketData.loading;
@@ -502,6 +515,8 @@ export function App({
 
   useEffect(() => {
     return () => {
+      marketAbortRef.current?.abort();
+      marketAbortRef.current = null;
       if (historyTimerRef.current !== null) {
         clearTimeout(historyTimerRef.current);
         historyTimerRef.current = null;
@@ -823,21 +838,62 @@ export function App({
       instrumentChanged: boolean,
     ) => {
       const reqSeq = ++marketReqSeqRef.current;
+      marketAbortRef.current?.abort();
+      const controller = new AbortController();
+      marketAbortRef.current = controller;
+      const signal = controller.signal;
       if (historyTimerRef.current !== null) {
         clearTimeout(historyTimerRef.current);
         historyTimerRef.current = null;
       }
       marketLoadingMoreRef.current = false;
-      marketLoadingRef.current = true;
-      setMarketData((cur) => ({
-        ...cur,
-        loading: true,
-        loadingMoreHistory: false,
-        hasMoreHistory: true,
-        ...(instrumentChanged
-          ? { latestDerivatives: {}, derivatives: [], orderBookSummaries: [], liquidations: [] }
-          : {}),
-      }));
+
+      const cacheKey = `${targetInstrumentId}|${targetTimeframe}`;
+      const cachedVelaEntry = workspaceMountedRef.current
+        ? velaLoadedBarsRef.current.get(cacheKey)
+        : undefined;
+      const hasFreshVelaBars =
+        workspaceMountedRef.current &&
+        !instrumentChanged &&
+        cachedVelaEntry !== undefined &&
+        Date.now() - cachedVelaEntry.receivedAt < 10_000;
+      if (hasFreshVelaBars) {
+        velaLoadedBarsRef.current.delete(cacheKey);
+      }
+
+      if (hasFreshVelaBars && cachedVelaEntry) {
+        marketBarsRef.current = cachedVelaEntry.bars;
+        marketLoadingRef.current = false;
+        loadedMarketRef.current = {
+          instrumentId: targetInstrumentId,
+          timeframe: targetTimeframe,
+        };
+        setMarketData((cur) => ({
+          ...cur,
+          bars: cachedVelaEntry.bars,
+          loadedMarket: {
+            instrumentId: targetInstrumentId,
+            timeframe: targetTimeframe,
+          },
+          seriesByPlugin: {},
+          overlays: [],
+          lastPluginCutoffTs: {},
+          loading: false,
+          loadingMoreHistory: false,
+          hasMoreHistory: true,
+        }));
+      } else {
+        marketLoadingRef.current = true;
+        setMarketData((cur) => ({
+          ...cur,
+          loading: true,
+          loadingMoreHistory: false,
+          hasMoreHistory: true,
+          ...(instrumentChanged
+            ? { latestDerivatives: {}, derivatives: [], orderBookSummaries: [], liquidations: [] }
+            : {}),
+        }));
+      }
       if (instrumentChanged) {
         setLatestOrderBook(null);
         setRecentLiquidations([]);
@@ -846,13 +902,17 @@ export function App({
       setErrorBanner(null);
 
       const cutoffTs = Date.now();
-      const barsPromise = gatewayClient.queryBars(
-        targetInstrumentId,
-        targetTimeframe,
-        cutoffTs,
-        INITIAL_CHART_BARS,
-        true,
-      );
+      const barsPromise: Promise<PointInTimeView | null> = hasFreshVelaBars
+        ? Promise.resolve(null)
+        : gatewayClient.queryBars(
+            targetInstrumentId,
+            targetTimeframe,
+            cutoffTs,
+            INITIAL_CHART_BARS,
+            true,
+            undefined,
+            signal,
+          );
       const secondaryPromise = Promise.all([
         workspaceMountedRef.current
           ? Promise.resolve(null)
@@ -861,6 +921,7 @@ export function App({
               targetTimeframe,
               cutoffTs,
               INITIAL_CHART_BARS,
+              signal,
             ),
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         instrumentChanged
@@ -883,72 +944,75 @@ export function App({
       ]);
       void secondaryPromise.catch(() => {});
 
-      try {
-        const barsView = await barsPromise;
-        if (reqSeq !== marketReqSeqRef.current) {
-          return;
-        }
-        const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
-        if (instrumentChanged) {
-          for (const rec of barsView.derivatives) {
-            const prev = mergedDerivs[rec.kind];
-            if (!prev || rec.tsEvent >= prev.tsEvent) {
-              mergedDerivs[rec.kind] = rec;
+      if (!hasFreshVelaBars) {
+        try {
+          const barsView = await barsPromise;
+          if (signal.aborted || reqSeq !== marketReqSeqRef.current || !barsView) {
+            return;
+          }
+          const mergedDerivs: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
+          if (instrumentChanged) {
+            for (const rec of barsView.derivatives) {
+              const prev = mergedDerivs[rec.kind];
+              if (!prev || rec.tsEvent >= prev.tsEvent) {
+                mergedDerivs[rec.kind] = rec;
+              }
             }
           }
-        }
-        marketBarsRef.current = barsView.bars;
-        marketLoadingRef.current = false;
-        loadedMarketRef.current = {
-          instrumentId: targetInstrumentId,
-          timeframe: targetTimeframe,
-        };
-        setMarketData((cur) => ({
-          ...cur,
-          bars: barsView.bars,
-          loadedMarket: {
+          marketBarsRef.current = barsView.bars;
+          marketLoadingRef.current = false;
+          loadedMarketRef.current = {
             instrumentId: targetInstrumentId,
             timeframe: targetTimeframe,
-          },
-          seriesByPlugin: {},
-          overlays: [],
-          lastPluginCutoffTs: {},
-          loading: false,
-          ...(instrumentChanged
-            ? {
-                latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives },
-                derivatives: mergeDerivativeRecords(barsView.derivatives, cur.derivatives),
-                orderBookSummaries: mergeOrderBookSummaries(
-                  barsView.orderBookSummaries ?? [],
-                  cur.orderBookSummaries,
-                ),
-                liquidations: mergeLiquidationRecords(
-                  barsView.liquidations ?? [],
-                  cur.liquidations,
-                  liquidationDedupKey,
-                ),
-              }
-            : {
-                derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
-                orderBookSummaries: mergeOrderBookSummaries(
-                  cur.orderBookSummaries,
-                  barsView.orderBookSummaries ?? [],
-                ),
-                liquidations: mergeLiquidationRecords(
-                  cur.liquidations,
-                  barsView.liquidations ?? [],
-                  liquidationDedupKey,
-                ),
-              }),
-        }));
-        syncFallbackFocusedStream();
-      } catch (error) {
-        if (reqSeq === marketReqSeqRef.current) {
+          };
+          setMarketData((cur) => ({
+            ...cur,
+            bars: barsView.bars,
+            loadedMarket: {
+              instrumentId: targetInstrumentId,
+              timeframe: targetTimeframe,
+            },
+            seriesByPlugin: {},
+            overlays: [],
+            lastPluginCutoffTs: {},
+            loading: false,
+            ...(instrumentChanged
+              ? {
+                  latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives },
+                  derivatives: mergeDerivativeRecords(barsView.derivatives, cur.derivatives),
+                  orderBookSummaries: mergeOrderBookSummaries(
+                    barsView.orderBookSummaries ?? [],
+                    cur.orderBookSummaries,
+                  ),
+                  liquidations: mergeLiquidationRecords(
+                    barsView.liquidations ?? [],
+                    cur.liquidations,
+                    liquidationDedupKey,
+                  ),
+                }
+              : {
+                  derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
+                  orderBookSummaries: mergeOrderBookSummaries(
+                    cur.orderBookSummaries,
+                    barsView.orderBookSummaries ?? [],
+                  ),
+                  liquidations: mergeLiquidationRecords(
+                    cur.liquidations,
+                    barsView.liquidations ?? [],
+                    liquidationDedupKey,
+                  ),
+                }),
+          }));
+          syncFallbackFocusedStream();
+        } catch (error) {
+          if (signal.aborted || isAbortError(error) || reqSeq !== marketReqSeqRef.current) {
+            return;
+          }
           marketLoadingRef.current = false;
           setErrorBanner(error instanceof Error ? error.message : String(error));
           setMarketData((cur) => ({ ...cur, loading: false }));
+          return;
         }
-        return;
       }
 
       try {
@@ -960,7 +1024,7 @@ export function App({
           microState,
           feedStatusList,
         ] = await secondaryPromise;
-        if (reqSeq !== marketReqSeqRef.current) {
+        if (signal.aborted || reqSeq !== marketReqSeqRef.current) {
           return;
         }
         setMarketData((cur) => {
@@ -1010,8 +1074,13 @@ export function App({
           setFeedStatuses(feedStatusList);
         }
       } catch (error) {
-        if (reqSeq === marketReqSeqRef.current) {
-          setErrorBanner(error instanceof Error ? error.message : String(error));
+        if (signal.aborted || isAbortError(error) || reqSeq !== marketReqSeqRef.current) {
+          return;
+        }
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (marketAbortRef.current === controller) {
+          marketAbortRef.current = null;
         }
       }
     },
@@ -1020,6 +1089,10 @@ export function App({
 
   const refreshAll = useCallback(async () => {
     const reqSeq = ++marketReqSeqRef.current;
+    marketAbortRef.current?.abort();
+    const controller = new AbortController();
+    marketAbortRef.current = controller;
+    const signal = controller.signal;
     const targetInstrumentId = activeMarketRef.current.instrumentId;
     const targetTimeframe = activeMarketRef.current.timeframe;
     if (historyTimerRef.current !== null) {
@@ -1046,12 +1119,15 @@ export function App({
         cutoffTs,
         200,
         true,
+        undefined,
+        signal,
       );
       const chartStatePromise = gatewayClient.computeChartState(
         targetInstrumentId,
         targetTimeframe,
         cutoffTs,
         200,
+        signal,
       );
       void barsPromise.catch(() => {});
       void chartStatePromise.catch(() => {});
@@ -1241,10 +1317,15 @@ export function App({
       }));
       syncFallbackFocusedStream();
     } catch (error) {
-      if (reqSeq === marketReqSeqRef.current) {
-        marketLoadingRef.current = false;
-        setErrorBanner(error instanceof Error ? error.message : String(error));
-        setMarketData((cur) => ({ ...cur, loading: false }));
+      if (signal.aborted || isAbortError(error) || reqSeq !== marketReqSeqRef.current) {
+        return;
+      }
+      marketLoadingRef.current = false;
+      setErrorBanner(error instanceof Error ? error.message : String(error));
+      setMarketData((cur) => ({ ...cur, loading: false }));
+    } finally {
+      if (marketAbortRef.current === controller) {
+        marketAbortRef.current = null;
       }
     }
   }, [gatewayClient, setInstrumentId, syncFallbackFocusedStream]);
@@ -2678,6 +2759,43 @@ export function App({
     [],
   );
 
+  const handleVelaActiveBarsLoaded = useCallback(
+    (info: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly bars: readonly BarRecord[];
+    }) => {
+      const key = `${info.instrumentId}|${info.timeframe}`;
+      velaLoadedBarsRef.current.set(key, {
+        bars: info.bars,
+        receivedAt: Date.now(),
+      });
+      const curMarket = activeMarketRef.current;
+      if (
+        curMarket.instrumentId === info.instrumentId &&
+        curMarket.timeframe === info.timeframe &&
+        !focusedReplayRef.current
+      ) {
+        marketBarsRef.current = info.bars;
+        marketLoadingRef.current = false;
+        loadedMarketRef.current = {
+          instrumentId: info.instrumentId,
+          timeframe: info.timeframe,
+        };
+        setMarketData((cur) => ({
+          ...cur,
+          bars: info.bars,
+          loadedMarket: {
+            instrumentId: info.instrumentId,
+            timeframe: info.timeframe,
+          },
+          loading: false,
+        }));
+      }
+    },
+    [],
+  );
+
   const handleAlertsUnreadCountChange = useCallback((count: number) => {
     if (typeof window !== "undefined") {
       void window.talariaBridge?.setUnreadAlertCount?.(count)?.catch(() => {});
@@ -3355,6 +3473,7 @@ export function App({
             onRegisterPanelNavigator={handleRegisterPanelNavigator}
             onRegisterChartReloader={handleRegisterChartReloader}
             onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
+            onActiveBarsLoaded={handleVelaActiveBarsLoaded}
             canMountWorkspace={canMountWorkspace}
             createWorkspace={createWorkspace}
           />

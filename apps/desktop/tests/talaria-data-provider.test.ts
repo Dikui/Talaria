@@ -283,6 +283,8 @@ describe("TalariaGatewayProvider", () => {
       expect.any(Number),
       10,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
 
     await okx.getBars("BTC-USDT-PERP", "1D", { limit: 5 });
@@ -292,6 +294,8 @@ describe("TalariaGatewayProvider", () => {
       expect.any(Number),
       5,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
 
     // Unsupported timeframe throws DataUnavailableError
@@ -450,6 +454,8 @@ describe("TalariaGatewayProvider", () => {
       expect.any(Number),
       10,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
 
     // Explicit legacy ID still resolves to the legacy ID if specifically requested
@@ -460,10 +466,12 @@ describe("TalariaGatewayProvider", () => {
       expect.any(Number),
       10,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
   });
 
-  it("translates backward range.to queries to live cutoffTs + inclusive beforeTs while keeping open-ended queries 5-arg", async () => {
+  it("translates backward range.to queries to live cutoffTs + inclusive beforeTs while forwarding AbortSignal on open-ended queries", async () => {
     const { client, queryBarsSpy } = makeMockGatewayClient();
     const binance = new TalariaGatewayProvider({
       venue: "binance",
@@ -478,6 +486,8 @@ describe("TalariaGatewayProvider", () => {
       expect.any(Number),
       10,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
 
     const oldestTs = 1_650_000_000_000;
@@ -650,6 +660,151 @@ describe("TalariaGatewayProvider", () => {
     // Must not push duplicate/stale t2 via sub.onBar when reload is requested
     expect(received).toHaveLength(3);
 
+    unsub();
+  });
+
+  it("aborts superseded open-ended getBars queries on rapid timeframe switch and ignores AbortError silently", async () => {
+    const signalsByTf = new Map<Timeframe, AbortSignal>();
+    const resolvers = new Map<Timeframe, (view: PointInTimeView) => void>();
+    const rejecters = new Map<Timeframe, (err: unknown) => void>();
+    const loadingHistory: number[] = [];
+    const onBarsLoaded = vi.fn();
+
+    const queryBars = vi.fn(
+      (
+        instrumentId: string,
+        timeframe: Timeframe,
+        cutoffTs = Date.now(),
+        _limitBars = 200,
+        _includeDerivatives = false,
+        _beforeTs?: number,
+        signal?: AbortSignal,
+      ) =>
+        new Promise<PointInTimeView>((resolve, reject) => {
+          if (signal) {
+            signalsByTf.set(timeframe, signal);
+            signal.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("The operation was aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          }
+          resolvers.set(timeframe, (view) =>
+            resolve({ ...view, instrument: BINANCE_BTC, timeframe, cutoffTs }),
+          );
+          rejecters.set(timeframe, reject);
+        }),
+    );
+
+    const client = {
+      listInstruments: vi.fn(async () => [BINANCE_BTC]),
+      queryBars,
+      subscribeEvents: vi.fn(() => () => {}),
+    } as unknown as TalariaGatewayClient;
+
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onLoadingChange: (count) => loadingHistory.push(count),
+      onBarsLoaded,
+    });
+
+    const p1h = provider.getBars("BTC-USDT-PERP", "60", {});
+    const p30m = provider.getBars("BTC-USDT-PERP", "30", {});
+    const p15m = provider.getBars("BTC-USDT-PERP", "15", {});
+    const p5m = provider.getBars("BTC-USDT-PERP", "5", {});
+
+    // Wait for async instrument resolution microtasks if any
+    await Promise.resolve();
+
+    expect(signalsByTf.get("1h")?.aborted).toBe(true);
+    expect(signalsByTf.get("30m")?.aborted).toBe(true);
+    expect(signalsByTf.get("15m")?.aborted).toBe(true);
+    expect(signalsByTf.get("5m")?.aborted).toBe(false);
+
+    const t5m = Date.UTC(2026, 11, 9, 10, 0, 0);
+    resolvers.get("5m")!({
+      instrument: BINANCE_BTC,
+      timeframe: "5m",
+      cutoffTs: t5m,
+      bars: [makeBar(BINANCE_BTC.instrumentId, "5m", t5m, "50555")],
+      derivatives: [],
+    });
+
+    const [r1h, r30m, r15m, r5m] = await Promise.all([p1h, p30m, p15m, p5m]);
+    expect(r1h).toEqual([]);
+    expect(r30m).toEqual([]);
+    expect(r15m).toEqual([]);
+    expect(r5m.map((b) => [b.time, b.close])).toEqual([[t5m, 50555]]);
+
+    expect(onBarsLoaded).toHaveBeenCalledTimes(1);
+    expect(onBarsLoaded).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "5m",
+        barCount: 1,
+      }),
+    );
+    expect(loadingHistory[loadingHistory.length - 1]).toBe(0);
+    expect(provider.getCachedBarRecords(BINANCE_BTC.instrumentId, "5m")).toHaveLength(1);
+  });
+
+  it("propagates external AbortSignal via getBarsProgressive and delivers catchup into empty market", async () => {
+    const t0 = Date.UTC(2026, 11, 9, 8, 0, 0);
+    const { client, queryBarsSpy, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => [],
+    });
+    const onBarsLoaded = vi.fn();
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onBarsLoaded,
+    });
+
+    // External AbortSignal cancels getBarsProgressive cleanly
+    const externalAc = new AbortController();
+    queryBarsSpy.mockImplementationOnce(
+      (_instId, _tf, _cutoff, _limit, _inc, _before, signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        }),
+    );
+    const pAborted = provider.getBarsProgressive("BTC-USDT-PERP", "15", {}, () => {}, {
+      signal: externalAc.signal,
+    });
+    await Promise.resolve();
+    externalAc.abort();
+    expect(await pAborted).toEqual([]);
+    expect(onBarsLoaded).not.toHaveBeenCalled();
+
+    // Empty initial load followed by market.bars_backfilled updates empty state cleanly
+    await provider.getBars("BTC-USDT-PERP", "3", {});
+    expect(onBarsLoaded).toHaveBeenLastCalledWith(
+      expect.objectContaining({ timeframe: "3m", barCount: 0 }),
+    );
+    const received: number[] = [];
+    const unsub = provider.subscribe("BTC-USDT-PERP", "3", (bar) => received.push(bar.time));
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t0 + 180_000,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "3m",
+      reason: "catchup",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "3m", t0, "50111")],
+    });
+    expect(received).toEqual([t0]);
+    expect(onBarsLoaded).toHaveBeenLastCalledWith(
+      expect.objectContaining({ timeframe: "3m", barCount: 1 }),
+    );
+    expect(provider.getCachedBarRecords(BINANCE_BTC.instrumentId, "3m")).toHaveLength(1);
     unsub();
   });
 });

@@ -17,7 +17,13 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
-import { buildCcxtProxyOptions, resolveUpstreamProxyUrl } from "./proxy-support.js";
+import {
+  DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
+  buildCcxtProxyOptions,
+  createProxiedFetch,
+  resolveUpstreamProxyUrl,
+  runWithRequestTimeout,
+} from "./proxy-support.js";
 import {
   alignBarOpenFloor,
   computeEligibleClosedEndTs,
@@ -83,6 +89,7 @@ export interface CcxtOkxFeedOptions {
   readonly liqPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
+  readonly restTimeoutMs?: number;
 }
 
 const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
@@ -289,6 +296,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
   private readonly explicitProxyUrl: string | null | undefined;
+  private readonly restTimeoutMs: number;
 
   constructor(options: CcxtOkxFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -296,21 +304,22 @@ export class CcxtOkxFeed implements MarketFeed {
     this.injectedRestOnly = Boolean(options.restClient && !options.fetchFn);
     this.injectedWsClient = Boolean(options.wsClient);
     this.hasCustomFetchFn = Boolean(options.fetchFn);
+    this.explicitProxyUrl = options.proxyUrl;
+    this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
     this.fetchFn =
       options.fetchFn ??
-      ((input, init) =>
-        fetch(input, init) as unknown as ReturnType<OkxFetchLike>);
+      (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as OkxFetchLike);
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_DERIV_POLL_INTERVAL_MS;
     this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
-    this.explicitProxyUrl = options.proxyUrl;
   }
 
-  private resolveCcxtProxyOptions(): Record<string, unknown> {
+  private resolveCcxtProxyOptions(targetUrl = OKX_API_BASE): Record<string, unknown> {
     return buildCcxtProxyOptions(
       resolveUpstreamProxyUrl({ explicitProxy: this.explicitProxyUrl }),
+      { targetUrl },
     );
   }
 
@@ -318,7 +327,8 @@ export class CcxtOkxFeed implements MarketFeed {
     if (!this.restClient) {
       this.restClient = new ccxt.okx({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(),
+        timeout: this.restTimeoutMs,
+        ...this.resolveCcxtProxyOptions(OKX_API_BASE),
       }) as unknown as CcxtRestLike;
     }
     return this.restClient;
@@ -328,7 +338,7 @@ export class CcxtOkxFeed implements MarketFeed {
     if (!this.wsClient) {
       this.wsClient = new ccxt.pro.okx({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(),
+        ...this.resolveCcxtProxyOptions("wss://ws.okx.com:8443/ws/v5/public"),
       }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
@@ -342,15 +352,19 @@ export class CcxtOkxFeed implements MarketFeed {
   }
 
   private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
-    const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, { signal });
-    if (!res.ok) {
-      throw new Error(`OKX HTTP ${res.status} for ${pathWithQuery}`);
-    }
-    const body = (await res.json()) as { code?: string; msg?: string; data?: unknown };
-    if (body && typeof body === "object" && body.code !== undefined && body.code !== "0") {
-      throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
-    }
-    return body?.data ?? body;
+    return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
+      const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, {
+        signal: effectiveSignal,
+      });
+      if (!res.ok) {
+        throw new Error(`OKX HTTP ${res.status} for ${pathWithQuery}`);
+      }
+      const body = (await res.json()) as { code?: string; msg?: string; data?: unknown };
+      if (body && typeof body === "object" && body.code !== undefined && body.code !== "0") {
+        throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
+      }
+      return body?.data ?? body;
+    });
   }
 
   private async fetchArchiveRows(
@@ -388,9 +402,16 @@ export class CcxtOkxFeed implements MarketFeed {
               rows.push(...cached);
               continue;
             }
-            const zipRes = await this.fetchFn(url);
-            if (!zipRes.ok) continue;
-            const buf = Buffer.from(await zipRes.arrayBuffer());
+            const buf = await runWithRequestTimeout(
+              this.restTimeoutMs,
+              undefined,
+              async (effectiveSignal) => {
+                const zipRes = await this.fetchFn(url, { signal: effectiveSignal });
+                if (!zipRes.ok) return null;
+                return Buffer.from(await zipRes.arrayBuffer());
+              },
+            );
+            if (!buf) continue;
             const parsedRows: (readonly string[])[] = [];
             for (const entry of extractZipTextEntries(buf)) {
               parsedRows.push(...parseCsvRows(entry.text));
@@ -630,9 +651,12 @@ export class CcxtOkxFeed implements MarketFeed {
         let rows: unknown;
         try {
           rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
-        } catch {
+        } catch (err) {
           if (page === 0 && byTs.size === 0) {
-            throw new Error(`Failed to fetch OKX candles for ${instId}`);
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`Failed to fetch OKX candles for ${instId}: ${detail}`, {
+              cause: err,
+            });
           }
           degraded = true;
           completedNormally = true;

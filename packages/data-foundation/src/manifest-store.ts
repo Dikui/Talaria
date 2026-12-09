@@ -488,7 +488,7 @@ export class ManifestStore {
       .run(cacheKey, fingerprint, payloadJson, updatedTs);
   }
 
-  listCompactableBuckets(minPartitions = 8): ReadonlyArray<{
+  listCompactableBuckets(minPartitions = 4): ReadonlyArray<{
     readonly dataKind: PartitionDataKind;
     readonly instrumentId: string;
     readonly subKey: string;
@@ -504,7 +504,7 @@ export class ManifestStore {
         WHERE active = 1
         GROUP BY data_kind, instrument_id, sub_key, month_key
         HAVING COUNT(*) >= ?
-        ORDER BY COUNT(*) DESC, month_key DESC
+        ORDER BY COUNT(*) DESC, month_key DESC, instrument_id ASC, sub_key ASC
       `,
       )
       .all(minPartitions) as Array<{

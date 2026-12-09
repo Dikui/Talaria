@@ -12,6 +12,7 @@ import { DaemonManager } from "../src/electron/daemon-manager.js";
 import {
   createWorkbenchWindowOptions,
   parseDesktopCliArgs,
+  resolveElectronSystemProxy,
   suppressNativeWindowTitle,
 } from "../src/electron/main.js";
 import { acquireGlobalSingleInstance } from "../src/electron/single-instance.js";
@@ -559,6 +560,123 @@ process.once("SIGTERM", () => server.close(() => process.exit(0)));
     expect(captured.NO_PROXY).toContain("127.0.0.1");
     expect(captured.NO_PROXY).toContain("localhost");
     expect(captured.NO_PROXY).toContain("::1");
+  });
+
+  it("prioritizes explicit HTTPS_PROXY/ALL_PROXY over resolveSystemProxy and preserves loopback NO_PROXY", async () => {
+    const dataDir = makeTempDir();
+    const envOutputPath = path.join(dataDir, "captured-priority-env.json");
+    const mockDaemonScript = path.join(dataDir, "mock-daemon-priority.mjs");
+    writeFileSync(
+      mockDaemonScript,
+      `
+import http from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const dataDirArgIdx = process.argv.indexOf("--data-dir");
+const dataDir = dataDirArgIdx >= 0 ? process.argv[dataDirArgIdx + 1] : process.env.TALARIA_DATA_DIR;
+writeFileSync(${JSON.stringify(envOutputPath)}, JSON.stringify({
+  NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? null,
+  HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+  ALL_PROXY: process.env.ALL_PROXY ?? null,
+  NO_PROXY: process.env.NO_PROXY ?? null,
+}), "utf8");
+
+const runtimeDir = path.join(dataDir, "runtime");
+mkdirSync(runtimeDir, { recursive: true });
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, mode: "demo" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  writeFileSync(
+    path.join(runtimeDir, "service-descriptor.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port,
+      baseUrl: "http://127.0.0.1:" + port,
+      wsUrl: "ws://127.0.0.1:" + port + "/ws/events",
+      mcpUrl: "http://127.0.0.1:" + port + "/mcp",
+      mode: "demo",
+      startedTs: Date.now(),
+      tokens: { HUMAN: "tok-h-" + process.pid, EXTERNAL_AGENT: "tok-a", RESEARCH_SCRIPT: "tok-r" }
+    }),
+    "utf8",
+  );
+});
+process.once("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+      "utf8",
+    );
+
+    const prevAllProxy = process.env.ALL_PROXY;
+    const prevNoProxy = process.env.NO_PROXY;
+    process.env.ALL_PROXY = "socks5://127.0.0.1:1080";
+    process.env.NO_PROXY = "corp.internal";
+
+    try {
+      const manager = new DaemonManager({
+        dataDir,
+        mode: "demo",
+        daemonCliPath: mockDaemonScript,
+        startupTimeoutMs: 5_000,
+        resolveSystemProxy: async () => "http://127.0.0.1:7897",
+      });
+      cleanups.push(() => manager.forceStop({ includeDiscovered: true }));
+
+      await manager.ensureDaemon();
+      const captured = JSON.parse(readFileSync(envOutputPath, "utf8")) as {
+        NODE_USE_ENV_PROXY: string | null;
+        HTTP_PROXY: string | null;
+        HTTPS_PROXY: string | null;
+        ALL_PROXY: string | null;
+        NO_PROXY: string | null;
+      };
+      expect(captured.NODE_USE_ENV_PROXY).toBe("1");
+      expect(captured.HTTP_PROXY).toBe("socks5://127.0.0.1:1080");
+      expect(captured.HTTPS_PROXY).toBe("socks5://127.0.0.1:1080");
+      expect(captured.ALL_PROXY).toBe("socks5://127.0.0.1:1080");
+      expect(captured.NO_PROXY).toBe("corp.internal,127.0.0.1,localhost,::1");
+    } finally {
+      if (prevAllProxy === undefined) {
+        delete process.env.ALL_PROXY;
+      } else {
+        process.env.ALL_PROXY = prevAllProxy;
+      }
+      if (prevNoProxy === undefined) {
+        delete process.env.NO_PROXY;
+      } else {
+        process.env.NO_PROXY = prevNoProxy;
+      }
+    }
+  });
+
+  it("resolveElectronSystemProxy probes exchange URLs and supports HTTP, SOCKS5, DIRECT, and errors", async () => {
+    expect(
+      await resolveElectronSystemProxy(async () => "PROXY 127.0.0.1:7897; DIRECT"),
+    ).toBe("http://127.0.0.1:7897");
+
+    expect(
+      await resolveElectronSystemProxy(async (url) =>
+        url.includes("binance") ? "DIRECT" : "SOCKS5 127.0.0.1:1080",
+      ),
+    ).toBe("socks5://127.0.0.1:1080");
+
+    expect(await resolveElectronSystemProxy(async () => "DIRECT")).toBeNull();
+
+    expect(
+      await resolveElectronSystemProxy(async () => {
+        throw new Error("session unavailable");
+      }),
+    ).toBeNull();
   });
 });
 

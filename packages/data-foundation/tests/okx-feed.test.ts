@@ -5,6 +5,8 @@
  * Provenance: Ticket 02, spec.md, ADR-0003.
  * Scale: medium | Kind: spec
  */
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1119,5 +1121,50 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     const staleStep = await staleNextPromise;
     expect(staleStep.done).toBe(true);
     expect(staleCloseCalls).toBe(1);
+  });
+
+  it("enforces explicit restTimeoutMs on OKX REST requests and routes default fetch through proxyUrl", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+
+    let capturedSignal: AbortSignal | undefined;
+    const hangingFeed = new CcxtOkxFeed({
+      restTimeoutMs: 40,
+      fetchFn: (_url, init) => {
+        capturedSignal = init?.signal;
+        return new Promise(() => {});
+      },
+    });
+    const start = Date.now();
+    await expect(
+      hangingFeed.fetchHistoricalBars(okxBtc, "1h", { limit: 1 }),
+    ).rejects.toThrow(/timed out/i);
+    expect(Date.now() - start).toBeLessThan(1_500);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    const connectTargets: string[] = [];
+    const proxyServer = http.createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    proxyServer.on("connect", (req, socket) => {
+      connectTargets.push(req.url ?? "");
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const port = (proxyServer.address() as AddressInfo).port;
+      const proxiedFeed = new CcxtOkxFeed({
+        proxyUrl: `http://127.0.0.1:${port}`,
+        restTimeoutMs: 1_500,
+      });
+      await expect(proxiedFeed.fetchHistoricalBars(okxBtc, "1h", { limit: 1 })).rejects.toThrow();
+      expect(connectTargets).toContain("www.okx.com:443");
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
   });
 });

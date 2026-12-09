@@ -456,6 +456,8 @@ describe("VelaWorkbenchHost", () => {
       expect.any(Number),
       4,
       false,
+      undefined,
+      expect.any(AbortSignal),
     );
 
     // Theme & locale live sync

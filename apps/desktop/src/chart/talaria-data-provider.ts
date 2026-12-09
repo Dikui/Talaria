@@ -168,6 +168,35 @@ export function barRecordToOhlcv(bar: BarRecord): OHLCV | null {
     : { time: bar.tsEvent, open, high, low, close };
 }
 
+export function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const candidate = error as { readonly name?: unknown; readonly code?: unknown };
+  return candidate.name === "AbortError" || candidate.code === "ABORT_ERR";
+}
+
+function mergeBarRecords(
+  existing: readonly BarRecord[],
+  incoming: readonly BarRecord[],
+): BarRecord[] {
+  const byTs = new Map<number, BarRecord>();
+  for (const bar of existing) {
+    byTs.set(bar.tsEvent, bar);
+  }
+  for (const bar of incoming) {
+    const prev = byTs.get(bar.tsEvent);
+    if (
+      !prev ||
+      (bar.revision ?? 1) >= (prev.revision ?? 1) ||
+      bar.tsAvailable >= prev.tsAvailable
+    ) {
+      byTs.set(bar.tsEvent, bar);
+    }
+  }
+  return Array.from(byTs.values()).sort((a, b) => a.tsEvent - b.tsEvent);
+}
+
 export function normalizeOhlcvBars(bars: readonly BarRecord[]): OHLCV[] {
   const byTime = new Map<number, { readonly rev: number; readonly bar: OHLCV }>();
   for (const raw of bars) {
@@ -327,8 +356,12 @@ export class TalariaGatewayProvider implements DataProvider {
     string,
     { readonly time: number; readonly close: number }
   >();
+  private readonly barRecordsByMarket = new Map<string, BarRecord[]>();
+  private readonly liveAbortByInstrument = new Map<string, AbortController>();
+  private readonly activeAbortControllers = new Set<AbortController>();
   private readonly marketsWithGapSlots = new Set<string>();
   private gatewayEventUnsub: (() => void) | null = null;
+  private destroyed = false;
 
   constructor(options: TalariaGatewayProviderOptions) {
     const normalizedVenue = options.venue.trim().toLowerCase();
@@ -439,7 +472,26 @@ export class TalariaGatewayProvider implements DataProvider {
     };
   }
 
-  async getBars(ticker: string, timeframe: string, range: BarRange): Promise<OHLCV[]> {
+  getCachedBarRecords(instrumentId: string, timeframe: Timeframe): readonly BarRecord[] | undefined {
+    return this.barRecordsByMarket.get(`${instrumentId}|${timeframe}`);
+  }
+
+  async getBarsProgressive(
+    ticker: string,
+    timeframe: string,
+    range: BarRange,
+    _onBatch: (bars: OHLCV[]) => void,
+    opts?: { readonly signal?: AbortSignal },
+  ): Promise<OHLCV[]> {
+    return this.getBars(ticker, timeframe, range, opts?.signal);
+  }
+
+  async getBars(
+    ticker: string,
+    timeframe: string,
+    range: BarRange,
+    externalSignal?: AbortSignal,
+  ): Promise<OHLCV[]> {
     const talariaTf = velaTimeframeToTalaria(timeframe);
     if (!talariaTf || !this.supportedTimeframesSet.has(talariaTf)) {
       const finest = this.supportedTimeframes[0] ?? "1m";
@@ -453,8 +505,12 @@ export class TalariaGatewayProvider implements DataProvider {
       });
     }
 
+    if (this.destroyed || externalSignal?.aborted) {
+      return [];
+    }
+
     const inst = await this.resolveVenueInstrument(ticker);
-    if (!inst) {
+    if (!inst || this.destroyed || externalSignal?.aborted) {
       return [];
     }
 
@@ -464,46 +520,119 @@ export class TalariaGatewayProvider implements DataProvider {
     const limitBars = this.resolveLimitBars(talariaTf, range, toTs ?? cutoffTs);
     const beforeTs = toTs !== undefined ? toTs + 1 : undefined;
 
+    let controller: AbortController | null = null;
+    let detachExternalAbort: (() => void) | null = null;
+    if (!hasToBound) {
+      const prevController = this.liveAbortByInstrument.get(inst.instrumentId);
+      if (prevController) {
+        prevController.abort();
+        this.liveAbortByInstrument.delete(inst.instrumentId);
+      }
+      controller = new AbortController();
+      this.activeAbortControllers.add(controller);
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          const onExternalAbort = () => controller?.abort();
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+          detachExternalAbort = () => externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+      } else {
+        this.liveAbortByInstrument.set(inst.instrumentId, controller);
+      }
+    } else if (externalSignal) {
+      controller = new AbortController();
+      this.activeAbortControllers.add(controller);
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        const onExternalAbort = () => controller?.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        detachExternalAbort = () => externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+
+    const requestSignal = controller?.signal;
+    if (requestSignal?.aborted) {
+      detachExternalAbort?.();
+      if (controller) {
+        this.activeAbortControllers.delete(controller);
+        if (this.liveAbortByInstrument.get(inst.instrumentId) === controller) {
+          this.liveAbortByInstrument.delete(inst.instrumentId);
+        }
+      }
+      return [];
+    }
+
     this.activeLoadsCount += 1;
     this.onLoadingChange?.(this.activeLoadsCount);
     try {
       const view =
         beforeTs !== undefined
-          ? await this.gatewayClient.queryBars(
-              inst.instrumentId,
-              talariaTf,
-              cutoffTs,
-              limitBars,
-              false,
-              beforeTs,
-            )
-          : await this.gatewayClient.queryBars(
-              inst.instrumentId,
-              talariaTf,
-              cutoffTs,
-              limitBars,
-              false,
-            );
+          ? requestSignal
+            ? await this.gatewayClient.queryBars(
+                inst.instrumentId,
+                talariaTf,
+                cutoffTs,
+                limitBars,
+                false,
+                beforeTs,
+                requestSignal,
+              )
+            : await this.gatewayClient.queryBars(
+                inst.instrumentId,
+                talariaTf,
+                cutoffTs,
+                limitBars,
+                false,
+                beforeTs,
+              )
+          : requestSignal
+            ? await this.gatewayClient.queryBars(
+                inst.instrumentId,
+                talariaTf,
+                cutoffTs,
+                limitBars,
+                false,
+                undefined,
+                requestSignal,
+              )
+            : await this.gatewayClient.queryBars(
+                inst.instrumentId,
+                talariaTf,
+                cutoffTs,
+                limitBars,
+                false,
+              );
+      if (requestSignal?.aborted || this.destroyed) {
+        return [];
+      }
       if (view.instrument.venue.trim().toLowerCase() !== this.venue) {
         return [];
       }
-      let result = normalizeOhlcvBars(
-        view.bars.filter(
-          (bar) => bar.instrumentId === inst.instrumentId && bar.timeframe === talariaTf,
-        ),
+      const validRawBars = view.bars.filter(
+        (bar) => bar.instrumentId === inst.instrumentId && bar.timeframe === talariaTf,
       );
+      let result = normalizeOhlcvBars(validRawBars);
       if (range.from !== undefined) {
         const fromTs = range.from;
         result = result.filter((bar) => bar.time >= fromTs);
       }
       if (range.to !== undefined) {
-        const toTs = range.to;
-        result = result.filter((bar) => bar.time <= toTs);
+        const toTsBound = range.to;
+        result = result.filter((bar) => bar.time <= toTsBound);
       }
       if (range.limit !== undefined && result.length > range.limit) {
         result = result.slice(-Math.max(1, Math.trunc(range.limit)));
       }
       const marketKey = `${inst.instrumentId}|${talariaTf}`;
+      if (!hasToBound && range.from === undefined) {
+        this.barRecordsByMarket.set(marketKey, mergeBarRecords([], validRawBars));
+      } else {
+        const prevRecords = this.barRecordsByMarket.get(marketKey) ?? [];
+        this.barRecordsByMarket.set(marketKey, mergeBarRecords(prevRecords, validRawBars));
+      }
       if (result.length > 0) {
         const latest = result[result.length - 1]!;
         const prevLatest = this.lastRealBarByMarket.get(marketKey);
@@ -527,7 +656,19 @@ export class TalariaGatewayProvider implements DataProvider {
         this.marketsWithGapSlots.delete(marketKey);
       }
       return expanded;
+    } catch (error) {
+      if (requestSignal?.aborted || isAbortError(error) || this.destroyed) {
+        return [];
+      }
+      throw error;
     } finally {
+      detachExternalAbort?.();
+      if (controller) {
+        this.activeAbortControllers.delete(controller);
+        if (this.liveAbortByInstrument.get(inst.instrumentId) === controller) {
+          this.liveAbortByInstrument.delete(inst.instrumentId);
+        }
+      }
       this.activeLoadsCount = Math.max(0, this.activeLoadsCount - 1);
       this.onLoadingChange?.(this.activeLoadsCount);
     }
@@ -589,6 +730,13 @@ export class TalariaGatewayProvider implements DataProvider {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    for (const controller of this.activeAbortControllers) {
+      controller.abort();
+    }
+    this.activeAbortControllers.clear();
+    this.liveAbortByInstrument.clear();
+    this.barRecordsByMarket.clear();
     for (const sub of this.subscriptions.values()) {
       sub.disposed = true;
     }
@@ -751,13 +899,18 @@ export class TalariaGatewayProvider implements DataProvider {
           }
         }
       } else if (event.type === "market.bars_backfilled") {
-        const matchingBars = normalizeOhlcvBars(
-          event.bars.filter(
-            (b) => b.instrumentId === event.instrumentId && b.timeframe === event.timeframe,
-          ),
+        const validRawBars = event.bars.filter(
+          (b) => b.instrumentId === event.instrumentId && b.timeframe === event.timeframe,
         );
+        const matchingBars = normalizeOhlcvBars(validRawBars);
         if (matchingBars.length === 0) return;
         const marketKey = `${event.instrumentId}|${event.timeframe}`;
+        if (this.barRecordsByMarket.has(marketKey)) {
+          this.barRecordsByMarket.set(
+            marketKey,
+            mergeBarRecords(this.barRecordsByMarket.get(marketKey) ?? [], validRawBars),
+          );
+        }
         const matchingSubs: ActiveSubscription[] = [];
         for (const sub of this.subscriptions.values()) {
           if (
@@ -773,13 +926,15 @@ export class TalariaGatewayProvider implements DataProvider {
         const firstBar = matchingBars[0]!;
         const lastBar = matchingBars[matchingBars.length - 1]!;
         const fallbackLastBar = this.lastRealBarByMarket.get(marketKey) ?? null;
+        const wasEmpty =
+          fallbackLastBar === null && matchingSubs.every((sub) => sub.lastBar === null);
         const needsReload =
           this.marketsWithGapSlots.has(marketKey) ||
           matchingSubs.some((sub) => {
             const refLastBar = sub.lastBar ?? fallbackLastBar;
             return (
               refLastBar !== null &&
-              (firstBar.time <= refLastBar.time ||
+              (firstBar.time < refLastBar.time ||
                 (matchingBars.length >= 2 &&
                   firstBar.time > expectedBarCloseTs(refLastBar.time, sub.talariaTimeframe)))
             );
@@ -810,6 +965,15 @@ export class TalariaGatewayProvider implements DataProvider {
             }
             sub.onBar(bar);
           }
+        }
+
+        if (wasEmpty) {
+          this.onBarsLoaded?.({
+            instrumentId: event.instrumentId,
+            timeframe: event.timeframe,
+            barCount: matchingBars.length,
+            bars: matchingBars,
+          });
         }
       }
     });

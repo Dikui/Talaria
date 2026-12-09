@@ -1189,7 +1189,8 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     seedStore.appendBars(makeRangeBars(wsStart, wsStart + m1Ms, wsStart + 2 * m1Ms, 42_400));
     seedStore.close();
 
-    // Force a degraded fetch that only returns yesterday's Vision bars repeatedly
+    // Force a degraded fetch that only returns yesterday's Vision bars repeatedly (background SWR catchup)
+    const callsBeforeDegraded = fetchCalls.length;
     const degradedView1 = await foundation.queryPit({
       instrumentId: targetId,
       timeframe: "1m",
@@ -1197,6 +1198,10 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       limitBars: 200,
       includeDerivatives: false,
     });
+    for (let i = 0; i < 40 && fetchCalls.length === callsBeforeDegraded; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const callsBeforeSecondDegraded = fetchCalls.length;
     const degradedView2 = await foundation.queryPit({
       instrumentId: targetId,
       timeframe: "1m",
@@ -1204,14 +1209,37 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       limitBars: 200,
       includeDerivatives: false,
     });
+    for (let i = 0; i < 40 && fetchCalls.length === callsBeforeSecondDegraded; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 20));
     expect(degradedView1.bars.length).toBeLessThan(200);
     expect(degradedView2.bars.length).toBeLessThan(200);
     // Deduplicated writes: repeated Vision fallback must NOT bloat viewing_bars with 2x identical rows
     const statsWhileDegraded = foundation.getViewingCacheStats();
     expect(statsWhileDegraded.barCount).toBeLessThanOrEqual(108);
 
-    // 2. REST recovers: standard queryPit (beforeTs === undefined) detects & heals internal + tail gaps
+    // 2. REST recovers: standard queryPit (beforeTs === undefined) returns local SWR immediately and heals internal + tail gaps in background
     restHealthy = true;
+    const healedPromise = new Promise<void>((resolve) => {
+      const unsub = foundation.onBarsBackfilled((ev) => {
+        if (ev.bars.some((b) => b.tsEvent === nowTs - m1Ms)) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const swrView = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 200,
+      includeDerivatives: false,
+    });
+    expect(swrView.bars.length).toBeLessThan(200);
+    await healedPromise;
+    await new Promise((r) => setTimeout(r, 20));
+
     const healedLatest = await foundation.queryPit({
       instrumentId: targetId,
       timeframe: "1m",
@@ -1317,6 +1345,26 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       initialInstruments: [SOL_PERP],
       now: () => nowTs,
     });
+
+    const healedPromise = new Promise<void>((resolve) => {
+      const unsub = foundation.onBarsBackfilled((ev) => {
+        if (ev.bars.some((b) => b.tsEvent === t0 + 5 * m1Ms)) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    const swrView = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 20,
+      includeDerivatives: false,
+    });
+    expect(swrView.bars).toHaveLength(10);
+
+    await healedPromise;
 
     const view = await foundation.queryPit({
       instrumentId: targetId,
@@ -1862,6 +1910,126 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     expect(older.bars).toHaveLength(1_150);
     expect(older.bars[0]!.tsEvent).toBe(allBars[0]!.tsEvent);
 
+    await foundation.close();
+  });
+
+  // Provenance: Ticket 01 (Viewing Cache SWR + Tail Cooldown) | Scale: medium | Kind: spec
+  it("returns Viewing Cache bars immediately via SWR, pushes tail catchup via onBarsBackfilled, and applies tail cooldown across bar rollovers", async () => {
+    const dataDir = makeTempDir();
+    const m1Ms = timeframeToMs("1m");
+    const t0 = Date.UTC(2026, 11, 8, 10, 0, 0);
+    let clockTs = t0 + 3 * m1Ms + 50_000;
+    const targetId = "BINANCE:SOL-USDT-PERP";
+
+    const seedStore = new ViewingCacheStore(dataDir);
+    seedStore.appendBars([
+      makeClosedBar(targetId, "1m", t0, t0 + m1Ms, "180"),
+      makeClosedBar(targetId, "1m", t0 + m1Ms, t0 + 2 * m1Ms, "181"),
+    ]);
+    seedStore.close();
+
+    let releaseBlockedFetch!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlockedFetch = resolve;
+    });
+    let fetchCalls = 0;
+    let shouldFail = false;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          await gate;
+        }
+        if (shouldFail) {
+          throw new Error("Simulated REST failure");
+        }
+        const since = opts?.sinceTs ?? t0;
+        const until = opts?.untilTs ?? clockTs;
+        const out: BarRecord[] = [];
+        for (let ts = Math.ceil(since / m1Ms) * m1Ms; ts <= until; ts += m1Ms) {
+          out.push(makeClosedBar(inst.instrumentId, tf, ts, clockTs, "182"));
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 30_000,
+      initialInstruments: [SOL_PERP],
+      now: () => clockTs,
+    });
+
+    const backfilled: Array<{ reason: string; tsList: number[] }> = [];
+    const unsub = foundation.onBarsBackfilled((ev) => {
+      backfilled.push({ reason: ev.reason, tsList: ev.bars.map((b) => b.tsEvent) });
+    });
+
+    // 1. Immediate SWR return with 2 cached bars while upstream REST blocks
+    const tStart = Date.now();
+    const swrView = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(Date.now() - tStart).toBeLessThan(500);
+    expect(swrView.bars.map((b) => b.tsEvent)).toEqual([t0, t0 + m1Ms]);
+
+    // Unblock background catchup -> fills t0 + 2m and emits catchup event
+    releaseBlockedFetch();
+    for (
+      let i = 0;
+      i < 40 && !backfilled.some((ev) => ev.reason === "catchup" && ev.tsList.includes(t0 + 2 * m1Ms));
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(
+      backfilled.some((ev) => ev.reason === "catchup" && ev.tsList.includes(t0 + 2 * m1Ms)),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 2. Advance 2 minutes while upstream fails -> marks tail cooldown even if 1m boundary rolls over
+    shouldFail = true;
+    clockTs += 2 * m1Ms;
+    const callsBeforeFail = fetchCalls;
+    const staleWhileError = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(staleWhileError.bars).toHaveLength(100);
+    for (let i = 0; i < 40 && fetchCalls === callsBeforeFail; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(fetchCalls).toBe(callsBeforeFail + 1);
+
+    // Advance 20s across next minute rollover within 30s cooldown -> must NOT re-fetch
+    clockTs += 20_000;
+    const staleDuringCooldown = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(staleDuringCooldown.bars).toHaveLength(100);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(fetchCalls).toBe(callsBeforeFail + 1);
+    expect(foundation.isArchivedInstrument(targetId)).toBe(false);
+
+    unsub();
     await foundation.close();
   });
 });

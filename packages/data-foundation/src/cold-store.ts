@@ -675,7 +675,7 @@ export class ColdStore {
             : fallbackBounds;
 
         await conn.run(
-          `COPY compact_stage TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD);
+          `COPY (SELECT * FROM compact_stage ORDER BY ts_event ASC, ts_available ASC, revision ASC) TO ${sqlStringLiteral(tmpAbsPath)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 250000);
            DROP TABLE compact_stage;`,
         );
 

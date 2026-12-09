@@ -165,14 +165,23 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
     await foundation.close();
   });
 
-  it("Case B-default (gap, strictCutoff omitted): documents default live chart raise to now()", async () => {
+  it("Case B-default (gap, strictCutoff omitted): returns local view via SWR, heals in background, and exposes healed bar at now()", async () => {
     const nowTs = T + 3_000;
     const { foundation, getBackfillCalls } = await seedFoundation({
       skipBarIndex: 20,
       nowRef: () => nowTs,
     });
 
-    const view = await foundation.queryPit({
+    const healedPromise = new Promise<void>((resolve) => {
+      const unsub = foundation.onBarsBackfilled((ev) => {
+        if (ev.bars.some((b) => b.tsEvent === allBars[20]!.tsEvent)) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    const swrView = await foundation.queryPit({
       instrumentId,
       timeframe,
       cutoffTs: T,
@@ -182,9 +191,24 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       includeOrderBookSummaries: true,
     });
 
+    // SWR returns local 29 bars immediately without blocking on remote heal
+    expect(swrView.cutoffTs).toBe(T);
+    expect(swrView.bars).toHaveLength(29);
+
+    await healedPromise;
     expect(getBackfillCalls()).toBeGreaterThan(0);
-    expect(view.cutoffTs).toBe(nowTs);
-    expect(view.bars).toHaveLength(30);
+
+    const viewAtNow = await foundation.queryPit({
+      instrumentId,
+      timeframe,
+      cutoffTs: nowTs,
+      limitBars: 50,
+      includeDerivatives: true,
+      includeLiquidations: true,
+      includeOrderBookSummaries: true,
+    });
+    expect(viewAtNow.cutoffTs).toBe(nowTs);
+    expect(viewAtNow.bars).toHaveLength(30);
 
     await foundation.close();
   });

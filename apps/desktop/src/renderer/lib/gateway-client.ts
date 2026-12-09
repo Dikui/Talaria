@@ -297,12 +297,14 @@ export interface TalariaGatewayClient {
     limitBars?: number,
     includeDerivatives?: boolean,
     beforeTs?: number,
+    signal?: AbortSignal,
   ): Promise<PointInTimeView>;
   computeChartState(
     instrumentId: string,
     timeframe: Timeframe,
     cutoffTs?: number,
     limitBars?: number,
+    signal?: AbortSignal,
   ): Promise<ChartStateResponse>;
   listPlugins(): Promise<readonly PluginDescriptor[]>;
   setPluginConfig(
@@ -519,6 +521,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     limitBars = 200,
     includeDerivatives = true,
     beforeTs?: number,
+    signal?: AbortSignal,
   ): Promise<PointInTimeView> {
     const params = new URLSearchParams({
       instrumentId,
@@ -532,7 +535,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     if (beforeTs !== undefined) {
       params.set("beforeTs", String(beforeTs));
     }
-    return this.requestJson(`/api/bars?${params.toString()}`);
+    return this.requestJson(
+      `/api/bars?${params.toString()}`,
+      signal ? { signal } : {},
+    );
   }
 
   computeChartState(
@@ -540,6 +546,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     timeframe: Timeframe,
     cutoffTs?: number,
     limitBars = 200,
+    signal?: AbortSignal,
   ): Promise<ChartStateResponse> {
     const params = new URLSearchParams({
       instrumentId,
@@ -550,7 +557,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     if (cutoffTs !== undefined) {
       params.set("cutoffTs", String(cutoffTs));
     }
-    return this.requestJson(`/api/chart-state?${params.toString()}`);
+    return this.requestJson(
+      `/api/chart-state?${params.toString()}`,
+      signal ? { signal } : {},
+    );
   }
 
   listPlugins(): Promise<readonly PluginDescriptor[]> {

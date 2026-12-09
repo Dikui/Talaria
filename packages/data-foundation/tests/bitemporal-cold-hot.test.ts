@@ -1354,4 +1354,244 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
 
     await foundation.close();
   });
+
+  // Provenance: Ticket 04 (P2 Cold Parquet Compaction Tuning) | Scale: medium | Kind: spec
+  it("compacts 4-7 partition buckets automatically on startup ordered by fragmentation, preserving EvidenceSnapshot SHA-256 and ZSTD Parquet", async () => {
+    const dataDir = makeTempDataDir();
+    const hMs = 3_600_000;
+    const h4Ms = 4 * hMs;
+    const d1Ms = 24 * hMs;
+    const baseTs = Date.UTC(2025, 4, 1, 0, 0, 0);
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+
+    // Seed fragmented monthly buckets with 4, 5, and 7 small Parquet files (all < old threshold 8)
+    // Use a large delay so seeding completes before background compaction runs, then close and reopen.
+    const seeder = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      autoCompactionDelayMs: 60_000,
+    });
+
+    const ingestAndFlushCount = async (
+      tf: "1h" | "4h" | "1d",
+      stepMs: number,
+      count: number,
+      baseClose: number,
+    ) => {
+      for (let i = 0; i < count; i += 1) {
+        const tsEvent = baseTs + i * stepMs;
+        await seeder.ingestBar(
+          makeBar({
+            instrumentId,
+            timeframe: tf,
+            tsEvent,
+            tsAvailable: tsEvent + stepMs,
+            close: assertDecimalStr(String(baseClose + i)),
+          }),
+        );
+        await seeder.flushColdStore();
+      }
+    };
+
+    await ingestAndFlushCount("1h", hMs, 7, 90_000);
+    await ingestAndFlushCount("4h", h4Ms, 5, 91_000);
+    // Include a bitemporal revision in the 4-partition 1d bucket
+    await ingestAndFlushCount("1d", d1Ms, 3, 92_000);
+    const revTsAvailable = baseTs + 10 * d1Ms;
+    await seeder.ingestBar(
+      makeBar({
+        instrumentId,
+        timeframe: "1d",
+        tsEvent: baseTs + d1Ms,
+        tsAvailable: revTsAvailable,
+        close: assertDecimalStr("99999.5"),
+        revision: 2,
+      }),
+    );
+    await seeder.flushColdStore();
+
+    expect(seeder.getManifestPartitions()).toHaveLength(16);
+
+    const earlySnapCutoff = baseTs + 4 * d1Ms;
+    const earlySnapBefore = await seeder.freezeEvidenceSnapshot(
+      {
+        instrumentId,
+        timeframe: "1d",
+        cutoffTs: earlySnapCutoff,
+        limitBars: 20,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    const lateSnapBefore = await seeder.freezeEvidenceSnapshot(
+      {
+        instrumentId,
+        timeframe: "1d",
+        cutoffTs: revTsAvailable,
+        limitBars: 20,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    await seeder.close();
+
+    // Verify ManifestStore default threshold=4 and descending partitionCount order [7, 5, 4]
+    const manifestCheck = new ManifestStore(dataDir, { readOnly: true });
+    const buckets = manifestCheck.listCompactableBuckets();
+    expect(buckets.map((b) => [b.subKey, b.partitionCount])).toEqual([
+      ["1h", 7],
+      ["4h", 5],
+      ["1d", 4],
+    ]);
+    manifestCheck.close();
+
+    // Reopen writable with short autoCompactionDelayMs: startup schedules background compaction non-blockingly
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      autoCompactionDelayMs: 15,
+    });
+    // Constructor must return immediately before background compaction runs
+    expect(foundation.getManifestPartitions()).toHaveLength(16);
+
+    for (let i = 0; i < 80 && foundation.getManifestPartitions().length > 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const partsAfter = foundation.getManifestPartitions();
+    expect(partsAfter).toHaveLength(3);
+    expect(partsAfter.map((p) => p.subKey).sort()).toEqual(["1d", "1h", "4h"]);
+
+    // Verify compacted Parquet uses ZSTD compression and preserves bitemporal rows ordered by ts_event
+    const part1d = partsAfter.find((p) => p.subKey === "1d")!;
+    expect(part1d.rowCount).toBe(4);
+    const duck = await DuckDBInstance.create(":memory:");
+    const conn = await duck.connect();
+    const metaRes = await conn.run(
+      `SELECT compression FROM parquet_metadata('${path.join(dataDir, part1d.filePath).replace(/'/g, "''")}')`,
+    );
+    const metaRows = await metaRes.getRowObjectsJS();
+    expect(metaRows.length).toBeGreaterThan(0);
+    expect(metaRows.every((r) => String(r.compression).toUpperCase().includes("ZSTD"))).toBe(true);
+    conn.closeSync();
+    duck.closeSync();
+
+    // Existing snapshots remain verifiable and newly frozen snapshots have identical SHA-256 & view
+    const verifiedEarly = await foundation.getEvidenceSnapshot(earlySnapBefore.snapshotId);
+    expect(verifiedEarly?.sha256).toBe(earlySnapBefore.sha256);
+    const earlySnapAfter = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId,
+        timeframe: "1d",
+        cutoffTs: earlySnapCutoff,
+        limitBars: 20,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    const lateSnapAfter = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId,
+        timeframe: "1d",
+        cutoffTs: revTsAvailable,
+        limitBars: 20,
+        includeDerivatives: false,
+      },
+      "RESEARCH_AUDIT",
+    );
+    expect(earlySnapAfter.sha256).toBe(earlySnapBefore.sha256);
+    expect(lateSnapAfter.sha256).toBe(lateSnapBefore.sha256);
+    expect(earlySnapAfter.view?.bars[1]?.close).toBe("92001");
+    expect(lateSnapAfter.view?.bars[1]?.close).toBe("99999.5");
+
+    await foundation.close();
+  });
+
+  // Provenance: Ticket 04 (Concurrent Cold Query & Deferred Unlink + Safe Close) | Scale: medium | Kind: regression
+  it("defers unlinking old Parquet files while an active cold query is running and closes cleanly on pending compaction", async () => {
+    const dataDir = makeTempDataDir();
+    const hMs = 3_600_000;
+    const baseTs = Date.UTC(2025, 5, 1, 0, 0, 0);
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      autoCompactionDelayMs: 60_000,
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      const tsEvent = baseTs + i * hMs;
+      await foundation.ingestBar(
+        makeBar({
+          instrumentId,
+          timeframe: "1h",
+          tsEvent,
+          tsAvailable: tsEvent + hMs,
+          close: assertDecimalStr(String(95_000 + i)),
+        }),
+      );
+      await foundation.flushColdStore();
+    }
+
+    const oldPartitions = foundation.getManifestPartitions();
+    expect(oldPartitions).toHaveLength(4);
+
+    // Hold an active cold query open by intercepting coldStore.queryPit inside readPitView
+    const coldStoreInternal = (foundation as unknown as { coldStore: ColdStore }).coldStore;
+    const origColdQuery = coldStoreInternal.queryPit.bind(coldStoreInternal);
+    let signalColdQueryEntered!: () => void;
+    const coldQueryEntered = new Promise<void>((resolve) => {
+      signalColdQueryEntered = resolve;
+    });
+    let releaseColdQuery!: () => void;
+    const coldQueryGate = new Promise<void>((resolve) => {
+      releaseColdQuery = resolve;
+    });
+    let interceptedOnce = false;
+    coldStoreInternal.queryPit = async (...args) => {
+      if (!interceptedOnce) {
+        interceptedOnce = true;
+        signalColdQueryEntered();
+        await coldQueryGate;
+      }
+      return origColdQuery(...args);
+    };
+
+    const coldQueryPromise = foundation.queryPit({
+      instrumentId,
+      timeframe: "1h",
+      cutoffTs: baseTs + 10 * hMs,
+      limitBars: 10,
+      includeDerivatives: false,
+    });
+    await coldQueryEntered;
+
+    // Run compaction while activeColdQueryCount > 0
+    const compactRes = await foundation.compactColdPartitions();
+    expect(compactRes).toEqual({ bucketsCompacted: 1, partitionsRemoved: 3 });
+
+    // Old Parquet files must NOT be unlinked while the active cold query is still reading
+    for (const oldPart of oldPartitions) {
+      expect(existsSync(path.join(dataDir, oldPart.filePath))).toBe(true);
+    }
+
+    // Release the active cold query -> finally drains pendingUnlinkPaths
+    releaseColdQuery();
+    const coldView = await coldQueryPromise;
+    expect(coldView.bars).toHaveLength(4);
+    for (const oldPart of oldPartitions) {
+      expect(existsSync(path.join(dataDir, oldPart.filePath))).toBe(false);
+    }
+
+    await foundation.close();
+
+    // Reopen with short autoCompactionDelayMs after creating another 4-part bucket and close immediately
+    const foundation2 = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      autoCompactionDelayMs: 5,
+    });
+    await foundation2.close();
+  });
 });

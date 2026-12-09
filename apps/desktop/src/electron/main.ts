@@ -442,6 +442,28 @@ export function installDesktopRendererOriginBridge(
   });
 }
 
+/**
+ * Probes Electron's Chromium proxy resolver for upstream exchange endpoints and
+ * extracts the first HTTP/HTTPS/SOCKS5 proxy URL (or null for `DIRECT`).
+ */
+export async function resolveElectronSystemProxy(
+  resolveProxyFn: (url: string) => Promise<string>,
+  probeUrls: readonly string[] = ["https://fapi.binance.com", "https://www.okx.com"],
+): Promise<string | null> {
+  for (const url of probeUrls) {
+    try {
+      const raw = await resolveProxyFn(url);
+      const parsed = parseElectronProxyString(raw);
+      if (parsed) {
+        return parsed;
+      }
+    } catch {
+      // Try next probe URL or fall back to OS detection
+    }
+  }
+  return null;
+}
+
 export async function startElectronWorkbench(
   argv: readonly string[] = process.argv.slice(1),
 ): Promise<void> {
@@ -470,14 +492,8 @@ export async function startElectronWorkbench(
     ...(args.explicitKeepDaemonOnClose !== undefined
       ? { keepDaemonOnClose: args.explicitKeepDaemonOnClose }
       : {}),
-    resolveSystemProxy: async () => {
-      try {
-        const raw = await session.defaultSession.resolveProxy("https://fapi.binance.com");
-        return parseElectronProxyString(raw);
-      } catch {
-        return null;
-      }
-    },
+    resolveSystemProxy: () =>
+      resolveElectronSystemProxy((url) => session.defaultSession.resolveProxy(url)),
   });
 
   let currentConnection = await manager.ensureDaemon();

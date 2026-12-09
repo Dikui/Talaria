@@ -3,6 +3,8 @@
  * Provenance: Ticket 02, GLOSSARY.md, docs/architecture.md §4.1, ADR-0003.
  * Scale: medium | Kind: spec
  */
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -702,5 +704,96 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     expect(httpDerivs.find((d) => d.kind === "open_interest")?.tsAvailable).toBeGreaterThanOrEqual(
       1_700_003_001_200,
     );
+  });
+
+  it("enforces explicit restTimeoutMs on Binance JSON and Vision archive requests", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BTC-USDT-PERP")!;
+    const nowTs = Date.UTC(2025, 4, 15, 12, 0, 0);
+
+    let capturedSignal: AbortSignal | undefined;
+    const hangingFeed = new CcxtBinanceUsdmFeed({
+      restTimeoutMs: 40,
+      now: () => nowTs,
+      fetchFn: (_url, init) => {
+        capturedSignal = init?.signal;
+        return new Promise(() => {});
+      },
+    });
+
+    const start = Date.now();
+    await expect(
+      hangingFeed.fetchHistoricalBars(btc, "1h", {
+        sinceTs: nowTs - 2 * 3_600_000,
+        untilTs: nowTs,
+      }),
+    ).rejects.toThrow(/timed out/i);
+    expect(Date.now() - start).toBeLessThan(1_500);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Vision ZIP path (older completed month) degrades gracefully on timeout without hanging
+    const zipTimeoutFeed = new CcxtBinanceUsdmFeed({
+      restTimeoutMs: 40,
+      now: () => nowTs,
+      fetchFn: (url) => {
+        if (url.includes("data.binance.vision")) {
+          return new Promise(() => {});
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          async json() {
+            return [];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        });
+      },
+    });
+    const zipStart = Date.now();
+    const res = await zipTimeoutFeed.fetchHistoricalBarsWithMeta(btc, "1m", {
+      sinceTs: Date.UTC(2025, 3, 1, 0, 0, 0),
+      untilTs: Date.UTC(2025, 3, 1, 1, 0, 0),
+    });
+    expect(Date.now() - zipStart).toBeLessThan(1_500);
+    expect(res.degraded).toBe(true);
+    expect(res.bars).toEqual([]);
+  });
+
+  it("routes default Binance REST fetch and native WebSocket through configured proxyUrl", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BTC-USDT-PERP")!;
+    const connectTargets: string[] = [];
+
+    const proxyServer = http.createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    proxyServer.on("connect", (req, socket) => {
+      connectTargets.push(req.url ?? "");
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const port = (proxyServer.address() as AddressInfo).port;
+      const feed = new CcxtBinanceUsdmFeed({
+        proxyUrl: `http://127.0.0.1:${port}`,
+        restTimeoutMs: 1_500,
+      });
+
+      await expect(feed.fetchHistoricalBars(btc, "1h", { limit: 1 })).rejects.toThrow();
+      expect(connectTargets).toContain("fapi.binance.com:443");
+
+      const iter = feed.streamBars(btc, "1m")[Symbol.asyncIterator]();
+      await expect(iter.next()).rejects.toThrow();
+      expect(connectTargets).toContain("fstream.binance.com:443");
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    }
   });
 });

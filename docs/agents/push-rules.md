@@ -23,4 +23,6 @@ apps/desktop/tests/wakeup-collab.test.tsx  (humanToken: "human-token"|externalAg
 packages/gateway/tests/wakeup-hub.test.ts  const webhookUrl = `http://127\.0\.0\.1:\$\{whAddr\.port\}/talaria-hook\?secret=topsecret`;$
 apps/desktop/tests/tray-and-notifications.test.tsx  humanToken: "tok-(human|recovered)",$
 apps/desktop/tests/part4-e2e.test.tsx  (const firstToken = daemon1\.descriptor\.tokens\.EXTERNAL_AGENT;|humanToken: daemon\.descriptor\.tokens\.HUMAN,)$
+apps/desktop/tests/timeframe-switch-abort.test.tsx  humanToken: "test-token",$
+packages/data-foundation/tests/proxy-support.test.ts  (expect\(normalizeHttpProxyUrl\("https://user:pass@proxy\.example\.com:8443/"\)\)\.toBe\(|"https://user:pass@proxy\.example\.com:8443",|expect\(normalizeProxyUrl\("socks5h://user:pw@127\.0\.0\.1:1080"\)\)\.toBe\(|"socks5://user:pw@127\.0\.0\.1:1080",|const agent = new ConnectProxyAgent\(`http://alice:secret@127\.0\.0\.1:\$\{addr\.port\}`\);|const agent = new ConnectSocks5ProxyAgent\(`socks5://bob:pw123@127\.0\.0\.1:\$\{socks\.port\}`\);)$
 ```
