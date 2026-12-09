@@ -140,6 +140,16 @@ _Avoid_: Direct agent write, auto-executed order
 权限与接口层对每一次访问请求自动追加记录的不可变留痕，包含调用方身份、动作、目标资源、关联证据快照、判定结果与时间戳。
 _Avoid_: Debug log
 
+## 运行健康与异常监控
+
+**System Health Monitor（系统健康监控）**:
+独立于业务核心、负责汇聚全系统异常并维护三态健康视图的全局观测支撑能力，各业务模块仅通过无副作用上报接口单向接入，由后台服务统一装配。
+_Avoid_: Core health mixin, external scraper, APM dashboard
+
+**System Anomaly（系统异常）**:
+系统运行期间在网络连通、限频、行情新鲜度、数据完整性、存储落盘、插件求值或外部回调环节产生的结构化故障或降级事件，按指纹去重并经历活跃与自动恢复生命周期。
+_Avoid_: Raw error log, unhandled exception, silent drop
+
 ## 预留的交易与安全边界
 
 **Latching Stop（单向停止）**:

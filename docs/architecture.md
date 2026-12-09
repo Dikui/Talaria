@@ -71,8 +71,9 @@ Talaria/
 │   ├── architecture.md                 # 本文档
 │   └── adr/                            # 架构决策记录
 ├── packages/
-│   ├── types/                          # L0 零 I/O：DecimalStr、双时间契约、Instrument、OutputSource、Draft
+│   ├── types/                          # L0 零 I/O：DecimalStr、双时间契约、Instrument、OutputSource、Draft 及 HealthReporter/HealthReader 门面契约
 │   ├── plugin-sdk/                     # L0 零 I/O：Plugin 接口、纯计算上下文与渲染原语描述
+│   ├── health/                         # L1 基础设施支撑层：全局 System Health Monitor、异常去重/防抖/恢复状态机与 health.sqlite 留痕
 │   ├── data-foundation/                # 数据底座：ccxt 币安接入、SQLite 热缓冲、Parquet 冷库、DuckDB ASOF 查询与证据快照
 │   ├── core/                           # 确定性核心：插件加载器、指标/结构/信号求值、预警引擎、CoreEventStream 与 ExecutionSeam
 │   ├── gateway/                        # 权限与接口层：四元组鉴权、系统状态、AuditRecord、Draft 状态机、HTTP/WS 与 MCP Server
@@ -84,7 +85,7 @@ Talaria/
 │   ├── structures/
 │   └── signals/
 └── apps/
-    ├── daemon/                         # 后台常驻服务进程（托管 DataFoundation + Core + Gateway）
+    ├── daemon/                         # 后台常驻服务进程（装配根：托管 DataFoundation + Core + Gateway，并实例化注入唯一 SystemHealthMonitor）
     └── desktop/                        # Electron 桌面工作台（管理 daemon 启停 + VelaWorkspace 主壳 + TalariaGatewayProvider + React Portal 业务面板）
 ```
 
@@ -93,7 +94,8 @@ Talaria/
 1. **`types` 与 `plugin-sdk` 绝对纯净**：严禁引入任何磁盘、网络、进程或墙钟副作用模块（`node:fs`、`node:net`、`node:http`、`node:sqlite`、`@duckdb/node-api`、`ccxt`）。
 2. **`plugins/` 只依赖 `types` 与 `plugin-sdk`**：插件不得引入内部核心、网关或数据库包，不得调用 `Date.now()` 或发起网络请求，确保相同输入快照下逐字符确定。
 3. **严格单向层级**：`data-foundation` 不依赖 `core` / `gateway` / `desktop`；`research` 不依赖 `core` 的在线状态或 `gateway` 写入接口；`desktop` 渲染进程只通过 `gateway` 暴露的受控接口通信，绝不直连冷库或核心内部对象。
-4. **零原生浮点**：`packages/core`、`packages/data-foundation`、`packages/plugin-sdk` 与 `plugins/` 内由静态检查禁止使用原生 `number` 表达价格、数量或保证金。
+4. **健康监控支撑层单向隔离**：`packages/health` 仅允许依赖 `@talaria/types`（零业务模块依赖、零网络 I/O）；六大业务包仅通过 `@talaria/types` 的无副作用门面接口（`HealthReporter` / `HealthReader`）交互，不直接引入 `@talaria/health`，仅由装配根 `apps/daemon` 实例化并注入。
+5. **零原生浮点**：`packages/core`、`packages/data-foundation`、`packages/plugin-sdk` 与 `plugins/` 内由静态检查禁止使用原生 `number` 表达价格、数量或保证金。
 
 ---
 
@@ -210,6 +212,23 @@ export interface ExecutionSeam {
   - **双回放严格互斥与只读证据快照图上回放（`Snapshot Chart Replay`）**：`VelaWorkspace` 原生 `workspace.replay`（纯前端盘感推演，不写后端状态）与 Core `Snapshot Chart Replay` 在状态机上严格互斥。从预警触发记录或草稿审阅中点击 `snapshotId` 时，聚焦图表切入只读回放态（调用 `/api/snapshots/:id/replay`），展示回放横幅（快照 ID、截断时刻、触发原因及 `SNAPSHOT_CONTEXT` / `CURRENT_CONFIG_FALLBACK` 参数来源）、触发价格/K 线高亮标记，并隔离实时推送、禁用画线编辑与标的/周期切换；点击“退出回放”后恢复原标的、周期与可编辑态。
 - **`Research Tool`**：提供离线 CLI、只读扫描库接口与 `ResearchJobManager` 后台任务管理器，直接挂载本地数据目录与 `plugins/` 目录执行过去历史区间的批量扫描（含额外周期 K 线 PIT 过滤与未来追加不变性审计）、多组参数并行对比、结构/信号触及与突破后 MFE/MAE 分布统计；绝不向核心或冷库回写状态。
 
+### 4.5 全局系统健康监控支撑层（`@talaria/health`，[ADR-0010](./adr/0010-decoupled-health-monitor-and-data-anomaly-policy.md)）
+
+- **工作定义**：`@talaria/health` 属于 L1 基础设施支撑层（非第七个业务模块），作为后台进程内唯一的「异常汇聚与健康状态判定中枢」运行，由 `apps/daemon` 启动时创建唯一实例并向各层单向注入；守护进程自身崩溃或僵死探活仍由 Electron 主进程 `DesktopRuntimeMonitor` 在进程外兜底。
+- **职责范畴与禁止越界红线**：
+
+| 维度 | 属于 `@talaria/health` 范畴（管） | 禁止越界红线（坚决不管） |
+|---|---|---|
+| 异常生命周期 | 接收各层上报的 `System Anomaly` 与组件检查结果；按指纹去重、10s 短抖迟滞过滤、场所级故障归并、30s 稳定窗自动 `resolved` | 不发网络请求、不连交易所、不直读业务库；异常发现始终归各自业务层 |
+| 健康判定与查询 | 计算全局三态健康（`healthy / degraded / unhealthy`）、各子系统 `pass / warn / fail` 检查表、标的级预警暂停判定与外部智能体简短降级摘要 | 不执行任何业务修复或控制动作（不重连 WS、不发起下载、不直接操作预警规则或 `Execution Seam` / `Latching Stop`） |
+| 持久化与事件 | 热路径纯内存 O(1) 不抛错；向订阅者广播节流后的异常与健康事件；状态变更低频异步写入独立 `health.sqlite`（7 天 / 5000 条滚动清理） | 不做通用 Debug 日志库；不替代 `gateway.sqlite` 的不可变 `Audit Record`；不判定正常市场波动或交易信号；不管理 UI 渲染或桌面弹窗 |
+
+- **已敲定的边界划分**：
+  1. 数据完整性校验（`decimal.js` OHLC 几何、负价、倒挂盘口、时钟偏移）留在 `Data Foundation`，`@talaria/health` 不碰行情解析与 `decimal.js`；
+  2. 实时流的静默超时巡检（Watchdog）留在 `Data Foundation`（便于就地中断重连），`@talaria/health` 只管状态机自身计时（短抖迟滞与稳定恢复窗）；
+  3. 首期采用真实恢复自动 `resolved` + 面板折叠，不提供手动强行覆盖为健康的开关。
+- **对外契约（位于 `@talaria/types`）**：`HealthReporter`（`reportAnomaly` / `resolveAnomaly` / `recordComponentCheck`，未注入时回退 `NOOP_HEALTH_REPORTER`）与 `HealthReader`（`getSummary` / `listAnomalies` / `getInstrumentHealth` / `subscribe`）。
+
 ---
 
 ## 5. 运行拓扑与质量门禁
@@ -226,6 +245,7 @@ export interface ExecutionSeam {
 | `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据（含向后兼容哈希与可选微结构计数）及数据体 |
 | `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录、`Pinned Collector` 常驻采集清单 |
 | `gateway.sqlite` | `Permission Gateway` | 不可变 `Audit Record`、身份权限策略与待审 `Proposal Draft` 队列 |
+| `health.sqlite` | `@talaria/health` | 经过去重与状态防抖的 `System Anomaly` 生命周期记录（异步低频写入，按 7 天 / 5000 条滚动清理） |
 
 ### 5.2 首期核心验收与回归门禁
 
