@@ -68,12 +68,16 @@ import {
   type WorkbenchTheme,
 } from "./context/WorkbenchContext.js";
 import {
+  computeTailLagSummary,
+  detectOhlcvBarGaps,
+  formatCompactDuration,
   mergeDerivativeRecords,
   mergeLiquidationRecords,
   mergeOrderBookSummaries,
   summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
+import { formatUtcMinuteLabel } from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
@@ -3011,6 +3015,14 @@ export function App({
     refreshWakeupState,
   };
 
+  const [statusbarNowTs, setStatusbarNowTs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setStatusbarNowTs(Date.now());
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, []);
+
   const enabledPluginCount = plugins.filter((p) => p.config?.enabled ?? true).length;
   const upstreamHealth = useMemo(
     () =>
@@ -3022,6 +3034,61 @@ export function App({
       }),
     [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe, wsStatus],
   );
+  const shortLocale: "zh" | "en" = locale === "zh-CN" ? "zh" : "en";
+  const focusedBarGaps = useMemo(
+    () =>
+      detectOhlcvBarGaps(
+        focusedEffectiveBars.map((b) => ({ time: b.tsEvent })),
+        focusedEffectiveTimeframe,
+      ),
+    [focusedEffectiveBars, focusedEffectiveTimeframe],
+  );
+  const totalMissingGapBars = focusedBarGaps.reduce((sum, g) => sum + g.missingBars, 0);
+  const gapTooltipLines = useMemo(
+    () =>
+      focusedBarGaps
+        .slice(-5)
+        .map(
+          (g) =>
+            `• ${formatUtcMinuteLabel(g.gapStartTs)} ~ ${formatUtcMinuteLabel(g.gapEndTs)} (${g.missingBars} ${
+              shortLocale === "zh" ? "根" : "bars"
+            }, ${formatCompactDuration(g.durationMs, shortLocale)})`,
+        ),
+    [focusedBarGaps, shortLocale],
+  );
+  const focusedTailLag = useMemo(() => {
+    const latestBarTs =
+      focusedEffectiveBars.length > 0
+        ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.tsEvent
+        : null;
+    const isDemoMode = feedStatuses.some((s) => s.mode === "DEMO");
+    const matchingFeedMode = (
+      feedStatuses.find(
+        (s) =>
+          s.instrumentId === focusedEffectiveInstrumentId &&
+          s.timeframe === focusedEffectiveTimeframe &&
+          s.kind === "bars",
+      ) ??
+      feedStatuses.find(
+        (s) => s.instrumentId === focusedEffectiveInstrumentId && s.kind === "bars",
+      )
+    )?.mode;
+    return computeTailLagSummary({
+      latestBarTs,
+      timeframe: focusedEffectiveTimeframe,
+      nowTs: statusbarNowTs,
+      isDemoMode,
+      isReplayActive: Boolean(focusedReplay),
+      feedMode: matchingFeedMode,
+    });
+  }, [
+    feedStatuses,
+    focusedEffectiveBars,
+    focusedEffectiveInstrumentId,
+    focusedEffectiveTimeframe,
+    focusedReplay,
+    statusbarNowTs,
+  ]);
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
@@ -3255,6 +3322,33 @@ export function App({
                 ? ` · ${upstreamHealth.reason}`
                 : ""}
             </span>
+            {focusedBarGaps.length > 0 && (
+              <span
+                className="statusbar-integrity-pill is-gap"
+                data-testid="statusbar-gap-indicator"
+                data-tooltip={messages.gapHudTooltip(gapTooltipLines)}
+                data-tooltip-placement="top"
+              >
+                {messages.gapHudBadge(focusedBarGaps.length, totalMissingGapBars)}
+              </span>
+            )}
+            {focusedTailLag !== null && (
+              <span
+                className="statusbar-integrity-pill is-lag"
+                data-testid="statusbar-lag-indicator"
+                data-tooltip={messages.tailLagTooltip(
+                  formatUtcMinuteLabel(focusedTailLag.latestBarTs),
+                  formatUtcMinuteLabel(focusedTailLag.expectedCloseTs),
+                  focusedTailLag.missingClosedBars,
+                )}
+                data-tooltip-placement="top"
+              >
+                {messages.tailLagBadge(
+                  formatCompactDuration(focusedTailLag.lagMs, shortLocale),
+                  formatUtcMinuteLabel(focusedTailLag.latestBarTs),
+                )}
+              </span>
+            )}
             <span
               className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
               data-testid="system-mode-badge"

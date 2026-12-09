@@ -47,11 +47,6 @@ import type {
   TalariaGatewayClient,
 } from "../renderer/lib/gateway-client.js";
 import {
-  detectOhlcvBarGaps,
-  formatCompactDuration,
-} from "../renderer/lib/chart-telemetry.js";
-import { formatUtcMinuteLabel } from "../renderer/lib/format.js";
-import {
   MARKET_DATA_SUBPANE_KEYS,
   buildEffectiveChartSeries,
   isMarketDataSubpaneAvailable,
@@ -63,7 +58,6 @@ import { velaTimeframeToTalaria } from "./talaria-data-provider.js";
 export const TALARIA_CORE_NATIVE_PREFIX = "talaria.core." as const;
 export const TALARIA_MARKET_NATIVE_PREFIX = "talaria.market." as const;
 export const SNAPSHOT_REPLAY_NATIVE_TYPE = "talaria.core.snapshot-replay" as const;
-export const DATA_INTEGRITY_NATIVE_TYPE = "talaria.core.data-integrity" as const;
 
 const SOURCE_COLORS: Readonly<Record<OutputSource, string>> = {
   HUMAN: "#f59e0b",
@@ -287,11 +281,7 @@ export function corePluginToNativeType(pluginId: string): string {
 }
 
 export function nativeTypeToCorePlugin(nativeType: string): string | null {
-  if (
-    !nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX) ||
-    nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE ||
-    nativeType === DATA_INTEGRITY_NATIVE_TYPE
-  ) {
+  if (!nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX) || nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE) {
     return null;
   }
   const pluginId = nativeType.slice(TALARIA_CORE_NATIVE_PREFIX.length).trim();
@@ -1006,7 +996,6 @@ class VelaCoreProjectionRegistry {
   readonly pluginDescriptors = new Map<string, PluginDescriptor>();
   readonly registeredNativeTypes = new Set<string>();
   readonly instruments: Instrument[] = [];
-  locale: "zh" | "en" = "zh";
 
   setInstruments(list: readonly Instrument[]): void {
     this.instruments.length = 0;
@@ -1165,136 +1154,6 @@ function buildCoreNativeDescriptor(
             const rec = boundEntry.instances.get(ctx.id);
             if (rec) rec.suspended = false;
           }
-          emitNow();
-        },
-        stop() {
-          if (boundEntry && ctx) {
-            boundEntry.instances.delete(ctx.id);
-          }
-          ctx = null;
-          boundEntry = null;
-        },
-      };
-    },
-  };
-}
-
-export function projectDataIntegrityGapsOutput(
-  bars: readonly OHLCV[],
-  timeframe: Timeframe,
-  locale: "zh" | "en",
-): NativeIndicatorOutput {
-  const gaps = detectOhlcvBarGaps(bars, timeframe).slice(-24);
-  if (gaps.length === 0) {
-    return { series: [] };
-  }
-  const lines: DrawingLine[] = [];
-  const labels: DrawingLabel[] = [];
-  for (const gap of gaps) {
-    const nextBar = bars[gap.nextBarIndex];
-    if (!nextBar) continue;
-    const xPos = gap.nextBarIndex - 0.5;
-    const durationLabel = formatCompactDuration(gap.durationMs, locale);
-    const rangeLabel = `${formatUtcMinuteLabel(gap.gapStartTs)} ~ ${formatUtcMinuteLabel(gap.gapEndTs)}`;
-    lines.push({
-      id: `talaria-gap-line:${gap.gapStartTs}`,
-      paneId: "price",
-      xloc: "bar_index",
-      x1: xPos,
-      y1: nextBar.low,
-      x2: xPos,
-      y2: nextBar.high,
-      extend: "both",
-      color: "#f59e0b",
-      invisible: false,
-      width: 2,
-      style: "dashed",
-      arrowLeft: false,
-      arrowRight: false,
-      overlay: true,
-    });
-    labels.push({
-      id: `talaria-gap-label:${gap.gapStartTs}`,
-      paneId: "price",
-      xloc: "bar_index",
-      x: xPos,
-      y: nextBar.high,
-      yloc: "top",
-      text: locale === "zh" ? `⚠ 缺 ${gap.missingBars} 根` : `⚠ -${gap.missingBars} bars`,
-      style: "label_down",
-      color: "#f59e0b",
-      textColor: "#0f172a",
-      size: "tiny",
-      textAlign: "center",
-      tooltip:
-        locale === "zh"
-          ? `数据断层：缺少 ${gap.missingBars} 根 K 线 (${durationLabel})\n${rangeLabel}`
-          : `Data gap: ${gap.missingBars} bars missing (${durationLabel})\n${rangeLabel}`,
-      fontFamily: "monospace",
-      bold: true,
-      overlay: true,
-    });
-  }
-  return {
-    series: [],
-    ...(lines.length > 0 ? { lines } : {}),
-    ...(labels.length > 0 ? { labels } : {}),
-  };
-}
-
-function buildDataIntegrityNativeDescriptor(): NativeIndicatorDescriptor {
-  return {
-    type: DATA_INTEGRITY_NATIVE_TYPE,
-    title: msg(DATA_INTEGRITY_NATIVE_TYPE, "Data Integrity Gaps"),
-    paneHint: "price",
-    overlay: true,
-    legend: false,
-    inputsSchema: () => [],
-    defaultInputs: () => ({}),
-    create: (): NativeIndicator => {
-      let ctx: NativeIndicatorContext | null = null;
-      let suspended = false;
-      let boundEntry: ChartProjectionEntry | null = null;
-
-      const emitNow = () => {
-        if (!ctx || suspended) return;
-        const entry = boundEntry ?? projectionRegistry.findEntryForNativeContext(ctx);
-        if (entry) {
-          boundEntry = entry;
-        }
-        const timeframe = entry?.timeframe ?? velaTimeframeToTalaria(ctx.timeframe) ?? "1h";
-        ctx.emit(projectDataIntegrityGapsOutput(ctx.bars(), timeframe, projectionRegistry.locale));
-      };
-
-      return {
-        start(nextCtx) {
-          ctx = nextCtx;
-          suspended = false;
-          boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
-          if (boundEntry) {
-            boundEntry.instances.set(nextCtx.id, {
-              nativeType: DATA_INTEGRITY_NATIVE_TYPE,
-              ctx: nextCtx,
-              inputs: {},
-              suspended: false,
-              emitLatest: emitNow,
-            });
-          }
-          nextCtx.setStatus("idle");
-          emitNow();
-        },
-        onBars() {
-          emitNow();
-        },
-        onViewport() {},
-        setInputs() {
-          emitNow();
-        },
-        suspend() {
-          suspended = true;
-        },
-        resume() {
-          suspended = false;
           emitNow();
         },
         stop() {
@@ -1529,10 +1388,6 @@ export function registerTalariaNativeIndicators(
   projectionRegistry.registeredNativeTypes.add(SNAPSHOT_REPLAY_NATIVE_TYPE);
   registeredThisCall.push(SNAPSHOT_REPLAY_NATIVE_TYPE);
 
-  registerNativeIndicator(buildDataIntegrityNativeDescriptor());
-  projectionRegistry.registeredNativeTypes.add(DATA_INTEGRITY_NATIVE_TYPE);
-  registeredThisCall.push(DATA_INTEGRITY_NATIVE_TYPE);
-
   return () => {
     for (const nativeType of registeredThisCall) {
       unregisterNativeIndicator(nativeType);
@@ -1552,7 +1407,6 @@ export interface VelaCoreProjectionControllerOptions {
   readonly gatewayClient?: TalariaGatewayClient;
   readonly instruments?: readonly Instrument[];
   readonly plugins?: readonly PluginDescriptor[];
-  readonly locale?: "zh" | "en";
   readonly autoRegister?: boolean;
   readonly autoManageNativeHandles?: boolean;
   readonly onPluginConfigSynced?: (pluginId: string, enabled: boolean, params: Record<string, unknown>) => void;
@@ -1599,9 +1453,6 @@ export class VelaCoreProjectionController {
     this.onMarketSubpaneToggle = options.onMarketSubpaneToggle;
     this.onError = options.onError;
 
-    if (options.locale) {
-      projectionRegistry.locale = options.locale;
-    }
     if (options.instruments) {
       projectionRegistry.setInstruments(options.instruments);
     }
@@ -1618,18 +1469,6 @@ export class VelaCoreProjectionController {
 
   setGatewayClient(client: TalariaGatewayClient): void {
     this.gatewayClient = client;
-  }
-
-  setLocale(locale: "zh" | "en"): void {
-    if (projectionRegistry.locale === locale) return;
-    projectionRegistry.locale = locale;
-    for (const entry of projectionRegistry.charts.values()) {
-      for (const inst of entry.instances.values()) {
-        if (inst.nativeType === DATA_INTEGRITY_NATIVE_TYPE) {
-          inst.emitLatest();
-        }
-      }
-    }
   }
 
   setInstruments(instruments: readonly Instrument[]): void {
@@ -1716,17 +1555,6 @@ export class VelaCoreProjectionController {
 
     if (this.autoManageNativeHandles) {
       this.reconcileMarketSubpaneHandles(entry);
-      if (typeof entry.chart.addNativeIndicator === "function") {
-        if (!projectionRegistry.registeredNativeTypes.has(DATA_INTEGRITY_NATIVE_TYPE)) {
-          registerNativeIndicator(buildDataIntegrityNativeDescriptor());
-          projectionRegistry.registeredNativeTypes.add(DATA_INTEGRITY_NATIVE_TYPE);
-        }
-        if (!this.findChartHandleByNativeType(entry.chart, DATA_INTEGRITY_NATIVE_TYPE)) {
-          this.withSyncGuard(entry, () => {
-            entry.chart.addNativeIndicator(DATA_INTEGRITY_NATIVE_TYPE);
-          });
-        }
-      }
     }
 
     return () => {

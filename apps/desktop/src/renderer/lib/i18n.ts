@@ -996,7 +996,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   gapHudBadge: (gapCount, missingBars) =>
     `⚠ 断层 ${gapCount} 处 · 缺 ${missingBars} 根`,
   gapHudTooltip: (lines) =>
-    `主图存在未补齐的 K 线断层（横轴按连续索引排列，非真实跳空）\n${lines.join("\n")}\n点击可打开历史数据下载管理`,
+    `图表时间轴中存在缺失 K 线区间（对应位置已按真实时间留白）\n${lines.join("\n")}`,
   tailLagBadge: (durationLabel, latestLabel) =>
     `⏱ 行情滞后 ${durationLabel} · 最新 ${latestLabel}`,
   tailLagTooltip: (latestLabel, expectedLabel, missingClosedBars) =>
@@ -1913,7 +1913,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   gapHudBadge: (gapCount, missingBars) =>
     `⚠ ${gapCount} ${gapCount === 1 ? "gap" : "gaps"} · ${missingBars} bars missing`,
   gapHudTooltip: (lines) =>
-    `Chart contains missing candle intervals (ordinal X-axis draws adjacent bars without horizontal space)\n${lines.join("\n")}\nClick to open Data Downloads`,
+    `Chart timeline has missing candle intervals (left blank on the time axis)\n${lines.join("\n")}`,
   tailLagBadge: (durationLabel, latestLabel) =>
     `⏱ Lagging ${durationLabel} · Last ${latestLabel}`,
   tailLagTooltip: (latestLabel, expectedLabel, missingClosedBars) =>

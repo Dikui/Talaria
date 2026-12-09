@@ -14,6 +14,7 @@ import {
 import {
   TalariaGatewayProvider,
   createTalariaGatewayProviders,
+  expandOhlcvGapSlots,
   normalizeOhlcvBars,
   talariaTimeframeToVela,
   velaTimeframeToTalaria,
@@ -492,5 +493,91 @@ describe("TalariaGatewayProvider", () => {
     );
     const callArgs = queryBarsSpy.mock.calls[queryBarsSpy.mock.calls.length - 1]!;
     expect(callArgs[2]).toBeGreaterThanOrEqual(beforeCallNow);
+  });
+
+  it("expands missing intervals into invisible whitespace slots in getBars and subscribe while reporting real bars in onBarsLoaded", async () => {
+    const hMs = 3_600_000;
+    const t23 = Date.UTC(2026, 11, 8, 23, 0, 0);
+    const t12 = Date.UTC(2026, 11, 9, 12, 0, 0); // 12 missing 1h slots: 00:00..11:00
+    const gappedBars: BarRecord[] = [
+      makeBar(BINANCE_BTC.instrumentId, "1h", t23, "47306.5"),
+      makeBar(BINANCE_BTC.instrumentId, "1h", t12, "49594.3"),
+    ];
+
+    const onBarsLoaded = vi.fn();
+    const { client, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => gappedBars,
+    });
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onBarsLoaded,
+    });
+
+    const returned = await provider.getBars("BTC-USDT-PERP", "60", {});
+    // 2 real bars + 12 invisible gap slots = 14 entries aligned 1h apart
+    expect(returned).toHaveLength(14);
+    expect(returned[0]!.time).toBe(t23);
+    expect(returned[0]!.volume).toBe(12.5);
+    expect(returned[13]!.time).toBe(t12);
+    expect(returned[13]!.volume).toBe(12.5);
+    for (let i = 1; i <= 12; i += 1) {
+      expect(returned[i]).toEqual({
+        time: t23 + i * hMs,
+        open: 47306.5,
+        high: 47306.5,
+        low: 47306.5,
+        close: 47306.5,
+      });
+    }
+
+    // onBarsLoaded still receives ONLY the 2 real bars
+    expect(onBarsLoaded).toHaveBeenCalledWith({
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      barCount: 2,
+      bars: expect.arrayContaining([
+        expect.objectContaining({ time: t23, volume: 12.5 }),
+        expect.objectContaining({ time: t12, volume: 12.5 }),
+      ]),
+    });
+    expect(onBarsLoaded.mock.calls[0]![0].bars).toHaveLength(2);
+
+    // Live subscription gap between t12 and t15 emits 2 empty slots (t13, t14) before t15
+    const liveEmitted: Array<{ time: number; hasVol: boolean }> = [];
+    const unsub = provider.subscribe("BTC-USDT-PERP", "60", (bar) => {
+      liveEmitted.push({ time: bar.time, hasVol: bar.volume !== undefined });
+    });
+    const t15 = t12 + 3 * hMs;
+    emitEvent({
+      type: "market.tick",
+      tsUtc: t15 + 10_000,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        tsEvent: t15,
+        tsAvailable: t15 + 10_000,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1h", t15, "49800"),
+        isBarClosed: false,
+      },
+    });
+    expect(liveEmitted).toEqual([
+      { time: t12 + hMs, hasVol: false },
+      { time: t12 + 2 * hMs, hasVol: false },
+      { time: t15, hasVol: true },
+    ]);
+    unsub();
+
+    // maxSlotsPerGap caps runaway allocation on huge gaps
+    const capped = expandOhlcvGapSlots(
+      [
+        { time: t23, open: 100, high: 110, low: 90, close: 105, volume: 1 },
+        { time: t23 + 1_000 * hMs, open: 105, high: 115, low: 95, close: 110, volume: 2 },
+      ],
+      "1h",
+      { maxSlotsPerGap: 5 },
+    );
+    expect(capped).toHaveLength(7);
   });
 });

@@ -16,6 +16,7 @@ import {
   type VenueDataCapability,
   type VenueDescriptor,
 } from "@talaria/types";
+import { expectedBarCloseTs } from "../renderer/lib/chart-telemetry.js";
 import { timeframeToMs as talariaTimeframeToMs } from "../renderer/lib/format.js";
 import type { TalariaGatewayClient } from "../renderer/lib/gateway-client.js";
 
@@ -181,6 +182,66 @@ export function normalizeOhlcvBars(bars: readonly BarRecord[]): OHLCV[] {
   return Array.from(byTime.values(), (entry) => entry.bar).sort((a, b) => a.time - b.time);
 }
 
+const DEFAULT_MAX_GAP_SLOTS_PER_GAP = 500;
+const DEFAULT_MAX_TOTAL_GAP_SLOTS = 2_000;
+
+function makeInvisibleGapSlot(time: number, anchorClose: number): OHLCV {
+  // Vela skips candles with `high <= low` and volume bars with `volume == null`.
+  return {
+    time,
+    open: anchorClose,
+    high: anchorClose,
+    low: anchorClose,
+    close: anchorClose,
+  };
+}
+
+/**
+ * Expands missing intervals between consecutive ascending bars into invisible whitespace
+ * slots so Vela's time axis preserves true horizontal blank space without drawing candles.
+ */
+export function expandOhlcvGapSlots(
+  bars: readonly OHLCV[],
+  timeframe: Timeframe,
+  options?: {
+    readonly maxSlotsPerGap?: number;
+    readonly maxTotalSlots?: number;
+  },
+): OHLCV[] {
+  if (bars.length < 2) {
+    return [...bars];
+  }
+  const maxSlotsPerGap = Math.max(0, options?.maxSlotsPerGap ?? DEFAULT_MAX_GAP_SLOTS_PER_GAP);
+  const maxTotalSlots = Math.max(0, options?.maxTotalSlots ?? DEFAULT_MAX_TOTAL_GAP_SLOTS);
+  const expanded: OHLCV[] = [];
+  let totalSlots = 0;
+
+  for (let i = 0; i < bars.length; i += 1) {
+    const prev = bars[i]!;
+    expanded.push(prev);
+    if (i === bars.length - 1 || totalSlots >= maxTotalSlots || maxSlotsPerGap === 0) {
+      continue;
+    }
+    const next = bars[i + 1]!;
+    if (!Number.isFinite(prev.time) || !Number.isFinite(next.time) || next.time <= prev.time) {
+      continue;
+    }
+    let cursor = expectedBarCloseTs(prev.time, timeframe);
+    let slotsInGap = 0;
+    while (
+      cursor < next.time &&
+      slotsInGap < maxSlotsPerGap &&
+      totalSlots < maxTotalSlots
+    ) {
+      expanded.push(makeInvisibleGapSlot(cursor, prev.close));
+      slotsInGap += 1;
+      totalSlots += 1;
+      cursor = expectedBarCloseTs(cursor, timeframe);
+    }
+  }
+  return expanded;
+}
+
 function mapContractTypeToSymbolType(contractType: Instrument["contractType"]): string {
   switch (contractType) {
     case "perpetual":
@@ -214,6 +275,7 @@ interface ActiveSubscription {
   readonly talariaTimeframe: Timeframe;
   readonly onBar: (bar: OHLCV) => void;
   instrumentId: string | null;
+  lastBar: { readonly time: number; readonly close: number } | null;
   disposed: boolean;
 }
 
@@ -254,6 +316,10 @@ export class TalariaGatewayProvider implements DataProvider {
 
   private nextSubId = 1;
   private readonly subscriptions = new Map<number, ActiveSubscription>();
+  private readonly lastRealBarByMarket = new Map<
+    string,
+    { readonly time: number; readonly close: number }
+  >();
   private gatewayEventUnsub: (() => void) | null = null;
 
   constructor(options: TalariaGatewayProviderOptions) {
@@ -428,13 +494,24 @@ export class TalariaGatewayProvider implements DataProvider {
       if (range.limit !== undefined && result.length > range.limit) {
         result = result.slice(-Math.max(1, Math.trunc(range.limit)));
       }
+      if (result.length > 0) {
+        const latest = result[result.length - 1]!;
+        const marketKey = `${inst.instrumentId}|${talariaTf}`;
+        const prevLatest = this.lastRealBarByMarket.get(marketKey);
+        if (!prevLatest || latest.time >= prevLatest.time) {
+          this.lastRealBarByMarket.set(marketKey, {
+            time: latest.time,
+            close: latest.close,
+          });
+        }
+      }
       this.onBarsLoaded?.({
         instrumentId: inst.instrumentId,
         timeframe: talariaTf,
         barCount: result.length,
         bars: result,
       });
-      return result;
+      return expandOhlcvGapSlots(result, talariaTf);
     } finally {
       this.activeLoadsCount = Math.max(0, this.activeLoadsCount - 1);
       this.onLoadingChange?.(this.activeLoadsCount);
@@ -457,12 +534,17 @@ export class TalariaGatewayProvider implements DataProvider {
     }
 
     const syncInst = this.lookupLocalInstrument(ticker);
+    const initialInstId = syncInst?.instrumentId ?? null;
     const subId = this.nextSubId++;
     const sub: ActiveSubscription = {
       id: subId,
       talariaTimeframe: talariaTf,
       onBar,
-      instrumentId: syncInst?.instrumentId ?? null,
+      instrumentId: initialInstId,
+      lastBar:
+        initialInstId !== null
+          ? (this.lastRealBarByMarket.get(`${initialInstId}|${talariaTf}`) ?? null)
+          : null,
       disposed: false,
     };
     this.subscriptions.set(subId, sub);
@@ -473,6 +555,10 @@ export class TalariaGatewayProvider implements DataProvider {
         .then((resolved) => {
           if (sub.disposed || !resolved) return;
           sub.instrumentId = resolved.instrumentId;
+          if (!sub.lastBar) {
+            sub.lastBar =
+              this.lastRealBarByMarket.get(`${resolved.instrumentId}|${talariaTf}`) ?? null;
+          }
         })
         .catch(() => {});
     }
@@ -630,6 +716,19 @@ export class TalariaGatewayProvider implements DataProvider {
             sub.instrumentId === tick.instrumentId &&
             sub.talariaTimeframe === tick.timeframe
           ) {
+            if (sub.lastBar) {
+              let cursor = expectedBarCloseTs(sub.lastBar.time, sub.talariaTimeframe);
+              let slotsInGap = 0;
+              while (cursor < ohlcv.time && slotsInGap < DEFAULT_MAX_GAP_SLOTS_PER_GAP) {
+                sub.onBar(makeInvisibleGapSlot(cursor, sub.lastBar.close));
+                slotsInGap += 1;
+                cursor = expectedBarCloseTs(cursor, sub.talariaTimeframe);
+              }
+            }
+            if (!sub.lastBar || ohlcv.time >= sub.lastBar.time) {
+              sub.lastBar = { time: ohlcv.time, close: ohlcv.close };
+              this.lastRealBarByMarket.set(`${tick.instrumentId}|${tick.timeframe}`, sub.lastBar);
+            }
             sub.onBar(ohlcv);
           }
         }
@@ -647,6 +746,9 @@ export class TalariaGatewayProvider implements DataProvider {
             sub.talariaTimeframe === event.timeframe
           ) {
             for (const bar of matchingBars) {
+              if (!sub.lastBar || bar.time >= sub.lastBar.time) {
+                sub.lastBar = { time: bar.time, close: bar.close };
+              }
               sub.onBar(bar);
             }
           }

@@ -23,12 +23,10 @@ import {
   type OrderBookSummaryRecord,
 } from "@talaria/types";
 import {
-  DATA_INTEGRITY_NATIVE_TYPE,
   VelaCoreProjectionController,
   corePluginToNativeType,
   marketSubpaneToNativeType,
   projectCorePluginOutput,
-  projectDataIntegrityGapsOutput,
   projectMarketSubpaneOutput,
   registerTalariaNativeIndicators,
   unregisterTalariaNativeIndicators,
@@ -878,66 +876,6 @@ describe("vela-core-projections", () => {
     const liqModel = harness.getLatestModel(liqHandle.id)!;
     expect(liqModel.labels).toHaveLength(1);
     expect(liqModel.labels![0]!.overlay).toBe(true);
-
-    controller.destroy();
-    harness.chart.destroy();
-  });
-
-  it("projects vertical gap lines and top-pinned warning labels for missing bar intervals", async () => {
-    const t0 = Date.UTC(2026, 11, 8, 22, 0, 0);
-    const bars: OHLCV[] = [
-      { time: t0, open: 47424, high: 47636, low: 47289, close: 47542, volume: 4236 },
-      { time: t0 + 3_600_000, open: 47542, high: 47577, low: 47204, close: 47306, volume: 5998 },
-      { time: t0 + 14 * 3_600_000, open: 48555, high: 49728, low: 48494, close: 49594, volume: 27248 },
-    ];
-
-    const zhOut = projectDataIntegrityGapsOutput(bars, "1h", "zh");
-    expect(zhOut.lines).toHaveLength(1);
-    expect(zhOut.lines![0]).toMatchObject({
-      xloc: "bar_index",
-      x1: 1.5,
-      x2: 1.5,
-      extend: "both",
-      style: "dashed",
-      overlay: true,
-    });
-    expect(zhOut.labels).toHaveLength(1);
-    expect(zhOut.labels![0]).toMatchObject({
-      xloc: "bar_index",
-      x: 1.5,
-      yloc: "top",
-      text: "⚠ 缺 12 根",
-      overlay: true,
-    });
-    expect(zhOut.labels![0]!.tooltip).toContain("12小时");
-
-    const enOut = projectDataIntegrityGapsOutput(bars, "1h", "en");
-    expect(enOut.labels![0]!.text).toBe("⚠ -12 bars");
-
-    // Binding a chart auto-attaches DATA_INTEGRITY_NATIVE_TYPE and emits gap primitives
-    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
-    await harness.chart.ready();
-    const controller = new VelaCoreProjectionController({
-      instruments: INSTRUMENTS,
-      locale: "zh",
-    });
-    controller.bindChart("c1", harness.chart, {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-    });
-    await new Promise((r) => setTimeout(r, 0));
-
-    const gapHandle = harness.chart
-      .indicators()
-      .find((h) => h.nativeType === DATA_INTEGRITY_NATIVE_TYPE);
-    expect(gapHandle).toBeDefined();
-    const gapModel = harness.getLatestModel(gapHandle!.id)!;
-    expect(gapModel.lines).toHaveLength(1);
-    expect(gapModel.labels![0]!.text).toBe("⚠ 缺 12 根");
-
-    controller.setLocale("en");
-    await new Promise((r) => setTimeout(r, 0));
-    expect(harness.getLatestModel(gapHandle!.id)!.labels![0]!.text).toBe("⚠ -12 bars");
 
     controller.destroy();
     harness.chart.destroy();

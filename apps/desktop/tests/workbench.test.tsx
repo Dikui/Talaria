@@ -2750,8 +2750,45 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
   });
 
-  it("distinguishes Local Gateway connection from Upstream Exchange stream alert in bottom-left statusbar", async () => {
+  it("distinguishes Local Gateway connection, Upstream Exchange alert, and gap/lag pills in bottom statusbar without chart HUD overlap", async () => {
+    const hMs = 3_600_000;
+    const nowAligned = Math.floor((Date.now() - 2 * hMs) / hMs) * hMs;
+    const gappedBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: nowAligned - 14 * hMs,
+        tsAvailable: nowAligned - 13 * hMs,
+        open: assertDecimalStr("47400"),
+        high: assertDecimalStr("47600"),
+        low: assertDecimalStr("47200"),
+        close: assertDecimalStr("47300"),
+        volume: assertDecimalStr("5000"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: nowAligned - hMs,
+        tsAvailable: nowAligned,
+        open: assertDecimalStr("48555"),
+        high: assertDecimalStr("49728"),
+        low: assertDecimalStr("48494"),
+        close: assertDecimalStr("49594"),
+        volume: assertDecimalStr("27000"),
+        isClosed: true,
+      },
+    ];
+
     const { client } = makeFakeGatewayClient();
+    const origQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+      return {
+        ...view,
+        bars: gappedBars,
+      };
+    };
     client.getFeedStatuses = async () => [
       {
         streamKey: "BINANCE:BTC-USDT-PERP:1h",
@@ -2796,6 +2833,11 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(upstreamBadge.className).toContain("is-alert");
       expect(upstreamBadge.textContent).toContain("⚠ 上游重连中 (480)");
       expect(upstreamBadge.textContent).toContain("read ECONNRESET");
+      expect(screen.getByTestId("statusbar-gap-indicator").textContent).toContain(
+        "⚠ 断层 1 处 · 缺 12 根",
+      );
+      expect(screen.getByTestId("statusbar-lag-indicator").textContent).toContain("⏱ 行情滞后");
     });
+    expect(screen.queryByTestId("vela-data-integrity-hud")).toBeNull();
   });
 });
