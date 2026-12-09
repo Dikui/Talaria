@@ -1,12 +1,17 @@
 import type {
   AlertRuleStatus,
+  AnomalyCategory,
+  AnomalySeverity,
+  AnomalySourceLayer,
   AuditDecision,
   ChartOverlayKind,
+  ComponentCheckStatus,
   ContractType,
   DerivativeCapabilityTier,
   DerivativeKind,
   DownloadRangePreset,
   FeedConnectionMode,
+  HealthState,
   OutputSource,
   PluginSignalDirection,
   Principal,
@@ -659,6 +664,42 @@ export interface WorkbenchMessages {
     readonly barRangeTag: (count: number) => string;
     readonly overlayTag: string;
     readonly cutoffLabel: string;
+  };
+  readonly systemHealthUi: {
+    readonly pillLabels: Readonly<Record<HealthState, string>>;
+    readonly pillAria: (state: HealthState, activeCount: number) => string;
+    readonly tooltipHealthy: string;
+    readonly tooltipAffectedInstruments: (instruments: readonly string[]) => string;
+    readonly tooltipAffectedFeeds: (feeds: readonly string[]) => string;
+    readonly panelTitle: string;
+    readonly panelSubtitle: string;
+    readonly refreshBtn: string;
+    readonly closeBtnAria: string;
+    readonly updatedLabel: (timeStr: string) => string;
+    readonly affectedInstrumentsHeading: string;
+    readonly checksHeading: (count: number) => string;
+    readonly checksEmpty: string;
+    readonly checkStatusLabels: Readonly<Record<ComponentCheckStatus, string>>;
+    readonly layerLabels: Readonly<Record<AnomalySourceLayer, string>>;
+    readonly anomaliesHeading: string;
+    readonly statusActiveTab: (count: number) => string;
+    readonly statusResolvedTab: (count: number) => string;
+    readonly categoryAll: string;
+    readonly categoryLabels: Readonly<Record<AnomalyCategory, string>>;
+    readonly instrumentAll: string;
+    readonly severityLabels: Readonly<Record<AnomalySeverity, string>>;
+    readonly emptyHealthyTitle: string;
+    readonly emptyHealthyBody: string;
+    readonly emptyFilteredBody: string;
+    readonly emptyResolvedBody: string;
+    readonly occurrencesLabel: (count: number) => string;
+    readonly firstSeenLabel: string;
+    readonly lastSeenLabel: string;
+    readonly resolvedAtLabel: string;
+    readonly reasonLabel: string;
+    readonly focusInstrumentBtn: string;
+    readonly openDownloadsBtn: string;
+    readonly groupToggleAria: (categoryLabel: string, expanded: boolean) => string;
   };
 }
 
@@ -1575,6 +1616,73 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     overlayTag: "图表画线",
     cutoffLabel: "截断",
   },
+  systemHealthUi: {
+    pillLabels: {
+      healthy: "系统健康: 正常",
+      degraded: "系统健康: 降级",
+      unhealthy: "系统健康: 异常",
+    },
+    pillAria: (state, activeCount) =>
+      `上游数据与系统健康状态：${state === "healthy" ? "正常" : state === "degraded" ? "降级" : "异常"}${
+        activeCount > 0 ? `，${activeCount} 项活跃异常` : ""
+      }（点击展开详情面板）`,
+    tooltipHealthy: "上游行情流、数据完整性与系统组件均运行正常（点击打开健康监控面板）",
+    tooltipAffectedInstruments: (instruments) => `受影响标的：${instruments.join("、")}`,
+    tooltipAffectedFeeds: (feeds) => `异常数据流：${feeds.join("、")}`,
+    panelTitle: "系统健康与异常监控",
+    panelSubtitle: "只读观测面板 · 恢复稳定后自动消警",
+    refreshBtn: "刷新状态",
+    closeBtnAria: "关闭系统健康面板",
+    updatedLabel: (timeStr) => `更新于 ${timeStr}`,
+    affectedInstrumentsHeading: "受影响标的（已暂停预警）",
+    checksHeading: (count) => `组件巡检矩阵 (${count})`,
+    checksEmpty: "暂无组件巡检上报记录",
+    checkStatusLabels: {
+      pass: "正常",
+      warn: "警告",
+      fail: "故障",
+    },
+    layerLabels: {
+      "data-foundation": "数据底座",
+      core: "确定性核心",
+      gateway: "权限网关",
+      research: "研究工具",
+      desktop: "桌面终端",
+    },
+    anomaliesHeading: "系统异常时间线",
+    statusActiveTab: (count) => `当前活跃 (${count})`,
+    statusResolvedTab: (count) => `7 天已恢复 (${count})`,
+    categoryAll: "全部类别",
+    categoryLabels: {
+      network: "网络连通",
+      rate_limit: "限频保护",
+      data_freshness: "数据新鲜度",
+      data_integrity: "数据完整性",
+      storage: "存储与下载",
+      plugin: "插件求值",
+      gateway: "网关与回调",
+    },
+    instrumentAll: "全部标的",
+    severityLabels: {
+      info: "提示",
+      warn: "警告",
+      error: "错误",
+      critical: "严重",
+    },
+    emptyHealthyTitle: "系统运行正常",
+    emptyHealthyBody: "当前无活跃系统异常，所有被监控流与组件状态良好。",
+    emptyFilteredBody: "当前筛选条件下无匹配异常记录。",
+    emptyResolvedBody: "近 7 天内暂无已恢复的历史异常记录。",
+    occurrencesLabel: (count) => `累计 ${count} 次`,
+    firstSeenLabel: "首次发现",
+    lastSeenLabel: "最近发生",
+    resolvedAtLabel: "自动恢复",
+    reasonLabel: "恢复原因",
+    focusInstrumentBtn: "聚焦标的",
+    openDownloadsBtn: "数据下载",
+    groupToggleAria: (categoryLabel, expanded) =>
+      `${categoryLabel}分组，点击${expanded ? "折叠" : "展开"}`,
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -2485,6 +2593,73 @@ const EN_MESSAGES: WorkbenchMessages = {
     barRangeTag: (count) => `${count} Bars`,
     overlayTag: "Overlay",
     cutoffLabel: "Cutoff",
+  },
+  systemHealthUi: {
+    pillLabels: {
+      healthy: "Health: OK",
+      degraded: "Health: Degraded",
+      unhealthy: "Health: Unhealthy",
+    },
+    pillAria: (state, activeCount) =>
+      `Upstream market & system health: ${state}${
+        activeCount > 0 ? `, ${activeCount} active anomalies` : ""
+      } (click to toggle panel)`,
+    tooltipHealthy: "All upstream market streams, integrity checks, and system components are healthy (click to inspect)",
+    tooltipAffectedInstruments: (instruments) => `Affected instruments: ${instruments.join(", ")}`,
+    tooltipAffectedFeeds: (feeds) => `Affected feeds: ${feeds.join(", ")}`,
+    panelTitle: "System Health & Anomaly Monitor",
+    panelSubtitle: "Read-only observer · auto-resolves on stable recovery",
+    refreshBtn: "Refresh",
+    closeBtnAria: "Close system health panel",
+    updatedLabel: (timeStr) => `Updated ${timeStr}`,
+    affectedInstrumentsHeading: "Affected Instruments",
+    checksHeading: (count) => `Component Checks (${count})`,
+    checksEmpty: "No component checks reported yet",
+    checkStatusLabels: {
+      pass: "PASS",
+      warn: "WARN",
+      fail: "FAIL",
+    },
+    layerLabels: {
+      "data-foundation": "Data Foundation",
+      core: "Core",
+      gateway: "Gateway",
+      research: "Research",
+      desktop: "Desktop",
+    },
+    anomaliesHeading: "Anomaly Timeline",
+    statusActiveTab: (count) => `Active (${count})`,
+    statusResolvedTab: (count) => `7d History (${count})`,
+    categoryAll: "All Categories",
+    categoryLabels: {
+      network: "Network",
+      rate_limit: "Rate Limit",
+      data_freshness: "Data Freshness",
+      data_integrity: "Data Integrity",
+      storage: "Storage",
+      plugin: "Plugin",
+      gateway: "Gateway",
+    },
+    instrumentAll: "All Instruments",
+    severityLabels: {
+      info: "INFO",
+      warn: "WARN",
+      error: "ERROR",
+      critical: "CRITICAL",
+    },
+    emptyHealthyTitle: "All Systems Healthy",
+    emptyHealthyBody: "No active anomalies. Upstream streams and components are operating normally.",
+    emptyFilteredBody: "No anomalies match the current filters.",
+    emptyResolvedBody: "No resolved anomalies recorded in the last 7 days.",
+    occurrencesLabel: (count) => `${count}x`,
+    firstSeenLabel: "First seen",
+    lastSeenLabel: "Last seen",
+    resolvedAtLabel: "Resolved",
+    reasonLabel: "Reason",
+    focusInstrumentBtn: "Focus Instrument",
+    openDownloadsBtn: "Data Downloads",
+    groupToggleAria: (categoryLabel, expanded) =>
+      `${categoryLabel} group, click to ${expanded ? "collapse" : "expand"}`,
   },
 };
 

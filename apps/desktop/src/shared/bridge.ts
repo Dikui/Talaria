@@ -14,9 +14,15 @@ export type DesktopNotificationKind =
   | "alert_triggered"
   | "ai_overlay_created"
   | "ai_briefing_created"
-  | "ai_alert_created";
+  | "ai_alert_created"
+  | "system_anomaly";
 
-export type DesktopNotificationPanel = "triggers" | "alerts" | "overlays" | "briefings";
+export type DesktopNotificationPanel =
+  | "triggers"
+  | "alerts"
+  | "overlays"
+  | "briefings"
+  | "system_health";
 
 export interface DesktopNotificationTarget {
   readonly kind: DesktopNotificationKind;

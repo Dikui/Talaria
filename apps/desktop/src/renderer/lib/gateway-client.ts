@@ -3,6 +3,7 @@ import type {
   AlertRule,
   AlertRuleStatus,
   AlertTriggerEvent,
+  AnomalyListFilter,
   AuditRecord,
   ChartOverlay,
   ChartOverlayGeometry,
@@ -43,6 +44,8 @@ import type {
   SnapshotReason,
   SnapshotReplayPayload,
   SyncLocalDatasetsInput,
+  SystemAnomalyRecord,
+  SystemHealthSummary,
   SystemTradingMode,
   Timeframe,
   TriggerWakeupInput,
@@ -353,6 +356,8 @@ export interface TalariaGatewayClient {
   replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
   listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
+  getSystemHealth?(): Promise<SystemHealthSummary>;
+  listSystemAnomalies?(filter?: AnomalyListFilter): Promise<readonly SystemAnomalyRecord[]>;
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
   releaseLatchingStop(): Promise<{ readonly mode: SystemTradingMode }>;
   getLatestDerivatives?(
@@ -796,6 +801,24 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
     return this.requestJson("/api/system/state");
+  }
+
+  getSystemHealth(): Promise<SystemHealthSummary> {
+    return this.requestJson("/api/system/health");
+  }
+
+  listSystemAnomalies(filter?: AnomalyListFilter): Promise<readonly SystemAnomalyRecord[]> {
+    const params = new URLSearchParams();
+    if (filter?.status !== undefined) params.set("status", filter.status);
+    if (filter?.category !== undefined) params.set("category", filter.category);
+    if (filter?.severity !== undefined) params.set("severity", filter.severity);
+    if (filter?.sourceLayer !== undefined) params.set("sourceLayer", filter.sourceLayer);
+    if (filter?.venue !== undefined) params.set("venue", filter.venue);
+    if (filter?.instrumentId !== undefined) params.set("instrumentId", filter.instrumentId);
+    if (filter?.code !== undefined) params.set("code", filter.code);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/system/anomalies${qs ? `?${qs}` : ""}`);
   }
 
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }> {
