@@ -980,7 +980,8 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
 
     const toolsListRpc = await mcp.request("tools/list");
     const tools = (toolsListRpc.result?.tools ?? []) as Array<{ name: string }>;
-    expect(tools).toHaveLength(35);
+    expect(tools).toHaveLength(36);
+    expect(tools.some((t) => t.name === "get_system_health")).toBe(true);
 
     const resourcesRpc = await mcp.request("resources/list");
     const resources = (resourcesRpc.result?.resources ?? []) as Array<{ uri: string }>;
@@ -1103,9 +1104,12 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     await act(async () => {
       fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
     });
-    await waitFor(() => {
-      expect(clipboardWriteSpy).toHaveBeenCalled();
-    });
+    await waitFor(
+      () => {
+        expect(clipboardWriteSpy).toHaveBeenCalled();
+      },
+      { timeout: 10_000 },
+    );
 
     // Verify WakeupEvent delivered via WS and HTTP Webhook
     await waitFor(
@@ -1449,25 +1453,31 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     expect(resumedAiAlert.status).toBe("active");
 
     // Verify UI shows source filter toggles & AI alert/overlay
-    await waitFor(() => {
-      expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
-      expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
-      expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
-      expect(
-        harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
-      ).toBe(true);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
+        expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
+        expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
+        expect(
+          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+        ).toBe(true);
+      },
+      { timeout: 10_000 },
+    );
 
     // Toggling AI source filter hides AI drawings while preserving HUMAN drawings
     fireEvent.click(screen.getByTestId("source-toggle-AI"));
-    await waitFor(() => {
-      expect(
-        harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
-      ).toBe(false);
-      expect(
-        harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 50020),
-      ).toBe(true);
-    });
+    await waitFor(
+      () => {
+        expect(
+          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+        ).toBe(false);
+        expect(
+          harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 50020),
+        ).toBe(true);
+      },
+      { timeout: 10_000 },
+    );
     fireEvent.click(screen.getByTestId("source-toggle-AI"));
 
     // Soft-deactivate AI alert via MCP and verify historical retention

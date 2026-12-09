@@ -1,6 +1,7 @@
 import {
   resolveAlertSource,
   resolveAlertStatus,
+  type AnomalySeverity,
   type ChartOverlay,
   type CoreEvent,
 } from "@talaria/types";
@@ -18,11 +19,26 @@ export interface WindowVisibilityLike {
   isMinimized?(): boolean;
 }
 
+export const DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS = 300_000;
+
+const ANOMALY_SEVERITY_RANK: Readonly<Record<AnomalySeverity, number>> = {
+  info: 0,
+  warn: 1,
+  error: 2,
+  critical: 3,
+};
+
+export interface AnomalyNotificationTrackState {
+  readonly severity?: AnomalySeverity;
+  readonly lastNotifiedTs?: number;
+}
+
 export interface NotificationDedupState {
   readonly triggerIds: Set<string>;
   readonly overlayIds: Set<string>;
   readonly briefingIds: Set<string>;
   readonly alertIds: Set<string>;
+  readonly anomalyStates: Map<string, AnomalyNotificationTrackState>;
 }
 
 export interface DesktopNotificationPayload {
@@ -61,6 +77,8 @@ export interface DesktopRuntimeMonitorDeps {
   readonly createWebSocket?: (url: string) => WebSocketLike;
   readonly pollIntervalMs?: number;
   readonly reconnectDelayMs?: number;
+  readonly anomalyNotificationCooldownMs?: number;
+  readonly now?: () => number;
 }
 
 export function createNotificationDedupState(): NotificationDedupState {
@@ -69,6 +87,7 @@ export function createNotificationDedupState(): NotificationDedupState {
     overlayIds: new Set<string>(),
     briefingIds: new Set<string>(),
     alertIds: new Set<string>(),
+    anomalyStates: new Map<string, AnomalyNotificationTrackState>(),
   };
 }
 
@@ -110,14 +129,22 @@ export function extractOverlayAnchorTs(overlay: ChartOverlay): number | undefine
   }
 }
 
+export interface BuildDesktopNotificationOptions {
+  readonly nowTs?: number;
+  readonly anomalyCooldownMs?: number;
+  readonly recordNotification?: boolean;
+}
+
 /**
  * Maps a live `CoreEvent` into a localized OS notification + navigation target
- * for triggered alerts and newly created `AI` overlays/briefings/alerts.
+ * for triggered alerts, newly created `AI` overlays/briefings/alerts, and severe
+ * `system.anomaly` events (error/critical on open or escalation with per-fingerprint cooldown).
  */
 export function buildDesktopNotificationPayload(
   event: CoreEvent,
   locale: DesktopLocale,
   dedup: NotificationDedupState,
+  options: BuildDesktopNotificationOptions = {},
 ): DesktopNotificationPayload | null {
   const isZh = locale === "zh-CN";
 
@@ -241,6 +268,73 @@ export function buildDesktopNotificationPayload(
     };
   }
 
+  if (event.type === "system.anomaly") {
+    const { action, anomaly } = event;
+    const prev = dedup.anomalyStates.get(anomaly.fingerprint);
+
+    if (action === "resolved" || anomaly.status === "resolved") {
+      dedup.anomalyStates.set(anomaly.fingerprint, {
+        ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
+      });
+      return null;
+    }
+
+    const isSevere = anomaly.severity === "error" || anomaly.severity === "critical";
+    const isOpened = action === "opened";
+    const isEscalated =
+      action === "updated" &&
+      prev?.severity !== undefined &&
+      ANOMALY_SEVERITY_RANK[anomaly.severity] > ANOMALY_SEVERITY_RANK[prev.severity];
+
+    const nowTs = options.nowTs ?? event.tsUtc;
+    const cooldownMs = Math.max(
+      0,
+      options.anomalyCooldownMs ?? DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS,
+    );
+    const inCooldown =
+      prev?.lastNotifiedTs !== undefined && nowTs - prev.lastNotifiedTs < cooldownMs;
+
+    if (!isSevere || (!isOpened && !isEscalated) || inCooldown) {
+      dedup.anomalyStates.set(anomaly.fingerprint, {
+        severity: anomaly.severity,
+        ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
+      });
+      return null;
+    }
+
+    const recordNotification = options.recordNotification ?? true;
+    dedup.anomalyStates.set(anomaly.fingerprint, {
+      severity: anomaly.severity,
+      ...(recordNotification
+        ? { lastNotifiedTs: nowTs }
+        : prev?.lastNotifiedTs !== undefined
+          ? { lastNotifiedTs: prev.lastNotifiedTs }
+          : {}),
+    });
+
+    const scopeLabel = anomaly.instrumentId ?? anomaly.venue ?? anomaly.code;
+    const severityText = isZh
+      ? anomaly.severity === "critical"
+        ? "严重"
+        : "错误"
+      : anomaly.severity.toUpperCase();
+    const title = isZh
+      ? `系统异常 (${severityText}) · ${scopeLabel}`
+      : `System Anomaly (${severityText}) · ${scopeLabel}`;
+    const body = `[${anomaly.code}] ${anomaly.message}`;
+    return {
+      title,
+      body,
+      target: {
+        kind: "system_anomaly",
+        instrumentId: anomaly.instrumentId ?? "",
+        panel: "system_health",
+        eventId: anomaly.anomalyId,
+        ts: anomaly.lastSeenTs,
+      },
+    };
+  }
+
   return null;
 }
 
@@ -254,6 +348,8 @@ export class DesktopRuntimeMonitor {
   private readonly createWebSocket: ((url: string) => WebSocketLike) | null;
   private readonly pollIntervalMs: number;
   private readonly reconnectDelayMs: number;
+  private readonly anomalyNotificationCooldownMs: number;
+  private readonly now: () => number;
   private readonly dedup = createNotificationDedupState();
   private readonly waitingWakeupIds = new Set<string>();
 
@@ -275,6 +371,9 @@ export class DesktopRuntimeMonitor {
         : null);
     this.pollIntervalMs = deps.pollIntervalMs ?? 10_000;
     this.reconnectDelayMs = deps.reconnectDelayMs ?? 2_000;
+    this.anomalyNotificationCooldownMs =
+      deps.anomalyNotificationCooldownMs ?? DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS;
+    this.now = deps.now ?? (() => Date.now());
   }
 
   start(): void {
@@ -408,14 +507,19 @@ export class DesktopRuntimeMonitor {
       return;
     }
 
+    const shouldNotify = shouldEmitDesktopNotification(this.deps.getWindow());
     const payload = buildDesktopNotificationPayload(
       event,
       this.deps.getLocale(),
       this.dedup,
+      {
+        nowTs: this.now(),
+        anomalyCooldownMs: this.anomalyNotificationCooldownMs,
+        recordNotification: shouldNotify,
+      },
     );
     if (!payload) return;
 
-    const shouldNotify = shouldEmitDesktopNotification(this.deps.getWindow());
     if (event.type === "alert.triggered" && shouldNotify) {
       this.unreadAlertCount += 1;
       this.deps.onStateUpdate({ unreadAlertCount: this.unreadAlertCount });

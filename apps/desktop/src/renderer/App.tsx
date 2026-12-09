@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
+  NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   assertDecimalStr,
   liquidationDedupKey,
@@ -38,6 +39,8 @@ import {
   type ResearchScanJobSummary,
   type SetWebhookConfigInput,
   type SnapshotReplayPayload,
+  type SystemAnomalyRecord,
+  type SystemHealthSummary,
   type SystemTradingMode,
   type Timeframe,
   type TriggerWakeupInput,
@@ -56,6 +59,10 @@ import type {
   DesktopNotificationTarget,
 } from "../shared/bridge.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import {
+  SystemHealthPanel,
+  computeStatusbarHealthIndicator,
+} from "./components/SystemHealthPanel.js";
 import { VelaWorkbenchHost, type VelaWorkbenchHostProps } from "./components/VelaWorkbenchHost.js";
 import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
 import {
@@ -240,6 +247,24 @@ function buildReplayFilteredOverlays(
   return replay.triggerOverlay ? [...filtered, replay.triggerOverlay] : filtered;
 }
 
+function upsertSystemAnomalyList(
+  prev: readonly SystemAnomalyRecord[],
+  nextAnomaly: SystemAnomalyRecord,
+): readonly SystemAnomalyRecord[] {
+  const idx = prev.findIndex((item) => item.anomalyId === nextAnomaly.anomalyId);
+  const next = idx >= 0
+    ? prev.map((item, i) => (i === idx ? nextAnomaly : item))
+    : [nextAnomaly, ...prev];
+  return [...next]
+    .sort((a, b) => {
+      if (a.status !== b.status) {
+        return a.status === "active" ? -1 : 1;
+      }
+      return b.lastSeenTs - a.lastSeenTs;
+    })
+    .slice(0, 500);
+}
+
 const EMPTY_MARKET_RUNTIME_STATE: MarketRuntimeState = {
   loading: true,
   loadingMoreHistory: false,
@@ -390,6 +415,11 @@ export function App({
   const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
+  const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
+    NOOP_HEALTH_READER.getSummary(),
+  );
+  const [systemAnomalies, setSystemAnomalies] = useState<readonly SystemAnomalyRecord[]>([]);
+  const [systemHealthPanelOpen, setSystemHealthPanelOpen] = useState<boolean>(false);
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
@@ -1165,6 +1195,8 @@ export function App({
         wakeupFocusRes,
         wakeupListRes,
         webhookStateRes,
+        sysHealthRes,
+        sysAnomalyList,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1231,6 +1263,12 @@ export function App({
         gatewayClient.getWebhookState
           ? gatewayClient.getWebhookState(20).catch(() => null)
           : Promise.resolve(null as WebhookState | null),
+        gatewayClient.getSystemHealth
+          ? gatewayClient.getSystemHealth().catch(() => null)
+          : Promise.resolve(null as SystemHealthSummary | null),
+        gatewayClient.listSystemAnomalies
+          ? gatewayClient.listSystemAnomalies({ limit: 500 }).catch(() => null)
+          : Promise.resolve(null as readonly SystemAnomalyRecord[] | null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1260,6 +1298,12 @@ export function App({
       setSnapshots(snapshotList);
       setAudits(auditList);
       setSystemMode(sysState.mode);
+      if (sysHealthRes) {
+        setSystemHealth(sysHealthRes);
+      }
+      if (sysAnomalyList) {
+        setSystemAnomalies(sysAnomalyList);
+      }
       setFeedStatuses(feedStatusList);
       knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
@@ -1745,6 +1789,10 @@ export function App({
           }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
+        } else if (event.type === "system.health") {
+          setSystemHealth(event.summary);
+        } else if (event.type === "system.anomaly") {
+          setSystemAnomalies((prev) => upsertSystemAnomalyList(prev, event.anomaly));
         }
       },
       (status) => {
@@ -1754,6 +1802,7 @@ export function App({
         if (status === "connected") {
           if (hasWsConnectedRef.current && prev !== "connected") {
             refreshMarketInBackgroundRef.current();
+            void refreshSystemHealthRef.current?.();
           }
           hasWsConnectedRef.current = true;
         }
@@ -2820,6 +2869,25 @@ export function App({
       if (target.panel === "overlays" || target.panel === "briefings") {
         setActiveSources((prev) => (prev.includes("AI") ? prev : [...prev, "AI"]));
       }
+      if (target.panel === "system_health") {
+        setSystemHealthPanelOpen(true);
+        if (target.instrumentId) {
+          const targetTimeframe = target.timeframe ?? activeMarketRef.current.timeframe;
+          if (
+            target.instrumentId !== activeMarketRef.current.instrumentId ||
+            targetTimeframe !== activeMarketRef.current.timeframe
+          ) {
+            const instrumentChanged = target.instrumentId !== activeMarketRef.current.instrumentId;
+            const next = { instrumentId: target.instrumentId, timeframe: targetTimeframe };
+            activeMarketRef.current = next;
+            setActiveMarket(next);
+            if (instrumentChanged) {
+              void syncFocusedInstrumentMeta(target.instrumentId);
+            }
+          }
+        }
+        return;
+      }
       if (target.ts !== undefined) {
         await navigateToTimestamp(target.ts, {
           instrumentId: target.instrumentId,
@@ -2918,6 +2986,32 @@ export function App({
       }
     };
   }, [gatewayClient, handleNotificationNavigation]);
+
+  const refreshSystemHealth = useCallback(async () => {
+    const [nextSummary, nextAnomalies, nextFeeds] = await Promise.all([
+      gatewayClient.getSystemHealth ? gatewayClient.getSystemHealth().catch(() => null) : null,
+      gatewayClient.listSystemAnomalies
+        ? gatewayClient.listSystemAnomalies({ limit: 500 }).catch(() => null)
+        : null,
+      gatewayClient.getFeedStatuses ? gatewayClient.getFeedStatuses().catch(() => null) : null,
+    ]);
+    if (nextSummary) {
+      setSystemHealth(nextSummary);
+    }
+    if (nextAnomalies) {
+      setSystemAnomalies(nextAnomalies);
+    }
+    if (nextFeeds) {
+      setFeedStatuses(nextFeeds);
+    }
+  }, [gatewayClient]);
+
+  const refreshSystemHealthRef = useRef<(() => Promise<void>) | null>(null);
+  refreshSystemHealthRef.current = refreshSystemHealth;
+
+  const toggleSystemHealthPanel = useCallback(() => {
+    setSystemHealthPanelOpen((open) => !open);
+  }, []);
 
   const refreshWakeupState = useCallback(async () => {
     const [focusRes, listRes, webhookRes] = await Promise.all([
@@ -3061,6 +3155,9 @@ export function App({
     messages,
     wsStatus,
     systemMode,
+    systemHealth,
+    systemAnomalies,
+    systemHealthPanelOpen,
     keepDaemonOnClose,
     daemonStatus,
     lastNotificationTarget,
@@ -3152,6 +3249,9 @@ export function App({
     updateWakeupStatus,
     setWebhookConfig,
     refreshWakeupState,
+    setSystemHealthPanelOpen,
+    toggleSystemHealthPanel,
+    refreshSystemHealth,
   };
 
   const [statusbarNowTs, setStatusbarNowTs] = useState<number>(() => Date.now());
@@ -3172,6 +3272,16 @@ export function App({
         wsStatus,
       }),
     [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe, wsStatus],
+  );
+  const statusbarHealth = useMemo(
+    () =>
+      computeStatusbarHealthIndicator({
+        systemHealth,
+        systemAnomalies,
+        feedStatuses,
+        messages,
+      }),
+    [systemHealth, systemAnomalies, feedStatuses, messages],
   );
   const shortLocale: "zh" | "en" = locale === "zh-CN" ? "zh" : "en";
   const focusedBarGaps = useMemo(
@@ -3258,6 +3368,7 @@ export function App({
           setFeedStatuses(nextStatuses);
         }
       }
+      await refreshSystemHealth();
       setStatusbarNowTs(Date.now());
       if (wsStatus === "connected") {
         await refreshActiveMarket(
@@ -3501,6 +3612,36 @@ export function App({
                   ? messages.localConnConnecting
                   : messages.localConnOffline}
             </span>
+            <button
+              type="button"
+              className={`health-trigger-pill is-${statusbarHealth.state}${
+                systemHealthPanelOpen ? " is-open" : ""
+              }`}
+              data-testid="statusbar-health-trigger"
+              data-health-state={statusbarHealth.state}
+              data-active-anomalies={statusbarHealth.activeAnomalyCount}
+              aria-expanded={systemHealthPanelOpen}
+              aria-label={messages.systemHealthUi.pillAria(
+                statusbarHealth.state,
+                statusbarHealth.activeAnomalyCount,
+              )}
+              data-tooltip={statusbarHealth.tooltip}
+              data-tooltip-placement="top"
+              onClick={toggleSystemHealthPanel}
+            >
+              <span className="health-trigger-dot" aria-hidden="true" />
+              <span className="health-trigger-label">
+                {messages.systemHealthUi.pillLabels[statusbarHealth.state]}
+              </span>
+              {statusbarHealth.activeAnomalyCount > 0 && (
+                <span
+                  className="health-trigger-badge mono-small"
+                  data-testid="statusbar-health-badge"
+                >
+                  {statusbarHealth.activeAnomalyCount}
+                </span>
+              )}
+            </button>
             <span
               className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
               data-testid="statusbar-upstream-feed"
@@ -3587,6 +3728,7 @@ export function App({
           </div>
         </footer>
 
+        <SystemHealthPanel />
         <DataDownloadsModal
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}

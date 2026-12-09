@@ -33,6 +33,8 @@ import type {
   ResearchScanJobSummary,
   SetWebhookConfigInput,
   SnapshotReplayParameterSource,
+  SystemAnomalyRecord,
+  SystemHealthSummary,
   SystemTradingMode,
   Timeframe,
   TriggerWakeupInput,
@@ -120,6 +122,9 @@ export interface WorkbenchContextValue {
   readonly messages: WorkbenchMessages;
   readonly wsStatus: WsConnectionStatus;
   readonly systemMode: SystemTradingMode;
+  readonly systemHealth?: SystemHealthSummary;
+  readonly systemAnomalies?: readonly SystemAnomalyRecord[];
+  readonly systemHealthPanelOpen?: boolean;
   readonly keepDaemonOnClose: boolean;
   readonly daemonStatus?: DesktopDaemonStatus;
   readonly lastNotificationTarget?: DesktopNotificationTarget | null;
@@ -231,6 +236,9 @@ export interface WorkbenchContextValue {
   updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
   setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
   refreshWakeupState?(): Promise<void>;
+  setSystemHealthPanelOpen?(open: boolean): void;
+  toggleSystemHealthPanel?(): void;
+  refreshSystemHealth?(): Promise<void>;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
