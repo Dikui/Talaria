@@ -369,7 +369,8 @@ export interface WebRequestSessionLike {
 }
 
 /**
- * Bridges `file://` renderer requests in Electron from ambiguous `Origin: null` to the
+ * Bridges `file://` renderer requests in Electron from opaque `Origin` (`"null"` / `"file://"`)
+ * and `Sec-Fetch-Site: cross-site` (when Chromium omits `Origin` on `file://` fetch) to the
  * daemon loopback origin ONLY for the active trusted workbench webContents.
  */
 export function installDesktopRendererOriginBridge(
@@ -396,10 +397,27 @@ export function installDesktopRendererOriginBridge(
       return;
     }
     const headers = { ...details.requestHeaders };
+    let originKey: string | undefined;
+    let secFetchSiteKey: string | undefined;
     for (const key of Object.keys(headers)) {
-      if (key.toLowerCase() === "origin" && headers[key] === "null") {
-        headers[key] = gatewayOrigin;
+      const lower = key.toLowerCase();
+      if (lower === "origin") {
+        originKey = key;
+      } else if (lower === "sec-fetch-site") {
+        secFetchSiteKey = key;
       }
+    }
+    const normalizedOrigin = originKey !== undefined ? headers[originKey]?.trim().toLowerCase() : undefined;
+    const isOpaqueFileOrigin = normalizedOrigin === "null" || normalizedOrigin === "file://";
+    if (originKey !== undefined && isOpaqueFileOrigin) {
+      headers[originKey] = gatewayOrigin;
+    }
+    if (
+      secFetchSiteKey !== undefined &&
+      (originKey === undefined || isOpaqueFileOrigin) &&
+      headers[secFetchSiteKey]?.trim().toLowerCase() === "cross-site"
+    ) {
+      headers[secFetchSiteKey] = "same-origin";
     }
     callback({ requestHeaders: headers });
   });

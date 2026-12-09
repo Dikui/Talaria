@@ -292,6 +292,127 @@ describe("P1-13 Electron hardening", () => {
     );
     expect(evilReqHeaders?.Origin).toBe("null");
   });
+
+  it("handles real Chromium file:// fetch (no Origin + Sec-Fetch-Site: cross-site) and WebSocket (Origin: file://) without softening external origins", () => {
+    const rendererHtml = "/opt/talaria/dist/renderer/index.html";
+    let beforeSendListener:
+      | ((
+          details: { url: string; webContentsId?: number; requestHeaders: Record<string, string> },
+          cb: (res: { requestHeaders?: Record<string, string> }) => void,
+        ) => void)
+      | undefined;
+
+    let currentUrl = "file:///opt/talaria/dist/renderer/index.html?baseUrl=http://127.0.0.1:47821";
+    installDesktopRendererOriginBridge(
+      {
+        webRequest: {
+          onBeforeSendHeaders: (_filter, listener) => {
+            beforeSendListener = listener;
+          },
+          onHeadersReceived: () => {},
+        },
+      },
+      {
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        rendererHtml,
+        getTrustedWebContents: () => ({ id: 42, getURL: () => currentUrl }),
+      },
+    );
+
+    // 1. Trusted file:// HTTP fetch: no Origin + Sec-Fetch-Site: cross-site
+    let fetchReqHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/venues",
+        webContentsId: 42,
+        requestHeaders: { "Sec-Fetch-Site": "cross-site", authorization: "Bearer test" },
+      },
+      (res) => {
+        fetchReqHeaders = res.requestHeaders;
+      },
+    );
+    expect(fetchReqHeaders?.["Sec-Fetch-Site"]).toBe("same-origin");
+    expect(fetchReqHeaders?.Origin).toBeUndefined();
+    expect(fetchReqHeaders?.origin).toBeUndefined();
+
+    // 2. Trusted file:// WebSocket handshake: Origin: file://
+    let wsReqHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "ws://127.0.0.1:47821/ws/events",
+        webContentsId: 42,
+        requestHeaders: { Origin: "file://" },
+      },
+      (res) => {
+        wsReqHeaders = res.requestHeaders;
+      },
+    );
+    expect(wsReqHeaders?.Origin).toBe("http://127.0.0.1:47821");
+
+    // 3. Trusted file:// with Origin: null + Sec-Fetch-Site: cross-site
+    let nullWithSfsHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        requestHeaders: { origin: "null", "sec-fetch-site": "cross-site" },
+      },
+      (res) => {
+        nullWithSfsHeaders = res.requestHeaders;
+      },
+    );
+    expect(nullWithSfsHeaders?.origin).toBe("http://127.0.0.1:47821");
+    expect(nullWithSfsHeaders?.["sec-fetch-site"]).toBe("same-origin");
+
+    // 4. Non-file external Origin + Sec-Fetch-Site: cross-site must stay untouched
+    let thirdPartyHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        requestHeaders: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+      },
+      (res) => {
+        thirdPartyHeaders = res.requestHeaders;
+      },
+    );
+    expect(thirdPartyHeaders?.Origin).toBe("https://evil.example");
+    expect(thirdPartyHeaders?.["Sec-Fetch-Site"]).toBe("cross-site");
+
+    // 5. Untrusted webContentsId (99 or undefined) must stay untouched
+    for (const badId of [99, undefined] as const) {
+      let untrustedHeaders: Record<string, string> | undefined;
+      beforeSendListener?.(
+        {
+          url: "http://127.0.0.1:47821/api/bars",
+          webContentsId: badId,
+          requestHeaders: { Origin: "file://", "Sec-Fetch-Site": "cross-site" },
+        },
+        (res) => {
+          untrustedHeaders = res.requestHeaders;
+        },
+      );
+      expect(untrustedHeaders?.Origin).toBe("file://");
+      expect(untrustedHeaders?.["Sec-Fetch-Site"]).toBe("cross-site");
+    }
+
+    // 6. Navigated away from rendererHtml -> must stay untouched
+    currentUrl = "https://evil.example";
+    let navigatedAwayHeaders: Record<string, string> | undefined;
+    beforeSendListener?.(
+      {
+        url: "http://127.0.0.1:47821/api/bars",
+        webContentsId: 42,
+        requestHeaders: { Origin: "file://", "Sec-Fetch-Site": "cross-site" },
+      },
+      (res) => {
+        navigatedAwayHeaders = res.requestHeaders;
+      },
+    );
+    expect(navigatedAwayHeaders?.Origin).toBe("file://");
+    expect(navigatedAwayHeaders?.["Sec-Fetch-Site"]).toBe("cross-site");
+  });
 });
 
 describe("P1-13 Vite dev endpoint hardening", () => {
