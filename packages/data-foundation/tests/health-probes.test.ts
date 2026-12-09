@@ -1,0 +1,1248 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  assertDecimalStr,
+  type AnomalyReportInput,
+  type AnomalyResolveInput,
+  type BarRecord,
+  type ComponentHealthCheckInput,
+  type DerivativeRecord,
+  type HealthReporter,
+  type Instrument,
+  type LiquidationRecord,
+  type OrderBookSummaryRecord,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  BINANCE_EXCHANGE_MARKETS,
+  CcxtBinanceUsdmFeed,
+  CcxtOkxFeed,
+  DownloadManager,
+  FileInstrumentCatalog,
+  HotStore,
+  ManifestStore,
+  MultiVenueMarketFeed,
+  TalariaDataFoundation,
+  extractOrderBookSummary,
+  type BinanceFetchLike,
+  type HistoricalQueryOptions,
+  type MarketFeed,
+  type OkxFetchLike,
+} from "../src/index.js";
+
+class SpyHealthReporter implements HealthReporter {
+  readonly reports: AnomalyReportInput[] = [];
+  readonly resolves: AnomalyResolveInput[] = [];
+  readonly checks: ComponentHealthCheckInput[] = [];
+
+  reportAnomaly(input: AnomalyReportInput): void {
+    this.reports.push(input);
+  }
+
+  resolveAnomaly(input: AnomalyResolveInput): void {
+    this.resolves.push(input);
+  }
+
+  recordComponentCheck(check: ComponentHealthCheckInput): void {
+    this.checks.push(check);
+  }
+}
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "talaria-df-probes-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  tsAvailable: number,
+  close = "50000",
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(close),
+    low: assertDecimalStr(close),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("10"),
+    isClosed: true,
+  };
+}
+
+function makeResponse(params: {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly jsonBody?: unknown;
+  readonly textBody?: string;
+  readonly headers?: Record<string, string>;
+  readonly buffer?: ArrayBuffer;
+}): {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly headers: { get(name: string): string | null; entries(): IterableIterator<[string, string]> };
+  json(): Promise<unknown>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+} {
+  const hdrs = new Map<string, string>();
+  for (const [k, v] of Object.entries(params.headers ?? {})) {
+    hdrs.set(k.toLowerCase(), v);
+  }
+  return {
+    ok: params.ok,
+    status: params.status,
+    headers: {
+      get(name: string) {
+        return hdrs.get(name.toLowerCase()) ?? null;
+      },
+      entries() {
+        return hdrs.entries();
+      },
+    },
+    async json() {
+      return params.jsonBody ?? {};
+    },
+    async arrayBuffer() {
+      return params.buffer ?? new ArrayBuffer(0);
+    },
+    async text() {
+      return params.textBody ?? JSON.stringify(params.jsonBody ?? {});
+    },
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Ticket 02 — Data Foundation health probes", () => {
+  it("supports MultiVenueMarketFeed health forwarding to Binance and OKX feeds", async () => {
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+
+    const okxFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/public/time")) {
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: { code: "0", data: [{ ts: String(clock + 6_500) }] },
+        });
+      }
+      return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: [] } });
+    };
+    const binanceFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/time")) {
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: { serverTime: clock + 3_000 },
+        });
+      }
+      return makeResponse({ ok: true, status: 200, jsonBody: [] });
+    };
+
+    const router = new MultiVenueMarketFeed({
+      health: spy,
+      now: () => clock,
+      okxOptions: { fetchFn: okxFetch },
+      binanceOptions: { fetchFn: binanceFetch },
+    });
+
+    await router.checkClockSkew();
+
+    const skewReports = spy.reports.filter((r) => r.code === "NET_CLOCK_SKEW");
+    expect(skewReports).toHaveLength(2);
+    expect(skewReports.find((r) => r.venue === "okx")?.severity).toBe("error");
+    expect(skewReports.find((r) => r.venue === "binance")?.severity).toBe("warn");
+    await router.close();
+  });
+
+  it("mirrors FeedStreamStatus transitions, suppresses routine <10s reconnects via transient=true, and detects reconnect storms", () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      health: spy,
+      now: () => clock,
+      feedMode: "LIVE",
+    });
+
+    const update = (foundation as unknown as {
+      updateFeedStatus(key: string, patch: Record<string, unknown>): void;
+    }).updateFeedStatus.bind(foundation);
+
+    const streamKey = "BINANCE:BTC-USDT-PERP:1m";
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+
+    // Routine 24h reconnect recovering within 4 seconds -> transient: true + resolved
+    update(streamKey, {
+      instrumentId,
+      timeframe: "1m",
+      kind: "bars",
+      mode: "LIVE",
+      reconnectAttempt: 0,
+      gapCount: 0,
+    });
+    clock += 1_000;
+    update(streamKey, {
+      instrumentId,
+      timeframe: "1m",
+      kind: "bars",
+      mode: "RECONNECTING",
+      reconnectAttempt: 1,
+      gapCount: 0,
+      message: "24h WS reconnect",
+    });
+    clock += 4_000;
+    update(streamKey, {
+      instrumentId,
+      timeframe: "1m",
+      kind: "bars",
+      mode: "LIVE",
+      reconnectAttempt: 0,
+      gapCount: 0,
+    });
+
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "NET_WS_RECONNECT" &&
+          r.transient === true &&
+          r.suppressTransientMs === 10_000 &&
+          r.venue === "binance",
+      ),
+    ).toBe(true);
+    expect(spy.reports.some((r) => r.code === "NET_WS_RECONNECT_STORM")).toBe(false);
+    expect(
+      spy.resolves.some((r) => r.code === "NET_WS_RECONNECT" && r.streamKey === streamKey),
+    ).toBe(true);
+
+    // STALE -> STREAM_STALE error, then LIVE -> resolved
+    clock += 5_000;
+    update(streamKey, {
+      instrumentId,
+      timeframe: "1m",
+      kind: "bars",
+      mode: "STALE",
+      reconnectAttempt: 0,
+      gapCount: 0,
+      message: "Missed bar close",
+    });
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "STREAM_STALE" &&
+          r.severity === "error" &&
+          r.category === "data_freshness" &&
+          r.instrumentId === instrumentId,
+      ),
+    ).toBe(true);
+    expect(
+      spy.checks.some((c) => c.componentId === `stream:${streamKey}` && c.status === "fail"),
+    ).toBe(true);
+
+    clock += 2_000;
+    update(streamKey, {
+      instrumentId,
+      timeframe: "1m",
+      kind: "bars",
+      mode: "LIVE",
+      reconnectAttempt: 0,
+      gapCount: 0,
+    });
+    expect(
+      spy.resolves.some((r) => r.code === "STREAM_STALE" && r.streamKey === streamKey),
+    ).toBe(true);
+
+    // >= 5 reconnects in 5m -> NET_WS_RECONNECT_STORM (transient: false)
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      clock += 10_000;
+      update(streamKey, {
+        instrumentId,
+        timeframe: "1m",
+        kind: "bars",
+        mode: "RECONNECTING",
+        reconnectAttempt: attempt,
+        gapCount: 0,
+        message: `WS disconnect #${attempt}`,
+      });
+    }
+
+    const storm = spy.reports.find((r) => r.code === "NET_WS_RECONNECT_STORM");
+    expect(storm).toBeDefined();
+    expect(storm?.severity).toBe("error");
+    expect(storm?.transient).toBe(false);
+    expect(storm?.category).toBe("network");
+    expect(storm?.venue).toBe("binance");
+
+    return foundation.close();
+  });
+
+  it("handles Binance FAPI and Spot 429/418 backoff, X-MBX-USED-WEIGHT-* >=80% warn, and recovery", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const btcSpot =
+      catalog.get("BINANCE:BTC-USDT-SPOT") ??
+      BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === "BINANCE:BTC-USDT-SPOT")!;
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+
+    let fapiMode: "weight_high" | "429" | "418" | "clean" = "weight_high";
+    let spotMode: "weight_high" | "429" | "418" | "clean" = "weight_high";
+
+    const mockFetch: BinanceFetchLike = async (url) => {
+      const klineRow = [
+        clock - 60_000,
+        "50000",
+        "50100",
+        "49900",
+        "50050",
+        "5",
+        clock - 1,
+        "250000",
+        10,
+        "3",
+        "150000",
+        "0",
+      ];
+      if (url.startsWith("https://fapi.binance.com")) {
+        if (fapiMode === "weight_high") {
+          return makeResponse({
+            ok: true,
+            status: 200,
+            headers: { "X-MBX-USED-WEIGHT-1M": "1920" }, // 80% of 2400
+            jsonBody: [klineRow],
+          });
+        }
+        if (fapiMode === "429") {
+          return makeResponse({
+            ok: false,
+            status: 429,
+            headers: { "Retry-After": "10", "X-MBX-USED-WEIGHT-1M": "2450" },
+            textBody: "Too many requests",
+          });
+        }
+        if (fapiMode === "418") {
+          return makeResponse({
+            ok: false,
+            status: 418,
+            jsonBody: { msg: `IP banned until ${clock + 30_000}.` },
+          });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": "500" },
+          jsonBody: [klineRow],
+        });
+      }
+      if (url.startsWith("https://api.binance.com") || url.startsWith("https://data-api.binance.vision")) {
+        if (spotMode === "weight_high") {
+          return makeResponse({
+            ok: true,
+            status: 200,
+            headers: { "X-MBX-USED-WEIGHT-1M": "4800" }, // 80% of 6000
+            jsonBody: [klineRow],
+          });
+        }
+        if (spotMode === "429") {
+          return makeResponse({
+            ok: false,
+            status: 429,
+            headers: { "Retry-After": "10" },
+            textBody: "Spot rate limit",
+          });
+        }
+        if (spotMode === "418") {
+          return makeResponse({
+            ok: false,
+            status: 418,
+            jsonBody: { msg: `IP banned until ${clock + 30_000}.` },
+          });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": "200" },
+          jsonBody: [klineRow],
+        });
+      }
+      return makeResponse({ ok: false, status: 404 });
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      fetchFn: mockFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // 1) Weight approaching on FAPI & Spot
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    await feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 });
+    expect(
+      spy.reports.filter((r) => r.code === "RATE_LIMIT_APPROACHING" && r.severity === "warn"),
+    ).toHaveLength(2);
+
+    // 2) Spot 429 must NOT block FAPI, and enforces Spot backoff
+    spotMode = "429";
+    await expect(feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toThrow(/429/);
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "RATE_LIMIT_EXCEEDED" &&
+          r.severity === "error" &&
+          r.streamKey === "binance:spot",
+      ),
+    ).toBe(true);
+    // Spot is in backoff window now
+    await expect(feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toThrow(
+      /Spot(?: Vision)? rate-limited/,
+    );
+    expect(await feed.fetchOrderBookSummary(btcSpot)).toBeNull();
+    // FAPI still succeeds cleanly and resolves FAPI weight warning
+    fapiMode = "clean";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_APPROACHING" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    // 3) Advance past Spot backoff -> Spot clean response resolves Spot 429 & weight warning
+    clock += 15_000;
+    spotMode = "clean";
+    await feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_EXCEEDED" && r.streamKey === "binance:spot",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_APPROACHING" && r.streamKey === "binance:spot",
+      ),
+    ).toBe(true);
+
+    // 4) Spot 418 IP ban -> critical RATE_LIMIT_IP_BANNED + backoff, resolved after unban
+    spotMode = "418";
+    await expect(feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toThrow(/418/);
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "RATE_LIMIT_IP_BANNED" &&
+          r.severity === "critical" &&
+          r.streamKey === "binance:spot",
+      ),
+    ).toBe(true);
+    await expect(feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toThrow(
+      /Spot(?: Vision)? rate-limited/,
+    );
+
+    clock += 35_000;
+    spotMode = "clean";
+    await feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_IP_BANNED" && r.streamKey === "binance:spot",
+      ),
+    ).toBe(true);
+
+    // 5) FAPI 429 & 418
+    fapiMode = "429";
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/429/);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "RATE_LIMIT_EXCEEDED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+    clock += 15_000;
+    fapiMode = "418";
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/418/);
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "RATE_LIMIT_IP_BANNED" &&
+          r.severity === "critical" &&
+          r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+    clock += 35_000;
+    fapiMode = "clean";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_IP_BANNED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    await feed.close();
+  });
+
+  it("detects OKX 50011, repeated 50001, HTTP 429 backoff/recovery, and archive fetch failures", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let mode: "50011" | "50001" | "429" | "archive_fail" | "clean" = "50011";
+
+    const okxFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/public/market-data-history")) {
+        if (mode === "archive_fail") {
+          return makeResponse({ ok: false, status: 503 });
+        }
+        return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: [] } });
+      }
+      if (mode === "50011") {
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: { code: "50011", msg: "Too Many Requests" },
+        });
+      }
+      if (mode === "50001") {
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: { code: "50001", msg: "Service temporarily unavailable" },
+        });
+      }
+      if (mode === "429") {
+        return makeResponse({
+          ok: false,
+          status: 429,
+          headers: { "Retry-After": "10" },
+        });
+      }
+      return makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: {
+          code: "0",
+          data: [[String(clock - 60_000), "50000", "50100", "49900", "50050", "1", "0.01", "500", "1"]],
+        },
+      });
+    };
+
+    const feed = new CcxtOkxFeed({
+      fetchFn: okxFetch,
+      now: () => clock,
+      health: spy,
+      okxRateLimitBackoffMs: 5_000,
+      okxOverloadThreshold: 2,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // 1) OKX 50011 -> backoff + RATE_LIMIT_EXCEEDED
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(/50011/);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx" && r.streamKey === "okx:rest",
+      ),
+    ).toBe(true);
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(
+      /OKX rate-limited/,
+    );
+
+    clock += 6_000;
+    mode = "clean";
+    await feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some((r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx"),
+    ).toBe(true);
+
+    // 2) Repeated OKX 50001 -> 1st warn only, 2nd triggers backoff + RATE_LIMIT_EXCEEDED
+    spy.reports.length = 0;
+    spy.resolves.length = 0;
+    mode = "50001";
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(/50001/);
+    expect(spy.reports.some((r) => r.code === "RATE_LIMIT_EXCEEDED")).toBe(false);
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(/50001/);
+    expect(
+      spy.reports.some((r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx"),
+    ).toBe(true);
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(
+      /OKX rate-limited/,
+    );
+
+    clock += 6_000;
+    mode = "clean";
+    await feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some((r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx"),
+    ).toBe(true);
+
+    // 3) OKX HTTP 429
+    spy.reports.length = 0;
+    spy.resolves.length = 0;
+    mode = "429";
+    await expect(feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(/429/);
+    expect(
+      spy.reports.some((r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx"),
+    ).toBe(true);
+    clock += 12_000;
+    mode = "clean";
+    await feed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some((r) => r.code === "RATE_LIMIT_EXCEEDED" && r.venue === "okx"),
+    ).toBe(true);
+
+    // 4) Archive fetch failure -> structured DATA_GAP_OR_DEGRADED + degraded=true (never silent)
+    mode = "archive_fail";
+    const archiveFailRes = await feed.fetchHistoricalBarsWithMeta(okxPerp, "1m", {
+      sinceTs: clock - 45 * 86_400_000,
+      untilTs: clock,
+    });
+    expect(archiveFailRes.degraded).toBe(true);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "DATA_GAP_OR_DEGRADED" && r.streamKey === "okx:archive:BTC-USDT-SWAP",
+      ),
+    ).toBe(true);
+
+    await feed.close();
+  });
+
+  it("runs periodic non-blocking clock-skew checks and emits/resolves NET_CLOCK_SKEW", async () => {
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let driftMs = 2_500;
+
+    const binanceFetch: BinanceFetchLike = async () =>
+      makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: { serverTime: clock + driftMs },
+      });
+
+    const feed = new CcxtBinanceUsdmFeed({
+      fetchFn: binanceFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 20,
+    });
+
+    await new Promise((r) => setTimeout(r, 35));
+    expect(
+      spy.reports.some(
+        (r) => r.code === "NET_CLOCK_SKEW" && r.severity === "warn" && r.venue === "binance",
+      ),
+    ).toBe(true);
+
+    driftMs = 6_000;
+    await feed.checkClockSkew();
+    expect(
+      spy.reports.some(
+        (r) => r.code === "NET_CLOCK_SKEW" && r.severity === "error" && r.venue === "binance",
+      ),
+    ).toBe(true);
+
+    driftMs = 500;
+    await feed.checkClockSkew();
+    expect(
+      spy.resolves.some((r) => r.code === "NET_CLOCK_SKEW" && r.venue === "binance"),
+    ).toBe(true);
+
+    await feed.close();
+  });
+
+  it("detects silent stalls on derivatives and orderbook_summary streams while never false-staling quiet liquidations", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+
+    let derivAttempt = 0;
+    let obAttempt = 0;
+    let liqAttempt = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+      async *streamDerivatives(instrument, _kinds, signal) {
+        derivAttempt += 1;
+        if (derivAttempt === 1) {
+          // Hang silently until aborted by watchdog
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        const nowTs = Date.now();
+        yield {
+          instrumentId: instrument.instrumentId,
+          kind: "mark_price",
+          tsEvent: nowTs,
+          tsAvailable: nowTs,
+          value: assertDecimalStr("50000"),
+        } satisfies DerivativeRecord;
+      },
+      async *streamOrderBookSummaries(instrument, signal) {
+        obAttempt += 1;
+        if (obAttempt === 1) {
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        const nowTs = Date.now();
+        const ob = extractOrderBookSummary({
+          instrument,
+          bids: [["49999", "10"]],
+          asks: [["50001", "10"]],
+          tsEvent: nowTs,
+          tsAvailable: nowTs,
+          convertContractSize: false,
+        });
+        if (ob) {
+          yield ob;
+        }
+      },
+      async *streamLiquidations(instrument, signal) {
+        liqAttempt += 1;
+        // Wait quietly past deriv/ob stale thresholds with zero events, then yield or error
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 140);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (liqAttempt === 1) {
+          // Unexpected WS error after quiet period -> reconnects via catch
+          throw new Error("forceOrder WS unexpected close");
+        }
+        const nowTs = Date.now();
+        yield {
+          instrumentId: instrument.instrumentId,
+          tsEvent: nowTs,
+          tsAvailable: nowTs,
+          side: "long",
+          price: assertDecimalStr("49900"),
+          qty: assertDecimalStr("2"),
+          notional: assertDecimalStr("99800"),
+          source: "ws",
+        } satisfies LiquidationRecord;
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+      derivStaleTimeoutMs: 60,
+      orderBookStaleTimeoutMs: 60,
+      auxStreamWatchdogIntervalMs: 15,
+    });
+
+    const ac = new AbortController();
+    const derivOut: DerivativeRecord[] = [];
+    for await (const d of foundation.subscribeDerivatives(
+      "BINANCE:BTC-USDT-PERP",
+      ["mark_price"],
+      ac.signal,
+    )) {
+      derivOut.push(d);
+      break;
+    }
+    expect(derivAttempt).toBe(2);
+    expect(derivOut).toHaveLength(1);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "STREAM_STALE" && r.streamKey === "deriv:BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "STREAM_STALE" && r.streamKey === "deriv:BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+
+    const obOut: OrderBookSummaryRecord[] = [];
+    for await (const ob of foundation.subscribeOrderBookSummaries(
+      "BINANCE:BTC-USDT-PERP",
+      ac.signal,
+    )) {
+      obOut.push(ob);
+      break;
+    }
+    expect(obAttempt).toBe(2);
+    expect(obOut).toHaveLength(1);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "STREAM_STALE" && r.streamKey === "ob:BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+
+    // Liquidations quiet for > 2x stale timeout -> NEVER emits STREAM_STALE
+    const liqOut: LiquidationRecord[] = [];
+    for await (const liq of foundation.subscribeLiquidations(
+      "BINANCE:BTC-USDT-PERP",
+      ac.signal,
+    )) {
+      liqOut.push(liq);
+      break;
+    }
+    expect(liqAttempt).toBe(2);
+    expect(liqOut).toHaveLength(1);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "STREAM_STALE" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(false);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+
+    ac.abort();
+    await foundation.close();
+  });
+
+  it("reports DATA_GAP_OR_DEGRADED, STORAGE_FLUSH_FAILED, STORAGE_HOT_BACKLOG, and DOWNLOAD_JOB_FAILED with recovery", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    let returnDegraded = true;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalBarsWithMeta(instrument: Instrument, timeframe: Timeframe, opts?: HistoricalQueryOptions) {
+        if (returnDegraded) {
+          return {
+            bars: [makeBar(instrument.instrumentId, timeframe, t0, clock)],
+            degraded: true,
+          };
+        }
+        return {
+          bars: [
+            makeBar(instrument.instrumentId, timeframe, t0, clock),
+            makeBar(instrument.instrumentId, timeframe, t0 + 60_000, clock),
+          ],
+          coveredRanges: [{ startTs: opts?.sinceTs ?? t0, endTs: t0 + 120_000 }],
+          degraded: false,
+        };
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      now: () => clock,
+      flushThreshold: 0, // disable auto-flush so backlog can build
+      hotBacklogThreshold: 2,
+    });
+
+    // 1) Degraded historical fetch -> DATA_GAP_OR_DEGRADED warn, then resolved on clean refresh
+    await foundation.backfill({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      sinceTs: t0,
+      untilTs: t0 + 120_000,
+    });
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.severity === "warn" &&
+          r.instrumentId === "BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+
+    // 2) Hot backlog exceeds threshold (2 bars in hotStore) -> STORAGE_HOT_BACKLOG error
+    await foundation.ingestBar(makeBar("BINANCE:BTC-USDT-PERP", "1m", t0 + 60_000, clock));
+    expect(
+      spy.reports.some(
+        (r) => r.code === "STORAGE_HOT_BACKLOG" && r.severity === "error" && r.category === "storage",
+      ),
+    ).toBe(true);
+
+    // 3) flushColdStore failure -> STORAGE_FLUSH_FAILED error
+    const coldStore = (foundation as unknown as {
+      coldStore: { exportBarsPartition: (...args: unknown[]) => Promise<unknown> };
+    }).coldStore;
+    const origExport = coldStore.exportBarsPartition.bind(coldStore);
+    let failFlush = true;
+    coldStore.exportBarsPartition = async (...args: unknown[]) => {
+      if (failFlush) {
+        throw new Error("Simulated parquet disk full");
+      }
+      return origExport(...args);
+    };
+
+    await expect(foundation.flushColdStore()).rejects.toThrow(/Simulated parquet disk full/);
+    expect(
+      spy.reports.some(
+        (r) => r.code === "STORAGE_FLUSH_FAILED" && r.severity === "error" && r.category === "storage",
+      ),
+    ).toBe(true);
+
+    // 4) Subsequent flush succeeds -> resolves both STORAGE_FLUSH_FAILED and STORAGE_HOT_BACKLOG
+    failFlush = false;
+    await foundation.flushColdStore();
+    expect(spy.resolves.some((r) => r.code === "STORAGE_FLUSH_FAILED")).toBe(true);
+    expect(spy.resolves.some((r) => r.code === "STORAGE_HOT_BACKLOG")).toBe(true);
+
+    // 5) Clean historical fetch -> resolves DATA_GAP_OR_DEGRADED
+    returnDegraded = false;
+    await foundation.backfill({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      sinceTs: t0,
+      untilTs: t0 + 120_000,
+    });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "DATA_GAP_OR_DEGRADED" && r.instrumentId === "BINANCE:BTC-USDT-PERP",
+      ),
+    ).toBe(true);
+
+    await foundation.close();
+
+    // 6) DownloadManager job failure -> DOWNLOAD_JOB_FAILED error (and resolves on resume completion)
+    const dmDir = makeTempDir();
+    const dmSpy = new SpyHealthReporter();
+    const catalog = new FileInstrumentCatalog(dmDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const hot = new HotStore(dmDir);
+    const manifest = new ManifestStore(dmDir);
+    let failDownload = true;
+
+    const dm = new DownloadManager({
+      dataDir: dmDir,
+      hotStore: hot,
+      manifestStore: manifest,
+      health: dmSpy,
+      now: () => clock,
+      runner: {
+        resolveInstrument: () => btc,
+        backfillChunk: async () => {
+          if (failDownload) {
+            throw new Error("Upstream 503 during chunk");
+          }
+          return 1;
+        },
+        backfillDerivativesChunk: async () => 0,
+        flushColdStore: async () => {},
+      },
+    });
+
+    const job = await dm.enqueue({
+      instrumentId: btc.instrumentId,
+      timeframes: ["1m"],
+      rangePreset: "incremental",
+      startTs: t0,
+      endTs: t0 + 60_000,
+      includeDerivatives: false,
+    });
+    await dm.waitForIdle();
+
+    expect(dm.getJob(job.jobId)?.state).toBe("FAILED");
+    expect(
+      dmSpy.reports.some(
+        (r) =>
+          r.code === "DOWNLOAD_JOB_FAILED" &&
+          r.severity === "error" &&
+          r.category === "storage" &&
+          r.instrumentId === btc.instrumentId &&
+          r.streamKey === `download:${job.jobId}`,
+      ),
+    ).toBe(true);
+
+    failDownload = false;
+    await dm.control(job.jobId, "resume");
+    await dm.waitForIdle();
+    expect(dm.getJob(job.jobId)?.state).toBe("COMPLETED");
+    expect(
+      dmSpy.resolves.some(
+        (r) => r.code === "DOWNLOAD_JOB_FAILED" && r.streamKey === `download:${job.jobId}`,
+      ),
+    ).toBe(true);
+
+    await dm.close();
+    hot.close();
+    manifest.close();
+  });
+
+  it("preserves TalariaDataFoundation clockSkewTimer across flushColdStore and compactColdPartitions", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let clockChecks = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+      async checkClockSkew() {
+        clockChecks += 1;
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      now: () => clock,
+      clockSkewCheckIntervalMs: 25,
+    });
+
+    await foundation.ingestBar(makeBar("BINANCE:BTC-USDT-PERP", "1m", Date.UTC(2025, 0, 1), clock));
+    await foundation.flushColdStore();
+    await foundation.compactColdPartitions();
+
+    const checksAfterFlush = clockChecks;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(clockChecks).toBeGreaterThan(checksAfterFlush);
+
+    await foundation.close();
+  });
+
+  it("resolves both RATE_LIMIT_EXCEEDED and RATE_LIMIT_IP_BANNED when Binance transitions 429 -> 418 -> 200", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    let clock = 1_700_000_000_000;
+    let mode: "429" | "418" | "clean" = "429";
+
+    const mockFetch: BinanceFetchLike = async () => {
+      if (mode === "429") {
+        return makeResponse({
+          ok: false,
+          status: 429,
+          headers: { "Retry-After": "5" },
+          textBody: "Rate limit",
+        });
+      }
+      if (mode === "418") {
+        return makeResponse({
+          ok: false,
+          status: 418,
+          jsonBody: { msg: `IP banned until ${clock + 10_000}.` },
+        });
+      }
+      return makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: [
+          [
+            clock - 60_000,
+            "50000",
+            "50100",
+            "49900",
+            "50050",
+            "5",
+            clock - 1,
+            "250000",
+            10,
+            "3",
+            "150000",
+            "0",
+          ],
+        ],
+      });
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      fetchFn: mockFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/429/);
+    clock += 6_000;
+    mode = "418";
+    await expect(feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/418/);
+
+    clock += 12_000;
+    mode = "clean";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_EXCEEDED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_IP_BANNED" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    await feed.close();
+  });
+
+  it("resolves OKX DATA_GAP_OR_DEGRADED across partial candle, series, funding-history, and Rubik recovery", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    const clock = 1_700_000_000_000;
+    let shouldFail = true;
+    let candleCall = 0;
+
+    const okxFetch: OkxFetchLike = async (url) => {
+      if (url.includes("/api/v5/market/history-candles") || url.includes("/api/v5/market/candles")) {
+        candleCall += 1;
+        if (shouldFail) {
+          if (candleCall === 1) {
+            const page1 = Array.from({ length: 100 }, (_, i) => [
+              String(clock - (i + 1) * 60_000),
+              "50000",
+              "50100",
+              "49900",
+              "50050",
+              "1",
+              "0.01",
+              "500",
+              "1",
+            ]);
+            return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: page1 } });
+          }
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 60_000), "50000", "50100", "49900", "50050", "1", "0.01", "500", "1"]],
+          },
+        });
+      }
+      if (url.includes("/api/v5/market/history-mark-price-candles")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 300_000), "50000", "50100", "49900", "50050"]],
+          },
+        });
+      }
+      if (url.includes("/api/v5/public/funding-rate-history")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [{ fundingRate: "0.0001", fundingTime: String(clock - 3_600_000) }],
+          },
+        });
+      }
+      if (url.includes("/api/v5/rubik/stat/")) {
+        if (shouldFail) {
+          return makeResponse({ ok: false, status: 500 });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 300_000), "1000", "1000", "50000000"]],
+          },
+        });
+      }
+      return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: [] } });
+    };
+
+    const feed = new CcxtOkxFeed({
+      fetchFn: okxFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // Degraded calls
+    const degradedBars = await feed.fetchHistoricalBarsWithMeta(okxPerp, "1m", { limit: 200 });
+    expect(degradedBars.degraded).toBe(true);
+    await feed.fetchHistoricalDerivatives(
+      okxPerp,
+      ["mark_price", "funding_rate", "open_interest"],
+      { sinceTs: clock - 3_600_000, untilTs: clock },
+    );
+
+    const expectedKeys = [
+      "OKX:BTC-USDT-PERP:1m",
+      "okx:series:BTC-USDT-SWAP:/api/v5/market/history-mark-price-candles",
+      "okx:funding:BTC-USDT-SWAP",
+      "okx:rubik:/api/v5/rubik/stat/contracts/open-interest-history?instId=BTC-USDT-SWAP",
+    ];
+    for (const key of expectedKeys) {
+      expect(
+        spy.reports.some((r) => r.code === "DATA_GAP_OR_DEGRADED" && r.streamKey === key),
+      ).toBe(true);
+    }
+
+    // Recovery calls -> resolve all 4 streamKeys
+    shouldFail = false;
+    const cleanBars = await feed.fetchHistoricalBarsWithMeta(okxPerp, "1m", { limit: 1 });
+    expect(cleanBars.degraded).toBe(false);
+    await feed.fetchHistoricalDerivatives(
+      okxPerp,
+      ["mark_price", "funding_rate", "open_interest"],
+      { sinceTs: clock - 3_600_000, untilTs: clock },
+    );
+
+    for (const key of expectedKeys) {
+      expect(
+        spy.resolves.some((r) => r.code === "DATA_GAP_OR_DEGRADED" && r.streamKey === key),
+      ).toBe(true);
+      expect(
+        spy.checks.some((c) => c.componentId === `feed:${key}` && c.status === "pass"),
+      ).toBe(true);
+    }
+
+    await feed.close();
+  });
+});
