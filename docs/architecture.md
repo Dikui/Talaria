@@ -37,7 +37,7 @@ flowchart TB
 | `Data Foundation` | 币安默认主市场与主力研究冷库、欧易等多场所独立接入（`BINANCE:...` / `OKX:...`）、按 `Venue Data Capability` 分级下载与增量续更、`Archived Dataset` 与 `Viewing Cache` 物理隔离、断线补取与 `maxGapBars` 零缺口追平（自动入队去重 `"incremental"` `Download Job` 桥接）、`syncLocalDatasets` 增量同步、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录、SQLite 热内联 + `DECIMAL(18, s)` / `DECIMAL(28/38, s)` Parquet 冷库（含 `liquidations` 与 `orderbook_summary` 实时微结构数据集）、`(ts_event, ts_available)` 双时间防前视查询、唯一向后兼容的 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
 | `Deterministic Core` | 动态加载并执行同构 `Plugin`（指标、市场结构、信号），支持多周期防前视输入（`extraTimeframes`）与 `signalsSchema` 信号求值；承担在线看盘的指标与市场结构唯一计算、`plugin_signal` 与价格/结构实时盯盘 `Alert` 求值（触发时自动固化带 `Snapshot Plugin Context` 的 `Evidence Snapshot`）、通过 `computeSnapshotReplay` 执行只读 `Snapshot Chart Replay` 确定性重算、单线程事件循环、`StreamCoordinator` 订阅调度（看盘焦点 ∪ 启用 `Alert` ∪ `Pinned Collector`，持久化于 `core_state.sqlite`）与只读 `CoreEventStream` 投影 | `Execution Seam`：风控校验、订单执行、两阶段账本（`pending -> posted \| void \| expire`）、启动/定时外部对账及 `Latching Stop` 动作 | 不直接读写外部 HTTP/MCP，不信任原生 JS `number`，不承担离线大跨度历史回测统计 |
 | `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机，以及 `/api/research/jobs` 后台研究扫描任务与 `/api/snapshots/:id/replay` 只读回放编排入口 | 交易类提议草稿确认转发至 `Execution Seam`、外部智能体触发 `Latching Stop` | 外部智能体绝对无法直接修改冷库、确认草稿或执行下单；不保存正式业务规则或正式图表标记 |
-| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`@luxalgo/vela/workspace` 主工作台与 `@luxalgo/vela/plugin` 扩展槽 + React Portal、按场所隔离的 `TalariaGatewayProvider`、统一 `/` 指标与插件弹窗、纯渲染核心推来的第 3/4 类插件图层与 `Output Source × 类型` 筛选、第 2 类 Vela 原生纯看盘辅助（70+ 内置视觉指标、~67 画线工具与 `workspace.replay`）、右侧单开抽屉（`ProposalDraftInboxPanel`、`ResearchPanel`、`PerpMicrostructurePanel`）、底部可折叠 `ctx.dockStrip`（`AlertsAuditPanel`）以及只读 `Snapshot Chart Replay`（与 `workspace.replay` 严格互斥） | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算第 3/4 类特征/结构或策略信号**（第 2 类纯视觉看盘辅助永不进预警、快照与研究），严禁直接读取交易所 WS/REST（禁用 `@luxalgo/vela/providers/*`）或冷库文件，严禁引入 AGPL-3.0 包（`@luxalgo/vela-pinets`），不自建智能体模型循环 |
+| `Workbench` | Electron 桌面壳（管理本地守护进程生命周期）、`@talaria/vela/workspace` 主工作台与 `@talaria/vela/plugin` 扩展槽 + React Portal、按场所隔离的 `TalariaGatewayProvider`、统一 `/` 指标与插件弹窗、纯渲染核心推来的第 3/4 类插件图层与 `Output Source × 类型` 筛选、第 2 类 Vela 原生纯看盘辅助（70+ 内置视觉指标、~67 画线工具与 `workspace.replay`）、右侧单开抽屉（`ProposalDraftInboxPanel`、`ResearchPanel`、`PerpMicrostructurePanel`）、底部可折叠 `ctx.dockStrip`（`AlertsAuditPanel`）以及只读 `Snapshot Chart Replay`（与 `workspace.replay` 严格互斥） | 手动下单/干预面板、紧急解锁 `Latching Stop` 控件 | **不在前端重复计算第 3/4 类特征/结构或策略信号**（第 2 类纯视觉看盘辅助永不进预警、快照与研究），严禁直接读取交易所 WS/REST（已移除直连 `providers/*` 且禁用 `@luxalgo/vela/providers/*`）或冷库文件，严禁引入 AGPL-3.0 包（`@luxalgo/vela-pinets`），不自建智能体模型循环 |
 | `Research Tool` | 复用 `Data Foundation` 只读查询与 `Plugin` 注册表，承担过去历史区间的离线批量扫描、结构/信号反应胜率与 MFE/MAE 统计、多周期防前视一致性审计，以及通过 `ResearchJobManager` 托管支持进度查询、取消与多组参数并行对比的异步 `Research Scan Job` | 带全成本撮合与两阶段账本的策略回测编排 | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
 | `External Agent` | 外部独立运行（任意支持标准 MCP 的宿主），只读快照与核心状态、提交带证据引用的 `Proposal Draft`（图表标记草稿、解读简报） | 触发 `Latching Stop`（锁死停新单，不可自行解锁） | 不内置于 Talaria 进程内，无旁路文件或私有接口 |
 
@@ -53,7 +53,7 @@ flowchart TB
 | 列存与防前视查询 | `@duckdb/node-api` + Apache Parquet | MIT | 内嵌 C++ 列存查询引擎，使用原生 `ASOF JOIN` 实现精确 `DECIMAL(18, s)` 与双时间防前视查询（[ADR-0003](./adr/0003-duckdb-parquet-bitemporal-data-foundation.md)） |
 | 事务状态与审计 | Node 内置 `node:sqlite`（`DatabaseSync`，WAL 模式） | MIT（随 Node.js 运行时） | 零原生编译同步 ACID 事务，承接热数据内联缓冲、核心业务状态与网关审计/草稿库 |
 | 外部 Agent 协议 | `@modelcontextprotocol/sdk` | MIT | 官方 TypeScript MCP SDK，替换所有自研桥接脚本与本地临时文件 |
-| 桌面布局与图表 | `@luxalgo/vela/workspace` + `@luxalgo/vela/plugin`（Apache-2.0，替代原 `dockview-react`） | Apache-2.0 | 严格仅引入 `@luxalgo/vela`（含 `/workspace` 与 `/plugin`，[ADR-0008](./adr/0008-vela-workspace-shell-and-layer-taxonomy.md)、[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)），**严禁引入** AGPL-3.0 的 `@luxalgo/vela-pinets`（零 AGPL-3.0 包）与直连交易所的 `@luxalgo/vela/providers/*`，并按 Apache-2.0 §4(d) 保持可见署名 |
+| 桌面布局与图表 | `@talaria/vela/workspace` + `@talaria/vela/plugin`（源码收编自 `LuxAlgo/Vela@0.10.17`，Apache-2.0，替代原 `dockview-react`） | Apache-2.0 | 严格仅引入内部包 `@talaria/vela` / `@talaria/vela-ui`（含 `/workspace` 与 `/plugin`，[ADR-0008](./adr/0008-vela-workspace-shell-and-layer-taxonomy.md)、[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)），**严禁引入**外部 `@luxalgo/vela`、AGPL-3.0 的 `@luxalgo/vela-pinets`（零 AGPL-3.0 包）与直连交易所的 `providers/*`，并按 Apache-2.0 §4(d) 保持可见署名 |
 
 ---
 
@@ -76,7 +76,9 @@ Talaria/
 │   ├── data-foundation/                # 数据底座：ccxt 币安接入、SQLite 热缓冲、Parquet 冷库、DuckDB ASOF 查询与证据快照
 │   ├── core/                           # 确定性核心：插件加载器、指标/结构/信号求值、预警引擎、CoreEventStream 与 ExecutionSeam
 │   ├── gateway/                        # 权限与接口层：四元组鉴权、系统状态、AuditRecord、Draft 状态机、HTTP/WS 与 MCP Server
-│   └── research/                       # 研究工具：离线历史扫描与结构/信号评估
+│   ├── research/                       # 研究工具：离线历史扫描与结构/信号评估
+│   ├── vela-ui/                        # 工作台 UI 基础组件库（@talaria/vela-ui，衍生自 Vela UI 源码）
+│   └── vela/                           # 图表引擎与多图工作台内核（@talaria/vela，衍生自 LuxAlgo/Vela 源码）
 ├── plugins/                            # 可热插拔同构插件目录（每个插件独立子目录）
 │   ├── indicators/
 │   ├── structures/
@@ -164,7 +166,7 @@ export interface TalariaPlugin<TParams = Record<string, unknown>, TOutput = unkn
 - **无前视与多周期上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列、对齐的衍生品/微结构数据，以及通过 `ctx.getTimeframeBars(tf)` 暴露的经三重防前视过滤（`isClosed && tsAvailable <= cutoffTs && barCloseTs <= cutoffTs`）的额外周期已收盘 K 线，插件代码无法看到未收盘柱或未来数据。
 
 2. **确定性核心事件循环、`plugin_signal` 预警、快照回放与预留 `Execution Seam`**：
-- **`Deterministic Core` 唯一计算与实时盯盘**：第 3 类特征/微结构与第 4 类策略信号均由 `Deterministic Core` 统一使用 `decimal.js` 计算并向界面推送，`Workbench` 只负责投影渲染与人工交互，绝不在前端重算第 3/4 类结果（第 2 类纯视觉看盘辅助由 `@luxalgo/vela` 原生在前端展示，永不进入核心状态、预警或证据快照）；
+- **`Deterministic Core` 唯一计算与实时盯盘**：第 3 类特征/微结构与第 4 类策略信号均由 `Deterministic Core` 统一使用 `decimal.js` 计算并向界面推送，`Workbench` 只负责投影渲染与人工交互，绝不在前端重算第 3/4 类结果（第 2 类纯视觉看盘辅助由 `@talaria/vela` 原生在前端展示，永不进入核心状态、预警或证据快照）；
 - `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，运行已启用插件并评估 `price_cross_*`、`overlay_touch` 与 `plugin_signal`（仅在已收盘柱上按插件信号名或 `*` 匹配）实时盯盘 `Alert` 条件，触发时自动收集当前 `Snapshot Plugin Context` 并调用 `DataFoundation.freezeEvidenceSnapshot` 绑定 `ALERT_TRIGGER` 证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector`（仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表或无预警时仍持续录制 `1m` 基础柱及微结构数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
 - `DeterministicCore.computeSnapshotReplay(snapshot)` 对由 `PermissionGateway.replaySnapshot(ctx, snapshotId)` 经 `DataFoundation.getEvidenceSnapshot` 完成 SHA-256 校验的 `Evidence Snapshot` 执行只读同源重算：若快照记录了 `pluginContext`，则严格按当时的插件版本、启停状态与参数重算（标记 `SNAPSHOT_CONTEXT`）；若为未记录插件上下文的历史旧快照，则退回当前插件配置并标记 `CURRENT_CONFIG_FALLBACK`，供工作台显式提示；
 - 正式生效的 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发历史以及 `Pinned Collector` 清单持久化于核心独享的 `core_state.sqlite`；
@@ -201,8 +203,8 @@ export interface ExecutionSeam {
 
 ### 4.4 界面（`Workbench`）与研究工具（`Research Tool`）
 
-- **`Workbench`**：Electron 主进程负责启动与健康监控后台 `daemon`（支持配置“关窗保留后台运行”以持续采集行情与触发预警）。渲染进程采用 `@luxalgo/vela/workspace`（`VelaWorkspace`）作为多图联动主工作台，并通过 `@luxalgo/vela/plugin` 与 React Portal（共享 `WorkbenchContext`）挂载业务面板（[ADR-0008](./adr/0008-vela-workspace-shell-and-layer-taxonomy.md)）：
-  - **数据接入与 5 类 MECE 双轨边界**：所有市场数据严格经 `Permission Gateway` 通过按场所隔离的 `TalariaGatewayProvider` 供给 `VelaWorkspace`（**严禁**引入 `@luxalgo/vela/providers/*` 与 `@luxalgo/vela-pinets`）；第 2 类纯视觉看盘辅助（Vela 内置 70+ 经典指标、~67 种画线工具与 `workspace.replay`）完全留驻前端，永不入预警/快照/研究；第 3/4 类特征、市场结构与策略信号由 `Deterministic Core` 统一计算后向前端投影；第 5 类人机批注与草稿统一走 `ChartOverlay` + `Output Source`（`HUMAN` / `DETERMINISTIC` / `AGENT` / `CO_PILOT`）经 `Permission Gateway` 持久化并通过 `DrawingBridge` 同步至 Vela（人工拖拽编辑非本人来源的标记时保留原来源链并生成标记为 `HUMAN` 的新版本）；
+- **`Workbench`**：Electron 主进程负责启动与健康监控后台 `daemon`（支持配置“关窗保留后台运行”以持续采集行情与触发预警）。渲染进程采用 `@talaria/vela/workspace`（`VelaWorkspace`）作为多图联动主工作台，并通过 `@talaria/vela/plugin` 与 React Portal（共享 `WorkbenchContext`）挂载业务面板（[ADR-0008](./adr/0008-vela-workspace-shell-and-layer-taxonomy.md)）：
+  - **数据接入与 5 类 MECE 双轨边界**：所有市场数据严格经 `Permission Gateway` 通过按场所隔离的 `TalariaGatewayProvider` 供给 `VelaWorkspace`（**严禁**引入外部 `@luxalgo/vela`、`providers/*` 与 `@luxalgo/vela-pinets`）；第 2 类纯视觉看盘辅助（Vela 内置 70+ 经典指标、~67 种画线工具与 `workspace.replay`）完全留驻前端，永不入预警/快照/研究；第 3/4 类特征、市场结构与策略信号由 `Deterministic Core` 统一计算后向前端投影；第 5 类人机批注与草稿统一走 `ChartOverlay` + `Output Source`（`HUMAN` / `DETERMINISTIC` / `AGENT` / `CO_PILOT`）经 `Permission Gateway` 持久化并通过 `DrawingBridge` 同步至 Vela（人工拖拽编辑非本人来源的标记时保留原来源链并生成标记为 `HUMAN` 的新版本）；
   - **统一 `/`「指标与插件」弹窗与停靠面板**：通过 `registerWidgetAction` + `registerWidgetAttachment` 覆盖 Vela 顶栏 `indicators` 槽位（继承 `/` 快捷键），分设「经典技术指标（第 2 类 · `看盘`）」「永续微结构（第 1/3 类 · `Core`）」「市场结构（第 3 类 · `Core`）」「交易信号（第 4 类 · `Core`）」四组 Tab；右侧通过 `registerSidePanel` 挂载 3 个单开抽屉（`ProposalDraftInboxPanel`、`ResearchPanel`、`PerpMicrostructurePanel`）；底部通过 `ctx.dockStrip` 挂载可折叠预警/审计横条（`AlertsAuditPanel`）；顶栏与画线菜单挂接 `DataDownloadsModal`、手动冻结 `Evidence Snapshot`、`Latching Stop` 开关及一键创建预警；
   - **可停靠研究面板（`ResearchPanel`）**：支持在工作台内选择标的、周期、时间范围与多组手动对比参数提交异步 `Research Scan Job`（`/api/research/jobs`），实时轮询进度与取消运行中任务，展示触及/反弹/跌破率、MFE/MAE 分布直方图、参数组对比表，并支持点击命中行定位聚焦图表至对应历史时间；
   - **双回放严格互斥与只读证据快照图上回放（`Snapshot Chart Replay`）**：`VelaWorkspace` 原生 `workspace.replay`（纯前端盘感推演，不写后端状态）与 Core `Snapshot Chart Replay` 在状态机上严格互斥。从预警触发记录或草稿审阅中点击 `snapshotId` 时，聚焦图表切入只读回放态（调用 `/api/snapshots/:id/replay`），展示回放横幅（快照 ID、截断时刻、触发原因及 `SNAPSHOT_CONTEXT` / `CURRENT_CONFIG_FALLBACK` 参数来源）、触发价格/K 线高亮标记，并隔离实时推送、禁用画线编辑与标的/周期切换；点击“退出回放”后恢复原标的、周期与可编辑态。

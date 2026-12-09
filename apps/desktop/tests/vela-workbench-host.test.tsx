@@ -15,9 +15,9 @@ import {
   type OHLCV,
   type ScenePatch,
   type SerializedDrawing,
-} from "@luxalgo/vela";
-import { drawingActions, type WidgetContext } from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
+} from "@talaria/vela";
+import { drawingActions, type WidgetContext } from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import {
   TIMEFRAMES,
   assertDecimalStr,
@@ -1566,116 +1566,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     );
   });
 
-  it("triggers left-pan history expansion via setMarket({ bars }) on viewport:changed near left edge", async () => {
-    vi.useFakeTimers();
-    try {
-      const { client } = makeFakeGatewayClient();
-      const baseTs = 1_700_000_000_000;
-      const stepMs = 3_600_000;
-      let loadedBars = Array.from({ length: 500 }, (_, i) => ({
-        time: baseTs + i * stepMs,
-        open: 50_000,
-        high: 50_010,
-        low: 49_990,
-        close: 50_005,
-        volume: 10,
-      }));
-      const chartListeners = new Map<string, Set<(payload?: unknown) => void>>();
-      const marketState: { symbol: string; timeframe: string; bars: number } = {
-        symbol: "BINANCE:BTC-USDT-PERP",
-        timeframe: "60",
-        bars: 500,
-      };
-      const setMarket = vi.fn(async (next: { readonly bars?: number }) => {
-        if (next.bars !== undefined) {
-          marketState.bars = next.bars;
-          loadedBars = Array.from({ length: next.bars }, (_, i) => ({
-            time: baseTs - (next.bars! - 500) * stepMs + i * stepMs,
-            open: 50_000,
-            high: 50_010,
-            low: 49_990,
-            close: 50_005,
-            volume: 10,
-          }));
-        }
-      });
-
-      const createPanWorkspace = vi.fn(
-        (container: HTMLElement): VelaWorkspaceLike => {
-          const root = document.createElement("div");
-          container.appendChild(root);
-          const cell = {
-            id: "c1",
-            symbol: "BINANCE:BTC-USDT-PERP",
-            timeframe: "60",
-            chart: {
-              market: marketState,
-              bars: () => loadedBars,
-              getVisibleRange: () => ({
-                from: loadedBars[5]!.time,
-                to: loadedBars[85]!.time,
-              }),
-              setMarket,
-              historyComplete: vi.fn(async () => {}),
-              on: (event: string, cb: (payload?: unknown) => void) => {
-                let set = chartListeners.get(event);
-                if (!set) {
-                  set = new Set();
-                  chartListeners.set(event, set);
-                }
-                set.add(cb);
-                return () => set?.delete(cb);
-              },
-              data: { registerProvider: vi.fn() },
-            },
-          };
-          return {
-            root,
-            replay: {
-              state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
-              bounds: null,
-              on: vi.fn(() => () => {}),
-            } as unknown as VelaWorkspaceLike["replay"],
-            cells: () => [cell] as unknown as ReturnType<VelaWorkspaceLike["cells"]>,
-            active: cell as unknown as VelaWorkspaceLike["active"],
-            chart: cell.chart as unknown as VelaWorkspaceLike["chart"],
-            setTheme: vi.fn(),
-            setLocale: vi.fn(),
-            setLayout: vi.fn(),
-            getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
-            applyState: vi.fn(),
-            on: vi.fn(() => () => {}),
-            destroy: vi.fn(),
-          };
-        },
-      );
-
-      render(
-        <VelaWorkbenchHost
-          gatewayClient={client}
-          venues={VENUES}
-          instruments={INSTRUMENTS}
-          theme="dark"
-          locale="en"
-          canMountWorkspace={() => true}
-          createWorkspace={createPanWorkspace}
-        />,
-      );
-
-      await act(async () => {
-        for (const cb of chartListeners.get("viewport:changed") ?? []) {
-          cb({ from: loadedBars[5]!.time, to: loadedBars[85]!.time });
-        }
-        await vi.advanceTimersByTimeAsync(250);
-      });
-
-      expect(setMarket).toHaveBeenCalledWith({ bars: 1000 });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("auto-reloads matching cell, clears sharedBarStore, and preserves historical visibleRange on market.bars_backfilled gap heal", async () => {
+  it("auto-reloads matching cell, invalidates only matching series in sharedBarStore, and preserves historical visibleRange on market.bars_backfilled gap heal", async () => {
     vi.useFakeTimers();
     try {
       const eventListeners = new Set<(event: unknown) => void>();
@@ -1701,9 +1592,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       }));
       const c1SetMarket = vi.fn(async () => {});
       const c1SetVisibleRange = vi.fn();
+      const c1ResetCooldown = vi.fn();
       const c2SetMarket = vi.fn(async () => {});
       let capturedOptions: VelaWorkspaceOptions | null = null;
       const clearStoreSpy = vi.spyOn(sharedBarStore, "clear");
+      const invalidateSpy = vi.spyOn(sharedBarStore, "invalidateSeries");
 
       const createReloadWorkspace = vi.fn(
         (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
@@ -1720,6 +1613,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
                 bars: () => c1Bars,
                 getVisibleRange: () => historicalView,
                 setVisibleRange: c1SetVisibleRange,
+                resetPanBackfillCooldown: c1ResetCooldown,
                 historyComplete: vi.fn(async () => {}),
                 setMarket: c1SetMarket,
                 on: vi.fn(() => () => {}),
@@ -1807,13 +1701,201 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
         await vi.advanceTimersByTimeAsync(450);
       });
 
-      expect(clearStoreSpy).toHaveBeenCalled();
+      expect(clearStoreSpy).not.toHaveBeenCalled();
+      expect(invalidateSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "60");
       expect(c1SetMarket).toHaveBeenCalledWith({ force: true, bars: 1000 });
       expect(c1SetVisibleRange).toHaveBeenCalledWith(historicalView);
+      expect(c1ResetCooldown).toHaveBeenCalled();
       expect(c2SetMarket).not.toHaveBeenCalled();
 
       unsub();
       clearStoreSpy.mockRestore();
+      invalidateSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("auto-reloads only matching (instrumentId, timeframe) cells on download.updated COMPLETED while preserving viewport, and ignores partial-range 0-bar empty banner", async () => {
+    vi.useFakeTimers();
+    try {
+      const eventListeners = new Set<(event: unknown) => void>();
+      const { client } = makeFakeGatewayClient();
+      (client as unknown as {
+        queryBars: TalariaGatewayClient["queryBars"];
+      }).queryBars = vi.fn(
+        async (instrumentId, timeframe, cutoffTs = Date.now(), _limit, _inc, _before, range) => {
+          if (range?.from !== undefined) {
+            return {
+              instrument: INSTRUMENTS[0]!,
+              timeframe,
+              cutoffTs,
+              bars: [],
+              derivatives: [],
+            };
+          }
+          return {
+            instrument: INSTRUMENTS[0]!,
+            timeframe,
+            cutoffTs,
+            bars: [
+              {
+                instrumentId,
+                timeframe,
+                tsEvent: 1_700_000_000_000,
+                tsAvailable: 1_700_003_600_000,
+                open: assertDecimalStr("50000"),
+                high: assertDecimalStr("50010"),
+                low: assertDecimalStr("49990"),
+                close: assertDecimalStr("50005"),
+                volume: assertDecimalStr("10"),
+                isClosed: true,
+              },
+            ],
+            derivatives: [],
+          };
+        },
+      );
+      (client as unknown as { subscribeEvents: (cb: (e: unknown) => void) => () => void }).subscribeEvents =
+        vi.fn((cb) => {
+          eventListeners.add(cb);
+          return () => {
+            eventListeners.delete(cb);
+          };
+        });
+
+      const baseTs = 1_700_000_000_000;
+      const hMs = 3_600_000;
+      const historicalView = { from: baseTs, to: baseTs + hMs };
+      const c1Bars = Array.from({ length: 8 }, (_, i) => ({
+        time: baseTs + i * hMs,
+        open: 50_000,
+        high: 50_010,
+        low: 49_990,
+        close: 50_005,
+        volume: 10,
+      }));
+      const c1SetMarket = vi.fn(async () => {});
+      const c1SetVisibleRange = vi.fn();
+      const c1ResetCooldown = vi.fn();
+      const c2SetMarket = vi.fn(async () => {});
+      let capturedOptions: VelaWorkspaceOptions | null = null;
+      const invalidateSpy = vi.spyOn(sharedBarStore, "invalidateSeries");
+
+      const createTestWorkspace = vi.fn(
+        (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+          capturedOptions = options;
+          const root = document.createElement("div");
+          container.appendChild(root);
+          const cells = [
+            {
+              id: "c1",
+              symbol: "BINANCE:BTC-USDT-PERP",
+              timeframe: "60",
+              chart: {
+                market: { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60", bars: 1000 },
+                bars: () => c1Bars,
+                getVisibleRange: () => historicalView,
+                setVisibleRange: c1SetVisibleRange,
+                resetPanBackfillCooldown: c1ResetCooldown,
+                historyComplete: vi.fn(async () => {}),
+                setMarket: c1SetMarket,
+                on: vi.fn(() => () => {}),
+                data: { registerProvider: vi.fn() },
+              },
+            },
+            {
+              id: "c2",
+              symbol: "BINANCE:BTC-USDT-PERP",
+              timeframe: "15",
+              chart: {
+                market: { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "15", bars: 500 },
+                bars: () => c1Bars,
+                getVisibleRange: () => historicalView,
+                setVisibleRange: vi.fn(),
+                historyComplete: vi.fn(async () => {}),
+                setMarket: c2SetMarket,
+                on: vi.fn(() => () => {}),
+                data: { registerProvider: vi.fn() },
+              },
+            },
+          ];
+          return {
+            root,
+            replay: {
+              state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+              bounds: null,
+              on: vi.fn(() => () => {}),
+            } as unknown as VelaWorkspaceLike["replay"],
+            cells: () => cells as unknown as ReturnType<VelaWorkspaceLike["cells"]>,
+            active: cells[0] as unknown as VelaWorkspaceLike["active"],
+            chart: cells[0]!.chart as unknown as VelaWorkspaceLike["chart"],
+            setTheme: vi.fn(),
+            setLocale: vi.fn(),
+            setLayout: vi.fn(),
+            getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
+            applyState: vi.fn(),
+            on: vi.fn(() => () => {}),
+            destroy: vi.fn(),
+          };
+        },
+      );
+
+      render(
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={createTestWorkspace}
+        />,
+      );
+
+      const binanceProvider = capturedOptions!.providers!.binance!();
+      await act(async () => {
+        // Initial load populates bars
+        await binanceProvider.getBars("BTC-USDT-PERP", "60", {});
+        // Tail query with `from` returns 0 bars -> must NOT trigger false empty-bars banner
+        await binanceProvider.getBars("BTC-USDT-PERP", "60", { from: baseTs + 7 * hMs });
+      });
+      expect(screen.queryByTestId("vela-empty-bars")).toBeNull();
+
+      // Completed download for 1h reloads c1 ONLY (same instrument + same timeframe), not c2 (15m)
+      await act(async () => {
+        for (const cb of eventListeners) {
+          cb({
+            type: "download.updated",
+            job: {
+              jobId: "dl-1",
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframes: ["1h"],
+              startTs: baseTs - 24 * hMs,
+              endTs: baseTs,
+              includeDerivatives: false,
+              state: "COMPLETED",
+              progressPct: 100,
+              completedChunks: 1,
+              totalChunks: 1,
+              barsInserted: 24,
+              derivativesInserted: 0,
+              createdAtTs: baseTs,
+              updatedAtTs: baseTs,
+              source: "HUMAN",
+            },
+          });
+        }
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "60");
+      expect(c1SetMarket).toHaveBeenCalledWith({ force: true, bars: 1000 });
+      expect(c1SetVisibleRange).toHaveBeenCalledWith(historicalView);
+      expect(c1ResetCooldown).toHaveBeenCalled();
+      expect(c2SetMarket).not.toHaveBeenCalled();
+
+      invalidateSpy.mockRestore();
     } finally {
       vi.useRealTimers();
     }

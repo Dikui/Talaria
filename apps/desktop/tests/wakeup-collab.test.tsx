@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type BarRecord,

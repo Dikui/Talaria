@@ -81,3 +81,15 @@ status: accepted
   - 必须通过 `TalariaGatewayProvider` 完整适配 Vela 工作台数据源与双向周期映射，严禁回退至 `@luxalgo/vela/providers/*`；
   - 工作台需在状态机层严格执行 `workspace.replay` 与 `Snapshot Chart Replay` 互斥校验；
   - 所有渲染 Vela 图表的界面均需保持 Apache-2.0 §4(d) 可见署名且不可遮挡或移除。
+
+## 后续修订：源码收编为内部工作区包（`@talaria/vela` + `@talaria/vela-ui`）
+
+为避免预编译 `@luxalgo/vela` 包与外部壳补丁之间的接口漂移，并将左拖加载历史与按系列精准缓存失效能力下沉到图表内核，本仓库将上游 `LuxAlgo/Vela@v0.10.17`（commit `83953609573087c4b17a0223ea321d42b6271fec`）与 `vela-ui@0.4.4` 的 TypeScript 源码正式收编为 Monorepo 内部包 [`packages/vela`](../../packages/vela)（`@talaria/vela`）与 [`packages/vela-ui`](../../packages/vela-ui)（`@talaria/vela-ui`）：
+
+1. **内部收编与裁剪边界**：
+   - 保留完整 Apache-2.0 许可证与 `NOTICE` 可见署名要求，并在对应 `NOTICE` 文件中附注 Apache-2.0 §4(b) 修改声明；
+   - 仅保留 `en` 与 `zh-Hans` 两套本地化语言包；
+   - 移除直连交易所的 `src/data/providers/*` 与独立 CDN 入口 `src/browser.ts`，所有行情继续 100% 经 `Permission Gateway` + `TalariaGatewayProvider` 供给；仍严格封禁 AGPL-3.0 的 `@luxalgo/vela-pinets` 与外部预编译 `@luxalgo/vela`。
+2. **内核原生左拖历史补齐与精准刷新**：
+   - `IChartRenderer` / `NativeRenderer` 暴露 `getVisibleLogicalRange()`，`Vela` 暴露 `bars()` 与 `resetPanBackfillCooldown()`，`EngineOrchestrator` 原生支持 `panBackfill`（无 20,000 根硬上限，单飞锁 + 空结果/创世冷却防抖，回放与离线 `data` 模式下抑制）；
+   - `BarStore` 新增 `invalidateSeries(symbol, timeframe, session?)`，下载任务完成（`download.updated` -> `COMPLETED`）或断层回补时按 `(instrumentId, timeframe)` 精准失效对应系列缓存并恢复历史视口。

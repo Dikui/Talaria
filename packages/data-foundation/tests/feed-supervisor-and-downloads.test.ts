@@ -1371,4 +1371,109 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     await foundation.close();
   });
+
+  it("clears historyGenesisTs and sessionHistoryCoverage when Download Job completes so queryPit immediately sees newly downloaded older bars", async () => {
+    const dataDir = makeTempDir();
+    const hourMs = 3_600_000;
+    const oldBarTs = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const recentBarTs = Date.UTC(2026, 11, 5, 0, 0, 0);
+    const cutoffTs = recentBarTs + hourMs;
+    let downloadHistoryUnlocked = false;
+    let fetchCalls = 0;
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchCalls += 1;
+        const all = downloadHistoryUnlocked
+          ? [
+              {
+                ...makeClosedBar(inst.instrumentId, oldBarTs, oldBarTs + hourMs, "90100"),
+                timeframe: tf,
+              },
+              {
+                ...makeClosedBar(inst.instrumentId, recentBarTs, recentBarTs + hourMs, "90500"),
+                timeframe: tf,
+              },
+            ]
+          : [
+              {
+                ...makeClosedBar(inst.instrumentId, recentBarTs, recentBarTs + hourMs, "90500"),
+                timeframe: tf,
+              },
+            ];
+        return all.filter(
+          (b) =>
+            (opts?.sinceTs === undefined || b.tsEvent >= opts.sinceTs) &&
+            (opts?.untilTs === undefined || b.tsEvent <= opts.untilTs),
+        );
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      autoBackfillOnEmpty: true,
+      now: () => cutoffTs + hourMs,
+    });
+
+    // Archive recent bar first, then query deeper window while older history is empty (sets historyGenesisTs)
+    const seedJob = await foundation.enqueueDownloadJob({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1h"],
+      startTs: recentBarTs,
+      endTs: cutoffTs,
+      includeDerivatives: false,
+    });
+    expect(seedJob.jobId).toBeTruthy();
+    await foundation.waitForDownloadsIdle();
+
+    const beforeDownload = await foundation.queryPit({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(beforeDownload.bars.map((b) => b.tsEvent)).toEqual([recentBarTs]);
+
+    // While download hasn't run, historyGenesisTs prevents re-fetching old bars
+    downloadHistoryUnlocked = true;
+    const callsBeforeDownload = fetchCalls;
+    const stillCachedGenesis = await foundation.queryPit({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(stillCachedGenesis.bars.map((b) => b.tsEvent)).toEqual([recentBarTs]);
+    expect(fetchCalls).toBe(callsBeforeDownload);
+
+    // 2. Completing a Download Job clears historyGenesisTs + sessionHistoryCoverage
+    const job = await foundation.enqueueDownloadJob({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1h"],
+      startTs: oldBarTs,
+      endTs: recentBarTs,
+      includeDerivatives: false,
+    });
+    await foundation.waitForDownloadsIdle();
+    const completed = foundation.listDownloadJobs().find((j) => j.jobId === job.jobId);
+    expect(completed?.state).toBe("COMPLETED");
+
+    const afterDownload = await foundation.queryPit({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs,
+      limitBars: 100,
+      includeDerivatives: false,
+    });
+    expect(afterDownload.bars.map((b) => b.tsEvent)).toEqual([oldBarTs, recentBarTs]);
+
+    await foundation.close();
+  });
 });

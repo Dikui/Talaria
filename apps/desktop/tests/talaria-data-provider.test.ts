@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { isDataUnavailableError } from "@luxalgo/vela";
+import { isDataUnavailableError } from "@talaria/vela";
 import {
   TIMEFRAMES,
   assertDecimalStr,
@@ -551,8 +551,19 @@ describe("TalariaGatewayProvider", () => {
         expect.objectContaining({ time: t23, volume: 12.5 }),
         expect.objectContaining({ time: t12, volume: 12.5 }),
       ]),
+      isPartialRange: false,
     });
     expect(onBarsLoaded.mock.calls[0]![0].bars).toHaveLength(2);
+
+    // Ranged tail queries set isPartialRange: true
+    await provider.getBars("BTC-USDT-PERP", "60", { from: t23, limit: 1 });
+    expect(onBarsLoaded).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        isPartialRange: true,
+      }),
+    );
 
     // Live subscription gap between t12 and t15 emits 2 empty slots (t13, t14) before t15
     const liveEmitted: Array<{ time: number; hasVol: boolean }> = [];

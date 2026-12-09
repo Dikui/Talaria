@@ -10,8 +10,8 @@ import {
   type NativeIndicatorInfo,
   type SidebarControl,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import { Dialog, Tooltip, ensureUIHost } from "@luxalgo/vela/ui";
+} from "@talaria/vela/plugin";
+import { Dialog, Tooltip, ensureUIHost } from "@talaria/vela/ui";
 import {
   assertDecimalStr,
   type Instrument,

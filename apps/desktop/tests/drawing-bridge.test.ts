@@ -9,7 +9,7 @@ import {
   type OHLCV,
   type SerializedDrawing,
   type VisibleRange,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import { assertDecimalStr, type ChartOverlay } from "@talaria/types";
 import { DrawingBridge } from "../src/chart/drawing-bridge.js";
 

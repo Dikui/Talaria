@@ -1,0 +1,422 @@
+{
+  "name": "@talaria/vela-ui",
+  "version": "0.4.4",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./badge": {
+      "types": "./src/components/badge.ts",
+      "development": "./src/components/badge.ts",
+      "import": "./dist/components/badge.js",
+      "default": "./dist/components/badge.js"
+    },
+    "./bar-chart": {
+      "types": "./src/components/bar-chart.ts",
+      "development": "./src/components/bar-chart.ts",
+      "import": "./dist/components/bar-chart.js",
+      "default": "./dist/components/bar-chart.js"
+    },
+    "./button": {
+      "types": "./src/components/button.ts",
+      "development": "./src/components/button.ts",
+      "import": "./dist/components/button.js",
+      "default": "./dist/components/button.js"
+    },
+    "./callout-bubble": {
+      "types": "./src/components/callout-bubble.ts",
+      "development": "./src/components/callout-bubble.ts",
+      "import": "./dist/components/callout-bubble.js",
+      "default": "./dist/components/callout-bubble.js"
+    },
+    "./card": {
+      "types": "./src/components/card.ts",
+      "development": "./src/components/card.ts",
+      "import": "./dist/components/card.js",
+      "default": "./dist/components/card.js"
+    },
+    "./checkbox": {
+      "types": "./src/components/checkbox.ts",
+      "development": "./src/components/checkbox.ts",
+      "import": "./dist/components/checkbox.js",
+      "default": "./dist/components/checkbox.js"
+    },
+    "./collapsible": {
+      "types": "./src/components/collapsible.ts",
+      "development": "./src/components/collapsible.ts",
+      "import": "./dist/components/collapsible.js",
+      "default": "./dist/components/collapsible.js"
+    },
+    "./color-picker": {
+      "types": "./src/components/color-picker.ts",
+      "development": "./src/components/color-picker.ts",
+      "import": "./dist/components/color-picker.js",
+      "default": "./dist/components/color-picker.js"
+    },
+    "./context-menu": {
+      "types": "./src/components/context-menu.ts",
+      "development": "./src/components/context-menu.ts",
+      "import": "./dist/components/context-menu.js",
+      "default": "./dist/components/context-menu.js"
+    },
+    "./data-table": {
+      "types": "./src/components/data-table.ts",
+      "development": "./src/components/data-table.ts",
+      "import": "./dist/components/data-table.js",
+      "default": "./dist/components/data-table.js"
+    },
+    "./date-picker": {
+      "types": "./src/components/date-picker.ts",
+      "development": "./src/components/date-picker.ts",
+      "import": "./dist/components/date-picker.js",
+      "default": "./dist/components/date-picker.js"
+    },
+    "./dialog": {
+      "types": "./src/components/dialog.ts",
+      "development": "./src/components/dialog.ts",
+      "import": "./dist/components/dialog.js",
+      "default": "./dist/components/dialog.js"
+    },
+    "./donut": {
+      "types": "./src/components/donut.ts",
+      "development": "./src/components/donut.ts",
+      "import": "./dist/components/donut.js",
+      "default": "./dist/components/donut.js"
+    },
+    "./drawer": {
+      "types": "./src/components/drawer.ts",
+      "development": "./src/components/drawer.ts",
+      "import": "./dist/components/drawer.js",
+      "default": "./dist/components/drawer.js"
+    },
+    "./dropdown-menu": {
+      "types": "./src/components/dropdown-menu.ts",
+      "development": "./src/components/dropdown-menu.ts",
+      "import": "./dist/components/dropdown-menu.js",
+      "default": "./dist/components/dropdown-menu.js"
+    },
+    "./empty": {
+      "types": "./src/components/empty.ts",
+      "development": "./src/components/empty.ts",
+      "import": "./dist/components/empty.js",
+      "default": "./dist/components/empty.js"
+    },
+    "./field": {
+      "types": "./src/components/field.ts",
+      "development": "./src/components/field.ts",
+      "import": "./dist/components/field.js",
+      "default": "./dist/components/field.js"
+    },
+    "./figure": {
+      "types": "./src/components/figure.ts",
+      "development": "./src/components/figure.ts",
+      "import": "./dist/components/figure.js",
+      "default": "./dist/components/figure.js"
+    },
+    "./glyph-select": {
+      "types": "./src/components/glyph-select.ts",
+      "development": "./src/components/glyph-select.ts",
+      "import": "./dist/components/glyph-select.js",
+      "default": "./dist/components/glyph-select.js"
+    },
+    "./hover-card": {
+      "types": "./src/components/hover-card.ts",
+      "development": "./src/components/hover-card.ts",
+      "import": "./dist/components/hover-card.js",
+      "default": "./dist/components/hover-card.js"
+    },
+    "./input-group": {
+      "types": "./src/components/input-group.ts",
+      "development": "./src/components/input-group.ts",
+      "import": "./dist/components/input-group.js",
+      "default": "./dist/components/input-group.js"
+    },
+    "./input": {
+      "types": "./src/components/input.ts",
+      "development": "./src/components/input.ts",
+      "import": "./dist/components/input.js",
+      "default": "./dist/components/input.js"
+    },
+    "./item": {
+      "types": "./src/components/item.ts",
+      "development": "./src/components/item.ts",
+      "import": "./dist/components/item.js",
+      "default": "./dist/components/item.js"
+    },
+    "./kbd": {
+      "types": "./src/components/kbd.ts",
+      "development": "./src/components/kbd.ts",
+      "import": "./dist/components/kbd.js",
+      "default": "./dist/components/kbd.js"
+    },
+    "./line-chart": {
+      "types": "./src/components/line-chart.ts",
+      "development": "./src/components/line-chart.ts",
+      "import": "./dist/components/line-chart.js",
+      "default": "./dist/components/line-chart.js"
+    },
+    "./month-grid": {
+      "types": "./src/components/month-grid.ts",
+      "development": "./src/components/month-grid.ts",
+      "import": "./dist/components/month-grid.js",
+      "default": "./dist/components/month-grid.js"
+    },
+    "./number-input": {
+      "types": "./src/components/number-input.ts",
+      "development": "./src/components/number-input.ts",
+      "import": "./dist/components/number-input.js",
+      "default": "./dist/components/number-input.js"
+    },
+    "./popover": {
+      "types": "./src/components/popover.ts",
+      "development": "./src/components/popover.ts",
+      "import": "./dist/components/popover.js",
+      "default": "./dist/components/popover.js"
+    },
+    "./scatter-chart": {
+      "types": "./src/components/scatter-chart.ts",
+      "development": "./src/components/scatter-chart.ts",
+      "import": "./dist/components/scatter-chart.js",
+      "default": "./dist/components/scatter-chart.js"
+    },
+    "./select": {
+      "types": "./src/components/select.ts",
+      "development": "./src/components/select.ts",
+      "import": "./dist/components/select.js",
+      "default": "./dist/components/select.js"
+    },
+    "./slider": {
+      "types": "./src/components/slider.ts",
+      "development": "./src/components/slider.ts",
+      "import": "./dist/components/slider.js",
+      "default": "./dist/components/slider.js"
+    },
+    "./sort-button": {
+      "types": "./src/components/sort-button.ts",
+      "development": "./src/components/sort-button.ts",
+      "import": "./dist/components/sort-button.js",
+      "default": "./dist/components/sort-button.js"
+    },
+    "./sparkline": {
+      "types": "./src/components/sparkline.ts",
+      "development": "./src/components/sparkline.ts",
+      "import": "./dist/components/sparkline.js",
+      "default": "./dist/components/sparkline.js"
+    },
+    "./switch": {
+      "types": "./src/components/switch.ts",
+      "development": "./src/components/switch.ts",
+      "import": "./dist/components/switch.js",
+      "default": "./dist/components/switch.js"
+    },
+    "./tabs": {
+      "types": "./src/components/tabs.ts",
+      "development": "./src/components/tabs.ts",
+      "import": "./dist/components/tabs.js",
+      "default": "./dist/components/tabs.js"
+    },
+    "./text-area": {
+      "types": "./src/components/text-area.ts",
+      "development": "./src/components/text-area.ts",
+      "import": "./dist/components/text-area.js",
+      "default": "./dist/components/text-area.js"
+    },
+    "./toast": {
+      "types": "./src/components/toast.ts",
+      "development": "./src/components/toast.ts",
+      "import": "./dist/components/toast.js",
+      "default": "./dist/components/toast.js"
+    },
+    "./toggle-group": {
+      "types": "./src/components/toggle-group.ts",
+      "development": "./src/components/toggle-group.ts",
+      "import": "./dist/components/toggle-group.js",
+      "default": "./dist/components/toggle-group.js"
+    },
+    "./tooltip": {
+      "types": "./src/components/tooltip.ts",
+      "development": "./src/components/tooltip.ts",
+      "import": "./dist/components/tooltip.js",
+      "default": "./dist/components/tooltip.js"
+    },
+    "./treemap": {
+      "types": "./src/components/treemap.ts",
+      "development": "./src/components/treemap.ts",
+      "import": "./dist/components/treemap.js",
+      "default": "./dist/components/treemap.js"
+    },
+    "./calendar": {
+      "types": "./src/lib/calendar.ts",
+      "development": "./src/lib/calendar.ts",
+      "import": "./dist/lib/calendar.js",
+      "default": "./dist/lib/calendar.js"
+    },
+    "./chart": {
+      "types": "./src/lib/chart.ts",
+      "development": "./src/lib/chart.ts",
+      "import": "./dist/lib/chart.js",
+      "default": "./dist/lib/chart.js"
+    },
+    "./color": {
+      "types": "./src/lib/color.ts",
+      "development": "./src/lib/color.ts",
+      "import": "./dist/lib/color.js",
+      "default": "./dist/lib/color.js"
+    },
+    "./component-index": {
+      "types": "./src/lib/component-index.ts",
+      "development": "./src/lib/component-index.ts",
+      "import": "./dist/lib/component-index.js",
+      "default": "./dist/lib/component-index.js"
+    },
+    "./css": {
+      "types": "./src/lib/css.ts",
+      "development": "./src/lib/css.ts",
+      "import": "./dist/lib/css.js",
+      "default": "./dist/lib/css.js"
+    },
+    "./define": {
+      "types": "./src/lib/define.ts",
+      "development": "./src/lib/define.ts",
+      "import": "./dist/lib/define.js",
+      "default": "./dist/lib/define.js"
+    },
+    "./dispose": {
+      "types": "./src/lib/dispose.ts",
+      "development": "./src/lib/dispose.ts",
+      "import": "./dist/lib/dispose.js",
+      "default": "./dist/lib/dispose.js"
+    },
+    "./h": {
+      "types": "./src/lib/h.ts",
+      "development": "./src/lib/h.ts",
+      "import": "./dist/lib/h.js",
+      "default": "./dist/lib/h.js"
+    },
+    "./headless": {
+      "types": "./src/lib/headless.ts",
+      "development": "./src/lib/headless.ts",
+      "import": "./dist/lib/headless.js",
+      "default": "./dist/lib/headless.js"
+    },
+    "./i18n": {
+      "types": "./src/lib/i18n.ts",
+      "development": "./src/lib/i18n.ts",
+      "import": "./dist/lib/i18n.js",
+      "default": "./dist/lib/i18n.js"
+    },
+    "./icons": {
+      "types": "./src/lib/icons.ts",
+      "development": "./src/lib/icons.ts",
+      "import": "./dist/lib/icons.js",
+      "default": "./dist/lib/icons.js"
+    },
+    "./kit-text": {
+      "types": "./src/lib/kit-text.ts",
+      "development": "./src/lib/kit-text.ts",
+      "import": "./dist/lib/kit-text.js",
+      "default": "./dist/lib/kit-text.js"
+    },
+    "./page": {
+      "types": "./src/lib/page.ts",
+      "development": "./src/lib/page.ts",
+      "import": "./dist/lib/page.js",
+      "default": "./dist/lib/page.js"
+    },
+    "./palette": {
+      "types": "./src/lib/palette.ts",
+      "development": "./src/lib/palette.ts",
+      "import": "./dist/lib/palette.js",
+      "default": "./dist/lib/palette.js"
+    },
+    "./placement": {
+      "types": "./src/lib/placement.ts",
+      "development": "./src/lib/placement.ts",
+      "import": "./dist/lib/placement.js",
+      "default": "./dist/lib/placement.js"
+    },
+    "./scope": {
+      "types": "./src/lib/scope.ts",
+      "development": "./src/lib/scope.ts",
+      "import": "./dist/lib/scope.js",
+      "default": "./dist/lib/scope.js"
+    },
+    "./styles": {
+      "types": "./src/lib/styles.ts",
+      "development": "./src/lib/styles.ts",
+      "import": "./dist/lib/styles.js",
+      "default": "./dist/lib/styles.js"
+    },
+    "./surface-events": {
+      "types": "./src/lib/surface-events.ts",
+      "development": "./src/lib/surface-events.ts",
+      "import": "./dist/lib/surface-events.js",
+      "default": "./dist/lib/surface-events.js"
+    },
+    "./surface-exit": {
+      "types": "./src/lib/surface-exit.ts",
+      "development": "./src/lib/surface-exit.ts",
+      "import": "./dist/lib/surface-exit.js",
+      "default": "./dist/lib/surface-exit.js"
+    },
+    "./t": {
+      "types": "./src/lib/t.ts",
+      "development": "./src/lib/t.ts",
+      "import": "./dist/lib/t.js",
+      "default": "./dist/lib/t.js"
+    },
+    "./theme": {
+      "types": "./src/lib/theme.ts",
+      "development": "./src/lib/theme.ts",
+      "import": "./dist/lib/theme.js",
+      "default": "./dist/lib/theme.js"
+    },
+    "./tokens": {
+      "types": "./src/lib/tokens.ts",
+      "development": "./src/lib/tokens.ts",
+      "import": "./dist/lib/tokens.js",
+      "default": "./dist/lib/tokens.js"
+    },
+    "./variants": {
+      "types": "./src/lib/variants.ts",
+      "development": "./src/lib/variants.ts",
+      "import": "./dist/lib/variants.js",
+      "default": "./dist/lib/variants.js"
+    },
+    "./zag": {
+      "types": "./src/lib/zag.ts",
+      "development": "./src/lib/zag.ts",
+      "import": "./dist/lib/zag.js",
+      "default": "./dist/lib/zag.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@zag-js/core": "^1.42.0",
+    "@zag-js/dialog": "^1.42.0",
+    "@zag-js/dom-query": "^1.42.0",
+    "@zag-js/listbox": "^1.42.0",
+    "@zag-js/menu": "^1.42.0",
+    "@zag-js/number-input": "^1.42.0",
+    "@zag-js/slider": "^1.42.0",
+    "@zag-js/switch": "^1.42.0",
+    "@zag-js/tabs": "^1.42.0",
+    "@zag-js/toggle-group": "^1.42.0",
+    "@zag-js/tooltip": "^1.42.0",
+    "@zag-js/types": "^1.42.0",
+    "@zag-js/vanilla": "^1.42.0"
+  }
+}

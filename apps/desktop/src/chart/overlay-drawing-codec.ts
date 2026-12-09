@@ -3,7 +3,7 @@ import type {
   DrawingText,
   DrawingTypeKey,
   SerializedDrawing,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import {
   addDec,
   cmpDec,

@@ -1,0 +1,65 @@
+{
+  "name": "@talaria/vela",
+  "version": "0.10.17",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./plugin": {
+      "types": "./src/plugin.ts",
+      "development": "./src/plugin.ts",
+      "import": "./dist/plugin.js",
+      "default": "./dist/plugin.js"
+    },
+    "./ui": {
+      "types": "./src/ui/index.ts",
+      "development": "./src/ui/index.ts",
+      "import": "./dist/ui/index.js",
+      "default": "./dist/ui/index.js"
+    },
+    "./widget": {
+      "types": "./src/widget/index.ts",
+      "development": "./src/widget/index.ts",
+      "import": "./dist/widget/index.js",
+      "default": "./dist/widget/index.js"
+    },
+    "./workspace": {
+      "types": "./src/workspace/index.ts",
+      "development": "./src/workspace/index.ts",
+      "import": "./dist/workspace/index.js",
+      "default": "./dist/workspace/index.js"
+    },
+    "./locales/en": {
+      "types": "./src/locales/en.ts",
+      "development": "./src/locales/en.ts",
+      "import": "./dist/locales/en.js",
+      "default": "./dist/locales/en.js"
+    },
+    "./locales/zh-Hans": {
+      "types": "./src/locales/zh-Hans.ts",
+      "development": "./src/locales/zh-Hans.ts",
+      "import": "./dist/locales/zh-Hans.js",
+      "default": "./dist/locales/zh-Hans.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests"
+  },
+  "dependencies": {
+    "@talaria/vela-ui": "workspace:*"
+  },
+  "devDependencies": {
+    "lightningcss": "^1.33.0"
+  }
+}

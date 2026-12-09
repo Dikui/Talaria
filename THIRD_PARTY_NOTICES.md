@@ -2,11 +2,12 @@
 
 本仓库在构建与分发 Talaria v2 桌面及后台产物时依赖或计划集成以下第三方开源组件。分发产物时必须保留本文件及对应许可证与署名要求。
 
-## Vela (`@luxalgo/vela`)
+## Vela（`@talaria/vela` & `@talaria/vela-ui`，衍生自 `@luxalgo/vela`）
 
-- 版本：`@luxalgo/vela@0.10.17`（引入 `@luxalgo/vela/workspace`、`@luxalgo/vela/plugin` 及核心图表导出；**严禁引入** AGPL-3.0 的 `@luxalgo/vela-pinets`，且**严禁引入或注册**直连交易所的 `@luxalgo/vela/providers/*`）
-- 用途：桌面工作台主力多图交互工作台主壳（`VelaWorkspace`，替代原 `dockview-react`）、扩展槽（`@luxalgo/vela/plugin`）与原生 WebGL2/Canvas2D 图表渲染核（含内置第 2 类看盘辅助指标、画线工具与 `workspace.replay`）
-- 许可证：Apache License 2.0
+- 内部包名：`@talaria/vela`（`packages/vela`）与 `@talaria/vela-ui`（`packages/vela-ui`）
+- 上游来源与基准版本：`LuxAlgo/Vela` `v0.10.17`（commit `83953609573087c4b17a0223ea321d42b6271fec`）与 `@luxalgo/vela-ui@0.4.4`（已移除直连交易所 `src/data/providers/*`、`src/browser.ts` 与非 `en`/`zh-Hans` 语言包；**严禁引入** AGPL-3.0 的 `@luxalgo/vela-pinets`）
+- 用途：桌面工作台主力多图交互工作台主壳（`@talaria/vela/workspace` `VelaWorkspace`）、扩展槽（`@talaria/vela/plugin`）与原生 WebGL2/Canvas2D 图表渲染核（含内置第 2 类看盘辅助指标、画线工具与 `workspace.replay`）
+- 许可证：Apache License 2.0（已在 `packages/vela/NOTICE` 与 `packages/vela-ui/NOTICE` 按 Apache-2.0 §4(b) 附加显著修改说明）
 - 项目主页：<https://velacharts.dev>
 - 代码仓库：<https://github.com/LuxAlgo/Vela>
 - 许可证全文：<https://github.com/LuxAlgo/Vela/blob/main/LICENSE>

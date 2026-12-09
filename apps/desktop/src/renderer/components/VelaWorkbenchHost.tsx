@@ -1,10 +1,10 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { sharedBarStore } from "@luxalgo/vela";
-import { VelaWorkspace, type VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
-import { registerLocale } from "@luxalgo/vela/plugin";
-import enLocale from "@luxalgo/vela/locales/en";
-import zhHansLocale from "@luxalgo/vela/locales/zh-Hans";
+import { sharedBarStore } from "@talaria/vela";
+import { VelaWorkspace, type VelaWorkspaceOptions } from "@talaria/vela/workspace";
+import { registerLocale } from "@talaria/vela/plugin";
+import enLocale from "@talaria/vela/locales/en";
+import zhHansLocale from "@talaria/vela/locales/zh-Hans";
 import type {
   AlertRule,
   BarRecord,
@@ -36,11 +36,6 @@ import {
   type SnapshotReplayTriggerMeta,
   type VelaCoreBridgeHandle,
 } from "../../chart/vela-cell-bridge.js";
-import {
-  attachVelaPanHistoryLoader,
-  type VelaPanHistoryChartLike,
-  type VelaPanHistoryLoaderHandle,
-} from "../../chart/vela-history-loader.js";
 import type { DesktopNotificationPanel } from "../../shared/bridge.js";
 import {
   bindTalariaWorkspaceChrome,
@@ -794,7 +789,6 @@ export function VelaWorkbenchHost({
 
     let disposed = false;
     let ws: VelaWorkspaceLike | null = null;
-    const cellHistoryLoaders = new Map<string, VelaPanHistoryLoaderHandle>();
     const backfillTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const backfillInFlightByCell = new Map<string, Promise<void>>();
     const lastBackfillReloadAtByCell = new Map<string, number>();
@@ -909,7 +903,16 @@ export function VelaWorkbenchHost({
         return { cell, chartLike, prevDepth, prevRange, wasViewingHistory };
       });
 
-      sharedBarStore.clear();
+      for (const { cell } of snapshots) {
+        const chartMarket = (cell.chart as { market?: { symbol?: string; timeframe?: string } } | undefined)?.market;
+        const rawSym = chartMarket?.symbol ?? cell.symbol;
+        const rawTf = chartMarket?.timeframe ?? cell.timeframe;
+        sharedBarStore.invalidateSeries(rawSym, rawTf);
+      }
+      sharedBarStore.invalidateSeries(
+        target.instrumentId,
+        talariaTimeframeToVela(target.timeframe),
+      );
 
       await Promise.all(
         snapshots.map(({ cell, chartLike, prevDepth, prevRange, wasViewingHistory }) => {
@@ -943,7 +946,7 @@ export function VelaWorkbenchHost({
             ) {
               chartLike.setVisibleRange(prevRange);
             }
-            cellHistoryLoaders.get(cell.id)?.resetCooldown();
+            (chartLike as { resetPanBackfillCooldown?: () => void }).resetPanBackfillCooldown?.();
             await bridgeRef.current?.syncCell(cell.id).catch(() => {});
           })().finally(() => {
             backfillInFlightByCell.delete(cell.id);
@@ -966,8 +969,16 @@ export function VelaWorkbenchHost({
         for (const c of loadingByVenue.values()) total += c;
         setLoadingCount(total);
       },
-      onBarsLoaded: ({ venue, instrumentId, timeframe, barCount }) => {
-        setLastBarsLoaded({ instrumentId, barCount });
+      onBarsLoaded: ({ venue, instrumentId, timeframe, barCount, isPartialRange }) => {
+        if (barCount > 0) {
+          setLastBarsLoaded({ instrumentId, barCount });
+        } else if (!isPartialRange) {
+          const activeChart = ws?.active?.chart as { bars?: () => readonly unknown[] } | undefined;
+          const existingCount = typeof activeChart?.bars === "function" ? activeChart.bars().length : 0;
+          if (existingCount === 0) {
+            setLastBarsLoaded({ instrumentId, barCount: 0 });
+          }
+        }
         notifyActiveBarsFromProvider(venue, instrumentId, timeframe);
         refreshReplaySnapshot();
       },
@@ -1175,11 +1186,13 @@ export function VelaWorkbenchHost({
       const targetCells = ws.cells();
       await Promise.all(
         targetCells.map(async (cell) => {
-          const chartLike = cell.chart as { setMarket?: (next: { force?: boolean }) => Promise<void> } | undefined;
+          const chartLike = cell.chart as
+            | { setMarket?: (next: { force?: boolean }) => Promise<void>; resetPanBackfillCooldown?: () => void }
+            | undefined;
           if (typeof chartLike?.setMarket === "function") {
             await chartLike.setMarket({ force: true }).catch(() => {});
           }
-          cellHistoryLoaders.get(cell.id)?.resetCooldown();
+          chartLike?.resetPanBackfillCooldown?.();
         }),
       );
       await bridgeRef.current?.refreshAll().catch(() => {});
@@ -1202,17 +1215,7 @@ export function VelaWorkbenchHost({
       const offLoaded = cell.chart.on("data:loaded", () => {
         refreshReplaySnapshot();
       });
-      const historyLoader = attachVelaPanHistoryLoader(
-        cell.chart as unknown as VelaPanHistoryChartLike,
-        {
-          isBlocked: () =>
-            snapshotReplayStateRef.current.active || ws?.replay?.state?.active === true,
-        },
-      );
-      cellHistoryLoaders.set(cellId, historyLoader);
       cellMarketUnsubs.set(cellId, () => {
-        historyLoader.dispose();
-        cellHistoryLoaders.delete(cellId);
         offMarket();
         offLoaded();
       });
@@ -1258,6 +1261,17 @@ export function VelaWorkbenchHost({
       bridge.subscribeRangePickMode((active) => {
         setRangePickMode(active);
       }),
+      ...(typeof gatewayClient.subscribeEvents === "function"
+        ? [
+            gatewayClient.subscribeEvents((event) => {
+              if (event.type === "download.updated" && event.job.state === "COMPLETED") {
+                for (const tf of event.job.timeframes) {
+                  scheduleMarketBackfillReload(event.job.instrumentId, tf, 0);
+                }
+              }
+            }),
+          ]
+        : []),
     ];
 
     syncFocusedStreams();
@@ -1270,7 +1284,6 @@ export function VelaWorkbenchHost({
       for (const off of unsubs) off();
       for (const off of cellMarketUnsubs.values()) off();
       cellMarketUnsubs.clear();
-      cellHistoryLoaders.clear();
       backfillInFlightByCell.clear();
       lastBackfillReloadAtByCell.clear();
       if (typeof navigatorCleanup === "function") {
@@ -1381,8 +1394,19 @@ export function VelaWorkbenchHost({
           instruments,
           supportedTimeframes: cap?.bars.supportedTimeframes,
           onLoadingChange: (count) => setLoadingCount(count),
-          onBarsLoaded: ({ instrumentId, timeframe, barCount }) => {
-            setLastBarsLoaded({ instrumentId, barCount });
+          onBarsLoaded: ({ instrumentId, timeframe, barCount, isPartialRange }) => {
+            if (barCount > 0) {
+              setLastBarsLoaded({ instrumentId, barCount });
+            } else if (!isPartialRange) {
+              const activeChart = workspaceRef.current?.active?.chart as
+                | { bars?: () => readonly unknown[] }
+                | undefined;
+              const existingCount =
+                typeof activeChart?.bars === "function" ? activeChart.bars().length : 0;
+              if (existingCount === 0) {
+                setLastBarsLoaded({ instrumentId, barCount: 0 });
+              }
+            }
             notifyActiveBarsFromProvider(venueName, instrumentId, timeframe);
             refreshReplaySnapshot();
           },

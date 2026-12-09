@@ -15,14 +15,14 @@ import {
   type MarketDataFeed,
   type OHLCV,
   type ScenePatch,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import {
   sidePanels,
   widgetActions,
   widgetAttachments,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
+} from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import {
   TIMEFRAMES,
   assertDecimalStr,

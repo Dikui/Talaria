@@ -17,8 +17,8 @@ import {
   type IndicatorRenderHandle,
   type OHLCV,
   type ScenePatch,
-} from "@luxalgo/vela";
-import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
+} from "@talaria/vela";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import {
   TIMEFRAMES,
   assertDecimalStr,

@@ -22,7 +22,7 @@
     "electron:start": "electron dist/electron/main.js"
   },
   "dependencies": {
-    "@luxalgo/vela": "0.10.17",
+    "@talaria/vela": "workspace:*",
     "@talaria/daemon": "workspace:*",
     "@talaria/types": "workspace:*",
     "lucide-react": "^1.84.0",

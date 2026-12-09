@@ -1,10 +1,10 @@
-import type { SerializedDrawing, Vela } from "@luxalgo/vela";
+import type { SerializedDrawing, Vela } from "@talaria/vela";
 import {
   msg,
   registerDrawingAction,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import type { VelaWorkspace, WorkspaceReplayStartOptions } from "@luxalgo/vela/workspace";
+} from "@talaria/vela/plugin";
+import type { VelaWorkspace, WorkspaceReplayStartOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type AlertRule,

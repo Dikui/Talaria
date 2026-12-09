@@ -11,8 +11,8 @@ import {
   sidePanels,
   widgetAttachments,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+} from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type BarRecord,

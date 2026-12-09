@@ -5,8 +5,8 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { widgetAttachments, sidePanels, type WidgetContext } from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+import { widgetAttachments, sidePanels, type WidgetContext } from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type AlertRule,

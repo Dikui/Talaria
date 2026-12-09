@@ -1563,6 +1563,14 @@ export function App({
           if (event.job.state === "COMPLETED" || isNewJob) {
             void refreshLocalDatasets();
           }
+          if (
+            event.job.state === "COMPLETED" &&
+            !replaying &&
+            event.job.instrumentId === market.instrumentId &&
+            event.job.timeframes.includes(market.timeframe)
+          ) {
+            void refreshActiveMarket(market.instrumentId, market.timeframe, true);
+          }
         } else if (event.type === "plugin.evaluated") {
           if (replaying) return;
           const loaded = loadedMarketRef.current;
@@ -1756,7 +1764,7 @@ export function App({
       prevWsStatusRef.current = null;
       unsubscribe();
     };
-  }, [gatewayClient, refreshLocalDatasets, scheduleChartStateRefresh]);
+  }, [gatewayClient, refreshActiveMarket, refreshLocalDatasets, scheduleChartStateRefresh]);
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") {

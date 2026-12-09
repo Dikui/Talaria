@@ -12,13 +12,13 @@ import {
   type ScenePatch,
   type SerializedDrawing,
   type VisibleRange,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import {
   drawingActions,
   unregisterDrawingAction,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import type { VelaWorkspace, WorkspaceEventMap } from "@luxalgo/vela/workspace";
+} from "@talaria/vela/plugin";
+import type { VelaWorkspace, WorkspaceEventMap } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type BarRecord,

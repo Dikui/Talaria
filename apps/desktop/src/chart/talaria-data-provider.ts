@@ -6,7 +6,7 @@ import {
   type ProviderInfo,
   type SymbolDescriptor,
   type SymbolInfo,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import {
   TIMEFRAMES,
   type BarRecord,
@@ -320,6 +320,7 @@ export interface TalariaGatewayProviderOptions {
     readonly timeframe: Timeframe;
     readonly barCount: number;
     readonly bars?: readonly OHLCV[];
+    readonly isPartialRange?: boolean;
   }) => void;
   readonly onBackfillNeedsReload?: (info: {
     readonly instrumentId: string;
@@ -648,6 +649,7 @@ export class TalariaGatewayProvider implements DataProvider {
         timeframe: talariaTf,
         barCount: result.length,
         bars: result,
+        isPartialRange: range.from !== undefined || range.to !== undefined,
       });
       const expanded = expandOhlcvGapSlots(result, talariaTf);
       if (expanded.length > result.length) {
@@ -973,6 +975,7 @@ export class TalariaGatewayProvider implements DataProvider {
             timeframe: event.timeframe,
             barCount: matchingBars.length,
             bars: matchingBars,
+            isPartialRange: false,
           });
         }
       }
@@ -996,6 +999,7 @@ export interface CreateTalariaProvidersOptions {
     readonly timeframe: Timeframe;
     readonly barCount: number;
     readonly bars?: readonly OHLCV[];
+    readonly isPartialRange?: boolean;
   }) => void;
   readonly onBackfillNeedsReload?: (info: {
     readonly venue: string;

@@ -25,4 +25,7 @@ apps/desktop/tests/tray-and-notifications.test.tsx  humanToken: "tok-(human|reco
 apps/desktop/tests/part4-e2e.test.tsx  (const firstToken = daemon1\.descriptor\.tokens\.EXTERNAL_AGENT;|humanToken: daemon\.descriptor\.tokens\.HUMAN,)$
 apps/desktop/tests/timeframe-switch-abort.test.tsx  humanToken: "test-token",$
 packages/data-foundation/tests/proxy-support.test.ts  (expect\(normalizeHttpProxyUrl\("https://user:pass@proxy\.example\.com:8443/"\)\)\.toBe\(|"https://user:pass@proxy\.example\.com:8443",|expect\(normalizeProxyUrl\("socks5h://user:pw@127\.0\.0\.1:1080"\)\)\.toBe\(|"socks5://user:pw@127\.0\.0\.1:1080",|const agent = new ConnectProxyAgent\(`http://alice:secret@127\.0\.0\.1:\$\{addr\.port\}`\);|const agent = new ConnectSocks5ProxyAgent\(`socks5://bob:pw123@127\.0\.0\.1:\$\{socks\.port\}`\);)$
+packages/vela/tests/candle-series-gaps.test.ts  return Promise\.resolve\(\{ language: 'gaps', inputs: \[\], meta: \{ title: 'Gaps', overlay: true \}, reactsToViewport: false, token: instanceId \}\);$
+packages/vela/tests/orchestrator.test.ts  const token = (req\.prepared|prepared)\.token as \{ instanceId: string(; overlay: boolean(; runtimeBroken\?: 'sync' \| 'async' \| null)?)? \};$
+packages/vela/tests/pane-management.test.ts  const token = req\.prepared\.token as \{ instanceId: string; overlay: boolean \};$
 ```

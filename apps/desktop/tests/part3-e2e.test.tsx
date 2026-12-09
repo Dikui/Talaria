@@ -27,9 +27,9 @@ import {
   type ScenePatch,
   type SerializedDrawing,
   type TimelineMark,
-} from "@luxalgo/vela";
-import { sidePanels, widgetAttachments, type WidgetContext } from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@luxalgo/vela/workspace";
+} from "@talaria/vela";
+import { sidePanels, widgetAttachments, type WidgetContext } from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
   assertDecimalStr,

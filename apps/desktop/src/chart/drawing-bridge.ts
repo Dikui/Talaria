@@ -4,7 +4,7 @@ import type {
   SerializedDrawing,
   SnapMode,
   Vela,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import type {
   ChartOverlay,
   ChartOverlayGeometry,

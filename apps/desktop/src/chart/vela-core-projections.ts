@@ -14,7 +14,7 @@ import type {
   PriceLine,
   SeriesSpec,
   Vela,
-} from "@luxalgo/vela";
+} from "@talaria/vela";
 import {
   msg,
   registerNativeIndicator,
@@ -23,7 +23,7 @@ import {
   type NativeIndicatorContext,
   type NativeIndicatorDescriptor,
   type NativeIndicatorOutput,
-} from "@luxalgo/vela/plugin";
+} from "@talaria/vela/plugin";
 import type {
   BarRecord,
   ChartOverlay,

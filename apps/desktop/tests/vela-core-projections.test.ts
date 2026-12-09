@@ -11,8 +11,8 @@ import {
   type OHLCV,
   type ScenePatch,
   type VisibleRange,
-} from "@luxalgo/vela";
-import { getNativeIndicator } from "@luxalgo/vela/plugin";
+} from "@talaria/vela";
+import { getNativeIndicator } from "@talaria/vela/plugin";
 import {
   assertDecimalStr,
   type BarRecord,

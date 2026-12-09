@@ -10,8 +10,8 @@ import {
   widgetAttachments,
   type NativeIndicatorInfo,
   type WidgetContext,
-} from "@luxalgo/vela/plugin";
-import type { VelaWorkspaceOptions } from "@luxalgo/vela/workspace";
+} from "@talaria/vela/plugin";
+import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type AlertTriggerEvent,

@@ -419,6 +419,9 @@ export class TalariaDataFoundation implements DataFoundation {
               fetched.coveredRanges,
             );
           }
+          if (inserted > 0) {
+            this.clearHistoryCachesForInstrument(instrument.instrumentId, [timeframe]);
+          }
           return inserted;
         },
         backfillDerivativesChunk: async ({ instrument, sinceTs, untilTs, kinds, granularity }) => {
@@ -442,6 +445,9 @@ export class TalariaDataFoundation implements DataFoundation {
       },
     });
     this.downloadManager.onUpdated((job) => {
+      if (job.state === "COMPLETED") {
+        this.clearHistoryCachesForInstrument(job.instrumentId, job.timeframes);
+      }
       for (const listener of this.downloadListeners) {
         listener(job);
       }
@@ -602,6 +608,42 @@ export class TalariaDataFoundation implements DataFoundation {
     for (const key of Array.from(this.backgroundDerivWarmedAt.keys())) {
       if (key.startsWith(prefix)) {
         this.backgroundDerivWarmedAt.delete(key);
+      }
+    }
+  }
+
+  private clearHistoryCachesForInstrument(
+    instrumentId: string,
+    timeframes?: readonly Timeframe[],
+  ): void {
+    if (timeframes && timeframes.length > 0) {
+      for (const timeframe of timeframes) {
+        const streamKey = `${instrumentId}|${timeframe}`;
+        this.historyGenesisTs.delete(streamKey);
+        this.sessionHistoryCoverage.delete(streamKey);
+        this.clearCooldownsForStream(instrumentId, timeframe);
+      }
+      return;
+    }
+    const prefix = `${instrumentId}|`;
+    for (const key of Array.from(this.historyGenesisTs.keys())) {
+      if (key.startsWith(prefix)) {
+        this.historyGenesisTs.delete(key);
+      }
+    }
+    for (const key of Array.from(this.sessionHistoryCoverage.keys())) {
+      if (key.startsWith(prefix)) {
+        this.sessionHistoryCoverage.delete(key);
+      }
+    }
+    for (const key of Array.from(this.degradedGapCooldownUntil.keys())) {
+      if (key.startsWith(prefix)) {
+        this.degradedGapCooldownUntil.delete(key);
+      }
+    }
+    for (const key of Array.from(this.autoBackfilledKeys)) {
+      if (key.startsWith(prefix)) {
+        this.autoBackfilledKeys.delete(key);
       }
     }
   }
