@@ -25,6 +25,7 @@ import {
   type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
+  type HealthReader,
   type Instrument,
   type LiquidationRecord,
   type LocalDatasetSummary,
@@ -173,6 +174,7 @@ export interface QueryMarketDataResult {
   readonly liquidations: readonly LiquidationRecord[];
   readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   readonly coverage: CoverageReport;
+  readonly dataHealthNotice?: string;
 }
 
 export interface DerivativesSummaryPayload {
@@ -233,6 +235,7 @@ export interface AggregatedContextResult {
   };
   readonly derivativesSummary: DerivativesSummaryPayload;
   readonly microstructureSummary: MicrostructureSummaryPayload;
+  readonly dataHealthNotice?: string;
 }
 
 export interface ScreenerMatchItem {
@@ -246,6 +249,7 @@ export interface ScreenerMatchItem {
   readonly derivativesSummary: DerivativesSummaryPayload;
   readonly matchReasons: readonly string[];
   readonly coverageStatus: CoverageReport["status"];
+  readonly dataHealthNotice?: string;
 }
 
 export interface ScreenerCoverageGap {
@@ -264,12 +268,14 @@ export interface ScreenInstrumentsResult {
   readonly matchedCount: number;
   readonly matches: readonly ScreenerMatchItem[];
   readonly coverageGaps: readonly ScreenerCoverageGap[];
+  readonly dataHealthNotice?: string;
 }
 
 export interface AgentContextHost {
   readonly dataFoundation: DataFoundationPort;
   readonly core: DeterministicCore;
   readonly wakeupHub: WakeupHub;
+  readonly healthReader: HealthReader;
   readonly now: () => number;
   buildPluginDescriptors(): Promise<readonly PluginDescriptor[]>;
   denyGate(
@@ -307,6 +313,18 @@ interface ResolvedTimeScope {
   readonly effectiveEndTs: number;
   readonly effectiveBeforeTs: number | undefined;
   readonly truncatedToCutoff: boolean;
+}
+
+function resolveExternalAgentDataHealthNotice(
+  host: AgentContextHost,
+  ctx: GatewayCallerContext,
+  instrumentId: string,
+): string | undefined {
+  if (ctx.principal !== "EXTERNAL_AGENT") {
+    return undefined;
+  }
+  const notice = host.healthReader.getInstrumentHealth(instrumentId).degradedNotice;
+  return notice !== null ? notice : undefined;
 }
 
 function resolveTimeScope(
@@ -935,6 +953,12 @@ export async function queryMarketDataForGateway(
     scope.wakeup?.snapshotId ?? null,
   );
 
+  const dataHealthNotice = resolveExternalAgentDataHealthNotice(
+    host,
+    ctx,
+    scope.instrument.instrumentId,
+  );
+
   return {
     instrument: scope.instrument,
     timeframe: scope.timeframe,
@@ -946,6 +970,7 @@ export async function queryMarketDataForGateway(
     liquidations,
     orderBookSummaries,
     coverage,
+    ...(dataHealthNotice !== undefined ? { dataHealthNotice } : {}),
   };
 }
 
@@ -1236,6 +1261,12 @@ export async function getAggregatedContextForGateway(
     initialScope.wakeup?.snapshotId ?? null,
   );
 
+  const dataHealthNotice = resolveExternalAgentDataHealthNotice(
+    host,
+    ctx,
+    initialScope.instrument.instrumentId,
+  );
+
   return {
     instrument: initialScope.instrument,
     timeframe: initialScope.timeframe,
@@ -1257,6 +1288,7 @@ export async function getAggregatedContextForGateway(
     },
     derivativesSummary,
     microstructureSummary,
+    ...(dataHealthNotice !== undefined ? { dataHealthNotice } : {}),
   };
 }
 
@@ -1578,6 +1610,8 @@ export async function screenInstrumentsForGateway(
       derivCheck.reasons.length * 5 +
       freshnessBonus;
 
+    const matchNotice = resolveExternalAgentDataHealthNotice(host, ctx, inst.instrumentId);
+
     matches.push({
       instrumentId: inst.instrumentId,
       venue: inst.venue,
@@ -1589,6 +1623,7 @@ export async function screenInstrumentsForGateway(
       derivativesSummary,
       matchReasons,
       coverageStatus: covReport.status,
+      ...(matchNotice !== undefined ? { dataHealthNotice: matchNotice } : {}),
       latestMatchTs,
     });
   }
@@ -1603,6 +1638,38 @@ export async function screenInstrumentsForGateway(
   const trimmed: ScreenerMatchItem[] = matches
     .slice(0, limit)
     .map(({ latestMatchTs: _ignored, ...rest }) => rest);
+
+  const degradedMatches = trimmed.filter((item) => item.dataHealthNotice !== undefined);
+  let screenerHealthNotice: string | undefined;
+  if (ctx.principal === "EXTERNAL_AGENT") {
+    if (degradedMatches.length === 1) {
+      const only = degradedMatches[0]!;
+      screenerHealthNotice = `${only.instrumentId}: ${only.dataHealthNotice}`;
+    } else if (degradedMatches.length > 1) {
+      const preview = degradedMatches
+        .slice(0, 3)
+        .map((item) => `${item.instrumentId} (${item.dataHealthNotice})`)
+        .join("; ");
+      screenerHealthNotice = `${degradedMatches.length} matched instruments degraded: ${preview}`;
+    } else if (input.instrumentIds && input.instrumentIds.length > 0) {
+      const degradedExplicit: Array<{ readonly id: string; readonly notice: string }> = [];
+      for (const id of input.instrumentIds) {
+        const notice = resolveExternalAgentDataHealthNotice(host, ctx, id);
+        if (notice !== undefined) {
+          degradedExplicit.push({ id, notice });
+        }
+      }
+      if (degradedExplicit.length === 1) {
+        screenerHealthNotice = `${degradedExplicit[0]!.id}: ${degradedExplicit[0]!.notice}`;
+      } else if (degradedExplicit.length > 1) {
+        const preview = degradedExplicit
+          .slice(0, 3)
+          .map((item) => `${item.id} (${item.notice})`)
+          .join("; ");
+        screenerHealthNotice = `${degradedExplicit.length} requested instruments degraded: ${preview}`;
+      }
+    }
+  }
 
   host.recordAudit(
     ctx,
@@ -1621,5 +1688,6 @@ export async function screenInstrumentsForGateway(
     matchedCount: trimmed.length,
     matches: trimmed,
     coverageGaps,
+    ...(screenerHealthNotice !== undefined ? { dataHealthNotice: screenerHealthNotice } : {}),
   };
 }

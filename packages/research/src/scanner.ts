@@ -1,12 +1,14 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
+  NOOP_HEALTH_REPORTER,
   assertDecimalStr,
   liquidationDedupKey,
   type BarRecord,
   type DataFoundationPort,
   type DecimalStr,
   type DerivativeRecord,
+  type HealthReporter,
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
@@ -207,6 +209,7 @@ export function assertPitViewIntegrity(view: PointInTimeView, cutoffTs: number):
 export class ResearchScanner {
   private readonly dataFoundation: DataFoundationPort;
   private readonly ownsDataFoundation: boolean;
+  private readonly healthReporter: HealthReporter;
   private readonly now: () => number;
   private readonly discoveryPageSize: number;
   private readonly maxDiscoveryBars: number;
@@ -214,6 +217,7 @@ export class ResearchScanner {
   private initialized = false;
 
   constructor(options: ResearchScannerOptions) {
+    this.healthReporter = options.healthReporter ?? NOOP_HEALTH_REPORTER;
     this.now = options.now ?? (() => Date.now());
     this.discoveryPageSize = options.discoveryPageSize ?? DEFAULT_DISCOVERY_PAGE_SIZE;
     this.maxDiscoveryBars = options.maxDiscoveryBars ?? DEFAULT_MAX_DISCOVERY_BARS;
@@ -444,9 +448,48 @@ export class ResearchScanner {
   ): Promise<HistoricalScanReport> {
     const signal = executionOptions?.signal;
     const onProgress = executionOptions?.onProgress;
+    const scanStreamKey = `research:scan:${request.instrumentId}:${request.timeframe}`;
     throwIfAborted(signal);
     await this.initialize();
     throwIfAborted(signal);
+
+    try {
+      return await this.executeScan(request, scanStreamKey, signal, onProgress);
+    } catch (error) {
+      if (!(error instanceof ResearchScanCancelledError)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const nowTs = this.now();
+        this.healthReporter.reportAnomaly({
+          code: "RESEARCH_SCAN_FAILED",
+          category: "plugin",
+          severity: "error",
+          sourceLayer: "research",
+          instrumentId: request.instrumentId,
+          streamKey: scanStreamKey,
+          ts: nowTs,
+          message: `Research scan failed for ${request.instrumentId} (${request.timeframe}): ${msg}`,
+          metadata: { componentId: "research:scanner", timeframe: request.timeframe },
+        });
+        this.healthReporter.recordComponentCheck({
+          componentId: "research:scanner",
+          sourceLayer: "research",
+          status: "fail",
+          checkedTs: nowTs,
+          instrumentId: request.instrumentId,
+          streamKey: scanStreamKey,
+          message: msg,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async executeScan(
+    request: HistoricalScanRequest,
+    scanStreamKey: string,
+    signal: AbortSignal | undefined,
+    onProgress: ((progress: { readonly barsProcessed: number; readonly totalBars: number }) => void) | undefined,
+  ): Promise<HistoricalScanReport> {
 
     const horizonBars = request.horizonBars ?? DEFAULT_HORIZON_BARS;
     const warmupBars = request.warmupBars ?? DEFAULT_WARMUP_BARS;
@@ -764,6 +807,65 @@ export class ResearchScanner {
         barsEvaluated: barsEvaluatedByPlugin.get(pluginId) ?? 0,
         summary: summarizeHits(hitsByPlugin.get(pluginId) ?? []),
       };
+    }
+
+    const nowTs = this.now();
+    this.healthReporter.resolveAnomaly({
+      code: "RESEARCH_SCAN_FAILED",
+      venue: discovery.instrument.venue,
+      instrumentId: request.instrumentId,
+      streamKey: scanStreamKey,
+      immediate: true,
+      reason: "scan_completed",
+      ts: nowTs,
+    });
+    if (warnings.length > 0) {
+      this.healthReporter.reportAnomaly({
+        code: "RESEARCH_COVERAGE_GAP",
+        category: "data_integrity",
+        severity: "warn",
+        sourceLayer: "research",
+        venue: discovery.instrument.venue,
+        instrumentId: request.instrumentId,
+        streamKey: scanStreamKey,
+        ts: nowTs,
+        message: warnings[0]!.message,
+        metadata: {
+          componentId: "research:scanner",
+          warningCount: warnings.length,
+          warningCodes: warnings.map((w) => w.code),
+        },
+      });
+      this.healthReporter.recordComponentCheck({
+        componentId: "research:scanner",
+        sourceLayer: "research",
+        status: "warn",
+        checkedTs: nowTs,
+        venue: discovery.instrument.venue,
+        instrumentId: request.instrumentId,
+        streamKey: scanStreamKey,
+        message: warnings[0]!.message,
+      });
+    } else {
+      this.healthReporter.resolveAnomaly({
+        code: "RESEARCH_COVERAGE_GAP",
+        venue: discovery.instrument.venue,
+        instrumentId: request.instrumentId,
+        streamKey: scanStreamKey,
+        immediate: true,
+        reason: "coverage_complete",
+        ts: nowTs,
+      });
+      this.healthReporter.recordComponentCheck({
+        componentId: "research:scanner",
+        sourceLayer: "research",
+        status: "pass",
+        checkedTs: nowTs,
+        venue: discovery.instrument.venue,
+        instrumentId: request.instrumentId,
+        streamKey: scanStreamKey,
+        message: `Scan completed cleanly for ${request.instrumentId} (${request.timeframe})`,
+      });
     }
 
     return {

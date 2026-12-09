@@ -15,6 +15,7 @@ import {
   type BarRecord,
   type DecimalStr,
   type DerivativeRecord,
+  type HealthReporter,
   type Instrument,
   type LiquidationRecord,
   type MarketTickEvent,
@@ -756,4 +757,294 @@ export function buildDemoLiquidation(
     source: "ws",
     eventId: `demo-live-liq-${instrumentId}-${step}`,
   });
+}
+
+export type DemoHealthFaultScenario =
+  | "stream_stale"
+  | "rate_limit_warn"
+  | "venue_outage"
+  | "data_integrity_reject";
+
+export interface DemoFaultInjectionOptions {
+  readonly instrumentId?: string;
+  readonly venue?: string;
+  readonly streamKey?: string;
+  readonly ts?: number;
+  readonly immediate?: boolean;
+}
+
+export interface DemoHealthFaultController {
+  inject(scenario?: DemoHealthFaultScenario, opts?: DemoFaultInjectionOptions): void;
+  recover(scenario?: DemoHealthFaultScenario, opts?: DemoFaultInjectionOptions): void;
+}
+
+function inferVenueFromInstrument(instrumentId: string): string {
+  const colonIdx = instrumentId.indexOf(":");
+  if (colonIdx > 0) {
+    return instrumentId.slice(0, colonIdx).toLowerCase();
+  }
+  return "binance";
+}
+
+/**
+ * Deterministic demo-mode health fault-injection helper for offline E2E and UI tests.
+ * Exercises anomaly open, alert auto-pause, degraded MCP notice, and auto-recovery.
+ */
+export function createDemoHealthFaultController(
+  health: HealthReporter,
+  now: () => number = () => Date.now(),
+): DemoHealthFaultController {
+  return {
+    inject(scenario = "stream_stale", opts = {}) {
+      const ts = opts.ts ?? now();
+      switch (scenario) {
+        case "stream_stale": {
+          const instrumentId = opts.instrumentId ?? "BINANCE:BTC-USDT-PERP";
+          const venue = opts.venue ?? inferVenueFromInstrument(instrumentId);
+          const streamKey = opts.streamKey ?? `${instrumentId}:1m`;
+          const componentId = `feed:${streamKey}`;
+          health.reportAnomaly({
+            code: "STREAM_STALE",
+            category: "data_freshness",
+            severity: "error",
+            sourceLayer: "data-foundation",
+            venue,
+            instrumentId,
+            streamKey,
+            transient: false,
+            ts,
+            message: `Demo fault: bar stream ${streamKey} stalled`,
+            metadata: { componentId, demoFault: scenario },
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "fail",
+            checkedTs: ts,
+            instrumentId,
+            streamKey,
+            message: `Demo fault: bar stream ${streamKey} stalled`,
+            details: { venue, demoFault: scenario },
+          });
+          return;
+        }
+        case "rate_limit_warn": {
+          const venue = (opts.venue ?? "binance").toLowerCase();
+          const streamKey = opts.streamKey ?? `${venue}:fapi`;
+          const componentId = `rate_limit:${streamKey}`;
+          health.reportAnomaly({
+            code: "RATE_LIMIT_APPROACHING",
+            category: "rate_limit",
+            severity: "warn",
+            sourceLayer: "data-foundation",
+            venue,
+            ...(opts.instrumentId !== undefined ? { instrumentId: opts.instrumentId } : {}),
+            streamKey,
+            ts,
+            message: `Demo fault: ${venue} REST weight reached 85%`,
+            metadata: { componentId, demoFault: scenario, weightPct: 85 },
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "warn",
+            checkedTs: ts,
+            venue,
+            ...(opts.instrumentId !== undefined ? { instrumentId: opts.instrumentId } : {}),
+            streamKey,
+            message: `Demo fault: ${venue} REST weight reached 85%`,
+          });
+          return;
+        }
+        case "venue_outage": {
+          const venue = (opts.venue ?? "binance").toLowerCase();
+          const venueUpper = venue.toUpperCase();
+          const targets = [
+            `${venueUpper}:BTC-USDT-PERP`,
+            `${venueUpper}:ETH-USDT-PERP`,
+          ] as const;
+          for (const instrumentId of targets) {
+            const streamKey = `${instrumentId}:1m`;
+            const componentId = `feed:${streamKey}`;
+            health.reportAnomaly({
+              code: "NET_STREAM_OFFLINE",
+              category: "network",
+              severity: "error",
+              sourceLayer: "data-foundation",
+              venue,
+              instrumentId,
+              streamKey,
+              transient: false,
+              ts,
+              message: `Demo fault: ${streamKey} offline`,
+              metadata: { componentId, demoFault: scenario },
+            });
+            health.recordComponentCheck({
+              componentId,
+              sourceLayer: "data-foundation",
+              status: "fail",
+              checkedTs: ts,
+              venue,
+              instrumentId,
+              streamKey,
+              message: `Demo fault: ${streamKey} offline`,
+            });
+          }
+          return;
+        }
+        case "data_integrity_reject": {
+          const instrumentId = opts.instrumentId ?? "BINANCE:BTC-USDT-PERP";
+          const venue = opts.venue ?? inferVenueFromInstrument(instrumentId);
+          const streamKey = opts.streamKey ?? `${instrumentId}:1m`;
+          const componentId = `integrity:${streamKey}`;
+          health.reportAnomaly({
+            code: "DATA_BAR_OHLC_INVALID",
+            category: "data_integrity",
+            severity: "error",
+            sourceLayer: "data-foundation",
+            venue,
+            instrumentId,
+            streamKey,
+            transient: false,
+            ts,
+            message: `Demo fault: rejected invalid OHLC bar on ${instrumentId}`,
+            metadata: { componentId, demoFault: scenario },
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "fail",
+            checkedTs: ts,
+            instrumentId,
+            streamKey,
+            message: `Demo fault: rejected invalid OHLC bar on ${instrumentId}`,
+            details: { venue, demoFault: scenario },
+          });
+          return;
+        }
+      }
+    },
+    recover(scenario = "stream_stale", opts = {}) {
+      const ts = opts.ts ?? now();
+      const immediate = opts.immediate ?? true;
+      switch (scenario) {
+        case "stream_stale": {
+          const instrumentId = opts.instrumentId ?? "BINANCE:BTC-USDT-PERP";
+          const venue = opts.venue ?? inferVenueFromInstrument(instrumentId);
+          const streamKey = opts.streamKey ?? `${instrumentId}:1m`;
+          const componentId = `feed:${streamKey}`;
+          health.resolveAnomaly({
+            code: "STREAM_STALE",
+            venue,
+            instrumentId,
+            streamKey,
+            immediate,
+            reason: "demo_fault_recovered",
+            ts,
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "pass",
+            checkedTs: ts,
+            instrumentId,
+            streamKey,
+            message: `Stream ${streamKey} healthy`,
+            details: { venue },
+          });
+          return;
+        }
+        case "rate_limit_warn": {
+          const venue = (opts.venue ?? "binance").toLowerCase();
+          const streamKey = opts.streamKey ?? `${venue}:fapi`;
+          const componentId = `rate_limit:${streamKey}`;
+          health.resolveAnomaly({
+            code: "RATE_LIMIT_APPROACHING",
+            venue,
+            ...(opts.instrumentId !== undefined ? { instrumentId: opts.instrumentId } : {}),
+            streamKey,
+            immediate,
+            reason: "demo_fault_recovered",
+            ts,
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "pass",
+            checkedTs: ts,
+            venue,
+            ...(opts.instrumentId !== undefined ? { instrumentId: opts.instrumentId } : {}),
+            streamKey,
+            message: `${venue} REST weight normal`,
+          });
+          return;
+        }
+        case "venue_outage": {
+          const venue = (opts.venue ?? "binance").toLowerCase();
+          const venueUpper = venue.toUpperCase();
+          const targets = [
+            `${venueUpper}:BTC-USDT-PERP`,
+            `${venueUpper}:ETH-USDT-PERP`,
+          ] as const;
+          for (const instrumentId of targets) {
+            const streamKey = `${instrumentId}:1m`;
+            const componentId = `feed:${streamKey}`;
+            health.resolveAnomaly({
+              code: "NET_STREAM_OFFLINE",
+              venue,
+              instrumentId,
+              streamKey,
+              immediate,
+              reason: "demo_fault_recovered",
+              ts,
+            });
+            health.recordComponentCheck({
+              componentId,
+              sourceLayer: "data-foundation",
+              status: "pass",
+              checkedTs: ts,
+              venue,
+              instrumentId,
+              streamKey,
+              message: `Stream ${streamKey} healthy`,
+            });
+          }
+          health.resolveAnomaly({
+            code: "NET_VENUE_UNREACHABLE",
+            venue,
+            immediate,
+            reason: "demo_fault_recovered",
+            ts,
+          });
+          return;
+        }
+        case "data_integrity_reject": {
+          const instrumentId = opts.instrumentId ?? "BINANCE:BTC-USDT-PERP";
+          const venue = opts.venue ?? inferVenueFromInstrument(instrumentId);
+          const streamKey = opts.streamKey ?? `${instrumentId}:1m`;
+          const componentId = `integrity:${streamKey}`;
+          health.resolveAnomaly({
+            code: "DATA_BAR_OHLC_INVALID",
+            venue,
+            instrumentId,
+            streamKey,
+            immediate,
+            reason: "demo_fault_recovered",
+            ts,
+          });
+          health.recordComponentCheck({
+            componentId,
+            sourceLayer: "data-foundation",
+            status: "pass",
+            checkedTs: ts,
+            instrumentId,
+            streamKey,
+            message: `Integrity checks healthy on ${instrumentId}`,
+            details: { venue },
+          });
+          return;
+        }
+      }
+    },
+  };
 }

@@ -22,6 +22,7 @@
     "@talaria/core": "workspace:*",
     "@talaria/data-foundation": "workspace:*",
     "@talaria/gateway": "workspace:*",
+    "@talaria/health": "workspace:*",
     "@talaria/research": "workspace:*",
     "@talaria/types": "workspace:*"
   }

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
+  NOOP_HEALTH_REPORTER,
   ResearchScanJobRequestSchema,
+  type HealthReporter,
   type ResearchScanJobProgress,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -27,6 +29,7 @@ export interface ResearchJobScanner {
 
 export interface ResearchJobManagerOptions {
   readonly scanner: ResearchJobScanner;
+  readonly healthReporter?: HealthReporter;
   readonly now?: () => number;
   readonly maxJobs?: number;
 }
@@ -139,6 +142,7 @@ function toJobRecord(entry: InternalResearchJob): ResearchScanJobRecord {
  */
 export class ResearchJobManager {
   private readonly scanner: ResearchJobScanner;
+  private readonly healthReporter: HealthReporter;
   private readonly now: () => number;
   private readonly maxJobs: number;
   private readonly jobs = new Map<string, InternalResearchJob>();
@@ -148,6 +152,7 @@ export class ResearchJobManager {
 
   constructor(options: ResearchJobManagerOptions) {
     this.scanner = options.scanner;
+    this.healthReporter = options.healthReporter ?? NOOP_HEALTH_REPORTER;
     this.now = options.now ?? (() => Date.now());
     this.maxJobs = options.maxJobs ?? DEFAULT_MAX_JOBS;
   }
@@ -373,6 +378,21 @@ export class ResearchJobManager {
           currentSetLabel: null,
           percent: 100,
         };
+        this.healthReporter.resolveAnomaly({
+          code: "RESEARCH_JOB_FAILED",
+          instrumentId: entry.request.instrumentId,
+          streamKey: "research:jobs",
+          immediate: true,
+          reason: "research_job_completed",
+          ts: entry.completedTs,
+        });
+        this.healthReporter.recordComponentCheck({
+          componentId: "research:jobs",
+          sourceLayer: "research",
+          status: "pass",
+          checkedTs: entry.completedTs,
+          message: `Research scan job ${entry.jobId} completed`,
+        });
       }
     } catch (error) {
       if (
@@ -390,6 +410,28 @@ export class ResearchJobManager {
       entry.completedTs = this.now();
       entry.error = error instanceof Error ? error.message : String(error);
       entry.progress = { ...entry.progress, currentSetLabel: null };
+      this.healthReporter.reportAnomaly({
+        code: "RESEARCH_JOB_FAILED",
+        category: "plugin",
+        severity: "error",
+        sourceLayer: "research",
+        instrumentId: entry.request.instrumentId,
+        streamKey: "research:jobs",
+        ts: entry.completedTs,
+        message: `Research scan job ${entry.jobId} failed: ${entry.error}`,
+        metadata: {
+          componentId: "research:jobs",
+          jobId: entry.jobId,
+          timeframe: entry.request.timeframe,
+        },
+      });
+      this.healthReporter.recordComponentCheck({
+        componentId: "research:jobs",
+        sourceLayer: "research",
+        status: "fail",
+        checkedTs: entry.completedTs,
+        message: `Research scan job ${entry.jobId} failed: ${entry.error}`,
+      });
     }
   }
 
