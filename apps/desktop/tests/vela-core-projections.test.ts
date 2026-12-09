@@ -880,4 +880,93 @@ describe("vela-core-projections", () => {
     controller.destroy();
     harness.chart.destroy();
   });
+
+  it("routes handle.remove() on Core plugins and Market Data subpanes on first removal and ignores stale plugin.evaluated when disabled", async () => {
+    const bars = makeSampleOhlcvBars(3);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const setPluginConfig = vi.fn(async (pluginId, input) => ({
+      pluginId,
+      enabled: input.enabled,
+      params: input.params,
+      updatedTs: Date.now(),
+    }));
+    const onMarketSubpaneToggle = vi.fn();
+    const gatewayClient = makeFakeGatewayClient({ setPluginConfig });
+
+    const controller = new VelaCoreProjectionController({
+      gatewayClient,
+      instruments: INSTRUMENTS,
+      plugins: [CVD_PLUGIN_DESCRIPTOR],
+      onMarketSubpaneToggle,
+    });
+
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    controller.syncChartState("c1", {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      seriesByPlugin: {
+        "indicator.orderflow-cvd": [
+          { tsEvent: bars[0]!.time, values: { delta: assertDecimalStr("11") } },
+        ],
+      },
+      overlays: [],
+      signals: [],
+      activePlugins: [CVD_PLUGIN_DESCRIPTOR],
+    });
+    controller.setEnabledMarketSubpanes("c1", ["oi"]);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const cvdHandle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"))!;
+    expect(cvdHandle).toBeDefined();
+
+    // Removing the Core indicator handle (e.g. clicking legend ✕) disables it on the first call
+    cvdHandle.remove();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(setPluginConfig).toHaveBeenCalledTimes(1);
+    expect(setPluginConfig).toHaveBeenCalledWith("indicator.orderflow-cvd", {
+      enabled: false,
+      params: { resetWindowBars: 0 },
+    });
+
+    // Removing the Market Data subpane handle notifies onMarketSubpaneToggle(..., false) on first call
+    const oiHandle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === marketSubpaneToNativeType("oi"))!;
+    expect(oiHandle).toBeDefined();
+    oiHandle.remove();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onMarketSubpaneToggle).toHaveBeenCalledTimes(1);
+    expect(onMarketSubpaneToggle).toHaveBeenCalledWith("c1", "oi", false);
+
+    // An in-flight plugin.evaluated event after the plugin was disabled must NOT re-mount its handle
+    controller.applyPluginEvaluated("c1", {
+      type: "plugin.evaluated",
+      tsUtc: BASE_TS + 3 * STEP_MS,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      pluginId: "indicator.orderflow-cvd",
+      cutoffTs: BASE_TS + 3 * STEP_MS,
+      series: [
+        { tsEvent: bars[0]!.time, values: { delta: assertDecimalStr("22") } },
+      ],
+      overlays: [],
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const remounted = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"));
+    expect(remounted).toBeUndefined();
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
 });

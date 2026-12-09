@@ -984,6 +984,10 @@ interface ChartProjectionEntry {
   highlightBarRange: { readonly from: number; readonly to: number } | null;
   syncDepth: number;
   readonly instances: Map<string, ActiveNativeInstance>;
+  readonly recentlyStoppedInstances: Map<
+    string,
+    { readonly nativeType: string; readonly inputs: Record<string, InputValue> }
+  >;
   onPluginConfigEdit?: (
     pluginId: string,
     input: { readonly enabled: boolean; readonly params: Record<string, unknown> },
@@ -1106,6 +1110,7 @@ function buildCoreNativeDescriptor(
           suspended = false;
           boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
           if (boundEntry) {
+            boundEntry.recentlyStoppedInstances.delete(nextCtx.id);
             boundEntry.instances.set(nextCtx.id, {
               nativeType,
               ctx: nextCtx,
@@ -1158,6 +1163,11 @@ function buildCoreNativeDescriptor(
         },
         stop() {
           if (boundEntry && ctx) {
+            const prev = boundEntry.instances.get(ctx.id);
+            boundEntry.recentlyStoppedInstances.set(ctx.id, {
+              nativeType,
+              inputs: prev ? { ...prev.inputs } : { ...inputs },
+            });
             boundEntry.instances.delete(ctx.id);
           }
           ctx = null;
@@ -1294,6 +1304,7 @@ function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicato
           suspended = false;
           boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
           if (boundEntry) {
+            boundEntry.recentlyStoppedInstances.delete(nextCtx.id);
             boundEntry.instances.set(nextCtx.id, {
               nativeType,
               ctx: nextCtx,
@@ -1331,6 +1342,10 @@ function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicato
         },
         stop() {
           if (boundEntry && ctx) {
+            boundEntry.recentlyStoppedInstances.set(ctx.id, {
+              nativeType,
+              inputs: {},
+            });
             boundEntry.instances.delete(ctx.id);
           }
           ctx = null;
@@ -1530,6 +1545,7 @@ export class VelaCoreProjectionController {
       highlightBarRange: null,
       syncDepth: 0,
       instances: new Map(),
+      recentlyStoppedInstances: new Map(),
       onPluginConfigEdit: async (pluginId, input) => {
         await this.pushPluginConfigToGateway(pluginId, input);
       },
@@ -1577,6 +1593,7 @@ export class VelaCoreProjectionController {
     const entry = projectionRegistry.charts.get(chartId);
     if (entry) {
       entry.instances.clear();
+      entry.recentlyStoppedInstances.clear();
       projectionRegistry.charts.delete(chartId);
     }
   }
@@ -1667,6 +1684,10 @@ export class VelaCoreProjectionController {
     const entry = projectionRegistry.charts.get(chartId);
     if (!entry || entry.readOnly) return;
     if (event.instrumentId !== entry.instrumentId || event.timeframe !== entry.timeframe) {
+      return;
+    }
+    const desc = projectionRegistry.pluginDescriptors.get(event.pluginId);
+    if (desc?.config?.enabled === false) {
       return;
     }
 
@@ -1797,14 +1818,22 @@ export class VelaCoreProjectionController {
   }
 
   private handleIndicatorRemoved(entry: ChartProjectionEntry, indicatorId: string): void {
+    const stopped = entry.recentlyStoppedInstances.get(indicatorId);
+    entry.recentlyStoppedInstances.delete(indicatorId);
     if (entry.syncDepth > 0 || entry.readOnly) return;
     const handle = this.findChartHandleById(entry.chart, indicatorId);
-    const nativeType = handle?.nativeType ?? entry.instances.get(indicatorId)?.nativeType;
+    const nativeType =
+      handle?.nativeType ?? entry.instances.get(indicatorId)?.nativeType ?? stopped?.nativeType;
     if (!nativeType) return;
 
     const corePluginId = nativeTypeToCorePlugin(nativeType);
     if (corePluginId) {
-      const params = this.resolveCurrentParams(corePluginId, handle);
+      const desc = projectionRegistry.pluginDescriptors.get(corePluginId);
+      const params = handle
+        ? this.resolveCurrentParams(corePluginId, handle)
+        : stopped && desc
+          ? velaInputsToCoreParams(desc.manifest.paramsSchema, stopped.inputs)
+          : { ...(desc?.config?.params ?? {}) };
       void this.pushPluginConfigToGateway(corePluginId, { enabled: false, params });
       return;
     }
@@ -1978,7 +2007,7 @@ export class VelaCoreProjectionController {
       const pluginId = handle.nativeType ? nativeTypeToCorePlugin(handle.nativeType) : null;
       if (!pluginId) continue;
       const desc = projectionRegistry.pluginDescriptors.get(pluginId);
-      if (!desc) continue;
+      if (!desc || desc.config?.enabled === false) continue;
       const nextInputs = pluginParamsToDefaultInputs(
         desc.manifest.paramsSchema,
         desc.config?.params,

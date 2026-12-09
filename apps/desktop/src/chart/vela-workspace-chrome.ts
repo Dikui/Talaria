@@ -153,6 +153,7 @@ interface IndicatorsDialogController {
   searchQuery: string;
   expandedPluginIds: Set<string>;
   paramDrafts: Map<string, Record<string, string>>;
+  pendingPluginActions: Map<string, "enabling" | "disabling" | "applying">;
   nativeStudies: readonly NativeIndicatorInfo[];
   loadingNatives: boolean;
   lastCtx: WidgetContext | null;
@@ -985,12 +986,38 @@ function createIndicatorsDialogController(
     },
   });
 
+  let lastRenderedSignature: string | null = null;
+
+  function getDialogRenderSignature(): string {
+    const snap = state.snapshot;
+    const contractType =
+      snap.activeInstrument?.contractType ??
+      (snap.instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+    const pluginsSig = snap.plugins
+      .map(
+        (p) =>
+          `${p.manifest.id}\0${p.manifest.version}\0${p.manifest.kind}\0${p.manifest.displayName}\0${p.manifest.description ?? ""}\0${p.origin ?? "BUILTIN"}\0${p.removable ? 1 : 0}\0${p.config?.enabled ?? true}\0${JSON.stringify(p.config?.params ?? {})}\0${JSON.stringify(p.manifest.paramsSchema ?? {})}`,
+      )
+      .join("\x01");
+    return [
+      snap.locale,
+      snap.instrumentId,
+      contractType,
+      state.callbacks.onReloadPlugins ? "1" : "0",
+      state.callbacks.onToggleMarketDataSubpane ? "1" : "0",
+      state.callbacks.onRemoveUserPlugin ? "1" : "0",
+      snap.marketDataSubpanes.join(","),
+      pluginsSig,
+    ].join("\x02");
+  }
+
   const controller: IndicatorsDialogController = {
     dialog,
     activeTab: "market-data",
     searchQuery: "",
     expandedPluginIds: new Set(),
     paramDrafts: new Map(),
+    pendingPluginActions: new Map(),
     nativeStudies: [],
     loadingNatives: false,
     lastCtx: mountCtx,
@@ -1003,11 +1030,13 @@ function createIndicatorsDialogController(
       dialog.show();
     },
     refresh() {
-      if (dialog.open || dialogOpen) {
+      if ((dialog.open || dialogOpen) && getDialogRenderSignature() !== lastRenderedSignature) {
         renderDialog();
       }
     },
     destroy() {
+      controller.pendingPluginActions.clear();
+      lastRenderedSignature = null;
       dialogOpen = false;
       dialog.destroy();
     },
@@ -1038,6 +1067,7 @@ function createIndicatorsDialogController(
   }
 
   function renderDialog(): void {
+    lastRenderedSignature = getDialogRenderSignature();
     const locale = state.snapshot.locale;
     const isZh = locale === "zh-CN";
     dialog.titleEl.textContent = getTalariaIndicatorsDialogTitle(locale);
@@ -1172,6 +1202,7 @@ function createIndicatorsDialogController(
       tabsBar.appendChild(btn);
     }
 
+    const prevScrollTop = listEl.scrollTop;
     listEl.replaceChildren();
 
     const tabsToRender: readonly TalariaIndicatorTabId[] = isSearching
@@ -1186,6 +1217,7 @@ function createIndicatorsDialogController(
         ? "未找到匹配的指标或插件"
         : "No matching studies or plugins found";
       listEl.appendChild(emptyEl);
+      listEl.scrollTop = prevScrollTop;
       return;
     }
 
@@ -1263,6 +1295,7 @@ function createIndicatorsDialogController(
         }
       }
     }
+    listEl.scrollTop = prevScrollTop;
   }
 
   function buildNativeStudyRow(
@@ -1385,7 +1418,7 @@ function createIndicatorsDialogController(
 
     btn.addEventListener("click", () => {
       state.callbacks.onToggleMarketDataSubpane?.(key);
-      renderDialog();
+      controller.refresh();
     });
 
     actionsEl.appendChild(btn);
@@ -1457,14 +1490,43 @@ function createIndicatorsDialogController(
       actionsEl.appendChild(paramsBtn);
     }
 
+    const pendingAction = controller.pendingPluginActions.get(id);
     const toggleBtn = doc.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = `talaria-vela-btn ${enabled ? "talaria-vela-btn-secondary" : "talaria-vela-btn-primary"}`;
     toggleBtn.dataset.testid = `talaria-toggle-core-${id}`;
-    toggleBtn.textContent = enabled ? (isZh ? "停用" : "Disable") : isZh ? "启用" : "Enable";
+    toggleBtn.disabled = pendingAction !== undefined;
+    toggleBtn.textContent =
+      pendingAction === "disabling"
+        ? isZh
+          ? "停用中…"
+          : "Disabling…"
+        : pendingAction === "enabling"
+          ? isZh
+            ? "启用中…"
+            : "Enabling…"
+          : enabled
+            ? isZh
+              ? "停用"
+              : "Disable"
+            : isZh
+              ? "启用"
+              : "Enable";
     toggleBtn.addEventListener("click", () => {
-      if (!state.callbacks.onTogglePlugin) return;
-      void state.callbacks.onTogglePlugin(id, !enabled, currentParams).then(() => {
+      if (!state.callbacks.onTogglePlugin || controller.pendingPluginActions.has(id)) return;
+      const action = enabled ? "disabling" : "enabling";
+      controller.pendingPluginActions.set(id, action);
+      toggleBtn.disabled = true;
+      toggleBtn.textContent =
+        action === "disabling"
+          ? isZh
+            ? "停用中…"
+            : "Disabling…"
+          : isZh
+            ? "启用中…"
+            : "Enabling…";
+      void state.callbacks.onTogglePlugin(id, !enabled, currentParams).finally(() => {
+        controller.pendingPluginActions.delete(id);
         renderDialog();
       });
     });
@@ -1509,21 +1571,30 @@ function createIndicatorsDialogController(
       const applyBtn = doc.createElement("button");
       applyBtn.type = "submit";
       applyBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
+      applyBtn.disabled = pendingAction !== undefined;
       applyBtn.textContent = isZh ? "应用参数" : "Apply";
       form.appendChild(applyBtn);
 
       form.addEventListener("submit", (ev) => {
         ev.preventDefault();
-        if (!state.callbacks.onTogglePlugin) return;
+        if (!state.callbacks.onTogglePlugin || controller.pendingPluginActions.has(id)) return;
+        controller.pendingPluginActions.set(id, "applying");
+        applyBtn.disabled = true;
+        toggleBtn.disabled = true;
         const nextParams = buildCoercedPluginParams(
           paramEntries,
           currentParams,
           controller.paramDrafts.get(id) ?? {},
         );
-        void state.callbacks.onTogglePlugin(id, enabled, nextParams).then(() => {
-          controller.paramDrafts.delete(id);
-          renderDialog();
-        });
+        void state.callbacks
+          .onTogglePlugin(id, enabled, nextParams)
+          .then(() => {
+            controller.paramDrafts.delete(id);
+          })
+          .finally(() => {
+            controller.pendingPluginActions.delete(id);
+            renderDialog();
+          });
       });
 
       wrapper.appendChild(form);

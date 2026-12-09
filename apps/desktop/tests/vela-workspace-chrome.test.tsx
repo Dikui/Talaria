@@ -1220,4 +1220,166 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       );
     });
   });
+
+  it("preserves dialog DOM nodes across live tick updates and disables a plugin on single click with pending feedback", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+
+    let resolveToggle!: () => void;
+    const togglePlugin = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveToggle = resolve;
+        }),
+    );
+
+    const baseCtx = makeWorkbenchContextValue({
+      locale: "zh-CN",
+      theme: "dark",
+      plugins: SAMPLE_PLUGINS,
+      togglePlugin,
+    });
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={baseCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const override = topbarActionOverride("indicators")!;
+    const ctx = spy.getContext();
+    await act(async () => {
+      override.run(ctx);
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
+    });
+
+    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-technical"));
+    const disableBtnBefore = within(dialog).getByTestId(
+      "talaria-toggle-core-indicator.perp-derivatives",
+    ) as HTMLButtonElement;
+    expect(disableBtnBefore.textContent).toBe("停用");
+    expect(disableBtnBefore.disabled).toBe(false);
+
+    // Simulate a live WebSocket tick (new bar close, auditCount, triggerCount) while pointer is pressing the button
+    rerender(
+      <WorkbenchContext.Provider
+        value={{
+          ...baseCtx,
+          bars: [
+            {
+              ...baseCtx.bars[0]!,
+              close: assertDecimalStr("69350"),
+            },
+          ],
+          triggers: [
+            {
+              triggerId: "trig-tick-1",
+              alertId: "alert-1",
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframe: "1h",
+              tsTriggered: 1_700_003_600_000,
+              snapshotId: "snap-tick-1",
+              message: "tick",
+              status: "NEW",
+            } as unknown as AlertTriggerEvent,
+          ],
+          audits: [
+            {
+              requestId: "aud-1",
+              tsUtc: 1_700_003_600_000,
+              principal: "HUMAN",
+              actorId: "human-1",
+              action: "core.read",
+              resource: "test",
+              snapshotId: null,
+              decision: "ALLOW",
+              reason: "tick",
+            },
+          ],
+        }}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const disableBtnAfterTick = within(dialog).getByTestId(
+      "talaria-toggle-core-indicator.perp-derivatives",
+    ) as HTMLButtonElement;
+    // Unrelated tick updates must NOT rebuild/detach the button DOM node
+    expect(disableBtnAfterTick).toBe(disableBtnBefore);
+
+    // Single click triggers disable immediately and enters pending state
+    fireEvent.click(disableBtnAfterTick);
+    expect(togglePlugin).toHaveBeenCalledTimes(1);
+    expect(togglePlugin).toHaveBeenCalledWith("indicator.perp-derivatives", false, {});
+    expect(disableBtnAfterTick.disabled).toBe(true);
+    expect(disableBtnAfterTick.textContent).toBe("停用中…");
+
+    // Duplicate click while in flight is ignored
+    fireEvent.click(disableBtnAfterTick);
+    expect(togglePlugin).toHaveBeenCalledTimes(1);
+
+    // Update plugins snapshot to disabled and settle the toggle promise
+    const updatedPlugins = SAMPLE_PLUGINS.map((p) =>
+      p.manifest.id === "indicator.perp-derivatives"
+        ? { ...p, config: { ...p.config!, enabled: false } }
+        : p,
+    );
+    rerender(
+      <WorkbenchContext.Provider
+        value={{
+          ...baseCtx,
+          plugins: updatedPlugins,
+          togglePlugin,
+        }}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    // Still pending until promise settles, so button must stay disabled in "停用中…"
+    const btnWhileSettling = within(dialog).getByTestId(
+      "talaria-toggle-core-indicator.perp-derivatives",
+    ) as HTMLButtonElement;
+    expect(btnWhileSettling.disabled).toBe(true);
+    expect(btnWhileSettling.textContent).toBe("停用中…");
+
+    await act(async () => {
+      resolveToggle();
+    });
+
+    const btnAfterSettle = within(dialog).getByTestId(
+      "talaria-toggle-core-indicator.perp-derivatives",
+    ) as HTMLButtonElement;
+    expect(btnAfterSettle.disabled).toBe(false);
+    expect(btnAfterSettle.textContent).toBe("启用");
+  });
 });
