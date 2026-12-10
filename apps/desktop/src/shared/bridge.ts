@@ -1,4 +1,4 @@
-import type { Timeframe } from "@talaria/types";
+import type { NotificationDomain, Timeframe } from "@talaria/types";
 
 export type DesktopLocale = "zh-CN" | "en";
 
@@ -15,7 +15,8 @@ export type DesktopNotificationKind =
   | "ai_overlay_created"
   | "ai_briefing_created"
   | "ai_alert_created"
-  | "system_anomaly";
+  | "system_anomaly"
+  | "system_mode_changed";
 
 export type DesktopNotificationPanel =
   | "triggers"
@@ -55,7 +56,7 @@ export interface TalariaBridge {
   setUnreadAlertCount?: (count: number) => Promise<void>;
   getDaemonStatus?: () => Promise<DesktopDaemonStatus>;
   recoverDaemon?: () => Promise<TalariaConnectionConfig>;
-  sendTestNotification?: () => Promise<DesktopNotificationResult>;
+  sendTestNotification?: (domain?: NotificationDomain) => Promise<DesktopNotificationResult>;
   consumePendingNotificationNavigation?: () => Promise<DesktopNotificationTarget | null>;
   onKeepDaemonOnCloseChanged?: (listener: (keep: boolean) => void) => () => void;
   onNotificationNavigate?: (listener: (target: DesktopNotificationTarget) => void) => () => void;

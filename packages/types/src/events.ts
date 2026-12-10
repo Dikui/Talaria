@@ -12,6 +12,7 @@ import type {
   Timeframe,
 } from "./market.js";
 import type { SystemAnomalyAction, SystemAnomalyRecord, SystemHealthSummary } from "./health.js";
+import type { DesktopNotificationConfig } from "./notifications.js";
 import type { ChartOverlay, MarketBriefing } from "./overlay.js";
 import type { WakeupEvent } from "./wakeup.js";
 import type { ObservationWatchlist } from "./watchlist.js";
@@ -152,6 +153,11 @@ export type CoreEvent =
       readonly type: "system.health";
       readonly tsUtc: number;
       readonly summary: SystemHealthSummary;
+    }
+  | {
+      readonly type: "notification.config_updated";
+      readonly tsUtc: number;
+      readonly desktop: DesktopNotificationConfig;
     };
 
 export type CoreEventListener = (event: CoreEvent) => void;

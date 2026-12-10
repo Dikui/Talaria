@@ -1,9 +1,13 @@
 import {
+  DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+  DesktopNotificationConfigSchema,
   resolveAlertSource,
   resolveAlertStatus,
   type AnomalySeverity,
   type ChartOverlay,
   type CoreEvent,
+  type DesktopNotificationConfig,
+  type NotificationDomain,
 } from "@talaria/types";
 import type {
   DesktopLocale,
@@ -20,6 +24,12 @@ export interface WindowVisibilityLike {
 }
 
 export const DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS = 300_000;
+
+export const DESKTOP_DOMAIN_SOUNDS: Readonly<Record<NotificationDomain, string>> = {
+  trading_alerts: "Glass",
+  ai_updates: "Pop",
+  system_health: "Basso",
+};
 
 const ANOMALY_SEVERITY_RANK: Readonly<Record<AnomalySeverity, number>> = {
   info: 0,
@@ -42,8 +52,11 @@ export interface NotificationDedupState {
 }
 
 export interface DesktopNotificationPayload {
+  readonly domain: NotificationDomain;
   readonly title: string;
   readonly body: string;
+  readonly silent: boolean;
+  readonly sound?: string;
   readonly target: DesktopNotificationTarget;
 }
 
@@ -66,8 +79,11 @@ export interface DesktopRuntimeMonitorDeps {
   readonly getLocale: () => DesktopLocale;
   readonly getWindow: () => WindowVisibilityLike | null;
   readonly showNotification: (payload: {
+    readonly domain?: NotificationDomain;
     readonly title: string;
     readonly body: string;
+    readonly silent?: boolean;
+    readonly sound?: string;
     readonly onClick: () => void;
   }) => void;
   readonly onNotificationClick: (target: DesktopNotificationTarget) => void;
@@ -133,12 +149,34 @@ export interface BuildDesktopNotificationOptions {
   readonly nowTs?: number;
   readonly anomalyCooldownMs?: number;
   readonly recordNotification?: boolean;
+  readonly config?: DesktopNotificationConfig;
+}
+
+function finalizeDesktopNotificationPayload(
+  domain: NotificationDomain,
+  config: DesktopNotificationConfig,
+  partial: Omit<DesktopNotificationPayload, "domain" | "silent" | "sound">,
+): DesktopNotificationPayload | null {
+  if (!config.enabled) {
+    return null;
+  }
+  const mode = config.domains[domain];
+  if (mode === "off") {
+    return null;
+  }
+  const silent = mode === "silent";
+  const sound = !silent && config.distinctSounds ? DESKTOP_DOMAIN_SOUNDS[domain] : undefined;
+  return {
+    domain,
+    ...partial,
+    silent,
+    ...(sound !== undefined ? { sound } : {}),
+  };
 }
 
 /**
  * Maps a live `CoreEvent` into a localized OS notification + navigation target
- * for triggered alerts, newly created `AI` overlays/briefings/alerts, and severe
- * `system.anomaly` events (error/critical on open or escalation with per-fingerprint cooldown).
+ * across the 3 domains (`trading_alerts`, `ai_updates`, `system_health`) according to `config`.
  */
 export function buildDesktopNotificationPayload(
   event: CoreEvent,
@@ -147,6 +185,7 @@ export function buildDesktopNotificationPayload(
   options: BuildDesktopNotificationOptions = {},
 ): DesktopNotificationPayload | null {
   const isZh = locale === "zh-CN";
+  const config = options.config ?? DEFAULT_DESKTOP_NOTIFICATION_CONFIG;
 
   if (event.type === "alert.triggered") {
     const trig = event.trigger;
@@ -158,7 +197,7 @@ export function buildDesktopNotificationPayload(
       ? `盘面预警触发 · ${trig.instrumentId}`
       : `Alert Triggered · ${trig.instrumentId}`;
     const body = `${trig.message} (${trig.timeframe} @ ${trig.triggerPrice})`;
-    return {
+    return finalizeDesktopNotificationPayload("trading_alerts", config, {
       title,
       body,
       target: {
@@ -170,7 +209,7 @@ export function buildDesktopNotificationPayload(
         snapshotId: trig.snapshotId,
         ts: trig.triggerBar?.tsEvent ?? trig.tsTriggered,
       },
-    };
+    });
   }
 
   if (event.type === "overlay.updated") {
@@ -190,7 +229,7 @@ export function buildDesktopNotificationPayload(
       : `New AI Overlay · ${ov.instrumentId}`;
     const body = `${ov.title} (${ov.timeframe} · ${ov.kind})`;
     const anchorTs = extractOverlayAnchorTs(ov);
-    return {
+    return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
       body,
       target: {
@@ -202,7 +241,7 @@ export function buildDesktopNotificationPayload(
         ...(ov.snapshotId !== undefined ? { snapshotId: ov.snapshotId } : {}),
         ...(anchorTs !== undefined ? { ts: anchorTs } : {}),
       },
-    };
+    });
   }
 
   if (event.type === "briefing.updated") {
@@ -222,7 +261,7 @@ export function buildDesktopNotificationPayload(
       : `New AI Briefing · ${brief.instrumentId}`;
     const summarySnippet = brief.summary.trim().slice(0, 120);
     const body = summarySnippet ? `${brief.title} — ${summarySnippet}` : brief.title;
-    return {
+    return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
       body,
       target: {
@@ -234,7 +273,7 @@ export function buildDesktopNotificationPayload(
         snapshotId: brief.snapshotId,
         ts: brief.createdTs,
       },
-    };
+    });
   }
 
   if (event.type === "alert.updated") {
@@ -253,7 +292,7 @@ export function buildDesktopNotificationPayload(
       ? `AI 新增盘面预警 · ${rule.instrumentId}`
       : `New AI Alert · ${rule.instrumentId}`;
     const body = `${rule.name} (${rule.timeframe})`;
-    return {
+    return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
       body,
       target: {
@@ -265,7 +304,7 @@ export function buildDesktopNotificationPayload(
         ...(rule.snapshotId !== undefined ? { snapshotId: rule.snapshotId } : {}),
         ts: rule.createdTs,
       },
-    };
+    });
   }
 
   if (event.type === "system.anomaly") {
@@ -279,7 +318,10 @@ export function buildDesktopNotificationPayload(
       return null;
     }
 
-    const isSevere = anomaly.severity === "error" || anomaly.severity === "critical";
+    const meetsMinSeverity =
+      ANOMALY_SEVERITY_RANK[anomaly.severity] >=
+      ANOMALY_SEVERITY_RANK[config.minHealthSeverity];
+    const domainActive = config.enabled && config.domains.system_health !== "off";
     const isOpened = action === "opened";
     const isEscalated =
       action === "updated" &&
@@ -294,7 +336,7 @@ export function buildDesktopNotificationPayload(
     const inCooldown =
       prev?.lastNotifiedTs !== undefined && nowTs - prev.lastNotifiedTs < cooldownMs;
 
-    if (!isSevere || (!isOpened && !isEscalated) || inCooldown) {
+    if (!domainActive || !meetsMinSeverity || (!isOpened && !isEscalated) || inCooldown) {
       dedup.anomalyStates.set(anomaly.fingerprint, {
         severity: anomaly.severity,
         ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
@@ -316,13 +358,15 @@ export function buildDesktopNotificationPayload(
     const severityText = isZh
       ? anomaly.severity === "critical"
         ? "严重"
-        : "错误"
+        : anomaly.severity === "error"
+          ? "错误"
+          : "警告"
       : anomaly.severity.toUpperCase();
     const title = isZh
       ? `系统异常 (${severityText}) · ${scopeLabel}`
       : `System Anomaly (${severityText}) · ${scopeLabel}`;
     const body = `[${anomaly.code}] ${anomaly.message}`;
-    return {
+    return finalizeDesktopNotificationPayload("system_health", config, {
       title,
       body,
       target: {
@@ -332,7 +376,45 @@ export function buildDesktopNotificationPayload(
         eventId: anomaly.anomalyId,
         ts: anomaly.lastSeenTs,
       },
-    };
+    });
+  }
+
+  if (event.type === "system.mode_changed") {
+    let severity: AnomalySeverity | null = null;
+    if (event.nextMode === "LATCHED_STOP") {
+      severity = "critical";
+    } else if (event.previousMode === "LATCHED_STOP") {
+      severity = "warn";
+    }
+    if (!severity) {
+      return null;
+    }
+    if (
+      ANOMALY_SEVERITY_RANK[severity] <
+      ANOMALY_SEVERITY_RANK[config.minHealthSeverity]
+    ) {
+      return null;
+    }
+    const isLatched = event.nextMode === "LATCHED_STOP";
+    const title = isZh
+      ? isLatched
+        ? "单向停止已触发 (LATCHED_STOP)"
+        : `系统模式已恢复 · ${event.nextMode}`
+      : isLatched
+        ? "Latching Stop Triggered (LATCHED_STOP)"
+        : `System Mode Restored · ${event.nextMode}`;
+    const body = `${event.previousMode} -> ${event.nextMode}: ${event.reason}`;
+    return finalizeDesktopNotificationPayload("system_health", config, {
+      title,
+      body,
+      target: {
+        kind: "system_mode_changed",
+        instrumentId: "",
+        panel: "system_health",
+        eventId: `mode-${event.nextMode}-${event.tsUtc}`,
+        ts: event.tsUtc,
+      },
+    });
   }
 
   return null;
@@ -356,6 +438,7 @@ export class DesktopRuntimeMonitor {
   private started = false;
   private stopped = false;
   private unreadAlertCount = 0;
+  private notificationConfig: DesktopNotificationConfig = DEFAULT_DESKTOP_NOTIFICATION_CONFIG;
   private ws: WebSocketLike | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -409,6 +492,10 @@ export class DesktopRuntimeMonitor {
     return this.unreadAlertCount;
   }
 
+  getNotificationConfig(): DesktopNotificationConfig {
+    return this.notificationConfig;
+  }
+
   async pollNow(): Promise<void> {
     if (this.stopped) return;
     const conn = this.deps.getConnection();
@@ -432,7 +519,7 @@ export class DesktopRuntimeMonitor {
     }
 
     try {
-      const [activityRes, focusRes, wakeupsRes] = await Promise.all([
+      const [activityRes, focusRes, wakeupsRes, notifConfigRes] = await Promise.all([
         this.fetchImpl(`${conn.baseUrl}/api/external-agent/activity`, {
           headers: authHeaders,
         }).catch(() => null),
@@ -442,9 +529,22 @@ export class DesktopRuntimeMonitor {
         this.fetchImpl(`${conn.baseUrl}/api/wakeups?status=WAITING_AGENT&limit=50`, {
           headers: authHeaders,
         }).catch(() => null),
+        this.fetchImpl(`${conn.baseUrl}/api/notifications/config?deliveryLimit=1`, {
+          headers: authHeaders,
+        }).catch(() => null),
       ]);
 
       if (this.stopped) return;
+
+      if (notifConfigRes && notifConfigRes.ok) {
+        const notifBody = (await notifConfigRes.json().catch(() => null)) as {
+          readonly desktop?: unknown;
+        } | null;
+        const parsedDesktop = DesktopNotificationConfigSchema.safeParse(notifBody?.desktop);
+        if (parsedDesktop.success) {
+          this.notificationConfig = parsedDesktop.data;
+        }
+      }
 
       const update: {
         externalAi?: TrayExternalAiState;
@@ -497,6 +597,11 @@ export class DesktopRuntimeMonitor {
   handleCoreEvent(event: CoreEvent): void {
     if (this.stopped) return;
 
+    if (event.type === "notification.config_updated") {
+      this.notificationConfig = event.desktop;
+      return;
+    }
+
     if (event.type === "wakeup.created" || event.type === "wakeup.updated") {
       if (event.wakeup.status === "WAITING_AGENT") {
         this.waitingWakeupIds.add(event.wakeup.wakeupId);
@@ -516,6 +621,7 @@ export class DesktopRuntimeMonitor {
         nowTs: this.now(),
         anomalyCooldownMs: this.anomalyNotificationCooldownMs,
         recordNotification: shouldNotify,
+        config: this.notificationConfig,
       },
     );
     if (!payload) return;
@@ -527,8 +633,11 @@ export class DesktopRuntimeMonitor {
 
     if (shouldNotify) {
       this.deps.showNotification({
+        domain: payload.domain,
         title: payload.title,
         body: payload.body,
+        silent: payload.silent,
+        ...(payload.sound !== undefined ? { sound: payload.sound } : {}),
         onClick: () => {
           this.deps.onNotificationClick(payload.target);
         },

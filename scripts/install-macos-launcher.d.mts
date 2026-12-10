@@ -9,7 +9,47 @@ export interface ParsedInstallLauncherArgs {
   readonly mode: "live" | "demo";
   readonly keepDaemon: boolean;
   readonly launch: boolean;
+  readonly sign?: string;
 }
+
+export interface CodesignIdentity {
+  readonly hash: string;
+  readonly name: string;
+}
+
+export interface PreferredCodesignIdentity extends CodesignIdentity {
+  readonly kind: "Developer ID Application" | "Apple Development" | "Mac Developer";
+}
+
+export interface ResolvedCodesignIdentity {
+  readonly identity: string;
+  readonly label: string;
+  readonly mode: "auto" | "explicit";
+  readonly isAdhoc: boolean;
+}
+
+export function parseCodesignIdentities(output: string): CodesignIdentity[];
+
+export function selectPreferredCodesignIdentity(
+  identities: readonly CodesignIdentity[],
+): PreferredCodesignIdentity | null;
+
+export function listLocalCodesignIdentities(): CodesignIdentity[];
+
+export function resolveCodesignIdentity(options?: {
+  readonly requested?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly listIdentities?: () => readonly CodesignIdentity[];
+}): ResolvedCodesignIdentity;
+
+export function signAppBundle(
+  appPath: string,
+  resolvedSigning: ResolvedCodesignIdentity,
+  options?: {
+    readonly runCmd?: (cmd: string, args: readonly string[]) => void;
+    readonly stderr?: NodeJS.WriteStream;
+  },
+): ResolvedCodesignIdentity;
 
 export function parseArgs(argv: readonly string[]): ParsedInstallLauncherArgs;
 

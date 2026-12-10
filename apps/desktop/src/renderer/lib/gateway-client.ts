@@ -29,6 +29,7 @@ import type {
   MarketBriefing,
   MarketDataRefreshResult,
   MicrostructureCoverageNotice,
+  NotificationRoutingState,
   ObservationWatchlist,
   OrderBookSummaryRecord,
   OutputSource,
@@ -51,10 +52,14 @@ import type {
   SystemAnomalyRecord,
   SystemHealthSummary,
   SystemTradingMode,
+  TestNotificationReceiverInput,
+  TestNotificationReceiverResult,
   Timeframe,
   TriggerWakeupInput,
   TriggerWakeupResult,
+  UpdateDesktopNotificationConfigInput,
   UpdateWakeupStatusInput,
+  UpsertNotificationReceiverInput,
   VenueDataCapability,
   VenueDescriptor,
   ViewingCacheStats,
@@ -523,6 +528,22 @@ export interface TalariaGatewayClient {
   updateWakeupStatus?(wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent>;
   getWebhookState?(limit?: number): Promise<WebhookState>;
   setWebhookConfig?(input: SetWebhookConfigInput): Promise<WebhookState>;
+  getNotificationConfig?(deliveryLimit?: number): Promise<NotificationRoutingState>;
+  updateDesktopNotificationConfig?(
+    input: UpdateDesktopNotificationConfigInput,
+  ): Promise<NotificationRoutingState>;
+  createNotificationReceiver?(
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState>;
+  updateNotificationReceiver?(
+    receiverId: string,
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState>;
+  deleteNotificationReceiver?(receiverId: string): Promise<NotificationRoutingState>;
+  testNotificationReceiver?(
+    receiverId: string,
+    input?: TestNotificationReceiverInput,
+  ): Promise<TestNotificationReceiverResult>;
   updateConfig?(config: TalariaConnectionConfig): void;
   subscribeEvents(
     onEvent: (event: CoreEvent) => void,
@@ -1194,6 +1215,67 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       method: "PUT",
       body: JSON.stringify(input),
     });
+  }
+
+  getNotificationConfig(deliveryLimit?: number): Promise<NotificationRoutingState> {
+    const query =
+      deliveryLimit !== undefined
+        ? `?deliveryLimit=${encodeURIComponent(String(deliveryLimit))}`
+        : "";
+    return this.requestJson(`/api/notifications/config${query}`);
+  }
+
+  updateDesktopNotificationConfig(
+    input: UpdateDesktopNotificationConfigInput,
+  ): Promise<NotificationRoutingState> {
+    return this.requestJson("/api/notifications/desktop", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  createNotificationReceiver(
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState> {
+    return this.requestJson("/api/notifications/receivers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateNotificationReceiver(
+    receiverId: string,
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState> {
+    return this.requestJson(
+      `/api/notifications/receivers/${encodeURIComponent(receiverId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  deleteNotificationReceiver(receiverId: string): Promise<NotificationRoutingState> {
+    return this.requestJson(
+      `/api/notifications/receivers/${encodeURIComponent(receiverId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  testNotificationReceiver(
+    receiverId: string,
+    input: TestNotificationReceiverInput = {},
+  ): Promise<TestNotificationReceiverResult> {
+    return this.requestJson(
+      `/api/notifications/receivers/${encodeURIComponent(receiverId)}/test`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
   }
 
   subscribeEvents(

@@ -147,6 +147,7 @@ export interface WorkbenchContextValue {
   readonly systemHealth?: SystemHealthSummary;
   readonly systemAnomalies?: readonly SystemAnomalyRecord[];
   readonly systemHealthPanelOpen?: boolean;
+  readonly notificationSettingsOpen?: boolean;
   readonly keepDaemonOnClose: boolean;
   readonly daemonStatus?: DesktopDaemonStatus;
   readonly lastNotificationTarget?: DesktopNotificationTarget | null;
@@ -267,6 +268,8 @@ export interface WorkbenchContextValue {
   refreshWakeupState?(): Promise<void>;
   setSystemHealthPanelOpen?(open: boolean): void;
   toggleSystemHealthPanel?(): void;
+  setNotificationSettingsOpen?(open: boolean): void;
+  toggleNotificationSettings?(): void;
   refreshSystemHealth?(): Promise<boolean | void>;
 }
 

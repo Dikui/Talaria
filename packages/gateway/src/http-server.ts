@@ -43,9 +43,12 @@ import {
   type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SyncLocalDatasetsInput,
+  type TestNotificationReceiverInput,
   type Timeframe,
   type TriggerWakeupInput,
+  type UpdateDesktopNotificationConfigInput,
   type UpdateWakeupStatusInput,
+  type UpsertNotificationReceiverInput,
   type WakeupSource,
   type WakeupStatus,
 } from "@talaria/types";
@@ -1897,6 +1900,67 @@ export class GatewayServer {
         const webhookState = await this.gateway.setWebhookConfig(ctx, body);
         sendJson(res, 200, webhookState);
         return;
+      }
+
+      if (method === "GET" && pathname === "/api/notifications/config") {
+        const deliveryLimit =
+          parseOptionalPositiveInt(url.searchParams.get("deliveryLimit"), "deliveryLimit") ?? 20;
+        const state = await this.gateway.getNotificationRoutingState(ctx, deliveryLimit);
+        sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/notifications/desktop") {
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as UpdateDesktopNotificationConfigInput;
+        const state = await this.gateway.updateDesktopNotificationConfig(ctx, body);
+        sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/notifications/receivers") {
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as UpsertNotificationReceiverInput;
+        const state = await this.gateway.createNotificationReceiver(ctx, body);
+        sendJson(res, 201, state);
+        return;
+      }
+
+      if (pathname.startsWith("/api/notifications/receivers/")) {
+        const tail = pathname.slice("/api/notifications/receivers/".length);
+        if (method === "POST" && tail.endsWith("/test")) {
+          const rawId = tail.slice(0, -"/test".length);
+          if (rawId.length > 0 && !rawId.includes("/")) {
+            const receiverId = decodePathParam(rawId);
+            const body = (await readJsonObject(
+              req,
+              this.maxBodyBytes,
+            )) as unknown as TestNotificationReceiverInput;
+            const result = await this.gateway.testNotificationReceiver(ctx, receiverId, body);
+            sendJson(res, 200, result);
+            return;
+          }
+        } else if (tail.length > 0 && !tail.includes("/")) {
+          const receiverId = decodePathParam(tail);
+          if (method === "PUT") {
+            const body = (await readJsonObject(
+              req,
+              this.maxBodyBytes,
+            )) as unknown as UpsertNotificationReceiverInput;
+            const state = await this.gateway.updateNotificationReceiver(ctx, receiverId, body);
+            sendJson(res, 200, state);
+            return;
+          }
+          if (method === "DELETE") {
+            const state = await this.gateway.deleteNotificationReceiver(ctx, receiverId);
+            sendJson(res, 200, state);
+            return;
+          }
+        }
       }
 
       if (method === "GET" && pathname === "/api/wakeups") {

@@ -65,6 +65,7 @@ import {
   type MarketBriefing,
   type MarketDataRefreshResult,
   type MicrostructureCoverageNotice,
+  type NotificationRoutingState,
   type ObservationWatchlist,
   type OrderBookSummaryRecord,
   type OutputSource,
@@ -89,10 +90,14 @@ import {
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type SystemTradingMode,
+  type TestNotificationReceiverInput,
+  type TestNotificationReceiverResult,
   type Timeframe,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
+  type UpdateDesktopNotificationConfigInput,
   type UpdateWakeupStatusInput,
+  type UpsertNotificationReceiverInput,
   type VenueDataCapability,
   type VenueDescriptor,
   type ViewingCacheStats,
@@ -150,6 +155,11 @@ import {
   type AuditListFilter,
   type DraftListFilter,
 } from "./gateway-store.js";
+import {
+  NotificationHub,
+  NotificationReceiverNotFoundError,
+  NotificationValidationError,
+} from "./notification-hub.js";
 import {
   WakeupHub,
   WakeupNotFoundError,
@@ -598,6 +608,7 @@ export class PermissionGateway {
   readonly core: DeterministicCore;
   readonly store: GatewayStore;
   readonly wakeupHub: WakeupHub;
+  readonly notificationHub: NotificationHub;
   private readonly gatewayEventStream: GatewayEventStream;
   private readonly healthReporter: HealthReporter;
   private readonly healthReader: HealthReader;
@@ -619,6 +630,7 @@ export class PermissionGateway {
       if (event.type === "alert.triggered") {
         this.wakeupHub.handleAlertTriggered(event.trigger);
       }
+      this.notificationHub?.handleCoreEvent(event);
     });
     this.wakeupHub = new WakeupHub({
       db: this.store.getDatabase(),
@@ -639,6 +651,28 @@ export class PermissionGateway {
             ? `Webhook delivered (${delivery.statusCode ?? 200}) to ${delivery.targetUrl} in ${delivery.durationMs}ms`
             : `Webhook delivery failed to ${delivery.targetUrl}: ${delivery.error ?? "unknown error"}`,
           wakeup.snapshotId,
+        );
+      },
+    });
+    this.notificationHub = new NotificationHub({
+      db: this.store.getDatabase(),
+      now: this.now,
+      emitEvent: (event) => this.gatewayEventStream.emit(event),
+      webhookFetch: options.webhookFetch,
+      healthReporter: this.healthReporter,
+      onDeliveryAudit: (delivery) => {
+        this.recordAudit(
+          {
+            principal: "HUMAN",
+            actorId: "notification_webhook",
+          },
+          "notification.webhook",
+          `notification:${delivery.receiverId}:${delivery.domain}`,
+          delivery.status === "DELIVERED" ? "ALLOW" : "DENY",
+          delivery.status === "DELIVERED"
+            ? `Notification webhook "${delivery.receiverName}" delivered (${delivery.statusCode ?? 200}) [${delivery.domain}] to ${delivery.targetUrl} in ${delivery.durationMs}ms`
+            : `Notification webhook "${delivery.receiverName}" failed [${delivery.domain}] to ${delivery.targetUrl}: ${delivery.error ?? "unknown error"}`,
+          null,
         );
       },
     });
@@ -712,6 +746,7 @@ export class PermissionGateway {
 
   async dispose(): Promise<void> {
     this.wakeupHub.dispose();
+    this.notificationHub.dispose();
     this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       await this.researchJobManager.dispose();
@@ -721,6 +756,7 @@ export class PermissionGateway {
 
   close(): void {
     this.wakeupHub.dispose();
+    this.notificationHub.dispose();
     this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       void this.researchJobManager.dispose();
@@ -2681,6 +2717,203 @@ export class PermissionGateway {
     } catch (error) {
       if (error instanceof WebhookValidationError) {
         this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async getNotificationRoutingState(
+    ctx: GatewayCallerContext,
+    deliveryLimit = 20,
+  ): Promise<NotificationRoutingState> {
+    const resource = "notification:config";
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to inspect notification routing configuration`,
+      );
+    }
+    return this.notificationHub.getState(deliveryLimit);
+  }
+
+  async updateDesktopNotificationConfig(
+    ctx: GatewayCallerContext,
+    input: UpdateDesktopNotificationConfigInput,
+  ): Promise<NotificationRoutingState> {
+    const resource = "notification:desktop";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to configure desktop notifications`,
+      );
+    }
+    try {
+      const state = this.notificationHub.updateDesktopConfig(input);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Updated desktop notification routing config (enabled=${state.desktop.enabled})`,
+      );
+      return state;
+    } catch (error) {
+      if (error instanceof NotificationValidationError) {
+        this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async createNotificationReceiver(
+    ctx: GatewayCallerContext,
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState> {
+    const resource = "notification:receivers";
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to create notification receivers`,
+      );
+    }
+    try {
+      const state = this.notificationHub.createReceiver(input);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Created notification receiver "${input.name}"`,
+      );
+      return state;
+    } catch (error) {
+      if (error instanceof NotificationValidationError) {
+        this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async updateNotificationReceiver(
+    ctx: GatewayCallerContext,
+    receiverId: string,
+    input: UpsertNotificationReceiverInput,
+  ): Promise<NotificationRoutingState> {
+    const resource = `notification:receivers:${receiverId}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to update notification receivers`,
+      );
+    }
+    try {
+      const state = this.notificationHub.updateReceiver(receiverId, input);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Updated notification receiver ${receiverId}`,
+      );
+      return state;
+    } catch (error) {
+      if (error instanceof NotificationValidationError) {
+        this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      if (error instanceof NotificationReceiverNotFoundError) {
+        this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async deleteNotificationReceiver(
+    ctx: GatewayCallerContext,
+    receiverId: string,
+  ): Promise<NotificationRoutingState> {
+    const resource = `notification:receivers:${receiverId}`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to delete notification receivers`,
+      );
+    }
+    try {
+      const state = this.notificationHub.deleteReceiver(receiverId);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        "ALLOW",
+        `Deleted notification receiver ${receiverId}`,
+      );
+      return state;
+    } catch (error) {
+      if (error instanceof NotificationReceiverNotFoundError) {
+        this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
+      }
+      throw error;
+    }
+  }
+
+  async testNotificationReceiver(
+    ctx: GatewayCallerContext,
+    receiverId: string,
+    input?: TestNotificationReceiverInput,
+  ): Promise<TestNotificationReceiverResult> {
+    const resource = `notification:receivers:${receiverId}:test`;
+    this.authorizeOrThrow(ctx, "catalog.write", resource, null, true);
+    if (ctx.principal !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "catalog.write",
+        resource,
+        "FORBIDDEN",
+        403,
+        `Principal ${ctx.principal} is not permitted to test notification receivers`,
+      );
+    }
+    try {
+      const result = await this.notificationHub.testReceiver(receiverId, input);
+      this.recordAudit(
+        ctx,
+        "catalog.write",
+        resource,
+        result.delivery.status === "DELIVERED" ? "ALLOW" : "DENY",
+        `Tested notification receiver ${receiverId} [${result.delivery.domain}]: ${result.delivery.status}`,
+      );
+      return result;
+    } catch (error) {
+      if (error instanceof NotificationValidationError) {
+        this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
+      }
+      if (error instanceof NotificationReceiverNotFoundError) {
+        this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
       }
       throw error;
     }

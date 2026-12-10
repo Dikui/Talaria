@@ -13,6 +13,7 @@ import {
   Tray,
   type BrowserWindowConstructorOptions,
 } from "electron";
+import { NOTIFICATION_DOMAINS, type NotificationDomain } from "@talaria/types";
 import { parseElectronProxyString } from "@talaria/daemon";
 import {
   TALARIA_IPC_CHANNELS,
@@ -23,7 +24,7 @@ import {
   type TalariaConnectionConfig,
 } from "../shared/bridge.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
-import { DesktopRuntimeMonitor } from "./desktop-monitor.js";
+import { DESKTOP_DOMAIN_SOUNDS, DesktopRuntimeMonitor } from "./desktop-monitor.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
 import { buildTalariaTrayIconPng, TrayController } from "./tray-controller.js";
 
@@ -175,7 +176,9 @@ export function registerWorkbenchIpcHandlers(
     readonly setUnreadAlertCount?: (count: number) => void;
     readonly getDaemonStatus?: () => DesktopDaemonStatus;
     readonly recoverDaemon?: () => Promise<TalariaConnectionConfig>;
-    readonly sendTestNotification?: () => Promise<DesktopNotificationResult>;
+    readonly sendTestNotification?: (
+      domain?: NotificationDomain,
+    ) => Promise<DesktopNotificationResult>;
     readonly consumePendingNotificationNavigation?: () => DesktopNotificationTarget | null;
   },
 ): void {
@@ -239,10 +242,15 @@ export function registerWorkbenchIpcHandlers(
     });
   });
 
-  ipc.handle(TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION, (event) => {
+  ipc.handle(TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION, (event, rawDomain?: unknown) => {
     assertTrusted(event);
     if (deps.sendTestNotification) {
-      return deps.sendTestNotification();
+      const domain =
+        typeof rawDomain === "string" &&
+        (NOTIFICATION_DOMAINS as readonly string[]).includes(rawDomain)
+          ? (rawDomain as NotificationDomain)
+          : undefined;
+      return deps.sendTestNotification(domain);
     }
     return Promise.resolve({ ok: false, error: "Notifications unavailable" });
   });
@@ -613,7 +621,9 @@ export async function startElectronWorkbench(
     }
   };
 
-  const sendTestSystemNotification = (): Promise<DesktopNotificationResult> => {
+  const sendTestSystemNotification = (
+    domain: NotificationDomain = "system_health",
+  ): Promise<DesktopNotificationResult> => {
     if (!Notification.isSupported()) {
       return Promise.resolve({
         ok: false,
@@ -621,22 +631,65 @@ export async function startElectronWorkbench(
       });
     }
     const isZh = currentLocale === "zh-CN";
-    const title = isZh
-      ? "系统异常 (测试) · BINANCE:BTC-USDT-PERP"
-      : "System Anomaly (Test) · BINANCE:BTC-USDT-PERP";
-    const body = isZh
-      ? "[HEALTH_TEST] 这是来自 Talaria 系统健康监控的测试通知，点击可打开监控面板。"
-      : "[HEALTH_TEST] Test notification from Talaria System Health Monitor. Click to open the health panel.";
     const nowTs = Date.now();
-    const notification = new Notification({ title, body });
-    notification.on("click", () => {
-      handleNotificationClick({
+    const cfg = monitor.getNotificationConfig();
+    const silent = cfg.domains[domain] === "silent";
+    const sound = !silent && cfg.distinctSounds ? DESKTOP_DOMAIN_SOUNDS[domain] : undefined;
+
+    let title: string;
+    let body: string;
+    let target: DesktopNotificationTarget;
+
+    if (domain === "trading_alerts") {
+      title = isZh
+        ? "盘面预警触发 (测试) · BINANCE:BTC-USDT-PERP"
+        : "Alert Triggered (Test) · BINANCE:BTC-USDT-PERP";
+      body = isZh
+        ? "[ALERT_TEST] 盘面预警通道测试通知，点击可跳转触发记录。"
+        : "[ALERT_TEST] Test notification for Trading Alerts domain. Click to open Triggers.";
+      target = {
+        kind: "alert_triggered",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        panel: "triggers",
+        eventId: `test-notif-${nowTs}`,
+      };
+    } else if (domain === "ai_updates") {
+      title = isZh
+        ? "AI 新增市场简报 (测试) · BINANCE:BTC-USDT-PERP"
+        : "New AI Briefing (Test) · BINANCE:BTC-USDT-PERP";
+      body = isZh
+        ? "[AI_TEST] AI 协同动态通道测试通知，点击可打开简报面板。"
+        : "[AI_TEST] Test notification for AI Updates domain. Click to open Briefings.";
+      target = {
+        kind: "ai_briefing_created",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        panel: "briefings",
+        eventId: `test-notif-${nowTs}`,
+      };
+    } else {
+      title = isZh
+        ? "系统异常 (测试) · BINANCE:BTC-USDT-PERP"
+        : "System Anomaly (Test) · BINANCE:BTC-USDT-PERP";
+      body = isZh
+        ? "[HEALTH_TEST] 这是来自 Talaria 系统健康监控的测试通知，点击可打开监控面板。"
+        : "[HEALTH_TEST] Test notification from Talaria System Health Monitor. Click to open the health panel.";
+      target = {
         kind: "system_anomaly",
         instrumentId: "BINANCE:BTC-USDT-PERP",
         panel: "system_health",
         eventId: `test-notif-${nowTs}`,
         ts: nowTs,
-      });
+      };
+    }
+
+    const notification = new Notification({
+      title,
+      body,
+      silent,
+      ...(sound !== undefined && process.platform === "darwin" ? { sound } : {}),
+    });
+    notification.on("click", () => {
+      handleNotificationClick(target);
     });
 
     return new Promise<DesktopNotificationResult>((resolve) => {
@@ -698,9 +751,14 @@ export async function startElectronWorkbench(
     getConnection: () => currentConnection,
     getLocale: () => currentLocale,
     getWindow: () => mainWindow,
-    showNotification: ({ title, body, onClick }) => {
+    showNotification: ({ title, body, silent, sound, onClick }) => {
       if (!Notification.isSupported()) return;
-      const notification = new Notification({ title, body });
+      const notification = new Notification({
+        title,
+        body,
+        silent: Boolean(silent),
+        ...(sound && !silent && process.platform === "darwin" ? { sound } : {}),
+      });
       notification.on("click", onClick);
       notification.on("failed", (_event, err) => {
         process.stderr.write(`[talaria-desktop] OS notification failed: ${String(err)}\n`);
@@ -741,7 +799,7 @@ export async function startElectronWorkbench(
     },
     getDaemonStatus: () => daemonStatus,
     recoverDaemon: () => triggerDaemonRecovery(),
-    sendTestNotification: () => sendTestSystemNotification(),
+    sendTestNotification: (domain) => sendTestSystemNotification(domain),
     consumePendingNotificationNavigation: () => {
       const target = pendingNavigation;
       pendingNavigation = null;

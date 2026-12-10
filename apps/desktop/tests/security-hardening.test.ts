@@ -721,8 +721,8 @@ describe("P1-15 macOS launcher installer target protection", () => {
         isAdhoc: false,
       },
       {
-        runCmd: (_cmd, args) => {
-          calls.push(args);
+        runCmd: (_cmd: string, args: readonly string[]) => {
+          calls.push([...args]);
           if (args[3] !== "-") {
             throw new Error("keychain locked");
           }

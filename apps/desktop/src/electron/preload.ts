@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import type { NotificationDomain } from "@talaria/types";
 import {
   TALARIA_IPC_CHANNELS,
   type DesktopDaemonStatus,
@@ -50,9 +51,10 @@ const bridge: TalariaBridge = {
       TalariaConnectionConfig
     >;
   },
-  sendTestNotification(): Promise<DesktopNotificationResult> {
+  sendTestNotification(domain?: NotificationDomain): Promise<DesktopNotificationResult> {
     return ipcRenderer.invoke(
       TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION,
+      domain,
     ) as Promise<DesktopNotificationResult>;
   },
   consumePendingNotificationNavigation(): Promise<DesktopNotificationTarget | null> {

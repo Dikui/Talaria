@@ -165,6 +165,7 @@ export interface SystemHealthPanelProps {
   readonly onOpenDownloads?: (instrument?: Instrument) => void;
   readonly onRefresh?: () => Promise<boolean | void> | boolean | void;
   readonly onTestNotification?: () => Promise<DesktopNotificationResult>;
+  readonly onOpenNotifications?: () => void;
 }
 
 export function SystemHealthPanel(props: SystemHealthPanelProps) {
@@ -188,6 +189,11 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
       ctx?.openDownloadsModal(instrument ?? ctx?.activeInstrument ?? undefined);
     });
   const onRefresh = props.onRefresh ?? ctx?.refreshSystemHealth;
+  const onOpenNotifications =
+    props.onOpenNotifications ??
+    (ctx?.setNotificationSettingsOpen
+      ? () => ctx.setNotificationSettingsOpen?.(true)
+      : undefined);
   const effectiveTestNotification =
     props.onTestNotification ??
     (typeof window !== "undefined" ? window.talariaBridge?.sendTestNotification : undefined);
@@ -505,6 +511,16 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
           </div>
         </div>
         <div className="system-health-header-actions">
+          {onOpenNotifications && (
+            <button
+              type="button"
+              className="btn-secondary btn-xs system-health-refresh-btn"
+              data-testid="system-health-open-notifications"
+              onClick={onOpenNotifications}
+            >
+              <span>{t.openNotificationSettingsBtn}</span>
+            </button>
+          )}
           {effectiveTestNotification && (
             <button
               type="button"

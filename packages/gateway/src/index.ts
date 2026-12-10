@@ -65,6 +65,13 @@ export {
   type UpsertWatchlistInput,
 } from "./permission-gateway.js";
 export {
+  NotificationHub,
+  NotificationReceiverNotFoundError,
+  NotificationValidationError,
+  validateNotificationReceiverUrl,
+  type NotificationHubOptions,
+} from "./notification-hub.js";
+export {
   WakeupHub,
   WakeupNotFoundError,
   WakeupTransitionConflictError,

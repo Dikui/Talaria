@@ -748,6 +748,56 @@ export interface WorkbenchMessages {
     readonly focusInstrumentBtn: string;
     readonly openDownloadsBtn: string;
     readonly groupToggleAria: (categoryLabel: string, expanded: boolean) => string;
+    readonly openNotificationSettingsBtn: string;
+  };
+  readonly notificationsUi: {
+    readonly triggerLabel: string;
+    readonly triggerTooltip: string;
+    readonly modalTitle: string;
+    readonly closeBtn: string;
+    readonly desktopSectionTitle: string;
+    readonly desktopEnabledLabel: string;
+    readonly desktopDistinctSoundsLabel: string;
+    readonly minHealthSeverityLabel: string;
+    readonly healthSeverityOptions: Readonly<Record<"warn" | "error" | "critical", string>>;
+    readonly domainLabels: Readonly<Record<"trading_alerts" | "ai_updates" | "system_health", string>>;
+    readonly domainDescriptions: Readonly<
+      Record<"trading_alerts" | "ai_updates" | "system_health", string>
+    >;
+    readonly domainSounds: Readonly<Record<"trading_alerts" | "ai_updates" | "system_health", string>>;
+    readonly modeLabels: Readonly<Record<"on" | "silent" | "off", string>>;
+    readonly testDomainBtn: string;
+    readonly testDomainSending: string;
+    readonly testDomainSent: string;
+    readonly testDomainFailed: (detail?: string) => string;
+    readonly receiversSectionTitle: string;
+    readonly separationNote: string;
+    readonly addReceiverBtn: string;
+    readonly editReceiverBtn: string;
+    readonly deleteReceiverBtn: string;
+    readonly testReceiverBtn: string;
+    readonly testingReceiverBtn: string;
+    readonly saveReceiverBtn: string;
+    readonly savingReceiverBtn: string;
+    readonly cancelBtn: string;
+    readonly receiverNameLabel: string;
+    readonly receiverNamePlaceholder: string;
+    readonly receiverUrlLabel: string;
+    readonly receiverUrlPlaceholder: string;
+    readonly receiverEnabledLabel: string;
+    readonly receiverDomainsLabel: string;
+    readonly receiverEmpty: string;
+    readonly receiverValidationName: string;
+    readonly receiverValidationUrl: string;
+    readonly receiverValidationDomains: string;
+    readonly receiverTestSuccess: (domainLabel: string, statusCode?: number) => string;
+    readonly receiverTestFailed: (detail?: string) => string;
+    readonly deliveriesHeading: string;
+    readonly deliveriesEmpty: string;
+    readonly deliveryDelivered: string;
+    readonly deliveryFailed: string;
+    readonly enabledBadge: string;
+    readonly disabledBadge: string;
   };
 }
 
@@ -1789,6 +1839,78 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     openDownloadsBtn: "数据下载",
     groupToggleAria: (categoryLabel, expanded) =>
       `${categoryLabel}分组，点击${expanded ? "折叠" : "展开"}`,
+    openNotificationSettingsBtn: "通知设置",
+  },
+  notificationsUi: {
+    triggerLabel: "通知设置",
+    triggerTooltip: "分域通知设置与外部 Webhook 接收端路由",
+    modalTitle: "通知渠道与分域路由设置",
+    closeBtn: "关闭",
+    desktopSectionTitle: "本机桌面通知（内置接收端）",
+    desktopEnabledLabel: "启用本机桌面弹窗",
+    desktopDistinctSoundsLabel: "macOS 按通知域区分提示音",
+    minHealthSeverityLabel: "健康异常最低弹窗级别",
+    healthSeverityOptions: {
+      warn: "警告及以上 (warn+)",
+      error: "错误及以上 (error+)",
+      critical: "仅严重 / 单向停止 (critical)",
+    },
+    domainLabels: {
+      trading_alerts: "盘面预警",
+      ai_updates: "AI 协同动态",
+      system_health: "系统健康",
+    },
+    domainDescriptions: {
+      trading_alerts: "所有盘面预警规则触发（含人工、脚本与 AI 创建的预警）",
+      ai_updates: "外部 AI 新增图表标记、市场简报与预警规则",
+      system_health: "error/critical 系统异常（5 分钟冷却）与单向停止状态切换",
+    },
+    domainSounds: {
+      trading_alerts: "Glass",
+      ai_updates: "Pop",
+      system_health: "Basso",
+    },
+    modeLabels: {
+      on: "响铃弹窗",
+      silent: "静音弹窗",
+      off: "关闭",
+    },
+    testDomainBtn: "测试",
+    testDomainSending: "发送中...",
+    testDomainSent: "已发送",
+    testDomainFailed: (detail) =>
+      detail ? `发送失败：${detail}` : "发送失败，请检查系统通知权限。",
+    receiversSectionTitle: "外部 HTTP Webhook 接收端（独立订阅域）",
+    separationNote:
+      "说明：此处仅向人推送交易预警、AI 动态或系统健康通知；用于唤醒外部 AI 代理的 WakeupHub Webhook 仍在「外部 AI」面板中独立配置，互不干扰。",
+    addReceiverBtn: "新增接收端",
+    editReceiverBtn: "编辑",
+    deleteReceiverBtn: "删除",
+    testReceiverBtn: "测试投递",
+    testingReceiverBtn: "投递中...",
+    saveReceiverBtn: "保存接收端",
+    savingReceiverBtn: "保存中...",
+    cancelBtn: "取消",
+    receiverNameLabel: "接收端名称",
+    receiverNamePlaceholder: "例如：飞书运维群 / Telegram 交易群",
+    receiverUrlLabel: "Webhook URL",
+    receiverUrlPlaceholder: "https://example.com/webhook",
+    receiverEnabledLabel: "启用此接收端",
+    receiverDomainsLabel: "订阅通知域",
+    receiverEmpty: "暂未配置外部 Webhook 接收端。你可以新增多条接收端并分别勾选订阅域。",
+    receiverValidationName: "请填写接收端名称。",
+    receiverValidationUrl: "请填写有效的 http:// 或 https:// Webhook URL。",
+    receiverValidationDomains: "请至少选择一个订阅通知域。",
+    receiverTestSuccess: (domainLabel, statusCode) =>
+      `[${domainLabel}] 测试投递成功${statusCode ? ` (HTTP ${statusCode})` : ""}`,
+    receiverTestFailed: (detail) =>
+      detail ? `测试投递失败：${detail}` : "测试投递失败",
+    deliveriesHeading: "最近投递记录",
+    deliveriesEmpty: "暂无外部 Webhook 投递记录。",
+    deliveryDelivered: "成功",
+    deliveryFailed: "失败",
+    enabledBadge: "已启用",
+    disabledBadge: "已停用",
   },
 };
 
@@ -2826,6 +2948,77 @@ const EN_MESSAGES: WorkbenchMessages = {
     openDownloadsBtn: "Data Downloads",
     groupToggleAria: (categoryLabel, expanded) =>
       `${categoryLabel} group, click to ${expanded ? "collapse" : "expand"}`,
+    openNotificationSettingsBtn: "Routing",
+  },
+  notificationsUi: {
+    triggerLabel: "Notifications",
+    triggerTooltip: "3-domain desktop notifications & per-receiver Webhook routing",
+    modalTitle: "Notification Routing & Receivers",
+    closeBtn: "Close",
+    desktopSectionTitle: "Local Desktop Notifications (Built-in Receiver)",
+    desktopEnabledLabel: "Enable desktop OS notifications",
+    desktopDistinctSoundsLabel: "Distinct macOS alert sounds per domain",
+    minHealthSeverityLabel: "Minimum health severity",
+    healthSeverityOptions: {
+      warn: "Warn & above",
+      error: "Error & above",
+      critical: "Critical / Latching Stop only",
+    },
+    domainLabels: {
+      trading_alerts: "Trading Alerts",
+      ai_updates: "AI Updates",
+      system_health: "System Health",
+    },
+    domainDescriptions: {
+      trading_alerts: "Triggered alert rules across HUMAN, SCRIPT, and AI sources",
+      ai_updates: "New AI-created chart overlays, market briefings, and alert rules",
+      system_health: "Severe system anomalies (5m cooldown) & Latching Stop changes",
+    },
+    domainSounds: {
+      trading_alerts: "Glass",
+      ai_updates: "Pop",
+      system_health: "Basso",
+    },
+    modeLabels: {
+      on: "On",
+      silent: "Silent",
+      off: "Off",
+    },
+    testDomainBtn: "Test",
+    testDomainSending: "Sending...",
+    testDomainSent: "Sent",
+    testDomainFailed: (detail) =>
+      detail ? `Failed: ${detail}` : "Failed to emit desktop notification.",
+    receiversSectionTitle: "External HTTP Webhook Receivers (Per-Domain)",
+    separationNote:
+      "Note: These receivers push human notifications only. External AI agent wakeups remain isolated under WakeupHub in External AI Connect.",
+    addReceiverBtn: "Add Receiver",
+    editReceiverBtn: "Edit",
+    deleteReceiverBtn: "Delete",
+    testReceiverBtn: "Test Delivery",
+    testingReceiverBtn: "Testing...",
+    saveReceiverBtn: "Save Receiver",
+    savingReceiverBtn: "Saving...",
+    cancelBtn: "Cancel",
+    receiverNameLabel: "Receiver Name",
+    receiverNamePlaceholder: "e.g. Ops Slack / Trading Telegram Relay",
+    receiverUrlLabel: "Webhook URL",
+    receiverUrlPlaceholder: "https://example.com/webhook",
+    receiverEnabledLabel: "Enable receiver",
+    receiverDomainsLabel: "Subscribed Domains",
+    receiverEmpty: "No external webhook receivers configured yet. Add one to route domains independently.",
+    receiverValidationName: "Receiver name is required.",
+    receiverValidationUrl: "A valid http:// or https:// Webhook URL is required.",
+    receiverValidationDomains: "Select at least one notification domain.",
+    receiverTestSuccess: (domainLabel, statusCode) =>
+      `[${domainLabel}] Test delivered${statusCode ? ` (HTTP ${statusCode})` : ""}`,
+    receiverTestFailed: (detail) => (detail ? `Test failed: ${detail}` : "Test failed"),
+    deliveriesHeading: "Recent Deliveries",
+    deliveriesEmpty: "No external webhook deliveries yet.",
+    deliveryDelivered: "DELIVERED",
+    deliveryFailed: "FAILED",
+    enabledBadge: "Enabled",
+    disabledBadge: "Disabled",
   },
 };
 

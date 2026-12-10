@@ -61,6 +61,7 @@ import type {
   DesktopNotificationTarget,
 } from "../shared/bridge.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
 import {
   SystemHealthPanel,
   computeStatusbarHealthIndicator,
@@ -434,6 +435,7 @@ export function App({
   );
   const [systemAnomalies, setSystemAnomalies] = useState<readonly SystemAnomalyRecord[]>([]);
   const [systemHealthPanelOpen, setSystemHealthPanelOpen] = useState<boolean>(false);
+  const [notificationSettingsOpen, setNotificationSettingsOpen] = useState<boolean>(false);
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
@@ -3104,6 +3106,10 @@ export function App({
     setSystemHealthPanelOpen((open) => !open);
   }, []);
 
+  const toggleNotificationSettings = useCallback(() => {
+    setNotificationSettingsOpen((open) => !open);
+  }, []);
+
   const refreshWakeupState = useCallback(async () => {
     const [focusRes, listRes, webhookRes] = await Promise.all([
       gatewayClient.getActiveWakeupFocus
@@ -3252,6 +3258,7 @@ export function App({
     systemHealth,
     systemAnomalies,
     systemHealthPanelOpen,
+    notificationSettingsOpen,
     keepDaemonOnClose,
     daemonStatus,
     lastNotificationTarget,
@@ -3350,6 +3357,8 @@ export function App({
     refreshWakeupState,
     setSystemHealthPanelOpen,
     toggleSystemHealthPanel,
+    setNotificationSettingsOpen,
+    toggleNotificationSettings,
     refreshSystemHealth,
   };
 
@@ -3741,6 +3750,17 @@ export function App({
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              className={`statusbar-notifications-trigger${notificationSettingsOpen ? " is-open" : ""}`}
+              data-testid="statusbar-notifications-trigger"
+              aria-expanded={notificationSettingsOpen}
+              data-tooltip={messages.notificationsUi.triggerTooltip}
+              data-tooltip-placement="top"
+              onClick={toggleNotificationSettings}
+            >
+              <span>{messages.notificationsUi.triggerLabel}</span>
+            </button>
             <span
               className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
               data-testid="statusbar-upstream-feed"
@@ -3828,6 +3848,13 @@ export function App({
         </footer>
 
         <SystemHealthPanel />
+        <NotificationSettingsModal
+          open={notificationSettingsOpen}
+          onClose={() => setNotificationSettingsOpen(false)}
+          gatewayClient={gatewayClient}
+          locale={locale}
+          theme={theme}
+        />
         <DataDownloadsModal
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}
