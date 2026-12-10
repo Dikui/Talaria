@@ -515,7 +515,11 @@ export async function auditFutureAppendInvariance(
     request.registry ??
     new PluginRegistry({
       ...(request.pluginsDir ? { pluginsDir: request.pluginsDir } : {}),
+      includeClassic: request.includeClassicIndicators !== false,
     });
+  if (request.registry && request.includeClassicIndicators === true) {
+    registry.registerClassicPlugins();
+  }
   if (registry.getPluginsDir() && registry.list().length === 0) {
     await registry.reload();
   }

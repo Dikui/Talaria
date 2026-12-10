@@ -1,11 +1,11 @@
-import type { MessageLike } from '../../i18n/types';
-import { msg } from '../../i18n/message';
-import type { OHLCV } from '../../model/ohlcv';
-import { INFO, BULLISH, BEARISH, NEUTRAL, WARNING } from '../../palette';
-import type { ClassicBand, ClassicIndicatorSpec, ClassicInput, ClassicPlot } from './define';
-import { bool, num, str } from './define';
-import { SETTINGS, STYLE, anchorPlot, baselineGradient, boolInput, boundedOscillator, centeredOscillator, colorInput, floatInput, intInput, lengthInput, optionInput, sourceInput, transp } from './shared';
-import { volumes, closes, highs, lows, sourceValues, ema, sma, wma, rma, stdev, sum, change, cumSum, zip, map, sub, shift } from './math';
+import type { MessageLike } from './types.js';
+import { msg } from './types.js';
+import type { OHLCV } from './types.js';
+import { INFO, BULLISH, BEARISH, NEUTRAL, WARNING } from './palette.js';
+import type { ClassicBand, ClassicIndicatorSpec, ClassicInput, ClassicPlot } from './spec.js';
+import { bool, num, str } from './spec.js';
+import { SETTINGS, STYLE, anchorPlot, baselineGradient, boolInput, boundedOscillator, centeredOscillator, colorInput, floatInput, intInput, lengthInput, optionInput, sourceInput, transp } from './shared.js';
+import { volumes, closes, highs, lows, sourceValues, ema, sma, wma, rma, stdev, sum, change, cumSum, zip, map, sub, shift } from './math.js';
 
 /**
  * Volume studies. All of them read the bars' own volume; bars without a volume

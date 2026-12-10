@@ -16,6 +16,7 @@ import type {
   Vela,
 } from "@talaria/vela";
 import {
+  getNativeIndicator,
   msg,
   registerNativeIndicator,
   unregisterNativeIndicator,
@@ -35,16 +36,19 @@ import type {
   LiquidationRecord,
   OrderBookSummaryRecord,
   OutputSource,
+  PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
   PluginSignalDirection,
+  SnapshotReplayInstance,
   SnapshotReplayPayload,
   Timeframe,
 } from "@talaria/types";
-import type {
-  ChartStateResponse,
-  PluginDescriptor,
-  PluginParamField,
-  TalariaGatewayClient,
+import {
+  isClassicPluginDescriptor,
+  type ChartStateResponse,
+  type PluginDescriptor,
+  type PluginParamField,
+  type TalariaGatewayClient,
 } from "../renderer/lib/gateway-client.js";
 import {
   MARKET_DATA_SUBPANE_KEYS,
@@ -57,7 +61,44 @@ import { velaTimeframeToTalaria } from "./talaria-data-provider.js";
 
 export const TALARIA_CORE_NATIVE_PREFIX = "talaria.core." as const;
 export const TALARIA_MARKET_NATIVE_PREFIX = "talaria.market." as const;
+export const TALARIA_REPLAY_INSTANCE_PREFIX = "talaria.replay." as const;
+export const CLASSIC_PLUGIN_PREFIX = "classic." as const;
 export const SNAPSHOT_REPLAY_NATIVE_TYPE = "talaria.core.snapshot-replay" as const;
+
+const EXEMPT_CLASSIC_NATIVE_TYPES: ReadonlySet<string> = new Set([
+  "volume",
+  "vpvr",
+  "correlation-coefficient",
+  "correlation-log",
+]);
+
+export function toClassicPluginId(specType: string): string {
+  return `${CLASSIC_PLUGIN_PREFIX}${specType}`;
+}
+
+export function fromClassicPluginId(pluginId: string): string | null {
+  if (!pluginId.startsWith(CLASSIC_PLUGIN_PREFIX)) return null;
+  const specType = pluginId.slice(CLASSIC_PLUGIN_PREFIX.length).trim();
+  return specType.length > 0 ? specType : null;
+}
+
+export function isClassicPluginId(pluginId: string): boolean {
+  return pluginId.startsWith(CLASSIC_PLUGIN_PREFIX);
+}
+
+export function isReplayInstanceNativeType(nativeType: string): boolean {
+  return nativeType.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX);
+}
+
+export function isExemptChartIndicatorNativeType(nativeType: string): boolean {
+  return (
+    EXEMPT_CLASSIC_NATIVE_TYPES.has(nativeType) ||
+    nativeType.startsWith("correlation-") ||
+    nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX) ||
+    nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE ||
+    isReplayInstanceNativeType(nativeType)
+  );
+}
 
 const SOURCE_COLORS: Readonly<Record<OutputSource, string>> = {
   HUMAN: "#f59e0b",
@@ -303,8 +344,123 @@ export function nativeTypeToMarketSubpane(nativeType: string): MarketDataSubpane
 export function isTalariaNativeType(nativeType: string): boolean {
   return (
     nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX) ||
-    nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX)
+    nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX) ||
+    nativeType.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX)
   );
+}
+
+export function resolvePrimarySeriesKey(
+  pluginId: string,
+  plugins?: readonly PluginDescriptor[],
+  explicitMeta?: Readonly<Record<string, PluginSeriesRenderMeta>>,
+): string | undefined {
+  if (explicitMeta) {
+    const keys = Object.keys(explicitMeta);
+    if (keys.length > 0) return keys[0];
+  }
+  const desc =
+    plugins?.find((p) => p.manifest.id === pluginId) ??
+    projectionRegistry.pluginDescriptors.get(pluginId);
+  if (desc?.manifest.seriesSchema) {
+    const keys = Object.keys(desc.manifest.seriesSchema);
+    if (keys.length > 0) return keys[0];
+  }
+  const builtinMeta = BUILTIN_CORE_PLUGIN_MAP.get(pluginId)?.defaultSeriesMeta;
+  if (builtinMeta) {
+    const keys = Object.keys(builtinMeta);
+    if (keys.length > 0) return keys[0];
+  }
+  return fromClassicPluginId(pluginId) ?? undefined;
+}
+
+export function hasAlertableSeriesCapability(
+  pluginId: string,
+  plugins?: readonly PluginDescriptor[],
+): boolean {
+  const classicType = fromClassicPluginId(pluginId);
+  if (classicType !== null) {
+    if (isExemptChartIndicatorNativeType(classicType)) {
+      return false;
+    }
+    const desc =
+      plugins?.find((p) => p.manifest.id === pluginId) ??
+      projectionRegistry.pluginDescriptors.get(pluginId);
+    if (desc && desc.manifest.seriesSchema !== undefined) {
+      return Object.keys(desc.manifest.seriesSchema).length > 0;
+    }
+    return true;
+  }
+  const desc =
+    plugins?.find((p) => p.manifest.id === pluginId) ??
+    projectionRegistry.pluginDescriptors.get(pluginId);
+  if (desc?.manifest.seriesSchema && Object.keys(desc.manifest.seriesSchema).length > 0) {
+    return true;
+  }
+  const builtinMeta = BUILTIN_CORE_PLUGIN_MAP.get(pluginId)?.defaultSeriesMeta;
+  return Boolean(builtinMeta && Object.keys(builtinMeta).length > 0);
+}
+
+/**
+ * Collects active classic and Core chart indicator instances from a `Vela` chart
+ * for inclusion in manual `EvidenceSnapshot` freezes (`pluginInstances`).
+ */
+export function collectPluginInstancesFromChart(
+  chart: Vela | null | undefined,
+  plugins?: readonly PluginDescriptor[],
+): PluginInstanceDescriptor[] {
+  if (!chart || typeof chart.indicators !== "function") {
+    return [];
+  }
+  let handles: IndicatorHandle[];
+  try {
+    handles = chart.indicators();
+  } catch {
+    return [];
+  }
+
+  const pluginMap = new Map<string, PluginDescriptor>(projectionRegistry.pluginDescriptors);
+  if (plugins) {
+    for (const p of plugins) {
+      pluginMap.set(p.manifest.id, p);
+    }
+  }
+
+  const result: PluginInstanceDescriptor[] = [];
+  for (const handle of handles) {
+    if (handle.source !== undefined || !handle.nativeType) {
+      continue;
+    }
+    if (isExemptChartIndicatorNativeType(handle.nativeType)) {
+      continue;
+    }
+    const corePluginId = nativeTypeToCorePlugin(handle.nativeType);
+    const isClassic = corePluginId === null && !handle.nativeType.startsWith("talaria.");
+    const pluginId = corePluginId ?? (isClassic ? toClassicPluginId(handle.nativeType) : null);
+    if (!pluginId) {
+      continue;
+    }
+    const desc = pluginMap.get(pluginId);
+    let rawInputs: Record<string, InputValue> = {};
+    try {
+      rawInputs = typeof handle.inputValues === "function" ? handle.inputValues() : {};
+    } catch {
+      rawInputs = {};
+    }
+    const params = desc?.manifest.paramsSchema
+      ? velaInputsToCoreParams(desc.manifest.paramsSchema, rawInputs)
+      : { ...rawInputs };
+    const displayName = handle.title || desc?.manifest.displayName;
+    result.push({
+      pluginId,
+      instanceId: handle.id,
+      ...(desc?.manifest.version ? { version: desc.manifest.version } : {}),
+      enabled: handle.visible !== false,
+      params,
+      ...(isClassic ? { classic: true, source: "SCRIPT" as const } : {}),
+      ...(displayName ? { displayName } : {}),
+    });
+  }
+  return result;
 }
 
 export function resolveContractTypeForSymbol(
@@ -537,6 +693,18 @@ function resolveSeriesMeta(
   };
 }
 
+interface ProjectAlignedSeriesOptions {
+  readonly instanceIdSuffix?: string;
+  readonly preferredColor?: string;
+  readonly colorOffset?: number;
+}
+
+function isCssColorString(val: unknown): val is string {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) || /^rgba?\(/i.test(trimmed) || /^hsla?\(/i.test(trimmed);
+}
+
 function projectAlignedSeries(
   pluginId: string,
   points: readonly CoreIndicatorPoint[],
@@ -544,6 +712,7 @@ function projectAlignedSeries(
   metaMap?: Readonly<Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>>,
   forcePane?: "price" | "subpane",
   seriesIdPrefix = "core",
+  options?: ProjectAlignedSeriesOptions,
 ): LineLikeSeries[] {
   if (points.length === 0 || barTimes.length === 0) {
     return [];
@@ -560,6 +729,7 @@ function projectAlignedSeries(
 
   const seriesList: LineLikeSeries[] = [];
   let colorIndex = 0;
+  const colorOffset = options?.colorOffset ?? 0;
 
   for (const field of fieldNames) {
     const meta = resolveSeriesMeta(pluginId, field, metaMap);
@@ -576,12 +746,18 @@ function projectAlignedSeries(
       continue;
     }
 
-    const color = SERIES_PALETTE[colorIndex % SERIES_PALETTE.length]!;
+    const color =
+      colorIndex === 0 && isCssColorString(options?.preferredColor)
+        ? options.preferredColor.trim()
+        : SERIES_PALETTE[(colorIndex + colorOffset) % SERIES_PALETTE.length]!;
     colorIndex += 1;
     const isHistogram = meta.style === "histogram";
+    const seriesId = options?.instanceIdSuffix
+      ? `${seriesIdPrefix}:${pluginId}:${options.instanceIdSuffix}:${field}`
+      : `${seriesIdPrefix}:${pluginId}:${field}`;
 
     seriesList.push({
-      id: `${seriesIdPrefix}:${pluginId}:${field}`,
+      id: seriesId,
       title: meta.label || `${pluginId} (${field})`,
       paneId: targetPane === "price" ? "price" : "",
       overlay: targetPane === "price",
@@ -978,6 +1154,8 @@ interface ChartProjectionEntry {
   >;
   overlays: readonly ChartOverlay[];
   signals: ReadonlyArray<{ readonly pluginId: string; readonly signal: unknown }>;
+  replayInstances: readonly SnapshotReplayInstance[] | null;
+  readonly replayNativeTypes: Set<string>;
   marketData: MarketDataProjectionInput;
   enabledMarketSubpanes: Set<MarketDataSubpaneKey>;
   readOnly: boolean;
@@ -1057,8 +1235,12 @@ function buildCoreNativeDescriptor(
   const shortTitle = builtin?.shortTitle ?? displayName;
   const paramsSchema = descriptor?.manifest.paramsSchema ?? {};
   const configParams = descriptor?.config?.params;
+  const schemaEntries = Object.values(descriptor?.manifest.seriesSchema ?? {});
+  const schemaPaneOverlay =
+    schemaEntries.length > 0 ? schemaEntries.some((s) => s.pane === "price") : undefined;
   const isOverlay =
     builtin?.overlay ??
+    schemaPaneOverlay ??
     (descriptor?.manifest.kind === "structure" || descriptor?.manifest.kind === "signal");
   const paneHint: "price" | "new" = builtin?.paneHint ?? (isOverlay ? "price" : "new");
   const perpetualOnly = builtin?.perpetualOnly ?? false;
@@ -1200,13 +1382,21 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
           return;
         }
         boundEntry = entry;
+        const mountedReplayPluginIds = new Set(
+          (entry.replayInstances ?? []).map((inst) => inst.pluginId),
+        );
+        const unassignedOverlays = entry.overlays.filter((ov) => {
+          if (!ov.active) return false;
+          if (!ov.pluginId || ov.overlayId.startsWith("replay-trigger:")) return true;
+          return !mountedReplayPluginIds.has(ov.pluginId);
+        });
         ctx.emit(
           projectCorePluginOutput({
             pluginId: "__snapshot_replay__",
             title: "Snapshot Replay",
             bars: ctx.bars(),
             seriesByPlugin: {},
-            overlays: entry.overlays,
+            overlays: unassignedOverlays,
             signals: [],
             includeEditableOverlays: true,
             includeUnassignedOverlays: true,
@@ -1385,10 +1575,12 @@ export function registerTalariaNativeIndicators(
     registeredThisCall.push(nativeType);
   }
 
-  const allPluginIds = new Set<string>([
-    ...BUILTIN_CORE_PLUGINS.map((p) => p.pluginId),
-    ...projectionRegistry.pluginDescriptors.keys(),
-  ]);
+  const allPluginIds = new Set<string>(BUILTIN_CORE_PLUGINS.map((p) => p.pluginId));
+  for (const [pluginId, desc] of projectionRegistry.pluginDescriptors.entries()) {
+    if (!isClassicPluginDescriptor(desc) && !isClassicPluginId(pluginId)) {
+      allPluginIds.add(pluginId);
+    }
+  }
 
   for (const pluginId of allPluginIds) {
     const nativeType = corePluginToNativeType(pluginId);
@@ -1416,6 +1608,313 @@ export function unregisterTalariaNativeIndicators(): void {
     unregisterNativeIndicator(nativeType);
     projectionRegistry.registeredNativeTypes.delete(nativeType);
   }
+}
+
+function replayInstanceNativeType(chartId: string, instanceId: string): string {
+  return `${TALARIA_REPLAY_INSTANCE_PREFIX}${chartId}::${instanceId}`;
+}
+
+function resolveReplayInstancesFromPayload(
+  payload: SnapshotReplayPayload,
+): SnapshotReplayInstance[] | null {
+  if (payload.instances !== undefined) {
+    return [...payload.instances];
+  }
+  const byInst = payload.seriesByInstance;
+  if (!byInst || Object.keys(byInst).length === 0) {
+    return null;
+  }
+
+  const ctxList = payload.snapshot.pluginContext ?? [];
+  const synthesized: SnapshotReplayInstance[] = [];
+  const usedCtxIndices = new Set<number>();
+
+  for (const [instanceKey, series] of Object.entries(byInst)) {
+    let matchedIdx = ctxList.findIndex(
+      (c, i) => !usedCtxIndices.has(i) && (c.instanceId === instanceKey || c.pluginId === instanceKey),
+    );
+    if (matchedIdx >= 0) {
+      usedCtxIndices.add(matchedIdx);
+    }
+    const ctxEntry = matchedIdx >= 0 ? ctxList[matchedIdx] : undefined;
+    const hashIdx = instanceKey.indexOf("#");
+    const inferredPluginId =
+      ctxEntry?.pluginId ?? (hashIdx > 0 ? instanceKey.slice(0, hashIdx) : instanceKey);
+    const seriesMeta =
+      payload.seriesMetaByInstance?.[instanceKey] ?? payload.seriesMetaByPlugin[inferredPluginId];
+    const overlays = payload.overlays.filter((ov) => ov.pluginId === inferredPluginId);
+    const signals = payload.signals.filter(
+      (sig) =>
+        sig.pluginId === inferredPluginId &&
+        (sig.instanceId === undefined || sig.instanceId === (ctxEntry?.instanceId ?? instanceKey)),
+    );
+    synthesized.push({
+      pluginId: inferredPluginId,
+      instanceId: instanceKey,
+      version: ctxEntry?.version ?? "0.1.0",
+      params: ctxEntry?.params ?? {},
+      ...(ctxEntry?.classic !== undefined ? { classic: ctxEntry.classic } : {}),
+      ...(ctxEntry?.displayName !== undefined ? { displayName: ctxEntry.displayName } : {}),
+      ...(ctxEntry?.source !== undefined ? { source: ctxEntry.source } : {}),
+      series,
+      ...(seriesMeta ? { seriesMeta } : {}),
+      overlays,
+      signals,
+    });
+  }
+
+  return synthesized;
+}
+
+const NON_SUMMARY_PARAM_KEYS = new Set([
+  "color",
+  "bullColor",
+  "bearColor",
+  "zeroColor",
+  "upColor",
+  "downColor",
+  "highColor",
+  "lowColor",
+  "lineWidth",
+  "width",
+]);
+
+function formatReplayInstanceTitle(inst: SnapshotReplayInstance): {
+  readonly title: string;
+  readonly shortTitle: string;
+} {
+  const desc = projectionRegistry.pluginDescriptors.get(inst.pluginId);
+  const builtin = BUILTIN_CORE_PLUGIN_MAP.get(inst.pluginId);
+  const classicType = fromClassicPluginId(inst.pluginId);
+  const nativeMeta = classicType ? getNativeIndicator(classicType) : undefined;
+  const baseTitle =
+    inst.displayName ??
+    desc?.manifest.displayName ??
+    builtin?.defaultTitle ??
+    nativeMeta?.title ??
+    inst.pluginId;
+  const shortBase =
+    builtin?.shortTitle ??
+    nativeMeta?.shortTitle ??
+    (classicType ? classicType.toUpperCase() : baseTitle);
+
+  const summaryVals: string[] = [];
+  for (const [k, v] of Object.entries(inst.params ?? {})) {
+    if (NON_SUMMARY_PARAM_KEYS.has(k) || isCssColorString(v)) continue;
+    if (typeof v === "number" || typeof v === "string") {
+      const s = String(v).trim();
+      if (s.length > 0 && s.length <= 12) {
+        summaryVals.push(s);
+      }
+    }
+    if (summaryVals.length >= 3) break;
+  }
+
+  const suffix = summaryVals.length > 0 ? ` (${summaryVals.join(", ")})` : "";
+  return {
+    title: `${baseTitle}${suffix}`,
+    shortTitle: `${shortBase}${suffix}`,
+  };
+}
+
+function resolveReplayInstanceOverlayFlag(inst: SnapshotReplayInstance): boolean {
+  if (inst.seriesMeta) {
+    const entries = Object.values(inst.seriesMeta);
+    if (entries.length > 0) {
+      if (entries.some((m) => m.pane === "price")) return true;
+      if (entries.every((m) => m.pane === "subpane")) return false;
+    }
+  }
+  const builtin = BUILTIN_CORE_PLUGIN_MAP.get(inst.pluginId);
+  if (builtin) return builtin.overlay;
+  const classicType = fromClassicPluginId(inst.pluginId);
+  if (classicType) {
+    const nativeMeta = getNativeIndicator(classicType);
+    if (nativeMeta) return nativeMeta.overlay;
+  }
+  const desc = projectionRegistry.pluginDescriptors.get(inst.pluginId);
+  if (desc?.manifest.seriesSchema) {
+    const entries = Object.values(desc.manifest.seriesSchema);
+    if (entries.length > 0) {
+      return entries.some((m) => m.pane === "price");
+    }
+  }
+  if (desc && (desc.manifest.kind === "structure" || desc.manifest.kind === "signal")) {
+    return true;
+  }
+  return inst.overlays.length > 0;
+}
+
+function replayParamsToInputsSchema(params: Readonly<Record<string, unknown>>): InputSchema[] {
+  const schema: InputSchema[] = [];
+  for (const [key, val] of Object.entries(params)) {
+    if (typeof val === "number") {
+      schema.push({
+        key,
+        title: key,
+        type: Number.isInteger(val) ? "int" : "float",
+        defval: val,
+      });
+    } else if (typeof val === "boolean") {
+      schema.push({ key, title: key, type: "bool", defval: val });
+    } else {
+      schema.push({ key, title: key, type: "string", defval: val === undefined ? "" : String(val) });
+    }
+  }
+  return schema;
+}
+
+function replayParamsToDefaultInputs(
+  params: Readonly<Record<string, unknown>>,
+): Record<string, InputValue> {
+  const out: Record<string, InputValue> = {};
+  for (const [key, val] of Object.entries(params)) {
+    if (typeof val === "number" || typeof val === "boolean" || typeof val === "string") {
+      out[key] = val;
+    } else if (val !== undefined && val !== null) {
+      out[key] = String(val);
+    }
+  }
+  return out;
+}
+
+function buildReplayInstanceNativeDescriptor(
+  chartId: string,
+  inst: SnapshotReplayInstance,
+  instanceIdx: number,
+  useInstanceSuffix: boolean,
+  allowPluginOverlayFallback: boolean,
+): NativeIndicatorDescriptor {
+  const nativeType = replayInstanceNativeType(chartId, inst.instanceId);
+  const { title, shortTitle } = formatReplayInstanceTitle(inst);
+  const isOverlay = resolveReplayInstanceOverlayFlag(inst);
+  const preferredColor =
+    typeof inst.params?.color === "string"
+      ? inst.params.color
+      : typeof inst.params?.bullColor === "string"
+        ? inst.params.bullColor
+        : undefined;
+
+  return {
+    type: nativeType,
+    title,
+    shortTitle,
+    paneHint: isOverlay ? "price" : "new",
+    overlay: isOverlay,
+    legend: true,
+    inputsSchema: () => replayParamsToInputsSchema(inst.params),
+    defaultInputs: () => replayParamsToDefaultInputs(inst.params),
+    create: (): NativeIndicator => {
+      let ctx: NativeIndicatorContext | null = null;
+      let suspended = false;
+      let boundEntry: ChartProjectionEntry | null = null;
+
+      const emitNow = () => {
+        if (!ctx || suspended) return;
+        const entry = boundEntry ?? projectionRegistry.findEntryForNativeContext(ctx);
+        if (!entry || !entry.readOnly) {
+          ctx.emit({ series: [] });
+          return;
+        }
+        boundEntry = entry;
+        const bars = ctx.bars();
+        const barTimes = bars.map((b) => b.time);
+        const lastTs = barTimes[barTimes.length - 1] ?? 0;
+
+        const metaMap: Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>> = {};
+        if (inst.seriesMeta) {
+          metaMap[inst.pluginId] = inst.seriesMeta;
+        } else if (entry.seriesMetaByPlugin[inst.pluginId]) {
+          metaMap[inst.pluginId] = entry.seriesMetaByPlugin[inst.pluginId]!;
+        }
+
+        const lineSeries = projectAlignedSeries(
+          inst.pluginId,
+          inst.series,
+          barTimes,
+          metaMap,
+          undefined,
+          "core",
+          {
+            ...(useInstanceSuffix ? { instanceIdSuffix: inst.instanceId } : {}),
+            ...(preferredColor ? { preferredColor } : {}),
+            colorOffset: instanceIdx,
+          },
+        );
+        const series: SeriesSpec[] = [...lineSeries];
+
+        const signalsSource =
+          inst.signals.length > 0
+            ? inst.signals
+            : allowPluginOverlayFallback
+              ? entry.signals
+              : [];
+        const markerSeries = projectSignalsToMarkerSeries(
+          inst.pluginId,
+          title,
+          signalsSource,
+          barTimes,
+        );
+        if (markerSeries) {
+          series.push(markerSeries);
+        }
+
+        const activeOverlayIds = new Set(entry.overlays.filter((ov) => ov.active).map((ov) => ov.overlayId));
+        const instOverlays =
+          inst.overlays.length > 0
+            ? inst.overlays.filter((ov) => ov.active && (activeOverlayIds.size === 0 || activeOverlayIds.has(ov.overlayId)))
+            : allowPluginOverlayFallback
+              ? entry.overlays.filter((ov) => ov.active && ov.pluginId === inst.pluginId)
+              : [];
+
+        const primitives = projectOverlaysToNativePrimitives(instOverlays, lastTs, !isOverlay);
+        ctx.emit({
+          series,
+          ...primitives,
+        });
+      };
+
+      return {
+        start(nextCtx) {
+          ctx = nextCtx;
+          suspended = false;
+          boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          if (boundEntry) {
+            boundEntry.instances.set(nextCtx.id, {
+              nativeType,
+              ctx: nextCtx,
+              inputs: replayParamsToDefaultInputs(inst.params),
+              suspended: false,
+              emitLatest: emitNow,
+            });
+          }
+          nextCtx.setStatus("idle");
+          emitNow();
+        },
+        onBars() {
+          emitNow();
+        },
+        onViewport() {},
+        setInputs() {
+          emitNow();
+        },
+        suspend() {
+          suspended = true;
+        },
+        resume() {
+          suspended = false;
+          emitNow();
+        },
+        stop() {
+          if (boundEntry && ctx) {
+            boundEntry.instances.delete(ctx.id);
+          }
+          ctx = null;
+          boundEntry = null;
+        },
+      };
+    },
+  };
 }
 
 export interface VelaCoreProjectionControllerOptions {
@@ -1494,7 +1993,9 @@ export class VelaCoreProjectionController {
   }
 
   setPlugins(plugins: readonly PluginDescriptor[]): void {
-    const nextPluginIds = new Set(plugins.map((d) => d.manifest.id));
+    const nextPluginIds = new Set(
+      plugins.filter((d) => !isClassicPluginDescriptor(d)).map((d) => d.manifest.id),
+    );
     const builtinIds = new Set(BUILTIN_CORE_PLUGINS.map((p) => p.pluginId));
     for (const nativeType of Array.from(projectionRegistry.registeredNativeTypes)) {
       const pluginId = nativeTypeToCorePlugin(nativeType);
@@ -1505,6 +2006,7 @@ export class VelaCoreProjectionController {
     }
     projectionRegistry.setPluginDescriptors(plugins);
     for (const desc of plugins) {
+      if (isClassicPluginDescriptor(desc)) continue;
       const nativeType = corePluginToNativeType(desc.manifest.id);
       registerNativeIndicator(buildCoreNativeDescriptor(desc.manifest.id, desc));
       projectionRegistry.registeredNativeTypes.add(nativeType);
@@ -1536,6 +2038,8 @@ export class VelaCoreProjectionController {
       seriesMetaByPlugin: {},
       overlays: [],
       signals: [],
+      replayInstances: null,
+      replayNativeTypes: new Set(),
       marketData: {
         timeframe: initial.timeframe,
         contractType: initial.contractType,
@@ -1592,6 +2096,7 @@ export class VelaCoreProjectionController {
     }
     const entry = projectionRegistry.charts.get(chartId);
     if (entry) {
+      this.unregisterEntryReplayNativeTypes(entry);
       entry.instances.clear();
       entry.recentlyStoppedInstances.clear();
       projectionRegistry.charts.delete(chartId);
@@ -1621,6 +2126,10 @@ export class VelaCoreProjectionController {
     if (!entry) return;
     entry.readOnly = readOnly;
     entry.highlightBarRange = readOnly ? highlightBarRange : null;
+    if (!readOnly) {
+      entry.replayInstances = null;
+      this.clearReplayInstanceHandles(entry);
+    }
     if (this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
       const existing = this.findChartHandleByNativeType(entry.chart, SNAPSHOT_REPLAY_NATIVE_TYPE);
       if (readOnly && !existing) {
@@ -1641,6 +2150,7 @@ export class VelaCoreProjectionController {
     if (!entry) return;
     entry.overlays = overlays;
     this.emitCoreInstances(entry);
+    this.emitReplayInstances(entry);
   }
 
   syncChartState(
@@ -1652,6 +2162,9 @@ export class VelaCoreProjectionController {
     if (!entry) return;
 
     const isSnapshotPayload = "snapshot" in state;
+    if (isSnapshotPayload) {
+      entry.readOnly = true;
+    }
     entry.instrumentId = isSnapshotPayload ? state.snapshot.instrumentId : state.instrumentId;
     entry.timeframe = isSnapshotPayload ? state.snapshot.timeframe : state.timeframe;
     entry.contractType = resolveContractTypeForSymbol(
@@ -1666,14 +2179,34 @@ export class VelaCoreProjectionController {
       entry.highlightBarRange = options.highlightBarRange;
     }
 
-    if (!isSnapshotPayload && state.activePlugins.length > 0) {
-      this.setPlugins(state.activePlugins);
+    if (!isSnapshotPayload) {
+      entry.replayInstances = null;
+      if (state.activePlugins.length > 0) {
+        this.setPlugins(state.activePlugins);
+      }
+      if (this.autoManageNativeHandles) {
+        this.clearReplayInstanceHandles(entry);
+        this.reconcileCoreHandles(entry, state.activePlugins);
+      }
+      this.emitCoreInstances(entry);
+      return;
+    }
+
+    const replayInstances = resolveReplayInstancesFromPayload(state);
+    entry.replayInstances = replayInstances;
+    if (replayInstances !== null) {
+      if (this.autoManageNativeHandles) {
+        this.reconcileReplayInstanceHandles(entry, replayInstances);
+      }
+      this.emitReplayInstances(entry);
+      this.emitCoreInstances(entry);
+      return;
     }
 
     if (this.autoManageNativeHandles) {
-      this.reconcileCoreHandles(entry, isSnapshotPayload ? undefined : state.activePlugins);
+      this.clearReplayInstanceHandles(entry);
+      this.reconcileCoreHandles(entry, undefined);
     }
-
     this.emitCoreInstances(entry);
   }
 
@@ -1918,23 +2451,26 @@ export class VelaCoreProjectionController {
     const desiredPluginIds = new Set<string>();
     if (activePlugins) {
       for (const desc of activePlugins) {
+        if (isClassicPluginDescriptor(desc)) continue;
         if (desc.config?.enabled !== false) {
           desiredPluginIds.add(desc.manifest.id);
         }
       }
     }
     for (const pluginId of Object.keys(entry.seriesByPlugin)) {
-      if (!pluginId.startsWith("market-data.")) {
+      if (!pluginId.startsWith("market-data.") && (!isClassicPluginId(pluginId) || entry.readOnly)) {
         desiredPluginIds.add(pluginId);
       }
     }
     for (const ov of entry.overlays) {
-      if (ov.active && ov.pluginId) {
+      if (ov.active && ov.pluginId && (!isClassicPluginId(ov.pluginId) || entry.readOnly)) {
         desiredPluginIds.add(ov.pluginId);
       }
     }
     for (const sig of entry.signals) {
-      desiredPluginIds.add(sig.pluginId);
+      if (!isClassicPluginId(sig.pluginId) || entry.readOnly) {
+        desiredPluginIds.add(sig.pluginId);
+      }
     }
 
     for (const pluginId of desiredPluginIds) {
@@ -2012,9 +2548,11 @@ export class VelaCoreProjectionController {
         desc.manifest.paramsSchema,
         desc.config?.params,
       );
-      this.withSyncGuard(entry, () => {
-        handle.setInputs(nextInputs);
-      });
+      if (typeof handle.setInputs === "function") {
+        this.withSyncGuard(entry, () => {
+          handle.setInputs(nextInputs);
+        });
+      }
     }
   }
 
@@ -2030,6 +2568,82 @@ export class VelaCoreProjectionController {
     const targetType = corePluginToNativeType(pluginId);
     for (const inst of entry.instances.values()) {
       if (inst.nativeType === targetType) {
+        inst.emitLatest();
+      }
+    }
+  }
+
+  private unregisterEntryReplayNativeTypes(entry: ChartProjectionEntry): void {
+    for (const nativeType of Array.from(entry.replayNativeTypes)) {
+      unregisterNativeIndicator(nativeType);
+      entry.replayNativeTypes.delete(nativeType);
+    }
+  }
+
+  private clearReplayInstanceHandles(entry: ChartProjectionEntry): void {
+    try {
+      for (const handle of entry.chart.indicators()) {
+        if (handle.nativeType && isReplayInstanceNativeType(handle.nativeType)) {
+          this.withSyncGuard(entry, () => {
+            handle.remove();
+          });
+        }
+      }
+    } catch {
+      // Ignore mock chart indicator iteration failures
+    }
+    this.unregisterEntryReplayNativeTypes(entry);
+  }
+
+  private reconcileReplayInstanceHandles(
+    entry: ChartProjectionEntry,
+    replayInstances: readonly SnapshotReplayInstance[],
+  ): void {
+    this.clearReplayInstanceHandles(entry);
+    // Remove live Core handles during replay so only snapshot-recorded instances show.
+    try {
+      for (const handle of entry.chart.indicators()) {
+        if (
+          handle.nativeType &&
+          handle.nativeType.startsWith(TALARIA_CORE_NATIVE_PREFIX) &&
+          handle.nativeType !== SNAPSHOT_REPLAY_NATIVE_TYPE
+        ) {
+          this.withSyncGuard(entry, () => {
+            handle.remove();
+          });
+        }
+      }
+    } catch {
+      // Ignore mock chart indicator iteration failures
+    }
+    if (typeof entry.chart.addNativeIndicator !== "function") return;
+
+    const countsByPlugin = new Map<string, number>();
+    for (const inst of replayInstances) {
+      countsByPlugin.set(inst.pluginId, (countsByPlugin.get(inst.pluginId) ?? 0) + 1);
+    }
+
+    replayInstances.forEach((inst, idx) => {
+      const count = countsByPlugin.get(inst.pluginId) ?? 1;
+      const useSuffix = count > 1 || inst.instanceId !== inst.pluginId;
+      const descriptor = buildReplayInstanceNativeDescriptor(
+        entry.chartId,
+        inst,
+        idx,
+        useSuffix,
+        count === 1,
+      );
+      registerNativeIndicator(descriptor);
+      entry.replayNativeTypes.add(descriptor.type);
+      this.withSyncGuard(entry, () => {
+        entry.chart.addNativeIndicator(descriptor.type);
+      });
+    });
+  }
+
+  private emitReplayInstances(entry: ChartProjectionEntry): void {
+    for (const inst of entry.instances.values()) {
+      if (isReplayInstanceNativeType(inst.nativeType)) {
         inst.emitLatest();
       }
     }

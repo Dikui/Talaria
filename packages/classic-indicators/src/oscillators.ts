@@ -1,10 +1,10 @@
-import type { MessageLike } from '../../i18n/types';
-import { msg } from '../../i18n/message';
-import type { InputValue } from '../../model/inputs';
-import type { OHLCV } from '../../model/ohlcv';
-import { INFO, BULLISH, BEARISH, NEUTRAL, WARNING } from '../../palette';
-import type { ClassicBand, ClassicIndicatorSpec, ClassicInput, ClassicLevel, ClassicOutput, ClassicPlot } from './define';
-import { bool, num, str } from './define';
+import type { MessageLike } from './types.js';
+import { msg } from './types.js';
+import type { InputValue } from './types.js';
+import type { OHLCV } from './types.js';
+import { INFO, BULLISH, BEARISH, NEUTRAL, WARNING } from './palette.js';
+import type { ClassicBand, ClassicIndicatorSpec, ClassicInput, ClassicLevel, ClassicOutput, ClassicPlot } from './spec.js';
+import { bool, num, str } from './spec.js';
 import {
     STYLE,
     anchorPlot,
@@ -20,7 +20,7 @@ import {
     sourceInput,
     thresholdZones,
     transp,
-} from './shared';
+} from './shared.js';
 import {
     sourceValues,
     highs,
@@ -50,7 +50,7 @@ import {
     map,
     sub,
     shift,
-} from './math';
+} from './math.js';
 
 /** Momentum oscillators — study-pane classics driven by a price source. */
 

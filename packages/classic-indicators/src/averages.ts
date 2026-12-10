@@ -1,11 +1,11 @@
-import { msg } from '../../i18n/message';
-import type { OHLCV } from '../../model/ohlcv';
-import type { InputValue } from '../../model/inputs';
-import { INFO, WARNING, BULLISH, BEARISH, NEUTRAL } from '../../palette';
-import type { ClassicIndicatorSpec, ClassicInput, ClassicPlot } from './define';
-import type { MessageLike } from '../../i18n/types';
-import { bool, num, str } from './define';
-import { SETTINGS, STYLE, boolInput, channelStyleInputs, colorInput, directionalChannel, floatInput, gradient, intInput, lengthInput, optionInput, sourceInput, transp, widthInput } from './shared';
+import { msg } from './types.js';
+import type { OHLCV } from './types.js';
+import type { InputValue } from './types.js';
+import { INFO, WARNING, BULLISH, BEARISH, NEUTRAL } from './palette.js';
+import type { ClassicIndicatorSpec, ClassicInput, ClassicPlot } from './spec.js';
+import type { MessageLike } from './types.js';
+import { bool, num, str } from './spec.js';
+import { SETTINGS, STYLE, boolInput, channelStyleInputs, colorInput, directionalChannel, floatInput, gradient, intInput, lengthInput, optionInput, sourceInput, transp, widthInput } from './shared.js';
 import {
     sourceValues,
     volumes,
@@ -28,7 +28,7 @@ import {
     map,
     zip,
     shift,
-} from './math';
+} from './math.js';
 
 /** Moving-average family — overlays that smooth a price source. */
 
@@ -38,7 +38,7 @@ export const MA_TYPES = ['SMA', 'EMA', 'WMA', 'RMA (SMMA)', 'HMA', 'ALMA', 'VWMA
 /** The subset an envelope basis offers. */
 const ENVELOPE_MA_TYPES = ['SMA', 'EMA', 'WMA', 'RMA (SMMA)', 'HMA', 'VWMA'] as const;
 
-interface MaOptions {
+export interface MaOptions {
     almaOffset?: number;
     almaSigma?: number;
     lsmaOffset?: number;

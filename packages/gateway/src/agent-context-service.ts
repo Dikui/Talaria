@@ -37,6 +37,7 @@ import {
   type PluginDescriptor,
   type PluginSeriesRenderMeta,
   type PluginSignalDirection,
+  type SnapshotReplayInstance,
   type SnapshotReplayParameterSource,
   type Timeframe,
   type WakeupEvent,
@@ -221,6 +222,11 @@ export interface AggregatedContextResult {
     readonly activePlugins: readonly PluginDescriptor[];
     readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
     readonly seriesMetaByPlugin: Readonly<
+      Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+    >;
+    readonly instances?: readonly SnapshotReplayInstance[];
+    readonly seriesByInstance?: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+    readonly seriesMetaByInstance?: Readonly<
       Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
     >;
     readonly overlays: readonly ChartOverlay[];
@@ -1139,6 +1145,13 @@ export async function getAggregatedContextForGateway(
         activePlugins,
         seriesByPlugin: replayed.seriesByPlugin,
         seriesMetaByPlugin: replayed.seriesMetaByPlugin,
+        ...(replayed.instances !== undefined ? { instances: replayed.instances } : {}),
+        ...(replayed.seriesByInstance !== undefined
+          ? { seriesByInstance: replayed.seriesByInstance }
+          : {}),
+        ...(replayed.seriesMetaByInstance !== undefined
+          ? { seriesMetaByInstance: replayed.seriesMetaByInstance }
+          : {}),
         overlays: replayed.overlays,
         signals: replayed.signals as readonly EmittedPluginSignal[],
         ...(replayed.pluginWarnings ? { warnings: replayed.pluginWarnings } : {}),

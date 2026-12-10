@@ -82,8 +82,13 @@ importers:
         specifier: ^8.4.0
         version: 8.4.0(@types/node@24.19.4)
 
+  packages/classic-indicators: {}
+
   packages/core:
     dependencies:
+      '@talaria/classic-indicators':
+        specifier: workspace:*
+        version: link:../classic-indicators
       '@talaria/plugin-sdk':
         specifier: workspace:*
         version: link:../plugin-sdk
@@ -157,6 +162,9 @@ importers:
 
   packages/research:
     dependencies:
+      '@talaria/classic-indicators':
+        specifier: workspace:*
+        version: link:../classic-indicators
       '@talaria/core':
         specifier: workspace:*
         version: link:../core
@@ -184,6 +192,9 @@ importers:
 
   packages/vela:
     dependencies:
+      '@talaria/classic-indicators':
+        specifier: workspace:*
+        version: link:../classic-indicators
       '@talaria/vela-ui':
         specifier: workspace:*
         version: link:../vela-ui

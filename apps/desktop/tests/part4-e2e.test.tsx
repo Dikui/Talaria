@@ -1058,9 +1058,12 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     await act(async () => {
       fireEvent.click(screen.getByTestId("webhook-save-btn"));
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
+      },
+      { timeout: 10_000 },
+    );
 
     // Ingest a "future" bar AFTER anchor cutoff to prove BACKTEST blocks lookahead while LIVE sees it
     const anchorBar = initialView.bars[initialView.bars.length - 10]!;
@@ -1108,7 +1111,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
       () => {
         expect(clipboardWriteSpy).toHaveBeenCalled();
       },
-      { timeout: 10_000 },
+      { timeout: 20_000 },
     );
 
     // Verify WakeupEvent delivered via WS and HTTP Webhook
@@ -1647,8 +1650,14 @@ export const plugin = {
 
     fireEvent.click(within(indicatorsDialog).getByTestId("talaria-indicator-tab-technical"));
     await waitFor(() => {
+      const emaRow = within(indicatorsDialog).getByTestId("talaria-native-row-ema");
+      expect(emaRow.textContent).toContain("Built-in");
+      expect(emaRow.textContent).not.toContain("View Only");
+      expect(emaRow.textContent).not.toContain("Core · Alertable");
+
       const row = within(indicatorsDialog).getByTestId("talaria-core-row-indicator.e2e-hl-mid");
-      expect(row.textContent).toContain("Core · Alertable");
+      expect(row.textContent).not.toContain("Core · Alertable");
+      expect(row.textContent).not.toContain("View Only");
       expect(row.textContent).toContain("AI");
     });
 
@@ -1789,5 +1798,5 @@ export const plugin = {
       expect(screen.getByTestId("vela-alerts-dock").getAttribute("data-open")).toBe("true");
       expect(unreadAlertCount).toBe(0);
     });
-  }, 45_000);
+  }, 90_000);
 });

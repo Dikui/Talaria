@@ -12,6 +12,10 @@ import type {
   DownloadRangePreset,
   FeedConnectionMode,
   HealthState,
+  IndicatorAlertCondition,
+  IndicatorConditionOperator,
+  IndicatorOperand,
+  IndicatorPriceField,
   OutputSource,
   PluginSignalDirection,
   Principal,
@@ -23,6 +27,7 @@ import type {
   WakeupStatus,
 } from "@talaria/types";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
+import type { PluginDescriptor } from "./gateway-client.js";
 import type { DesktopDaemonState } from "../../shared/bridge.js";
 import {
   RAW_MARKET_DATA_PLUGIN_IDS,
@@ -423,6 +428,31 @@ export interface WorkbenchMessages {
     readonly price_cross_below: string;
     readonly overlay_touch: string;
     readonly plugin_signal: string;
+    readonly indicator_condition: string;
+  };
+  readonly indicatorAlert: {
+    readonly lhsLabel: string;
+    readonly rhsLabel: string;
+    readonly opLabel: string;
+    readonly operandKindLabel: string;
+    readonly indicatorLabel: string;
+    readonly seriesLabel: string;
+    readonly priceFieldLabel: string;
+    readonly constantPlaceholder: string;
+    readonly paramsHint: string;
+    readonly evaluationModeNote: string;
+    readonly onBarCloseBadge: string;
+    readonly emptyIndicators: string;
+    readonly requiredError: string;
+    readonly invalidConstantError: string;
+    readonly prefillActiveBadge: string;
+    readonly clearPrefillBtn: string;
+    readonly classicBadge: string;
+    readonly customBadge: string;
+    readonly noSeriesParams: string;
+    readonly operators: Readonly<Record<IndicatorConditionOperator, string>>;
+    readonly operandKinds: Readonly<Record<"series" | "price" | "constant", string>>;
+    readonly priceFields: Readonly<Record<IndicatorPriceField, string>>;
   };
   readonly alertTargetOverlayPlaceholder: string;
   readonly alertTargetPricePlaceholder: string;
@@ -479,6 +509,16 @@ export interface WorkbenchMessages {
     readonly endDateLabel: string;
     readonly horizonBarsLabel: string;
     readonly pluginsLabel: string;
+    readonly pluginsSearchPlaceholder: string;
+    readonly classicGroupLabel: string;
+    readonly customGroupLabel: string;
+    showAllPluginsBtn(count: number): string;
+    selectedCountBadge(count: number): string;
+    readonly conditionsTitle: string;
+    readonly addConditionBtn: string;
+    readonly removeConditionAria: string;
+    readonly emptyConditionsHint: string;
+    readonly conditionSelectError: string;
     readonly parameterSetsTitle: string;
     readonly addSetBtn: string;
     readonly removeSetAria: string;
@@ -1279,6 +1319,45 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     price_cross_below: "向下跌破价格",
     overlay_touch: "触及图表标记",
     plugin_signal: "插件信号触发",
+    indicator_condition: "指标条件触发",
+  },
+  indicatorAlert: {
+    lhsLabel: "左侧 (LHS)",
+    rhsLabel: "右侧 (RHS)",
+    opLabel: "条件",
+    operandKindLabel: "操作数类型",
+    indicatorLabel: "指标",
+    seriesLabel: "输出线",
+    priceFieldLabel: "K线价格",
+    constantPlaceholder: "数值（如 70 或 50000）",
+    paramsHint: "规则独立持有参数快照，调整图表样式不会篡改预警",
+    evaluationModeNote: "严格在已收盘 K 线确认触发 (on_bar_close)",
+    onBarCloseBadge: "收盘确认",
+    emptyIndicators: "暂无可用于条件预警的序列指标。",
+    requiredError: "请输入预警名称并完善指标条件两侧参数或常量值。",
+    invalidConstantError: "常量值必须为合法数字。",
+    prefillActiveBadge: "已从图表指标预填",
+    clearPrefillBtn: "重置",
+    classicBadge: "经典",
+    customBadge: "插件",
+    noSeriesParams: "无参数",
+    operators: {
+      cross_above: "上穿",
+      cross_below: "下穿",
+      gt: "大于 (>)",
+      lt: "小于 (<)",
+    },
+    operandKinds: {
+      series: "指标序列",
+      price: "K线价格",
+      constant: "固定数值",
+    },
+    priceFields: {
+      open: "开盘价 (open)",
+      high: "最高价 (high)",
+      low: "最低价 (low)",
+      close: "收盘价 (close)",
+    },
   },
   alertTargetOverlayPlaceholder: "图表标记 ID",
   alertTargetPricePlaceholder: "目标价格",
@@ -1352,7 +1431,18 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     startDateLabel: "开始日期",
     endDateLabel: "结束日期",
     horizonBarsLabel: "观察窗口 (K线数)",
-    pluginsLabel: "扫描插件",
+    pluginsLabel: "扫描指标与插件",
+    pluginsSearchPlaceholder: "筛选经典指标或自定义插件...",
+    classicGroupLabel: "经典技术指标",
+    customGroupLabel: "结构 / 微结构 / 信号插件",
+    showAllPluginsBtn: (count) => `展开全部 (${count})`,
+    selectedCountBadge: (count) => `已选 ${count} 项`,
+    conditionsTitle: "指标条件扫描 (indicatorConditions · 可选)",
+    addConditionBtn: "添加条件",
+    removeConditionAria: "移除指标条件",
+    emptyConditionsHint:
+      "未添加条件时将扫描所选插件自带的结构或信号；添加条件可扫描 EMA(20) 上穿 EMA(50) 等交叉或阈值事件。",
+    conditionSelectError: "请至少选择一个扫描插件或添加一条有效指标条件。",
     parameterSetsTitle: "参数对比组 (1–5 组)",
     addSetBtn: "新增对比组",
     removeSetAria: "移除参数组",
@@ -2261,6 +2351,45 @@ const EN_MESSAGES: WorkbenchMessages = {
     price_cross_below: "Cross Below",
     overlay_touch: "Overlay Touch",
     plugin_signal: "Plugin Signal",
+    indicator_condition: "Indicator Condition",
+  },
+  indicatorAlert: {
+    lhsLabel: "Left (LHS)",
+    rhsLabel: "Right (RHS)",
+    opLabel: "Condition",
+    operandKindLabel: "Operand Type",
+    indicatorLabel: "Indicator",
+    seriesLabel: "Series",
+    priceFieldLabel: "Candle Price",
+    constantPlaceholder: "Numeric value (e.g. 70)",
+    paramsHint: "Rule-owned params snapshot (isolated from chart edits)",
+    evaluationModeNote: "Evaluates strictly on closed bars (on_bar_close)",
+    onBarCloseBadge: "On Bar Close",
+    emptyIndicators: "No series-capable indicators available.",
+    requiredError: "Alert name and valid indicator condition operands are required.",
+    invalidConstantError: "Constant value must be a valid decimal number.",
+    prefillActiveBadge: "Prefilled from chart",
+    clearPrefillBtn: "Reset",
+    classicBadge: "Classic",
+    customBadge: "Plugin",
+    noSeriesParams: "No parameters",
+    operators: {
+      cross_above: "Crosses Above",
+      cross_below: "Crosses Below",
+      gt: "Greater Than (>)",
+      lt: "Less Than (<)",
+    },
+    operandKinds: {
+      series: "Indicator Series",
+      price: "Candle Price",
+      constant: "Constant",
+    },
+    priceFields: {
+      open: "Open",
+      high: "High",
+      low: "Low",
+      close: "Close",
+    },
   },
   alertTargetOverlayPlaceholder: "Overlay ID",
   alertTargetPricePlaceholder: "Price",
@@ -2327,7 +2456,18 @@ const EN_MESSAGES: WorkbenchMessages = {
     startDateLabel: "Start Date",
     endDateLabel: "End Date",
     horizonBarsLabel: "Horizon Bars",
-    pluginsLabel: "Plugins",
+    pluginsLabel: "Indicators & Plugins",
+    pluginsSearchPlaceholder: "Filter classic indicators or plugins...",
+    classicGroupLabel: "Classic Indicators",
+    customGroupLabel: "Structure / Microstructure / Signal Plugins",
+    showAllPluginsBtn: (count) => `Show all (${count})`,
+    selectedCountBadge: (count) => `${count} selected`,
+    conditionsTitle: "Indicator Conditions (Optional)",
+    addConditionBtn: "Add Condition",
+    removeConditionAria: "Remove indicator condition",
+    emptyConditionsHint:
+      "When empty, scans built-in plugin structures/signals. Add conditions to scan events like EMA(20) crossing EMA(50).",
+    conditionSelectError: "Select at least one plugin or add a valid indicator condition.",
     parameterSetsTitle: "Parameter Comparison Sets (1–5)",
     addSetBtn: "Add Set",
     removeSetAria: "Remove parameter set",
@@ -2978,4 +3118,52 @@ export function formatLocalizedDraftPayloadSummary(
   }
 
   return JSON.stringify(payload);
+}
+
+export function formatIndicatorOperandSummary(
+  operand: IndicatorOperand,
+  pluginById: ReadonlyMap<string, PluginDescriptor>,
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
+): string {
+  if (operand.kind === "constant") {
+    return operand.value;
+  }
+  if (operand.kind === "price") {
+    return t.indicatorAlert.priceFields[operand.field] ?? operand.field;
+  }
+  const plugin = pluginById.get(operand.pluginId);
+  const displayName = localizePluginDisplayName(
+    locale,
+    operand.pluginId,
+    plugin?.manifest.displayName ?? operand.pluginId,
+  );
+  const paramPairs = Object.entries(operand.params ?? {}).filter(
+    ([, val]) => val !== undefined && val !== "",
+  );
+  const paramText =
+    paramPairs.length > 0
+      ? `(${paramPairs.map(([k, v]) => `${k}=${String(v)}`).join(", ")})`
+      : "";
+  const seriesMeta = plugin?.manifest.seriesSchema?.[operand.seriesKey];
+  const seriesKeysCount = Object.keys(plugin?.manifest.seriesSchema ?? {}).length;
+  const seriesLabel = localizePluginSeriesLabel(
+    locale,
+    operand.pluginId,
+    operand.seriesKey,
+    seriesMeta?.label ?? operand.seriesKey,
+  );
+  const showSeriesSuffix = seriesKeysCount > 1 || seriesKeysCount === 0;
+  return `${displayName}${paramText}${showSeriesSuffix ? ` · ${seriesLabel}` : ""}`;
+}
+
+export function formatIndicatorConditionSummary(
+  condition: IndicatorAlertCondition,
+  pluginById: ReadonlyMap<string, PluginDescriptor>,
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
+): string {
+  const lhs = formatIndicatorOperandSummary(condition.lhs, pluginById, locale, t);
+  const rhs = formatIndicatorOperandSummary(condition.rhs, pluginById, locale, t);
+  return `${lhs} ${t.indicatorAlert.operators[condition.op]} ${rhs}`;
 }

@@ -24,6 +24,7 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type IncrementalSyncResult,
+  type IndicatorOperand,
   type Instrument,
   type LiquidationRecord,
   type LocalDatasetSummary,
@@ -31,6 +32,7 @@ import {
   type MicrostructureCoverageNotice,
   type OrderBookSummaryRecord,
   type OutputSource,
+  type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
   type ProposalDraft,
@@ -70,6 +72,7 @@ import {
   WorkbenchContext,
   type ChartPaneReplayBinding,
   type CreateAlertRuleInput,
+  type IndicatorAlertPrefill,
   type OverlayKindFilterGroup,
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
@@ -327,6 +330,17 @@ function filterOverlays(
   );
 }
 
+function pickLatestWebhookState(
+  prev: WebhookState | null,
+  next: WebhookState | null,
+): WebhookState | null {
+  if (!next) return prev;
+  if (prev && prev.config.updatedTs > next.config.updatedTs) {
+    return prev;
+  }
+  return next;
+}
+
 function mergeOverlays(
   persisted: readonly ChartOverlay[],
   projected: readonly ChartOverlay[],
@@ -480,6 +494,12 @@ export function App({
   const [focusedReplay, setFocusedReplay] = useState<ReplayRuntimeState | null>(null);
   const focusedReplayRef = useRef<ReplayRuntimeState | null>(null);
   focusedReplayRef.current = focusedReplay;
+  const [indicatorAlertPrefill, setIndicatorAlertPrefill] =
+    useState<IndicatorAlertPrefill | null>(null);
+  const indicatorAlertPrefillSeqRef = useRef<number>(0);
+  const chartIndicatorInstancesGetterRef = useRef<
+    (() => readonly PluginInstanceDescriptor[]) | null
+  >(null);
   const [wakeupFocus, setWakeupFocus] = useState<WakeupFocusState>({
     status: "IDLE",
     activeWakeup: null,
@@ -1289,7 +1309,7 @@ export function App({
       setPinnedCollectors(pinnedState.instrumentIds);
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
-      setWebhookState(webhookStateRes);
+      setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
       setPlugins(pluginList);
       setBriefings(briefingList);
       setDrafts(draftList);
@@ -1756,7 +1776,10 @@ export function App({
             return next;
           });
           if (gatewayClient.getWebhookState) {
-            void gatewayClient.getWebhookState(20).then(setWebhookState).catch(() => {});
+            void gatewayClient
+              .getWebhookState(20)
+              .then((res) => setWebhookState((prev) => pickLatestWebhookState(prev, res)))
+              .catch(() => {});
           }
         } else if (event.type === "wakeup.updated") {
           setRecentWakeups((prev) => {
@@ -2228,6 +2251,18 @@ export function App({
     async (input: CreateAlertRuleInput) => {
       await runMutation(async () => {
         const nowTs = Date.now();
+        const normalizeOperand = (operand: IndicatorOperand): IndicatorOperand =>
+          operand.kind === "constant"
+            ? { kind: "constant", value: assertDecimalStr(operand.value) }
+            : operand.kind === "series"
+              ? {
+                  kind: "series",
+                  pluginId: operand.pluginId,
+                  seriesKey: operand.seriesKey,
+                  params: { ...operand.params },
+                }
+              : operand;
+
         const condition: AlertRule["condition"] =
           input.kind === "overlay_touch"
             ? { kind: "overlay_touch", overlayId: input.value }
@@ -2237,7 +2272,15 @@ export function App({
                   pluginId: input.pluginId,
                   signalName: input.signalName,
                 }
-              : { kind: input.kind, threshold: assertDecimalStr(input.value) };
+              : input.kind === "indicator_condition"
+                ? {
+                    kind: "indicator_condition",
+                    lhs: normalizeOperand(input.lhs),
+                    op: input.op,
+                    rhs: normalizeOperand(input.rhs),
+                    evaluationMode: input.evaluationMode,
+                  }
+                : { kind: input.kind, threshold: assertDecimalStr(input.value) };
 
         const rule: AlertRule = {
           alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
@@ -2263,6 +2306,41 @@ export function App({
     },
     [gatewayClient, instrumentId, runMutation, timeframe],
   );
+
+  const openIndicatorAlertComposer = useCallback((prefill: IndicatorAlertPrefill) => {
+    indicatorAlertPrefillSeqRef.current += 1;
+    const clonedParams = prefill.params ? { ...prefill.params } : undefined;
+    setIndicatorAlertPrefill({
+      ...prefill,
+      ...(clonedParams !== undefined ? { params: clonedParams } : {}),
+      nonce: prefill.nonce ?? indicatorAlertPrefillSeqRef.current,
+    });
+    panelNavigatorRef.current?.("alerts");
+  }, []);
+
+  const clearIndicatorAlertPrefill = useCallback(() => {
+    setIndicatorAlertPrefill(null);
+  }, []);
+
+  const registerChartIndicatorInstancesGetter = useCallback(
+    (getter: () => readonly PluginInstanceDescriptor[]) => {
+      chartIndicatorInstancesGetterRef.current = getter;
+      return () => {
+        if (chartIndicatorInstancesGetterRef.current === getter) {
+          chartIndicatorInstancesGetterRef.current = null;
+        }
+      };
+    },
+    [],
+  );
+
+  const collectChartPluginInstances = useCallback((): readonly PluginInstanceDescriptor[] => {
+    const collected = chartIndicatorInstancesGetterRef.current?.() ?? [];
+    return collected.map((inst) => ({
+      ...inst,
+      ...(inst.params ? { params: { ...inst.params } } : {}),
+    }));
+  }, []);
 
   const pauseAlertRule = useCallback(
     async (alertId: string) => {
@@ -2410,6 +2488,7 @@ export function App({
     setErrorBanner(null);
     try {
       const limitBars = Math.min(Math.max(200, marketBarsRef.current.length), 2000);
+      const pluginInstances = collectChartPluginInstances();
       const created = await gatewayClient.freezeSnapshot({
         instrumentId: market.instrumentId,
         timeframe: market.timeframe,
@@ -2419,6 +2498,7 @@ export function App({
         includeLiquidations: true,
         includeOrderBookSummaries: true,
         reason: "MANUAL_VIEW",
+        ...(pluginInstances.length > 0 ? { pluginInstances } : {}),
       });
       setSnapshots((prev) =>
         [created, ...prev.filter((item) => item.snapshotId !== created.snapshotId)].slice(0, 50),
@@ -2432,7 +2512,7 @@ export function App({
     } finally {
       setFreezingSnapshot(false);
     }
-  }, [gatewayClient]);
+  }, [collectChartPluginInstances, gatewayClient]);
 
   const triggerLatchingStop = useCallback(
     async (reason: string) => {
@@ -3027,7 +3107,7 @@ export function App({
     ]);
     if (focusRes) setWakeupFocus(focusRes);
     if (listRes) setRecentWakeups(listRes);
-    if (webhookRes) setWebhookState(webhookRes);
+    if (webhookRes) setWebhookState((prev) => pickLatestWebhookState(prev, webhookRes));
   }, [gatewayClient]);
 
   const triggerWakeup = useCallback(
@@ -3056,7 +3136,10 @@ export function App({
       }
       if (res.webhookQueued && gatewayClient.getWebhookState) {
         setTimeout(() => {
-          void gatewayClient.getWebhookState?.(20).then(setWebhookState).catch(() => {});
+          void gatewayClient
+            .getWebhookState?.(20)
+            .then((next) => setWebhookState((prev) => pickLatestWebhookState(prev, next)))
+            .catch(() => {});
         }, 250);
       }
       return res;
@@ -3195,6 +3278,7 @@ export function App({
     audits,
     inspectedSnapshot,
     focusedReplay,
+    indicatorAlertPrefill,
     wakeupFocus,
     recentWakeups,
     webhookState,
@@ -3219,9 +3303,13 @@ export function App({
     clearAiOutputs,
     reviewDraft,
     createAlertRule,
+    openIndicatorAlertComposer,
+    clearIndicatorAlertPrefill,
     pauseAlertRule,
     resumeAlertRule,
     disableAlertRule,
+    registerChartIndicatorInstancesGetter,
+    collectChartPluginInstances,
     freezeCurrentSnapshot,
     inspectSnapshot,
     exitSnapshotReplay,

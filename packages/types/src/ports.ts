@@ -33,6 +33,7 @@ import type {
   EvidenceSnapshot,
   ListEvidenceSnapshotsFilter,
   PitQueryOptions,
+  PluginInstanceDescriptor,
   PointInTimeView,
   SnapshotPluginContextEntry,
   SnapshotReason,
@@ -40,6 +41,8 @@ import type {
 
 export interface FreezeEvidenceSnapshotOptions {
   readonly pluginContext?: readonly SnapshotPluginContextEntry[];
+  readonly pluginInstances?: readonly PluginInstanceDescriptor[];
+  readonly instanceParams?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
 export interface MarketDataRefreshResult {

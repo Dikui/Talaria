@@ -283,6 +283,17 @@ export class CoreStateStore {
         updated_ts INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS plugin_instance_configs (
+        instance_id TEXT PRIMARY KEY,
+        plugin_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        params_json TEXT NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_plugin_instance_configs_plugin
+        ON plugin_instance_configs (plugin_id, instance_id);
+
       CREATE TABLE IF NOT EXISTS chart_overlays (
         overlay_id TEXT PRIMARY KEY,
         instrument_id TEXT NOT NULL,
@@ -471,7 +482,7 @@ export class CoreStateStore {
   }
 
   listPluginConfigs(): readonly PluginConfig[] {
-    const rows = this.db
+    const singleRows = this.db
       .prepare(
         "SELECT plugin_id, enabled, params_json, updated_ts FROM plugin_configs ORDER BY plugin_id ASC",
       )
@@ -482,7 +493,7 @@ export class CoreStateStore {
       updated_ts: number;
     }>;
 
-    return rows.map((row) =>
+    const singles = singleRows.map((row) =>
       PluginConfigSchema.parse({
         pluginId: row.plugin_id,
         enabled: row.enabled === 1,
@@ -490,6 +501,73 @@ export class CoreStateStore {
         updatedTs: row.updated_ts,
       }),
     );
+
+    const instances = this.listPluginInstanceConfigs();
+    return [...singles, ...instances].sort((a, b) => {
+      if (a.pluginId !== b.pluginId) {
+        return a.pluginId < b.pluginId ? -1 : 1;
+      }
+      const ia = a.instanceId ?? "";
+      const ib = b.instanceId ?? "";
+      return ia < ib ? -1 : ia > ib ? 1 : 0;
+    });
+  }
+
+  listPluginInstanceConfigs(pluginId?: string): readonly PluginConfig[] {
+    const rows = (
+      pluginId !== undefined
+        ? this.db
+            .prepare(
+              "SELECT instance_id, plugin_id, enabled, params_json, updated_ts FROM plugin_instance_configs WHERE plugin_id = ? ORDER BY instance_id ASC",
+            )
+            .all(pluginId)
+        : this.db
+            .prepare(
+              "SELECT instance_id, plugin_id, enabled, params_json, updated_ts FROM plugin_instance_configs ORDER BY plugin_id ASC, instance_id ASC",
+            )
+            .all()
+    ) as Array<{
+      instance_id: string;
+      plugin_id: string;
+      enabled: number;
+      params_json: string;
+      updated_ts: number;
+    }>;
+
+    return rows.map((row) =>
+      PluginConfigSchema.parse({
+        pluginId: row.plugin_id,
+        instanceId: row.instance_id,
+        enabled: row.enabled === 1,
+        params: JSON.parse(row.params_json),
+        updatedTs: row.updated_ts,
+      }),
+    );
+  }
+
+  getPluginInstanceConfig(instanceId: string): PluginConfig | null {
+    const row = this.db
+      .prepare(
+        "SELECT instance_id, plugin_id, enabled, params_json, updated_ts FROM plugin_instance_configs WHERE instance_id = ?",
+      )
+      .get(instanceId) as
+      | {
+          instance_id: string;
+          plugin_id: string;
+          enabled: number;
+          params_json: string;
+          updated_ts: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return PluginConfigSchema.parse({
+      pluginId: row.plugin_id,
+      instanceId: row.instance_id,
+      enabled: row.enabled === 1,
+      params: JSON.parse(row.params_json),
+      updatedTs: row.updated_ts,
+    });
   }
 
   getPluginConfig(pluginId: string): PluginConfig | null {
@@ -517,6 +595,27 @@ export class CoreStateStore {
 
   setPluginConfig(config: PluginConfig): void {
     const parsed = PluginConfigSchema.parse(config);
+    if (parsed.instanceId !== undefined) {
+      this.db
+        .prepare(
+          `INSERT INTO plugin_instance_configs (instance_id, plugin_id, enabled, params_json, updated_ts)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(instance_id) DO UPDATE SET
+             plugin_id = excluded.plugin_id,
+             enabled = excluded.enabled,
+             params_json = excluded.params_json,
+             updated_ts = excluded.updated_ts`,
+        )
+        .run(
+          parsed.instanceId,
+          parsed.pluginId,
+          parsed.enabled ? 1 : 0,
+          JSON.stringify(parsed.params),
+          parsed.updatedTs,
+        );
+      return;
+    }
+
     this.db
       .prepare(
         `INSERT INTO plugin_configs (plugin_id, enabled, params_json, updated_ts)
@@ -532,6 +631,12 @@ export class CoreStateStore {
         JSON.stringify(parsed.params),
         parsed.updatedTs,
       );
+  }
+
+  deletePluginInstanceConfig(instanceId: string): void {
+    this.db
+      .prepare("DELETE FROM plugin_instance_configs WHERE instance_id = ?")
+      .run(instanceId);
   }
 
   getOverlay(overlayId: string): ChartOverlay | null {
@@ -684,6 +789,16 @@ export class CoreStateStore {
     });
   }
 
+  listActiveScriptOverlayPluginIds(instrumentId: string, timeframe: Timeframe): ReadonlySet<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT plugin_id FROM chart_overlays
+         WHERE instrument_id = ? AND timeframe = ? AND source = 'SCRIPT' AND active = 1 AND plugin_id IS NOT NULL`,
+      )
+      .all(instrumentId, timeframe) as Array<{ plugin_id: string }>;
+    return new Set(rows.map((r) => r.plugin_id));
+  }
+
   deactivatePluginOverlays(
     instrumentId: string,
     timeframe: Timeframe,
@@ -711,6 +826,7 @@ export class CoreStateStore {
 
   deletePluginConfig(pluginId: string): void {
     this.db.prepare("DELETE FROM plugin_configs WHERE plugin_id = ?").run(pluginId);
+    this.db.prepare("DELETE FROM plugin_instance_configs WHERE plugin_id = ?").run(pluginId);
   }
 
   editOverlayAsHuman(targetOverlayId: string, patch: HumanOverlayEditPatch): ChartOverlay {

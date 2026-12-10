@@ -1274,4 +1274,216 @@ export const plugin = {
     });
     expect((alertPrompt.messages[0]?.content as { text: string }).text).toContain("alert-1");
   });
+
+  // Provenance: Ticket 02 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("freeze_or_get_snapshot MCP tool passes through multi-instance pluginInstances and OutputSource cleanly", async () => {
+    const { client, baseTs } = await setupMcpTest();
+
+    const freezeRes = await client.callTool({
+      name: "freeze_or_get_snapshot",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        pluginInstances: [
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-50",
+            version: "1.0.0",
+            params: { length: 50 },
+            classic: true,
+            displayName: "EMA 50",
+            source: "HUMAN",
+          },
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-20",
+            version: "1.0.0",
+            params: { length: 20 },
+            classic: true,
+            displayName: "EMA 20",
+            source: "AI",
+          },
+        ],
+      },
+    });
+    expect(freezeRes.isError).toBeFalsy();
+    const frozen = parseTextContent(freezeRes as never) as {
+      snapshotId: string;
+      pluginContext?: Array<{
+        pluginId: string;
+        instanceId?: string;
+        version: string;
+        enabled: boolean;
+        params: Record<string, unknown>;
+        classic?: boolean;
+        displayName?: string;
+        source?: string;
+      }>;
+    };
+    const emaInstances = frozen.pluginContext?.filter((e) => e.pluginId === "classic.ema");
+    expect(emaInstances).toEqual([
+      {
+        pluginId: "classic.ema",
+        instanceId: "ema-20",
+        version: "1.0.0",
+        enabled: true,
+        params: { color: "#5b9cf6", length: 20, offset: 0, source: "Close" },
+        classic: true,
+        displayName: "EMA 20",
+        source: "AI",
+      },
+      {
+        pluginId: "classic.ema",
+        instanceId: "ema-50",
+        version: "1.0.0",
+        enabled: true,
+        params: { color: "#5b9cf6", length: 50, offset: 0, source: "Close" },
+        classic: true,
+        displayName: "EMA 50",
+        source: "HUMAN",
+      },
+    ]);
+    expect(frozen.pluginContext?.some((e) => e.pluginId === "structure.fvg")).toBe(true);
+
+    const getRes = await client.callTool({
+      name: "freeze_or_get_snapshot",
+      arguments: { snapshotId: frozen.snapshotId },
+    });
+    expect(getRes.isError).toBeFalsy();
+    const fetched = parseTextContent(getRes as never) as { pluginContext?: unknown[] };
+    expect(fetched.pluginContext).toEqual(frozen.pluginContext);
+  });
+
+  // Provenance: Ticket 03 & Ticket 04, ADR-0011 | Scale: medium | Kind: spec
+  it("upsert_alert supports rule-owned indicator_condition params and submit_research_scan_job forwards indicatorConditions", async () => {
+    const { client, gateway, core, baseTs } = await setupMcpTest();
+
+    // Seed HUMAN indicator_condition alert to test cross-source protection
+    await gateway.upsertAlertRule(
+      { principal: "HUMAN", actorId: "human-ui" },
+      {
+        alertId: "alert-mcp-human-ind",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Human EMA Rule",
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 20 } },
+          op: "gt",
+          rhs: { kind: "constant", value: assertDecimalStr("49000") },
+          evaluationMode: "on_bar_close",
+        },
+        createdTs: baseTs,
+        updatedTs: baseTs,
+      },
+    );
+
+    const freezeRes = await client.callTool({
+      name: "freeze_or_get_snapshot",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+      },
+    });
+    const snap = parseTextContent(freezeRes as never) as { snapshotId: string };
+
+    // AI creates an indicator_condition rule with rule-owned params
+    const upsertRes = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        alertId: "alert-mcp-ai-ind",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "AI EMA Cross",
+        condition: {
+          kind: "indicator_condition",
+          lhs: {
+            kind: "series",
+            pluginId: "classic.ema",
+            seriesKey: "ema",
+            params: { length: 20, source: "Close" },
+          },
+          op: "cross_above",
+          rhs: {
+            kind: "series",
+            pluginId: "classic.ema",
+            seriesKey: "ema",
+            params: { length: 50, source: "Close" },
+          },
+          evaluationMode: "on_bar_close",
+        },
+        snapshotId: snap.snapshotId,
+      },
+    });
+    expect(upsertRes.isError).toBeFalsy();
+    const createdRule = parseTextContent(upsertRes as never) as AlertRule;
+    expect(createdRule.source).toBe("AI");
+    expect(createdRule.condition.kind).toBe("indicator_condition");
+
+    // Modifying plugin config in core must not alter rule-owned params returned by list_alerts
+    await core.setPluginConfig({
+      pluginId: "classic.ema",
+      enabled: true,
+      params: { length: 99, source: "Open", offset: 0, color: "#5b9cf6" },
+      updatedTs: baseTs + 200_000,
+    });
+    const listRes = await client.callTool({
+      name: "list_alerts",
+      arguments: { instrumentId: "BTC-USDT-PERP" },
+    });
+    expect(listRes.isError).toBeFalsy();
+    const listed = parseTextContent(listRes as never) as AlertRule[];
+    const aiRule = listed.find((r) => r.alertId === "alert-mcp-ai-ind");
+    expect(aiRule?.condition).toEqual(createdRule.condition);
+
+    // Cross-source mutation on HUMAN indicator_condition alert must fail FORBIDDEN
+    const crossRes = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        alertId: "alert-mcp-human-ind",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Hijack",
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "price", field: "close" },
+          op: "gt",
+          rhs: { kind: "constant", value: "100" },
+          evaluationMode: "on_bar_close",
+        },
+      },
+    });
+    expect(crossRes.isError).toBe(true);
+    expect((parseTextContent(crossRes as never) as { code: string }).code).toBe("FORBIDDEN");
+
+    // submit_research_scan_job forwards indicatorConditions cleanly
+    const jobRes = await client.callTool({
+      name: "submit_research_scan_job",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 120_000,
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 20 } },
+            op: "cross_above",
+            rhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 50 } },
+            evaluationMode: "on_bar_close",
+          },
+        ],
+      },
+    });
+    expect(jobRes.isError).toBeFalsy();
+    const submittedJob = parseTextContent(jobRes as never) as {
+      jobId: string;
+      request: { indicatorConditions?: unknown[] };
+    };
+    expect(submittedJob.request.indicatorConditions).toHaveLength(1);
+  });
 });

@@ -67,6 +67,7 @@ function makeBars(count: number, startOffset = 0, instrumentId = "BINANCE:BTC-US
 
 function createResearchMockClient(options?: {
   readonly keepRunning?: boolean;
+  readonly plugins?: readonly PluginDescriptor[];
 }) {
   const recentBars = makeBars(10, 20); // tsEvent from +20h to +29h
   const olderBars = makeBars(20, 0);   // tsEvent from +0h to +19h
@@ -85,7 +86,9 @@ function createResearchMockClient(options?: {
       active: true,
     },
   ];
-  const plugins: PluginDescriptor[] = [
+  const plugins: PluginDescriptor[] = options?.plugins
+    ? [...options.plugins]
+    : [
     {
       manifest: {
         id: "structure.swing-key-level",
@@ -638,5 +641,244 @@ describe("ResearchPanel UI & chart navigation", () => {
 
     expect(await within(panel).findByTestId("research-form-error")).toBeTruthy();
     expect(submittedRequests).toHaveLength(0);
+  });
+
+  // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("supports selecting classic indicators without signalsSchema, multi-parameter sets, search filtering, and indicatorConditions submission", async () => {
+    const unifiedPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "structure.swing-key-level",
+          version: "1.0.0",
+          kind: "structure",
+          displayName: "Swing Key Levels",
+          paramsSchema: {
+            confirmBars: {
+              type: "integer",
+              label: "Confirm Bars",
+              defaultValue: 2,
+              min: 1,
+              max: 20,
+            },
+          },
+        },
+        config: {
+          pluginId: "structure.swing-key-level",
+          enabled: true,
+          params: { confirmBars: 2 },
+          updatedTs: BASE_TS,
+        },
+      },
+      {
+        manifest: {
+          id: "classic.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Exponential Moving Average",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 20, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            ema: { label: "EMA", pane: "price", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+      },
+      {
+        manifest: {
+          id: "classic.rsi",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Relative Strength Index",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 14, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            rsi: { label: "RSI", pane: "subpane", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+      },
+    ];
+
+    const { client, submittedRequests } = createResearchMockClient({ plugins: unifiedPlugins });
+    const ws = createResearchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const panel = await screen.findByTestId("panel-research");
+    const emaCheck = (await within(panel).findByTestId(
+      "research-plugin-check-classic.ema",
+    )) as HTMLInputElement;
+    const rsiCheck = within(panel).getByTestId(
+      "research-plugin-check-classic.rsi",
+    ) as HTMLInputElement;
+    const swingCheck = within(panel).getByTestId(
+      "research-plugin-check-structure.swing-key-level",
+    ) as HTMLInputElement;
+
+    // Classic plugins with config: null are selectable but not auto-checked; custom enabled plugin is checked
+    expect(swingCheck.checked).toBe(true);
+    expect(emaCheck.checked).toBe(false);
+    expect(rsiCheck.checked).toBe(false);
+
+    // Search filters classic indicators cleanly
+    const searchInput = within(panel).getByTestId("research-plugin-search") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "Relative Strength" } });
+    expect(within(panel).queryByTestId("research-plugin-check-classic.ema")).toBeNull();
+    expect(within(panel).getByTestId("research-plugin-check-classic.rsi")).toBeTruthy();
+
+    fireEvent.change(searchInput, { target: { value: "" } });
+    fireEvent.click(within(panel).getByTestId("research-plugin-check-classic.ema"));
+    expect((within(panel).getByTestId("research-plugin-check-classic.ema") as HTMLInputElement).checked).toBe(true);
+
+    // Configure multi-parameter sets for classic.ema
+    fireEvent.click(within(panel).getByTestId("research-add-set-btn"));
+    const emaLen0 = (await within(panel).findByTestId(
+      "research-param-input-0-classic.ema-length",
+    )) as HTMLInputElement;
+    const emaLen1 = within(panel).getByTestId(
+      "research-param-input-1-classic.ema-length",
+    ) as HTMLInputElement;
+    fireEvent.change(emaLen0, { target: { value: "20" } });
+    fireEvent.change(emaLen1, { target: { value: "50" } });
+
+    // Add dual-series indicatorCondition: EMA(20) cross_above EMA(50)
+    fireEvent.click(within(panel).getByTestId("research-add-condition-btn"));
+    const condLhsPlugin = within(panel).getByTestId(
+      "research-condition-0-lhs-plugin",
+    ) as HTMLSelectElement;
+    fireEvent.change(condLhsPlugin, { target: { value: "classic.ema" } });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-lhs-param-length"), {
+      target: { value: "20" },
+    });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-op-select"), {
+      target: { value: "cross_above" },
+    });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-rhs-kind"), {
+      target: { value: "series" },
+    });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-rhs-plugin"), {
+      target: { value: "classic.ema" },
+    });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-rhs-param-length"), {
+      target: { value: "50" },
+    });
+
+    fireEvent.click(within(panel).getByTestId("research-submit-btn"));
+
+    await waitFor(() => {
+      expect(submittedRequests).toHaveLength(1);
+    });
+
+    const req = submittedRequests[0]!;
+    expect(req.pluginIds).toEqual(["structure.swing-key-level", "classic.ema"]);
+    expect(req.parameterSets?.[0]?.pluginParams?.["classic.ema"]).toEqual({ length: 20 });
+    expect(req.parameterSets?.[1]?.pluginParams?.["classic.ema"]).toEqual({ length: 50 });
+    expect(req.indicatorConditions).toEqual([
+      {
+        kind: "indicator_condition",
+        lhs: {
+          kind: "series",
+          pluginId: "classic.ema",
+          seriesKey: "ema",
+          params: { length: 20 },
+        },
+        op: "cross_above",
+        rhs: {
+          kind: "series",
+          pluginId: "classic.ema",
+          seriesKey: "ema",
+          params: { length: 50 },
+        },
+        evaluationMode: "on_bar_close",
+      },
+    ]);
+  });
+
+  // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("allows submitting indicatorConditions alone without selected plugins and blocks empty plugin+condition submissions", async () => {
+    const unifiedPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "classic.rsi",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "RSI",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 14, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            rsi: { label: "RSI", pane: "subpane", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+      },
+    ];
+    const { client, submittedRequests } = createResearchMockClient({ plugins: unifiedPlugins });
+    const ws = createResearchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const panel = await screen.findByTestId("panel-research");
+    const rsiCheck = (await within(panel).findByTestId(
+      "research-plugin-check-classic.rsi",
+    )) as HTMLInputElement;
+    // Fallback auto-selected first plugin -> uncheck it
+    expect(rsiCheck.checked).toBe(true);
+    fireEvent.click(rsiCheck);
+    expect(rsiCheck.checked).toBe(false);
+
+    // Submitting with 0 plugins and 0 conditions shows validation error
+    fireEvent.click(within(panel).getByTestId("research-submit-btn"));
+    expect(await within(panel).findByTestId("research-form-error")).toBeTruthy();
+    expect(submittedRequests).toHaveLength(0);
+
+    // Add RSI > 70 condition and submit without checked plugins
+    fireEvent.click(within(panel).getByTestId("research-add-condition-btn"));
+    fireEvent.change(within(panel).getByTestId("research-condition-0-op-select"), {
+      target: { value: "gt" },
+    });
+    fireEvent.change(within(panel).getByTestId("research-condition-0-rhs-constant"), {
+      target: { value: "70" },
+    });
+
+    fireEvent.click(within(panel).getByTestId("research-submit-btn"));
+    await waitFor(() => {
+      expect(submittedRequests).toHaveLength(1);
+    });
+    expect(submittedRequests[0]?.pluginIds).toBeUndefined();
+    expect(submittedRequests[0]?.indicatorConditions).toEqual([
+      {
+        kind: "indicator_condition",
+        lhs: {
+          kind: "series",
+          pluginId: "classic.rsi",
+          seriesKey: "rsi",
+          params: { length: 14 },
+        },
+        op: "gt",
+        rhs: { kind: "constant", value: assertDecimalStr("70") },
+        evaluationMode: "on_bar_close",
+      },
+    ]);
   });
 });

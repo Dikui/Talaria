@@ -9,8 +9,11 @@
  *   4. Zero banned AGPL dependencies (@luxalgo/vela-pinets) anywhere
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const NODE_BUILTIN_MODULES = new Set(builtinModules);
 
 const MODULE_RULES = [
   {
@@ -20,6 +23,19 @@ const MODULE_RULES = [
     allowedInternal: new Set([]),
     zeroIo: true,
     noRawFloat: true,
+  },
+  {
+    id: "classic-indicators",
+    pkgName: "@talaria/classic-indicators",
+    relPrefix: "packages/classic-indicators",
+    allowedInternal: new Set([]),
+    forbiddenExternal: new Set(["@luxalgo"]),
+    forbidNodeBuiltins: true,
+    zeroIo: true,
+    // ADR-0011 bounded statistical exemption: pure single-symbol OHLCV formulas
+    // execute in IEEE-754 `number` with 9-decimal comparison rounding.
+    // Strict `noRawFloat: true` remains enforced on data-foundation, core, plugin-sdk, and plugins/.
+    noRawFloat: false,
   },
   {
     id: "plugin-sdk",
@@ -80,7 +96,7 @@ const MODULE_RULES = [
     id: "core",
     pkgName: "@talaria/core",
     relPrefix: "packages/core",
-    allowedInternal: new Set(["@talaria/types", "@talaria/plugin-sdk"]),
+    allowedInternal: new Set(["@talaria/types", "@talaria/plugin-sdk", "@talaria/classic-indicators"]),
     zeroIo: false,
     noRawFloat: true,
   },
@@ -91,6 +107,7 @@ const MODULE_RULES = [
     allowedInternal: new Set([
       "@talaria/types",
       "@talaria/plugin-sdk",
+      "@talaria/classic-indicators",
       "@talaria/data-foundation",
       "@talaria/core",
     ]),
@@ -137,7 +154,7 @@ const MODULE_RULES = [
     id: "vela",
     pkgName: "@talaria/vela",
     relPrefix: "packages/vela",
-    allowedInternal: new Set(["@talaria/vela-ui"]),
+    allowedInternal: new Set(["@talaria/vela-ui", "@talaria/classic-indicators"]),
     zeroIo: false,
     noRawFloat: false,
   },
@@ -461,7 +478,11 @@ function checkSpecifierAgainstRule({
     return;
   }
 
-  if (rule.zeroIo && ZERO_IO_BANNED_MODULES.has(specifier)) {
+  if (
+    rule.zeroIo &&
+    (ZERO_IO_BANNED_MODULES.has(specifier) ||
+      (rule.forbidNodeBuiltins && (specifier.startsWith("node:") || NODE_BUILTIN_MODULES.has(specifier))))
+  ) {
     violations.push({
       rule: "ZERO_IO_VIOLATION",
       file: relFile,

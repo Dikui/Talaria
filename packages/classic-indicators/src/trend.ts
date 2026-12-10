@@ -1,9 +1,9 @@
-import { msg } from '../../i18n/message';
-import { BULLISH, BEARISH, NEUTRAL, WARNING } from '../../palette';
-import type { ClassicIndicatorSpec } from './define';
-import { bool, num, str } from './define';
-import { STYLE, boolInput, centeredOscillator, colorInput, floatInput, gradient, lengthInput, sourceInput, transp } from './shared';
-import { sourceValues, highs, lows, closes, barsSinceHighest, barsSinceLowest, barIndex, correlation, trueRange, ema, rma, sum, highest, lowest, map, zip } from './math';
+import { msg } from './types.js';
+import { BULLISH, BEARISH, NEUTRAL, WARNING } from './palette.js';
+import type { ClassicIndicatorSpec } from './spec.js';
+import { bool, num, str } from './spec.js';
+import { STYLE, boolInput, centeredOscillator, colorInput, floatInput, gradient, lengthInput, sourceInput, transp } from './shared.js';
+import { sourceValues, highs, lows, closes, barsSinceHighest, barsSinceLowest, barIndex, correlation, trueRange, ema, rma, sum, highest, lowest, map, zip } from './math.js';
 
 /** Directional/trend-strength studies. */
 

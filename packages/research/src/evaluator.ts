@@ -9,6 +9,7 @@ import {
   type BarRecord,
   type ChartOverlayGeometry,
   type DecimalStr,
+  type IndicatorAlertCondition,
 } from "@talaria/types";
 import type {
   ChartOverlayPrimitive,
@@ -505,6 +506,85 @@ export function evaluateSignalEmissionReaction(
     touched: true,
     bounced,
     broken,
+    touchTs: activationBar.tsEvent,
+    ...(resolutionTs !== undefined ? { resolutionTs } : {}),
+    evaluatedForwardBars: forwardBars.length,
+    mfePct,
+    maePct,
+  };
+}
+
+export interface EvaluateIndicatorConditionReactionInput {
+  readonly pluginId: string;
+  readonly pluginKind: PluginKind;
+  readonly conditionKey: string;
+  readonly title: string;
+  readonly condition: IndicatorAlertCondition;
+  readonly activationBar: BarRecord;
+  readonly forwardBars: readonly BarRecord[];
+}
+
+/**
+ * Evaluates forward excursion (MFE/MAE) and directional follow-through for a triggered
+ * `indicator_condition` evaluated strictly on closed bar (`on_bar_close`).
+ */
+export function evaluateIndicatorConditionReaction(
+  input: EvaluateIndicatorConditionReactionInput,
+): ScanHitRecord {
+  const {
+    pluginId,
+    pluginKind,
+    conditionKey,
+    title,
+    condition,
+    activationBar,
+    forwardBars,
+  } = input;
+  const direction: "bullish" | "bearish" =
+    condition.op === "cross_above" || condition.op === "gt" ? "bullish" : "bearish";
+  const entryPrice = assertDecimalStr(activationBar.close);
+  const hitId = `${pluginId}:${conditionKey}:${activationBar.tsEvent}`;
+
+  let mfePct = ZERO_DECIMAL;
+  let maePct = ZERO_DECIMAL;
+  let bounced = false;
+  let resolutionTs: number | undefined;
+
+  if (forwardBars.length > 0) {
+    const excursions = computeDirectionalExcursions(
+      entryPrice,
+      direction,
+      forwardBars[0]!,
+      forwardBars.slice(1),
+      true,
+    );
+    mfePct = excursions.mfePct;
+    maePct = excursions.maePct;
+
+    const lastClose = assertDecimalStr(forwardBars[forwardBars.length - 1]!.close);
+    if (
+      (direction === "bullish" && cmpDec(lastClose, entryPrice) > 0) ||
+      (direction === "bearish" && cmpDec(lastClose, entryPrice) < 0)
+    ) {
+      bounced = true;
+      resolutionTs = forwardBars[forwardBars.length - 1]!.tsEvent;
+    }
+  }
+
+  return {
+    hitId,
+    pluginId,
+    pluginKind,
+    hitKind: "signal",
+    key: conditionKey,
+    title,
+    direction,
+    activationTs: activationBar.tsEvent,
+    activationAvailableTs: activationBar.tsAvailable,
+    referencePrice: entryPrice,
+    touched: true,
+    bounced,
+    broken: false,
     touchTs: activationBar.tsEvent,
     ...(resolutionTs !== undefined ? { resolutionTs } : {}),
     evaluatedForwardBars: forwardBars.length,

@@ -1,4 +1,4 @@
-import type { SerializedDrawing, Vela } from "@talaria/vela";
+import type { InputValue, SerializedDrawing, Vela } from "@talaria/vela";
 import {
   msg,
   registerDrawingAction,
@@ -20,6 +20,7 @@ import {
   type LiquidationRecord,
   type OrderBookSummaryRecord,
   type OutputSource,
+  type PluginInstanceDescriptor,
   type ProposalDraft,
   type SnapshotPluginContextEntry,
   type SnapshotReplayPayload,
@@ -60,7 +61,11 @@ import {
   velaTimeframeToTalaria,
 } from "./talaria-data-provider.js";
 import {
+  SNAPSHOT_REPLAY_NATIVE_TYPE,
+  TALARIA_MARKET_NATIVE_PREFIX,
   VelaCoreProjectionController,
+  collectPluginInstancesFromChart,
+  isReplayInstanceNativeType,
   resolveContractTypeForSymbol,
   type MarketDataProjectionInput,
 } from "./vela-core-projections.js";
@@ -465,6 +470,22 @@ function findNearestLogicalIndex(
   return lo;
 }
 
+type SavedLiveChartIndicator =
+  | {
+      readonly kind: "native";
+      readonly nativeType: string;
+      readonly inputs: Record<string, InputValue>;
+      readonly visible: boolean;
+    }
+  | {
+      readonly kind: "script";
+      readonly source: string;
+      readonly language?: string;
+      readonly inputs: Record<string, InputValue>;
+      readonly props: Record<string, InputValue>;
+      readonly visible: boolean;
+    };
+
 interface CellBindingRecord {
   readonly cell: VelaWorkspaceCellLike;
   readonly drawingBridge: DrawingBridge;
@@ -479,6 +500,7 @@ interface CellBindingRecord {
   liquidations: readonly LiquidationRecord[];
   orderBookSummaries: readonly OrderBookSummaryRecord[];
   bars: readonly BarRecord[];
+  savedLiveIndicators?: SavedLiveChartIndicator[];
   lockedSetSymbol?: (symbol: string) => void;
   lockedSetTimeframe?: (timeframe: string) => void;
   lockedApplyRange?: (preset: unknown) => void;
@@ -492,6 +514,7 @@ export interface VelaCellBridgeCoordinatorOptions {
   readonly gatewayClient: TalariaGatewayClient;
   readonly projectionController: VelaCoreProjectionController;
   readonly instruments?: readonly Instrument[];
+  readonly plugins?: readonly PluginDescriptor[];
   readonly defaultTimeframe?: Timeframe;
   readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
   readonly initialOverlayFilter?: OverlayFilterCriteria;
@@ -544,6 +567,7 @@ export class VelaCellBridgeCoordinator {
   private readonly onError?: (error: Error) => void;
 
   private instruments: Instrument[];
+  private plugins: PluginDescriptor[];
   private drafts: ProposalDraft[] = [];
   private overlayFilter: OverlayFilterCriteria;
   private readonly cellBindings = new Map<string, CellBindingRecord>();
@@ -575,6 +599,7 @@ export class VelaCellBridgeCoordinator {
     this.gatewayClient = options.gatewayClient;
     this.projectionController = options.projectionController;
     this.instruments = [...(options.instruments ?? [])];
+    this.plugins = [...(options.plugins ?? [])];
     this.defaultTimeframe = options.defaultTimeframe ?? "1h";
     this.defaultMarketSubpanes = [...(options.enabledMarketSubpanes ?? [])];
     this.overlayFilter = {
@@ -623,6 +648,19 @@ export class VelaCellBridgeCoordinator {
       }
       this.syncBindingOverlays(binding);
     }
+  }
+
+  setPlugins(plugins: readonly PluginDescriptor[]): void {
+    this.plugins = [...plugins];
+    this.projectionController.setPlugins(plugins);
+  }
+
+  collectActivePluginInstances(cellId?: string): PluginInstanceDescriptor[] {
+    const binding = this.resolveCellBinding(cellId);
+    if (!binding || binding.readOnly || this.snapshotReplayState.active) {
+      return [];
+    }
+    return collectPluginInstancesFromChart(binding.cell.chart, this.plugins);
   }
 
   setDrafts(drafts: readonly ProposalDraft[]): void {
@@ -871,10 +909,14 @@ export class VelaCellBridgeCoordinator {
       await this.exitSnapshotReplay();
     }
 
+    const preservingExistingSnapshotCell =
+      this.snapshotReplayState.active && this.snapshotReplayState.cellId === targetCell.id;
+    if (!preservingExistingSnapshotCell) {
+      binding.savedLiveIndicators = this.captureAndClearLiveIndicators(targetCell.chart);
+    }
+
     const previousContext: SnapshotReplayPreviousContext =
-      this.snapshotReplayState.active &&
-      this.snapshotReplayState.cellId === targetCell.id &&
-      this.snapshotReplayState.previousContext
+      preservingExistingSnapshotCell && this.snapshotReplayState.previousContext
         ? this.snapshotReplayState.previousContext
         : {
             cellId: targetCell.id,
@@ -1027,13 +1069,118 @@ export class VelaCellBridgeCoordinator {
           prevCtx.instrumentId,
           prevTalariaTf,
         );
+        this.restoreLiveIndicators(binding);
         await this.syncCell(binding.cell.id);
       } else {
+        this.restoreLiveIndicators(binding);
         this.syncBindingOverlays(binding);
       }
     }
 
     return this.snapshotReplayState;
+  }
+
+  private captureAndClearLiveIndicators(chart: Vela): SavedLiveChartIndicator[] {
+    if (typeof chart?.indicators !== "function") {
+      return [];
+    }
+    const saved: SavedLiveChartIndicator[] = [];
+    let handles: ReturnType<Vela["indicators"]>;
+    try {
+      handles = chart.indicators();
+    } catch {
+      return [];
+    }
+    for (const handle of handles) {
+      if (handle.source !== undefined) {
+        let inputs: Record<string, InputValue> = {};
+        let props: Record<string, InputValue> = {};
+        try {
+          inputs = typeof handle.inputValues === "function" ? { ...handle.inputValues() } : {};
+        } catch {
+          inputs = {};
+        }
+        try {
+          props = typeof handle.propValues === "function" ? { ...handle.propValues() } : {};
+        } catch {
+          props = {};
+        }
+        saved.push({
+          kind: "script",
+          source: handle.source,
+          ...(handle.language !== undefined ? { language: handle.language } : {}),
+          inputs,
+          props,
+          visible: handle.visible !== false,
+        });
+        try {
+          handle.remove();
+        } catch {
+          // Ignore teardown errors on mocks
+        }
+        continue;
+      }
+
+      const nativeType = handle.nativeType;
+      if (
+        !nativeType ||
+        nativeType === "volume" ||
+        nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX) ||
+        nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE ||
+        isReplayInstanceNativeType(nativeType)
+      ) {
+        continue;
+      }
+      let inputs: Record<string, InputValue> = {};
+      try {
+        inputs = typeof handle.inputValues === "function" ? { ...handle.inputValues() } : {};
+      } catch {
+        inputs = {};
+      }
+      saved.push({
+        kind: "native",
+        nativeType,
+        inputs,
+        visible: handle.visible !== false,
+      });
+      try {
+        handle.remove();
+      } catch {
+        // Ignore teardown errors on mocks
+      }
+    }
+    return saved;
+  }
+
+  private restoreLiveIndicators(binding: CellBindingRecord): void {
+    const saved = binding.savedLiveIndicators;
+    binding.savedLiveIndicators = undefined;
+    if (!saved || saved.length === 0) return;
+
+    const chart = binding.cell.chart;
+    for (const item of saved) {
+      try {
+        if (item.kind === "native") {
+          if (typeof chart.addNativeIndicator !== "function") continue;
+          const handle = chart.addNativeIndicator(item.nativeType, { inputs: { ...item.inputs } });
+          if (!item.visible && typeof handle?.setVisible === "function") {
+            handle.setVisible(false);
+          }
+        } else {
+          if (typeof chart.addIndicator !== "function") continue;
+          const handle = chart.addIndicator(item.source, {
+            ...(item.language !== undefined ? { language: item.language } : {}),
+            inputs: { ...item.inputs },
+            props: { ...item.props },
+          });
+          if (!item.visible && typeof handle?.setVisible === "function") {
+            handle.setVisible(false);
+          }
+        }
+      } catch {
+        // Ignore restoration errors on mock charts
+      }
+    }
   }
 
   async syncCell(cellId: string): Promise<void> {
@@ -2911,6 +3058,7 @@ export interface VelaCoreBridgeHandle {
   selectBarRange(startTs: number, endTs: number, cellId?: string): ChartWakeupSelection | null;
   selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null;
   clearWakeupSelection(): void;
+  collectActivePluginInstances(cellId?: string): PluginInstanceDescriptor[];
   detach(): void;
 }
 
@@ -2938,6 +3086,7 @@ export function attachVelaCoreBridge(
     gatewayClient: deps.gatewayClient,
     projectionController,
     instruments: deps.instruments,
+    plugins: deps.plugins,
     defaultTimeframe: deps.defaultTimeframe,
     enabledMarketSubpanes: deps.enabledMarketSubpanes,
     initialOverlayFilter: deps.initialOverlayFilter,
@@ -2965,7 +3114,7 @@ export function attachVelaCoreBridge(
     setOverlayFilter: (filter) => cellBridge.setOverlayFilter(filter),
     getOverlayFilter: () => cellBridge.getOverlayFilter(),
     setInstruments: (instruments) => cellBridge.setInstruments(instruments),
-    setPlugins: (plugins) => projectionController.setPlugins(plugins),
+    setPlugins: (plugins) => cellBridge.setPlugins(plugins),
     setDrafts: (drafts) => cellBridge.setDrafts(drafts),
     setEnabledMarketSubpanes: (cellId, keys) =>
       projectionController.setEnabledMarketSubpanes(cellId, keys),
@@ -2985,6 +3134,7 @@ export function attachVelaCoreBridge(
       cellBridge.selectBarRange(startTs, endTs, cellId),
     selectOverlayById: (overlayId, cellId) => cellBridge.selectOverlayById(overlayId, cellId),
     clearWakeupSelection: () => cellBridge.clearWakeupSelection(),
+    collectActivePluginInstances: (cellId) => cellBridge.collectActivePluginInstances(cellId),
     detach: () => {
       cellBridge.destroy();
       projectionController.destroy();

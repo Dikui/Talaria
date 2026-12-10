@@ -3,6 +3,7 @@ import {
   NOOP_HEALTH_REPORTER,
   ResearchScanJobRequestSchema,
   type HealthReporter,
+  type IndicatorAlertCondition,
   type ResearchScanJobProgress,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -37,6 +38,7 @@ export interface ResearchJobManagerOptions {
 interface NormalizedParameterSet {
   readonly label: string;
   readonly pluginParams: Record<string, Record<string, unknown>>;
+  readonly indicatorConditions?: readonly IndicatorAlertCondition[];
 }
 
 interface InternalResearchJob {
@@ -83,15 +85,22 @@ function mergePluginParams(
 
 function normalizeParameterSets(request: ResearchScanJobRequest): readonly NormalizedParameterSet[] {
   if (request.parameterSets && request.parameterSets.length > 0) {
-    return request.parameterSets.map((set) => ({
-      label: set.label,
-      pluginParams: mergePluginParams(request.pluginParams, set.pluginParams),
-    }));
+    return request.parameterSets.map((set) => {
+      const indicatorConditions = set.indicatorConditions ?? request.indicatorConditions;
+      return {
+        label: set.label,
+        pluginParams: mergePluginParams(request.pluginParams, set.pluginParams),
+        ...(indicatorConditions !== undefined ? { indicatorConditions } : {}),
+      };
+    });
   }
   return [
     {
       label: "Default",
       pluginParams: clonePluginParams(request.pluginParams),
+      ...(request.indicatorConditions !== undefined
+        ? { indicatorConditions: request.indicatorConditions }
+        : {}),
     },
   ];
 }
@@ -131,6 +140,9 @@ function toJobRecord(entry: InternalResearchJob): ResearchScanJobRecord {
     sets: entry.sets.map((s) => ({
       label: s.label,
       pluginParams: clonePluginParams(s.pluginParams),
+      ...(s.indicatorConditions !== undefined
+        ? { indicatorConditions: s.indicatorConditions }
+        : {}),
       report: s.report,
     })),
   };
@@ -310,6 +322,9 @@ export class ResearchJobManager {
           ...(Object.keys(paramSet.pluginParams).length > 0
             ? { pluginParams: paramSet.pluginParams }
             : {}),
+          ...(paramSet.indicatorConditions !== undefined
+            ? { indicatorConditions: paramSet.indicatorConditions }
+            : {}),
           ...(entry.request.horizonBars !== undefined
             ? { horizonBars: entry.request.horizonBars }
             : {}),
@@ -352,6 +367,9 @@ export class ResearchJobManager {
         entry.sets.push({
           label: paramSet.label,
           pluginParams: clonePluginParams(paramSet.pluginParams),
+          ...(paramSet.indicatorConditions !== undefined
+            ? { indicatorConditions: paramSet.indicatorConditions }
+            : {}),
           report,
         });
 

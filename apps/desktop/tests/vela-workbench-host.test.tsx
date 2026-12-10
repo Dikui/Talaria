@@ -16,7 +16,12 @@ import {
   type ScenePatch,
   type SerializedDrawing,
 } from "@talaria/vela";
-import { drawingActions, type WidgetContext } from "@talaria/vela/plugin";
+import {
+  drawingActions,
+  registerNativeIndicator,
+  unregisterNativeIndicator,
+  type WidgetContext,
+} from "@talaria/vela/plugin";
 import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import {
   TIMEFRAMES,
@@ -28,6 +33,7 @@ import {
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type PluginInstanceDescriptor,
   type PointInTimeView,
   type ProposalDraft,
   type SnapshotReplayPayload,
@@ -1899,5 +1905,100 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("registers chart indicator instances getter with WorkbenchContext so manual EvidenceSnapshot freeze collects active multi-instance classic & core indicators", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+
+    registerNativeIndicator({
+      type: "ema",
+      title: "EMA",
+      paneHint: "price",
+      overlay: true,
+      multiInstance: true,
+      inputsSchema: () => [{ key: "length", title: "Length", type: "int", defval: 9 }],
+      defaultInputs: () => ({ length: 9 }),
+      create: () => ({
+        start: (ctx) => ctx.emit({ series: [] }),
+        onBars: () => {},
+        onViewport: () => {},
+        setInputs: () => {},
+        suspend: () => {},
+        resume: () => {},
+        stop: () => {},
+      }),
+    });
+
+    c1.cell.chart.addNativeIndicator("ema", { inputs: { length: 20 } });
+    c1.cell.chart.addNativeIndicator("ema", { inputs: { length: 50 } });
+    await new Promise((r) => setTimeout(r, 0));
+
+    let registeredGetter: (() => readonly PluginInstanceDescriptor[]) | null = null;
+    const registerChartIndicatorInstancesGetter = vi.fn(
+      (getter: () => readonly PluginInstanceDescriptor[]) => {
+        registeredGetter = getter;
+        return () => {
+          if (registeredGetter === getter) {
+            registeredGetter = null;
+          }
+        };
+      },
+    );
+
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+    const { client } = makeFakeGatewayClient();
+
+    const { unmount } = render(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextForHost({
+          registerChartIndicatorInstancesGetter,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(registerChartIndicatorInstancesGetter).toHaveBeenCalledTimes(1);
+    expect(registeredGetter).not.toBeNull();
+
+    const instances = registeredGetter!();
+    expect(instances).toHaveLength(2);
+    expect(instances).toEqual([
+      expect.objectContaining({
+        pluginId: "classic.ema",
+        classic: true,
+        enabled: true,
+        params: { length: 20 },
+      }),
+      expect.objectContaining({
+        pluginId: "classic.ema",
+        classic: true,
+        enabled: true,
+        params: { length: 50 },
+      }),
+    ]);
+
+    unmount();
+    expect(registeredGetter).toBeNull();
+    c1.cell.chart.destroy();
+    unregisterNativeIndicator("ema");
   });
 });

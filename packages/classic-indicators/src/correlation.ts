@@ -1,9 +1,9 @@
-import { msg } from '../../i18n/message';
-import { BULLISH, BEARISH, NEUTRAL } from '../../palette';
-import type { ClassicIndicatorSpec } from './define';
-import { num, str } from './define';
-import { anchorPlot, centeredOscillator, colorInput, lengthInput, symbolInput, transp } from './shared';
-import { alignBars, closes, correlation, fill, logReturns } from './math';
+import { msg } from './types.js';
+import { BULLISH, BEARISH, NEUTRAL } from './palette.js';
+import type { ClassicIndicatorSpec } from './spec.js';
+import { num, str } from './spec.js';
+import { anchorPlot, centeredOscillator, colorInput, lengthInput, symbolInput, transp } from './shared.js';
+import { alignBars, closes, correlation, fill, logReturns } from './math.js';
 
 /** Cross-instrument correlation studies. */
 

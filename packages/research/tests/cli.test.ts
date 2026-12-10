@@ -191,4 +191,173 @@ describe("Offline Research CLI (scan & audit)", () => {
     expect(badErr).toContain("Unknown subcommand");
     expect(badOut).toBe("");
   });
+
+  it("enumerates classic + custom plugins via `list-plugins` and runs `scan` with classic params, indicator-conditions JSON, and parameter-sets", async () => {
+    const dataDir = makeTempDir();
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pluginsDir = path.resolve(here, "../../../plugins");
+
+    const closes = [
+      115, 113, 111, 109, 107, 105, 103, 101, 100, 102,
+      106, 111, 117, 122, 126, 129, 132, 134, 136, 139,
+    ];
+    const writer = new TalariaDataFoundation({ dataDir, flushThreshold: 100 });
+    const bars = closes.map((c, idx) => {
+      const prev = idx > 0 ? closes[idx - 1]! : c;
+      return makeBar(idx, String(prev), String(Math.max(prev, c) + 2), String(Math.min(prev, c) - 2), String(c));
+    });
+    for (const b of bars) {
+      await writer.ingestBar(b);
+    }
+    await writer.close();
+
+    // 1. list-plugins enumerates classic.<type> alongside custom plugins
+    let listOut = "";
+    let listErr = "";
+    const listCode = await runResearchCli(
+      ["list-plugins", "--plugins-dir", pluginsDir],
+      {
+        stdout: (chunk) => {
+          listOut += chunk;
+        },
+        stderr: (chunk) => {
+          listErr += chunk;
+        },
+      },
+    );
+    expect(listErr).toBe("");
+    expect(listCode).toBe(0);
+    const descriptors = JSON.parse(listOut) as Array<{ manifest: { id: string }; classic?: boolean }>;
+    expect(descriptors.some((d) => d.manifest.id === "classic.ema" && d.classic === true)).toBe(true);
+    expect(descriptors.some((d) => d.manifest.id === "structure.fvg" && !d.classic)).toBe(true);
+
+    // 2. scan with --plugin classic.ema --params '{"length":5}' and --indicator-conditions JSON
+    const condition = {
+      kind: "indicator_condition",
+      lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 3 } },
+      op: "cross_above",
+      rhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 7 } },
+      evaluationMode: "on_bar_close",
+    };
+
+    let scanOut = "";
+    let scanErr = "";
+    const scanCode = await runResearchCli(
+      [
+        "scan",
+        "--data-dir",
+        dataDir,
+        "--plugins-dir",
+        pluginsDir,
+        "--instrument",
+        "BTC-USDT-PERP",
+        "--timeframe",
+        "15m",
+        "--from",
+        String(bars[6]!.tsEvent),
+        "--to",
+        String(bars[16]!.tsEvent),
+        "--horizon-bars",
+        "3",
+        "--warmup-bars",
+        "20",
+        "--plugin",
+        "classic.ema",
+        "--params",
+        JSON.stringify({ length: 5 }),
+        "--indicator-conditions",
+        JSON.stringify(condition),
+      ],
+      {
+        stdout: (chunk) => {
+          scanOut += chunk;
+        },
+        stderr: (chunk) => {
+          scanErr += chunk;
+        },
+      },
+    );
+    expect(scanErr).toBe("");
+    expect(scanCode).toBe(0);
+    const scanReport = JSON.parse(scanOut) as {
+      barsScanned: number;
+      byPlugin: Record<string, { barsEvaluated: number }>;
+      hits: Array<{ pluginId: string; mfePct: string }>;
+    };
+    expect(scanReport.barsScanned).toBe(11);
+    expect(scanReport.byPlugin["classic.ema"]?.barsEvaluated).toBe(11);
+    expect(scanReport.hits.length).toBeGreaterThanOrEqual(1);
+    expect(Number(scanReport.hits[0]!.mfePct)).toBeGreaterThan(0);
+
+    // 3. scan with --parameter-sets runs multi-parameter comparison job
+    const parameterSets = [
+      {
+        label: "EMA 2/5",
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 2 } },
+            op: "cross_above",
+            rhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 5 } },
+            evaluationMode: "on_bar_close",
+          },
+        ],
+      },
+      {
+        label: "EMA 3/8",
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 3 } },
+            op: "cross_above",
+            rhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 8 } },
+            evaluationMode: "on_bar_close",
+          },
+        ],
+      },
+    ];
+    let setsOut = "";
+    let setsErr = "";
+    const setsCode = await runResearchCli(
+      [
+        "scan",
+        "--data-dir",
+        dataDir,
+        "--plugins-dir",
+        pluginsDir,
+        "--instrument",
+        "BTC-USDT-PERP",
+        "--timeframe",
+        "15m",
+        "--from",
+        String(bars[6]!.tsEvent),
+        "--to",
+        String(bars[16]!.tsEvent),
+        "--horizon-bars",
+        "3",
+        "--warmup-bars",
+        "20",
+        "--parameter-sets",
+        JSON.stringify(parameterSets),
+      ],
+      {
+        stdout: (chunk) => {
+          setsOut += chunk;
+        },
+        stderr: (chunk) => {
+          setsErr += chunk;
+        },
+      },
+    );
+    expect(setsErr).toBe("");
+    expect(setsCode).toBe(0);
+    const jobRecord = JSON.parse(setsOut) as {
+      status: string;
+      sets: Array<{ label: string; report: { hits: unknown[] } }>;
+    };
+    expect(jobRecord.status).toBe("completed");
+    expect(jobRecord.sets).toHaveLength(2);
+    expect(jobRecord.sets[0]!.label).toBe("EMA 2/5");
+    expect(jobRecord.sets[1]!.label).toBe("EMA 3/8");
+  });
 });

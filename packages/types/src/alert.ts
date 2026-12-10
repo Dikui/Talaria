@@ -7,10 +7,51 @@ export const ALERT_CONDITION_KINDS = [
   "price_cross_below",
   "overlay_touch",
   "plugin_signal",
+  "indicator_condition",
 ] as const;
 
 export const AlertConditionKindSchema = z.enum(ALERT_CONDITION_KINDS);
 export type AlertConditionKind = z.infer<typeof AlertConditionKindSchema>;
+
+export const INDICATOR_CONDITION_OPERATORS = [
+  "cross_above",
+  "cross_below",
+  "gt",
+  "lt",
+] as const;
+export const IndicatorConditionOperatorSchema = z.enum(INDICATOR_CONDITION_OPERATORS);
+export type IndicatorConditionOperator = z.infer<typeof IndicatorConditionOperatorSchema>;
+
+export const INDICATOR_PRICE_FIELDS = ["open", "high", "low", "close"] as const;
+export const IndicatorPriceFieldSchema = z.enum(INDICATOR_PRICE_FIELDS);
+export type IndicatorPriceField = z.infer<typeof IndicatorPriceFieldSchema>;
+
+export const IndicatorOperandSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("constant"),
+    value: DecimalStrSchema,
+  }),
+  z.object({
+    kind: z.literal("price"),
+    field: IndicatorPriceFieldSchema,
+  }),
+  z.object({
+    kind: z.literal("series"),
+    pluginId: z.string().min(1),
+    seriesKey: z.string().min(1),
+    params: z.record(z.string(), z.unknown()),
+  }),
+]);
+export type IndicatorOperand = z.infer<typeof IndicatorOperandSchema>;
+
+export const IndicatorAlertConditionSchema = z.object({
+  kind: z.literal("indicator_condition"),
+  lhs: IndicatorOperandSchema,
+  op: IndicatorConditionOperatorSchema,
+  rhs: IndicatorOperandSchema,
+  evaluationMode: z.literal("on_bar_close"),
+});
+export type IndicatorAlertCondition = z.infer<typeof IndicatorAlertConditionSchema>;
 
 export const ALERT_RULE_STATUSES = ["active", "paused", "deactivated"] as const;
 export const AlertRuleStatusSchema = z.enum(ALERT_RULE_STATUSES);
@@ -35,6 +76,7 @@ export const AlertConditionSchema = z.discriminatedUnion("kind", [
     pluginId: z.string().min(1),
     signalName: z.string().min(1),
   }),
+  IndicatorAlertConditionSchema,
 ]);
 
 export type AlertCondition = z.infer<typeof AlertConditionSchema>;

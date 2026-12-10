@@ -5442,16 +5442,6 @@ body,
   flex-shrink: 0;
 }
 
-.talaria-indicator-badge.badge-visual {
-  background: rgba(148, 163, 184, 0.2);
-  color: var(--vela-fg-bright, var(--talaria-fg));
-}
-
-.talaria-indicator-badge.badge-core {
-  background: rgba(56, 189, 248, 0.18);
-  color: var(--vela-accent, var(--talaria-accent));
-}
-
 .talaria-indicator-badge.badge-origin-builtin {
   background: rgba(6, 182, 212, 0.16);
   color: #0e7490;
@@ -7180,5 +7170,209 @@ body,
 
   .health-anomaly-occurrences {
     margin-left: 0;
+  }
+}
+
+/* ==========================================================================
+   Indicator Condition Alert Composer & Research Condition Builder
+   ========================================================================== */
+
+.indicator-alert-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  min-width: 0;
+}
+
+.indicator-prefill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.indicator-condition-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.indicator-operand-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-bg);
+  min-width: 0;
+}
+
+.indicator-operand-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.indicator-operand-label,
+.indicator-op-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--talaria-muted);
+  white-space: nowrap;
+}
+
+.indicator-kind-select {
+  min-width: 110px;
+  max-width: 100%;
+}
+
+.indicator-series-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.indicator-series-select-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+}
+
+.indicator-plugin-select,
+.indicator-series-select,
+.indicator-op-select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.indicator-params-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.indicator-param-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--talaria-muted);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.indicator-param-name {
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.indicator-param-field input:not([type="checkbox"]),
+.indicator-param-field select {
+  width: 72px;
+  min-width: 0;
+}
+
+.indicator-op-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.indicator-op-row .indicator-op-select {
+  flex: 1 1 auto;
+}
+
+.indicator-condition-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--talaria-muted);
+  font-size: 10.5px;
+}
+
+.research-plugin-search {
+  margin-bottom: 2px;
+}
+
+.research-plugin-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.research-plugin-group-heading {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--talaria-muted);
+  padding: 2px 0;
+  border-bottom: 1px dashed var(--talaria-border);
+}
+
+.research-plugin-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.research-conditions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.research-condition-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  min-width: 0;
+}
+
+.research-condition-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .indicator-series-select-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .indicator-operand-head,
+  .indicator-op-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .indicator-kind-select {
+    width: 100%;
   }
 }

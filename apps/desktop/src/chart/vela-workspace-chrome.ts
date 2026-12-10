@@ -1,11 +1,14 @@
+import type { IndicatorHandle, Vela } from "@talaria/vela";
 import {
   msg,
   registerIcon,
+  registerLegendAction,
   registerLocale,
   registerSidePanel,
   registerWidgetAction,
   registerWidgetAttachment,
   type DockedStrip,
+  type LegendIndicatorInfo,
   type LocalePack,
   type NativeIndicatorInfo,
   type SidebarControl,
@@ -18,10 +21,12 @@ import {
   type PluginOrigin,
   type SystemTradingMode,
 } from "@talaria/types";
-import type {
-  ExternalAgentActivitySummary,
-  PluginDescriptor,
-  PluginParamField,
+import type { IndicatorAlertPrefill } from "../renderer/context/WorkbenchContext.js";
+import {
+  isClassicPluginDescriptor,
+  type ExternalAgentActivitySummary,
+  type PluginDescriptor,
+  type PluginParamField,
 } from "../renderer/lib/gateway-client.js";
 import {
   localizePluginDisplayName,
@@ -33,6 +38,14 @@ import {
   isMarketDataSubpaneAvailable,
   type MarketDataSubpaneKey,
 } from "../renderer/lib/market-data-subpanes.js";
+import {
+  hasAlertableSeriesCapability,
+  isExemptChartIndicatorNativeType,
+  nativeTypeToCorePlugin,
+  resolvePrimarySeriesKey,
+  toClassicPluginId,
+  velaInputsToCoreParams,
+} from "./vela-core-projections.js";
 
 export const TALARIA_SIDE_PANEL_IDS = {
   drafts: "talaria.drafts",
@@ -49,6 +62,7 @@ export const TALARIA_ACTION_IDS = {
   contextPriceAlertBody: "talaria.context.price-alert-body",
   contextPriceAlertAxis: "talaria.context.price-alert-axis",
   contextWakeAiBody: "talaria.context.wake-ai-body",
+  legendCreateAlert: "talaria.legend.create-alert",
 } as const;
 
 export const TALARIA_ATTACHMENT_IDS = {
@@ -128,6 +142,8 @@ export interface TalariaChromeCallbacks {
   readonly onReloadPlugins?: () => Promise<void>;
   readonly onToggleMarketDataSubpane?: (key: MarketDataSubpaneKey) => void;
   readonly onCreatePriceAlert?: (input: TalariaQuickPriceAlertInput) => Promise<void>;
+  readonly onCreateIndicatorAlert?: (prefill: IndicatorAlertPrefill) => void;
+  readonly resolveCharts?: () => readonly Vela[];
   readonly onApplyIntradayRange?: (preset: TalariaIntradayRangePreset) => Promise<void> | void;
   readonly onPortalsChange?: (portals: TalariaChromePortals) => void;
   readonly onAlertsDockStateChange?: (state: TalariaAlertsDockState) => void;
@@ -208,6 +224,7 @@ const EMPTY_PORTALS: TalariaChromePortals = {
 };
 
 const hostStateMap = new WeakMap<HTMLElement, ChromeHostState>();
+const activeHostStates = new Set<ChromeHostState>();
 
 let chromeRegistered = false;
 let iconsAndLocalesRegistered = false;
@@ -228,6 +245,10 @@ const MSG_ACTION_WAKE_AI_BAR = msg(
   "talaria.action.wakeAiBar",
   "Select Bar for Wake AI",
 );
+const MSG_ACTION_LEGEND_CREATE_ALERT = msg(
+  "talaria.action.legendCreateAlert",
+  "Create Indicator Alert",
+);
 
 const TALARIA_LOCALE_EN: LocalePack = {
   locale: "en",
@@ -242,6 +263,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.latchingStop": "Latching Stop",
     "talaria.action.createPriceAlert": "Create Price Alert",
     "talaria.action.wakeAiBar": "Select Bar for Wake AI",
+    "talaria.action.legendCreateAlert": "Create Indicator Alert",
   },
 };
 
@@ -258,6 +280,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.latchingStop": "紧急停机",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
     "talaria.action.wakeAiBar": "选中 K 线用于唤醒 AI",
+    "talaria.action.legendCreateAlert": "设为指标预警",
   },
 };
 
@@ -398,7 +421,7 @@ export const VELA_STRUCTURE_NATIVE_TYPES: ReadonlySet<string> = new Set([
   "williams-fractal",
 ]);
 
-export function isVelaNativeStudy(info: Pick<NativeIndicatorInfo, "type">): boolean {
+function isBuiltInChartStudy(info: Pick<NativeIndicatorInfo, "type">): boolean {
   return !info.type.startsWith("talaria.");
 }
 
@@ -437,15 +460,148 @@ function getTabLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): str
   }
 }
 
-function getCapabilityBadgeText(
-  kind: "view-only" | "core-alertable",
+export const VIEWPORT_COUPLED_NATIVE_TYPES: ReadonlySet<string> = new Set(["vpvr"]);
+
+export const MULTI_SYMBOL_NATIVE_TYPES: ReadonlySet<string> = new Set([
+  "correlation-coefficient",
+  "correlation-log",
+]);
+
+function getPhysicalExceptionLabel(
+  nativeType: string,
   locale: WorkbenchLocale,
-): string {
+): { readonly kind: "viewport" | "multi-symbol"; readonly text: string; readonly tooltip: string } | null {
   const isZh = locale === "zh-CN";
-  if (kind === "view-only") {
-    return isZh ? "仅看盘" : "View Only";
+  if (VIEWPORT_COUPLED_NATIVE_TYPES.has(nativeType)) {
+    return {
+      kind: "viewport",
+      text: isZh ? "视口范围" : "Viewport",
+      tooltip: isZh
+        ? "随当前图表可见视口范围动态统计"
+        : "Viewport-coupled study computed over the visible range",
+    };
   }
-  return isZh ? "核心 · 可预警" : "Core · Alertable";
+  if (MULTI_SYMBOL_NATIVE_TYPES.has(nativeType)) {
+    return {
+      kind: "multi-symbol",
+      text: isZh ? "双标的" : "Multi-Symbol",
+      tooltip: isZh
+        ? "需双标的输入的相关性例外指标"
+        : "Dual-symbol correlation exception study",
+    };
+  }
+  return null;
+}
+
+function createPhysicalExceptionBadgeElement(
+  doc: Document,
+  nativeType: string,
+  locale: WorkbenchLocale,
+): HTMLElement | null {
+  const info = getPhysicalExceptionLabel(nativeType, locale);
+  if (!info) return null;
+  const el = doc.createElement("span");
+  el.className = `talaria-indicator-badge badge-exception-${info.kind}`;
+  el.dataset.exception = info.kind;
+  el.textContent = info.text;
+  el.title = info.tooltip;
+  el.style.border = "1px solid rgba(148, 163, 184, 0.4)";
+  el.style.background = "rgba(148, 163, 184, 0.12)";
+  el.style.color = "var(--vela-fg-muted, var(--talaria-muted))";
+  return el;
+}
+
+/**
+ * Resolves an `IndicatorAlertPrefill` payload from a chart indicator handle,
+ * freezing a snapshot of that instance's current parameters. Returns `null`
+ * for physically exempt studies (`volume`, `vpvr`, `correlation-*`) and
+ * non-series overlays/scripts.
+ */
+export function resolveLegendIndicatorAlertPrefill(
+  handle: Pick<IndicatorHandle, "id" | "title" | "source" | "nativeType" | "inputValues">,
+  plugins: readonly PluginDescriptor[],
+  locale: WorkbenchLocale,
+): IndicatorAlertPrefill | null {
+  if (handle.source !== undefined || !handle.nativeType) {
+    return null;
+  }
+  if (isExemptChartIndicatorNativeType(handle.nativeType)) {
+    return null;
+  }
+  const corePluginId = nativeTypeToCorePlugin(handle.nativeType);
+  const pluginId =
+    corePluginId ??
+    (!handle.nativeType.startsWith("talaria.") ? toClassicPluginId(handle.nativeType) : null);
+  if (!pluginId) {
+    return null;
+  }
+  if (!hasAlertableSeriesCapability(pluginId, plugins)) {
+    return null;
+  }
+  const plugin = plugins.find((p) => p.manifest.id === pluginId);
+  const seriesKey = resolvePrimarySeriesKey(pluginId, plugins);
+  let rawInputs: Record<string, unknown> = {};
+  try {
+    rawInputs = typeof handle.inputValues === "function" ? { ...handle.inputValues() } : {};
+  } catch {
+    rawInputs = {};
+  }
+  const params = plugin?.manifest.paramsSchema
+    ? velaInputsToCoreParams(
+        plugin.manifest.paramsSchema,
+        rawInputs as Parameters<typeof velaInputsToCoreParams>[1],
+      )
+    : { ...rawInputs };
+  const displayName = localizePluginDisplayName(
+    locale,
+    pluginId,
+    plugin?.manifest.displayName ?? handle.title,
+  );
+  return {
+    pluginId,
+    ...(seriesKey ? { seriesKey } : {}),
+    params,
+    displayName,
+  };
+}
+
+function findLegendIndicatorContext(
+  indicator: LegendIndicatorInfo,
+  ctx?: WidgetContext,
+): { readonly state: ChromeHostState; readonly handle: IndicatorHandle } | null {
+  const tryChart = (
+    chart: Vela | undefined,
+    state: ChromeHostState,
+  ): { readonly state: ChromeHostState; readonly handle: IndicatorHandle } | null => {
+    if (!chart || typeof chart.indicators !== "function") return null;
+    try {
+      const found = chart.indicators().find((h) => h.id === indicator.id);
+      if (found) return { state, handle: found };
+    } catch {
+      // Ignore mock chart differences
+    }
+    return null;
+  };
+
+  if (ctx) {
+    const directState = hostStateMap.get(ctx.host) ?? Array.from(activeHostStates)[0];
+    if (directState) {
+      const hit = tryChart(ctx.chart, directState);
+      if (hit) return hit;
+    }
+  }
+
+  for (const state of activeHostStates) {
+    const callbackCharts = state.callbacks.resolveCharts?.() ?? [];
+    for (const chart of callbackCharts) {
+      const hit = tryChart(chart, state);
+      if (hit) return hit;
+    }
+    const lastHit = tryChart(state.lastCtx?.chart, state);
+    if (lastHit) return lastHit;
+  }
+
+  return null;
 }
 
 function getOriginBadgeText(origin: PluginOrigin, locale: WorkbenchLocale): string {
@@ -1057,7 +1213,7 @@ function createIndicatorsDialogController(
     try {
       const list = await chartAny.availableNativeIndicators();
       const all = Array.isArray(list) ? list : [];
-      controller.nativeStudies = all.filter((item) => isVelaNativeStudy(item));
+      controller.nativeStudies = all.filter((item) => isBuiltInChartStudy(item));
     } catch {
       controller.nativeStudies = [];
     } finally {
@@ -1085,17 +1241,32 @@ function createIndicatorsDialogController(
     const query = controller.searchQuery.trim();
     const isSearching = query.length > 0;
 
-    const matchNative = (item: NativeIndicatorInfo, tabId: "market-data" | "technical" | "structure"): boolean =>
-      matchesSearch(query, [
+    const classicDescriptorByType = new Map<string, PluginDescriptor>();
+    for (const p of state.snapshot.plugins) {
+      if (isClassicPluginDescriptor(p) && p.manifest.id.startsWith("classic.")) {
+        classicDescriptorByType.set(p.manifest.id.slice("classic.".length), p);
+      }
+    }
+
+    const matchNative = (item: NativeIndicatorInfo, tabId: "market-data" | "technical" | "structure"): boolean => {
+      const classicDesc = classicDescriptorByType.get(item.type);
+      const exceptionZh = getPhysicalExceptionLabel(item.type, "zh-CN")?.text;
+      const exceptionEn = getPhysicalExceptionLabel(item.type, "en")?.text;
+      return matchesSearch(query, [
         item.title,
         item.type,
+        classicDesc?.manifest.id,
+        classicDesc?.manifest.displayName,
+        classicDesc ? localizePluginDisplayName("zh-CN", classicDesc.manifest.id, classicDesc.manifest.displayName) : undefined,
+        classicDesc ? localizePluginDisplayName("en", classicDesc.manifest.id, classicDesc.manifest.displayName) : undefined,
         getTabLabel(tabId, "zh-CN"),
         getTabLabel(tabId, "en"),
-        getCapabilityBadgeText("view-only", "zh-CN"),
-        getCapabilityBadgeText("view-only", "en"),
         getOriginBadgeText("BUILTIN", "zh-CN"),
         getOriginBadgeText("BUILTIN", "en"),
+        exceptionZh,
+        exceptionEn,
       ]);
+    };
 
     const marketNativeMatches = controller.nativeStudies.filter(
       (item) => classifyNativeStudyTab(item) === "market-data" && matchNative(item, "market-data"),
@@ -1107,13 +1278,14 @@ function createIndicatorsDialogController(
       (item) => classifyNativeStudyTab(item) === "structure" && matchNative(item, "structure"),
     );
 
-    const technicalPlugins = state.snapshot.plugins.filter(
+    const nonClassicPlugins = state.snapshot.plugins.filter((p) => !isClassicPluginDescriptor(p));
+    const technicalPlugins = nonClassicPlugins.filter(
       (p) => classifyTalariaPluginTab(p) === "technical",
     );
-    const structurePlugins = state.snapshot.plugins.filter(
+    const structurePlugins = nonClassicPlugins.filter(
       (p) => classifyTalariaPluginTab(p) === "structure",
     );
-    const signalPlugins = state.snapshot.plugins.filter(
+    const signalPlugins = nonClassicPlugins.filter(
       (p) => classifyTalariaPluginTab(p) === "signal",
     );
 
@@ -1129,8 +1301,6 @@ function createIndicatorsDialogController(
             getSubpaneLabel(k, "en"),
             getTabLabel("market-data", "zh-CN"),
             getTabLabel("market-data", "en"),
-            getCapabilityBadgeText("view-only", "zh-CN"),
-            getCapabilityBadgeText("view-only", "en"),
             getOriginBadgeText("BUILTIN", "zh-CN"),
             getOriginBadgeText("BUILTIN", "en"),
           ]),
@@ -1148,8 +1318,6 @@ function createIndicatorsDialogController(
         p.manifest.description,
         getTabLabel(tabId, "zh-CN"),
         getTabLabel(tabId, "en"),
-        getCapabilityBadgeText("core-alertable", "zh-CN"),
-        getCapabilityBadgeText("core-alertable", "en"),
         getOriginBadgeText(origin, "zh-CN"),
         getOriginBadgeText(origin, "en"),
       ]);
@@ -1306,28 +1474,36 @@ function createIndicatorsDialogController(
     const isZh = locale === "zh-CN";
     const row = doc.createElement("div");
     row.className = "talaria-indicator-row";
+    row.style.minWidth = "0";
     row.dataset.testid = `talaria-native-row-${study.type}`;
     row.dataset.tab = tabId;
     row.dataset.route = "native";
 
     const infoCol = doc.createElement("div");
     infoCol.className = "talaria-indicator-info";
+    infoCol.style.minWidth = "0";
+    infoCol.style.flex = "1 1 160px";
     const titleEl = doc.createElement("span");
     titleEl.className = "talaria-indicator-title";
     titleEl.textContent = study.title;
     titleEl.title = study.title;
+    titleEl.style.overflow = "hidden";
+    titleEl.style.textOverflow = "ellipsis";
+    titleEl.style.whiteSpace = "nowrap";
+    titleEl.style.maxWidth = "100%";
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const capBadge = doc.createElement("span");
-    capBadge.className = "talaria-indicator-badge badge-visual";
-    capBadge.dataset.badge = "view-only";
-    capBadge.textContent = getCapabilityBadgeText("view-only", locale);
     const originBadge = createOriginBadgeElement(doc, "BUILTIN", locale);
+    const exceptionBadge = createPhysicalExceptionBadgeElement(doc, study.type, locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = study.type;
-    metaRow.append(capBadge, originBadge, idLabel);
+    if (exceptionBadge) {
+      metaRow.append(originBadge, exceptionBadge, idLabel);
+    } else {
+      metaRow.append(originBadge, idLabel);
+    }
     infoCol.append(titleEl, metaRow);
 
     const actionsEl = doc.createElement("div");
@@ -1371,29 +1547,32 @@ function createIndicatorsDialogController(
     const isZh = locale === "zh-CN";
     const row = doc.createElement("div");
     row.className = `talaria-indicator-row ${active ? "is-enabled" : ""}`;
+    row.style.minWidth = "0";
     row.dataset.testid = `talaria-raw-subpane-row-${key}`;
     row.dataset.tab = "market-data";
     row.dataset.route = "gateway";
 
     const infoCol = doc.createElement("div");
     infoCol.className = "talaria-indicator-info";
+    infoCol.style.minWidth = "0";
+    infoCol.style.flex = "1 1 160px";
     const titleEl = doc.createElement("span");
     titleEl.className = "talaria-indicator-title";
     const label = getSubpaneLabel(key, locale);
     titleEl.textContent = label;
     titleEl.title = label;
+    titleEl.style.overflow = "hidden";
+    titleEl.style.textOverflow = "ellipsis";
+    titleEl.style.whiteSpace = "nowrap";
+    titleEl.style.maxWidth = "100%";
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const capBadge = doc.createElement("span");
-    capBadge.className = "talaria-indicator-badge badge-visual";
-    capBadge.dataset.badge = "view-only";
-    capBadge.textContent = getCapabilityBadgeText("view-only", locale);
     const originBadge = createOriginBadgeElement(doc, "BUILTIN", locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = `market-data.${key}`;
-    metaRow.append(capBadge, originBadge, idLabel);
+    metaRow.append(originBadge, idLabel);
     infoCol.append(titleEl, metaRow);
 
     const actionsEl = doc.createElement("div");
@@ -1448,25 +1627,28 @@ function createIndicatorsDialogController(
 
     const row = doc.createElement("div");
     row.className = "talaria-indicator-row";
+    row.style.minWidth = "0";
 
     const infoCol = doc.createElement("div");
     infoCol.className = "talaria-indicator-info";
+    infoCol.style.minWidth = "0";
+    infoCol.style.flex = "1 1 160px";
     const titleEl = doc.createElement("span");
     titleEl.className = "talaria-indicator-title";
     titleEl.textContent = displayName;
     titleEl.title = displayName;
+    titleEl.style.overflow = "hidden";
+    titleEl.style.textOverflow = "ellipsis";
+    titleEl.style.whiteSpace = "nowrap";
+    titleEl.style.maxWidth = "100%";
 
     const metaRow = doc.createElement("div");
     metaRow.className = "talaria-indicator-meta";
-    const capBadge = doc.createElement("span");
-    capBadge.className = "talaria-indicator-badge badge-core";
-    capBadge.dataset.badge = "core-alertable";
-    capBadge.textContent = getCapabilityBadgeText("core-alertable", locale);
     const originBadge = createOriginBadgeElement(doc, origin, locale);
     const idLabel = doc.createElement("span");
     idLabel.className = "talaria-indicator-id";
     idLabel.textContent = id;
-    metaRow.append(capBadge, originBadge, idLabel);
+    metaRow.append(originBadge, idLabel);
     infoCol.append(titleEl, metaRow);
 
     const actionsEl = doc.createElement("div");
@@ -2084,6 +2266,68 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
     },
   });
 
+  registerLegendAction({
+    id: TALARIA_ACTION_IDS.legendCreateAlert,
+    icon: "talaria-bell",
+    tooltip: MSG_ACTION_LEGEND_CREATE_ALERT,
+    order: 10,
+    when: (indicator) => {
+      if (indicator.source !== undefined) return false;
+      const resolved = findLegendIndicatorContext(indicator);
+      if (!resolved) return false;
+      if (resolved.state.snapshot.inSnapshotReplay) return false;
+      return (
+        resolveLegendIndicatorAlertPrefill(
+          resolved.handle,
+          resolved.state.snapshot.plugins,
+          resolved.state.snapshot.locale,
+        ) !== null
+      );
+    },
+    run: (ctx, indicator) => {
+      const resolved = findLegendIndicatorContext(indicator, ctx);
+      const state = resolved?.state ?? getOrCreateHostState(ctx.host);
+      const isZh = state.snapshot.locale === "zh-CN";
+      if (state.snapshot.inSnapshotReplay) {
+        ctx.toast(
+          isZh
+            ? "快照回放只读模式下不可创建指标预警"
+            : "Cannot create indicator alerts during read-only snapshot replay",
+          "info",
+        );
+        return;
+      }
+      const handle =
+        resolved?.handle ??
+        (typeof ctx.chart?.indicators === "function"
+          ? ctx.chart.indicators().find((h) => h.id === indicator.id)
+          : undefined);
+      if (!handle) return;
+      const prefill = resolveLegendIndicatorAlertPrefill(
+        handle,
+        state.snapshot.plugins,
+        state.snapshot.locale,
+      );
+      if (!prefill) {
+        ctx.toast(
+          isZh
+            ? "该指标不支持后台系列预警"
+            : "This indicator does not support background series alerts",
+          "info",
+        );
+        return;
+      }
+      if (!state.callbacks.onCreateIndicatorAlert) {
+        ctx.toast(
+          isZh ? "当前上下文不支持创建预警" : "Alert creation unavailable in this view",
+          "error",
+        );
+        return;
+      }
+      state.callbacks.onCreateIndicatorAlert(prefill);
+    },
+  });
+
   chromeRegistered = true;
 }
 
@@ -2094,6 +2338,7 @@ export function bindTalariaWorkspaceChrome(
 ): () => void {
   ensureTalariaWorkspaceChromeRegistered();
   const state = getOrCreateHostState(host);
+  activeHostStates.add(state);
   state.snapshot = snapshot;
   state.callbacks = callbacks;
   syncSidebarBadge(state);
@@ -2105,6 +2350,7 @@ export function bindTalariaWorkspaceChrome(
   emitAlertsDockState(state);
 
   return () => {
+    activeHostStates.delete(state);
     state.priceAlertDialog?.destroy();
     state.priceAlertDialog = null;
     state.indicatorsDialog?.destroy();

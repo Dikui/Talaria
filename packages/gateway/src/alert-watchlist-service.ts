@@ -264,6 +264,66 @@ function validateAlertConditionOrDeny(
         snapshotId,
       );
     }
+    return;
+  }
+
+  if (condition.kind === "indicator_condition") {
+    const operands = [condition.lhs, condition.rhs] as const;
+    for (const operand of operands) {
+      if (operand.kind === "series") {
+        const plugin = host.core.registry.get(operand.pluginId);
+        if (!plugin) {
+          host.denyGate(
+            ctx,
+            "overlay.write",
+            resource,
+            "BAD_REQUEST",
+            400,
+            `Unknown pluginId for indicator_condition alert: ${operand.pluginId}`,
+            snapshotId,
+          );
+        }
+        let validatedParams: Record<string, unknown>;
+        try {
+          validatedParams = host.core.registry.validateParams(operand.pluginId, operand.params);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          host.denyGate(
+            ctx,
+            "overlay.write",
+            resource,
+            "BAD_REQUEST",
+            400,
+            `Invalid params for ${operand.pluginId} in indicator_condition: ${msg}`,
+            snapshotId,
+          );
+        }
+        const dynamicResolver = plugin as {
+          resolveSeriesSchema?: (
+            params: Readonly<Record<string, unknown>>,
+          ) => Readonly<Record<string, unknown>>;
+        };
+        const seriesSchema =
+          typeof dynamicResolver.resolveSeriesSchema === "function"
+            ? dynamicResolver.resolveSeriesSchema(validatedParams)
+            : plugin.manifest.seriesSchema;
+        if (
+          seriesSchema &&
+          Object.keys(seriesSchema).length > 0 &&
+          !(operand.seriesKey in seriesSchema)
+        ) {
+          host.denyGate(
+            ctx,
+            "overlay.write",
+            resource,
+            "BAD_REQUEST",
+            400,
+            `Unknown seriesKey '${operand.seriesKey}' for plugin ${operand.pluginId}`,
+            snapshotId,
+          );
+        }
+      }
+    }
   }
 }
 

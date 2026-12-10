@@ -1,21 +1,494 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  INDICATOR_CONDITION_OPERATORS,
+  INDICATOR_PRICE_FIELDS,
   OUTPUT_SOURCES,
+  assertDecimalStr,
   resolveAlertSource,
   resolveAlertStatus,
   type AlertConditionKind,
   type AlertRule,
   type AlertTriggerEvent,
+  type IndicatorAlertCondition,
+  type IndicatorConditionOperator,
+  type IndicatorOperand,
+  type IndicatorPriceField,
   type OutputSource,
   type PluginSignalDirection,
   type SnapshotReason,
 } from "@talaria/types";
-import { useWorkbench } from "../context/WorkbenchContext.js";
-import type { PluginDescriptor } from "../lib/gateway-client.js";
-import { localizePluginDisplayName, type WorkbenchMessages } from "../lib/i18n.js";
+import { useWorkbench, type IndicatorAlertPrefill } from "../context/WorkbenchContext.js";
+import {
+  buildPluginParamDraft,
+  coercePluginParamDraft,
+  getSeriesCapablePlugins,
+  isClassicPluginDescriptor,
+  type PluginDescriptor,
+} from "../lib/gateway-client.js";
+import {
+  formatIndicatorConditionSummary,
+  localizePluginDisplayName,
+  localizePluginParamLabel,
+  localizePluginSeriesLabel,
+  type WorkbenchLocale,
+  type WorkbenchMessages,
+} from "../lib/i18n.js";
 
 export interface AlertsAuditPanelProps {
   readonly section?: "all" | "alerts" | "triggers" | "snapshots" | "audit";
+}
+
+export interface IndicatorOperandDraft {
+  readonly kind: "series" | "price" | "constant";
+  readonly pluginId: string;
+  readonly seriesKey: string;
+  readonly paramValues: Readonly<Record<string, string | boolean>>;
+  readonly extraParams?: Readonly<Record<string, unknown>>;
+  readonly priceField: IndicatorPriceField;
+  readonly constantValue: string;
+}
+
+export interface IndicatorConditionDraft {
+  readonly lhs: IndicatorOperandDraft;
+  readonly op: IndicatorConditionOperator;
+  readonly rhs: IndicatorOperandDraft;
+}
+
+export function createDefaultOperandDraft(
+  kind: "series" | "price" | "constant",
+  seriesPlugins: readonly PluginDescriptor[],
+  prefill?: {
+    readonly pluginId?: string;
+    readonly seriesKey?: string;
+    readonly params?: Readonly<Record<string, unknown>>;
+    readonly priceField?: IndicatorPriceField;
+    readonly constantValue?: string;
+  },
+): IndicatorOperandDraft {
+  const matchedPlugin =
+    (prefill?.pluginId
+      ? seriesPlugins.find((p) => p.manifest.id === prefill.pluginId)
+      : undefined) ?? seriesPlugins[0];
+  const pluginId = prefill?.pluginId ?? matchedPlugin?.manifest.id ?? "";
+  const seriesKeys = Object.keys(matchedPlugin?.manifest.seriesSchema ?? {});
+  const seriesKey =
+    prefill?.seriesKey && prefill.seriesKey.length > 0
+      ? prefill.seriesKey
+      : (seriesKeys[0] ?? "");
+  const paramValues = matchedPlugin
+    ? buildPluginParamDraft(matchedPlugin, prefill?.params)
+    : {};
+  return {
+    kind,
+    pluginId,
+    seriesKey,
+    paramValues,
+    ...(prefill?.params !== undefined ? { extraParams: { ...prefill.params } } : {}),
+    priceField: prefill?.priceField ?? "close",
+    constantValue: prefill?.constantValue ?? "",
+  };
+}
+
+export function operandDraftFromOperand(
+  operand: IndicatorOperand,
+  seriesPlugins: readonly PluginDescriptor[],
+): IndicatorOperandDraft {
+  if (operand.kind === "constant") {
+    return createDefaultOperandDraft("constant", seriesPlugins, {
+      constantValue: operand.value,
+    });
+  }
+  if (operand.kind === "price") {
+    return createDefaultOperandDraft("price", seriesPlugins, {
+      priceField: operand.field,
+    });
+  }
+  return createDefaultOperandDraft("series", seriesPlugins, {
+    pluginId: operand.pluginId,
+    seriesKey: operand.seriesKey,
+    params: operand.params,
+  });
+}
+
+export function createDefaultConditionDraft(
+  seriesPlugins: readonly PluginDescriptor[],
+): IndicatorConditionDraft {
+  return {
+    lhs: createDefaultOperandDraft(seriesPlugins.length > 0 ? "series" : "price", seriesPlugins),
+    op: "cross_above",
+    rhs: createDefaultOperandDraft("constant", seriesPlugins),
+  };
+}
+
+export function coerceOperandDraft(
+  draft: IndicatorOperandDraft,
+  pluginById: ReadonlyMap<string, PluginDescriptor>,
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
+): IndicatorOperand {
+  if (draft.kind === "constant") {
+    const raw = draft.constantValue.trim();
+    if (!raw) {
+      throw new Error(t.indicatorAlert.requiredError);
+    }
+    try {
+      return { kind: "constant", value: assertDecimalStr(raw) };
+    } catch {
+      throw new Error(t.indicatorAlert.invalidConstantError);
+    }
+  }
+  if (draft.kind === "price") {
+    return { kind: "price", field: draft.priceField };
+  }
+  const plugin = pluginById.get(draft.pluginId);
+  if (!plugin || !draft.seriesKey) {
+    throw new Error(t.indicatorAlert.requiredError);
+  }
+  const params = coercePluginParamDraft(plugin, draft.paramValues, {
+    extraParams: draft.extraParams,
+    formatIntegerError: (key, spec) =>
+      t.mustBeInteger(localizePluginParamLabel(locale, key, spec.label)),
+  });
+  return {
+    kind: "series",
+    pluginId: plugin.manifest.id,
+    seriesKey: draft.seriesKey,
+    params,
+  };
+}
+
+export function coerceIndicatorConditionDraft(
+  draft: IndicatorConditionDraft,
+  pluginById: ReadonlyMap<string, PluginDescriptor>,
+  locale: WorkbenchLocale,
+  t: WorkbenchMessages,
+): IndicatorAlertCondition {
+  return {
+    kind: "indicator_condition",
+    lhs: coerceOperandDraft(draft.lhs, pluginById, locale, t),
+    op: draft.op,
+    rhs: coerceOperandDraft(draft.rhs, pluginById, locale, t),
+    evaluationMode: "on_bar_close",
+  };
+}
+
+interface IndicatorOperandFieldsProps {
+  readonly side: "lhs" | "rhs";
+  readonly sideLabel: string;
+  readonly draft: IndicatorOperandDraft;
+  readonly seriesPlugins: readonly PluginDescriptor[];
+  readonly pluginById: ReadonlyMap<string, PluginDescriptor>;
+  readonly locale: WorkbenchLocale;
+  readonly t: WorkbenchMessages;
+  readonly testIdPrefix: string;
+  readonly onChange: (next: IndicatorOperandDraft) => void;
+}
+
+function IndicatorOperandFields({
+  side,
+  sideLabel,
+  draft,
+  seriesPlugins,
+  pluginById,
+  locale,
+  t,
+  testIdPrefix,
+  onChange,
+}: IndicatorOperandFieldsProps) {
+  const selectedPlugin =
+    pluginById.get(draft.pluginId) ??
+    seriesPlugins.find((p) => p.manifest.id === draft.pluginId) ??
+    seriesPlugins[0];
+  const seriesEntries = Object.entries(selectedPlugin?.manifest.seriesSchema ?? {});
+  const hasPrefilledMissingSeries =
+    draft.seriesKey.length > 0 && !seriesEntries.some(([k]) => k === draft.seriesKey);
+  const paramEntries = Object.entries(selectedPlugin?.manifest.paramsSchema ?? {});
+
+  const handleKindChange = (nextKind: "series" | "price" | "constant") => {
+    if (nextKind === draft.kind) return;
+    if (nextKind === "series") {
+      const targetPlugin = selectedPlugin ?? seriesPlugins[0];
+      if (!targetPlugin) {
+        onChange({ ...draft, kind: "series" });
+        return;
+      }
+      const nextSeriesKey = Object.keys(targetPlugin.manifest.seriesSchema ?? {})[0] ?? "";
+      onChange({
+        ...draft,
+        kind: "series",
+        pluginId: targetPlugin.manifest.id,
+        seriesKey: draft.pluginId === targetPlugin.manifest.id && draft.seriesKey ? draft.seriesKey : nextSeriesKey,
+        paramValues:
+          draft.pluginId === targetPlugin.manifest.id && Object.keys(draft.paramValues).length > 0
+            ? draft.paramValues
+            : buildPluginParamDraft(targetPlugin),
+      });
+      return;
+    }
+    onChange({ ...draft, kind: nextKind });
+  };
+
+  const handlePluginChange = (nextPluginId: string) => {
+    const nextPlugin = pluginById.get(nextPluginId);
+    const firstSeries = Object.keys(nextPlugin?.manifest.seriesSchema ?? {})[0] ?? "";
+    onChange({
+      ...draft,
+      pluginId: nextPluginId,
+      seriesKey: firstSeries,
+      paramValues: nextPlugin ? buildPluginParamDraft(nextPlugin) : {},
+      extraParams: undefined,
+    });
+  };
+
+  const handleParamChange = (paramKey: string, val: string | boolean) => {
+    onChange({
+      ...draft,
+      paramValues: {
+        ...draft.paramValues,
+        [paramKey]: val,
+      },
+    });
+  };
+
+  return (
+    <div className="indicator-operand-box" data-testid={`${testIdPrefix}-${side}-box`}>
+      <div className="indicator-operand-head">
+        <span className="indicator-operand-label">{sideLabel}</span>
+        <select
+          className="compact-input indicator-kind-select"
+          data-testid={`${testIdPrefix}-${side}-kind`}
+          aria-label={`${sideLabel} ${t.indicatorAlert.operandKindLabel}`}
+          value={draft.kind}
+          onChange={(e) => handleKindChange(e.target.value as "series" | "price" | "constant")}
+        >
+          <option value="series">{t.indicatorAlert.operandKinds.series}</option>
+          <option value="price">{t.indicatorAlert.operandKinds.price}</option>
+          <option value="constant">{t.indicatorAlert.operandKinds.constant}</option>
+        </select>
+      </div>
+
+      {draft.kind === "series" && (
+        seriesPlugins.length === 0 ? (
+          <div className="mono-small muted-count" data-testid={`${testIdPrefix}-${side}-empty`}>
+            {t.indicatorAlert.emptyIndicators}
+          </div>
+        ) : (
+          <div className="indicator-series-controls">
+            <div className="indicator-series-select-row">
+              <select
+                className="compact-input indicator-plugin-select"
+                data-testid={`${testIdPrefix}-${side}-plugin`}
+                aria-label={`${sideLabel} ${t.indicatorAlert.indicatorLabel}`}
+                value={selectedPlugin?.manifest.id ?? draft.pluginId}
+                onChange={(e) => handlePluginChange(e.target.value)}
+              >
+                {seriesPlugins.map((plugin) => {
+                  const id = plugin.manifest.id;
+                  const displayName = localizePluginDisplayName(
+                    locale,
+                    id,
+                    plugin.manifest.displayName,
+                  );
+                  const originTag = isClassicPluginDescriptor(plugin)
+                    ? t.indicatorAlert.classicBadge
+                    : t.indicatorAlert.customBadge;
+                  return (
+                    <option key={id} value={id}>
+                      {`${displayName} · ${originTag}`}
+                    </option>
+                  );
+                })}
+              </select>
+              <select
+                className="compact-input indicator-series-select"
+                data-testid={`${testIdPrefix}-${side}-series`}
+                aria-label={`${sideLabel} ${t.indicatorAlert.seriesLabel}`}
+                value={draft.seriesKey}
+                onChange={(e) => onChange({ ...draft, seriesKey: e.target.value })}
+              >
+                {seriesEntries.map(([key, meta]) => (
+                  <option key={key} value={key}>
+                    {localizePluginSeriesLabel(
+                      locale,
+                      selectedPlugin?.manifest.id ?? draft.pluginId,
+                      key,
+                      meta.label ?? key,
+                    )}
+                  </option>
+                ))}
+                {hasPrefilledMissingSeries && (
+                  <option value={draft.seriesKey}>{draft.seriesKey}</option>
+                )}
+              </select>
+            </div>
+
+            {paramEntries.length > 0 && (
+              <div className="indicator-params-grid">
+                {paramEntries.map(([paramKey, spec]) => {
+                  const fieldLabel = localizePluginParamLabel(
+                    locale,
+                    paramKey,
+                    spec.label ?? paramKey,
+                  );
+                  const val =
+                    draft.paramValues[paramKey] ??
+                    (spec.type === "boolean"
+                      ? Boolean(spec.defaultValue)
+                      : String(spec.defaultValue ?? ""));
+                  return (
+                    <label
+                      key={paramKey}
+                      className="indicator-param-field"
+                      title={`${selectedPlugin?.manifest.id ?? draft.pluginId}.${paramKey}`}
+                    >
+                      <span className="indicator-param-name">{fieldLabel}</span>
+                      {spec.type === "boolean" ? (
+                        <input
+                          type="checkbox"
+                          data-testid={`${testIdPrefix}-${side}-param-${paramKey}`}
+                          checked={Boolean(val)}
+                          onChange={(e) => handleParamChange(paramKey, e.target.checked)}
+                        />
+                      ) : spec.type === "enum" ? (
+                        <select
+                          className="compact-input"
+                          data-testid={`${testIdPrefix}-${side}-param-${paramKey}`}
+                          value={String(val)}
+                          onChange={(e) => handleParamChange(paramKey, e.target.value)}
+                        >
+                          {spec.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type={spec.type === "integer" ? "number" : "text"}
+                          min={spec.type === "integer" ? spec.min : undefined}
+                          max={spec.type === "integer" ? spec.max : undefined}
+                          className="compact-input"
+                          data-testid={`${testIdPrefix}-${side}-param-${paramKey}`}
+                          value={String(val)}
+                          onChange={(e) => handleParamChange(paramKey, e.target.value)}
+                        />
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )
+      )}
+
+      {draft.kind === "price" && (
+        <select
+          className="compact-input"
+          data-testid={`${testIdPrefix}-${side}-price-field`}
+          aria-label={`${sideLabel} ${t.indicatorAlert.priceFieldLabel}`}
+          value={draft.priceField}
+          onChange={(e) =>
+            onChange({ ...draft, priceField: e.target.value as IndicatorPriceField })
+          }
+        >
+          {INDICATOR_PRICE_FIELDS.map((field) => (
+            <option key={field} value={field}>
+              {t.indicatorAlert.priceFields[field]}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {draft.kind === "constant" && (
+        <input
+          type="text"
+          className="compact-input"
+          data-testid={`${testIdPrefix}-${side}-constant`}
+          aria-label={`${sideLabel} ${t.indicatorAlert.operandKinds.constant}`}
+          placeholder={t.indicatorAlert.constantPlaceholder}
+          value={draft.constantValue}
+          onChange={(e) => onChange({ ...draft, constantValue: e.target.value })}
+        />
+      )}
+    </div>
+  );
+}
+
+export interface IndicatorConditionFieldsProps {
+  readonly draft: IndicatorConditionDraft;
+  readonly seriesPlugins: readonly PluginDescriptor[];
+  readonly pluginById: ReadonlyMap<string, PluginDescriptor>;
+  readonly locale: WorkbenchLocale;
+  readonly t: WorkbenchMessages;
+  readonly testIdPrefix?: string;
+  readonly showHints?: boolean;
+  readonly onChange: (next: IndicatorConditionDraft) => void;
+}
+
+export function IndicatorConditionFields({
+  draft,
+  seriesPlugins,
+  pluginById,
+  locale,
+  t,
+  testIdPrefix = "indicator",
+  showHints = true,
+  onChange,
+}: IndicatorConditionFieldsProps) {
+  return (
+    <div className="indicator-condition-builder" data-testid={`${testIdPrefix}-condition-builder`}>
+      <IndicatorOperandFields
+        side="lhs"
+        sideLabel={t.indicatorAlert.lhsLabel}
+        draft={draft.lhs}
+        seriesPlugins={seriesPlugins}
+        pluginById={pluginById}
+        locale={locale}
+        t={t}
+        testIdPrefix={testIdPrefix}
+        onChange={(lhs) => onChange({ ...draft, lhs })}
+      />
+
+      <div className="indicator-op-row">
+        <span className="indicator-op-label">{t.indicatorAlert.opLabel}</span>
+        <select
+          className="compact-input indicator-op-select"
+          data-testid={`${testIdPrefix}-op-select`}
+          aria-label={t.indicatorAlert.opLabel}
+          value={draft.op}
+          onChange={(e) =>
+            onChange({ ...draft, op: e.target.value as IndicatorConditionOperator })
+          }
+        >
+          {INDICATOR_CONDITION_OPERATORS.map((op) => (
+            <option key={op} value={op}>
+              {t.indicatorAlert.operators[op]}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <IndicatorOperandFields
+        side="rhs"
+        sideLabel={t.indicatorAlert.rhsLabel}
+        draft={draft.rhs}
+        seriesPlugins={seriesPlugins}
+        pluginById={pluginById}
+        locale={locale}
+        t={t}
+        testIdPrefix={testIdPrefix}
+        onChange={(rhs) => onChange({ ...draft, rhs })}
+      />
+
+      {showHints && (
+        <div className="indicator-condition-hints mono-small">
+          <span>{t.indicatorAlert.evaluationModeNote}</span>
+          <span>{t.indicatorAlert.paramsHint}</span>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function formatSignalLabel(
@@ -73,7 +546,9 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     bars,
     audits,
     inspectedSnapshot,
+    indicatorAlertPrefill = null,
     createAlertRule,
+    clearIndicatorAlertPrefill,
     pauseAlertRule,
     resumeAlertRule,
     disableAlertRule,
@@ -115,6 +590,72 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     return map;
   }, [plugins]);
 
+  const seriesPlugins = useMemo(() => getSeriesCapablePlugins(plugins), [plugins]);
+  const [conditionDraft, setConditionDraft] = useState<IndicatorConditionDraft>(() =>
+    createDefaultConditionDraft(seriesPlugins),
+  );
+  const appliedPrefillRef = useRef<IndicatorAlertPrefill | null>(null);
+
+  useEffect(() => {
+    setConditionDraft((cur) => {
+      let nextLhs = cur.lhs;
+      let nextRhs = cur.rhs;
+      let changed = false;
+      if (
+        cur.lhs.kind === "series" &&
+        seriesPlugins.length > 0 &&
+        !pluginById.has(cur.lhs.pluginId)
+      ) {
+        nextLhs = createDefaultOperandDraft("series", seriesPlugins);
+        changed = true;
+      }
+      if (
+        cur.rhs.kind === "series" &&
+        seriesPlugins.length > 0 &&
+        !pluginById.has(cur.rhs.pluginId)
+      ) {
+        nextRhs = createDefaultOperandDraft("series", seriesPlugins);
+        changed = true;
+      }
+      return changed ? { ...cur, lhs: nextLhs, rhs: nextRhs } : cur;
+    });
+  }, [pluginById, seriesPlugins]);
+
+  useEffect(() => {
+    if (!indicatorAlertPrefill || appliedPrefillRef.current === indicatorAlertPrefill) {
+      return;
+    }
+    appliedPrefillRef.current = indicatorAlertPrefill;
+    setAlertKind("indicator_condition");
+    setAlertError(null);
+    const lhsDraft = createDefaultOperandDraft("series", seriesPlugins, {
+      pluginId: indicatorAlertPrefill.pluginId,
+      seriesKey: indicatorAlertPrefill.seriesKey,
+      params: indicatorAlertPrefill.params,
+    });
+    const rhsDraft = indicatorAlertPrefill.rhs
+      ? operandDraftFromOperand(indicatorAlertPrefill.rhs, seriesPlugins)
+      : createDefaultOperandDraft("constant", seriesPlugins);
+    setConditionDraft({
+      lhs: lhsDraft,
+      op: indicatorAlertPrefill.op ?? "cross_above",
+      rhs: rhsDraft,
+    });
+    if (indicatorAlertPrefill.name) {
+      setAlertName(indicatorAlertPrefill.name);
+    } else {
+      const targetPlugin = pluginById.get(indicatorAlertPrefill.pluginId);
+      const display =
+        indicatorAlertPrefill.displayName ??
+        localizePluginDisplayName(
+          locale,
+          indicatorAlertPrefill.pluginId,
+          targetPlugin?.manifest.displayName ?? indicatorAlertPrefill.pluginId,
+        );
+      setAlertName(display);
+    }
+  }, [indicatorAlertPrefill, locale, pluginById, seriesPlugins]);
+
   const signalPlugins = useMemo(
     () =>
       plugins.filter(
@@ -155,6 +696,29 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
           signalName: effectiveSignalName,
         });
         setAlertName("");
+      } catch (error) {
+        setAlertError(error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+
+    if (alertKind === "indicator_condition") {
+      if (!alertName.trim()) {
+        setAlertError(t.indicatorAlert.requiredError);
+        return;
+      }
+      try {
+        const compiled = coerceIndicatorConditionDraft(conditionDraft, pluginById, locale, t);
+        await createAlertRule({
+          name: alertName.trim(),
+          kind: "indicator_condition",
+          lhs: compiled.lhs,
+          op: compiled.op,
+          rhs: compiled.rhs,
+          evaluationMode: compiled.evaluationMode,
+        });
+        setAlertName("");
+        clearIndicatorAlertPrefill?.();
       } catch (error) {
         setAlertError(error instanceof Error ? error.message : String(error));
       }
@@ -215,12 +779,16 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
             className="compact-input"
             aria-label={t.alertKindAria}
             value={alertKind}
-            onChange={(e) => setAlertKind(e.target.value as AlertConditionKind)}
+            onChange={(e) => {
+              setAlertError(null);
+              setAlertKind(e.target.value as AlertConditionKind);
+            }}
           >
             <option value="price_cross_above">{t.alertConditions.price_cross_above}</option>
             <option value="price_cross_below">{t.alertConditions.price_cross_below}</option>
             <option value="overlay_touch">{t.alertConditions.overlay_touch}</option>
             <option value="plugin_signal">{t.alertConditions.plugin_signal}</option>
+            <option value="indicator_condition">{t.alertConditions.indicator_condition}</option>
           </select>
 
           {alertKind === "plugin_signal" ? (
@@ -270,7 +838,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 </select>
               </>
             )
-          ) : (
+          ) : alertKind === "indicator_condition" ? null : (
             <input
               type="text"
               className="compact-input price-input"
@@ -293,6 +861,40 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
             {t.createAlertBtn}
           </button>
         </form>
+
+        {alertKind === "indicator_condition" && (
+          <div className="indicator-alert-composer" data-testid="indicator-alert-composer">
+            {indicatorAlertPrefill && (
+              <div
+                className="indicator-prefill-bar"
+                data-testid="indicator-alert-prefill-badge"
+              >
+                <span className="kind-badge">{t.indicatorAlert.prefillActiveBadge}</span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  data-testid="indicator-alert-clear-prefill"
+                  onClick={() => {
+                    clearIndicatorAlertPrefill?.();
+                    appliedPrefillRef.current = null;
+                    setConditionDraft(createDefaultConditionDraft(seriesPlugins));
+                  }}
+                >
+                  {t.indicatorAlert.clearPrefillBtn}
+                </button>
+              </div>
+            )}
+            <IndicatorConditionFields
+              draft={conditionDraft}
+              seriesPlugins={seriesPlugins}
+              pluginById={pluginById}
+              locale={locale}
+              t={t}
+              testIdPrefix="indicator"
+              onChange={setConditionDraft}
+            />
+          </div>
+        )}
 
         {alertKind === "plugin_signal" && signalPlugins.length === 0 && (
           <div className="empty-state alert-empty-signal-plugins" data-testid="empty-signal-plugins">
@@ -355,6 +957,8 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
               const status = resolveAlertStatus(rule);
               const pluginRuleCondition =
                 rule.condition.kind === "plugin_signal" ? rule.condition : null;
+              const indicatorRuleCondition =
+                rule.condition.kind === "indicator_condition" ? rule.condition : null;
               const referencedPlugin = pluginRuleCondition
                 ? pluginById.get(pluginRuleCondition.pluginId)
                 : undefined;
@@ -368,6 +972,9 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 : null;
               const localizedSignalLabel = pluginRuleCondition
                 ? formatSignalLabel(pluginRuleCondition.signalName, referencedPlugin, t)
+                : null;
+              const indicatorConditionSummary = indicatorRuleCondition
+                ? formatIndicatorConditionSummary(indicatorRuleCondition, pluginById, locale, t)
                 : null;
 
               return (
@@ -391,6 +998,14 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                         >
                           {t.alertStatuses[status]}
                         </span>
+                        {indicatorRuleCondition && (
+                          <span
+                            className="kind-badge"
+                            data-testid={`alert-eval-mode-${rule.alertId}`}
+                          >
+                            {t.indicatorAlert.onBarCloseBadge}
+                          </span>
+                        )}
                         {isReferencedPluginDisabled && (
                           <span
                             className="alert-disabled-badge"
@@ -413,6 +1028,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                         {pluginRuleCondition
                           ? ` · ${localizedPluginName} (${pluginRuleCondition.pluginId}) · ${localizedSignalLabel}`
                           : ""}
+                        {indicatorConditionSummary ? ` · ${indicatorConditionSummary}` : ""}
                       </div>
                       {(rule.snapshotId || rule.actorId || rule.traceRef) && (
                         <div className="badge-row alert-attribution-row">

@@ -219,4 +219,112 @@ describe("Gateway background research scan jobs", () => {
       ),
     ).toBe(true);
   });
+
+  // Provenance: Ticket 04, ADR-0011 | Scale: medium | Kind: spec
+  it("POST /api/research/jobs accepts and forwards indicatorConditions to ResearchJobManager", async () => {
+    const dir = makeTempDir();
+    const baseTs = 1_700_000_000_000;
+    const bars = Array.from({ length: 12 }, (_, i) =>
+      makeBar(i, "49900", "50200", String(50000 + i * 10)),
+    );
+    let clock = baseTs + 900_000;
+    const now = () => {
+      clock += 100;
+      return clock;
+    };
+
+    const feed = new FixtureMarketFeed({ bars });
+    const dataFoundation = new TalariaDataFoundation({ dataDir: dir, feed, now });
+    await dataFoundation.backfill({ instrumentId: "BTC-USDT-PERP", timeframe: "1m" });
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now,
+    });
+
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now,
+    });
+
+    const server = new GatewayServer({
+      gateway,
+      dataDir: dir,
+      port: 0,
+      now,
+    });
+    const descriptor = await server.start();
+    cleanups.push(async () => {
+      await server.stop();
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    const submitRes = await fetch(`${descriptor.baseUrl}/api/research/jobs`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 600_000,
+        horizonBars: 2,
+        warmupBars: 2,
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: {
+              kind: "series",
+              pluginId: "classic.ema",
+              seriesKey: "ema",
+              params: { length: 5 },
+            },
+            op: "cross_above",
+            rhs: {
+              kind: "series",
+              pluginId: "classic.ema",
+              seriesKey: "ema",
+              params: { length: 10 },
+            },
+            evaluationMode: "on_bar_close",
+          },
+        ],
+      }),
+    });
+    expect(submitRes.status).toBe(202);
+    const created = (await submitRes.json()) as ResearchScanJobRecord;
+    expect(created.request.indicatorConditions).toHaveLength(1);
+
+    // Invalid evaluationMode must be rejected with 400 BAD_REQUEST
+    const badRes = await fetch(`${descriptor.baseUrl}/api/research/jobs`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 600_000,
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: { kind: "price", field: "close" },
+            op: "gt",
+            rhs: { kind: "constant", value: "50000" },
+            evaluationMode: "on_tick",
+          },
+        ],
+      }),
+    });
+    expect(badRes.status).toBe(400);
+  });
 });

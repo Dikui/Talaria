@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { IndicatorAlertConditionSchema } from "./alert.js";
 import {
   DecimalStrSchema,
   ResearchCoverageWarningSchema,
@@ -93,6 +94,7 @@ export const MAX_RESEARCH_PARAMETER_SETS = 5 as const;
 export const ResearchScanParameterSetSchema = z.object({
   label: z.string().trim().min(1),
   pluginParams: z.record(z.string().min(1), z.record(z.string(), z.unknown())).optional(),
+  indicatorConditions: z.array(IndicatorAlertConditionSchema).min(1).optional(),
 });
 export type ResearchScanParameterSet = z.infer<typeof ResearchScanParameterSetSchema>;
 
@@ -104,6 +106,7 @@ export const ResearchScanJobRequestSchema = z
     endTs: z.number().int().nonnegative(),
     pluginIds: z.array(z.string().min(1)).optional(),
     pluginParams: z.record(z.string().min(1), z.record(z.string(), z.unknown())).optional(),
+    indicatorConditions: z.array(IndicatorAlertConditionSchema).min(1).optional(),
     parameterSets: z
       .array(ResearchScanParameterSetSchema)
       .min(1)
@@ -134,6 +137,7 @@ export type ResearchScanJobProgress = z.infer<typeof ResearchScanJobProgressSche
 export const ResearchScanJobSetResultSchema = z.object({
   label: z.string().min(1),
   pluginParams: z.record(z.string(), z.record(z.string(), z.unknown())),
+  indicatorConditions: z.array(IndicatorAlertConditionSchema).readonly().optional(),
   report: HistoricalScanReportSchema,
 });
 export type ResearchScanJobSetResult = z.infer<typeof ResearchScanJobSetResultSchema>;

@@ -487,4 +487,176 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
 
     await foundation.close();
   });
+
+  // Provenance: Ticket 02 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("supports multi-instance SnapshotPluginContextEntry sorting, SHA-256 tamper detection, and preserves legacy SHA-256 identity", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const cutoff = t0 + 900_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      now: () => cutoff + 1_000,
+    });
+
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const queryOptions = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    };
+
+    // 1. Legacy SnapshotPluginContextEntry without instanceId must match exact legacy SHA-256
+    const legacyEntrySnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      pluginContext: [
+        {
+          pluginId: "indicator.orderflow-cvd",
+          version: "0.1.0",
+          enabled: true,
+          params: { resetWindowBars: 0 },
+        },
+      ],
+    });
+    expect(legacyEntrySnap.pluginContext).toEqual([
+      {
+        pluginId: "indicator.orderflow-cvd",
+        version: "0.1.0",
+        enabled: true,
+        params: { resetWindowBars: 0 },
+      },
+    ]);
+
+    // 2. Multi-instance classic indicator entries (same pluginId, distinct instanceId + params)
+    const multiSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      pluginContext: [
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-200",
+          version: "1.0.0",
+          enabled: true,
+          params: { source: "close", length: 200 },
+          classic: true,
+          displayName: "EMA (200)",
+          source: "HUMAN",
+        },
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-20",
+          version: "1.0.0",
+          enabled: true,
+          params: { source: "close", length: 20 },
+          classic: true,
+          displayName: "EMA (20)",
+          source: "HUMAN",
+        },
+        {
+          pluginId: "classic.ema",
+          version: "1.0.0",
+          enabled: true,
+          params: { length: 50, source: "close" },
+        },
+        {
+          pluginId: "classic.ema",
+          version: "1.0.0",
+          enabled: true,
+          params: { length: 10, source: "close" },
+        },
+      ],
+    });
+
+    // Sorted by (pluginId, instanceId ?? "", stableJson(params))
+    expect(multiSnap.pluginContext).toEqual([
+      {
+        pluginId: "classic.ema",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 10, source: "close" },
+      },
+      {
+        pluginId: "classic.ema",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 50, source: "close" },
+      },
+      {
+        pluginId: "classic.ema",
+        instanceId: "ema-20",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 20, source: "close" },
+        classic: true,
+        displayName: "EMA (20)",
+        source: "HUMAN",
+      },
+      {
+        pluginId: "classic.ema",
+        instanceId: "ema-200",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 200, source: "close" },
+        classic: true,
+        displayName: "EMA (200)",
+        source: "HUMAN",
+      },
+    ]);
+
+    const verifiedMulti = await foundation.getEvidenceSnapshot(multiSnap.snapshotId);
+    expect(verifiedMulti?.sha256).toBe(multiSnap.sha256);
+    expect(verifiedMulti?.pluginContext).toEqual(multiSnap.pluginContext);
+
+    // 3. Freezing via pluginInstances option
+    const instSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      pluginInstances: [
+        {
+          pluginId: "classic.rsi",
+          instanceId: "rsi-14",
+          params: { length: 14 },
+          classic: true,
+          source: "AI",
+        },
+      ],
+    });
+    expect(instSnap.pluginContext).toEqual([
+      {
+        pluginId: "classic.rsi",
+        instanceId: "rsi-14",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 14 },
+        classic: true,
+        source: "AI",
+      },
+    ]);
+    await foundation.close();
+
+    // 4. Tampering instanceId in SQLite plugin_context_json must fail SHA-256 verification
+    const snapDb = new DatabaseSync(path.join(dataDir, "snapshots.sqlite"));
+    const tamperedCtx = multiSnap.pluginContext!.map((entry, idx) =>
+      idx === 2 ? { ...entry, instanceId: "ema-21" } : entry,
+    );
+    snapDb
+      .prepare("UPDATE evidence_snapshots SET plugin_context_json = ? WHERE snapshot_id = ?")
+      .run(JSON.stringify(tamperedCtx), multiSnap.snapshotId);
+    snapDb.close();
+
+    const readFoundation = new TalariaDataFoundation({ dataDir, readOnly: true });
+    await expect(readFoundation.getEvidenceSnapshot(multiSnap.snapshotId)).rejects.toThrow(
+      /SHA-256 mismatch/i,
+    );
+    await readFoundation.close();
+  });
 });

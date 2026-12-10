@@ -32,11 +32,15 @@ import {
   type ChartOverlayKind,
   type ContractType,
   type CreateDownloadJobInput,
+  type FreezeEvidenceSnapshotOptions,
+  type InstanceParamsMap,
   type OutputSource,
+  type PluginInstanceDescriptor,
   type Principal,
   type ProposalDraftStatus,
   type ResearchScanJobRequest,
   type SetWebhookConfigInput,
+  type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SyncLocalDatasetsInput,
   type Timeframe,
@@ -1534,6 +1538,21 @@ export class GatewayServer {
 
       if (method === "POST" && pathname === "/api/snapshots") {
         const body = await readJsonObject(req, this.maxBodyBytes);
+        const freezeOptions: FreezeEvidenceSnapshotOptions = {
+          ...(body.pluginContext !== undefined
+            ? { pluginContext: body.pluginContext as SnapshotPluginContextEntry[] }
+            : {}),
+          ...(body.pluginInstances !== undefined
+            ? { pluginInstances: body.pluginInstances as PluginInstanceDescriptor[] }
+            : {}),
+          ...(body.instanceParams !== undefined
+            ? { instanceParams: body.instanceParams as InstanceParamsMap }
+            : {}),
+        };
+        const hasFreezeOptions =
+          freezeOptions.pluginContext !== undefined ||
+          freezeOptions.pluginInstances !== undefined ||
+          freezeOptions.instanceParams !== undefined;
         const snapshot = await this.gateway.freezeSnapshot(
           ctx,
           {
@@ -1551,6 +1570,7 @@ export class GatewayServer {
               : {}),
           },
           (body.reason as SnapshotReason | undefined) ?? "MANUAL_VIEW",
+          hasFreezeOptions ? freezeOptions : undefined,
         );
         sendJson(res, 201, snapshot);
         return;
@@ -1806,6 +1826,31 @@ export class GatewayServer {
         const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as PatchAlertRuleInput;
         const updated = await this.gateway.patchAlertRule(ctx, alertId, body);
         sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/alerts/")) {
+        const alertId = decodePathParam(pathname.slice("/api/alerts/".length));
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        if (
+          typeof body.instrumentId === "string" &&
+          typeof body.timeframe === "string" &&
+          typeof body.name === "string" &&
+          body.condition !== undefined
+        ) {
+          const saved = await this.gateway.upsertAlertRule(ctx, {
+            ...(body as unknown as Parameters<PermissionGateway["upsertAlertRule"]>[1]),
+            alertId,
+          });
+          sendJson(res, 200, saved);
+        } else {
+          const updated = await this.gateway.patchAlertRule(
+            ctx,
+            alertId,
+            body as unknown as PatchAlertRuleInput,
+          );
+          sendJson(res, 200, updated);
+        }
         return;
       }
 

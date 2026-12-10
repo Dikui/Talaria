@@ -12,6 +12,8 @@ import {
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type PluginDescriptor,
+  type PluginKind,
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
@@ -27,6 +29,7 @@ import {
 import {
   computeBarCloseTs,
   createPluginReadonlyContext,
+  type PluginComputedResult,
 } from "@talaria/plugin-sdk";
 import {
   attachExtraTimeframeBars,
@@ -34,16 +37,23 @@ import {
   executeLookAheadAudit,
   findPitViolations,
   resolveSelectedPlugins,
+  type SelectedAuditPlugin,
 } from "./audit.js";
 import { evaluateScanCoverage, resolvePluginDataRequirements } from "./coverage-guard.js";
 import { toFinDecimal } from "./decimal-stats.js";
 import {
+  evaluateIndicatorConditionReaction,
   evaluateSignalEmissionReaction,
   evaluateStructureOverlayReaction,
   hasForwardStructureProjection,
   isEvaluableStructureKind,
   summarizeHits,
 } from "./evaluator.js";
+import {
+  evaluateIndicatorConditionsOnBar,
+  resolveIndicatorConditionsPlan,
+  seriesInstanceCacheKey,
+} from "./indicator-condition.js";
 import type {
   FutureAppendInvarianceRequest,
   HistoricalScanReport,
@@ -251,11 +261,17 @@ export class ResearchScanner {
       throw new TypeError("ResearchScanner requires either dataDir or dataFoundation");
     }
 
-    this.registry =
-      options.registry ??
-      new PluginRegistry({
+    if (options.registry) {
+      this.registry = options.registry;
+      if (options.includeClassicIndicators === true) {
+        this.registry.registerClassicPlugins();
+      }
+    } else {
+      this.registry = new PluginRegistry({
         ...(options.pluginsDir ? { pluginsDir: options.pluginsDir } : {}),
+        includeClassic: options.includeClassicIndicators !== false,
       });
+    }
   }
 
   async initialize(): Promise<void> {
@@ -266,6 +282,23 @@ export class ResearchScanner {
       await this.registry.reload();
     }
     this.initialized = true;
+  }
+
+  /**
+   * Lists all mounted plugins (both classic `classic.<type>` indicators and custom `Plugin`s).
+   */
+  async listPlugins(): Promise<readonly PluginDescriptor[]> {
+    await this.initialize();
+    return this.registry.listWithMetadata().map(({ plugin, origin, removable }) => {
+      const manifestClassic = (plugin.manifest as { readonly classic?: boolean }).classic;
+      return {
+        manifest: plugin.manifest,
+        config: null,
+        origin,
+        removable,
+        ...(manifestClassic !== undefined ? { classic: manifestClassic } : {}),
+      };
+    });
   }
 
   async close(): Promise<void> {
@@ -515,12 +548,35 @@ export class ResearchScanner {
       );
     }
 
-    const selectedPlugins = resolveSelectedPlugins(
+    const conditionPlan = resolveIndicatorConditionsPlan(
       this.registry,
-      request.pluginIds,
-      request.pluginParams,
+      request.indicatorConditions,
     );
-    const requirements = resolvePluginDataRequirements(selectedPlugins, request.timeframe);
+    const hasConditions = conditionPlan.entries.length > 0;
+    const selectedPlugins =
+      request.pluginIds !== undefined || !hasConditions
+        ? resolveSelectedPlugins(this.registry, request.pluginIds, request.pluginParams)
+        : [];
+
+    const requirementPluginMap = new Map<string, SelectedAuditPlugin>();
+    for (const item of selectedPlugins) {
+      requirementPluginMap.set(
+        seriesInstanceCacheKey(item.plugin.manifest.id, item.params),
+        item,
+      );
+    }
+    for (const spec of conditionPlan.uniqueSeriesSpecs) {
+      if (!requirementPluginMap.has(spec.specKey)) {
+        requirementPluginMap.set(spec.specKey, {
+          plugin: spec.plugin,
+          params: spec.params,
+        });
+      }
+    }
+    const requirements = resolvePluginDataRequirements(
+      Array.from(requirementPluginMap.values()),
+      request.timeframe,
+    );
 
     const discovery = await this.loadDiscoveryData({
       instrumentId: request.instrumentId,
@@ -617,17 +673,26 @@ export class ResearchScanner {
     const seenSignalKeysByPlugin = new Map<string, Set<string>>();
     const hitsByPlugin = new Map<string, ScanHitRecord[]>();
     const barsEvaluatedByPlugin = new Map<string, number>();
+    const pluginKindById = new Map<string, PluginKind>();
 
     for (const { plugin } of selectedPlugins) {
       seenOverlayKeysByPlugin.set(plugin.manifest.id, new Set());
       seenSignalKeysByPlugin.set(plugin.manifest.id, new Set());
       hitsByPlugin.set(plugin.manifest.id, []);
       barsEvaluatedByPlugin.set(plugin.manifest.id, 0);
+      pluginKindById.set(plugin.manifest.id, plugin.manifest.kind);
+    }
+    for (const entry of conditionPlan.entries) {
+      if (!hitsByPlugin.has(entry.primaryPluginId)) {
+        hitsByPlugin.set(entry.primaryPluginId, []);
+        barsEvaluatedByPlugin.set(entry.primaryPluginId, 0);
+        pluginKindById.set(entry.primaryPluginId, entry.primaryPluginKind);
+      }
     }
 
     // Prime seen overlay/signal keys from the bar immediately preceding [startTs, endTs]
     // so pre-window warmup structures are not attributed to the first scanned bar.
-    if (scanIndices.length > 0 && scanIndices[0]! > 0) {
+    if (selectedPlugins.length > 0 && scanIndices.length > 0 && scanIndices[0]! > 0) {
       const preBar = allBars[scanIndices[0]! - 1]!;
       const preMaxEventTs = barCloseTs(preBar.tsEvent, request.timeframe) - 1;
       const preLimitBars = Math.max(1, warmupBars);
@@ -721,12 +786,19 @@ export class ResearchScanner {
 
       const ctx = createPluginReadonlyContext(causalPitView);
       const forwardBars = allBars.slice(pos + 1, pos + 1 + horizonBars);
+      const computedCache = new Map<string, PluginComputedResult>();
+      const evaluatedPluginsThisBar = new Set<string>();
 
       for (const { plugin, params } of selectedPlugins) {
         const pluginId = plugin.manifest.id;
-        barsEvaluatedByPlugin.set(pluginId, (barsEvaluatedByPlugin.get(pluginId) ?? 0) + 1);
+        evaluatedPluginsThisBar.add(pluginId);
 
-        const result = plugin.compute(ctx, params);
+        const cacheKey = seriesInstanceCacheKey(pluginId, params);
+        let result = computedCache.get(cacheKey);
+        if (!result) {
+          result = plugin.compute(ctx, params);
+          computedCache.set(cacheKey, result);
+        }
         const overlays = plugin.describeChartOverlays
           ? plugin.describeChartOverlays(result)
           : (result.overlays ?? []);
@@ -787,6 +859,41 @@ export class ResearchScanner {
         }
       }
 
+      if (hasConditions) {
+        const currIdx = ctx.bars.findIndex((b) => b.tsEvent === bar.tsEvent);
+        if (currIdx >= 0) {
+          const currBar = ctx.bars[currIdx]!;
+          const prevBar = currIdx > 0 ? ctx.bars[currIdx - 1] : undefined;
+          for (const entry of conditionPlan.entries) {
+            evaluatedPluginsThisBar.add(entry.primaryPluginId);
+          }
+          const matchedConditions = evaluateIndicatorConditionsOnBar({
+            plan: conditionPlan,
+            ctx,
+            currBar,
+            prevBar,
+            computedCache,
+          });
+          for (const matched of matchedConditions) {
+            const hit = evaluateIndicatorConditionReaction({
+              pluginId: matched.entry.primaryPluginId,
+              pluginKind: matched.entry.primaryPluginKind,
+              conditionKey: matched.entry.conditionKey,
+              title: matched.entry.title,
+              condition: matched.entry.condition,
+              activationBar: bar,
+              forwardBars,
+            });
+            hitsByPlugin.get(matched.entry.primaryPluginId)!.push(hit);
+            allHits.push(hit);
+          }
+        }
+      }
+
+      for (const pluginId of evaluatedPluginsThisBar) {
+        barsEvaluatedByPlugin.set(pluginId, (barsEvaluatedByPlugin.get(pluginId) ?? 0) + 1);
+      }
+
       const barsProcessed = stepIdx + 1;
       if (barsProcessed % progressStep === 0 || barsProcessed === totalBars) {
         onProgress?.({ barsProcessed, totalBars });
@@ -799,13 +906,12 @@ export class ResearchScanner {
     }
 
     const byPlugin: Record<string, PluginScanBreakdown> = {};
-    for (const { plugin } of selectedPlugins) {
-      const pluginId = plugin.manifest.id;
+    for (const [pluginId, pluginHits] of hitsByPlugin.entries()) {
       byPlugin[pluginId] = {
         pluginId,
-        pluginKind: plugin.manifest.kind,
+        pluginKind: pluginKindById.get(pluginId) ?? "indicator",
         barsEvaluated: barsEvaluatedByPlugin.get(pluginId) ?? 0,
-        summary: summarizeHits(hitsByPlugin.get(pluginId) ?? []),
+        summary: summarizeHits(pluginHits),
       };
     }
 

@@ -1,0 +1,47 @@
+{
+  "name": "@talaria/classic-indicators",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./math": {
+      "types": "./src/math.ts",
+      "development": "./src/math.ts",
+      "import": "./dist/math.js",
+      "default": "./dist/math.js"
+    },
+    "./shared": {
+      "types": "./src/shared.ts",
+      "development": "./src/shared.ts",
+      "import": "./dist/shared.js",
+      "default": "./dist/shared.js"
+    },
+    "./labels": {
+      "types": "./src/labels.ts",
+      "development": "./src/labels.ts",
+      "import": "./dist/labels.js",
+      "default": "./dist/labels.js"
+    },
+    "./compare": {
+      "types": "./src/compare.ts",
+      "development": "./src/compare.ts",
+      "import": "./dist/compare.js",
+      "default": "./dist/compare.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests"
+  }
+}

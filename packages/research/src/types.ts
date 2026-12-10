@@ -3,6 +3,7 @@ import type {
   DecimalStr,
   HealthReporter,
   HistoricalScanReport,
+  IndicatorAlertCondition,
   PluginScanBreakdown,
   ReactionMetricsSummary,
   ScanHitRecord,
@@ -22,6 +23,7 @@ export interface ResearchScannerOptions {
   readonly dataFoundation?: DataFoundationPort;
   readonly pluginsDir?: string;
   readonly registry?: PluginRegistry;
+  readonly includeClassicIndicators?: boolean;
   readonly healthReporter?: HealthReporter;
   readonly now?: () => number;
   readonly discoveryPageSize?: number;
@@ -45,6 +47,7 @@ export interface HistoricalScanRequest {
   readonly endTs: number;
   readonly pluginIds?: readonly string[];
   readonly pluginParams?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly indicatorConditions?: readonly IndicatorAlertCondition[];
   readonly horizonBars?: number;
   readonly warmupBars?: number;
   readonly touchTolerancePct?: DecimalStr;
@@ -70,6 +73,7 @@ export interface FutureAppendInvarianceRequest {
   readonly pluginIds?: readonly string[];
   readonly pluginParams?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly warmupBars?: number;
+  readonly includeClassicIndicators?: boolean;
 }
 
 export interface LookAheadMismatch {

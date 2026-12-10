@@ -60,14 +60,19 @@ import {
 import type { VelaWorkspaceCellLike } from "../src/chart/vela-cell-bridge.js";
 import { TALARIA_ACTION_IDS } from "../src/chart/vela-workspace-chrome.js";
 import { App } from "../src/renderer/App.js";
+import { AlertsAuditPanel } from "../src/renderer/components/AlertsAuditPanel.js";
 import type { VelaWorkspaceLike } from "../src/renderer/components/VelaWorkbenchHost.js";
+import {
+  WorkbenchContext,
+  type WorkbenchContextValue,
+} from "../src/renderer/context/WorkbenchContext.js";
 import {
   GatewayHttpError,
   type ChartStateResponse,
   type PluginDescriptor,
   type TalariaGatewayClient,
 } from "../src/renderer/lib/gateway-client.js";
-import { localizePluginDisplayName } from "../src/renderer/lib/i18n.js";
+import { getWorkbenchMessages, localizePluginDisplayName } from "../src/renderer/lib/i18n.js";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -2598,7 +2603,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
 
     await waitFor(() => {
       const row = within(dialog).getByTestId("talaria-core-row-indicator.ai-hot-sma");
-      expect(row.textContent).toContain("Core · Alertable");
+      expect(row.textContent).not.toContain("Core · Alertable");
+      expect(row.textContent).not.toContain("View Only");
       expect(row.textContent).toContain("AI");
     });
 
@@ -2934,6 +2940,328 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(screen.getByTestId("statusbar-upstream-feed").getAttribute("data-upstream-state")).toBe(
         "LIVE",
       );
+    });
+  });
+
+  // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("creates indicator_condition alerts (constant threshold, price comparison, and dual-series cross with independent params) across zh-CN/en and 390px/1440px", async () => {
+    const setViewportWidth = (width: number) => {
+      Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: width });
+      window.dispatchEvent(new Event("resize"));
+    };
+    setViewportWidth(1440);
+
+    const classicPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "classic.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Exponential Moving Average With Very Long Responsive Title",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 20, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            ema: { label: "EMA", pane: "price", style: "line" },
+          },
+        },
+        classic: true,
+        config: {
+          pluginId: "classic.ema",
+          enabled: false,
+          params: { length: 100 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "classic.rsi",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Relative Strength Index",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 14, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            rsi: { label: "RSI", pane: "subpane", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+      },
+    ];
+
+    const { client, calls } = makeFakeGatewayClient({
+      alerts: [],
+      plugins: classicPlugins,
+    });
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("vela-alerts-dock-toggle"));
+    fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-alerts"));
+    const panel = await screen.findByTestId("panel-alerts-audit");
+
+    // Empty alerts state shown initially
+    expect(within(panel).getByTestId("empty-alerts")).toBeTruthy();
+
+    // Switch alert condition kind to indicator_condition
+    const kindSelect = within(panel).getByLabelText("预警触发条件") as HTMLSelectElement;
+    fireEvent.change(kindSelect, { target: { value: "indicator_condition" } });
+
+    expect(await within(panel).findByTestId("indicator-alert-composer")).toBeTruthy();
+
+    // 1. Validation rejects non-numeric constant
+    fireEvent.change(within(panel).getByLabelText("预警名称"), {
+      target: { value: "Bad Constant" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-constant"), {
+      target: { value: "abc" },
+    });
+    fireEvent.click(within(panel).getByText("新建预警"));
+    expect(panel.textContent).toContain("常量值必须为合法数字");
+    expect(calls.upsertAlertRule).not.toHaveBeenCalled();
+
+    // 2. Dual-series cross: EMA(20) cross_above EMA(50) with independent params
+    fireEvent.change(within(panel).getByLabelText("预警名称"), {
+      target: { value: "EMA 20/50 Golden Cross" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-lhs-plugin"), {
+      target: { value: "classic.ema" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-lhs-param-length"), {
+      target: { value: "20" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-op-select"), {
+      target: { value: "cross_above" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-kind"), {
+      target: { value: "series" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-plugin"), {
+      target: { value: "classic.ema" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-param-length"), {
+      target: { value: "50" },
+    });
+
+    fireEvent.click(within(panel).getByText("新建预警"));
+
+    await waitFor(() => {
+      expect(calls.upsertAlertRule).toHaveBeenCalledTimes(1);
+    });
+    const createdDual = calls.upsertAlertRule.mock.calls[0]![0] as AlertRule;
+    expect(createdDual.condition).toEqual({
+      kind: "indicator_condition",
+      lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 20 } },
+      op: "cross_above",
+      rhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 50 } },
+      evaluationMode: "on_bar_close",
+    });
+
+    // Rule card shows On Bar Close badge, readable summary, and NEVER shows disabled plugin warning for indicator_condition
+    await waitFor(() => {
+      const card = within(panel).getByTestId(`alert-card-${createdDual.alertId}`);
+      expect(within(card).getByTestId(`alert-eval-mode-${createdDual.alertId}`).textContent).toBe("收盘确认");
+      expect(within(card).queryByTestId(`alert-plugin-disabled-${createdDual.alertId}`)).toBeNull();
+      expect(card.textContent).toContain("length=20");
+      expect(card.textContent).toContain("length=50");
+      expect(card.textContent).toContain("上穿");
+    });
+
+    // 3. Switch to English & 390px mobile viewport and create RSI(14) > 70 constant alert
+    fireEvent.click(screen.getByTestId("locale-toggle"));
+    setViewportWidth(390);
+    await waitFor(() => {
+      expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
+    });
+
+    fireEvent.change(within(panel).getByLabelText("Alert name"), {
+      target: { value: "RSI Overbought" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-lhs-plugin"), {
+      target: { value: "classic.rsi" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-lhs-param-length"), {
+      target: { value: "14" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-op-select"), {
+      target: { value: "gt" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-kind"), {
+      target: { value: "constant" },
+    });
+    fireEvent.change(within(panel).getByTestId("indicator-rhs-constant"), {
+      target: { value: "70" },
+    });
+    fireEvent.click(within(panel).getByText("Create Alert"));
+
+    await waitFor(() => {
+      expect(calls.upsertAlertRule).toHaveBeenCalledTimes(2);
+    });
+    const createdConst = calls.upsertAlertRule.mock.calls[1]![0] as AlertRule;
+    expect(createdConst.condition).toEqual({
+      kind: "indicator_condition",
+      lhs: { kind: "series", pluginId: "classic.rsi", seriesKey: "rsi", params: { length: 14 } },
+      op: "gt",
+      rhs: { kind: "constant", value: assertDecimalStr("70") },
+      evaluationMode: "on_bar_close",
+    });
+    await waitFor(() => {
+      const card = within(panel).getByTestId(`alert-card-${createdConst.alertId}`);
+      expect(within(card).getByTestId(`alert-eval-mode-${createdConst.alertId}`).textContent).toBe("On Bar Close");
+      expect(card.textContent).toContain("Greater Than (>)");
+      expect(card.textContent).toContain("70");
+    });
+  });
+
+  // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: small | Kind: spec
+  it("prefills AlertsAuditPanel indicator_condition composer from WorkbenchContext indicatorAlertPrefill and clears on reset/submit", async () => {
+    const createAlertRuleSpy = vi.fn(async () => {});
+    const clearPrefillSpy = vi.fn();
+    const plugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "classic.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "EMA",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 20, min: 1, max: 500 },
+          },
+          seriesSchema: {
+            ema: { label: "EMA", pane: "price", style: "line" },
+          },
+        },
+        classic: true,
+        config: {
+          pluginId: "classic.ema",
+          enabled: true,
+          params: { length: 9 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+    ];
+
+    const messages = getWorkbenchMessages("en");
+    const mockCtx: WorkbenchContextValue = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      activeInstrument: null,
+      activeVenue: "binance",
+      timeframe: "1h",
+      venues: [],
+      venueCapabilities: [],
+      instruments: [],
+      theme: "dark",
+      locale: "en",
+      messages,
+      wsStatus: "connected",
+      systemMode: "ANALYSIS_ONLY",
+      keepDaemonOnClose: false,
+      loading: false,
+      errorBanner: null,
+      bars: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      latestDerivatives: {},
+      latestOrderBook: null,
+      recentLiquidations: [],
+      microstructureCoverage: null,
+      pinnedCollectors: [],
+      feedStatuses: [],
+      downloadJobs: [],
+      localDatasets: [],
+      viewingCacheStats: null,
+      overlays: [],
+      filteredOverlays: [],
+      activeSources: ["HUMAN", "SCRIPT", "AI"],
+      activeKindGroups: ["KEY_LEVEL", "MARKET_STRUCTURE", "TRENDLINE", "CHANNEL", "ANNOTATION", "DRAWING"],
+      plugins,
+      drafts: [],
+      alerts: [],
+      triggers: [],
+      audits: [],
+      inspectedSnapshot: null,
+      indicatorAlertPrefill: {
+        pluginId: "classic.ema",
+        seriesKey: "ema",
+        params: { length: 21 },
+        op: "cross_above",
+        rhs: { kind: "price", field: "close" },
+        name: "EMA(21) Price Cross",
+        nonce: 1,
+      },
+      setInstrumentId: () => {},
+      setTimeframe: () => {},
+      discoverVenueInstruments: async () => [],
+      selectInstrumentFromVenue: async () => {},
+      setLocale: () => {},
+      toggleLocale: () => {},
+      toggleTheme: () => {},
+      toggleKeepDaemonOnClose: async () => {},
+      toggleSourceFilter: () => {},
+      toggleKindGroupFilter: () => {},
+      togglePlugin: async () => {},
+      addHumanKeyLevel: async () => {},
+      editOverlayAsHuman: async () => {},
+      reviewDraft: async () => {},
+      createAlertRule: createAlertRuleSpy,
+      clearIndicatorAlertPrefill: clearPrefillSpy,
+      disableAlertRule: async () => {},
+      inspectSnapshot: async () => {},
+      clearInspectedSnapshot: () => {},
+      triggerLatchingStop: async () => {},
+      releaseLatchingStop: async () => {},
+      openDownloadsModal: () => {},
+      enqueueDownloadJob: async () => {
+        throw new Error("unused");
+      },
+      controlDownloadJob: async () => {},
+      refreshLocalDatasets: async () => {},
+      syncLocalDatasets: async () => {
+        throw new Error("unused");
+      },
+      togglePinnedCollector: async () => {},
+      refreshAll: async () => {},
+    };
+
+    render(
+      <WorkbenchContext.Provider value={mockCtx}>
+        <AlertsAuditPanel section="alerts" />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(await screen.findByTestId("indicator-alert-prefill-badge")).toBeTruthy();
+    expect((screen.getByLabelText("Alert name") as HTMLInputElement).value).toBe("EMA(21) Price Cross");
+    expect((screen.getByTestId("indicator-lhs-plugin") as HTMLSelectElement).value).toBe("classic.ema");
+    expect((screen.getByTestId("indicator-lhs-param-length") as HTMLInputElement).value).toBe("21");
+    expect((screen.getByTestId("indicator-rhs-kind") as HTMLSelectElement).value).toBe("price");
+    expect((screen.getByTestId("indicator-rhs-price-field") as HTMLSelectElement).value).toBe("close");
+
+    fireEvent.click(screen.getByText("Create Alert"));
+
+    await waitFor(() => {
+      expect(createAlertRuleSpy).toHaveBeenCalledWith({
+        name: "EMA(21) Price Cross",
+        kind: "indicator_condition",
+        lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 21 } },
+        op: "cross_above",
+        rhs: { kind: "price", field: "close" },
+        evaluationMode: "on_bar_close",
+      });
+      expect(clearPrefillSpy).toHaveBeenCalled();
     });
   });
 });

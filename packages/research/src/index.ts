@@ -12,13 +12,25 @@ export {
   interpolateLinePrice,
 } from "./decimal-stats.js";
 export {
+  evaluateIndicatorConditionReaction,
   evaluateSignalEmissionReaction,
   evaluateStructureOverlayReaction,
   isEvaluableStructureKind,
   summarizeHits,
+  type EvaluateIndicatorConditionReactionInput,
   type EvaluateSignalReactionInput,
   type EvaluateStructureReactionInput,
 } from "./evaluator.js";
+export {
+  describeIndicatorOperand,
+  evaluateIndicatorConditionsOnBar,
+  resolveIndicatorConditionsPlan,
+  seriesInstanceCacheKey,
+  type MatchedIndicatorCondition,
+  type ResolvedConditionEntry,
+  type ResolvedIndicatorConditionsPlan,
+  type ValidatedConditionSeriesSpec,
+} from "./indicator-condition.js";
 export {
   evaluateScanCoverage,
   resolvePluginDataRequirements,
@@ -36,6 +48,11 @@ export {
   createResearchScanner,
 } from "./scanner.js";
 export type {
+  IndicatorAlertCondition,
+  IndicatorConditionOperator,
+  IndicatorOperand,
+  IndicatorPriceField,
+  PluginDescriptor,
   ResearchCoverageDataKind,
   ResearchCoverageWarning,
   ResearchCoverageWarningCode,

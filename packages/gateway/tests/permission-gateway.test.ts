@@ -1647,4 +1647,295 @@ describe("PermissionGateway", () => {
       ),
     ).toBe(true);
   });
+
+  // Provenance: Ticket 02 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("freezes, verifies, and replays multi-instance pluginInstances & instanceParams while preserving OutputSource, RBAC, and audits", async () => {
+    const { gateway, core, baseTs } = await setupGateway();
+    core.registry.registerPlugin({
+      manifest: {
+        id: "classic.ema-test",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "EMA Test",
+        paramsSchema: {
+          length: { type: "integer", label: "Length", defaultValue: 20, min: 1, max: 500 },
+        },
+        seriesSchema: {
+          ema: { label: "EMA", pane: "price" },
+        },
+      },
+      compute: (ctx, params) => ({
+        series: {
+          ema: ctx.bars.map((b) => ({
+            tsEvent: b.tsEvent,
+            value: assertDecimalStr(String(Number(b.close) + Number(params.length ?? 20))),
+          })),
+        },
+      }),
+    });
+
+    // Reject invalid pluginInstances with BAD_REQUEST + DENY audit
+    await expect(
+      gateway.freezeSnapshot(
+        AGENT_CTX,
+        {
+          instrumentId: "BTC-USDT-PERP",
+          timeframe: "1m",
+          cutoffTs: baseTs + 120_000,
+          limitBars: 10,
+          includeDerivatives: false,
+        },
+        "MANUAL_VIEW",
+        {
+          pluginInstances: [
+            {
+              pluginId: "",
+              instanceId: "bad",
+            },
+          ],
+        },
+      ),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    const frozen = await gateway.freezeSnapshot(
+      HUMAN_CTX,
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 120_000,
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "MANUAL_VIEW",
+      {
+        pluginInstances: [
+          {
+            pluginId: "classic.ema-test",
+            instanceId: "ema-50",
+            params: { length: 50 },
+            classic: true,
+            displayName: "EMA (50)",
+            source: "HUMAN",
+          },
+          {
+            pluginId: "classic.ema-test",
+            instanceId: "ema-20",
+            params: { length: 20 },
+            classic: true,
+            displayName: "EMA (20)",
+            source: "AI",
+          },
+        ],
+        instanceParams: {
+          "ema-20": { length: 21 },
+        },
+      },
+    );
+
+    expect(frozen.pluginContext).toEqual([
+      {
+        pluginId: "classic.ema-test",
+        instanceId: "ema-20",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 21 },
+        classic: true,
+        displayName: "EMA (20)",
+        source: "AI",
+      },
+      {
+        pluginId: "classic.ema-test",
+        instanceId: "ema-50",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 50 },
+        classic: true,
+        displayName: "EMA (50)",
+        source: "HUMAN",
+      },
+    ]);
+
+    const loaded = await gateway.getSnapshot(AGENT_CTX, frozen.snapshotId);
+    expect(loaded?.sha256).toBe(frozen.sha256);
+    expect(loaded?.pluginContext).toEqual(frozen.pluginContext);
+
+    const replayed = await gateway.replaySnapshot(AGENT_CTX, frozen.snapshotId);
+    expect(replayed.parameterSource).toBe("SNAPSHOT_CONTEXT");
+    expect(replayed.snapshot.pluginContext).toEqual(frozen.pluginContext);
+    expect(replayed.seriesByInstance?.["ema-20"]).toBeTruthy();
+    expect(replayed.seriesByInstance?.["ema-50"]).toBeTruthy();
+    expect(replayed.seriesByInstance?.["ema-20"]?.[0]?.values.ema).not.toBe(
+      replayed.seriesByInstance?.["ema-50"]?.[0]?.values.ema,
+    );
+    expect(replayed.instances).toHaveLength(2);
+
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 20 });
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.decision === "DENY" &&
+          a.resource === "snapshot:freeze:BTC-USDT-PERP:1m",
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "HUMAN" &&
+          a.decision === "ALLOW" &&
+          a.snapshotId === frozen.snapshotId,
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (a) =>
+          a.principal === "EXTERNAL_AGENT" &&
+          a.decision === "ALLOW" &&
+          a.resource === `snapshot:${frozen.snapshotId}:replay`,
+      ),
+    ).toBe(true);
+  });
+
+  // Provenance: Ticket 03 (Generic Indicator Condition Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("validates, persists, and isolates indicator_condition AlertRules across HUMAN/SCRIPT/AI sources", async () => {
+    const { gateway, core, snapshot, baseTs } = await setupGateway();
+
+    const humanIndAlert = await gateway.upsertAlertRule(HUMAN_CTX, {
+      alertId: "alert-ind-human-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "EMA 20 cross above EMA 50",
+      condition: {
+        kind: "indicator_condition",
+        lhs: {
+          kind: "series",
+          pluginId: "classic.ema",
+          seriesKey: "ema",
+          params: { length: 20, source: "Close" },
+        },
+        op: "cross_above",
+        rhs: {
+          kind: "series",
+          pluginId: "classic.ema",
+          seriesKey: "ema",
+          params: { length: 50, source: "Close" },
+        },
+        evaluationMode: "on_bar_close",
+      },
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+    expect(humanIndAlert.source).toBe("HUMAN");
+    expect(humanIndAlert.condition.kind).toBe("indicator_condition");
+
+    // AI creates its own indicator_condition rule bound to a snapshot
+    const aiIndAlert = await gateway.upsertAlertRule(AGENT_CTX, {
+      alertId: "alert-ind-ai-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "RSI > 70",
+      condition: {
+        kind: "indicator_condition",
+        lhs: {
+          kind: "series",
+          pluginId: "classic.rsi",
+          seriesKey: "rsi",
+          params: { length: 14 },
+        },
+        op: "gt",
+        rhs: {
+          kind: "constant",
+          value: assertDecimalStr("70"),
+        },
+        evaluationMode: "on_bar_close",
+      },
+      snapshotId: snapshot.snapshotId,
+      traceRef: "ai-ind-trace",
+    });
+    expect(aiIndAlert.source).toBe("AI");
+
+    // SCRIPT rule cannot be mutated by HUMAN or EXTERNAL_AGENT
+    await core.upsertAlertRule({
+      alertId: "alert-ind-script-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Script EMA vs Close",
+      condition: {
+        kind: "indicator_condition",
+        lhs: { kind: "price", field: "close" },
+        op: "gt",
+        rhs: {
+          kind: "series",
+          pluginId: "classic.ema",
+          seriesKey: "ema",
+          params: { length: 200 },
+        },
+        evaluationMode: "on_bar_close",
+      },
+      source: "SCRIPT",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+
+    await expect(
+      gateway.patchAlertRule(AGENT_CTX, "alert-ind-human-1", { name: "Hijack" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+    await expect(
+      gateway.pauseAlertRule(HUMAN_CTX, "alert-ind-script-1"),
+    ).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+
+    // Reject unknown pluginId, unknown seriesKey, invalid params, and invalid evaluationMode
+    await expect(
+      gateway.upsertAlertRule(HUMAN_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Bad Plugin",
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "series", pluginId: "classic.nonexistent", seriesKey: "val", params: {} },
+          op: "gt",
+          rhs: { kind: "constant", value: assertDecimalStr("10") },
+          evaluationMode: "on_bar_close",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    await expect(
+      gateway.upsertAlertRule(HUMAN_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Bad SeriesKey",
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "missing_line", params: { length: 20 } },
+          op: "gt",
+          rhs: { kind: "constant", value: assertDecimalStr("10") },
+          evaluationMode: "on_bar_close",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    await expect(
+      gateway.upsertAlertRule(HUMAN_CTX, {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "Bad EvalMode",
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "series", pluginId: "classic.ema", seriesKey: "ema", params: { length: 20 } },
+          op: "gt",
+          rhs: { kind: "constant", value: assertDecimalStr("10") },
+          evaluationMode: "on_tick" as "on_bar_close",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", statusCode: 400 });
+
+    const allAlerts = await gateway.listAlertRules(AGENT_CTX, "BTC-USDT-PERP");
+    expect(allAlerts.some((a) => a.alertId === "alert-ind-human-1")).toBe(true);
+    expect(allAlerts.some((a) => a.alertId === "alert-ind-ai-1")).toBe(true);
+    expect(allAlerts.some((a) => a.alertId === "alert-ind-script-1")).toBe(true);
+  });
 });

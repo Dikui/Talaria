@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { DecimalStrSchema, TimeframeSchema } from "./market.js";
 import { ChartOverlayKindSchema, OutputSourceSchema } from "./overlay.js";
+import {
+  InstanceParamsMapSchema,
+  PluginInstanceDescriptorSchema,
+  SnapshotPluginContextEntrySchema,
+} from "./pit.js";
 
 export const WAKEUP_SOURCES = ["HUMAN", "SCRIPT"] as const;
 export const WakeupSourceSchema = z.enum(WAKEUP_SOURCES);
@@ -95,6 +100,9 @@ export const TriggerWakeupInputSchema = z.object({
   cutoffTs: z.number().int().nonnegative().optional(),
   snapshotId: z.string().min(1).optional(),
   note: z.string().optional(),
+  pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
+  pluginInstances: z.array(PluginInstanceDescriptorSchema).readonly().optional(),
+  instanceParams: InstanceParamsMapSchema.optional(),
 });
 
 export type TriggerWakeupInput = z.infer<typeof TriggerWakeupInputSchema>;

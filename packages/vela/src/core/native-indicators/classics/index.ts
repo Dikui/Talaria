@@ -1,31 +1,12 @@
+import { classicSpecs } from '@talaria/classic-indicators';
 import { registerNativeIndicator } from '../NativeIndicator';
 import { classicDescriptor } from './define';
-import type { ClassicIndicatorSpec } from './define';
-import { averageSpecs } from './averages';
-import { bandSpecs } from './bands';
-import { oscillatorSpecs } from './oscillators';
-import { trendSpecs } from './trend';
-import { volatilitySpecs } from './volatility';
-import { volumeSpecs } from './volume';
-import { overlaySpecs } from './overlays';
-import { correlationSpecs } from './correlation';
 
 /**
- * The classic indicator catalog — the standard technical-analysis studies every
- * charting host expects (moving averages, oscillators, bands, volume studies),
- * each a pure compute over the chart's own bars riding the native-indicator
- * pipeline (picker, legend, panes, settings, persistence).
+ * The classic indicator catalog — pure compute specs live in `@talaria/classic-indicators`
+ * and ride Vela's native-indicator pipeline (picker, legend, panes, settings, persistence).
  */
-export const classicSpecs: ClassicIndicatorSpec[] = [
-    ...averageSpecs,
-    ...bandSpecs,
-    ...oscillatorSpecs,
-    ...trendSpecs,
-    ...volatilitySpecs,
-    ...volumeSpecs,
-    ...overlaySpecs,
-    ...correlationSpecs,
-];
+export { classicSpecs };
 
 /** Register the classic indicator catalog (idempotent). Called by the composition root. */
 export function registerClassicIndicators(): void {
@@ -33,4 +14,4 @@ export function registerClassicIndicators(): void {
 }
 
 export { classicDescriptor } from './define';
-export type { ClassicIndicatorSpec, ClassicOutput, ClassicPlot, ClassicBand, ClassicLevel } from './define';
+export type { ClassicIndicatorSpec, ClassicOutput, ClassicPlot, ClassicBand, ClassicLevel } from '@talaria/classic-indicators';

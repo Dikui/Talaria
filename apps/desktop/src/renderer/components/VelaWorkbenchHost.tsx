@@ -560,6 +560,13 @@ export function VelaWorkbenchHost({
     onCreatePriceAlert: async (input) => {
       await workbenchCtxRef.current?.createAlertRule(input);
     },
+    onCreateIndicatorAlert: (prefill) => {
+      workbenchCtxRef.current?.openIndicatorAlertComposer?.(prefill);
+      if (workspaceRef.current) {
+        setTalariaAlertsDockOpen(workspaceRef.current.root, true, "alerts");
+      }
+    },
+    resolveCharts: () => (workspaceRef.current ? workspaceRef.current.cells().map((c) => c.chart) : []),
     onApplyIntradayRange: async (preset: TalariaIntradayRangePreset) => {
       const ws = workspaceRef.current;
       if (!ws || snapshotReplayStateRef.current.active) return;
@@ -1081,6 +1088,9 @@ export function VelaWorkbenchHost({
       onToggleMarketDataSubpane: (key) => chromeCallbacksRef.current.onToggleMarketDataSubpane?.(key),
       onCreatePriceAlert: (input) =>
         chromeCallbacksRef.current.onCreatePriceAlert?.(input) ?? Promise.resolve(),
+      onCreateIndicatorAlert: (prefill) =>
+        chromeCallbacksRef.current.onCreateIndicatorAlert?.(prefill),
+      resolveCharts: () => chromeCallbacksRef.current.resolveCharts?.() ?? [],
       onApplyIntradayRange: (preset) =>
         chromeCallbacksRef.current.onApplyIntradayRange?.(preset) ?? Promise.resolve(),
       onPortalsChange: (nextPortals) => chromeCallbacksRef.current.onPortalsChange?.(nextPortals),
@@ -1328,6 +1338,13 @@ export function VelaWorkbenchHost({
     if (!ws) return;
     updateTalariaWorkspaceChrome(ws.root, chromeSnapshot);
   }, [chromeSnapshot]);
+
+  // Register active Vela chart indicator instances getter for manual EvidenceSnapshot freezes.
+  useEffect(() => {
+    const register = workbenchCtx?.registerChartIndicatorInstancesGetter;
+    if (!register) return;
+    return register(() => bridgeRef.current?.collectActivePluginInstances() ?? []);
+  }, [workbenchCtx?.registerChartIndicatorInstancesGetter]);
 
   // Highlight collapsed bottom Alerts & Audit dockStrip when a new alert trigger arrives.
   const seenTriggerIdsRef = useRef<Set<string> | null>(null);

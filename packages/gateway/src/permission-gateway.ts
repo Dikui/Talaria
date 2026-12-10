@@ -6,6 +6,7 @@ import {
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
   CreateDownloadJobInputSchema,
+  FreezeEvidenceSnapshotOptionsSchema,
   MarketBriefingSchema,
   NOOP_HEALTH_READER,
   NOOP_HEALTH_REPORTER,
@@ -15,6 +16,7 @@ import {
   ProposalDraftKindSchema,
   ResearchScanJobRequestSchema,
   SetWebhookConfigInputSchema,
+  SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
   SyncLocalDatasetsInputSchema,
   TimeframeSchema,
@@ -50,6 +52,7 @@ import {
   type DownloadJob,
   type EvidenceSnapshot,
   type FeedStreamStatus,
+  type FreezeEvidenceSnapshotOptions,
   type GatewayAction,
   type HealthReader,
   type HealthReporter,
@@ -79,6 +82,7 @@ import {
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type SetWebhookConfigInput,
+  type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SnapshotReplayPayload,
   type SyncLocalDatasetsInput,
@@ -993,24 +997,50 @@ export class PermissionGateway {
     }
   }
 
+  private resolveSnapshotPluginContext(
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
+  ): readonly SnapshotPluginContextEntry[] {
+    if (freezeOptions?.pluginContext !== undefined) {
+      return freezeOptions.pluginContext.map((entry) =>
+        SnapshotPluginContextEntrySchema.parse(entry),
+      );
+    }
+    return this.core.collectPluginContext(freezeOptions);
+  }
+
   async freezeSnapshot(
     ctx: GatewayCallerContext,
     options: PitQueryOptions,
     reason: SnapshotReason = "MANUAL_VIEW",
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
   ): Promise<EvidenceSnapshot> {
     const rawOpts = (options && typeof options === "object" ? options : {}) as Partial<PitQueryOptions>;
     const resource = `snapshot:freeze:${String(rawOpts.instrumentId ?? "unknown")}:${String(rawOpts.timeframe ?? "unknown")}`;
     this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
     const parsedOptions = PitQueryOptionsSchema.safeParse(options);
     const parsedReason = SnapshotReasonSchema.safeParse(reason);
+    const parsedFreezeOptions =
+      freezeOptions !== undefined
+        ? FreezeEvidenceSnapshotOptionsSchema.safeParse(freezeOptions)
+        : undefined;
     if (!parsedOptions.success) {
       this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedOptions.error.message);
     }
     if (!parsedReason.success) {
       this.denyGate(ctx, "snapshot.read", resource, "BAD_REQUEST", 400, parsedReason.error.message);
     }
+    if (parsedFreezeOptions && !parsedFreezeOptions.success) {
+      this.denyGate(
+        ctx,
+        "snapshot.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsedFreezeOptions.error.message,
+      );
+    }
     try {
-      const pluginContext = this.core.collectPluginContext();
+      const pluginContext = this.resolveSnapshotPluginContext(parsedFreezeOptions?.data);
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         parsedOptions.data,
         parsedReason.data,
@@ -1157,12 +1187,16 @@ export class PermissionGateway {
   async buildPluginDescriptors(): Promise<readonly PluginDescriptor[]> {
     const configs = await this.core.listPluginConfigs();
     const configById = new Map(configs.map((c) => [c.pluginId, c]));
-    return this.core.registry.listWithMetadata().map(({ plugin, origin, removable }) => ({
-      manifest: plugin.manifest,
-      config: configById.get(plugin.manifest.id) ?? null,
-      origin,
-      removable,
-    }));
+    return this.core.registry.listWithMetadata().map(({ plugin, origin, removable }) => {
+      const manifestClassic = (plugin.manifest as { readonly classic?: boolean }).classic;
+      return {
+        manifest: plugin.manifest,
+        config: configById.get(plugin.manifest.id) ?? null,
+        origin,
+        removable,
+        ...(manifestClassic !== undefined ? { classic: manifestClassic } : {}),
+      };
+    });
   }
 
   async computeChartState(
@@ -2363,7 +2397,24 @@ export class PermissionGateway {
         );
       }
     } else {
-      const pluginContext = this.core.collectPluginContext();
+      const freezeOpts: FreezeEvidenceSnapshotOptions = {
+        ...(parsed.data.pluginContext !== undefined
+          ? { pluginContext: parsed.data.pluginContext }
+          : {}),
+        ...(parsed.data.pluginInstances !== undefined
+          ? { pluginInstances: parsed.data.pluginInstances }
+          : {}),
+        ...(parsed.data.instanceParams !== undefined
+          ? { instanceParams: parsed.data.instanceParams }
+          : {}),
+      };
+      const hasFreezeOpts =
+        freezeOpts.pluginContext !== undefined ||
+        freezeOpts.pluginInstances !== undefined ||
+        freezeOpts.instanceParams !== undefined;
+      const pluginContext = this.resolveSnapshotPluginContext(
+        hasFreezeOpts ? freezeOpts : undefined,
+      );
       snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: parsed.data.instrumentId,

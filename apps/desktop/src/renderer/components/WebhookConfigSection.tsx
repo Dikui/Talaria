@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { SetWebhookConfigInput, WebhookState } from "@talaria/types";
 import type { TalariaGatewayClient } from "../lib/gateway-client.js";
 import { getWorkbenchMessages, type WorkbenchLocale } from "../lib/i18n.js";
@@ -42,12 +42,19 @@ export function WebhookConfigSection({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const effectiveState = webhookStateProp ?? localState;
+  const lastSyncedPropConfigRef = useRef<{ enabled: boolean; targetUrl: string } | null>(null);
 
   useEffect(() => {
     if (!webhookStateProp) return;
     setLocalState(webhookStateProp);
-    setEnabled(webhookStateProp.config.enabled);
-    setTargetUrl(webhookStateProp.config.targetUrl);
+    const prev = lastSyncedPropConfigRef.current;
+    const nextEnabled = webhookStateProp.config.enabled;
+    const nextUrl = webhookStateProp.config.targetUrl;
+    if (!prev || prev.enabled !== nextEnabled || prev.targetUrl !== nextUrl) {
+      lastSyncedPropConfigRef.current = { enabled: nextEnabled, targetUrl: nextUrl };
+      setEnabled(nextEnabled);
+      setTargetUrl(nextUrl);
+    }
   }, [webhookStateProp]);
 
   const loadWebhookState = useCallback(async () => {

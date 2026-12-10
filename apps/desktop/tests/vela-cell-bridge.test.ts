@@ -15,7 +15,9 @@ import {
 } from "@talaria/vela";
 import {
   drawingActions,
+  registerNativeIndicator,
   unregisterDrawingAction,
+  unregisterNativeIndicator,
   type WidgetContext,
 } from "@talaria/vela/plugin";
 import type { VelaWorkspace, WorkspaceEventMap } from "@talaria/vela/workspace";
@@ -37,6 +39,7 @@ import {
 } from "../src/chart/vela-cell-bridge.js";
 import {
   SNAPSHOT_REPLAY_NATIVE_TYPE,
+  TALARIA_REPLAY_INSTANCE_PREFIX,
   unregisterTalariaNativeIndicators,
 } from "../src/chart/vela-core-projections.js";
 import {
@@ -1181,6 +1184,170 @@ describe("vela-cell-bridge", () => {
 
     bridgeHandle.detach();
     c1.cell.chart.destroy();
+  });
+
+  it("collects active multi-instance chart indicators for freeze and preserves live classic indicators across Snapshot Chart Replay enter/exit", async () => {
+    const liveBars = makeOhlcvBars(5, 50_000);
+    const c1 = createSpyCell("c1", "BINANCE:BTC-USDT-PERP", "60", liveBars);
+    await c1.cell.chart.ready();
+
+    registerNativeIndicator({
+      type: "ema",
+      title: "EMA",
+      paneHint: "price",
+      overlay: true,
+      multiInstance: true,
+      inputsSchema: () => [
+        { key: "length", title: "Length", type: "int", defval: 9 },
+        { key: "color", title: "Color", type: "string", defval: "#38bdf8" },
+      ],
+      defaultInputs: () => ({ length: 9, color: "#38bdf8" }),
+      create: () => ({
+        start: (ctx) => ctx.emit({ series: [] }),
+        onBars: () => {},
+        onViewport: () => {},
+        setInputs: () => {},
+        suspend: () => {},
+        resume: () => {},
+        stop: () => {},
+      }),
+    });
+
+    const emaLive10 = c1.cell.chart.addNativeIndicator("ema", {
+      inputs: { length: 10, color: "#10b981" },
+    });
+    const emaLive200 = c1.cell.chart.addNativeIndicator("ema", {
+      inputs: { length: 200, color: "#ef4444" },
+    });
+    emaLive200.setVisible(false);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const snapBars = makeBarRecords("BINANCE:BTC-USDT-PERP", 5, 48_000);
+    const snapshotPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-classic-multi-01",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: snapBars[4]!.tsAvailable,
+        reason: "MANUAL_VIEW",
+        sha256: "c".repeat(64),
+        createdTs: snapBars[4]!.tsAvailable,
+        barCount: snapBars.length,
+        derivativeCount: 0,
+        pluginContext: [
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-20",
+            version: "0.1.0",
+            enabled: true,
+            classic: true,
+            params: { length: 20, color: "#2196f3" },
+          },
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-50",
+            version: "0.1.0",
+            enabled: true,
+            classic: true,
+            params: { length: 50, color: "#ff9800" },
+          },
+        ],
+      },
+      parameterSource: "SNAPSHOT_CONTEXT",
+      bars: snapBars,
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      seriesByPlugin: {
+        "classic.ema": [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("48010") } }],
+      },
+      seriesMetaByPlugin: {
+        "classic.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+      },
+      instances: [
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-20",
+          version: "0.1.0",
+          classic: true,
+          displayName: "Exponential Moving Average",
+          params: { length: 20, color: "#2196f3" },
+          series: [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("48010") } }],
+          seriesMeta: { ema: { label: "EMA", pane: "price", style: "line" } },
+          overlays: [],
+          signals: [],
+        },
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-50",
+          version: "0.1.0",
+          classic: true,
+          displayName: "Exponential Moving Average",
+          params: { length: 50, color: "#ff9800" },
+          series: [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("47950") } }],
+          seriesMeta: { ema: { label: "EMA", pane: "price", style: "line" } },
+          overlays: [],
+          signals: [],
+        },
+      ],
+      seriesByInstance: {
+        "ema-20": [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("48010") } }],
+        "ema-50": [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("47950") } }],
+      },
+      overlays: [],
+      signals: [],
+    };
+
+    const gatewayClient = makeFakeGatewayClient({
+      replaySnapshot: vi.fn(async () => snapshotPayload),
+    });
+    const wsHarness = createFakeWorkspace([c1]);
+    const bridgeHandle = attachVelaCoreBridge(wsHarness.ws, {
+      gatewayClient,
+      instruments: INSTRUMENTS,
+    });
+
+    // 1. Collect active multi-instance indicators before replay
+    const activeInstances = bridgeHandle.collectActivePluginInstances();
+    expect(activeInstances).toHaveLength(2);
+    expect(activeInstances.map((i) => i.params)).toEqual([
+      { length: 10, color: "#10b981" },
+      { length: 200, color: "#ef4444" },
+    ]);
+    expect(activeInstances.map((i) => i.enabled)).toEqual([true, false]);
+
+    // 2. Enter Snapshot Replay -> live ema(10/200) removed during replay; only snapshot EMA(20/50) mount
+    await bridgeHandle.enterSnapshotReplay("snap-classic-multi-01");
+    await new Promise((r) => setTimeout(r, 0));
+
+    const duringReplayHandles = c1.cell.chart.indicators();
+    expect(duringReplayHandles.some((h) => h.id === emaLive10.id)).toBe(false);
+    expect(duringReplayHandles.some((h) => h.nativeType === "ema")).toBe(false);
+    const replayInstances = duringReplayHandles.filter((h) =>
+      h.nativeType?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX),
+    );
+    expect(replayInstances).toHaveLength(2);
+    expect(bridgeHandle.collectActivePluginInstances()).toEqual([]);
+
+    // 3. Exit Snapshot Replay -> replay handles removed, original live EMA(10) & hidden EMA(200) restored
+    await bridgeHandle.exitSnapshotReplay();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const postExitHandles = c1.cell.chart.indicators();
+    expect(
+      postExitHandles.some((h) => h.nativeType?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX)),
+    ).toBe(false);
+    const restoredEmas = postExitHandles.filter((h) => h.nativeType === "ema");
+    expect(restoredEmas).toHaveLength(2);
+    expect(restoredEmas.map((h) => h.inputValues())).toEqual([
+      { length: 10, color: "#10b981" },
+      { length: 200, color: "#ef4444" },
+    ]);
+    expect(restoredEmas.map((h) => h.visible)).toEqual([true, false]);
+
+    bridgeHandle.detach();
+    c1.cell.chart.destroy();
+    unregisterNativeIndicator("ema");
   });
 });
 

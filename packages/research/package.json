@@ -28,6 +28,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@talaria/classic-indicators": "workspace:*",
     "@talaria/core": "workspace:*",
     "@talaria/data-foundation": "workspace:*",
     "@talaria/plugin-sdk": "workspace:*",

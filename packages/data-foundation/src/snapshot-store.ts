@@ -49,6 +49,10 @@ function stableSortJson(value: unknown): unknown {
   return value;
 }
 
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function normalizePluginContext(
   entries: readonly SnapshotPluginContextEntry[],
 ): SnapshotPluginContextEntry[] {
@@ -57,12 +61,49 @@ function normalizePluginContext(
       const parsed = SnapshotPluginContextEntrySchema.parse(entry);
       return {
         pluginId: parsed.pluginId,
+        ...(parsed.instanceId !== undefined ? { instanceId: parsed.instanceId } : {}),
         version: parsed.version,
         enabled: parsed.enabled,
         params: stableSortJson(parsed.params) as Record<string, unknown>,
+        ...(parsed.classic !== undefined ? { classic: parsed.classic } : {}),
+        ...(parsed.displayName !== undefined ? { displayName: parsed.displayName } : {}),
+        ...(parsed.source !== undefined ? { source: parsed.source } : {}),
       };
     })
-    .sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+    .sort((a, b) => {
+      const pluginCmp = compareStrings(a.pluginId, b.pluginId);
+      if (pluginCmp !== 0) {
+        return pluginCmp;
+      }
+      const instanceCmp = compareStrings(a.instanceId ?? "", b.instanceId ?? "");
+      if (instanceCmp !== 0) {
+        return instanceCmp;
+      }
+      return compareStrings(JSON.stringify(a.params), JSON.stringify(b.params));
+    });
+}
+
+function resolveFreezePluginContext(
+  freezeOptions?: FreezeEvidenceSnapshotOptions,
+): SnapshotPluginContextEntry[] | undefined {
+  if (freezeOptions?.pluginContext !== undefined) {
+    return normalizePluginContext(freezeOptions.pluginContext);
+  }
+  if (freezeOptions?.pluginInstances !== undefined) {
+    return normalizePluginContext(
+      freezeOptions.pluginInstances.map((inst) => ({
+        pluginId: inst.pluginId,
+        ...(inst.instanceId !== undefined ? { instanceId: inst.instanceId } : {}),
+        version: inst.version ?? "1.0.0",
+        enabled: inst.enabled ?? true,
+        params: inst.params ?? {},
+        ...(inst.classic !== undefined ? { classic: inst.classic } : {}),
+        ...(inst.displayName !== undefined ? { displayName: inst.displayName } : {}),
+        ...(inst.source !== undefined ? { source: inst.source } : {}),
+      })),
+    );
+  }
+  return undefined;
 }
 
 function canonicalPayloadHash(
@@ -317,10 +358,7 @@ export class SnapshotStore {
       ...(view.liquidations !== undefined ? { liquidations: alignedLiqs } : {}),
       ...(view.orderBookSummaries !== undefined ? { orderBookSummaries: alignedObs } : {}),
     };
-    const normalizedPluginContext =
-      freezeOptions?.pluginContext !== undefined
-        ? normalizePluginContext(freezeOptions.pluginContext)
-        : undefined;
+    const normalizedPluginContext = resolveFreezePluginContext(freezeOptions);
     const sha256 = canonicalPayloadHash(normalizedView, normalizedPluginContext);
 
     const liquidations = alignedLiqs;

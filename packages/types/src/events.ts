@@ -85,6 +85,7 @@ export type CoreEvent =
       readonly instrumentId: string;
       readonly timeframe: Timeframe;
       readonly pluginId: string;
+      readonly instanceId?: string;
       readonly cutoffTs: number;
       readonly overlays: readonly ChartOverlay[];
       readonly series: readonly CoreIndicatorPoint[];

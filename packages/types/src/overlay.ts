@@ -141,6 +141,7 @@ export const ChartOverlaySchema = z.object({
   geometry: ChartOverlayGeometrySchema,
   lineage: z.array(OverlayLineageSchema),
   pluginId: z.string().min(1).optional(),
+  instanceId: z.string().min(1).optional(),
   snapshotId: z.string().min(1).optional(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),
@@ -170,6 +171,7 @@ export type MarketBriefing = z.infer<typeof MarketBriefingSchema>;
 
 export const PluginConfigSchema = z.object({
   pluginId: z.string().min(1),
+  instanceId: z.string().min(1).optional(),
   enabled: z.boolean(),
   params: z.record(z.string(), z.unknown()),
   updatedTs: z.number().int().nonnegative(),
@@ -206,6 +208,7 @@ export const PluginManifestSchema = z.object({
   kind: PluginKindSchema,
   displayName: z.string().min(1),
   description: z.string().optional(),
+  classic: z.boolean().optional(),
   paramsSchema: z.record(z.string(), z.unknown()),
   seriesSchema: z.record(z.string(), PluginSeriesRenderMetaSchema).optional(),
   signalsSchema: z.record(z.string().min(1), PluginSignalSpecSchema).optional(),
@@ -254,6 +257,7 @@ export const PluginDescriptorSchema = z.object({
   config: PluginConfigSchema.nullable(),
   origin: PluginOriginSchema.optional(),
   removable: z.boolean().optional(),
+  classic: z.boolean().optional(),
 });
 
 export type PluginDescriptor = z.infer<typeof PluginDescriptorSchema>;

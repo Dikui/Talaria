@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  AlertConditionSchema,
   AlertRuleSchema,
   AlertRuleStatusSchema,
   assertDecimalStr,
@@ -22,7 +23,10 @@ import {
   DownloadRangePresetSchema,
   EvidenceSnapshotSchema,
   FeedStreamStatusSchema,
+  FreezeEvidenceSnapshotOptionsSchema,
   IncrementalSyncResultSchema,
+  IndicatorAlertConditionSchema,
+  IndicatorOperandSchema,
   InstrumentSchema,
   LIQUIDATION_SIDES,
   LIQUIDATION_SOURCES,
@@ -36,6 +40,7 @@ import {
   OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginDescriptorSchema,
+  PluginInstanceDescriptorSchema,
   SetWebhookConfigInputSchema,
   TriggerWakeupInputSchema,
   UpdateWakeupStatusInputSchema,
@@ -46,6 +51,7 @@ import {
   PluginSignalSpecSchema,
   ProposalDraftSchema,
   ResearchCoverageWarningSchema,
+  ResearchScanJobRequestSchema,
   resolveAlertSource,
   resolveAlertStatus,
   SnapshotPluginContextEntrySchema,
@@ -882,6 +888,47 @@ describe("@talaria/types domain contracts and schemas", () => {
       pluginContext: [entry],
     });
     expect(snapWithCtx.pluginContext).toEqual([entry]);
+
+    const multiInstanceEntries = [
+      SnapshotPluginContextEntrySchema.parse({
+        pluginId: "classic.ema",
+        instanceId: "ema-20",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 20, source: "close" },
+        classic: true,
+        displayName: "EMA (20)",
+        source: "HUMAN",
+      }),
+      SnapshotPluginContextEntrySchema.parse({
+        pluginId: "classic.ema",
+        instanceId: "ema-50",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 50, source: "close" },
+        classic: true,
+        displayName: "EMA (50)",
+        source: "HUMAN",
+      }),
+    ];
+    expect(multiInstanceEntries[0]?.instanceId).toBe("ema-20");
+    expect(multiInstanceEntries[1]?.instanceId).toBe("ema-50");
+
+    const instanceDesc = PluginInstanceDescriptorSchema.parse({
+      pluginId: "classic.ema",
+      instanceId: "ema-20",
+      params: { length: 20 },
+      classic: true,
+      source: "HUMAN",
+    });
+    expect(instanceDesc.instanceId).toBe("ema-20");
+
+    const freezeOpts = FreezeEvidenceSnapshotOptionsSchema.parse({
+      pluginInstances: [instanceDesc],
+      instanceParams: { "ema-20": { length: 21 } },
+    });
+    expect(freezeOpts.pluginInstances).toHaveLength(1);
+    expect(freezeOpts.instanceParams?.["ema-20"]).toEqual({ length: 21 });
   });
 
   // Provenance: Ticket 04 (Part 4), spec.md §2, ADR-0009 | Scale: small | Kind: spec
@@ -1019,5 +1066,93 @@ describe("@talaria/types domain contracts and schemas", () => {
     });
     expect(watchlist.source).toBe("AI");
     expect(watchlist.instrumentIds).toHaveLength(2);
+  });
+
+  // Provenance: Ticket 03 & Ticket 04, ADR-0011 | Scale: small | Kind: spec
+  it("validates IndicatorOperandSchema, IndicatorAlertConditionSchema, and ResearchScanJobRequestSchema.indicatorConditions", () => {
+    const constantOp = IndicatorOperandSchema.parse({
+      kind: "constant",
+      value: assertDecimalStr("70"),
+    });
+    const priceOp = IndicatorOperandSchema.parse({
+      kind: "price",
+      field: "close",
+    });
+    const ema20Op = IndicatorOperandSchema.parse({
+      kind: "series",
+      pluginId: "classic.ema",
+      seriesKey: "ema",
+      params: { length: 20, source: "Close" },
+    });
+    const ema50Op = IndicatorOperandSchema.parse({
+      kind: "series",
+      pluginId: "classic.ema",
+      seriesKey: "ema",
+      params: { length: 50, source: "Close" },
+    });
+    expect(constantOp.kind).toBe("constant");
+    expect(priceOp.kind).toBe("price");
+
+    const crossCondition = AlertConditionSchema.parse({
+      kind: "indicator_condition",
+      lhs: ema20Op,
+      op: "cross_above",
+      rhs: ema50Op,
+      evaluationMode: "on_bar_close",
+    });
+    expect(crossCondition.kind).toBe("indicator_condition");
+
+    // Must reject non-closed-bar evaluationMode
+    expect(() =>
+      IndicatorAlertConditionSchema.parse({
+        kind: "indicator_condition",
+        lhs: ema20Op,
+        op: "gt",
+        rhs: constantOp,
+        evaluationMode: "on_tick",
+      }),
+    ).toThrow();
+
+    const scanReq = ResearchScanJobRequestSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      indicatorConditions: [
+        {
+          kind: "indicator_condition",
+          lhs: ema20Op,
+          op: "cross_above",
+          rhs: ema50Op,
+          evaluationMode: "on_bar_close",
+        },
+      ],
+      parameterSets: [
+        {
+          label: "Fast 10/30",
+          indicatorConditions: [
+            {
+              kind: "indicator_condition",
+              lhs: {
+                kind: "series",
+                pluginId: "classic.ema",
+                seriesKey: "ema",
+                params: { length: 10 },
+              },
+              op: "cross_above",
+              rhs: {
+                kind: "series",
+                pluginId: "classic.ema",
+                seriesKey: "ema",
+                params: { length: 30 },
+              },
+              evaluationMode: "on_bar_close",
+            },
+          ],
+        },
+      ],
+    });
+    expect(scanReq.indicatorConditions).toHaveLength(1);
+    expect(scanReq.parameterSets?.[0]?.indicatorConditions).toHaveLength(1);
   });
 });

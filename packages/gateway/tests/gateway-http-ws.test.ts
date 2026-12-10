@@ -1931,9 +1931,13 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const listAfter = await fetch(`${descriptor.baseUrl}/api/plugins`, {
       headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
     });
-    const listAfterJson = (await listAfter.json()) as Array<{ manifest: { id: string } }>;
+    const listAfterJson = (await listAfter.json()) as Array<{
+      manifest: { id: string };
+      classic?: boolean;
+    }>;
     expect(listAfterJson.some((p) => p.manifest.id === "structure.http-user-level")).toBe(false);
-    expect(listAfterJson).toHaveLength(11);
+    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(11);
+    expect(listAfterJson).toHaveLength(113);
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
@@ -2262,14 +2266,15 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       analysisMode: string;
       bars: BarRecord[];
       annotations: { overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] } };
-      plugins: { activePlugins: unknown[] };
+      plugins: { activePlugins: Array<{ classic?: boolean }> };
       derivativesSummary: unknown;
       microstructureSummary: unknown;
     };
     expect(ctxJson.analysisMode).toBe("BACKTEST");
     expect(ctxJson.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxJson.annotations.overlaysBySource.HUMAN).toHaveLength(1);
-    expect(ctxJson.plugins.activePlugins.length).toBe(11);
+    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(11);
+    expect(ctxJson.plugins.activePlugins).toHaveLength(113);
 
     // 5. Multi-instrument screener with derivative filter & gap reporting
     const screenerRes = await fetch(`${descriptor.baseUrl}/api/research/screener`, {
@@ -2365,6 +2370,201 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(
       audits.some((a) => a.resource === "market:refresh:BTC-USDT-PERP:1m"),
+    ).toBe(true);
+  });
+
+  // Provenance: Ticket 02 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("POST /api/snapshots accepts multi-instance pluginInstances & instanceParams and GET /api/snapshots/:id returns them", async () => {
+    const { descriptor, core, baseTs } = await setupServer();
+
+    core.registry.registerPlugin({
+      manifest: {
+        id: "classic.http-multi-test",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "HTTP Multi Test",
+        paramsSchema: {
+          length: { type: "integer", label: "Length", defaultValue: 14, min: 1, max: 500 },
+        },
+      },
+      compute: () => ({}),
+    });
+
+    const res = await fetch(`${descriptor.baseUrl}/api/snapshots`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: baseTs + 180_000,
+        limitBars: 10,
+        reason: "MANUAL_VIEW",
+        pluginInstances: [
+          {
+            pluginId: "classic.http-multi-test",
+            instanceId: "inst-fast",
+            params: { length: 10 },
+            classic: true,
+            displayName: "Fast (10)",
+            source: "HUMAN",
+          },
+          {
+            pluginId: "classic.http-multi-test",
+            instanceId: "inst-slow",
+            params: { length: 50 },
+            classic: true,
+            displayName: "Slow (50)",
+            source: "SCRIPT",
+          },
+        ],
+        instanceParams: {
+          "inst-fast": { length: 12 },
+        },
+      }),
+    });
+    expect(res.status).toBe(201);
+    const snap = (await res.json()) as {
+      snapshotId: string;
+      pluginContext?: Array<{
+        pluginId: string;
+        instanceId?: string;
+        params: Record<string, unknown>;
+        classic?: boolean;
+        source?: string;
+      }>;
+    };
+    expect(snap.pluginContext).toEqual([
+      {
+        pluginId: "classic.http-multi-test",
+        instanceId: "inst-fast",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 12 },
+        classic: true,
+        displayName: "Fast (10)",
+        source: "HUMAN",
+      },
+      {
+        pluginId: "classic.http-multi-test",
+        instanceId: "inst-slow",
+        version: "1.0.0",
+        enabled: true,
+        params: { length: 50 },
+        classic: true,
+        displayName: "Slow (50)",
+        source: "SCRIPT",
+      },
+    ]);
+
+    const getRes = await fetch(
+      `${descriptor.baseUrl}/api/snapshots/${encodeURIComponent(snap.snapshotId)}`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
+    );
+    expect(getRes.status).toBe(200);
+    const loaded = (await getRes.json()) as { pluginContext?: unknown };
+    expect(loaded.pluginContext).toEqual(snap.pluginContext);
+  });
+
+  // Provenance: Ticket 03 (Generic Indicator Condition Alert Engine), ADR-0011 | Scale: medium | Kind: spec
+  it("supports POST/PATCH/PUT/GET /api/alerts for indicator_condition rules with OutputSource isolation", async () => {
+    const { descriptor, gateway, baseTs } = await setupServer();
+
+    const createRes = await fetch(`${descriptor.baseUrl}/api/alerts`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        alertId: "alert-http-ind-1",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "HTTP EMA Cross",
+        condition: {
+          kind: "indicator_condition",
+          lhs: {
+            kind: "series",
+            pluginId: "classic.ema",
+            seriesKey: "ema",
+            params: { length: 20 },
+          },
+          op: "cross_above",
+          rhs: {
+            kind: "series",
+            pluginId: "classic.ema",
+            seriesKey: "ema",
+            params: { length: 50 },
+          },
+          evaluationMode: "on_bar_close",
+        },
+        createdTs: baseTs,
+        updatedTs: baseTs,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      alertId: string;
+      source: string;
+      condition: { kind: string; lhs: { params: Record<string, unknown> } };
+    };
+    expect(created.alertId).toBe("alert-http-ind-1");
+    expect(created.source).toBe("HUMAN");
+    expect(created.condition.kind).toBe("indicator_condition");
+    expect(created.condition.lhs.params).toEqual({ length: 20 });
+
+    // PUT /api/alerts/:id updates rule cleanly
+    const putRes = await fetch(`${descriptor.baseUrl}/api/alerts/alert-http-ind-1`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        name: "HTTP EMA Cross Updated",
+        condition: {
+          kind: "indicator_condition",
+          lhs: {
+            kind: "series",
+            pluginId: "classic.ema",
+            seriesKey: "ema",
+            params: { length: 12 },
+          },
+          op: "cross_above",
+          rhs: { kind: "price", field: "close" },
+          evaluationMode: "on_bar_close",
+        },
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const updated = (await putRes.json()) as {
+      name: string;
+      condition: { lhs: { params: Record<string, unknown> } };
+    };
+    expect(updated.name).toBe("HTTP EMA Cross Updated");
+    expect(updated.condition.lhs.params).toEqual({ length: 12 });
+
+    // EXTERNAL_AGENT cannot mutate HUMAN indicator_condition alert
+    const crossRes = await fetch(`${descriptor.baseUrl}/api/alerts/alert-http-ind-1`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ name: "AI Hijack" }),
+    });
+    expect(crossRes.status).toBe(403);
+
+    const audits = await gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "http-caller" },
+      { limit: 20 },
+    );
+    expect(
+      audits.some((a) => a.resource === "alert:alert-http-ind-1" && a.decision === "ALLOW"),
     ).toBe(true);
   });
 });

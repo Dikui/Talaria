@@ -10,6 +10,7 @@ import {
   type OrderBookSummaryRecord,
   type Timeframe,
 } from "./market.js";
+import { OutputSourceSchema, type OutputSource } from "./output-source.js";
 import type { ChartOverlay, PluginSignalDirection } from "./overlay.js";
 
 export const PitQueryOptionsSchema = z.object({
@@ -51,12 +52,42 @@ export type SnapshotReason = z.infer<typeof SnapshotReasonSchema>;
 
 export const SnapshotPluginContextEntrySchema = z.object({
   pluginId: z.string().min(1),
+  instanceId: z.string().min(1).optional(),
   version: z.string().min(1),
   enabled: z.boolean(),
   params: z.record(z.string(), z.unknown()),
+  classic: z.boolean().optional(),
+  displayName: z.string().min(1).optional(),
+  source: OutputSourceSchema.optional(),
 });
 
 export type SnapshotPluginContextEntry = z.infer<typeof SnapshotPluginContextEntrySchema>;
+
+export const PluginInstanceDescriptorSchema = z.object({
+  pluginId: z.string().min(1),
+  instanceId: z.string().min(1).optional(),
+  version: z.string().min(1).optional(),
+  enabled: z.boolean().optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
+  classic: z.boolean().optional(),
+  displayName: z.string().min(1).optional(),
+  source: OutputSourceSchema.optional(),
+});
+
+export type PluginInstanceDescriptor = z.infer<typeof PluginInstanceDescriptorSchema>;
+
+export const InstanceParamsMapSchema = z.record(
+  z.string().min(1),
+  z.record(z.string(), z.unknown()),
+);
+
+export type InstanceParamsMap = z.infer<typeof InstanceParamsMapSchema>;
+
+export const FreezeEvidenceSnapshotOptionsSchema = z.object({
+  pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
+  pluginInstances: z.array(PluginInstanceDescriptorSchema).readonly().optional(),
+  instanceParams: InstanceParamsMapSchema.optional(),
+});
 
 export const EvidenceSnapshotSchema = z.object({
   snapshotId: z.string().min(1),
@@ -82,6 +113,7 @@ export type SnapshotReplayParameterSource = "SNAPSHOT_CONTEXT" | "CURRENT_CONFIG
 
 export interface SnapshotReplaySignal {
   readonly pluginId: string;
+  readonly instanceId?: string;
   readonly signal: {
     readonly signalName: string;
     readonly tsEvent: number;
@@ -89,6 +121,20 @@ export interface SnapshotReplaySignal {
     readonly direction: PluginSignalDirection;
     readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
   };
+}
+
+export interface SnapshotReplayInstance {
+  readonly pluginId: string;
+  readonly instanceId: string;
+  readonly version: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly classic?: boolean;
+  readonly displayName?: string;
+  readonly source?: OutputSource;
+  readonly series: readonly CoreIndicatorPoint[];
+  readonly seriesMeta?: Readonly<Record<string, PluginSeriesRenderMeta>>;
+  readonly overlays: readonly ChartOverlay[];
+  readonly signals: readonly SnapshotReplaySignal[];
 }
 
 export interface SnapshotReplayPayload {
@@ -100,6 +146,11 @@ export interface SnapshotReplayPayload {
   readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly seriesMetaByPlugin: Readonly<
+    Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
+  >;
+  readonly instances?: readonly SnapshotReplayInstance[];
+  readonly seriesByInstance?: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
+  readonly seriesMetaByInstance?: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
   >;
   readonly overlays: readonly ChartOverlay[];

@@ -19,6 +19,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@talaria/classic-indicators": "workspace:*",
     "@talaria/plugin-sdk": "workspace:*",
     "@talaria/types": "workspace:*",
     "decimal.js": "^10.6.0"

@@ -1,13 +1,13 @@
-import { msg, withValues } from '../../i18n/message';
-import type { MessageLike } from '../../i18n/types';
-import type { OHLCV } from '../../model/ohlcv';
-import type { MarkerPoint } from '../../model/series';
-import type { DrawingPolyline } from '../../model/drawings';
-import { BULLISH, BEARISH, INFO, NEUTRAL, WARNING } from '../../palette';
-import type { ClassicBand, ClassicIndicatorSpec, ClassicPlot } from './define';
-import { bool, num, str } from './define';
-import { SETTINGS, STYLE, boolInput, colorInput, floatInput, intInput, lengthInput, optionInput, sourceInput, symbolInput, transp } from './shared';
-import { alignBars, closes, highest, highs, lowest, lows, sourceValues, zip, type SourceName } from './math';
+import { msg, withValues } from './types.js';
+import type { MessageLike } from './types.js';
+import type { OHLCV } from './types.js';
+import type { MarkerPoint } from './types.js';
+import type { DrawingPolyline } from './types.js';
+import { BULLISH, BEARISH, INFO, NEUTRAL, WARNING } from './palette.js';
+import type { ClassicBand, ClassicIndicatorSpec, ClassicPlot } from './spec.js';
+import { bool, num, str } from './spec.js';
+import { SETTINGS, STYLE, boolInput, colorInput, floatInput, intInput, lengthInput, optionInput, sourceInput, symbolInput, transp } from './shared.js';
+import { alignBars, closes, highest, highs, lowest, lows, sourceValues, zip, type SourceName } from './math.js';
 
 /** Price-anchored specials: stops, anchored averages, levels, pivots, patterns. */
 

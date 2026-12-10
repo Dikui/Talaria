@@ -19,6 +19,8 @@ import type {
   EvidenceSnapshot,
   FeedStreamStatus,
   IncrementalSyncResult,
+  IndicatorConditionOperator,
+  IndicatorOperand,
   Instrument,
   LiquidationRecord,
   LocalDatasetSummary,
@@ -26,6 +28,7 @@ import type {
   MicrostructureCoverageNotice,
   OrderBookSummaryRecord,
   OutputSource,
+  PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
   ProposalDraft,
   ResearchScanJobRecord,
@@ -74,7 +77,26 @@ export type CreateAlertRuleInput =
       readonly kind: "plugin_signal";
       readonly pluginId: string;
       readonly signalName: string;
+    }
+  | {
+      readonly name: string;
+      readonly kind: "indicator_condition";
+      readonly lhs: IndicatorOperand;
+      readonly op: IndicatorConditionOperator;
+      readonly rhs: IndicatorOperand;
+      readonly evaluationMode: "on_bar_close";
     };
+
+export interface IndicatorAlertPrefill {
+  readonly pluginId: string;
+  readonly seriesKey?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly op?: IndicatorConditionOperator;
+  readonly rhs?: IndicatorOperand;
+  readonly name?: string;
+  readonly displayName?: string;
+  readonly nonce?: number;
+}
 
 export interface SnapshotReplayTriggerMeta {
   readonly triggerTs?: number;
@@ -164,6 +186,7 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly focusedReplay?: ChartPaneReplayBinding | null;
+  readonly indicatorAlertPrefill?: IndicatorAlertPrefill | null;
   readonly wakeupFocus?: WakeupFocusState;
   readonly recentWakeups?: readonly WakeupEvent[];
   readonly webhookState?: WebhookState | null;
@@ -200,9 +223,15 @@ export interface WorkbenchContextValue {
   clearAiOutputs?(): Promise<void>;
   reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
+  openIndicatorAlertComposer?(prefill: IndicatorAlertPrefill): void;
+  clearIndicatorAlertPrefill?(): void;
   pauseAlertRule?(alertId: string): Promise<void>;
   resumeAlertRule?(alertId: string): Promise<void>;
   disableAlertRule(alertId: string): Promise<void>;
+  registerChartIndicatorInstancesGetter?(
+    getter: () => readonly PluginInstanceDescriptor[],
+  ): () => void;
+  collectChartPluginInstances?(): readonly PluginInstanceDescriptor[];
   freezeCurrentSnapshot?(paneId?: string): Promise<EvidenceSnapshot | null>;
   inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
   exitSnapshotReplay?(paneId?: string): void;

@@ -12,7 +12,7 @@ import {
   type ScenePatch,
   type VisibleRange,
 } from "@talaria/vela";
-import { getNativeIndicator } from "@talaria/vela/plugin";
+import { getNativeIndicator, registerNativeIndicator, unregisterNativeIndicator } from "@talaria/vela/plugin";
 import {
   assertDecimalStr,
   type BarRecord,
@@ -21,9 +21,12 @@ import {
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
+  TALARIA_REPLAY_INSTANCE_PREFIX,
   VelaCoreProjectionController,
+  collectPluginInstancesFromChart,
   corePluginToNativeType,
   marketSubpaneToNativeType,
   projectCorePluginOutput,
@@ -965,6 +968,299 @@ describe("vela-core-projections", () => {
       .indicators()
       .find((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd"));
     expect(remounted).toBeUndefined();
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
+
+  it("skips classic.* descriptors when registering talaria.core.* native types and collects multi-instance chart handles", async () => {
+    const bars = makeSampleOhlcvBars(4);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const classicEmaDescriptor: PluginDescriptor = {
+      manifest: {
+        id: "classic.ema",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Exponential Moving Average",
+        classic: true,
+        paramsSchema: {
+          length: { type: "integer", label: "Length", defaultValue: 9, min: 1, max: 5000 },
+          source: { type: "string", label: "Source", defaultValue: "close" },
+        },
+        seriesSchema: {
+          ema: { label: "EMA", pane: "price", style: "line" },
+        },
+      },
+      classic: true,
+      config: null,
+      origin: "BUILTIN",
+    };
+
+    registerNativeIndicator({
+      type: "ema",
+      title: "EMA",
+      paneHint: "price",
+      overlay: true,
+      multiInstance: true,
+      inputsSchema: () => [
+        { key: "length", title: "Length", type: "int", defval: 9 },
+        { key: "source", title: "Source", type: "string", defval: "close" },
+      ],
+      defaultInputs: () => ({ length: 9, source: "close" }),
+      create: () => ({
+        start: () => {},
+        onBars: () => {},
+        onViewport: () => {},
+        setInputs: () => {},
+        suspend: () => {},
+        resume: () => {},
+        stop: () => {},
+      }),
+    });
+    registerNativeIndicator({
+      type: "vpvr",
+      title: "VPVR",
+      paneHint: "price",
+      overlay: true,
+      inputsSchema: () => [],
+      defaultInputs: () => ({}),
+      create: () => ({
+        start: () => {},
+        onBars: () => {},
+        onViewport: () => {},
+        setInputs: () => {},
+        suspend: () => {},
+        resume: () => {},
+        stop: () => {},
+      }),
+    });
+
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+      plugins: [classicEmaDescriptor, CVD_PLUGIN_DESCRIPTOR],
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    // Never registers `talaria.core.classic.ema` as a native projection type
+    expect(getNativeIndicator(corePluginToNativeType("classic.ema"))).toBeUndefined();
+
+    // Add 2 classic EMA instances + 1 exempt VPVR + 1 Core CVD + 1 market subpane
+    harness.chart.addNativeIndicator("ema", { inputs: { length: 20, source: "close" } });
+    harness.chart.addNativeIndicator("ema", { inputs: { length: 50, source: "hl2" } });
+    harness.chart.addNativeIndicator("vpvr");
+    harness.chart.addNativeIndicator(corePluginToNativeType("indicator.orderflow-cvd"), {
+      inputs: { resetWindowBars: 12 },
+    });
+    controller.setEnabledMarketSubpanes("c1", ["oi"]);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const collected = collectPluginInstancesFromChart(harness.chart, [
+      classicEmaDescriptor,
+      CVD_PLUGIN_DESCRIPTOR,
+    ]);
+    expect(collected).toHaveLength(3);
+    expect(collected.filter((c) => c.pluginId === "classic.ema")).toEqual([
+      expect.objectContaining({
+        pluginId: "classic.ema",
+        classic: true,
+        enabled: true,
+        params: { length: 20, source: "close" },
+      }),
+      expect.objectContaining({
+        pluginId: "classic.ema",
+        classic: true,
+        enabled: true,
+        params: { length: 50, source: "hl2" },
+      }),
+    ]);
+    expect(collected.find((c) => c.pluginId === "indicator.orderflow-cvd")).toEqual(
+      expect.objectContaining({
+        pluginId: "indicator.orderflow-cvd",
+        enabled: true,
+        params: { resetWindowBars: 12 },
+      }),
+    );
+    expect(collected.some((c) => c.pluginId.includes("vpvr") || c.pluginId.includes("oi"))).toBe(
+      false,
+    );
+
+    controller.destroy();
+    harness.chart.destroy();
+    unregisterNativeIndicator("ema");
+    unregisterNativeIndicator("vpvr");
+  });
+
+  it("renders multi-instance classic & core series during Snapshot Chart Replay and cleans up replay handles on exit", async () => {
+    const bars = makeSampleOhlcvBars(4);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+      plugins: [CVD_PLUGIN_DESCRIPTOR],
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    const replayPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-multi-01",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: bars[3]!.time + STEP_MS,
+        reason: "MANUAL_VIEW",
+        sha256: "a".repeat(64),
+        createdTs: bars[3]!.time + STEP_MS,
+        barCount: bars.length,
+        derivativeCount: 0,
+        pluginContext: [
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-20",
+            version: "0.1.0",
+            enabled: true,
+            classic: true,
+            displayName: "Exponential Moving Average",
+            params: { length: 20, color: "#2196f3" },
+          },
+          {
+            pluginId: "classic.ema",
+            instanceId: "ema-50",
+            version: "0.1.0",
+            enabled: true,
+            classic: true,
+            displayName: "Exponential Moving Average",
+            params: { length: 50, color: "#ff9800" },
+          },
+          {
+            pluginId: "indicator.orderflow-cvd",
+            instanceId: "indicator.orderflow-cvd",
+            version: "0.1.0",
+            enabled: true,
+            params: { resetWindowBars: 0 },
+          },
+        ],
+      },
+      parameterSource: "SNAPSHOT_CONTEXT",
+      bars: makeSampleBarRecords("BINANCE:BTC-USDT-PERP", 4),
+      derivatives: [],
+      liquidations: [],
+      orderBookSummaries: [],
+      seriesByPlugin: {
+        "classic.ema": [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("50010") } }],
+        "indicator.orderflow-cvd": [{ tsEvent: bars[0]!.time, values: { cvd: assertDecimalStr("42") } }],
+      },
+      seriesMetaByPlugin: {
+        "classic.ema": { ema: { label: "EMA", pane: "price", style: "line" } },
+      },
+      instances: [
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-20",
+          version: "0.1.0",
+          classic: true,
+          displayName: "Exponential Moving Average",
+          params: { length: 20, color: "#2196f3" },
+          series: [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("50010") } }],
+          seriesMeta: { ema: { label: "EMA", pane: "price", style: "line" } },
+          overlays: [],
+          signals: [],
+        },
+        {
+          pluginId: "classic.ema",
+          instanceId: "ema-50",
+          version: "0.1.0",
+          classic: true,
+          displayName: "Exponential Moving Average",
+          params: { length: 50, color: "#ff9800" },
+          series: [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("49950") } }],
+          seriesMeta: { ema: { label: "EMA", pane: "price", style: "line" } },
+          overlays: [],
+          signals: [],
+        },
+        {
+          pluginId: "indicator.orderflow-cvd",
+          instanceId: "indicator.orderflow-cvd",
+          version: "0.1.0",
+          params: { resetWindowBars: 0 },
+          series: [{ tsEvent: bars[0]!.time, values: { cvd: assertDecimalStr("42") } }],
+          seriesMeta: { cvd: { label: "CVD", pane: "subpane", style: "line" } },
+          overlays: [],
+          signals: [],
+        },
+      ],
+      seriesByInstance: {
+        "ema-20": [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("50010") } }],
+        "ema-50": [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("49950") } }],
+        "indicator.orderflow-cvd": [{ tsEvent: bars[0]!.time, values: { cvd: assertDecimalStr("42") } }],
+      },
+      overlays: [],
+      signals: [],
+    };
+
+    controller.setChartReadOnly("c1", true, { from: bars[2]!.time, to: bars[2]!.time + STEP_MS });
+    controller.syncChartState("c1", replayPayload);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const replayHandles = harness.chart
+      .indicators()
+      .filter((h) => h.nativeType?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX));
+    expect(replayHandles).toHaveLength(3);
+
+    const ema20Handle = replayHandles.find((h) => h.nativeType?.endsWith("::ema-20"))!;
+    const ema50Handle = replayHandles.find((h) => h.nativeType?.endsWith("::ema-50"))!;
+    const cvdReplayHandle = replayHandles.find((h) =>
+      h.nativeType?.endsWith("::indicator.orderflow-cvd"),
+    )!;
+    expect(ema20Handle.title).toContain("20");
+    expect(ema50Handle.title).toContain("50");
+
+    const ema20Model = harness.getLatestModel(ema20Handle.id)!;
+    const ema50Model = harness.getLatestModel(ema50Handle.id)!;
+    const cvdModel = harness.getLatestModel(cvdReplayHandle.id)!;
+    expect(ema20Model.overlay).toBe(true);
+    expect(ema50Model.overlay).toBe(true);
+    expect(cvdModel.overlay).toBe(false);
+
+    const s20 = ema20Model.series[0];
+    const s50 = ema50Model.series[0];
+    expect(s20?.id).toBe("core:classic.ema:ema-20:ema");
+    expect(s50?.id).toBe("core:classic.ema:ema-50:ema");
+    if (s20?.kind === "line" && s50?.kind === "line") {
+      expect(s20.style.color).toBe("#2196f3");
+      expect(s50.style.color).toBe("#ff9800");
+      expect(s20.points[0]?.value).toBe(50010);
+      expect(s50.points[0]?.value).toBe(49950);
+    }
+
+    // Also test fallback synthesis from `seriesByInstance` when `instances` is omitted
+    const seriesByInstanceOnlyPayload: SnapshotReplayPayload = {
+      ...replayPayload,
+      instances: undefined,
+    };
+    controller.syncChartState("c1", seriesByInstanceOnlyPayload);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      harness.chart
+        .indicators()
+        .filter((h) => h.nativeType?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX)),
+    ).toHaveLength(3);
+
+    // Exiting read-only replay cleans up all talaria.replay.* handles
+    controller.setChartReadOnly("c1", false, null);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      harness.chart
+        .indicators()
+        .filter((h) => h.nativeType?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX)),
+    ).toHaveLength(0);
 
     controller.destroy();
     harness.chart.destroy();

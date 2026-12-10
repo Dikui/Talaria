@@ -57,6 +57,7 @@
     "test": "vitest run tests"
   },
   "dependencies": {
+    "@talaria/classic-indicators": "workspace:*",
     "@talaria/vela-ui": "workspace:*"
   },
   "devDependencies": {

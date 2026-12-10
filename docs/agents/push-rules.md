@@ -30,4 +30,5 @@ packages/vela/tests/orchestrator.test.ts  const token = (req\.prepared|prepared)
 packages/vela/tests/pane-management.test.ts  const token = req\.prepared\.token as \{ instanceId: string; overlay: boolean \};$
 apps/desktop/tests/system-health-e2e.test.tsx  humanToken: daemon[12]\.descriptor\.tokens\.HUMAN,$
 apps/desktop/tests/system-health-ui.test.tsx  humanToken: "(tok-human|human-tok)",$
+apps/desktop/tests/unified-indicators-e2e.test.tsx  humanToken: daemon\.descriptor\.tokens\.HUMAN,$
 ```

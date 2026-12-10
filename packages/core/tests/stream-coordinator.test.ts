@@ -269,7 +269,7 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
 
     // Creating/editing overlays must NOT promote to archived dataset
     await core.upsertOverlay({
-      overlayId: "ov-view-only-1",
+      overlayId: "ov-drawing-only-1",
       instrumentId: "OKX:BTC-USDT-PERP",
       timeframe: "1m",
       kind: "key_level",

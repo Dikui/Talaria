@@ -23,6 +23,10 @@ import type {
   TalariaPlugin,
 } from "@talaria/plugin-sdk";
 import {
+  getClassicAdaptedPlugins,
+  isClassicPlugin,
+} from "./classic-adapter.js";
+import {
   loadPluginFromTypeScriptSource,
   runStaticPurityChecks,
 } from "./plugin-validator.js";
@@ -32,6 +36,7 @@ export const USER_PLUGIN_META_FILE = ".talaria-plugin-meta.json" as const;
 export interface PluginRegistryOptions {
   readonly pluginsDir?: string;
   readonly userPluginsDir?: string;
+  readonly includeClassic?: boolean;
 }
 
 export interface PluginReloadSummary {
@@ -58,7 +63,7 @@ interface UserPluginSidecarMeta {
 
 interface RegisteredPluginEntry {
   readonly plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>;
-  readonly loadKind: "manual" | "builtin_dir" | "user_dir";
+  readonly loadKind: "manual" | "builtin_dir" | "user_dir" | "classic";
   readonly origin: PluginOrigin;
   readonly removable: boolean;
   readonly entryPath?: string;
@@ -340,6 +345,34 @@ export class PluginRegistry {
     this.userPluginsDir = options.userPluginsDir
       ? path.resolve(options.userPluginsDir)
       : undefined;
+    if (options.includeClassic) {
+      this.registerClassicPlugins();
+    }
+  }
+
+  /**
+   * Idempotently mounts all single-symbol `@talaria/classic-indicators` studies
+   * under `classic.<type>` IDs as BUILTIN plugins.
+   */
+  registerClassicPlugins(): readonly string[] {
+    const added: string[] = [];
+    for (const plugin of getClassicAdaptedPlugins()) {
+      if (!this.plugins.has(plugin.manifest.id)) {
+        this.plugins.set(plugin.manifest.id, {
+          plugin,
+          loadKind: "classic",
+          origin: "BUILTIN",
+          removable: false,
+        });
+        added.push(plugin.manifest.id);
+      }
+    }
+    return added;
+  }
+
+  isClassicPlugin(pluginId: string): boolean {
+    const entry = this.plugins.get(pluginId);
+    return entry ? isClassicPlugin(entry.plugin) : false;
   }
 
   getPluginsDir(): string | undefined {

@@ -4,6 +4,7 @@ import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  legendActions,
   sidePanels,
   topbarActionOverride,
   widgetActions,
@@ -164,6 +165,9 @@ const SAMPLE_NATIVE_STUDIES: readonly NativeIndicatorInfo[] = [
   { type: "volume", title: "Volume", supported: true, present: false },
   { type: "ema", title: "Exponential Moving Average", supported: true, present: false, multiInstance: true },
   { type: "rsi", title: "Relative Strength Index", supported: true, present: false },
+  { type: "vpvr", title: "Volume Profile Visible Range", supported: true, present: false },
+  { type: "correlation-coefficient", title: "Correlation Coefficient", supported: true, present: false, multiInstance: true },
+  { type: "correlation-log", title: "Correlation - Log", supported: true, present: false, multiInstance: true },
   { type: "pivot-points", title: "Pivot Points", supported: true, present: false },
   { type: "52-week-high-low", title: "52 Week High Low", supported: true, present: false },
   { type: "zigzag", title: "ZigZag", supported: true, present: false },
@@ -792,13 +796,32 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     );
   });
 
-  it("overrides Vela `indicators` slot with functional 4-tab `/` dialog, native routing, capability/origin badges, user removal, responsive 1440/390 & light/dark/zh-en", async () => {
+  it("overrides Vela `indicators` slot with unified 4-tab `/` dialog, zero capability-split badges, physical exception tags, origin badges, responsive 1440/390 & light/dark/zh-en", async () => {
     const spy = createChromeIntegratedWorkspace();
     const gw = makeFakeGatewayClient();
     const togglePlugin = vi.fn(async () => {});
     const removeUserPlugin = vi.fn(async () => {});
     const userPlugins: readonly PluginDescriptor[] = [
       ...SAMPLE_PLUGINS,
+      {
+        manifest: {
+          id: "classic.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Exponential Moving Average",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 9, min: 1, max: 5000 },
+          },
+          seriesSchema: {
+            ema: { label: "EMA", pane: "price", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+        origin: "BUILTIN",
+        removable: false,
+      },
       {
         manifest: {
           id: "indicator.human-custom-ma",
@@ -886,25 +909,39 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(within(dialog).queryByTestId("talaria-market-native-row-talaria.market.oi")).toBeNull();
     expect(marketTab.textContent).toContain("6");
-    expect(within(dialog).getByTestId("talaria-native-row-volume").textContent).toContain("仅看盘");
-    expect(within(dialog).getByTestId("talaria-native-row-volume").textContent).toContain("内置");
+    const volumeRowZh = within(dialog).getByTestId("talaria-native-row-volume");
+    expect(volumeRowZh.textContent).toContain("内置");
+    expect(volumeRowZh.textContent).not.toContain("仅看盘");
+    expect(volumeRowZh.textContent).not.toContain("核心");
 
-    // Tab 2: Technical Indicators (2 remaining natives + 3 Core plugins = 5; excludes talaria.core.*)
-    expect(techTab.textContent).toContain("5");
+    // Tab 2: Technical Indicators (5 natives + 3 non-classic Core/User plugins = 8; classic.ema is NOT duplicated)
+    expect(techTab.textContent).toContain("8");
     fireEvent.click(techTab);
     expect(within(dialog).getByTestId("talaria-native-row-ema")).toBeTruthy();
+    expect(within(dialog).queryByTestId("talaria-core-row-classic.ema")).toBeNull();
     expect(within(dialog).queryByTestId("talaria-native-row-volume")).toBeNull();
     expect(within(dialog).queryByTestId("talaria-native-row-talaria.core.structure.fvg")).toBeNull();
-    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("仅看盘");
+    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).not.toContain("仅看盘");
+    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("内置");
+
+    // Physical exception annotations in zh-CN
+    const vpvrRowZh = within(dialog).getByTestId("talaria-native-row-vpvr");
+    expect(vpvrRowZh.textContent).toContain("视口范围");
+    expect(vpvrRowZh.querySelector('[data-exception="viewport"]')).toBeTruthy();
+    const ccRowZh = within(dialog).getByTestId("talaria-native-row-correlation-coefficient");
+    expect(ccRowZh.textContent).toContain("双标的");
+    expect(ccRowZh.querySelector('[data-exception="multi-symbol"]')).toBeTruthy();
+    const clRowZh = within(dialog).getByTestId("talaria-native-row-correlation-log");
+    expect(clRowZh.textContent).toContain("双标的");
 
     // Clicking native study routes strictly to ctx.addNativeIndicator (not Gateway)
     fireEvent.click(within(dialog).getByTestId("talaria-add-native-ema"));
     expect(spy.addNativeIndicator).toHaveBeenCalledWith("ema");
     expect(togglePlugin).not.toHaveBeenCalled();
 
-    // Core indicator plugin has `核心 · 可预警` + `内置` (no remove button for built-in)
+    // Core indicator plugin has `内置` origin badge and ZERO `核心 · 可预警` split badge
     const cvdRow = within(dialog).getByTestId("talaria-core-row-indicator.orderflow-cvd");
-    expect(cvdRow.textContent).toContain("核心 · 可预警");
+    expect(cvdRow.textContent).not.toContain("核心 · 可预警");
     expect(cvdRow.textContent).toContain("内置");
     expect(within(dialog).queryByTestId("talaria-remove-user-plugin-indicator.orderflow-cvd")).toBeNull();
     await act(async () => {
@@ -912,10 +949,14 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(togglePlugin).toHaveBeenCalledWith("indicator.orderflow-cvd", true, {});
 
-    // HUMAN user plugin has `人工` origin badge and one-click Remove button
+    // HUMAN user plugin has `人工` origin badge, ellipsis truncation, and one-click Remove button
     const humanRow = within(dialog).getByTestId("talaria-core-row-indicator.human-custom-ma");
-    expect(humanRow.textContent).toContain("核心 · 可预警");
+    expect(humanRow.textContent).not.toContain("核心 · 可预警");
     expect(humanRow.textContent).toContain("人工");
+    const humanTitleEl = humanRow.querySelector<HTMLElement>(".talaria-indicator-title")!;
+    expect(humanTitleEl.style.textOverflow).toBe("ellipsis");
+    expect(humanTitleEl.style.overflow).toBe("hidden");
+    expect(humanTitleEl.style.whiteSpace).toBe("nowrap");
     await act(async () => {
       fireEvent.click(within(dialog).getByTestId("talaria-remove-user-plugin-indicator.human-custom-ma"));
     });
@@ -927,7 +968,7 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     for (const nativeStruct of ["pivot-points", "52-week-high-low", "zigzag", "williams-fractal"]) {
       expect(within(dialog).getByTestId(`talaria-native-row-${nativeStruct}`)).toBeTruthy();
     }
-    expect(within(dialog).getByTestId("talaria-core-row-structure.fvg").textContent).toContain("核心 · 可预警");
+    expect(within(dialog).getByTestId("talaria-core-row-structure.fvg").textContent).not.toContain("核心 · 可预警");
     fireEvent.click(within(dialog).getByTestId("talaria-params-toggle-structure.fvg"));
     const updatedStructRow = within(dialog).getByTestId("talaria-core-row-structure.fvg");
     const lookbackInput = updatedStructRow.querySelector(
@@ -941,17 +982,25 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
 
     // Tab 4: Trading Signals (long name + AI origin badge + remove button)
     fireEvent.click(sigTab);
-    expect(within(dialog).getByTestId("talaria-core-row-signal.bos-pullback").textContent).toContain("核心 · 可预警");
+    expect(within(dialog).getByTestId("talaria-core-row-signal.bos-pullback").textContent).not.toContain("核心 · 可预警");
     expect(within(dialog).getByTestId("talaria-core-row-signal.ai-momentum").textContent).toContain("AI");
     expect(within(dialog).getByTestId("talaria-remove-user-plugin-signal.ai-momentum")).toBeTruthy();
 
-    // Cross-tab search: while on Tab 4, searching "FVG" finds Structure plugin AND "Exponential" finds Technical native study
+    // Cross-tab search: while on Tab 4, searching "FVG" finds Structure plugin AND "Exponential" / "指数" finds Technical native study
     const searchInput = within(dialog).getByTestId("talaria-indicator-search") as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: "FVG" } });
     expect(within(dialog).getByTestId("talaria-core-row-structure.fvg")).toBeTruthy();
 
     fireEvent.change(searchInput, { target: { value: "Exponential" } });
     expect(within(dialog).getByTestId("talaria-native-row-ema")).toBeTruthy();
+
+    // Capability-split terms must NOT appear in search index either
+    fireEvent.change(searchInput, { target: { value: "仅看盘" } });
+    expect(within(dialog).getByTestId("talaria-indicators-empty")).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: "View Only" } });
+    expect(within(dialog).getByTestId("talaria-indicators-empty")).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: "Core · Alertable" } });
+    expect(within(dialog).getByTestId("talaria-indicators-empty")).toBeTruthy();
 
     // Empty search result handling
     fireEvent.change(searchInput, { target: { value: "nonexistent-indicator-xyz" } });
@@ -990,13 +1039,212 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(structTabEn.textContent).toContain("Market Structure");
     expect(sigTabEn.textContent).toContain("Trading Signals");
     fireEvent.click(techTabEn);
-    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("View Only");
-    expect(within(dialog).getByTestId("talaria-native-row-ema").textContent).toContain("Built-in");
+    const emaRowEn = within(dialog).getByTestId("talaria-native-row-ema");
+    expect(emaRowEn.textContent).not.toContain("View Only");
+    expect(emaRowEn.textContent).toContain("Built-in");
+    expect(within(dialog).getByTestId("talaria-native-row-vpvr").textContent).toContain("Viewport");
+    expect(within(dialog).getByTestId("talaria-native-row-correlation-coefficient").textContent).toContain("Multi-Symbol");
     fireEvent.click(sigTabEn);
     expect(within(dialog).getByTestId("talaria-indicators-empty-signal")).toBeTruthy();
 
     // Restore 1440px
     Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+  });
+
+  it("wires chart legend Create Alert action for classic & core indicators with frozen params snapshot and exempts volume, vpvr, and correlation-*", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+    const openIndicatorAlertComposer = vi.fn();
+
+    let emaInputs: Record<string, unknown> = { length: 20, source: "close" };
+    const fakeHandles = [
+      {
+        id: "ind-ema-20",
+        title: "EMA",
+        nativeType: "ema",
+        visible: true,
+        inputValues: () => ({ ...emaInputs }),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-cvd",
+        title: "Orderflow Delta & CVD",
+        nativeType: "talaria.core.indicator.orderflow-cvd",
+        visible: true,
+        inputValues: () => ({ resetWindowBars: 50 }),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-vol",
+        title: "Volume",
+        nativeType: "volume",
+        visible: true,
+        inputValues: () => ({}),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-vpvr",
+        title: "VPVR",
+        nativeType: "vpvr",
+        visible: true,
+        inputValues: () => ({}),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-corr-coeff",
+        title: "Correlation Coefficient",
+        nativeType: "correlation-coefficient",
+        visible: true,
+        inputValues: () => ({ symbol: "BINANCE:ETH-USDT-PERP", length: 20 }),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-corr-log",
+        title: "Correlation - Log",
+        nativeType: "correlation-log",
+        visible: true,
+        inputValues: () => ({}),
+        setInputs: vi.fn(),
+      },
+      {
+        id: "ind-pine-1",
+        title: "Custom Pine Script",
+        source: "plot(close)",
+        language: "pine",
+        visible: true,
+        inputValues: () => ({}),
+        setInputs: vi.fn(),
+      },
+    ];
+
+    const classicAndCorePlugins: readonly PluginDescriptor[] = [
+      ...SAMPLE_PLUGINS.filter((p) => p.manifest.id !== "indicator.orderflow-cvd"),
+      {
+        manifest: {
+          id: "classic.ema",
+          version: "0.1.0",
+          kind: "indicator",
+          displayName: "Exponential Moving Average",
+          classic: true,
+          paramsSchema: {
+            length: { type: "integer", label: "Length", defaultValue: 9 },
+            source: { type: "string", label: "Source", defaultValue: "close" },
+          },
+          seriesSchema: {
+            ema: { label: "EMA", pane: "price", style: "line" },
+          },
+        },
+        classic: true,
+        config: null,
+        origin: "BUILTIN",
+      },
+      {
+        manifest: {
+          id: "indicator.orderflow-cvd",
+          version: "1.0.0",
+          kind: "indicator",
+          displayName: "Orderflow Delta & CVD",
+          paramsSchema: {
+            resetWindowBars: { type: "integer", label: "Reset Window", defaultValue: 0 },
+          },
+          seriesSchema: {
+            delta: { label: "Volume Delta", pane: "subpane", style: "histogram" },
+            cvd: { label: "CVD", pane: "subpane", style: "line" },
+          },
+        },
+        config: {
+          pluginId: "indicator.orderflow-cvd",
+          enabled: true,
+          params: { resetWindowBars: 50 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+    ];
+
+    const createWorkspaceWithHandles = (
+      container: HTMLElement,
+      options: VelaWorkspaceOptions,
+    ): VelaWorkspaceLike => {
+      const ws = spy.createWorkspace(container, options);
+      (ws.active.chart as unknown as { indicators: () => unknown[] }).indicators = () => fakeHandles;
+      (ws.cells()[0]!.chart as unknown as { indicators: () => unknown[] }).indicators = () => fakeHandles;
+      return ws;
+    };
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          plugins: classicAndCorePlugins,
+          openIndicatorAlertComposer,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={createWorkspaceWithHandles}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const legendAct = legendActions().find((a) => a.id === TALARIA_ACTION_IDS.legendCreateAlert);
+    expect(legendAct).toBeDefined();
+
+    // Allowed for classic EMA & core CVD
+    expect(legendAct!.when?.({ id: "ind-ema-20", title: "EMA" })).toBe(true);
+    expect(legendAct!.when?.({ id: "ind-cvd", title: "Orderflow Delta & CVD" })).toBe(true);
+
+    // Exempted cleanly for volume, vpvr, correlation-*, and Pine scripts
+    expect(legendAct!.when?.({ id: "ind-vol", title: "Volume" })).toBe(false);
+    expect(legendAct!.when?.({ id: "ind-vpvr", title: "VPVR" })).toBe(false);
+    expect(legendAct!.when?.({ id: "ind-corr-coeff", title: "Correlation Coefficient" })).toBe(false);
+    expect(legendAct!.when?.({ id: "ind-corr-log", title: "Correlation - Log" })).toBe(false);
+    expect(
+      legendAct!.when?.({
+        id: "ind-pine-1",
+        title: "Custom Pine Script",
+        source: "plot(close)",
+        language: "pine",
+      }),
+    ).toBe(false);
+
+    // Clicking legend action on EMA(20) snapshots params and opens Alerts Dock
+    const ctx = spy.getContext();
+    await act(async () => {
+      legendAct!.run(ctx, { id: "ind-ema-20", title: "EMA" });
+    });
+
+    expect(openIndicatorAlertComposer).toHaveBeenCalledTimes(1);
+    const firstPrefill = openIndicatorAlertComposer.mock.calls[0]![0];
+    expect(firstPrefill).toEqual(
+      expect.objectContaining({
+        pluginId: "classic.ema",
+        seriesKey: "ema",
+        params: { length: 20, source: "close" },
+      }),
+    );
+    expect(screen.getByTestId("vela-alerts-dock").getAttribute("data-open")).toBe("true");
+
+    // Mutating chart EMA inputs afterwards must NOT mutate the frozen prefill params
+    emaInputs = { length: 50, source: "hl2" };
+    expect(firstPrefill.params).toEqual({ length: 20, source: "close" });
+
+    // Clicking legend action on Core CVD resolves core pluginId & primary seriesKey
+    await act(async () => {
+      legendAct!.run(ctx, { id: "ind-cvd", title: "Orderflow Delta & CVD" });
+    });
+    expect(openIndicatorAlertComposer).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        pluginId: "indicator.orderflow-cvd",
+        seriesKey: "delta",
+        params: { resetWindowBars: 50 },
+      }),
+    );
   });
 
   it("prepends 1H/4H/12H intraday range presets to bottombar, toggles active state exclusively, and blocks during Snapshot Replay", async () => {

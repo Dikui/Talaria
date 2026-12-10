@@ -15,10 +15,14 @@ import {
   DecimalStrSchema,
   DownloadJobStateSchema,
   DownloadRangePresetSchema,
+  IndicatorAlertConditionSchema,
+  InstanceParamsMapSchema,
   MAX_RESEARCH_PARAMETER_SETS,
   OutputSourceSchema,
+  PluginInstanceDescriptorSchema,
   PluginSignalDirectionSchema,
   ResearchScanParameterSetSchema,
+  SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
   TimeframeSchema,
   WakeupSourceSchema,
@@ -272,6 +276,9 @@ export function createMcpServer(
         includeLiquidations: z.boolean().optional(),
         includeOrderBookSummaries: z.boolean().optional(),
         reason: SnapshotReasonSchema.optional(),
+        pluginContext: z.array(SnapshotPluginContextEntrySchema).optional(),
+        pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
+        instanceParams: InstanceParamsMapSchema.optional(),
       },
     },
     async (args) =>
@@ -295,6 +302,10 @@ export function createMcpServer(
             "Provide either snapshotId or (instrumentId, timeframe, cutoffTs)",
           );
         }
+        const hasFreezeOptions =
+          args.pluginContext !== undefined ||
+          args.pluginInstances !== undefined ||
+          args.instanceParams !== undefined;
         return gateway.freezeSnapshot(
           ctx,
           {
@@ -311,6 +322,17 @@ export function createMcpServer(
               : {}),
           },
           args.reason ?? "AGENT_PROPOSAL",
+          hasFreezeOptions
+            ? {
+                ...(args.pluginContext !== undefined ? { pluginContext: args.pluginContext } : {}),
+                ...(args.pluginInstances !== undefined
+                  ? { pluginInstances: args.pluginInstances }
+                  : {}),
+                ...(args.instanceParams !== undefined
+                  ? { instanceParams: args.instanceParams }
+                  : {}),
+              }
+            : undefined,
         );
       }),
   );
@@ -619,7 +641,7 @@ export function createMcpServer(
     "upsert_alert",
     {
       description:
-        "Create or modify an AI-sourced AlertRule (price cross, overlay touch, or plugin_signal). Cannot mutate HUMAN or SCRIPT alerts.",
+        "Create or modify an AI-sourced AlertRule (price cross, overlay touch, plugin_signal, or closed-bar indicator_condition). Cannot mutate HUMAN or SCRIPT alerts.",
       inputSchema: {
         alertId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -940,6 +962,7 @@ export function createMcpServer(
         endTs: z.number().int().nonnegative(),
         pluginIds: z.array(z.string().min(1)).optional(),
         pluginParams: z.record(z.string().min(1), z.record(z.string(), z.unknown())).optional(),
+        indicatorConditions: z.array(IndicatorAlertConditionSchema).min(1).optional(),
         parameterSets: z
           .array(ResearchScanParameterSetSchema)
           .min(1)

@@ -3,7 +3,6 @@ import { AlertTriangle, FlaskConical, Play, Plus, Square, Trash2 } from "lucide-
 import {
   MAX_RESEARCH_PARAMETER_SETS,
   TIMEFRAMES,
-  assertDecimalStr,
   type ResearchCoverageWarning,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -13,13 +12,26 @@ import {
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { formatDisplayPrice, formatUtcMinuteLabel, timeframeToMs } from "../lib/format.js";
-import type { PluginDescriptor, PluginParamField } from "../lib/gateway-client.js";
+import {
+  buildPluginParamDraft,
+  coercePluginParamDraft,
+  getSeriesCapablePlugins,
+  isClassicPluginDescriptor,
+  type PluginDescriptor,
+  type PluginParamField,
+} from "../lib/gateway-client.js";
 import {
   localizePluginDisplayName,
   localizePluginParamLabel,
   type WorkbenchLocale,
   type WorkbenchMessages,
 } from "../lib/i18n.js";
+import {
+  IndicatorConditionFields,
+  coerceIndicatorConditionDraft,
+  createDefaultConditionDraft,
+  type IndicatorConditionDraft,
+} from "./AlertsAuditPanel.js";
 
 const DAY_MS = 86_400_000;
 const LONG_SCAN_BAR_THRESHOLD = 2_000;
@@ -30,6 +42,11 @@ interface ParamSetDraft {
   readonly id: string;
   readonly label: string;
   readonly values: Readonly<Record<string, Readonly<Record<string, string | boolean>>>>;
+}
+
+interface ResearchConditionRow {
+  readonly id: string;
+  readonly draft: IndicatorConditionDraft;
 }
 
 function toUtcDateString(ts: number): string {
@@ -64,29 +81,12 @@ function formatExcursionPct(raw: string | undefined): string {
   return `${n.toFixed(2)}%`;
 }
 
-function buildDefaultParamValuesForPlugin(
-  plugin: PluginDescriptor,
-): Record<string, string | boolean> {
-  const out: Record<string, string | boolean> = {};
-  for (const [key, spec] of Object.entries(plugin.manifest.paramsSchema ?? {})) {
-    const liveVal = plugin.config?.params?.[key] ?? spec.defaultValue;
-    if (spec.type === "boolean") {
-      out[key] = Boolean(liveVal);
-    } else if (liveVal !== undefined && liveVal !== null) {
-      out[key] = String(liveVal);
-    } else {
-      out[key] = "";
-    }
-  }
-  return out;
-}
-
 function buildDefaultValuesMap(
   plugins: readonly PluginDescriptor[],
 ): Record<string, Record<string, string | boolean>> {
   const defaults: Record<string, Record<string, string | boolean>> = {};
   for (const p of plugins) {
-    defaults[p.manifest.id] = buildDefaultParamValuesForPlugin(p);
+    defaults[p.manifest.id] = buildPluginParamDraft(p);
   }
   return defaults;
 }
@@ -100,44 +100,13 @@ function coerceParamSetForRequest(
   const out: Record<string, Record<string, unknown>> = {};
   for (const plugin of selectedPlugins) {
     const pid = plugin.manifest.id;
-    const schema = plugin.manifest.paramsSchema ?? {};
-    const entries = Object.entries(schema);
+    const entries = Object.entries(plugin.manifest.paramsSchema ?? {});
     if (entries.length === 0) continue;
     const draftVals = draft.values[pid] ?? {};
-    const pluginParams: Record<string, unknown> = {};
-    for (const [key, spec] of entries) {
-      const rawVal = draftVals[key];
-      const fallback = plugin.config?.params?.[key] ?? spec.defaultValue;
-      if (spec.type === "boolean") {
-        pluginParams[key] = typeof rawVal === "boolean" ? rawVal : Boolean(fallback);
-      } else if (spec.type === "integer") {
-        const text = typeof rawVal === "string" ? rawVal.trim() : "";
-        if (text === "") {
-          if (fallback !== undefined) {
-            pluginParams[key] = fallback;
-          }
-          continue;
-        }
-        const parsed = Number(text);
-        if (!Number.isSafeInteger(parsed)) {
-          throw new TypeError(t.mustBeInteger(localizePluginParamLabel(locale, key, spec.label)));
-        }
-        pluginParams[key] = parsed;
-      } else if (spec.type === "decimal") {
-        const text =
-          typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
-        if (text !== "") {
-          pluginParams[key] = assertDecimalStr(text);
-        }
-      } else {
-        const text =
-          typeof rawVal === "string" ? rawVal.trim() : fallback !== undefined ? String(fallback) : "";
-        if (text !== "") {
-          pluginParams[key] = text;
-        }
-      }
-    }
-    out[pid] = pluginParams;
+    out[pid] = coercePluginParamDraft(plugin, draftVals, {
+      formatIntegerError: (key, spec) =>
+        t.mustBeInteger(localizePluginParamLabel(locale, key, spec.label)),
+    });
   }
   return out;
 }
@@ -432,14 +401,28 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
 
   const [horizonBarsInput, setHorizonBarsInput] = useState<string>("10");
   const [selectedPluginIds, setSelectedPluginIds] = useState<readonly string[]>([]);
+  const [pluginSearch, setPluginSearch] = useState<string>("");
+  const [conditionRows, setConditionRows] = useState<readonly ResearchConditionRow[]>([]);
+  const conditionCounterRef = useRef<number>(0);
   const pluginsInitializedRef = useRef<boolean>(false);
+
+  const pluginById = useMemo(() => {
+    const map = new Map<string, PluginDescriptor>();
+    for (const plugin of plugins) {
+      map.set(plugin.manifest.id, plugin);
+    }
+    return map;
+  }, [plugins]);
+  const seriesPlugins = useMemo(() => getSeriesCapablePlugins(plugins), [plugins]);
 
   useEffect(() => {
     if (plugins.length === 0) return;
     if (!pluginsInitializedRef.current) {
       pluginsInitializedRef.current = true;
       const enabled = plugins
-        .filter((p) => p.config?.enabled ?? true)
+        .filter((p) =>
+          isClassicPluginDescriptor(p) ? p.config?.enabled === true : (p.config?.enabled ?? true),
+        )
         .map((p) => p.manifest.id);
       setSelectedPluginIds(enabled.length > 0 ? enabled : [plugins[0]!.manifest.id]);
     }
@@ -536,6 +519,51 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     [plugins, selectedPluginIds],
   );
 
+  const { filteredCustomPlugins, filteredClassicPlugins } = useMemo(() => {
+    const q = pluginSearch.trim().toLowerCase();
+    const custom: PluginDescriptor[] = [];
+    const classic: PluginDescriptor[] = [];
+    for (const plugin of plugins) {
+      const id = plugin.manifest.id;
+      const localized = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
+      if (
+        q.length > 0 &&
+        !id.toLowerCase().includes(q) &&
+        !localized.toLowerCase().includes(q) &&
+        !plugin.manifest.displayName.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      if (isClassicPluginDescriptor(plugin)) {
+        classic.push(plugin);
+      } else {
+        custom.push(plugin);
+      }
+    }
+    return { filteredCustomPlugins: custom, filteredClassicPlugins: classic };
+  }, [locale, pluginSearch, plugins]);
+
+  const addIndicatorCondition = () => {
+    conditionCounterRef.current += 1;
+    setConditionRows((prev) => [
+      ...prev,
+      {
+        id: `cond-${conditionCounterRef.current}`,
+        draft: createDefaultConditionDraft(seriesPlugins),
+      },
+    ]);
+  };
+
+  const updateIndicatorCondition = (rowId: string, nextDraft: IndicatorConditionDraft) => {
+    setConditionRows((prev) =>
+      prev.map((row) => (row.id === rowId ? { ...row, draft: nextDraft } : row)),
+    );
+  };
+
+  const removeIndicatorCondition = (rowId: string) => {
+    setConditionRows((prev) => prev.filter((row) => row.id !== rowId));
+  };
+
   const selectedInstrument = useMemo(
     () => instruments.find((inst) => inst.instrumentId === selectedInstrumentId) ?? null,
     [instruments, selectedInstrumentId],
@@ -626,8 +654,8 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
       setFormError(rp.apiUnavailableError);
       return;
     }
-    if (selectedPluginIds.length === 0) {
-      setFormError(rp.selectPluginError);
+    if (selectedPluginIds.length === 0 && conditionRows.length === 0) {
+      setFormError(rp.conditionSelectError);
       return;
     }
     const { startTs, endTs } = parsedRange;
@@ -642,13 +670,28 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
 
     let coercedSets: ResearchScanJobRequest["parameterSets"];
     try {
-      coercedSets = parameterSets.map((draft, idx) => ({
-        label: draft.label.trim() || rp.defaultSetLabel(idx),
-        pluginParams: coerceParamSetForRequest(draft, selectedPlugins, locale, t),
-      }));
+      coercedSets =
+        selectedPlugins.length > 0
+          ? parameterSets.map((draft, idx) => ({
+              label: draft.label.trim() || rp.defaultSetLabel(idx),
+              pluginParams: coerceParamSetForRequest(draft, selectedPlugins, locale, t),
+            }))
+          : undefined;
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
       return;
+    }
+
+    let coercedConditions: ResearchScanJobRequest["indicatorConditions"];
+    if (conditionRows.length > 0) {
+      try {
+        coercedConditions = conditionRows.map((row) =>
+          coerceIndicatorConditionDraft(row.draft, pluginById, locale, t),
+        );
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : String(error));
+        return;
+      }
     }
 
     const request: ResearchScanJobRequest = {
@@ -656,9 +699,10 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
       timeframe: selectedTimeframe,
       startTs,
       endTs,
-      pluginIds: [...selectedPluginIds],
+      ...(selectedPluginIds.length > 0 ? { pluginIds: [...selectedPluginIds] } : {}),
       horizonBars,
-      parameterSets: coercedSets,
+      ...(coercedSets !== undefined ? { parameterSets: coercedSets } : {}),
+      ...(coercedConditions !== undefined ? { indicatorConditions: coercedConditions } : {}),
     };
 
     setSubmitting(true);
@@ -830,27 +874,112 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
         </label>
 
         <div className="research-field">
-          <span className="research-field-label">{rp.pluginsLabel}</span>
-          <div className="research-plugin-list" data-testid="research-plugin-list">
-            {plugins.map((plugin) => {
-              const id = plugin.manifest.id;
-              const checked = selectedPluginIds.includes(id);
-              const label = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
-              return (
-                <label key={id} className="research-plugin-item">
-                  <input
-                    type="checkbox"
-                    data-testid={`research-plugin-check-${id}`}
-                    checked={checked}
-                    onChange={() => toggleSelectedPlugin(id)}
-                  />
-                  <span className="research-plugin-name wrap-anywhere" title={id}>
-                    {label}
-                  </span>
-                </label>
-              );
-            })}
+          <div className="research-field-row">
+            <span className="research-field-label">{rp.pluginsLabel}</span>
+            <span className="muted-count">{rp.selectedCountBadge(selectedPluginIds.length)}</span>
           </div>
+          {plugins.length > 0 && (
+            <input
+              type="text"
+              className="research-plugin-search"
+              data-testid="research-plugin-search"
+              placeholder={rp.pluginsSearchPlaceholder}
+              value={pluginSearch}
+              onChange={(e) => setPluginSearch(e.target.value)}
+            />
+          )}
+          <div className="research-plugin-list" data-testid="research-plugin-list">
+            {[
+              {
+                key: "custom",
+                heading: rp.customGroupLabel,
+                items: filteredCustomPlugins,
+              },
+              {
+                key: "classic",
+                heading: rp.classicGroupLabel,
+                items: filteredClassicPlugins,
+              },
+            ]
+              .filter((group) => group.items.length > 0)
+              .map((group) => (
+                <div key={group.key} className="research-plugin-group">
+                  {filteredCustomPlugins.length > 0 && filteredClassicPlugins.length > 0 && (
+                    <div className="research-plugin-group-heading">{group.heading}</div>
+                  )}
+                  {group.items.map((plugin) => {
+                    const id = plugin.manifest.id;
+                    const checked = selectedPluginIds.includes(id);
+                    const label = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
+                    return (
+                      <label key={id} className="research-plugin-item">
+                        <input
+                          type="checkbox"
+                          data-testid={`research-plugin-check-${id}`}
+                          checked={checked}
+                          onChange={() => toggleSelectedPlugin(id)}
+                        />
+                        <span className="research-plugin-name wrap-anywhere" title={id}>
+                          {label}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              ))}
+          </div>
+        </div>
+
+        <div className="research-field" data-testid="research-conditions-section">
+          <div className="research-field-row">
+            <span className="research-field-label">{rp.conditionsTitle}</span>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="research-add-condition-btn"
+              onClick={addIndicatorCondition}
+            >
+              <Plus size={11} aria-hidden="true" />
+              <span>{rp.addConditionBtn}</span>
+            </button>
+          </div>
+
+          {conditionRows.length === 0 ? (
+            <div className="mono-small muted-count">{rp.emptyConditionsHint}</div>
+          ) : (
+            <div className="research-conditions-stack">
+              {conditionRows.map((row, idx) => (
+                <div
+                  key={row.id}
+                  className="research-condition-card"
+                  data-testid={`research-condition-row-${idx}`}
+                >
+                  <div className="research-condition-card-head">
+                    <span className="mono-small">#{idx + 1}</span>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      data-testid={`research-remove-condition-${idx}`}
+                      aria-label={rp.removeConditionAria}
+                      onClick={() => removeIndicatorCondition(row.id)}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                  <IndicatorConditionFields
+                    draft={row.draft}
+                    seriesPlugins={seriesPlugins}
+                    pluginById={pluginById}
+                    locale={locale}
+                    t={t}
+                    testIdPrefix={`research-condition-${idx}`}
+                    showHints={false}
+                    onChange={(nextDraft) => updateIndicatorCondition(row.id, nextDraft)}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="research-field">

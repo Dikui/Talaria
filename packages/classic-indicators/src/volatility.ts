@@ -1,10 +1,10 @@
-import type { MessageLike } from '../../i18n/types';
-import { msg } from '../../i18n/message';
-import { BULLISH, BEARISH, NEUTRAL, WARNING } from '../../palette';
-import type { ClassicIndicatorSpec, ClassicPlot } from './define';
-import { bool, num, str } from './define';
-import { STYLE, anchorPlot, baselineGradient, boolInput, boundedOscillator, centeredOscillator, colorInput, floatInput, gradient, intInput, lengthInput, optionInput, sourceInput, transp } from './shared';
-import { sourceValues, highs, lows, closes, trueRange, elapsedDays, logReturns, sampleVariance, ema, sma, rma, wma, stdev, stdError, sum, highest, lowest, map, zip, sub, shift } from './math';
+import type { MessageLike } from './types.js';
+import { msg } from './types.js';
+import { BULLISH, BEARISH, NEUTRAL, WARNING } from './palette.js';
+import type { ClassicIndicatorSpec, ClassicPlot } from './spec.js';
+import { bool, num, str } from './spec.js';
+import { STYLE, anchorPlot, baselineGradient, boolInput, boundedOscillator, centeredOscillator, colorInput, floatInput, gradient, intInput, lengthInput, optionInput, sourceInput, transp } from './shared.js';
+import { sourceValues, highs, lows, closes, trueRange, elapsedDays, logReturns, sampleVariance, ema, sma, rma, wma, stdev, stdError, sum, highest, lowest, map, zip, sub, shift } from './math.js';
 
 /** Volatility studies — how much price moves, regardless of direction. */
 

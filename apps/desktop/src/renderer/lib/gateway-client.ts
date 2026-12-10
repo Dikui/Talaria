@@ -1,3 +1,4 @@
+import { assertDecimalStr } from "@talaria/types";
 import type {
   AlertCondition,
   AlertRule,
@@ -20,6 +21,7 @@ import type {
   EvidenceSnapshot,
   FeedStreamStatus,
   IncrementalSyncResult,
+  InstanceParamsMap,
   Instrument,
   LiquidationRecord,
   ListEvidenceSnapshotsFilter,
@@ -31,6 +33,7 @@ import type {
   OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
+  PluginInstanceDescriptor,
   PluginOrigin,
   PluginSeriesRenderMeta,
   PluginSignalSpec,
@@ -41,6 +44,7 @@ import type {
   ResearchScanJobRequest,
   ResearchScanJobSummary,
   SetWebhookConfigInput,
+  SnapshotPluginContextEntry,
   SnapshotReason,
   SnapshotReplayPayload,
   SyncLocalDatasetsInput,
@@ -106,6 +110,7 @@ export interface PluginDescriptor {
     readonly kind: string;
     readonly displayName: string;
     readonly description?: string;
+    readonly classic?: boolean;
     readonly paramsSchema: Record<string, PluginParamField>;
     readonly seriesSchema?: Readonly<Record<string, PluginSeriesRenderMeta>>;
     readonly signalsSchema?: Readonly<Record<string, PluginSignalSpec>>;
@@ -113,6 +118,107 @@ export interface PluginDescriptor {
   readonly config: PluginConfig | null;
   readonly origin?: PluginOrigin;
   readonly removable?: boolean;
+  readonly classic?: boolean;
+}
+
+export function isClassicPluginDescriptor(plugin: PluginDescriptor): boolean {
+  return (
+    plugin.classic === true ||
+    plugin.manifest.classic === true ||
+    plugin.manifest.id.startsWith("classic.")
+  );
+}
+
+export function getSeriesCapablePlugins(
+  plugins: readonly PluginDescriptor[],
+): readonly PluginDescriptor[] {
+  return plugins.filter(
+    (plugin) =>
+      plugin.manifest.seriesSchema !== undefined &&
+      Object.keys(plugin.manifest.seriesSchema).length > 0,
+  );
+}
+
+export function buildPluginParamDraft(
+  plugin: PluginDescriptor,
+  overrideParams?: Readonly<Record<string, unknown>>,
+): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (const [key, spec] of Object.entries(plugin.manifest.paramsSchema ?? {})) {
+    const raw = overrideParams?.[key] ?? plugin.config?.params?.[key] ?? spec.defaultValue;
+    if (spec.type === "boolean") {
+      out[key] = Boolean(raw);
+    } else if (raw !== undefined && raw !== null) {
+      out[key] = String(raw);
+    } else {
+      out[key] = "";
+    }
+  }
+  return out;
+}
+
+export function coercePluginParamDraft(
+  plugin: PluginDescriptor,
+  draftValues: Readonly<Record<string, string | boolean>>,
+  options?: {
+    readonly extraParams?: Readonly<Record<string, unknown>>;
+    readonly formatIntegerError?: (key: string, spec: PluginParamField) => string;
+  },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const schema = plugin.manifest.paramsSchema ?? {};
+  if (options?.extraParams) {
+    for (const [key, val] of Object.entries(options.extraParams)) {
+      if (!(key in schema) && val !== undefined) {
+        out[key] = val;
+      }
+    }
+  }
+  for (const [key, spec] of Object.entries(schema)) {
+    const rawVal = draftValues[key];
+    const fallback = options?.extraParams?.[key] ?? plugin.config?.params?.[key] ?? spec.defaultValue;
+    if (spec.type === "boolean") {
+      out[key] = typeof rawVal === "boolean" ? rawVal : Boolean(fallback);
+    } else if (spec.type === "integer") {
+      const text = typeof rawVal === "string" ? rawVal.trim() : "";
+      if (text === "") {
+        if (fallback !== undefined) {
+          out[key] = fallback;
+        }
+        continue;
+      }
+      const parsed = Number(text);
+      if (!Number.isSafeInteger(parsed)) {
+        throw new TypeError(
+          options?.formatIntegerError
+            ? options.formatIntegerError(key, spec)
+            : `${spec.label ?? key} must be an integer`,
+        );
+      }
+      out[key] = parsed;
+    } else if (spec.type === "decimal") {
+      const text =
+        typeof rawVal === "string"
+          ? rawVal.trim()
+          : fallback !== undefined
+            ? String(fallback)
+            : "";
+      if (text !== "") {
+        out[key] = assertDecimalStr(text);
+      }
+    } else {
+      const text =
+        typeof rawVal === "string"
+          ? rawVal.trim()
+          : fallback !== undefined
+            ? String(fallback)
+            : "";
+      if (text !== "") {
+        out[key] = text;
+      }
+    }
+  }
+  return out;
 }
 
 export interface PluginReloadSummaryResponse {
@@ -225,6 +331,9 @@ export interface FreezeSnapshotInput {
   readonly includeLiquidations?: boolean;
   readonly includeOrderBookSummaries?: boolean;
   readonly reason?: SnapshotReason;
+  readonly pluginContext?: readonly SnapshotPluginContextEntry[];
+  readonly pluginInstances?: readonly PluginInstanceDescriptor[];
+  readonly instanceParams?: InstanceParamsMap;
 }
 
 export interface ReviewDraftResponse {
