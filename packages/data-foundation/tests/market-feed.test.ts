@@ -796,4 +796,99 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
     }
   });
+
+  it("aligns Binance 5m periodic derivative polling to bucket close and deduplicates already-emitted buckets", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+
+    const bucketMs = 80;
+    const settleDelayMs = 10;
+    const baseBucket = 1_760_000_000_000; // divisible by 80
+    let clock = baseBucket + 25;
+    let ratioPolls = 0;
+
+    const feed = new CcxtBinanceUsdmFeed({
+      derivPollIntervalMs: 5,
+      periodicDerivBucketMs: bucketMs,
+      periodicDerivSettleDelayMs: settleDelayMs,
+      now: () => clock,
+      fetchFn: async (url) => ({
+        ok: true,
+        status: 200,
+        async json() {
+          if (url.includes("/futures/data/topLongShortPositionRatio")) {
+            ratioPolls += 1;
+            const rows = [
+              { symbol: "BTCUSDT", longShortRatio: "1.20", longAccount: "0.55", shortAccount: "0.45", timestamp: baseBucket },
+            ];
+            if (clock >= baseBucket + bucketMs + settleDelayMs) {
+              rows.push({
+                symbol: "BTCUSDT",
+                longShortRatio: "1.30",
+                longAccount: "0.57",
+                shortAccount: "0.43",
+                timestamp: baseBucket + bucketMs,
+              });
+            }
+            return rows;
+          }
+          if (url.includes("/futures/data/openInterestHist")) {
+            const rows = [
+              { symbol: "BTCUSDT", sumOpenInterest: "50000", sumOpenInterestValue: "4500000000", timestamp: baseBucket },
+            ];
+            if (clock >= baseBucket + bucketMs + settleDelayMs) {
+              rows.push({
+                symbol: "BTCUSDT",
+                sumOpenInterest: "51000",
+                sumOpenInterestValue: "4600000000",
+                timestamp: baseBucket + bucketMs,
+              });
+            }
+            return rows;
+          }
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+    });
+
+    const ac = new AbortController();
+    const received: DerivativeRecord[] = [];
+    const iterPromise = (async () => {
+      for await (const rec of feed.streamDerivatives(
+        btc,
+        ["open_interest_value", "top_long_short_position_ratio"],
+        ac.signal,
+      )) {
+        received.push(rec);
+        if (received.length >= 4) {
+          ac.abort();
+          break;
+        }
+      }
+    })();
+
+    // Wait 30ms before the next bucket boundary: periodic poller runs once on start and does NOT re-poll every 5ms
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ratioPolls).toBe(1);
+    expect(received.map((r) => `${r.kind}:${r.tsEvent}`)).toEqual([
+      `open_interest_value:${baseBucket}`,
+      `top_long_short_position_ratio:${baseBucket}`,
+    ]);
+
+    // Advance clock to next bucket settle window and wait for aligned poll
+    clock = baseBucket + bucketMs + settleDelayMs + 5;
+    await iterPromise;
+
+    expect(ratioPolls).toBe(2);
+    expect(received.map((r) => `${r.kind}:${r.tsEvent}`)).toEqual([
+      `open_interest_value:${baseBucket}`,
+      `top_long_short_position_ratio:${baseBucket}`,
+      `open_interest_value:${baseBucket + bucketMs}`,
+      `top_long_short_position_ratio:${baseBucket + bucketMs}`,
+    ]);
+  });
 });

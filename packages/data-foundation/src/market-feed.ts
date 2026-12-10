@@ -46,9 +46,12 @@ import {
 } from "./decimal-normalize.js";
 import {
   BoundedDedupSet,
+  PERIODIC_DERIV_BUCKET_MS,
+  PERIODIC_DERIV_SETTLE_DELAY_MS,
   isStaleStreamAbort,
   normalizeRawLiquidationEntry,
   raceWithAbort,
+  runPeriodicDerivPoller,
   sleepWithAbort,
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
@@ -117,6 +120,7 @@ export interface MarketFeed {
   streamLiquidations?(
     instrument: Instrument,
     signal?: AbortSignal,
+    options?: { readonly onConnected?: () => void },
   ): AsyncIterable<LiquidationRecord>;
   streamOrderBookSummaries?(
     instrument: Instrument,
@@ -239,6 +243,8 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly klineWsFactory?: (url: string) => WebSocketLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
+  readonly periodicDerivBucketMs?: number;
+  readonly periodicDerivSettleDelayMs?: number;
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
@@ -446,6 +452,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
+  private readonly periodicDerivBucketMs: number;
+  private readonly periodicDerivSettleDelayMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
   private readonly inFlightZipFetches = new Map<
@@ -521,6 +529,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.klineWsFactory = options.klineWsFactory;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
+    this.periodicDerivBucketMs = Math.max(
+      1,
+      options.periodicDerivBucketMs ?? PERIODIC_DERIV_BUCKET_MS,
+    );
+    this.periodicDerivSettleDelayMs = Math.max(
+      0,
+      options.periodicDerivSettleDelayMs ?? PERIODIC_DERIV_SETTLE_DELAY_MS,
+    );
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
     if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
@@ -2827,22 +2843,22 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
 
     if (this.shouldPreferRawHttp()) {
-      tasks.push(
-        (async () => {
-          const rawSymbol = toBinanceRawSymbol(instrument);
-          let derivPollWarned = false;
-          while (!streamSignal.aborted) {
-            const pollStartTs = this.now();
-            if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
-              try {
-                if (want.has("open_interest") || want.has("open_interest_value")) {
+      if (want.has("open_interest")) {
+        tasks.push(
+          (async () => {
+            const rawSymbol = toBinanceRawSymbol(instrument);
+            let derivPollWarned = false;
+            while (!streamSignal.aborted) {
+              const pollStartTs = this.now();
+              if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
+                try {
                   const oiRes = (await this.fetchBinanceJson(
                     `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
                     streamSignal,
                   )) as { openInterest?: string; time?: number };
                   const oiReceiptTs = this.now();
                   const tsEvent = typeof oiRes.time === "number" ? oiRes.time : oiReceiptTs;
-                  if (want.has("open_interest") && oiRes.openInterest !== undefined) {
+                  if (oiRes.openInterest !== undefined) {
                     pushItem(
                       DerivativeRecordSchema.parse({
                         instrumentId: instrument.instrumentId,
@@ -2852,61 +2868,72 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                         value: normalizeExchangeDecimal(oiRes.openInterest),
                       }),
                     );
+                    await waitForDrain();
                   }
-                }
-                if (
-                  want.has("open_interest_value") ||
-                  want.has("top_long_short_position_ratio") ||
-                  want.has("top_long_short_account_ratio") ||
-                  want.has("global_long_short_ratio")
-                ) {
-                  const recent = await this.fetchHistoricalDerivatives(
-                    instrument,
-                    [...want].filter(
-                      (k) =>
-                        k === "open_interest_value" ||
-                        k === "top_long_short_position_ratio" ||
-                        k === "top_long_short_account_ratio" ||
-                        k === "global_long_short_ratio",
-                    ),
-                    { sinceTs: pollStartTs - 15 * 60_000, untilTs: pollStartTs },
-                  );
-                  for (const item of recent) {
-                    pushItem(item);
+                  if (derivPollWarned) {
+                    derivPollWarned = false;
+                    this.health.recordComponentCheck({
+                      componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
+                      sourceLayer: "data-foundation",
+                      status: "pass",
+                      venue: BINANCE_VENUE,
+                      instrumentId: instrument.instrumentId,
+                      streamKey: `deriv:${instrument.instrumentId}`,
+                      checkedTs: this.now(),
+                    });
                   }
-                }
-                if (derivPollWarned) {
-                  derivPollWarned = false;
+                } catch (err) {
+                  derivPollWarned = true;
+                  const detail = err instanceof Error ? err.message : String(err);
                   this.health.recordComponentCheck({
                     componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
                     sourceLayer: "data-foundation",
-                    status: "pass",
+                    status: "warn",
                     venue: BINANCE_VENUE,
                     instrumentId: instrument.instrumentId,
                     streamKey: `deriv:${instrument.instrumentId}`,
                     checkedTs: this.now(),
+                    message: `Binance derivative REST poll failed: ${detail}`,
                   });
                 }
-              } catch (err) {
-                derivPollWarned = true;
-                const detail = err instanceof Error ? err.message : String(err);
-                this.health.recordComponentCheck({
-                  componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
-                  sourceLayer: "data-foundation",
-                  status: "warn",
-                  venue: BINANCE_VENUE,
-                  instrumentId: instrument.instrumentId,
-                  streamKey: `deriv:${instrument.instrumentId}`,
-                  checkedTs: this.now(),
-                  message: `Binance derivative REST poll failed: ${detail}`,
-                });
               }
+              if (streamSignal.aborted) break;
+              await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
             }
-            if (streamSignal.aborted) break;
-            await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
-          }
-        })(),
-      );
+          })(),
+        );
+      }
+
+      const periodicKinds = (
+        [
+          "open_interest_value",
+          "top_long_short_position_ratio",
+          "top_long_short_account_ratio",
+          "global_long_short_ratio",
+        ] as const
+      ).filter((k) => want.has(k));
+
+      if (periodicKinds.length > 0) {
+        tasks.push(
+          runPeriodicDerivPoller({
+            instrumentId: instrument.instrumentId,
+            venue: BINANCE_VENUE,
+            componentId: `feed:binance:deriv_periodic_poll:${instrument.instrumentId}`,
+            errorPrefix: "Binance",
+            periodicKinds,
+            signal: streamSignal,
+            now: this.now,
+            health: this.health,
+            bucketMs: this.periodicDerivBucketMs,
+            settleDelayMs: this.periodicDerivSettleDelayMs,
+            canPoll: (pollStartTs) => pollStartTs >= this.rateLimitedUntilByScope.fapi,
+            fetchRecent: (sinceTs, untilTs) =>
+              this.fetchHistoricalDerivatives(instrument, periodicKinds, { sinceTs, untilTs }),
+            onItem: pushItem,
+            onBatchComplete: () => waitForDrain(),
+          }),
+        );
+      }
     }
 
     if (tasks.length === 0) {
@@ -2972,6 +2999,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   async *streamLiquidations(
     instrument: Instrument,
     signal?: AbortSignal,
+    options?: { readonly onConnected?: () => void },
   ): AsyncIterable<LiquidationRecord> {
     if (instrument.contractType !== "perpetual" || signal?.aborted || this.closed) {
       return;
@@ -3086,10 +3114,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       notifyWake();
     };
 
+    const onOpen = (): void => {
+      options?.onConnected?.();
+    };
+
     const onAbort = (): void => {
       notifyWake();
     };
 
+    socket.addEventListener("open", onOpen);
     socket.addEventListener("message", onMessage);
     socket.addEventListener("error", onError);
     socket.addEventListener("close", onClose);
@@ -3115,6 +3148,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     } finally {
       this.activeForceOrderSockets.delete(socket);
       signal?.removeEventListener("abort", onAbort);
+      socket.removeEventListener?.("open", onOpen);
       socket.removeEventListener?.("message", onMessage);
       socket.removeEventListener?.("error", onError);
       socket.removeEventListener?.("close", onClose);
@@ -3552,6 +3586,7 @@ export class FixtureMarketFeed implements MarketFeed {
   async *streamLiquidations(
     instrument: Instrument,
     signal?: AbortSignal,
+    options?: { readonly onConnected?: () => void },
   ): AsyncIterable<LiquidationRecord> {
     yield* this.createAsyncPushStream(
       this.liveLiquidationListeners,

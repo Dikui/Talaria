@@ -135,12 +135,13 @@ export class MultiVenueMarketFeed implements MarketFeed {
   streamLiquidations(
     instrument: Instrument,
     signal?: AbortSignal,
+    options?: { readonly onConnected?: () => void },
   ): AsyncIterable<LiquidationRecord> {
     const target = this.feedForVenue(instrument.venue);
     if (!target.streamLiquidations) {
       return (async function* () {})();
     }
-    return target.streamLiquidations(instrument, signal);
+    return target.streamLiquidations(instrument, signal, options);
   }
 
   streamOrderBookSummaries(

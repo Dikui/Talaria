@@ -36,6 +36,21 @@ export const DEFAULT_INGEST_LAG_WARN_MS = 15_000;
 export const DEFAULT_INGEST_LAG_CONSECUTIVE_COUNT = 3;
 export const DEFAULT_MARK_REF_MAX_AGE_MS = 24 * 3_600_000;
 
+const PERIODIC_DERIVATIVE_KINDS = new Set<DerivativeKind>([
+  "top_long_short_position_ratio",
+  "top_long_short_account_ratio",
+  "global_long_short_ratio",
+  "taker_buy_volume",
+  "taker_sell_volume",
+]);
+
+function isPeriodicBucketDerivative(record: DerivativeRecord): boolean {
+  return (
+    (record.granularity !== undefined && record.granularity.length > 0) ||
+    PERIODIC_DERIVATIVE_KINDS.has(record.kind)
+  );
+}
+
 export interface DataIntegrityThresholds {
   readonly futureEventTsToleranceMs?: number;
   readonly cleanRecordsToResolveHard?: number;
@@ -907,7 +922,7 @@ export class DataIntegrityGuard {
       return false;
     }
 
-    if (options.isRealtime) {
+    if (options.isRealtime && !isPeriodicBucketDerivative(record)) {
       this.recordRealtimeLag({
         venue,
         instrumentId: record.instrumentId,

@@ -56,9 +56,12 @@ import { OrderBookIntegrityTracker } from "./data-integrity.js";
 import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
   BoundedDedupSet,
+  PERIODIC_DERIV_BUCKET_MS,
+  PERIODIC_DERIV_SETTLE_DELAY_MS,
   isStaleStreamAbort,
   normalizeRawLiquidationEntry,
   raceWithAbort,
+  runPeriodicDerivPoller,
   sleepWithAbort,
   streamOrderBookSummariesWithFallback,
   streamWatchLiquidations,
@@ -98,6 +101,8 @@ export interface CcxtOkxFeedOptions {
   readonly fetchFn?: OkxFetchLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
+  readonly periodicDerivBucketMs?: number;
+  readonly periodicDerivSettleDelayMs?: number;
   readonly liqPollIntervalMs?: number;
   readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
@@ -308,6 +313,8 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly fetchFn: OkxFetchLike;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
+  private readonly periodicDerivBucketMs: number;
+  private readonly periodicDerivSettleDelayMs: number;
   private readonly liqPollIntervalMs: number;
   private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
@@ -352,6 +359,14 @@ export class CcxtOkxFeed implements MarketFeed {
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as OkxFetchLike);
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_DERIV_POLL_INTERVAL_MS;
+    this.periodicDerivBucketMs = Math.max(
+      1,
+      options.periodicDerivBucketMs ?? PERIODIC_DERIV_BUCKET_MS,
+    );
+    this.periodicDerivSettleDelayMs = Math.max(
+      0,
+      options.periodicDerivSettleDelayMs ?? PERIODIC_DERIV_SETTLE_DELAY_MS,
+    );
     this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
@@ -2038,149 +2053,158 @@ export class CcxtOkxFeed implements MarketFeed {
     // Periodic OI + Funding + Ratio poller (unless pure mock WS without fetchFn)
     const shouldPollRest = !this.injectedRestOnly && (!this.injectedWsClient || this.hasCustomFetchFn);
     if (shouldPollRest) {
-      tasks.push(
-        (async () => {
-          let derivPollWarned = false;
-          while (!streamSignal.aborted) {
-            const pollStartTs = this.now();
-            try {
-              if (want.has("open_interest") || want.has("open_interest_value")) {
-                const oiData = await this.fetchOkxJson(
-                  `/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(instId)}`,
-                  streamSignal,
-                );
-                const tsAvailable = this.now();
-                if (Array.isArray(oiData) && oiData[0] && typeof oiData[0] === "object") {
-                  const row = oiData[0] as {
-                    oiCcy?: string;
-                    oiUsd?: string;
-                    ts?: string;
-                  };
-                  const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
-                  if (want.has("open_interest") && row.oiCcy !== undefined) {
-                    pushItem(
-                      DerivativeRecordSchema.parse({
-                        instrumentId: instrument.instrumentId,
-                        kind: "open_interest",
-                        tsEvent,
-                        tsAvailable,
-                        value: normalizeExchangeDecimal(row.oiCcy),
-                      }),
-                    );
-                  }
-                  if (want.has("open_interest_value") && row.oiUsd !== undefined) {
-                    pushItem(
-                      DerivativeRecordSchema.parse({
-                        instrumentId: instrument.instrumentId,
-                        kind: "open_interest_value",
-                        tsEvent,
-                        tsAvailable,
-                        value: normalizeExchangeDecimal(row.oiUsd),
-                      }),
-                    );
+      const needRealtimeRestPoll =
+        want.has("open_interest") || want.has("open_interest_value") || want.has("funding_rate");
+      if (needRealtimeRestPoll) {
+        tasks.push(
+          (async () => {
+            let derivPollWarned = false;
+            while (!streamSignal.aborted) {
+              try {
+                if (want.has("open_interest") || want.has("open_interest_value")) {
+                  const oiData = await this.fetchOkxJson(
+                    `/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(instId)}`,
+                    streamSignal,
+                  );
+                  const tsAvailable = this.now();
+                  if (Array.isArray(oiData) && oiData[0] && typeof oiData[0] === "object") {
+                    const row = oiData[0] as {
+                      oiCcy?: string;
+                      oiUsd?: string;
+                      ts?: string;
+                    };
+                    const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
+                    if (want.has("open_interest") && row.oiCcy !== undefined) {
+                      pushItem(
+                        DerivativeRecordSchema.parse({
+                          instrumentId: instrument.instrumentId,
+                          kind: "open_interest",
+                          tsEvent,
+                          tsAvailable,
+                          value: normalizeExchangeDecimal(row.oiCcy),
+                        }),
+                      );
+                    }
+                    if (want.has("open_interest_value") && row.oiUsd !== undefined) {
+                      pushItem(
+                        DerivativeRecordSchema.parse({
+                          instrumentId: instrument.instrumentId,
+                          kind: "open_interest_value",
+                          tsEvent,
+                          tsAvailable,
+                          value: normalizeExchangeDecimal(row.oiUsd),
+                        }),
+                      );
+                    }
                   }
                 }
-              }
 
-              if (want.has("funding_rate")) {
-                const frData = await this.fetchOkxJson(
-                  `/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
-                  streamSignal,
-                );
-                const tsAvailable = this.now();
-                if (Array.isArray(frData) && frData[0] && typeof frData[0] === "object") {
-                  const row = frData[0] as {
-                    fundingRate?: string;
-                    fundingTime?: string;
-                    nextFundingTime?: string;
-                    ts?: string;
-                  };
-                  const rawTs = parseSafeInt(row.ts);
-                  const tsEvent =
-                    rawTs !== null && rawTs <= tsAvailable ? rawTs : tsAvailable;
-                  const fundingTimeTs = parseSafeInt(row.fundingTime);
-                  const nextFundingTimeTs = parseSafeInt(row.nextFundingTime);
-                  const nextFundingTs = fundingTimeTs ?? undefined;
-                  const fundingIntervalHours =
-                    fundingTimeTs !== null &&
-                    nextFundingTimeTs !== null &&
-                    nextFundingTimeTs > fundingTimeTs
-                      ? Math.max(1, Math.round((nextFundingTimeTs - fundingTimeTs) / 3_600_000))
-                      : (instrument.fundingIntervalHours ?? 8);
-                  if (row.fundingRate !== undefined) {
-                    pushItem(
-                      DerivativeRecordSchema.parse({
-                        instrumentId: instrument.instrumentId,
-                        kind: "funding_rate",
-                        tsEvent,
-                        tsAvailable,
-                        value: normalizeExchangeDecimal(row.fundingRate),
-                        ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
-                        fundingIntervalHours,
-                      }),
-                    );
+                if (want.has("funding_rate")) {
+                  const frData = await this.fetchOkxJson(
+                    `/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
+                    streamSignal,
+                  );
+                  const tsAvailable = this.now();
+                  if (Array.isArray(frData) && frData[0] && typeof frData[0] === "object") {
+                    const row = frData[0] as {
+                      fundingRate?: string;
+                      fundingTime?: string;
+                      nextFundingTime?: string;
+                      ts?: string;
+                    };
+                    const rawTs = parseSafeInt(row.ts);
+                    const tsEvent =
+                      rawTs !== null && rawTs <= tsAvailable ? rawTs : tsAvailable;
+                    const fundingTimeTs = parseSafeInt(row.fundingTime);
+                    const nextFundingTimeTs = parseSafeInt(row.nextFundingTime);
+                    const nextFundingTs = fundingTimeTs ?? undefined;
+                    const fundingIntervalHours =
+                      fundingTimeTs !== null &&
+                      nextFundingTimeTs !== null &&
+                      nextFundingTimeTs > fundingTimeTs
+                        ? Math.max(1, Math.round((nextFundingTimeTs - fundingTimeTs) / 3_600_000))
+                        : (instrument.fundingIntervalHours ?? 8);
+                    if (row.fundingRate !== undefined) {
+                      pushItem(
+                        DerivativeRecordSchema.parse({
+                          instrumentId: instrument.instrumentId,
+                          kind: "funding_rate",
+                          tsEvent,
+                          tsAvailable,
+                          value: normalizeExchangeDecimal(row.fundingRate),
+                          ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
+                          fundingIntervalHours,
+                        }),
+                      );
+                    }
                   }
                 }
-              }
 
-              if (
-                want.has("top_long_short_position_ratio") ||
-                want.has("top_long_short_account_ratio") ||
-                want.has("global_long_short_ratio") ||
-                want.has("taker_buy_volume") ||
-                want.has("taker_sell_volume")
-              ) {
-                const recent = await this.fetchHistoricalDerivatives(
-                  instrument,
-                  [...want].filter(
-                    (k) =>
-                      k === "top_long_short_position_ratio" ||
-                      k === "top_long_short_account_ratio" ||
-                      k === "global_long_short_ratio" ||
-                      k === "taker_buy_volume" ||
-                      k === "taker_sell_volume",
-                  ),
-                  {
-                    sinceTs: pollStartTs - 15 * 60_000,
-                    untilTs: pollStartTs,
-                  },
-                );
-                for (const item of recent) {
-                  pushItem(item);
+                await waitForDrain();
+                if (derivPollWarned) {
+                  derivPollWarned = false;
+                  this.health.recordComponentCheck({
+                    componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
+                    sourceLayer: "data-foundation",
+                    status: "pass",
+                    venue: OKX_VENUE,
+                    instrumentId: instrument.instrumentId,
+                    streamKey: `deriv:${instrument.instrumentId}`,
+                    checkedTs: this.now(),
+                  });
                 }
-              }
-              if (derivPollWarned) {
-                derivPollWarned = false;
+              } catch (err) {
+                derivPollWarned = true;
+                const detail = err instanceof Error ? err.message : String(err);
                 this.health.recordComponentCheck({
                   componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
                   sourceLayer: "data-foundation",
-                  status: "pass",
+                  status: "warn",
                   venue: OKX_VENUE,
                   instrumentId: instrument.instrumentId,
                   streamKey: `deriv:${instrument.instrumentId}`,
                   checkedTs: this.now(),
+                  message: `OKX derivative REST poll failed: ${detail}`,
                 });
               }
-            } catch (err) {
-              derivPollWarned = true;
-              const detail = err instanceof Error ? err.message : String(err);
-              this.health.recordComponentCheck({
-                componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
-                sourceLayer: "data-foundation",
-                status: "warn",
-                venue: OKX_VENUE,
-                instrumentId: instrument.instrumentId,
-                streamKey: `deriv:${instrument.instrumentId}`,
-                checkedTs: this.now(),
-                message: `OKX derivative REST poll failed: ${detail}`,
-              });
-            }
 
-            if (streamSignal.aborted) break;
-            await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
-          }
-        })(),
-      );
+              if (streamSignal.aborted) break;
+              await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
+            }
+          })(),
+        );
+      }
+
+      const periodicKinds = (
+        [
+          "top_long_short_position_ratio",
+          "top_long_short_account_ratio",
+          "global_long_short_ratio",
+          "taker_buy_volume",
+          "taker_sell_volume",
+        ] as const
+      ).filter((k) => want.has(k));
+
+      if (periodicKinds.length > 0) {
+        tasks.push(
+          runPeriodicDerivPoller({
+            instrumentId: instrument.instrumentId,
+            venue: OKX_VENUE,
+            componentId: `feed:okx:deriv_periodic_poll:${instrument.instrumentId}`,
+            errorPrefix: "OKX",
+            periodicKinds,
+            signal: streamSignal,
+            now: this.now,
+            health: this.health,
+            bucketMs: this.periodicDerivBucketMs,
+            settleDelayMs: this.periodicDerivSettleDelayMs,
+            fetchRecent: (sinceTs, untilTs) =>
+              this.fetchHistoricalDerivatives(instrument, periodicKinds, { sinceTs, untilTs }),
+            onItem: pushItem,
+            onBatchComplete: () => waitForDrain(),
+          }),
+        );
+      }
     }
 
     if (tasks.length === 0) {
@@ -2316,6 +2340,7 @@ export class CcxtOkxFeed implements MarketFeed {
   async *streamLiquidations(
     instrument: Instrument,
     signal?: AbortSignal,
+    options?: { readonly onConnected?: () => void },
   ): AsyncIterable<LiquidationRecord> {
     if (instrument.contractType !== "perpetual") {
       return;
@@ -2352,6 +2377,7 @@ export class CcxtOkxFeed implements MarketFeed {
     while (!signal?.aborted) {
       const batch = await this.fetchRecentLiquidations(instrument, { limit: 100, signal });
       if (signal?.aborted) break;
+      options?.onConnected?.();
       for (const rec of batch) {
         if (seen.add(liquidationDedupKey(rec))) {
           yield rec;

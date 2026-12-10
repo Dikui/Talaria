@@ -1167,4 +1167,88 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
     }
   });
+
+  it("aligns OKX 5m periodic derivative polling to bucket close and deduplicates buckets while keeping open_interest realtime", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+
+    const bucketMs = 80;
+    const settleDelayMs = 10;
+    const baseBucket = 1_760_000_000_000;
+    let clock = baseBucket + 25;
+    let oiPolls = 0;
+    let ratioPolls = 0;
+
+    const feed = new CcxtOkxFeed({
+      derivPollIntervalMs: 5,
+      periodicDerivBucketMs: bucketMs,
+      periodicDerivSettleDelayMs: settleDelayMs,
+      now: () => clock,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/public/open-interest")) {
+          oiPolls += 1;
+          return jsonResponse({
+            code: "0",
+            data: [{ oiCcy: String(1000 + oiPolls), ts: String(clock - 10) }],
+          });
+        }
+        if (url.includes("/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader")) {
+          ratioPolls += 1;
+          const data: string[][] = [[String(baseBucket), "1.40"]];
+          if (clock >= baseBucket + bucketMs + settleDelayMs) {
+            data.unshift([String(baseBucket + bucketMs), "1.45"]);
+          }
+          return jsonResponse({ code: "0", data });
+        }
+        if (url.includes("/api/v5/rubik/stat/taker-volume-contract")) {
+          const data: string[][] = [[String(baseBucket), "100", "120"]];
+          if (clock >= baseBucket + bucketMs + settleDelayMs) {
+            data.unshift([String(baseBucket + bucketMs), "150", "170"]);
+          }
+          return jsonResponse({ code: "0", data });
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+
+    const ac = new AbortController();
+    const periodicReceived: DerivativeRecord[] = [];
+    const iterPromise = (async () => {
+      for await (const rec of feed.streamDerivatives(
+        okxBtc,
+        ["open_interest", "top_long_short_position_ratio", "taker_buy_volume"],
+        ac.signal,
+      )) {
+        if (rec.kind !== "open_interest") {
+          periodicReceived.push(rec);
+          if (periodicReceived.length >= 4) {
+            ac.abort();
+            break;
+          }
+        }
+      }
+    })();
+
+    // Realtime OI polls multiple times while periodic ratio only ran once on startup
+    await new Promise((r) => setTimeout(r, 30));
+    expect(oiPolls).toBeGreaterThanOrEqual(3);
+    expect(ratioPolls).toBe(1);
+    expect(periodicReceived.map((r) => `${r.kind}:${r.tsEvent}`)).toEqual([
+      `taker_buy_volume:${baseBucket}`,
+      `top_long_short_position_ratio:${baseBucket}`,
+    ]);
+
+    clock = baseBucket + bucketMs + settleDelayMs + 5;
+    await iterPromise;
+
+    expect(ratioPolls).toBe(2);
+    expect(periodicReceived.map((r) => `${r.kind}:${r.tsEvent}`)).toEqual([
+      `taker_buy_volume:${baseBucket}`,
+      `top_long_short_position_ratio:${baseBucket}`,
+      `taker_buy_volume:${baseBucket + bucketMs}`,
+      `top_long_short_position_ratio:${baseBucket + bucketMs}`,
+    ]);
+    await feed.close();
+  });
 });

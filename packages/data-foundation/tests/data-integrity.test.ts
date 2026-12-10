@@ -675,4 +675,68 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
     await barFoundation.close();
     await foundation.close();
   });
+
+  it("skips DATA_INGEST_LAG_HIGH for 5m periodic bucket derivatives while preserving DATA_FUTURE_EVENT_TS and realtime lag alerts", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    const t0 = 1_700_000_100_000; // 5m-aligned
+    const clock = t0 + 300_000;
+
+    const periodicRecords: DerivativeRecord[] = [
+      { instrumentId: BINANCE_PERP_ID, kind: "top_long_short_position_ratio", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("1.25") },
+      { instrumentId: BINANCE_PERP_ID, kind: "global_long_short_ratio", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("1.10") },
+      { instrumentId: BINANCE_PERP_ID, kind: "open_interest_value", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("500000000") },
+      { instrumentId: BINANCE_PERP_ID, kind: "taker_buy_volume", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("100") },
+      // Future event timestamp must still be rejected and flagged on periodic derivatives
+      { instrumentId: BINANCE_PERP_ID, kind: "top_long_short_position_ratio", granularity: "5m", tsEvent: clock + 120_000, tsAvailable: clock, value: assertDecimalStr("1.30") },
+      // Realtime open_interest with 3x >15s lag must still flag DATA_INGEST_LAG_HIGH
+      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50000") },
+      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50001") },
+      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50002") },
+    ];
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+      async *streamDerivatives() {
+        for (const rec of periodicRecords) {
+          yield rec;
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      now: () => clock,
+    });
+
+    const received: DerivativeRecord[] = [];
+    for await (const rec of foundation.subscribeDerivatives(BINANCE_PERP_ID, [
+      "top_long_short_position_ratio",
+      "global_long_short_ratio",
+      "open_interest_value",
+      "taker_buy_volume",
+      "open_interest",
+    ])) {
+      received.push(rec);
+    }
+
+    // Future record dropped (7 of 8 kept) and flagged as DATA_FUTURE_EVENT_TS
+    expect(received).toHaveLength(7);
+    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(1);
+
+    // Only the 3 realtime open_interest records trigger DATA_INGEST_LAG_HIGH (single open report)
+    const lagReports = spy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
+    expect(lagReports).toHaveLength(1);
+    expect(lagReports[0]?.message).toContain("3 consecutive updates");
+
+    await foundation.close();
+  });
 });

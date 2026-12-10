@@ -1245,4 +1245,110 @@ describe("Ticket 02 — Data Foundation health probes", () => {
 
     await feed.close();
   });
+
+  it("preserves disconnect error message on NET_WS_RECONNECT and recovers sparse liq stream to LIVE on WS open without liquidation events", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    let clock = 1_760_000_000_000;
+
+    type ListenerMap = Map<string, Set<(event: unknown) => void>>;
+    const sockets: Array<{ listeners: ListenerMap }> = [];
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      forceOrderWsFactory: () => {
+        const listeners: ListenerMap = new Map();
+        const sock = {
+          listeners,
+          addEventListener(type: "open" | "message" | "error" | "close", fn: (event: unknown) => void) {
+            let set = listeners.get(type);
+            if (!set) {
+              set = new Set();
+              listeners.set(type, set);
+            }
+            set.add(fn);
+          },
+          removeEventListener(type: "open" | "message" | "error" | "close", fn: (event: unknown) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+          close() {},
+        };
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      feedMode: "LIVE",
+      health: spy,
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      now: () => clock,
+    });
+
+    const statuses: Array<{ mode: string; message?: string }> = [];
+    foundation.onFeedStatus((s) => {
+      if (s.streamKey === "liq:BINANCE:BTC-USDT-PERP") {
+        statuses.push({ mode: s.mode, message: s.message });
+      }
+    });
+
+    const ac = new AbortController();
+    const received: LiquidationRecord[] = [];
+    const iterPromise = (async () => {
+      for await (const rec of foundation.subscribeLiquidations("BINANCE:BTC-USDT-PERP", ac.signal)) {
+        received.push(rec);
+      }
+    })();
+
+    // Wait for initial WS connection
+    await vi.waitFor(() => expect(sockets.length).toBe(1));
+    for (const fn of sockets[0]!.listeners.get("open") ?? []) fn({});
+
+    // Simulate unexpected WS disconnect with close code 1006
+    clock += 1_000;
+    for (const fn of sockets[0]!.listeners.get("close") ?? []) fn({ code: 1006 });
+
+    // Wait for reconnect socket creation
+    await vi.waitFor(() => expect(sockets.length).toBe(2));
+
+    // Verify NET_WS_RECONNECT preserves the actual disconnect error message
+    const reconnectAnomaly = spy.reports.find(
+      (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
+    );
+    expect(reconnectAnomaly).toBeDefined();
+    expect(reconnectAnomaly?.message).toBe(
+      "Binance forceOrder WebSocket closed unexpectedly (code 1006)",
+    );
+    expect(statuses.some((s) => s.mode === "RECONNECTING" && s.message?.includes("code 1006"))).toBe(
+      true,
+    );
+    expect(
+      statuses.some((s) => s.mode === "RECONNECTING" && s.message === undefined),
+    ).toBe(false);
+
+    // Fire WS "open" on socket 2 with ZERO liquidation messages arriving
+    clock += 2_000;
+    for (const fn of sockets[1]!.listeners.get("open") ?? []) fn({});
+
+    await vi.waitFor(() => {
+      expect(
+        spy.resolves.some(
+          (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
+        ),
+      ).toBe(true);
+    });
+    expect(received).toHaveLength(0);
+    expect(statuses.at(-1)?.mode).toBe("LIVE");
+    expect(
+      spy.checks.at(-1)?.componentId,
+    ).toBe("stream:liq:BINANCE:BTC-USDT-PERP");
+    expect(spy.checks.at(-1)?.status).toBe("pass");
+
+    ac.abort();
+    await iterPromise;
+    await foundation.close();
+  });
 });

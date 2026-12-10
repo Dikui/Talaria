@@ -3969,12 +3969,14 @@ export class TalariaDataFoundation implements DataFoundation {
     streamKey: string,
     instrument: Instrument,
     kind: FeedStreamStatus["kind"],
-    openStream: (sig?: AbortSignal) => AsyncIterable<T>,
+    openStream: (sig?: AbortSignal, onConnected?: () => void) => AsyncIterable<T>,
     onRecord: (record: T) => Promise<void>,
     signal?: AbortSignal,
     shouldAccept: (record: T) => boolean = () => true,
   ): AsyncIterable<T> {
     let reconnectAttempt = 0;
+    let lastDisconnectMessage: string | undefined;
+    let shouldEmitReconnectStatus = false;
     const effectiveSignal = signal
       ? AbortSignal.any([this.closeAbortController.signal, signal])
       : this.closeAbortController.signal;
@@ -3988,13 +3990,19 @@ export class TalariaDataFoundation implements DataFoundation {
           : 0;
 
     while (!this.closed && !effectiveSignal.aborted) {
-      this.updateFeedStatus(streamKey, {
-        instrumentId: instrument.instrumentId,
-        kind,
-        mode: reconnectAttempt > 0 ? "RECONNECTING" : this.feedMode,
-        reconnectAttempt,
-        gapCount: 0,
-      });
+      if (reconnectAttempt === 0 || shouldEmitReconnectStatus) {
+        const mode = shouldEmitReconnectStatus ? "RECONNECTING" : this.feedMode;
+        const message = shouldEmitReconnectStatus ? lastDisconnectMessage : undefined;
+        shouldEmitReconnectStatus = false;
+        this.updateFeedStatus(streamKey, {
+          instrumentId: instrument.instrumentId,
+          kind,
+          mode,
+          reconnectAttempt,
+          gapCount: 0,
+          ...(message !== undefined ? { message } : {}),
+        });
+      }
 
       const attemptController = new AbortController();
       const forwardAbort = (): void => {
@@ -4028,6 +4036,8 @@ export class TalariaDataFoundation implements DataFoundation {
           const silentMs = this.now() - lastActivityTs;
           if (silentMs >= staleTimeoutMs) {
             stalledByWatchdog = true;
+            const staleMessage = `${kind} stream silent for ${silentMs}ms (threshold ${staleTimeoutMs}ms); reconnecting`;
+            lastDisconnectMessage = staleMessage;
             this.updateFeedStatus(streamKey, {
               instrumentId: instrument.instrumentId,
               kind,
@@ -4036,7 +4046,7 @@ export class TalariaDataFoundation implements DataFoundation {
               ...(lastAvailableTs !== undefined ? { lastAvailableTs } : {}),
               reconnectAttempt,
               gapCount: 0,
-              message: `${kind} stream silent for ${silentMs}ms (threshold ${staleTimeoutMs}ms); reconnecting`,
+              message: staleMessage,
             });
             attemptController.abort(STALE_STREAM_ABORT_REASON);
             if (watchdogTimer !== null) {
@@ -4048,7 +4058,27 @@ export class TalariaDataFoundation implements DataFoundation {
         watchdogTimer.unref?.();
       }
 
-      const iter = openStream(attemptController.signal)[Symbol.asyncIterator]();
+      const onConnected = (): void => {
+        if (this.closed || effectiveSignal.aborted || attemptController.signal.aborted) {
+          return;
+        }
+        lastActivityTs = this.now();
+        if (reconnectAttempt > 0) {
+          reconnectAttempt = 0;
+          lastDisconnectMessage = undefined;
+          this.updateFeedStatus(streamKey, {
+            instrumentId: instrument.instrumentId,
+            kind,
+            mode: this.feedMode,
+            ...(lastEventTs !== undefined ? { lastEventTs } : {}),
+            ...(lastAvailableTs !== undefined ? { lastAvailableTs } : {}),
+            reconnectAttempt: 0,
+            gapCount: 0,
+          });
+        }
+      };
+
+      const iter = openStream(attemptController.signal, onConnected)[Symbol.asyncIterator]();
       try {
         while (!this.closed && !effectiveSignal.aborted && !attemptController.signal.aborted) {
           const raced = await raceWithAbort(iter.next(), attemptController.signal);
@@ -4068,6 +4098,7 @@ export class TalariaDataFoundation implements DataFoundation {
           }
           lastActivityTs = this.now();
           reconnectAttempt = 0;
+          lastDisconnectMessage = undefined;
           if (!shouldAccept(record)) {
             continue;
           }
@@ -4092,6 +4123,7 @@ export class TalariaDataFoundation implements DataFoundation {
         if (!stalledByWatchdog) {
           reconnectAttempt += 1;
           const message = error instanceof Error ? error.message : String(error);
+          lastDisconnectMessage = message;
           this.updateFeedStatus(streamKey, {
             instrumentId: instrument.instrumentId,
             kind,
@@ -4121,6 +4153,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
       if (stalledByWatchdog) {
         reconnectAttempt += 1;
+        shouldEmitReconnectStatus = true;
         const backoff = Math.min(
           this.maxBackoffMs,
           this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
@@ -4177,7 +4210,7 @@ export class TalariaDataFoundation implements DataFoundation {
       `liq:${instrumentId}`,
       instrument,
       "liquidations",
-      (sig) => streamFn.call(this.feed, instrument, sig),
+      (sig, onConnected) => streamFn.call(this.feed, instrument, sig, { onConnected }),
       (record) =>
         this.persistLiquidationForTier(
           LiquidationRecordSchema.parse(record),
