@@ -28,6 +28,7 @@ import {
 } from "../src/electron/desktop-monitor.js";
 import {
   attachBackgroundCloseBehavior,
+  registerWorkbenchIpcHandlers,
   resolveInitialDesktopLocale,
 } from "../src/electron/main.js";
 import {
@@ -41,6 +42,7 @@ import type {
   DesktopNotificationTarget,
   TalariaBridge,
 } from "../src/shared/bridge.js";
+import { TALARIA_IPC_CHANNELS } from "../src/shared/bridge.js";
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === "undefined") {
@@ -251,6 +253,7 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     const onOpenWorkbench = vi.fn();
     const onToggleKeepDaemonOnClose = vi.fn();
     const onRestartDaemon = vi.fn();
+    const onSendTestNotification = vi.fn();
     const onQuitTalaria = vi.fn();
 
     let lastTemplate: ReturnType<typeof buildTrayMenuTemplate> = [];
@@ -281,6 +284,7 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
         onOpenWorkbench,
         onToggleKeepDaemonOnClose,
         onRestartDaemon,
+        onSendTestNotification,
         onQuitTalaria,
       },
       initialState: {
@@ -319,6 +323,11 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     keepItem?.click?.({} as never, undefined, {} as never);
     expect(onToggleKeepDaemonOnClose).toHaveBeenCalledWith(false);
 
+    const testNotifItem = lastTemplate.find((i) => i.id === "test-notification");
+    expect(testNotifItem?.label).toBe("Send Test Notification");
+    testNotifItem?.click?.({} as never, undefined, {} as never);
+    expect(onSendTestNotification).toHaveBeenCalledTimes(1);
+
     lastTemplate.find((i) => i.id === "quit-talaria")?.click?.({} as never, undefined, {} as never);
     expect(onQuitTalaria).toHaveBeenCalledTimes(1);
 
@@ -336,6 +345,7 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     expect(lastTemplate.find((i) => i.id === "unread-alerts")?.label).toBe("未读预警：0");
     expect(lastTemplate.find((i) => i.id === "open-workbench")?.label).toBe("打开工作台");
     expect(lastTemplate.find((i) => i.id === "keep-running-on-close")?.label).toBe("关窗保留后台运行");
+    expect(lastTemplate.find((i) => i.id === "test-notification")?.label).toBe("测试系统通知");
     expect(lastTemplate.find((i) => i.id === "quit-talaria")?.label).toBe("退出 Talaria");
 
     controller.updateState({ daemonStatus: "stopped" });
@@ -927,5 +937,46 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
       });
     });
     expect(togglePanelSpy).toHaveBeenCalledWith("talaria.drafts", true);
+  });
+
+  it("enforces trusted sender on SEND_TEST_NOTIFICATION IPC and delegates to sendTestNotification", async () => {
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const mainFrame = {};
+    const trustedContents = { mainFrame };
+    const untrustedContents = { mainFrame: {} };
+    const sendTestNotification = vi.fn(async () => ({ ok: true }));
+
+    registerWorkbenchIpcHandlers(
+      {
+        handle(channel, listener) {
+          handlers.set(channel, listener as (event: unknown, ...args: unknown[]) => unknown);
+        },
+      },
+      {
+        getMainWindow: () => ({
+          webContents: trustedContents,
+          isDestroyed: () => false,
+        }),
+        getConnection: () => ({
+          baseUrl: "http://127.0.0.1:47821",
+          wsUrl: "ws://127.0.0.1:47821/ws/events",
+          humanToken: "tok-human",
+        }),
+        getKeepDaemonOnClose: () => true,
+        setKeepDaemonOnClose: () => {},
+        sendTestNotification,
+      },
+    );
+
+    const handler = handlers.get(TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION);
+    expect(handler).toBeTypeOf("function");
+
+    expect(() => handler!({ sender: untrustedContents, senderFrame: mainFrame })).toThrow(
+      "Untrusted IPC sender",
+    );
+    await expect(handler!({ sender: trustedContents, senderFrame: mainFrame })).resolves.toEqual({
+      ok: true,
+    });
+    expect(sendTestNotification).toHaveBeenCalledTimes(1);
   });
 });

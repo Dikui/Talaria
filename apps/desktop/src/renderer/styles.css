@@ -6619,6 +6619,14 @@ body,
     transform 0.08s ease;
 }
 
+.system-health-test-notif-btn {
+  min-width: auto;
+}
+
+.system-health-notif-feedback {
+  align-items: flex-start;
+}
+
 .system-health-refresh-btn:hover:not(:disabled) {
   background: rgba(148, 163, 184, 0.12);
   border-color: var(--talaria-accent);

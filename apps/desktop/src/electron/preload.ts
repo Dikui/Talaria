@@ -3,6 +3,7 @@ import {
   TALARIA_IPC_CHANNELS,
   type DesktopDaemonStatus,
   type DesktopLocale,
+  type DesktopNotificationResult,
   type DesktopNotificationTarget,
   type TalariaBridge,
   type TalariaConnectionConfig,
@@ -48,6 +49,11 @@ const bridge: TalariaBridge = {
     return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.RECOVER_DAEMON) as Promise<
       TalariaConnectionConfig
     >;
+  },
+  sendTestNotification(): Promise<DesktopNotificationResult> {
+    return ipcRenderer.invoke(
+      TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION,
+    ) as Promise<DesktopNotificationResult>;
   },
   consumePendingNotificationNavigation(): Promise<DesktopNotificationTarget | null> {
     return ipcRenderer.invoke(

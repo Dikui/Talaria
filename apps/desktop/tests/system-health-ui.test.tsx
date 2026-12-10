@@ -1143,4 +1143,59 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
     expect(refreshBtn.textContent).toContain("Refresh failed");
     expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
   });
+
+  it("triggers OS test notification from SystemHealthPanel and shows actionable guidance on failure", async () => {
+    const onTestOk = vi.fn(async () => ({ ok: true }));
+    const { unmount } = render(
+      <SystemHealthPanel
+        open={true}
+        onClose={() => {}}
+        systemHealth={makeHealthySummary()}
+        systemAnomalies={[]}
+        instruments={INSTRUMENTS}
+        locale="zh-CN"
+        onTestNotification={onTestOk}
+      />,
+    );
+
+    const testBtn = screen.getByTestId("system-health-test-notification") as HTMLButtonElement;
+    expect(testBtn.textContent).toContain("测试通知");
+
+    await act(async () => {
+      fireEvent.click(testBtn);
+      await Promise.resolve();
+    });
+
+    expect(onTestOk).toHaveBeenCalledTimes(1);
+    expect(testBtn.getAttribute("data-notif-state")).toBe("sent");
+    expect(testBtn.textContent).toContain("已发送");
+    expect(screen.queryByTestId("system-health-test-notification-error")).toBeNull();
+    unmount();
+
+    const onTestFail = vi.fn(async () => ({ ok: false, error: "UNErrorDomain error 1" }));
+    render(
+      <SystemHealthPanel
+        open={true}
+        onClose={() => {}}
+        systemHealth={makeHealthySummary()}
+        systemAnomalies={[]}
+        instruments={INSTRUMENTS}
+        locale="zh-CN"
+        onTestNotification={onTestFail}
+      />,
+    );
+
+    const failBtn = screen.getByTestId("system-health-test-notification") as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(failBtn);
+      await Promise.resolve();
+    });
+
+    expect(onTestFail).toHaveBeenCalledTimes(1);
+    expect(failBtn.getAttribute("data-notif-state")).toBe("error");
+    expect(failBtn.textContent).toContain("发送失败");
+    const errBanner = screen.getByTestId("system-health-test-notification-error");
+    expect(errBanner.textContent).toContain("UNErrorDomain error 1");
+    expect(errBanner.textContent).toContain("系统设置 → 通知");
+  });
 });

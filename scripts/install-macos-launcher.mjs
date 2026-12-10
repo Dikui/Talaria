@@ -153,6 +153,7 @@ export function parseArgs(argv) {
   let mode = "live";
   let keepDaemon = false;
   let launch = true;
+  let sign;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -170,6 +171,13 @@ export function parseArgs(argv) {
       }
       mode = next;
       i += 1;
+    } else if (arg === "--sign") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("--sign requires an identity argument");
+      }
+      sign = next;
+      i += 1;
     } else if (arg === "--keep-daemon") {
       keepDaemon = true;
     } else if (arg === "--no-launch") {
@@ -178,7 +186,7 @@ export function parseArgs(argv) {
       launch = true;
     } else if (arg === "-h" || arg === "--help") {
       process.stdout.write(
-        "Usage: node scripts/install-macos-launcher.mjs [--target <path>] [--mode live|demo] [--keep-daemon] [--launch|--no-launch]\n",
+        "Usage: node scripts/install-macos-launcher.mjs [--target <path>] [--mode live|demo] [--sign auto|-|<identity>] [--keep-daemon] [--launch|--no-launch]\n",
       );
       process.exit(0);
     } else {
@@ -186,11 +194,128 @@ export function parseArgs(argv) {
     }
   }
 
-  return { target, mode, keepDaemon, launch };
+  return { target, mode, keepDaemon, launch, sign };
 }
 
 function run(cmd, args) {
   execFileSync(cmd, args, { stdio: "pipe" });
+}
+
+const PREFERRED_CODESIGN_PREFIXES = [
+  { prefix: "Developer ID Application:", kind: "Developer ID Application" },
+  { prefix: "Apple Development:", kind: "Apple Development" },
+  { prefix: "Mac Developer:", kind: "Mac Developer" },
+];
+
+export function parseCodesignIdentities(output) {
+  if (typeof output !== "string" || output.length === 0) {
+    return [];
+  }
+  const identities = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*$/.exec(line);
+    if (match) {
+      identities.push({ hash: match[1], name: match[2] });
+    }
+  }
+  return identities;
+}
+
+export function selectPreferredCodesignIdentity(identities) {
+  if (!Array.isArray(identities)) {
+    return null;
+  }
+  for (const { prefix, kind } of PREFERRED_CODESIGN_PREFIXES) {
+    const match = identities.find((item) => item && typeof item.name === "string" && item.name.startsWith(prefix));
+    if (match) {
+      return { hash: match.hash, name: match.name, kind };
+    }
+  }
+  return null;
+}
+
+export function listLocalCodesignIdentities() {
+  try {
+    const stdout = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return parseCodesignIdentities(stdout);
+  } catch {
+    return [];
+  }
+}
+
+export function resolveCodesignIdentity({
+  requested,
+  env = process.env,
+  listIdentities = listLocalCodesignIdentities,
+} = {}) {
+  const raw = (requested ?? env?.TALARIA_CODESIGN_IDENTITY ?? "auto").trim();
+  if (!raw || raw.toLowerCase() === "auto") {
+    let identities = [];
+    try {
+      identities = listIdentities();
+    } catch {
+      identities = [];
+    }
+    const selected = selectPreferredCodesignIdentity(identities);
+    if (selected) {
+      return {
+        identity: selected.hash,
+        label: `${selected.kind} (auto)`,
+        mode: "auto",
+        isAdhoc: false,
+      };
+    }
+    return {
+      identity: "-",
+      label: "ad-hoc (auto fallback)",
+      mode: "auto",
+      isAdhoc: true,
+    };
+  }
+
+  if (raw === "-" || raw.toLowerCase() === "adhoc") {
+    return {
+      identity: "-",
+      label: "ad-hoc (explicit)",
+      mode: "explicit",
+      isAdhoc: true,
+    };
+  }
+
+  return {
+    identity: raw,
+    label: "custom (explicit)",
+    mode: "explicit",
+    isAdhoc: false,
+  };
+}
+
+export function signAppBundle(
+  appPath,
+  resolvedSigning,
+  { runCmd = run, stderr = process.stderr } = {},
+) {
+  try {
+    runCmd("codesign", ["--force", "--deep", "--sign", resolvedSigning.identity, appPath]);
+    return resolvedSigning;
+  } catch (error) {
+    if (resolvedSigning.mode === "auto" && !resolvedSigning.isAdhoc) {
+      stderr.write(
+        "Warning: automatic code signing failed; falling back to ad-hoc signature (-).\n",
+      );
+      runCmd("codesign", ["--force", "--deep", "--sign", "-", appPath]);
+      return {
+        identity: "-",
+        label: "ad-hoc (fallback after codesign error)",
+        mode: "auto",
+        isAdhoc: true,
+      };
+    }
+    throw error;
+  }
 }
 
 function plistKeyExists(plistPath, key) {
@@ -372,7 +497,8 @@ async function main() {
     throw new Error(`This launcher installer only supports macOS (current platform: ${process.platform})`);
   }
 
-  const { target: rawTarget, mode, keepDaemon, launch } = parseArgs(process.argv.slice(2));
+  const { target: rawTarget, mode, keepDaemon, launch, sign } = parseArgs(process.argv.slice(2));
+  const resolvedSigning = resolveCodesignIdentity({ requested: sign });
   const target = validateLauncherTarget(rawTarget);
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(scriptDir, "..");
@@ -472,7 +598,7 @@ async function main() {
       "utf8",
     );
 
-    run("codesign", ["--force", "--deep", "--sign", "-", tmpAppPath]);
+    const appliedSigning = signAppBundle(tmpAppPath, resolvedSigning);
 
     const stoppedCount = await stopExistingInstances(target, electronAppPath);
 
@@ -499,6 +625,7 @@ async function main() {
       [
         `Installed Talaria launcher app: ${target}`,
         `Mode: ${mode}${keepDaemon ? " (--keep-daemon)" : ""}`,
+        `Code signature: ${appliedSigning.label}`,
         `Repository: ${repoRoot}`,
         ...(stoppedCount > 0 ? [`Stopped existing instances: ${stoppedCount}`] : []),
         `Launched: ${launch ? target : "skipped (--no-launch)"}`,

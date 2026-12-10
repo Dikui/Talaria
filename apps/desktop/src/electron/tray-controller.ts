@@ -22,6 +22,7 @@ export interface TrayMenuCallbacks {
   readonly onOpenWorkbench: () => void;
   readonly onToggleKeepDaemonOnClose: (next: boolean) => void;
   readonly onRestartDaemon?: () => void;
+  readonly onSendTestNotification?: () => void;
   readonly onQuitTalaria: () => void;
 }
 
@@ -220,6 +221,16 @@ export function buildTrayMenuTemplate(
       },
     },
   ];
+
+  if (callbacks.onSendTestNotification) {
+    items.push({
+      id: "test-notification",
+      label: isZh ? "测试系统通知" : "Send Test Notification",
+      click: () => {
+        callbacks.onSendTestNotification?.();
+      },
+    });
+  }
 
   if (state.daemonStatus === "stopped" && callbacks.onRestartDaemon) {
     items.push({

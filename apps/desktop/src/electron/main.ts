@@ -18,6 +18,7 @@ import {
   TALARIA_IPC_CHANNELS,
   type DesktopDaemonStatus,
   type DesktopLocale,
+  type DesktopNotificationResult,
   type DesktopNotificationTarget,
   type TalariaConnectionConfig,
 } from "../shared/bridge.js";
@@ -174,6 +175,7 @@ export function registerWorkbenchIpcHandlers(
     readonly setUnreadAlertCount?: (count: number) => void;
     readonly getDaemonStatus?: () => DesktopDaemonStatus;
     readonly recoverDaemon?: () => Promise<TalariaConnectionConfig>;
+    readonly sendTestNotification?: () => Promise<DesktopNotificationResult>;
     readonly consumePendingNotificationNavigation?: () => DesktopNotificationTarget | null;
   },
 ): void {
@@ -235,6 +237,14 @@ export function registerWorkbenchIpcHandlers(
       ...deps.getConnection(),
       keepDaemonOnClose: deps.getKeepDaemonOnClose(),
     });
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.SEND_TEST_NOTIFICATION, (event) => {
+    assertTrusted(event);
+    if (deps.sendTestNotification) {
+      return deps.sendTestNotification();
+    }
+    return Promise.resolve({ ok: false, error: "Notifications unavailable" });
   });
 
   ipc.handle(TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION, (event) => {
@@ -592,6 +602,69 @@ export async function startElectronWorkbench(
     });
   };
 
+  const handleNotificationClick = (target: DesktopNotificationTarget): void => {
+    pendingNavigation = target;
+    if (target.panel === "triggers" || target.panel === "alerts") {
+      monitor.setUnreadAlertCount(0);
+    }
+    focusHandler?.();
+    if (sendToRenderer(TALARIA_IPC_CHANNELS.NOTIFICATION_NAVIGATE, target)) {
+      pendingNavigation = null;
+    }
+  };
+
+  const sendTestSystemNotification = (): Promise<DesktopNotificationResult> => {
+    if (!Notification.isSupported()) {
+      return Promise.resolve({
+        ok: false,
+        error: "OS notifications are not supported on this platform",
+      });
+    }
+    const isZh = currentLocale === "zh-CN";
+    const title = isZh
+      ? "系统异常 (测试) · BINANCE:BTC-USDT-PERP"
+      : "System Anomaly (Test) · BINANCE:BTC-USDT-PERP";
+    const body = isZh
+      ? "[HEALTH_TEST] 这是来自 Talaria 系统健康监控的测试通知，点击可打开监控面板。"
+      : "[HEALTH_TEST] Test notification from Talaria System Health Monitor. Click to open the health panel.";
+    const nowTs = Date.now();
+    const notification = new Notification({ title, body });
+    notification.on("click", () => {
+      handleNotificationClick({
+        kind: "system_anomaly",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        panel: "system_health",
+        eventId: `test-notif-${nowTs}`,
+        ts: nowTs,
+      });
+    });
+
+    return new Promise<DesktopNotificationResult>((resolve) => {
+      let settled = false;
+      const finish = (result: DesktopNotificationResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish({ ok: true }), 1_500);
+      notification.once("show", () => finish({ ok: true }));
+      notification.once("failed", (_event, err) => {
+        const msg = typeof err === "string" ? err : String(err ?? "Notification failed");
+        process.stderr.write(`[talaria-desktop] Test OS notification failed: ${msg}\n`);
+        finish({ ok: false, error: msg });
+      });
+      try {
+        notification.show();
+      } catch (error) {
+        finish({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+  };
+
   trayController = new TrayController({
     createTray: (image) => new Tray(image as Electron.NativeImage),
     buildMenu: (template) => Menu.buildFromTemplate(template),
@@ -608,6 +681,9 @@ export async function startElectronWorkbench(
       },
       onToggleKeepDaemonOnClose: (next) => {
         updateKeepDaemonPreference(next, true);
+      },
+      onSendTestNotification: () => {
+        void sendTestSystemNotification();
       },
       onRestartDaemon: () => {
         void triggerDaemonRecovery().catch(() => {});
@@ -626,18 +702,12 @@ export async function startElectronWorkbench(
       if (!Notification.isSupported()) return;
       const notification = new Notification({ title, body });
       notification.on("click", onClick);
+      notification.on("failed", (_event, err) => {
+        process.stderr.write(`[talaria-desktop] OS notification failed: ${String(err)}\n`);
+      });
       notification.show();
     },
-    onNotificationClick: (target) => {
-      pendingNavigation = target;
-      if (target.panel === "triggers" || target.panel === "alerts") {
-        monitor.setUnreadAlertCount(0);
-      }
-      focusHandler?.();
-      if (sendToRenderer(TALARIA_IPC_CHANNELS.NOTIFICATION_NAVIGATE, target)) {
-        pendingNavigation = null;
-      }
-    },
+    onNotificationClick: handleNotificationClick,
     onStateUpdate: (update) => {
       trayController.updateState(update);
     },
@@ -671,6 +741,7 @@ export async function startElectronWorkbench(
     },
     getDaemonStatus: () => daemonStatus,
     recoverDaemon: () => triggerDaemonRecovery(),
+    sendTestNotification: () => sendTestSystemNotification(),
     consumePendingNotificationNavigation: () => {
       const target = pendingNavigation;
       pendingNavigation = null;

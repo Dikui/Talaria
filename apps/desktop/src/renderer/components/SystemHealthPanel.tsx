@@ -2,6 +2,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -26,6 +27,7 @@ import {
 } from "@talaria/types";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import { getWorkbenchMessages, type WorkbenchLocale, type WorkbenchMessages } from "../lib/i18n.js";
+import type { DesktopNotificationResult } from "../../shared/bridge.js";
 
 export interface StatusbarHealthIndicator {
   readonly state: HealthState;
@@ -47,6 +49,7 @@ const REFRESH_SUCCESS_DISPLAY_MS = 1800;
 const REFRESH_ERROR_DISPLAY_MS = 2600;
 
 type RefreshFeedbackState = "idle" | "refreshing" | "success" | "error";
+type TestNotificationState = "idle" | "sending" | "sent" | "error";
 
 const CHECK_STATUS_ORDER: Readonly<Record<ComponentCheckStatus, number>> = {
   fail: 3,
@@ -161,6 +164,7 @@ export interface SystemHealthPanelProps {
   readonly onFocusInstrument?: (instrumentId: string) => void;
   readonly onOpenDownloads?: (instrument?: Instrument) => void;
   readonly onRefresh?: () => Promise<boolean | void> | boolean | void;
+  readonly onTestNotification?: () => Promise<DesktopNotificationResult>;
 }
 
 export function SystemHealthPanel(props: SystemHealthPanelProps) {
@@ -184,6 +188,9 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
       ctx?.openDownloadsModal(instrument ?? ctx?.activeInstrument ?? undefined);
     });
   const onRefresh = props.onRefresh ?? ctx?.refreshSystemHealth;
+  const effectiveTestNotification =
+    props.onTestNotification ??
+    (typeof window !== "undefined" ? window.talariaBridge?.sendTestNotification : undefined);
 
   const [statusFilter, setStatusFilter] = useState<AnomalyStatus>("active");
   const [categoryFilter, setCategoryFilter] = useState<"all" | AnomalyCategory>("all");
@@ -193,10 +200,14 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
   );
   const [refreshState, setRefreshState] = useState<RefreshFeedbackState>("idle");
   const [lastSyncedTs, setLastSyncedTs] = useState<number | null>(null);
+  const [testNotifState, setTestNotifState] = useState<TestNotificationState>("idle");
+  const [testNotifError, setTestNotifError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const refreshResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshMinDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshSeqRef = useRef(0);
+  const testNotifResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const testNotifSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -210,12 +221,17 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
         clearTimeout(refreshMinDelayTimerRef.current);
         refreshMinDelayTimerRef.current = null;
       }
+      if (testNotifResetTimerRef.current !== null) {
+        clearTimeout(testNotifResetTimerRef.current);
+        testNotifResetTimerRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     if (!open) {
       refreshSeqRef.current += 1;
+      testNotifSeqRef.current += 1;
       if (refreshResetTimerRef.current !== null) {
         clearTimeout(refreshResetTimerRef.current);
         refreshResetTimerRef.current = null;
@@ -224,7 +240,13 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
         clearTimeout(refreshMinDelayTimerRef.current);
         refreshMinDelayTimerRef.current = null;
       }
+      if (testNotifResetTimerRef.current !== null) {
+        clearTimeout(testNotifResetTimerRef.current);
+        testNotifResetTimerRef.current = null;
+      }
       setRefreshState("idle");
+      setTestNotifState("idle");
+      setTestNotifError(null);
     }
   }, [open]);
 
@@ -388,6 +410,50 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
     }
   };
 
+  const handleTestNotification = async () => {
+    if (!effectiveTestNotification || testNotifState === "sending") return;
+    if (testNotifResetTimerRef.current !== null) {
+      clearTimeout(testNotifResetTimerRef.current);
+      testNotifResetTimerRef.current = null;
+    }
+    const seq = ++testNotifSeqRef.current;
+    setTestNotifState("sending");
+    setTestNotifError(null);
+
+    let result: DesktopNotificationResult;
+    try {
+      result = await effectiveTestNotification();
+    } catch (error) {
+      result = {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    if (!mountedRef.current || testNotifSeqRef.current !== seq) {
+      return;
+    }
+
+    if (result.ok) {
+      setTestNotifState("sent");
+      testNotifResetTimerRef.current = setTimeout(() => {
+        testNotifResetTimerRef.current = null;
+        if (mountedRef.current && testNotifSeqRef.current === seq) {
+          setTestNotifState("idle");
+        }
+      }, REFRESH_SUCCESS_DISPLAY_MS);
+    } else {
+      setTestNotifState("error");
+      setTestNotifError(result.error ?? "");
+      testNotifResetTimerRef.current = setTimeout(() => {
+        testNotifResetTimerRef.current = null;
+        if (mountedRef.current && testNotifSeqRef.current === seq) {
+          setTestNotifState("idle");
+        }
+      }, REFRESH_ERROR_DISPLAY_MS);
+    }
+  };
+
   const effectiveUpdatedTs = Math.max(systemHealth.updatedTs, lastSyncedTs ?? 0);
 
   const resolveInstrumentObject = (anomaly: SystemAnomalyRecord): Instrument | undefined => {
@@ -439,6 +505,41 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
           </div>
         </div>
         <div className="system-health-header-actions">
+          {effectiveTestNotification && (
+            <button
+              type="button"
+              className={`btn-secondary btn-xs system-health-refresh-btn system-health-test-notif-btn is-${
+                testNotifState === "sent"
+                  ? "success"
+                  : testNotifState === "sending"
+                    ? "refreshing"
+                    : testNotifState === "error"
+                      ? "error"
+                      : "idle"
+              }`}
+              data-testid="system-health-test-notification"
+              data-notif-state={testNotifState}
+              disabled={testNotifState === "sending"}
+              onClick={() => void handleTestNotification()}
+            >
+              {testNotifState === "sent" ? (
+                <CheckCircle2 size={12} aria-hidden="true" />
+              ) : testNotifState === "error" ? (
+                <AlertTriangle size={12} aria-hidden="true" />
+              ) : (
+                <Bell size={12} aria-hidden="true" />
+              )}
+              <span>
+                {testNotifState === "sending"
+                  ? t.testNotificationSendingBtn
+                  : testNotifState === "sent"
+                    ? t.testNotificationSentBtn
+                    : testNotifState === "error"
+                      ? t.testNotificationFailedBtn
+                      : t.testNotificationBtn}
+              </span>
+            </button>
+          )}
           {onRefresh && (
             <button
               type="button"
@@ -484,6 +585,18 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
       </header>
 
       <div className="system-health-panel-body">
+        {testNotifError !== null && (
+          <div
+            className="system-health-notice is-unhealthy system-health-notif-feedback"
+            data-testid="system-health-test-notification-error"
+            role="alert"
+          >
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span className="health-wrap-text">
+              {t.testNotificationFailedHint(testNotifError || undefined)}
+            </span>
+          </div>
+        )}
         {systemHealth.summaryNotice && (
           <div
             className={`system-health-notice is-${systemHealth.status}`}

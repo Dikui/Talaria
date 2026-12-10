@@ -42,6 +42,11 @@ export interface TalariaConnectionConfig {
   readonly locale?: DesktopLocale;
 }
 
+export interface DesktopNotificationResult {
+  readonly ok: boolean;
+  readonly error?: string;
+}
+
 export interface TalariaBridge {
   getConnectionConfig(): Promise<TalariaConnectionConfig>;
   setKeepDaemonOnClose(keep: boolean): Promise<void>;
@@ -50,6 +55,7 @@ export interface TalariaBridge {
   setUnreadAlertCount?: (count: number) => Promise<void>;
   getDaemonStatus?: () => Promise<DesktopDaemonStatus>;
   recoverDaemon?: () => Promise<TalariaConnectionConfig>;
+  sendTestNotification?: () => Promise<DesktopNotificationResult>;
   consumePendingNotificationNavigation?: () => Promise<DesktopNotificationTarget | null>;
   onKeepDaemonOnCloseChanged?: (listener: (keep: boolean) => void) => () => void;
   onNotificationNavigate?: (listener: (target: DesktopNotificationTarget) => void) => () => void;
@@ -65,6 +71,7 @@ export const TALARIA_IPC_CHANNELS = {
   SET_UNREAD_ALERT_COUNT: "talaria:setUnreadAlertCount",
   GET_DAEMON_STATUS: "talaria:getDaemonStatus",
   RECOVER_DAEMON: "talaria:recoverDaemon",
+  SEND_TEST_NOTIFICATION: "talaria:sendTestNotification",
   CONSUME_PENDING_NOTIFICATION_NAVIGATION: "talaria:consumePendingNotificationNavigation",
   KEEP_DAEMON_ON_CLOSE_CHANGED: "talaria:keepDaemonOnCloseChanged",
   NOTIFICATION_NAVIGATE: "talaria:notificationNavigate",

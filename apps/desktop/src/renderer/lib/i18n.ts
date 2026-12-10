@@ -717,6 +717,11 @@ export interface WorkbenchMessages {
     readonly refreshingBtn: string;
     readonly refreshedBtn: string;
     readonly refreshFailedBtn: string;
+    readonly testNotificationBtn: string;
+    readonly testNotificationSendingBtn: string;
+    readonly testNotificationSentBtn: string;
+    readonly testNotificationFailedBtn: string;
+    readonly testNotificationFailedHint: (detail?: string) => string;
     readonly closeBtnAria: string;
     readonly updatedLabel: (timeStr: string) => string;
     readonly affectedInstrumentsHeading: string;
@@ -1728,6 +1733,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     refreshingBtn: "刷新中...",
     refreshedBtn: "已刷新",
     refreshFailedBtn: "刷新失败",
+    testNotificationBtn: "测试通知",
+    testNotificationSendingBtn: "发送中...",
+    testNotificationSentBtn: "已发送",
+    testNotificationFailedBtn: "发送失败",
+    testNotificationFailedHint: (detail) =>
+      `系统通知发送失败${detail ? `（${detail}）` : ""}。请在 macOS「系统设置 → 通知」中为 Talaria 开启允许通知，并确认未开启专注模式。`,
     closeBtnAria: "关闭系统健康面板",
     updatedLabel: (timeStr) => `更新于 ${timeStr}`,
     affectedInstrumentsHeading: "受影响标的（已暂停预警）",
@@ -2759,6 +2770,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     refreshingBtn: "Refreshing...",
     refreshedBtn: "Refreshed",
     refreshFailedBtn: "Refresh failed",
+    testNotificationBtn: "Test Notification",
+    testNotificationSendingBtn: "Sending...",
+    testNotificationSentBtn: "Sent",
+    testNotificationFailedBtn: "Failed",
+    testNotificationFailedHint: (detail) =>
+      `OS notification failed${detail ? ` (${detail})` : ""}. Please enable notifications for Talaria in macOS System Settings → Notifications and check Focus mode.`,
     closeBtnAria: "Close system health panel",
     updatedLabel: (timeStr) => `Updated ${timeStr}`,
     affectedInstrumentsHeading: "Affected Instruments",

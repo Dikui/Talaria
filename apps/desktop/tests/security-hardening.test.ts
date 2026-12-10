@@ -22,6 +22,10 @@ import viteConfig, {
 } from "../vite.config.js";
 import {
   parseArgs,
+  parseCodesignIdentities,
+  resolveCodesignIdentity,
+  selectPreferredCodesignIdentity,
+  signAppBundle,
   swapAppBundleWithBackup,
   TALARIA_LAUNCHER_BUNDLE_ID,
   validateLauncherTarget,
@@ -575,10 +579,191 @@ describe("P1-15 macOS launcher installer target protection", () => {
     expect(existsSync(`${targetApp}.bak`)).toBe(false);
   });
 
-  it("defaults parseArgs to auto-launch after install and supports --no-launch", () => {
+  it("defaults parseArgs to auto-launch after install and supports --no-launch and --sign", () => {
     expect(parseArgs([]).launch).toBe(true);
+    expect(parseArgs([]).sign).toBeUndefined();
     expect(parseArgs(["--no-launch"]).launch).toBe(false);
     expect(parseArgs(["--no-launch", "--launch"]).launch).toBe(true);
+    expect(parseArgs(["--sign", "-"]).sign).toBe("-");
+    expect(parseArgs(["--sign", "auto"]).sign).toBe("auto");
+    expect(parseArgs(["--sign", "custom-id"]).sign).toBe("custom-id");
+    expect(() => parseArgs(["--sign"])).toThrow(/--sign requires/);
+    expect(() => parseArgs(["--sign", "--no-launch"])).toThrow(/--sign requires/);
+  });
+
+  it("parses codesign identities while ignoring summary and error-tagged lines", () => {
+    const sample = [
+      `  1) ${"A".repeat(40)} "Apple Development: Test Dev (TEAM000001)"\r`,
+      `  2) ${"B".repeat(40)} "Developer ID Application: Test Org (TEAM000002)" (CSSMERR_TP_CERT_EXPIRED)`,
+      `  3) ${"C".repeat(40)} "Mac Developer: Legacy Dev (TEAM000003)"`,
+      "     2 valid identities found",
+    ].join("\n");
+
+    expect(parseCodesignIdentities(sample)).toEqual([
+      { hash: "A".repeat(40), name: "Apple Development: Test Dev (TEAM000001)" },
+      { hash: "C".repeat(40), name: "Mac Developer: Legacy Dev (TEAM000003)" },
+    ]);
+    expect(parseCodesignIdentities("")).toEqual([]);
+  });
+
+  it("prefers Developer ID Application > Apple Development > Mac Developer", () => {
+    const macDev = { hash: "C".repeat(40), name: "Mac Developer: Test (TEAM000003)" };
+    const appleDev = { hash: "A".repeat(40), name: "Apple Development: Test (TEAM000001)" };
+    const devId = { hash: "B".repeat(40), name: "Developer ID Application: Test (TEAM000002)" };
+
+    expect(selectPreferredCodesignIdentity([macDev, appleDev, devId])).toEqual({
+      ...devId,
+      kind: "Developer ID Application",
+    });
+    expect(selectPreferredCodesignIdentity([macDev, appleDev])).toEqual({
+      ...appleDev,
+      kind: "Apple Development",
+    });
+    expect(selectPreferredCodesignIdentity([macDev])).toEqual({
+      ...macDev,
+      kind: "Mac Developer",
+    });
+    expect(
+      selectPreferredCodesignIdentity([{ hash: "D".repeat(40), name: "Unknown Cert" }]),
+    ).toBeNull();
+  });
+
+  it("resolves codesign identity with auto fallback, env override, and explicit ad-hoc", () => {
+    const appleDevHash = "A".repeat(40);
+    const autoMatched = resolveCodesignIdentity({
+      env: {},
+      listIdentities: () => [
+        { hash: appleDevHash, name: "Apple Development: Secret User (TEAM000001)" },
+      ],
+    });
+    expect(autoMatched).toEqual({
+      identity: appleDevHash,
+      label: "Apple Development (auto)",
+      mode: "auto",
+      isAdhoc: false,
+    });
+    expect(autoMatched.label).not.toContain("Secret User");
+
+    expect(
+      resolveCodesignIdentity({
+        env: {},
+        listIdentities: () => [],
+      }),
+    ).toEqual({
+      identity: "-",
+      label: "ad-hoc (auto fallback)",
+      mode: "auto",
+      isAdhoc: true,
+    });
+
+    expect(
+      resolveCodesignIdentity({
+        env: {},
+        listIdentities: () => {
+          throw new Error("security unavailable");
+        },
+      }),
+    ).toEqual({
+      identity: "-",
+      label: "ad-hoc (auto fallback)",
+      mode: "auto",
+      isAdhoc: true,
+    });
+
+    expect(
+      resolveCodesignIdentity({
+        env: { TALARIA_CODESIGN_IDENTITY: "custom-sha1" },
+        listIdentities: () => [],
+      }),
+    ).toEqual({
+      identity: "custom-sha1",
+      label: "custom (explicit)",
+      mode: "explicit",
+      isAdhoc: false,
+    });
+
+    expect(
+      resolveCodesignIdentity({
+        requested: "-",
+        env: { TALARIA_CODESIGN_IDENTITY: "custom-sha1" },
+        listIdentities: () => [],
+      }),
+    ).toEqual({
+      identity: "-",
+      label: "ad-hoc (explicit)",
+      mode: "explicit",
+      isAdhoc: true,
+    });
+
+    expect(
+      resolveCodesignIdentity({
+        requested: "adhoc",
+        env: {},
+        listIdentities: () => [],
+      }),
+    ).toEqual({
+      identity: "-",
+      label: "ad-hoc (explicit)",
+      mode: "explicit",
+      isAdhoc: true,
+    });
+  });
+
+  it("falls back to ad-hoc only when auto codesign fails and rethrows explicit failures", () => {
+    const calls: string[][] = [];
+    const stderrChunks: string[] = [];
+    const fallbackResult = signAppBundle(
+      "/tmp/Talaria.app",
+      {
+        identity: "A".repeat(40),
+        label: "Apple Development (auto)",
+        mode: "auto",
+        isAdhoc: false,
+      },
+      {
+        runCmd: (_cmd, args) => {
+          calls.push(args);
+          if (args[3] !== "-") {
+            throw new Error("keychain locked");
+          }
+        },
+        stderr: {
+          write: (chunk: string) => {
+            stderrChunks.push(chunk);
+            return true;
+          },
+        } as unknown as NodeJS.WriteStream,
+      },
+    );
+
+    expect(fallbackResult).toEqual({
+      identity: "-",
+      label: "ad-hoc (fallback after codesign error)",
+      mode: "auto",
+      isAdhoc: true,
+    });
+    expect(calls).toEqual([
+      ["--force", "--deep", "--sign", "A".repeat(40), "/tmp/Talaria.app"],
+      ["--force", "--deep", "--sign", "-", "/tmp/Talaria.app"],
+    ]);
+    expect(stderrChunks.join("")).toContain("ad-hoc");
+
+    expect(() =>
+      signAppBundle(
+        "/tmp/Talaria.app",
+        {
+          identity: "custom-id",
+          label: "custom (explicit)",
+          mode: "explicit",
+          isAdhoc: false,
+        },
+        {
+          runCmd: () => {
+            throw new Error("explicit failure");
+          },
+        },
+      ),
+    ).toThrow(/explicit failure/);
   });
 });
 
