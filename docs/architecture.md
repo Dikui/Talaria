@@ -199,7 +199,9 @@ export interface ExecutionSeam {
 |---|---|---|---|---|---|---|
 | `HUMAN`（桌面界面） | 允许 | 允许 | 允许 | 允许 | 允许 | 允许 |
 | `EXTERNAL_AGENT`（MCP） | 允许 | **拒绝** | 允许（强制标记来源并校验 `snapshotId`） | 允许（只读队列） | 预留允许（锁死） | **绝对拒绝** |
-| `RESEARCH_SCRIPT` | 允许 | **拒绝** | **拒绝** | 允许 | **拒绝** | **拒绝** |
+
+- **`NotificationHub`（三域通知路由与多接收端 Webhook）**：独立管理交易员的「盘面预警 (`trading_alerts`) / AI 协同动态 (`ai_updates`) / 系统健康 (`system_health`)」三域桌面通知偏好（`on / silent / off`、macOS 域提示音、`minHealthSeverity`）以及多个面向人的外部 Webhook 接收端（支持通用 JSON、飞书、钉钉、Telegram、Slack、Discord 格式预设、响应体业务码校验与可选异常恢复 `notifyOnResolved` 通知），与专门负责外部 AI 唤醒的 `WakeupHub` 严格解耦。
+- **MCP 会话空闲回收与安全收敛**：StreamableHTTP `/mcp` 会话记录 `lastActiveTs`，定时回收超时未活动的僵尸会话并设并发上限；网关统一以 `0600` 凭据与本地回环 `Origin` 校验对外暴露。
 
 - **提议草稿（`Proposal Draft`）门禁**：外部智能体通过 MCP 提交图表标记或解读简报草稿时，网关强制校验 ① 关联的 `snapshotId` 真实存在于 `Data Foundation`；② 引用证据非空且价格坐标落在合理范围内（含 `tickSize` 校验）；③ 未决草稿数量不超过每标的配额上限。草稿以 `PENDING_REVIEW` 状态存入 `gateway.sqlite`；唯有 `HUMAN` 身份在界面确认后，才转发 `Deterministic Core` 写入 `core_state.sqlite` 的正式 `Chart Overlay`。
 - **不可变审计流**：每一次请求无论放行还是拒绝，均在返回前同步写入 `gateway.sqlite` 的 `audit_records` 表（只允许 `INSERT`，包含 `request_id`、`ts_utc`、`principal`、`action`、`resource`、`snapshot_id`、`decision: ALLOW | DENY`、`reason`）。网关库 100% 仅存身份权限、待审 `Proposal Draft` 与不可变 `Audit Record`。

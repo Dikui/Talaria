@@ -3,6 +3,7 @@ import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   DESKTOP_DOMAIN_MODES,
   NOTIFICATION_DOMAINS,
+  WEBHOOK_RECEIVER_FORMATS,
   type DesktopDomainMode,
   type DesktopNotificationConfig,
   type NotificationDomain,
@@ -10,6 +11,7 @@ import {
   type NotificationRoutingState,
   type UpsertNotificationReceiverInput,
   type WebhookNotificationReceiver,
+  type WebhookReceiverFormat,
 } from "@talaria/types";
 import type { DesktopNotificationResult } from "../../shared/bridge.js";
 import type { TalariaGatewayClient } from "../lib/gateway-client.js";
@@ -29,20 +31,26 @@ export interface NotificationSettingsModalProps {
 interface ReceiverFormState {
   readonly editingReceiverId: string | null;
   readonly name: string;
+  readonly format: WebhookReceiverFormat;
   readonly targetUrl: string;
+  readonly chatId: string;
   readonly enabled: boolean;
   readonly domains: readonly NotificationDomain[];
   readonly minHealthSeverity: NotificationHealthMinSeverity;
+  readonly notifyOnResolved: boolean;
 }
 
 function emptyReceiverForm(): ReceiverFormState {
   return {
     editingReceiverId: null,
     name: "",
+    format: "generic",
     targetUrl: "",
+    chatId: "",
     enabled: true,
     domains: ["trading_alerts"],
     minHealthSeverity: "error",
+    notifyOnResolved: false,
   };
 }
 
@@ -77,7 +85,16 @@ export function NotificationSettingsModal({
   const [savingDesktop, setSavingDesktop] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [domainTestStatus, setDomainTestStatus] = useState<
-    Partial<Record<NotificationDomain, { readonly state: "sending" | "sent" | "error"; readonly detail?: string }>>
+    Partial<
+      Record<
+        NotificationDomain,
+        {
+          readonly state: "sending" | "sent" | "error";
+          readonly detail?: string;
+          readonly forcedWhileDisabled?: boolean;
+        }
+      >
+    >
   >({});
 
   const [formOpen, setFormOpen] = useState(false);
@@ -113,11 +130,13 @@ export function NotificationSettingsModal({
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose, open]);
 
   if (!open) {
@@ -158,7 +177,13 @@ export function NotificationSettingsModal({
     try {
       const res = await sendFn(domain);
       if (res.ok) {
-        setDomainTestStatus((prev) => ({ ...prev, [domain]: { state: "sent" } }));
+        const forcedWhileDisabled =
+          res.forcedWhileDisabled ??
+          (!state.desktop.enabled || state.desktop.domains[domain] === "off");
+        setDomainTestStatus((prev) => ({
+          ...prev,
+          [domain]: { state: "sent", forcedWhileDisabled },
+        }));
       } else {
         setDomainTestStatus((prev) => ({
           ...prev,
@@ -183,10 +208,13 @@ export function NotificationSettingsModal({
     setForm({
       editingReceiverId: receiver.receiverId,
       name: receiver.name,
+      format: receiver.format ?? "generic",
       targetUrl: receiver.targetUrl,
+      chatId: receiver.chatId ?? "",
       enabled: receiver.enabled,
       domains: [...receiver.domains],
       minHealthSeverity: receiver.minHealthSeverity,
+      notifyOnResolved: Boolean(receiver.notifyOnResolved),
     });
     setFormError(null);
     setFormOpen(true);
@@ -211,15 +239,22 @@ export function NotificationSettingsModal({
       setFormError(t.receiverValidationName);
       return;
     }
-    let validUrl = false;
+    let parsedUrl: URL | null = null;
     try {
-      const parsed = new URL(trimmedUrl);
-      validUrl = (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+      const candidate = new URL(trimmedUrl);
+      if ((candidate.protocol === "http:" || candidate.protocol === "https:") && candidate.hostname) {
+        parsedUrl = candidate;
+      }
     } catch {
-      validUrl = false;
+      parsedUrl = null;
     }
-    if (!validUrl) {
+    if (!parsedUrl) {
       setFormError(t.receiverValidationUrl);
+      return;
+    }
+    const trimmedChatId = form.chatId.trim();
+    if (form.format === "telegram" && !trimmedChatId && !parsedUrl.searchParams.get("chat_id")?.trim()) {
+      setFormError(t.receiverValidationTelegramChatId);
       return;
     }
     if (form.domains.length === 0) {
@@ -230,9 +265,12 @@ export function NotificationSettingsModal({
     const payload: UpsertNotificationReceiverInput = {
       name: trimmedName,
       enabled: form.enabled,
+      format: form.format,
       targetUrl: trimmedUrl,
+      ...(form.format === "telegram" && trimmedChatId ? { chatId: trimmedChatId } : {}),
       domains: [...form.domains],
       minHealthSeverity: form.minHealthSeverity,
+      notifyOnResolved: form.domains.includes("system_health") ? form.notifyOnResolved : false,
     };
 
     setSavingReceiver(true);
@@ -263,9 +301,12 @@ export function NotificationSettingsModal({
       const next = await gatewayClient.updateNotificationReceiver(receiver.receiverId, {
         name: receiver.name,
         enabled: !receiver.enabled,
+        format: receiver.format ?? "generic",
         targetUrl: receiver.targetUrl,
+        ...(receiver.chatId ? { chatId: receiver.chatId } : {}),
         domains: [...receiver.domains],
         minHealthSeverity: receiver.minHealthSeverity,
+        notifyOnResolved: Boolean(receiver.notifyOnResolved),
         timeoutMs: receiver.timeoutMs,
       });
       setState(next);
@@ -427,6 +468,14 @@ export function NotificationSettingsModal({
                         )}
                       </div>
                       <p className="notif-domain-desc">{t.domainDescriptions[domain]}</p>
+                      {testState?.state === "sent" && testState.forcedWhileDisabled && (
+                        <p
+                          className="notif-domain-feedback is-info"
+                          data-testid={`desktop-domain-${domain}-forced-hint`}
+                        >
+                          {t.testDomainForcedHint}
+                        </p>
+                      )}
                       {testState?.state === "error" && (
                         <p className="notif-domain-feedback is-error">
                           {t.testDomainFailed(testState.detail)}
@@ -514,15 +563,46 @@ export function NotificationSettingsModal({
                     />
                   </label>
                   <label className="notif-form-field">
+                    <span>{t.receiverFormatLabel}</span>
+                    <select
+                      data-testid="receiver-form-format"
+                      value={form.format}
+                      onChange={(e) =>
+                        setForm((p) => ({
+                          ...p,
+                          format: e.target.value as WebhookReceiverFormat,
+                        }))
+                      }
+                    >
+                      {WEBHOOK_RECEIVER_FORMATS.map((fmt) => (
+                        <option key={fmt} value={fmt}>
+                          {t.receiverFormatLabels[fmt]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="notif-form-field notif-form-field-wide">
                     <span>{t.receiverUrlLabel}</span>
                     <input
                       type="url"
                       data-testid="receiver-form-url"
                       value={form.targetUrl}
-                      placeholder={t.receiverUrlPlaceholder}
+                      placeholder={t.receiverFormatPlaceholders[form.format] ?? t.receiverUrlPlaceholder}
                       onChange={(e) => setForm((p) => ({ ...p, targetUrl: e.target.value }))}
                     />
                   </label>
+                  {form.format === "telegram" && (
+                    <label className="notif-form-field notif-form-field-wide">
+                      <span>{t.receiverChatIdLabel}</span>
+                      <input
+                        type="text"
+                        data-testid="receiver-form-chat-id"
+                        value={form.chatId}
+                        placeholder={t.receiverChatIdPlaceholder}
+                        onChange={(e) => setForm((p) => ({ ...p, chatId: e.target.value }))}
+                      />
+                    </label>
+                  )}
                 </div>
 
                 <div className="notif-form-domains">
@@ -553,25 +633,38 @@ export function NotificationSettingsModal({
                     <span>{t.receiverEnabledLabel}</span>
                   </label>
                   {form.domains.includes("system_health") && (
-                    <label className="notifications-select-label">
-                      <span>{t.minHealthSeverityLabel}</span>
-                      <select
-                        data-testid="receiver-form-min-severity"
-                        value={form.minHealthSeverity}
-                        onChange={(e) =>
-                          setForm((p) => ({
-                            ...p,
-                            minHealthSeverity: e.target.value as NotificationHealthMinSeverity,
-                          }))
-                        }
-                      >
-                        {(["warn", "error", "critical"] as const).map((sev) => (
-                          <option key={sev} value={sev}>
-                            {t.healthSeverityOptions[sev]}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <>
+                      <label className="notifications-select-label">
+                        <span>{t.minHealthSeverityLabel}</span>
+                        <select
+                          data-testid="receiver-form-min-severity"
+                          value={form.minHealthSeverity}
+                          onChange={(e) =>
+                            setForm((p) => ({
+                              ...p,
+                              minHealthSeverity: e.target.value as NotificationHealthMinSeverity,
+                            }))
+                          }
+                        >
+                          {(["warn", "error", "critical"] as const).map((sev) => (
+                            <option key={sev} value={sev}>
+                              {t.healthSeverityOptions[sev]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="notifications-checkbox-label">
+                        <input
+                          type="checkbox"
+                          data-testid="receiver-form-notify-resolved"
+                          checked={form.notifyOnResolved}
+                          onChange={(e) =>
+                            setForm((p) => ({ ...p, notifyOnResolved: e.target.checked }))
+                          }
+                        />
+                        <span>{t.receiverNotifyOnResolvedLabel}</span>
+                      </label>
+                    </>
                   )}
                 </div>
 
@@ -628,6 +721,9 @@ export function NotificationSettingsModal({
                       </div>
                       <div className="notif-receiver-url mono-small">{receiver.targetUrl}</div>
                       <div className="notif-receiver-badges">
+                        <span className="notif-domain-pill is-format">
+                          {t.receiverFormatLabels[receiver.format ?? "generic"]}
+                        </span>
                         {receiver.domains.map((domain) => (
                           <span key={domain} className="notif-domain-pill">
                             {t.domainLabels[domain]}
@@ -636,6 +732,11 @@ export function NotificationSettingsModal({
                         {receiver.domains.includes("system_health") && (
                           <span className="notif-domain-pill is-severity">
                             {t.healthSeverityOptions[receiver.minHealthSeverity]}
+                          </span>
+                        )}
+                        {receiver.domains.includes("system_health") && receiver.notifyOnResolved && (
+                          <span className="notif-domain-pill is-resolved">
+                            {t.receiverNotifyOnResolvedBadge}
                           </span>
                         )}
                       </div>

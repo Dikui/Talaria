@@ -8,6 +8,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+  NOOP_HEALTH_READER,
   assertDecimalStr,
   type CoreEvent,
   type NotificationRoutingState,
@@ -16,14 +17,20 @@ import {
   type WebhookNotificationReceiver,
 } from "@talaria/types";
 import {
+  DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS,
   DESKTOP_DOMAIN_SOUNDS,
   DesktopRuntimeMonitor,
+  MAX_DESKTOP_SEEN_IDS,
   buildDesktopNotificationPayload,
   createNotificationDedupState,
   type WebSocketLike,
 } from "../src/electron/desktop-monitor.js";
+import { AlertsAuditPanel } from "../src/renderer/components/AlertsAuditPanel.js";
 import { NotificationSettingsModal } from "../src/renderer/components/NotificationSettingsModal.js";
+import { SystemHealthPanel } from "../src/renderer/components/SystemHealthPanel.js";
+import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
 import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
+import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
 import type { TalariaBridge } from "../src/shared/bridge.js";
 
 afterEach(() => {
@@ -348,12 +355,15 @@ describe("3-domain desktop notification routing", () => {
       }),
       createNotificationReceiver: vi.fn(async (input: UpsertNotificationReceiverInput) => {
         const created: WebhookNotificationReceiver = {
-          receiverId: "nrx-1",
+          receiverId: `nrx-${serverState.receivers.length + 1}`,
           name: input.name,
           enabled: input.enabled,
+          format: input.format ?? "generic",
           targetUrl: input.targetUrl,
+          ...(input.chatId ? { chatId: input.chatId } : {}),
           domains: [...input.domains],
           minHealthSeverity: input.minHealthSeverity ?? "error",
+          notifyOnResolved: input.notifyOnResolved ?? false,
           timeoutMs: input.timeoutMs ?? 5000,
           createdTs: 1_700_000_000_000,
           updatedTs: 1_700_000_000_000,
@@ -440,5 +450,369 @@ describe("3-domain desktop notification routing", () => {
     // Delete receiver
     fireEvent.click(screen.getByTestId("receiver-delete-nrx-1"));
     await waitFor(() => expect(screen.getByTestId("notification-receivers-empty")).toBeTruthy());
+  });
+
+  it("bypasses anomaly cooldown on severity escalation, bounds dedup sets, and notifies AI completed wakeup + AI plugin save", async () => {
+    const dedup = createNotificationDedupState();
+    const fp = "EXCHANGE_STALE|BINANCE|BTC-USDT-PERP||";
+    const t0 = 1_700_000_000_000;
+
+    // 1. Initial warn notifies when minHealthSeverity=warn
+    const cfgWarn = {
+      ...DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+      minHealthSeverity: "warn" as const,
+    };
+    const p1 = buildDesktopNotificationPayload(
+      {
+        type: "system.anomaly",
+        tsUtc: t0,
+        action: "opened",
+        anomaly: makeAnomaly("warn", fp),
+      },
+      "en",
+      dedup,
+      { nowTs: t0, config: cfgWarn },
+    );
+    expect(p1?.domain).toBe("system_health");
+
+    // 2. Severity escalation warn -> critical within cooldown bypasses cooldown immediately!
+    const p2 = buildDesktopNotificationPayload(
+      {
+        type: "system.anomaly",
+        tsUtc: t0 + 15_000,
+        action: "updated",
+        anomaly: { ...makeAnomaly("critical", fp), occurrenceCount: 2 },
+      },
+      "en",
+      dedup,
+      {
+        nowTs: t0 + 15_000,
+        anomalyCooldownMs: DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS,
+        config: cfgWarn,
+      },
+    );
+    expect(p2?.domain).toBe("system_health");
+    expect(p2?.title).toContain("CRITICAL");
+
+    // 3. Same-severity repeat within cooldown is still suppressed
+    const p3 = buildDesktopNotificationPayload(
+      {
+        type: "system.anomaly",
+        tsUtc: t0 + 30_000,
+        action: "updated",
+        anomaly: { ...makeAnomaly("critical", fp), occurrenceCount: 3 },
+      },
+      "en",
+      dedup,
+      {
+        nowTs: t0 + 30_000,
+        anomalyCooldownMs: DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS,
+        config: cfgWarn,
+      },
+    );
+    expect(p3).toBeNull();
+
+    // 4. Bounded dedup eviction keeps triggerIds <= MAX_DESKTOP_SEEN_IDS
+    for (let i = 0; i < MAX_DESKTOP_SEEN_IDS + 25; i += 1) {
+      buildDesktopNotificationPayload(makeAlertTriggeredEvent(`trg-bound-${i}`), "en", dedup);
+    }
+    expect(dedup.triggerIds.size).toBe(MAX_DESKTOP_SEEN_IDS);
+
+    // 5. DesktopRuntimeMonitor handles COMPLETED wakeup + AI plugin.reloaded into ai_updates
+    const shown: Array<{ domain?: string; title: string; body: string }> = [];
+    let sock: (WebSocketLike & { emit: (e: CoreEvent) => void }) | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.endsWith("/health")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+        if (u.includes("/api/notifications/config")) {
+          return new Response(JSON.stringify({ desktop: DEFAULT_DESKTOP_NOTIFICATION_CONFIG }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+    const monitor = new DesktopRuntimeMonitor({
+      getConnection: () => ({
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        humanToken: "tok",
+      }),
+      getLocale: () => "zh-CN",
+      getWindow: () => ({ isVisible: () => true, isFocused: () => false, isDestroyed: () => false }),
+      showNotification: (payload) => {
+        shown.push({ domain: payload.domain, title: payload.title, body: payload.body });
+      },
+      onNotificationClick: () => {},
+      onStateUpdate: () => {},
+      onDaemonHealthLost: () => {},
+      createWebSocket: () => {
+        const msgListeners: Array<(e: { readonly data: unknown }) => void> = [];
+        sock = {
+          addEventListener: (t, l) => {
+            if (t === "message") msgListeners.push(l as (e: { readonly data: unknown }) => void);
+          },
+          close: () => {},
+          emit: (event) => {
+            const data = JSON.stringify(event);
+            for (const l of msgListeners) l({ data });
+          },
+        };
+        return sock;
+      },
+    });
+    monitor.start();
+    await new Promise((r) => setTimeout(r, 0));
+
+    sock!.emit({
+      type: "wakeup.updated",
+      tsUtc: 1_700_000_010_000,
+      wakeup: {
+        wakeupId: "wk-1",
+        source: "HUMAN",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: "snap-1",
+        cutoffTs: 1_700_000_000_000,
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: 1_700_000_000_000,
+          endTs: 1_700_000_000_000,
+          barCount: 1,
+          label: "BTC 1m bar",
+        },
+        status: "COMPLETED",
+        resultSummary: "Resistance break confirmed",
+        createdTs: 1_700_000_000_000,
+        updatedTs: 1_700_000_010_000,
+        completedTs: 1_700_000_010_000,
+      },
+    });
+    sock!.emit({
+      type: "plugin.reloaded",
+      tsUtc: 1_700_000_011_000,
+      loaded: ["user.ai-rsi"],
+      removed: [],
+      builtinCount: 5,
+      userCount: 1,
+      origin: "AI",
+      savedPluginId: "user.ai-rsi",
+      savedPluginDisplayName: "AI Divergence RSI",
+    });
+
+    expect(shown.some((s) => s.domain === "ai_updates" && s.title.includes("AI 协同已完成"))).toBe(true);
+    expect(shown.some((s) => s.domain === "ai_updates" && s.title.includes("AI Divergence RSI"))).toBe(true);
+    monitor.stop();
+  });
+
+  it("supports format presets, Telegram chatId validation, notifyOnResolved, forced test hint, and non-leaking Escape", async () => {
+    let serverState: NotificationRoutingState = {
+      desktop: {
+        ...DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+        domains: { ...DEFAULT_DESKTOP_NOTIFICATION_CONFIG.domains, trading_alerts: "off" },
+      },
+      receivers: [],
+      deliveries: [],
+    };
+    const sendTestSpy = vi.fn(async () => ({ ok: true, forcedWhileDisabled: true }));
+    (window as { talariaBridge?: TalariaBridge }).talariaBridge = {
+      getConnectionConfig: async () => ({
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        humanToken: "tok-1",
+      }),
+      setKeepDaemonOnClose: async () => {},
+      sendTestNotification: sendTestSpy,
+    };
+
+    const createSpy = vi.fn(async (input: UpsertNotificationReceiverInput) => {
+      const created: WebhookNotificationReceiver = {
+        receiverId: `nrx-${serverState.receivers.length + 1}`,
+        name: input.name,
+        enabled: input.enabled,
+        format: input.format ?? "generic",
+        targetUrl: input.targetUrl,
+        ...(input.chatId ? { chatId: input.chatId } : {}),
+        domains: [...input.domains],
+        minHealthSeverity: input.minHealthSeverity ?? "error",
+        notifyOnResolved: input.notifyOnResolved ?? false,
+        timeoutMs: input.timeoutMs ?? 5000,
+        createdTs: 1_700_000_000_000,
+        updatedTs: 1_700_000_000_000,
+      };
+      serverState = { ...serverState, receivers: [...serverState.receivers, created] };
+      return serverState;
+    });
+
+    const gatewayClient = {
+      getNotificationConfig: vi.fn(async () => serverState),
+      createNotificationReceiver: createSpy,
+    } as unknown as TalariaGatewayClient;
+
+    const onCloseHealth = vi.fn();
+    const onCloseNotif = vi.fn();
+
+    render(
+      <>
+        <SystemHealthPanel
+          open={true}
+          onClose={onCloseHealth}
+          systemHealth={NOOP_HEALTH_READER.getSummary()}
+          systemAnomalies={[]}
+          instruments={[]}
+          locale="zh-CN"
+        />
+        <NotificationSettingsModal
+          open={true}
+          onClose={onCloseNotif}
+          gatewayClient={gatewayClient}
+          locale="zh-CN"
+        />
+      </>,
+    );
+
+    await waitFor(() => expect(gatewayClient.getNotificationConfig).toHaveBeenCalledTimes(1));
+
+    // Off-state test shows forced OS permission hint
+    fireEvent.click(screen.getByTestId("desktop-domain-trading_alerts-test"));
+    await waitFor(() =>
+      expect(screen.getByTestId("desktop-domain-trading_alerts-forced-hint")).toBeTruthy(),
+    );
+
+    // Telegram requires chatId; once provided + notifyOnResolved checked, saves with expected payload
+    fireEvent.click(screen.getByTestId("notification-add-receiver-btn"));
+    fireEvent.change(screen.getByTestId("receiver-form-name"), { target: { value: "TG Ops" } });
+    fireEvent.change(screen.getByTestId("receiver-form-format"), { target: { value: "telegram" } });
+    fireEvent.change(screen.getByTestId("receiver-form-url"), {
+      target: { value: "https://api.telegram.org/botabc/sendMessage" },
+    });
+    fireEvent.click(screen.getByTestId("receiver-form-save"));
+    expect(screen.getByTestId("notification-receiver-form").textContent).toContain("Chat ID");
+
+    fireEvent.change(screen.getByTestId("receiver-form-chat-id"), { target: { value: "-10042" } });
+    fireEvent.click(screen.getByTestId("receiver-domain-system_health"));
+    fireEvent.click(screen.getByTestId("receiver-form-notify-resolved"));
+    fireEvent.click(screen.getByTestId("receiver-form-save"));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledWith(expect.objectContaining({
+      format: "telegram",
+      chatId: "-10042",
+      notifyOnResolved: true,
+    })));
+    expect(screen.getByTestId("notification-receiver-card-nrx-1").textContent).toContain("Telegram Bot");
+    expect(screen.getByTestId("notification-receiver-card-nrx-1").textContent).toContain("恢复通知");
+
+    // Escape closes NotificationSettingsModal ONLY, NOT underlying SystemHealthPanel!
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCloseNotif).toHaveBeenCalledTimes(1);
+    expect(onCloseHealth).not.toHaveBeenCalled();
+  });
+
+  it("displays auto-paused health banner and per-rule badge in AlertsAuditPanel", () => {
+    const openHealthSpy = vi.fn();
+    const ctxValue: WorkbenchContextValue = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      activeInstrument: null,
+      activeVenue: "binance",
+      timeframe: "1m",
+      venues: [],
+      venueCapabilities: [],
+      instruments: [],
+      theme: "dark",
+      locale: "zh-CN",
+      messages: getWorkbenchMessages("zh-CN"),
+      wsStatus: "connected",
+      systemMode: "ANALYSIS_ONLY",
+      systemHealth: NOOP_HEALTH_READER.getSummary(),
+      systemAnomalies: [
+        {
+          ...makeAnomaly("error", "fp-btc"),
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+        },
+      ],
+      keepDaemonOnClose: false,
+      loading: false,
+      errorBanner: null,
+      bars: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      latestDerivatives: {},
+      latestOrderBook: null,
+      recentLiquidations: [],
+      microstructureCoverage: null,
+      pinnedCollectors: [],
+      feedStatuses: [],
+      downloadJobs: [],
+      localDatasets: [],
+      viewingCacheStats: null,
+      overlays: [],
+      filteredOverlays: [],
+      activeSources: ["HUMAN", "SCRIPT", "AI"],
+      activeKindGroups: ["KEY_LEVEL", "MARKET_STRUCTURE", "TRENDLINE", "CHANNEL", "ANNOTATION", "DRAWING"],
+      plugins: [],
+      drafts: [],
+      alerts: [
+        {
+          alertId: "al-btc-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          name: "BTC Break",
+          source: "HUMAN",
+          status: "active",
+          condition: { kind: "price_cross_above", threshold: assertDecimalStr("50000") },
+          enabled: true,
+          cooldownMs: 60_000,
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+      ],
+      triggers: [],
+      audits: [],
+      inspectedSnapshot: null,
+      setInstrumentId: () => {},
+      setTimeframe: () => {},
+      discoverVenueInstruments: async () => [],
+      selectInstrumentFromVenue: async () => {},
+      setLocale: () => {},
+      toggleLocale: () => {},
+      toggleTheme: () => {},
+      toggleKeepDaemonOnClose: async () => {},
+      toggleSourceFilter: () => {},
+      toggleKindGroupFilter: () => {},
+      togglePlugin: async () => {},
+      addHumanKeyLevel: async () => {},
+      editOverlayAsHuman: async () => {},
+      reviewDraft: async () => {},
+      createAlertRule: async () => {},
+      disableAlertRule: async () => {},
+      inspectSnapshot: async () => {},
+      clearInspectedSnapshot: () => {},
+      triggerLatchingStop: async () => {},
+      releaseLatchingStop: async () => {},
+      openDownloadsModal: () => {},
+      enqueueDownloadJob: async () => ({} as never),
+      controlDownloadJob: async () => {},
+      refreshLocalDatasets: async () => {},
+      syncLocalDatasets: async () => ({} as never),
+      togglePinnedCollector: async () => {},
+      refreshAll: async () => {},
+      setSystemHealthPanelOpen: openHealthSpy,
+    };
+
+    render(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <AlertsAuditPanel section="alerts" />
+      </WorkbenchContext.Provider>,
+    );
+
+    const banner = screen.getByTestId("alerts-health-paused-banner");
+    expect(banner.textContent).toContain("BINANCE:BTC-USDT-PERP");
+    expect(screen.getByTestId("alert-health-paused-badge-al-btc-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("alerts-health-paused-open-health"));
+    expect(openHealthSpy).toHaveBeenCalledWith(true);
   });
 });

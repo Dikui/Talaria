@@ -125,6 +125,9 @@ export interface GatewayServerOptions {
   readonly mode?: GatewayServerMode;
   readonly maxBodyBytes?: number;
   readonly now?: () => number;
+  readonly mcpSessionIdleTtlMs?: number;
+  readonly mcpSessionSweepIntervalMs?: number;
+  readonly maxMcpSessions?: number;
 }
 
 class HttpValidationError extends GatewayError {
@@ -165,6 +168,9 @@ export const DEFAULT_GATEWAY_PORT = 47821;
 export const GATEWAY_PORT_ENV_VAR = "TALARIA_GATEWAY_PORT";
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 30 * 60_000;
+const DEFAULT_MCP_SESSION_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_MCP_SESSIONS = 64;
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -438,6 +444,9 @@ export class GatewayServer {
   private readonly mode: GatewayServerMode;
   private readonly maxBodyBytes: number;
   private readonly now: () => number;
+  private readonly mcpSessionIdleTtlMs: number;
+  private readonly mcpSessionSweepIntervalMs: number;
+  private readonly maxMcpSessions: number;
 
   private readonly tokens: Record<Principal, string>;
   private readonly descriptorPath: string | null;
@@ -447,6 +456,7 @@ export class GatewayServer {
 
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
+  private mcpSweepTimer: ReturnType<typeof setInterval> | null = null;
   private descriptor: ServiceDescriptor | null = null;
   private externalAgentCreatedTs: number;
   private externalAgentRotatedTs: number;
@@ -460,6 +470,15 @@ export class GatewayServer {
     this.mode = options.mode ?? "live";
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.now = options.now ?? (() => Date.now());
+    this.mcpSessionIdleTtlMs = Math.max(
+      1_000,
+      options.mcpSessionIdleTtlMs ?? DEFAULT_MCP_SESSION_IDLE_TTL_MS,
+    );
+    this.mcpSessionSweepIntervalMs = Math.max(
+      500,
+      options.mcpSessionSweepIntervalMs ?? DEFAULT_MCP_SESSION_SWEEP_INTERVAL_MS,
+    );
+    this.maxMcpSessions = Math.max(1, Math.trunc(options.maxMcpSessions ?? DEFAULT_MAX_MCP_SESSIONS));
     this.descriptorPath = this.dataDir
       ? path.join(this.dataDir, "runtime", "service-descriptor.json")
       : null;
@@ -880,10 +899,40 @@ export class GatewayServer {
     this.descriptor = descriptor;
     this.writeServiceDescriptorFile(descriptor);
 
+    if (this.mcpSweepTimer === null) {
+      this.mcpSweepTimer = setInterval(() => {
+        void this.sweepIdleMcpSessions();
+      }, this.mcpSessionSweepIntervalMs);
+      this.mcpSweepTimer.unref?.();
+    }
+
     return descriptor;
   }
 
+  /**
+   * Closes idle MCP sessions whose `lastActiveTs` has exceeded `mcpSessionIdleTtlMs`.
+   */
+  async sweepIdleMcpSessions(): Promise<number> {
+    const nowTs = this.now();
+    const expired: McpHttpSession[] = [];
+    for (const [sid, session] of this.mcpSessions) {
+      if (nowTs - session.lastActiveTs >= this.mcpSessionIdleTtlMs) {
+        this.mcpSessions.delete(sid);
+        expired.push(session);
+      }
+    }
+    for (const session of expired) {
+      await session.close().catch(() => {});
+    }
+    return expired.length;
+  }
+
   async stop(): Promise<void> {
+    if (this.mcpSweepTimer !== null) {
+      clearInterval(this.mcpSweepTimer);
+      this.mcpSweepTimer = null;
+    }
+
     for (const entry of this.wsClients) {
       entry.unsubscribe();
       entry.ws.close();
@@ -971,6 +1020,18 @@ export class GatewayServer {
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sid) => {
             const ts = this.now();
+            if (this.mcpSessions.size >= this.maxMcpSessions) {
+              let oldest: McpHttpSession | null = null;
+              for (const candidate of this.mcpSessions.values()) {
+                if (!oldest || candidate.lastActiveTs < oldest.lastActiveTs) {
+                  oldest = candidate;
+                }
+              }
+              if (oldest) {
+                this.mcpSessions.delete(oldest.sessionId);
+                void oldest.close().catch(() => {});
+              }
+            }
             this.mcpSessions.set(sid, {
               sessionId: sid,
               actorId: ctx.actorId,

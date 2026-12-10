@@ -8,12 +8,13 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeterministicCore } from "@talaria/core";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import {
   assertDecimalStr,
   type BarRecord,
+  type ComponentHealthCheckInput,
   type CoreEvent,
   type NotificationRoutingState,
   type SystemAnomalyRecord,
@@ -380,7 +381,7 @@ describe("NotificationHub 3-domain routing & per-receiver subscriptions", () => 
       anomaly: makeAnomaly({ fingerprint: fp, severity: "error", occurrenceCount: 2 }),
     });
 
-    // Escalate error -> critical within cooldown -> suppressed while cooldown active
+    // Escalate error -> critical within cooldown -> bypasses cooldown immediately (#2)
     nowTs += 60_000;
     hub.handleCoreEvent({
       type: "system.anomaly",
@@ -389,24 +390,367 @@ describe("NotificationHub 3-domain routing & per-receiver subscriptions", () => 
       anomaly: makeAnomaly({ fingerprint: fp, severity: "critical", occurrenceCount: 3 }),
     });
 
-    // After cooldown expires -> delivers (#2) on escalation error -> critical
-    nowTs += 200_000;
+    // Repeat critical within cooldown -> suppressed
+    nowTs += 60_000;
     hub.handleCoreEvent({
       type: "system.anomaly",
       tsUtc: nowTs,
       action: "updated",
-      anomaly: makeAnomaly({ fingerprint: fp, severity: "error", occurrenceCount: 4 }),
+      anomaly: makeAnomaly({ fingerprint: fp, severity: "critical", occurrenceCount: 4 }),
     });
+
+    // After cooldown expires, re-open after resolve -> delivers (#3)
     nowTs += 300_000;
     hub.handleCoreEvent({
       type: "system.anomaly",
       tsUtc: nowTs,
-      action: "updated",
-      anomaly: makeAnomaly({ fingerprint: fp, severity: "critical", occurrenceCount: 5 }),
+      action: "resolved",
+      anomaly: makeAnomaly({ fingerprint: fp, severity: "critical", status: "resolved" }),
+    });
+    hub.handleCoreEvent({
+      type: "system.anomaly",
+      tsUtc: nowTs + 1_000,
+      action: "opened",
+      anomaly: makeAnomaly({ fingerprint: fp, severity: "error", occurrenceCount: 5 }),
     });
 
     await flushMicrotasks();
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
+  });
+
+  it("avoids SQLite queries on high-frequency market events and uses cached receivers", async () => {
+    const dir = makeTempDir();
+    const db = new DatabaseSync(path.join(dir, "gateway.sqlite"));
+    const hub = new NotificationHub({
+      db,
+      webhookFetch: async () => new Response("ok", { status: 200 }),
+    });
+    cleanups.push(() => {
+      hub.dispose();
+      db.close();
+    });
+
+    hub.createReceiver({
+      name: "Cached Hook",
+      enabled: true,
+      targetUrl: "https://hooks.example.test/cached",
+      domains: ["trading_alerts"],
+    });
+
+    const prepareSpy = vi.spyOn(db, "prepare");
+    for (let i = 0; i < 20; i += 1) {
+      hub.handleCoreEvent({
+        type: "market.tick",
+        tsUtc: 1_700_000_000_000 + i * 1000,
+        tick: {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          bar: makeBar(1_700_000_000_000 + i * 60_000, "49900.0", "50100.0", "50000.0"),
+          isBarClosed: false,
+        },
+      } as CoreEvent);
+    }
+    expect(prepareSpy).not.toHaveBeenCalled();
+
+    // First handled event warms cache once, second uses cache without hitting prepare for listReceivers
+    hub.handleCoreEvent({
+      type: "alert.triggered",
+      tsUtc: 1_700_000_020_000,
+      trigger: {
+        triggerId: "trg-cache-1",
+        alertId: "al-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsTriggered: 1_700_000_020_000,
+        triggerPrice: assertDecimalStr("50000.0"),
+        message: "Crossed 50k",
+        snapshotId: "snap-1",
+      },
+    });
+    const callsAfterFirst = prepareSpy.mock.calls.length;
+    hub.handleCoreEvent({
+      type: "alert.triggered",
+      tsUtc: 1_700_000_021_000,
+      trigger: {
+        triggerId: "trg-cache-2",
+        alertId: "al-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsTriggered: 1_700_000_021_000,
+        triggerPrice: assertDecimalStr("50100.0"),
+        message: "Crossed 50.1k",
+        snapshotId: "snap-2",
+      },
+    });
+    const selectReceiverCalls = prepareSpy.mock.calls
+      .slice(callsAfterFirst)
+      .filter((c) => String(c[0]).includes("SELECT receiver_id"));
+    expect(selectReceiverCalls).toHaveLength(0);
+    await flushMicrotasks();
+  });
+
+  it("formats IM webhooks (Feishu/DingTalk/Telegram/Slack/Discord) and detects HTTP-200 business errors", async () => {
+    const dir = makeTempDir();
+    const db = new DatabaseSync(path.join(dir, "gateway.sqlite"));
+    const sentPayloads: Array<{ url: string; body: unknown }> = [];
+
+    const hub = new NotificationHub({
+      db,
+      webhookFetch: async (input, init) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        sentPayloads.push({ url, body });
+        if (url.includes("feishu-fail")) {
+          return new Response(JSON.stringify({ code: 19001, msg: "invalid sign" }), { status: 200 });
+        }
+        if (url.includes("dingtalk-fail")) {
+          return new Response(JSON.stringify({ errcode: 300001, errmsg: "token expired" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("tg-fail")) {
+          return new Response(JSON.stringify({ ok: false, description: "chat not found" }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ code: 0, ok: true }), { status: 200 });
+      },
+    });
+    cleanups.push(() => {
+      hub.dispose();
+      db.close();
+    });
+
+    // Telegram requires chatId or ?chat_id=
+    expect(() =>
+      hub.createReceiver({
+        name: "TG Missing Chat",
+        enabled: true,
+        format: "telegram",
+        targetUrl: "https://api.telegram.org/bot123/sendMessage",
+        domains: ["trading_alerts"],
+      }),
+    ).toThrow(NotificationValidationError);
+
+    const s1 = hub.createReceiver({
+      name: "Feishu Fail",
+      enabled: true,
+      format: "feishu",
+      targetUrl: "https://open.feishu.cn/feishu-fail",
+      domains: ["trading_alerts"],
+    });
+    const feishuId = s1.receivers[0]!.receiverId;
+
+    const s2 = hub.createReceiver({
+      name: "DingTalk Fail",
+      enabled: true,
+      format: "dingtalk",
+      targetUrl: "https://oapi.dingtalk.com/dingtalk-fail",
+      domains: ["trading_alerts"],
+    });
+    const dingId = s2.receivers.find((r) => r.name === "DingTalk Fail")!.receiverId;
+
+    const s3 = hub.createReceiver({
+      name: "Telegram Ok",
+      enabled: true,
+      format: "telegram",
+      targetUrl: "https://api.telegram.org/bot123/sendMessage",
+      chatId: "-100999",
+      domains: ["trading_alerts"],
+    });
+    const tgId = s3.receivers.find((r) => r.name === "Telegram Ok")!.receiverId;
+
+    const s4 = hub.createReceiver({
+      name: "Slack Ok",
+      enabled: true,
+      format: "slack",
+      targetUrl: "https://hooks.slack.com/services/ok",
+      domains: ["trading_alerts"],
+    });
+    const slackId = s4.receivers.find((r) => r.name === "Slack Ok")!.receiverId;
+
+    const s5 = hub.createReceiver({
+      name: "Discord Ok",
+      enabled: true,
+      format: "discord",
+      targetUrl: "https://discord.com/api/webhooks/ok",
+      domains: ["trading_alerts"],
+    });
+    const discordId = s5.receivers.find((r) => r.name === "Discord Ok")!.receiverId;
+
+    const r1 = await hub.testReceiver(feishuId);
+    expect(r1.delivery.status).toBe("FAILED");
+    expect(r1.delivery.error).toContain("Feishu error 19001");
+
+    const r2 = await hub.testReceiver(dingId);
+    expect(r2.delivery.status).toBe("FAILED");
+    expect(r2.delivery.error).toContain("DingTalk error 300001");
+
+    const r3 = await hub.testReceiver(tgId);
+    expect(r3.delivery.status).toBe("DELIVERED");
+    const r4 = await hub.testReceiver(slackId);
+    expect(r4.delivery.status).toBe("DELIVERED");
+    const r5 = await hub.testReceiver(discordId);
+    expect(r5.delivery.status).toBe("DELIVERED");
+
+    expect(sentPayloads[0]!.body).toMatchObject({ msg_type: "text", content: { text: expect.any(String) } });
+    expect(sentPayloads[1]!.body).toMatchObject({ msgtype: "text", text: { content: expect.any(String) } });
+    expect(sentPayloads[2]!.body).toMatchObject({ chat_id: "-100999", text: expect.any(String) });
+    expect(sentPayloads[3]!.body).toMatchObject({ text: expect.any(String) });
+    expect(sentPayloads[4]!.body).toMatchObject({ content: expect.any(String) });
+  });
+
+  it("aggregates component health across multiple receivers and supports notifyOnResolved + AI wakeup/plugin events", async () => {
+    const dir = makeTempDir();
+    const db = new DatabaseSync(path.join(dir, "gateway.sqlite"));
+    const checks: ComponentHealthCheckInput[] = [];
+    const sent: Array<{ url: string; eventType: string; title: string }> = [];
+
+    const hub = new NotificationHub({
+      db,
+      anomalyCooldownMs: 300_000,
+      webhookFetch: async (input, init) => {
+        const url = String(input);
+        if (url.includes("fail-a")) {
+          return new Response("bad gateway", { status: 502 });
+        }
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? "{}")) as { eventType?: string; title?: string };
+        sent.push({
+          url,
+          eventType: headers.get("x-talaria-notification-event") ?? body.eventType ?? "",
+          title: body.title ?? "",
+        });
+        return new Response("ok", { status: 200 });
+      },
+      healthReporter: {
+        reportAnomaly() {},
+        resolveAnomaly() {},
+        recordComponentCheck(check) {
+          checks.push(check);
+        },
+      },
+    });
+    cleanups.push(() => {
+      hub.dispose();
+      db.close();
+    });
+
+    const stA = hub.createReceiver({
+      name: "Fail A",
+      enabled: true,
+      targetUrl: "https://hooks.example.test/fail-a",
+      domains: ["trading_alerts"],
+    });
+    const idA = stA.receivers[0]!.receiverId;
+
+    const stB = hub.createReceiver({
+      name: "Healthy B",
+      enabled: true,
+      targetUrl: "https://hooks.example.test/ok-b",
+      domains: ["ai_updates", "system_health"],
+      minHealthSeverity: "error",
+      notifyOnResolved: true,
+    });
+    const idB = stB.receivers.find((r) => r.name === "Healthy B")!.receiverId;
+
+    // 3 consecutive failures on A mark component check warn; B succeeding must NOT overwrite warn back to pass!
+    await hub.testReceiver(idA, { domain: "trading_alerts" });
+    await hub.testReceiver(idA, { domain: "trading_alerts" });
+    await hub.testReceiver(idA, { domain: "trading_alerts" });
+    expect(checks[checks.length - 1]!.status).toBe("warn");
+
+    await hub.testReceiver(idB, { domain: "ai_updates" });
+    expect(checks[checks.length - 1]!.status).toBe("warn");
+
+    // Disabling failing receiver A restores aggregate check to pass
+    hub.updateReceiver(idA, {
+      name: "Fail A",
+      enabled: false,
+      targetUrl: "https://hooks.example.test/fail-a",
+      domains: ["trading_alerts"],
+    });
+    expect(checks[checks.length - 1]!.status).toBe("pass");
+
+    // notifyOnResolved dispatches resolved notification after previously notified open
+    const fp = "EXCHANGE_STALE|BINANCE|BTC-USDT-PERP||";
+    hub.handleCoreEvent({
+      type: "system.anomaly",
+      tsUtc: 1_700_000_000_000,
+      action: "opened",
+      anomaly: makeAnomaly({ fingerprint: fp, severity: "error" }),
+    });
+    hub.handleCoreEvent({
+      type: "system.anomaly",
+      tsUtc: 1_700_000_030_000,
+      action: "resolved",
+      anomaly: makeAnomaly({
+        fingerprint: fp,
+        severity: "error",
+        status: "resolved",
+        resolvedTs: 1_700_000_030_000,
+        resolutionReason: "auto_resolved_window",
+      }),
+    });
+
+    // AI completed wakeup & AI plugin reload route to ai_updates; HUMAN plugin reload ignored
+    hub.handleCoreEvent({
+      type: "wakeup.updated",
+      tsUtc: 1_700_000_040_000,
+      wakeup: {
+        wakeupId: "wk-done-1",
+        source: "HUMAN",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: "snap-1",
+        cutoffTs: 1_700_000_000_000,
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: 1_700_000_000_000,
+          endTs: 1_700_000_000_000,
+          barCount: 1,
+          label: "BTC 1m bar",
+        },
+        status: "COMPLETED",
+        resultSummary: "Support held at 49800",
+        createdTs: 1_700_000_000_000,
+        updatedTs: 1_700_000_040_000,
+        completedTs: 1_700_000_040_000,
+      },
+    });
+    hub.handleCoreEvent({
+      type: "plugin.reloaded",
+      tsUtc: 1_700_000_050_000,
+      loaded: ["user.ai-ema"],
+      removed: [],
+      builtinCount: 5,
+      userCount: 1,
+      origin: "AI",
+      savedPluginId: "user.ai-ema",
+      savedPluginDisplayName: "AI Adaptive EMA",
+    });
+    hub.handleCoreEvent({
+      type: "plugin.reloaded",
+      tsUtc: 1_700_000_051_000,
+      loaded: ["user.human-ema"],
+      removed: [],
+      builtinCount: 5,
+      userCount: 2,
+      origin: "HUMAN",
+      savedPluginId: "user.human-ema",
+    });
+
+    await flushMicrotasks();
+    expect(sent.some((s) => s.eventType === "system.anomaly")).toBe(true);
+    expect(sent.some((s) => s.eventType === "system.anomaly.resolved")).toBe(true);
+    expect(sent.some((s) => s.eventType === "wakeup.updated" && s.title.includes("Completed"))).toBe(
+      true,
+    );
+    expect(
+      sent.some((s) => s.eventType === "plugin.reloaded" && s.title.includes("AI Adaptive EMA")),
+    ).toBe(true);
+    expect(sent.some((s) => s.title.includes("user.human-ema"))).toBe(false);
   });
 
   it("validates URLs and throws structured errors for missing receivers", () => {

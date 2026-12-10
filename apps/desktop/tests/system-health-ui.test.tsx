@@ -1215,4 +1215,76 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
     expect(formatHealthTimestamp(-1)).toBe("—");
     expect(formatHealthTimestamp(Number.NaN)).toBe("—");
   });
+
+  it("shows foreground in-app toasts respecting domain config and opens SystemHealthPanel when clicking upstream pill", async () => {
+    const { client, emitEvent } = makeMockGatewayClient();
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => false}
+      />,
+    );
+
+    // Click consolidated upstream pill -> opens SystemHealthPanel
+    const upstreamPill = await screen.findByTestId("statusbar-upstream-feed");
+    fireEvent.click(upstreamPill);
+    expect(await screen.findByTestId("system-health-panel")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("system-health-close"));
+
+    // Emit live alert.triggered -> renders foreground toast in stack and closes on click
+    act(() => {
+      emitEvent({
+        type: "alert.triggered",
+        tsUtc: 1_700_000_100_000,
+        trigger: {
+          triggerId: "trg-fg-1",
+          alertId: "al-fg-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsTriggered: 1_700_000_100_000,
+          triggerPrice: assertDecimalStr("51000"),
+          message: "FG Alert 51k",
+          snapshotId: "snap-fg-1",
+        },
+      });
+    });
+
+    const toast = await screen.findByTestId("foreground-toast-trg-fg-1");
+    expect(toast.textContent).toContain("51k");
+
+    // Disable trading_alerts via notification.config_updated -> subsequent trigger must not show toast
+    act(() => {
+      emitEvent({
+        type: "notification.config_updated",
+        tsUtc: 1_700_000_101_000,
+        desktop: {
+          enabled: true,
+          domains: { trading_alerts: "off", ai_updates: "on", system_health: "on" },
+          minHealthSeverity: "error",
+          distinctSounds: true,
+          updatedTs: 1_700_000_101_000,
+        },
+      });
+      emitEvent({
+        type: "alert.triggered",
+        tsUtc: 1_700_000_102_000,
+        trigger: {
+          triggerId: "trg-fg-off",
+          alertId: "al-fg-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsTriggered: 1_700_000_102_000,
+          triggerPrice: assertDecimalStr("52000"),
+          message: "Suppressed 52k",
+          snapshotId: "snap-fg-2",
+        },
+      });
+    });
+
+    expect(screen.queryByTestId("foreground-toast-trg-fg-off")).toBeNull();
+    fireEvent.click(screen.getByTestId("foreground-toast-close-trg-fg-1"));
+    expect(screen.queryByTestId("foreground-toast-trg-fg-1")).toBeNull();
+  });
 });

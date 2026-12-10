@@ -1,4 +1,5 @@
 import {
+  ALERT_PAUSE_ANOMALY_CATEGORIES,
   ANOMALY_CATEGORIES,
   ANOMALY_SEVERITIES,
   buildAnomalyFingerprint,
@@ -37,11 +38,7 @@ const SEVERITY_RANK: Readonly<Record<AnomalySeverity, number>> = {
   critical: 3,
 };
 
-const ALERT_PAUSE_CATEGORIES = new Set<AnomalyCategory>([
-  "data_freshness",
-  "network",
-  "data_integrity",
-]);
+const ALERT_PAUSE_CATEGORIES = new Set<AnomalyCategory>(ALERT_PAUSE_ANOMALY_CATEGORIES);
 
 const IMMEDIATE_ANOMALY_CODES = new Set<string>([
   "RATE_LIMIT_IP_BANNED",

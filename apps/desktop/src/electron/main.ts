@@ -633,6 +633,7 @@ export async function startElectronWorkbench(
     const isZh = currentLocale === "zh-CN";
     const nowTs = Date.now();
     const cfg = monitor.getNotificationConfig();
+    const forcedWhileDisabled = !cfg.enabled || cfg.domains[domain] === "off";
     const silent = cfg.domains[domain] === "silent";
     const sound = !silent && cfg.distinctSounds ? DESKTOP_DOMAIN_SOUNDS[domain] : undefined;
 
@@ -700,8 +701,8 @@ export async function startElectronWorkbench(
         clearTimeout(timer);
         resolve(result);
       };
-      const timer = setTimeout(() => finish({ ok: true }), 1_500);
-      notification.once("show", () => finish({ ok: true }));
+      const timer = setTimeout(() => finish({ ok: true, forcedWhileDisabled }), 1_500);
+      notification.once("show", () => finish({ ok: true, forcedWhileDisabled }));
       notification.once("failed", (_event, err) => {
         const msg = typeof err === "string" ? err : String(err ?? "Notification failed");
         process.stderr.write(`[talaria-desktop] Test OS notification failed: ${msg}\n`);

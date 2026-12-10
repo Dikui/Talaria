@@ -347,26 +347,34 @@ export class WakeupHub {
   }
 
   handleAlertTriggered(trigger: AlertTriggerEvent): WakeupEvent {
+    const activeId = this.getActiveWakeupId();
+    const active = activeId ? this.getWakeup(activeId) : null;
+    const preserveHumanFocus =
+      active !== null && active.source === "HUMAN" && active.status === "WAITING_AGENT";
+
     const barTs = trigger.triggerBar?.tsEvent ?? trigger.tsTriggered;
-    const { wakeup } = this.createWakeup({
-      source: "SCRIPT",
-      instrumentId: trigger.instrumentId,
-      timeframe: trigger.timeframe,
-      snapshotId: trigger.snapshotId,
-      cutoffTs: trigger.tsTriggered,
-      analysisMode: "LIVE",
-      anchor: {
-        kind: "single_bar",
-        startTs: barTs,
-        endTs: barTs,
-        barCount: 1,
-        price: trigger.triggerPrice,
-        label: trigger.message,
+    const { wakeup } = this.createWakeup(
+      {
+        source: "SCRIPT",
+        instrumentId: trigger.instrumentId,
+        timeframe: trigger.timeframe,
+        snapshotId: trigger.snapshotId,
+        cutoffTs: trigger.tsTriggered,
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: barTs,
+          endTs: barTs,
+          barCount: 1,
+          price: trigger.triggerPrice,
+          label: trigger.message,
+        },
+        note: trigger.message,
+        alertId: trigger.alertId,
+        triggerId: trigger.triggerId,
       },
-      note: trigger.message,
-      alertId: trigger.alertId,
-      triggerId: trigger.triggerId,
-    });
+      { setActive: !preserveHumanFocus },
+    );
     return wakeup;
   }
 

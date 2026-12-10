@@ -148,6 +148,7 @@ export interface WorkbenchContextValue {
   readonly systemAnomalies?: readonly SystemAnomalyRecord[];
   readonly systemHealthPanelOpen?: boolean;
   readonly notificationSettingsOpen?: boolean;
+  readonly aiUnreadCount?: number;
   readonly keepDaemonOnClose: boolean;
   readonly daemonStatus?: DesktopDaemonStatus;
   readonly lastNotificationTarget?: DesktopNotificationTarget | null;
@@ -271,6 +272,7 @@ export interface WorkbenchContextValue {
   setNotificationSettingsOpen?(open: boolean): void;
   toggleNotificationSettings?(): void;
   refreshSystemHealth?(): Promise<boolean | void>;
+  clearAiUnreadCount?(): void;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

@@ -805,7 +805,11 @@ export class DeterministicCore implements DeterministicCorePort {
     }
   }
 
-  async reloadPlugins(): Promise<PluginReloadSummary> {
+  async reloadPlugins(meta?: {
+    readonly origin?: "HUMAN" | "AI";
+    readonly savedPluginId?: string;
+    readonly savedPluginDisplayName?: string;
+  }): Promise<PluginReloadSummary> {
     return this.enqueue(async () => {
       const summary = await this.registry.reload();
       const tsUtc = this.now();
@@ -828,6 +832,11 @@ export class DeterministicCore implements DeterministicCorePort {
         removed: summary.removed,
         builtinCount: summary.builtinCount,
         userCount: summary.userCount,
+        ...(meta?.origin !== undefined ? { origin: meta.origin } : {}),
+        ...(meta?.savedPluginId !== undefined ? { savedPluginId: meta.savedPluginId } : {}),
+        ...(meta?.savedPluginDisplayName !== undefined
+          ? { savedPluginDisplayName: meta.savedPluginDisplayName }
+          : {}),
       });
       return summary;
     });

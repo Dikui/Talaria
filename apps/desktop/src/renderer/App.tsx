@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
+  DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   assertDecimalStr,
@@ -20,6 +21,7 @@ import {
   type DeleteArchivedDatasetResult,
   type DerivativeKind,
   type DerivativeRecord,
+  type DesktopNotificationConfig,
   type DownloadJob,
   type EvidenceSnapshot,
   type FeedStreamStatus,
@@ -30,6 +32,7 @@ import {
   type LocalDatasetSummary,
   type MarketBriefing,
   type MicrostructureCoverageNotice,
+  type NotificationDomain,
   type OrderBookSummaryRecord,
   type OutputSource,
   type PluginInstanceDescriptor,
@@ -60,6 +63,11 @@ import type {
   DesktopNotificationPanel,
   DesktopNotificationTarget,
 } from "../shared/bridge.js";
+import {
+  buildDesktopNotificationPayload,
+  createNotificationDedupState,
+  type NotificationDedupState,
+} from "../shared/notification-payload.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
 import {
@@ -445,6 +453,89 @@ export function App({
   });
   const [lastNotificationTarget, setLastNotificationTarget] =
     useState<DesktopNotificationTarget | null>(null);
+  const [desktopNotificationConfig, setDesktopNotificationConfig] =
+    useState<DesktopNotificationConfig>(DEFAULT_DESKTOP_NOTIFICATION_CONFIG);
+  const desktopNotificationConfigRef = useRef<DesktopNotificationConfig>(
+    desktopNotificationConfig,
+  );
+  desktopNotificationConfigRef.current = desktopNotificationConfig;
+  const localeRef = useRef<WorkbenchLocale>(locale);
+  localeRef.current = locale;
+  const foregroundDedupRef = useRef<NotificationDedupState>(createNotificationDedupState());
+  const [foregroundToasts, setForegroundToasts] = useState<
+    readonly {
+      readonly id: string;
+      readonly domain: NotificationDomain;
+      readonly title: string;
+      readonly body: string;
+      readonly target: DesktopNotificationTarget;
+      readonly createdTs: number;
+    }[]
+  >([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const [aiUnreadCount, setAiUnreadCount] = useState<number>(0);
+  const clearAiUnreadCount = useCallback(() => {
+    setAiUnreadCount(0);
+  }, []);
+  const dismissForegroundToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setForegroundToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+  const pushForegroundToast = useCallback(
+    (event: CoreEvent) => {
+      const payload = buildDesktopNotificationPayload(
+        event,
+        localeRef.current,
+        foregroundDedupRef.current,
+        {
+          nowTs: Date.now(),
+          recordNotification: true,
+          config: desktopNotificationConfigRef.current,
+        },
+      );
+      if (!payload) return;
+      if (payload.domain === "ai_updates") {
+        setAiUnreadCount((count) => count + 1);
+      }
+      const id = `${payload.target.kind}:${payload.target.eventId}`;
+      const existingTimer = toastTimersRef.current.get(id);
+      if (existingTimer !== undefined) {
+        clearTimeout(existingTimer);
+      }
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setForegroundToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 6_000);
+      toastTimersRef.current.set(id, timer);
+      setForegroundToasts((prev) =>
+        [
+          {
+            id,
+            domain: payload.domain,
+            title: payload.title,
+            body: payload.body,
+            target: payload.target,
+            createdTs: Date.now(),
+          },
+          ...prev.filter((item) => item.id !== id),
+        ].slice(0, 3),
+      );
+    },
+    [],
+  );
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [drawingNotice, setDrawingNotice] = useState<string | null>(null);
   const drawingNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1219,6 +1310,7 @@ export function App({
         webhookStateRes,
         sysHealthRes,
         sysAnomalyList,
+        notifRoutingStateRes,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1291,6 +1383,9 @@ export function App({
         gatewayClient.listSystemAnomalies
           ? gatewayClient.listSystemAnomalies({ limit: 500 }).catch(() => null)
           : Promise.resolve(null as readonly SystemAnomalyRecord[] | null),
+        gatewayClient.getNotificationConfig
+          ? gatewayClient.getNotificationConfig(1).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1325,6 +1420,10 @@ export function App({
       }
       if (sysAnomalyList) {
         setSystemAnomalies(sysAnomalyList);
+      }
+      if (notifRoutingStateRes?.desktop) {
+        desktopNotificationConfigRef.current = notifRoutingStateRes.desktop;
+        setDesktopNotificationConfig(notifRoutingStateRes.desktop);
       }
       setFeedStatuses(feedStatusList);
       knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
@@ -1770,10 +1869,16 @@ export function App({
               0,
               50,
             );
-            setWakeupFocus({
-              status: event.wakeup.status,
-              activeWakeup: event.wakeup,
-              waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+            setWakeupFocus((cur) => {
+              const preserveHumanFocus =
+                cur.activeWakeup?.source === "HUMAN" &&
+                cur.activeWakeup?.status === "WAITING_AGENT" &&
+                event.wakeup.source === "SCRIPT";
+              return {
+                status: preserveHumanFocus ? cur.status : event.wakeup.status,
+                activeWakeup: preserveHumanFocus ? cur.activeWakeup : event.wakeup,
+                waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
+              };
             });
             return next;
           });
@@ -1818,7 +1923,11 @@ export function App({
           setSystemHealth(event.summary);
         } else if (event.type === "system.anomaly") {
           setSystemAnomalies((prev) => upsertSystemAnomalyList(prev, event.anomaly));
+        } else if (event.type === "notification.config_updated") {
+          desktopNotificationConfigRef.current = event.desktop;
+          setDesktopNotificationConfig(event.desktop);
         }
+        pushForegroundToast(event);
       },
       (status) => {
         const prev = prevWsStatusRef.current;
@@ -2950,6 +3059,7 @@ export function App({
       }
       if (target.panel === "overlays" || target.panel === "briefings") {
         setActiveSources((prev) => (prev.includes("AI") ? prev : [...prev, "AI"]));
+        setAiUnreadCount(0);
       }
       if (target.panel === "system_health") {
         setSystemHealthPanelOpen(true);
@@ -3259,6 +3369,7 @@ export function App({
     systemAnomalies,
     systemHealthPanelOpen,
     notificationSettingsOpen,
+    aiUnreadCount,
     keepDaemonOnClose,
     daemonStatus,
     lastNotificationTarget,
@@ -3360,6 +3471,7 @@ export function App({
     setNotificationSettingsOpen,
     toggleNotificationSettings,
     refreshSystemHealth,
+    clearAiUnreadCount,
   };
 
   const [statusbarNowTs, setStatusbarNowTs] = useState<number>(() => Date.now());
@@ -3676,6 +3788,49 @@ export function App({
           </div>
         )}
 
+        {foregroundToasts.length > 0 && (
+          <div
+            className="foreground-toast-stack"
+            data-testid="foreground-toast-stack"
+            aria-live="polite"
+          >
+            {foregroundToasts.map((toast) => (
+              <div
+                key={toast.id}
+                className={`foreground-toast is-${toast.domain}`}
+                data-testid={`foreground-toast-${toast.target.eventId}`}
+              >
+                <button
+                  type="button"
+                  className="foreground-toast-body"
+                  data-testid={`foreground-toast-open-${toast.target.eventId}`}
+                  onClick={() => {
+                    dismissForegroundToast(toast.id);
+                    void handleNotificationNavigation(toast.target);
+                  }}
+                >
+                  <span className="foreground-toast-domain">
+                    {messages.notificationsUi.toastDomainTags[toast.domain]}
+                  </span>
+                  <div className="foreground-toast-copy">
+                    <strong>{toast.title}</strong>
+                    <span>{toast.body}</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="foreground-toast-close"
+                  data-testid={`foreground-toast-close-${toast.target.eventId}`}
+                  aria-label={messages.notificationsUi.toastCloseAria}
+                  onClick={() => dismissForegroundToast(toast.id)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <main className="workbench-main">
           <VelaWorkbenchHost
             gatewayClient={gatewayClient}
@@ -3720,36 +3875,56 @@ export function App({
                   ? messages.localConnConnecting
                   : messages.localConnOffline}
             </span>
-            <button
-              type="button"
-              className={`health-trigger-pill is-${statusbarHealth.state}${
-                systemHealthPanelOpen ? " is-open" : ""
-              }`}
-              data-testid="statusbar-health-trigger"
-              data-health-state={statusbarHealth.state}
-              data-active-anomalies={statusbarHealth.activeAnomalyCount}
-              aria-expanded={systemHealthPanelOpen}
-              aria-label={messages.systemHealthUi.pillAria(
-                statusbarHealth.state,
-                statusbarHealth.activeAnomalyCount,
-              )}
-              data-tooltip={statusbarHealth.tooltip}
-              data-tooltip-placement="top"
-              onClick={toggleSystemHealthPanel}
-            >
-              <span className="health-trigger-dot" aria-hidden="true" />
-              <span className="health-trigger-label">
-                {messages.systemHealthUi.pillLabels[statusbarHealth.state]}
-              </span>
-              {statusbarHealth.activeAnomalyCount > 0 && (
-                <span
-                  className="health-trigger-badge mono-small"
-                  data-testid="statusbar-health-badge"
-                >
-                  {statusbarHealth.activeAnomalyCount}
+            <div className="statusbar-health-cluster" data-testid="statusbar-health-cluster">
+              <button
+                type="button"
+                className={`health-trigger-pill is-${statusbarHealth.state}${
+                  systemHealthPanelOpen ? " is-open" : ""
+                }`}
+                data-testid="statusbar-health-trigger"
+                data-health-state={statusbarHealth.state}
+                data-active-anomalies={statusbarHealth.activeAnomalyCount}
+                aria-expanded={systemHealthPanelOpen}
+                aria-label={messages.systemHealthUi.pillAria(
+                  statusbarHealth.state,
+                  statusbarHealth.activeAnomalyCount,
+                )}
+                data-tooltip={statusbarHealth.tooltip}
+                data-tooltip-placement="top"
+                onClick={toggleSystemHealthPanel}
+              >
+                <span className="health-trigger-dot" aria-hidden="true" />
+                <span className="health-trigger-label">
+                  {messages.systemHealthUi.pillLabels[statusbarHealth.state]}
                 </span>
-              )}
-            </button>
+                {statusbarHealth.activeAnomalyCount > 0 && (
+                  <span
+                    className="health-trigger-badge mono-small"
+                    data-testid="statusbar-health-badge"
+                  >
+                    {statusbarHealth.activeAnomalyCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
+                data-testid="statusbar-upstream-feed"
+                data-upstream-state={upstreamHealth.state}
+                data-tooltip={messages.upstreamTooltip(upstreamHealth)}
+                data-tooltip-placement="top"
+                onClick={toggleSystemHealthPanel}
+              >
+                {upstreamHealth.isAlert ? "⚠ " : ""}
+                {messages.upstreamLabels[upstreamHealth.state]}
+                {upstreamHealth.maxReconnectAttempt > 0
+                  ? ` (${upstreamHealth.maxReconnectAttempt})`
+                  : ""}
+                {upstreamHealth.isAlert && upstreamHealth.reason
+                  ? ` · ${upstreamHealth.reason}`
+                  : ""}
+              </button>
+            </div>
             <button
               type="button"
               className={`statusbar-notifications-trigger${notificationSettingsOpen ? " is-open" : ""}`}
@@ -3761,22 +3936,6 @@ export function App({
             >
               <span>{messages.notificationsUi.triggerLabel}</span>
             </button>
-            <span
-              className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
-              data-testid="statusbar-upstream-feed"
-              data-upstream-state={upstreamHealth.state}
-              data-tooltip={messages.upstreamTooltip(upstreamHealth)}
-              data-tooltip-placement="top"
-            >
-              {upstreamHealth.isAlert ? "⚠ " : ""}
-              {messages.upstreamLabels[upstreamHealth.state]}
-              {upstreamHealth.maxReconnectAttempt > 0
-                ? ` (${upstreamHealth.maxReconnectAttempt})`
-                : ""}
-              {upstreamHealth.isAlert && upstreamHealth.reason
-                ? ` · ${upstreamHealth.reason}`
-                : ""}
-            </span>
             {focusedBarGaps.length > 0 && (
               <span
                 className="statusbar-integrity-pill is-gap"

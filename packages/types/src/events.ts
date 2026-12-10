@@ -99,6 +99,9 @@ export type CoreEvent =
       readonly removed: readonly string[];
       readonly builtinCount: number;
       readonly userCount: number;
+      readonly origin?: "HUMAN" | "AI";
+      readonly savedPluginId?: string;
+      readonly savedPluginDisplayName?: string;
     }
   | {
       readonly type: "overlay.updated";

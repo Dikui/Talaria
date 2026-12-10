@@ -2567,4 +2567,76 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       audits.some((a) => a.resource === "alert:alert-http-ind-1" && a.decision === "ALLOW"),
     ).toBe(true);
   });
+
+  it("sweeps idle MCP sessions past TTL and caps active MCP sessions", async () => {
+    const dir = makeTempDir();
+    let clock = 1_700_000_000_000;
+    const now = () => clock;
+    const feed = new FixtureMarketFeed({
+      bars: [makeBar(clock - 120_000, "49900.0", "50200.0", "50100.0")],
+    });
+    const dataFoundation = new TalariaDataFoundation({ dataDir: dir, feed, now });
+    await dataFoundation.backfill({ instrumentId: "BTC-USDT-PERP", timeframe: "1m" });
+    const core = new DeterministicCore({
+      dataFoundation,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now,
+    });
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now,
+    });
+    const server = new GatewayServer({
+      gateway,
+      dataDir: dir,
+      port: 0,
+      now,
+      mcpSessionIdleTtlMs: 5_000,
+      mcpSessionSweepIntervalMs: 60_000,
+      maxMcpSessions: 2,
+    });
+    const descriptor = await server.start();
+    cleanups.push(async () => {
+      await server.stop();
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    const connectClient = async (name: string) => {
+      const transport = new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), {
+        requestInit: {
+          headers: {
+            authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+            "x-talaria-actor": name,
+          },
+        },
+      });
+      const client = new Client({ name, version: "1.0.0" });
+      await client.connect(transport);
+      return client;
+    };
+
+    const c1 = await connectClient("agent-1");
+    clock += 100;
+    const c2 = await connectClient("agent-2");
+    expect(server.getExternalAgentActivity().activeMcpClients).toBe(2);
+
+    // Connecting a 3rd session when maxMcpSessions=2 evicts oldest session (agent-1)
+    clock += 100;
+    const c3 = await connectClient("agent-3");
+    const activityAtCap = server.getExternalAgentActivity();
+    expect(activityAtCap.activeMcpClients).toBe(2);
+    expect(activityAtCap.clients.some((c) => c.reportedActor === "agent-1")).toBe(false);
+
+    // Advancing past TTL and sweeping closes remaining idle sessions
+    clock += 10_000;
+    const evicted = await server.sweepIdleMcpSessions();
+    expect(evicted).toBe(2);
+    expect(server.getExternalAgentActivity().activeMcpClients).toBe(0);
+
+    await Promise.allSettled([c1.close(), c2.close(), c3.close()]);
+  });
 });

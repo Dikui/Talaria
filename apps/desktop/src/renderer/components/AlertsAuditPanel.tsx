@@ -4,6 +4,7 @@ import {
   INDICATOR_PRICE_FIELDS,
   OUTPUT_SOURCES,
   assertDecimalStr,
+  isInstrumentAlertsPaused,
   resolveAlertSource,
   resolveAlertStatus,
   type AlertConditionKind,
@@ -536,11 +537,13 @@ function formatTriggerSignalSummary(
 
 export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}) {
   const {
+    instrumentId,
     locale,
     messages: t,
     plugins,
     alerts,
     triggers,
+    systemAnomalies = [],
     snapshots = [],
     freezingSnapshot = false,
     focusedReplay = null,
@@ -556,6 +559,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     freezeCurrentSnapshot,
     inspectSnapshot,
     clearInspectedSnapshot,
+    setSystemHealthPanelOpen,
   } = useWorkbench();
 
   const [alertName, setAlertName] = useState("");
@@ -748,6 +752,11 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
   const showSnapshots = section === "all" || section === "snapshots";
   const showAudit = section === "all" || section === "audit";
 
+  const currentInstrumentAlertsPaused = useMemo(
+    () => isInstrumentAlertsPaused(instrumentId, systemAnomalies),
+    [instrumentId, systemAnomalies],
+  );
+
   const filteredSnapshots = useMemo(
     () =>
       reasonFilter === "ALL"
@@ -764,6 +773,26 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
           <div className="section-header">
             <h3>{t.alertsTitle}</h3>
             <span className="muted-count">{t.activeAlertsCount(activeAlertsCount)}</span>
+          </div>
+        )}
+
+        {currentInstrumentAlertsPaused && (
+          <div
+            className="alerts-health-paused-banner"
+            role="status"
+            data-testid="alerts-health-paused-banner"
+          >
+            <span>{t.alertsHealthPausedBanner(instrumentId)}</span>
+            {setSystemHealthPanelOpen && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="alerts-health-paused-open-health"
+                onClick={() => setSystemHealthPanelOpen(true)}
+              >
+                {t.alertsHealthPausedAction}
+              </button>
+            )}
           </div>
         )}
 
@@ -977,10 +1006,12 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
               const indicatorConditionSummary = indicatorRuleCondition
                 ? formatIndicatorConditionSummary(indicatorRuleCondition, pluginById, locale, t)
                 : null;
+              const isRuleHealthPaused =
+                status === "active" && isInstrumentAlertsPaused(rule.instrumentId, systemAnomalies);
 
               return (
                 <div
-                  className={`item-card alert-card${status === "paused" ? " is-paused" : ""}`}
+                  className={`item-card alert-card${status === "paused" || isRuleHealthPaused ? " is-paused" : ""}`}
                   key={rule.alertId}
                   data-testid={`alert-card-${rule.alertId}`}
                 >
@@ -999,6 +1030,14 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                         >
                           {t.alertStatuses[status]}
                         </span>
+                        {isRuleHealthPaused && (
+                          <span
+                            className="alert-health-paused-badge"
+                            data-testid={`alert-health-paused-badge-${rule.alertId}`}
+                          >
+                            {t.alertHealthPausedBadge}
+                          </span>
+                        )}
                         {indicatorRuleCondition && (
                           <span
                             className="kind-badge"

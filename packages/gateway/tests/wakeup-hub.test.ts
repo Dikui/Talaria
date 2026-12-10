@@ -462,4 +462,90 @@ describe("Ticket 04: Unified WakeupEvent Hub, SCRIPT alert emission, WS & Webhoo
     );
     expect(failAudits.some((a) => a.action === "wakeup.webhook")).toBe(true);
   });
+
+  it("preserves unread HUMAN wakeup focus when a background SCRIPT alert fires concurrently", async () => {
+    const dir = makeTempDir();
+    const { baseTs, core, gateway, descriptor } = await setupWakeupServer({ dir });
+
+    const humanCtx = { principal: "HUMAN" as const, actorId: "h" };
+    const humanTrigger = await gateway.triggerWakeup(humanCtx, {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      analysisMode: "BACKTEST",
+      anchor: {
+        kind: "single_bar",
+        startTs: baseTs + 120_000,
+        endTs: baseTs + 120_000,
+        barCount: 1,
+        label: "Human focus",
+      },
+      note: "Check BTC swing",
+    });
+
+    const rule: AlertRule = {
+      alertId: "alert-preserve-human",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      name: "Background alert",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50500.0") },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    };
+    await core.upsertAlertRule(rule);
+
+    await core.processMarketTick({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 180_000,
+      tsAvailable: baseTs + 240_000,
+      bar: makeBar(baseTs + 180_000, "50200.0", "50450.0", "50400.0"),
+      isBarClosed: true,
+    });
+    await core.processMarketTick({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 240_000,
+      tsAvailable: baseTs + 300_000,
+      bar: makeBar(baseTs + 240_000, "50400.0", "50700.0", "50600.0"),
+      isBarClosed: true,
+    });
+
+    // SCRIPT wakeup is queued, while active focus remains on the unread HUMAN wakeup!
+    const focus = await gateway.getActiveWakeupFocus({ principal: "HUMAN", actorId: "h" });
+    expect(focus.activeWakeup?.wakeupId).toBe(humanTrigger.wakeup.wakeupId);
+    expect(focus.activeWakeup?.source).toBe("HUMAN");
+    expect(focus.waitingCount).toBeGreaterThanOrEqual(2);
+
+    const allWakeups = await gateway.listWakeupEvents(humanCtx, { limit: 10 });
+    expect(allWakeups.some((w) => w.source === "SCRIPT" && w.alertId === "alert-preserve-human")).toBe(
+      true,
+    );
+
+    // Once HUMAN focus is completed, subsequent SCRIPT alert sets active focus normally
+    await gateway.updateWakeupStatus(
+      { principal: "EXTERNAL_AGENT", actorId: "agent" },
+      humanTrigger.wakeup.wakeupId,
+      { status: "COMPLETED", resultSummary: "Done" },
+    );
+
+    await core.upsertAlertRule({
+      ...rule,
+      alertId: "alert-takes-focus",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("50750.0") },
+    });
+    await core.processMarketTick({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: baseTs + 300_000,
+      tsAvailable: baseTs + 360_000,
+      bar: makeBar(baseTs + 300_000, "50600.0", "50900.0", "50800.0"),
+      isBarClosed: true,
+    });
+    const nextFocus = await gateway.getActiveWakeupFocus({ principal: "HUMAN", actorId: "h" });
+    expect(nextFocus.activeWakeup?.source).toBe("SCRIPT");
+    expect(nextFocus.activeWakeup?.alertId).toBe("alert-takes-focus");
+    expect(descriptor.baseUrl).toContain("127.0.0.1");
+  });
 });

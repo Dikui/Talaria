@@ -635,7 +635,10 @@ export class PermissionGateway {
     this.wakeupHub = new WakeupHub({
       db: this.store.getDatabase(),
       now: this.now,
-      emitEvent: (event) => this.gatewayEventStream.emit(event),
+      emitEvent: (event) => {
+        this.gatewayEventStream.emit(event);
+        this.notificationHub?.handleCoreEvent(event);
+      },
       webhookFetch: options.webhookFetch,
       healthReporter: this.healthReporter,
       onWebhookAudit: (delivery, wakeup) => {
@@ -1481,7 +1484,14 @@ export class PermissionGateway {
       nowTs: this.now(),
     });
 
-    const reload = input.hotReload === false ? null : await this.core.reloadPlugins();
+    const reload =
+      input.hotReload === false
+        ? null
+        : await this.core.reloadPlugins({
+            origin,
+            savedPluginId: pluginId,
+            savedPluginDisplayName: validation.manifest.displayName,
+          });
     if (input.enabled !== undefined) {
       await this.core.setPluginConfig({
         pluginId,

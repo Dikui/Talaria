@@ -54,13 +54,27 @@ export type UpdateDesktopNotificationConfigInput = z.infer<
   typeof UpdateDesktopNotificationConfigInputSchema
 >;
 
+export const WEBHOOK_RECEIVER_FORMATS = [
+  "generic",
+  "feishu",
+  "dingtalk",
+  "telegram",
+  "slack",
+  "discord",
+] as const;
+export const WebhookReceiverFormatSchema = z.enum(WEBHOOK_RECEIVER_FORMATS);
+export type WebhookReceiverFormat = z.infer<typeof WebhookReceiverFormatSchema>;
+
 export const WebhookNotificationReceiverSchema = z.object({
   receiverId: z.string().min(1),
   name: z.string().min(1),
   enabled: z.boolean(),
+  format: WebhookReceiverFormatSchema.default("generic"),
   targetUrl: z.string().min(1),
+  chatId: z.string().min(1).optional(),
   domains: z.array(NotificationDomainSchema),
   minHealthSeverity: NotificationHealthMinSeveritySchema,
+  notifyOnResolved: z.boolean().default(false),
   timeoutMs: z.number().int().positive(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),
@@ -70,9 +84,12 @@ export type WebhookNotificationReceiver = z.infer<typeof WebhookNotificationRece
 export const UpsertNotificationReceiverInputSchema = z.object({
   name: z.string().trim().min(1),
   enabled: z.boolean(),
+  format: WebhookReceiverFormatSchema.optional(),
   targetUrl: z.string().trim().min(1),
+  chatId: z.string().trim().optional(),
   domains: z.array(NotificationDomainSchema),
   minHealthSeverity: NotificationHealthMinSeveritySchema.optional(),
+  notifyOnResolved: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
 export type UpsertNotificationReceiverInput = z.infer<

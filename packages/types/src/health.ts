@@ -50,6 +50,58 @@ export interface AnomalyFingerprintParts {
   readonly pluginId?: string;
 }
 
+export const ALERT_PAUSE_ANOMALY_CATEGORIES = [
+  "data_freshness",
+  "network",
+  "data_integrity",
+] as const satisfies readonly AnomalyCategory[];
+
+const ALERT_PAUSE_CATEGORY_SET = new Set<AnomalyCategory>(ALERT_PAUSE_ANOMALY_CATEGORIES);
+
+/**
+ * Returns true if an active SystemAnomaly pauses alert evaluation on affected instruments.
+ */
+export function isAlertPauseAnomaly(anomaly: SystemAnomalyRecord): boolean {
+  if (anomaly.status !== "active") {
+    return false;
+  }
+  if (anomaly.severity !== "error" && anomaly.severity !== "critical") {
+    return false;
+  }
+  return ALERT_PAUSE_CATEGORY_SET.has(anomaly.category);
+}
+
+/**
+ * Returns true if alert evaluation for `instrumentId` is currently paused by any active severe
+ * freshness, connectivity, or hard data-integrity anomaly (either instrument-scoped or venue-wide).
+ */
+export function isInstrumentAlertsPaused(
+  instrumentId: string,
+  anomalies: readonly SystemAnomalyRecord[],
+): boolean {
+  if (!instrumentId) {
+    return false;
+  }
+  const colonIdx = instrumentId.indexOf(":");
+  const venuePrefix = colonIdx > 0 ? instrumentId.slice(0, colonIdx).toLowerCase() : "";
+  for (const anomaly of anomalies) {
+    if (!isAlertPauseAnomaly(anomaly)) {
+      continue;
+    }
+    if (anomaly.instrumentId === instrumentId) {
+      return true;
+    }
+    if (
+      !anomaly.instrumentId &&
+      venuePrefix.length > 0 &&
+      anomaly.venue?.toLowerCase() === venuePrefix
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Computes the canonical deduplication fingerprint for a System Anomaly.
  */

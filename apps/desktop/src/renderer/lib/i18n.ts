@@ -16,6 +16,7 @@ import type {
   IndicatorConditionOperator,
   IndicatorOperand,
   IndicatorPriceField,
+  NotificationDomain,
   OutputSource,
   PluginSignalDirection,
   Principal,
@@ -25,6 +26,7 @@ import type {
   Timeframe,
   WakeupSource,
   WakeupStatus,
+  WebhookReceiverFormat,
 } from "@talaria/types";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
 import type { PluginDescriptor } from "./gateway-client.js";
@@ -470,6 +472,9 @@ export interface WorkbenchMessages {
   readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
   readonly alertStatuses: Readonly<Record<AlertRuleStatus, string>>;
+  readonly alertsHealthPausedBanner: (instrumentId: string) => string;
+  readonly alertsHealthPausedAction: string;
+  readonly alertHealthPausedBadge: string;
   readonly pauseBtn: string;
   readonly resumeBtn: string;
   readonly disableBtn: string;
@@ -769,6 +774,7 @@ export interface WorkbenchMessages {
     readonly testDomainBtn: string;
     readonly testDomainSending: string;
     readonly testDomainSent: string;
+    readonly testDomainForcedHint: string;
     readonly testDomainFailed: (detail?: string) => string;
     readonly receiversSectionTitle: string;
     readonly separationNote: string;
@@ -782,9 +788,17 @@ export interface WorkbenchMessages {
     readonly cancelBtn: string;
     readonly receiverNameLabel: string;
     readonly receiverNamePlaceholder: string;
+    readonly receiverFormatLabel: string;
+    readonly receiverFormatLabels: Readonly<Record<WebhookReceiverFormat, string>>;
+    readonly receiverFormatPlaceholders: Readonly<Record<WebhookReceiverFormat, string>>;
     readonly receiverUrlLabel: string;
     readonly receiverUrlPlaceholder: string;
+    readonly receiverChatIdLabel: string;
+    readonly receiverChatIdPlaceholder: string;
+    readonly receiverValidationTelegramChatId: string;
     readonly receiverEnabledLabel: string;
+    readonly receiverNotifyOnResolvedLabel: string;
+    readonly receiverNotifyOnResolvedBadge: string;
     readonly receiverDomainsLabel: string;
     readonly receiverEmpty: string;
     readonly receiverValidationName: string;
@@ -798,6 +812,8 @@ export interface WorkbenchMessages {
     readonly deliveryFailed: string;
     readonly enabledBadge: string;
     readonly disabledBadge: string;
+    readonly toastCloseAria: string;
+    readonly toastDomainTags: Readonly<Record<NotificationDomain, string>>;
   };
 }
 
@@ -1441,6 +1457,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     paused: "已暂停",
     deactivated: "已停用",
   },
+  alertsHealthPausedBanner: (instrumentId) =>
+    `${instrumentId} 当前存在严重行情/网络/数据异常，后台预警求值已自动暂停，待异常恢复后自动重启。`,
+  alertsHealthPausedAction: "查看健康详情",
+  alertHealthPausedBadge: "异常暂停",
   pauseBtn: "暂停",
   resumeBtn: "恢复",
   disableBtn: "停用",
@@ -1862,8 +1882,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     },
     domainDescriptions: {
       trading_alerts: "所有盘面预警规则触发（含人工、脚本与 AI 创建的预警）",
-      ai_updates: "外部 AI 新增图表标记、市场简报与预警规则",
-      system_health: "error/critical 系统异常（5 分钟冷却）与单向停止状态切换",
+      ai_updates: "外部 AI 新增图表标记、市场简报、预警规则、完成协同或保存插件",
+      system_health: "error/critical 系统异常（5 分钟冷却，升级立即穿透）与单向停止切换",
     },
     domainSounds: {
       trading_alerts: "Glass",
@@ -1878,6 +1898,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     testDomainBtn: "测试",
     testDomainSending: "发送中...",
     testDomainSent: "已发送",
+    testDomainForcedHint: "注意：当前总开关或该通知域处于关闭状态，本次仅用于验证系统弹窗权限。",
     testDomainFailed: (detail) =>
       detail ? `发送失败：${detail}` : "发送失败，请检查系统通知权限。",
     receiversSectionTitle: "外部 HTTP Webhook 接收端（独立订阅域）",
@@ -1893,9 +1914,31 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     cancelBtn: "取消",
     receiverNameLabel: "接收端名称",
     receiverNamePlaceholder: "例如：飞书运维群 / Telegram 交易群",
+    receiverFormatLabel: "消息格式",
+    receiverFormatLabels: {
+      generic: "通用 JSON (Talaria)",
+      feishu: "飞书机器人",
+      dingtalk: "钉钉机器人",
+      telegram: "Telegram Bot",
+      slack: "Slack Webhook",
+      discord: "Discord Webhook",
+    },
+    receiverFormatPlaceholders: {
+      generic: "https://example.com/webhook",
+      feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+      dingtalk: "https://oapi.dingtalk.com/robot/send?access_token=...",
+      telegram: "https://api.telegram.org/bot<TOKEN>/sendMessage",
+      slack: "https://hooks.slack.com/services/...",
+      discord: "https://discord.com/api/webhooks/...",
+    },
     receiverUrlLabel: "Webhook URL",
     receiverUrlPlaceholder: "https://example.com/webhook",
+    receiverChatIdLabel: "Telegram Chat ID",
+    receiverChatIdPlaceholder: "例如：-1001234567890 或个人数字 ID",
+    receiverValidationTelegramChatId: "使用 Telegram Bot 时请填写 Chat ID（或在 URL 中附带 ?chat_id=...）。",
     receiverEnabledLabel: "启用此接收端",
+    receiverNotifyOnResolvedLabel: "异常恢复时推送回执通知",
+    receiverNotifyOnResolvedBadge: "恢复通知",
     receiverDomainsLabel: "订阅通知域",
     receiverEmpty: "暂未配置外部 Webhook 接收端。你可以新增多条接收端并分别勾选订阅域。",
     receiverValidationName: "请填写接收端名称。",
@@ -1911,6 +1954,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     deliveryFailed: "失败",
     enabledBadge: "已启用",
     disabledBadge: "已停用",
+    toastCloseAria: "关闭提醒",
+    toastDomainTags: {
+      trading_alerts: "预警",
+      ai_updates: "AI",
+      system_health: "健康",
+    },
   },
 };
 
@@ -2554,6 +2603,10 @@ const EN_MESSAGES: WorkbenchMessages = {
     paused: "Paused",
     deactivated: "Deactivated",
   },
+  alertsHealthPausedBanner: (instrumentId) =>
+    `Alert evaluation for ${instrumentId} is auto-paused due to active data/network anomalies and will resume once healthy.`,
+  alertsHealthPausedAction: "Inspect Health",
+  alertHealthPausedBadge: "Health Paused",
   pauseBtn: "Pause",
   resumeBtn: "Resume",
   disableBtn: "Disable",
@@ -2971,8 +3024,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     },
     domainDescriptions: {
       trading_alerts: "Triggered alert rules across HUMAN, SCRIPT, and AI sources",
-      ai_updates: "New AI-created chart overlays, market briefings, and alert rules",
-      system_health: "Severe system anomalies (5m cooldown) & Latching Stop changes",
+      ai_updates: "New AI overlays, briefings, alerts, completed wakeups, and saved plugins",
+      system_health: "System anomalies (5m repeat cooldown, immediate on escalation) & Latching Stop",
     },
     domainSounds: {
       trading_alerts: "Glass",
@@ -2987,6 +3040,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     testDomainBtn: "Test",
     testDomainSending: "Sending...",
     testDomainSent: "Sent",
+    testDomainForcedHint: "Note: this domain (or master toggle) is currently Off — test sent solely to verify OS permission.",
     testDomainFailed: (detail) =>
       detail ? `Failed: ${detail}` : "Failed to emit desktop notification.",
     receiversSectionTitle: "External HTTP Webhook Receivers (Per-Domain)",
@@ -3002,9 +3056,31 @@ const EN_MESSAGES: WorkbenchMessages = {
     cancelBtn: "Cancel",
     receiverNameLabel: "Receiver Name",
     receiverNamePlaceholder: "e.g. Ops Slack / Trading Telegram Relay",
+    receiverFormatLabel: "Payload Format",
+    receiverFormatLabels: {
+      generic: "Generic JSON (Talaria)",
+      feishu: "Feishu / Lark Bot",
+      dingtalk: "DingTalk Bot",
+      telegram: "Telegram Bot",
+      slack: "Slack Webhook",
+      discord: "Discord Webhook",
+    },
+    receiverFormatPlaceholders: {
+      generic: "https://example.com/webhook",
+      feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+      dingtalk: "https://oapi.dingtalk.com/robot/send?access_token=...",
+      telegram: "https://api.telegram.org/bot<TOKEN>/sendMessage",
+      slack: "https://hooks.slack.com/services/...",
+      discord: "https://discord.com/api/webhooks/...",
+    },
     receiverUrlLabel: "Webhook URL",
     receiverUrlPlaceholder: "https://example.com/webhook",
+    receiverChatIdLabel: "Telegram Chat ID",
+    receiverChatIdPlaceholder: "e.g. -1001234567890 or user numeric ID",
+    receiverValidationTelegramChatId: "Telegram Bot requires a Chat ID (or ?chat_id=... in the URL).",
     receiverEnabledLabel: "Enable receiver",
+    receiverNotifyOnResolvedLabel: "Notify when anomaly resolves",
+    receiverNotifyOnResolvedBadge: "Resolved Hook",
     receiverDomainsLabel: "Subscribed Domains",
     receiverEmpty: "No external webhook receivers configured yet. Add one to route domains independently.",
     receiverValidationName: "Receiver name is required.",
@@ -3019,6 +3095,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     deliveryFailed: "FAILED",
     enabledBadge: "Enabled",
     disabledBadge: "Disabled",
+    toastCloseAria: "Dismiss notification",
+    toastDomainTags: {
+      trading_alerts: "Alert",
+      ai_updates: "AI",
+      system_health: "Health",
+    },
   },
 };
 

@@ -461,7 +461,9 @@ export function VelaWorkbenchHost({
   }, []);
 
   const chromeSnapshot: TalariaChromeSnapshot = useMemo(() => {
-    const pendingDraftCount = effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").length;
+    const pendingDraftCount =
+      effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").length +
+      (workbenchCtx?.aiUnreadCount ?? 0);
     const alerts = workbenchCtx?.alerts ?? [];
     const activeAlertCount = alerts.filter((a) => a.enabled).length;
     const bars = workbenchCtx?.bars ?? [];
@@ -1490,6 +1492,16 @@ export function VelaWorkbenchHost({
       }
     }
   }, [effectiveDrafts]);
+
+  // Clear unread AI badge whenever the AI / Drafts side panel is open.
+  const draftsPortalEl = portals.drafts;
+  const aiUnreadCountVal = workbenchCtx?.aiUnreadCount ?? 0;
+  const clearAiUnreadCount = workbenchCtx?.clearAiUnreadCount;
+  useEffect(() => {
+    if (draftsPortalEl && aiUnreadCountVal > 0) {
+      clearAiUnreadCount?.();
+    }
+  }, [aiUnreadCountVal, clearAiUnreadCount, draftsPortalEl]);
 
   // Sync Core plugin descriptors & refresh Core projections when configs/params change.
   const prevPluginSigRef = useRef<string | null>(null);

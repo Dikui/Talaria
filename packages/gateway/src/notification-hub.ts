@@ -10,6 +10,7 @@ import {
   NotificationRoutingStateSchema,
   UpdateDesktopNotificationConfigInputSchema,
   UpsertNotificationReceiverInputSchema,
+  WEBHOOK_RECEIVER_FORMATS,
   WebhookNotificationReceiverSchema,
   resolveAlertSource,
   resolveAlertStatus,
@@ -27,6 +28,7 @@ import {
   type UpdateDesktopNotificationConfigInput,
   type UpsertNotificationReceiverInput,
   type WebhookNotificationReceiver,
+  type WebhookReceiverFormat,
 } from "@talaria/types";
 import { sanitizeWebhookUrlForAudit } from "./wakeup-hub.js";
 
@@ -48,13 +50,42 @@ const SEVERITY_RANK: Readonly<Record<AnomalySeverity, number>> = {
   critical: 3,
 };
 
+const HANDLED_NOTIFICATION_EVENT_TYPES = new Set<CoreEvent["type"]>([
+  "alert.triggered",
+  "overlay.updated",
+  "briefing.updated",
+  "alert.updated",
+  "wakeup.updated",
+  "plugin.reloaded",
+  "system.anomaly",
+  "system.mode_changed",
+]);
+
+interface NotificationPayloadEnvelope {
+  readonly schema: "talaria.notification.v1";
+  readonly domain: NotificationDomain;
+  readonly eventType: string;
+  readonly tsUtc: number;
+  readonly severity?: AnomalySeverity;
+  readonly title: string;
+  readonly message: string;
+  readonly data: unknown;
+  readonly receiver?: {
+    readonly receiverId: string;
+    readonly name: string;
+  };
+}
+
 interface NotificationReceiverRow {
   readonly receiver_id: string;
   readonly name: string;
   readonly enabled: number;
+  readonly format: string;
   readonly target_url: string;
+  readonly chat_id: string | null;
   readonly domains_json: string;
   readonly min_health_severity: string;
+  readonly notify_on_resolved: number;
   readonly timeout_ms: number;
   readonly created_ts: number;
   readonly updated_ts: number;
@@ -171,17 +202,131 @@ function addBoundedId(set: Set<string>, id: string): boolean {
 
 function rowToReceiver(row: NotificationReceiverRow): WebhookNotificationReceiver {
   const parsedDomains = JSON.parse(row.domains_json) as unknown;
+  const formatCandidate = WEBHOOK_RECEIVER_FORMATS.includes(row.format as WebhookReceiverFormat)
+    ? (row.format as WebhookReceiverFormat)
+    : "generic";
   return WebhookNotificationReceiverSchema.parse({
     receiverId: row.receiver_id,
     name: row.name,
     enabled: row.enabled === 1,
+    format: formatCandidate,
     targetUrl: row.target_url,
+    ...(row.chat_id ? { chatId: row.chat_id } : {}),
     domains: Array.isArray(parsedDomains) ? parsedDomains : [],
     minHealthSeverity: row.min_health_severity as NotificationHealthMinSeverity,
+    notifyOnResolved: row.notify_on_resolved === 1,
     timeoutMs: row.timeout_ms,
     createdTs: row.created_ts,
     updatedTs: row.updated_ts,
   });
+}
+
+export function formatNotificationWebhookBody(
+  receiver: WebhookNotificationReceiver,
+  envelope: NotificationPayloadEnvelope,
+): unknown {
+  const domainTag = `[Talaria · ${envelope.domain}]`;
+  const textBody = `${domainTag} ${envelope.title}\n${envelope.message}`;
+  switch (receiver.format) {
+    case "feishu":
+      return {
+        msg_type: "text",
+        content: {
+          text: textBody,
+        },
+      };
+    case "dingtalk":
+      return {
+        msgtype: "text",
+        text: {
+          content: textBody,
+        },
+      };
+    case "telegram":
+      return {
+        ...(receiver.chatId ? { chat_id: receiver.chatId } : {}),
+        text: textBody,
+      };
+    case "slack":
+      return {
+        text: `*${domainTag} ${envelope.title}*\n${envelope.message}`,
+      };
+    case "discord":
+      return {
+        content: `**${domainTag} ${envelope.title}**\n${envelope.message}`,
+      };
+    case "generic":
+    default:
+      return envelope;
+  }
+}
+
+export function validateProviderWebhookResponse(
+  format: WebhookReceiverFormat,
+  rawBody: string,
+): string | null {
+  if (format === "generic") {
+    return null;
+  }
+  const trimmed = rawBody.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.startsWith("{")) {
+    let parsed: Record<string, unknown>;
+    try {
+      const candidate = JSON.parse(trimmed) as unknown;
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        return null;
+      }
+      parsed = candidate as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (format === "feishu") {
+      const code =
+        typeof parsed.code === "number"
+          ? parsed.code
+          : typeof parsed.StatusCode === "number"
+            ? parsed.StatusCode
+            : undefined;
+      if (code !== undefined && code !== 0) {
+        const msg =
+          typeof parsed.msg === "string"
+            ? parsed.msg
+            : typeof parsed.StatusMessage === "string"
+              ? parsed.StatusMessage
+              : "unknown error";
+        return `Feishu error ${code}: ${msg}`;
+      }
+      return null;
+    }
+    if (format === "dingtalk") {
+      if (typeof parsed.errcode === "number" && parsed.errcode !== 0) {
+        const msg = typeof parsed.errmsg === "string" ? parsed.errmsg : "unknown error";
+        return `DingTalk error ${parsed.errcode}: ${msg}`;
+      }
+      return null;
+    }
+    if (format === "telegram") {
+      if (parsed.ok === false) {
+        const code = typeof parsed.error_code === "number" ? ` ${parsed.error_code}` : "";
+        const desc = typeof parsed.description === "string" ? parsed.description : "unknown error";
+        return `Telegram error${code}: ${desc}`;
+      }
+      return null;
+    }
+    if (format === "slack") {
+      if (parsed.ok === false) {
+        const err = typeof parsed.error === "string" ? parsed.error : "unknown error";
+        return `Slack error: ${err}`;
+      }
+      return null;
+    }
+  } else if (format === "slack" && trimmed.toLowerCase() !== "ok") {
+    return `Slack error: ${trimmed}`;
+  }
+  return null;
 }
 
 function rowToDelivery(row: NotificationDeliveryRow): NotificationDeliveryRecord {
@@ -212,9 +357,12 @@ export function initNotificationSchema(db: DatabaseSync): void {
       receiver_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+      format TEXT NOT NULL DEFAULT 'generic',
       target_url TEXT NOT NULL,
+      chat_id TEXT,
       domains_json TEXT NOT NULL,
       min_health_severity TEXT NOT NULL CHECK (min_health_severity IN ('warn', 'error', 'critical')),
+      notify_on_resolved INTEGER NOT NULL DEFAULT 0 CHECK (notify_on_resolved IN (0, 1)),
       timeout_ms INTEGER NOT NULL,
       created_ts INTEGER NOT NULL,
       updated_ts INTEGER NOT NULL
@@ -241,6 +389,22 @@ export function initNotificationSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_notification_deliveries_ts
       ON notification_deliveries (attempted_ts DESC, seq DESC);
   `);
+
+  const columns = db
+    .prepare("PRAGMA table_info(notification_receivers)")
+    .all() as Array<{ readonly name: string }>;
+  const existingCols = new Set(columns.map((c) => c.name));
+  if (!existingCols.has("format")) {
+    db.exec("ALTER TABLE notification_receivers ADD COLUMN format TEXT NOT NULL DEFAULT 'generic'");
+  }
+  if (!existingCols.has("chat_id")) {
+    db.exec("ALTER TABLE notification_receivers ADD COLUMN chat_id TEXT");
+  }
+  if (!existingCols.has("notify_on_resolved")) {
+    db.exec(
+      "ALTER TABLE notification_receivers ADD COLUMN notify_on_resolved INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 }
 
 /**
@@ -261,9 +425,12 @@ export class NotificationHub {
   private readonly seenOverlayIds = new Set<string>();
   private readonly seenBriefingIds = new Set<string>();
   private readonly seenAlertIds = new Set<string>();
+  private readonly seenCompletedWakeupIds = new Set<string>();
+  private readonly seenPluginReloadKeys = new Set<string>();
   private readonly receiverAnomalyStates = new Map<string, ReceiverAnomalyState>();
   private readonly consecutiveFailuresByReceiver = new Map<string, number>();
   private readonly inFlightDeliveries = new Set<AbortController>();
+  private cachedReceivers: WebhookNotificationReceiver[] | null = null;
   private disposed = false;
 
   constructor(options: NotificationHubOptions) {
@@ -344,18 +511,27 @@ export class NotificationHub {
   listReceivers(): WebhookNotificationReceiver[] {
     const rows = this.db
       .prepare(
-        `SELECT receiver_id, name, enabled, target_url, domains_json, min_health_severity, timeout_ms, created_ts, updated_ts
+        `SELECT receiver_id, name, enabled, format, target_url, chat_id, domains_json, min_health_severity, notify_on_resolved, timeout_ms, created_ts, updated_ts
          FROM notification_receivers
          ORDER BY created_ts ASC, receiver_id ASC`,
       )
       .all() as unknown as NotificationReceiverRow[];
-    return rows.map(rowToReceiver);
+    const list = rows.map(rowToReceiver);
+    this.cachedReceivers = list;
+    return list;
+  }
+
+  private getCachedReceivers(): WebhookNotificationReceiver[] {
+    if (this.cachedReceivers !== null) {
+      return this.cachedReceivers;
+    }
+    return this.listReceivers();
   }
 
   getReceiver(receiverId: string): WebhookNotificationReceiver | null {
     const row = this.db
       .prepare(
-        `SELECT receiver_id, name, enabled, target_url, domains_json, min_health_severity, timeout_ms, created_ts, updated_ts
+        `SELECT receiver_id, name, enabled, format, target_url, chat_id, domains_json, min_health_severity, notify_on_resolved, timeout_ms, created_ts, updated_ts
          FROM notification_receivers
          WHERE receiver_id = ?`,
       )
@@ -376,21 +552,25 @@ export class NotificationHub {
     this.db
       .prepare(
         `INSERT INTO notification_receivers (
-           receiver_id, name, enabled, target_url, domains_json, min_health_severity, timeout_ms, created_ts, updated_ts
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           receiver_id, name, enabled, format, target_url, chat_id, domains_json, min_health_severity, notify_on_resolved, timeout_ms, created_ts, updated_ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         receiver.receiverId,
         receiver.name,
         receiver.enabled ? 1 : 0,
+        receiver.format,
         receiver.targetUrl,
+        receiver.chatId ?? null,
         JSON.stringify(receiver.domains),
         receiver.minHealthSeverity,
+        receiver.notifyOnResolved ? 1 : 0,
         receiver.timeoutMs,
         receiver.createdTs,
         receiver.updatedTs,
       );
 
+    this.cachedReceivers = null;
     return this.getState();
   }
 
@@ -413,9 +593,12 @@ export class NotificationHub {
         `UPDATE notification_receivers
          SET name = ?,
              enabled = ?,
+             format = ?,
              target_url = ?,
+             chat_id = ?,
              domains_json = ?,
              min_health_severity = ?,
+             notify_on_resolved = ?,
              timeout_ms = ?,
              updated_ts = ?
          WHERE receiver_id = ?`,
@@ -423,14 +606,18 @@ export class NotificationHub {
       .run(
         updated.name,
         updated.enabled ? 1 : 0,
+        updated.format,
         updated.targetUrl,
+        updated.chatId ?? null,
         JSON.stringify(updated.domains),
         updated.minHealthSeverity,
+        updated.notifyOnResolved ? 1 : 0,
         updated.timeoutMs,
         updated.updatedTs,
         receiverId,
       );
 
+    this.cachedReceivers = null;
     if (!updated.enabled || updated.targetUrl !== existing.targetUrl) {
       this.consecutiveFailuresByReceiver.delete(receiverId);
       if (!updated.enabled) {
@@ -442,6 +629,10 @@ export class NotificationHub {
           ts,
         });
       }
+      this.syncWebhookComponentHealth(
+        ts,
+        `Notification receiver "${updated.name}" ${updated.enabled ? "updated" : "disabled"}`,
+      );
     }
 
     return this.getState();
@@ -452,7 +643,9 @@ export class NotificationHub {
     if (!existing) {
       throw new NotificationReceiverNotFoundError(receiverId);
     }
+    const ts = this.now();
     this.db.prepare("DELETE FROM notification_receivers WHERE receiver_id = ?").run(receiverId);
+    this.cachedReceivers = null;
     this.consecutiveFailuresByReceiver.delete(receiverId);
     const prefix = `${receiverId}\0`;
     for (const key of Array.from(this.receiverAnomalyStates.keys())) {
@@ -465,8 +658,9 @@ export class NotificationHub {
       streamKey: `${NOTIFICATION_WEBHOOK_COMPONENT_ID}:${receiverId}`,
       immediate: true,
       reason: "receiver_deleted",
-      ts: this.now(),
+      ts,
     });
+    this.syncWebhookComponentHealth(ts, `Notification receiver "${existing.name}" deleted`);
     return this.getState();
   }
 
@@ -503,7 +697,7 @@ export class NotificationHub {
       ? NotificationDomainSchema.parse(input.domain)
       : (receiver.domains[0] ?? NOTIFICATION_DOMAINS[2]);
     const ts = this.now();
-    const body = {
+    const body: NotificationPayloadEnvelope = {
       schema: "talaria.notification.v1",
       domain: requestedDomain,
       eventType: "notification.test",
@@ -534,13 +728,12 @@ export class NotificationHub {
   handleCoreEvent(event: CoreEvent): void {
     if (this.disposed) return;
 
-    if (event.type === "notification.config_updated") {
+    if (!HANDLED_NOTIFICATION_EVENT_TYPES.has(event.type)) {
       return;
     }
 
-    const receivers = this.listReceivers().filter((r) => r.enabled && r.domains.length > 0);
+    const receivers = this.getCachedReceivers().filter((r) => r.enabled && r.domains.length > 0);
     if (receivers.length === 0) {
-      // Still track system anomaly transitions? No receiver enabled; only update seen sets if needed.
       return;
     }
 
@@ -631,6 +824,62 @@ export class NotificationHub {
       return;
     }
 
+    if (event.type === "wakeup.updated") {
+      const wakeup = event.wakeup;
+      if (
+        wakeup.status !== "COMPLETED" ||
+        !addBoundedId(this.seenCompletedWakeupIds, wakeup.wakeupId)
+      ) {
+        return;
+      }
+      const subscribed = receivers.filter((r) => r.domains.includes("ai_updates"));
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "ai_updates", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "ai_updates",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title: `AI Collaboration Completed · ${wakeup.instrumentId}`,
+          message:
+            wakeup.resultSummary?.trim() ||
+            wakeup.note?.trim() ||
+            `${wakeup.timeframe} (${wakeup.analysisMode})`,
+          data: wakeup,
+        });
+      }
+      return;
+    }
+
+    if (event.type === "plugin.reloaded") {
+      if (event.origin !== "AI" || !event.savedPluginId) {
+        return;
+      }
+      const reloadKey = `${event.savedPluginId}:${event.tsUtc}`;
+      if (!addBoundedId(this.seenPluginReloadKeys, reloadKey)) {
+        return;
+      }
+      const subscribed = receivers.filter((r) => r.domains.includes("ai_updates"));
+      const pluginLabel = event.savedPluginDisplayName ?? event.savedPluginId;
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "ai_updates", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "ai_updates",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title: `AI Plugin Saved · ${pluginLabel}`,
+          message: `Hot-reloaded AI plugin "${pluginLabel}" (${event.savedPluginId})`,
+          data: {
+            pluginId: event.savedPluginId,
+            displayName: pluginLabel,
+            origin: event.origin,
+            loaded: event.loaded,
+            userCount: event.userCount,
+          },
+        });
+      }
+      return;
+    }
+
     if (event.type === "system.anomaly") {
       const { action, anomaly } = event;
       if (isSelfNotificationAnomaly(anomaly)) {
@@ -644,9 +893,28 @@ export class NotificationHub {
         const prev = this.receiverAnomalyStates.get(key);
 
         if (action === "resolved" || anomaly.status === "resolved") {
-          this.receiverAnomalyStates.set(key, {
-            ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
-          });
+          if (receiver.notifyOnResolved && prev?.lastNotifiedTs !== undefined) {
+            this.receiverAnomalyStates.delete(key);
+            const scopeLabel = anomaly.instrumentId ?? anomaly.venue ?? anomaly.code;
+            const reasonText = anomaly.resolutionReason ?? "recovered";
+            this.scheduleDispatch(receiver, "system_health", "system.anomaly.resolved", {
+              schema: "talaria.notification.v1",
+              domain: "system_health",
+              eventType: "system.anomaly.resolved",
+              tsUtc: event.tsUtc,
+              severity: "info",
+              title: `System Anomaly Resolved · ${scopeLabel}`,
+              message: `[${anomaly.code}] Resolved (${reasonText}): ${anomaly.message}`,
+              data: {
+                action: "resolved",
+                anomaly,
+              },
+            });
+          } else {
+            this.receiverAnomalyStates.set(key, {
+              ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
+            });
+          }
           continue;
         }
 
@@ -661,7 +929,8 @@ export class NotificationHub {
           prev?.lastNotifiedTs !== undefined &&
           nowTs - prev.lastNotifiedTs < this.anomalyCooldownMs;
 
-        if (!meetsSeverity || (!isOpened && !isEscalated) || inCooldown) {
+        // Escalating severity bypasses the repeat cooldown so worsening outages alert immediately.
+        if (!meetsSeverity || (!isOpened && !isEscalated) || (!isEscalated && inCooldown)) {
           this.receiverAnomalyStates.set(key, {
             severity: anomaly.severity,
             ...(prev?.lastNotifiedTs !== undefined ? { lastNotifiedTs: prev.lastNotifiedTs } : {}),
@@ -734,9 +1003,12 @@ export class NotificationHub {
   private validateReceiverInput(input: UpsertNotificationReceiverInput): {
     readonly name: string;
     readonly enabled: boolean;
+    readonly format: WebhookReceiverFormat;
     readonly targetUrl: string;
+    readonly chatId?: string;
     readonly domains: NotificationDomain[];
     readonly minHealthSeverity: NotificationHealthMinSeverity;
+    readonly notifyOnResolved: boolean;
     readonly timeoutMs: number;
   } {
     const parsed = UpsertNotificationReceiverInputSchema.safeParse(input);
@@ -747,14 +1019,28 @@ export class NotificationHub {
     if (!name) {
       throw new NotificationValidationError("Notification receiver name is required");
     }
+    const format: WebhookReceiverFormat = parsed.data.format ?? "generic";
     const targetUrl = validateNotificationReceiverUrl(parsed.data.targetUrl);
+    const trimmedChatId = parsed.data.chatId?.trim();
+    const chatId = trimmedChatId && trimmedChatId.length > 0 ? trimmedChatId : undefined;
+    if (format === "telegram" && !chatId) {
+      const urlHasChatId = new URL(targetUrl).searchParams.get("chat_id")?.trim();
+      if (!urlHasChatId) {
+        throw new NotificationValidationError(
+          "Telegram notification receiver requires chatId (or ?chat_id=... in targetUrl)",
+        );
+      }
+    }
     const domains = normalizeDomains(parsed.data.domains);
     return {
       name,
       enabled: parsed.data.enabled,
+      format,
       targetUrl,
+      ...(chatId !== undefined ? { chatId } : {}),
       domains,
       minHealthSeverity: parsed.data.minHealthSeverity ?? "error",
+      notifyOnResolved: parsed.data.notifyOnResolved ?? false,
       timeoutMs: clampTimeoutMs(parsed.data.timeoutMs),
     };
   }
@@ -763,7 +1049,7 @@ export class NotificationHub {
     receiver: WebhookNotificationReceiver,
     domain: NotificationDomain,
     eventType: string,
-    payload: unknown,
+    payload: NotificationPayloadEnvelope,
   ): void {
     if (this.disposed) return;
     queueMicrotask(() => {
@@ -776,7 +1062,7 @@ export class NotificationHub {
     receiver: WebhookNotificationReceiver,
     domain: NotificationDomain,
     eventType: string,
-    payload: unknown,
+    payload: NotificationPayloadEnvelope,
   ): Promise<NotificationDeliveryRecord> {
     const startedTs = this.now();
     const timeoutMs = receiver.timeoutMs ?? DEFAULT_RECEIVER_TIMEOUT_MS;
@@ -790,6 +1076,7 @@ export class NotificationHub {
     let errorMessage: string | undefined;
 
     try {
+      const wireBody = formatNotificationWebhookBody(receiver, payload);
       const response = await this.webhookFetch(receiver.targetUrl, {
         method: "POST",
         headers: {
@@ -798,13 +1085,24 @@ export class NotificationHub {
           "x-talaria-notification-domain": domain,
           "x-talaria-notification-event": eventType,
           "x-talaria-receiver-id": receiver.receiverId,
+          "x-talaria-webhook-format": receiver.format,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(wireBody),
         signal: controller.signal,
       });
       statusCode = response.status;
       if (response.ok) {
-        status = "DELIVERED";
+        if (receiver.format !== "generic" && typeof response.text === "function") {
+          const rawText = await response.text().catch(() => "");
+          const providerError = validateProviderWebhookResponse(receiver.format, rawText);
+          if (providerError) {
+            errorMessage = providerError;
+          } else {
+            status = "DELIVERED";
+          }
+        } else {
+          status = "DELIVERED";
+        }
       } else {
         errorMessage = `HTTP ${response.status} ${response.statusText || ""}`.trim();
       }
@@ -871,6 +1169,44 @@ export class NotificationHub {
     return delivery;
   }
 
+  private syncWebhookComponentHealth(ts: number, contextMessage: string): void {
+    const enabledReceivers = this.getCachedReceivers().filter((r) => r.enabled);
+    const degraded = enabledReceivers.filter(
+      (r) => (this.consecutiveFailuresByReceiver.get(r.receiverId) ?? 0) >= WEBHOOK_FAILURE_ANOMALY_THRESHOLD,
+    );
+
+    if (degraded.length > 0) {
+      const summaryNames = degraded
+        .map((r) => `${r.name} (${this.consecutiveFailuresByReceiver.get(r.receiverId) ?? 0} failures)`)
+        .join(", ");
+      this.healthReporter.recordComponentCheck({
+        componentId: NOTIFICATION_WEBHOOK_COMPONENT_ID,
+        sourceLayer: "gateway",
+        status: "warn",
+        checkedTs: ts,
+        message: `Degraded notification receiver(s): ${summaryNames}`,
+        details: {
+          degradedCount: degraded.length,
+          degradedReceiverIds: degraded.map((r) => r.receiverId),
+          lastEvent: contextMessage,
+        },
+      });
+      return;
+    }
+
+    this.healthReporter.recordComponentCheck({
+      componentId: NOTIFICATION_WEBHOOK_COMPONENT_ID,
+      sourceLayer: "gateway",
+      status: "pass",
+      checkedTs: ts,
+      message: contextMessage,
+      details: {
+        enabledCount: enabledReceivers.length,
+        degradedCount: 0,
+      },
+    });
+  }
+
   private reportDeliveryHealth(
     receiver: WebhookNotificationReceiver,
     delivery: NotificationDeliveryRecord,
@@ -881,13 +1217,6 @@ export class NotificationHub {
     if (delivery.status === "DELIVERED") {
       const prevFailures = this.consecutiveFailuresByReceiver.get(receiver.receiverId) ?? 0;
       this.consecutiveFailuresByReceiver.set(receiver.receiverId, 0);
-      this.healthReporter.recordComponentCheck({
-        componentId: NOTIFICATION_WEBHOOK_COMPONENT_ID,
-        sourceLayer: "gateway",
-        status: "pass",
-        checkedTs: ts,
-        message: `Notification webhook "${receiver.name}" delivered (${delivery.statusCode ?? 200}) to ${delivery.targetUrl}`,
-      });
       this.healthReporter.resolveAnomaly({
         code: NOTIFICATION_WEBHOOK_ANOMALY_CODE,
         streamKey,
@@ -895,28 +1224,16 @@ export class NotificationHub {
         reason: prevFailures > 0 ? "webhook_delivered" : "webhook_healthy",
         ts,
       });
+      this.syncWebhookComponentHealth(
+        ts,
+        `Notification webhook "${receiver.name}" delivered (${delivery.statusCode ?? 200}) to ${delivery.targetUrl}`,
+      );
       return;
     }
 
     const nextFailures = (this.consecutiveFailuresByReceiver.get(receiver.receiverId) ?? 0) + 1;
     this.consecutiveFailuresByReceiver.set(receiver.receiverId, nextFailures);
     const isDegraded = nextFailures >= WEBHOOK_FAILURE_ANOMALY_THRESHOLD;
-
-    this.healthReporter.recordComponentCheck({
-      componentId: NOTIFICATION_WEBHOOK_COMPONENT_ID,
-      sourceLayer: "gateway",
-      status: isDegraded ? "warn" : "pass",
-      checkedTs: ts,
-      message: isDegraded
-        ? `Notification webhook "${receiver.name}" failed ${nextFailures} consecutive times (${errorMessage ?? "unknown error"})`
-        : `Notification webhook "${receiver.name}" failed (${nextFailures}/${WEBHOOK_FAILURE_ANOMALY_THRESHOLD})`,
-      details: {
-        receiverId: receiver.receiverId,
-        consecutiveFailures: nextFailures,
-        targetUrl: delivery.targetUrl,
-        ...(delivery.statusCode !== undefined ? { statusCode: delivery.statusCode } : {}),
-      },
-    });
 
     if (isDegraded) {
       this.healthReporter.reportAnomaly({
@@ -936,5 +1253,10 @@ export class NotificationHub {
         },
       });
     }
+
+    const msg = isDegraded
+      ? `Notification webhook "${receiver.name}" failed ${nextFailures} consecutive times (${errorMessage ?? "unknown error"})`
+      : `Notification webhook "${receiver.name}" failed (${nextFailures}/${WEBHOOK_FAILURE_ANOMALY_THRESHOLD})`;
+    this.syncWebhookComponentHealth(ts, msg);
   }
 }

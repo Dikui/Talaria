@@ -253,11 +253,12 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
     }
   }, [open]);
 
+  const notificationSettingsOpen = Boolean(ctx?.notificationSettingsOpen);
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (document.querySelector('[aria-modal="true"]')) {
+        if (notificationSettingsOpen || document.querySelector('[aria-modal="true"]')) {
           return;
         }
         onClose();
@@ -267,7 +268,7 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open, onClose, notificationSettingsOpen]);
 
   const activeAnomalies = useMemo(
     () => systemAnomalies.filter((a) => a.status === "active"),

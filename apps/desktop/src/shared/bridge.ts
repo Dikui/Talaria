@@ -15,6 +15,8 @@ export type DesktopNotificationKind =
   | "ai_overlay_created"
   | "ai_briefing_created"
   | "ai_alert_created"
+  | "ai_wakeup_completed"
+  | "ai_plugin_saved"
   | "system_anomaly"
   | "system_mode_changed";
 
@@ -46,6 +48,7 @@ export interface TalariaConnectionConfig {
 export interface DesktopNotificationResult {
   readonly ok: boolean;
   readonly error?: string;
+  readonly forcedWhileDisabled?: boolean;
 }
 
 export interface TalariaBridge {
