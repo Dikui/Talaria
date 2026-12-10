@@ -668,8 +668,15 @@ export interface WorkbenchMessages {
   readonly wakeup: {
     readonly barLabel: string;
     readonly selectHint: string;
-    readonly rangePickBtn: string;
-    readonly rangePickActive: string;
+    readonly selectHintSingle: string;
+    readonly selectHintRange: string;
+    readonly pickModeLabel: string;
+    readonly pickModeOff: string;
+    readonly pickModeSingle: string;
+    readonly pickModeRange: string;
+    readonly pickModeOffHint: string;
+    readonly pickModeSingleHint: string;
+    readonly pickModeRangeHint: string;
     readonly clearSelectionBtn: string;
     readonly modeLive: string;
     readonly modeBacktest: string;
@@ -1730,9 +1737,16 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "协同唤醒",
-    selectHint: "单击 K 线、Shift+拖拽区间或选中画线",
-    rangePickBtn: "框选区间",
-    rangePickActive: "拖拽或依次点两根 K 线",
+    selectHint: "切至单线/区间、Shift+拖拽或选中画线",
+    selectHintSingle: "点击一根 K 线选中（Esc 取消）",
+    selectHintRange: "拖拽或依次点两根 K 线（Esc 取消）",
+    pickModeLabel: "选择模式",
+    pickModeOff: "关",
+    pickModeSingle: "单线",
+    pickModeRange: "区间",
+    pickModeOffHint: "关闭 K 线点选，正常看盘（仍支持 Shift+拖拽区间与选中画线）",
+    pickModeSingleHint: "点击一根 K 线选中后自动关闭",
+    pickModeRangeHint: "拖拽或依次点两根 K 线选区间，完成后自动关闭",
     clearSelectionBtn: "清除",
     modeLive: "实盘·全量",
     modeBacktest: "回测·防前视",
@@ -2872,9 +2886,16 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "Wake AI",
-    selectHint: "Click bar, Shift+drag range, or select overlay",
-    rangePickBtn: "Select Range",
-    rangePickActive: "Drag or click 2 bars",
+    selectHint: "Switch to Bar/Range, Shift+drag, or select overlay",
+    selectHintSingle: "Click a bar to select (Esc to cancel)",
+    selectHintRange: "Drag or click 2 bars (Esc to cancel)",
+    pickModeLabel: "Pick mode",
+    pickModeOff: "Off",
+    pickModeSingle: "Bar",
+    pickModeRange: "Range",
+    pickModeOffHint: "Disable click-to-pick bar (Shift+drag range and overlay selection stay available)",
+    pickModeSingleHint: "Click one bar to select, then auto-return to Off",
+    pickModeRangeHint: "Drag or click 2 bars for a range, then auto-return to Off",
     clearSelectionBtn: "Clear",
     modeLive: "LIVE",
     modeBacktest: "BACKTEST",

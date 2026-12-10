@@ -537,10 +537,50 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       </WorkbenchContext.Provider>,
     );
 
-    // 1. Single-bar click selects single_bar & highlights chart
+    // 1. Default pick mode is Off: plain bar click does not trigger selection
+    const pickOffBtn = screen.getByTestId("wakeup-pick-off-btn");
+    const singleBtn = screen.getByTestId("wakeup-single-mode-btn");
+    const cellHost = document.querySelector(".vela-cell-host") as HTMLElement;
+    expect(cellHost).toBeTruthy();
+    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
+
     act(() => {
       wsMock.emitBarClick(BASE_TS + STEP_MS);
     });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Single Bar");
+
+    // Enter single-bar mode -> updates hint/cursor/renderer, Escape cancels back to Off
+    fireEvent.click(singleBtn);
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(cellHost.classList.contains("is-wakeup-picking")).toBe(true);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", false);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith(
+      "crosshairOverride",
+      expect.objectContaining({ vertical: true, horizontal: false }),
+    );
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Click a bar to select");
+
+    act(() => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(cellHost.classList.contains("is-wakeup-picking")).toBe(false);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", true);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith("crosshairOverride", null);
+
+    // Re-enter single-bar mode -> clicking one bar selects single_bar, highlights chart, and auto-returns to Off
+    fireEvent.click(singleBtn);
+    act(() => {
+      wsMock.emitBarClick(BASE_TS + STEP_MS);
+    });
+    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(cellHost.classList.contains("is-wakeup-picking")).toBe(false);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", true);
+    expect(wsMock.rendererSet).toHaveBeenCalledWith("crosshairOverride", null);
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
     expect(wsMock.rendererSet).toHaveBeenCalledWith(
       "highlights",
@@ -574,15 +614,20 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     expect(screen.getByTestId("wakeup-offline-guidance")).toBeTruthy();
     expect(screen.getByTestId("wakeup-open-connect-btn")).toBeTruthy();
 
-    // 2. Shift+drag range selection across bars 0..3
-    const cellHost = document.querySelector(".vela-cell-host") as HTMLElement;
-    expect(cellHost).toBeTruthy();
+    // 2. Shift+drag range selection across bars 0..3 while Off; Shift+click without drag does not pick single bar
     act(() => {
       fireEvent.pointerDown(cellHost, { button: 0, clientX: 0, shiftKey: true });
       fireEvent.pointerMove(document, { clientX: 375 });
       fireEvent.pointerUp(document, { button: 0, clientX: 375 });
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("4 Bars");
+
+    act(() => {
+      fireEvent.pointerDown(cellHost, { button: 0, clientX: 120, shiftKey: true });
+      fireEvent.pointerUp(document, { button: 0, clientX: 120 });
+    });
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("4 Bars");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Single Bar");
 
     // Trigger in LIVE mode -> cutoffTs is latest bar timestamp (BASE_TS + 4 * STEP_MS)
     fireEvent.click(screen.getByTestId("wakeup-mode-live"));

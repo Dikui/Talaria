@@ -75,6 +75,8 @@ export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
 
 export const TALARIA_WAKE_AI_DRAWING_ACTION_ID = "talaria.drawing.wake-ai" as const;
 
+export type WakeupPickMode = "off" | "single" | "range";
+
 export interface ChartWakeupSelection {
   readonly cellId: string;
   readonly instrumentId: string;
@@ -576,7 +578,7 @@ export class VelaCellBridgeCoordinator {
   private readonly wakeupSelectionListeners = new Set<
     (selection: ChartWakeupSelection | null) => void
   >();
-  private readonly rangePickModeListeners = new Set<(active: boolean) => void>();
+  private readonly wakeupPickModeListeners = new Set<(mode: WakeupPickMode) => void>();
   private unregisterDrawingActionFn: (() => void) | null = null;
   private unregisterWakeAiDrawingActionFn: (() => void) | null = null;
   private gatewayEventsUnsub: (() => void) | null = null;
@@ -586,7 +588,7 @@ export class VelaCellBridgeCoordinator {
   private activeSnapshotTriggerOverlay: ChartOverlay | null = null;
   private activeSnapshotOverlays: readonly ChartOverlay[] = [];
   private wakeupSelection: ChartWakeupSelection | null = null;
-  private rangePickMode = false;
+  private wakeupPickMode: WakeupPickMode = "off";
   private rangePickAnchorTs: number | null = null;
   private rangePickAnchorCellId: string | null = null;
   private destroyed = false;
@@ -723,29 +725,30 @@ export class VelaCellBridgeCoordinator {
     };
   }
 
-  getRangePickMode(): boolean {
-    return this.rangePickMode;
+  getWakeupPickMode(): WakeupPickMode {
+    return this.wakeupPickMode;
   }
 
-  setRangePickMode(active: boolean): void {
-    if (this.rangePickMode === active) return;
-    this.rangePickMode = active;
-    if (!active) {
+  setWakeupPickMode(mode: WakeupPickMode): void {
+    if (this.wakeupPickMode === mode) return;
+    this.wakeupPickMode = mode;
+    if (mode !== "range") {
       this.rangePickAnchorTs = null;
       this.rangePickAnchorCellId = null;
     }
-    for (const listener of this.rangePickModeListeners) {
-      listener(this.rangePickMode);
+    for (const listener of this.wakeupPickModeListeners) {
+      listener(this.wakeupPickMode);
     }
     for (const binding of this.cellBindings.values()) {
-      this.applyRangePickModeToCell(binding, active);
+      this.applyWakeupPickModeToCell(binding, mode);
     }
-    if (!active) {
+    if (mode !== "range") {
       this.syncWakeupHighlightsToSelection();
     }
   }
 
-  private applyRangePickModeToCell(record: CellBindingRecord, active: boolean): void {
+  private applyWakeupPickModeToCell(record: CellBindingRecord, mode: WakeupPickMode): void {
+    const picking = mode !== "off";
     const renderer = record.cell.chart?.renderer as
       | {
           supports?: (k: string) => boolean;
@@ -755,7 +758,7 @@ export class VelaCellBridgeCoordinator {
     if (typeof renderer?.set === "function") {
       if (typeof renderer.supports !== "function" || renderer.supports("drawingsInteractive")) {
         try {
-          renderer.set("drawingsInteractive", !active);
+          renderer.set("drawingsInteractive", !picking);
         } catch {
           // Ignore on mock renderers
         }
@@ -764,7 +767,7 @@ export class VelaCellBridgeCoordinator {
         try {
           renderer.set(
             "crosshairOverride",
-            active
+            picking
               ? {
                   vertical: true,
                   horizontal: false,
@@ -779,7 +782,8 @@ export class VelaCellBridgeCoordinator {
       }
     }
     try {
-      record.cell.host?.classList?.toggle("is-range-picking", active);
+      record.cell.host?.classList?.toggle("is-wakeup-picking", picking);
+      record.cell.host?.classList?.toggle("is-range-picking", mode === "range");
     } catch {
       // Ignore on mock hosts
     }
@@ -806,11 +810,11 @@ export class VelaCellBridgeCoordinator {
     }
   }
 
-  subscribeRangePickMode(listener: (active: boolean) => void): () => void {
-    this.rangePickModeListeners.add(listener);
-    listener(this.rangePickMode);
+  subscribeWakeupPickMode(listener: (mode: WakeupPickMode) => void): () => void {
+    this.wakeupPickModeListeners.add(listener);
+    listener(this.wakeupPickMode);
     return () => {
-      this.rangePickModeListeners.delete(listener);
+      this.wakeupPickModeListeners.delete(listener);
     };
   }
 
@@ -1228,7 +1232,7 @@ export class VelaCellBridgeCoordinator {
     if (this.destroyed) return;
     this.destroyed = true;
 
-    this.setRangePickMode(false);
+    this.setWakeupPickMode("off");
     this.rangePickAnchorTs = null;
     this.rangePickAnchorCellId = null;
 
@@ -1269,7 +1273,7 @@ export class VelaCellBridgeCoordinator {
     }
     this.snapshotListeners.clear();
     this.wakeupSelectionListeners.clear();
-    this.rangePickModeListeners.clear();
+    this.wakeupPickModeListeners.clear();
   }
 
   private attach(): void {
@@ -1419,8 +1423,8 @@ export class VelaCellBridgeCoordinator {
     this.bindWakeupInteractionListeners(record);
 
     this.cellBindings.set(cell.id, record);
-    if (this.rangePickMode) {
-      this.applyRangePickModeToCell(record, true);
+    if (this.wakeupPickMode !== "off") {
+      this.applyWakeupPickModeToCell(record, this.wakeupPickMode);
     }
     return record;
   }
@@ -1433,8 +1437,8 @@ export class VelaCellBridgeCoordinator {
       this.rangePickAnchorTs = null;
       this.rangePickAnchorCellId = null;
     }
-    if (this.rangePickMode) {
-      this.applyRangePickModeToCell(record, false);
+    if (this.wakeupPickMode !== "off") {
+      this.applyWakeupPickModeToCell(record, "off");
     }
     this.unlockCellNavigation(record);
     for (const off of record.unsubs) {
@@ -2519,7 +2523,7 @@ export class VelaCellBridgeCoordinator {
             });
           } else if (
             !dragState &&
-            this.rangePickMode &&
+            this.wakeupPickMode === "range" &&
             this.rangePickAnchorTs !== null &&
             this.rangePickAnchorCellId === record.cell.id &&
             crossBarTs !== null
@@ -2536,19 +2540,24 @@ export class VelaCellBridgeCoordinator {
     if (typeof renderer?.onClick === "function") {
       record.unsubs.push(
         renderer.onClick((e) => {
-          if (record.readOnly || this.snapshotReplayState.active) {
+          if (record.readOnly || this.snapshotReplayState.active || this.wakeupPickMode === "off") {
             return;
           }
           const clickTs =
             e.time !== null && Number.isFinite(e.time)
               ? e.time
-              : this.rangePickMode && typeof e.logical === "number" && Number.isFinite(e.logical)
+              : typeof e.logical === "number" && Number.isFinite(e.logical)
                 ? this.resolveLogicalBarTime(record, e.logical)
                 : null;
           if (clickTs === null) {
             return;
           }
-          if (this.rangePickMode) {
+          if (this.wakeupPickMode === "single") {
+            this.setWakeupPickMode("off");
+            this.selectBarInCell(record, clickTs);
+            return;
+          }
+          if (this.wakeupPickMode === "range") {
             if (this.rangePickAnchorTs === null || this.rangePickAnchorCellId !== record.cell.id) {
               this.rangePickAnchorTs = this.resolveNearestBarTime(record, clickTs);
               this.rangePickAnchorCellId = record.cell.id;
@@ -2557,12 +2566,10 @@ export class VelaCellBridgeCoordinator {
               const firstTs = this.rangePickAnchorTs;
               this.rangePickAnchorTs = null;
               this.rangePickAnchorCellId = null;
-              this.setRangePickMode(false);
+              this.setWakeupPickMode("off");
               this.selectBarRangeInCell(record, firstTs, clickTs);
             }
-            return;
           }
-          this.selectBarInCell(record, clickTs);
         }),
       );
     }
@@ -2575,7 +2582,7 @@ export class VelaCellBridgeCoordinator {
     const onPointerDown = (e: PointerEvent) => {
       if (record.readOnly || this.snapshotReplayState.active) return;
       if (e.button !== 0) return;
-      if (!e.shiftKey && !this.rangePickMode) return;
+      if (!e.shiftKey && this.wakeupPickMode !== "range") return;
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
@@ -2614,7 +2621,7 @@ export class VelaCellBridgeCoordinator {
         hasDragged: false,
       };
       if (
-        this.rangePickMode &&
+        this.wakeupPickMode === "range" &&
         this.rangePickAnchorTs !== null &&
         this.rangePickAnchorCellId === record.cell.id
       ) {
@@ -2641,7 +2648,7 @@ export class VelaCellBridgeCoordinator {
 
       if (!dragState) {
         if (
-          this.rangePickMode &&
+          this.wakeupPickMode === "range" &&
           this.rangePickAnchorTs !== null &&
           this.rangePickAnchorCellId === record.cell.id &&
           lastCrossTime === null &&
@@ -2695,11 +2702,11 @@ export class VelaCellBridgeCoordinator {
               ) ?? activeDrag.currentTs);
         this.rangePickAnchorTs = null;
         this.rangePickAnchorCellId = null;
-        if (this.rangePickMode) {
-          this.setRangePickMode(false);
+        if (this.wakeupPickMode !== "off") {
+          this.setWakeupPickMode("off");
         }
         this.selectBarRangeInCell(record, activeDrag.startTs, endTs);
-      } else if (this.rangePickMode) {
+      } else if (this.wakeupPickMode === "range") {
         if (this.rangePickAnchorTs === null || this.rangePickAnchorCellId !== record.cell.id) {
           this.rangePickAnchorTs = activeDrag.startTs;
           this.rangePickAnchorCellId = record.cell.id;
@@ -2708,11 +2715,14 @@ export class VelaCellBridgeCoordinator {
           const firstTs = this.rangePickAnchorTs;
           this.rangePickAnchorTs = null;
           this.rangePickAnchorCellId = null;
-          this.setRangePickMode(false);
+          this.setWakeupPickMode("off");
           this.selectBarRangeInCell(record, firstTs, activeDrag.startTs);
         }
-      } else {
+      } else if (this.wakeupPickMode === "single") {
+        this.setWakeupPickMode("off");
         this.selectBarInCell(record, activeDrag.startTs);
+      } else {
+        this.syncWakeupHighlightsToSelection();
       }
     };
 
@@ -2732,10 +2742,10 @@ export class VelaCellBridgeCoordinator {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (dragState === null && !this.rangePickMode) return;
+      if (dragState === null && this.wakeupPickMode === "off") return;
       dragState = null;
-      if (this.rangePickMode) {
-        this.setRangePickMode(false);
+      if (this.wakeupPickMode !== "off") {
+        this.setWakeupPickMode("off");
       }
       this.syncWakeupHighlightsToSelection();
     };
@@ -3051,9 +3061,9 @@ export interface VelaCoreBridgeHandle {
   subscribeChartWakeupSelection(
     listener: (selection: ChartWakeupSelection | null) => void,
   ): () => void;
-  getRangePickMode(): boolean;
-  setRangePickMode(active: boolean): void;
-  subscribeRangePickMode(listener: (active: boolean) => void): () => void;
+  getWakeupPickMode(): WakeupPickMode;
+  setWakeupPickMode(mode: WakeupPickMode): void;
+  subscribeWakeupPickMode(listener: (mode: WakeupPickMode) => void): () => void;
   selectBar(ts: number, cellId?: string): ChartWakeupSelection | null;
   selectBarRange(startTs: number, endTs: number, cellId?: string): ChartWakeupSelection | null;
   selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null;
@@ -3126,9 +3136,9 @@ export function attachVelaCoreBridge(
     getChartWakeupSelection: () => cellBridge.getChartWakeupSelection(),
     subscribeChartWakeupSelection: (listener) =>
       cellBridge.subscribeChartWakeupSelection(listener),
-    getRangePickMode: () => cellBridge.getRangePickMode(),
-    setRangePickMode: (active) => cellBridge.setRangePickMode(active),
-    subscribeRangePickMode: (listener) => cellBridge.subscribeRangePickMode(listener),
+    getWakeupPickMode: () => cellBridge.getWakeupPickMode(),
+    setWakeupPickMode: (mode) => cellBridge.setWakeupPickMode(mode),
+    subscribeWakeupPickMode: (listener) => cellBridge.subscribeWakeupPickMode(listener),
     selectBar: (ts, cellId) => cellBridge.selectBar(ts, cellId),
     selectBarRange: (startTs, endTs, cellId) =>
       cellBridge.selectBarRange(startTs, endTs, cellId),

@@ -10,7 +10,10 @@ import type {
   WakeupFocusState,
   WebhookState,
 } from "@talaria/types";
-import type { ChartWakeupSelection } from "../../chart/vela-cell-bridge.js";
+import type {
+  ChartWakeupSelection,
+  WakeupPickMode,
+} from "../../chart/vela-cell-bridge.js";
 import { copyTextToClipboard } from "../lib/clipboard.js";
 import { formatLocalDateTimeMinute } from "../lib/format.js";
 import type {
@@ -27,8 +30,8 @@ export interface WakeupCollabBarProps {
   readonly timeframe: Timeframe;
   readonly latestBarTs: number | null;
   readonly selection: ChartWakeupSelection | null;
-  readonly rangePickMode: boolean;
-  readonly onToggleRangePickMode: () => void;
+  readonly pickMode: WakeupPickMode;
+  readonly onPickModeChange: (mode: WakeupPickMode) => void;
   readonly onClearSelection: () => void;
   readonly disabled?: boolean;
   readonly gatewayClient: TalariaGatewayClient;
@@ -103,8 +106,8 @@ export function WakeupCollabBar({
   timeframe,
   latestBarTs,
   selection,
-  rangePickMode,
-  onToggleRangePickMode,
+  pickMode,
+  onPickModeChange,
   onClearSelection,
   disabled = false,
   gatewayClient,
@@ -263,16 +266,46 @@ export function WakeupCollabBar({
         <div className="wakeup-selection-cluster">
           <span className="wakeup-bar-title">{t.barLabel}</span>
 
-          <button
-            type="button"
-            className={`btn-secondary btn-xs wakeup-range-btn${rangePickMode ? " is-active" : ""}`}
-            data-testid="wakeup-range-mode-btn"
-            aria-pressed={rangePickMode}
-            disabled={disabled}
-            onClick={onToggleRangePickMode}
+          <div
+            className="wakeup-pick-selector"
+            role="group"
+            aria-label={t.pickModeLabel}
+            data-testid="wakeup-pick-selector"
           >
-            {rangePickMode ? t.rangePickActive : t.rangePickBtn}
-          </button>
+            <button
+              type="button"
+              className={`wakeup-pick-btn is-off${pickMode === "off" ? " is-active" : ""}`}
+              data-testid="wakeup-pick-off-btn"
+              aria-pressed={pickMode === "off"}
+              title={t.pickModeOffHint}
+              disabled={disabled}
+              onClick={() => onPickModeChange("off")}
+            >
+              {t.pickModeOff}
+            </button>
+            <button
+              type="button"
+              className={`wakeup-pick-btn is-single${pickMode === "single" ? " is-active" : ""}`}
+              data-testid="wakeup-single-mode-btn"
+              aria-pressed={pickMode === "single"}
+              title={t.pickModeSingleHint}
+              disabled={disabled}
+              onClick={() => onPickModeChange(pickMode === "single" ? "off" : "single")}
+            >
+              {t.pickModeSingle}
+            </button>
+            <button
+              type="button"
+              className={`wakeup-pick-btn is-range${pickMode === "range" ? " is-active" : ""}`}
+              data-testid="wakeup-range-mode-btn"
+              aria-pressed={pickMode === "range"}
+              title={t.pickModeRangeHint}
+              disabled={disabled}
+              onClick={() => onPickModeChange(pickMode === "range" ? "off" : "range")}
+            >
+              {t.pickModeRange}
+            </button>
+          </div>
 
           <div
             className={`wakeup-selection-pill${selection ? " has-selection" : ""}`}
@@ -295,7 +328,13 @@ export function WakeupCollabBar({
                 </button>
               </>
             ) : (
-              <span className="wakeup-selection-hint">{t.selectHint}</span>
+              <span className="wakeup-selection-hint">
+                {pickMode === "single"
+                  ? t.selectHintSingle
+                  : pickMode === "range"
+                    ? t.selectHintRange
+                    : t.selectHint}
+              </span>
             )}
           </div>
         </div>

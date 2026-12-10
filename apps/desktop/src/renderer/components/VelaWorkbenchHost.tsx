@@ -35,6 +35,7 @@ import {
   type SnapshotReplayState,
   type SnapshotReplayTriggerMeta,
   type VelaCoreBridgeHandle,
+  type WakeupPickMode,
 } from "../../chart/vela-cell-bridge.js";
 import type { DesktopNotificationPanel } from "../../shared/bridge.js";
 import {
@@ -360,7 +361,7 @@ export function VelaWorkbenchHost({
   const [externalAgentActivity, setExternalAgentActivity] =
     useState<ExternalAgentActivitySummary | null>(null);
   const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
-  const [rangePickMode, setRangePickMode] = useState<boolean>(false);
+  const [wakeupPickMode, setWakeupPickMode] = useState<WakeupPickMode>("off");
   const [loadingCount, setLoadingCount] = useState<number>(0);
   const [lastBarsLoaded, setLastBarsLoaded] = useState<{
     readonly instrumentId: string;
@@ -1270,8 +1271,8 @@ export function VelaWorkbenchHost({
       bridge.subscribeChartWakeupSelection((nextSel) => {
         setWakeupSelection(nextSel);
       }),
-      bridge.subscribeRangePickMode((active) => {
-        setRangePickMode(active);
+      bridge.subscribeWakeupPickMode((mode) => {
+        setWakeupPickMode(mode);
       }),
       ...(typeof gatewayClient.subscribeEvents === "function"
         ? [
@@ -1307,7 +1308,7 @@ export function VelaWorkbenchHost({
       bridge.detach();
       bridgeRef.current = null;
       setWakeupSelection(null);
-      setRangePickMode(false);
+      setWakeupPickMode("off");
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
       unbindChrome();
@@ -1844,11 +1845,9 @@ export function VelaWorkbenchHost({
               : null
           }
           selection={wakeupSelection}
-          rangePickMode={rangePickMode}
-          onToggleRangePickMode={() => {
-            const bridge = bridgeRef.current;
-            if (!bridge) return;
-            bridge.setRangePickMode(!bridge.getRangePickMode());
+          pickMode={wakeupPickMode}
+          onPickModeChange={(mode) => {
+            bridgeRef.current?.setWakeupPickMode(mode);
           }}
           onClearSelection={() => {
             bridgeRef.current?.clearWakeupSelection();

@@ -6009,7 +6009,6 @@ body,
   white-space: nowrap;
 }
 
-.wakeup-range-btn.is-active,
 .wakeup-history-btn.is-active,
 .wakeup-webhook-btn.is-enabled {
   border-color: var(--talaria-accent);
@@ -6017,6 +6016,55 @@ body,
   background: rgba(56, 189, 248, 0.14);
 }
 
+.wakeup-pick-selector {
+  display: inline-flex;
+  border: 1px solid var(--talaria-border);
+  border-radius: 5px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.wakeup-pick-btn {
+  border: 0;
+  background: var(--talaria-card);
+  color: var(--talaria-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wakeup-pick-btn + .wakeup-pick-btn {
+  border-left: 1px solid var(--talaria-border);
+}
+
+.wakeup-pick-btn.is-off.is-active {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--talaria-fg);
+}
+
+.wakeup-pick-btn.is-single.is-active,
+.wakeup-pick-btn.is-range.is-active {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--talaria-accent);
+}
+
+.workbench-shell.theme-light .wakeup-pick-btn.is-off.is-active,
+.vela-workbench-host.theme-light .wakeup-pick-btn.is-off.is-active {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--talaria-fg);
+}
+
+.workbench-shell.theme-light .wakeup-pick-btn.is-single.is-active,
+.vela-workbench-host.theme-light .wakeup-pick-btn.is-single.is-active,
+.workbench-shell.theme-light .wakeup-pick-btn.is-range.is-active,
+.vela-workbench-host.theme-light .wakeup-pick-btn.is-range.is-active {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+.vela-cell.is-wakeup-picking canvas,
 .vela-cell.is-range-picking canvas {
   cursor: crosshair !important;
 }

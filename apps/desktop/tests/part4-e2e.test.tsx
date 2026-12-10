@@ -1094,11 +1094,13 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
       },
       { timeout: 10_000 },
     );
+    fireEvent.click(screen.getByTestId("wakeup-single-mode-btn"));
     act(() => {
       harness.emitBarClick(anchorBar.tsEvent);
     });
     await waitFor(() => {
-      expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Click bar");
+      expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
+      expect(screen.getByTestId("wakeup-pick-off-btn").getAttribute("aria-pressed")).toBe("true");
     });
     fireEvent.click(screen.getByTestId("wakeup-mode-backtest"));
     fireEvent.change(screen.getByTestId("wakeup-note-input"), {
