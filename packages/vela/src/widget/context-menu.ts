@@ -2,6 +2,8 @@
 // (price axis / time axis / chart body) and current renderer feature states; the menu
 // itself is the kit ContextMenu, opened at the pointer.
 import type { Vela } from '../Vela';
+import { registerIcon, svg16 } from '../core/icons';
+import { isIntersectionLineType } from '../core/drawings/intersections';
 import { textOf } from '../core/i18n/text';
 import type { MenuItemDescriptor } from '@talaria/vela-ui/dropdown-menu';
 import { ContextMenu } from '@talaria/vela-ui/context-menu';
@@ -9,8 +11,10 @@ import { widgetActions, type ContextMenuPointer, type WidgetContext } from './co
 import {
     bodyItems,
     composeMenu,
+    drawingIntersectionItems,
     invertWrite,
     paneScaleAt,
+    parseIntersectionPresetId,
     priceAxisItems,
     priceOnlyState,
     scaleChoiceOf,
@@ -23,6 +27,11 @@ import {
     type Zone,
 } from './context-menu-model';
 import { resolveTimezone } from './timezones';
+
+registerIcon(
+    'intersection',
+    svg16('<circle cx="8" cy="8" r="3"/><path d="M2.2 12.2 13.8 3.8"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/>'),
+);
 
 /** Approximate chrome insets used only to classify the right-clicked zone. */
 const PRICE_AXIS_W = 60;
@@ -55,6 +64,9 @@ export class ChartContextMenu {
     private lastZone: Zone = 'body';
     /** The pane whose scale the open price-axis menu targets (null ⇒ the main scale). */
     private lastPane: PaneScaleInfo | null = null;
+    /** Supported line drawing under the right-click pointer (if any). */
+    private lastDrawingId: string | null = null;
+    private lastClientPos: { x: number; y: number } | null = null;
     /** The rows for this right-click, read from where it landed. */
     private readonly itemsAt = (e: MouseEvent | PointerEvent): readonly MenuItemDescriptor[] | null => {
         e.preventDefault();
@@ -62,6 +74,19 @@ export class ChartContextMenu {
         this.pointer = this.crosshair;
         this.lastZone = this.zoneOf(e);
         this.lastPane = this.lastZone === 'price-axis' ? this.paneAt(e) : null;
+        if (this.lastZone === 'body' && this.chart.drawings.supported) {
+            const hit = this.chart.drawings.drawingAtClientPoint?.(e.clientX, e.clientY) ?? null;
+            if (hit && isIntersectionLineType(hit.type)) {
+                this.lastDrawingId = hit.id;
+                this.lastClientPos = { x: e.clientX, y: e.clientY };
+            } else {
+                this.lastDrawingId = null;
+                this.lastClientPos = null;
+            }
+        } else {
+            this.lastDrawingId = null;
+            this.lastClientPos = null;
+        }
         return this.itemsFor(this.lastZone);
     };
 
@@ -133,7 +158,16 @@ export class ChartContextMenu {
         const builtins = this.builtinItems(zone);
         // A contributed row takes its zone's look: one icon in an icon-free menu (the axis
         // menus, all checkmarks) would push every label right of an empty icon column.
-        return composeMenu(zone, builtins, this.contributed(zone, builtins.some((i) => i.icon)));
+        const composed = composeMenu(zone, builtins, this.contributed(zone, builtins.some((i) => i.icon)));
+        if (zone === 'body' && this.lastDrawingId && this.chart) {
+            const active = this.chart.drawings.getLineIntersections?.(this.lastDrawingId)?.config ?? null;
+            const prefix = drawingIntersectionItems(active, this.chart.i18n);
+            if (composed.length > 0) {
+                return [...prefix, { ...composed[0]!, separatorBefore: true }, ...composed.slice(1)];
+            }
+            return prefix;
+        }
+        return composed;
     }
 
     private builtinItems(zone: Zone): MenuItemDescriptor[] {
@@ -166,6 +200,25 @@ export class ChartContextMenu {
     private run(id: string): void {
         const chart = this.chart;
         if (!chart) return;
+        if (id.startsWith('intersection:') && this.lastDrawingId) {
+            if (id === 'intersection:clear') {
+                chart.drawings.clearLineIntersections?.(this.lastDrawingId);
+                return;
+            }
+            if (id === 'intersection:custom') {
+                chart.drawings.openIntersectionPopover?.(
+                    this.lastDrawingId,
+                    this.lastClientPos?.x,
+                    this.lastClientPos?.y,
+                );
+                return;
+            }
+            const preset = parseIntersectionPresetId(id);
+            if (preset) {
+                chart.drawings.computeLineIntersections?.(this.lastDrawingId, preset);
+                return;
+            }
+        }
         if (id.startsWith('action:')) {
             const ctx = this.context();
             if (ctx) widgetActions(`context:${this.lastZone}`, ctx).find((a) => a.id === id.slice('action:'.length))?.run(ctx);

@@ -1,4 +1,4 @@
-import type { Drawing, Projector, DrawingStyle } from '../../../core/drawings';
+import type { Drawing, Projector, DrawingStyle, LineIntersectionHighlight } from '../../../core/drawings';
 import { Box, SegmentDrawing, TrendLine, FibRatios, RadialFib, FibSpiral, GannSquare, GANN_SQUARE_ARCS, DedekindTessellation, MachFigure, MeasureBox, PositionTool, PatternDrawing, CalloutBase, Callout, Comment, PriceNote, Signpost, Note, PriceLabel, ArrowMark, GlyphStamp, RegressionChannel, AnchoredVwap, FixedRangeVolumeProfile, Magnifier, PriceActionZone, Liquidity, magnifierTimeframeLabel, lineSegmentIntersection, effectiveFillColor, VALID_FILL, INVALID_FILL, DEFAULT_DRAWING_COLOR } from '../../../core/drawings';
 import type { VelaTheme } from '../../../core/options';
 import { contrastColor, dashPattern, extendEndpoints, namedFontSize, labelLineHeight, TEXT_FRAME_INSET, TEXT_FRAME_RISE, uprightLineAngle } from '../../shared/drawing-geometry';
@@ -20,6 +20,8 @@ const TEXT = {
     notLower: msg('drawing.magnifier.notLower', "Pick a timeframe lower than the chart's"),
     noSource: msg('drawing.magnifier.noSource', 'No data source'),
     infoLine: msg('drawing.infoline.measure', '{change} ({percent}%)  {count, plural, one {{bars} bar} other {{bars} bars}}'),
+    intersectionBadgeExact: msg('drawing.intersection.badgeExact', '{count, plural, one {# hit} other {# hits}}'),
+    intersectionBadgeRange: msg('drawing.intersection.badgeRange', '{total} hits ({exact} line · {range} range)'),
 };
 
 const HANDLE_RADIUS = 4.5; // px radius of the round drag handles
@@ -151,6 +153,223 @@ export class DrawingPainter {
         ctx.clip();
         paint();
         ctx.restore();
+    }
+
+    /** Paint on-demand K-line intersection highlights (range corridor, glowing rings, and count pill). */
+    paintLineIntersections(
+        ctx: CanvasRenderingContext2D,
+        d: Drawing,
+        highlight: LineIntersectionHighlight,
+        proj: Projector,
+        theme: VelaTheme,
+    ): void {
+        if (!d.visible) return;
+        this.paintClipped(ctx, d, proj, () => {
+            const lineColor = d.style.lineColor || DEFAULT_DRAWING_COLOR;
+            const ringAccent = '#38bdf8';
+            const halfBandAt = (price: number): number =>
+                highlight.config.unit === 'percent'
+                    ? Math.abs(price) * highlight.halfBandRatio
+                    : (highlight.halfBandPrice ?? 0);
+
+            // 1. Faint tolerance corridor around the line when a non-zero range is configured
+            if (highlight.config.value > 0) {
+                if (d.type === 'hline' || d.type === 'hray') {
+                    const a = d.anchors[0];
+                    if (a) {
+                        const x0 = d.type === 'hray' ? Math.max(-2, proj.xOf(a.time)) : -2;
+                        const x1 = proj.width + 2;
+                        const hb = halfBandAt(a.price);
+                        const yTop = proj.yOf(a.price + hb, d.paneId);
+                        const yBot = proj.yOf(a.price - hb, d.paneId);
+                        if (x1 > x0 && yTop != null && yBot != null) {
+                            const top = Math.min(yTop, yBot);
+                            const bot = Math.max(yTop, yBot);
+                            ctx.save();
+                            ctx.fillStyle = withAlpha(lineColor, 0.11);
+                            ctx.fillRect(x0, top, x1 - x0, bot - top);
+                            ctx.setLineDash([3, 3]);
+                            ctx.strokeStyle = withAlpha(lineColor, 0.42);
+                            ctx.lineWidth = 1;
+                            ctx.beginPath();
+                            ctx.moveTo(x0, top);
+                            ctx.lineTo(x1, top);
+                            ctx.moveTo(x0, bot);
+                            ctx.lineTo(x1, bot);
+                            ctx.stroke();
+                            ctx.restore();
+                        }
+                    }
+                } else {
+                    const pts = d.handlePoints(proj);
+                    if (pts.length >= 2) {
+                        const ext =
+                            d instanceof TrendLine
+                                ? d.extension()
+                                : d.type === 'ray'
+                                  ? 'right'
+                                  : d.type === 'extendedline'
+                                    ? 'both'
+                                    : 'none';
+                        const [ex1, ey1, ex2, ey2] = extendEndpoints(
+                            pts[0]![0],
+                            pts[0]![1],
+                            pts[1]![0],
+                            pts[1]![1],
+                            ext,
+                            proj.width,
+                            proj.height,
+                        );
+                        if (Math.abs(ex2 - ex1) >= 1e-6) {
+                            const slope = (ey2 - ey1) / (ex2 - ex1);
+                            const rawMinX = Math.min(ex1, ex2);
+                            const rawMaxX = Math.max(ex1, ex2);
+                            const sx0 = Math.max(-2, rawMinX);
+                            const sx1 = Math.min(proj.width + 2, rawMaxX);
+                            if (sx1 > sx0) {
+                                const steps = 16;
+                                const topPts: Array<[number, number]> = [];
+                                const botPts: Array<[number, number]> = [];
+                                for (let s = 0; s <= steps; s += 1) {
+                                    const sx = sx0 + ((sx1 - sx0) * s) / steps;
+                                    const ly = ey1 + slope * (sx - ex1);
+                                    const lp = proj.pxToPoint(sx, ly, d.paneId).price;
+                                    if (!Number.isFinite(lp)) continue;
+                                    const hb = halfBandAt(lp);
+                                    const yt = proj.yOf(lp + hb, d.paneId);
+                                    const yb = proj.yOf(lp - hb, d.paneId);
+                                    if (yt != null && yb != null) {
+                                        topPts.push([sx, Math.min(yt, yb)]);
+                                        botPts.push([sx, Math.max(yt, yb)]);
+                                    }
+                                }
+                                if (topPts.length >= 2 && botPts.length >= 2) {
+                                    ctx.save();
+                                    ctx.fillStyle = withAlpha(lineColor, 0.11);
+                                    ctx.beginPath();
+                                    ctx.moveTo(topPts[0]![0], topPts[0]![1]);
+                                    for (let i = 1; i < topPts.length; i += 1) ctx.lineTo(topPts[i]![0], topPts[i]![1]);
+                                    for (let i = botPts.length - 1; i >= 0; i -= 1) ctx.lineTo(botPts[i]![0], botPts[i]![1]);
+                                    ctx.closePath();
+                                    ctx.fill();
+
+                                    ctx.setLineDash([3, 3]);
+                                    ctx.strokeStyle = withAlpha(lineColor, 0.42);
+                                    ctx.lineWidth = 1;
+                                    ctx.beginPath();
+                                    ctx.moveTo(topPts[0]![0], topPts[0]![1]);
+                                    for (let i = 1; i < topPts.length; i += 1) ctx.lineTo(topPts[i]![0], topPts[i]![1]);
+                                    ctx.moveTo(botPts[0]![0], botPts[0]![1]);
+                                    for (let i = 1; i < botPts.length; i += 1) ctx.lineTo(botPts[i]![0], botPts[i]![1]);
+                                    ctx.stroke();
+                                    ctx.restore();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Glowing intersection rings at every hit candle
+            for (const pt of highlight.points) {
+                const cx = proj.xOf(pt.time);
+                if (cx < -16 || cx > proj.width + 16) continue;
+                const ay = proj.yOf(pt.anchorPrice, d.paneId);
+                if (ay == null) continue;
+
+                if (!pt.isExact) {
+                    const ly = proj.yOf(pt.linePrice, d.paneId);
+                    if (ly != null && Math.abs(ay - ly) > 1) {
+                        ctx.save();
+                        ctx.setLineDash([2, 2]);
+                        ctx.strokeStyle = ringAccent;
+                        ctx.lineWidth = 1.25;
+                        ctx.beginPath();
+                        ctx.moveTo(cx, ly);
+                        ctx.lineTo(cx, ay);
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+                }
+
+                ctx.save();
+                ctx.fillStyle = theme.background;
+                ctx.strokeStyle = ringAccent;
+                ctx.lineWidth = 2;
+                ctx.shadowColor = ringAccent;
+                ctx.shadowBlur = 7;
+                ctx.beginPath();
+                ctx.arc(cx, ay, 4.5, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+                ctx.restore();
+
+                ctx.save();
+                ctx.fillStyle = lineColor;
+                ctx.beginPath();
+                ctx.arc(cx, ay, 2.2, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
+
+            // 3. Floating count pill badge anchored near the right end of the line
+            const badgeText =
+                highlight.config.value === 0
+                    ? this.t(TEXT.intersectionBadgeExact, { count: highlight.points.length })
+                    : this.t(TEXT.intersectionBadgeRange, {
+                          total: highlight.points.length,
+                          exact: highlight.exactCount,
+                          range: highlight.rangeOnlyCount,
+                      });
+            const rect = proj.paneRect ? proj.paneRect(d.paneId) : { top: 0, height: proj.height };
+            const paneTop = rect?.top ?? 0;
+            const paneHeight = rect?.height ?? proj.height;
+            const pts = d.handlePoints(proj);
+            let rawX = proj.width - 12;
+            let rawY = paneTop + 16;
+            if (d.type === 'hline' || d.type === 'hray') {
+                if (pts[0]) {
+                    rawX = proj.width - 12;
+                    rawY = pts[0][1];
+                }
+            } else if (pts.length >= 2) {
+                const rightPt = pts[0]![0] >= pts[1]![0] ? pts[0]! : pts[1]!;
+                rawX = rightPt[0];
+                rawY = rightPt[1];
+            } else if (pts[0]) {
+                rawX = pts[0][0];
+                rawY = pts[0][1];
+            }
+
+            ctx.save();
+            ctx.font = `600 12px ${theme.fontFamily}`;
+            const tw = ctx.measureText(badgeText).width;
+            const bw = tw + 16;
+            const bh = 22;
+            const bx = Math.max(8, Math.min(proj.width - bw - 8, rawX - bw + 12));
+            const preferredBelow = rawY + 12;
+            const by = Math.max(
+                paneTop + 6,
+                Math.min(
+                    paneTop + paneHeight - bh - 6,
+                    preferredBelow + bh > paneTop + paneHeight - 6 ? rawY - bh - 12 : preferredBelow,
+                ),
+            );
+
+            ctx.fillStyle = BADGE_FILL;
+            ctx.strokeStyle = withAlpha(ringAccent, 0.72);
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 5);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = '#f4f4f5';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(badgeText, bx + 8, by + bh / 2);
+            ctx.restore();
+        });
     }
 
     /** Paint the in-progress drawing (during placing) at reduced opacity. */

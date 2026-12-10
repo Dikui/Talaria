@@ -158,6 +158,20 @@ export type { DataProvider, ProviderInfo, ProviderCapabilities, SymbolDescriptor
 export type { Resolved, ParsedSymbol } from './data/ProviderRegistry';
 export type { SceneInspection, IndicatorSummary } from './core/engine/inspect';
 export type { VisibleRangePreset } from './core/visible-range';
+export {
+    INTERSECTION_LINE_TYPES,
+    INTERSECTION_RANGE_PRESETS,
+    isIntersectionLineType,
+    isSameIntersectionConfig,
+    sanitizeIntersectionConfig,
+    computeAtr14,
+    computeLineIntersections,
+    type IntersectionRangeUnit,
+    type IntersectionRangeConfig,
+    type IntersectionBar,
+    type LineIntersectionPoint,
+    type LineIntersectionHighlight,
+} from './core/drawings/intersections';
 
 // The plugin SDK surface (also available as the `vela/plugin` subpath).
 export * from './plugin';

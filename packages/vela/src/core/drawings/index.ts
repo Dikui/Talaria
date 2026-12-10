@@ -162,3 +162,18 @@ export {
     type DrawingsOption,
 } from './toolbar';
 export { DrawingController, type AddInit } from './DrawingController';
+export {
+    INTERSECTION_LINE_TYPES,
+    INTERSECTION_RANGE_PRESETS,
+    isIntersectionLineType,
+    isSameIntersectionConfig,
+    sanitizeIntersectionConfig,
+    drawingGeometryKey,
+    computeAtr14,
+    computeLineIntersections,
+    type IntersectionRangeUnit,
+    type IntersectionRangeConfig,
+    type IntersectionBar,
+    type LineIntersectionPoint,
+    type LineIntersectionHighlight,
+} from './intersections';

@@ -13,6 +13,7 @@ import { DrawingHistory } from './DrawingHistory';
 import { createDrawing, deserializeDrawing } from './registry';
 import type { Drawing, DrawingTypeKey, SerializedDrawing } from './Drawing';
 import type { SnapMode } from './geometry';
+import type { IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
 import { clonePlain, type DrawingsDocument } from './document';
 import {
     applyToolDefaults,
@@ -449,6 +450,26 @@ export class DrawingController {
     /** Open a drawing's on-chart settings popup (and select it) — a click on it, driven from a host UI. */
     openSettings(id: string): void {
         this.port?.openSettings(id);
+    }
+
+    drawingAtClientPoint(clientX: number, clientY: number): { id: string; type: DrawingTypeKey } | null {
+        return this.port?.drawingAtClientPoint?.(clientX, clientY) ?? null;
+    }
+
+    computeLineIntersections(id: string, config: IntersectionRangeConfig): LineIntersectionHighlight | null {
+        return this.port?.computeLineIntersections?.(id, config) ?? null;
+    }
+
+    clearLineIntersections(id: string): void {
+        this.port?.clearLineIntersections?.(id);
+    }
+
+    getLineIntersections(id: string): LineIntersectionHighlight | null {
+        return this.port?.getLineIntersections?.(id) ?? null;
+    }
+
+    openIntersectionPopover(id: string, clientX?: number, clientY?: number): void {
+        this.port?.openIntersectionPopover?.(id, clientX, clientY);
     }
 
     // ── undo / redo (core-owned; works even without renderer support) ──

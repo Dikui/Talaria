@@ -346,6 +346,15 @@ export interface VelaCoreMessageCatalog {
     'drawing.infoline.measure': string;
     'drawing.inlineEditor.placeholder': string;
     'drawing.insidepitchfork.label': string;
+    'drawing.intersection.action': string;
+    'drawing.intersection.apply': string;
+    'drawing.intersection.badgeExact': string;
+    'drawing.intersection.badgeRange': string;
+    'drawing.intersection.clear': string;
+    'drawing.intersection.custom': string;
+    'drawing.intersection.customLabel': string;
+    'drawing.intersection.exact': string;
+    'drawing.intersection.title': string;
     'drawing.liquidity.label': string;
     'drawing.liquidity.liqExtend': string;
     'drawing.liquidity.liqMarkSweep': string;

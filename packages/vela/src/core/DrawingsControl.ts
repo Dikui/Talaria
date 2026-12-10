@@ -5,6 +5,7 @@ import type { SnapMode } from './drawings/geometry';
 import type { DrawingMode } from './drawings/port';
 import type { DrawingsOption } from './drawings/toolbar';
 import type { DrawingToolDefaults, DrawingToolTemplate } from './drawings/defaults';
+import type { IntersectionRangeConfig, LineIntersectionHighlight } from './drawings/intersections';
 
 /**
  * The chart's drawing control surface (`chart.drawings`) — sibling of
@@ -168,6 +169,36 @@ export class DrawingsControl {
     /** Open a drawing's settings popup on the chart (selecting it) — the twin of clicking it. */
     openSettings(id: string): this {
         if (this.ok('openSettings')) this.ctrl.openSettings(id);
+        return this;
+    }
+
+    /** Hit-test the top visible drawing at viewport coordinates `(clientX, clientY)`. */
+    drawingAtClientPoint(clientX: number, clientY: number): { id: string; type: DrawingTypeKey } | null {
+        if (!this.ctrl.supported) return null;
+        return this.ctrl.drawingAtClientPoint(clientX, clientY);
+    }
+
+    /** Compute and display on-demand candle intersection highlights for a supported line drawing. */
+    computeLineIntersections(id: string, config: IntersectionRangeConfig): LineIntersectionHighlight | null {
+        if (!this.ok('computeLineIntersections')) return null;
+        return this.ctrl.computeLineIntersections(id, config);
+    }
+
+    /** Clear on-demand candle intersection highlights for a drawing. */
+    clearLineIntersections(id: string): this {
+        if (this.ok('clearLineIntersections')) this.ctrl.clearLineIntersections(id);
+        return this;
+    }
+
+    /** Return currently active candle intersection highlights for a drawing, if any. */
+    getLineIntersections(id: string): LineIntersectionHighlight | null {
+        if (!this.ctrl.supported) return null;
+        return this.ctrl.getLineIntersections(id);
+    }
+
+    /** Open the custom intersection-range popover for a drawing. */
+    openIntersectionPopover(id: string, clientX?: number, clientY?: number): this {
+        if (this.ok('openIntersectionPopover')) this.ctrl.openIntersectionPopover(id, clientX, clientY);
         return this;
     }
 

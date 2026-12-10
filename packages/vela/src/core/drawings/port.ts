@@ -4,6 +4,7 @@ import type { SnapMode } from './geometry';
 import type { DrawingSeriesGateway } from './series';
 import type { ToolbarDefinition } from './toolbar';
 import type { DrawingToolDefaults, DrawingToolTemplate } from './defaults';
+import type { IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
 
 /**
  * The renderer-local drawing MODES beyond an armed tool: the transient measure ruler,
@@ -107,6 +108,16 @@ export interface IDrawingsRendererPort {
     setSeriesGateway?(gateway: DrawingSeriesGateway): void;
     /** Open a drawing's settings popup (selecting it too) — the programmatic twin of a click on it. */
     openSettings(id: string): void;
+    /** Hit-test the top on-screen drawing at viewport coordinates `(clientX, clientY)`. */
+    drawingAtClientPoint?(clientX: number, clientY: number): { id: string; type: DrawingTypeKey } | null;
+    /** Compute and display on-demand candle intersection highlights for a supported line drawing. */
+    computeLineIntersections?(id: string, config: IntersectionRangeConfig): LineIntersectionHighlight | null;
+    /** Clear cached candle intersection highlights for a drawing. */
+    clearLineIntersections?(id: string): void;
+    /** Read currently displayed candle intersection highlights for a drawing, if any. */
+    getLineIntersections?(id: string): LineIntersectionHighlight | null;
+    /** Open the custom intersection-range popover anchored near `(clientX, clientY)` or the drawing. */
+    openIntersectionPopover?(id: string, clientX?: number, clientY?: number): void;
     /** Display another chart's in-progress placement as a GHOST at reduced opacity
      *  (`null` clears it) — the drawings-sync twin of `setExternalCrosshair`. Never a
      *  store drawing: no selection, no hit-testing, no persistence. Optional — a

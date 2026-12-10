@@ -6,6 +6,11 @@ import type { MenuItemDescriptor } from '@talaria/vela-ui/dropdown-menu';
 import { msg } from '../core/i18n/message';
 import { textOf } from '../core/i18n/text';
 import type { MessageDescriptor, Translator } from '../core/i18n/types';
+import {
+    INTERSECTION_RANGE_PRESETS,
+    isSameIntersectionConfig,
+    type IntersectionRangeConfig,
+} from '../core/drawings/intersections';
 import { timezoneMenuRows } from './timezones';
 
 const TEXT = {
@@ -28,6 +33,10 @@ const TEXT = {
     removeDrawings: msg('widget.contextMenu.removeDrawings', 'Remove drawings'),
     removeIndicators: msg('widget.contextMenu.removeIndicators', 'Remove indicators'),
     settings: msg('widget.contextMenu.settings', 'Settings…'),
+    intersectionAction: msg('drawing.intersection.action', 'Intersection highlights'),
+    intersectionExact: msg('drawing.intersection.exact', 'Exact (0)'),
+    intersectionCustom: msg('drawing.intersection.custom', 'Custom range…'),
+    intersectionClear: msg('drawing.intersection.clear', 'Clear intersection highlights'),
 };
 
 /** Zone a right-click landed in — the chart body, the right price scale, the bottom time axis. */
@@ -237,4 +246,50 @@ export function composeMenu(zone: Zone, builtin: readonly MenuItemDescriptor[], 
     for (const { item, order } of contributed) rows.push({ item, rank: order ?? 0, group: -1 });
     rows.sort((a, b) => a.rank - b.rank);
     return rows.map(({ item, group: g }, i) => ({ ...item, separatorBefore: i > 0 && rows[i - 1]!.group !== g }));
+}
+
+/** Parse a `intersection:preset:<unit>:<value>` menu item id back into its config. */
+export function parseIntersectionPresetId(id: string): IntersectionRangeConfig | null {
+    if (!id.startsWith('intersection:preset:')) return null;
+    const parts = id.slice('intersection:preset:'.length).split(':');
+    if (parts.length !== 2) return null;
+    const [unitRaw, valueRaw] = parts;
+    if (unitRaw !== 'percent' && unitRaw !== 'atr') return null;
+    const value = Number(valueRaw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return { unit: unitRaw, value };
+}
+
+/** Right-click menu items shown when the pointer hits a supported line drawing. */
+export function drawingIntersectionItems(
+    active: IntersectionRangeConfig | null,
+    i18n?: Translator | null,
+): MenuItemDescriptor[] {
+    const t = (m: MessageDescriptor): string => textOf(i18n, m);
+    const submenu: MenuItemDescriptor[] = INTERSECTION_RANGE_PRESETS.map((p) => ({
+        id: `intersection:preset:${p.unit}:${p.value}`,
+        label: p.value === 0 ? t(TEXT.intersectionExact) : p.unit === 'percent' ? `±${p.value}%` : `${p.value} ATR`,
+        checked: isSameIntersectionConfig(active, p),
+    }));
+    submenu.push({
+        id: 'intersection:custom',
+        label: t(TEXT.intersectionCustom),
+        separatorBefore: true,
+    });
+    const out: MenuItemDescriptor[] = [
+        {
+            id: 'intersection:menu',
+            label: t(TEXT.intersectionAction),
+            icon: 'intersection',
+            submenu,
+        },
+    ];
+    if (active != null) {
+        out.push({
+            id: 'intersection:clear',
+            label: t(TEXT.intersectionClear),
+            icon: 'eraser',
+        });
+    }
+    return out;
 }

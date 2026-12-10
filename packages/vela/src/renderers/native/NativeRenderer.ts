@@ -2134,6 +2134,9 @@ export class NativeRenderer implements IChartRenderer {
         this.bars = normalizeBars(bars, this.scene.variableDuration);
         this.scene.bars = this.bars;
         this.coords.setBars(this.bars.map((b) => b.time));
+        if (opts?.preserveView !== true) {
+            this.userDrawings?.clearAllLineIntersections();
+        }
         // The newest candle may already prove this device's clock slow (see ClockCorrection).
         // Variable-duration bars (ticks) are not aligned to wall-clock periods, so skip it.
         const newest = this.bars[this.bars.length - 1];

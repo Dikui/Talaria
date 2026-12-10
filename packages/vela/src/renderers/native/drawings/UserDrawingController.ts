@@ -13,12 +13,27 @@ import type {
     DrawingToolTemplate,
     DrawingTypeKey,
     IDrawingsRendererPort,
+    IntersectionRangeConfig,
+    LineIntersectionHighlight,
     Projector,
     SerializedDrawing,
     SnapMode,
     ToolbarDefinition,
 } from '../../../core/drawings';
-import { applyToolDefaults, captureToolDefaults, deserializeDrawing, getDrawingType, resetDrawingSettings, shownOnTimeframe, Callout, Magnifier, TextLabel } from '../../../core/drawings';
+import {
+    applyToolDefaults,
+    captureToolDefaults,
+    computeLineIntersections as evalLineIntersections,
+    deserializeDrawing,
+    drawingGeometryKey,
+    getDrawingType,
+    isIntersectionLineType,
+    resetDrawingSettings,
+    shownOnTimeframe,
+    Callout,
+    Magnifier,
+    TextLabel,
+} from '../../../core/drawings';
 import type { Unsubscribe } from '../../../core/util/types';
 import type { DrawingActionView } from '../../../core/ports/IChartRenderer';
 import { contrastColor, namedFontSize, labelLineHeight, TEXT_FRAME_INSET, TEXT_FRAME_RISE } from '../../shared/drawing-geometry';
@@ -162,6 +177,8 @@ export class UserDrawingController implements IDrawingsRendererPort {
     private readonly toolbar: DrawingToolbar;
     /** Host-contributed actions of one drawing, resolved each time its toolbar opens. */
     private drawingActions: ((drawingId: string) => DrawingActionView[]) | null = null;
+    /** Cached on-demand K-line intersection highlights per drawing id (data-space points). */
+    private readonly intersectionHighlights = new Map<string, LineIntersectionHighlight>();
 
     constructor(
         private readonly toolbarHost: HTMLElement, // the left gutter (docked toolbar)
@@ -288,6 +305,13 @@ export class UserDrawingController implements IDrawingsRendererPort {
 
     syncDrawings(docs: readonly SerializedDrawing[]): void {
         this.drawings = docs.map((d) => deserializeDrawing(d)).filter((d): d is Drawing => d != null);
+        // Prune stale intersection highlights when the drawing vanishes, hides, or changes geometry.
+        for (const [id, hl] of [...this.intersectionHighlights]) {
+            const d = this.drawings.find((it) => it.id === id);
+            if (!d || !d.visible || drawingGeometryKey(d) !== hl.geometryKey) {
+                this.intersectionHighlights.delete(id);
+            }
+        }
         // The edited drawing can vanish from under the editor (deleted, erased, undone) — take the
         // editor with it instead of leaving a live textarea over nothing.
         if (this.textEditor && !this.editedDrawing(this.textEditor.id)) this.closeTextEditor();
@@ -419,6 +443,58 @@ export class UserDrawingController implements IDrawingsRendererPort {
     /** Programmatic twin of clicking the drawing: highlight it + float its settings popup. */
     openSettings(id: string): void {
         this.openSettingsById(id, 0, 0);
+    }
+
+    drawingAtClientPoint(clientX: number, clientY: number): { id: string; type: DrawingTypeKey } | null {
+        const rect = this.overlayHost.getBoundingClientRect();
+        const x = clientX - rect.left;
+        const y = clientY - rect.top;
+        if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+        const hit = topDrawingAt(this.onScreen(), x, y, this.deps.projector(), HIT_TOLERANCE);
+        return hit ? { id: hit.id, type: hit.type } : null;
+    }
+
+    computeLineIntersections(id: string, config: IntersectionRangeConfig): LineIntersectionHighlight | null {
+        const d = this.drawings.find((it) => it.id === id);
+        if (!d || !isIntersectionLineType(d.type)) return null;
+        const proj = this.deps.projector();
+        const bars = proj.barsInRange?.(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY) ?? [];
+        const hl = evalLineIntersections(d, bars, proj, config);
+        if (hl) this.intersectionHighlights.set(id, hl);
+        else this.intersectionHighlights.delete(id);
+        this.render();
+        return hl;
+    }
+
+    clearLineIntersections(id: string): void {
+        if (this.intersectionHighlights.delete(id)) this.render();
+    }
+
+    clearAllLineIntersections(): void {
+        if (this.intersectionHighlights.size === 0) return;
+        this.intersectionHighlights.clear();
+        this.render();
+    }
+
+    getLineIntersections(id: string): LineIntersectionHighlight | null {
+        return this.intersectionHighlights.get(id) ?? null;
+    }
+
+    openIntersectionPopover(id: string, clientX?: number, clientY?: number): void {
+        const d = this.drawings.find((it) => it.id === id);
+        if (!d || !isIntersectionLineType(d.type)) return;
+        const hostRect = this.overlayHost.getBoundingClientRect();
+        const rect =
+            clientX != null && clientY != null
+                ? { x: clientX - hostRect.left, y: clientY - hostRect.top, w: 1, h: 1 }
+                : (d.bounds(this.deps.projector()) ?? { x: 24, y: 24, w: 1, h: 1 });
+        this.popup.openIntersectionRangeMenu(rect, {
+            active: () => this.getLineIntersections(id),
+            compute: (cfg) => {
+                this.computeLineIntersections(id, cfg);
+            },
+            clear: () => this.clearLineIntersections(id),
+        });
     }
 
     onDrawingIntent(cb: (intent: DrawingIntent) => void): Unsubscribe {
@@ -982,6 +1058,8 @@ export class UserDrawingController implements IDrawingsRendererPort {
         if (same) for (const id of moving) if (!this.lifted.has(id)) same = false;
         if (same) return;
         this.lifted = new Set(moving);
+        // Dragging a line invalidates its cached intersections instead of recomputing at 60fps.
+        for (const id of moving) this.intersectionHighlights.delete(id);
         this.invalidateSlices();
     }
 
@@ -1068,6 +1146,14 @@ export class UserDrawingController implements IDrawingsRendererPort {
         const shown = this.onScreen();
         this.painter.paintAll(ctx, shown.filter(onTop), proj, this.deps.theme(), targets);
         this.painter.paintHighlights(ctx, shown.filter((d) => !onTop(d)), proj, handleIdsFor(targets));
+        if (this.intersectionHighlights.size > 0) {
+            const theme = this.deps.theme();
+            for (const d of shown) {
+                if (!d.visible || this.lifted.has(d.id)) continue;
+                const hl = this.intersectionHighlights.get(d.id);
+                if (hl) this.painter.paintLineIntersections(ctx, d, hl, proj, theme);
+            }
+        }
         // A Ctrl-drag moves COPIES that are not in the store yet: paint them here, in full and with
         // handles, so they read as the real drawings they are about to become.
         const clones = this.interaction.dragClones();
@@ -1108,6 +1194,7 @@ export class UserDrawingController implements IDrawingsRendererPort {
         this.seriesGwUnsub = null;
         this.seriesGw = null;
         this.intentCb = null;
+        this.intersectionHighlights.clear();
         this.drawings = [];
     }
 
@@ -1255,6 +1342,17 @@ export class UserDrawingController implements IDrawingsRendererPort {
             },
             templates: () => this.toolTemplates[drawing.type] ?? [],
             extras: () => this.drawingActions?.(id) ?? [],
+            ...(isIntersectionLineType(drawing.type)
+                ? {
+                      intersections: {
+                          active: () => this.getLineIntersections(id),
+                          compute: (cfg: IntersectionRangeConfig) => {
+                              this.computeLineIntersections(id, cfg);
+                          },
+                          clear: () => this.clearLineIntersections(id),
+                      },
+                  }
+                : {}),
             saveTemplate: (name) => {
                 const d = live();
                 if (d) this.emit({ kind: 'template-save', type: d.type, name, settings: captureToolDefaults(d) });

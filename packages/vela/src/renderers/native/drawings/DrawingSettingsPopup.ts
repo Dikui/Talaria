@@ -2,7 +2,7 @@ import { msg } from '../../../core/i18n/message';
 import { textOf } from '../../../core/i18n/text';
 import type { MessageLike, Translator } from '../../../core/i18n/types';
 import type { VelaTheme } from '../../../core/options';
-import type { Drawing, DrawingToolDefaults, DrawingToolTemplate, RegressionStyle, VwapStyle, SerializedDrawing } from '../../../core/drawings';
+import type { Drawing, DrawingToolDefaults, DrawingToolTemplate, RegressionStyle, VwapStyle, SerializedDrawing, IntersectionRangeConfig, IntersectionRangeUnit, LineIntersectionHighlight } from '../../../core/drawings';
 import {
     DEFAULT_DRAWING_COLOR,
     TEXT_SIZE_OPTIONS,
@@ -18,6 +18,9 @@ import {
     magnifierTimeframeLabel,
     magnifierTimeframesBelow,
     effectiveFillColor,
+    INTERSECTION_RANGE_PRESETS,
+    isIntersectionLineType,
+    isSameIntersectionConfig,
 } from '../../../core/drawings';
 import { icon, svg24, svg24Solid } from '../../../core/icons';
 import type { DrawingActionView } from '../../../core/ports/IChartRenderer';
@@ -83,11 +86,23 @@ const TEXT = {
     resetSettings: msg('drawing.bar.resetSettings', 'Reset settings'),
     noLowerTimeframeAvailable: msg('drawing.bar.noLowerTimeframeAvailable', 'No lower timeframe available'),
     inUse: msg('drawing.bar.inUse', 'In use'),
+    intersectionAction: msg('drawing.intersection.action', 'Intersection highlights'),
+    intersectionTitle: msg('drawing.intersection.title', 'Line intersections'),
+    intersectionExact: msg('drawing.intersection.exact', 'Exact (0)'),
+    intersectionCustomLabel: msg('drawing.intersection.customLabel', 'Range'),
+    intersectionApply: msg('drawing.intersection.apply', 'Apply'),
+    intersectionClear: msg('drawing.intersection.clear', 'Clear intersection highlights'),
 };
 
 
 /** A `{ path: value }` patch emitted as the user edits a control. */
 export type SettingsPatch = Record<string, unknown>;
+
+export interface IntersectionPopupActions {
+    active(): LineIntersectionHighlight | null;
+    compute(config: IntersectionRangeConfig): void;
+    clear(): void;
+}
 
 /** The actions a settings popup can invoke (wired by the controller to intents). With several
  *  drawings selected every action applies to all of them. */
@@ -115,6 +130,8 @@ export interface SettingsActions {
     preview?(settings: DrawingToolDefaults | null): void;
     /** The host-contributed actions of the drawing (one drawing only — a multi-selection has none). */
     extras?(): readonly DrawingActionView[];
+    /** On-demand line-candle intersection actions (straight-line tools only). */
+    intersections?: IntersectionPopupActions;
 }
 
 /** The value of a control whose drawings disagree — the bar shows it as "mixed" and the first
@@ -484,6 +501,27 @@ export class DrawingSettingsPopup {
         // (z-order + reset) sits just right of delete. The settings panel edits one drawing (its
         // points, levels, sizing) — it stays off a multi-selection.
         bar.appendChild(this.divider());
+        if (!multi && isIntersectionLineType(drawing.type) && actions.intersections) {
+            const ixActions = actions.intersections;
+            const b = this.iconBtn(this.t(TEXT.intersectionAction), INTERSECTION_ICON, () => {});
+            b.dataset.intersectionBtn = '1';
+            const syncBtn = (): void => {
+                const active = ixActions.active() != null;
+                b.dataset.active = active ? '1' : '0';
+                b.style.color = active ? '#38bdf8' : '';
+            };
+            syncBtn();
+            b.addEventListener('pointerdown', (e) => e.stopPropagation());
+            b.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (this.menuOwner === b) {
+                    this.closeMenu();
+                    return;
+                }
+                this.openIntersectionPopover(b, ixActions, syncBtn);
+            });
+            bar.appendChild(b);
+        }
         // Host-contributed actions act on one drawing: they lead the trailing group, before the wheel.
         if (!multi) {
             for (const extra of actions.extras?.() ?? []) {
@@ -835,6 +873,163 @@ export class DrawingSettingsPopup {
         this.menuOwner = anchor;
     }
 
+    /** Standalone intersection-range popover anchored to a canvas rect (used by right-click "Custom range…"). */
+    openIntersectionRangeMenu(rect: { x: number; y: number; w: number; h: number }, ixActions: IntersectionPopupActions): void {
+        ensureStyles();
+        closeOpenPopovers();
+        const anchor = document.createElement('div');
+        anchor.style.cssText = `position:absolute;left:${rect.x}px;top:${rect.y}px;width:${Math.max(1, rect.w)}px;height:${Math.max(1, rect.h)}px;pointer-events:none;`;
+        this.host.appendChild(anchor);
+        this.menuPop = this.hostFloat(anchor, {
+            zIndex: 26,
+            padding: '6px',
+            onClose: () => anchor.remove(),
+            fill: (menu, pop) => this.fillIntersectionPopover(menu, pop, ixActions),
+        });
+        this.menuOwner = anchor;
+    }
+
+    private openIntersectionPopover(anchor: HTMLElement, ixActions: IntersectionPopupActions, onChanged?: () => void): void {
+        this.closeColorPopover();
+        this.closeMenu();
+        this.menuPop = this.hostFloat(anchor, {
+            align: 'end',
+            zIndex: 26,
+            padding: '6px',
+            fill: (menu, pop) => this.fillIntersectionPopover(menu, pop, ixActions, onChanged),
+        });
+        this.menuOwner = anchor;
+    }
+
+    private fillIntersectionPopover(
+        menu: HTMLElement,
+        pop: Popover,
+        ixActions: IntersectionPopupActions,
+        onChanged?: () => void,
+    ): void {
+        const current = ixActions.active();
+        const header = document.createElement('div');
+        header.style.cssText = 'padding:3px 6px 5px;font-size:11px;font-weight:600;color:var(--vela-fg-muted);white-space:nowrap;';
+        header.textContent = this.t(TEXT.intersectionTitle);
+        menu.appendChild(header);
+
+        const formatPreset = (p: IntersectionRangeConfig): string => {
+            if (p.value === 0) return this.t(TEXT.intersectionExact);
+            return p.unit === 'percent' ? `±${p.value}%` : `${p.value} ATR`;
+        };
+
+        for (const preset of INTERSECTION_RANGE_PRESETS) {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'vela-dpop-item';
+            item.dataset.active = isSameIntersectionConfig(current?.config, preset) ? '1' : '0';
+            item.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:168px;padding:5px 8px;border:none;border-radius:5px;color:inherit;cursor:pointer;text-align:left;font:inherit;font-variant-numeric:tabular-nums;';
+            item.textContent = formatPreset(preset);
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                ixActions.compute(preset);
+                onChanged?.();
+                pop.hide();
+            });
+            menu.appendChild(item);
+        }
+
+        const sep1 = document.createElement('div');
+        sep1.style.cssText = 'height:1px;background:var(--vela-border);margin:5px 2px;';
+        menu.appendChild(sep1);
+
+        let customUnit: IntersectionRangeUnit = current?.config.unit ?? 'percent';
+        const customWrap = document.createElement('div');
+        customWrap.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:2px 4px;';
+        const customLabel = document.createElement('div');
+        customLabel.style.cssText = 'font-size:11px;color:var(--vela-fg-muted);';
+        customLabel.textContent = this.t(TEXT.intersectionCustomLabel);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:4px;';
+
+        const unitBtnStyle = (active: boolean): string =>
+            `height:24px;padding:0 7px;border-radius:4px;border:1px solid ${active ? 'var(--vela-accent, #38bdf8)' : 'var(--vela-border)'};background:${active ? 'var(--vela-active, rgba(56,189,248,0.16))' : 'transparent'};color:inherit;cursor:pointer;font-size:11px;`;
+
+        const pctBtn = document.createElement('button');
+        pctBtn.type = 'button';
+        pctBtn.textContent = '%';
+        const atrBtn = document.createElement('button');
+        atrBtn.type = 'button';
+        atrBtn.textContent = 'ATR';
+        const syncUnitButtons = (): void => {
+            pctBtn.style.cssText = unitBtnStyle(customUnit === 'percent');
+            atrBtn.style.cssText = unitBtnStyle(customUnit === 'atr');
+        };
+        syncUnitButtons();
+        pctBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            customUnit = 'percent';
+            syncUnitButtons();
+        });
+        atrBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            customUnit = 'atr';
+            syncUnitButtons();
+        });
+
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.min = '0';
+        input.step = '0.05';
+        input.value = current ? String(current.config.value) : '0.2';
+        input.style.cssText = 'width:58px;height:24px;padding:0 6px;border-radius:4px;border:1px solid var(--vela-border);background:transparent;color:inherit;font:inherit;font-size:12px;font-variant-numeric:tabular-nums;outline:none;';
+        input.addEventListener('pointerdown', (e) => e.stopPropagation());
+        trapChartKeys(input);
+
+        const applyBtn = document.createElement('button');
+        applyBtn.type = 'button';
+        applyBtn.textContent = this.t(TEXT.intersectionApply);
+        applyBtn.style.cssText = 'height:24px;padding:0 8px;border-radius:4px;border:1px solid var(--vela-border);background:var(--vela-active, rgba(56,189,248,0.16));color:inherit;cursor:pointer;font-size:11px;font-weight:600;white-space:nowrap;';
+
+        const commitCustom = (): void => {
+            const parsed = Number(input.value);
+            const value = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+            ixActions.compute({ unit: customUnit, value });
+            onChanged?.();
+            pop.hide();
+        };
+        applyBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            commitCustom();
+        });
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                commitCustom();
+            }
+        });
+
+        row.append(pctBtn, atrBtn, input, applyBtn);
+        customWrap.append(customLabel, row);
+        menu.appendChild(customWrap);
+
+        if (current) {
+            const sep2 = document.createElement('div');
+            sep2.style.cssText = 'height:1px;background:var(--vela-border);margin:5px 2px;';
+            menu.appendChild(sep2);
+
+            const clearItem = document.createElement('button');
+            clearItem.type = 'button';
+            clearItem.className = 'vela-dpop-item';
+            clearItem.style.cssText = 'display:flex;align-items:center;gap:8px;width:100%;padding:5px 8px;border:none;border-radius:5px;color:var(--vela-danger);cursor:pointer;text-align:left;font:inherit;';
+            clearItem.textContent = this.t(TEXT.intersectionClear);
+            clearItem.addEventListener('click', (e) => {
+                e.stopPropagation();
+                ixActions.clear();
+                onChanged?.();
+                pop.hide();
+            });
+            menu.appendChild(clearItem);
+        }
+    }
+
     /** A floating list of one-shot actions (icon + label rows) opened by the kebab. */
     private openActionMenu(anchor: HTMLElement, rows: readonly { icon: string; label: string; onClick: () => void }[]): void {
         this.menuPop = this.hostFloat(anchor, {
@@ -1179,6 +1374,7 @@ const BANDS_ICON = icon('bands');
 const DEDEKIND_ICON = icon('dedekind');
 const SONIC_ICON = icon('sonic');
 const SUPERSONIC_ICON = icon('supersonic');
+const INTERSECTION_ICON = svg24('<circle cx="12" cy="12" r="4.5"/><path d="M3.5 18.5 20.5 5.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>');
 
 /** A striped underline for a mixed color swatch: equal bands of every color in use (a neutral
  *  gray pair when nothing concrete is known), so the mix itself is visible without opening it. */
