@@ -5,7 +5,7 @@ import type { SnapMode } from './drawings/geometry';
 import type { DrawingMode } from './drawings/port';
 import type { DrawingsOption } from './drawings/toolbar';
 import type { DrawingToolDefaults, DrawingToolTemplate } from './drawings/defaults';
-import type { IntersectionRangeConfig, LineIntersectionHighlight } from './drawings/intersections';
+import type { IntersectionHistoryProvider, IntersectionRangeConfig, LineIntersectionHighlight } from './drawings/intersections';
 
 /**
  * The chart's drawing control surface (`chart.drawings`) — sibling of
@@ -199,6 +199,12 @@ export class DrawingsControl {
     /** Open the custom intersection-range popover for a drawing. */
     openIntersectionPopover(id: string, clientX?: number, clientY?: number): this {
         if (this.ok('openIntersectionPopover')) this.ctrl.openIntersectionPopover(id, clientX, clientY);
+        return this;
+    }
+
+    /** Register an optional async loader supplying locally archived historical bars for intersections. */
+    setIntersectionHistoryProvider(provider: IntersectionHistoryProvider | null): this {
+        if (this.ok('setIntersectionHistoryProvider')) this.ctrl.setIntersectionHistoryProvider(provider);
         return this;
     }
 

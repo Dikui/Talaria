@@ -25,6 +25,8 @@ export const PitQueryOptionsSchema = z.object({
   includeOrderBookSummaries: z.boolean().optional(),
   /** When true, live auto-backfill must not raise the effective read cutoff past `cutoffTs`. */
   strictCutoff: z.boolean().optional(),
+  /** When true, read strictly from local archives/viewing cache and never trigger exchange backfill. */
+  localOnly: z.boolean().optional(),
 });
 
 export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;

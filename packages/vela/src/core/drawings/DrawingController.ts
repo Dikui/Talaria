@@ -13,7 +13,7 @@ import { DrawingHistory } from './DrawingHistory';
 import { createDrawing, deserializeDrawing } from './registry';
 import type { Drawing, DrawingTypeKey, SerializedDrawing } from './Drawing';
 import type { SnapMode } from './geometry';
-import type { IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
+import type { IntersectionHistoryProvider, IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
 import { clonePlain, type DrawingsDocument } from './document';
 import {
     applyToolDefaults,
@@ -470,6 +470,10 @@ export class DrawingController {
 
     openIntersectionPopover(id: string, clientX?: number, clientY?: number): void {
         this.port?.openIntersectionPopover?.(id, clientX, clientY);
+    }
+
+    setIntersectionHistoryProvider(provider: IntersectionHistoryProvider | null): void {
+        this.port?.setIntersectionHistoryProvider?.(provider);
     }
 
     // ── undo / redo (core-owned; works even without renderer support) ──

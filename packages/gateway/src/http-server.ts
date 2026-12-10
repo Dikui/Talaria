@@ -1375,6 +1375,7 @@ export class GatewayServer {
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars") ?? 200;
         const beforeTs = parseOptionalInt(url.searchParams.get("beforeTs"), "beforeTs");
         const includeDerivatives = url.searchParams.get("includeDerivatives") !== "false";
+        const localOnly = url.searchParams.get("localOnly") === "true";
         const view = await this.gateway.queryBars(ctx, {
           instrumentId,
           timeframe,
@@ -1382,6 +1383,7 @@ export class GatewayServer {
           limitBars,
           ...(beforeTs !== undefined ? { beforeTs } : {}),
           includeDerivatives,
+          ...(localOnly ? { localOnly: true } : {}),
         });
         sendJson(res, 200, view);
         return;

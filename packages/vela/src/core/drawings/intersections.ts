@@ -17,6 +17,10 @@ export interface IntersectionBar {
     readonly volume?: number;
 }
 
+export type IntersectionHistoryProvider = (
+    earliestLoadedTime: number | null,
+) => Promise<readonly IntersectionBar[]>;
+
 export const INTERSECTION_LINE_TYPES: ReadonlySet<DrawingTypeKey> = new Set<DrawingTypeKey>([
     'hline',
     'hray',
@@ -71,6 +75,26 @@ export function sanitizeIntersectionConfig(config: IntersectionRangeConfig): Int
     return { unit, value };
 }
 
+/** True for invisible whitespace gap slots inserted to preserve missing horizontal time spans. */
+export function isWhitespaceGapBar(bar: IntersectionBar): boolean {
+    return bar.high <= bar.low && bar.volume === undefined;
+}
+
+/** Merge archived older bars and chart-loaded bars ascending by `time`, excluding whitespace gap slots. */
+export function mergeIntersectionBars(
+    older: readonly IntersectionBar[],
+    loaded: readonly IntersectionBar[],
+): IntersectionBar[] {
+    const byTime = new Map<number, IntersectionBar>();
+    for (const bar of older) {
+        if (!isWhitespaceGapBar(bar)) byTime.set(bar.time, bar);
+    }
+    for (const bar of loaded) {
+        if (!isWhitespaceGapBar(bar)) byTime.set(bar.time, bar);
+    }
+    return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
 /** Stable fingerprint of the drawing geometry that determines line-candle intersections. */
 export function drawingGeometryKey(d: Drawing): string {
     const anchors = d.anchors.map((a) => `${a.time}:${a.price}`).join(',');
@@ -118,8 +142,10 @@ export function computeLineIntersections(
     rawConfig: IntersectionRangeConfig,
 ): LineIntersectionHighlight | null {
     if (!isIntersectionLineType(d.type) || bars.length === 0) return null;
+    const realBars = bars.filter((b) => !isWhitespaceGapBar(b));
+    if (realBars.length === 0) return null;
     const config = sanitizeIntersectionConfig(rawConfig);
-    const atrValue = config.unit === 'atr' ? computeAtr14(bars) : null;
+    const atrValue = config.unit === 'atr' ? computeAtr14(realBars) : null;
     const halfBandRatio = config.unit === 'percent' ? config.value / 100 : 0;
     const halfBandPrice = config.unit === 'atr' && atrValue != null ? atrValue * config.value : null;
 
@@ -133,11 +159,10 @@ export function computeLineIntersections(
     if (d.type === 'hline' || d.type === 'hray') {
         const a = d.anchors[0];
         if (!a) return null;
-        const startX = d.type === 'hray' ? proj.xOf(a.time) : Number.NEGATIVE_INFINITY;
         const linePrice = a.price;
         const hb = halfBandFor(linePrice);
-        for (const bar of bars) {
-            if (d.type === 'hray' && proj.xOf(bar.time) < startX - 1e-4) continue;
+        for (const bar of realBars) {
+            if (d.type === 'hray' && bar.time < a.time) continue;
             if (bar.low <= linePrice + hb && bar.high >= linePrice - hb) {
                 const isExact = bar.low <= linePrice && bar.high >= linePrice;
                 const anchorPrice = isExact ? linePrice : Math.max(bar.low, Math.min(bar.high, linePrice));
@@ -164,7 +189,7 @@ export function computeLineIntersections(
             const pLo = Math.min(a.price, b.price);
             const pHi = Math.max(a.price, b.price);
             const hb = halfBandFor((pLo + pHi) / 2);
-            for (const bar of bars) {
+            for (const bar of realBars) {
                 if (Math.abs(proj.xOf(bar.time) - x1) > 1) continue;
                 if (bar.low <= pHi + hb && bar.high >= pLo - hb) {
                     const isExact = bar.low <= pHi && bar.high >= pLo;
@@ -176,7 +201,7 @@ export function computeLineIntersections(
         } else {
             // Interpolate in pixel Y and invert through Projector so log-scale lines stay visually exact.
             const slopePx = (y2 - y1) / (x2 - x1);
-            for (const bar of bars) {
+            for (const bar of realBars) {
                 const bx = proj.xOf(bar.time);
                 if (!extendLeft && bx < minX - 1e-4) continue;
                 if (!extendRight && bx > maxX + 1e-4) continue;

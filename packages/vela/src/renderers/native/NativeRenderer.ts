@@ -2136,6 +2136,8 @@ export class NativeRenderer implements IChartRenderer {
         this.coords.setBars(this.bars.map((b) => b.time));
         if (opts?.preserveView !== true) {
             this.userDrawings?.clearAllLineIntersections();
+        } else {
+            this.userDrawings?.recomputeLineIntersections();
         }
         // The newest candle may already prove this device's clock slow (see ClockCorrection).
         // Variable-duration bars (ticks) are not aligned to wall-clock periods, so skip it.

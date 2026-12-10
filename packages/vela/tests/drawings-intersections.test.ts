@@ -1,13 +1,17 @@
+// @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
 import {
     computeAtr14,
     computeLineIntersections,
     createDrawing,
     isIntersectionLineType,
+    isWhitespaceGapBar,
+    mergeIntersectionBars,
     type IntersectionBar,
     type Projector,
 } from '../src/core/drawings';
 import { DrawingPainter } from '../src/renderers/native/drawings/DrawingPainter';
+import { UserDrawingController } from '../src/renderers/native/drawings/UserDrawingController';
 import {
     drawingIntersectionItems,
     parseIntersectionPresetId,
@@ -292,5 +296,136 @@ describe('DrawingPainter.paintLineIntersections', () => {
         expect(cRange.arcs()).toBe(8); // 4 hits * 2 arcs
         expect(cRange.dashedStrokes()).toBeGreaterThanOrEqual(2); // corridor dashed borders + 1 range-only connector tick
         expect(cRange.texts()).toEqual(['命中 4 根 (线 3 · 范围 1)']);
+    });
+});
+
+describe('gap-slot filtering, merging, and UserDrawingController async/pan lifecycle', () => {
+    it('filters invisible whitespace gap slots and deduplicates merged bars', () => {
+        const gapBar: IntersectionBar = { time: 2, open: 100, high: 100, low: 100, close: 100 };
+        const flatRealWithVol: IntersectionBar = { time: 3, open: 100, high: 100, low: 100, close: 100, volume: 0 };
+        expect(isWhitespaceGapBar(gapBar)).toBe(true);
+        expect(isWhitespaceGapBar(flatRealWithVol)).toBe(false);
+
+        const bars: IntersectionBar[] = [
+            { time: 1, open: 95, high: 105, low: 92, close: 102, volume: 10 },
+            gapBar,
+            flatRealWithVol,
+        ];
+        const proj = linearProjector();
+        const hl = createDrawing('hline', { id: 'h-gap', paneId: 'price', anchors: [{ time: 1, price: 100 }] })!;
+        const res = computeLineIntersections(hl, bars, proj, { unit: 'percent', value: 0 })!;
+        expect(res.points.map((p) => p.time)).toEqual([1, 3]);
+
+        const older: IntersectionBar[] = [
+            { time: 0, open: 98, high: 102, low: 97, close: 100, volume: 5 },
+            gapBar,
+            { time: 1, open: 90, high: 91, low: 89, close: 90, volume: 1 }, // overridden by loaded
+        ];
+        const merged = mergeIntersectionBars(older, bars);
+        expect(merged.map((b) => b.time)).toEqual([0, 1, 3]);
+        expect(merged[1]!.close).toBe(102);
+    });
+
+    it('upgrades immediate intersection hits via async local history, honors stale clear, and recomputes on pan backfill', async () => {
+        let loadedBars: IntersectionBar[] = [
+            { time: 5, open: 99, high: 102, low: 98, close: 101, volume: 10 },
+            { time: 6, open: 110, high: 112, low: 109, close: 111, volume: 10 },
+        ];
+        const proj: Projector = {
+            xOf: (t) => t * 10,
+            yOf: (price, paneId) => (paneId === 'price' ? 200 - price : null),
+            pxToPoint: (x, y) => ({ time: x / 10, price: 200 - y }),
+            paneIdAtY: () => 'price',
+            paneRect: () => ({ top: 0, height: 200 }),
+            barsInRange: (from, to) => loadedBars.filter((b) => b.time >= from && b.time <= to),
+            width: 400,
+            height: 200,
+        };
+        const noopEl = {
+            appendChild() {},
+            removeChild() {},
+            addEventListener() {},
+            removeEventListener() {},
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 200 }),
+            style: {},
+        } as unknown as HTMLElement;
+        const canvas = {
+            width: 400,
+            height: 200,
+            getContext: () => null,
+            addEventListener() {},
+            removeEventListener() {},
+        } as unknown as HTMLCanvasElement;
+        const theme = { background: '#111', textColor: '#fff', fontFamily: 'sans-serif' } as unknown as VelaTheme;
+
+        const ctrl = new UserDrawingController(noopEl, noopEl, canvas, {
+            projector: () => proj,
+            dpr: () => 1,
+            theme: () => theme,
+            requestScaleUpdate() {},
+            seriesBoundaries: () => [],
+            priceZ: () => 0,
+            requestDataPaint() {},
+            seriesLook: () => ({ style: 'candles', upColor: '#0f0', downColor: '#f00', lineColor: '#0f0' }),
+            chartBarMs: () => 60_000,
+            snap: (pt) => pt,
+            setSnapMode() {},
+            setToolbarGutter() {},
+        });
+
+        let resolveHistory!: (bars: IntersectionBar[]) => void;
+        ctrl.setIntersectionHistoryProvider(
+            () =>
+                new Promise((resolve) => {
+                    resolveHistory = resolve;
+                }),
+        );
+        ctrl.syncDrawings([
+            {
+                id: 'h1',
+                type: 'hline',
+                paneId: 'price',
+                anchors: [{ time: 5, price: 100 }],
+                style: { lineColor: '#f59e0b', lineWidth: 2, lineStyle: 'solid' },
+                locked: false,
+                visible: true,
+                zIndex: 0,
+                createdAt: 1,
+            },
+        ]);
+
+        const immediate = ctrl.computeLineIntersections('h1', { unit: 'percent', value: 0 })!;
+        expect(immediate.points.map((p) => p.time)).toEqual([5]);
+
+        // Async local archive finishes with earlier hits at t=1 and t=3
+        resolveHistory([
+            { time: 1, open: 99, high: 103, low: 98, close: 100, volume: 4 },
+            { time: 3, open: 100, high: 104, low: 99.5, close: 102, volume: 4 },
+        ]);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(ctrl.getLineIntersections('h1')?.points.map((p) => p.time)).toEqual([1, 3, 5]);
+
+        // Left-pan backfill prepends t=0 hitting 100 -> recomputeLineIntersections picks it up
+        loadedBars = [
+            { time: 0, open: 97, high: 101, low: 96, close: 100, volume: 8 },
+            ...loadedBars,
+        ];
+        ctrl.recomputeLineIntersections();
+        expect(ctrl.getLineIntersections('h1')?.points.map((p) => p.time)).toEqual([0, 1, 3, 5]);
+
+        // Stale async response after clear does NOT resurrect highlights
+        ctrl.clearAllLineIntersections();
+        let resolveStale!: (bars: IntersectionBar[]) => void;
+        ctrl.setIntersectionHistoryProvider(
+            () =>
+                new Promise((resolve) => {
+                    resolveStale = resolve;
+                }),
+        );
+        ctrl.computeLineIntersections('h1', { unit: 'percent', value: 0 });
+        ctrl.clearLineIntersections('h1');
+        resolveStale([{ time: 2, open: 99, high: 101, low: 98, close: 100, volume: 2 }]);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(ctrl.getLineIntersections('h1')).toBeNull();
     });
 });

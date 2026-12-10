@@ -554,12 +554,12 @@ describe("vela-cell-bridge", () => {
     expect(upsertOverlay).toHaveBeenCalledWith(
       expect.objectContaining({
         instrumentId: "OKX:ETH-USDT-PERP",
-        timeframe: "15m",
         kind: "key_level",
         source: "HUMAN",
         geometry: expect.objectContaining({ kind: "key_level", price: "2550.25" }),
       }),
     );
+    expect(upsertOverlay.mock.calls[0]![0]!.timeframe).toBeUndefined();
 
     // Destroy c2 -> DrawingBridge detaches cleanly
     upsertOverlay.mockClear();
@@ -1348,6 +1348,60 @@ describe("vela-cell-bridge", () => {
     bridgeHandle.detach();
     c1.cell.chart.destroy();
     unregisterNativeIndicator("ema");
+  });
+
+  it("keeps HUMAN drawings visible after switching timeframes on the same instrument", async () => {
+    const c1 = createSpyCell("c1", "BINANCE:BTC-USDT-PERP", "15", makeOhlcvBars());
+    await c1.cell.chart.ready();
+
+    let storedOverlays: ChartOverlay[] = [];
+    const gatewayClient = makeFakeGatewayClient({
+      listOverlays: async (instrumentId, timeframe) =>
+        storedOverlays.filter(
+          (ov) =>
+            ov.instrumentId === instrumentId &&
+            ov.active &&
+            (ov.timeframe === undefined || ov.timeframe === timeframe || ov.source === "HUMAN"),
+        ),
+      upsertOverlay: async (ov) => {
+        storedOverlays = [...storedOverlays.filter((x) => x.overlayId !== ov.overlayId), ov];
+        return ov;
+      },
+    });
+    const wsHarness = createFakeWorkspace([c1]);
+    const bridgeHandle = attachVelaCoreBridge(wsHarness.ws, {
+      gatewayClient,
+      instruments: INSTRUMENTS,
+    });
+
+    await bridgeHandle.refreshAll();
+    c1.emitIntent({
+      kind: "create",
+      doc: {
+        id: "tmp-human-tf",
+        type: "hline",
+        paneId: "price",
+        anchors: [{ time: BASE_TS, price: 50123.45 }],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+        locked: false,
+        visible: true,
+        zIndex: 0,
+        createdAt: BASE_TS,
+      },
+    });
+    const c1Bridge = bridgeHandle.getDrawingBridge("c1");
+    await c1Bridge!.getPendingMutations();
+    expect(storedOverlays).toHaveLength(1);
+    expect(storedOverlays[0]!.timeframe).toBeUndefined();
+    expect(c1.getSyncedDrawings()).toHaveLength(1);
+
+    // Switch cell timeframe 15m -> 1h via setTimeframe (which triggers setMarket + market:changed)
+    c1.cell.setTimeframe!("60");
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(c1.getSyncedDrawings()).toHaveLength(1);
+    bridgeHandle.detach();
+    c1.cell.chart.destroy();
   });
 });
 

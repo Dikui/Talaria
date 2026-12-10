@@ -1405,6 +1405,28 @@ export class VelaCellBridgeCoordinator {
 
     if ((cell.chart as { drawings?: unknown } | undefined)?.drawings) {
       drawingBridge.attach(cell.chart, context);
+      (
+        cell.chart.drawings as {
+          setIntersectionHistoryProvider?: (
+            provider:
+              | ((
+                  earliestLoadedTime: number | null,
+                ) => Promise<
+                  readonly {
+                    time: number;
+                    open: number;
+                    high: number;
+                    low: number;
+                    close: number;
+                    volume?: number;
+                  }[]
+                >)
+              | null,
+          ) => unknown;
+        }
+      ).setIntersectionHistoryProvider?.((earliestLoadedTime) =>
+        this.loadLocalOlderBarsForIntersections(record, earliestLoadedTime),
+      );
     }
     this.projectionController.bindChart(cell.id, cell.chart, {
       instrumentId,
@@ -1448,6 +1470,11 @@ export class VelaCellBridgeCoordinator {
         // Ignore unsubscribe failures
       }
     }
+    (
+      record.cell.chart.drawings as {
+        setIntersectionHistoryProvider?: (provider: null) => unknown;
+      } | undefined
+    )?.setIntersectionHistoryProvider?.(null);
     record.drawingBridge.detach();
     this.projectionController.unbindChart(cellId);
     this.cellBindings.delete(cellId);
@@ -1660,6 +1687,84 @@ export class VelaCellBridgeCoordinator {
     );
   }
 
+  private async loadLocalOlderBarsForIntersections(
+    record: CellBindingRecord,
+    earliestLoadedTime: number | null,
+  ): Promise<
+    readonly {
+      time: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume?: number;
+    }[]
+  > {
+    if (
+      this.destroyed ||
+      record.readOnly ||
+      typeof this.gatewayClient.queryBars !== "function"
+    ) {
+      return [];
+    }
+    const { instrumentId, timeframe } = record;
+    const PAGE_SIZE = 5_000;
+    const MAX_LOCAL_BARS = 100_000;
+    const byTime = new Map<
+      number,
+      { time: number; open: number; high: number; low: number; close: number; volume?: number }
+    >();
+    let cursorBeforeTs: number | undefined =
+      earliestLoadedTime != null && Number.isFinite(earliestLoadedTime)
+        ? earliestLoadedTime
+        : undefined;
+
+    while (byTime.size < MAX_LOCAL_BARS) {
+      if (
+        this.destroyed ||
+        record.instrumentId !== instrumentId ||
+        record.timeframe !== timeframe
+      ) {
+        return [];
+      }
+      let view;
+      try {
+        view = await this.gatewayClient.queryBars(
+          instrumentId,
+          timeframe,
+          Date.now(),
+          PAGE_SIZE,
+          false,
+          cursorBeforeTs,
+          undefined,
+          true,
+        );
+      } catch {
+        break;
+      }
+      const normalized = normalizeOhlcvBars(view.bars);
+      const filtered =
+        cursorBeforeTs !== undefined
+          ? normalized.filter((b) => b.time < cursorBeforeTs!)
+          : normalized;
+      if (filtered.length === 0) break;
+      for (const bar of filtered) {
+        if (byTime.size >= MAX_LOCAL_BARS) break;
+        byTime.set(bar.time, bar);
+      }
+      const oldestTs = filtered[0]!.time;
+      if (
+        (cursorBeforeTs !== undefined && oldestTs >= cursorBeforeTs) ||
+        view.bars.length < PAGE_SIZE
+      ) {
+        break;
+      }
+      cursorBeforeTs = oldestTs;
+    }
+
+    return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  }
+
   private async handleCreateOverlay(
     record: CellBindingRecord,
     input: CreateCanvasOverlayInput,
@@ -1669,7 +1774,6 @@ export class VelaCellBridgeCoordinator {
     const overlay: ChartOverlay = {
       overlayId: input.overlayId,
       instrumentId: record.instrumentId,
-      timeframe: record.timeframe,
       kind: input.kind,
       source: "HUMAN",
       title: input.title,
@@ -1724,8 +1828,9 @@ export class VelaCellBridgeCoordinator {
   ): ChartOverlay {
     const nowTs = Date.now();
     const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+    const { timeframe: _ignoredTimeframe, ...rest } = existing;
     return {
-      ...existing,
+      ...rest,
       overlayId: `ov-human-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
       source: "HUMAN",
       title: title ?? existing.title,

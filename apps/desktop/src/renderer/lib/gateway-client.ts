@@ -415,6 +415,7 @@ export interface TalariaGatewayClient {
     includeDerivatives?: boolean,
     beforeTs?: number,
     signal?: AbortSignal,
+    localOnly?: boolean,
   ): Promise<PointInTimeView>;
   computeChartState(
     instrumentId: string,
@@ -657,6 +658,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     includeDerivatives = true,
     beforeTs?: number,
     signal?: AbortSignal,
+    localOnly?: boolean,
   ): Promise<PointInTimeView> {
     const params = new URLSearchParams({
       instrumentId,
@@ -669,6 +671,9 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     }
     if (beforeTs !== undefined) {
       params.set("beforeTs", String(beforeTs));
+    }
+    if (localOnly) {
+      params.set("localOnly", "true");
     }
     return this.requestJson(
       `/api/bars?${params.toString()}`,

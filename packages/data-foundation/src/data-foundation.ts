@@ -5612,7 +5612,7 @@ export class TalariaDataFoundation implements DataFoundation {
         ? Math.min(parsed.cutoffTs, parsed.maxEventTs)
         : parsed.cutoffTs;
     const isLiveQuery = Math.abs(nowTs - liveRefTs) <= tfMs * 4;
-    if (this.readOnly || !this.autoBackfillOnEmpty || !isLiveQuery) {
+    if (this.readOnly || parsed.localOnly || !this.autoBackfillOnEmpty || !isLiveQuery) {
       return view;
     }
 

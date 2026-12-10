@@ -13,6 +13,8 @@ import type {
     DrawingToolTemplate,
     DrawingTypeKey,
     IDrawingsRendererPort,
+    IntersectionBar,
+    IntersectionHistoryProvider,
     IntersectionRangeConfig,
     LineIntersectionHighlight,
     Projector,
@@ -28,6 +30,7 @@ import {
     drawingGeometryKey,
     getDrawingType,
     isIntersectionLineType,
+    mergeIntersectionBars,
     resetDrawingSettings,
     shownOnTimeframe,
     Callout,
@@ -179,6 +182,11 @@ export class UserDrawingController implements IDrawingsRendererPort {
     private drawingActions: ((drawingId: string) => DrawingActionView[]) | null = null;
     /** Cached on-demand K-line intersection highlights per drawing id (data-space points). */
     private readonly intersectionHighlights = new Map<string, LineIntersectionHighlight>();
+    private intersectionHistoryProvider: IntersectionHistoryProvider | null = null;
+    private archivedOlderBars: readonly IntersectionBar[] | null = null;
+    private archivedOlderBarsPromise: Promise<readonly IntersectionBar[]> | null = null;
+    private intersectionEpoch = 0;
+    private readonly intersectionSeqById = new Map<string, number>();
 
     constructor(
         private readonly toolbarHost: HTMLElement, // the left gutter (docked toolbar)
@@ -310,6 +318,7 @@ export class UserDrawingController implements IDrawingsRendererPort {
             const d = this.drawings.find((it) => it.id === id);
             if (!d || !d.visible || drawingGeometryKey(d) !== hl.geometryKey) {
                 this.intersectionHighlights.delete(id);
+                this.bumpIntersectionSeq(id);
             }
         }
         // The edited drawing can vanish from under the editor (deleted, erased, undone) — take the
@@ -454,23 +463,113 @@ export class UserDrawingController implements IDrawingsRendererPort {
         return hit ? { id: hit.id, type: hit.type } : null;
     }
 
+    setIntersectionHistoryProvider(provider: IntersectionHistoryProvider | null): void {
+        this.intersectionHistoryProvider = provider;
+        this.archivedOlderBars = null;
+        this.archivedOlderBarsPromise = null;
+        this.intersectionEpoch += 1;
+    }
+
+    private bumpIntersectionSeq(id: string): number {
+        const next = (this.intersectionSeqById.get(id) ?? 0) + 1;
+        this.intersectionSeqById.set(id, next);
+        return next;
+    }
+
+    private fetchArchivedOlderBars(earliestLoadedTime: number | null, epoch: number): Promise<readonly IntersectionBar[]> {
+        if (this.archivedOlderBars !== null) return Promise.resolve(this.archivedOlderBars);
+        if (this.archivedOlderBarsPromise) return this.archivedOlderBarsPromise;
+        const provider = this.intersectionHistoryProvider;
+        if (!provider) return Promise.resolve([]);
+        let rawPromise: Promise<readonly IntersectionBar[]>;
+        try {
+            rawPromise = Promise.resolve(provider(earliestLoadedTime));
+        } catch {
+            return Promise.resolve([]);
+        }
+        const pending = rawPromise
+            .catch(() => [] as readonly IntersectionBar[])
+            .then((bars) => {
+                if (this.intersectionEpoch === epoch) {
+                    this.archivedOlderBars = bars;
+                }
+                return bars;
+            })
+            .finally(() => {
+                if (this.archivedOlderBarsPromise === pending) {
+                    this.archivedOlderBarsPromise = null;
+                }
+            });
+        this.archivedOlderBarsPromise = pending;
+        return pending;
+    }
+
     computeLineIntersections(id: string, config: IntersectionRangeConfig): LineIntersectionHighlight | null {
         const d = this.drawings.find((it) => it.id === id);
         if (!d || !isIntersectionLineType(d.type)) return null;
+        const seq = this.bumpIntersectionSeq(id);
         const proj = this.deps.projector();
-        const bars = proj.barsInRange?.(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY) ?? [];
-        const hl = evalLineIntersections(d, bars, proj, config);
+        const loadedBars = proj.barsInRange?.(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY) ?? [];
+        const initialBars = this.archivedOlderBars
+            ? mergeIntersectionBars(this.archivedOlderBars, loadedBars)
+            : loadedBars;
+        const hl = evalLineIntersections(d, initialBars, proj, config);
         if (hl) this.intersectionHighlights.set(id, hl);
         else this.intersectionHighlights.delete(id);
         this.render();
+
+        if (hl && this.intersectionHistoryProvider && this.archivedOlderBars === null) {
+            const epoch = this.intersectionEpoch;
+            const geomKey = hl.geometryKey;
+            const earliestLoadedTime = loadedBars[0]?.time ?? null;
+            void this.fetchArchivedOlderBars(earliestLoadedTime, epoch).then((older) => {
+                if (older.length === 0) return;
+                if (this.intersectionEpoch !== epoch || this.intersectionSeqById.get(id) !== seq) return;
+                const live = this.drawings.find((it) => it.id === id);
+                if (!live || !live.visible || drawingGeometryKey(live) !== geomKey) return;
+                if (!this.intersectionHighlights.has(id)) return;
+                const freshProj = this.deps.projector();
+                const freshLoaded = freshProj.barsInRange?.(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY) ?? [];
+                const merged = mergeIntersectionBars(older, freshLoaded);
+                const fullHl = evalLineIntersections(live, merged, freshProj, hl.config);
+                if (fullHl) {
+                    this.intersectionHighlights.set(id, fullHl);
+                    this.render();
+                }
+            });
+        }
         return hl;
     }
 
+    recomputeLineIntersections(): void {
+        if (this.intersectionHighlights.size === 0) return;
+        const proj = this.deps.projector();
+        const loadedBars = proj.barsInRange?.(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY) ?? [];
+        const merged = mergeIntersectionBars(this.archivedOlderBars ?? [], loadedBars);
+        for (const [id, prev] of [...this.intersectionHighlights]) {
+            const d = this.drawings.find((it) => it.id === id);
+            if (!d || !d.visible || drawingGeometryKey(d) !== prev.geometryKey) {
+                this.intersectionHighlights.delete(id);
+                this.bumpIntersectionSeq(id);
+                continue;
+            }
+            const next = evalLineIntersections(d, merged, proj, prev.config);
+            if (next) this.intersectionHighlights.set(id, next);
+            else this.intersectionHighlights.delete(id);
+        }
+        this.render();
+    }
+
     clearLineIntersections(id: string): void {
+        this.bumpIntersectionSeq(id);
         if (this.intersectionHighlights.delete(id)) this.render();
     }
 
     clearAllLineIntersections(): void {
+        this.intersectionEpoch += 1;
+        this.intersectionSeqById.clear();
+        this.archivedOlderBars = null;
+        this.archivedOlderBarsPromise = null;
         if (this.intersectionHighlights.size === 0) return;
         this.intersectionHighlights.clear();
         this.render();
@@ -1059,7 +1158,11 @@ export class UserDrawingController implements IDrawingsRendererPort {
         if (same) return;
         this.lifted = new Set(moving);
         // Dragging a line invalidates its cached intersections instead of recomputing at 60fps.
-        for (const id of moving) this.intersectionHighlights.delete(id);
+        for (const id of moving) {
+            if (this.intersectionHighlights.delete(id)) {
+                this.bumpIntersectionSeq(id);
+            }
+        }
         this.invalidateSlices();
     }
 
@@ -1194,6 +1297,10 @@ export class UserDrawingController implements IDrawingsRendererPort {
         this.seriesGwUnsub = null;
         this.seriesGw = null;
         this.intentCb = null;
+        this.intersectionEpoch += 1;
+        this.intersectionSeqById.clear();
+        this.archivedOlderBars = null;
+        this.archivedOlderBarsPromise = null;
         this.intersectionHighlights.clear();
         this.drawings = [];
     }

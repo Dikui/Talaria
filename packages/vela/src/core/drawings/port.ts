@@ -4,7 +4,7 @@ import type { SnapMode } from './geometry';
 import type { DrawingSeriesGateway } from './series';
 import type { ToolbarDefinition } from './toolbar';
 import type { DrawingToolDefaults, DrawingToolTemplate } from './defaults';
-import type { IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
+import type { IntersectionHistoryProvider, IntersectionRangeConfig, LineIntersectionHighlight } from './intersections';
 
 /**
  * The renderer-local drawing MODES beyond an armed tool: the transient measure ruler,
@@ -118,6 +118,8 @@ export interface IDrawingsRendererPort {
     getLineIntersections?(id: string): LineIntersectionHighlight | null;
     /** Open the custom intersection-range popover anchored near `(clientX, clientY)` or the drawing. */
     openIntersectionPopover?(id: string, clientX?: number, clientY?: number): void;
+    /** Register an optional async loader supplying locally archived bars older than the chart's loaded head. */
+    setIntersectionHistoryProvider?(provider: IntersectionHistoryProvider | null): void;
     /** Display another chart's in-progress placement as a GHOST at reduced opacity
      *  (`null` clears it) — the drawings-sync twin of `setExternalCrosshair`. Never a
      *  store drawing: no selection, no hit-testing, no persistence. Optional — a

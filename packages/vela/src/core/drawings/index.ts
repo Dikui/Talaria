@@ -167,6 +167,8 @@ export {
     INTERSECTION_RANGE_PRESETS,
     isIntersectionLineType,
     isSameIntersectionConfig,
+    isWhitespaceGapBar,
+    mergeIntersectionBars,
     sanitizeIntersectionConfig,
     drawingGeometryKey,
     computeAtr14,
@@ -174,6 +176,7 @@ export {
     type IntersectionRangeUnit,
     type IntersectionRangeConfig,
     type IntersectionBar,
+    type IntersectionHistoryProvider,
     type LineIntersectionPoint,
     type LineIntersectionHighlight,
 } from './intersections';

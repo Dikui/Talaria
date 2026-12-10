@@ -671,7 +671,7 @@ export class CoreStateStore {
     const params: Array<string | number> = [instrumentId];
 
     if (timeframe !== undefined) {
-      conditions.push("(timeframe = ? OR timeframe IS NULL)");
+      conditions.push("(timeframe = ? OR timeframe IS NULL OR source = 'HUMAN')");
       params.push(timeframe);
     }
 

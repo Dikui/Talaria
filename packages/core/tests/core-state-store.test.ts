@@ -681,4 +681,61 @@ describe("CoreStateStore", () => {
     expect(store2.listWatchlists({ includeInactive: true })).toHaveLength(1);
     store2.close();
   });
+
+  it("returns HUMAN overlays across all timeframes while keeping SCRIPT overlays timeframe-scoped", () => {
+    const dbPath = makeTempDbPath();
+    const store = new CoreStateStore({ dbPath });
+    const baseTs = 1_700_000_000_000;
+
+    store.upsertOverlay({
+      overlayId: "ov-human-legacy-tf",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human 15m Legacy",
+      geometry: { kind: "key_level", price: "50000" as never, startTs: baseTs },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    store.upsertOverlay({
+      overlayId: "ov-human-universal",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Human Universal",
+      geometry: { kind: "key_level", price: "51000" as never, startTs: baseTs },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    store.upsertOverlay({
+      overlayId: "ov-script-15m",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      kind: "key_level",
+      source: "SCRIPT",
+      pluginId: "structure.swing-key-level",
+      title: "Script 15m",
+      geometry: { kind: "key_level", price: "52000" as never, startTs: baseTs },
+      lineage: [],
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+
+    const on1h = store.listOverlays("BINANCE:BTC-USDT-PERP", "1h");
+    expect(on1h.map((o) => o.overlayId)).toEqual(["ov-human-legacy-tf", "ov-human-universal"]);
+
+    const on15m = store.listOverlays("BINANCE:BTC-USDT-PERP", "15m");
+    expect(on15m.map((o) => o.overlayId)).toEqual([
+      "ov-human-legacy-tf",
+      "ov-human-universal",
+      "ov-script-15m",
+    ]);
+    store.close();
+  });
 });
