@@ -999,4 +999,148 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
       );
     });
   });
+
+  it("shows loading, refreshed confirmation, timestamp update, and auto-reset for instant onRefresh in zh-CN and en", async () => {
+    const initialTs = 1_700_000_000_000;
+    for (const locale of ["zh-CN", "en"] as const) {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(1_700_000_500_000);
+        const onRefresh = vi.fn(async () => true);
+        const { unmount } = render(
+          <SystemHealthPanel
+            open={true}
+            onClose={() => {}}
+            systemHealth={makeHealthySummary({ updatedTs: initialTs })}
+            systemAnomalies={[]}
+            instruments={INSTRUMENTS}
+            locale={locale}
+            onRefresh={onRefresh}
+          />,
+        );
+
+        const refreshBtn = screen.getByTestId("system-health-refresh") as HTMLButtonElement;
+        const updatedAtEl = screen.getByTestId("system-health-updated-at");
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("idle");
+        expect(refreshBtn.disabled).toBe(false);
+        expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+
+        await act(async () => {
+          fireEvent.click(refreshBtn);
+          await Promise.resolve();
+        });
+
+        expect(onRefresh).toHaveBeenCalledTimes(1);
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("refreshing");
+        expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+        expect(refreshBtn.disabled).toBe(true);
+        expect(refreshBtn.textContent).toContain(locale === "zh-CN" ? "刷新中..." : "Refreshing...");
+        expect(refreshBtn.querySelector(".spin-icon")).toBeTruthy();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(350);
+        });
+
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("success");
+        expect(refreshBtn.getAttribute("aria-busy")).toBe("false");
+        expect(refreshBtn.disabled).toBe(false);
+        expect(refreshBtn.textContent).toContain(locale === "zh-CN" ? "已刷新" : "Refreshed");
+        expect(updatedAtEl.textContent).toContain("2023-11-14 22:21:40 UTC");
+        expect(updatedAtEl.classList.contains("is-just-refreshed")).toBe(true);
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1850);
+        });
+
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("idle");
+        expect(refreshBtn.textContent).toContain(locale === "zh-CN" ? "刷新状态" : "Refresh");
+        expect(updatedAtEl.classList.contains("is-just-refreshed")).toBe(false);
+        unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("shows error feedback without advancing timestamp when refresh returns false, throws, or gateway fails", async () => {
+    const initialTs = 1_700_000_000_000;
+    for (const mode of ["false", "throw"] as const) {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(1_700_000_500_000);
+        const onRefresh = vi.fn(async () => {
+          if (mode === "throw") {
+            throw new Error("network down");
+          }
+          return false;
+        });
+        const { unmount } = render(
+          <SystemHealthPanel
+            open={true}
+            onClose={() => {}}
+            systemHealth={makeHealthySummary({ updatedTs: initialTs })}
+            systemAnomalies={[]}
+            instruments={INSTRUMENTS}
+            locale="zh-CN"
+            onRefresh={onRefresh}
+          />,
+        );
+
+        const refreshBtn = screen.getByTestId("system-health-refresh") as HTMLButtonElement;
+        const updatedAtEl = screen.getByTestId("system-health-updated-at");
+
+        await act(async () => {
+          fireEvent.click(refreshBtn);
+          await Promise.resolve();
+        });
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("refreshing");
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(350);
+        });
+
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("error");
+        expect(refreshBtn.disabled).toBe(false);
+        expect(refreshBtn.textContent).toContain("刷新失败");
+        expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2650);
+        });
+
+        expect(refreshBtn.getAttribute("data-refresh-state")).toBe("idle");
+        expect(refreshBtn.textContent).toContain("刷新状态");
+        unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    // Integrated App test: gatewayClient.getSystemHealth rejects on manual refresh
+    const { client } = makeMockGatewayClient({
+      initialSummary: makeHealthySummary({ updatedTs: initialTs }),
+    });
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+        canMountWorkspace={() => false}
+      />,
+    );
+
+    const trigger = await screen.findByTestId("statusbar-health-trigger");
+    fireEvent.click(trigger);
+    const refreshBtn = (await screen.findByTestId("system-health-refresh")) as HTMLButtonElement;
+    const updatedAtEl = screen.getByTestId("system-health-updated-at");
+
+    vi.mocked(client.getSystemHealth!).mockRejectedValueOnce(new Error("Gateway 503"));
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(refreshBtn.getAttribute("data-refresh-state")).toBe("error");
+    });
+    expect(refreshBtn.textContent).toContain("Refresh failed");
+    expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+  });
 });

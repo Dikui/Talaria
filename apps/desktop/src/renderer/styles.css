@@ -6610,6 +6610,69 @@ body,
   gap: 4px;
 }
 
+.system-health-refresh-btn {
+  min-width: 82px;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.08s ease;
+}
+
+.system-health-refresh-btn:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: var(--talaria-accent);
+}
+
+.system-health-refresh-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.system-health-refresh-btn.is-refreshing,
+.system-health-refresh-btn:disabled {
+  cursor: wait;
+  opacity: 0.85;
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--talaria-accent);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.system-health-refresh-btn.is-success {
+  border-color: rgba(16, 185, 129, 0.48);
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.theme-light .system-health-refresh-btn.is-success {
+  color: #059669;
+  border-color: rgba(5, 150, 105, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.system-health-refresh-btn.is-error {
+  border-color: rgba(239, 68, 68, 0.48);
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.theme-light .system-health-refresh-btn.is-error {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.system-health-updated-at {
+  transition: color 0.2s ease;
+}
+
+.system-health-updated-at.is-just-refreshed {
+  color: #10b981;
+}
+
+.theme-light .system-health-updated-at.is-just-refreshed {
+  color: #059669;
+}
+
 .system-health-close-btn {
   display: inline-flex;
   align-items: center;

@@ -267,7 +267,7 @@ export interface WorkbenchContextValue {
   refreshWakeupState?(): Promise<void>;
   setSystemHealthPanelOpen?(open: boolean): void;
   toggleSystemHealthPanel?(): void;
-  refreshSystemHealth?(): Promise<void>;
+  refreshSystemHealth?(): Promise<boolean | void>;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

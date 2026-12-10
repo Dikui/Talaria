@@ -714,6 +714,9 @@ export interface WorkbenchMessages {
     readonly panelTitle: string;
     readonly panelSubtitle: string;
     readonly refreshBtn: string;
+    readonly refreshingBtn: string;
+    readonly refreshedBtn: string;
+    readonly refreshFailedBtn: string;
     readonly closeBtnAria: string;
     readonly updatedLabel: (timeStr: string) => string;
     readonly affectedInstrumentsHeading: string;
@@ -1722,6 +1725,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     panelTitle: "系统健康与异常监控",
     panelSubtitle: "只读观测面板 · 恢复稳定后自动消警",
     refreshBtn: "刷新状态",
+    refreshingBtn: "刷新中...",
+    refreshedBtn: "已刷新",
+    refreshFailedBtn: "刷新失败",
     closeBtnAria: "关闭系统健康面板",
     updatedLabel: (timeStr) => `更新于 ${timeStr}`,
     affectedInstrumentsHeading: "受影响标的（已暂停预警）",
@@ -2750,6 +2756,9 @@ const EN_MESSAGES: WorkbenchMessages = {
     panelTitle: "System Health & Anomaly Monitor",
     panelSubtitle: "Read-only observer · auto-resolves on stable recovery",
     refreshBtn: "Refresh",
+    refreshingBtn: "Refreshing...",
+    refreshedBtn: "Refreshed",
+    refreshFailedBtn: "Refresh failed",
     closeBtnAria: "Close system health panel",
     updatedLabel: (timeStr) => `Updated ${timeStr}`,
     affectedInstrumentsHeading: "Affected Instruments",

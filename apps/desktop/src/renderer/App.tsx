@@ -3067,11 +3067,21 @@ export function App({
     };
   }, [gatewayClient, handleNotificationNavigation]);
 
-  const refreshSystemHealth = useCallback(async () => {
+  const refreshSystemHealth = useCallback(async (): Promise<boolean> => {
+    let healthFailed = false;
+    let anomaliesFailed = false;
     const [nextSummary, nextAnomalies, nextFeeds] = await Promise.all([
-      gatewayClient.getSystemHealth ? gatewayClient.getSystemHealth().catch(() => null) : null,
+      gatewayClient.getSystemHealth
+        ? gatewayClient.getSystemHealth().catch(() => {
+            healthFailed = true;
+            return null;
+          })
+        : null,
       gatewayClient.listSystemAnomalies
-        ? gatewayClient.listSystemAnomalies({ limit: 500 }).catch(() => null)
+        ? gatewayClient.listSystemAnomalies({ limit: 500 }).catch(() => {
+            anomaliesFailed = true;
+            return null;
+          })
         : null,
       gatewayClient.getFeedStatuses ? gatewayClient.getFeedStatuses().catch(() => null) : null,
     ]);
@@ -3084,9 +3094,10 @@ export function App({
     if (nextFeeds) {
       setFeedStatuses(nextFeeds);
     }
+    return !healthFailed && !anomaliesFailed;
   }, [gatewayClient]);
 
-  const refreshSystemHealthRef = useRef<(() => Promise<void>) | null>(null);
+  const refreshSystemHealthRef = useRef<(() => Promise<boolean>) | null>(null);
   refreshSystemHealthRef.current = refreshSystemHealth;
 
   const toggleSystemHealthPanel = useCallback(() => {

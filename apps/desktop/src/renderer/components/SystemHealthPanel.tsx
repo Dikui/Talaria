@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -41,6 +41,12 @@ const SEVERITY_ORDER: Readonly<Record<AnomalySeverity, number>> = {
   warn: 2,
   info: 1,
 };
+
+const MIN_REFRESH_VISUAL_MS = 320;
+const REFRESH_SUCCESS_DISPLAY_MS = 1800;
+const REFRESH_ERROR_DISPLAY_MS = 2600;
+
+type RefreshFeedbackState = "idle" | "refreshing" | "success" | "error";
 
 const CHECK_STATUS_ORDER: Readonly<Record<ComponentCheckStatus, number>> = {
   fail: 3,
@@ -154,7 +160,7 @@ export interface SystemHealthPanelProps {
   readonly locale?: WorkbenchLocale;
   readonly onFocusInstrument?: (instrumentId: string) => void;
   readonly onOpenDownloads?: (instrument?: Instrument) => void;
-  readonly onRefresh?: () => Promise<void> | void;
+  readonly onRefresh?: () => Promise<boolean | void> | boolean | void;
 }
 
 export function SystemHealthPanel(props: SystemHealthPanelProps) {
@@ -185,7 +191,42 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
   const [collapsedCategories, setCollapsedCategories] = useState<ReadonlySet<AnomalyCategory>>(
     () => new Set(),
   );
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshState, setRefreshState] = useState<RefreshFeedbackState>("idle");
+  const [lastSyncedTs, setLastSyncedTs] = useState<number | null>(null);
+  const mountedRef = useRef(true);
+  const refreshResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshMinDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (refreshResetTimerRef.current !== null) {
+        clearTimeout(refreshResetTimerRef.current);
+        refreshResetTimerRef.current = null;
+      }
+      if (refreshMinDelayTimerRef.current !== null) {
+        clearTimeout(refreshMinDelayTimerRef.current);
+        refreshMinDelayTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      refreshSeqRef.current += 1;
+      if (refreshResetTimerRef.current !== null) {
+        clearTimeout(refreshResetTimerRef.current);
+        refreshResetTimerRef.current = null;
+      }
+      if (refreshMinDelayTimerRef.current !== null) {
+        clearTimeout(refreshMinDelayTimerRef.current);
+        refreshMinDelayTimerRef.current = null;
+      }
+      setRefreshState("idle");
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -290,14 +331,64 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
   };
 
   const handleRefresh = async () => {
-    if (!onRefresh || refreshing) return;
-    setRefreshing(true);
+    if (!onRefresh || refreshState === "refreshing") return;
+    if (refreshResetTimerRef.current !== null) {
+      clearTimeout(refreshResetTimerRef.current);
+      refreshResetTimerRef.current = null;
+    }
+    if (refreshMinDelayTimerRef.current !== null) {
+      clearTimeout(refreshMinDelayTimerRef.current);
+      refreshMinDelayTimerRef.current = null;
+    }
+    const seq = ++refreshSeqRef.current;
+    const startedAt = Date.now();
+    setRefreshState("refreshing");
+
+    let ok = true;
     try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
+      const result = await onRefresh();
+      if (result === false) {
+        ok = false;
+      }
+    } catch {
+      ok = false;
+    }
+
+    const remainingMs = MIN_REFRESH_VISUAL_MS - (Date.now() - startedAt);
+    if (remainingMs > 0) {
+      await new Promise<void>((resolve) => {
+        refreshMinDelayTimerRef.current = setTimeout(() => {
+          refreshMinDelayTimerRef.current = null;
+          resolve();
+        }, remainingMs);
+      });
+    }
+
+    if (!mountedRef.current || refreshSeqRef.current !== seq) {
+      return;
+    }
+
+    if (ok) {
+      setLastSyncedTs(Date.now());
+      setRefreshState("success");
+      refreshResetTimerRef.current = setTimeout(() => {
+        refreshResetTimerRef.current = null;
+        if (mountedRef.current && refreshSeqRef.current === seq) {
+          setRefreshState("idle");
+        }
+      }, REFRESH_SUCCESS_DISPLAY_MS);
+    } else {
+      setRefreshState("error");
+      refreshResetTimerRef.current = setTimeout(() => {
+        refreshResetTimerRef.current = null;
+        if (mountedRef.current && refreshSeqRef.current === seq) {
+          setRefreshState("idle");
+        }
+      }, REFRESH_ERROR_DISPLAY_MS);
     }
   };
+
+  const effectiveUpdatedTs = Math.max(systemHealth.updatedTs, lastSyncedTs ?? 0);
 
   const resolveInstrumentObject = (anomaly: SystemAnomalyRecord): Instrument | undefined => {
     if (anomaly.instrumentId) {
@@ -335,9 +426,14 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
           </div>
           <div className="system-health-subtitle">
             <span>{t.panelSubtitle}</span>
-            {systemHealth.updatedTs > 0 && (
-              <span className="mono-small">
-                · {t.updatedLabel(formatHealthUtcTimestamp(systemHealth.updatedTs))}
+            {effectiveUpdatedTs > 0 && (
+              <span
+                className={`mono-small system-health-updated-at${
+                  refreshState === "success" ? " is-just-refreshed" : ""
+                }`}
+                data-testid="system-health-updated-at"
+              >
+                · {t.updatedLabel(formatHealthUtcTimestamp(effectiveUpdatedTs))}
               </span>
             )}
           </div>
@@ -346,17 +442,33 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
           {onRefresh && (
             <button
               type="button"
-              className="btn-secondary btn-xs"
+              className={`btn-secondary btn-xs system-health-refresh-btn is-${refreshState}`}
               data-testid="system-health-refresh"
-              disabled={refreshing}
+              data-refresh-state={refreshState}
+              aria-busy={refreshState === "refreshing"}
+              disabled={refreshState === "refreshing"}
               onClick={() => void handleRefresh()}
             >
-              <RefreshCw
-                size={12}
-                className={refreshing ? "spin-icon" : undefined}
-                aria-hidden="true"
-              />
-              <span>{t.refreshBtn}</span>
+              {refreshState === "success" ? (
+                <CheckCircle2 size={12} aria-hidden="true" />
+              ) : refreshState === "error" ? (
+                <AlertTriangle size={12} aria-hidden="true" />
+              ) : (
+                <RefreshCw
+                  size={12}
+                  className={refreshState === "refreshing" ? "spin-icon" : undefined}
+                  aria-hidden="true"
+                />
+              )}
+              <span>
+                {refreshState === "refreshing"
+                  ? t.refreshingBtn
+                  : refreshState === "success"
+                    ? t.refreshedBtn
+                    : refreshState === "error"
+                      ? t.refreshFailedBtn
+                      : t.refreshBtn}
+              </span>
             </button>
           )}
           <button
