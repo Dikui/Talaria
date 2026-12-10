@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bot, Layers, Sparkles } from "lucide-react";
 import { OUTPUT_SOURCES } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
+import { formatLocalTimestamp } from "../lib/format.js";
 import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
 
 export interface ProposalDraftInboxPanelProps {
@@ -316,7 +317,7 @@ export function ProposalDraftInboxPanel({
               {t.snapshotStats(
                 inspectedSnapshot.barCount,
                 inspectedSnapshot.derivativeCount,
-                new Date(inspectedSnapshot.cutoffTs).toISOString(),
+                formatLocalTimestamp(inspectedSnapshot.cutoffTs),
               )}
             </div>
             <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>

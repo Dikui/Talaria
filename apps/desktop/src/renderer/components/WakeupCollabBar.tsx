@@ -12,6 +12,7 @@ import type {
 } from "@talaria/types";
 import type { ChartWakeupSelection } from "../../chart/vela-cell-bridge.js";
 import { copyTextToClipboard } from "../lib/clipboard.js";
+import { formatLocalDateTimeMinute } from "../lib/format.js";
 import type {
   ExternalAgentActivitySummary,
   TalariaGatewayClient,
@@ -412,7 +413,7 @@ export function WakeupCollabBar({
           <span className="wakeup-long-text">{activeWakeup.note}</span>
           {activeWakeup.analysisMode === "BACKTEST" && (
             <span className="wakeup-cutoff-chip">
-              {t.cutoffLabel}: {formatUtcTimestamp(activeWakeup.cutoffTs)}
+              {t.cutoffLabel}: {formatLocalDateTimeMinute(activeWakeup.cutoffTs)}
             </span>
           )}
         </div>
@@ -506,7 +507,7 @@ export function WakeupCollabBar({
                     <span className="mono-small">{item.instrumentId}</span>
                     <span className="mono-small">{item.timeframe}</span>
                     <span className="wakeup-history-ts">
-                      {formatUtcTimestamp(item.createdTs)}
+                      {formatLocalDateTimeMinute(item.createdTs)}
                     </span>
                   </div>
                   <div className="wakeup-history-item-body">

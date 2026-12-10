@@ -105,8 +105,50 @@ export function formatSignedDecimal(raw: string | undefined, decimals = 4): stri
   return `${num >= 0 ? "+" : ""}${num.toFixed(decimals)}`;
 }
 
-export function formatUtcMinuteLabel(ts: number): string {
-  return `${new Date(ts).toISOString().slice(5, 16).replace("T", " ")}Z`;
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function toValidLocalDate(ts: number): Date | null {
+  if (!Number.isFinite(ts) || ts <= 0) return null;
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Formats an epoch millisecond timestamp in local system time as `YYYY-MM-DD HH:mm:ss`.
+ */
+export function formatLocalTimestamp(ts: number): string {
+  const d = toValidLocalDate(ts);
+  if (!d) return "—";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/**
+ * Formats an epoch millisecond timestamp in local system time as `YYYY-MM-DD HH:mm`.
+ */
+export function formatLocalDateTimeMinute(ts: number): string {
+  const d = toValidLocalDate(ts);
+  if (!d) return "—";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * Formats an epoch millisecond timestamp in local system time as `MM-DD HH:mm`.
+ */
+export function formatLocalMinuteLabel(ts: number): string {
+  const d = toValidLocalDate(ts);
+  if (!d) return "—";
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * Formats an epoch millisecond timestamp in local system time as `HH:mm:ss`.
+ */
+export function formatLocalTimeSeconds(ts: number): string {
+  const d = toValidLocalDate(ts);
+  if (!d) return "—";
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function summarizePluginParams(

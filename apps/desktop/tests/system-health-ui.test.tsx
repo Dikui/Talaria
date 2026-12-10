@@ -32,7 +32,7 @@ import {
   type WebSocketLike,
 } from "../src/electron/desktop-monitor.js";
 import { App } from "../src/renderer/App.js";
-import { SystemHealthPanel } from "../src/renderer/components/SystemHealthPanel.js";
+import { SystemHealthPanel, formatHealthTimestamp } from "../src/renderer/components/SystemHealthPanel.js";
 import { HttpGatewayClient, type TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
 import type { DesktopNotificationTarget, TalariaBridge } from "../src/shared/bridge.js";
 
@@ -1023,7 +1023,8 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
         const updatedAtEl = screen.getByTestId("system-health-updated-at");
         expect(refreshBtn.getAttribute("data-refresh-state")).toBe("idle");
         expect(refreshBtn.disabled).toBe(false);
-        expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+        expect(updatedAtEl.textContent).toContain(formatHealthTimestamp(initialTs));
+        expect(updatedAtEl.textContent).not.toContain("UTC");
 
         await act(async () => {
           fireEvent.click(refreshBtn);
@@ -1045,7 +1046,8 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
         expect(refreshBtn.getAttribute("aria-busy")).toBe("false");
         expect(refreshBtn.disabled).toBe(false);
         expect(refreshBtn.textContent).toContain(locale === "zh-CN" ? "已刷新" : "Refreshed");
-        expect(updatedAtEl.textContent).toContain("2023-11-14 22:21:40 UTC");
+        expect(updatedAtEl.textContent).toContain(formatHealthTimestamp(1_700_000_500_000));
+        expect(updatedAtEl.textContent).not.toContain("UTC");
         expect(updatedAtEl.classList.contains("is-just-refreshed")).toBe(true);
 
         await act(async () => {
@@ -1102,7 +1104,8 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
         expect(refreshBtn.getAttribute("data-refresh-state")).toBe("error");
         expect(refreshBtn.disabled).toBe(false);
         expect(refreshBtn.textContent).toContain("刷新失败");
-        expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+        expect(updatedAtEl.textContent).toContain(formatHealthTimestamp(initialTs));
+        expect(updatedAtEl.textContent).not.toContain("UTC");
 
         await act(async () => {
           await vi.advanceTimersByTimeAsync(2650);
@@ -1141,7 +1144,8 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
       expect(refreshBtn.getAttribute("data-refresh-state")).toBe("error");
     });
     expect(refreshBtn.textContent).toContain("Refresh failed");
-    expect(updatedAtEl.textContent).toContain("2023-11-14 22:13:20 UTC");
+    expect(updatedAtEl.textContent).toContain(formatHealthTimestamp(initialTs));
+    expect(updatedAtEl.textContent).not.toContain("UTC");
   });
 
   it("triggers OS test notification from SystemHealthPanel and shows actionable guidance on failure", async () => {
@@ -1197,5 +1201,18 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
     const errBanner = screen.getByTestId("system-health-test-notification-error");
     expect(errBanner.textContent).toContain("UNErrorDomain error 1");
     expect(errBanner.textContent).toContain("系统设置 → 通知");
+  });
+
+  it("formats system health timestamps in local timezone without UTC suffix and handles invalid inputs", () => {
+    const ts = 1_700_000_000_000;
+    const d = new Date(ts);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const expected = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+    expect(formatHealthTimestamp(ts)).toBe(expected);
+    expect(formatHealthTimestamp(ts)).not.toContain("UTC");
+    expect(formatHealthTimestamp(0)).toBe("—");
+    expect(formatHealthTimestamp(-1)).toBe("—");
+    expect(formatHealthTimestamp(Number.NaN)).toBe("—");
   });
 });

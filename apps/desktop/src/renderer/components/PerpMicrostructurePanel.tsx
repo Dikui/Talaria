@@ -4,6 +4,7 @@ import {
   formatCompactValue,
   formatDisplayPrice,
   formatFundingPct,
+  formatLocalTimeSeconds,
   formatRatioValue,
   formatSignedDecimal,
 } from "../lib/format.js";
@@ -199,7 +200,7 @@ export function PerpMicrostructurePanel({
                   </span>
                   <span className="mono-small">${formatCompactValue(liq.notional)}</span>
                   <span className="muted-count">
-                    {new Date(liq.tsEvent).toISOString().slice(11, 19)}Z
+                    {formatLocalTimeSeconds(liq.tsEvent)}
                   </span>
                 </div>
               ))}

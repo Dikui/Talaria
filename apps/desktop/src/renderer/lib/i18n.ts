@@ -995,7 +995,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   chartStaleBarsBadge: (missingClosedCount) =>
     missingClosedCount <= 99 ? `落后 ${missingClosedCount} 根 · 刷新` : "K线滞后 · 刷新",
   chartStaleBarsTooltip: (latestLabel, missingClosedCount) =>
-    `最新 K 线停留在 ${latestLabel} UTC，已落后至少 ${missingClosedCount} 根已收盘 K 线，点击立即刷新`,
+    `最新 K 线停留在 ${latestLabel}，已落后至少 ${missingClosedCount} 根已收盘 K 线，点击立即刷新`,
   downloadJobsHeading: "下载任务队列",
   downloadActiveJobsBadge: (activeCount) => `${activeCount} 进行中`,
   emptyDownloadJobs: "暂无后台数据下载任务，请在上方选择标的后开始下载。",
@@ -2112,7 +2112,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   chartStaleBarsBadge: (missingClosedCount) =>
     missingClosedCount <= 99 ? `${missingClosedCount} bar(s) behind · Refresh` : "Stale bars · Refresh",
   chartStaleBarsTooltip: (latestLabel, missingClosedCount) =>
-    `Latest bar is at ${latestLabel} UTC (at least ${missingClosedCount} closed bar(s) behind). Click to refresh.`,
+    `Latest bar is at ${latestLabel} (at least ${missingClosedCount} closed bar(s) behind). Click to refresh.`,
   downloadJobsHeading: "Download Queue",
   downloadActiveJobsBadge: (activeCount) => `${activeCount} active`,
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",

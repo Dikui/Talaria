@@ -18,6 +18,7 @@ import {
   type SnapshotReason,
 } from "@talaria/types";
 import { useWorkbench, type IndicatorAlertPrefill } from "../context/WorkbenchContext.js";
+import { formatLocalTimeSeconds, formatLocalTimestamp } from "../lib/format.js";
 import {
   buildPluginParamDraft,
   coercePluginParamDraft,
@@ -1171,7 +1172,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                       {trig.snapshotId}
                     </button>
                     <span className="muted-count">
-                      {new Date(trig.tsTriggered).toISOString().slice(11, 19)}Z
+                      {formatLocalTimeSeconds(trig.tsTriggered)}
                     </span>
                   </div>
                 </div>
@@ -1201,7 +1202,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 {t.snapshotStats(
                   inspectedSnapshot.barCount,
                   inspectedSnapshot.derivativeCount,
-                  new Date(inspectedSnapshot.cutoffTs).toISOString(),
+                  formatLocalTimestamp(inspectedSnapshot.cutoffTs),
                 )}
               </div>
               <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>
@@ -1283,7 +1284,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                       {snap.instrumentId} · {snap.timeframe}
                     </span>
                     <span className="muted-count">
-                      {new Date(snap.createdTs).toISOString().slice(0, 19).replace("T", " ")}Z
+                      {formatLocalTimestamp(snap.createdTs)}
                     </span>
                   </div>
                   <div className="snapshot-details mono-small">
@@ -1291,7 +1292,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                       {t.snapshotStats(
                         snap.barCount,
                         snap.derivativeCount,
-                        new Date(snap.cutoffTs).toISOString(),
+                        formatLocalTimestamp(snap.cutoffTs),
                       )}
                     </span>
                     {(liqCount > 0 || obCount > 0) && (
@@ -1325,7 +1326,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                 {t.snapshotStats(
                   inspectedSnapshot.barCount,
                   inspectedSnapshot.derivativeCount,
-                  new Date(inspectedSnapshot.cutoffTs).toISOString(),
+                  formatLocalTimestamp(inspectedSnapshot.cutoffTs),
                 )}
               </div>
               <div className="wrap-anywhere">SHA-256: {inspectedSnapshot.sha256}</div>

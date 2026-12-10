@@ -11,7 +11,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-import { formatDisplayPrice, formatUtcMinuteLabel, timeframeToMs } from "../lib/format.js";
+import { formatDisplayPrice, formatLocalMinuteLabel, timeframeToMs } from "../lib/format.js";
 import {
   buildPluginParamDraft,
   coercePluginParamDraft,
@@ -1392,7 +1392,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                     </div>
                     <div className="research-hit-meta mono-small">
                       <span className="wrap-anywhere">{pluginLabel}</span>
-                      <span>{formatUtcMinuteLabel(hit.activationTs)}</span>
+                      <span>{formatLocalMinuteLabel(hit.activationTs)}</span>
                     </div>
                     <div className="research-hit-bottom mono-small">
                       <span>

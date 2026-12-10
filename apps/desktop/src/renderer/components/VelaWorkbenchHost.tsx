@@ -53,7 +53,7 @@ import {
   type TalariaIntradayRangePreset,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import { timeframeToMs } from "../lib/format.js";
+import { formatLocalTimestamp, timeframeToMs } from "../lib/format.js";
 import type {
   ExternalAgentActivitySummary,
   PluginDescriptor,
@@ -1800,7 +1800,7 @@ export function VelaWorkbenchHost({
               </button>
               {replayState.cursorTime !== null && (
                 <span data-testid="vela-replay-cursor" style={{ color: mutedColor }}>
-                  {new Date(replayState.cursorTime).toISOString()} ({replayState.remaining})
+                  {formatLocalTimestamp(replayState.cursorTime)} ({replayState.remaining})
                 </span>
               )}
             </>
@@ -1873,7 +1873,7 @@ export function VelaWorkbenchHost({
             </span>
             <span className="snapshot-replay-meta">
               {copy.snapshotReplayCutoff}:{" "}
-              {new Date(snapshotReplayState.snapshot.cutoffTs).toISOString()}
+              {formatLocalTimestamp(snapshotReplayState.snapshot.cutoffTs)}
             </span>
             <span className="snapshot-replay-meta">
               {copy.snapshotReplayReason}:{" "}
@@ -1900,7 +1900,7 @@ export function VelaWorkbenchHost({
                 data-testid="vela-snapshot-replay-trigger"
               >
                 {copy.snapshotReplayTriggerBar}:{" "}
-                {new Date(snapshotReplayState.triggerBarTs).toISOString()}
+                {formatLocalTimestamp(snapshotReplayState.triggerBarTs)}
                 {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
               </span>
             )}

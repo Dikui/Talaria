@@ -25,6 +25,7 @@ import { VelaWorkbenchHost, type VelaWorkspaceLike } from "../src/renderer/compo
 import { ExternalAiConnectModal } from "../src/renderer/components/ExternalAiConnectModal.js";
 import { buildWakeupClipboardPacket } from "../src/renderer/components/WakeupCollabBar.js";
 import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
+import { formatLocalMinuteLabel } from "../src/renderer/lib/format.js";
 import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
 import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
 
@@ -1320,7 +1321,9 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       fireEvent.pointerUp(document, { button: 0, clientX: 550, pointerType: "mouse" });
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain(
+      `${formatLocalMinuteLabel(sixtyBars[42]!.time)} ~ ${formatLocalMinuteLabel(sixtyBars[59]!.time)}`,
+    );
 
     // 2. Shift-drag from bar 42 (x = 220) into right whitespace (x = 550) and past plot onto price axis (x = 860)
     rendererSet.mockClear();
@@ -1332,7 +1335,9 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       fireEvent.pointerUp(document, { button: 0, clientX: 860, pointerType: "mouse" });
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain(
+      `${formatLocalMinuteLabel(sixtyBars[42]!.time)} ~ ${formatLocalMinuteLabel(sixtyBars[59]!.time)}`,
+    );
 
     // 3. Pan right so left pre-history whitespace occupies x = 0..250 (`leftLogical = -25`), drag left into pre-history whitespace
     leftLogical = -25;
@@ -1347,7 +1352,9 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       fireEvent.pointerUp(document, { button: 0, clientX: 80, pointerType: "mouse" });
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("6 Bars");
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("10-11 00:00 ~ 10-16 00:00");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain(
+      `${formatLocalMinuteLabel(sixtyBars[0]!.time)} ~ ${formatLocalMinuteLabel(sixtyBars[5]!.time)}`,
+    );
   });
 
   // [medium][regression] Source: user report "我的鼠标移到无K线区域，框图会反向"
@@ -1558,6 +1565,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       fireEvent.pointerUp(document, { button: 0, clientX: 700, pointerType: "mouse" });
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("18 Bars");
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("11-22 00:00 ~ 12-09 00:00");
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain(
+      `${formatLocalMinuteLabel(sixtyBars[42]!.time)} ~ ${formatLocalMinuteLabel(sixtyBars[59]!.time)}`,
+    );
   });
 });

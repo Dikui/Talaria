@@ -26,6 +26,7 @@ import {
   type SystemHealthSummary,
 } from "@talaria/types";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
+import { formatLocalTimestamp } from "../lib/format.js";
 import { getWorkbenchMessages, type WorkbenchLocale, type WorkbenchMessages } from "../lib/i18n.js";
 import type { DesktopNotificationResult } from "../../shared/bridge.js";
 
@@ -58,14 +59,10 @@ const CHECK_STATUS_ORDER: Readonly<Record<ComponentCheckStatus, number>> = {
 };
 
 /**
- * Formats an epoch millisecond timestamp in deterministic UTC `YYYY-MM-DD HH:mm:ss UTC`.
+ * Formats an epoch millisecond timestamp in local timezone `YYYY-MM-DD HH:mm:ss`.
  */
-export function formatHealthUtcTimestamp(ts: number): string {
-  if (!Number.isFinite(ts) || ts <= 0) {
-    return "—";
-  }
-  const iso = new Date(ts).toISOString();
-  return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+export function formatHealthTimestamp(ts: number): string {
+  return formatLocalTimestamp(ts);
 }
 
 /**
@@ -505,7 +502,7 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
                 }`}
                 data-testid="system-health-updated-at"
               >
-                · {t.updatedLabel(formatHealthUtcTimestamp(effectiveUpdatedTs))}
+                · {t.updatedLabel(formatHealthTimestamp(effectiveUpdatedTs))}
               </span>
             )}
           </div>
@@ -667,7 +664,7 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
                       {t.layerLabels[check.sourceLayer]}
                     </span>
                     <span className="health-check-time mono-small">
-                      {formatHealthUtcTimestamp(check.checkedTs)}
+                      {formatHealthTimestamp(check.checkedTs)}
                     </span>
                   </div>
                   <div className="health-check-id mono-small health-wrap-text">
@@ -853,14 +850,14 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
 
                               <div className="health-anomaly-timestamps mono-small">
                                 <span>
-                                  {t.firstSeenLabel}: {formatHealthUtcTimestamp(anomaly.firstSeenTs)}
+                                  {t.firstSeenLabel}: {formatHealthTimestamp(anomaly.firstSeenTs)}
                                 </span>
                                 <span>
-                                  {t.lastSeenLabel}: {formatHealthUtcTimestamp(anomaly.lastSeenTs)}
+                                  {t.lastSeenLabel}: {formatHealthTimestamp(anomaly.lastSeenTs)}
                                 </span>
                                 {anomaly.resolvedTs !== undefined && (
                                   <span>
-                                    {t.resolvedAtLabel}: {formatHealthUtcTimestamp(anomaly.resolvedTs)}
+                                    {t.resolvedAtLabel}: {formatHealthTimestamp(anomaly.resolvedTs)}
                                   </span>
                                 )}
                                 {anomaly.resolutionReason && (

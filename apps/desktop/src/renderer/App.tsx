@@ -89,7 +89,7 @@ import {
   summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
-import { formatUtcMinuteLabel } from "./lib/format.js";
+import { formatLocalMinuteLabel } from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
@@ -3407,7 +3407,7 @@ export function App({
         .slice(-5)
         .map(
           (g) =>
-            `• ${formatUtcMinuteLabel(g.gapStartTs)} ~ ${formatUtcMinuteLabel(g.gapEndTs)} (${g.missingBars} ${
+            `• ${formatLocalMinuteLabel(g.gapStartTs)} ~ ${formatLocalMinuteLabel(g.gapEndTs)} (${g.missingBars} ${
               shortLocale === "zh" ? "根" : "bars"
             }, ${formatCompactDuration(g.durationMs, shortLocale)})`,
         ),
@@ -3792,15 +3792,15 @@ export function App({
                 className="statusbar-integrity-pill is-lag"
                 data-testid="statusbar-lag-indicator"
                 data-tooltip={messages.tailLagTooltip(
-                  formatUtcMinuteLabel(focusedTailLag.latestBarTs),
-                  formatUtcMinuteLabel(focusedTailLag.expectedCloseTs),
+                  formatLocalMinuteLabel(focusedTailLag.latestBarTs),
+                  formatLocalMinuteLabel(focusedTailLag.expectedCloseTs),
                   focusedTailLag.missingClosedBars,
                 )}
                 data-tooltip-placement="top"
               >
                 {messages.tailLagBadge(
                   formatCompactDuration(focusedTailLag.lagMs, shortLocale),
-                  formatUtcMinuteLabel(focusedTailLag.latestBarTs),
+                  formatLocalMinuteLabel(focusedTailLag.latestBarTs),
                 )}
               </span>
             )}
