@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -19,6 +21,7 @@ const PLIST_BUDDY = "/usr/libexec/PlistBuddy";
 const LSREGISTER =
   "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 export const TALARIA_LAUNCHER_BUNDLE_ID = "com.talaria.desktop";
+export const TALARIA_LAUNCHER_ICON_FILE = "talaria.icns";
 
 function getProtectedTargetRoots() {
   const home = path.resolve(os.homedir());
@@ -346,6 +349,25 @@ function plistDeleteIfPresent(plistPath, key) {
   }
 }
 
+export function installAppIcon(appBundlePath, iconSourcePath, options = {}) {
+  if (typeof iconSourcePath !== "string" || !existsSync(iconSourcePath)) {
+    throw new Error(`App icon file not found: ${String(iconSourcePath)}`);
+  }
+
+  const resourcesDir = path.join(appBundlePath, "Contents", "Resources");
+  mkdirSync(resourcesDir, { recursive: true });
+  copyFileSync(iconSourcePath, path.join(resourcesDir, TALARIA_LAUNCHER_ICON_FILE));
+  rmSync(path.join(resourcesDir, "electron.icns"), { force: true });
+
+  const infoPlistPath = path.join(appBundlePath, "Contents", "Info.plist");
+  const setPlistIcon =
+    options.setPlistIcon ??
+    ((plistPath, iconFile) => {
+      plistSetOrAddString(plistPath, "CFBundleIconFile", iconFile);
+    });
+  setPlistIcon(infoPlistPath, TALARIA_LAUNCHER_ICON_FILE);
+}
+
 function cloneAppBundle(srcApp, dstApp) {
   try {
     run("cp", ["-Rc", srcApp, dstApp]);
@@ -505,6 +527,7 @@ async function main() {
   const desktopDir = path.join(repoRoot, "apps", "desktop");
   const mainEntry = path.join(desktopDir, "dist", "electron", "main.js");
   const rendererHtml = path.join(desktopDir, "dist", "renderer", "index.html");
+  const appIconPath = path.join(desktopDir, "assets", TALARIA_LAUNCHER_ICON_FILE);
   const versionPath = path.join(repoRoot, "VERSION");
   const version = existsSync(versionPath)
     ? readFileSync(versionPath, "utf8").trim() || "0.1.0"
@@ -598,6 +621,8 @@ async function main() {
       "utf8",
     );
 
+    installAppIcon(tmpAppPath, appIconPath);
+
     const appliedSigning = signAppBundle(tmpAppPath, resolvedSigning);
 
     const stoppedCount = await stopExistingInstances(target, electronAppPath);
@@ -615,6 +640,13 @@ async function main() {
       } catch {
         // Non-fatal LaunchServices registration warning
       }
+    }
+
+    try {
+      const now = new Date();
+      utimesSync(target, now, now);
+    } catch {
+      // Non-fatal mtime touch warning
     }
 
     if (launch) {

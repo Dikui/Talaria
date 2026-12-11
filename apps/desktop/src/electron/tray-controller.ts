@@ -81,38 +81,79 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
+interface RoundedRectShape {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly rx: number;
+}
+
+const TRAY_CANDLE_SHAPES: readonly RoundedRectShape[] = [
+  // Left candle (cx = 27, cy = 60)
+  { x: 24.7, y: 35, w: 4.6, h: 50, rx: 2.3 },
+  { x: 18.8, y: 43, w: 16.4, h: 34, rx: 4 },
+  // Center candle (cx = 50, cy = 50)
+  { x: 47.7, y: 25, w: 4.6, h: 50, rx: 2.3 },
+  { x: 41.8, y: 33, w: 16.4, h: 34, rx: 4 },
+  // Right candle (cx = 73, cy = 40)
+  { x: 70.7, y: 15, w: 4.6, h: 50, rx: 2.3 },
+  { x: 64.8, y: 23, w: 16.4, h: 34, rx: 4 },
+];
+
+function isPointInsideRoundedRect(px: number, py: number, rect: RoundedRectShape): boolean {
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  const hw = Math.max(0, rect.w / 2 - rect.rx);
+  const hh = Math.max(0, rect.h / 2 - rect.rx);
+  const dx = Math.max(Math.abs(px - cx) - hw, 0);
+  const dy = Math.max(Math.abs(py - cy) - hh, 0);
+  return dx * dx + dy * dy <= rect.rx * rect.rx;
+}
+
 /**
- * Generates an 18x18 monochrome template PNG representing three Talaria candles
- * for macOS menu bar rendering (dark/light adaptive via `setTemplateImage(true)`).
+ * Generates an 18x18 (1x) or 36x36 (2x) monochrome template PNG representing
+ * the three ascending Talaria candlesticks for macOS menu bar rendering
+ * (dark/light adaptive via `setTemplateImage(true)`).
  */
-export function buildTalariaTrayIconPng(): Buffer {
-  const size = 18;
+export function buildTalariaTrayIconPng(scale: 1 | 2 = 1): Buffer {
+  const baseSize = 18;
+  const size = baseSize * scale;
   const rows = Buffer.alloc(size * (1 + size * 4));
-  const setPx = (x: number, y: number, alpha = 255) => {
-    if (x < 0 || x >= size || y < 0 || y >= size) return;
-    const offset = y * (1 + size * 4) + 1 + x * 4;
-    rows[offset] = 0;
-    rows[offset + 1] = 0;
-    rows[offset + 2] = 0;
-    rows[offset + 3] = alpha;
-  };
-  const fillRect = (x0: number, y0: number, w: number, h: number, alpha = 255) => {
-    for (let y = y0; y < y0 + h; y += 1) {
-      for (let x = x0; x < x0 + w; x += 1) {
-        setPx(x, y, alpha);
+  const samples = 4;
+  const invSamplesSq = 1 / (samples * samples);
+  const gridMin = 12;
+  const gridSpan = 76;
+  const padMin = 1;
+  const padSpan = 16;
+
+  for (let iy = 0; iy < size; iy += 1) {
+    const rowOffset = iy * (1 + size * 4) + 1;
+    for (let ix = 0; ix < size; ix += 1) {
+      let hits = 0;
+      for (let sy = 0; sy < samples; sy += 1) {
+        const py = (iy + (sy + 0.5) / samples) / scale;
+        const v = gridMin + ((py - padMin) / padSpan) * gridSpan;
+        for (let sx = 0; sx < samples; sx += 1) {
+          const px = (ix + (sx + 0.5) / samples) / scale;
+          const u = gridMin + ((px - padMin) / padSpan) * gridSpan;
+          for (const shape of TRAY_CANDLE_SHAPES) {
+            if (isPointInsideRoundedRect(u, v, shape)) {
+              hits += 1;
+              break;
+            }
+          }
+        }
+      }
+      if (hits > 0) {
+        const offset = rowOffset + ix * 4;
+        rows[offset] = 0;
+        rows[offset + 1] = 0;
+        rows[offset + 2] = 0;
+        rows[offset + 3] = Math.round(hits * invSamplesSq * 255);
       }
     }
-  };
-
-  // Left candle
-  fillRect(4, 4, 1, 10);
-  fillRect(3, 6, 3, 5);
-  // Center taller candle
-  fillRect(9, 2, 1, 14);
-  fillRect(8, 4, 3, 8);
-  // Right candle
-  fillRect(14, 5, 1, 9);
-  fillRect(13, 7, 3, 5);
+  }
 
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);

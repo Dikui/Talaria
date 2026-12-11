@@ -3,6 +3,9 @@
  * Tests for Ticket 07: macOS Menu Bar Tray, Background Daemon Persistence,
  * Native Notifications, Click-to-Navigate, Localization, and Daemon Recovery.
  */
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { inflateSync } from "node:zlib";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { widgetAttachments, sidePanels, type WidgetContext } from "@talaria/vela/plugin";
@@ -28,7 +31,9 @@ import {
 } from "../src/electron/desktop-monitor.js";
 import {
   attachBackgroundCloseBehavior,
+  createWorkbenchWindowOptions,
   registerWorkbenchIpcHandlers,
+  resolveDesktopAppIconPath,
   resolveInitialDesktopLocale,
 } from "../src/electron/main.js";
 import {
@@ -244,11 +249,68 @@ class FakeWebSocket implements WebSocketLike {
 }
 
 describe("Ticket 07 — TrayController, Background Mode, Native Notifications, & Recovery", () => {
-  it("builds a valid PNG template icon and localized macOS tray menu in en & zh-CN", () => {
-    const png = buildTalariaTrayIconPng();
-    expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(
-      true,
+  it("builds a valid 1x & 2x ascending candlestick PNG template icon and localized macOS tray menu in en & zh-CN", () => {
+    const readPngDimensionsAndBounds = (pngBuf: Buffer) => {
+      expect(
+        pngBuf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+      ).toBe(true);
+      const width = pngBuf.readUInt32BE(16);
+      const height = pngBuf.readUInt32BE(20);
+      const idatLen = pngBuf.readUInt32BE(33);
+      expect(pngBuf.subarray(37, 41).toString("ascii")).toBe("IDAT");
+      const raw = inflateSync(pngBuf.subarray(41, 41 + idatLen));
+
+      let minYLeft = height;
+      let maxYLeft = -1;
+      let minYRight = height;
+      let maxYRight = -1;
+      let midPixels = 0;
+
+      for (let y = 0; y < height; y += 1) {
+        const rowOffset = y * (1 + width * 4) + 1;
+        for (let x = 0; x < width; x += 1) {
+          const alpha = raw[rowOffset + x * 4 + 3] ?? 0;
+          if (alpha > 0) {
+            if (x < width / 3) {
+              minYLeft = Math.min(minYLeft, y);
+              maxYLeft = Math.max(maxYLeft, y);
+            } else if (x >= (2 * width) / 3) {
+              minYRight = Math.min(minYRight, y);
+              maxYRight = Math.max(maxYRight, y);
+            } else {
+              midPixels += 1;
+            }
+          }
+        }
+      }
+
+      return { width, height, minYLeft, maxYLeft, minYRight, maxYRight, midPixels };
+    };
+
+    const png1x = readPngDimensionsAndBounds(buildTalariaTrayIconPng());
+    expect(png1x.width).toBe(18);
+    expect(png1x.height).toBe(18);
+    expect(png1x.midPixels).toBeGreaterThan(0);
+    expect(png1x.maxYLeft).toBeGreaterThan(png1x.maxYRight);
+    expect(png1x.minYRight).toBeLessThan(png1x.minYLeft);
+
+    const png2x = readPngDimensionsAndBounds(buildTalariaTrayIconPng(2));
+    expect(png2x.width).toBe(36);
+    expect(png2x.height).toBe(36);
+    expect(png2x.midPixels).toBeGreaterThan(0);
+    expect(png2x.maxYLeft).toBeGreaterThan(png2x.maxYRight);
+    expect(png2x.minYRight).toBeLessThan(png2x.minYLeft);
+
+    const appIconPath = resolveDesktopAppIconPath(
+      path.resolve(import.meta.dirname, "../src/electron"),
     );
+    expect(appIconPath).not.toBeNull();
+    expect(existsSync(appIconPath!)).toBe(true);
+    expect(path.basename(appIconPath!)).toBe("talaria-icon.png");
+
+    const winOpts = createWorkbenchWindowOptions("/tmp/preload.js", appIconPath);
+    expect(winOpts.icon).toBe(appIconPath);
+    expect(createWorkbenchWindowOptions("/tmp/preload.js").icon).toBeUndefined();
 
     const onOpenWorkbench = vi.fn();
     const onToggleKeepDaemonOnClose = vi.fn();

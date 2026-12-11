@@ -84,13 +84,41 @@ export function parseDesktopCliArgs(argv: readonly string[]): DesktopCliArgs {
   };
 }
 
-export function createWorkbenchWindowOptions(preloadPath: string): BrowserWindowConstructorOptions {
+export function resolveDesktopAppIconPath(
+  fromDir = path.dirname(fileURLToPath(import.meta.url)),
+): string | null {
+  const iconPath = path.resolve(fromDir, "../../assets/talaria-icon.png");
+  return existsSync(iconPath) ? iconPath : null;
+}
+
+export function createTalariaTrayNativeImage(): Electron.NativeImage {
+  const image = nativeImage.createEmpty();
+  image.addRepresentation({
+    scaleFactor: 1,
+    width: 18,
+    height: 18,
+    buffer: buildTalariaTrayIconPng(1),
+  });
+  image.addRepresentation({
+    scaleFactor: 2,
+    width: 36,
+    height: 36,
+    buffer: buildTalariaTrayIconPng(2),
+  });
+  return image;
+}
+
+export function createWorkbenchWindowOptions(
+  preloadPath: string,
+  iconPath?: string | null,
+): BrowserWindowConstructorOptions {
   return {
     width: 1440,
     height: 900,
     minWidth: 390,
     minHeight: 640,
     title: "",
+    ...(iconPath ? { icon: iconPath } : {}),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -529,6 +557,11 @@ export async function startElectronWorkbench(
   const preloadPath = path.join(currentDir, "preload.js");
   const devUrl = process.env.TALARIA_DESKTOP_DEV_URL ?? process.env.VITE_DEV_SERVER_URL;
   const rendererHtml = path.resolve(currentDir, "../renderer/index.html");
+  const appIconPath = resolveDesktopAppIconPath(currentDir);
+
+  if (process.platform === "darwin" && appIconPath && app.dock?.setIcon) {
+    app.dock.setIcon(nativeImage.createFromPath(appIconPath));
+  }
 
   let mainWindow: BrowserWindow | null = null;
   let originBridgeInstalled = false;
@@ -722,7 +755,7 @@ export async function startElectronWorkbench(
   trayController = new TrayController({
     createTray: (image) => new Tray(image as Electron.NativeImage),
     buildMenu: (template) => Menu.buildFromTemplate(template),
-    createTemplateImage: () => nativeImage.createFromBuffer(buildTalariaTrayIconPng()),
+    createTemplateImage: () => createTalariaTrayNativeImage(),
     initialState: {
       locale: currentLocale,
       daemonStatus: daemonStatus.state,
@@ -820,7 +853,7 @@ export async function startElectronWorkbench(
       return;
     }
 
-    const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath));
+    const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath, appIconPath));
     windowLoaded = false;
     suppressNativeWindowTitle(win);
     attachWindowSecurityGuards(win, { rendererHtml, devUrl });

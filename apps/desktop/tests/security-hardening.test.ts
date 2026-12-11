@@ -2,6 +2,7 @@
  * Regression tests for Electron hardening, Vite dev endpoint guards,
  * macOS launcher target validation, and boundary network API checks.
  */
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
@@ -21,6 +22,7 @@ import viteConfig, {
   talariaConnectionPlugin,
 } from "../vite.config.js";
 import {
+  installAppIcon,
   parseArgs,
   parseCodesignIdentities,
   resolveCodesignIdentity,
@@ -28,6 +30,7 @@ import {
   signAppBundle,
   swapAppBundleWithBackup,
   TALARIA_LAUNCHER_BUNDLE_ID,
+  TALARIA_LAUNCHER_ICON_FILE,
   validateLauncherTarget,
 } from "../../../scripts/install-macos-launcher.mjs";
 import { checkBoundaries } from "../../../scripts/check-boundaries.mjs";
@@ -764,6 +767,48 @@ describe("P1-15 macOS launcher installer target protection", () => {
         },
       ),
     ).toThrow(/explicit failure/);
+  });
+
+  it("installs talaria.icns into app Resources, removes electron.icns, and sets CFBundleIconFile", () => {
+    const dir = makeTempDir("talaria-launcher-icon-");
+    const appBundle = path.join(dir, "Talaria.app");
+    const resourcesDir = path.join(appBundle, "Contents", "Resources");
+    const infoPlist = path.join(appBundle, "Contents", "Info.plist");
+    mkdirSync(resourcesDir, { recursive: true });
+    writeFileSync(path.join(resourcesDir, "electron.icns"), "legacy-icon", "utf8");
+    writeFileSync(
+      infoPlist,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key>
+  <string>${TALARIA_LAUNCHER_BUNDLE_ID}</string>
+  <key>CFBundleIconFile</key>
+  <string>electron.icns</string>
+</dict></plist>`,
+      "utf8",
+    );
+
+    const iconSrc = path.resolve(import.meta.dirname, "../assets/talaria.icns");
+    let capturedIconFile = "";
+    if (process.platform === "darwin" && existsSync("/usr/libexec/PlistBuddy")) {
+      installAppIcon(appBundle, iconSrc);
+      capturedIconFile = execFileSync(
+        "/usr/libexec/PlistBuddy",
+        ["-c", "Print :CFBundleIconFile", infoPlist],
+        { encoding: "utf8" },
+      ).trim();
+    } else {
+      installAppIcon(appBundle, iconSrc, {
+        setPlistIcon: (_plist, iconFile) => {
+          capturedIconFile = iconFile;
+        },
+      });
+    }
+
+    expect(existsSync(path.join(resourcesDir, TALARIA_LAUNCHER_ICON_FILE))).toBe(true);
+    expect(existsSync(path.join(resourcesDir, "electron.icns"))).toBe(false);
+    expect(capturedIconFile).toBe(TALARIA_LAUNCHER_ICON_FILE);
+    expect(() => installAppIcon(appBundle, path.join(dir, "missing.icns"))).toThrow(/not found/i);
   });
 });
 

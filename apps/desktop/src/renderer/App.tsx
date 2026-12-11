@@ -74,6 +74,7 @@ import {
   SystemHealthPanel,
   computeStatusbarHealthIndicator,
 } from "./components/SystemHealthPanel.js";
+import { TalariaLogoMark } from "./components/TalariaLogoMark.js";
 import { VelaWorkbenchHost, type VelaWorkbenchHostProps } from "./components/VelaWorkbenchHost.js";
 import { WorkbenchTooltipLayer } from "./components/WorkbenchTooltipLayer.js";
 import {
@@ -3623,6 +3624,7 @@ export function App({
       >
         <header className="workbench-header">
           <div className="header-brand">
+            <TalariaLogoMark className="brand-logo" />
             <span className="brand-mark">TALARIA</span>
           </div>
 

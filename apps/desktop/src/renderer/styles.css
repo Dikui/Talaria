@@ -89,10 +89,18 @@ body,
 
 .header-brand {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
   flex-shrink: 0;
   padding-right: 4px;
+}
+
+.brand-logo {
+  width: 16px;
+  height: 16px;
+  color: var(--talaria-fg);
+  flex-shrink: 0;
+  display: block;
 }
 
 .brand-mark {

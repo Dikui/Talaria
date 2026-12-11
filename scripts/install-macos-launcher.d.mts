@@ -1,4 +1,9 @@
 export const TALARIA_LAUNCHER_BUNDLE_ID: string;
+export const TALARIA_LAUNCHER_ICON_FILE: string;
+
+export interface InstallAppIconOptions {
+  readonly setPlistIcon?: (plistPath: string, iconFile: string) => void;
+}
 
 export interface ValidateLauncherTargetOptions {
   readonly readBundleId?: (plistPath: string) => string | null;
@@ -54,6 +59,12 @@ export function signAppBundle(
 export function parseArgs(argv: readonly string[]): ParsedInstallLauncherArgs;
 
 export function readBundleIdentifier(plistPath: string): string | null;
+
+export function installAppIcon(
+  appBundlePath: string,
+  iconSourcePath: string,
+  options?: InstallAppIconOptions,
+): void;
 
 export function validateLauncherTarget(
   targetPath: string,
