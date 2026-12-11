@@ -7,7 +7,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
   type FeedStreamStatus,
@@ -623,6 +623,82 @@ describe("CcxtBinanceUsdmFeed liquidations & orderbook summaries (Ticket 02)", (
         source: "ws",
       },
     ]);
+  });
+
+  it("uses native @forceOrder WS and fires onConnected even when wsClient was lazily initialized", async () => {
+    const t0 = 1_700_000_000_000;
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const watchLiquidationsSpy = vi.fn(async () => []);
+    const onConnectedSpy = vi.fn();
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => t0 + 500,
+    });
+    // Simulate another stream having lazily initialized this.wsClient via getWs()
+    (feed as unknown as { wsClient: unknown }).wsClient = {
+      watchLiquidations: watchLiquidationsSpy,
+    };
+
+    const openSpy = vi
+      .spyOn(
+        feed as unknown as { openForceOrderWebSocket: (url: string) => WebSocketLike },
+        "openForceOrderWebSocket",
+      )
+      .mockImplementation(() => ({
+        addEventListener(type, fn) {
+          const set = listeners.get(type) ?? new Set();
+          set.add(fn);
+          listeners.set(type, set);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+        close() {},
+      }));
+
+    const ac = new AbortController();
+    const collected: LiquidationRecord[] = [];
+    const iterPromise = (async () => {
+      for await (const ev of feed.streamLiquidations(BINANCE_BTC_PERP, ac.signal, {
+        onConnected: onConnectedSpy,
+      })) {
+        collected.push(ev);
+        ac.abort();
+      }
+    })();
+
+    await Promise.resolve();
+    expect(watchLiquidationsSpy).not.toHaveBeenCalled();
+    expect(openSpy).toHaveBeenCalledWith(
+      "wss://fstream.binance.com/market/ws/btcusdt@forceOrder",
+    );
+
+    for (const fn of listeners.get("open") ?? []) {
+      fn({});
+    }
+    expect(onConnectedSpy).toHaveBeenCalledTimes(1);
+
+    for (const fn of listeners.get("message") ?? []) {
+      fn({
+        data: JSON.stringify({
+          e: "forceOrder",
+          E: t0 + 100,
+          o: { s: "BTCUSDT", S: "SELL", p: "90000", ap: "89950", q: "1", z: "1", T: t0 + 90 },
+        }),
+      });
+    }
+
+    await iterPromise;
+    expect(collected).toHaveLength(1);
+    expect(collected[0]).toMatchObject({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      side: "long",
+      price: "89950",
+      qty: "1",
+      source: "ws",
+    });
+
+    await feed.close();
   });
 
   it("supports Binance wsClient.watchLiquidations and REST/WS orderbook summaries without contractSize scaling", async () => {

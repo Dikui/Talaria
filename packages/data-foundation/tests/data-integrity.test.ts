@@ -739,4 +739,68 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
 
     await foundation.close();
   });
+
+  it("deduplicates fanned-out derivative kinds sharing the same eventRefTs and marks DATA_INGEST_LAG_HIGH transient", async () => {
+    const dataDir = makeTempDir();
+    const spy = new SpyHealthReporter();
+    const t0 = 1_700_000_000_000;
+    const clock = t0 + 300_000;
+
+    const frameKinds = ["mark_price", "index_price", "premium_index", "funding_rate"] as const;
+    const makeFrame = (eventTs: number, availTs: number, val: string): DerivativeRecord[] =>
+      frameKinds.map((kind) => ({
+        instrumentId: BINANCE_PERP_ID,
+        kind,
+        tsEvent: eventTs,
+        tsAvailable: availTs,
+        value: assertDecimalStr(val),
+      }));
+
+    // 2 delayed frames (8 records) -> must NOT trigger yet; 3rd delayed frame -> triggers ONCE (transient: true)
+    const queue: DerivativeRecord[] = [
+      ...makeFrame(t0, t0 + 20_000, "50000"),
+      ...makeFrame(t0 + 1_000, t0 + 21_000, "50001"),
+      ...makeFrame(t0 + 2_000, t0 + 22_000, "50002"),
+      ...makeFrame(t0 + 60_000, t0 + 60_200, "50003"),
+    ];
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+      async *streamDerivatives() {
+        for (const rec of queue) {
+          yield rec;
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      health: spy,
+      now: () => clock,
+    });
+
+    const received: DerivativeRecord[] = [];
+    for await (const rec of foundation.subscribeDerivatives(BINANCE_PERP_ID, [...frameKinds])) {
+      received.push(rec);
+    }
+
+    expect(received).toHaveLength(16);
+    const lagReports = spy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
+    expect(lagReports).toHaveLength(1);
+    expect(lagReports[0]?.transient).toBe(true);
+    expect(lagReports[0]?.metadata).toMatchObject({ consecutiveCount: 3 });
+
+    const lagResolves = spy.resolves.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
+    expect(lagResolves).toHaveLength(1);
+    expect(lagResolves[0]?.immediate).toBe(true);
+
+    await foundation.close();
+  });
 });

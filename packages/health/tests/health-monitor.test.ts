@@ -267,6 +267,110 @@ describe("@talaria/health SystemHealthMonitor", () => {
     expect(monitor.getInstrumentHealth("BINANCE:ETH-USDT-PERP").pauseAlerts).toBe(false);
   });
 
+  it("does not double-count an anomaly and component check for the same stream or component in NET_VENUE_UNREACHABLE", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({
+      now: () => clock,
+      jitterSuppressionMs: 10_000,
+      autoResolveMs: 30_000,
+      venueOutageThreshold: 2,
+    });
+
+    // 1. Single stream with BOTH active NET_WS_RECONNECT anomaly and failing component check sharing streamKey
+    monitor.reportAnomaly({
+      code: "NET_WS_RECONNECT",
+      category: "network",
+      severity: "warn",
+      transient: true,
+      suppressTransientMs: 10_000,
+      sourceLayer: "data-foundation",
+      message: "connection closed by remote server, closing code 1006",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "liq:BINANCE:BTC-USDT-PERP",
+      metadata: {
+        componentId: "stream:liq:BINANCE:BTC-USDT-PERP",
+        reconnectAttempt: 2,
+      },
+    });
+    monitor.recordComponentCheck({
+      componentId: "stream:liq:BINANCE:BTC-USDT-PERP",
+      sourceLayer: "data-foundation",
+      status: "fail",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "liq:BINANCE:BTC-USDT-PERP",
+      message: "connection closed by remote server, closing code 1006",
+    });
+
+    clock += 10_000;
+    expect(
+      monitor.listAnomalies({ code: "NET_WS_RECONNECT", status: "active" }),
+    ).toHaveLength(1);
+    expect(
+      monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" }),
+    ).toHaveLength(0);
+
+    // Recover stream and verify single non-stream component deduplication by componentId
+    monitor.resolveAnomaly({
+      code: "NET_WS_RECONNECT",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "liq:BINANCE:BTC-USDT-PERP",
+      immediate: true,
+    });
+    monitor.recordComponentCheck({
+      componentId: "stream:liq:BINANCE:BTC-USDT-PERP",
+      sourceLayer: "data-foundation",
+      status: "pass",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "liq:BINANCE:BTC-USDT-PERP",
+    });
+
+    // 2. Single non-stream component with BOTH active network anomaly (metadata.componentId) and failing check
+    monitor.reportAnomaly({
+      code: "NET_STREAM_OFFLINE",
+      category: "network",
+      severity: "error",
+      transient: false,
+      sourceLayer: "data-foundation",
+      message: "REST endpoint down",
+      venue: "binance",
+      metadata: { componentId: "feed:binance:rest" },
+    });
+    monitor.recordComponentCheck({
+      componentId: "feed:binance:rest",
+      sourceLayer: "data-foundation",
+      status: "fail",
+      venue: "binance",
+      message: "REST endpoint down",
+    });
+    expect(
+      monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" }),
+    ).toHaveLength(0);
+
+    // 3. Adding a second distinct failing stream on binance triggers NET_VENUE_UNREACHABLE with failureCount=2
+    monitor.recordComponentCheck({
+      componentId: "stream:BINANCE:BTC-USDT-PERP:1h",
+      sourceLayer: "data-foundation",
+      status: "fail",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1h",
+      message: "Reconnecting",
+    });
+    const outages = monitor.listAnomalies({
+      code: "NET_VENUE_UNREACHABLE",
+      status: "active",
+    });
+    expect(outages).toHaveLength(1);
+    expect(outages[0]?.metadata).toMatchObject({
+      failureCount: 2,
+      affectedStreams: ["component:feed:binance:rest", "stream:BINANCE:BTC-USDT-PERP:1h"],
+    });
+  });
+
   it("enforces 30s continuous stable-window auto-resolve and resets window on recurrence", () => {
     let clock = 1_700_000_000_000;
     const monitor = createMonitor({ now: () => clock, autoResolveMs: 30_000 });

@@ -2996,6 +2996,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return [];
   }
 
+  protected openForceOrderWebSocket(url: string): WebSocketLike {
+    if (this.forceOrderWsFactory) {
+      return this.forceOrderWsFactory(url);
+    }
+    return createProxiedWebSocket(url, {
+      explicitProxy: this.explicitProxyUrl,
+    }) as unknown as WebSocketLike;
+  }
+
   async *streamLiquidations(
     instrument: Instrument,
     signal?: AbortSignal,
@@ -3007,7 +3016,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     // Use watchLiquidations only when an explicit wsClient with watchLiquidations was injected;
     // in live production default to Binance's native @forceOrder WS for raw decimal string precision.
-    if (!this.forceOrderWsFactory && this.wsClient?.watchLiquidations) {
+    if (!this.forceOrderWsFactory && this.injectedWsClient && this.wsClient?.watchLiquidations) {
       const watchFn = this.wsClient.watchLiquidations.bind(this.wsClient);
       yield* streamWatchLiquidations({
         instrument,
@@ -3022,13 +3031,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     const rawSymbol = toBinanceRawSymbol(instrument);
     const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@forceOrder`;
-    const factory =
-      this.forceOrderWsFactory ??
-      ((wsUrl: string) =>
-        createProxiedWebSocket(wsUrl, {
-          explicitProxy: this.explicitProxyUrl,
-        }) as unknown as WebSocketLike);
-    const socket = factory(url);
+    const socket = this.openForceOrderWebSocket(url);
     this.activeForceOrderSockets.add(socket);
     const queue: LiquidationRecord[] = [];
     let wake: (() => void) | null = null;

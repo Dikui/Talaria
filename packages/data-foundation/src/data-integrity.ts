@@ -332,6 +332,8 @@ interface SpikeStreakState {
 interface LagStreakState {
   active: boolean;
   highLagStreak: number;
+  lastHighLagEventRefTs?: number;
+  lastHighLagSubKeys?: Set<string>;
 }
 
 /**
@@ -607,6 +609,7 @@ export class DataIntegrityGuard {
     readonly venue: string | undefined;
     readonly instrumentId: string;
     readonly streamKey: string;
+    readonly subKey?: string;
     readonly eventRefTs: number;
     readonly tsAvailable: number;
     readonly nowTs: number;
@@ -619,6 +622,19 @@ export class DataIntegrityGuard {
     }
 
     if (lagMs > this.ingestLagWarnMs) {
+      if (
+        params.subKey !== undefined &&
+        state.lastHighLagEventRefTs === params.eventRefTs &&
+        state.lastHighLagSubKeys !== undefined &&
+        !state.lastHighLagSubKeys.has(params.subKey)
+      ) {
+        state.lastHighLagSubKeys.add(params.subKey);
+        return;
+      }
+
+      state.lastHighLagEventRefTs = params.eventRefTs;
+      state.lastHighLagSubKeys =
+        params.subKey !== undefined ? new Set([params.subKey]) : undefined;
       state.highLagStreak += 1;
       if (state.highLagStreak >= this.ingestLagConsecutiveCount) {
         state.active = true;
@@ -626,6 +642,7 @@ export class DataIntegrityGuard {
           code: "DATA_INGEST_LAG_HIGH",
           category: "data_integrity",
           severity: "warn",
+          transient: true,
           sourceLayer: "data-foundation",
           ...(params.venue !== undefined ? { venue: params.venue } : {}),
           instrumentId: params.instrumentId,
@@ -645,6 +662,8 @@ export class DataIntegrityGuard {
     }
 
     state.highLagStreak = 0;
+    state.lastHighLagEventRefTs = undefined;
+    state.lastHighLagSubKeys = undefined;
     if (state.active) {
       state.active = false;
       this.health.resolveAnomaly({
@@ -927,6 +946,7 @@ export class DataIntegrityGuard {
         venue,
         instrumentId: record.instrumentId,
         streamKey,
+        subKey: record.kind,
         eventRefTs: record.tsEvent,
         tsAvailable: record.tsAvailable,
         nowTs,

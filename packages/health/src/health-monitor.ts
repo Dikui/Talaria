@@ -928,11 +928,20 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
         entry.record.venue.toLowerCase() === venueLower &&
         isConnectivityRollupCandidate(entry.record)
       ) {
+        const componentId =
+          typeof entry.record.metadata?.componentId === "string" &&
+          entry.record.metadata.componentId.length > 0
+            ? entry.record.metadata.componentId
+            : undefined;
         const key =
-          entry.record.streamKey ??
-          entry.record.instrumentId ??
-          entry.record.fingerprint;
-        failingKeys.add(`anom:${key}`);
+          entry.record.streamKey !== undefined && entry.record.streamKey.length > 0
+            ? `stream:${entry.record.streamKey}`
+            : componentId !== undefined
+              ? `component:${componentId}`
+              : entry.record.instrumentId !== undefined && entry.record.instrumentId.length > 0
+                ? `instrument:${entry.record.instrumentId}`
+                : `anom:${entry.record.fingerprint}`;
+        failingKeys.add(key);
       }
     }
 
@@ -942,8 +951,11 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
         check.venue !== undefined &&
         check.venue.toLowerCase() === venueLower
       ) {
-        const key = check.streamKey ?? check.componentId;
-        failingKeys.add(`check:${key}`);
+        const key =
+          check.streamKey !== undefined && check.streamKey.length > 0
+            ? `stream:${check.streamKey}`
+            : `component:${check.componentId}`;
+        failingKeys.add(key);
       }
     }
 
