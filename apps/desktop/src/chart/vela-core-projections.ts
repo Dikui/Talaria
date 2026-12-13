@@ -245,6 +245,73 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
     overlay: true,
     perpetualOnly: false,
   },
+  {
+    pluginId: "structure.nison-zones",
+    defaultTitle: "Nison Long-Body Zones & Windows",
+    shortTitle: "NisonZ",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
+  {
+    pluginId: "signal.candlestick-patterns",
+    defaultTitle: "Nison Candlestick Patterns",
+    shortTitle: "Candles",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
+  {
+    pluginId: "signal.record-sessions",
+    defaultTitle: "Record Sessions (Sakata Count)",
+    shortTitle: "Record",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      recordHighCount: { label: "Record High Count", pane: "subpane", style: "histogram" },
+      recordLowCount: { label: "Record Low Count", pane: "subpane", style: "histogram" },
+    },
+  },
+  {
+    pluginId: "indicator.three-line-break",
+    defaultTitle: "Three-Line Break State",
+    shortTitle: "TLB",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      tlbTrend: { label: "TLB Trend (+1/-1)", pane: "subpane", style: "histogram" },
+      tlbStreak: { label: "TLB Streak", pane: "subpane", style: "line" },
+      tlbReversalLevel: { label: "TLB Reversal Level", pane: "price", style: "line" },
+    },
+  },
+  {
+    pluginId: "indicator.renko-state",
+    defaultTitle: "Renko State",
+    shortTitle: "Renko",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      renkoTrend: { label: "Renko Trend (+1/-1)", pane: "subpane", style: "histogram" },
+      renkoStreak: { label: "Renko Streak", pane: "subpane", style: "line" },
+      renkoReversalLevel: { label: "Renko Flip Level", pane: "price", style: "line" },
+    },
+  },
+  {
+    pluginId: "indicator.kagi-state",
+    defaultTitle: "Kagi State",
+    shortTitle: "Kagi",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      kagiState: { label: "Kagi Yang/Yin (+1/-1)", pane: "subpane", style: "histogram" },
+      kagiPivotTrendCount: { label: "Shoulder/Waist Trend Count", pane: "subpane", style: "line" },
+      kagiYangYinRatio: { label: "Yang / Yin Length Ratio", pane: "subpane", style: "line" },
+    },
+  },
 ];
 
 const BUILTIN_CORE_PLUGIN_MAP = new Map<string, BuiltinCorePluginSpec>(

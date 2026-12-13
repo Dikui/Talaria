@@ -3178,6 +3178,12 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
   "signal.bos-pullback": "BOS Pullback 回踩信号",
+  "structure.nison-zones": "长实体支撑阻力与窗口 (Nison)",
+  "signal.candlestick-patterns": "蜡烛反转形态 (Nison)",
+  "signal.record-sessions": "迭创新高/新低 (酒田骨架)",
+  "indicator.three-line-break": "三线反向突破状态",
+  "indicator.renko-state": "砖形图状态 (Renko)",
+  "indicator.kagi-state": "钥匙图状态 (Kagi)",
 };
 
 const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
@@ -3224,6 +3230,46 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   cascadeBarNotional: "连环强平K线阈值 ($)",
   binWidthPct: "分箱宽度 %",
   mmr: "维持保证金率",
+  marketMode: "市场口径",
+  enableLongBodyZones: "启用长实体 50% 支撑阻力带",
+  enableWindows: "启用窗口 / 三窗口",
+  bodyLookback: "实体基准回看根数",
+  longBodyMult: "长实体倍数阈值",
+  minBodyRangeRatio: "最小实体/振幅比",
+  minAtrMult: "最小实体/ATR 倍数",
+  atrLength: "ATR 过滤周期",
+  minWindowPct: "最小窗口缺口 %",
+  onlyActive: "仅显示尚未核销区间",
+  maxActiveZones: "最多保留活跃区间数",
+  threshold: "极值警示起点",
+  maxThreshold: "极值警示上限",
+  maxSidewaysBars: "容许横盘柱数",
+  resetPullbackAtrMult: "回撤重置 ATR 倍数",
+  requireTrend: "前置趋势过滤",
+  emitCandidateSignals: "显示待确认候选信号",
+  emitPatternLevels: "绘制形态止损临界线",
+  enableSinglePatterns: "单根形态",
+  enableDoublePatterns: "双根形态",
+  enableTriplePatterns: "三根形态",
+  enableVolumeSpinningTop: "放量纺锤线",
+  enableGapOnlyPatterns: "跳空专属形态",
+  gapTolerancePct: "连续盘跳空容差 %",
+  trendEmaLength: "趋势均线周期 (EMA)",
+  trendLookback: "趋势区间回看根数",
+  volumeLookback: "成交量基准回看根数",
+  highVolumeMult: "放量倍数门槛",
+  breakLines: "反向突破线数 (N)",
+  extremeStreak: "同色柱极值警戒",
+  requireConfirmLine: "转向后再等 1 根确认",
+  brickMode: "砖高计算模式",
+  brickPct: "百分比砖高 %",
+  atrMult: "ATR 倍数",
+  brickFixed: "固定点数砖高",
+  reversalMode: "转向值模式",
+  reversalPct: "百分比转向值 %",
+  reversalFixed: "固定点数转向值",
+  breakoutLevel: "粗细突破级别 (1~3 级)",
+  extremePivotCount: "连续抬高肩/下沉腰警戒",
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -3265,6 +3311,25 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
   "market-data.orderbook": {
     obi05: "失衡度 OBI (±0.5%)",
     obi20: "失衡度 OBI (±2%)",
+  },
+  "signal.record-sessions": {
+    recordHighCount: "连创新高计数",
+    recordLowCount: "连创新低计数",
+  },
+  "indicator.three-line-break": {
+    tlbTrend: "三线突破方向 (+1/-1)",
+    tlbStreak: "三线连续同色柱数",
+    tlbReversalLevel: "三线反转临界线",
+  },
+  "indicator.renko-state": {
+    renkoTrend: "砖形图方向 (+1/-1)",
+    renkoStreak: "连续同向砖数",
+    renkoReversalLevel: "砖形图翻转触发线",
+  },
+  "indicator.kagi-state": {
+    kagiState: "钥匙图粗阳/细阴 (+1/-1)",
+    kagiPivotTrendCount: "抬高肩/下沉腰计数",
+    kagiYangYinRatio: "阳/阴线段长度比",
   },
 };
 
@@ -3338,6 +3403,12 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "structure.liquidation-clusters": "Estimated Liquidation Clusters",
   "signal.structure-touch": "Structure Touch & Breakout Signals",
   "signal.bos-pullback": "BOS Pullback Signals",
+  "structure.nison-zones": "Nison Long-Body Zones & Windows",
+  "signal.candlestick-patterns": "Nison Candlestick Patterns",
+  "signal.record-sessions": "Record Sessions (Sakata Count)",
+  "indicator.three-line-break": "Three-Line Break State",
+  "indicator.renko-state": "Renko State",
+  "indicator.kagi-state": "Kagi State",
 };
 
 export function localizePluginDisplayName(

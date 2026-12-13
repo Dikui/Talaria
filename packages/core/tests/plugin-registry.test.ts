@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 11 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 17 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -34,19 +34,25 @@ describe("PluginRegistry", () => {
     const summary = await registry.reload();
 
     expect([...summary.loaded].sort()).toEqual([
+      "indicator.kagi-state",
       "indicator.liquidation-flow",
       "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
+      "indicator.renko-state",
+      "indicator.three-line-break",
       "signal.bos-pullback",
+      "signal.candlestick-patterns",
+      "signal.record-sessions",
       "signal.structure-touch",
       "structure.bos-choch",
       "structure.confluence-band",
       "structure.fvg",
       "structure.liquidation-clusters",
+      "structure.nison-zones",
       "structure.swing-key-level",
     ]);
-    expect(registry.list()).toHaveLength(11);
+    expect(registry.list()).toHaveLength(17);
     expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.orderbook-liquidity")?.manifest.kind).toBe("indicator");
@@ -255,7 +261,7 @@ describe("PluginRegistry", () => {
       userPluginsDir,
     });
     const first = await registry.reload();
-    expect(first.builtinCount).toBe(11);
+    expect(first.builtinCount).toBe(17);
     expect(first.userCount).toBe(0);
 
     registry.saveUserPluginFiles({
@@ -296,7 +302,7 @@ describe("PluginRegistry", () => {
     );
 
     const second = await registry.reload();
-    expect(second.builtinCount).toBe(11);
+    expect(second.builtinCount).toBe(17);
     expect(second.userCount).toBe(1);
     expect(registry.getMetadata("structure.fvg")).toMatchObject({
       origin: "BUILTIN",

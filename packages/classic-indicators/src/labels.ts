@@ -53,5 +53,9 @@ export const CLASSIC_INPUT_LABELS: InputLabels = {
         'Single Color': msg('indicator.option.singleColor', 'Single Color'),
         'Normalized Oscillator (II%)': msg('indicator.option.normalizedOscillator', 'Normalized Oscillator (II%)'),
         'Cumulative Line': msg('indicator.option.cumulativeLine', 'Cumulative Line'),
+        Disparity: msg('indicator.option.disparity', 'Disparity'),
+        Divergence: msg('indicator.option.divergence', 'Divergence'),
+        Percentile: msg('indicator.option.percentile', 'Percentile'),
+        Fixed: msg('indicator.option.fixed', 'Fixed'),
     },
 };

@@ -14,6 +14,7 @@ import {
     centeredOscillator,
     colorInput,
     floatInput,
+    intInput,
     lengthInput,
     momentumColumnColors,
     optionInput,
@@ -51,6 +52,7 @@ import {
     sub,
     shift,
 } from './math.js';
+import { MA_TYPES, movingAverageOf } from './averages.js';
 
 /** Momentum oscillators — study-pane classics driven by a price source. */
 
@@ -1266,6 +1268,149 @@ const advanceDecline: ClassicIndicatorSpec = {
     },
 };
 
+function linearQuantile(sorted: readonly number[], pct: number): number {
+    if (sorted.length === 0) return Number.NaN;
+    if (sorted.length === 1) return sorted[0]!;
+    const p = Math.min(1, Math.max(0, pct / 100));
+    const pos = p * (sorted.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    if (lo === hi) return sorted[lo]!;
+    return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+}
+
+const disparityIndexSpec: ClassicIndicatorSpec = {
+    type: 'disparity-index',
+    title: msg('indicator.disparity.title', 'Disparity Index'),
+    shortTitle: msg('indicator.disparity.shortTitle', 'Disparity'),
+    overlay: false,
+    inputs: [
+        lengthInput(25, 'length', msg('indicator.disparity.length', 'Length'), 5000, msg('indicator.disparity.length.tooltip', 'Number of bars used for the reference moving average.')),
+        optionInput('maType', msg('indicator.disparity.maType', 'MA Type'), 'SMA', MA_TYPES, msg('indicator.disparity.maType.tooltip', 'Moving average method used as the baseline.')),
+        sourceInput('Close', 'source', msg('indicator.disparity.source', 'Source'), msg('indicator.disparity.source.tooltip', 'Price series compared against its moving average.')),
+        optionInput('mode', msg('indicator.disparity.mode', 'Mode'), 'Disparity', ['Disparity', 'Divergence'], msg('indicator.disparity.mode.tooltip', 'Disparity reads percentage deviation around 0%; Divergence reads ratio around 100%.')),
+        optionInput('bandMode', msg('indicator.disparity.bandMode', 'Band Mode'), 'Percentile', ['Percentile', 'Fixed'], msg('indicator.disparity.bandMode.tooltip', 'Percentile uses a rolling historical confidence band; Fixed uses static thresholds.')),
+        intInput('bandWindow', msg('indicator.disparity.bandWindow', 'Band Window'), 100, 20, 2000, msg('indicator.disparity.bandWindow.tooltip', 'Rolling lookback window used to compute empirical overbought/oversold quantiles.')),
+        floatInput('upperPercentile', msg('indicator.disparity.upperPercentile', 'Upper Percentile'), 95, 50, 99.9, 0.5, msg('indicator.disparity.upperPercentile.tooltip', 'Upper quantile threshold for historical extreme readings.')),
+        floatInput('lowerPercentile', msg('indicator.disparity.lowerPercentile', 'Lower Percentile'), 5, 0.1, 50, 0.5, msg('indicator.disparity.lowerPercentile.tooltip', 'Lower quantile threshold for historical extreme readings.')),
+        floatInput('fixedOverbought', msg('indicator.disparity.fixedOverbought', 'Fixed Overbought %'), 15, 0.1, 200, 0.5, msg('indicator.disparity.fixedOverbought.tooltip', 'Static overbought threshold in disparity percentage points (offset by +100% in Divergence mode).')),
+        floatInput('fixedOversold', msg('indicator.disparity.fixedOversold', 'Fixed Oversold %'), -15, -99, -0.1, 0.5, msg('indicator.disparity.fixedOversold.tooltip', 'Static oversold threshold in disparity percentage points (offset by +100% in Divergence mode).')),
+        colorInput(INFO, msg('indicator.disparity.color', 'Disparity Line'), 'color', msg('indicator.disparity.color.tooltip', 'Color of the Disparity / Divergence curve.')),
+        colorInput(BEARISH, msg('indicator.disparity.overboughtColor', 'Overbought'), 'overboughtColor', msg('indicator.disparity.overboughtColor.tooltip', 'Color of the upper confidence band and extreme overbought readings.')),
+        colorInput(BULLISH, msg('indicator.disparity.oversoldColor', 'Oversold'), 'oversoldColor', msg('indicator.disparity.oversoldColor.tooltip', 'Color of the lower confidence band and extreme oversold readings.')),
+        colorInput(NEUTRAL, msg('indicator.disparity.levelsColor', 'Midline'), 'levelsColor', msg('indicator.disparity.levelsColor.tooltip', 'Color of the 0% (or 100%) baseline reference level.')),
+        colorInput(transp(NEUTRAL, 90), msg('indicator.disparity.fillColor', 'Band Fill'), 'fillColor', msg('indicator.disparity.fillColor.tooltip', 'Fill color between the upper and lower confidence bands.')),
+    ],
+    compute: (bars, inputs) => {
+        const len = Math.max(1, Math.trunc(num(inputs, 'length', 25)));
+        const maType = str(inputs, 'maType', 'SMA');
+        const src = sourceValues(bars, str(inputs, 'source', 'Close'));
+        const ma = movingAverageOf(maType, src, bars, len);
+        const isDivergence = str(inputs, 'mode', 'Disparity') === 'Divergence';
+        const isFixed = str(inputs, 'bandMode', 'Percentile') === 'Fixed';
+        const bandWindow = Math.max(20, Math.trunc(num(inputs, 'bandWindow', 100)));
+        const upperPct = num(inputs, 'upperPercentile', 95);
+        const lowerPct = num(inputs, 'lowerPercentile', 5);
+        const fixedOb = num(inputs, 'fixedOverbought', 15);
+        const fixedOs = num(inputs, 'fixedOversold', -15);
+        const baseline = isDivergence ? 100 : 0;
+
+        const values = src.map((s, i) => {
+            const m = ma[i]!;
+            if (!Number.isFinite(s) || !Number.isFinite(m) || m === 0) return Number.NaN;
+            return isDivergence ? (s / m) * 100 : ((s - m) / m) * 100;
+        });
+
+        const upperValues = new Array<number>(bars.length).fill(Number.NaN);
+        const lowerValues = new Array<number>(bars.length).fill(Number.NaN);
+
+        if (isFixed) {
+            const ob = isDivergence ? 100 + fixedOb : fixedOb;
+            const os = isDivergence ? 100 + fixedOs : fixedOs;
+            upperValues.fill(ob);
+            lowerValues.fill(os);
+        } else {
+            const minCount = Math.min(20, bandWindow);
+            for (let i = 0; i < values.length; i++) {
+                const start = Math.max(0, i - bandWindow + 1);
+                const finite: number[] = [];
+                for (let k = start; k <= i; k++) {
+                    const v = values[k]!;
+                    if (Number.isFinite(v)) finite.push(v);
+                }
+                if (finite.length >= minCount) {
+                    finite.sort((a, b) => a - b);
+                    upperValues[i] = linearQuantile(finite, upperPct);
+                    lowerValues[i] = linearQuantile(finite, lowerPct);
+                }
+            }
+        }
+
+        const lineInk = str(inputs, 'color', INFO);
+        const obInk = str(inputs, 'overboughtColor', BEARISH);
+        const osInk = str(inputs, 'oversoldColor', BULLISH);
+        const levelInk = str(inputs, 'levelsColor', NEUTRAL);
+        const fillInk = str(inputs, 'fillColor', transp(NEUTRAL, 90));
+
+        const lineColors = values.map((v, i) => {
+            if (!Number.isFinite(v)) return null;
+            const up = upperValues[i]!;
+            const lo = lowerValues[i]!;
+            if (Number.isFinite(up) && v >= up) return obInk;
+            if (Number.isFinite(lo) && v <= lo) return osInk;
+            return lineInk;
+        });
+
+        const plots: ClassicPlot[] = [
+            {
+                key: 'disparity',
+                title: msg('indicator.disparity.plot.disparity', 'Disparity'),
+                values,
+                color: lineInk,
+                width: 2,
+                colors: lineColors,
+            },
+            {
+                key: 'upperBand',
+                title: msg('indicator.disparity.plot.upperBand', 'Overbought Band'),
+                values: upperValues,
+                color: obInk,
+                width: 1,
+                lineStyle: 'dashed',
+            },
+            {
+                key: 'lowerBand',
+                title: msg('indicator.disparity.plot.lowerBand', 'Oversold Band'),
+                values: lowerValues,
+                color: osInk,
+                width: 1,
+                lineStyle: 'dashed',
+            },
+        ];
+
+        const bands: ClassicBand[] = [
+            {
+                key: 'confidenceBand',
+                from: 'upperBand',
+                to: 'lowerBand',
+                color: fillInk,
+            },
+        ];
+
+        const levels: ClassicLevel[] = [
+            {
+                key: 'baseline',
+                price: baseline,
+                color: levelInk,
+                lineStyle: 'dotted',
+                title: msg('indicator.disparity.level.baseline', 'Baseline'),
+            },
+        ];
+
+        return { plots, bands, levels };
+    },
+};
+
 export const oscillatorSpecs: ClassicIndicatorSpec[] = [
     rsiSpec,
     stochastic,
@@ -1298,4 +1443,5 @@ export const oscillatorSpecs: ClassicIndicatorSpec[] = [
     rankCorrelationIndex,
     majorityRule,
     advanceDecline,
+    disparityIndexSpec,
 ];

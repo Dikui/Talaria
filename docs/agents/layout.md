@@ -8,6 +8,7 @@
 |---|---|---|---|---|
 | `AGENTS.md`、`CLAUDE.md` | 规则文件 | setup-dikui-skills | 是 | 不清理 |
 | `docs/agents/` | 技能配置 | setup-dikui-skills、safe-push | 是 | 不清理 |
+| `skills/` | 交易方法论技能（`SKILL.md` 与参考资料） | 人工 / 代理 | 是 | 不清理 |
 | `GLOSSARY.md`、`GLOSSARY-MAP.md`、`docs/adr/` | 术语、架构决策 | domain-modeling | 是 | 不清理 |
 | `tests/<模块>/` | 单元测试和性质测试，按模块一个测试文件 | local-test | 是 | 契约改变或代码删除时更新或删除 |
 | `tests/cases/<功能>/` | 场景和回归用例，一个用例一个文件 | local-test | 是 | 同上 |
