@@ -94,6 +94,7 @@ import {
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   extractVenueFromInstrumentId,
+  listActiveHealthAnomalies,
 } from "./health-probes.js";
 import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
@@ -547,6 +548,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     });
     if (!this.readOnly) {
+      this.reconcileRestoredHealthState();
       this.scheduleBackgroundCompactionBatch(this.autoCompactionDelayMs);
       if (
         this.feedMode === "LIVE" &&
@@ -1399,6 +1401,41 @@ export class TalariaDataFoundation implements DataFoundation {
     });
   }
 
+  private reconcileRestoredHealthState(): void {
+    if (this.readOnly) {
+      return;
+    }
+    const nowTs = this.now();
+    for (const record of listActiveHealthAnomalies(this.health, {
+      sourceLayer: "data-foundation",
+    })) {
+      if (record.code === "DATA_GAP_OR_DEGRADED" && record.streamKey) {
+        const source = record.metadata?.source;
+        if (source === "fetch") {
+          this.health.resolveAnomaly({
+            fingerprint: record.fingerprint,
+            code: record.code,
+            ...(record.venue !== undefined ? { venue: record.venue } : {}),
+            ...(record.instrumentId !== undefined ? { instrumentId: record.instrumentId } : {}),
+            streamKey: record.streamKey,
+            immediate: true,
+            ts: nowTs,
+            reason: "session_reset_on_startup",
+          });
+        } else if (source === "gap") {
+          this.unhealedGapStreamKeys.add(record.streamKey);
+        }
+      } else if (record.code === "STORAGE_FLUSH_FAILED") {
+        this.storageFlushFailedActive = true;
+      } else if (record.code === "STORAGE_HOT_BACKLOG") {
+        this.storageHotBacklogActive = true;
+      }
+    }
+    if (this.storageHotBacklogActive) {
+      this.checkHotBacklog();
+    }
+  }
+
   private resolveDataGapOrDegraded(params: {
     readonly instrument: Instrument;
     readonly streamKey: string;
@@ -1406,20 +1443,28 @@ export class TalariaDataFoundation implements DataFoundation {
     readonly reason: string;
   }): void {
     const { instrument, streamKey, source, reason } = params;
-    if (source === "fetch") {
-      if (!this.degradedFetchStreamKeys.delete(streamKey)) {
-        return;
-      }
-    } else {
-      if (!this.unhealedGapStreamKeys.delete(streamKey)) {
-        return;
-      }
-    }
+    const deleted =
+      source === "fetch"
+        ? this.degradedFetchStreamKeys.delete(streamKey)
+        : this.unhealedGapStreamKeys.delete(streamKey);
     if (
       this.degradedFetchStreamKeys.has(streamKey) ||
       this.unhealedGapStreamKeys.has(streamKey)
     ) {
       return;
+    }
+    if (!deleted) {
+      const hasMatchingActive = listActiveHealthAnomalies(this.health, {
+        code: "DATA_GAP_OR_DEGRADED",
+        instrumentId: instrument.instrumentId,
+      }).some(
+        (r) =>
+          r.streamKey === streamKey &&
+          (r.metadata?.source === source || r.metadata?.source === undefined),
+      );
+      if (!hasMatchingActive) {
+        return;
+      }
     }
     this.health.resolveAnomaly({
       code: "DATA_GAP_OR_DEGRADED",

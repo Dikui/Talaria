@@ -21,6 +21,7 @@ import {
 import { BINANCE_VENUE, OKX_VENUE, resolvePathInsideRoot } from "./catalog.js";
 import { alignBarOpenFloor } from "./coverage-intervals.js";
 import { timeframeToMs } from "./decimal-normalize.js";
+import { listActiveHealthAnomalies } from "./health-probes.js";
 import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
 import {
@@ -189,6 +190,36 @@ export class DownloadManager {
       this.db.exec("PRAGMA synchronous = NORMAL;");
       this.db.exec("PRAGMA busy_timeout = 5000;");
       this.initSchema();
+      this.reconcileRestoredHealthState();
+    }
+  }
+
+  private reconcileRestoredHealthState(): void {
+    for (const record of listActiveHealthAnomalies(this.health, { code: "DOWNLOAD_JOB_FAILED" })) {
+      const jobId =
+        typeof record.metadata?.jobId === "string" && record.metadata.jobId.length > 0
+          ? record.metadata.jobId
+          : record.streamKey?.startsWith("download:")
+            ? record.streamKey.slice("download:".length)
+            : undefined;
+      if (!jobId) {
+        continue;
+      }
+      const job = this.getJob(jobId);
+      if (job && job.state === "FAILED") {
+        this.activeFailedJobIds.add(jobId);
+      } else {
+        this.health.resolveAnomaly({
+          fingerprint: record.fingerprint,
+          code: "DOWNLOAD_JOB_FAILED",
+          ...(record.venue !== undefined ? { venue: record.venue } : {}),
+          ...(record.instrumentId !== undefined ? { instrumentId: record.instrumentId } : {}),
+          ...(record.streamKey !== undefined ? { streamKey: record.streamKey } : {}),
+          immediate: true,
+          ts: this.now(),
+          reason: "download_job_state_reconciled",
+        });
+      }
     }
   }
 

@@ -19,7 +19,7 @@ import {
   type SystemAnomalyRecord,
   type SystemHealthSummary,
 } from "@talaria/types";
-import { FixtureMarketFeed } from "@talaria/data-foundation";
+import { FixtureMarketFeed, MultiVenueMarketFeed, type BinanceFetchLike } from "@talaria/data-foundation";
 import { startTalariaDaemon } from "../src/daemon.js";
 
 const tempDirs: string[] = [];
@@ -316,5 +316,159 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     expect(resolvedRes.status).toBe(200);
     const resolvedAfterRestart = (await resolvedRes.json()) as SystemAnomalyRecord[];
     expect(resolvedAfterRestart.some((a) => a.code === "DATA_BAR_OHLC_INVALID")).toBe(true);
+  });
+
+  it("wires healthMonitor into live MultiVenueMarketFeed, clears session fetch gaps on restart, and recovers restored HTTP 418", async () => {
+    const dataDir = makeTempDir();
+    let clock = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const now = () => clock;
+
+    const makeHeaders = () => ({
+      get: () => null,
+      entries: () => [][Symbol.iterator](),
+    });
+
+    const daemon1 = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      port: 0,
+      now,
+    });
+
+    try {
+      const feed1 = (daemon1.dataFoundation as unknown as { feed: unknown }).feed;
+      expect(feed1).toBeInstanceOf(MultiVenueMarketFeed);
+      const binanceFeed1 = (
+        feed1 as unknown as { binanceFeed: { fetchFn: BinanceFetchLike } }
+      ).binanceFeed;
+      binanceFeed1.fetchFn = async () => ({
+        ok: false,
+        status: 418,
+        headers: makeHeaders(),
+        json: async () => ({ msg: `IP banned until ${clock + 60_000}.` }),
+        text: async () => `IP banned until ${clock + 60_000}.`,
+        arrayBuffer: async () => new ArrayBuffer(0),
+      });
+
+      const btcPerp1 = daemon1.dataFoundation.instruments.get("BINANCE:BTC-USDT-PERP")!;
+      await expect(
+        (feed1 as MultiVenueMarketFeed).fetchHistoricalBars(btcPerp1, "1m", { limit: 1 }),
+      ).rejects.toThrow(/418/);
+
+      const active418 = daemon1.healthMonitor.listAnomalies({
+        code: "RATE_LIMIT_IP_BANNED",
+        status: "active",
+      });
+      expect(active418).toHaveLength(1);
+      expect(active418[0]?.severity).toBe("critical");
+
+      daemon1.healthMonitor.reportAnomaly({
+        code: "DATA_GAP_OR_DEGRADED",
+        category: "data_integrity",
+        severity: "warn",
+        sourceLayer: "data-foundation",
+        venue: "binance",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        streamKey: "BINANCE:BTC-USDT-PERP:1d",
+        message: "Session history fetch failed for BINANCE:BTC-USDT-PERP (1d)",
+        metadata: { timeframe: "1d", source: "fetch" },
+      });
+    } finally {
+      await daemon1.stop();
+    }
+
+    clock += 1_000;
+    const daemon2 = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      port: 0,
+      now,
+    });
+    cleanups.push(() => daemon2.stop());
+
+    // Ephemeral session fetch failure from prior run must already be cleared on startup
+    expect(
+      daemon2.healthMonitor.listAnomalies({
+        code: "DATA_GAP_OR_DEGRADED",
+        status: "active",
+      }),
+    ).toHaveLength(0);
+    expect(
+      daemon2.healthMonitor.listAnomalies({
+        code: "DATA_GAP_OR_DEGRADED",
+        status: "resolved",
+      }),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          streamKey: "BINANCE:BTC-USDT-PERP:1d",
+          resolutionReason: "session_reset_on_startup",
+        }),
+      ]),
+    );
+
+    // Restored RATE_LIMIT_IP_BANNED stays active until a clean probe succeeds and 30s auto-resolve elapses
+    expect(
+      daemon2.healthMonitor.listAnomalies({
+        code: "RATE_LIMIT_IP_BANNED",
+        status: "active",
+      }),
+    ).toHaveLength(1);
+
+    const feed2 = (daemon2.dataFoundation as unknown as { feed: MultiVenueMarketFeed }).feed;
+    const binanceFeed2 = (
+      feed2 as unknown as { binanceFeed: { fetchFn: BinanceFetchLike } }
+    ).binanceFeed;
+    binanceFeed2.fetchFn = async () => ({
+      ok: true,
+      status: 200,
+      headers: makeHeaders(),
+      json: async () => [
+        [
+          clock - 60_000,
+          "50000",
+          "50100",
+          "49900",
+          "50050",
+          "5",
+          clock - 1,
+          "250000",
+          10,
+          "3",
+          "150000",
+          "0",
+        ],
+      ],
+      text: async () => "[]",
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+
+    const btcPerp2 = daemon2.dataFoundation.instruments.get("BINANCE:BTC-USDT-PERP")!;
+    const recoveredBars = await feed2.fetchHistoricalBars(btcPerp2, "1m", { limit: 1 });
+    expect(recoveredBars).toHaveLength(1);
+
+    clock += 30_000;
+    daemon2.healthMonitor.tick();
+
+    expect(
+      daemon2.healthMonitor.listAnomalies({
+        code: "RATE_LIMIT_IP_BANNED",
+        status: "active",
+      }),
+    ).toHaveLength(0);
+    expect(
+      daemon2.healthMonitor.listAnomalies({
+        code: "RATE_LIMIT_IP_BANNED",
+        status: "resolved",
+      }),
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          streamKey: "binance:fapi",
+          resolutionReason: "clean_response",
+        }),
+      ]),
+    );
+    expect(daemon2.healthMonitor.getSummary().status).toBe("healthy");
   });
 });

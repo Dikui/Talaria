@@ -1,4 +1,10 @@
-import type { ComponentCheckStatus, HealthReporter } from "@talaria/types";
+import type {
+  AnomalyListFilter,
+  ComponentCheckStatus,
+  HealthReader,
+  HealthReporter,
+  SystemAnomalyRecord,
+} from "@talaria/types";
 
 export const CLOCK_SKEW_WARN_MS = 2_000;
 export const CLOCK_SKEW_ERROR_MS = 5_000;
@@ -237,4 +243,27 @@ export function extractVenueFromInstrumentId(instrumentId: string): string | und
     return undefined;
   }
   return instrumentId.slice(0, idx).toLowerCase();
+}
+
+export function isHealthReader(
+  health: HealthReporter,
+): health is HealthReporter & HealthReader {
+  return typeof (health as Partial<HealthReader>).listAnomalies === "function";
+}
+
+export function listActiveHealthAnomalies(
+  health: HealthReporter,
+  filter?: Omit<AnomalyListFilter, "status">,
+): readonly SystemAnomalyRecord[] {
+  if (!isHealthReader(health)) {
+    return [];
+  }
+  try {
+    return health.listAnomalies({
+      ...(filter ?? {}),
+      status: "active",
+    });
+  } catch {
+    return [];
+  }
 }

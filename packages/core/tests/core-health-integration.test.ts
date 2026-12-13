@@ -160,6 +160,7 @@ class FakeHealthMonitor implements HealthReporter, HealthReader {
   readonly resolved: AnomalyResolveInput[] = [];
   readonly checks: ComponentHealthCheckInput[] = [];
   readonly instrumentHealthMap = new Map<string, InstrumentHealthStatus>();
+  readonly activeAnomalies: SystemAnomalyRecord[] = [];
   readonly listeners = new Set<(event: SystemHealthEvent) => void>();
   subscribeCalls = 0;
   unsubscribeCalls = 0;
@@ -180,8 +181,16 @@ class FakeHealthMonitor implements HealthReporter, HealthReader {
     return NOOP_HEALTH_READER.getSummary();
   }
 
-  listAnomalies(_filter?: AnomalyListFilter): readonly SystemAnomalyRecord[] {
-    return [];
+  listAnomalies(filter?: AnomalyListFilter): readonly SystemAnomalyRecord[] {
+    if (filter?.status === "resolved") {
+      return [];
+    }
+    return this.activeAnomalies.filter((record) => {
+      if (filter?.code !== undefined && record.code !== filter.code) return false;
+      if (filter?.instrumentId !== undefined && record.instrumentId !== filter.instrumentId) return false;
+      if (filter?.venue !== undefined && record.venue !== filter.venue) return false;
+      return true;
+    });
   }
 
   getInstrumentHealth(instrumentId: string): InstrumentHealthStatus {
@@ -821,6 +830,63 @@ describe("DeterministicCore System Health integration (Ticket 04)", () => {
       instrumentId: b0.instrumentId,
       immediate: true,
       reason: "plugin_removed",
+    });
+  });
+
+  it("hydrates restored active PLUGIN_COMPUTE_ERROR anomalies on startup and resolves on clean compute", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const health = new FakeHealthMonitor();
+    health.activeAnomalies.push({
+      anomalyId: "anom-restored-plugin-1",
+      fingerprint: `PLUGIN_COMPUTE_ERROR||${b0.instrumentId}||indicator.restored-ok`,
+      code: "PLUGIN_COMPUTE_ERROR",
+      category: "plugin",
+      severity: "error",
+      status: "active",
+      sourceLayer: "core",
+      message: "Previous run crashed",
+      instrumentId: b0.instrumentId,
+      pluginId: "indicator.restored-ok",
+      occurrenceCount: 1,
+      firstSeenTs: b0.tsAvailable - 60_000,
+      lastSeenTs: b0.tsAvailable - 60_000,
+    });
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.restored-ok",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "Restored OK",
+        paramsSchema: {},
+        seriesSchema: { ok: { label: "OK", pane: "price" } },
+      },
+      compute: (ctx) => ({
+        series: {
+          ok: ctx.bars.map((bar) => ({ tsEvent: bar.tsEvent, value: bar.close })),
+        },
+      }),
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      health,
+      now: () => b0.tsAvailable,
+    });
+    cores.push(core);
+
+    const chart = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    expect(chart.seriesByPlugin["indicator.restored-ok"]).toHaveLength(1);
+    expect(health.resolved).toHaveLength(1);
+    expect(health.resolved[0]).toMatchObject({
+      code: "PLUGIN_COMPUTE_ERROR",
+      pluginId: "indicator.restored-ok",
+      instrumentId: b0.instrumentId,
+      immediate: true,
+      reason: "plugin_compute_succeeded",
     });
   });
 });

@@ -246,7 +246,7 @@ export async function startTalariaDaemon(
     }
     feed = fixtureFeed;
   } else {
-    feed = new MultiVenueMarketFeed({ now });
+    feed = new MultiVenueMarketFeed({ now, health: healthMonitor });
   }
 
   const dataFoundation = new TalariaDataFoundation({

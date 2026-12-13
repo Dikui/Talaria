@@ -69,6 +69,7 @@ import {
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
+  listActiveHealthAnomalies,
   parseRetryAfterUntilTs,
   reportClockSkewCheck,
   type HeadersLike,
@@ -372,6 +373,23 @@ export class CcxtOkxFeed implements MarketFeed {
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
     if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
       this.ensureClockSkewTimerStarted();
+    }
+    this.hydrateRestoredHealthState();
+  }
+
+  private hydrateRestoredHealthState(): void {
+    for (const record of listActiveHealthAnomalies(this.health, { venue: OKX_VENUE })) {
+      if (record.code === "RATE_LIMIT_EXCEEDED" && record.streamKey === "okx:rest") {
+        this.okxRateLimitAnomalyActive = true;
+        this.okxRestWarnOrFail = true;
+      } else if (record.code === "DATA_GAP_OR_DEGRADED" && record.streamKey) {
+        this.degradedOkxFetchKeys.add(record.streamKey);
+      } else if (
+        record.code === "NET_CLOCK_SKEW" &&
+        record.streamKey === `${OKX_VENUE}:clock`
+      ) {
+        this.clockSkewActive = true;
+      }
     }
   }
 

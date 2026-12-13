@@ -4,15 +4,22 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
+  buildAnomalyFingerprint,
+  NOOP_HEALTH_READER,
+  type AnomalyListFilter,
   type AnomalyReportInput,
   type AnomalyResolveInput,
   type BarRecord,
   type ComponentHealthCheckInput,
   type DerivativeRecord,
+  type HealthReader,
   type HealthReporter,
   type Instrument,
+  type InstrumentHealthStatus,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
+  type SystemAnomalyRecord,
+  type SystemHealthSummary,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -47,6 +54,109 @@ class SpyHealthReporter implements HealthReporter {
 
   recordComponentCheck(check: ComponentHealthCheckInput): void {
     this.checks.push(check);
+  }
+}
+
+class StatefulSpyHealth implements HealthReporter, HealthReader {
+  readonly reports: AnomalyReportInput[] = [];
+  readonly resolves: AnomalyResolveInput[] = [];
+  readonly checks: ComponentHealthCheckInput[] = [];
+  readonly activeByFingerprint = new Map<string, SystemAnomalyRecord>();
+  private seq = 0;
+
+  seedActive(input: AnomalyReportInput & { readonly ts?: number }): SystemAnomalyRecord {
+    const ts = input.ts ?? 1_700_000_000_000;
+    const fingerprint =
+      input.fingerprint ??
+      buildAnomalyFingerprint({
+        code: input.code,
+        venue: input.venue,
+        instrumentId: input.instrumentId,
+        streamKey: input.streamKey,
+        pluginId: input.pluginId,
+      });
+    this.seq += 1;
+    const record: SystemAnomalyRecord = {
+      anomalyId: `anom-seed-${this.seq}`,
+      fingerprint,
+      code: input.code,
+      category: input.category,
+      severity: input.severity,
+      status: "active",
+      sourceLayer: input.sourceLayer,
+      message: input.message,
+      ...(input.venue !== undefined ? { venue: input.venue } : {}),
+      ...(input.instrumentId !== undefined ? { instrumentId: input.instrumentId } : {}),
+      ...(input.streamKey !== undefined ? { streamKey: input.streamKey } : {}),
+      ...(input.pluginId !== undefined ? { pluginId: input.pluginId } : {}),
+      occurrenceCount: 1,
+      firstSeenTs: ts,
+      lastSeenTs: ts,
+      ...(input.metadata !== undefined ? { metadata: { ...input.metadata } } : {}),
+    };
+    this.activeByFingerprint.set(fingerprint, record);
+    return record;
+  }
+
+  reportAnomaly(input: AnomalyReportInput): void {
+    this.reports.push(input);
+    this.seedActive(input);
+  }
+
+  resolveAnomaly(input: AnomalyResolveInput): void {
+    this.resolves.push(input);
+    const exactFp =
+      input.fingerprint ??
+      (input.code !== undefined
+        ? buildAnomalyFingerprint({
+            code: input.code,
+            venue: input.venue,
+            instrumentId: input.instrumentId,
+            streamKey: input.streamKey,
+            pluginId: input.pluginId,
+          })
+        : undefined);
+    if (exactFp !== undefined && this.activeByFingerprint.delete(exactFp)) {
+      return;
+    }
+    for (const [fp, rec] of this.activeByFingerprint) {
+      if (input.code !== undefined && rec.code !== input.code) continue;
+      if (input.venue !== undefined && rec.venue !== input.venue) continue;
+      if (input.instrumentId !== undefined && rec.instrumentId !== input.instrumentId) continue;
+      if (input.streamKey !== undefined && rec.streamKey !== input.streamKey) continue;
+      if (input.pluginId !== undefined && rec.pluginId !== input.pluginId) continue;
+      this.activeByFingerprint.delete(fp);
+    }
+  }
+
+  recordComponentCheck(check: ComponentHealthCheckInput): void {
+    this.checks.push(check);
+  }
+
+  getSummary(): SystemHealthSummary {
+    return NOOP_HEALTH_READER.getSummary();
+  }
+
+  listAnomalies(filter?: AnomalyListFilter): readonly SystemAnomalyRecord[] {
+    if (filter?.status === "resolved") {
+      return [];
+    }
+    return Array.from(this.activeByFingerprint.values()).filter((rec) => {
+      if (filter?.code !== undefined && rec.code !== filter.code) return false;
+      if (filter?.sourceLayer !== undefined && rec.sourceLayer !== filter.sourceLayer) return false;
+      if (filter?.venue !== undefined && rec.venue !== filter.venue) return false;
+      if (filter?.instrumentId !== undefined && rec.instrumentId !== filter.instrumentId) return false;
+      if (filter?.category !== undefined && rec.category !== filter.category) return false;
+      return true;
+    });
+  }
+
+  getInstrumentHealth(instrumentId: string): InstrumentHealthStatus {
+    return NOOP_HEALTH_READER.getInstrumentHealth(instrumentId);
+  }
+
+  subscribe(): () => void {
+    return () => {};
   }
 }
 
@@ -1350,5 +1460,388 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     ac.abort();
     await iterPromise;
     await foundation.close();
+  });
+
+  it("hydrates restored rate-limit anomalies across feed restarts and allows immediate recovery probes", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const clock = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const spy = new StatefulSpyHealth();
+
+    spy.seedActive({
+      code: "RATE_LIMIT_IP_BANNED",
+      category: "rate_limit",
+      severity: "critical",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      message: "Binance FAPI IP banned (HTTP 418)",
+      metadata: {
+        componentId: "feed:binance:fapi",
+        market: "fapi",
+        status: 418,
+        retryUntilTs: clock + 3_600_000,
+      },
+      ts: clock - 10_000,
+    });
+    spy.seedActive({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      message: "Binance FAPI weight approaching limit",
+      metadata: {
+        componentId: "feed:binance:fapi:weight",
+        market: "fapi",
+      },
+      ts: clock - 10_000,
+    });
+    spy.seedActive({
+      code: "RATE_LIMIT_EXCEEDED",
+      category: "rate_limit",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue: "okx",
+      streamKey: "okx:rest",
+      message: "OKX HTTP 429 rate limit exceeded",
+      metadata: {
+        componentId: "feed:okx:rest",
+      },
+      ts: clock - 10_000,
+    });
+
+    const binanceFeed = new CcxtBinanceUsdmFeed({
+      fetchFn: async () =>
+        makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": "100" },
+          jsonBody: [
+            [
+              clock - 60_000,
+              "50000",
+              "50100",
+              "49900",
+              "50050",
+              "5",
+              clock - 1,
+              "250000",
+              10,
+              "3",
+              "150000",
+              "0",
+            ],
+          ],
+        }),
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const okxFeed = new CcxtOkxFeed({
+      fetchFn: async () =>
+        makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: {
+            code: "0",
+            data: [[String(clock - 60_000), "50000", "50100", "49900", "50050", "1", "0.01", "500", "1"]],
+          },
+        }),
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // Must not self-block with a restored retryUntilTs; clean 200 OK resolves all three restored anomalies
+    const binanceBars = await binanceFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(binanceBars).toHaveLength(1);
+    const okxBars = await okxFeed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(okxBars).toHaveLength(1);
+
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "RATE_LIMIT_IP_BANNED" &&
+          r.streamKey === "binance:fapi" &&
+          r.reason === "clean_response",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "RATE_LIMIT_APPROACHING" &&
+          r.streamKey === "binance:fapi" &&
+          r.reason === "weight_below_threshold",
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "RATE_LIMIT_EXCEEDED" &&
+          r.streamKey === "okx:rest" &&
+          r.reason === "clean_response",
+      ),
+    ).toBe(true);
+    expect(spy.listAnomalies({ status: "active" })).toHaveLength(0);
+
+    await binanceFeed.close();
+    await okxFeed.close();
+  });
+
+  it("reconciles restored TalariaDataFoundation and DownloadManager health anomalies across restarts", async () => {
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const clock = t0 + 180_000;
+
+    // Read-only instance must never resolve or mutate restored health anomalies
+    const readOnlySpy = new StatefulSpyHealth();
+    readOnlySpy.seedActive({
+      code: "DATA_GAP_OR_DEGRADED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1d",
+      message: "Session history fetch failed for BINANCE:BTC-USDT-PERP (1d)",
+      metadata: { timeframe: "1d", source: "fetch" },
+      ts: clock - 60_000,
+    });
+    const roFoundation = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      readOnly: true,
+      health: readOnlySpy,
+      now: () => clock,
+    });
+    expect(readOnlySpy.resolves).toHaveLength(0);
+    expect(readOnlySpy.listAnomalies({ status: "active" })).toHaveLength(1);
+    await roFoundation.close();
+
+    // Writable TalariaDataFoundation reconciles session-fetch, hot-backlog, gap, and flush-failed anomalies
+    const dataDir = makeTempDir();
+    const spy = new StatefulSpyHealth();
+    spy.seedActive({
+      code: "DATA_GAP_OR_DEGRADED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1d",
+      message: "Session history fetch failed for BINANCE:BTC-USDT-PERP (1d)",
+      metadata: { timeframe: "1d", source: "fetch" },
+      ts: clock - 60_000,
+    });
+    spy.seedActive({
+      code: "DATA_GAP_OR_DEGRADED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1m",
+      message: "Gap backfill failed for BINANCE:BTC-USDT-PERP (1m)",
+      metadata: { timeframe: "1m", source: "gap" },
+      ts: clock - 60_000,
+    });
+    spy.seedActive({
+      code: "STORAGE_HOT_BACKLOG",
+      category: "storage",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      streamKey: "hot_store",
+      message: "Hot-store backlog exceeded",
+      metadata: { componentId: "storage:hot_store" },
+      ts: clock - 60_000,
+    });
+    spy.seedActive({
+      code: "STORAGE_FLUSH_FAILED",
+      category: "storage",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      streamKey: "cold_store",
+      message: "Cold-store flush failed",
+      metadata: { componentId: "storage:cold_store" },
+      ts: clock - 60_000,
+    });
+
+    const cleanFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalBarsWithMeta(
+        instrument: Instrument,
+        timeframe: Timeframe,
+        opts?: HistoricalQueryOptions,
+      ) {
+        return {
+          bars: [
+            makeBar(instrument.instrumentId, timeframe, t0, clock),
+            makeBar(instrument.instrumentId, timeframe, t0 + 60_000, clock),
+          ],
+          coveredRanges: [{ startTs: opts?.sinceTs ?? t0, endTs: t0 + 180_000 }],
+          degraded: false,
+        };
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: cleanFeed,
+      health: spy,
+      now: () => clock,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    // Startup resolves stale session fetch and cleared hot backlog immediately, while keeping gap and flush_failed
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.streamKey === "BINANCE:BTC-USDT-PERP:1d" &&
+          r.reason === "session_reset_on_startup" &&
+          r.immediate === true,
+      ),
+    ).toBe(true);
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "STORAGE_HOT_BACKLOG" &&
+          r.streamKey === "hot_store" &&
+          r.reason === "flush_cleared_backlog",
+      ),
+    ).toBe(true);
+    expect(spy.listAnomalies({ status: "active" }).map((a) => a.code).sort()).toEqual([
+      "DATA_GAP_OR_DEGRADED",
+      "STORAGE_FLUSH_FAILED",
+    ]);
+
+    await foundation.refreshMarketData("BINANCE:BTC-USDT-PERP", "1m", 10);
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.streamKey === "BINANCE:BTC-USDT-PERP:1m" &&
+          r.reason === "gaps_healed",
+      ),
+    ).toBe(true);
+
+    await foundation.ingestBar(makeBar("BINANCE:BTC-USDT-PERP", "1m", t0 + 120_000, clock));
+    await foundation.flushColdStore();
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "STORAGE_FLUSH_FAILED" &&
+          r.streamKey === "cold_store" &&
+          r.reason === "flush_succeeded",
+      ),
+    ).toBe(true);
+    expect(spy.listAnomalies({ status: "active" })).toHaveLength(0);
+    await foundation.close();
+
+    // DownloadManager startup reconciliation across restart
+    const dmDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dmDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const hot1 = new HotStore(dmDir);
+    const manifest1 = new ManifestStore(dmDir);
+    const dmSpy1 = new StatefulSpyHealth();
+
+    const dm1 = new DownloadManager({
+      dataDir: dmDir,
+      hotStore: hot1,
+      manifestStore: manifest1,
+      health: dmSpy1,
+      now: () => clock,
+      runner: {
+        resolveInstrument: () => btc,
+        backfillChunk: async () => {
+          throw new Error("Upstream 503 during chunk");
+        },
+        backfillDerivativesChunk: async () => 0,
+        flushColdStore: async () => {},
+      },
+    });
+    const failedJob = await dm1.enqueue({
+      instrumentId: btc.instrumentId,
+      timeframes: ["1m"],
+      rangePreset: "incremental",
+      startTs: t0,
+      endTs: t0 + 60_000,
+      includeDerivatives: false,
+    });
+    await dm1.waitForIdle();
+    expect(dm1.getJob(failedJob.jobId)?.state).toBe("FAILED");
+    const persistedReport = dmSpy1.reports.find((r) => r.code === "DOWNLOAD_JOB_FAILED")!;
+    await dm1.close();
+    hot1.close();
+    manifest1.close();
+
+    const hot2 = new HotStore(dmDir);
+    const manifest2 = new ManifestStore(dmDir);
+    const dmSpy2 = new StatefulSpyHealth();
+    dmSpy2.seedActive(persistedReport);
+    dmSpy2.seedActive({
+      code: "DOWNLOAD_JOB_FAILED",
+      category: "storage",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue: btc.venue,
+      instrumentId: btc.instrumentId,
+      streamKey: "download:dl-missing-job",
+      message: "Orphan failed job",
+      metadata: { jobId: "dl-missing-job" },
+      ts: clock - 60_000,
+    });
+
+    const dm2 = new DownloadManager({
+      dataDir: dmDir,
+      hotStore: hot2,
+      manifestStore: manifest2,
+      health: dmSpy2,
+      now: () => clock,
+      runner: {
+        resolveInstrument: () => btc,
+        backfillChunk: async () => 1,
+        backfillDerivativesChunk: async () => 0,
+        flushColdStore: async () => {},
+      },
+    });
+
+    // Missing job is reconciled immediately on startup; persisted FAILED job stays active until resumed
+    expect(
+      dmSpy2.resolves.some(
+        (r) =>
+          r.code === "DOWNLOAD_JOB_FAILED" &&
+          r.streamKey === "download:dl-missing-job" &&
+          r.reason === "download_job_state_reconciled",
+      ),
+    ).toBe(true);
+    expect(dmSpy2.listAnomalies({ status: "active" })).toHaveLength(1);
+
+    await dm2.control(failedJob.jobId, "resume");
+    await dm2.waitForIdle();
+    expect(dm2.getJob(failedJob.jobId)?.state).toBe("COMPLETED");
+    expect(
+      dmSpy2.resolves.some(
+        (r) =>
+          r.code === "DOWNLOAD_JOB_FAILED" &&
+          r.streamKey === `download:${failedJob.jobId}` &&
+          r.reason === "download_job_completed",
+      ),
+    ).toBe(true);
+    expect(dmSpy2.listAnomalies({ status: "active" })).toHaveLength(0);
+
+    await dm2.close();
+    hot2.close();
+    manifest2.close();
   });
 });

@@ -61,6 +61,7 @@ import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   MIN_RATE_LIMIT_BACKOFF_MS,
+  listActiveHealthAnomalies,
   parseBinanceUsedWeightHeaders,
   parseRetryAfterUntilTs,
   reportClockSkewCheck,
@@ -541,6 +542,37 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
     if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
       this.ensureClockSkewTimerStarted();
+    }
+    this.hydrateRestoredHealthState();
+  }
+
+  private hydrateRestoredHealthState(): void {
+    for (const record of listActiveHealthAnomalies(this.health, { venue: BINANCE_VENUE })) {
+      const scope: "fapi" | "spot" | "spot_vision" | null =
+        record.streamKey === "binance:fapi"
+          ? "fapi"
+          : record.streamKey === "binance:spot"
+            ? "spot"
+            : record.streamKey === "binance:spot_vision"
+              ? "spot_vision"
+              : null;
+      if (
+        scope !== null &&
+        (record.code === "RATE_LIMIT_IP_BANNED" || record.code === "RATE_LIMIT_EXCEEDED")
+      ) {
+        // Hydrate active anomaly code without restoring backoff timer so recovery probes succeed after IP/proxy change.
+        this.activeRateLimitCodesByScope[scope].add(record.code);
+      } else if (
+        (scope === "fapi" || scope === "spot") &&
+        record.code === "RATE_LIMIT_APPROACHING"
+      ) {
+        this.activeWeightWarnByScope[scope] = true;
+      } else if (
+        record.code === "NET_CLOCK_SKEW" &&
+        record.streamKey === `${BINANCE_VENUE}:clock`
+      ) {
+        this.clockSkewActive = true;
+      }
     }
   }
 
