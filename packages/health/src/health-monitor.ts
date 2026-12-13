@@ -192,7 +192,7 @@ function matchesComponentCheckScope(
     return true;
   }
   if (check.streamKey !== undefined) {
-    return record.streamKey === check.streamKey;
+    return record.streamKey === check.streamKey && record.category !== "data_integrity";
   }
   if (check.instrumentId !== undefined) {
     return (

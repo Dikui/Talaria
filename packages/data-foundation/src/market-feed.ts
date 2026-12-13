@@ -61,8 +61,10 @@ import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   MIN_RATE_LIMIT_BACKOFF_MS,
+  RateLimitCooldownError,
   listActiveHealthAnomalies,
   parseBinanceUsedWeightHeaders,
+  parseRateLimitErrorInfo,
   parseRetryAfterUntilTs,
   reportClockSkewCheck,
   type HeadersLike,
@@ -242,6 +244,7 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly fetchFn?: BinanceFetchLike;
   readonly forceOrderWsFactory?: (url: string) => WebSocketLike;
   readonly klineWsFactory?: (url: string) => WebSocketLike;
+  readonly markPriceWsFactory?: (url: string) => WebSocketLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
@@ -448,8 +451,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly fetchFn: BinanceFetchLike;
   private readonly forceOrderWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly klineWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly markPriceWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly activeForceOrderSockets = new Set<WebSocketLike>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
+  private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
@@ -528,6 +533,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
     this.forceOrderWsFactory = options.forceOrderWsFactory;
     this.klineWsFactory = options.klineWsFactory;
+    this.markPriceWsFactory = options.markPriceWsFactory;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.periodicDerivBucketMs = Math.max(
@@ -705,6 +711,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (this.closed || signal?.aborted) {
       return;
     }
+    if (
+      this.rateLimitedUntilByScope.fapi > 0 &&
+      this.now() < this.rateLimitedUntilByScope.fapi
+    ) {
+      return;
+    }
     const nowBefore = this.now();
     this.lastClockSkewCheckTs = nowBefore;
     try {
@@ -741,19 +753,139 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
-  private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
-    const scope = this.resolveBinanceScope(url);
-    if (
-      scope !== null &&
-      this.rateLimitedUntilByScope[scope] > 0 &&
-      this.now() < this.rateLimitedUntilByScope[scope]
-    ) {
-      const untilTs = this.rateLimitedUntilByScope[scope];
+  private throwIfScopeRateLimited(
+    scope: "fapi" | "spot" | "spot_vision",
+    contextLabel: string,
+  ): void {
+    const untilTs = this.rateLimitedUntilByScope[scope];
+    if (untilTs > 0 && this.now() < untilTs) {
       const scopeLabel =
         scope === "fapi" ? "FAPI" : scope === "spot" ? "Spot" : "Spot Vision";
-      throw new Error(
-        `Binance ${scopeLabel} rate-limited until ${new Date(untilTs).toISOString()} (${untilTs}) for ${url}`,
-      );
+      const code = this.activeRateLimitCodesByScope[scope].has("RATE_LIMIT_IP_BANNED")
+        ? "RATE_LIMIT_IP_BANNED"
+        : "RATE_LIMIT_EXCEEDED";
+      throw new RateLimitCooldownError({
+        venue: BINANCE_VENUE,
+        scope,
+        code,
+        status: code === "RATE_LIMIT_IP_BANNED" ? 418 : 429,
+        retryUntilTs: untilTs,
+        message: `Binance ${scopeLabel} rate-limited until ${new Date(untilTs).toISOString()} (${untilTs}) for ${contextLabel}`,
+      });
+    }
+  }
+
+  private recordScopeRateLimit(params: {
+    readonly scope: "fapi" | "spot" | "spot_vision";
+    readonly status: 418 | 429;
+    readonly retryUntilTs: number;
+    readonly nowTs: number;
+  }): void {
+    const { scope, status, retryUntilTs, nowTs } = params;
+    this.rateLimitedUntilByScope[scope] = Math.max(
+      this.rateLimitedUntilByScope[scope],
+      Math.max(retryUntilTs, nowTs + MIN_RATE_LIMIT_BACKOFF_MS),
+    );
+    const streamKey = `binance:${scope}`;
+    const componentId = `feed:binance:${scope}`;
+    const code = status === 418 ? "RATE_LIMIT_IP_BANNED" : "RATE_LIMIT_EXCEEDED";
+    this.activeRateLimitCodesByScope[scope].add(code);
+    this.health.reportAnomaly({
+      code,
+      category: "rate_limit",
+      severity: status === 418 ? "critical" : "error",
+      sourceLayer: "data-foundation",
+      venue: BINANCE_VENUE,
+      streamKey,
+      ts: nowTs,
+      message:
+        status === 418
+          ? `Binance ${scope.toUpperCase()} IP banned (HTTP 418) until ${new Date(this.rateLimitedUntilByScope[scope]).toISOString()}`
+          : `Binance ${scope.toUpperCase()} rate limit exceeded (HTTP 429)`,
+      metadata: {
+        componentId,
+        market: scope,
+        status,
+        retryUntilTs: this.rateLimitedUntilByScope[scope],
+      },
+    });
+    this.health.recordComponentCheck({
+      componentId,
+      sourceLayer: "data-foundation",
+      status: "warn",
+      venue: BINANCE_VENUE,
+      streamKey,
+      checkedTs: nowTs,
+      message: `HTTP ${status} rate limit`,
+      details: {
+        market: scope,
+        status,
+        retryUntilTs: this.rateLimitedUntilByScope[scope],
+      },
+    });
+  }
+
+  private resolveScopeRateLimitIfClear(scope: "fapi" | "spot" | "spot_vision"): void {
+    if (this.activeRateLimitCodesByScope[scope].size === 0) {
+      return;
+    }
+    const nowTs = this.now();
+    if (this.rateLimitedUntilByScope[scope] > 0 && nowTs < this.rateLimitedUntilByScope[scope]) {
+      return;
+    }
+    this.rateLimitedUntilByScope[scope] = 0;
+    const codesToResolve = Array.from(this.activeRateLimitCodesByScope[scope]);
+    this.activeRateLimitCodesByScope[scope].clear();
+    const streamKey = `binance:${scope}`;
+    const componentId = `feed:binance:${scope}`;
+    for (const prevCode of codesToResolve) {
+      this.health.resolveAnomaly({
+        code: prevCode,
+        venue: BINANCE_VENUE,
+        streamKey,
+        ts: nowTs,
+        reason: "clean_response",
+      });
+    }
+    this.health.recordComponentCheck({
+      componentId,
+      sourceLayer: "data-foundation",
+      status: "pass",
+      venue: BINANCE_VENUE,
+      streamKey,
+      checkedTs: nowTs,
+    });
+  }
+
+  private handleCcxtRateLimitError(scope: "fapi" | "spot", err: unknown): never {
+    if (err instanceof RateLimitCooldownError) {
+      throw err;
+    }
+    const nowTs = this.now();
+    const info = parseRateLimitErrorInfo(err, nowTs);
+    if (info !== null) {
+      this.recordScopeRateLimit({
+        scope,
+        status: info.status,
+        retryUntilTs: info.retryUntilTs,
+        nowTs,
+      });
+      throw new RateLimitCooldownError({
+        venue: BINANCE_VENUE,
+        scope,
+        code: info.code,
+        status: info.status,
+        retryUntilTs: this.rateLimitedUntilByScope[scope],
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    throw err;
+  }
+
+  private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
+    const scope = this.resolveBinanceScope(url);
+    if (scope !== null) {
+      this.throwIfScopeRateLimited(scope, url);
     }
     return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
       const res = await this.fetchFn(url, { signal: effectiveSignal });
@@ -784,46 +916,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           } else {
             untilTs = parseRetryAfterUntilTs(res.headers, nowTs, 60_000);
           }
-          this.rateLimitedUntilByScope[scope] = Math.max(
-            this.rateLimitedUntilByScope[scope],
-            Math.max(untilTs, nowTs + MIN_RATE_LIMIT_BACKOFF_MS),
-          );
-          const streamKey = `binance:${scope}`;
-          const componentId = `feed:binance:${scope}`;
-          const code = res.status === 418 ? "RATE_LIMIT_IP_BANNED" : "RATE_LIMIT_EXCEEDED";
-          this.activeRateLimitCodesByScope[scope].add(code);
-          this.health.reportAnomaly({
-            code,
-            category: "rate_limit",
-            severity: res.status === 418 ? "critical" : "error",
-            sourceLayer: "data-foundation",
-            venue: BINANCE_VENUE,
-            streamKey,
-            ts: nowTs,
-            message:
-              res.status === 418
-                ? `Binance ${scope.toUpperCase()} IP banned (HTTP 418) until ${new Date(this.rateLimitedUntilByScope[scope]).toISOString()}`
-                : `Binance ${scope.toUpperCase()} rate limit exceeded (HTTP 429)`,
-            metadata: {
-              componentId,
-              market: scope,
-              status: res.status,
-              retryUntilTs: this.rateLimitedUntilByScope[scope],
-            },
-          });
-          this.health.recordComponentCheck({
-            componentId,
-            sourceLayer: "data-foundation",
-            status: "warn",
-            venue: BINANCE_VENUE,
-            streamKey,
-            checkedTs: nowTs,
-            message: `HTTP ${res.status} rate limit`,
-            details: {
-              market: scope,
-              status: res.status,
-              retryUntilTs: this.rateLimitedUntilByScope[scope],
-            },
+          this.recordScopeRateLimit({
+            scope,
+            status: res.status,
+            retryUntilTs: untilTs,
+            nowTs,
           });
         }
         const snippet = bodyText.trim().slice(0, 200);
@@ -833,29 +930,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             : `Binance HTTP ${res.status} for ${url}`,
         );
       }
-      if (scope !== null && this.activeRateLimitCodesByScope[scope].size > 0) {
-        const nowTs = this.now();
-        const codesToResolve = Array.from(this.activeRateLimitCodesByScope[scope]);
-        this.activeRateLimitCodesByScope[scope].clear();
-        const streamKey = `binance:${scope}`;
-        const componentId = `feed:binance:${scope}`;
-        for (const prevCode of codesToResolve) {
-          this.health.resolveAnomaly({
-            code: prevCode,
-            venue: BINANCE_VENUE,
-            streamKey,
-            ts: nowTs,
-            reason: "clean_response",
-          });
-        }
-        this.health.recordComponentCheck({
-          componentId,
-          sourceLayer: "data-foundation",
-          status: "pass",
-          venue: BINANCE_VENUE,
-          streamKey,
-          checkedTs: nowTs,
-        });
+      if (scope !== null) {
+        this.resolveScopeRateLimitIfClear(scope);
       }
       return res.json();
     });
@@ -2741,15 +2817,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
+  protected openMarkPriceWebSocket(url: string): WebSocketLike {
+    if (this.markPriceWsFactory) {
+      return this.markPriceWsFactory(url);
+    }
+    return createProxiedWebSocket(url, {
+      explicitProxy: this.explicitProxyUrl,
+    }) as unknown as WebSocketLike;
+  }
+
   async *streamDerivatives(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
-    if (instrument.contractType === "spot" || signal?.aborted) {
+    if (instrument.contractType === "spot" || signal?.aborted || this.closed) {
       return;
     }
-    const ws = this.getWs();
     const want = new Set(kinds);
     const streamController = new AbortController();
     const streamSignal = streamController.signal;
@@ -2780,86 +2864,247 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       notifyWake();
     };
 
+    const emitMarkPriceUpdate = (params: {
+      readonly markRaw: string | number | undefined;
+      readonly indexRaw: string | number | undefined;
+      readonly fundingRaw: string | number | undefined;
+      readonly nextFundingTs: number | undefined;
+      readonly tsEvent: number;
+      readonly tsAvailable: number;
+    }): void => {
+      const { markRaw, indexRaw, fundingRaw, nextFundingTs, tsEvent, tsAvailable } = params;
+      let markDec: DecimalStr | null = null;
+      let indexDec: DecimalStr | null = null;
+
+      const hasValue = (raw: string | number | undefined): raw is string | number =>
+        raw !== undefined && raw !== null && (typeof raw !== "string" || raw.trim().length > 0);
+
+      if (hasValue(markRaw)) {
+        markDec = normalizeExchangeDecimal(markRaw);
+        if (want.has("mark_price")) {
+          pushItem(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "mark_price",
+              tsEvent,
+              tsAvailable,
+              value: markDec,
+            }),
+          );
+        }
+      }
+      if (hasValue(indexRaw)) {
+        indexDec = normalizeExchangeDecimal(indexRaw);
+        if (want.has("index_price")) {
+          pushItem(
+            DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "index_price",
+              tsEvent,
+              tsAvailable,
+              value: indexDec,
+            }),
+          );
+        }
+      }
+      if (
+        want.has("premium_index") &&
+        markDec !== null &&
+        indexDec !== null &&
+        cmpDec(indexDec, assertDecimalStr("0")) > 0
+      ) {
+        const diff = subtractExchangeDecimal(markDec, indexDec);
+        pushItem(
+          DerivativeRecordSchema.parse({
+            instrumentId: instrument.instrumentId,
+            kind: "premium_index",
+            tsEvent,
+            tsAvailable,
+            value: divideExchangeDecimal(diff, indexDec),
+          }),
+        );
+      }
+      if (want.has("funding_rate") && hasValue(fundingRaw)) {
+        pushItem(
+          DerivativeRecordSchema.parse({
+            instrumentId: instrument.instrumentId,
+            kind: "funding_rate",
+            tsEvent,
+            tsAvailable,
+            value: normalizeExchangeDecimal(fundingRaw),
+            ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
+          }),
+        );
+      }
+    };
+
     const tasks: Promise<void>[] = [];
     const needWsMarkLoop =
       want.has("mark_price") ||
       want.has("index_price") ||
       want.has("premium_index") ||
       want.has("funding_rate");
-    const shouldRunWsMarkLoop =
+    const useNativeMarkPriceWs =
       needWsMarkLoop &&
-      (!this.hasCustomFetchFn || this.injectedWsClient) &&
-      Boolean(ws.watchMarkPrice);
+      (Boolean(this.markPriceWsFactory) ||
+        (!this.injectedWsClient && !this.hasCustomFetchFn && !this.injectedRestOnly));
+    const ccxtWs =
+      !useNativeMarkPriceWs &&
+      needWsMarkLoop &&
+      (!this.hasCustomFetchFn || this.injectedWsClient)
+        ? this.getWs()
+        : null;
+    const shouldRunCcxtMarkLoop = Boolean(ccxtWs?.watchMarkPrice);
 
-    if (shouldRunWsMarkLoop) {
+    if (useNativeMarkPriceWs) {
+      tasks.push(
+        (async () => {
+          const rawSymbol = toBinanceRawSymbol(instrument);
+          const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@markPrice@1s`;
+          const socket = this.openMarkPriceWebSocket(url);
+          this.activeMarkPriceSockets.add(socket);
+
+          let done = false;
+          let resolveDone: (() => void) | null = null;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            const fn = resolveDone;
+            resolveDone = null;
+            fn?.();
+          };
+
+          const onMessage = (event: unknown): void => {
+            if (streamSignal.aborted || this.closed) return;
+            try {
+              const msgEvent = event as { data?: unknown };
+              const parsed = parseWsMessageJson(msgEvent?.data);
+              if (!parsed || typeof parsed !== "object") return;
+              const outer = parsed as { e?: unknown; data?: unknown };
+              const payload =
+                outer.e === undefined && outer.data && typeof outer.data === "object"
+                  ? (outer.data as Record<string, unknown>)
+                  : (parsed as Record<string, unknown>);
+              if (
+                payload.e !== undefined &&
+                payload.e !== "markPriceUpdate" &&
+                payload.e !== "markPrice"
+              ) {
+                return;
+              }
+              if (
+                typeof payload.s === "string" &&
+                payload.s.toUpperCase() !== rawSymbol.toUpperCase()
+              ) {
+                return;
+              }
+              const tsAvailable = this.now();
+              const tsEvent = parseSafeInt(payload.E) ?? tsAvailable;
+              emitMarkPriceUpdate({
+                markRaw: payload.p as string | number | undefined,
+                indexRaw: payload.i as string | number | undefined,
+                fundingRaw: payload.r as string | number | undefined,
+                nextFundingTs: parseSafeInt(payload.T) ?? undefined,
+                tsEvent,
+                tsAvailable,
+              });
+            } catch {
+              // Ignore malformed frame
+            }
+          };
+
+          const onError = (event: unknown): void => {
+            if (!streamSignal.aborted && !this.closed) {
+              const errObj = event as { message?: unknown; error?: unknown };
+              const detail =
+                errObj?.error instanceof Error
+                  ? errObj.error.message
+                  : typeof errObj?.message === "string"
+                    ? errObj.message
+                    : "Binance markPrice WebSocket error";
+              streamError = new Error(detail);
+              streamController.abort();
+              notifyWake();
+              notifyDrain();
+            }
+            finish();
+          };
+
+          const onClose = (event: unknown): void => {
+            if (!streamSignal.aborted && !this.closed && !streamError) {
+              const code =
+                event && typeof event === "object"
+                  ? (event as { code?: unknown }).code
+                  : undefined;
+              streamError = new Error(
+                typeof code === "number"
+                  ? `Binance markPrice WebSocket closed unexpectedly (code ${code})`
+                  : "Binance markPrice WebSocket closed unexpectedly",
+              );
+              streamController.abort();
+              notifyWake();
+              notifyDrain();
+            }
+            finish();
+          };
+
+          const onAbort = (): void => {
+            finish();
+          };
+
+          socket.addEventListener("message", onMessage);
+          socket.addEventListener("error", onError);
+          socket.addEventListener("close", onClose);
+          if (streamSignal.aborted) {
+            finish();
+          } else {
+            streamSignal.addEventListener("abort", onAbort, { once: true });
+          }
+
+          try {
+            if (!done) {
+              await new Promise<void>((resolve) => {
+                resolveDone = resolve;
+              });
+            }
+          } finally {
+            this.activeMarkPriceSockets.delete(socket);
+            streamSignal.removeEventListener("abort", onAbort);
+            socket.removeEventListener?.("message", onMessage);
+            socket.removeEventListener?.("error", onError);
+            socket.removeEventListener?.("close", onClose);
+            try {
+              socket.close();
+            } catch {
+              // Ignore close errors during teardown
+            }
+          }
+        })(),
+      );
+    } else if (shouldRunCcxtMarkLoop && ccxtWs) {
       tasks.push(
         (async () => {
           try {
             while (!streamSignal.aborted) {
-              const update = await ws.watchMarkPrice!(instrument.symbol);
+              this.throwIfScopeRateLimited("fapi", `watchMarkPrice:${instrument.symbol}`);
+              let update: RawFundingRateEntry;
+              try {
+                update = await ccxtWs.watchMarkPrice!(instrument.symbol);
+                this.resolveScopeRateLimitIfClear("fapi");
+              } catch (err) {
+                this.handleCcxtRateLimitError("fapi", err);
+              }
               if (streamSignal.aborted) break;
               const tsAvailable = this.now();
               const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
-              let markDec: DecimalStr | null = null;
-              let indexDec: DecimalStr | null = null;
-
-              if (update.markPrice !== undefined) {
-                markDec = normalizeExchangeDecimal(update.markPrice);
-                if (want.has("mark_price")) {
-                  pushItem(
-                    DerivativeRecordSchema.parse({
-                      instrumentId: instrument.instrumentId,
-                      kind: "mark_price",
-                      tsEvent,
-                      tsAvailable,
-                      value: markDec,
-                    }),
-                  );
-                }
-              }
-              if (update.indexPrice !== undefined) {
-                indexDec = normalizeExchangeDecimal(update.indexPrice);
-                if (want.has("index_price")) {
-                  pushItem(
-                    DerivativeRecordSchema.parse({
-                      instrumentId: instrument.instrumentId,
-                      kind: "index_price",
-                      tsEvent,
-                      tsAvailable,
-                      value: indexDec,
-                    }),
-                  );
-                }
-              }
-              if (
-                want.has("premium_index") &&
-                markDec !== null &&
-                indexDec !== null &&
-                cmpDec(indexDec, assertDecimalStr("0")) > 0
-              ) {
-                const diff = subtractExchangeDecimal(markDec, indexDec);
-                pushItem(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "premium_index",
-                    tsEvent,
-                    tsAvailable,
-                    value: divideExchangeDecimal(diff, indexDec),
-                  }),
-                );
-              }
-              if (want.has("funding_rate") && update.fundingRate !== undefined) {
-                pushItem(
-                  DerivativeRecordSchema.parse({
-                    instrumentId: instrument.instrumentId,
-                    kind: "funding_rate",
-                    tsEvent,
-                    tsAvailable,
-                    value: normalizeExchangeDecimal(update.fundingRate),
-                    nextFundingTs: update.nextFundingTimestamp,
-                  }),
-                );
-              }
+              emitMarkPriceUpdate({
+                markRaw: update.markPrice,
+                indexRaw: update.indexPrice,
+                fundingRaw: update.fundingRate,
+                nextFundingTs: update.nextFundingTimestamp,
+                tsEvent,
+                tsAvailable,
+              });
               await waitForDrain();
             }
           } catch (err) {
@@ -2915,6 +3160,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     });
                   }
                 } catch (err) {
+                  if (streamSignal.aborted || this.closed) {
+                    break;
+                  }
                   derivPollWarned = true;
                   const detail = err instanceof Error ? err.message : String(err);
                   this.health.recordComponentCheck({
@@ -3241,6 +3489,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     signal?: AbortSignal,
   ): AsyncIterable<OrderBookSummaryRecord> {
     const ws = this.resolveMicrostructureWs(instrument);
+    const obScope: "fapi" | "spot" = instrument.contractType === "spot" ? "spot" : "fapi";
     yield* streamOrderBookSummariesWithFallback({
       instrument,
       signal,
@@ -3251,7 +3500,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       health: this.health,
       orderBookIntegrity: this.orderBookIntegrity,
       watchOrderBook: ws?.watchOrderBook
-        ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
+        ? async (symbol, limit) => {
+            this.throwIfScopeRateLimited(obScope, `watchOrderBook:${symbol}`);
+            try {
+              const snap = await ws.watchOrderBook!(symbol, limit);
+              this.resolveScopeRateLimitIfClear(obScope);
+              return snap;
+            } catch (err) {
+              this.handleCcxtRateLimitError(obScope, err);
+            }
+          }
         : undefined,
       fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
     });
@@ -3365,6 +3623,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
     this.activeKlineSockets.clear();
+    for (const socket of this.activeMarkPriceSockets) {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.activeMarkPriceSockets.clear();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
     await this.spotWsClient?.close?.();

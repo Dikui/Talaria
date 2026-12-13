@@ -34,10 +34,14 @@ import {
   TalariaDataFoundation,
   extractOrderBookSummary,
   type BinanceFetchLike,
+  type CcxtWsLike,
   type HistoricalQueryOptions,
   type MarketFeed,
   type OkxFetchLike,
+  type WebSocketLike,
 } from "../src/index.js";
+import { runPeriodicDerivPoller } from "../src/feed-microstructure-helpers.js";
+import { RateLimitCooldownError } from "../src/health-probes.js";
 
 class SpyHealthReporter implements HealthReporter {
   readonly reports: AnomalyReportInput[] = [];
@@ -1843,5 +1847,481 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await dm2.close();
     hot2.close();
     manifest2.close();
+  });
+
+  it("does not resolve RATE_LIMIT_IP_BANNED or RATE_LIMIT_EXCEEDED early on in-flight 200 responses before retryUntilTs", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const okxPerp = catalog.get("OKX:BTC-USDT-PERP")!;
+    const spy = new StatefulSpyHealth();
+    let clock = 1_700_000_000_000;
+
+    let releaseBinanceInFlight!: () => void;
+    const binanceInFlightGate = new Promise<void>((resolve) => {
+      releaseBinanceInFlight = resolve;
+    });
+    let binanceCall = 0;
+    let binanceClockChecks = 0;
+    const binanceFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/time")) {
+        binanceClockChecks += 1;
+        return makeResponse({ ok: true, status: 200, jsonBody: { serverTime: clock } });
+      }
+      binanceCall += 1;
+      const callIdx = binanceCall;
+      if (callIdx === 1) {
+        await binanceInFlightGate;
+        return makeResponse({ ok: true, status: 200, jsonBody: [] });
+      }
+      if (callIdx === 2) {
+        return makeResponse({
+          ok: false,
+          status: 418,
+          jsonBody: {
+            code: -1003,
+            msg: `Way too many requests; IP(198.51.100.1) banned until ${clock + 60_000}.`,
+          },
+        });
+      }
+      return makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: [
+          [
+            clock - 60_000,
+            "50000",
+            "50100",
+            "49900",
+            "50050",
+            "5",
+            clock - 1,
+            "250000",
+            10,
+            "3",
+            "150000",
+            "0",
+          ],
+        ],
+      });
+    };
+
+    const binanceFeed = new CcxtBinanceUsdmFeed({
+      fetchFn: binanceFetch,
+      now: () => clock,
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const p1 = binanceFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    await expect(binanceFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/418/);
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_IP_BANNED", status: "active" })).toHaveLength(1);
+
+    // 170ms later the older in-flight request resolves 200 -> must NOT clear RATE_LIMIT_IP_BANNED or check clock skew
+    clock += 170;
+    releaseBinanceInFlight();
+    await p1;
+    await binanceFeed.checkClockSkew();
+    expect(binanceClockChecks).toBe(0);
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_IP_BANNED", status: "active" })).toHaveLength(1);
+    expect(
+      spy.checks.some((c) => c.componentId === "feed:binance:fapi" && c.status === "pass"),
+    ).toBe(false);
+
+    // After ban expires, clean response resolves RATE_LIMIT_IP_BANNED
+    clock += 61_000;
+    await binanceFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_IP_BANNED", status: "active" })).toHaveLength(0);
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "RATE_LIMIT_IP_BANNED" &&
+          r.streamKey === "binance:fapi" &&
+          r.reason === "clean_response",
+      ),
+    ).toBe(true);
+    expect(
+      spy.checks.some((c) => c.componentId === "feed:binance:fapi" && c.status === "pass"),
+    ).toBe(true);
+
+    // OKX equivalent race (50011 + in-flight 200)
+    let releaseOkxInFlight!: () => void;
+    const okxInFlightGate = new Promise<void>((resolve) => {
+      releaseOkxInFlight = resolve;
+    });
+    let okxCall = 0;
+    const okxFetch: OkxFetchLike = async () => {
+      okxCall += 1;
+      const idx = okxCall;
+      if (idx === 1) {
+        await okxInFlightGate;
+        return makeResponse({ ok: true, status: 200, jsonBody: { code: "0", data: [] } });
+      }
+      if (idx === 2) {
+        return makeResponse({
+          ok: true,
+          status: 200,
+          jsonBody: { code: "50011", msg: "Rate limit reached" },
+        });
+      }
+      return makeResponse({
+        ok: true,
+        status: 200,
+        jsonBody: {
+          code: "0",
+          data: [[String(clock - 60_000), "50000", "50100", "49900", "50050", "1", "0.01", "500", "1"]],
+        },
+      });
+    };
+
+    const okxFeed = new CcxtOkxFeed({
+      fetchFn: okxFetch,
+      now: () => clock,
+      health: spy,
+      okxRateLimitBackoffMs: 30_000,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const okxP1 = okxFeed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    await expect(okxFeed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 })).rejects.toThrow(/50011/);
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_EXCEEDED", status: "active" })).toHaveLength(1);
+
+    clock += 170;
+    releaseOkxInFlight();
+    await okxP1;
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_EXCEEDED", status: "active" })).toHaveLength(1);
+
+    clock += 31_000;
+    await okxFeed.fetchHistoricalBars(okxPerp, "1m", { limit: 1 });
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_EXCEEDED", status: "active" })).toHaveLength(0);
+
+    await binanceFeed.close();
+    await okxFeed.close();
+  });
+
+  it("gates CCXT watchOrderBook retries and sleeps aux reconnect loop until Binance 418 cooldown expires", async () => {
+    vi.useFakeTimers();
+    const baseTs = 1_700_000_000_000;
+    vi.setSystemTime(baseTs);
+
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new StatefulSpyHealth();
+
+    const banUntilTs = baseTs + 120_000;
+    let obCalls = 0;
+    let banActive = true;
+    let clockSkewCalls = 0;
+
+    const mockWs: CcxtWsLike = {
+      async watchOHLCV() {
+        return [];
+      },
+      async watchOrderBook() {
+        obCalls += 1;
+        if (banActive) {
+          throw new Error(
+            `binanceusdm 418 I'm a Teapot {"code":-1003,"msg":"Way too many requests; IP(198.51.100.1) banned until ${banUntilTs}."}`,
+          );
+        }
+        return {
+          bids: [["50000", "2"]],
+          asks: [["50001", "2"]],
+          timestamp: Date.now(),
+        };
+      },
+    };
+
+    const feed = new CcxtBinanceUsdmFeed({
+      wsClient: mockWs,
+      fetchFn: async (url) => {
+        if (url.includes("/fapi/v1/depth")) {
+          throw new Error("skip initial REST snapshot");
+        }
+        if (url.includes("/fapi/v1/time")) {
+          clockSkewCalls += 1;
+        }
+        return makeResponse({ ok: true, status: 200, jsonBody: { serverTime: Date.now() } });
+      },
+      now: () => Date.now(),
+      health: spy,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      feedMode: "LIVE",
+      health: spy,
+      now: () => Date.now(),
+      clockSkewCheckIntervalMs: 0,
+      maxBackoffMs: 15_000,
+    });
+
+    const ac = new AbortController();
+    const received: OrderBookSummaryRecord[] = [];
+    const consumer = (async () => {
+      for await (const rec of foundation.subscribeOrderBookSummaries(
+        btcPerp.instrumentId,
+        ac.signal,
+      )) {
+        received.push(rec);
+        if (received.length >= 1) {
+          ac.abort();
+        }
+      }
+    })();
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(obCalls).toBe(1);
+    expect(spy.listAnomalies({ code: "RATE_LIMIT_IP_BANNED", status: "active" })).toHaveLength(1);
+
+    // Direct call during cooldown is blocked locally with RateLimitCooldownError without touching wsClient or clock skew
+    await feed.checkClockSkew();
+    expect(clockSkewCalls).toBe(0);
+    await expect(async () => {
+      for await (const _rec of feed.streamOrderBookSummaries(btcPerp)) {
+        // consume
+      }
+    }).rejects.toBeInstanceOf(RateLimitCooldownError);
+    expect(obCalls).toBe(1);
+
+    // Advance 60s (4x the 15s maxBackoffMs): zero extra attempts and zero NET_WS_RECONNECT_STORM
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(obCalls).toBe(1);
+    expect(spy.reports.some((r) => r.code === "NET_WS_RECONNECT_STORM")).toBe(false);
+
+    // Lift ban and advance past retryUntilTs + 1_000ms -> reconnect succeeds and resolves active anomalies
+    banActive = false;
+    await vi.advanceTimersByTimeAsync(62_000);
+    await consumer;
+
+    expect(obCalls).toBe(2);
+    expect(received).toHaveLength(1);
+    expect(received[0]?.bestBid).toBe("50000");
+    expect(
+      spy.resolves.some((r) => r.code === "RATE_LIMIT_IP_BANNED" && r.reason === "clean_response"),
+    ).toBe(true);
+    expect(
+      spy.resolves.some((r) => r.code === "NET_WS_RECONNECT" && r.reason === "stream_live"),
+    ).toBe(true);
+
+    await foundation.close();
+  });
+
+  it("streams Binance mark_price, index_price, premium_index, and funding_rate via native @markPrice@1s WS without REST loadMarkets", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const capturedUrls: string[] = [];
+    const listenersByType = new Map<string, Set<(event: unknown) => void>>();
+    let closedCount = 0;
+
+    const mockSocket: WebSocketLike = {
+      addEventListener(type, listener) {
+        let set = listenersByType.get(type);
+        if (!set) {
+          set = new Set();
+          listenersByType.set(type, set);
+        }
+        set.add(listener);
+      },
+      removeEventListener(type, listener) {
+        listenersByType.get(type)?.delete(listener);
+      },
+      close() {
+        closedCount += 1;
+      },
+    };
+
+    const fetchCalls: string[] = [];
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => 1_700_000_006_000,
+      fetchFn: async (url) => {
+        fetchCalls.push(url);
+        throw new Error(`Unexpected REST call: ${url}`);
+      },
+      markPriceWsFactory: (url) => {
+        capturedUrls.push(url);
+        return mockSocket;
+      },
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const ac = new AbortController();
+    const collected: DerivativeRecord[] = [];
+    const consumer = (async () => {
+      for await (const rec of feed.streamDerivatives(
+        btcPerp,
+        ["mark_price", "index_price", "premium_index", "funding_rate"],
+        ac.signal,
+      )) {
+        collected.push(rec);
+        if (collected.length >= 4) {
+          ac.abort();
+        }
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(capturedUrls).toEqual(["wss://fstream.binance.com/market/ws/btcusdt@markPrice@1s"]);
+
+    const payload = JSON.stringify({
+      e: "markPriceUpdate",
+      E: 1_700_000_005_000,
+      s: "BTCUSDT",
+      p: "50100.00",
+      i: "50000.00",
+      P: "50050.00",
+      r: "0.00012500",
+      T: 1_700_028_800_000,
+    });
+    for (const fn of listenersByType.get("message") ?? []) {
+      fn({ data: payload });
+    }
+
+    await consumer;
+    expect(fetchCalls).toEqual([]);
+    expect(closedCount).toBeGreaterThanOrEqual(1);
+    expect(collected.map((r) => [r.kind, r.value, r.tsEvent, r.nextFundingTs])).toEqual([
+      ["mark_price", "50100", 1_700_000_005_000, undefined],
+      ["index_price", "50000", 1_700_000_005_000, undefined],
+      ["premium_index", "0.002", 1_700_000_005_000, undefined],
+      ["funding_rate", "0.000125", 1_700_000_005_000, 1_700_028_800_000],
+    ]);
+
+    await feed.close();
+  });
+
+  it("resolves NET_WS_RECONNECT immediately when escalating to NET_WS_RECONNECT_STORM", async () => {
+    const dataDir = makeTempDir();
+    const spy = new StatefulSpyHealth();
+    let clock = 1_700_000_000_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: new CcxtBinanceUsdmFeed({ fetchFn: async () => makeResponse({ ok: true, status: 200, jsonBody: [] }), now: () => clock }),
+      health: spy,
+      now: () => clock,
+      clockSkewCheckIntervalMs: 0,
+    });
+
+    const update = (
+      foundation as unknown as {
+        updateFeedStatus: (key: string, status: Record<string, unknown>) => void;
+      }
+    ).updateFeedStatus.bind(foundation);
+
+    const streamKey = "ob:BINANCE:BTC-USDT-PERP";
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      clock += 10_000;
+      update(streamKey, {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "orderbook_summary",
+        mode: "RECONNECTING",
+        reconnectAttempt: attempt,
+        gapCount: 0,
+        message: `Reconnect #${attempt}`,
+      });
+    }
+
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "NET_WS_RECONNECT" &&
+          r.streamKey === streamKey &&
+          r.immediate === true &&
+          r.reason === "escalated_to_storm",
+      ),
+    ).toBe(true);
+    expect(
+      spy.listAnomalies({ status: "active" }).map((a) => a.code),
+    ).toEqual(["NET_WS_RECONNECT_STORM"]);
+
+    await foundation.close();
+  });
+
+  it("does not record warn checks when deriv_poll or runPeriodicDerivPoller is aborted intentionally", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    const clock = 1_700_000_000_000;
+
+    let markPollStarted!: () => void;
+    const pollStarted = new Promise<void>((resolve) => {
+      markPollStarted = resolve;
+    });
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: spy,
+      derivPollIntervalMs: 60_000,
+      clockSkewCheckIntervalMs: 0,
+      fetchFn: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          markPollStarted();
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              const abortErr = new Error("This operation was aborted");
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    const ac1 = new AbortController();
+    const consume1 = (async () => {
+      for await (const _rec of feed.streamDerivatives(btcPerp, ["open_interest"], ac1.signal)) {
+        // consume
+      }
+    })();
+
+    await pollStarted;
+    ac1.abort();
+    await consume1;
+
+    const ac2 = new AbortController();
+    let periodicStarted!: () => void;
+    const waitPeriodicStart = new Promise<void>((resolve) => {
+      periodicStarted = resolve;
+    });
+    const periodicPromise = runPeriodicDerivPoller({
+      instrumentId: btcPerp.instrumentId,
+      venue: "binance",
+      componentId: `feed:binance:deriv_periodic_poll:${btcPerp.instrumentId}`,
+      errorPrefix: "Binance",
+      periodicKinds: ["open_interest_value"],
+      signal: ac2.signal,
+      now: () => clock,
+      health: spy,
+      bucketMs: 300_000,
+      settleDelayMs: 15_000,
+      fetchRecent: () =>
+        new Promise((_resolve, reject) => {
+          periodicStarted();
+          ac2.signal.addEventListener(
+            "abort",
+            () => {
+              const abortErr = new Error("This operation was aborted");
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            },
+            { once: true },
+          );
+        }),
+      onItem: () => {},
+    });
+
+    await waitPeriodicStart;
+    ac2.abort();
+    await periodicPromise;
+
+    expect(spy.checks.filter((c) => c.status === "warn")).toHaveLength(0);
+    await feed.close();
   });
 });

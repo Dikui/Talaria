@@ -645,4 +645,80 @@ describe("@talaria/health SystemHealthMonitor", () => {
     expect(() => monitor.getInstrumentHealth("")).not.toThrow();
     expect(monitor.getInstrumentHealth("").status).toBe("healthy");
   });
+
+  it("does not auto-resolve active data_integrity anomalies when stream liveness passes on the same streamKey", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({
+      now: () => clock,
+      jitterSuppressionMs: 0,
+      autoResolveMs: 30_000,
+    });
+
+    const streamKey = "BINANCE:BTC-USDT-PERP:30m";
+    monitor.reportAnomaly({
+      code: "DATA_GAP_OR_DEGRADED",
+      category: "data_integrity",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey,
+      message: "1 unhealed gap window(s) detected in BINANCE:BTC-USDT-PERP (30m)",
+      metadata: { timeframe: "30m", source: "gap", unhealedGapCount: 1 },
+    });
+    monitor.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey,
+      message: "No kline ticks received for prolonged period; reconnecting",
+      metadata: { componentId: `stream:${streamKey}`, kind: "bars", timeframe: "30m" },
+    });
+
+    clock += 1_000;
+    monitor.recordComponentCheck({
+      componentId: `stream:${streamKey}`,
+      sourceLayer: "data-foundation",
+      status: "pass",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey,
+      checkedTs: clock,
+    });
+
+    // After autoResolveMs, stream liveness resolves STREAM_STALE, but DATA_GAP_OR_DEGRADED must remain active
+    clock += 35_000;
+    expect(
+      monitor.listAnomalies({ code: "STREAM_STALE", status: "active" }),
+    ).toHaveLength(0);
+    expect(
+      monitor.listAnomalies({ code: "STREAM_STALE", status: "resolved" })[0]?.resolutionReason,
+    ).toBe("component_healthy");
+    const activeGaps = monitor.listAnomalies({
+      code: "DATA_GAP_OR_DEGRADED",
+      status: "active",
+    });
+    expect(activeGaps).toHaveLength(1);
+    expect(activeGaps[0]?.streamKey).toBe(streamKey);
+
+    // Explicit gap healing still resolves DATA_GAP_OR_DEGRADED cleanly
+    monitor.resolveAnomaly({
+      code: "DATA_GAP_OR_DEGRADED",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey,
+      ts: clock,
+      reason: "gaps_healed",
+    });
+    clock += 30_000;
+    expect(
+      monitor.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" }),
+    ).toHaveLength(0);
+    expect(
+      monitor.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "resolved" })[0]?.resolutionReason,
+    ).toBe("gaps_healed");
+  });
 });

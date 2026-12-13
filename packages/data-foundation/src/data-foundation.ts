@@ -93,6 +93,7 @@ import {
 } from "./feed-microstructure-helpers.js";
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
+  extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   listActiveHealthAnomalies,
 } from "./health-probes.js";
@@ -1210,6 +1211,7 @@ export class TalariaDataFoundation implements DataFoundation {
       extractVenueFromInstrumentId(status.instrumentId);
     const componentId = `stream:${status.streamKey}`;
     let state = this.streamHealthStates.get(status.streamKey);
+    const isFirstState = !state;
     if (!state) {
       state = {
         lastMode: status.mode,
@@ -1225,7 +1227,9 @@ export class TalariaDataFoundation implements DataFoundation {
 
     const isNewReconnect =
       status.mode === "RECONNECTING" &&
-      (state.lastMode !== "RECONNECTING" || status.reconnectAttempt > state.lastReconnectAttempt);
+      (isFirstState ||
+        state.lastMode !== "RECONNECTING" ||
+        status.reconnectAttempt > state.lastReconnectAttempt);
     if (isNewReconnect) {
       state.reconnectTimestamps.push(status.updatedTs);
     }
@@ -1289,6 +1293,18 @@ export class TalariaDataFoundation implements DataFoundation {
       state.activeAnomalyCodes.add("STREAM_STALE");
     } else if (status.mode === "RECONNECTING") {
       if (isReconnectStorm) {
+        if (state.activeAnomalyCodes.has("NET_WS_RECONNECT")) {
+          this.health.resolveAnomaly({
+            code: "NET_WS_RECONNECT",
+            ...(venue !== undefined ? { venue } : {}),
+            instrumentId: status.instrumentId,
+            streamKey: status.streamKey,
+            ts: status.updatedTs,
+            immediate: true,
+            reason: "escalated_to_storm",
+          });
+          state.activeAnomalyCodes.delete("NET_WS_RECONNECT");
+        }
         this.health.reportAnomaly({
           code: "NET_WS_RECONNECT_STORM",
           category: "network",
@@ -4123,6 +4139,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       };
 
+      let nextBackoffMs: number | null = null;
       const iter = openStream(attemptController.signal, onConnected)[Symbol.asyncIterator]();
       try {
         while (!this.closed && !effectiveSignal.aborted && !attemptController.signal.aborted) {
@@ -4166,23 +4183,38 @@ export class TalariaDataFoundation implements DataFoundation {
           return;
         }
         if (!stalledByWatchdog) {
-          reconnectAttempt += 1;
+          const retryUntilTs = extractRetryUntilTsFromError(error, this.now());
           const message = error instanceof Error ? error.message : String(error);
           lastDisconnectMessage = message;
-          this.updateFeedStatus(streamKey, {
-            instrumentId: instrument.instrumentId,
-            kind,
-            mode: "RECONNECTING",
-            reconnectAttempt,
-            gapCount: 0,
-            message,
-          });
-          const backoff = Math.min(
-            this.maxBackoffMs,
-            this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
-          );
-          await sleepWithAbort(backoff, effectiveSignal);
-          continue;
+          if (retryUntilTs !== null) {
+            reconnectAttempt = Math.max(reconnectAttempt, 1);
+            this.updateFeedStatus(streamKey, {
+              instrumentId: instrument.instrumentId,
+              kind,
+              mode: "RECONNECTING",
+              reconnectAttempt,
+              gapCount: 0,
+              message,
+            });
+            nextBackoffMs = Math.min(
+              2_147_000_000,
+              Math.max(this.initialBackoffMs, retryUntilTs - this.now() + 1_000),
+            );
+          } else {
+            reconnectAttempt += 1;
+            this.updateFeedStatus(streamKey, {
+              instrumentId: instrument.instrumentId,
+              kind,
+              mode: "RECONNECTING",
+              reconnectAttempt,
+              gapCount: 0,
+              message,
+            });
+            nextBackoffMs = Math.min(
+              this.maxBackoffMs,
+              this.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
+            );
+          }
         }
       } finally {
         if (watchdogTimer !== null) {
@@ -4195,6 +4227,10 @@ export class TalariaDataFoundation implements DataFoundation {
 
       if (this.closed || effectiveSignal.aborted) {
         return;
+      }
+      if (nextBackoffMs !== null) {
+        await sleepWithAbort(nextBackoffMs, effectiveSignal);
+        continue;
       }
       if (stalledByWatchdog) {
         reconnectAttempt += 1;

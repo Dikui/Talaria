@@ -69,7 +69,9 @@ import {
 import {
   DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
+  RateLimitCooldownError,
   listActiveHealthAnomalies,
+  parseRateLimitErrorInfo,
   parseRetryAfterUntilTs,
   reportClockSkewCheck,
   type HeadersLike,
@@ -476,6 +478,9 @@ export class CcxtOkxFeed implements MarketFeed {
     if (this.closed || signal?.aborted) {
       return;
     }
+    if (this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs) {
+      return;
+    }
     this.lastClockSkewCheckTs = this.now();
     try {
       const body = await runWithRequestTimeout(
@@ -567,12 +572,103 @@ export class CcxtOkxFeed implements MarketFeed {
     });
   }
 
-  private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
+  private throwIfOkxRateLimited(contextLabel: string): void {
     if (this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs) {
-      throw new Error(
-        `OKX rate-limited until ${new Date(this.okxRateLimitedUntilTs).toISOString()} (${this.okxRateLimitedUntilTs}) for ${pathWithQuery}`,
-      );
+      throw new RateLimitCooldownError({
+        venue: OKX_VENUE,
+        scope: "rest",
+        code: "RATE_LIMIT_EXCEEDED",
+        status: 429,
+        retryUntilTs: this.okxRateLimitedUntilTs,
+        message: `OKX rate-limited until ${new Date(this.okxRateLimitedUntilTs).toISOString()} (${this.okxRateLimitedUntilTs}) for ${contextLabel}`,
+      });
     }
+  }
+
+  private resolveOkxRateLimitIfClear(): void {
+    this.consecutive50001Count = 0;
+    if (!this.okxRateLimitAnomalyActive && !this.okxRestWarnOrFail) {
+      return;
+    }
+    const nowTs = this.now();
+    if (this.okxRateLimitedUntilTs > 0 && nowTs < this.okxRateLimitedUntilTs) {
+      return;
+    }
+    this.okxRateLimitedUntilTs = 0;
+    if (this.okxRateLimitAnomalyActive) {
+      this.okxRateLimitAnomalyActive = false;
+      this.health.resolveAnomaly({
+        code: "RATE_LIMIT_EXCEEDED",
+        venue: OKX_VENUE,
+        streamKey: "okx:rest",
+        ts: nowTs,
+        reason: "clean_response",
+      });
+    }
+    if (this.okxRestWarnOrFail) {
+      this.okxRestWarnOrFail = false;
+      this.health.recordComponentCheck({
+        componentId: "feed:okx:rest",
+        sourceLayer: "data-foundation",
+        status: "pass",
+        venue: OKX_VENUE,
+        streamKey: "okx:rest",
+        checkedTs: nowTs,
+      });
+    }
+  }
+
+  private handleOkxCcxtRateLimitError(err: unknown): never {
+    if (err instanceof RateLimitCooldownError) {
+      throw err;
+    }
+    const nowTs = this.now();
+    const info = parseRateLimitErrorInfo(err, nowTs, this.okxRateLimitBackoffMs);
+    if (info !== null) {
+      const untilTs = Math.max(this.okxRateLimitedUntilTs, info.retryUntilTs);
+      this.okxRateLimitedUntilTs = untilTs;
+      this.okxRateLimitAnomalyActive = true;
+      this.okxRestWarnOrFail = true;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.health.reportAnomaly({
+        code: "RATE_LIMIT_EXCEEDED",
+        category: "rate_limit",
+        severity: "error",
+        sourceLayer: "data-foundation",
+        venue: OKX_VENUE,
+        streamKey: "okx:rest",
+        ts: nowTs,
+        message: `OKX CCXT rate limit: ${errMsg}`,
+        metadata: {
+          componentId: "feed:okx:rest",
+          status: info.status,
+          retryUntilTs: untilTs,
+        },
+      });
+      this.health.recordComponentCheck({
+        componentId: "feed:okx:rest",
+        sourceLayer: "data-foundation",
+        status: "warn",
+        venue: OKX_VENUE,
+        streamKey: "okx:rest",
+        checkedTs: nowTs,
+        message: `OKX rate limit (${info.status})`,
+        details: { status: info.status, retryUntilTs: untilTs },
+      });
+      throw new RateLimitCooldownError({
+        venue: OKX_VENUE,
+        scope: "rest",
+        code: "RATE_LIMIT_EXCEEDED",
+        status: info.status,
+        retryUntilTs: untilTs,
+        message: errMsg,
+      });
+    }
+    throw err;
+  }
+
+  private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
+    this.throwIfOkxRateLimited(pathWithQuery);
     return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
       const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, {
         signal: effectiveSignal,
@@ -687,31 +783,7 @@ export class CcxtOkxFeed implements MarketFeed {
         throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
       }
 
-      this.consecutive50001Count = 0;
-      if (this.okxRateLimitAnomalyActive || this.okxRestWarnOrFail) {
-        const nowTs = this.now();
-        if (this.okxRateLimitAnomalyActive) {
-          this.okxRateLimitAnomalyActive = false;
-          this.health.resolveAnomaly({
-            code: "RATE_LIMIT_EXCEEDED",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            ts: nowTs,
-            reason: "clean_response",
-          });
-        }
-        if (this.okxRestWarnOrFail) {
-          this.okxRestWarnOrFail = false;
-          this.health.recordComponentCheck({
-            componentId: "feed:okx:rest",
-            sourceLayer: "data-foundation",
-            status: "pass",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            checkedTs: nowTs,
-          });
-        }
-      }
+      this.resolveOkxRateLimitIfClear();
       return body?.data ?? body;
     });
   }
@@ -1983,9 +2055,16 @@ export class CcxtOkxFeed implements MarketFeed {
         (async () => {
           try {
             while (!streamSignal.aborted) {
-              const update: RawFundingRateEntry = ws.watchMarkPrice
-                ? await ws.watchMarkPrice(instrument.symbol)
-                : await ws.watchFundingRate!(instrument.symbol);
+              this.throwIfOkxRateLimited(`watchMarkPrice:${instrument.symbol}`);
+              let update: RawFundingRateEntry;
+              try {
+                update = ws.watchMarkPrice
+                  ? await ws.watchMarkPrice(instrument.symbol)
+                  : await ws.watchFundingRate!(instrument.symbol);
+                this.resolveOkxRateLimitIfClear();
+              } catch (err) {
+                this.handleOkxCcxtRateLimitError(err);
+              }
               if (streamSignal.aborted) break;
               const tsAvailable = this.now();
               const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
@@ -2078,112 +2157,117 @@ export class CcxtOkxFeed implements MarketFeed {
           (async () => {
             let derivPollWarned = false;
             while (!streamSignal.aborted) {
-              try {
-                if (want.has("open_interest") || want.has("open_interest_value")) {
-                  const oiData = await this.fetchOkxJson(
-                    `/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(instId)}`,
-                    streamSignal,
-                  );
-                  const tsAvailable = this.now();
-                  if (Array.isArray(oiData) && oiData[0] && typeof oiData[0] === "object") {
-                    const row = oiData[0] as {
-                      oiCcy?: string;
-                      oiUsd?: string;
-                      ts?: string;
-                    };
-                    const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
-                    if (want.has("open_interest") && row.oiCcy !== undefined) {
-                      pushItem(
-                        DerivativeRecordSchema.parse({
-                          instrumentId: instrument.instrumentId,
-                          kind: "open_interest",
-                          tsEvent,
-                          tsAvailable,
-                          value: normalizeExchangeDecimal(row.oiCcy),
-                        }),
-                      );
-                    }
-                    if (want.has("open_interest_value") && row.oiUsd !== undefined) {
-                      pushItem(
-                        DerivativeRecordSchema.parse({
-                          instrumentId: instrument.instrumentId,
-                          kind: "open_interest_value",
-                          tsEvent,
-                          tsAvailable,
-                          value: normalizeExchangeDecimal(row.oiUsd),
-                        }),
-                      );
-                    }
-                  }
-                }
-
-                if (want.has("funding_rate")) {
-                  const frData = await this.fetchOkxJson(
-                    `/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
-                    streamSignal,
-                  );
-                  const tsAvailable = this.now();
-                  if (Array.isArray(frData) && frData[0] && typeof frData[0] === "object") {
-                    const row = frData[0] as {
-                      fundingRate?: string;
-                      fundingTime?: string;
-                      nextFundingTime?: string;
-                      ts?: string;
-                    };
-                    const rawTs = parseSafeInt(row.ts);
-                    const tsEvent =
-                      rawTs !== null && rawTs <= tsAvailable ? rawTs : tsAvailable;
-                    const fundingTimeTs = parseSafeInt(row.fundingTime);
-                    const nextFundingTimeTs = parseSafeInt(row.nextFundingTime);
-                    const nextFundingTs = fundingTimeTs ?? undefined;
-                    const fundingIntervalHours =
-                      fundingTimeTs !== null &&
-                      nextFundingTimeTs !== null &&
-                      nextFundingTimeTs > fundingTimeTs
-                        ? Math.max(1, Math.round((nextFundingTimeTs - fundingTimeTs) / 3_600_000))
-                        : (instrument.fundingIntervalHours ?? 8);
-                    if (row.fundingRate !== undefined) {
-                      pushItem(
-                        DerivativeRecordSchema.parse({
-                          instrumentId: instrument.instrumentId,
-                          kind: "funding_rate",
-                          tsEvent,
-                          tsAvailable,
-                          value: normalizeExchangeDecimal(row.fundingRate),
-                          ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
-                          fundingIntervalHours,
-                        }),
-                      );
+              if (!(this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs)) {
+                try {
+                  if (want.has("open_interest") || want.has("open_interest_value")) {
+                    const oiData = await this.fetchOkxJson(
+                      `/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(instId)}`,
+                      streamSignal,
+                    );
+                    const tsAvailable = this.now();
+                    if (Array.isArray(oiData) && oiData[0] && typeof oiData[0] === "object") {
+                      const row = oiData[0] as {
+                        oiCcy?: string;
+                        oiUsd?: string;
+                        ts?: string;
+                      };
+                      const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
+                      if (want.has("open_interest") && row.oiCcy !== undefined) {
+                        pushItem(
+                          DerivativeRecordSchema.parse({
+                            instrumentId: instrument.instrumentId,
+                            kind: "open_interest",
+                            tsEvent,
+                            tsAvailable,
+                            value: normalizeExchangeDecimal(row.oiCcy),
+                          }),
+                        );
+                      }
+                      if (want.has("open_interest_value") && row.oiUsd !== undefined) {
+                        pushItem(
+                          DerivativeRecordSchema.parse({
+                            instrumentId: instrument.instrumentId,
+                            kind: "open_interest_value",
+                            tsEvent,
+                            tsAvailable,
+                            value: normalizeExchangeDecimal(row.oiUsd),
+                          }),
+                        );
+                      }
                     }
                   }
-                }
 
-                await waitForDrain();
-                if (derivPollWarned) {
-                  derivPollWarned = false;
+                  if (want.has("funding_rate")) {
+                    const frData = await this.fetchOkxJson(
+                      `/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`,
+                      streamSignal,
+                    );
+                    const tsAvailable = this.now();
+                    if (Array.isArray(frData) && frData[0] && typeof frData[0] === "object") {
+                      const row = frData[0] as {
+                        fundingRate?: string;
+                        fundingTime?: string;
+                        nextFundingTime?: string;
+                        ts?: string;
+                      };
+                      const rawTs = parseSafeInt(row.ts);
+                      const tsEvent =
+                        rawTs !== null && rawTs <= tsAvailable ? rawTs : tsAvailable;
+                      const fundingTimeTs = parseSafeInt(row.fundingTime);
+                      const nextFundingTimeTs = parseSafeInt(row.nextFundingTime);
+                      const nextFundingTs = fundingTimeTs ?? undefined;
+                      const fundingIntervalHours =
+                        fundingTimeTs !== null &&
+                        nextFundingTimeTs !== null &&
+                        nextFundingTimeTs > fundingTimeTs
+                          ? Math.max(1, Math.round((nextFundingTimeTs - fundingTimeTs) / 3_600_000))
+                          : (instrument.fundingIntervalHours ?? 8);
+                      if (row.fundingRate !== undefined) {
+                        pushItem(
+                          DerivativeRecordSchema.parse({
+                            instrumentId: instrument.instrumentId,
+                            kind: "funding_rate",
+                            tsEvent,
+                            tsAvailable,
+                            value: normalizeExchangeDecimal(row.fundingRate),
+                            ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
+                            fundingIntervalHours,
+                          }),
+                        );
+                      }
+                    }
+                  }
+
+                  await waitForDrain();
+                  if (derivPollWarned) {
+                    derivPollWarned = false;
+                    this.health.recordComponentCheck({
+                      componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
+                      sourceLayer: "data-foundation",
+                      status: "pass",
+                      venue: OKX_VENUE,
+                      instrumentId: instrument.instrumentId,
+                      streamKey: `deriv:${instrument.instrumentId}`,
+                      checkedTs: this.now(),
+                    });
+                  }
+                } catch (err) {
+                  if (streamSignal.aborted || this.closed) {
+                    break;
+                  }
+                  derivPollWarned = true;
+                  const detail = err instanceof Error ? err.message : String(err);
                   this.health.recordComponentCheck({
                     componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
                     sourceLayer: "data-foundation",
-                    status: "pass",
+                    status: "warn",
                     venue: OKX_VENUE,
                     instrumentId: instrument.instrumentId,
                     streamKey: `deriv:${instrument.instrumentId}`,
                     checkedTs: this.now(),
+                    message: `OKX derivative REST poll failed: ${detail}`,
                   });
                 }
-              } catch (err) {
-                derivPollWarned = true;
-                const detail = err instanceof Error ? err.message : String(err);
-                this.health.recordComponentCheck({
-                  componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
-                  sourceLayer: "data-foundation",
-                  status: "warn",
-                  venue: OKX_VENUE,
-                  instrumentId: instrument.instrumentId,
-                  streamKey: `deriv:${instrument.instrumentId}`,
-                  checkedTs: this.now(),
-                  message: `OKX derivative REST poll failed: ${detail}`,
-                });
               }
 
               if (streamSignal.aborted) break;
@@ -2458,7 +2542,16 @@ export class CcxtOkxFeed implements MarketFeed {
       health: this.health,
       orderBookIntegrity: this.orderBookIntegrity,
       watchOrderBook: ws?.watchOrderBook
-        ? (symbol, limit) => ws.watchOrderBook!(symbol, limit)
+        ? async (symbol, limit) => {
+            this.throwIfOkxRateLimited(`watchOrderBook:${symbol}`);
+            try {
+              const snap = await ws.watchOrderBook!(symbol, limit);
+              this.resolveOkxRateLimitIfClear();
+              return snap;
+            } catch (err) {
+              this.handleOkxCcxtRateLimitError(err);
+            }
+          }
         : undefined,
       fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
     });

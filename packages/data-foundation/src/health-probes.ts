@@ -12,6 +12,109 @@ export const DEFAULT_CLOCK_SKEW_INTERVAL_MS = 300_000;
 export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
 export const MIN_RATE_LIMIT_BACKOFF_MS = 5_000;
 
+export interface ParsedRateLimitErrorInfo {
+  readonly status: 418 | 429;
+  readonly code: "RATE_LIMIT_IP_BANNED" | "RATE_LIMIT_EXCEEDED";
+  readonly retryUntilTs: number;
+  readonly isBan: boolean;
+}
+
+/**
+ * Thrown when a venue/scope is inside an active rate-limit or IP-ban cooldown window
+ * so outer reconnect loops can sleep until `retryUntilTs` instead of hammering the exchange.
+ */
+export class RateLimitCooldownError extends Error {
+  readonly venue: string;
+  readonly scope: string;
+  readonly retryUntilTs: number;
+  readonly status?: number;
+  readonly code: "RATE_LIMIT_IP_BANNED" | "RATE_LIMIT_EXCEEDED";
+
+  constructor(params: {
+    readonly venue: string;
+    readonly scope: string;
+    readonly retryUntilTs: number;
+    readonly status?: number;
+    readonly code: "RATE_LIMIT_IP_BANNED" | "RATE_LIMIT_EXCEEDED";
+    readonly message: string;
+  }) {
+    super(params.message);
+    this.name = "RateLimitCooldownError";
+    this.venue = params.venue;
+    this.scope = params.scope;
+    this.retryUntilTs = params.retryUntilTs;
+    if (params.status !== undefined) {
+      this.status = params.status;
+    }
+    this.code = params.code;
+  }
+}
+
+export function parseRateLimitErrorInfo(
+  err: unknown,
+  nowTs: number,
+  fallbackBackoffMs = DEFAULT_RATE_LIMIT_BACKOFF_MS,
+): ParsedRateLimitErrorInfo | null {
+  if (err instanceof RateLimitCooldownError) {
+    const isBan = err.code === "RATE_LIMIT_IP_BANNED" || err.status === 418;
+    return {
+      status: isBan ? 418 : 429,
+      code: err.code,
+      retryUntilTs: err.retryUntilTs,
+      isBan,
+    };
+  }
+
+  const message = err instanceof Error ? err.message : String(err);
+  const banIndicator = /\b418\b|I'm a Teapot|IP\([^)]*\)\s+banned until\s+(\d+)|banned until\s+(\d+)/i;
+  if (banIndicator.test(message)) {
+    const banMatch = /banned until\s+(\d+)/i.exec(message);
+    const parsedBanTs = banMatch ? parseNonNegativeInt(banMatch[1]) : null;
+    const retryUntilTs =
+      parsedBanTs !== null && parsedBanTs > nowTs
+        ? parsedBanTs
+        : nowTs + Math.max(fallbackBackoffMs, MIN_RATE_LIMIT_BACKOFF_MS);
+    return {
+      status: 418,
+      code: "RATE_LIMIT_IP_BANNED",
+      retryUntilTs,
+      isBan: true,
+    };
+  }
+
+  const cooldownMatch = /rate-limited until [^()]*\((\d+)\)/i.exec(message);
+  if (cooldownMatch) {
+    const parsedTs = parseNonNegativeInt(cooldownMatch[1]);
+    if (parsedTs !== null && parsedTs > nowTs) {
+      return {
+        status: 429,
+        code: "RATE_LIMIT_EXCEEDED",
+        retryUntilTs: parsedTs,
+        isBan: false,
+      };
+    }
+  }
+
+  if (/\b429\b|Too Many Requests|50011|"code"\s*:\s*-1003/i.test(message)) {
+    return {
+      status: 429,
+      code: "RATE_LIMIT_EXCEEDED",
+      retryUntilTs: nowTs + Math.max(fallbackBackoffMs, MIN_RATE_LIMIT_BACKOFF_MS),
+      isBan: false,
+    };
+  }
+
+  return null;
+}
+
+export function extractRetryUntilTsFromError(err: unknown, nowTs: number): number | null {
+  if (err instanceof RateLimitCooldownError) {
+    return err.retryUntilTs > nowTs ? err.retryUntilTs : null;
+  }
+  const info = parseRateLimitErrorInfo(err, nowTs);
+  return info && info.retryUntilTs > nowTs ? info.retryUntilTs : null;
+}
+
 export interface HeadersLike {
   get?(name: string): string | null;
   entries?(): IterableIterator<[string, string]>;
