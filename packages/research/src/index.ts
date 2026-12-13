@@ -47,6 +47,23 @@ export {
   ResearchScanner,
   createResearchScanner,
 } from "./scanner.js";
+export {
+  aggregateSyntheticBars,
+  createInMemorySyntheticDataFoundation,
+  createSeededPrng,
+  createSyntheticInstrument,
+  generateRandomWalkBars,
+  permuteBars,
+  runSyntheticNoiseBenchmark,
+  type InMemorySyntheticDataFoundationOptions,
+  type PermuteBarsOptions,
+  type SeededPrng,
+  type SyntheticNoiseBenchmarkMode,
+  type SyntheticNoiseBenchmarkOptions,
+  type SyntheticNoiseBenchmarkReport,
+  type SyntheticNoiseTrialSummary,
+  type SyntheticRandomWalkOptions,
+} from "./synthetic-noise.js";
 export type {
   IndicatorAlertCondition,
   IndicatorConditionOperator,
