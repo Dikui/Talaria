@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { Decimal } from "decimal.js";
 import {
   DEFAULT_OVERLAY_EXTEND_RIGHT,
@@ -24,6 +25,7 @@ import {
   type DecimalStr,
   type DeterministicCorePort,
   type EvidenceSnapshot,
+  type ExecutionSeam,
   type FreezeEvidenceSnapshotOptions,
   type HealthReader,
   type HealthReporter,
@@ -40,6 +42,7 @@ import {
   type SnapshotReplayParameterSource,
   type SnapshotReplayPayload,
   type SnapshotReplaySignal,
+  type SubAccountConfig,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -67,6 +70,10 @@ import {
 import type { WatchlistListFilter } from "./watchlist-store.js";
 import { CoreEventStreamImpl } from "./event-stream.js";
 import { DisabledExecutionSeam } from "./execution-seam.js";
+import {
+  ExecutionEngine,
+  type PaperExecutionAdapter,
+} from "./execution/index.js";
 import { PluginRegistry, type PluginReloadSummary } from "./plugin-registry.js";
 
 const FinDecimal = Decimal.clone({
@@ -75,6 +82,13 @@ const FinDecimal = Decimal.clone({
 });
 
 export { MAX_PINNED_COLLECTORS };
+
+export interface DeterministicCoreExecutionOptions {
+  readonly enabled?: boolean;
+  readonly ledgerDbPath?: string;
+  readonly defaultSubAccount?: SubAccountConfig;
+  readonly paperAdapter?: PaperExecutionAdapter;
+}
 
 export interface DeterministicCoreOptions {
   readonly dataFoundation: DataFoundationPort;
@@ -91,6 +105,7 @@ export interface DeterministicCoreOptions {
   readonly healthReporter?: HealthReporter;
   readonly healthReader?: HealthReader;
   readonly health?: HealthReporter & Partial<HealthReader>;
+  readonly execution?: DeterministicCoreExecutionOptions;
 }
 
 function resolveHealthReader(
@@ -349,7 +364,8 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly store: CoreStateStore;
   private readonly eventStreamImpl: CoreEventStreamImpl;
   readonly eventStream: CoreEventStream;
-  readonly executionSeam: DisabledExecutionSeam;
+  readonly executionSeam: ExecutionSeam;
+  readonly executionEngine: ExecutionEngine | null;
   private readonly defaultLimitBars: number;
   private readonly defaultPluginEnabled: boolean;
   private readonly now: () => number;
@@ -405,14 +421,39 @@ export class DeterministicCore implements DeterministicCorePort {
     this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
     this.healthReader = resolveHealthReader(options.healthReader, options.health);
     this.hydrateRestoredPluginErrors();
-    this.executionSeam = new DisabledExecutionSeam({
-      eventStream: this.eventStreamImpl,
-      initialMode: this.store.getSystemTradingMode(),
-      now: this.now,
-      onModeChange: (mode, tsUtc) => {
-        this.store.setSystemTradingMode(mode, tsUtc);
-      },
-    });
+    const executionEnabled = options.execution?.enabled !== false;
+    if (executionEnabled) {
+      const ledgerDbPath =
+        options.execution?.ledgerDbPath ??
+        (options.dbPath && options.dbPath !== ":memory:"
+          ? path.join(path.dirname(options.dbPath), "execution_ledger.sqlite")
+          : ":memory:");
+      this.executionEngine = new ExecutionEngine({
+        eventStream: this.eventStreamImpl,
+        ledgerDbPath,
+        instrumentCatalog: this.dataFoundation.instruments,
+        initialMode: this.store.getSystemTradingMode(),
+        now: this.now,
+        onModeChange: (mode, tsUtc) => {
+          this.store.setSystemTradingMode(mode, tsUtc);
+        },
+        healthReporter: this.healthReporter,
+        healthReader: this.healthReader,
+        defaultSubAccount: options.execution?.defaultSubAccount,
+        paperAdapter: options.execution?.paperAdapter,
+      });
+      this.executionSeam = this.executionEngine;
+    } else {
+      this.executionEngine = null;
+      this.executionSeam = new DisabledExecutionSeam({
+        eventStream: this.eventStreamImpl,
+        initialMode: this.store.getSystemTradingMode(),
+        now: this.now,
+        onModeChange: (mode, tsUtc) => {
+          this.store.setSystemTradingMode(mode, tsUtc);
+        },
+      });
+    }
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
     this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
     this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
@@ -425,6 +466,9 @@ export class DeterministicCore implements DeterministicCorePort {
             tsUtc: this.now(),
             record,
           });
+          if (this.executionEngine) {
+            void this.enqueue(() => this.executionEngine!.processDerivativeRecord(record));
+          }
         }),
       );
     }
@@ -469,6 +513,7 @@ export class DeterministicCore implements DeterministicCorePort {
             tsUtc: this.now(),
             record,
           });
+          this.executionEngine?.processOrderBookSummary(record);
         }),
       );
     }
@@ -526,7 +571,7 @@ export class DeterministicCore implements DeterministicCorePort {
             anomaly: event.anomaly,
           });
           if (event.action !== "resolved" && event.anomaly.severity === "critical") {
-            void this.executionSeam.onCriticalHealthAnomaly(event.anomaly).catch(() => {});
+            void this.executionSeam.onCriticalHealthAnomaly?.(event.anomaly).catch(() => {});
           }
         } else if (event.type === "system.health") {
           this.eventStreamImpl.emit({
@@ -588,6 +633,7 @@ export class DeterministicCore implements DeterministicCorePort {
       stream.abort();
     }
     this.activeStreams.clear();
+    this.executionEngine?.close();
     this.store.close();
   }
 
@@ -2112,6 +2158,9 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const triggered = await this.evaluateAlertsForTick(tick, projection);
+      if (this.executionEngine) {
+        await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+      }
       const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
       const barClose = assertDecimalStr(tick.bar.close);
       const barHigh = assertDecimalStr(tick.bar.high);

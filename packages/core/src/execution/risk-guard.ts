@@ -1,0 +1,882 @@
+import { randomUUID } from "node:crypto";
+import {
+  assertDecimalStr,
+  type ApprovedExecutionPlan,
+  type DecimalStr,
+  type HealthReader,
+  type Instrument,
+  type PositionRound,
+  type Principal,
+  type RiskCheckStepResult,
+  type RiskVerdict,
+  type SizingDecision,
+  type SubAccountConfig,
+  type SystemTradingMode,
+  type TradePlanPayload,
+} from "@talaria/types";
+import {
+  bpsToRate,
+  dec,
+  fmtDec,
+  intDec,
+  ONE_DEC,
+  resolveExecutionInstrumentSpec,
+  roundDownToStep,
+  ZERO_DEC,
+} from "./decimal-math.js";
+import {
+  calculateIsolatedLiquidationPrice,
+  calculateUnrealizedPnl,
+} from "./leverage-math.js";
+import { previewSizing } from "./sizer.js";
+import type { TwoPhaseLedger } from "./two-phase-ledger.js";
+
+export interface EvaluateRiskInput {
+  readonly plan: TradePlanPayload;
+  readonly instrument: Instrument;
+  readonly subAccount: SubAccountConfig;
+  readonly systemMode: SystemTradingMode;
+  readonly principal: Principal;
+  readonly marketPrice: DecimalStr;
+  readonly markPrice?: DecimalStr;
+  readonly nowTs: number;
+  readonly ledger: TwoPhaseLedger;
+  readonly healthReader: HealthReader;
+  readonly allowResize?: boolean;
+  readonly dailyScriptTradesCount?: number;
+  readonly expectedFundingRatePerInterval?: DecimalStr;
+  readonly slippageBps?: DecimalStr;
+  readonly createPendingReserve?: boolean;
+  readonly planIdOverride?: string;
+  readonly roundIdOverride?: string;
+}
+
+export interface EvaluateBarrierIncreaseInput {
+  readonly round: PositionRound;
+  readonly instrument: Instrument;
+  readonly subAccount: SubAccountConfig;
+  readonly accountEquity: DecimalStr;
+  readonly markPrice: DecimalStr;
+  readonly newStopLossPrice: DecimalStr;
+  readonly humanConfirmedRiskIncrease?: boolean;
+}
+
+function isStepAligned(value: DecimalStr, step: DecimalStr): boolean {
+  const v = dec(value);
+  const s = dec(step);
+  if (s.lte("0")) return false;
+  return v.mod(s).isZero();
+}
+
+function isProtectiveStopAtOrBeyondBreakeven(round: PositionRound): boolean {
+  const stop = dec(round.stopLossPrice);
+  const entry = dec(round.entryAvgPrice);
+  if (entry.lte("0")) {
+    return false;
+  }
+  return round.direction === "long" ? stop.gte(entry) : stop.lte(entry);
+}
+
+function computeRoundOpenRiskR(
+  round: PositionRound,
+  equity: DecimalStr,
+  defaultRUnitPct: DecimalStr,
+): ReturnType<typeof dec> {
+  if (isProtectiveStopAtOrBeyondBreakeven(round)) {
+    return dec("0");
+  }
+  const eq = dec(equity);
+  const rPct = dec(defaultRUnitPct);
+  if (eq.lte("0") || rPct.lte("0")) {
+    return dec("0");
+  }
+  const oneR = eq.times(rPct.dividedBy(dec("100")));
+  if (oneR.lte("0")) {
+    return dec("0");
+  }
+  const entry = dec(round.entryAvgPrice).gt("0")
+    ? dec(round.entryAvgPrice)
+    : dec(round.plannedEntryPrice);
+  const stop = dec(round.stopLossPrice);
+  const riskAmt = entry.minus(stop).abs().times(dec(round.currentQty));
+  return riskAmt.dividedBy(oneR);
+}
+
+export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
+  const {
+    plan,
+    instrument,
+    subAccount,
+    systemMode,
+    principal,
+    marketPrice,
+    nowTs,
+    ledger,
+    healthReader,
+  } = input;
+  const markPrice = input.markPrice ?? marketPrice;
+  const spec = resolveExecutionInstrumentSpec(instrument);
+  const steps: RiskCheckStepResult[] = [];
+  const source = plan.source ?? (principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN");
+  const isAddOn = plan.isAddOn === true;
+
+  const deny = (step: number, name: string, code: string, message: string, sizing?: SizingDecision): RiskVerdict => {
+    steps.push({ step, name, passed: false, code, message });
+    return {
+      status: "DENY",
+      code,
+      reason: message,
+      steps,
+      ...(sizing ? { sizing } : {}),
+    };
+  };
+
+  // Step 1: System mode, circuit breakers, SCRIPT live pre-authorization, and mandatory valid SL geometry
+  if (systemMode !== "ACTIVE") {
+    return deny(1, "system_mode_and_geometry", "SYSTEM_MODE_NOT_ACTIVE", `System mode is ${systemMode}; new risk requires ACTIVE`);
+  }
+  if (!subAccount.active) {
+    return deny(1, "system_mode_and_geometry", "SUB_ACCOUNT_INACTIVE", `Sub-account ${subAccount.subAccountId} is inactive`);
+  }
+  if (principal === "EXTERNAL_AGENT") {
+    return deny(1, "system_mode_and_geometry", "EXTERNAL_AGENT_CANNOT_EXECUTE", "EXTERNAL_AGENT cannot directly execute trades");
+  }
+
+  const walletBalances = ledger.getBalanceSnapshot(
+    subAccount.subAccountId,
+    subAccount.venue,
+    subAccount.quoteAsset,
+    nowTs,
+  );
+  const availableDec = dec(walletBalances.balances.ASSET_AVAILABLE);
+  const lockedDec = dec(walletBalances.balances.ASSET_MARGIN_LOCKED);
+  const pendingDec = dec(walletBalances.balances.ASSET_PENDING_RESERVE);
+  const activeRounds = ledger.listRounds({
+    subAccountId: subAccount.subAccountId,
+    activeOnly: true,
+  });
+
+  let totalUnrealized = dec("0");
+  let currentOpenNotional = dec("0");
+  for (const r of activeRounds) {
+    const qty = dec(r.currentQty);
+    if (qty.gt("0")) {
+      const refPx = r.instrumentId === instrument.instrumentId ? markPrice : r.entryAvgPrice;
+      totalUnrealized = totalUnrealized.plus(
+        dec(
+          calculateUnrealizedPnl({
+            direction: r.direction,
+            entryAvgPrice: r.entryAvgPrice,
+            currentQty: r.currentQty,
+            markPrice: refPx,
+          }),
+        ),
+      );
+      currentOpenNotional = currentOpenNotional.plus(qty.times(dec(refPx)));
+    }
+  }
+  const equityDec = availableDec.plus(lockedDec).plus(pendingDec).plus(totalUnrealized);
+  if (equityDec.lte("0")) {
+    return deny(1, "system_mode_and_geometry", "INSUFFICIENT_EQUITY", "Account equity must be positive");
+  }
+  const equityStr = fmtDec(equityDec);
+
+  const stats = ledger.getSubAccountRiskStats(subAccount.subAccountId);
+  if (stats.consecutiveLosses >= subAccount.maxConsecutiveLosses) {
+    return deny(
+      1,
+      "system_mode_and_geometry",
+      "CONSECUTIVE_LOSS_BREAKER",
+      `Consecutive losses (${stats.consecutiveLosses}) reached limit (${subAccount.maxConsecutiveLosses})`,
+    );
+  }
+  const peakEq = dec(stats.peakEquity).gt(equityDec) ? dec(stats.peakEquity) : equityDec;
+  if (peakEq.gt("0")) {
+    const ddPct = peakEq.minus(equityDec).dividedBy(peakEq).times(dec("100"));
+    if (ddPct.gte(dec(subAccount.peakDrawdownSoftPct))) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "DRAWDOWN_CIRCUIT_BREAKER",
+        `Account drawdown ${fmtDec(ddPct)}% exceeded limit ${subAccount.peakDrawdownSoftPct}%`,
+      );
+    }
+  }
+  const dailyLossAmt = dec(stats.dailyPnl);
+  if (dailyLossAmt.lt("0")) {
+    const dailyLossPct = dailyLossAmt.abs().dividedBy(peakEq).times(dec("100"));
+    if (dailyLossPct.gte(dec(subAccount.dailyLossLimitPct))) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "DAILY_LOSS_LIMIT_BREAKER",
+        `Daily loss ${fmtDec(dailyLossPct)}% exceeded limit ${subAccount.dailyLossLimitPct}%`,
+      );
+    }
+  }
+
+  // SCRIPT live execution authorization rule (ADR-0012 §1.3)
+  if (subAccount.mode === "live" && source === "SCRIPT" && !plan.draftId) {
+    if (!plan.strategyId || !plan.strategyVersionHash) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "SCRIPT_LIVE_NOT_AUTHORIZED",
+        "SCRIPT live execution requires pre-authorized strategyId and strategyVersionHash or human-approved Proposal Draft",
+      );
+    }
+    const auth = ledger.findScriptAuthorization(
+      subAccount.subAccountId,
+      plan.strategyId,
+      plan.strategyVersionHash,
+    );
+    if (!auth) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "SCRIPT_LIVE_NOT_AUTHORIZED",
+        `No active live pre-authorization for strategy ${plan.strategyId}@${plan.strategyVersionHash}`,
+      );
+    }
+    if ((input.dailyScriptTradesCount ?? 0) >= auth.maxDailyTrades) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "SCRIPT_DAILY_TRADE_LIMIT",
+        "SCRIPT live daily trade limit reached",
+      );
+    }
+  }
+
+  const refEntryPrice =
+    plan.entryType === "MARKET"
+      ? marketPrice
+      : (plan.entryPrice ?? marketPrice);
+  const entryDec = dec(refEntryPrice);
+  const stopDec = dec(plan.stopLossPrice);
+  if (entryDec.lte("0") || stopDec.lte("0")) {
+    return deny(1, "system_mode_and_geometry", "INVALID_STOP_GEOMETRY", "Entry and stop loss prices must be positive");
+  }
+  if (plan.direction === "long" && stopDec.gte(entryDec)) {
+    return deny(
+      1,
+      "system_mode_and_geometry",
+      "INVALID_STOP_GEOMETRY",
+      `Long stopLossPrice (${plan.stopLossPrice}) must be strictly below entry (${refEntryPrice})`,
+    );
+  }
+  if (plan.direction === "short" && stopDec.lte(entryDec)) {
+    return deny(
+      1,
+      "system_mode_and_geometry",
+      "INVALID_STOP_GEOMETRY",
+      `Short stopLossPrice (${plan.stopLossPrice}) must be strictly above entry (${refEntryPrice})`,
+    );
+  }
+  for (const tp of plan.takeProfitTargets ?? []) {
+    const tpDec = dec(tp.price);
+    if (plan.direction === "long" && tpDec.lte(entryDec)) {
+      return deny(1, "system_mode_and_geometry", "INVALID_TP_GEOMETRY", "Long take-profit must be above entry");
+    }
+    if (plan.direction === "short" && tpDec.gte(entryDec)) {
+      return deny(1, "system_mode_and_geometry", "INVALID_TP_GEOMETRY", "Short take-profit must be below entry");
+    }
+  }
+  steps.push({ step: 1, name: "system_mode_and_geometry", passed: true, message: "System ACTIVE and geometry valid" });
+
+  // Step 2: Sizing, maxSingleRPct, composite leverage redline, and Instrument spec bounds
+  const primaryTpPrice =
+    plan.takeProfitTargets && plan.takeProfitTargets.length > 0
+      ? plan.takeProfitTargets[0]!.price
+      : undefined;
+  const makerEntry = plan.entryType === "POST_ONLY" || plan.entryType === "LIMIT";
+  const slippageBps = input.slippageBps ?? assertDecimalStr("5");
+
+  let sizing: SizingDecision;
+  try {
+    sizing = previewSizing({
+      request: {
+        subAccountId: subAccount.subAccountId,
+        instrumentId: instrument.instrumentId,
+        direction: plan.direction,
+        entryPrice: refEntryPrice,
+        stopLossPrice: plan.stopLossPrice,
+        ...(primaryTpPrice ? { takeProfitPrice: primaryTpPrice } : {}),
+        sizingMode: plan.sizingMode,
+        ...(plan.rUnitPct ? { rUnitPct: plan.rUnitPct } : {}),
+        ...(plan.fixedNotional ? { fixedNotional: plan.fixedNotional } : {}),
+        ...(plan.fixedQty ? { fixedQty: plan.fixedQty } : {}),
+        ...(plan.leverage ? { leverage: plan.leverage } : {}),
+        ...(plan.marginMode ? { marginMode: plan.marginMode } : {}),
+        ...(plan.probeRatio ? { probeRatio: plan.probeRatio } : {}),
+        ...(plan.volatilityPercentile ? { volatilityPercentile: plan.volatilityPercentile } : {}),
+        makerEntry,
+        slippageBps,
+      },
+      instrument,
+      accountEquity: equityStr,
+      subAccount,
+      currentOpenNotional: fmtDec(currentOpenNotional),
+    });
+  } catch (error) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "SIZING_ERROR",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+
+  const requestedQty = sizing.qty;
+  let approvedQty = sizing.qty;
+  let resized = sizing.clampedByLeverageRedline;
+
+  const maxSingleRAmount = equityDec.times(dec(subAccount.maxSingleRPct).dividedBy(dec("100")));
+  let effectiveRiskAmount = dec(sizing.riskAmount);
+  if (effectiveRiskAmount.gt(maxSingleRAmount)) {
+    if (input.allowResize === false) {
+      return deny(
+        2,
+        "sizing_and_instrument_specs",
+        "MAX_SINGLE_R_EXCEEDED",
+        `Risk ${sizing.riskAmount} exceeds maxSingleRPct ${subAccount.maxSingleRPct}%`,
+        sizing,
+      );
+    }
+    const unitRisk = dec(sizing.qty).gt("0")
+      ? effectiveRiskAmount.dividedBy(dec(sizing.qty))
+      : dec("1");
+    const cappedQty = roundDownToStep(maxAllowedQtyFromBudget(maxSingleRAmount, unitRisk), instrument.qtyStep);
+    if (dec(cappedQty).lte("0")) {
+      return deny(
+        2,
+        "sizing_and_instrument_specs",
+        "MAX_SINGLE_R_EXCEEDED",
+        "Resized quantity below minimum qty step",
+        sizing,
+      );
+    }
+    approvedQty = cappedQty;
+    resized = true;
+  }
+
+  // Recompute final metrics for approvedQty if resized
+  if (approvedQty !== sizing.qty) {
+    sizing = previewSizing({
+      request: {
+        subAccountId: subAccount.subAccountId,
+        instrumentId: instrument.instrumentId,
+        direction: plan.direction,
+        entryPrice: refEntryPrice,
+        stopLossPrice: plan.stopLossPrice,
+        ...(primaryTpPrice ? { takeProfitPrice: primaryTpPrice } : {}),
+        sizingMode: "fixed_qty",
+        fixedQty: approvedQty,
+        leverage: plan.leverage ?? subAccount.maxLeverage,
+        marginMode: plan.marginMode ?? subAccount.marginMode,
+        ...(plan.volatilityPercentile ? { volatilityPercentile: plan.volatilityPercentile } : {}),
+        makerEntry,
+        slippageBps,
+      },
+      instrument,
+      accountEquity: equityStr,
+      subAccount,
+      currentOpenNotional: fmtDec(currentOpenNotional),
+    });
+    approvedQty = sizing.qty;
+    effectiveRiskAmount = dec(sizing.riskAmount);
+  }
+
+  if (subAccount.mode === "live" && source === "SCRIPT" && !plan.draftId && plan.strategyId && plan.strategyVersionHash) {
+    const auth = ledger.findScriptAuthorization(
+      subAccount.subAccountId,
+      plan.strategyId,
+      plan.strategyVersionHash,
+    );
+    if (auth) {
+      if (dec(sizing.notional).gt(dec(auth.maxNotional))) {
+        return deny(
+          2,
+          "sizing_and_instrument_specs",
+          "SCRIPT_MAX_NOTIONAL_EXCEEDED",
+          `Notional ${sizing.notional} exceeds script pre-authorization limit ${auth.maxNotional}`,
+          sizing,
+        );
+      }
+      const singleRPctUsed = effectiveRiskAmount.dividedBy(equityDec).times(dec("100"));
+      if (singleRPctUsed.gt(dec(auth.maxSingleRPct))) {
+        return deny(
+          2,
+          "sizing_and_instrument_specs",
+          "SCRIPT_MAX_R_EXCEEDED",
+          `Risk ${fmtDec(singleRPctUsed)}% exceeds script pre-authorization limit ${auth.maxSingleRPct}%`,
+          sizing,
+        );
+      }
+    }
+  }
+
+  const approvedQtyDec = dec(approvedQty);
+  if (approvedQtyDec.lt(dec(spec.minQty))) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "QTY_BELOW_MIN_QTY",
+      `Quantity ${approvedQty} is below instrument minQty ${spec.minQty}`,
+      sizing,
+    );
+  }
+  if (approvedQtyDec.gt(dec(spec.maxQty))) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "QTY_ABOVE_MAX_QTY",
+      `Quantity ${approvedQty} exceeds instrument maxQty ${spec.maxQty}`,
+      sizing,
+    );
+  }
+  if (dec(sizing.notional).lt(dec(spec.minNotional))) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "NOTIONAL_BELOW_MIN",
+      `Notional ${sizing.notional} is below instrument minNotional ${spec.minNotional}`,
+      sizing,
+    );
+  }
+  if (!isStepAligned(approvedQty, instrument.qtyStep)) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "QTY_STEP_INVALID",
+      `Quantity ${approvedQty} is not aligned to qtyStep ${instrument.qtyStep}`,
+      sizing,
+    );
+  }
+  if (plan.entryType !== "MARKET" && plan.entryPrice && !isStepAligned(plan.entryPrice, instrument.priceTick)) {
+    return deny(
+      2,
+      "sizing_and_instrument_specs",
+      "PRICE_TICK_INVALID",
+      `Entry price ${plan.entryPrice} is not aligned to priceTick ${instrument.priceTick}`,
+      sizing,
+    );
+  }
+  steps.push({
+    step: 2,
+    name: "sizing_and_instrument_specs",
+    passed: true,
+    message: resized ? `Resized qty from ${requestedQty} to ${approvedQty}` : `Sized qty=${approvedQty}`,
+  });
+
+  // Step 3: Single active PositionRound invariant, no-add-to-loser, positive pyramid, & portfolio sum R_open
+  const instrumentRounds = activeRounds.filter((r) => r.instrumentId === instrument.instrumentId);
+  let targetRound: PositionRound | null = null;
+  if (instrumentRounds.length > 0) {
+    const existing = instrumentRounds[0]!;
+    if (existing.direction !== plan.direction) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "OPPOSITE_POSITION_OPEN",
+        `Opposite ${existing.direction} round ${existing.roundId} is active on ${instrument.instrumentId}`,
+        sizing,
+      );
+    }
+    if (!isAddOn) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "ACTIVE_ROUND_EXISTS",
+        `Same-direction round ${existing.roundId} is already open; set isAddOn=true to pyramid`,
+        sizing,
+      );
+    }
+    if (plan.targetRoundId && plan.targetRoundId !== existing.roundId) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "TARGET_ROUND_MISMATCH",
+        `targetRoundId ${plan.targetRoundId} does not match active round ${existing.roundId}`,
+        sizing,
+      );
+    }
+    targetRound = existing;
+
+    const unrealizedOnRound = dec(
+      calculateUnrealizedPnl({
+        direction: existing.direction,
+        entryAvgPrice: existing.entryAvgPrice,
+        currentQty: existing.currentQty,
+        markPrice,
+      }),
+    );
+    const stopMovedPastEntry = isProtectiveStopAtOrBeyondBreakeven(existing);
+    if (unrealizedOnRound.lte("0") && !stopMovedPastEntry) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "NO_ADD_TO_LOSING_POSITION",
+        "Adding to a losing or non-profitable position without breakeven stop protection is strictly forbidden",
+        sizing,
+      );
+    }
+
+    if (dec(approvedQty).gte(dec(existing.lastEntrySliceQty))) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "PYRAMID_NOT_DECREASING",
+        `Positive pyramid add-on qty (${approvedQty}) must be strictly smaller than previous slice (${existing.lastEntrySliceQty})`,
+        sizing,
+      );
+    }
+  } else if (isAddOn) {
+    return deny(
+      3,
+      "position_round_and_portfolio_exposure",
+      "NO_ACTIVE_ROUND_FOR_ADDON",
+      "isAddOn=true requires an existing active PositionRound",
+      sizing,
+    );
+  }
+
+  let openPortfolioR = dec("0");
+  for (const r of activeRounds) {
+    openPortfolioR = openPortfolioR.plus(
+      computeRoundOpenRiskR(r, equityStr, subAccount.defaultRUnitPct),
+    );
+  }
+  const oneRAmount = equityDec.times(dec(subAccount.defaultRUnitPct).dividedBy(dec("100")));
+  const newTradeR = oneRAmount.gt("0") ? effectiveRiskAmount.dividedBy(oneRAmount) : dec("0");
+  const totalPortfolioR = openPortfolioR.plus(newTradeR);
+  if (totalPortfolioR.gt(dec(subAccount.maxOpenRiskR))) {
+    return deny(
+      3,
+      "position_round_and_portfolio_exposure",
+      "PORTFOLIO_OPEN_RISK_EXCEEDED",
+      `Total open risk ${fmtDec(totalPortfolioR)}R exceeds maxOpenRiskR ${subAccount.maxOpenRiskR}R`,
+      sizing,
+    );
+  }
+  if (plan.correlationCluster) {
+    // Cluster cap applies conservatively across open exposure
+    if (totalPortfolioR.gt(dec(subAccount.maxClusterRiskR))) {
+      return deny(
+        3,
+        "position_round_and_portfolio_exposure",
+        "CLUSTER_RISK_EXCEEDED",
+        `Cluster ${plan.correlationCluster} risk ${fmtDec(totalPortfolioR)}R exceeds maxClusterRiskR ${subAccount.maxClusterRiskR}R`,
+        sizing,
+      );
+    }
+  }
+  steps.push({
+    step: 3,
+    name: "position_round_and_portfolio_exposure",
+    passed: true,
+    message: `Portfolio open risk ${fmtDec(totalPortfolioR)}R <= ${subAccount.maxOpenRiskR}R`,
+  });
+
+  // Step 4: Margin availability & Mark Price tiered liquidation safety distance
+  const requiredReserve = dec(sizing.initialMargin).plus(dec(sizing.feeReserve));
+  if (availableDec.lt(requiredReserve)) {
+    return deny(
+      4,
+      "margin_and_liquidation_safety",
+      "INSUFFICIENT_AVAILABLE_MARGIN",
+      `Available ${fmtDec(availableDec)} < required margin+fee reserve ${fmtDec(requiredReserve)}`,
+      sizing,
+    );
+  }
+
+  const effectiveLeverage = Math.max(
+    1,
+    Math.min(plan.leverage ?? subAccount.maxLeverage, subAccount.maxLeverage, spec.maxLeverage),
+  );
+  const estLiqPrice = calculateIsolatedLiquidationPrice({
+    direction: plan.direction,
+    entryPrice: refEntryPrice,
+    qty: approvedQty,
+    lockedMargin: sizing.initialMargin,
+    brackets: spec.leverageBrackets,
+    liquidationFeeRate: spec.liquidationFeeRate,
+  });
+  const markDec = dec(markPrice);
+  const liqDec = dec(estLiqPrice);
+  if (liqDec.gt("0")) {
+    const triggersSlFirst =
+      plan.direction === "long" ? stopDec.gt(liqDec) : stopDec.lt(liqDec);
+    if (!triggersSlFirst) {
+      return deny(
+        4,
+        "margin_and_liquidation_safety",
+        "LIQUIDATION_BEFORE_STOP_LOSS",
+        `Stop loss ${plan.stopLossPrice} is past estimated liquidation price ${estLiqPrice}`,
+        sizing,
+      );
+    }
+    const bufferPct = stopDec.minus(liqDec).abs().dividedBy(markDec).times(dec("100"));
+    if (bufferPct.lt(dec(subAccount.liqSafetyBufferPct))) {
+      return deny(
+        4,
+        "margin_and_liquidation_safety",
+        "LIQUIDATION_BUFFER_TOO_SMALL",
+        `SL-to-liquidation buffer ${fmtDec(bufferPct)}% < required ${subAccount.liqSafetyBufferPct}%`,
+        sizing,
+      );
+    }
+  }
+  steps.push({
+    step: 4,
+    name: "margin_and_liquidation_safety",
+    passed: true,
+    message: `Available reserve ok and SL clears estLiqPrice=${estLiqPrice}`,
+  });
+
+  // Step 5: Full-cost net R:R gate
+  if (plan.takeProfitTargets && plan.takeProfitTargets.length > 0) {
+    let weightedNetRR = dec("0");
+    let totalRatio = dec("0");
+    for (const tp of plan.takeProfitTargets) {
+      const ratio = dec(tp.ratioPct);
+      totalRatio = totalRatio.plus(ratio);
+      const reward =
+        plan.direction === "long"
+          ? dec(tp.price).minus(entryDec)
+          : entryDec.minus(dec(tp.price));
+      const stopDist = entryDec.minus(stopDec).abs();
+      const entryFric = entryDec.times(
+        (makerEntry ? dec(spec.defaultMakerFeeRate) : dec(spec.defaultTakerFeeRate)).plus(
+          bpsToRate(slippageBps),
+        ),
+      );
+      const exitFric = dec(tp.price).times(
+        dec(spec.defaultTakerFeeRate).plus(bpsToRate(slippageBps)),
+      );
+      const stopExitFric = stopDec.times(
+        dec(spec.defaultTakerFeeRate).plus(bpsToRate(slippageBps)),
+      );
+      const fundIntervals =
+        plan.maxHoldingMs && instrument.fundingIntervalHours
+          ? Math.ceil(plan.maxHoldingMs / (instrument.fundingIntervalHours * 3_600_000))
+          : 0;
+      const fundingDragPerUnit =
+        fundIntervals > 0
+          ? entryDec
+              .times(dec(input.expectedFundingRatePerInterval ?? "0.0001"))
+              .times(intDec(fundIntervals))
+          : dec("0");
+      const netReward = reward.minus(entryFric).minus(exitFric).minus(fundingDragPerUnit);
+      const riskPerUnit = stopDist.plus(entryFric).plus(stopExitFric);
+      const rr = riskPerUnit.gt("0") ? netReward.dividedBy(riskPerUnit) : dec("0");
+      weightedNetRR = weightedNetRR.plus(rr.times(ratio));
+    }
+    const finalNetRR = totalRatio.gt("0") ? weightedNetRR.dividedBy(totalRatio) : dec("0");
+    if (finalNetRR.lt(dec(subAccount.minNetRR))) {
+      return deny(
+        5,
+        "net_rr_gate",
+        "INSUFFICIENT_NET_RR",
+        `Full-cost net R:R ${fmtDec(finalNetRR)} is below minNetRR ${subAccount.minNetRR}`,
+        sizing,
+      );
+    }
+    steps.push({
+      step: 5,
+      name: "net_rr_gate",
+      passed: true,
+      message: `Full-cost net R:R ${fmtDec(finalNetRR)} >= ${subAccount.minNetRR}`,
+    });
+  } else {
+    steps.push({
+      step: 5,
+      name: "net_rr_gate",
+      passed: true,
+      message: "No fixed take-profit targets; trailing/time exit enabled",
+    });
+  }
+
+  // Step 6: Instrument data health gate
+  const instHealth = healthReader.getInstrumentHealth(instrument.instrumentId);
+  if (instHealth.pauseAlerts || instHealth.status === "unhealthy") {
+    return deny(
+      6,
+      "instrument_health_gate",
+      "INSTRUMENT_HEALTH_UNSAFE",
+      instHealth.degradedNotice ?? `Instrument ${instrument.instrumentId} health status is ${instHealth.status}`,
+      sizing,
+    );
+  }
+  steps.push({
+    step: 6,
+    name: "instrument_health_gate",
+    passed: true,
+    message: `Instrument health ${instHealth.status}`,
+  });
+
+  // Step 7: Atomic two-phase pending reserve + immutable ApprovedExecutionPlan
+  const planId = input.planIdOverride ?? `plan-${randomUUID()}`;
+  const roundId = targetRound?.roundId ?? input.roundIdOverride ?? `round-${randomUUID()}`;
+  const pendingTransferId = `pend-${planId}`;
+  const reserveAmount = fmtDec(requiredReserve);
+  let ledgerSeq = ledger.getCurrentSeq();
+
+  if (input.createPendingReserve !== false) {
+    const transfer = ledger.createPendingReserve({
+      transferId: pendingTransferId,
+      subAccountId: subAccount.subAccountId,
+      venue: subAccount.venue,
+      asset: subAccount.quoteAsset,
+      purpose: isAddOn ? "ADD_ON_RESERVE" : "ENTRY_RESERVE",
+      roundId,
+      amount: reserveAmount,
+      expiresAtTs: plan.validUntilTs,
+      tsUtc: nowTs,
+    });
+    ledgerSeq = transfer.seq;
+  }
+
+  steps.push({
+    step: 7,
+    name: "atomic_ledger_reserve",
+    passed: true,
+    message: `Reserved ${reserveAmount} ${subAccount.quoteAsset} (seq=${ledgerSeq})`,
+  });
+
+  const approvedPlan: ApprovedExecutionPlan = Object.freeze({
+    planId,
+    roundId,
+    subAccountId: subAccount.subAccountId,
+    instrumentId: instrument.instrumentId,
+    direction: plan.direction,
+    entryType: plan.entryType,
+    entryPrice: fmtDec(entryDec),
+    ...(plan.entryBandLow ? { entryBandLow: plan.entryBandLow } : {}),
+    ...(plan.entryBandHigh ? { entryBandHigh: plan.entryBandHigh } : {}),
+    stopLossPrice: plan.stopLossPrice,
+    qty: approvedQty,
+    notional: sizing.notional,
+    initialMargin: sizing.initialMargin,
+    feeReserve: sizing.feeReserve,
+    riskAmount: sizing.riskAmount,
+    leverage: effectiveLeverage,
+    marginMode: plan.marginMode ?? subAccount.marginMode,
+    source,
+    principal,
+    ...(plan.snapshotId ? { snapshotId: plan.snapshotId } : {}),
+    ...(plan.draftId ? { draftId: plan.draftId } : {}),
+    ...(plan.strategyId ? { strategyId: plan.strategyId } : {}),
+    ...(plan.strategyVersionHash ? { strategyVersionHash: plan.strategyVersionHash } : {}),
+    isAddOn,
+    ...(plan.probeRatio ? { probeRatio: plan.probeRatio } : {}),
+    exitBarriers: {
+      stopLossPrice: plan.stopLossPrice,
+      stopOrderType: "STOP_MARKET" as const,
+      takeProfitTargets: [...(plan.takeProfitTargets ?? [])],
+      ...(plan.trailingStop ? { trailingStop: plan.trailingStop } : {}),
+      ...(plan.maxHoldingMs !== undefined ? { maxHoldingMs: plan.maxHoldingMs } : {}),
+    },
+    pendingTransferId,
+    ledgerSeq,
+    tsDecision: nowTs,
+    expiresAtTs: plan.validUntilTs,
+  });
+
+  return {
+    status: resized ? "RESIZE" : "ALLOW",
+    reason: resized
+      ? `Approved with risk-capped resize from ${requestedQty} to ${approvedQty}`
+      : "Approved by 7-step deterministic Risk Guard",
+    steps,
+    sizing,
+    requestedQty,
+    approvedQty,
+    approvedPlan,
+  };
+}
+
+function maxAllowedQtyFromBudget(
+  budget: ReturnType<typeof dec>,
+  unitRisk: ReturnType<typeof dec>,
+): ReturnType<typeof dec> {
+  if (unitRisk.lte("0")) {
+    return dec("0");
+  }
+  return budget.dividedBy(unitRisk);
+}
+
+export function evaluateStopWideningRisk(input: EvaluateBarrierIncreaseInput): {
+  readonly allowed: boolean;
+  readonly code?: string;
+  readonly reason: string;
+} {
+  if (!input.humanConfirmedRiskIncrease) {
+    return {
+      allowed: false,
+      code: "CONFIRMATION_REQUIRED",
+      reason: "Widening stop loss requires explicit human confirmation",
+    };
+  }
+  const spec = resolveExecutionInstrumentSpec(input.instrument);
+  const newSl = dec(input.newStopLossPrice);
+  const mark = dec(input.markPrice);
+  const entry = dec(input.round.entryAvgPrice).gt("0")
+    ? dec(input.round.entryAvgPrice)
+    : dec(input.round.plannedEntryPrice);
+  if (newSl.lte("0")) {
+    return { allowed: false, code: "INVALID_STOP", reason: "Stop loss must be positive" };
+  }
+  if (input.round.direction === "long" && newSl.gte(mark)) {
+    return {
+      allowed: false,
+      code: "STOP_ABOVE_MARK",
+      reason: "Long stop loss must be below current mark price",
+    };
+  }
+  if (input.round.direction === "short" && newSl.lte(mark)) {
+    return {
+      allowed: false,
+      code: "STOP_BELOW_MARK",
+      reason: "Short stop loss must be above current mark price",
+    };
+  }
+  const equity = dec(input.accountEquity);
+  const maxSingleRAmount = equity.times(dec(input.subAccount.maxSingleRPct).dividedBy(dec("100")));
+  const newRisk = entry.minus(newSl).abs().times(dec(input.round.currentQty));
+  if (newRisk.gt(maxSingleRAmount)) {
+    return {
+      allowed: false,
+      code: "MAX_SINGLE_R_EXCEEDED",
+      reason: `Widened risk ${fmtDec(newRisk)} exceeds maxSingleRPct ${input.subAccount.maxSingleRPct}%`,
+    };
+  }
+  const liq = calculateIsolatedLiquidationPrice({
+    direction: input.round.direction,
+    entryPrice: fmtDec(entry),
+    qty: input.round.currentQty,
+    lockedMargin: input.round.lockedMargin,
+    brackets: spec.leverageBrackets,
+    liquidationFeeRate: spec.liquidationFeeRate,
+  });
+  if (dec(liq).gt("0")) {
+    const clearsLiq =
+      input.round.direction === "long" ? newSl.gt(dec(liq)) : newSl.lt(dec(liq));
+    if (!clearsLiq) {
+      return {
+        allowed: false,
+        code: "LIQUIDATION_BEFORE_STOP_LOSS",
+        reason: `Widened stop ${input.newStopLossPrice} falls beyond liquidation price ${liq}`,
+      };
+    }
+    const bufPct = newSl.minus(dec(liq)).abs().dividedBy(mark).times(dec("100"));
+    if (bufPct.lt(dec(input.subAccount.liqSafetyBufferPct))) {
+      return {
+        allowed: false,
+        code: "LIQUIDATION_BUFFER_TOO_SMALL",
+        reason: `Safety buffer ${fmtDec(bufPct)}% < ${input.subAccount.liqSafetyBufferPct}%`,
+      };
+    }
+  }
+  return { allowed: true, reason: "Widened stop within risk & liquidation limits" };
+}
