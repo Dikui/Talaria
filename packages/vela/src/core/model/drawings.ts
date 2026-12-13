@@ -30,6 +30,8 @@ export interface DrawingLine {
     x2: number;
     y2: number;
     extend: DrawingExtend;
+    /** Price scale mode for segment interpolation (`linear` by default, `log` for exponential geodesics). */
+    priceScaleMode?: 'linear' | 'log';
     /** Stroke color. `undefined` → use the renderer's default foreground color. */
     color?: string;
     /** `na` color → the line exists but is not stroked (e.g. a linefill anchor). */

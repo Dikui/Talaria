@@ -24,6 +24,7 @@ import {
   type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
+  BUILTIN_CORE_PLUGINS,
   TALARIA_REPLAY_INSTANCE_PREFIX,
   VelaCoreProjectionController,
   collectPluginInstancesFromChart,
@@ -34,6 +35,11 @@ import {
   registerTalariaNativeIndicators,
   unregisterTalariaNativeIndicators,
 } from "../src/chart/vela-core-projections.js";
+import {
+  localizePluginDisplayName,
+  localizePluginParamLabel,
+  localizePluginSignalLabel,
+} from "../src/renderer/lib/i18n.js";
 import type {
   ChartStateResponse,
   PluginDescriptor,
@@ -1341,5 +1347,214 @@ describe("vela-core-projections", () => {
     });
     expect(fvgOut.boxes).toHaveLength(1);
     expect(fvgOut.lines).toBeUndefined();
+  });
+
+  it("projects structure.auto-trendlines (linear/log, dotted channel rail, right-endpoint label) and structure.auto-fibonacci (Golden Pocket + extension styles)", () => {
+    const bars = makeSampleOhlcvBars(4);
+    const tlOverlays: ChartOverlay[] = [
+      {
+        overlayId:
+          "structure.auto-trendlines:BINANCE:BTC-USDT-PERP:1h:auto-tl:pivot:support:BINANCE:BTC-USDT-PERP:1h:1:2:log:wick",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "trendline",
+        source: "SCRIPT",
+        title: "Auto Support (3 hits | 78.5)",
+        pluginId: "structure.auto-trendlines",
+        geometry: {
+          kind: "trendline",
+          start: { ts: bars[0]!.time, price: assertDecimalStr("49800") },
+          end: { ts: bars[2]!.time, price: assertDecimalStr("50200") },
+          extendRight: true,
+          priceScaleMode: "log",
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+      {
+        overlayId:
+          "structure.auto-trendlines:BINANCE:BTC-USDT-PERP:1h:auto-tl:pivot:channel_upper:BINANCE:BTC-USDT-PERP:1h:1:2:3:log:wick",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "trendline",
+        source: "SCRIPT",
+        title: "Auto Channel Upper Resistance (2 hits | 78.5)",
+        pluginId: "structure.auto-trendlines",
+        geometry: {
+          kind: "trendline",
+          start: { ts: bars[0]!.time, price: assertDecimalStr("50300") },
+          end: { ts: bars[2]!.time, price: assertDecimalStr("50700") },
+          extendRight: true,
+          priceScaleMode: "log",
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+    ];
+
+    const tlOut = projectCorePluginOutput({
+      pluginId: "structure.auto-trendlines",
+      bars,
+      seriesByPlugin: {},
+      overlays: tlOverlays,
+      signals: [
+        {
+          pluginId: "structure.auto-trendlines",
+          signal: {
+            signalName: "channel_breakout_bullish",
+            tsEvent: bars[3]!.time,
+            price: "50950",
+            direction: "bullish",
+          },
+        },
+      ],
+      includeEditableOverlays: true,
+    });
+
+    expect(tlOut.lines).toHaveLength(2);
+    expect(tlOut.lines![0]).toMatchObject({
+      priceScaleMode: "log",
+      extend: "right",
+      width: 2,
+      style: "dashed",
+    });
+    expect(tlOut.lines![1]).toMatchObject({
+      priceScaleMode: "log",
+      extend: "right",
+      width: 1.5,
+      style: "dotted",
+    });
+    expect(tlOut.labels).toHaveLength(2);
+    expect(tlOut.labels![0]).toMatchObject({
+      x: bars[3]!.time,
+      style: "none",
+      textAlign: "left",
+      text: "Auto Support (3 hits | 78.5)",
+    });
+    expect(tlOut.labels![0]!.y).toBeCloseTo(
+      Math.exp(Math.log(49800) + ((Math.log(50200) - Math.log(49800)) * 3) / 2),
+      4,
+    );
+    expect(tlOut.series).toHaveLength(1);
+    expect(tlOut.series![0]!.kind).toBe("markers");
+
+    const fibOverlays: ChartOverlay[] = [
+      {
+        overlayId:
+          "structure.auto-fibonacci:BINANCE:BTC-USDT-PERP:1h:auto-fib:gp:BINANCE:BTC-USDT-PERP:1h:bullish:1:2:linear:classic_618_65",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "zone",
+        source: "SCRIPT",
+        title: "Fib Golden Pocket (0.618-0.65 | Support 50050-50080)",
+        pluginId: "structure.auto-fibonacci",
+        geometry: {
+          kind: "zone",
+          lowerPrice: assertDecimalStr("50050"),
+          upperPrice: assertDecimalStr("50080"),
+          startTs: bars[1]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+      {
+        overlayId:
+          "structure.auto-fibonacci:BINANCE:BTC-USDT-PERP:1h:auto-fib:ret:0.618:BINANCE:BTC-USDT-PERP:1h:bullish:1:2:linear",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "key_level",
+        source: "SCRIPT",
+        title: "Fib 0.618 (Support 50080)",
+        pluginId: "structure.auto-fibonacci",
+        geometry: {
+          kind: "key_level",
+          price: assertDecimalStr("50080"),
+          startTs: bars[1]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+      {
+        overlayId:
+          "structure.auto-fibonacci:BINANCE:BTC-USDT-PERP:1h:auto-fib:ext:1.618:BINANCE:BTC-USDT-PERP:1h:bullish:1:2:linear",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        kind: "key_level",
+        source: "SCRIPT",
+        title: "Fib Ext 1.618 (Bullish Target 50600)",
+        pluginId: "structure.auto-fibonacci",
+        geometry: {
+          kind: "key_level",
+          price: assertDecimalStr("50600"),
+          startTs: bars[1]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+    ];
+
+    const fibOut = projectCorePluginOutput({
+      pluginId: "structure.auto-fibonacci",
+      bars,
+      seriesByPlugin: {},
+      overlays: fibOverlays,
+      signals: [
+        {
+          pluginId: "structure.auto-fibonacci",
+          signal: {
+            signalName: "fib_golden_pocket_touch_bullish",
+            tsEvent: bars[2]!.time,
+            price: "50070",
+            direction: "bullish",
+          },
+        },
+      ],
+      includeEditableOverlays: true,
+    });
+    expect(fibOut.boxes).toHaveLength(1);
+    expect(fibOut.boxes![0]).toMatchObject({
+      borderStyle: "dashed",
+      hAlign: "right",
+    });
+    expect(fibOut.priceLines).toHaveLength(2);
+    expect(fibOut.priceLines![0]).toMatchObject({
+      lineStyle: "dashed",
+      width: 1.5,
+    });
+    expect(fibOut.priceLines![1]).toMatchObject({
+      lineStyle: "dotted",
+      width: 1,
+    });
+    expect(fibOut.series).toHaveLength(1);
+    expect(fibOut.series![0]!.kind).toBe("markers");
+
+    const registeredIds = new Set(BUILTIN_CORE_PLUGINS.map((p) => p.pluginId));
+    expect(registeredIds.has("structure.auto-trendlines")).toBe(true);
+    expect(registeredIds.has("structure.auto-fibonacci")).toBe(true);
+
+    expect(localizePluginDisplayName("zh-CN", "structure.auto-trendlines", "")).toBe(
+      "自动趋势线与平行通道",
+    );
+    expect(localizePluginDisplayName("zh-CN", "structure.auto-fibonacci", "")).toBe(
+      "自动斐波那契与黄金口袋",
+    );
+    expect(localizePluginParamLabel("zh-CN", "clusterSlopeTol")).toBe("聚类斜率容差");
+    expect(localizePluginParamLabel("zh-CN", "goldenPocketMode")).toBe("黄金口袋区间模式");
+    expect(localizePluginSignalLabel("zh-CN", "channel_breakout_bullish")).toBe(
+      "平行通道上轨突破",
+    );
+    expect(localizePluginSignalLabel("en", "fib_golden_pocket_touch_bullish")).toBe(
+      "Bullish Golden Pocket Touch",
+    );
   });
 });

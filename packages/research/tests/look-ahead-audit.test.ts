@@ -165,6 +165,8 @@ describe("Look-Ahead Parity Audit", () => {
       "signal.liquidity-sweep",
       "signal.record-sessions",
       "signal.structure-touch",
+      "structure.auto-fibonacci",
+      "structure.auto-trendlines",
       "structure.bos-choch",
       "structure.confluence-band",
       "structure.fvg",
@@ -505,6 +507,171 @@ describe("Look-Ahead Parity Audit", () => {
     expect(appendReport.passed).toBe(true);
     expect(appendReport.mismatches).toEqual([]);
 
+    await pastDf.close();
+    await extDf.close();
+  });
+
+  it("verifies look-ahead and future-append invariance for structure.auto-trendlines (dual engines) and structure.auto-fibonacci", async () => {
+    const pastDir = makeTempDir();
+    const extDir = makeTempDir();
+    const pastDf = new TalariaDataFoundation({ dataDir: pastDir, flushThreshold: 100 });
+    const extDf = new TalariaDataFoundation({ dataDir: extDir, flushThreshold: 100 });
+
+    const allBars: BarRecord[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      // Multi-swing wave rising from ~100 to ~220 with oscillations every 6 bars
+      const base = 100 + i * 2.2 + Math.sin((i * Math.PI) / 3) * 14;
+      const open = base - 1.5;
+      const close = base + (i % 2 === 0 ? 2 : -1.5);
+      const high = Math.max(open, close) + 4;
+      const low = Math.min(open, close) - 4;
+      allBars.push(
+        makeBar(i, open.toFixed(2), high.toFixed(2), low.toFixed(2), close.toFixed(2)),
+      );
+    }
+
+    for (let i = 0; i < 40; i += 1) {
+      await pastDf.ingestBar(allBars[i]!);
+      await extDf.ingestBar(allBars[i]!);
+    }
+    await pastDf.flushColdStore();
+    await extDf.flushColdStore();
+
+    for (let i = 40; i < allBars.length; i += 1) {
+      await extDf.ingestBar(allBars[i]!);
+    }
+    // Late revision to bar 20 arriving only after bar 49
+    await extDf.ingestBar(
+      makeBar(20, "144", "150", "140", "146", BASE_TS + 50 * STEP_MS, 2),
+    );
+
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pluginsDir = path.resolve(here, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir });
+    await registry.reload();
+
+    const cutoffs = [
+      allBars[24]!.tsAvailable,
+      allBars[32]!.tsAvailable,
+      allBars[39]!.tsAvailable,
+    ];
+
+    const configs: Array<{
+      readonly pluginId: "structure.auto-trendlines" | "structure.auto-fibonacci";
+      readonly params: Record<string, unknown>;
+    }> = [
+      {
+        pluginId: "structure.auto-trendlines",
+        params: {
+          engine: "pivot_clustered",
+          swingLeft: 2,
+          swingRight: 2,
+          priceScaleMode: "linear",
+          islandAtrMult: "0",
+          enableChannels: true,
+        },
+      },
+      {
+        pluginId: "structure.auto-trendlines",
+        params: {
+          engine: "rolling_envelope",
+          envelopeLookbackBars: 18,
+          priceScaleMode: "log",
+        },
+      },
+      {
+        pluginId: "structure.auto-trendlines",
+        params: {
+          engine: "both",
+          swingLeft: 2,
+          swingRight: 2,
+          envelopeLookbackBars: 18,
+          priceScaleMode: "log",
+          islandAtrMult: "0",
+        },
+      },
+      {
+        pluginId: "structure.auto-fibonacci",
+        params: {
+          swingLeft: 2,
+          swingRight: 2,
+          minSwingAtrMult: "1",
+          priceScaleMode: "linear",
+          enableExtensions: true,
+        },
+      },
+      {
+        pluginId: "structure.auto-fibonacci",
+        params: {
+          swingLeft: 2,
+          swingRight: 2,
+          minSwingAtrMult: "1",
+          priceScaleMode: "log",
+          enableExtensions: true,
+        },
+      },
+    ];
+
+    const scanner = createResearchScanner({ dataFoundation: extDf, registry });
+    for (const cfg of configs) {
+      // Ensure non-vacuous audit: plugin produces overlays at the final prefix cutoff
+      const pitView = await pastDf.queryPit({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        cutoffTs: allBars[39]!.tsAvailable,
+        limitBars: 100,
+        includeDerivatives: false,
+      });
+      const out = registry
+        .get(cfg.pluginId)!
+        .compute(
+          {
+            instrument: pitView.instrument,
+            timeframe: pitView.timeframe,
+            cutoffTs: pitView.cutoffTs,
+            bars: pitView.bars,
+            derivatives: [],
+            liquidations: [],
+            orderBookSummaries: [],
+            getTimeframeBars: () => [],
+            getDerivatives: () => [],
+            getAlignedDerivative: () => null,
+            alignDerivativesToBars: () => [],
+            getDerivativesInBarWindows: () => [],
+            getLiquidations: () => [],
+            aggregateLiquidationsToBars: () => [],
+            getOrderBookSummaries: () => [],
+            alignOrderBookSummariesToBars: () => [],
+          },
+          registry.validateParams(cfg.pluginId, cfg.params),
+        );
+      expect(out.overlays?.length ?? 0).toBeGreaterThan(0);
+
+      const lookAheadReport = await scanner.runLookAheadAudit({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        cutoffTimestamps: cutoffs,
+        pluginIds: [cfg.pluginId],
+        pluginParams: { [cfg.pluginId]: cfg.params },
+      });
+      expect(lookAheadReport.passed).toBe(true);
+      expect(lookAheadReport.mismatches).toEqual([]);
+
+      const appendReport = await auditFutureAppendInvariance({
+        pastDataFoundation: pastDf,
+        extendedDataFoundation: extDf,
+        registry,
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        cutoffTimestamps: cutoffs,
+        pluginIds: [cfg.pluginId],
+        pluginParams: { [cfg.pluginId]: cfg.params },
+      });
+      expect(appendReport.passed).toBe(true);
+      expect(appendReport.mismatches).toEqual([]);
+    }
+
+    await scanner.close();
     await pastDf.close();
     await extDf.close();
   });

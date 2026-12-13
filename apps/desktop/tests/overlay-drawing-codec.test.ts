@@ -476,4 +476,83 @@ describe("overlay-drawing-codec", () => {
     const fvgDrawing = overlayToSerializedDrawing(fvgOverlay, { fallbackEndTs: 1_700_086_400_000 });
     expect(fvgDrawing?.props).toBeUndefined();
   });
+
+  it("round-trips structure.auto-trendlines and structure.auto-fibonacci while keeping source styling isolated", () => {
+    const spec = { priceTick: "0.1", priceScale: 1 };
+    const tlChannel = makeOverlay({
+      overlayId: "structure.auto-trendlines:BINANCE:BTC-USDT-PERP:1h:auto-tl:pivot:channel_upper:1:2:3:log:wick",
+      kind: "trendline",
+      source: "SCRIPT",
+      pluginId: "structure.auto-trendlines",
+      title: "Auto Channel Upper Resistance (2 hits | 80)",
+      geometry: {
+        kind: "trendline",
+        start: { ts: 1_700_000_000_000, price: assertDecimalStr("66000") },
+        end: { ts: 1_700_003_600_000, price: assertDecimalStr("67000") },
+        extendRight: true,
+        priceScaleMode: "log",
+      },
+    });
+    const fibGp = makeOverlay({
+      overlayId: "structure.auto-fibonacci:BINANCE:BTC-USDT-PERP:1h:auto-fib:gp:1:2:linear:classic_618_65",
+      kind: "zone",
+      source: "SCRIPT",
+      pluginId: "structure.auto-fibonacci",
+      title: "Fib Golden Pocket (0.618-0.65 | Support 66200-66300)",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("66200"),
+        upperPrice: assertDecimalStr("66300"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+    const fibExt = makeOverlay({
+      overlayId: "structure.auto-fibonacci:BINANCE:BTC-USDT-PERP:1h:auto-fib:ext:1.618:1:2:linear",
+      kind: "key_level",
+      source: "SCRIPT",
+      pluginId: "structure.auto-fibonacci",
+      title: "Fib Ext 1.618 (Bullish Target 69500)",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("69500"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+    const aiTrendline = makeOverlay({
+      overlayId: "ai-tl-1",
+      kind: "trendline",
+      source: "AI",
+      title: "Agent Trendline",
+      geometry: {
+        kind: "trendline",
+        start: { ts: 1_700_000_000_000, price: assertDecimalStr("66100") },
+        end: { ts: 1_700_003_600_000, price: assertDecimalStr("66800") },
+      },
+    });
+
+    const tlDrawing = overlayToSerializedDrawing(tlChannel, { fallbackEndTs: 1_700_010_800_000 })!;
+    expect(tlDrawing.style).toMatchObject({
+      lineColor: "#06b6d4",
+      lineStyle: "dotted",
+      lineWidth: 1.5,
+      extendRight: true,
+    });
+    expect(tlDrawing.text?.value).toContain("Auto Channel Upper");
+    const tlRoundTrip = serializedDrawingToOverlayGeometry(tlDrawing, spec, tlChannel.geometry)!;
+    expect(areOverlayGeometriesEquivalent(tlChannel.geometry, tlRoundTrip)).toBe(true);
+
+    const gpDrawing = overlayToSerializedDrawing(fibGp, { fallbackEndTs: 1_700_010_800_000 })!;
+    expect(gpDrawing.style).toMatchObject({
+      lineColor: "#06b6d4",
+      lineStyle: "dashed",
+      fillOpacity: 0.22,
+    });
+    expect(gpDrawing.text?.hAlign).toBe("right");
+
+    const extDrawing = overlayToSerializedDrawing(fibExt, { fallbackEndTs: 1_700_010_800_000 })!;
+    expect(extDrawing.style.lineStyle).toBe("dotted");
+
+    const aiDrawing = overlayToSerializedDrawing(aiTrendline)!;
+    expect(aiDrawing.style.lineColor).toBe("#a855f7");
+  });
 });

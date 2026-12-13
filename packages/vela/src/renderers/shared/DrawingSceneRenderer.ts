@@ -255,8 +255,13 @@ export class DrawingSceneRenderer {
             const extR = ln.extend === 'right' || ln.extend === 'both';
             if (!extL && !extR && (Math.max(x1, x2) < 0 || Math.min(x1, x2) > W)) continue;
 
-            const [ax, ay, bx, by] = extendEndpoints(x1, y1, x2, y2, ln.extend, W, H);
             const color = ln.color ?? this.deps.theme.textColor;
+            if (ln.priceScaleMode === 'log' && ln.y1 > 0 && ln.y2 > 0 && Math.abs(x2 - x1) > 1e-6) {
+                this.drawLogLine(ctx, ln, x1, y1, x2, y2, extL, extR, W, yOf, color);
+                continue;
+            }
+
+            const [ax, ay, bx, by] = extendEndpoints(x1, y1, x2, y2, ln.extend, W, H);
 
             ctx.beginPath();
             ctx.moveTo(ax, ay);
@@ -275,6 +280,84 @@ export class DrawingSceneRenderer {
             if (ln.arrowLeft) {
                 const tip = (p2Right ? extL : extR) ? (p2Right ? [ax, ay] : [bx, by]) : [x1, y1];
                 this.drawArrow(ctx, tip[0]!, tip[1]!, x2, y2, ln.width, color);
+            }
+        }
+    }
+
+    private drawLogLine(
+        ctx: CanvasRenderingContext2D,
+        ln: DrawingLine,
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        extL: boolean,
+        extR: boolean,
+        W: number,
+        yOf: (p: number) => number | null,
+        color: string,
+    ): void {
+        const ax = extL ? -2 : Math.min(x1, x2);
+        const bx = extR ? W + 2 : Math.max(x1, x2);
+        if (bx < 0 || ax > W) return;
+
+        const startX = Math.max(-2, ax);
+        const endX = Math.min(W + 2, bx);
+        if (endX <= startX) return;
+
+        const ln1 = Math.log(ln.y1);
+        const ln2 = Math.log(ln.y2);
+        const slopeLn = (ln2 - ln1) / (x2 - x1);
+        const steps = Math.max(8, Math.min(256, Math.ceil((endX - startX) / 8)));
+        const pts: Array<[number, number]> = [];
+
+        for (let s = 0; s <= steps; s += 1) {
+            const x = startX + ((endX - startX) * s) / steps;
+            const logP = ln1 + slopeLn * (x - x1);
+            if (!Number.isFinite(logP) || Math.abs(logP) > 700) continue;
+            const py = yOf(Math.exp(logP));
+            if (py === null || !Number.isFinite(py)) continue;
+            pts.push([x, py]);
+        }
+
+        if (pts.length < 2) return;
+
+        ctx.beginPath();
+        ctx.moveTo(pts[0]![0], pts[0]![1]);
+        for (let i = 1; i < pts.length; i += 1) {
+            ctx.lineTo(pts[i]![0], pts[i]![1]);
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = ln.width;
+        ctx.setLineDash(dashPattern(ln.style, ln.width));
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const p2Right = x2 >= x1;
+        const leftPt = pts[0]!;
+        const leftPrev = pts[1]!;
+        const rightPt = pts[pts.length - 1]!;
+        const rightPrev = pts[pts.length - 2]!;
+        if (ln.arrowRight) {
+            if (p2Right) {
+                const tip = extR ? rightPt : [x2, y2];
+                const from = extR ? rightPrev : [x1, y1];
+                this.drawArrow(ctx, tip[0]!, tip[1]!, from[0]!, from[1]!, ln.width, color);
+            } else {
+                const tip = extL ? leftPt : [x2, y2];
+                const from = extL ? leftPrev : [x1, y1];
+                this.drawArrow(ctx, tip[0]!, tip[1]!, from[0]!, from[1]!, ln.width, color);
+            }
+        }
+        if (ln.arrowLeft) {
+            if (p2Right) {
+                const tip = extL ? leftPt : [x1, y1];
+                const from = extL ? leftPrev : [x2, y2];
+                this.drawArrow(ctx, tip[0]!, tip[1]!, from[0]!, from[1]!, ln.width, color);
+            } else {
+                const tip = extR ? rightPt : [x1, y1];
+                const from = extR ? rightPrev : [x2, y2];
+                this.drawArrow(ctx, tip[0]!, tip[1]!, from[0]!, from[1]!, ln.width, color);
             }
         }
     }

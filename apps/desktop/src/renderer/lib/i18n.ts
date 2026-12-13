@@ -3187,6 +3187,8 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "classic.bar-overlap-efficiency": "K 线重叠度与推进效率",
   "structure.trading-range": "二次测试箱体与中线",
   "signal.liquidity-sweep": "流动性扫损回收 (2B / 假突破)",
+  "structure.auto-trendlines": "自动趋势线与平行通道",
+  "structure.auto-fibonacci": "自动斐波那契与黄金口袋",
 };
 
 const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
@@ -3281,6 +3283,24 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   maxBreakAtrMult: "最大允许破位 (ATR 倍数)",
   chochWindowBars: "CHoCH 确认窗口 K 线数",
   requireChochOnly: "仅限逆势 CHoCH 反转",
+  engine: "计算引擎",
+  envelopeLookbackBars: "滚动包络回看 K 线数",
+  swingLeft: "左侧摆动 K 线数",
+  swingRight: "右侧确认 K 线数",
+  fitMode: "贴合口径",
+  priceScaleMode: "价格坐标模式",
+  islandAtrMult: "跳空隔离阈值 (ATR 倍数)",
+  toleranceAtrMult: "触及容差 (ATR 倍数)",
+  toleranceBps: "触及容差 (bps)",
+  maxTrendlines: "最多保留趋势线数",
+  enableChannels: "启用平行通道检测",
+  clusterSlopeTol: "聚类斜率容差",
+  clusterPriceTolPct: "聚类当前价容差 %",
+  minSwingAtrMult: "最小波段幅度 (ATR 倍数)",
+  direction: "主波段方向",
+  enableExtensions: "启用斐波那契延伸目标",
+  goldenPocketMode: "黄金口袋区间模式",
+  touchToleranceBps: "触及容差 (bps)",
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -3423,6 +3443,8 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "classic.bar-overlap-efficiency": "Bar Overlap & Push Efficiency",
   "structure.trading-range": "Trading Range (Double-Test Box)",
   "signal.liquidity-sweep": "Liquidity Sweep Reclaim & CHoCH",
+  "structure.auto-trendlines": "Auto Trendlines & Channels",
+  "structure.auto-fibonacci": "Auto Fibonacci Retracement & Extensions",
 };
 
 export function localizePluginDisplayName(
@@ -3441,6 +3463,45 @@ export function localizePluginDisplayName(
     return fallbackDisplayName;
   }
   return PLUGIN_NAME_ZH[pluginId] ?? fallbackDisplayName;
+}
+
+const PLUGIN_SIGNAL_LABEL_ZH: Readonly<Record<string, string>> = {
+  trendline_breakout_bullish: "趋势线向上突破",
+  trendline_breakout_bearish: "趋势线向下跌破",
+  trendline_touch_support: "回踩支撑趋势线",
+  trendline_touch_resistance: "触及阻力趋势线",
+  channel_breakout_bullish: "平行通道上轨突破",
+  channel_breakout_bearish: "平行通道下轨跌破",
+  fib_golden_pocket_touch_bullish: "看涨黄金口袋触及企稳",
+  fib_golden_pocket_touch_bearish: "看跌黄金口袋触及受阻",
+  fib_level_bounce_bullish: "斐波那契回撤支撑反弹",
+  fib_level_bounce_bearish: "斐波那契回撤阻力回落",
+  fib_extension_reached_bullish: "达成多头斐波那契延伸目标",
+  fib_extension_reached_bearish: "达成空头斐波那契延伸目标",
+};
+
+const PLUGIN_SIGNAL_LABEL_EN: Readonly<Record<string, string>> = {
+  trendline_breakout_bullish: "Bullish Trendline Breakout",
+  trendline_breakout_bearish: "Bearish Trendline Breakdown",
+  trendline_touch_support: "Support Trendline Touch",
+  trendline_touch_resistance: "Resistance Trendline Touch",
+  channel_breakout_bullish: "Bullish Channel Breakout",
+  channel_breakout_bearish: "Bearish Channel Breakdown",
+  fib_golden_pocket_touch_bullish: "Bullish Golden Pocket Touch",
+  fib_golden_pocket_touch_bearish: "Bearish Golden Pocket Touch",
+  fib_level_bounce_bullish: "Bullish Fib Retracement Bounce",
+  fib_level_bounce_bearish: "Bearish Fib Retracement Rejection",
+  fib_extension_reached_bullish: "Bullish Fib Extension Reached",
+  fib_extension_reached_bearish: "Bearish Fib Extension Reached",
+};
+
+export function localizePluginSignalLabel(
+  locale: WorkbenchLocale,
+  signalName: string,
+  fallbackLabel?: string,
+): string {
+  const table = locale === "zh-CN" ? PLUGIN_SIGNAL_LABEL_ZH : PLUGIN_SIGNAL_LABEL_EN;
+  return table[signalName] ?? fallbackLabel ?? signalName;
 }
 
 export function localizePluginKind(locale: WorkbenchLocale, kind: string): string {

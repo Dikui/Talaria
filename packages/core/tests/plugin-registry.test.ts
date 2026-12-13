@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 19 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 21 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -46,6 +46,8 @@ describe("PluginRegistry", () => {
       "signal.liquidity-sweep",
       "signal.record-sessions",
       "signal.structure-touch",
+      "structure.auto-fibonacci",
+      "structure.auto-trendlines",
       "structure.bos-choch",
       "structure.confluence-band",
       "structure.fvg",
@@ -54,7 +56,7 @@ describe("PluginRegistry", () => {
       "structure.swing-key-level",
       "structure.trading-range",
     ]);
-    expect(registry.list()).toHaveLength(19);
+    expect(registry.list()).toHaveLength(21);
     expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.orderbook-liquidity")?.manifest.kind).toBe("indicator");
@@ -121,6 +123,40 @@ describe("PluginRegistry", () => {
       chochWindowBars: 6,
       requireChochOnly: false,
     });
+    expect(registry.validateParams("structure.auto-trendlines", {})).toEqual({
+      engine: "pivot_clustered",
+      lookbackBars: 120,
+      envelopeLookbackBars: 30,
+      swingLeft: 3,
+      swingRight: 3,
+      fitMode: "wick",
+      priceScaleMode: "linear",
+      islandAtrMult: "3",
+      toleranceAtrMult: "0.25",
+      toleranceBps: "15",
+      onlyActive: true,
+      maxTrendlines: 4,
+      enableChannels: true,
+      clusterSlopeTol: "0.0015",
+      clusterPriceTolPct: "0.5",
+    });
+    expect(registry.validateParams("structure.auto-fibonacci", {})).toEqual({
+      swingLeft: 3,
+      swingRight: 3,
+      minSwingAtrMult: "2",
+      lookbackBars: 120,
+      direction: "auto",
+      priceScaleMode: "linear",
+      enableExtensions: true,
+      goldenPocketMode: "classic_618_65",
+      touchToleranceBps: "15",
+    });
+    expect(() =>
+      registry.validateParams("structure.auto-trendlines", { lookbackBars: 5 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      registry.validateParams("structure.auto-fibonacci", { minSwingAtrMult: "-1" }),
+    ).toThrow(RangeError);
     expect(() =>
       registry.validateParams("signal.bos-pullback", { maxPullbackBars: 0 }),
     ).toThrow(RangeError);
@@ -280,7 +316,7 @@ describe("PluginRegistry", () => {
       userPluginsDir,
     });
     const first = await registry.reload();
-    expect(first.builtinCount).toBe(19);
+    expect(first.builtinCount).toBe(21);
     expect(first.userCount).toBe(0);
 
     registry.saveUserPluginFiles({
@@ -321,7 +357,7 @@ describe("PluginRegistry", () => {
     );
 
     const second = await registry.reload();
-    expect(second.builtinCount).toBe(19);
+    expect(second.builtinCount).toBe(21);
     expect(second.userCount).toBe(1);
     expect(registry.getMetadata("structure.fvg")).toMatchObject({
       origin: "BUILTIN",

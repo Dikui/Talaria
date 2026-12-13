@@ -328,6 +328,22 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
     overlay: true,
     perpetualOnly: false,
   },
+  {
+    pluginId: "structure.auto-trendlines",
+    defaultTitle: "Auto Trendlines & Channels",
+    shortTitle: "AutoTL",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
+  {
+    pluginId: "structure.auto-fibonacci",
+    defaultTitle: "Auto Fibonacci Retracement & Extensions",
+    shortTitle: "AutoFib",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
 ];
 
 const BUILTIN_CORE_PLUGIN_MAP = new Map<string, BuiltinCorePluginSpec>(
@@ -908,6 +924,28 @@ function projectSignalsToMarkerSeries(
   };
 }
 
+function projectLineNumericPrice(
+  t1: number,
+  p1: number,
+  t2: number,
+  p2: number,
+  targetTs: number,
+  scaleMode: "linear" | "log",
+): number | null {
+  if (!Number.isFinite(p1) || !Number.isFinite(p2)) return null;
+  if (t2 === t1) return p2;
+  if (scaleMode === "log" && p1 > 0 && p2 > 0) {
+    const ln1 = Math.log(p1);
+    const ln2 = Math.log(p2);
+    const rawLn = ln1 + ((ln2 - ln1) * (targetTs - t1)) / (t2 - t1);
+    if (!Number.isFinite(rawLn) || Math.abs(rawLn) > 700) return null;
+    const val = Math.exp(rawLn);
+    return Number.isFinite(val) ? val : null;
+  }
+  const linearVal = p1 + ((p2 - p1) * (targetTs - t1)) / (t2 - t1);
+  return Number.isFinite(linearVal) ? linearVal : null;
+}
+
 function projectOverlaysToNativePrimitives(
   overlays: readonly ChartOverlay[],
   lastTs: number,
@@ -923,20 +961,32 @@ function projectOverlaysToNativePrimitives(
     const color = SOURCE_COLORS[overlay.source];
     const g = overlay.geometry;
     switch (g.kind) {
-      case "key_level":
+      case "key_level": {
+        const isAutoFib = overlay.pluginId === "structure.auto-fibonacci";
+        const isFibExt = isAutoFib && overlay.overlayId.includes(":ext:");
+        const isFibKey =
+          isAutoFib &&
+          (overlay.overlayId.includes(":ret:0.618:") ||
+            overlay.overlayId.includes(":ret:0.5:"));
         priceLines.push({
           id: overlay.overlayId,
           paneId: "price",
           price: Number(g.price),
           color,
-          lineStyle: overlay.source === "HUMAN" ? "solid" : "dashed",
-          width: overlay.source === "HUMAN" ? 2 : 1,
+          lineStyle: isFibExt
+            ? "dotted"
+            : overlay.source === "HUMAN"
+              ? "solid"
+              : "dashed",
+          width: overlay.source === "HUMAN" ? 2 : isFibKey ? 1.5 : 1,
           title: overlay.title,
         });
         break;
+      }
       case "zone":
       case "confluence_band": {
         const isWallZone = overlay.pluginId === "indicator.orderbook-liquidity";
+        const isAutoFibGp = overlay.pluginId === "structure.auto-fibonacci";
         const top = Number(g.upperPrice);
         const bottom = Number(g.lowerPrice);
         boxes.push({
@@ -948,14 +998,15 @@ function projectOverlaysToNativePrimitives(
           top,
           bottom,
           extend: g.endTs ? "none" : "right",
-          bgColor: `${color}26`,
+          bgColor: isAutoFibGp ? `${color}33` : `${color}26`,
           borderColor: color,
           borderWidth: 1,
-          borderStyle: g.kind === "confluence_band" ? "dashed" : "solid",
+          borderStyle:
+            g.kind === "confluence_band" || isAutoFibGp ? "dashed" : "solid",
           text: overlay.title,
           textColor: color,
           textSize: "tiny",
-          hAlign: isWallZone ? "right" : "left",
+          hAlign: isWallZone || isAutoFibGp ? "right" : "left",
           vAlign: "top",
           wrap: false,
           fontFamily: "monospace",
@@ -987,25 +1038,67 @@ function projectOverlaysToNativePrimitives(
         }
         break;
       }
-      case "trendline":
+      case "trendline": {
+        const isAutoTrendline = overlay.pluginId === "structure.auto-trendlines";
+        const isChannelRail =
+          isAutoTrendline && overlay.overlayId.includes(":channel_");
+        const startPriceNum = Number(g.start.price);
+        const endPriceNum = Number(g.end.price);
+        const scaleMode = g.priceScaleMode;
         lines.push({
           id: overlay.overlayId,
           paneId: "price",
           xloc: "bar_time",
           x1: g.start.ts,
-          y1: Number(g.start.price),
+          y1: startPriceNum,
           x2: g.end.ts,
-          y2: Number(g.end.price),
+          y2: endPriceNum,
           extend: g.extendRight ? "right" : "none",
+          ...(scaleMode !== undefined ? { priceScaleMode: scaleMode } : {}),
           color,
           invisible: false,
-          width: 2,
-          style: overlay.source === "HUMAN" ? "solid" : "dashed",
+          width: isChannelRail ? 1.5 : 2,
+          style: isChannelRail
+            ? "dotted"
+            : overlay.source === "HUMAN"
+              ? "solid"
+              : "dashed",
           arrowLeft: false,
           arrowRight: false,
           ...(forceOverlay ? { overlay: true } : {}),
         });
+        if (isAutoTrendline && overlay.title.trim().length > 0) {
+          const labelTs =
+            g.extendRight && lastTs > g.end.ts ? lastTs : g.end.ts;
+          const labelPrice = projectLineNumericPrice(
+            g.start.ts,
+            startPriceNum,
+            g.end.ts,
+            endPriceNum,
+            labelTs,
+            scaleMode ?? "linear",
+          );
+          if (labelPrice !== null) {
+            labels.push({
+              id: `${overlay.overlayId}:label`,
+              paneId: "price",
+              xloc: "bar_time",
+              x: labelTs,
+              y: labelPrice,
+              yloc: "price",
+              text: overlay.title,
+              style: "none",
+              color,
+              textColor: color,
+              size: "tiny",
+              textAlign: "left",
+              fontFamily: "monospace",
+              ...(forceOverlay ? { overlay: true } : {}),
+            });
+          }
+        }
         break;
+      }
       case "channel":
         lines.push(
           {
@@ -1017,6 +1110,7 @@ function projectOverlaysToNativePrimitives(
             x2: g.upperEnd.ts,
             y2: Number(g.upperEnd.price),
             extend: g.extendRight ? "right" : "none",
+            ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
             width: 1.5,
@@ -1034,6 +1128,7 @@ function projectOverlaysToNativePrimitives(
             x2: g.lowerEnd.ts,
             y2: Number(g.lowerEnd.price),
             extend: g.extendRight ? "right" : "none",
+            ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
             width: 1.5,

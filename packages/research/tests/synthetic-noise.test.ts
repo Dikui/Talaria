@@ -22,6 +22,7 @@ import {
   generateRandomWalkBars,
   permuteBars,
   runSyntheticNoiseBenchmark,
+  type SyntheticNoiseBenchmarkReport,
 } from "../src/index.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -81,6 +82,123 @@ function buildTrendingHeavyTailSourceBars(barCount: number): BarRecord[] {
     tsEvent = tsAvailable;
   }
   return bars;
+}
+
+function analyzeTrendAndFibReport(
+  report: SyntheticNoiseBenchmarkReport,
+  trialBarsList: readonly (readonly BarRecord[])[],
+): {
+  readonly signalCount: number;
+  readonly signalBullishCount: number;
+  readonly signalBearishCount: number;
+  readonly signalEvaluatedCount: number;
+  readonly signalWinRate: number;
+  readonly signalMeanReturnPct: number;
+  readonly signalMeanMfePct: number;
+  readonly signalMeanMaePct: number;
+  readonly signalMfeMinusMaePct: number;
+  readonly structureCount: number;
+  readonly structureTouchedCount: number;
+  readonly structureBouncedCount: number;
+  readonly structureBrokenCount: number;
+} {
+  let signalCount = 0;
+  let signalBullishCount = 0;
+  let signalBearishCount = 0;
+  let signalEvaluatedCount = 0;
+  let signalWins = 0;
+  let sumReturnPct = 0;
+  let sumMfePct = 0;
+  let sumMaePct = 0;
+  let structureCount = 0;
+  let structureTouchedCount = 0;
+  let structureBouncedCount = 0;
+  let structureBrokenCount = 0;
+
+  for (let tIdx = 0; tIdx < report.trials.length; tIdx += 1) {
+    const trial = report.trials[tIdx]!;
+    const bars = trialBarsList[tIdx]!;
+    const barIndexByTs = new Map<number, number>();
+    for (let i = 0; i < bars.length; i += 1) {
+      barIndexByTs.set(bars[i]!.tsEvent, i);
+    }
+
+    for (const hit of trial.report.hits) {
+      if (hit.hitKind === "structure") {
+        structureCount += 1;
+        if (hit.touched) structureTouchedCount += 1;
+        if (hit.bounced) structureBouncedCount += 1;
+        if (hit.broken) structureBrokenCount += 1;
+        continue;
+      }
+      if (hit.hitKind !== "signal") {
+        continue;
+      }
+
+      signalCount += 1;
+      if (hit.direction === "bullish") {
+        signalBullishCount += 1;
+      } else if (hit.direction === "bearish") {
+        signalBearishCount += 1;
+      } else {
+        continue;
+      }
+      if (hit.evaluatedForwardBars <= 0) {
+        continue;
+      }
+
+      const pos = barIndexByTs.get(hit.touchTs ?? hit.activationTs);
+      if (pos === undefined) {
+        continue;
+      }
+      const horizonBar = bars[Math.min(bars.length - 1, pos + hit.evaluatedForwardBars)];
+      if (!horizonBar) {
+        continue;
+      }
+      const ref = Number(hit.referencePrice);
+      const close = Number(horizonBar.close);
+      if (!Number.isFinite(ref) || ref <= 0 || !Number.isFinite(close)) {
+        continue;
+      }
+      const retPct =
+        hit.direction === "bullish" ? ((close - ref) / ref) * 100 : ((ref - close) / ref) * 100;
+      const mfe = Number(hit.mfePct);
+      const mae = Number(hit.maePct);
+      if (!Number.isFinite(retPct) || !Number.isFinite(mfe) || !Number.isFinite(mae)) {
+        continue;
+      }
+
+      signalEvaluatedCount += 1;
+      if (retPct > 0) {
+        signalWins += 1;
+      }
+      sumReturnPct += retPct;
+      sumMfePct += mfe;
+      sumMaePct += mae;
+    }
+  }
+
+  const signalWinRate = signalEvaluatedCount > 0 ? signalWins / signalEvaluatedCount : 0;
+  const signalMeanReturnPct = signalEvaluatedCount > 0 ? sumReturnPct / signalEvaluatedCount : 0;
+  const signalMeanMfePct = signalEvaluatedCount > 0 ? sumMfePct / signalEvaluatedCount : 0;
+  const signalMeanMaePct = signalEvaluatedCount > 0 ? sumMaePct / signalEvaluatedCount : 0;
+  const signalMfeMinusMaePct = signalMeanMfePct - signalMeanMaePct;
+
+  return {
+    signalCount,
+    signalBullishCount,
+    signalBearishCount,
+    signalEvaluatedCount,
+    signalWinRate,
+    signalMeanReturnPct,
+    signalMeanMfePct,
+    signalMeanMaePct,
+    signalMfeMinusMaePct,
+    structureCount,
+    structureTouchedCount,
+    structureBouncedCount,
+    structureBrokenCount,
+  };
 }
 
 describe("Synthetic Noise Generator & Null Benchmark", () => {
@@ -336,5 +454,298 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
     expect(Number(report.directionalWinRate)).toBeGreaterThan(0.7);
     expect(Number(report.meanDirectionalReturnPct)).toBeGreaterThan(0.4);
     expect(Number(report.directionalMfeMinusMaePct)).toBeGreaterThan(0.3);
+  });
+
+  it("benchmarks structure.auto-trendlines (pivot_clustered vs rolling_envelope) on random-walk antithetic pairs", { timeout: 30_000 }, async () => {
+    const registry = new PluginRegistry({
+      pluginsDir: PLUGINS_DIR,
+      includeClassic: false,
+    });
+    await registry.reload();
+
+    const tlPivotReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202],
+      antithetic: true,
+      barCount: 150,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-trendlines"],
+      pluginParams: {
+        "structure.auto-trendlines": {
+          engine: "pivot_clustered",
+          swingLeft: 3,
+          swingRight: 3,
+          islandAtrMult: "3",
+        },
+      },
+    });
+
+    const tlEnvelopeReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202],
+      antithetic: true,
+      barCount: 150,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-trendlines"],
+      pluginParams: {
+        "structure.auto-trendlines": {
+          engine: "rolling_envelope",
+          envelopeLookbackBars: 24,
+        },
+      },
+    });
+
+    for (const rep of [tlPivotReport, tlEnvelopeReport]) {
+      expect(rep.trialCount).toBe(4);
+      const trialBars = rep.trials.map((t) =>
+        generateRandomWalkBars({
+          seed: t.seed,
+          invertReturns: t.invertReturns,
+          barCount: 150,
+          timeframe: "15m",
+        }),
+      );
+      const stats = analyzeTrendAndFibReport(rep, trialBars);
+
+      expect(stats.structureCount).toBeGreaterThan(0);
+      expect(stats.signalCount).toBeLessThan(rep.totalBarsScanned);
+      expect(stats.structureCount).toBeLessThan(rep.totalBarsScanned * 4);
+      expect(Number.isFinite(stats.signalWinRate)).toBe(true);
+      expect(Number.isFinite(stats.signalMeanReturnPct)).toBe(true);
+      expect(Number.isFinite(stats.signalMfeMinusMaePct)).toBe(true);
+      // Verify finite structure reaction metrics under synthetic noise
+      expect(Number.isFinite(Number(rep.overallSummary.meanMfePct))).toBe(true);
+      expect(Number.isFinite(Number(rep.overallSummary.meanMaePct))).toBe(true);
+
+      // Signal-only null symmetry (separated from untouched structure lines evaluated against linePrice != close)
+      if (stats.signalEvaluatedCount >= 20) {
+        expect(stats.signalWinRate).toBeGreaterThanOrEqual(0.3);
+        expect(stats.signalWinRate).toBeLessThanOrEqual(0.7);
+        expect(Math.abs(stats.signalMeanReturnPct)).toBeLessThanOrEqual(0.6);
+        expect(Math.abs(stats.signalMfeMinusMaePct)).toBeLessThanOrEqual(0.6);
+      }
+    }
+  });
+
+  it("validates structure.auto-trendlines engine='both' parameter sensitivity and signal null symmetry on random walks", { timeout: 45_000 }, async () => {
+    const registry = new PluginRegistry({
+      pluginsDir: PLUGINS_DIR,
+      includeClassic: false,
+    });
+    await registry.reload();
+
+    const tlBothStrictReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202],
+      antithetic: true,
+      barCount: 150,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-trendlines"],
+      pluginParams: {
+        "structure.auto-trendlines": {
+          engine: "both",
+          swingLeft: 3,
+          swingRight: 3,
+          maxTrendlines: 3,
+          enableChannels: false,
+          envelopeLookbackBars: 24,
+        },
+      },
+    });
+
+    const tlBothLooseReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202],
+      antithetic: true,
+      barCount: 150,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-trendlines"],
+      pluginParams: {
+        "structure.auto-trendlines": {
+          engine: "both",
+          swingLeft: 2,
+          swingRight: 2,
+          maxTrendlines: 6,
+          enableChannels: true,
+          envelopeLookbackBars: 20,
+        },
+      },
+    });
+
+    for (const rep of [tlBothStrictReport, tlBothLooseReport]) {
+      expect(rep.trialCount).toBe(4);
+      const trialBars = rep.trials.map((t) =>
+        generateRandomWalkBars({
+          seed: t.seed,
+          invertReturns: t.invertReturns,
+          barCount: 150,
+          timeframe: "15m",
+        }),
+      );
+      const stats = analyzeTrendAndFibReport(rep, trialBars);
+
+      expect(stats.structureCount).toBeGreaterThan(0);
+      expect(stats.signalCount).toBeLessThan(rep.totalBarsScanned * 2);
+      expect(stats.structureCount).toBeLessThan(rep.totalBarsScanned * 4);
+      expect(Number.isFinite(stats.signalWinRate)).toBe(true);
+      expect(Number.isFinite(stats.signalMeanReturnPct)).toBe(true);
+      expect(Number.isFinite(stats.signalMfeMinusMaePct)).toBe(true);
+
+      if (stats.signalEvaluatedCount >= 20) {
+        expect(stats.signalWinRate).toBeGreaterThanOrEqual(0.3);
+        expect(stats.signalWinRate).toBeLessThanOrEqual(0.7);
+        expect(Math.abs(stats.signalMeanReturnPct)).toBeLessThanOrEqual(0.6);
+        expect(Math.abs(stats.signalMfeMinusMaePct)).toBeLessThanOrEqual(0.6);
+      }
+    }
+
+    // Parameter sensitivity: stricter swingRight=3/no channels produces <= looser swingRight=2/with channels events
+    expect(tlBothStrictReport.overallSummary.totalEvents).toBeLessThanOrEqual(
+      tlBothLooseReport.overallSummary.totalEvents,
+    );
+  });
+
+  it("benchmarks structure.auto-fibonacci (linear vs log & minSwingAtrMult sensitivity) on random-walk antithetic pairs", { timeout: 30_000 }, async () => {
+    const registry = new PluginRegistry({
+      pluginsDir: PLUGINS_DIR,
+      includeClassic: false,
+    });
+    await registry.reload();
+
+    const fibLinearReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202, 303],
+      antithetic: true,
+      barCount: 160,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-fibonacci"],
+      pluginParams: {
+        "structure.auto-fibonacci": {
+          swingLeft: 3,
+          swingRight: 3,
+          minSwingAtrMult: "1.5",
+          priceScaleMode: "linear",
+        },
+      },
+    });
+
+    const fibLogStrictReport = await runSyntheticNoiseBenchmark({
+      mode: "random_walk",
+      seeds: [101, 202, 303],
+      antithetic: true,
+      barCount: 160,
+      warmupBars: 35,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-fibonacci"],
+      pluginParams: {
+        "structure.auto-fibonacci": {
+          swingLeft: 3,
+          swingRight: 3,
+          minSwingAtrMult: "3",
+          priceScaleMode: "log",
+        },
+      },
+    });
+
+    for (const rep of [fibLinearReport, fibLogStrictReport]) {
+      expect(rep.trialCount).toBe(6);
+      const trialBars = rep.trials.map((t) =>
+        generateRandomWalkBars({
+          seed: t.seed,
+          invertReturns: t.invertReturns,
+          barCount: 160,
+          timeframe: "15m",
+        }),
+      );
+      const stats = analyzeTrendAndFibReport(rep, trialBars);
+
+      // Auto-fibonacci emits 7 retracements + 4 extensions + 1 Golden Pocket per swing (bounded <= 4x scanned bars)
+      expect(stats.signalCount).toBeLessThan(rep.totalBarsScanned);
+      expect(stats.structureCount).toBeLessThan(rep.totalBarsScanned * 4);
+      expect(Number.isFinite(stats.signalWinRate)).toBe(true);
+      expect(Number.isFinite(stats.signalMeanReturnPct)).toBe(true);
+      expect(Number.isFinite(stats.signalMfeMinusMaePct)).toBe(true);
+      expect(Number.isFinite(Number(rep.overallSummary.meanMfePct))).toBe(true);
+      expect(Number.isFinite(Number(rep.overallSummary.meanMaePct))).toBe(true);
+
+      if (stats.signalEvaluatedCount >= 20) {
+        expect(stats.signalWinRate).toBeGreaterThanOrEqual(0.3);
+        expect(stats.signalWinRate).toBeLessThanOrEqual(0.7);
+        expect(Math.abs(stats.signalMeanReturnPct)).toBeLessThanOrEqual(0.6);
+        expect(Math.abs(stats.signalMfeMinusMaePct)).toBeLessThanOrEqual(0.6);
+      }
+    }
+
+    // Parameter sensitivity: stricter minSwingAtrMult reduces/bounds Fibonacci hits
+    expect(fibLogStrictReport.overallSummary.totalEvents).toBeLessThanOrEqual(
+      fibLinearReport.overallSummary.totalEvents,
+    );
+  });
+
+  it("destroys directional edge for structure.auto-trendlines and structure.auto-fibonacci under bar-permutation null benchmark", { timeout: 30_000 }, async () => {
+    const registry = new PluginRegistry({
+      pluginsDir: PLUGINS_DIR,
+      includeClassic: false,
+    });
+    await registry.reload();
+
+    const sourceBars = buildTrendingHeavyTailSourceBars(190);
+    const permReport = await runSyntheticNoiseBenchmark({
+      mode: "permutation",
+      sourceBars,
+      seeds: [11, 22, 33],
+      warmupBars: 40,
+      horizonBars: 8,
+      registry,
+      includeClassicIndicators: false,
+      pluginIds: ["structure.auto-trendlines", "structure.auto-fibonacci"],
+      pluginParams: {
+        "structure.auto-trendlines": {
+          engine: "both",
+          swingLeft: 3,
+          swingRight: 3,
+          envelopeLookbackBars: 24,
+        },
+        "structure.auto-fibonacci": {
+          swingLeft: 3,
+          swingRight: 3,
+          minSwingAtrMult: "1.5",
+        },
+      },
+    });
+
+    expect(permReport.trialCount).toBe(3);
+    const trialBars = permReport.trials.map((t) => permuteBars(sourceBars, { seed: t.seed }));
+    const stats = analyzeTrendAndFibReport(permReport, trialBars);
+
+    expect(stats.structureCount).toBeGreaterThan(0);
+    expect(stats.signalCount).toBeLessThan(permReport.totalBarsScanned * 2);
+    expect(stats.structureCount).toBeLessThan(permReport.totalBarsScanned * 4);
+    expect(Number.isFinite(stats.signalWinRate)).toBe(true);
+    expect(Number.isFinite(stats.signalMeanReturnPct)).toBe(true);
+    expect(Number.isFinite(stats.signalMfeMinusMaePct)).toBe(true);
+
+    if (stats.signalEvaluatedCount >= 20) {
+      expect(stats.signalWinRate).toBeGreaterThanOrEqual(0.3);
+      expect(stats.signalWinRate).toBeLessThanOrEqual(0.7);
+      expect(Math.abs(stats.signalMeanReturnPct)).toBeLessThanOrEqual(0.75);
+    }
   });
 });

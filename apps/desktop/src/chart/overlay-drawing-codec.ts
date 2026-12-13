@@ -311,12 +311,22 @@ export function overlayToSerializedDrawing(
     case "key_level": {
       const price = Number(g.price);
       if (!Number.isFinite(price)) return null;
+      const isAutoFib = overlay.pluginId === "structure.auto-fibonacci";
+      const isFibExt = isAutoFib && overlay.overlayId.includes(":ext:");
+      const isFibKey =
+        isAutoFib &&
+        (overlay.overlayId.includes(":ret:0.618:") ||
+          overlay.overlayId.includes(":ret:0.5:"));
       return {
         id,
         type: "hline",
         paneId: "price",
         anchors: [{ time: normalizeDrawingTimestamp(g.startTs), price }],
-        style: baseStyle,
+        style: {
+          ...baseStyle,
+          ...(isFibExt ? { lineStyle: "dotted" as const } : {}),
+          ...(isFibKey ? { lineWidth: 2 } : {}),
+        },
         ...(opts?.includeLabelText || overlay.source !== "HUMAN"
           ? {
               text: {
@@ -338,6 +348,9 @@ export function overlayToSerializedDrawing(
       const y1 = Number(g.start.price);
       const y2 = Number(g.end.price);
       if (!Number.isFinite(y1) || !Number.isFinite(y2)) return null;
+      const isAutoTrendline = overlay.pluginId === "structure.auto-trendlines";
+      const isChannelRail =
+        isAutoTrendline && overlay.overlayId.includes(":channel_");
       return {
         id,
         type: "trendline",
@@ -348,9 +361,10 @@ export function overlayToSerializedDrawing(
         ],
         style: {
           ...baseStyle,
+          ...(isChannelRail ? { lineStyle: "dotted" as const, lineWidth: 1.5 } : {}),
           ...(g.extendRight ? { extendRight: true } : {}),
         },
-        ...(opts?.includeLabelText
+        ...(opts?.includeLabelText || isAutoTrendline
           ? {
               text: {
                 value: overlay.title,
@@ -374,6 +388,7 @@ export function overlayToSerializedDrawing(
       const startTs = normalizeDrawingTimestamp(g.startTs);
       const rawEnd = g.endTs ?? opts?.fallbackEndTs ?? startTs;
       const endTs = Math.max(startTs, normalizeDrawingTimestamp(rawEnd));
+      const isAutoFibGp = overlay.pluginId === "structure.auto-fibonacci";
       return {
         id,
         type: "box",
@@ -382,7 +397,10 @@ export function overlayToSerializedDrawing(
           { time: startTs, price: upper },
           { time: endTs, price: lower },
         ],
-        style: baseStyle,
+        style: {
+          ...baseStyle,
+          ...(isAutoFibGp ? { lineStyle: "dashed" as const, fillOpacity: 0.22 } : {}),
+        },
         ...(overlay.pluginId === "structure.trading-range"
           ? { props: { midline: true, midStyle: "dashed" } }
           : {}),
@@ -392,7 +410,7 @@ export function overlayToSerializedDrawing(
                 value: overlay.title,
                 color: baseStyle.lineColor,
                 size: "tiny",
-                hAlign: "left",
+                hAlign: isAutoFibGp ? "right" : "left",
                 vAlign: "top",
               },
             }
