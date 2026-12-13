@@ -39,9 +39,25 @@ export {
 } from "./coverage-guard.js";
 export {
   ResearchJobManager,
+  type BacktestJobRunner,
   type ResearchJobManagerOptions,
   type ResearchJobScanner,
 } from "./job-manager.js";
+export {
+  BacktestCancelledError,
+  BacktestEngine,
+  BacktestMatchingAdapter,
+  BacktestPreFlightAuditError,
+  computeBacktestMetrics,
+  computeSixDimWaterfall,
+  type BacktestEngineOptions,
+  type BacktestPendingOrder,
+  type BacktestRejectedOrder,
+  type BacktestRunOptions,
+  type BacktestSignal,
+  type BacktestSignalGenerator,
+  type BacktestSimulatedFill,
+} from "./backtest/index.js";
 export {
   ResearchScanCancelledError,
   ResearchScanner,

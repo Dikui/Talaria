@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
+  BacktestRequestSchema,
   NOOP_HEALTH_REPORTER,
   ResearchScanJobRequestSchema,
+  type BacktestJobRecord,
+  type BacktestJobSetResult,
+  type BacktestJobSummary,
+  type BacktestReport,
+  type BacktestRequest,
+  type BacktestStrategyConfig,
   type HealthReporter,
   type IndicatorAlertCondition,
   type ResearchScanJobProgress,
@@ -11,6 +18,7 @@ import {
   type ResearchScanJobStatus,
   type ResearchScanJobSummary,
 } from "@talaria/types";
+import { BacktestCancelledError, type BacktestRunOptions } from "./backtest/backtest-engine.js";
 import { ResearchScanCancelledError } from "./scanner.js";
 import type {
   HistoricalScanReport,
@@ -28,8 +36,13 @@ export interface ResearchJobScanner {
   ): Promise<HistoricalScanReport>;
 }
 
+export interface BacktestJobRunner {
+  run(request: BacktestRequest, options?: BacktestRunOptions): Promise<BacktestReport>;
+}
+
 export interface ResearchJobManagerOptions {
   readonly scanner: ResearchJobScanner;
+  readonly backtestEngine?: BacktestJobRunner;
   readonly healthReporter?: HealthReporter;
   readonly now?: () => number;
   readonly maxJobs?: number;
@@ -42,6 +55,7 @@ interface NormalizedParameterSet {
 }
 
 interface InternalResearchJob {
+  readonly kind: "scan";
   readonly jobId: string;
   readonly request: ResearchScanJobRequest;
   readonly normalizedSets: readonly NormalizedParameterSet[];
@@ -56,6 +70,27 @@ interface InternalResearchJob {
   readonly abortController: AbortController;
   cancelRequested: boolean;
 }
+
+interface InternalBacktestJob {
+  readonly kind: "backtest";
+  readonly jobId: string;
+  readonly request: BacktestRequest;
+  readonly normalizedSets: readonly {
+    readonly label: string;
+    readonly strategy: BacktestStrategyConfig;
+  }[];
+  status: ResearchScanJobStatus;
+  progress: ResearchScanJobProgress;
+  readonly createdTs: number;
+  startedTs?: number;
+  completedTs?: number;
+  readonly sets: BacktestJobSetResult[];
+  error?: string;
+  readonly abortController: AbortController;
+  cancelRequested: boolean;
+}
+
+type InternalJob = InternalResearchJob | InternalBacktestJob;
 
 function clonePluginParams(
   input?: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
@@ -148,22 +183,59 @@ function toJobRecord(entry: InternalResearchJob): ResearchScanJobRecord {
   };
 }
 
+function toBacktestJobSummary(entry: InternalBacktestJob): BacktestJobSummary {
+  const latestSet = entry.sets[entry.sets.length - 1];
+  const totalTrades =
+    entry.sets.length > 0
+      ? entry.sets.reduce((acc, s) => acc + s.report.trades.length, 0)
+      : undefined;
+  const netReturnPct = latestSet?.report.metrics.netReturnPct;
+  const warningCount = latestSet?.report.warnings.length;
+  return {
+    jobId: entry.jobId,
+    instrumentId: entry.request.instrumentId,
+    timeframe: entry.request.timeframe,
+    startTs: entry.request.startTs,
+    endTs: entry.request.endTs,
+    status: entry.status,
+    progress: { ...entry.progress },
+    createdTs: entry.createdTs,
+    ...(entry.startedTs !== undefined ? { startedTs: entry.startedTs } : {}),
+    ...(entry.completedTs !== undefined ? { completedTs: entry.completedTs } : {}),
+    ...(totalTrades !== undefined ? { totalTrades } : {}),
+    ...(netReturnPct !== undefined ? { netReturnPct } : {}),
+    ...(warningCount !== undefined ? { warningCount } : {}),
+    ...(entry.error !== undefined ? { error: entry.error } : {}),
+  };
+}
+
+function toBacktestJobRecord(entry: InternalBacktestJob): BacktestJobRecord {
+  return {
+    ...toBacktestJobSummary(entry),
+    request: entry.request,
+    sets: [...entry.sets],
+  };
+}
+
 /**
  * Manages asynchronous background historical scan jobs with 1–5 parameter-set comparisons,
  * monotonic progress tracking, cooperative cancellation, and graceful disposal.
  */
 export class ResearchJobManager {
   private readonly scanner: ResearchJobScanner;
+  private readonly backtestEngine?: BacktestJobRunner;
   private readonly healthReporter: HealthReporter;
   private readonly now: () => number;
   private readonly maxJobs: number;
   private readonly jobs = new Map<string, InternalResearchJob>();
-  private readonly queue: InternalResearchJob[] = [];
+  private readonly backtestJobs = new Map<string, InternalBacktestJob>();
+  private readonly queue: InternalJob[] = [];
   private activePromise: Promise<void> | null = null;
   private disposed = false;
 
   constructor(options: ResearchJobManagerOptions) {
     this.scanner = options.scanner;
+    this.backtestEngine = options.backtestEngine;
     this.healthReporter = options.healthReporter ?? NOOP_HEALTH_REPORTER;
     this.now = options.now ?? (() => Date.now());
     this.maxJobs = options.maxJobs ?? DEFAULT_MAX_JOBS;
@@ -179,6 +251,7 @@ export class ResearchJobManager {
     const jobId = `scan-${randomUUID().slice(0, 12)}`;
 
     const entry: InternalResearchJob = {
+      kind: "scan",
       jobId,
       request: parsed,
       normalizedSets,
@@ -204,6 +277,73 @@ export class ResearchJobManager {
     this.queue.push(entry);
     this.scheduleWorker();
     return toJobRecord(entry);
+  }
+
+  submitBacktestJob(request: BacktestRequest): BacktestJobRecord {
+    if (this.disposed) {
+      throw new Error("ResearchJobManager has been disposed");
+    }
+    if (!this.backtestEngine) {
+      throw new Error("BACKTEST_ENGINE_UNAVAILABLE: backtestEngine is not configured");
+    }
+    const parsed = BacktestRequestSchema.parse(request);
+    const normalizedSets =
+      parsed.parameterSets && parsed.parameterSets.length > 0
+        ? parsed.parameterSets.map((set) => ({
+            label: set.label,
+            strategy: { ...parsed.strategy, ...(set.strategyOverrides ?? {}) },
+          }))
+        : [{ label: "Default", strategy: parsed.strategy }];
+    const jobId = `bt-${randomUUID().slice(0, 12)}`;
+    const entry: InternalBacktestJob = {
+      kind: "backtest",
+      jobId,
+      request: parsed,
+      normalizedSets,
+      status: "queued",
+      progress: {
+        completedSets: 0,
+        totalSets: normalizedSets.length,
+        currentSetIndex: 0,
+        currentSetLabel: normalizedSets[0]!.label,
+        barsProcessed: 0,
+        totalBars: 0,
+        percent: 0,
+      },
+      createdTs: this.now(),
+      sets: [],
+      abortController: new AbortController(),
+      cancelRequested: false,
+    };
+    this.backtestJobs.set(jobId, entry);
+    this.queue.push(entry);
+    this.scheduleWorker();
+    return toBacktestJobRecord(entry);
+  }
+
+  getBacktestJob(jobId: string): BacktestJobRecord | null {
+    const entry = this.backtestJobs.get(jobId);
+    return entry ? toBacktestJobRecord(entry) : null;
+  }
+
+  listBacktestJobs(limit?: number): readonly BacktestJobSummary[] {
+    const all = Array.from(this.backtestJobs.values()).reverse();
+    const sliced = limit !== undefined && limit > 0 ? all.slice(0, limit) : all;
+    return sliced.map(toBacktestJobSummary);
+  }
+
+  cancelBacktestJob(jobId: string): BacktestJobRecord | null {
+    const entry = this.backtestJobs.get(jobId);
+    if (!entry) return null;
+    if (entry.status === "completed" || entry.status === "cancelled" || entry.status === "failed") {
+      return toBacktestJobRecord(entry);
+    }
+    entry.cancelRequested = true;
+    entry.abortController.abort();
+    entry.status = "cancelled";
+    entry.completedTs = this.now();
+    entry.progress = { ...entry.progress, currentSetLabel: null };
+    return toBacktestJobRecord(entry);
   }
 
   getJob(jobId: string): ResearchScanJobRecord | null {
@@ -251,6 +391,18 @@ export class ResearchJobManager {
         };
       }
     }
+    for (const entry of this.backtestJobs.values()) {
+      if (entry.status === "queued" || entry.status === "running") {
+        entry.cancelRequested = true;
+        entry.abortController.abort();
+        entry.status = "cancelled";
+        entry.completedTs = this.now();
+        entry.progress = {
+          ...entry.progress,
+          currentSetLabel: null,
+        };
+      }
+    }
     this.queue.length = 0;
     if (this.activePromise) {
       await this.activePromise.catch(() => {});
@@ -277,7 +429,11 @@ export class ResearchJobManager {
       if (next.cancelRequested || next.status === "cancelled") {
         continue;
       }
-      await this.executeJob(next);
+      if (next.kind === "backtest") {
+        await this.executeBacktestJob(next);
+      } else {
+        await this.executeJob(next);
+      }
     }
   }
 
@@ -450,6 +606,93 @@ export class ResearchJobManager {
         checkedTs: entry.completedTs,
         message: `Research scan job ${entry.jobId} failed: ${entry.error}`,
       });
+    }
+  }
+
+  private async executeBacktestJob(entry: InternalBacktestJob): Promise<void> {
+    if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+      if (entry.status !== "cancelled") {
+        entry.status = "cancelled";
+        entry.completedTs = this.now();
+        entry.progress = { ...entry.progress, currentSetLabel: null };
+      }
+      return;
+    }
+
+    entry.status = "running";
+    entry.startedTs = this.now();
+    const totalSets = entry.normalizedSets.length;
+    try {
+      for (let setIdx = 0; setIdx < totalSets; setIdx += 1) {
+        if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+          throw new BacktestCancelledError("Backtest job cancelled");
+        }
+        const paramSet = entry.normalizedSets[setIdx]!;
+        entry.progress = {
+          ...entry.progress,
+          completedSets: setIdx,
+          totalSets,
+          currentSetIndex: setIdx,
+          currentSetLabel: paramSet.label,
+          percent: Math.min(99, Math.round((setIdx / totalSets) * 100)),
+        };
+
+        const report = await this.backtestEngine!.run(
+          { ...entry.request, strategy: paramSet.strategy },
+          {
+            signal: entry.abortController.signal,
+            onProgress: ({ barsProcessed, totalBars }) => {
+              if (entry.cancelRequested) return;
+              const setFraction = totalBars > 0 ? Math.min(1, barsProcessed / totalBars) : 0;
+              const overall = (setIdx + setFraction) / totalSets;
+              entry.progress = {
+                completedSets: setIdx,
+                totalSets,
+                currentSetIndex: setIdx,
+                currentSetLabel: paramSet.label,
+                barsProcessed,
+                totalBars,
+                percent: Math.min(99, Math.max(0, Math.round(overall * 100))),
+              };
+            },
+          },
+        );
+        if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+          throw new BacktestCancelledError("Backtest job cancelled");
+        }
+        entry.sets.push({
+          label: paramSet.label,
+          strategy: paramSet.strategy,
+          report,
+        });
+      }
+
+      if (!entry.cancelRequested) {
+        entry.status = "completed";
+        entry.completedTs = this.now();
+        entry.progress = {
+          ...entry.progress,
+          completedSets: totalSets,
+          currentSetLabel: null,
+          percent: 100,
+        };
+      }
+    } catch (error) {
+      if (
+        error instanceof BacktestCancelledError ||
+        entry.cancelRequested ||
+        entry.abortController.signal.aborted ||
+        this.disposed
+      ) {
+        entry.status = "cancelled";
+        entry.completedTs = entry.completedTs ?? this.now();
+        entry.progress = { ...entry.progress, currentSetLabel: null };
+        return;
+      }
+      entry.status = "failed";
+      entry.completedTs = this.now();
+      entry.error = error instanceof Error ? error.message : String(error);
+      entry.progress = { ...entry.progress, currentSetLabel: null };
     }
   }
 
