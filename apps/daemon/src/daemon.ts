@@ -11,7 +11,7 @@ import {
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { SystemHealthMonitor, type SystemHealthMonitorOptions } from "@talaria/health";
-import { ResearchJobManager, createResearchScanner } from "@talaria/research";
+import { BacktestEngine, ResearchJobManager, createResearchScanner } from "@talaria/research";
 import {
   GatewayServer,
   PermissionGateway,
@@ -265,14 +265,25 @@ export async function startTalariaDaemon(
     dbPath: path.join(dataDir, "core_state.sqlite"),
     healthReporter: healthMonitor,
     healthReader: healthMonitor,
+    execution: {
+      enabled: true,
+      ledgerDbPath: path.join(dataDir, "execution_ledger.sqlite"),
+    },
     now,
   });
   await core.initialize();
 
+  const readOnlyResearchDf = createReadOnlyScanDataFoundation(dataFoundation);
+  const backtestEngine = new BacktestEngine({
+    dataFoundation: readOnlyResearchDf,
+    registry,
+    ledgerRunsDir: path.join(dataDir, "backtest_runs"),
+  });
+
   const defaultResearchScanner = options.researchScanner
     ? undefined
     : createResearchScanner({
-        dataFoundation: createReadOnlyScanDataFoundation(dataFoundation),
+        dataFoundation: readOnlyResearchDf,
         registry,
         healthReporter: healthMonitor,
         now,
@@ -281,6 +292,7 @@ export async function startTalariaDaemon(
   const researchJobManager = defaultResearchScanner
     ? new ResearchJobManager({
         scanner: defaultResearchScanner,
+        backtestEngine,
         healthReporter: healthMonitor,
         now,
       })
@@ -295,6 +307,7 @@ export async function startTalariaDaemon(
     researchScanner:
       options.researchScanner ??
       ((request) => defaultResearchScanner!.scan(request)),
+    backtestEngine,
     ...(researchJobManager ? { researchJobManager } : {}),
     maxPendingDraftsPerInstrument: options.maxPendingDraftsPerInstrument,
     now,

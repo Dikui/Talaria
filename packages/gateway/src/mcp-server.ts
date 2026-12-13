@@ -9,6 +9,10 @@ import {
   AnomalySeveritySchema,
   AnomalySourceLayerSchema,
   AnomalyStatusSchema,
+  BacktestParameterSetSchema,
+  BacktestSlippageModelSchema,
+  BacktestStrategyConfigSchema,
+  BacktestValidationConfigSchema,
   ChartOverlayGeometrySchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
@@ -18,13 +22,17 @@ import {
   IndicatorAlertConditionSchema,
   InstanceParamsMapSchema,
   MAX_RESEARCH_PARAMETER_SETS,
+  MarginModeSchema,
   OutputSourceSchema,
   PluginInstanceDescriptorSchema,
   PluginSignalDirectionSchema,
   ResearchScanParameterSetSchema,
+  SizingModeSchema,
   SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
   TimeframeSchema,
+  TradeDirectionSchema,
+  TradePlanPayloadSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
   resolveDownloadJobSource,
@@ -73,6 +81,15 @@ export const MCP_TOOL_NAMES = [
   "deactivate_chart_overlay",
   "publish_briefing",
   "deactivate_briefing",
+  "submit_trade_plan_draft",
+  "preview_position_sizing",
+  "get_execution_account_summary",
+  "list_execution_rounds",
+  "list_trade_journal",
+  "submit_backtest_job",
+  "list_backtest_jobs",
+  "get_backtest_job",
+  "cancel_backtest_job",
   "trigger_latching_stop",
 ] as const;
 
@@ -1008,6 +1025,178 @@ export function createMcpServer(
       },
     },
     async (args) => runTool(() => gateway.cancelResearchJob(ctxFor(), args.jobId)),
+  );
+
+  server.registerTool(
+    "submit_trade_plan_draft",
+    {
+      description:
+        "Submit an AI trade_plan ProposalDraft grounded in an EvidenceSnapshot for human review (never executes directly).",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        snapshotId: z.string().min(1),
+        title: z.string().min(1),
+        rationale: z.string().min(1),
+        evidenceRefs: z.array(z.string().min(1)).min(1),
+        payload: TradePlanPayloadSchema,
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.submitDraft(ctxFor(args.actorId), {
+          instrumentId: args.instrumentId,
+          snapshotId: args.snapshotId,
+          kind: "trade_plan",
+          title: args.title,
+          rationale: args.rationale,
+          evidenceRefs: args.evidenceRefs,
+          payload: args.payload,
+          source: "AI",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "preview_position_sizing",
+    {
+      description: "Read-only deterministic Risk Unit position sizing and leverage/liquidation preview.",
+      inputSchema: {
+        subAccountId: z.string().min(1).optional(),
+        instrumentId: z.string().min(1),
+        direction: TradeDirectionSchema,
+        entryPrice: DecimalStrSchema,
+        stopLossPrice: DecimalStrSchema,
+        takeProfitPrice: DecimalStrSchema.optional(),
+        sizingMode: SizingModeSchema,
+        rUnitPct: DecimalStrSchema.optional(),
+        fixedNotional: DecimalStrSchema.optional(),
+        fixedQty: DecimalStrSchema.optional(),
+        leverage: z.number().int().positive().optional(),
+        marginMode: MarginModeSchema.optional(),
+        probeRatio: DecimalStrSchema.optional(),
+        volatilityPercentile: DecimalStrSchema.optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.previewSizing(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "get_execution_account_summary",
+    {
+      description: "Inspect read-only execution sub-account balance, equity, leverage, and trading mode summary.",
+      inputSchema: {
+        subAccountId: z.string().min(1).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.getAccountSummary(ctxFor(), args.subAccountId)),
+  );
+
+  server.registerTool(
+    "list_execution_rounds",
+    {
+      description: "List read-only PositionRounds (entry/SL/TP protection state, PnL, fees, funding).",
+      inputSchema: {
+        subAccountId: z.string().min(1).optional(),
+        instrumentId: z.string().min(1).optional(),
+        activeOnly: z.boolean().optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listExecutionRounds(ctxFor(), {
+          ...(args.subAccountId ? { subAccountId: args.subAccountId } : {}),
+          ...(args.instrumentId ? { instrumentId: args.instrumentId } : {}),
+          ...(args.activeOnly !== undefined ? { activeOnly: args.activeOnly } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_trade_journal",
+    {
+      description: "Read-only query of closed PositionRound trade journal with compliant vs violation R-leakage attribution.",
+      inputSchema: {
+        subAccountId: z.string().min(1).optional(),
+        limit: z.number().int().positive().max(200).optional(),
+      },
+    },
+    async (args) =>
+      runTool(async () => {
+        const [summary, entries] = await Promise.all([
+          gateway.getTradeJournalSummary(ctxFor(), args.subAccountId),
+          gateway.listTradeJournal(ctxFor(), {
+            ...(args.subAccountId ? { subAccountId: args.subAccountId } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          }),
+        ]);
+        return { summary, entries };
+      }),
+  );
+
+  server.registerTool(
+    "submit_backtest_job",
+    {
+      description: "Submit an asynchronous full-cost event-driven BacktestJob (6-dim waterfall, 1m pessimistic SL-before-TP, look-ahead preflight).",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        startTs: z.number().int().nonnegative(),
+        endTs: z.number().int().nonnegative(),
+        initialCapital: DecimalStrSchema.optional(),
+        warmupBars: z.number().int().nonnegative().optional(),
+        orderLatencyMs: z.number().int().nonnegative().optional(),
+        makerFeeRate: DecimalStrSchema.optional(),
+        takerFeeRate: DecimalStrSchema.optional(),
+        liquidationFeeRate: DecimalStrSchema.optional(),
+        slippageModel: BacktestSlippageModelSchema.optional(),
+        strategy: BacktestStrategyConfigSchema,
+        parameterSets: z
+          .array(BacktestParameterSetSchema)
+          .min(1)
+          .max(MAX_RESEARCH_PARAMETER_SETS)
+          .optional(),
+        validation: BacktestValidationConfigSchema.optional(),
+        runLookAheadAudit: z.boolean().optional(),
+        runWarmupDriftAudit: z.boolean().optional(),
+        seed: z.number().int().nonnegative().optional(),
+        persistLedger: z.boolean().optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.submitBacktestJob(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "list_backtest_jobs",
+    {
+      description: "List background BacktestJob summaries.",
+      inputSchema: {
+        limit: z.number().int().positive().max(100).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.listBacktestJobs(ctxFor(), args.limit)),
+  );
+
+  server.registerTool(
+    "get_backtest_job",
+    {
+      description: "Poll status, progress, and full-cost BacktestReport of a BacktestJob by jobId.",
+      inputSchema: {
+        jobId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.getBacktestJob(ctxFor(), args.jobId)),
+  );
+
+  server.registerTool(
+    "cancel_backtest_job",
+    {
+      description: "Cancel a queued or running BacktestJob by jobId.",
+      inputSchema: {
+        jobId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.cancelBacktestJob(ctxFor(), args.jobId)),
   );
 
   server.registerTool(

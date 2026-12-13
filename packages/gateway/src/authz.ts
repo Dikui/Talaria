@@ -14,13 +14,20 @@ export interface AuthorizationResult {
 export const GATEWAY_ACTIONS: readonly GatewayAction[] = [
   "snapshot.read",
   "core.read",
+  "execution.read",
   "overlay.write",
   "watchlist.write",
   "download.write",
   "catalog.write",
   "draft.submit",
   "draft.review",
+  "trade_plan.approve",
+  "execution.intervene",
+  "execution.mode.set",
+  "execution.account.write",
+  "execution.reconcile",
   "research.scan",
+  "research.backtest",
   "stop.latch",
   "stop.release",
 ] as const;
@@ -32,33 +39,49 @@ export const PRINCIPAL_ALLOWED_ACTIONS: Readonly<Record<Principal, ReadonlySet<G
   HUMAN: new Set<GatewayAction>([
     "snapshot.read",
     "core.read",
+    "execution.read",
     "overlay.write",
     "watchlist.write",
     "download.write",
     "catalog.write",
     "draft.submit",
     "draft.review",
+    "trade_plan.approve",
+    "execution.intervene",
+    "execution.mode.set",
+    "execution.account.write",
+    "execution.reconcile",
     "research.scan",
+    "research.backtest",
     "stop.latch",
     "stop.release",
   ]),
   EXTERNAL_AGENT: new Set<GatewayAction>([
     "snapshot.read",
     "core.read",
+    "execution.read",
     "overlay.write",
     "watchlist.write",
     "download.write",
     "draft.submit",
     "research.scan",
+    "research.backtest",
     "stop.latch",
   ]),
-  RESEARCH_SCRIPT: new Set<GatewayAction>(["snapshot.read", "core.read", "research.scan"]),
+  RESEARCH_SCRIPT: new Set<GatewayAction>([
+    "snapshot.read",
+    "core.read",
+    "execution.read",
+    "research.scan",
+    "research.backtest",
+  ]),
 };
 
-const PHASE1_BLOCKED_RESOURCE_PATTERN = /(?:^|:)(?:trade_plan:execute|order|execution)(?::|$)/i;
+const DIRECT_EXECUTION_BLOCKED_RESOURCE_PATTERN =
+  /(?:^|:)(?:trade_plan:execute|order:submit|execution:raw_order)(?::|$)/i;
 
 /**
- * Deterministic 4-tuple authorization evaluator matching docs/architecture.md §4.3 & ADR-0005.
+ * Deterministic 4-tuple authorization evaluator matching docs/architecture.md §4.3, ADR-0005 & ADR-0012.
  */
 export function authorizeAction(
   principal: Principal,
@@ -76,14 +99,14 @@ export function authorizeAction(
   if (!KNOWN_ACTIONS.has(action)) {
     return {
       decision: "DENY",
-      reason: `Unknown or unpermitted Phase-1 action '${String(action)}' denied for ${principal} on ${resource} (mode=${systemState})`,
+      reason: `Unknown or unpermitted action '${String(action)}' denied for ${principal} on ${resource} (mode=${systemState})`,
     };
   }
 
-  if (PHASE1_BLOCKED_RESOURCE_PATTERN.test(resource)) {
+  if (DIRECT_EXECUTION_BLOCKED_RESOURCE_PATTERN.test(resource)) {
     return {
       decision: "DENY",
-      reason: `Phase-1 execution is disabled (ADR-0005): ${principal} cannot perform ${action} on ${resource} (mode=${systemState})`,
+      reason: `Direct bypass resource '${resource}' is forbidden (ADR-0005/ADR-0012): ${principal} cannot perform ${action} (mode=${systemState})`,
     };
   }
 
@@ -92,6 +115,20 @@ export function authorizeAction(
     return {
       decision: "DENY",
       reason: `Principal ${principal} is not permitted to perform '${action}' on ${resource} (mode=${systemState})`,
+    };
+  }
+
+  if (action === "trade_plan.approve" && systemState !== "ACTIVE") {
+    return {
+      decision: "DENY",
+      reason: `Action 'trade_plan.approve' on ${resource} requires ACTIVE trading mode (current mode=${systemState})`,
+    };
+  }
+
+  if (action === "execution.intervene" && systemState === "ANALYSIS_ONLY") {
+    return {
+      decision: "DENY",
+      reason: `Action 'execution.intervene' on ${resource} is disabled in ANALYSIS_ONLY mode`,
     };
   }
 

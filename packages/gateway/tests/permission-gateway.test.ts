@@ -70,6 +70,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 async function setupGateway(options?: {
   maxPendingDraftsPerInstrument?: number;
   withScanner?: boolean;
+  disableExecution?: boolean;
   dataFoundationOverrides?: Partial<DataFoundationPort>;
 }) {
   const dir = makeTempDir();
@@ -102,6 +103,7 @@ async function setupGateway(options?: {
   const core = new DeterministicCore({
     dataFoundation,
     dbPath: path.join(dir, "core_state.sqlite"),
+    ...(options?.disableExecution ? { execution: { enabled: false } } : {}),
     now,
   });
 
@@ -337,8 +339,8 @@ describe("PermissionGateway", () => {
     expect(coreOverlays.some((ov) => ov.overlayId === reviewed.promotedOverlay?.overlayId)).toBe(true);
   });
 
-  it("blocks approving trade_plan drafts in Phase 1", async () => {
-    const { gateway, snapshot } = await setupGateway();
+  it("blocks approving trade_plan drafts when Phase-1 disabled seam is configured", async () => {
+    const { gateway, snapshot, baseTs } = await setupGateway({ disableExecution: true });
 
     const tradeDraft = await gateway.submitDraft(AGENT_CTX, {
       instrumentId: "BTC-USDT-PERP",
@@ -347,7 +349,16 @@ describe("PermissionGateway", () => {
       title: "Long setup",
       rationale: "Breakout",
       evidenceRefs: ["snap#1"],
-      payload: { side: "BUY", size: "0.01" },
+      payload: {
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: "50600",
+        stopLossPrice: "49800",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+        validUntilTs: baseTs + 1_000_000,
+      },
     });
 
     await expect(

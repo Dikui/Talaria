@@ -50,10 +50,31 @@ describe("authorizeAction", () => {
     }
   });
 
-  it("denies Phase-1 trade execution resources regardless of principal", () => {
-    const result = authorizeAction("HUMAN", "draft.review", "draft:trade_plan:execute", "ACTIVE");
-    expect(result.decision).toBe("DENY");
-    expect(result.reason).toMatch(/phase\s*1|execution/i);
+  it("denies direct raw-order bypass resources and enforces mode/principal gates for trade_plan.approve & intervention", () => {
+    const bypass = authorizeAction("HUMAN", "draft.review", "draft:trade_plan:execute", "ACTIVE");
+    expect(bypass.decision).toBe("DENY");
+    expect(bypass.reason).toMatch(/bypass|forbidden/i);
+
+    const rawOrder = authorizeAction("HUMAN", "execution.intervene", "order:submit", "ACTIVE");
+    expect(rawOrder.decision).toBe("DENY");
+
+    // trade_plan.approve: HUMAN only AND requires ACTIVE mode
+    expect(authorizeAction("HUMAN", "trade_plan.approve", "draft:trade_plan:d1", "ACTIVE").decision).toBe("ALLOW");
+    expect(authorizeAction("HUMAN", "trade_plan.approve", "draft:trade_plan:d1", "ANALYSIS_ONLY").decision).toBe("DENY");
+    expect(authorizeAction("HUMAN", "trade_plan.approve", "draft:trade_plan:d1", "REDUCING").decision).toBe("DENY");
+    expect(authorizeAction("HUMAN", "trade_plan.approve", "draft:trade_plan:d1", "LATCHED_STOP").decision).toBe("DENY");
+    expect(authorizeAction("EXTERNAL_AGENT", "trade_plan.approve", "draft:trade_plan:d1", "ACTIVE").decision).toBe("DENY");
+    expect(authorizeAction("RESEARCH_SCRIPT", "trade_plan.approve", "draft:trade_plan:d1", "ACTIVE").decision).toBe("DENY");
+
+    // execution.intervene: HUMAN only; allowed in ACTIVE, REDUCING, and LATCHED_STOP (risk reduction in emergency)
+    expect(authorizeAction("HUMAN", "execution.intervene", "execution:round:r1:intervene", "ACTIVE").decision).toBe("ALLOW");
+    expect(authorizeAction("HUMAN", "execution.intervene", "execution:round:r1:intervene", "REDUCING").decision).toBe("ALLOW");
+    expect(authorizeAction("HUMAN", "execution.intervene", "execution:round:r1:intervene", "LATCHED_STOP").decision).toBe("ALLOW");
+    expect(authorizeAction("HUMAN", "execution.intervene", "execution:round:r1:intervene", "ANALYSIS_ONLY").decision).toBe("DENY");
+    expect(authorizeAction("EXTERNAL_AGENT", "execution.intervene", "execution:round:r1:intervene", "ACTIVE").decision).toBe("DENY");
+    expect(authorizeAction("EXTERNAL_AGENT", "execution.mode.set", "system:mode:ACTIVE", "ANALYSIS_ONLY").decision).toBe("DENY");
+    expect(authorizeAction("EXTERNAL_AGENT", "execution.account.write", "execution:account:paper-default", "ACTIVE").decision).toBe("DENY");
+    expect(authorizeAction("EXTERNAL_AGENT", "execution.reconcile", "execution:reconcile:all", "ACTIVE").decision).toBe("DENY");
   });
 
   it("denies unknown principal or unknown action deterministically", () => {

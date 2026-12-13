@@ -29,9 +29,11 @@ import {
   type AnomalySourceLayer,
   type AnomalyStatus,
   type AuditDecision,
+  type BacktestRequest,
   type ChartOverlayKind,
   type ContractType,
   type CreateDownloadJobInput,
+  type ExecutionIntervention,
   type FreezeEvidenceSnapshotOptions,
   type InstanceParamsMap,
   type OutputSource,
@@ -40,9 +42,12 @@ import {
   type ProposalDraftStatus,
   type ResearchScanJobRequest,
   type SetWebhookConfigInput,
+  type SizingPreviewRequest,
   type SnapshotPluginContextEntry,
   type SnapshotReason,
+  type SubAccountConfig,
   type SyncLocalDatasetsInput,
+  type SystemTradingMode,
   type TestNotificationReceiverInput,
   type Timeframe,
   type TriggerWakeupInput,
@@ -1206,19 +1211,19 @@ export class GatewayServer {
         return;
       }
 
-      if (/^\/api\/(?:orders?|trades?|executions?)(?:\/|$)/i.test(pathname)) {
+      if (/^\/api\/(?:orders?|trades?)(?:\/|$)/i.test(pathname)) {
         this.gateway.recordExternalDenial(
           ctx.principal,
           ctx.actorId,
           "execution.disabled",
           `http:${method}:${pathname}`,
-          "Order and execution endpoints are disabled in Phase 1 (ADR-0005)",
+          "Direct order and trade bypass endpoints are forbidden (ADR-0005/ADR-0012); use ProposalDraft + RiskGuard",
           null,
           ctx.reportedActor,
         );
         sendJson(res, 403, {
-          error: "Phase-1 execution endpoints are disabled (ADR-0005)",
-          code: "PHASE1_EXECUTION_DISABLED",
+          error: "Direct order and trade endpoints are forbidden (ADR-0005/ADR-0012)",
+          code: "DIRECT_ORDER_FORBIDDEN",
         });
         return;
       }
@@ -2147,6 +2152,161 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/research/backtests") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as BacktestRequest;
+        const job = await this.gateway.submitBacktestJob(ctx, body);
+        sendJson(res, 202, job);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/research/backtests") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const jobs = await this.gateway.listBacktestJobs(ctx, limit);
+        sendJson(res, 200, jobs);
+        return;
+      }
+
+      const backtestCancelMatch = /^\/api\/research\/backtests\/([^/]+)\/cancel$/.exec(pathname);
+      if (method === "POST" && backtestCancelMatch) {
+        const jobId = decodePathParam(backtestCancelMatch[1]!);
+        const job = await this.gateway.cancelBacktestJob(ctx, jobId);
+        sendJson(res, 200, job);
+        return;
+      }
+
+      const backtestDetailMatch = /^\/api\/research\/backtests\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && backtestDetailMatch) {
+        const jobId = decodePathParam(backtestDetailMatch[1]!);
+        const job = await this.gateway.getBacktestJob(ctx, jobId);
+        sendJson(res, 200, job);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/execution/sizing-preview") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SizingPreviewRequest;
+        const decision = await this.gateway.previewSizing(ctx, body);
+        sendJson(res, 200, decision);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/accounts") {
+        const accounts = await this.gateway.listSubAccounts(ctx);
+        sendJson(res, 200, accounts);
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/execution/accounts") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as SubAccountConfig;
+        const saved = await this.gateway.upsertSubAccount(ctx, body);
+        sendJson(res, 200, saved);
+        return;
+      }
+
+      const accountSummaryMatch = /^\/api\/execution\/accounts\/([^/]+)\/summary$/.exec(pathname);
+      if (method === "GET" && accountSummaryMatch) {
+        const subAccountId = decodePathParam(accountSummaryMatch[1]!);
+        const summary = await this.gateway.getAccountSummary(ctx, subAccountId);
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/rounds") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const instrumentId = url.searchParams.get("instrumentId") ?? undefined;
+        const activeParam = url.searchParams.get("activeOnly");
+        const activeOnly = activeParam === "true" ? true : activeParam === "false" ? false : undefined;
+        const rounds = await this.gateway.listExecutionRounds(ctx, {
+          ...(subAccountId ? { subAccountId } : {}),
+          ...(instrumentId ? { instrumentId } : {}),
+          ...(activeOnly !== undefined ? { activeOnly } : {}),
+        });
+        sendJson(res, 200, rounds);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/orders") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const roundId = url.searchParams.get("roundId") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const orders = await this.gateway.listExecutionOrders(ctx, {
+          ...(subAccountId ? { subAccountId } : {}),
+          ...(roundId ? { roundId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, orders);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/fills") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const roundId = url.searchParams.get("roundId") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const fills = await this.gateway.listExecutionFills(ctx, {
+          ...(subAccountId ? { subAccountId } : {}),
+          ...(roundId ? { roundId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, fills);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/ledger") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const roundId = url.searchParams.get("roundId") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const transfers = await this.gateway.listLedgerTransfers(ctx, {
+          ...(subAccountId ? { subAccountId } : {}),
+          ...(roundId ? { roundId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, transfers);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/journal") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const entries = await this.gateway.listTradeJournal(ctx, {
+          ...(subAccountId ? { subAccountId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, entries);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/journal/summary") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const summary = await this.gateway.getTradeJournalSummary(ctx, subAccountId);
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/execution/intervene") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as ExecutionIntervention;
+        const receipt = await this.gateway.interveneExecution(ctx, body);
+        sendJson(res, 200, receipt);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/execution/reconcile") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const subAccountId =
+          typeof body.subAccountId === "string" && body.subAccountId.trim().length > 0
+            ? body.subAccountId.trim()
+            : undefined;
+        const report = await this.gateway.reconcileExecutionVenue(ctx, subAccountId);
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/execution/reconciliation-reports") {
+        const subAccountId = url.searchParams.get("subAccountId") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const reports = await this.gateway.listReconciliationReports(ctx, subAccountId, limit);
+        sendJson(res, 200, reports);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/audit") {
         const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
         const principal = parseOptionalEnum<Principal>(
@@ -2231,6 +2391,17 @@ export class GatewayServer {
         this.gateway.authorizeExternalAgentTokenRotate(ctx);
         const updated = this.rotateExternalAgentToken();
         sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/system/mode") {
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        const result = await this.gateway.setTradingMode(
+          ctx,
+          body.mode as SystemTradingMode,
+          typeof body.reason === "string" ? body.reason : "",
+        );
+        sendJson(res, 200, result);
         return;
       }
 
