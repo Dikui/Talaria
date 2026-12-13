@@ -2032,4 +2032,140 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     unsub();
     await foundation.close();
   });
+
+  it("does not trigger phantom exchange fetches on inclusive beforeTs = bar.tsEvent + 1 when archived history satisfies limitBars, and fetches only missing right-edge bar", async () => {
+    const dataDir = makeTempDir();
+    const h1Ms = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / h1Ms) * h1Ms;
+    const allBars = Array.from({ length: 30 }, (_, i) => {
+      const ts = t0 + i * h1Ms;
+      return makeClosedBar("BINANCE:SOL-USDT-PERP", "1h", ts, ts + h1Ms, String(180 + i));
+    });
+    const nowTs = t0 + 30 * h1Ms + 1_000;
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(_inst, _tf, opts) {
+        fetchCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+        const since = opts?.sinceTs ?? 0;
+        const until = opts?.untilTs ?? nowTs;
+        const filtered = allBars.filter((b) => b.tsEvent >= since && b.tsEvent <= until);
+        return opts?.limit !== undefined ? filtered.slice(-opts.limit) : filtered;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    await foundation.promoteToArchivedDataset(targetId, "manual_ingest");
+    for (const bar of allBars.slice(0, 28)) {
+      await foundation.ingestBar(bar);
+    }
+
+    // 1. Fully covered inclusive beforeTs = bar[25].tsEvent + 1 -> 0 exchange calls
+    const coveredPage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      beforeTs: allBars[25]!.tsEvent + 1,
+      includeDerivatives: false,
+    });
+    expect(coveredPage.bars.map((b) => b.tsEvent)).toEqual(
+      allBars.slice(16, 26).map((b) => b.tsEvent),
+    );
+    expect(fetchCalls).toHaveLength(0);
+
+    // 2. Missing only right-edge bar[28] when querying beforeTs = bar[28].tsEvent + 1
+    // Must fetch only [bar[28].tsEvent, bar[29].tsEvent), with no phantom left-edge bar fetch
+    const missingEdgePage = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      beforeTs: allBars[28]!.tsEvent + 1,
+      includeDerivatives: false,
+    });
+    expect(missingEdgePage.bars.map((b) => b.tsEvent)).toEqual(
+      allBars.slice(19, 29).map((b) => b.tsEvent),
+    );
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.sinceTs).toBe(allBars[28]!.tsEvent);
+    expect(fetchCalls[0]!.untilTs).toBe(allBars[29]!.tsEvent - 1);
+
+    await foundation.close();
+  });
+
+  it("uses manifestStore bar coverage to avoid repeating verified exchange downtime fetches on archived queryPit(beforeTs)", async () => {
+    const dataDir = makeTempDir();
+    const h1Ms = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / h1Ms) * h1Ms;
+    const downtimeIndices = new Set([12, 13]);
+    const allBars: BarRecord[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      if (downtimeIndices.has(i)) continue;
+      const ts = t0 + i * h1Ms;
+      allBars.push(makeClosedBar("BINANCE:SOL-USDT-PERP", "1h", ts, ts + h1Ms, String(180 + i)));
+    }
+    const nowTs = t0 + 20 * h1Ms + 1_000;
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(_inst, _tf, opts) {
+        fetchCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs });
+        const since = opts?.sinceTs ?? 0;
+        const until = opts?.untilTs ?? nowTs;
+        return allBars.filter((b) => b.tsEvent >= since && b.tsEvent <= until);
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      initialInstruments: [SOL_PERP],
+      now: () => nowTs,
+    });
+
+    const targetId = "BINANCE:SOL-USDT-PERP";
+    await foundation.promoteToArchivedDataset(targetId, "manual_ingest");
+    await foundation.backfill({
+      instrumentId: targetId,
+      timeframe: "1h",
+      sinceTs: t0,
+      untilTs: t0 + 20 * h1Ms - 1,
+    });
+    expect(fetchCalls).toHaveLength(1);
+    fetchCalls.length = 0;
+
+    // Query 8 bars across the verified downtime window [12, 13] -> 0 redundant exchange calls
+    const page = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 8,
+      beforeTs: t0 + 18 * h1Ms + 1,
+      includeDerivatives: false,
+    });
+    expect(page.bars.map((b) => (b.tsEvent - t0) / h1Ms)).toEqual([
+      9, 10, 11, 14, 15, 16, 17, 18,
+    ]);
+    expect(fetchCalls).toHaveLength(0);
+
+    await foundation.close();
+  });
 });

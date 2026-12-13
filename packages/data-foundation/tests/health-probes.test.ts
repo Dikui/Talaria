@@ -33,6 +33,7 @@ import {
   MultiVenueMarketFeed,
   TalariaDataFoundation,
   extractOrderBookSummary,
+  timeframeToMs,
   type BinanceFetchLike,
   type CcxtWsLike,
   type HistoricalQueryOptions,
@@ -2323,5 +2324,230 @@ describe("Ticket 02 — Data Foundation health probes", () => {
 
     expect(spy.checks.filter((c) => c.status === "warn")).toHaveLength(0);
     await feed.close();
+  });
+
+  it("resolves session history DATA_GAP_OR_DEGRADED (source: fetch) via clean local queryPit or sessionFetchAnomalyTtlMs expiry", async () => {
+    const h1Ms = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / h1Ms) * h1Ms;
+    const targetId = "BINANCE:BTC-USDT-PERP";
+    const bars = Array.from({ length: 30 }, (_, i) =>
+      makeBar(targetId, "1h", t0 + i * h1Ms, t0 + (i + 1) * h1Ms, String(90_000 + i)),
+    );
+    const nowTs = t0 + 30 * h1Ms + 1_000;
+
+    // (a) Clean local queryPit resolves session fetch anomaly when view has no unhealed gaps
+    const dataDirA = makeTempDir();
+    const spyA = new StatefulSpyHealth();
+    let fetchCallsA = 0;
+    const feedA: MarketFeed = {
+      async fetchHistoricalBars() {
+        fetchCallsA += 1;
+        throw new DOMException("Upstream request timed out after 5000ms", "TimeoutError");
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+    const foundationA = new TalariaDataFoundation({
+      dataDir: dataDirA,
+      feed: feedA,
+      health: spyA,
+      autoBackfillOnEmpty: true,
+      sessionFetchAnomalyTtlMs: 0,
+      degradedFetchCooldownMs: 30_000,
+      now: () => nowTs,
+      clockSkewCheckIntervalMs: 0,
+    });
+    await foundationA.promoteToArchivedDataset(targetId, "manual_ingest");
+    for (const bar of bars.slice(20)) {
+      await foundationA.ingestBar(bar);
+    }
+
+    await foundationA.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: t0 + 20 * h1Ms,
+      includeDerivatives: false,
+    });
+    expect(fetchCallsA).toBe(1);
+    expect(spyA.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(1);
+
+    // Subsequent clean local query on the same timeframe resolves source:"fetch" with 0 exchange calls
+    const cleanView = await foundationA.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: t0 + 29 * h1Ms + 1,
+      includeDerivatives: false,
+    });
+    expect(cleanView.bars).toHaveLength(5);
+    expect(fetchCallsA).toBe(1);
+    expect(
+      spyA.resolves.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.streamKey === `${targetId}:1h` &&
+          r.reason === "local_view_clean",
+      ),
+    ).toBe(true);
+    expect(spyA.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(0);
+    await foundationA.close();
+
+    // (b) When user switches away (no further queries on 1h), sessionFetchAnomalyTtlMs expires and resolves it
+    const dataDirB = makeTempDir();
+    const spyB = new StatefulSpyHealth();
+    const feedB: MarketFeed = {
+      async fetchHistoricalBars() {
+        throw new DOMException("Upstream request timed out after 5000ms", "TimeoutError");
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+    const foundationB = new TalariaDataFoundation({
+      dataDir: dataDirB,
+      feed: feedB,
+      health: spyB,
+      autoBackfillOnEmpty: true,
+      sessionFetchAnomalyTtlMs: 40,
+      degradedFetchCooldownMs: 30_000,
+      now: () => nowTs,
+      clockSkewCheckIntervalMs: 0,
+    });
+    await foundationB.promoteToArchivedDataset(targetId, "manual_ingest");
+    for (const bar of bars.slice(20)) {
+      await foundationB.ingestBar(bar);
+    }
+    await foundationB.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: t0 + 20 * h1Ms,
+      includeDerivatives: false,
+    });
+    expect(spyB.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(1);
+
+    for (
+      let i = 0;
+      i < 40 && spyB.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" }).length > 0;
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(
+      spyB.resolves.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.streamKey === `${targetId}:1h` &&
+          r.reason === "session_fetch_cooldown_expired",
+      ),
+    ).toBe(true);
+    expect(spyB.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(0);
+    await foundationB.close();
+  });
+
+  it("keeps DATA_GAP_OR_DEGRADED active across local_view_clean and session_fetch_cooldown_expired when source: gap is still active on the same streamKey", async () => {
+    const dataDir = makeTempDir();
+    const spy = new StatefulSpyHealth();
+    const h1Ms = timeframeToMs("1h");
+    const t0 = Math.floor(1_760_000_000_000 / h1Ms) * h1Ms;
+    const targetId = "BINANCE:BTC-USDT-PERP";
+    const nowTs = t0 + 24 * h1Ms + 1_000;
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        throw new DOMException("Upstream request timed out after 5000ms", "TimeoutError");
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      health: spy,
+      autoBackfillOnEmpty: true,
+      sessionFetchAnomalyTtlMs: 30,
+      degradedFetchCooldownMs: 30_000,
+      now: () => nowTs,
+      clockSkewCheckIntervalMs: 0,
+    });
+    await foundation.promoteToArchivedDataset(targetId, "manual_ingest");
+    // Ingest indices 15..17 and 19..23 (missing bar 18 -> real internal gap)
+    for (const idx of [15, 16, 17, 19, 20, 21, 22, 23]) {
+      await foundation.ingestBar(
+        makeBar(targetId, "1h", t0 + idx * h1Ms, t0 + (idx + 1) * h1Ms, String(90_000 + idx)),
+      );
+    }
+
+    // 1. Live strict query detects unhealed gap [18] -> sets source:"gap"
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    // 2. Scroll older than local coverage -> session fetch timeout sets source:"fetch" + 30ms TTL
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: t0 + 15 * h1Ms,
+      includeDerivatives: false,
+    });
+    expect(spy.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(1);
+
+    // Wait past 30ms TTL -> session_fetch_cooldown_expired must NOT resolve DATA_GAP_OR_DEGRADED while gap remains
+    await new Promise((r) => setTimeout(r, 70));
+    expect(spy.resolves.some((r) => r.code === "DATA_GAP_OR_DEGRADED")).toBe(false);
+    expect(spy.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(1);
+
+    // Clean local subrange [19..23] query must NOT resolve DATA_GAP_OR_DEGRADED while source:"gap" remains active
+    const subView = await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 5,
+      beforeTs: t0 + 23 * h1Ms + 1,
+      includeDerivatives: false,
+    });
+    expect(subView.bars).toHaveLength(5);
+    expect(spy.resolves.some((r) => r.code === "DATA_GAP_OR_DEGRADED")).toBe(false);
+    expect(spy.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(1);
+
+    // Heal missing bar 18 and reconcile -> now DATA_GAP_OR_DEGRADED resolves cleanly
+    await foundation.ingestBar(
+      makeBar(targetId, "1h", t0 + 18 * h1Ms, t0 + 19 * h1Ms, String(90_018)),
+    );
+    await foundation.queryPit({
+      instrumentId: targetId,
+      timeframe: "1h",
+      cutoffTs: nowTs,
+      limitBars: 9,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    expect(
+      spy.resolves.some(
+        (r) =>
+          r.code === "DATA_GAP_OR_DEGRADED" &&
+          r.streamKey === `${targetId}:1h` &&
+          r.reason === "gaps_healed",
+      ),
+    ).toBe(true);
+    expect(spy.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "active" })).toHaveLength(0);
+
+    await foundation.close();
   });
 });
