@@ -822,6 +822,63 @@ export interface WorkbenchMessages {
     readonly toastCloseAria: string;
     readonly toastDomainTags: Readonly<Record<NotificationDomain, string>>;
   };
+  readonly executionPanel: {
+    readonly panelTitle: string;
+    readonly tabs: {
+      readonly positions: string;
+      readonly ledger: string;
+      readonly journal: string;
+    };
+    readonly modeLabel: string;
+    readonly releaseStopBtn: string;
+    readonly subAccountLabel: string;
+    readonly reconcileBtn: string;
+    readonly reconcilingBtn: string;
+    readonly equityLabel: string;
+    readonly availableLabel: string;
+    readonly pendingReserveLabel: string;
+    readonly lockedMarginLabel: string;
+    readonly compositeLeverageLabel: string;
+    readonly lossStreakLabel: string;
+    readonly activeRoundsTitle: string;
+    readonly emptyRounds: string;
+    readonly tightenStopBtn: string;
+    readonly newStopPlaceholder: string;
+    readonly moveToBreakevenBtn: string;
+    readonly reduceHalfBtn: string;
+    readonly closeAllBtn: string;
+    readonly cancelEntryBtn: string;
+    readonly widenConfirmPrompt: string;
+    readonly confirmWidenBtn: string;
+    readonly cancelWidenBtn: string;
+    readonly ledgerTransfersTitle: string;
+    readonly emptyLedger: string;
+    readonly journalSummaryTitle: string;
+    readonly compliantLabel: string;
+    readonly violationLabel: string;
+    readonly rLeakageLabel: string;
+    readonly compliantPnlLabel: string;
+    readonly violationPnlLabel: string;
+    readonly emptyJournal: string;
+    readonly draftStaleTitle: string;
+    readonly draftStaleAckBtn: string;
+    readonly scanTab: string;
+    readonly backtestTab: string;
+    readonly backtestRunBtn: string;
+    readonly backtestRunningBtn: string;
+    readonly backtestReplayBtn: string;
+    readonly backtestStopReplayBtn: string;
+    readonly waterfallTitle: string;
+    readonly equityCurveTitle: string;
+    readonly residualZeroLabel: string;
+    readonly entryTypeLabel: string;
+    readonly rUnitPctLabel: string;
+    readonly stopLossPctLabel: string;
+    readonly takeProfitRRLabel: string;
+    readonly slippageBpsLabel: string;
+    readonly useObSlippageLabel: string;
+    readonly enableValidationLabel: string;
+  };
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -1975,6 +2032,63 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       system_health: "健康",
     },
   },
+  executionPanel: {
+    panelTitle: "交易执行与两阶段账本",
+    tabs: {
+      positions: "持仓与风控干预",
+      ledger: "两阶段复式账本",
+      journal: "合规/违规拆账",
+    },
+    modeLabel: "交易系统状态",
+    releaseStopBtn: "解除急停锁定",
+    subAccountLabel: "子账户",
+    reconcileBtn: "对账核验",
+    reconcilingBtn: "对账中...",
+    equityLabel: "总权益",
+    availableLabel: "可用保证金",
+    pendingReserveLabel: "两阶段预留",
+    lockedMarginLabel: "已锁定保证金",
+    compositeLeverageLabel: "综合杠杆",
+    lossStreakLabel: "连亏计数",
+    activeRoundsTitle: "仓位回合 (PositionRound)",
+    emptyRounds: "当前无活跃或历史仓位回合。",
+    tightenStopBtn: "调整硬止损",
+    newStopPlaceholder: "输入新止损价",
+    moveToBreakevenBtn: "推保本",
+    reduceHalfBtn: "减仓 50%",
+    closeAllBtn: "全平",
+    cancelEntryBtn: "撤单",
+    widenConfirmPrompt: "检测到放宽止损将扩大单笔风险敞口，是否人工二次确认通过风控重算执行？",
+    confirmWidenBtn: "确认放宽止损",
+    cancelWidenBtn: "取消",
+    ledgerTransfersTitle: "两阶段账本分录",
+    emptyLedger: "暂无账本预留或记账流水。",
+    journalSummaryTitle: "守规 vs 违规行为拆账",
+    compliantLabel: "守规回合",
+    violationLabel: "违规回合",
+    rLeakageLabel: "违规净 R 漏损",
+    compliantPnlLabel: "守规净盈亏",
+    violationPnlLabel: "违规净盈亏",
+    emptyJournal: "暂无已平仓回合复盘记录。",
+    draftStaleTitle: "价格已显著偏离草案锚定价 (DRAFT_STALE)",
+    draftStaleAckBtn: "知悉偏离并确认执行",
+    scanTab: "结构反应扫描",
+    backtestTab: "全成本回测",
+    backtestRunBtn: "运行全成本回测",
+    backtestRunningBtn: "回测运行中...",
+    backtestReplayBtn: "在图表上复盘买卖点",
+    backtestStopReplayBtn: "退出回测复盘",
+    waterfallTitle: "六维全成本归因瀑布",
+    equityCurveTitle: "权益与基准对比曲线",
+    residualZeroLabel: "恒等归因残差",
+    entryTypeLabel: "入场类型",
+    rUnitPctLabel: "单笔风险 R (%)",
+    stopLossPctLabel: "止损幅度 (%)",
+    takeProfitRRLabel: "止盈 R:R",
+    slippageBpsLabel: "基础滑点 (bps)",
+    useObSlippageLabel: "启用盘口增强滑点",
+    enableValidationLabel: "启用 OOS + Embargo + 步进 + 平坦度检验",
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -3122,6 +3236,63 @@ const EN_MESSAGES: WorkbenchMessages = {
       ai_updates: "AI",
       system_health: "Health",
     },
+  },
+  executionPanel: {
+    panelTitle: "Execution & Two-Phase Ledger",
+    tabs: {
+      positions: "Rounds & Interventions",
+      ledger: "Two-Phase Ledger",
+      journal: "Trade Journal Attribution",
+    },
+    modeLabel: "Trading Mode",
+    releaseStopBtn: "Release Latching Stop",
+    subAccountLabel: "Sub-Account",
+    reconcileBtn: "Reconcile",
+    reconcilingBtn: "Reconciling...",
+    equityLabel: "Equity",
+    availableLabel: "Available",
+    pendingReserveLabel: "Pending Reserve",
+    lockedMarginLabel: "Locked Margin",
+    compositeLeverageLabel: "Composite Leverage",
+    lossStreakLabel: "Loss Streak",
+    activeRoundsTitle: "Position Rounds",
+    emptyRounds: "No active or historical position rounds yet.",
+    tightenStopBtn: "Adjust Stop",
+    newStopPlaceholder: "New stop price",
+    moveToBreakevenBtn: "Move to BE",
+    reduceHalfBtn: "Reduce 50%",
+    closeAllBtn: "Close All",
+    cancelEntryBtn: "Cancel Entry",
+    widenConfirmPrompt: "Widening stop-loss increases risk beyond original plan. Confirm manual risk-increase override?",
+    confirmWidenBtn: "Confirm Widen Stop",
+    cancelWidenBtn: "Cancel",
+    ledgerTransfersTitle: "Two-Phase Ledger Transfers",
+    emptyLedger: "No ledger reserves or postings yet.",
+    journalSummaryTitle: "Compliant vs Violation Attribution",
+    compliantLabel: "Compliant",
+    violationLabel: "Violations",
+    rLeakageLabel: "R Leakage",
+    compliantPnlLabel: "Compliant PnL",
+    violationPnlLabel: "Violation PnL",
+    emptyJournal: "No closed trade journal entries yet.",
+    draftStaleTitle: "Market price drifted from draft reference (DRAFT_STALE)",
+    draftStaleAckBtn: "Acknowledge Drift & Approve",
+    scanTab: "Historical Scan",
+    backtestTab: "Full-Cost Backtest",
+    backtestRunBtn: "Run Full-Cost Backtest",
+    backtestRunningBtn: "Running Backtest...",
+    backtestReplayBtn: "Replay Trades on Chart",
+    backtestStopReplayBtn: "Exit Backtest Replay",
+    waterfallTitle: "Six-Dimension Cost Waterfall",
+    equityCurveTitle: "Equity vs Buy & Hold Curve",
+    residualZeroLabel: "Waterfall Identity Residual",
+    entryTypeLabel: "Entry Type",
+    rUnitPctLabel: "Risk per Trade (R%)",
+    stopLossPctLabel: "Stop Distance (%)",
+    takeProfitRRLabel: "Take-Profit R:R",
+    slippageBpsLabel: "Fixed Slippage (bps)",
+    useObSlippageLabel: "OrderBook-Enhanced Slippage",
+    enableValidationLabel: "OOS + Embargo + Walk-Forward + Flatness",
   },
 };
 

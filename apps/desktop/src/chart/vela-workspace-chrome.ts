@@ -54,6 +54,7 @@ export const TALARIA_SIDE_PANEL_IDS = {
   drafts: "talaria.drafts",
   research: "talaria.research",
   microstructure: "talaria.microstructure",
+  execution: "talaria.execution",
 } as const;
 
 export const TALARIA_ACTION_IDS = {
@@ -81,6 +82,7 @@ export interface TalariaChromePortals {
   readonly drafts: HTMLElement | null;
   readonly research: HTMLElement | null;
   readonly microstructure: HTMLElement | null;
+  readonly execution: HTMLElement | null;
   readonly alertsDockBody: HTMLElement | null;
 }
 
@@ -108,6 +110,7 @@ export interface TalariaChromeSnapshot {
   readonly latestPrice: string | null;
   readonly inSnapshotReplay: boolean;
   readonly freezingSnapshot: boolean;
+  readonly activeRoundCount?: number;
   readonly externalAgentActivity?: ExternalAgentActivitySummary | null;
 }
 
@@ -277,6 +280,7 @@ const EMPTY_PORTALS: TalariaChromePortals = {
   drafts: null,
   research: null,
   microstructure: null,
+  execution: null,
   alertsDockBody: null,
 };
 
@@ -289,6 +293,7 @@ let iconsAndLocalesRegistered = false;
 const MSG_PANEL_DRAFTS = msg("talaria.panel.drafts", "AI Drafts");
 const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
 const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Microstructure");
+const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account");
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
 const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
 const MSG_ACTION_EXTERNAL_AI_CONNECT = msg("talaria.action.externalAiConnect", "External AI");
@@ -313,6 +318,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.panel.drafts": "AI Drafts",
     "talaria.panel.research": "Offline Research",
     "talaria.panel.microstructure": "Perp Microstructure",
+    "talaria.panel.execution": "Execution & Account",
     "talaria.action.indicators": "Indicators & Plugins",
     "talaria.action.downloads": "Data Downloads",
     "talaria.action.externalAiConnect": "External AI",
@@ -330,6 +336,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.panel.drafts": "AI 提议草稿箱",
     "talaria.panel.research": "离线历史研究",
     "talaria.panel.microstructure": "永续微结构明细",
+    "talaria.panel.execution": "交易执行与账本",
     "talaria.action.indicators": "指标与插件",
     "talaria.action.downloads": "历史数据下载",
     "talaria.action.externalAiConnect": "外部 AI",
@@ -360,6 +367,10 @@ function ensureIconsAndLocales(): void {
   registerIcon(
     "talaria-microstructure",
     wrapSvg('<path d="M2.5 5.5 8 2.5l5.5 3L8 8.5z"/><path d="m2.5 8.5 5.5 3 5.5-3"/><path d="m2.5 11.5 5.5 3 5.5-3"/>'),
+  );
+  registerIcon(
+    "talaria-execution",
+    wrapSvg('<path d="M3 13V7h3v6H3z"/><path d="M7 13V3h3v10H7z"/><path d="M11 13V9h3v4h-3z"/>'),
   );
   registerIcon(
     "talaria-downloads",
@@ -464,6 +475,8 @@ export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocal
       return isZh ? "离线历史研究" : "Offline Research";
     case TALARIA_SIDE_PANEL_IDS.microstructure:
       return isZh ? "永续微结构明细" : "Perp Microstructure";
+    case TALARIA_SIDE_PANEL_IDS.execution:
+      return isZh ? "交易执行与账本" : "Execution & Account";
     default:
       return panelId;
   }
@@ -752,6 +765,8 @@ function emitAlertsDockState(state: ChromeHostState): void {
 function syncSidebarBadge(state: ChromeHostState): void {
   const count = state.snapshot.pendingDraftCount;
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.drafts, count > 0 ? count : null);
+  const activeRounds = state.snapshot.activeRoundCount ?? 0;
+  state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.execution, activeRounds > 0 ? activeRounds : null);
 }
 
 function syncExternalAiConnectButton(state: ChromeHostState): void {
@@ -2205,7 +2220,7 @@ function ensureIndicatorsDialog(state: ChromeHostState, ctx: WidgetContext): Ind
 
 function registerPortalSidePanel(
   id: string,
-  portalKey: "drafts" | "research" | "microstructure",
+  portalKey: "drafts" | "research" | "microstructure" | "execution",
   title: ReturnType<typeof msg>,
   icon: string,
   order: number,
@@ -2397,6 +2412,14 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
     "talaria-microstructure",
     50,
     340,
+  );
+  registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.execution,
+    "execution",
+    MSG_PANEL_EXECUTION,
+    "talaria-execution",
+    60,
+    380,
   );
 
   registerWidgetAction({

@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, FlaskConical, Play, Plus, Square, Trash2 } from "lucide-react";
 import {
+  assertDecimalStr,
   MAX_RESEARCH_PARAMETER_SETS,
   TIMEFRAMES,
+  type BacktestEquityPoint,
+  type BacktestJobRecord,
+  type BacktestReport,
+  type BacktestRequest,
+  type EntryOrderType,
   type ResearchCoverageWarning,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type ScanHitRecord,
+  type SixDimCostWaterfall,
   type Timeframe,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
@@ -333,6 +340,111 @@ function CoverageWarningsBanner({
   );
 }
 
+function SixDimWaterfallSvg({
+  waterfall,
+  title,
+  residualLabel,
+}: {
+  readonly waterfall: SixDimCostWaterfall;
+  readonly title: string;
+  readonly residualLabel: string;
+}) {
+  const steps = [
+    { label: "Gross", value: Number(waterfall.grossTheoreticalPnl) || 0 },
+    { label: "Latency", value: -(Number(waterfall.latencyDriftCost) || 0) },
+    { label: "Slip", value: -(Number(waterfall.slippageCost) || 0) },
+    { label: "Fees", value: -(Number(waterfall.tradingFees) || 0) },
+    { label: "Fund", value: Number(waterfall.netFunding) || 0 },
+    { label: "Liq", value: -(Number(waterfall.liquidationPenalty) || 0) },
+    { label: "Net", value: Number(waterfall.netPnl) || 0 },
+  ];
+  const maxMag = Math.max(
+    1,
+    ...steps.map((s) => Math.abs(s.value)),
+  );
+  const w = 320;
+  const h = 110;
+  const zeroY = 56;
+  const barW = 28;
+  const gap = 14;
+
+  return (
+    <div className="research-chart-card" data-testid="backtest-waterfall-svg">
+      <div className="research-chart-title">
+        {title}{" "}
+        <span className="mono-small" data-testid="backtest-waterfall-residual">
+          ({residualLabel}: {waterfall.identityResidual})
+        </span>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-label={title}>
+        <line x1={8} y1={zeroY} x2={w - 8} y2={zeroY} stroke="#475569" strokeWidth={1} />
+        {steps.map((step, idx) => {
+          const magH = Math.max(2, (Math.abs(step.value) / maxMag) * 38);
+          const x = 14 + idx * (barW + gap);
+          const y = step.value >= 0 ? zeroY - magH : zeroY;
+          const color =
+            idx === steps.length - 1
+              ? step.value >= 0
+                ? "#38bdf8"
+                : "#f87171"
+              : step.value >= 0
+                ? "#34d399"
+                : "#fb923c";
+          return (
+            <g key={step.label}>
+              <rect x={x} y={y} width={barW} height={magH} fill={color} rx={2} />
+              <text
+                x={x + barW / 2}
+                y={h - 6}
+                textAnchor="middle"
+                fontSize={9}
+                fill="currentColor"
+              >
+                {step.label}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function BacktestEquityCurveSvg({
+  points,
+  title,
+}: {
+  readonly points: readonly BacktestEquityPoint[];
+  readonly title: string;
+}) {
+  const w = 320;
+  const h = 90;
+  if (points.length === 0) return null;
+  const eqVals = points.map((p) => Number(p.equity) || 0);
+  const bhVals = points.map((p) => Number(p.benchmarkEquity) || 0);
+  const minV = Math.min(...eqVals, ...bhVals);
+  const maxV = Math.max(...eqVals, ...bhVals);
+  const span = Math.max(1e-6, maxV - minV);
+  const toPath = (vals: readonly number[]) =>
+    vals
+      .map((v, i) => {
+        const x = vals.length === 1 ? 8 : 8 + (i / (vals.length - 1)) * (w - 16);
+        const y = h - 10 - ((v - minV) / span) * (h - 20);
+        return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  return (
+    <div className="research-chart-card" data-testid="backtest-equity-svg">
+      <div className="research-chart-title">{title}</div>
+      <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-label={title}>
+        <path d={toPath(bhVals)} fill="none" stroke="#64748b" strokeWidth={1.2} strokeDasharray="3 2" />
+        <path d={toPath(eqVals)} fill="none" stroke="#38bdf8" strokeWidth={1.8} />
+      </svg>
+    </div>
+  );
+}
+
 export interface ResearchPanelProps {
   readonly compactHeader?: boolean;
 }
@@ -351,10 +463,127 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     listResearchJobs,
     getResearchJob,
     cancelResearchJob,
+    submitBacktestJob,
+    listBacktestJobs,
+    getBacktestJob,
+    cancelBacktestJob,
+    activeBacktestReplay = null,
+    enterBacktestTradeReplay,
+    exitBacktestTradeReplay,
     navigateToTimestamp,
   } = useWorkbench();
 
   const rp = t.researchPanel;
+  const ep = t.executionPanel;
+  const [modeTab, setModeTab] = useState<"scan" | "backtest">("scan");
+  const [btEntryType, setBtEntryType] = useState<EntryOrderType>("MARKET");
+  const [btRUnitPct, setBtRUnitPct] = useState("1");
+  const [btSlPct, setBtSlPct] = useState("2");
+  const [btTpRr, setBtTpRr] = useState("2");
+  const [btSlipBps, setBtSlipBps] = useState("5");
+  const [btUseObSlippage, setBtUseObSlippage] = useState(false);
+  const [btEnableValidation, setBtEnableValidation] = useState(false);
+  const [activeBtJob, setActiveBtJob] = useState<BacktestJobRecord | null>(null);
+  const [btSubmitting, setBtSubmitting] = useState(false);
+  const [btError, setBtError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeBtJob || !getBacktestJob) return;
+    if (activeBtJob.status !== "queued" && activeBtJob.status !== "running") return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void getBacktestJob(activeBtJob.jobId)
+        .then((next) => {
+          if (!cancelled) setActiveBtJob(next);
+        })
+        .catch(() => {});
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeBtJob, getBacktestJob]);
+
+  useEffect(() => {
+    if (!listBacktestJobs || !getBacktestJob) return;
+    let alive = true;
+    void listBacktestJobs(4)
+      .then(async (jobs) => {
+        if (!alive || jobs.length === 0) return;
+        const full = await getBacktestJob(jobs[0]!.jobId).catch(() => null);
+        if (alive && full) {
+          setActiveBtJob((cur) => cur ?? full);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [getBacktestJob, listBacktestJobs]);
+
+  const handleSubmitBacktest = async (e: FormEvent) => {
+    e.preventDefault();
+    setBtError(null);
+    if (!submitBacktestJob) {
+      setBtError("Backtest API unavailable");
+      return;
+    }
+    const startTs = parseUtcDateStartTs(startDateStr) ?? Math.max(0, anchorEndTs - 7 * DAY_MS);
+    const endTs = Math.min(parseUtcDateEndTs(endDateStr) ?? anchorEndTs, anchorEndTs);
+    let rUnitDec;
+    let slPctDec;
+    let tpRrDec;
+    let slipBpsDec;
+    try {
+      rUnitDec = assertDecimalStr(btRUnitPct.trim() || "1");
+      slPctDec = assertDecimalStr(btSlPct.trim() || "2");
+      tpRrDec = assertDecimalStr(btTpRr.trim() || "2");
+      slipBpsDec = assertDecimalStr(btSlipBps.trim() || "5");
+    } catch (err) {
+      setBtError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    const primaryPluginId = selectedPluginIds[0];
+    const req: BacktestRequest = {
+      instrumentId: selectedInstrumentId,
+      timeframe: selectedTimeframe,
+      startTs,
+      endTs,
+      warmupBars: 10,
+      slippageModel: {
+        mode: btUseObSlippage ? "orderbook_enhanced" : "fixed_bps",
+        fixedBps: slipBpsDec,
+        useOrderBookSummaryWhenAvailable: btUseObSlippage,
+      },
+      strategy: {
+        ...(primaryPluginId ? { pluginId: primaryPluginId } : {}),
+        entryType: btEntryType,
+        rUnitPct: rUnitDec,
+        fixedStopLossPct: slPctDec,
+        takeProfitRR: tpRrDec,
+      },
+      ...(btEnableValidation
+        ? {
+            validation: {
+              enableTrainValidationOos: true,
+              walkForwardWindows: 3,
+              sensitivityPerturbPct: [assertDecimalStr("5"), assertDecimalStr("10")],
+            },
+          }
+        : {}),
+    };
+    setBtSubmitting(true);
+    try {
+      const submitted = await submitBacktestJob(req);
+      setActiveBtJob(submitted);
+    } catch (err) {
+      setBtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBtSubmitting(false);
+    }
+  };
+
+  const btReport: BacktestReport | null = activeBtJob?.sets[0]?.report ?? null;
 
   const [selectedInstrumentId, setSelectedInstrumentId] = useState<string>(instrumentId);
   const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>(timeframe);
@@ -765,6 +994,211 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
         </div>
       )}
 
+      <div className="badge-row" style={{ marginBottom: 8 }}>
+        <button
+          type="button"
+          data-testid="research-tab-scan"
+          className={modeTab === "scan" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+          onClick={() => setModeTab("scan")}
+        >
+          {ep.scanTab}
+        </button>
+        <button
+          type="button"
+          data-testid="research-tab-backtest"
+          className={modeTab === "backtest" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+          onClick={() => setModeTab("backtest")}
+        >
+          {ep.backtestTab}
+        </button>
+      </div>
+
+      {modeTab === "backtest" && (
+        <div data-testid="panel-research-backtest">
+          <form className="research-form" onSubmit={(e) => void handleSubmitBacktest(e)}>
+            <div className="research-grid-2">
+              <label className="research-field">
+                <span className="research-field-label">{ep.entryTypeLabel}</span>
+                <select
+                  data-testid="backtest-entry-type-select"
+                  value={btEntryType}
+                  onChange={(e) => setBtEntryType(e.target.value as EntryOrderType)}
+                >
+                  <option value="MARKET">MARKET</option>
+                  <option value="LIMIT">LIMIT</option>
+                  <option value="POST_ONLY">POST_ONLY</option>
+                </select>
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{ep.rUnitPctLabel}</span>
+                <input
+                  type="text"
+                  data-testid="backtest-runit-input"
+                  value={btRUnitPct}
+                  onChange={(e) => setBtRUnitPct(e.target.value)}
+                />
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{ep.stopLossPctLabel}</span>
+                <input
+                  type="text"
+                  data-testid="backtest-sl-pct-input"
+                  value={btSlPct}
+                  onChange={(e) => setBtSlPct(e.target.value)}
+                />
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{ep.takeProfitRRLabel}</span>
+                <input
+                  type="text"
+                  data-testid="backtest-tp-rr-input"
+                  value={btTpRr}
+                  onChange={(e) => setBtTpRr(e.target.value)}
+                />
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{ep.slippageBpsLabel}</span>
+                <input
+                  type="text"
+                  data-testid="backtest-slip-bps-input"
+                  value={btSlipBps}
+                  onChange={(e) => setBtSlipBps(e.target.value)}
+                />
+              </label>
+            </div>
+            <label className="mono-small" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input
+                type="checkbox"
+                data-testid="backtest-ob-slippage-check"
+                checked={btUseObSlippage}
+                onChange={(e) => setBtUseObSlippage(e.target.checked)}
+              />
+              <span>{ep.useObSlippageLabel}</span>
+            </label>
+            <label className="mono-small" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input
+                type="checkbox"
+                data-testid="backtest-validation-check"
+                checked={btEnableValidation}
+                onChange={(e) => setBtEnableValidation(e.target.checked)}
+              />
+              <span>{ep.enableValidationLabel}</span>
+            </label>
+            {btError && (
+              <div className="form-error" role="alert">
+                {btError}
+              </div>
+            )}
+            <div className="action-row">
+              <button
+                type="submit"
+                className="btn-primary btn-xs"
+                data-testid="backtest-submit-btn"
+                disabled={btSubmitting}
+              >
+                {btSubmitting ? ep.backtestRunningBtn : ep.backtestRunBtn}
+              </button>
+              {activeBtJob &&
+                (activeBtJob.status === "queued" || activeBtJob.status === "running") &&
+                cancelBacktestJob && (
+                  <button
+                    type="button"
+                    className="btn-danger-outline btn-xs"
+                    data-testid="backtest-cancel-btn"
+                    onClick={() => void cancelBacktestJob(activeBtJob.jobId).then(setActiveBtJob)}
+                  >
+                    {rp.cancelScanBtn}
+                  </button>
+                )}
+            </div>
+          </form>
+
+          {btReport && (
+            <section style={{ marginTop: 10 }} data-testid="backtest-results">
+              <div className="item-card mono-small" data-testid="backtest-metrics-grid">
+                <div>
+                  CAGR: {btReport.metrics.cagrPct}% · MaxDD: {btReport.metrics.maxDrawdownPct}% ·
+                  Sharpe: {btReport.metrics.sharpeRatio} · Sortino: {btReport.metrics.sortinoRatio}
+                </div>
+                <div>
+                  Calmar: {btReport.metrics.calmarRatio} · PF: {btReport.metrics.profitFactor} · ExpR:{" "}
+                  {btReport.metrics.meanR}R · Win: {btReport.metrics.winRatePct}%
+                </div>
+                {btReport.validation?.neighborhoodFlatness && (
+                  <div data-testid="backtest-validation-summary">
+                    Flatness: {btReport.validation.neighborhoodFlatness.flatnessScore} · LookAhead:{" "}
+                    {btReport.validation.lookAheadAuditPassed ? "PASS" : "FAIL"}
+                  </div>
+                )}
+              </div>
+
+              <SixDimWaterfallSvg
+                waterfall={btReport.waterfall}
+                title={ep.waterfallTitle}
+                residualLabel={ep.residualZeroLabel}
+              />
+
+              <BacktestEquityCurveSvg
+                points={btReport.equityCurve}
+                title={ep.equityCurveTitle}
+              />
+
+              {enterBacktestTradeReplay && exitBacktestTradeReplay && (
+                <div className="action-row" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className={
+                      activeBacktestReplay?.runId === btReport.runId
+                        ? "btn-danger-outline btn-xs"
+                        : "btn-secondary btn-xs"
+                    }
+                    data-testid="backtest-chart-replay-btn"
+                    onClick={() =>
+                      activeBacktestReplay?.runId === btReport.runId
+                        ? exitBacktestTradeReplay()
+                        : enterBacktestTradeReplay(btReport)
+                    }
+                  >
+                    {activeBacktestReplay?.runId === btReport.runId
+                      ? ep.backtestStopReplayBtn
+                      : ep.backtestReplayBtn}
+                  </button>
+                </div>
+              )}
+
+              {btReport.trades.length > 0 && (
+                <div className="card-stack" style={{ marginTop: 8 }}>
+                  {btReport.trades.map((tr, idx) => (
+                    <button
+                      key={tr.roundId}
+                      type="button"
+                      className="research-hit-row mono-small"
+                      data-testid={`backtest-trade-row-${idx}`}
+                      onClick={() =>
+                        void navigateToTimestamp?.(tr.entryTs, {
+                          instrumentId: btReport.instrumentId,
+                          timeframe: btReport.timeframe,
+                        })
+                      }
+                    >
+                      <span>
+                        {tr.side.toUpperCase()} {tr.qty} @ {tr.entryPrice} → {tr.exitPrice} (
+                        {tr.exitReason})
+                      </span>
+                      <span className={Number(tr.netPnl) >= 0 ? "is-up" : "is-down"}>
+                        {tr.netPnl} ({tr.rMultiple}R)
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {modeTab === "scan" && (
+        <>
       <form className="research-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
         <div className="research-grid-2">
           <label className="research-field">
@@ -1410,6 +1844,8 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
             </div>
           )}
         </section>
+      )}
+        </>
       )}
     </div>
   );

@@ -8,6 +8,7 @@ import type { VelaWorkspace, WorkspaceReplayStartOptions } from "@talaria/vela/w
 import {
   assertDecimalStr,
   type AlertRule,
+  type BacktestReport,
   type BarRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
@@ -21,6 +22,7 @@ import {
   type OrderBookSummaryRecord,
   type OutputSource,
   type PluginInstanceDescriptor,
+  type PositionRound,
   type ProposalDraft,
   type SnapshotPluginContextEntry,
   type SnapshotReplayPayload,
@@ -60,6 +62,7 @@ import {
   talariaTimeframeToVela,
   velaTimeframeToTalaria,
 } from "./talaria-data-provider.js";
+import { extractPositionToolPlanCandidate } from "./execution-chart-helpers.js";
 import {
   SNAPSHOT_REPLAY_NATIVE_TYPE,
   TALARIA_MARKET_NATIVE_PREFIX,
@@ -74,6 +77,9 @@ export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
   "talaria.drawing.create-structure-alert" as const;
 
 export const TALARIA_WAKE_AI_DRAWING_ACTION_ID = "talaria.drawing.wake-ai" as const;
+
+export const TALARIA_CREATE_TRADE_PLAN_ACTION_ID =
+  "talaria.drawing.create-trade-plan" as const;
 
 export type WakeupPickMode = "off" | "single" | "range";
 
@@ -532,6 +538,11 @@ export interface VelaCellBridgeCoordinatorOptions {
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
   readonly onAlertCreated?: (rule: AlertRule) => void;
+  readonly onPositionTradePlanRequest?: (
+    candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<void> | void;
   readonly onCreateAlertRule?: (
     rule: AlertRule,
     ctx: WidgetContext,
@@ -561,6 +572,11 @@ export class VelaCellBridgeCoordinator {
   private readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   private readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
   private readonly onAlertCreated?: (rule: AlertRule) => void;
+  private readonly onPositionTradePlanRequest?: (
+    candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<void> | void;
   private readonly onCreateAlertRule?: (
     rule: AlertRule,
     ctx: WidgetContext,
@@ -581,10 +597,13 @@ export class VelaCellBridgeCoordinator {
   private readonly wakeupPickModeListeners = new Set<(mode: WakeupPickMode) => void>();
   private unregisterDrawingActionFn: (() => void) | null = null;
   private unregisterWakeAiDrawingActionFn: (() => void) | null = null;
+  private unregisterTradePlanDrawingActionFn: (() => void) | null = null;
   private gatewayEventsUnsub: (() => void) | null = null;
   private restoreReplayStartFn: (() => void) | null = null;
 
   private snapshotReplayState: SnapshotReplayState = INITIAL_SNAPSHOT_REPLAY_STATE;
+  private backtestReplayCellId: string | null = null;
+  private backtestReplayReport: BacktestReport | null = null;
   private activeSnapshotTriggerOverlay: ChartOverlay | null = null;
   private activeSnapshotOverlays: readonly ChartOverlay[] = [];
   private wakeupSelection: ChartWakeupSelection | null = null;
@@ -621,6 +640,7 @@ export class VelaCellBridgeCoordinator {
     this.onProtectedDeleteBlocked = options.onProtectedDeleteBlocked;
     this.onSelectionChanged = options.onSelectionChanged;
     this.onAlertCreated = options.onAlertCreated;
+    this.onPositionTradePlanRequest = options.onPositionTradePlanRequest;
     this.onCreateAlertRule = options.onCreateAlertRule;
     this.onError = options.onError;
 
@@ -628,6 +648,7 @@ export class VelaCellBridgeCoordinator {
     if (options.autoRegisterDrawingAction !== false) {
       this.registerStructureAlertDrawingAction();
       this.registerWakeAiDrawingAction();
+      this.registerTradePlanDrawingAction();
     }
     if (options.autoSubscribeGatewayEvents !== false) {
       this.subscribeGatewayEvents();
@@ -871,12 +892,46 @@ export class VelaCellBridgeCoordinator {
   }
 
   async startBarReplay(opts: WorkspaceReplayStartOptions): Promise<StartBarReplayResult> {
-    if (this.snapshotReplayState.active) {
+    if (this.snapshotReplayState.active || this.backtestReplayReport !== null) {
       this.notifyWorkspaceReplayBlocked();
       return { started: false, blockedReason: "snapshot_replay_active" };
     }
     await this.ws.replay.start(opts);
     return { started: true };
+  }
+
+  enterBacktestTradeReplay(report: BacktestReport, cellId?: string): void {
+    if (this.destroyed) return;
+    if (this.snapshotReplayState.active) {
+      void this.exitSnapshotReplay();
+    }
+    if (this.ws.replay.state.active) {
+      this.ws.replay.stop();
+    }
+    const target = this.resolveTargetCell(cellId);
+    if (!target) return;
+    this.backtestReplayCellId = target.id;
+    this.backtestReplayReport = report;
+    this.projectionController.setBacktestTradeReplay(target.id, report);
+  }
+
+  exitBacktestTradeReplay(): void {
+    if (this.backtestReplayCellId) {
+      this.projectionController.setBacktestTradeReplay(this.backtestReplayCellId, null);
+    }
+    this.backtestReplayCellId = null;
+    this.backtestReplayReport = null;
+  }
+
+  setActiveExecutionRounds(rounds: readonly PositionRound[], cellId?: string): void {
+    const target = this.resolveTargetCell(cellId);
+    if (target) {
+      this.projectionController.setActiveExecutionRounds(target.id, rounds);
+    } else {
+      for (const id of this.cellBindings.keys()) {
+        this.projectionController.setActiveExecutionRounds(id, rounds);
+      }
+    }
   }
 
   async enterSnapshotReplay(
@@ -888,6 +943,9 @@ export class VelaCellBridgeCoordinator {
     }
     if (!this.gatewayClient.replaySnapshot) {
       throw new Error("GatewayClient does not support replaySnapshot()");
+    }
+    if (this.backtestReplayReport) {
+      this.exitBacktestTradeReplay();
     }
 
     if (this.ws.replay.state.active) {
@@ -1255,6 +1313,11 @@ export class VelaCellBridgeCoordinator {
       this.unregisterWakeAiDrawingActionFn = null;
     }
 
+    if (this.unregisterTradePlanDrawingActionFn) {
+      this.unregisterTradePlanDrawingActionFn();
+      this.unregisterTradePlanDrawingActionFn = null;
+    }
+
     if (this.gatewayEventsUnsub) {
       this.gatewayEventsUnsub();
       this.gatewayEventsUnsub = null;
@@ -1302,7 +1365,7 @@ export class VelaCellBridgeCoordinator {
         this.unbindCell(id);
       }),
       this.ws.replay.on("replay:start", () => {
-        if (this.snapshotReplayState.active) {
+        if (this.snapshotReplayState.active || this.backtestReplayReport !== null) {
           this.ws.replay.stop();
           this.notifyWorkspaceReplayBlocked();
         }
@@ -1321,7 +1384,7 @@ export class VelaCellBridgeCoordinator {
 
     const guardedStart: typeof originalStart = new Proxy(originalStart, {
       apply(target, thisArg, argArray) {
-        if (coordinator.snapshotReplayState.active) {
+        if (coordinator.snapshotReplayState.active || coordinator.backtestReplayReport !== null) {
           coordinator.notifyWorkspaceReplayBlocked();
           return Promise.resolve();
         }
@@ -2104,6 +2167,81 @@ export class VelaCellBridgeCoordinator {
         }
       },
     });
+  }
+
+  private registerTradePlanDrawingAction(): void {
+    const coordinator = this;
+    this.unregisterTradePlanDrawingActionFn = registerDrawingAction({
+      id: TALARIA_CREATE_TRADE_PLAN_ACTION_ID,
+      icon: "talaria-execution",
+      label: msg(TALARIA_CREATE_TRADE_PLAN_ACTION_ID, "Create Trade Plan Draft"),
+      order: 14,
+      surfaces: ["toolbar", "settings"],
+      when: (drawing) => {
+        if (drawing.type !== "position") {
+          return false;
+        }
+        const ownerBinding = coordinator.findBindingForDrawing(drawing.id);
+        if (ownerBinding?.readOnly) {
+          return false;
+        }
+        if (
+          !ownerBinding &&
+          coordinator.snapshotReplayState.active &&
+          coordinator.snapshotReplayState.cellId === coordinator.ws.active?.id
+        ) {
+          return false;
+        }
+        return true;
+      },
+      run: (ctx, drawing) => {
+        void coordinator.createTradePlanFromDrawing(ctx, drawing);
+      },
+    });
+  }
+
+  private async createTradePlanFromDrawing(
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ): Promise<void> {
+    const binding =
+      this.findBindingByChart(ctx.chart) ??
+      this.findBindingForDrawing(drawing.id) ??
+      this.cellBindings.get(this.ws.active?.id ?? "");
+    if (!binding || binding.readOnly) return;
+    const candidate = extractPositionToolPlanCandidate(drawing, binding.instrumentId);
+    if (!candidate) return;
+    try {
+      if (this.onPositionTradePlanRequest) {
+        await this.onPositionTradePlanRequest(candidate, ctx, drawing);
+        return;
+      }
+      if (this.gatewayClient.previewSizing) {
+        await this.gatewayClient.previewSizing(candidate.sizingRequest).catch(() => null);
+      }
+      if (this.gatewayClient.freezeSnapshot && this.gatewayClient.submitDraft) {
+        const snap = await this.gatewayClient.freezeSnapshot({
+          instrumentId: binding.instrumentId,
+          timeframe: binding.timeframe,
+          cutoffTs: Date.now(),
+          limitBars: 120,
+          includeDerivatives: false,
+          reason: "MANUAL_VIEW",
+        });
+        await this.gatewayClient.submitDraft({
+          instrumentId: binding.instrumentId,
+          snapshotId: snap.snapshotId,
+          kind: "trade_plan",
+          title: `PositionTool ${candidate.direction.toUpperCase()} ${binding.instrumentId}`,
+          rationale: `Chart PositionTool SL=${candidate.planPayload.stopLossPrice}`,
+          evidenceRefs: [`${snap.snapshotId}#bar`],
+          payload: { ...candidate.planPayload, snapshotId: snap.snapshotId },
+          source: "HUMAN",
+        });
+      }
+    } catch (error) {
+      this.onError?.(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   private getCellLogicalBarsForWakeup(
@@ -3119,6 +3257,11 @@ export interface AttachVelaCoreBridgeDeps {
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
   readonly onAlertCreated?: (rule: AlertRule) => void;
+  readonly onPositionTradePlanRequest?: (
+    candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
+    ctx: WidgetContext,
+    drawing: SerializedDrawing,
+  ) => Promise<void> | void;
   readonly onCreateAlertRule?: (
     rule: AlertRule,
     ctx: WidgetContext,
@@ -3145,6 +3288,9 @@ export interface VelaCoreBridgeHandle {
     options?: EnterSnapshotReplayOptions,
   ): Promise<SnapshotReplayState>;
   exitSnapshotReplay(): Promise<SnapshotReplayState>;
+  enterBacktestTradeReplay(report: BacktestReport, cellId?: string): void;
+  exitBacktestTradeReplay(): void;
+  setActiveExecutionRounds(rounds: readonly PositionRound[], cellId?: string): void;
   getSnapshotReplayState(): SnapshotReplayState;
   subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void;
   startBarReplay(options: WorkspaceReplayStartOptions): Promise<StartBarReplayResult>;
@@ -3213,6 +3359,7 @@ export function attachVelaCoreBridge(
     onProtectedDeleteBlocked: deps.onProtectedDeleteBlocked,
     onSelectionChanged: deps.onSelectionChanged,
     onAlertCreated: deps.onAlertCreated,
+    onPositionTradePlanRequest: deps.onPositionTradePlanRequest,
     onCreateAlertRule: deps.onCreateAlertRule,
     onError: deps.onError,
   });
@@ -3223,6 +3370,11 @@ export function attachVelaCoreBridge(
     enterSnapshotReplay: (snapshotId, options) =>
       cellBridge.enterSnapshotReplay(snapshotId, options),
     exitSnapshotReplay: () => cellBridge.exitSnapshotReplay(),
+    enterBacktestTradeReplay: (report, cellId) =>
+      cellBridge.enterBacktestTradeReplay(report, cellId),
+    exitBacktestTradeReplay: () => cellBridge.exitBacktestTradeReplay(),
+    setActiveExecutionRounds: (rounds, cellId) =>
+      cellBridge.setActiveExecutionRounds(rounds, cellId),
     getSnapshotReplayState: () => cellBridge.getSnapshotReplayState(),
     subscribeSnapshotReplay: (listener) => cellBridge.subscribeSnapshotReplay(listener),
     startBarReplay: (options) => cellBridge.startBarReplay(options),

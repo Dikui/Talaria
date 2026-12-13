@@ -9,6 +9,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  safeStorage,
   session,
   Tray,
   type BrowserWindowConstructorOptions,
@@ -21,8 +22,11 @@ import {
   type DesktopLocale,
   type DesktopNotificationResult,
   type DesktopNotificationTarget,
+  type EncryptedCredentialSlotSummary,
+  type SaveEncryptedCredentialInput,
   type TalariaConnectionConfig,
 } from "../shared/bridge.js";
+import { SafeStorageCredentialVault } from "./credential-vault.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
 import { DESKTOP_DOMAIN_SOUNDS, DesktopRuntimeMonitor } from "./desktop-monitor.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
@@ -208,6 +212,10 @@ export function registerWorkbenchIpcHandlers(
       domain?: NotificationDomain,
     ) => Promise<DesktopNotificationResult>;
     readonly consumePendingNotificationNavigation?: () => DesktopNotificationTarget | null;
+    readonly credentialVault?: Pick<
+      SafeStorageCredentialVault,
+      "listSlots" | "saveSlot" | "deleteSlot"
+    >;
   },
 ): void {
   const assertTrusted = (event: IpcEventSenderLike): void => {
@@ -286,6 +294,30 @@ export function registerWorkbenchIpcHandlers(
   ipc.handle(TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION, (event) => {
     assertTrusted(event);
     return deps.consumePendingNotificationNavigation?.() ?? null;
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_LIST_SLOTS, (event): readonly EncryptedCredentialSlotSummary[] => {
+    assertTrusted(event);
+    return deps.credentialVault?.listSlots() ?? [];
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_SET, (event, input: unknown): EncryptedCredentialSlotSummary => {
+    assertTrusted(event);
+    if (!deps.credentialVault) {
+      throw new Error("Credential vault unavailable");
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid credential payload");
+    }
+    return deps.credentialVault.saveSlot(input as SaveEncryptedCredentialInput);
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_DELETE, (event, slotId: unknown): boolean => {
+    assertTrusted(event);
+    if (!deps.credentialVault || typeof slotId !== "string") {
+      return false;
+    }
+    return deps.credentialVault.deleteSlot(slotId);
   });
 }
 
@@ -816,6 +848,11 @@ export async function startElectronWorkbench(
     }
   });
 
+  const credentialVault = new SafeStorageCredentialVault({
+    filePath: path.join(args.dataDir ?? app.getPath("userData"), "credentials.enc.json"),
+    safeStorage,
+  });
+
   registerWorkbenchIpcHandlers(ipcMain, {
     getMainWindow: () => mainWindow,
     getConnection: () => currentConnection,
@@ -839,6 +876,7 @@ export async function startElectronWorkbench(
       pendingNavigation = null;
       return target;
     },
+    credentialVault,
   });
 
   async function openWorkbenchWindow(): Promise<void> {

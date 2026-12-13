@@ -1,0 +1,753 @@
+// @vitest-environment jsdom
+/**
+ * Phase 2B Desktop & Vela Workbench Tests:
+ * - SafeStorageCredentialVault OS encryption, SAFE_STORAGE_UNAVAILABLE refusal, zero secret leak in listSlots, and Electron IPC sender trust
+ * - Chart PositionTool trade-plan extraction, stop drag tighten vs widen classification, active barriers, and BacktestReport TradeExecution mapping
+ * - ExecutionAccountPanel (mode switcher, balances, rounds, fast interventions, widen confirmation, two-phase ledger, Trade Journal R-leakage)
+ * - ProposalDraftInboxPanel (structured trade_plan approval with expectedVersion/contentHash + DRAFT_STALE retry)
+ * - ResearchPanel Full-Cost Backtest tab (SVG 6-dim waterfall, equity curve, metrics, chart trade replay toggle)
+ */
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
+import {
+  assertDecimalStr,
+  NOOP_HEALTH_READER,
+  type BacktestJobRecord,
+  type BacktestReport,
+  type PositionRound,
+  type ProposalDraft,
+  type SubAccountSummary,
+} from "@talaria/types";
+import type { SerializedDrawing } from "@talaria/vela";
+import {
+  buildActiveRoundBarrierPriceLines,
+  classifyStopDragIntervention,
+  extractPositionToolPlanCandidate,
+  projectBacktestReportToTradeExecutions,
+} from "../src/chart/execution-chart-helpers.js";
+import { SafeStorageCredentialVault } from "../src/electron/credential-vault.js";
+import { registerWorkbenchIpcHandlers } from "../src/electron/main.js";
+import { ExecutionAccountPanel } from "../src/renderer/components/ExecutionAccountPanel.js";
+import { ProposalDraftInboxPanel } from "../src/renderer/components/ProposalDraftInboxPanel.js";
+import { ResearchPanel } from "../src/renderer/components/ResearchPanel.js";
+import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
+import { GatewayHttpError } from "../src/renderer/lib/gateway-client.js";
+import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
+import { TALARIA_IPC_CHANNELS } from "../src/shared/bridge.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-p2-desktop-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeBaseContext(overrides: Partial<WorkbenchContextValue> = {}): WorkbenchContextValue {
+  const noop = async () => {};
+  return {
+    instrumentId: "BTC-USDT-PERP",
+    activeInstrument: null,
+    activeVenue: "binance",
+    timeframe: "1m",
+    venues: [],
+    venueCapabilities: [],
+    instruments: [],
+    theme: "dark",
+    locale: "en",
+    messages: getWorkbenchMessages("en"),
+    wsStatus: "connected",
+    systemMode: "ACTIVE",
+    keepDaemonOnClose: false,
+    loading: false,
+    errorBanner: null,
+    bars: [],
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    latestDerivatives: {},
+    latestOrderBook: null,
+    recentLiquidations: [],
+    microstructureCoverage: null,
+    pinnedCollectors: [],
+    feedStatuses: [],
+    downloadJobs: [],
+    localDatasets: [],
+    viewingCacheStats: null,
+    overlays: [],
+    filteredOverlays: [],
+    activeSources: ["HUMAN", "SCRIPT", "AI"],
+    activeKindGroups: ["KEY_LEVEL", "MARKET_STRUCTURE", "TRENDLINE", "CHANNEL", "ANNOTATION", "DRAWING"],
+    plugins: [],
+    drafts: [],
+    alerts: [],
+    triggers: [],
+    audits: [],
+    inspectedSnapshot: null,
+    systemHealth: NOOP_HEALTH_READER.getSummary(),
+    setInstrumentId: () => {},
+    setTimeframe: () => {},
+    discoverVenueInstruments: async () => [],
+    selectInstrumentFromVenue: noop,
+    setLocale: () => {},
+    toggleLocale: () => {},
+    toggleTheme: () => {},
+    toggleKeepDaemonOnClose: noop,
+    toggleSourceFilter: () => {},
+    toggleKindGroupFilter: () => {},
+    togglePlugin: noop,
+    addHumanKeyLevel: noop,
+    editOverlayAsHuman: noop,
+    reviewDraft: noop,
+    createAlertRule: noop,
+    disableAlertRule: noop,
+    inspectSnapshot: noop,
+    clearInspectedSnapshot: () => {},
+    triggerLatchingStop: noop,
+    releaseLatchingStop: noop,
+    openDownloadsModal: () => {},
+    enqueueDownloadJob: async () => ({}) as never,
+    controlDownloadJob: noop,
+    refreshLocalDatasets: noop,
+    syncLocalDatasets: async () => ({}) as never,
+    togglePinnedCollector: noop,
+    refreshAll: noop,
+    ...overrides,
+  };
+}
+
+describe("Phase 2B Desktop & Vela Execution Workbench", () => {
+  it("encrypts API credentials with safeStorage, refuses plaintext when unavailable, never leaks secrets on listSlots, and enforces IPC trust", () => {
+    const dir = makeTempDir();
+    const vaultFile = path.join(dir, "credentials.enc.json");
+
+    const xorSafeStorage = (available: boolean) => ({
+      isEncryptionAvailable: () => available,
+      encryptString: (plain: string) =>
+        Buffer.from(Buffer.from(plain, "utf8").map((b) => b ^ 0x5a)),
+      decryptString: (cipher: Buffer) =>
+        Buffer.from(cipher.map((b) => b ^ 0x5a)).toString("utf8"),
+    });
+
+    const unavailableVault = new SafeStorageCredentialVault({
+      filePath: vaultFile,
+      safeStorage: xorSafeStorage(false),
+    });
+    expect(() =>
+      unavailableVault.saveSlot({
+        slotId: "live-binance",
+        venue: "binance",
+        label: "Binance Live",
+        apiKey: "secret-key",
+        apiSecret: "secret-val",
+      }),
+    ).toThrow(/SAFE_STORAGE_UNAVAILABLE/);
+
+    const vault = new SafeStorageCredentialVault({
+      filePath: vaultFile,
+      safeStorage: xorSafeStorage(true),
+      now: () => 1_700_000_000_000,
+    });
+    const saved = vault.saveSlot({
+      slotId: "live-okx",
+      venue: "okx",
+      label: "OKX Main",
+      apiKey: "okx-api-1",
+      apiSecret: "okx-sec-1",
+      passphrase: "pass-1",
+    });
+    expect(saved.encryptedWithSafeStorage).toBe(true);
+    expect(statSync(vaultFile).mode & 0o777).toBe(0o600);
+
+    const listed = vault.listSlots();
+    expect(listed).toHaveLength(1);
+    expect(JSON.stringify(listed)).not.toContain("okx-api-1");
+    expect(JSON.stringify(listed)).not.toContain("okx-sec-1");
+    expect(JSON.stringify(listed)).not.toContain("pass-1");
+
+    expect(vault.readDecryptedSlot("live-okx")?.passphrase).toBe("pass-1");
+
+    const mainFrame = { frameId: 1 };
+    const subFrame = { frameId: 2 };
+    const webContents = { mainFrame };
+    const handlers = new Map<string, (ev: { sender?: unknown; senderFrame?: unknown }, ...a: unknown[]) => unknown>();
+    registerWorkbenchIpcHandlers(
+      { handle: (ch, fn) => handlers.set(ch, fn) },
+      {
+        getMainWindow: () => ({ isDestroyed: () => false, webContents }),
+        getConnection: () => ({ baseUrl: "http://127.0.0.1:4100", wsUrl: "ws://127.0.0.1:4100/ws/events", humanToken: "tok" }),
+        getKeepDaemonOnClose: () => false,
+        setKeepDaemonOnClose: () => {},
+        credentialVault: vault,
+      },
+    );
+    const untrusted = { sender: webContents, senderFrame: subFrame };
+    const trusted = { sender: webContents, senderFrame: mainFrame };
+    for (const ch of [
+      TALARIA_IPC_CHANNELS.CREDENTIAL_LIST_SLOTS,
+      TALARIA_IPC_CHANNELS.CREDENTIAL_SET,
+      TALARIA_IPC_CHANNELS.CREDENTIAL_DELETE,
+    ]) {
+      expect(() => handlers.get(ch)!(untrusted, "live-okx")).toThrow(/Untrusted IPC sender/);
+    }
+    expect(handlers.get(TALARIA_IPC_CHANNELS.CREDENTIAL_LIST_SLOTS)!(trusted)).toHaveLength(1);
+    expect(handlers.get(TALARIA_IPC_CHANNELS.CREDENTIAL_DELETE)!(trusted, "live-okx")).toBe(true);
+  });
+
+  it("extracts PositionTool trade plans, classifies stop drag tighten vs widen, and builds Vela barriers & backtest TradeExecution markers", () => {
+    const drawing: SerializedDrawing = {
+      id: "pos-1",
+      type: "position",
+      paneId: "price",
+      anchors: [
+        { time: 1_700_000_000_000, price: 50000 },
+        { time: 1_700_000_060_000, price: 49000 },
+        { time: 1_700_000_120_000, price: 53000 },
+      ],
+      style: {},
+      locked: false,
+      visible: true,
+      zIndex: 0,
+      createdAt: 1_700_000_000_000,
+      props: { riskPercent: 1.5 },
+    } as unknown as SerializedDrawing;
+
+    const candidate = extractPositionToolPlanCandidate(drawing, "BTC-USDT-PERP", "paper-default", 1_700_000_000_000);
+    expect(candidate?.direction).toBe("long");
+    expect(candidate?.sizingRequest.entryPrice).toBe("50000");
+    expect(candidate?.sizingRequest.stopLossPrice).toBe("49000");
+    expect(candidate?.sizingRequest.takeProfitPrice).toBe("53000");
+    expect(candidate?.sizingRequest.rUnitPct).toBe("1.5");
+
+    expect(
+      classifyStopDragIntervention(
+        { direction: "long", stopLossPrice: assertDecimalStr("49000") },
+        assertDecimalStr("49500"),
+      ),
+    ).toEqual({ kind: "TIGHTEN_STOP", requiresConfirm: false });
+
+    expect(
+      classifyStopDragIntervention(
+        { direction: "long", stopLossPrice: assertDecimalStr("49000") },
+        assertDecimalStr("48500"),
+      ),
+    ).toEqual({ kind: "WIDEN_STOP", requiresConfirm: true });
+
+    expect(
+      classifyStopDragIntervention(
+        { direction: "short", stopLossPrice: assertDecimalStr("51000") },
+        assertDecimalStr("50500"),
+      ),
+    ).toEqual({ kind: "TIGHTEN_STOP", requiresConfirm: false });
+
+    const round: PositionRound = {
+      roundId: "r-1",
+      subAccountId: "paper-default",
+      instrumentId: "BTC-USDT-PERP",
+      direction: "long",
+      mode: "paper",
+      marginMode: "isolated",
+      status: "ACTIVE_PROTECTED",
+      source: "HUMAN",
+      entryAvgPrice: assertDecimalStr("50000"),
+      plannedEntryPrice: assertDecimalStr("50000"),
+      currentQty: assertDecimalStr("0.1"),
+      peakQty: assertDecimalStr("0.1"),
+      lastEntrySliceQty: assertDecimalStr("0.1"),
+      addOnCount: 0,
+      stopLossPrice: assertDecimalStr("49000"),
+      initialStopLossPrice: assertDecimalStr("49000"),
+      takeProfitTargets: [{ price: assertDecimalStr("52000"), ratioPct: assertDecimalStr("100") }],
+      openedTs: 1_700_000_000_000,
+      leverage: 10,
+      lockedMargin: assertDecimalStr("500"),
+      plannedRiskAmount: assertDecimalStr("100"),
+      initialRiskAmount: assertDecimalStr("100"),
+      realizedPnl: assertDecimalStr("0"),
+      unrealizedPnl: assertDecimalStr("50"),
+      totalFees: assertDecimalStr("5"),
+      netFunding: assertDecimalStr("-1"),
+      liquidationPenalty: assertDecimalStr("0"),
+      slippageCost: assertDecimalStr("1"),
+      latencyDriftCost: assertDecimalStr("0"),
+      interventionCount: 0,
+      complianceStatus: "COMPLIANT",
+      ledgerSeq: 4,
+    };
+    const barriers = buildActiveRoundBarrierPriceLines([round], "BTC-USDT-PERP");
+    expect(barriers.map((b) => b.title)).toEqual(["ENTRY (LONG)", "HARD SL", "TP 1"]);
+
+    const report: BacktestReport = {
+      runId: "bt-1",
+      deterministicDigest: "abc",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_000_900_000,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10100"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("120"),
+        latencyDriftCost: assertDecimalStr("5"),
+        slippageCost: assertDecimalStr("5"),
+        tradingFees: assertDecimalStr("10"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("100"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: {
+        netPnl: assertDecimalStr("100"),
+        netReturnPct: assertDecimalStr("1"),
+        cagrPct: assertDecimalStr("12"),
+        maxDrawdown: assertDecimalStr("50"),
+        maxDrawdownPct: assertDecimalStr("0.5"),
+        maxUnderwaterMs: 600_000,
+        calmarRatio: assertDecimalStr("4.0"),
+        sharpeRatio: assertDecimalStr("2.1"),
+        sortinoRatio: assertDecimalStr("3.0"),
+        profitFactor: assertDecimalStr("99"),
+        totalRounds: 1,
+        wins: 1,
+        losses: 0,
+        even: 0,
+        winRatePct: assertDecimalStr("100"),
+        payoffRatio: assertDecimalStr("2.0"),
+        meanR: assertDecimalStr("1.0"),
+        medianR: assertDecimalStr("1.0"),
+        maxConsecutiveLosses: 0,
+        meanMfePct: assertDecimalStr("2.0"),
+        meanMaePct: assertDecimalStr("0.2"),
+        meanHoldingMs: 600_000,
+        costToGrossRatio: assertDecimalStr("0.1"),
+        turnoverNotional: assertDecimalStr("10000"),
+        buyHoldReturnPct: assertDecimalStr("0.5"),
+        buyHoldPnl: assertDecimalStr("50"),
+        outperformancePct: assertDecimalStr("0.5"),
+      },
+      trades: [
+        {
+          roundId: "bt-r1",
+          side: "long",
+          entryTs: 1_700_000_100_000,
+          exitTs: 1_700_000_700_000,
+          entryPrice: assertDecimalStr("50000"),
+          exitPrice: assertDecimalStr("51000"),
+          qty: assertDecimalStr("0.1"),
+          stopLossPrice: assertDecimalStr("49000"),
+          status: "CLOSED",
+          grossPnl: assertDecimalStr("110"),
+          netPnl: assertDecimalStr("100"),
+          fees: assertDecimalStr("10"),
+          slippageCost: assertDecimalStr("0"),
+          latencyDriftCost: assertDecimalStr("0"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("1.0"),
+          mfePct: assertDecimalStr("2.0"),
+          maePct: assertDecimalStr("0.2"),
+          holdingMs: 600_000,
+          exitReason: "TAKE_PROFIT",
+        },
+      ],
+      equityCurve: [
+        {
+          tsEvent: 1_700_000_100_000,
+          equity: assertDecimalStr("10000"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10000"),
+        },
+        {
+          tsEvent: 1_700_000_700_000,
+          equity: assertDecimalStr("10100"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10050"),
+        },
+      ],
+      orderBookCoveragePct: assertDecimalStr("0"),
+      warnings: [],
+    };
+
+    const markers = projectBacktestReportToTradeExecutions(report);
+    expect(markers).toHaveLength(2);
+    expect(markers[0]).toMatchObject({ kind: "entry", side: "buy", price: 50000 });
+    expect(markers[1]).toMatchObject({ kind: "exit", side: "sell", price: 51000, label: "TAKE_PROFIT" });
+  });
+
+  it("renders ExecutionAccountPanel, DraftInbox trade_plan + DRAFT_STALE retry, and ResearchPanel Backtest SVG + Replay", async () => {
+    const interveneMock = vi.fn(async () => ({
+      commandId: "cmd-1",
+      roundId: "r-1",
+      kind: "TIGHTEN_STOP" as const,
+      status: "APPLIED" as const,
+      message: "ok",
+      ledgerSeq: 5,
+    }));
+    const reconcileMock = vi.fn(async () => {});
+    const setModeMock = vi.fn(async () => {});
+    const enterReplayMock = vi.fn();
+
+    const summary: SubAccountSummary = {
+      config: {
+        subAccountId: "paper-default",
+        displayName: "Paper Default",
+        mode: "paper",
+        venue: "binance",
+        marginMode: "isolated",
+        positionMode: "one_way",
+        initialBalance: assertDecimalStr("10000"),
+        quoteAsset: "USDT",
+        maxLeverage: 20,
+        maxCompositeLeverage: assertDecimalStr("10"),
+        defaultRUnitPct: assertDecimalStr("1"),
+        maxSingleRPct: assertDecimalStr("2"),
+        maxOpenRiskR: assertDecimalStr("5"),
+        maxClusterRiskR: assertDecimalStr("3"),
+        minNetRR: assertDecimalStr("1"),
+        liqSafetyBufferPct: assertDecimalStr("1"),
+        dailyLossLimitPct: assertDecimalStr("5"),
+        peakDrawdownSoftPct: assertDecimalStr("8"),
+        peakDrawdownHardPct: assertDecimalStr("15"),
+        maxConsecutiveLosses: 4,
+        highVolPercentileThreshold: assertDecimalStr("85"),
+        highVolRiskScale: assertDecimalStr("0.5"),
+        minProfitRForBreakeven: assertDecimalStr("0.5"),
+        active: true,
+        createdTs: 1_700_000_000_000,
+        updatedTs: 1_700_000_000_000,
+      },
+      balances: {
+        EQUITY_CAPITAL: assertDecimalStr("-10000"),
+        ASSET_AVAILABLE: assertDecimalStr("9500"),
+        ASSET_PENDING_RESERVE: assertDecimalStr("0"),
+        ASSET_MARGIN_LOCKED: assertDecimalStr("500"),
+        PNL_REALIZED: assertDecimalStr("0"),
+        EXPENSE_TRADING_FEE: assertDecimalStr("0"),
+        REBATE_TRADING_FEE: assertDecimalStr("0"),
+        INCOME_FUNDING: assertDecimalStr("0"),
+        EXPENSE_FUNDING: assertDecimalStr("0"),
+        EXPENSE_LIQUIDATION_PENALTY: assertDecimalStr("0"),
+      },
+      equity: assertDecimalStr("10000"),
+      unrealizedPnl: assertDecimalStr("0"),
+      compositeLeverage: assertDecimalStr("0.5"),
+      openRiskR: assertDecimalStr("1"),
+      dailyPnl: assertDecimalStr("0"),
+      peakEquity: assertDecimalStr("10000"),
+      drawdownPct: assertDecimalStr("0"),
+      consecutiveLosses: 1,
+      activeRoundCount: 1,
+      ledgerSeq: 4,
+    };
+
+    const round: PositionRound = {
+      roundId: "r-1",
+      subAccountId: "paper-default",
+      instrumentId: "BTC-USDT-PERP",
+      direction: "long",
+      mode: "paper",
+      marginMode: "isolated",
+      status: "ACTIVE_PROTECTED",
+      source: "HUMAN",
+      entryAvgPrice: assertDecimalStr("50000"),
+      plannedEntryPrice: assertDecimalStr("50000"),
+      currentQty: assertDecimalStr("0.1"),
+      peakQty: assertDecimalStr("0.1"),
+      lastEntrySliceQty: assertDecimalStr("0.1"),
+      addOnCount: 0,
+      stopLossPrice: assertDecimalStr("49000"),
+      initialStopLossPrice: assertDecimalStr("49000"),
+      takeProfitTargets: [],
+      openedTs: 1_700_000_000_000,
+      leverage: 10,
+      lockedMargin: assertDecimalStr("500"),
+      plannedRiskAmount: assertDecimalStr("100"),
+      initialRiskAmount: assertDecimalStr("100"),
+      realizedPnl: assertDecimalStr("0"),
+      unrealizedPnl: assertDecimalStr("20"),
+      totalFees: assertDecimalStr("5"),
+      netFunding: assertDecimalStr("0"),
+      liquidationPenalty: assertDecimalStr("0"),
+      slippageCost: assertDecimalStr("1"),
+      latencyDriftCost: assertDecimalStr("0"),
+      interventionCount: 0,
+      complianceStatus: "COMPLIANT",
+      ledgerSeq: 4,
+    };
+
+    const completedBtReport: BacktestReport = {
+      runId: "bt-ui-1",
+      deterministicDigest: "digest-ui",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_000_600_000,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10250"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("300"),
+        latencyDriftCost: assertDecimalStr("10"),
+        slippageCost: assertDecimalStr("15"),
+        tradingFees: assertDecimalStr("20"),
+        netFunding: assertDecimalStr("-5"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("250"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: {
+        netPnl: assertDecimalStr("250"),
+        netReturnPct: assertDecimalStr("2.5"),
+        cagrPct: assertDecimalStr("25"),
+        maxDrawdown: assertDecimalStr("40"),
+        maxDrawdownPct: assertDecimalStr("0.4"),
+        maxUnderwaterMs: 300_000,
+        calmarRatio: assertDecimalStr("5.0"),
+        sharpeRatio: assertDecimalStr("2.4"),
+        sortinoRatio: assertDecimalStr("3.1"),
+        profitFactor: assertDecimalStr("99"),
+        totalRounds: 1,
+        wins: 1,
+        losses: 0,
+        even: 0,
+        winRatePct: assertDecimalStr("100"),
+        payoffRatio: assertDecimalStr("2.5"),
+        meanR: assertDecimalStr("2.5"),
+        medianR: assertDecimalStr("2.5"),
+        maxConsecutiveLosses: 0,
+        meanMfePct: assertDecimalStr("5"),
+        meanMaePct: assertDecimalStr("0.2"),
+        meanHoldingMs: 300_000,
+        costToGrossRatio: assertDecimalStr("0.15"),
+        turnoverNotional: assertDecimalStr("10000"),
+        buyHoldReturnPct: assertDecimalStr("1.0"),
+        buyHoldPnl: assertDecimalStr("100"),
+        outperformancePct: assertDecimalStr("1.5"),
+      },
+      trades: [
+        {
+          roundId: "bt-r1",
+          side: "long",
+          entryTs: 1_700_000_100_000,
+          exitTs: 1_700_000_400_000,
+          entryPrice: assertDecimalStr("50000"),
+          exitPrice: assertDecimalStr("52500"),
+          qty: assertDecimalStr("0.1"),
+          stopLossPrice: assertDecimalStr("49000"),
+          status: "CLOSED",
+          grossPnl: assertDecimalStr("280"),
+          netPnl: assertDecimalStr("250"),
+          fees: assertDecimalStr("20"),
+          slippageCost: assertDecimalStr("10"),
+          latencyDriftCost: assertDecimalStr("0"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("2.5"),
+          mfePct: assertDecimalStr("5"),
+          maePct: assertDecimalStr("0.2"),
+          holdingMs: 300_000,
+          exitReason: "TAKE_PROFIT",
+        },
+      ],
+      equityCurve: [
+        {
+          tsEvent: 1_700_000_100_000,
+          equity: assertDecimalStr("10000"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10000"),
+        },
+        {
+          tsEvent: 1_700_000_400_000,
+          equity: assertDecimalStr("10250"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10100"),
+        },
+      ],
+      orderBookCoveragePct: assertDecimalStr("0"),
+      warnings: [],
+    };
+
+    const submitBacktestMock = vi.fn(async (): Promise<BacktestJobRecord> => ({
+      jobId: "bt-job-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_000_600_000,
+      status: "completed",
+      progress: {
+        completedSets: 1,
+        totalSets: 1,
+        currentSetIndex: 0,
+        currentSetLabel: "base",
+        barsProcessed: 10,
+        totalBars: 10,
+        percent: 100,
+      },
+      createdTs: 1_700_000_600_000,
+      request: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_600_000,
+        strategy: {},
+      },
+      sets: [{ label: "base", strategy: {}, report: completedBtReport }],
+    }));
+
+    let reviewCalls = 0;
+    const reviewDraftMock = vi.fn(async (_id: string, _dec: string, opts?: { acknowledgeStale?: boolean }) => {
+      reviewCalls += 1;
+      if (reviewCalls === 1 && !opts?.acknowledgeStale) {
+        throw new GatewayHttpError(409, "DRAFT_STALE", "Price drifted 95 bps");
+      }
+    });
+
+    const tradePlanDraft: ProposalDraft = {
+      draftId: "draft-tp-1",
+      source: "AI",
+      principal: "EXTERNAL_AGENT",
+      instrumentId: "BTC-USDT-PERP",
+      snapshotId: "snap-1",
+      kind: "trade_plan",
+      title: "Breakout Long Plan",
+      rationale: "Support confirmed",
+      evidenceRefs: ["snap-1#bar"],
+      payload: {
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: "50000",
+        stopLossPrice: "49000",
+        takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+        leverage: 10,
+        marginMode: "isolated",
+        validUntilTs: 1_800_000_000_000,
+      },
+      status: "PENDING_REVIEW",
+      version: 1,
+      contentHash: "a".repeat(64),
+      createdTs: 1_700_000_000_000,
+    };
+
+    const ctx = makeBaseContext({
+      accountSummary: summary,
+      executionRounds: [round],
+      ledgerTransfers: [
+        {
+          transferId: "tr-1",
+          subAccountId: "paper-default",
+          venue: "binance",
+          asset: "USDT",
+          status: "posted",
+          purpose: "ENTRY_MARGIN",
+          amount: assertDecimalStr("500"),
+          createdTs: 1_700_000_000_000,
+          seq: 2,
+          entries: [],
+        },
+      ],
+      tradeJournalSummary: {
+        subAccountId: "paper-default",
+        totalTrades: 2,
+        compliantTrades: 1,
+        violationTrades: 1,
+        compliantPnl: assertDecimalStr("300"),
+        violationPnl: assertDecimalStr("-120"),
+        compliantTotalR: assertDecimalStr("3.0"),
+        violationTotalR: assertDecimalStr("-1.2"),
+        totalComplianceLeakageR: assertDecimalStr("1.5"),
+      },
+      tradeJournalEntries: [
+        {
+          journalId: "j-1",
+          subAccountId: "paper-default",
+          roundId: "r-viol",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          source: "HUMAN",
+          complianceStatus: "VIOLATION_WIDENED_STOP",
+          plannedR: assertDecimalStr("1.0"),
+          actualR: assertDecimalStr("-1.2"),
+          complianceLeakageR: assertDecimalStr("1.5"),
+          realizedNetPnl: assertDecimalStr("-120"),
+          interventionCount: 1,
+          interventionsSummary: "WIDEN_STOP",
+          openedTs: 1_700_000_000_000,
+          closedTs: 1_700_000_300_000,
+        },
+      ],
+      drafts: [tradePlanDraft],
+      setTradingMode: setModeMock,
+      interveneExecution: interveneMock,
+      reconcileExecutionVenue: reconcileMock,
+      reviewDraft: reviewDraftMock as never,
+      submitBacktestJob: submitBacktestMock,
+      enterBacktestTradeReplay: enterReplayMock,
+      exitBacktestTradeReplay: vi.fn(),
+    });
+
+    const { container } = render(
+      <WorkbenchContext.Provider value={ctx}>
+        <ExecutionAccountPanel compactHeader />
+        <ProposalDraftInboxPanel compactHeader />
+        <ResearchPanel compactHeader />
+      </WorkbenchContext.Provider>,
+    );
+
+    const execPanel = within(container).getByTestId("panel-execution");
+    expect(within(execPanel).getByTestId("execution-account-summary").textContent).toContain("10000");
+
+    // Trigger MOVE_TO_BREAKEVEN directly
+    fireEvent.click(within(execPanel).getByTestId("execution-MOVE_TO_BREAKEVEN-r-1"));
+    await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(1));
+
+    // Attempt widen stop -> requires confirmation dialog
+    fireEvent.change(within(execPanel).getByTestId("execution-stop-input-r-1"), {
+      target: { value: "48500" },
+    });
+    fireEvent.click(within(execPanel).getByTestId("execution-stop-btn-r-1"));
+    expect(within(execPanel).getByTestId("execution-widen-confirm-r-1")).toBeTruthy();
+    fireEvent.click(within(execPanel).getByTestId("execution-widen-confirm-btn-r-1"));
+    await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(2));
+
+    // Switch to Ledger & Trade Journal tabs
+    fireEvent.click(within(execPanel).getByTestId("execution-tab-ledger"));
+    expect(within(execPanel).getByTestId("execution-ledger-transfer-tr-1")).toBeTruthy();
+
+    fireEvent.click(within(execPanel).getByTestId("execution-tab-journal"));
+    expect(within(execPanel).getByTestId("execution-journal-summary").textContent).toContain("1.5R");
+    expect(within(execPanel).getByTestId("execution-journal-entry-j-1")).toBeTruthy();
+
+    // ProposalDraftInboxPanel structured trade_plan + DRAFT_STALE retry
+    const inbox = within(container).getByTestId("panel-draft-inbox");
+    expect(within(inbox).getByTestId("draft-trade-plan-preview").textContent).toContain("LONG MARKET");
+    fireEvent.click(within(inbox).getByText("Confirm & Promote"));
+    await waitFor(() => expect(within(inbox).getByTestId("draft-stale-warning")).toBeTruthy());
+    fireEvent.click(within(inbox).getByTestId("draft-stale-ack-btn"));
+    await waitFor(() => expect(reviewDraftMock).toHaveBeenCalledTimes(2));
+
+    // ResearchPanel Full-Cost Backtest tab
+    const research = within(container).getByTestId("panel-research");
+    fireEvent.click(within(research).getByTestId("research-tab-backtest"));
+    fireEvent.click(within(research).getByTestId("backtest-submit-btn"));
+    await waitFor(() => expect(within(research).getByTestId("backtest-waterfall-svg")).toBeTruthy());
+    expect(within(research).getByTestId("backtest-waterfall-residual").textContent).toContain("0");
+    expect(within(research).getByTestId("backtest-equity-svg")).toBeTruthy();
+    fireEvent.click(within(research).getByTestId("backtest-chart-replay-btn"));
+    expect(enterReplayMock).toHaveBeenCalledWith(completedBtReport);
+  });
+});

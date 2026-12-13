@@ -3,6 +3,10 @@ import type {
   AlertRule,
   AlertTriggerEvent,
   AuditRecord,
+  BacktestJobRecord,
+  BacktestJobSummary,
+  BacktestReport,
+  BacktestRequest,
   BarRecord,
   ChartOverlay,
   ChartOverlayGeometry,
@@ -17,11 +21,14 @@ import type {
   DerivativeRecord,
   DownloadJob,
   EvidenceSnapshot,
+  ExecutionIntervention,
+  ExecutionInterventionReceipt,
   FeedStreamStatus,
   IncrementalSyncResult,
   IndicatorConditionOperator,
   IndicatorOperand,
   Instrument,
+  LedgerTransfer,
   LiquidationRecord,
   LocalDatasetSummary,
   MarketBriefing,
@@ -30,16 +37,25 @@ import type {
   OutputSource,
   PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
+  PositionRound,
   ProposalDraft,
+  ReconciliationReport,
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
   SetWebhookConfigInput,
+  SizingDecision,
+  SizingPreviewRequest,
   SnapshotReplayParameterSource,
+  SubAccountConfig,
+  SubAccountSummary,
   SystemAnomalyRecord,
   SystemHealthSummary,
   SystemTradingMode,
   Timeframe,
+  TradeJournalEntry,
+  TradeJournalSummary,
+  TradePlanPayload,
   TriggerWakeupInput,
   TriggerWakeupResult,
   UpdateWakeupStatusInput,
@@ -57,6 +73,7 @@ import type {
 import type {
   HumanOverlayEditInput,
   PluginDescriptor,
+  ReviewDraftOptions,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
@@ -198,6 +215,16 @@ export interface WorkbenchContextValue {
   readonly wakeupFocus?: WakeupFocusState;
   readonly recentWakeups?: readonly WakeupEvent[];
   readonly webhookState?: WebhookState | null;
+  readonly subAccounts?: readonly SubAccountConfig[];
+  readonly activeSubAccountId?: string;
+  readonly setActiveSubAccountId?: (subAccountId: string) => void;
+  readonly accountSummary?: SubAccountSummary | null;
+  readonly executionRounds?: readonly PositionRound[];
+  readonly ledgerTransfers?: readonly LedgerTransfer[];
+  readonly tradeJournalEntries?: readonly TradeJournalEntry[];
+  readonly tradeJournalSummary?: TradeJournalSummary | null;
+  readonly reconciliationReports?: readonly ReconciliationReport[];
+  readonly activeBacktestReplay?: BacktestReport | null;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -230,7 +257,11 @@ export interface WorkbenchContextValue {
   deactivateOverlay?(overlayId: string): Promise<void>;
   deactivateBriefing?(briefingId: string): Promise<void>;
   clearAiOutputs?(): Promise<void>;
-  reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
+  reviewDraft(
+    draftId: string,
+    decision: "APPROVED" | "REJECTED",
+    options?: ReviewDraftOptions,
+  ): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   openIndicatorAlertComposer?(prefill: IndicatorAlertPrefill): void;
   clearIndicatorAlertPrefill?(): void;
@@ -280,6 +311,25 @@ export interface WorkbenchContextValue {
   toggleNotificationSettings?(): void;
   refreshSystemHealth?(): Promise<boolean | void>;
   clearAiUnreadCount?(): void;
+  refreshExecutionState?(): Promise<void>;
+  setTradingMode?(mode: SystemTradingMode, reason: string): Promise<void>;
+  previewPositionSizing?(request: SizingPreviewRequest): Promise<SizingDecision | null>;
+  submitTradePlanDraft?(input: {
+    readonly instrumentId: string;
+    readonly title: string;
+    readonly rationale: string;
+    readonly payload: TradePlanPayload;
+  }): Promise<ProposalDraft | null>;
+  interveneExecution?(
+    intervention: ExecutionIntervention,
+  ): Promise<ExecutionInterventionReceipt | null>;
+  reconcileExecutionVenue?(subAccountId?: string): Promise<void>;
+  submitBacktestJob?(request: BacktestRequest): Promise<BacktestJobRecord>;
+  listBacktestJobs?(limit?: number): Promise<readonly BacktestJobSummary[]>;
+  getBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  cancelBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  enterBacktestTradeReplay?(report: BacktestReport): void;
+  exitBacktestTradeReplay?(): void;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

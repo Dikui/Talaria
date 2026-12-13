@@ -10,6 +10,10 @@ import {
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
+  type BacktestJobRecord,
+  type BacktestJobSummary,
+  type BacktestReport,
+  type BacktestRequest,
   type BarRecord,
   type ChartOverlay,
   type ClearViewingCacheResult,
@@ -24,10 +28,13 @@ import {
   type DesktopNotificationConfig,
   type DownloadJob,
   type EvidenceSnapshot,
+  type ExecutionIntervention,
+  type ExecutionInterventionReceipt,
   type FeedStreamStatus,
   type IncrementalSyncResult,
   type IndicatorOperand,
   type Instrument,
+  type LedgerTransfer,
   type LiquidationRecord,
   type LocalDatasetSummary,
   type MarketBriefing,
@@ -38,16 +45,25 @@ import {
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
+  type PositionRound,
   type ProposalDraft,
+  type ReconciliationReport,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type SetWebhookConfigInput,
+  type SizingDecision,
+  type SizingPreviewRequest,
   type SnapshotReplayPayload,
+  type SubAccountConfig,
+  type SubAccountSummary,
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type SystemTradingMode,
   type Timeframe,
+  type TradeJournalEntry,
+  type TradeJournalSummary,
+  type TradePlanPayload,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
   type UpdateWakeupStatusInput,
@@ -104,6 +120,7 @@ import {
   GatewayHttpError,
   type HumanOverlayEditInput,
   type PluginDescriptor,
+  type ReviewDraftOptions,
   type TalariaGatewayClient,
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
@@ -440,6 +457,19 @@ export function App({
   const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
+  const [subAccounts, setSubAccounts] = useState<readonly SubAccountConfig[]>([]);
+  const [activeSubAccountId, setActiveSubAccountId] = useState<string>("paper-default");
+  const activeSubAccountIdRef = useRef<string>(activeSubAccountId);
+  activeSubAccountIdRef.current = activeSubAccountId;
+  const [accountSummary, setAccountSummary] = useState<SubAccountSummary | null>(null);
+  const [executionRounds, setExecutionRounds] = useState<readonly PositionRound[]>([]);
+  const [ledgerTransfers, setLedgerTransfers] = useState<readonly LedgerTransfer[]>([]);
+  const [tradeJournalEntries, setTradeJournalEntries] = useState<readonly TradeJournalEntry[]>([]);
+  const [tradeJournalSummary, setTradeJournalSummary] = useState<TradeJournalSummary | null>(null);
+  const [reconciliationReports, setReconciliationReports] = useState<
+    readonly ReconciliationReport[]
+  >([]);
+  const [activeBacktestReplay, setActiveBacktestReplay] = useState<BacktestReport | null>(null);
   const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
     NOOP_HEALTH_READER.getSummary(),
   );
@@ -1431,6 +1461,7 @@ export function App({
       knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
       setViewingCacheStats(viewingCacheStatsRes);
+      void refreshExecutionState();
       bootstrappedRef.current = true;
 
       const [barsView, chartState] = await Promise.all([barsPromise, chartStatePromise]);
@@ -1921,6 +1952,17 @@ export function App({
           }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
+          void refreshExecutionState();
+        } else if (
+          event.type === "execution.round_updated" ||
+          event.type === "execution.order_updated" ||
+          event.type === "execution.fill" ||
+          event.type === "execution.ledger_posted" ||
+          event.type === "execution.intervention" ||
+          event.type === "execution.journal_recorded" ||
+          event.type === "execution.reconciliation"
+        ) {
+          void refreshExecutionState();
         } else if (event.type === "system.health") {
           setSystemHealth(event.summary);
         } else if (event.type === "system.anomaly") {
@@ -2309,10 +2351,63 @@ export function App({
     });
   }, [briefings, gatewayClient, overlays, runMutation]);
 
+  const refreshExecutionState = useCallback(
+    async (subIdOverride?: string) => {
+      const targetSub = subIdOverride ?? activeSubAccountIdRef.current ?? "paper-default";
+      try {
+        const [
+          accounts,
+          summary,
+          rounds,
+          transfers,
+          journal,
+          journalSum,
+          reconcileList,
+          sysState,
+        ] = await Promise.all([
+          gatewayClient.listSubAccounts ? gatewayClient.listSubAccounts().catch(() => []) : Promise.resolve([]),
+          gatewayClient.getAccountSummary
+            ? gatewayClient.getAccountSummary(targetSub).catch(() => null)
+            : Promise.resolve(null),
+          gatewayClient.listExecutionRounds
+            ? gatewayClient.listExecutionRounds({ subAccountId: targetSub }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.listLedgerTransfers
+            ? gatewayClient.listLedgerTransfers({ subAccountId: targetSub, limit: 100 }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.listTradeJournal
+            ? gatewayClient.listTradeJournal({ subAccountId: targetSub, limit: 100 }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.getTradeJournalSummary
+            ? gatewayClient.getTradeJournalSummary(targetSub).catch(() => null)
+            : Promise.resolve(null),
+          gatewayClient.listReconciliationReports
+            ? gatewayClient.listReconciliationReports(targetSub, 20).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.getSystemState().catch(() => null),
+        ]);
+        setSubAccounts(accounts);
+        setAccountSummary(summary);
+        setExecutionRounds(rounds);
+        setLedgerTransfers(transfers);
+        setTradeJournalEntries(journal);
+        setTradeJournalSummary(journalSum);
+        setReconciliationReports(reconcileList);
+        if (sysState) {
+          setSystemMode(sysState.mode);
+        }
+      } catch {
+        // Execution state reads fail softly when running against a read-only mock
+      }
+    },
+    [gatewayClient],
+  );
+
   const reviewDraft = useCallback(
-    async (draftId: string, decision: "APPROVED" | "REJECTED") => {
-      await runMutation(async () => {
-        await gatewayClient.reviewDraft(draftId, decision);
+    async (draftId: string, decision: "APPROVED" | "REJECTED", options?: ReviewDraftOptions) => {
+      setErrorBanner(null);
+      try {
+        await gatewayClient.reviewDraft(draftId, decision, options);
         const market = activeMarketRef.current;
         const [draftList, auditList, overlayList] = await Promise.all([
           gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
@@ -2325,9 +2420,15 @@ export function App({
           ...cur,
           overlays: reconcileOverlays(overlayList, cur.overlays),
         }));
-      });
+        void refreshExecutionState();
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        if (error instanceof GatewayHttpError && error.code === "DRAFT_STALE") {
+          throw error;
+        }
+      }
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, refreshExecutionState],
   );
 
   const createAlertRule = useCallback(
@@ -2497,6 +2598,7 @@ export function App({
   const inspectSnapshot = useCallback(
     async (snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta) => {
       setErrorBanner(null);
+      setActiveBacktestReplay(null);
       try {
         if (gatewayClient.replaySnapshot) {
           const payload = await gatewayClient.replaySnapshot(snapshotId);
@@ -2907,6 +3009,147 @@ export function App({
     },
     [gatewayClient],
   );
+
+  const setTradingModeAction = useCallback(
+    async (mode: SystemTradingMode, reason: string) => {
+      if (!gatewayClient.setTradingMode) return;
+      await runMutation(async () => {
+        const res = await gatewayClient.setTradingMode!(mode, reason);
+        setSystemMode(res.mode);
+        await refreshExecutionState();
+      });
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const previewPositionSizing = useCallback(
+    async (request: SizingPreviewRequest): Promise<SizingDecision | null> => {
+      if (!gatewayClient.previewSizing) return null;
+      return gatewayClient.previewSizing(request);
+    },
+    [gatewayClient],
+  );
+
+  const submitTradePlanDraft = useCallback(
+    async (input: {
+      readonly instrumentId: string;
+      readonly title: string;
+      readonly rationale: string;
+      readonly payload: TradePlanPayload;
+    }): Promise<ProposalDraft | null> => {
+      if (!gatewayClient.submitDraft || !gatewayClient.freezeSnapshot) {
+        return null;
+      }
+      let created: ProposalDraft | null = null;
+      await runMutation(async () => {
+        const market = activeMarketRef.current;
+        const cutoffTs =
+          marketBarsRef.current.length > 0
+            ? marketBarsRef.current[marketBarsRef.current.length - 1]!.tsEvent
+            : Date.now();
+        const snap = await gatewayClient.freezeSnapshot!({
+          instrumentId: input.instrumentId,
+          timeframe: market.timeframe,
+          cutoffTs,
+          limitBars: 120,
+          includeDerivatives: false,
+          reason: "MANUAL_VIEW",
+        });
+        created = await gatewayClient.submitDraft!({
+          instrumentId: input.instrumentId,
+          snapshotId: snap.snapshotId,
+          kind: "trade_plan",
+          title: input.title,
+          rationale: input.rationale,
+          evidenceRefs: [`${snap.snapshotId}#bar`],
+          payload: { ...input.payload, snapshotId: snap.snapshotId },
+          source: "HUMAN",
+        });
+        const draftList = await gatewayClient.listDrafts(undefined, "PENDING_REVIEW");
+        setDrafts(draftList);
+      });
+      return created;
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const interveneExecutionAction = useCallback(
+    async (intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt | null> => {
+      if (!gatewayClient.interveneExecution) return null;
+      let receipt: ExecutionInterventionReceipt | null = null;
+      await runMutation(async () => {
+        receipt = await gatewayClient.interveneExecution!(intervention);
+        await refreshExecutionState();
+      });
+      return receipt;
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const reconcileExecutionVenueAction = useCallback(
+    async (subAccountId?: string) => {
+      if (!gatewayClient.reconcileExecutionVenue) return;
+      await runMutation(async () => {
+        await gatewayClient.reconcileExecutionVenue!(subAccountId ?? activeSubAccountIdRef.current);
+        await refreshExecutionState();
+      });
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const submitBacktestJobAction = useCallback(
+    async (request: BacktestRequest): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.submitBacktestJob) {
+        throw new Error("Backtest submission API not configured");
+      }
+      const job = await gatewayClient.submitBacktestJob(request);
+      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      return job;
+    },
+    [gatewayClient],
+  );
+
+  const listBacktestJobsAction = useCallback(
+    async (limit?: number): Promise<readonly BacktestJobSummary[]> => {
+      if (!gatewayClient.listBacktestJobs) return [];
+      return gatewayClient.listBacktestJobs(limit);
+    },
+    [gatewayClient],
+  );
+
+  const getBacktestJobAction = useCallback(
+    async (jobId: string): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.getBacktestJob) {
+        throw new Error("Backtest query API not configured");
+      }
+      return gatewayClient.getBacktestJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const cancelBacktestJobAction = useCallback(
+    async (jobId: string): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.cancelBacktestJob) {
+        throw new Error("Backtest cancel API not configured");
+      }
+      return gatewayClient.cancelBacktestJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const enterBacktestTradeReplay = useCallback(
+    (report: BacktestReport) => {
+      if (focusedReplayRef.current) {
+        exitSnapshotReplay();
+      }
+      setActiveBacktestReplay(report);
+    },
+    [exitSnapshotReplay],
+  );
+
+  const exitBacktestTradeReplay = useCallback(() => {
+    setActiveBacktestReplay(null);
+  }, []);
 
   const navigateToTimestamp = useCallback(
     async (
@@ -3445,6 +3688,31 @@ export function App({
     toggleNotificationSettings,
     refreshSystemHealth,
     clearAiUnreadCount,
+    subAccounts,
+    activeSubAccountId,
+    setActiveSubAccountId: (subId: string) => {
+      setActiveSubAccountId(subId);
+      void refreshExecutionState(subId);
+    },
+    accountSummary,
+    executionRounds,
+    ledgerTransfers,
+    tradeJournalEntries,
+    tradeJournalSummary,
+    reconciliationReports,
+    activeBacktestReplay,
+    refreshExecutionState,
+    setTradingMode: setTradingModeAction,
+    previewPositionSizing,
+    submitTradePlanDraft,
+    interveneExecution: interveneExecutionAction,
+    reconcileExecutionVenue: reconcileExecutionVenueAction,
+    submitBacktestJob: submitBacktestJobAction,
+    listBacktestJobs: listBacktestJobsAction,
+    getBacktestJob: getBacktestJobAction,
+    cancelBacktestJob: cancelBacktestJobAction,
+    enterBacktestTradeReplay,
+    exitBacktestTradeReplay,
   };
 
   const [statusbarNowTs, setStatusbarNowTs] = useState<number>(() => Date.now());

@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Bot, Layers, Sparkles } from "lucide-react";
-import { OUTPUT_SOURCES } from "@talaria/types";
+import { OUTPUT_SOURCES, TradePlanPayloadSchema } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { formatLocalTimestamp } from "../lib/format.js";
+import { GatewayHttpError } from "../lib/gateway-client.js";
 import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
 
 export interface ProposalDraftInboxPanelProps {
@@ -32,6 +33,37 @@ export function ProposalDraftInboxPanel({
   } = useWorkbench();
 
   const [clearingAi, setClearingAi] = useState(false);
+  const [staleDraftIds, setStaleDraftIds] = useState<Record<string, string>>({});
+
+  const approveWithConcurrency = async (
+    draft: (typeof drafts)[number],
+    acknowledgeStale = false,
+  ) => {
+    try {
+      await reviewDraft(draft.draftId, "APPROVED", {
+        ...(draft.version !== undefined ? { expectedVersion: draft.version } : {}),
+        ...(draft.contentHash !== undefined ? { expectedContentHash: draft.contentHash } : {}),
+        ...(acknowledgeStale ? { acknowledgeStale: true } : {}),
+        deliberationMs: Math.max(0, Date.now() - draft.createdTs),
+      });
+      setStaleDraftIds((prev) => {
+        if (!prev[draft.draftId]) return prev;
+        const copy = { ...prev };
+        delete copy[draft.draftId];
+        return copy;
+      });
+    } catch (error) {
+      const isStale =
+        (error instanceof GatewayHttpError && error.code === "DRAFT_STALE") ||
+        (error instanceof Error && error.message.includes("DRAFT_STALE"));
+      if (isStale) {
+        setStaleDraftIds((prev) => ({
+          ...prev,
+          [draft.draftId]: error instanceof Error ? error.message : "DRAFT_STALE",
+        }));
+      }
+    }
+  };
 
   const visibleBriefings = briefings.filter(
     (brief) => brief.active && activeSources.includes(brief.source),
@@ -249,9 +281,62 @@ export function ProposalDraftInboxPanel({
 
                 <h4 className="item-title wrap-anywhere">{draft.title}</h4>
                 <p className="draft-rationale wrap-anywhere">{draft.rationale}</p>
-                <div className="mono-small wrap-anywhere">
-                  {formatLocalizedDraftPayloadSummary(draft, locale)}
-                </div>
+                {draft.kind === "trade_plan" ? (
+                  (() => {
+                    const parsedPlan = TradePlanPayloadSchema.safeParse(draft.payload);
+                    if (!parsedPlan.success) {
+                      return (
+                        <div className="mono-small wrap-anywhere">
+                          {formatLocalizedDraftPayloadSummary(draft, locale)}
+                        </div>
+                      );
+                    }
+                    const tp = parsedPlan.data;
+                    return (
+                      <div
+                        className="mono-small"
+                        data-testid="draft-trade-plan-preview"
+                        style={{ marginBottom: 6 }}
+                      >
+                        <div>
+                          <strong>{tp.direction.toUpperCase()}</strong> {tp.entryType} @{" "}
+                          {tp.entryPrice ?? "MKT"} · SL: {tp.stopLossPrice} ·{" "}
+                          {tp.takeProfitTargets?.[0]
+                            ? `TP: ${tp.takeProfitTargets[0].price}`
+                            : "No TP"}
+                        </div>
+                        <div>
+                          Sizing: {tp.sizingMode} {tp.rUnitPct ? `(${tp.rUnitPct}R%)` : ""} ·{" "}
+                          {tp.marginMode ?? "isolated"} {tp.leverage ?? 10}x
+                          {draft.contentHash ? ` · #${draft.contentHash.slice(0, 8)}` : ""}
+                        </div>
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="mono-small wrap-anywhere">
+                    {formatLocalizedDraftPayloadSummary(draft, locale)}
+                  </div>
+                )}
+
+                {staleDraftIds[draft.draftId] && (
+                  <div
+                    className="item-card mono-small"
+                    data-testid="draft-stale-warning"
+                    style={{ marginBottom: 6 }}
+                  >
+                    <div className="is-down">{t.executionPanel.draftStaleTitle}</div>
+                    <div>{staleDraftIds[draft.draftId]}</div>
+                    <button
+                      type="button"
+                      className="btn-danger-outline btn-xs"
+                      data-testid="draft-stale-ack-btn"
+                      onClick={() => void approveWithConcurrency(draft, true)}
+                    >
+                      {t.executionPanel.draftStaleAckBtn}
+                    </button>
+                  </div>
+                )}
 
                 <div className="draft-meta">
                   <button
@@ -278,7 +363,7 @@ export function ProposalDraftInboxPanel({
                   <button
                     type="button"
                     className="btn-primary btn-xs"
-                    onClick={() => void reviewDraft(draft.draftId, "APPROVED")}
+                    onClick={() => void approveWithConcurrency(draft, false)}
                   >
                     {t.confirmPromoteBtn}
                   </button>

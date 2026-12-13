@@ -6,6 +6,8 @@ import {
   type DesktopLocale,
   type DesktopNotificationResult,
   type DesktopNotificationTarget,
+  type EncryptedCredentialSlotSummary,
+  type SaveEncryptedCredentialInput,
   type TalariaBridge,
   type TalariaConnectionConfig,
 } from "../shared/bridge.js";
@@ -61,6 +63,25 @@ const bridge: TalariaBridge = {
     return ipcRenderer.invoke(
       TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION,
     ) as Promise<DesktopNotificationTarget | null>;
+  },
+  listCredentialSlots(): Promise<readonly EncryptedCredentialSlotSummary[]> {
+    return ipcRenderer.invoke(
+      TALARIA_IPC_CHANNELS.CREDENTIAL_LIST_SLOTS,
+    ) as Promise<readonly EncryptedCredentialSlotSummary[]>;
+  },
+  saveCredentialSlot(
+    input: SaveEncryptedCredentialInput,
+  ): Promise<EncryptedCredentialSlotSummary> {
+    return ipcRenderer.invoke(
+      TALARIA_IPC_CHANNELS.CREDENTIAL_SET,
+      input,
+    ) as Promise<EncryptedCredentialSlotSummary>;
+  },
+  deleteCredentialSlot(slotId: string): Promise<boolean> {
+    return ipcRenderer.invoke(
+      TALARIA_IPC_CHANNELS.CREDENTIAL_DELETE,
+      slotId,
+    ) as Promise<boolean>;
   },
   onKeepDaemonOnCloseChanged(listener: (keep: boolean) => void): () => void {
     return subscribeIpcEvent(TALARIA_IPC_CHANNELS.KEEP_DAEMON_ON_CLOSE_CHANGED, listener);

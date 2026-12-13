@@ -501,6 +501,7 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       TALARIA_SIDE_PANEL_IDS.drafts,
       TALARIA_SIDE_PANEL_IDS.research,
       TALARIA_SIDE_PANEL_IDS.microstructure,
+      TALARIA_SIDE_PANEL_IDS.execution,
     ]);
     for (const panel of registeredPanels) {
       expect(panel.resizable).toBe(true);

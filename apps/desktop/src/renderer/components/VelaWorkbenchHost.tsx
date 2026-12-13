@@ -63,6 +63,7 @@ import type {
 import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
+import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
@@ -345,6 +346,7 @@ export function VelaWorkbenchHost({
     drafts: null,
     research: null,
     microstructure: null,
+    execution: null,
     alertsDockBody: null,
   });
   const [alertsDockState, setAlertsDockState] = useState<TalariaAlertsDockState>({
@@ -472,6 +474,10 @@ export function VelaWorkbenchHost({
       workbenchCtx?.latestDerivatives?.mark_price?.value ??
       bars[bars.length - 1]?.close ??
       null;
+    const activeRoundCount = (workbenchCtx?.executionRounds ?? []).filter(
+      (r) =>
+        r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
+    ).length;
 
     return {
       locale,
@@ -489,6 +495,7 @@ export function VelaWorkbenchHost({
       latestPrice,
       inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
+      activeRoundCount,
       externalAgentActivity,
     };
   }, [
@@ -1332,6 +1339,7 @@ export function VelaWorkbenchHost({
         drafts: null,
         research: null,
         microstructure: null,
+        execution: null,
         alertsDockBody: null,
       });
       ws?.destroy();
@@ -1598,6 +1606,22 @@ export function VelaWorkbenchHost({
       cancelled = true;
     };
   }, [effectiveSnapshotId, effectiveTriggerMeta]);
+
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    bridge.setActiveExecutionRounds(workbenchCtx?.executionRounds ?? []);
+  }, [workbenchCtx?.executionRounds]);
+
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    if (workbenchCtx?.activeBacktestReplay) {
+      bridge.enterBacktestTradeReplay(workbenchCtx.activeBacktestReplay);
+    } else {
+      bridge.exitBacktestTradeReplay();
+    }
+  }, [workbenchCtx?.activeBacktestReplay]);
 
   const handleExitSnapshotReplay = useCallback(async () => {
     await bridgeRef.current?.exitSnapshotReplay();
@@ -2106,6 +2130,9 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.microstructure &&
         createPortal(<PerpMicrostructurePanel compactHeader />, portals.microstructure)}
+      {workbenchCtx &&
+        portals.execution &&
+        createPortal(<ExecutionAccountPanel compactHeader />, portals.execution)}
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}

@@ -980,7 +980,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
 
     const toolsListRpc = await mcp.request("tools/list");
     const tools = (toolsListRpc.result?.tools ?? []) as Array<{ name: string }>;
-    expect(tools).toHaveLength(36);
+    expect(tools).toHaveLength(45);
     expect(tools.some((t) => t.name === "get_system_health")).toBe(true);
 
     const resourcesRpc = await mcp.request("resources/list");
