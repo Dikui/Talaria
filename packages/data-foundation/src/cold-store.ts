@@ -8,6 +8,8 @@ import {
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
+  type HistoricalRangeDataset,
+  type HistoricalRangeQueryOptions,
   type Instrument,
   type LiquidationRecord,
   type OrderBookSummaryRecord,
@@ -1085,7 +1087,7 @@ export class ColdStore {
 
   private async loadPitBarsFromPartitions(
     conn: DuckDBConnection,
-    options: PitQueryOptions,
+    options: Omit<PitQueryOptions, "limitBars"> & { readonly limitBars?: number },
     instrument: Instrument,
     selectedPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
@@ -1200,8 +1202,11 @@ export class ColdStore {
       )
       SELECT *
       FROM latest_rev
-      ORDER BY ts_event DESC
-      LIMIT ${options.limitBars}
+      ${
+        options.limitBars !== undefined
+          ? `ORDER BY ts_event DESC\n      LIMIT ${options.limitBars}`
+          : "ORDER BY ts_event ASC"
+      }
     `);
     await conn.run("DROP TABLE IF EXISTS stage_cold_bars; DROP TABLE IF EXISTS stage_hot_bars;");
 
@@ -1274,12 +1279,25 @@ export class ColdStore {
 
   private async queryAlignedDerivatives(
     conn: DuckDBConnection,
-    options: PitQueryOptions,
+    options: Pick<PitQueryOptions, "timeframe" | "cutoffTs" | "maxEventTs">,
     instrument: Instrument,
     bars: readonly BarRecord[],
     derivPartitions: readonly ColdPartitionEntry[],
     hotDerivatives: readonly HotDerivativeRow[],
+    onlyKinds?: readonly DerivativeKind[],
+    includeAllInWindowKinds: readonly DerivativeKind[] = [
+      "taker_buy_volume",
+      "taker_sell_volume",
+      "funding_rate",
+    ],
   ): Promise<readonly DerivativeRecord[]> {
+    const kindSet = onlyKinds ? new Set<string>(onlyKinds) : null;
+    const scopedPartitions = kindSet
+      ? derivPartitions.filter((p) => kindSet.has(parseDerivativeSubKey(p.subKey).kind))
+      : derivPartitions;
+    const scopedHotDerivatives = kindSet
+      ? hotDerivatives.filter((d) => kindSet.has(d.record.kind))
+      : hotDerivatives;
     const derivSources: string[] = [];
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
@@ -1292,7 +1310,7 @@ export class ColdStore {
       options.maxEventTs !== undefined ? Math.min(rawUpper, options.maxEventTs) : rawUpper;
 
     const { inWindowPartitions, anchorPartitions } = selectDerivativePartitionsForQuery(
-      derivPartitions,
+      scopedPartitions,
       options.timeframe,
       windowStartTs,
       upperBoundTs,
@@ -1371,7 +1389,7 @@ export class ColdStore {
       `);
     }
 
-    if (hotDerivatives.length > 0) {
+    if (scopedHotDerivatives.length > 0) {
       // Cast each hot derivative through the exact DECIMAL(18, scale) of its kind so
       // pre-flush hot queries and post-flush cold Parquet queries agree to the last digit.
       await conn.run(`
@@ -1389,7 +1407,7 @@ export class ColdStore {
         )
       `);
       const byHotKind = new Map<DerivativeKind, HotDerivativeRow[]>();
-      for (const item of hotDerivatives) {
+      for (const item of scopedHotDerivatives) {
         const list = byHotKind.get(item.record.kind) ?? [];
         list.push(item);
         byHotKind.set(item.record.kind, list);
@@ -1494,6 +1512,7 @@ export class ColdStore {
       END
     `;
     const tfLiteral = sqlStringLiteral(options.timeframe);
+    const allInWindowSql = includeAllInWindowKinds.map((k) => sqlStringLiteral(k)).join(", ");
     const derivRes = await conn.run(`
       WITH combined_derivs AS (
         ${derivSources.join("\nUNION ALL\n")}
@@ -1651,7 +1670,7 @@ export class ColdStore {
           d.funding_interval_hours,
           d.revision
         FROM dedup_derivs d, bar_bounds bb
-        WHERE d.kind IN ('taker_buy_volume', 'taker_sell_volume', 'funding_rate')
+        WHERE d.kind IN (${allInWindowSql})
           AND d.ts_event >= bb.min_bar_ts
           AND d.ts_event <= ${options.cutoffTs}
           ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
@@ -1667,7 +1686,7 @@ export class ColdStore {
           d.funding_interval_hours,
           d.revision
         FROM dedup_derivs d, bar_bounds bb
-        WHERE d.kind NOT IN ('taker_buy_volume', 'taker_sell_volume', 'funding_rate')
+        WHERE d.kind NOT IN (${allInWindowSql})
           AND d.ts_event >= bb.min_bar_ts
           AND d.ts_event <= ${options.cutoffTs}
           ${options.maxEventTs !== undefined ? `AND d.ts_event <= ${options.maxEventTs}` : ""}
@@ -1813,7 +1832,7 @@ export class ColdStore {
 
   private async queryAlignedOrderBookSummaries(
     conn: DuckDBConnection,
-    options: PitQueryOptions,
+    options: Pick<PitQueryOptions, "timeframe" | "cutoffTs" | "maxEventTs">,
     instrument: Instrument,
     bars: readonly BarRecord[],
     obPartitions: readonly ColdPartitionEntry[],
@@ -2198,6 +2217,178 @@ export class ColdStore {
         bars,
         derivatives,
         liquidations,
+        orderBookSummaries,
+      };
+    });
+  }
+
+  async queryRange(
+    options: HistoricalRangeQueryOptions,
+    instrument: Instrument,
+    inputs: {
+      readonly primaryBarPartitions: readonly ColdPartitionEntry[];
+      readonly execution1mPartitions: readonly ColdPartitionEntry[];
+      readonly derivPartitions: readonly ColdPartitionEntry[];
+      readonly obPartitions: readonly ColdPartitionEntry[];
+      readonly hotPrimaryBars: readonly HotBarRow[];
+      readonly hot1mBars: readonly HotBarRow[];
+      readonly hotDerivatives: readonly HotDerivativeRow[];
+      readonly hotOrderBookSummaries: readonly HotOrderBookSummaryRow[];
+    },
+  ): Promise<HistoricalRangeDataset> {
+    const wantDerivatives = options.includeDerivatives ?? true;
+    const want1m = options.includeExecutionBars1m ?? true;
+    const wantOb = options.includeOrderBookSummaries ?? false;
+    const requestedKinds: readonly DerivativeKind[] = options.derivativeKinds ?? [
+      "funding_rate",
+      "mark_price",
+      "index_price",
+    ];
+
+    const hasPrimary = inputs.primaryBarPartitions.length > 0 || inputs.hotPrimaryBars.length > 0;
+    const has1m =
+      options.timeframe === "1m"
+        ? hasPrimary
+        : want1m && (inputs.execution1mPartitions.length > 0 || inputs.hot1mBars.length > 0);
+    if (!hasPrimary && !has1m) {
+      return {
+        instrument,
+        timeframe: options.timeframe,
+        startTs: options.startTs,
+        endTs: options.endTs,
+        cutoffTs: options.cutoffTs,
+        bars: [],
+        executionBars1m: [],
+        fundingRates: [],
+        markPrices: [],
+        indexPrices: [],
+        orderBookSummaries: [],
+      };
+    }
+
+    return this.session.withConnection(async (conn) => {
+      const primaryCandidates = inputs.primaryBarPartitions.filter(
+        (p) => p.maxTsEvent >= options.startTs && p.minTsEvent <= options.endTs,
+      );
+      const bars = hasPrimary
+        ? await this.loadPitBarsFromPartitions(
+            conn,
+            {
+              instrumentId: options.instrumentId,
+              timeframe: options.timeframe,
+              cutoffTs: options.cutoffTs,
+              maxEventTs: options.endTs,
+              includeDerivatives: wantDerivatives,
+            },
+            instrument,
+            primaryCandidates,
+            inputs.hotPrimaryBars,
+            options.startTs,
+          )
+        : [];
+
+      let executionBars1m: readonly BarRecord[] = [];
+      let activePitTimeframe: Timeframe = options.timeframe;
+      let activePitBars: readonly BarRecord[] = bars;
+
+      if (want1m) {
+        if (options.timeframe === "1m") {
+          executionBars1m = bars;
+        } else if (has1m) {
+          const candidates1m = inputs.execution1mPartitions.filter(
+            (p) => p.maxTsEvent >= options.startTs && p.minTsEvent <= options.endTs,
+          );
+          if (bars.length > 0) {
+            await conn.run("DROP TABLE IF EXISTS pit_bars;");
+          }
+          executionBars1m = await this.loadPitBarsFromPartitions(
+            conn,
+            {
+              instrumentId: options.instrumentId,
+              timeframe: "1m",
+              cutoffTs: options.cutoffTs,
+              maxEventTs: options.endTs,
+              includeDerivatives: wantDerivatives,
+            },
+            instrument,
+            candidates1m,
+            inputs.hot1mBars,
+            options.startTs,
+          );
+          if (executionBars1m.length > 0) {
+            activePitTimeframe = "1m";
+            activePitBars = executionBars1m;
+          } else if (bars.length > 0) {
+            await conn.run("DROP TABLE IF EXISTS pit_bars;");
+            await this.loadPitBarsFromPartitions(
+              conn,
+              {
+                instrumentId: options.instrumentId,
+                timeframe: options.timeframe,
+                cutoffTs: options.cutoffTs,
+                maxEventTs: options.endTs,
+                includeDerivatives: wantDerivatives,
+              },
+              instrument,
+              primaryCandidates,
+              inputs.hotPrimaryBars,
+              options.startTs,
+            );
+          }
+        }
+      }
+
+      const hasDerivInputs =
+        inputs.derivPartitions.length > 0 || inputs.hotDerivatives.length > 0;
+      const derivatives =
+        wantDerivatives && activePitBars.length > 0 && hasDerivInputs
+          ? await this.queryAlignedDerivatives(
+              conn,
+              {
+                timeframe: activePitTimeframe,
+                cutoffTs: options.cutoffTs,
+                maxEventTs: options.endTs,
+              },
+              instrument,
+              activePitBars,
+              inputs.derivPartitions,
+              inputs.hotDerivatives,
+              requestedKinds,
+              ["funding_rate", "mark_price", "index_price"],
+            )
+          : [];
+
+      const hasObInputs =
+        inputs.obPartitions.length > 0 || inputs.hotOrderBookSummaries.length > 0;
+      const orderBookSummaries =
+        wantOb && activePitBars.length > 0 && hasObInputs
+          ? await this.queryAlignedOrderBookSummaries(
+              conn,
+              {
+                timeframe: activePitTimeframe,
+                cutoffTs: options.cutoffTs,
+                maxEventTs: options.endTs,
+              },
+              instrument,
+              activePitBars,
+              inputs.obPartitions,
+              inputs.hotOrderBookSummaries,
+            )
+          : [];
+
+      await conn.run("DROP TABLE IF EXISTS pit_bars;");
+
+      return {
+        instrument,
+        timeframe: options.timeframe,
+        startTs: options.startTs,
+        endTs: options.endTs,
+        cutoffTs: options.cutoffTs,
+        bars,
+        executionBars1m,
+        fundingRates: derivatives.filter((d) => d.kind === "funding_rate"),
+        markPrices: derivatives.filter((d) => d.kind === "mark_price"),
+        indexPrices: derivatives.filter((d) => d.kind === "index_price"),
         orderBookSummaries,
       };
     });

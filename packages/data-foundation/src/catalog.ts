@@ -7,6 +7,9 @@ import {
   type DecimalStr,
   type Instrument,
   type InstrumentCatalog,
+  type LeverageBracket,
+  type MarginMode,
+  type PositionMode,
   type VenueDescriptor,
 } from "@talaria/types";
 
@@ -57,6 +60,124 @@ export const DEFAULT_VENUES: readonly VenueDescriptor[] = [
   },
 ];
 
+export const DEFAULT_BINANCE_PERP_BRACKETS: readonly LeverageBracket[] = [
+  {
+    bracket: 1,
+    initialLeverage: 125,
+    notionalFloor: assertDecimalStr("0"),
+    notionalCap: assertDecimalStr("50000"),
+    maintMarginRatio: assertDecimalStr("0.004"),
+    cum: assertDecimalStr("0"),
+  },
+  {
+    bracket: 2,
+    initialLeverage: 100,
+    notionalFloor: assertDecimalStr("50000"),
+    notionalCap: assertDecimalStr("250000"),
+    maintMarginRatio: assertDecimalStr("0.005"),
+    cum: assertDecimalStr("50"),
+  },
+  {
+    bracket: 3,
+    initialLeverage: 50,
+    notionalFloor: assertDecimalStr("250000"),
+    notionalCap: assertDecimalStr("1000000"),
+    maintMarginRatio: assertDecimalStr("0.01"),
+    cum: assertDecimalStr("1300"),
+  },
+  {
+    bracket: 4,
+    initialLeverage: 20,
+    notionalFloor: assertDecimalStr("1000000"),
+    notionalCap: assertDecimalStr("5000000"),
+    maintMarginRatio: assertDecimalStr("0.025"),
+    cum: assertDecimalStr("16300"),
+  },
+];
+
+export const DEFAULT_OKX_PERP_BRACKETS: readonly LeverageBracket[] = [
+  {
+    bracket: 1,
+    initialLeverage: 100,
+    notionalFloor: assertDecimalStr("0"),
+    notionalCap: assertDecimalStr("100000"),
+    maintMarginRatio: assertDecimalStr("0.005"),
+    cum: assertDecimalStr("0"),
+  },
+  {
+    bracket: 2,
+    initialLeverage: 50,
+    notionalFloor: assertDecimalStr("100000"),
+    notionalCap: assertDecimalStr("1000000"),
+    maintMarginRatio: assertDecimalStr("0.01"),
+    cum: assertDecimalStr("500"),
+  },
+  {
+    bracket: 3,
+    initialLeverage: 20,
+    notionalFloor: assertDecimalStr("1000000"),
+    notionalCap: assertDecimalStr("5000000"),
+    maintMarginRatio: assertDecimalStr("0.025"),
+    cum: assertDecimalStr("15500"),
+  },
+];
+
+export interface ResolvedInstrumentExecutionSpec {
+  readonly minQty: DecimalStr;
+  readonly maxQty: DecimalStr;
+  readonly minNotional: DecimalStr;
+  readonly maxLeverage: number;
+  readonly leverageBrackets: readonly LeverageBracket[];
+  readonly defaultMakerFeeRate: DecimalStr;
+  readonly defaultTakerFeeRate: DecimalStr;
+  readonly liquidationFeeRate: DecimalStr;
+  readonly supportedPositionModes: readonly PositionMode[];
+  readonly supportedMarginModes: readonly MarginMode[];
+}
+
+export function resolveInstrumentExecutionSpec(
+  instrument: Instrument,
+): ResolvedInstrumentExecutionSpec {
+  const isSpot = instrument.contractType === "spot" || instrument.contractType === "equity";
+  const defaultBrackets =
+    instrument.venue === OKX_VENUE ? DEFAULT_OKX_PERP_BRACKETS : DEFAULT_BINANCE_PERP_BRACKETS;
+  return {
+    minQty: instrument.minQty ?? instrument.qtyStep,
+    maxQty: instrument.maxQty ?? assertDecimalStr("1000000"),
+    minNotional:
+      instrument.minNotional ??
+      assertDecimalStr(instrument.venue === OKX_VENUE ? "1" : "5"),
+    maxLeverage: instrument.maxLeverage ?? (isSpot ? 1 : instrument.venue === OKX_VENUE ? 100 : 125),
+    leverageBrackets:
+      instrument.leverageBrackets && instrument.leverageBrackets.length > 0
+        ? instrument.leverageBrackets
+        : isSpot
+          ? [
+              {
+                bracket: 1,
+                initialLeverage: 1,
+                notionalFloor: assertDecimalStr("0"),
+                notionalCap: assertDecimalStr("100000000"),
+                maintMarginRatio: assertDecimalStr("0"),
+                cum: assertDecimalStr("0"),
+              },
+            ]
+          : defaultBrackets,
+    defaultMakerFeeRate:
+      instrument.defaultMakerFeeRate ??
+      assertDecimalStr(isSpot ? "0.001" : "0.0002"),
+    defaultTakerFeeRate:
+      instrument.defaultTakerFeeRate ??
+      assertDecimalStr(isSpot ? "0.001" : "0.0005"),
+    liquidationFeeRate:
+      instrument.liquidationFeeRate ??
+      assertDecimalStr(isSpot ? "0" : "0.005"),
+    supportedPositionModes: instrument.supportedPositionModes ?? ["one_way"],
+    supportedMarginModes:
+      instrument.supportedMarginModes ?? (isSpot ? ["isolated"] : ["isolated", "cross"]),
+  };
+}
+
 function makeBinancePerp(
   baseAsset: string,
   priceTick: string,
@@ -75,6 +196,17 @@ function makeBinancePerp(
     qtyStep: assertDecimalStr(qtyStep),
     priceScale,
     qtyScale,
+    fundingIntervalHours: 8,
+    minQty: assertDecimalStr(qtyStep),
+    maxQty: assertDecimalStr("1000000"),
+    minNotional: assertDecimalStr("5"),
+    maxLeverage: 125,
+    leverageBrackets: [...DEFAULT_BINANCE_PERP_BRACKETS],
+    defaultMakerFeeRate: assertDecimalStr("0.0002"),
+    defaultTakerFeeRate: assertDecimalStr("0.0005"),
+    liquidationFeeRate: assertDecimalStr("0.005"),
+    supportedPositionModes: ["one_way"],
+    supportedMarginModes: ["isolated", "cross"],
     active: true,
   };
 }
@@ -97,6 +229,14 @@ function makeBinanceSpot(
     qtyStep: assertDecimalStr(qtyStep),
     priceScale,
     qtyScale,
+    minQty: assertDecimalStr(qtyStep),
+    maxQty: assertDecimalStr("1000000"),
+    minNotional: assertDecimalStr("5"),
+    maxLeverage: 1,
+    defaultMakerFeeRate: assertDecimalStr("0.001"),
+    defaultTakerFeeRate: assertDecimalStr("0.001"),
+    supportedPositionModes: ["one_way"],
+    supportedMarginModes: ["isolated"],
     active: true,
   };
 }
@@ -122,6 +262,16 @@ function makeOkxPerp(
     qtyScale,
     contractSize: assertDecimalStr(contractSize),
     fundingIntervalHours: 8,
+    minQty: assertDecimalStr(qtyStep),
+    maxQty: assertDecimalStr("1000000"),
+    minNotional: assertDecimalStr("1"),
+    maxLeverage: 100,
+    leverageBrackets: [...DEFAULT_OKX_PERP_BRACKETS],
+    defaultMakerFeeRate: assertDecimalStr("0.0002"),
+    defaultTakerFeeRate: assertDecimalStr("0.0005"),
+    liquidationFeeRate: assertDecimalStr("0.005"),
+    supportedPositionModes: ["one_way"],
+    supportedMarginModes: ["isolated", "cross"],
     active: true,
   };
 }
@@ -144,6 +294,14 @@ function makeOkxSpot(
     qtyStep: assertDecimalStr(qtyStep),
     priceScale,
     qtyScale,
+    minQty: assertDecimalStr(qtyStep),
+    maxQty: assertDecimalStr("1000000"),
+    minNotional: assertDecimalStr("1"),
+    maxLeverage: 1,
+    defaultMakerFeeRate: assertDecimalStr("0.0008"),
+    defaultTakerFeeRate: assertDecimalStr("0.001"),
+    supportedPositionModes: ["one_way"],
+    supportedMarginModes: ["isolated"],
     active: true,
   };
 }
@@ -243,6 +401,16 @@ export interface InstrumentInput {
   readonly qtyScale: number;
   readonly contractSize?: DecimalStr | string;
   readonly fundingIntervalHours?: number;
+  readonly minQty?: DecimalStr | string;
+  readonly maxQty?: DecimalStr | string;
+  readonly minNotional?: DecimalStr | string;
+  readonly maxLeverage?: number;
+  readonly leverageBrackets?: readonly LeverageBracket[];
+  readonly defaultMakerFeeRate?: DecimalStr | string;
+  readonly defaultTakerFeeRate?: DecimalStr | string;
+  readonly liquidationFeeRate?: DecimalStr | string;
+  readonly supportedPositionModes?: readonly PositionMode[];
+  readonly supportedMarginModes?: readonly MarginMode[];
   readonly active: boolean;
 }
 
@@ -408,6 +576,28 @@ export class FileInstrumentCatalog implements InstrumentCatalog {
       ...(input.contractSize !== undefined ? { contractSize: input.contractSize } : {}),
       ...(input.fundingIntervalHours !== undefined
         ? { fundingIntervalHours: input.fundingIntervalHours }
+        : {}),
+      ...(input.minQty !== undefined ? { minQty: input.minQty } : {}),
+      ...(input.maxQty !== undefined ? { maxQty: input.maxQty } : {}),
+      ...(input.minNotional !== undefined ? { minNotional: input.minNotional } : {}),
+      ...(input.maxLeverage !== undefined ? { maxLeverage: input.maxLeverage } : {}),
+      ...(input.leverageBrackets !== undefined
+        ? { leverageBrackets: input.leverageBrackets }
+        : {}),
+      ...(input.defaultMakerFeeRate !== undefined
+        ? { defaultMakerFeeRate: input.defaultMakerFeeRate }
+        : {}),
+      ...(input.defaultTakerFeeRate !== undefined
+        ? { defaultTakerFeeRate: input.defaultTakerFeeRate }
+        : {}),
+      ...(input.liquidationFeeRate !== undefined
+        ? { liquidationFeeRate: input.liquidationFeeRate }
+        : {}),
+      ...(input.supportedPositionModes !== undefined
+        ? { supportedPositionModes: input.supportedPositionModes }
+        : {}),
+      ...(input.supportedMarginModes !== undefined
+        ? { supportedMarginModes: input.supportedMarginModes }
         : {}),
       active: input.active,
     });

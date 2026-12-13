@@ -1,6 +1,24 @@
 import type { AlertRule, AlertRuleStatus, AlertTriggerEvent } from "./alert.js";
+import type { DecimalStr } from "./decimal.js";
 import type { CoreEventStream } from "./events.js";
-import type { SystemTradingMode } from "./gateway.js";
+import type {
+  ApprovedExecutionPlan,
+  ExecutionFill,
+  ExecutionIntervention,
+  ExecutionInterventionReceipt,
+  ExecutionOrder,
+  LedgerTransfer,
+  PositionRound,
+  ReconciliationReport,
+  RiskVerdict,
+  SizingDecision,
+  SizingPreviewRequest,
+  SubAccountConfig,
+  SubAccountSummary,
+  TradeJournalEntry,
+  TradeJournalSummary,
+} from "./execution.js";
+import type { Principal, SystemTradingMode } from "./gateway.js";
 import type {
   ArchivePromotionReason,
   BarRecord,
@@ -12,6 +30,8 @@ import type {
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
+  HistoricalRangeDataset,
+  HistoricalRangeQueryOptions,
   IncrementalSyncResult,
   Instrument,
   InstrumentCatalog,
@@ -137,6 +157,7 @@ export interface DataFoundationPort {
     limitBars?: number,
   ): Promise<MarketDataRefreshResult>;
   queryPit(options: PitQueryOptions): Promise<PointInTimeView>;
+  queryHistoricalRange?(options: HistoricalRangeQueryOptions): Promise<HistoricalRangeDataset>;
   freezeEvidenceSnapshot(
     options: PitQueryOptions,
     reason: SnapshotReason,
@@ -153,20 +174,38 @@ export interface DataFoundationPort {
  */
 export type DataFoundation = DataFoundationPort;
 
-export interface ExecutionRiskResult {
-  readonly status: "DISABLED_IN_PHASE1";
-}
+export type ExecutionRiskResult =
+  | { readonly status: "DISABLED_IN_PHASE1" }
+  | { readonly status: "IGNORED_ANALYSIS_ONLY" }
+  | RiskVerdict;
 
 /**
- * Phase-1 execution seam placeholder (ADR-0005).
+ * Execution seam contract supporting Phase-1 DisabledExecutionSeam and Phase-2 ExecutionEngine (ADR-0005, ADR-0012).
  */
 export interface ExecutionSeam {
   readonly mode: SystemTradingMode;
   evaluateRisk(planCandidate: unknown): Promise<ExecutionRiskResult>;
-  submitApprovedPlan(approvedPlan: unknown): Promise<void>;
-  reconcileWithVenue(): Promise<void>;
+  submitApprovedPlan(approvedPlan: unknown): Promise<unknown>;
+  reconcileWithVenue(subAccountId?: string): Promise<unknown>;
   triggerLatchingStop(reason: string, actorId: string): Promise<void>;
-  releaseLatchingStop(actorId: string): Promise<void>;
+  releaseLatchingStop(actorId: string, principal?: Principal): Promise<void>;
+  setMode?(mode: SystemTradingMode, actorId: string, reason: string, principal?: Principal): Promise<SystemTradingMode>;
+  previewSizing?(request: SizingPreviewRequest): Promise<SizingDecision>;
+  intervene?(intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt>;
+  getLatestMarketPrice?(instrumentId: string): DecimalStr | undefined;
+  getLedgerSeq?(subAccountId?: string): Promise<number>;
+  listSubAccounts?(): Promise<readonly SubAccountConfig[]>;
+  upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig>;
+  getAccountSummary?(subAccountId?: string): Promise<SubAccountSummary | null>;
+  listRounds?(filter?: { readonly subAccountId?: string; readonly instrumentId?: string; readonly activeOnly?: boolean }): Promise<readonly PositionRound[]>;
+  listOrders?(filter?: { readonly subAccountId?: string; readonly roundId?: string; readonly limit?: number }): Promise<readonly ExecutionOrder[]>;
+  listFills?(filter?: { readonly subAccountId?: string; readonly roundId?: string; readonly limit?: number }): Promise<readonly ExecutionFill[]>;
+  listLedgerTransfers?(filter?: { readonly subAccountId?: string; readonly roundId?: string; readonly limit?: number }): Promise<readonly LedgerTransfer[]>;
+  listJournalEntries?(filter?: { readonly subAccountId?: string; readonly limit?: number }): Promise<readonly TradeJournalEntry[]>;
+  getJournalSummary?(subAccountId?: string): Promise<TradeJournalSummary>;
+  listReconciliationReports?(subAccountId?: string, limit?: number): Promise<readonly ReconciliationReport[]>;
+  onCriticalHealthAnomaly?(anomaly: import("./health.js").SystemAnomalyRecord): Promise<ExecutionRiskResult>;
+  getApprovedPlanTypeGuard?(plan: ApprovedExecutionPlan): ApprovedExecutionPlan;
 }
 
 export interface DeterministicCorePort {

@@ -3,13 +3,17 @@ export {
   BINANCE_USDM_EXCHANGE_MARKETS,
   BINANCE_USDM_VENUE,
   BINANCE_VENUE,
+  DEFAULT_BINANCE_PERP_BRACKETS,
   DEFAULT_INSTRUMENTS,
+  DEFAULT_OKX_PERP_BRACKETS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   OKX_EXCHANGE_MARKETS,
   OKX_VENUE,
   instrumentStorageSlug,
+  resolveInstrumentExecutionSpec,
   type InstrumentInput,
+  type ResolvedInstrumentExecutionSpec,
   type VenueSymbolResolution,
 } from "./catalog.js";
 export { ColdStore, selectDerivativePartitionsForQuery } from "./cold-store.js";

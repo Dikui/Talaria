@@ -91,6 +91,24 @@ export const MicrostructureHistoryPolicySchema = z.object({
 });
 export type MicrostructureHistoryPolicy = z.infer<typeof MicrostructureHistoryPolicySchema>;
 
+export const MARGIN_MODES = ["isolated", "cross"] as const;
+export const MarginModeSchema = z.enum(MARGIN_MODES);
+export type MarginMode = z.infer<typeof MarginModeSchema>;
+
+export const POSITION_MODES = ["one_way", "hedge"] as const;
+export const PositionModeSchema = z.enum(POSITION_MODES);
+export type PositionMode = z.infer<typeof POSITION_MODES>;
+
+export const LeverageBracketSchema = z.object({
+  bracket: z.number().int().positive(),
+  initialLeverage: z.number().int().positive(),
+  notionalFloor: DecimalStrSchema,
+  notionalCap: DecimalStrSchema,
+  maintMarginRatio: DecimalStrSchema,
+  cum: DecimalStrSchema,
+});
+export type LeverageBracket = z.infer<typeof LeverageBracketSchema>;
+
 export type VenueId = string;
 
 export const InstrumentSchema = z.object({
@@ -106,6 +124,16 @@ export const InstrumentSchema = z.object({
   qtyScale: z.number().int().nonnegative(),
   contractSize: DecimalStrSchema.optional(),
   fundingIntervalHours: z.number().int().positive().optional(),
+  minQty: DecimalStrSchema.optional(),
+  maxQty: DecimalStrSchema.optional(),
+  minNotional: DecimalStrSchema.optional(),
+  maxLeverage: z.number().int().positive().optional(),
+  leverageBrackets: z.array(LeverageBracketSchema).min(1).optional(),
+  defaultMakerFeeRate: DecimalStrSchema.optional(),
+  defaultTakerFeeRate: DecimalStrSchema.optional(),
+  liquidationFeeRate: DecimalStrSchema.optional(),
+  supportedPositionModes: z.array(PositionModeSchema).min(1).optional(),
+  supportedMarginModes: z.array(MarginModeSchema).min(1).optional(),
   active: z.boolean(),
 });
 
@@ -533,3 +561,36 @@ export const ResearchCoverageWarningSchema = z.object({
   message: z.string().min(1),
 });
 export type ResearchCoverageWarning = z.infer<typeof ResearchCoverageWarningSchema>;
+
+export const HistoricalRangeQueryOptionsSchema = z
+  .object({
+    instrumentId: z.string().min(1),
+    timeframe: TimeframeSchema,
+    startTs: z.number().int().nonnegative(),
+    endTs: z.number().int().nonnegative(),
+    cutoffTs: z.number().int().nonnegative(),
+    includeExecutionBars1m: z.boolean().optional(),
+    includeDerivatives: z.boolean().optional(),
+    derivativeKinds: z.array(DerivativeKindSchema).min(1).optional(),
+    includeOrderBookSummaries: z.boolean().optional(),
+    localOnly: z.boolean().optional(),
+  })
+  .refine((value) => value.endTs >= value.startTs, {
+    message: "endTs must be >= startTs",
+    path: ["endTs"],
+  });
+export type HistoricalRangeQueryOptions = z.infer<typeof HistoricalRangeQueryOptionsSchema>;
+
+export interface HistoricalRangeDataset {
+  readonly instrument: Instrument;
+  readonly timeframe: Timeframe;
+  readonly startTs: number;
+  readonly endTs: number;
+  readonly cutoffTs: number;
+  readonly bars: readonly BarRecord[];
+  readonly executionBars1m: readonly BarRecord[];
+  readonly fundingRates: readonly DerivativeRecord[];
+  readonly markPrices: readonly DerivativeRecord[];
+  readonly indexPrices: readonly DerivativeRecord[];
+  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
+}

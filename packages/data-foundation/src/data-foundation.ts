@@ -34,6 +34,9 @@ import {
   type FeedStreamStatus,
   type FreezeEvidenceSnapshotOptions,
   type HealthReporter,
+  HistoricalRangeQueryOptionsSchema,
+  type HistoricalRangeDataset,
+  type HistoricalRangeQueryOptions,
   type IncrementalSyncResult,
   type Instrument,
   type LiquidationRecord,
@@ -2881,10 +2884,30 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     let appendedLocal = false;
     for (const local of this.instruments.list({ venue })) {
-      if (!merged.has(local.instrumentId)) {
+      const discoveredMatch = merged.get(local.instrumentId);
+      if (!discoveredMatch) {
         appendedLocal = true;
+        merged.set(local.instrumentId, local);
+      } else {
+        merged.set(local.instrumentId, {
+          ...discoveredMatch,
+          ...local,
+          minQty: local.minQty ?? discoveredMatch.minQty,
+          maxQty: local.maxQty ?? discoveredMatch.maxQty,
+          minNotional: local.minNotional ?? discoveredMatch.minNotional,
+          maxLeverage: local.maxLeverage ?? discoveredMatch.maxLeverage,
+          leverageBrackets: local.leverageBrackets ?? discoveredMatch.leverageBrackets,
+          defaultMakerFeeRate:
+            local.defaultMakerFeeRate ?? discoveredMatch.defaultMakerFeeRate,
+          defaultTakerFeeRate:
+            local.defaultTakerFeeRate ?? discoveredMatch.defaultTakerFeeRate,
+          liquidationFeeRate: local.liquidationFeeRate ?? discoveredMatch.liquidationFeeRate,
+          supportedPositionModes:
+            local.supportedPositionModes ?? discoveredMatch.supportedPositionModes,
+          supportedMarginModes:
+            local.supportedMarginModes ?? discoveredMatch.supportedMarginModes,
+        });
       }
-      merged.set(local.instrumentId, local);
     }
 
     const search = options.search?.trim().toLowerCase();
@@ -6094,6 +6117,148 @@ export class TalariaDataFoundation implements DataFoundation {
       maxDefinedTs,
       resolveEffectiveCutoff,
     });
+  }
+
+  async queryHistoricalRange(
+    options: HistoricalRangeQueryOptions,
+  ): Promise<HistoricalRangeDataset> {
+    this.assertOpen();
+    const parsed = HistoricalRangeQueryOptionsSchema.parse(options);
+    const instrument = this.instruments.get(parsed.instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
+    }
+    const wantDerivatives = parsed.includeDerivatives ?? true;
+    const want1m = parsed.includeExecutionBars1m ?? true;
+    const wantOb = parsed.includeOrderBookSummaries ?? false;
+    const archived = this.isArchivedInstrument(parsed.instrumentId);
+
+    const sessionPrimaryBars = this.getSessionHistoryHotRows(
+      parsed.instrumentId,
+      parsed.timeframe,
+      parsed.cutoffTs,
+      undefined,
+      parsed.endTs,
+    );
+    const session1mBars =
+      want1m && parsed.timeframe !== "1m"
+        ? this.getSessionHistoryHotRows(
+            parsed.instrumentId,
+            "1m",
+            parsed.cutoffTs,
+            undefined,
+            parsed.endTs,
+          )
+        : [];
+    const sessionDerivs = wantDerivatives
+      ? this.getSessionHistoryDerivativeRows(
+          parsed.instrumentId,
+          parsed.cutoffTs,
+          parsed.endTs,
+        )
+      : [];
+
+    if (!archived) {
+      const viewingPrimary = this.viewingCache.readBarsForQuery(
+        parsed.instrumentId,
+        parsed.timeframe,
+        parsed.cutoffTs,
+      );
+      const viewing1m =
+        want1m && parsed.timeframe !== "1m"
+          ? this.viewingCache.readBarsForQuery(parsed.instrumentId, "1m", parsed.cutoffTs)
+          : [];
+      const viewingDerivs = wantDerivatives
+        ? this.viewingCache.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
+        : [];
+      const viewingObs = wantOb
+        ? this.viewingCache.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
+        : [];
+
+      return this.coldStore.queryRange(parsed, instrument, {
+        primaryBarPartitions: [],
+        execution1mPartitions: [],
+        derivPartitions: [],
+        obPartitions: [],
+        hotPrimaryBars:
+          sessionPrimaryBars.length > 0
+            ? [...viewingPrimary, ...sessionPrimaryBars]
+            : viewingPrimary,
+        hot1mBars: session1mBars.length > 0 ? [...viewing1m, ...session1mBars] : viewing1m,
+        hotDerivatives:
+          sessionDerivs.length > 0 ? [...viewingDerivs, ...sessionDerivs] : viewingDerivs,
+        hotOrderBookSummaries: viewingObs,
+      });
+    }
+
+    const primaryBarPartitions = this.manifestStore.listActivePartitions({
+      dataKind: "bars",
+      instrumentId: parsed.instrumentId,
+      subKey: parsed.timeframe,
+      maxMinTsAvailable: parsed.cutoffTs,
+    });
+    const execution1mPartitions =
+      want1m && parsed.timeframe !== "1m"
+        ? this.manifestStore.listActivePartitions({
+            dataKind: "bars",
+            instrumentId: parsed.instrumentId,
+            subKey: "1m",
+            maxMinTsAvailable: parsed.cutoffTs,
+          })
+        : [];
+    const derivPartitions = wantDerivatives
+      ? this.manifestStore.listActivePartitions({
+          dataKind: "derivatives",
+          instrumentId: parsed.instrumentId,
+          maxMinTsAvailable: parsed.cutoffTs,
+        })
+      : [];
+    const obPartitions = wantOb
+      ? this.manifestStore.listActivePartitions({
+          dataKind: "orderbook_summary",
+          instrumentId: parsed.instrumentId,
+          maxMinTsAvailable: parsed.cutoffTs,
+        })
+      : [];
+
+    const hotPrimaryBars = this.hotStore.readBarsForQuery(
+      parsed.instrumentId,
+      parsed.timeframe,
+      parsed.cutoffTs,
+    );
+    const hot1mBars =
+      want1m && parsed.timeframe !== "1m"
+        ? this.hotStore.readBarsForQuery(parsed.instrumentId, "1m", parsed.cutoffTs)
+        : [];
+    const hotDerivs = wantDerivatives
+      ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
+      : [];
+    const hotObs = wantOb
+      ? this.hotStore.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
+      : [];
+
+    this.activeColdQueryCount += 1;
+    try {
+      return await this.coldStore.queryRange(parsed, instrument, {
+        primaryBarPartitions,
+        execution1mPartitions,
+        derivPartitions,
+        obPartitions,
+        hotPrimaryBars:
+          sessionPrimaryBars.length > 0
+            ? [...hotPrimaryBars, ...sessionPrimaryBars]
+            : hotPrimaryBars,
+        hot1mBars: session1mBars.length > 0 ? [...hot1mBars, ...session1mBars] : hot1mBars,
+        hotDerivatives:
+          sessionDerivs.length > 0 ? [...hotDerivs, ...sessionDerivs] : hotDerivs,
+        hotOrderBookSummaries: hotObs,
+      });
+    } finally {
+      this.activeColdQueryCount = Math.max(0, this.activeColdQueryCount - 1);
+      if (this.activeColdQueryCount === 0) {
+        this.drainPendingUnlinkPaths();
+      }
+    }
   }
 
   private emitNewlyLoadedBars(

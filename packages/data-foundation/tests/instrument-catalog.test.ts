@@ -11,11 +11,13 @@ import { assertDecimalStr } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
   CcxtBinanceUsdmFeed,
+  DEFAULT_BINANCE_PERP_BRACKETS,
   DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   OKX_EXCHANGE_MARKETS,
   TalariaDataFoundation,
+  resolveInstrumentExecutionSpec,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -55,6 +57,17 @@ describe("InstrumentCatalog (Seam 1)", () => {
       qtyStep: "0.001",
       priceScale: 1,
       qtyScale: 3,
+      fundingIntervalHours: 8,
+      minQty: "0.001",
+      maxQty: "1000000",
+      minNotional: "5",
+      maxLeverage: 125,
+      leverageBrackets: DEFAULT_BINANCE_PERP_BRACKETS,
+      defaultMakerFeeRate: "0.0002",
+      defaultTakerFeeRate: "0.0005",
+      liquidationFeeRate: "0.005",
+      supportedPositionModes: ["one_way"],
+      supportedMarginModes: ["isolated", "cross"],
       active: true,
     });
 
@@ -73,8 +86,20 @@ describe("InstrumentCatalog (Seam 1)", () => {
       qtyStep: "0.001",
       priceScale: 2,
       qtyScale: 3,
+      fundingIntervalHours: 8,
+      minQty: "0.001",
+      maxQty: "1000000",
+      minNotional: "5",
+      maxLeverage: 125,
+      leverageBrackets: DEFAULT_BINANCE_PERP_BRACKETS,
+      defaultMakerFeeRate: "0.0002",
+      defaultTakerFeeRate: "0.0005",
+      liquidationFeeRate: "0.005",
+      supportedPositionModes: ["one_way"],
+      supportedMarginModes: ["isolated", "cross"],
       active: true,
     });
+    expect(resolveInstrumentExecutionSpec(btc!).maxLeverage).toBe(125);
 
     expect(catalog.resolveVenueSymbol("BTC-USDT-PERP")).toEqual({
       venue: "binance",

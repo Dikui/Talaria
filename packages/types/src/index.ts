@@ -1,6 +1,7 @@
 export * from "./alert.js";
 export * from "./decimal.js";
 export * from "./events.js";
+export * from "./execution.js";
 export * from "./gateway.js";
 export * from "./health.js";
 export * from "./market.js";
