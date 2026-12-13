@@ -84,6 +84,7 @@ import {
   type CreateAlertRuleInput,
   type IndicatorAlertPrefill,
   type OverlayKindFilterGroup,
+  type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
   type WorkbenchTheme,
@@ -2058,108 +2059,78 @@ export function App({
     }
   }, []);
 
+  const refreshPluginAndChartState = useCallback(async () => {
+    const market = activeMarketRef.current;
+    const computeLimit = Math.min(
+      Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
+      MAX_COMPUTE_STATE_BARS,
+    );
+    const [pluginList, auditList, chartState, overlayList] = await Promise.all([
+      gatewayClient.listPlugins(),
+      gatewayClient.listAuditRecords(20),
+      gatewayClient.computeChartState(
+        market.instrumentId,
+        market.timeframe,
+        Date.now(),
+        computeLimit,
+      ),
+      gatewayClient.listOverlays(market.instrumentId, market.timeframe),
+    ]);
+    setPlugins(pluginList);
+    setAudits(auditList);
+    if (!focusedReplayRef.current) {
+      setMarketData((cur) => ({
+        ...cur,
+        seriesByPlugin: chartState.seriesByPlugin,
+        seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+        overlays: mergeOverlays(overlayList, chartState.overlays),
+      }));
+    }
+  }, [gatewayClient]);
+
   const togglePlugin = useCallback(
     async (pluginId: string, enabled: boolean, params: Record<string, unknown>) => {
       await runMutation(async () => {
         await gatewayClient.setPluginConfig(pluginId, { enabled, params });
-        const market = activeMarketRef.current;
-        const computeLimit = Math.min(
-          Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
-          MAX_COMPUTE_STATE_BARS,
-        );
-        const [pluginList, auditList, chartState, overlayList] = await Promise.all([
-          gatewayClient.listPlugins(),
-          gatewayClient.listAuditRecords(20),
-          gatewayClient.computeChartState(
-            market.instrumentId,
-            market.timeframe,
-            Date.now(),
-            computeLimit,
-          ),
-          gatewayClient.listOverlays(market.instrumentId, market.timeframe),
-        ]);
-        setPlugins(pluginList);
-        setAudits(auditList);
-        if (!focusedReplayRef.current) {
-          setMarketData((cur) => ({
-            ...cur,
-            seriesByPlugin: chartState.seriesByPlugin,
-            seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
-            overlays: mergeOverlays(overlayList, chartState.overlays),
-          }));
-        }
+        await refreshPluginAndChartState();
       });
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, refreshPluginAndChartState, runMutation],
+  );
+
+  const togglePluginsBatch = useCallback(
+    async (updates: readonly PluginConfigToggleUpdate[]) => {
+      if (updates.length === 0) return;
+      await runMutation(async () => {
+        for (const upd of updates) {
+          await gatewayClient.setPluginConfig(upd.pluginId, {
+            enabled: upd.enabled,
+            params: upd.params,
+          });
+        }
+        await refreshPluginAndChartState();
+      });
+    },
+    [gatewayClient, refreshPluginAndChartState, runMutation],
   );
 
   const reloadPlugins = useCallback(async () => {
     if (!gatewayClient.reloadPlugins) return;
     await runMutation(async () => {
       await gatewayClient.reloadPlugins!();
-      const market = activeMarketRef.current;
-      const computeLimit = Math.min(
-        Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
-        MAX_COMPUTE_STATE_BARS,
-      );
-      const [pluginList, auditList, chartState, overlayList] = await Promise.all([
-        gatewayClient.listPlugins(),
-        gatewayClient.listAuditRecords(20),
-        gatewayClient.computeChartState(
-          market.instrumentId,
-          market.timeframe,
-          Date.now(),
-          computeLimit,
-        ),
-        gatewayClient.listOverlays(market.instrumentId, market.timeframe),
-      ]);
-      setPlugins(pluginList);
-      setAudits(auditList);
-      if (!focusedReplayRef.current) {
-        setMarketData((cur) => ({
-          ...cur,
-          seriesByPlugin: chartState.seriesByPlugin,
-          seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
-          overlays: mergeOverlays(overlayList, chartState.overlays),
-        }));
-      }
+      await refreshPluginAndChartState();
     });
-  }, [gatewayClient, runMutation]);
+  }, [gatewayClient, refreshPluginAndChartState, runMutation]);
 
   const removeUserPlugin = useCallback(
     async (pluginId: string) => {
       if (!gatewayClient.removeUserPlugin) return;
       await runMutation(async () => {
         await gatewayClient.removeUserPlugin!(pluginId);
-        const market = activeMarketRef.current;
-        const computeLimit = Math.min(
-          Math.max(marketBarsRef.current.length, INITIAL_CHART_BARS),
-          MAX_COMPUTE_STATE_BARS,
-        );
-        const [pluginList, auditList, chartState, overlayList] = await Promise.all([
-          gatewayClient.listPlugins(),
-          gatewayClient.listAuditRecords(20),
-          gatewayClient.computeChartState(
-            market.instrumentId,
-            market.timeframe,
-            Date.now(),
-            computeLimit,
-          ),
-          gatewayClient.listOverlays(market.instrumentId, market.timeframe),
-        ]);
-        setPlugins(pluginList);
-        setAudits(auditList);
-        if (!focusedReplayRef.current) {
-          setMarketData((cur) => ({
-            ...cur,
-            seriesByPlugin: chartState.seriesByPlugin,
-            seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
-            overlays: mergeOverlays(overlayList, chartState.overlays),
-          }));
-        }
+        await refreshPluginAndChartState();
       });
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, refreshPluginAndChartState, runMutation],
   );
 
   const refreshOverlaysForInstrument = useCallback(
@@ -3424,6 +3395,7 @@ export function App({
     toggleSourceFilter,
     toggleKindGroupFilter,
     togglePlugin,
+    togglePluginsBatch,
     reloadPlugins,
     removeUserPlugin,
     addHumanKeyLevel,

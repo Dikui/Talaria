@@ -1,7 +1,7 @@
 ---
 name: beyond-candlesticks
 description: >-
-  《日本蜡烛图技术新解（典藏版）》读盘与交易纪律技能（Steve Nison）。当使用 Talaria MCP 分析蜡烛图选区、复核预警、合成非标准蜡烛线、做横盘实体群组对比，或联合差异指数与三线突破/Renko/Kagi 新价图做微宏观研判与止损审查时使用。
+  《日本蜡烛图技术新解（典藏版）》专属读盘与交易纪律技能（Steve Nison）。仅在显式使用 Steve Nison 日本蜡烛图形态（signal.candlestick-patterns）、合成非标准蜡烛线（Blended Candles）、横盘实体群组对比、长实体 50% 区间与窗口（structure.nison-zones）、差异指数（classic.disparity-index）或三线突破/Renko/Kagi 新价图做研判与止损审查时使用；通用裸 K、道氏结构、1-2-3/2B 扫损与波段价格行为（PA）请改用 price-action-pa。
 ---
 
 # 日本蜡烛图技术新解 · Talaria 协同研判技能

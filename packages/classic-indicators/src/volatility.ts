@@ -1,6 +1,6 @@
 import type { MessageLike } from './types.js';
 import { msg } from './types.js';
-import { BULLISH, BEARISH, NEUTRAL, WARNING } from './palette.js';
+import { BULLISH, BEARISH, INFO, NEUTRAL, WARNING } from './palette.js';
 import type { ClassicIndicatorSpec, ClassicPlot } from './spec.js';
 import { bool, num, str } from './spec.js';
 import { STYLE, anchorPlot, baselineGradient, boolInput, boundedOscillator, centeredOscillator, colorInput, floatInput, gradient, intInput, lengthInput, optionInput, sourceInput, transp } from './shared.js';
@@ -367,4 +367,109 @@ const choppiness: ClassicIndicatorSpec = {
     },
 };
 
-export const volatilitySpecs: ClassicIndicatorSpec[] = [atrSpec, historicalVolatility, volatilityCloseToClose, volatilityOhlc, volatilityZeroTrend, chaikinVolatility, massIndex, standardDeviation, standardError, ulcerIndex, choppiness];
+const barOverlapEfficiency: ClassicIndicatorSpec = {
+    type: 'bar-overlap-efficiency',
+    title: msg('indicator.barOverlapEfficiency.title', 'Bar Overlap & Efficiency'),
+    shortTitle: msg('indicator.barOverlapEfficiency.shortTitle', 'Overlap'),
+    overlay: false,
+    inputs: [
+        { ...lengthInput(10, 'length', msg('indicator.barOverlapEfficiency.length', 'Length'), 5000, msg('indicator.barOverlapEfficiency.length.tooltip', 'Rolling lookback window in bars for adjacent-bar overlap and directional efficiency.')), min: 2 },
+        floatInput('barbedWireLevel', msg('indicator.barOverlapEfficiency.barbedWireLevel', 'Barbed Wire Level'), 0.75, 0, 1, 0.05, msg('indicator.barOverlapEfficiency.barbedWireLevel.tooltip', 'Overlap threshold at or above which overlapping choppy action suggests standing aside.')),
+        floatInput('trendLevel', msg('indicator.barOverlapEfficiency.trendLevel', 'Trend Level'), 0.4, 0, 1, 0.05, msg('indicator.barOverlapEfficiency.trendLevel.tooltip', 'Overlap threshold below which clean directional movement dominates.')),
+        colorInput(WARNING, msg('indicator.barOverlapEfficiency.overlapColor', 'Overlap'), 'overlapColor', msg('indicator.barOverlapEfficiency.overlapColor.tooltip', 'Color of the overlap line below the barbed wire level.')),
+        colorInput(BEARISH, msg('indicator.barOverlapEfficiency.barbedWireColor', 'Barbed Wire'), 'barbedWireColor', msg('indicator.barOverlapEfficiency.barbedWireColor.tooltip', 'Color of the overlap line and reference level at or above the barbed wire threshold.')),
+        colorInput(INFO, msg('indicator.barOverlapEfficiency.efficiencyColor', 'Efficiency'), 'efficiencyColor', msg('indicator.barOverlapEfficiency.efficiencyColor.tooltip', 'Color of the directional efficiency line.')),
+    ],
+    compute: (bars, inputs) => {
+        const len = Math.max(2, Math.trunc(num(inputs, 'length', 10)));
+        const barbedWireLevel = num(inputs, 'barbedWireLevel', 0.75);
+        const trendLevel = num(inputs, 'trendLevel', 0.4);
+        const overlapInk = str(inputs, 'overlapColor', WARNING);
+        const barbedWireInk = str(inputs, 'barbedWireColor', BEARISH);
+        const efficiencyInk = str(inputs, 'efficiencyColor', INFO);
+
+        const n = bars.length;
+        const adjOverlap = new Array<number>(n).fill(Number.NaN);
+        for (let i = 1; i < n; i++) {
+            const prev = bars[i - 1]!;
+            const cur = bars[i]!;
+            if (
+                !Number.isFinite(prev.high) ||
+                !Number.isFinite(prev.low) ||
+                !Number.isFinite(cur.high) ||
+                !Number.isFinite(cur.low)
+            ) {
+                continue;
+            }
+            const overlapRange = Math.max(0, Math.min(cur.high, prev.high) - Math.max(cur.low, prev.low));
+            const unionRange = Math.max(cur.high, prev.high) - Math.min(cur.low, prev.low);
+            adjOverlap[i] = unionRange > 0 ? overlapRange / unionRange : 1;
+        }
+
+        const overlapValues = new Array<number>(n).fill(Number.NaN);
+        const efficiencyValues = new Array<number>(n).fill(Number.NaN);
+        for (let i = len; i < n; i++) {
+            let overlapSum = 0;
+            let pathSum = 0;
+            let valid = Number.isFinite(bars[i - len]!.close);
+            if (valid) {
+                for (let k = i - len + 1; k <= i; k++) {
+                    const ov = adjOverlap[k]!;
+                    const c = bars[k]!.close;
+                    const pc = bars[k - 1]!.close;
+                    if (!Number.isFinite(ov) || !Number.isFinite(c) || !Number.isFinite(pc)) {
+                        valid = false;
+                        break;
+                    }
+                    overlapSum += ov;
+                    pathSum += Math.abs(c - pc);
+                }
+            }
+            if (!valid) continue;
+            overlapValues[i] = overlapSum / len;
+            efficiencyValues[i] = pathSum > 0 ? Math.abs(bars[i]!.close - bars[i - len]!.close) / pathSum : 0;
+        }
+
+        const overlapColors = overlapValues.map((v) =>
+            !Number.isFinite(v) ? null : v >= barbedWireLevel ? barbedWireInk : overlapInk,
+        );
+
+        return {
+            plots: [
+                {
+                    key: 'overlap',
+                    title: msg('indicator.barOverlapEfficiency.plot.overlap', 'Overlap'),
+                    values: overlapValues,
+                    color: overlapInk,
+                    width: 2,
+                    colors: overlapColors,
+                },
+                {
+                    key: 'efficiency',
+                    title: msg('indicator.barOverlapEfficiency.plot.efficiency', 'Efficiency'),
+                    values: efficiencyValues,
+                    color: efficiencyInk,
+                    width: 1.5,
+                },
+            ],
+            levels: [
+                {
+                    key: 'barbedWire',
+                    price: barbedWireLevel,
+                    color: barbedWireInk,
+                    lineStyle: 'dashed',
+                    title: msg('indicator.barOverlapEfficiency.level.barbedWire', 'Barbed Wire'),
+                },
+                {
+                    key: 'trend',
+                    price: trendLevel,
+                    color: BULLISH,
+                    lineStyle: 'dashed',
+                    title: msg('indicator.barOverlapEfficiency.level.trend', 'Clean Trend'),
+                },
+            ],
+        };
+    },
+};
+
+export const volatilitySpecs: ClassicIndicatorSpec[] = [atrSpec, historicalVolatility, volatilityCloseToClose, volatilityOhlc, volatilityZeroTrend, chaikinVolatility, massIndex, standardDeviation, standardError, ulcerIndex, choppiness, barOverlapEfficiency];

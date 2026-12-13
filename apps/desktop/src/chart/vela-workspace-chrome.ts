@@ -21,7 +21,10 @@ import {
   type PluginOrigin,
   type SystemTradingMode,
 } from "@talaria/types";
-import type { IndicatorAlertPrefill } from "../renderer/context/WorkbenchContext.js";
+import type {
+  IndicatorAlertPrefill,
+  PluginConfigToggleUpdate,
+} from "../renderer/context/WorkbenchContext.js";
 import {
   isClassicPluginDescriptor,
   type ExternalAgentActivitySummary,
@@ -127,6 +130,56 @@ export const TALARIA_INTRADAY_RANGE_PRESETS: readonly TalariaIntradayRangePreset
   { id: "12H", tf: "5", bars: 200, spanMs: 12 * 60 * 60_000 },
 ];
 
+export interface TalariaMethodBundleNativeStudy {
+  readonly type: string;
+}
+
+export interface TalariaMethodBundle {
+  readonly id: string;
+  readonly titleZh: string;
+  readonly titleEn: string;
+  readonly descriptionZh: string;
+  readonly descriptionEn: string;
+  readonly nativeStudies: readonly TalariaMethodBundleNativeStudy[];
+  readonly corePluginIds: readonly string[];
+}
+
+export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [
+  {
+    id: "pa-swing",
+    titleZh: "裸 K / PA 波段",
+    titleEn: "Price Action Swing (PA)",
+    descriptionZh: "K 线重叠度 + ATR + 波段关键位 + BOS/CHoCH + 二次测试箱体 + 扫损回收",
+    descriptionEn: "Bar Overlap + ATR + Swing Key Levels + BOS/CHoCH + Trading Range + Liquidity Sweep",
+    nativeStudies: [
+      { type: "bar-overlap-efficiency" },
+      { type: "average-true-range" },
+    ],
+    corePluginIds: [
+      "structure.swing-key-level",
+      "structure.bos-choch",
+      "structure.trading-range",
+      "signal.liquidity-sweep",
+    ],
+  },
+  {
+    id: "nison-candlesticks",
+    titleZh: "Nison 蜡烛图与新价图",
+    titleEn: "Nison Candlesticks & New-Price",
+    descriptionZh: "差异指数 + 三线突破 + Renko + Kagi + 长实体区间 + 蜡烛形态 + 酒田计数",
+    descriptionEn: "Disparity Index + TLB + Renko + Kagi + Nison Zones + Candlestick Patterns + Record Sessions",
+    nativeStudies: [{ type: "disparity-index" }],
+    corePluginIds: [
+      "indicator.three-line-break",
+      "indicator.renko-state",
+      "indicator.kagi-state",
+      "structure.nison-zones",
+      "signal.candlestick-patterns",
+      "signal.record-sessions",
+    ],
+  },
+];
+
 export interface TalariaChromeCallbacks {
   readonly onOpenDownloads?: () => void;
   readonly onOpenExternalAiConnect?: () => void;
@@ -137,6 +190,9 @@ export interface TalariaChromeCallbacks {
     pluginId: string,
     enabled: boolean,
     params: Record<string, unknown>,
+  ) => Promise<void>;
+  readonly onTogglePluginsBatch?: (
+    updates: readonly PluginConfigToggleUpdate[],
   ) => Promise<void>;
   readonly onRemoveUserPlugin?: (pluginId: string) => Promise<void>;
   readonly onReloadPlugins?: () => Promise<void>;
@@ -170,6 +226,7 @@ interface IndicatorsDialogController {
   expandedPluginIds: Set<string>;
   paramDrafts: Map<string, Record<string, string>>;
   pendingPluginActions: Map<string, "enabling" | "disabling" | "applying">;
+  pendingBundleId: string | null;
   nativeStudies: readonly NativeIndicatorInfo[];
   loadingNatives: boolean;
   lastCtx: WidgetContext | null;
@@ -1118,6 +1175,10 @@ function createIndicatorsDialogController(
   });
   searchWrap.append(searchInput, reloadBtn);
 
+  const presetsWrap = doc.createElement("div");
+  presetsWrap.className = "talaria-indicators-presets";
+  presetsWrap.dataset.testid = "talaria-method-bundles";
+
   const tabsBar = doc.createElement("div");
   tabsBar.className = "talaria-indicators-tabs";
   tabsBar.setAttribute("role", "tablist");
@@ -1126,7 +1187,7 @@ function createIndicatorsDialogController(
   listEl.className = "talaria-indicators-list";
   listEl.dataset.testid = "talaria-indicators-list";
 
-  root.append(searchWrap, tabsBar, listEl);
+  root.append(searchWrap, presetsWrap, tabsBar, listEl);
 
   let dialogOpen = false;
   let subscribedChart: WidgetContext["chart"] | null = null;
@@ -1200,6 +1261,7 @@ function createIndicatorsDialogController(
       snap.locale,
       snap.instrumentId,
       contractType,
+      snap.inSnapshotReplay ? "1" : "0",
       state.callbacks.onReloadPlugins ? "1" : "0",
       state.callbacks.onToggleMarketDataSubpane ? "1" : "0",
       state.callbacks.onRemoveUserPlugin ? "1" : "0",
@@ -1215,6 +1277,7 @@ function createIndicatorsDialogController(
     expandedPluginIds: new Set(),
     paramDrafts: new Map(),
     pendingPluginActions: new Map(),
+    pendingBundleId: null,
     nativeStudies: [],
     loadingNatives: false,
     lastCtx: mountCtx,
@@ -1244,6 +1307,7 @@ function createIndicatorsDialogController(
     destroy() {
       unbindChartEvents();
       controller.pendingPluginActions.clear();
+      controller.pendingBundleId = null;
       lastRenderedSignature = null;
       dialogOpen = false;
       dialog.destroy();
@@ -1290,7 +1354,7 @@ function createIndicatorsDialogController(
     }
   }
 
-  function removeNativeStudy(ctx: WidgetContext, type: string): void {
+  function removeNativeStudyHandles(ctx: WidgetContext, type: string): void {
     const chartAny = ctx.chart as unknown as {
       indicators?: () => IndicatorHandle[];
     };
@@ -1300,7 +1364,76 @@ function createIndicatorsDialogController(
         handle.remove();
       }
     }
+  }
+
+  function removeNativeStudy(ctx: WidgetContext, type: string): void {
+    removeNativeStudyHandles(ctx, type);
     void loadNativeStudies(ctx, { silent: true });
+  }
+
+  async function applyMethodBundle(
+    bundle: TalariaMethodBundle,
+    mode: "enable" | "disable",
+  ): Promise<void> {
+    if (
+      state.snapshot.inSnapshotReplay ||
+      controller.pendingBundleId !== null ||
+      controller.pendingPluginActions.size > 0 ||
+      controller.loadingNatives
+    ) {
+      return;
+    }
+    const ctx = controller.lastCtx ?? mountCtx;
+    controller.pendingBundleId = bundle.id;
+    renderDialog();
+    try {
+      const nativeByType = new Map(controller.nativeStudies.map((s) => [s.type, s]));
+      const pluginById = new Map(
+        state.snapshot.plugins
+          .filter((p) => !isClassicPluginDescriptor(p))
+          .map((p) => [p.manifest.id, p]),
+      );
+
+      for (const spec of bundle.nativeStudies) {
+        const study = nativeByType.get(spec.type);
+        if (mode === "enable") {
+          if (study && study.supported && !study.present) {
+            ctx.addNativeIndicator(spec.type);
+          }
+        } else if (study?.present) {
+          removeNativeStudyHandles(ctx, spec.type);
+        }
+      }
+
+      const pluginUpdates: PluginConfigToggleUpdate[] = [];
+      for (const pluginId of bundle.corePluginIds) {
+        const plugin = pluginById.get(pluginId);
+        if (!plugin) continue;
+        const isEnabled = plugin.config?.enabled ?? true;
+        const params = plugin.config?.params ?? {};
+        if (mode === "enable" && !isEnabled) {
+          pluginUpdates.push({ pluginId, enabled: true, params });
+        } else if (mode === "disable" && isEnabled) {
+          pluginUpdates.push({ pluginId, enabled: false, params });
+        }
+      }
+
+      if (pluginUpdates.length > 0) {
+        if (state.callbacks.onTogglePluginsBatch) {
+          await state.callbacks.onTogglePluginsBatch(pluginUpdates);
+        } else if (state.callbacks.onTogglePlugin) {
+          for (const upd of pluginUpdates) {
+            await state.callbacks.onTogglePlugin(upd.pluginId, upd.enabled, upd.params);
+          }
+        }
+      }
+    } catch (err) {
+      ctx.toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      controller.pendingBundleId = null;
+      await loadNativeStudies(ctx, { silent: true });
+      renderDialog();
+    }
   }
 
   function renderDialog(): void {
@@ -1449,6 +1582,108 @@ function createIndicatorsDialogController(
         renderDialog();
       });
       tabsBar.appendChild(btn);
+    }
+
+    presetsWrap.hidden = isSearching;
+    if (!isSearching) {
+      presetsWrap.replaceChildren();
+      const presetsHeader = doc.createElement("div");
+      presetsHeader.className = "talaria-indicators-presets-header";
+      const presetsTitle = doc.createElement("span");
+      presetsTitle.textContent = isZh ? "方法套件" : "Method Bundles";
+      presetsHeader.appendChild(presetsTitle);
+      if (state.snapshot.inSnapshotReplay) {
+        const replayBadge = doc.createElement("span");
+        replayBadge.className = "talaria-indicators-presets-replay-badge";
+        replayBadge.dataset.testid = "talaria-method-bundles-replay-badge";
+        replayBadge.textContent = isZh ? "快照回放只读" : "Snapshot Replay (Read-Only)";
+        presetsHeader.appendChild(replayBadge);
+      }
+      presetsWrap.appendChild(presetsHeader);
+
+      const grid = doc.createElement("div");
+      grid.className = "talaria-method-bundles-grid";
+
+      const nativeByType = new Map(controller.nativeStudies.map((s) => [s.type, s]));
+      const pluginById = new Map(nonClassicPlugins.map((p) => [p.manifest.id, p]));
+      const bundleBlocked =
+        state.snapshot.inSnapshotReplay ||
+        controller.pendingBundleId !== null ||
+        controller.loadingNatives ||
+        controller.pendingPluginActions.size > 0;
+
+      for (const bundle of TALARIA_METHOD_BUNDLES) {
+        const totalCount = bundle.nativeStudies.length + bundle.corePluginIds.length;
+        let activeCount = 0;
+        for (const s of bundle.nativeStudies) {
+          if (nativeByType.get(s.type)?.present) activeCount += 1;
+        }
+        for (const pid of bundle.corePluginIds) {
+          const plugin = pluginById.get(pid);
+          if (plugin && (plugin.config?.enabled ?? true)) activeCount += 1;
+        }
+
+        const isPending = controller.pendingBundleId === bundle.id;
+        const card = doc.createElement("div");
+        card.className = "talaria-method-bundle-card";
+        card.dataset.testid = `talaria-bundle-card-${bundle.id}`;
+
+        const head = doc.createElement("div");
+        head.className = "talaria-method-bundle-head";
+        const titleEl = doc.createElement("span");
+        titleEl.className = "talaria-method-bundle-title";
+        titleEl.textContent = isZh ? bundle.titleZh : bundle.titleEn;
+        const countEl = doc.createElement("span");
+        countEl.className = "talaria-method-bundle-count";
+        countEl.dataset.testid = `talaria-bundle-count-${bundle.id}`;
+        countEl.textContent = `${activeCount}/${totalCount}`;
+        head.append(titleEl, countEl);
+
+        const descEl = doc.createElement("div");
+        descEl.className = "talaria-method-bundle-desc";
+        descEl.textContent = isZh ? bundle.descriptionZh : bundle.descriptionEn;
+
+        const actionsEl = doc.createElement("div");
+        actionsEl.className = "talaria-method-bundle-actions";
+
+        const enableBtn = doc.createElement("button");
+        enableBtn.type = "button";
+        enableBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
+        enableBtn.dataset.testid = `talaria-bundle-enable-${bundle.id}`;
+        enableBtn.disabled = bundleBlocked;
+        enableBtn.textContent = isPending
+          ? isZh
+            ? "处理中…"
+            : "Applying…"
+          : isZh
+            ? "一键开启"
+            : "Enable All";
+        enableBtn.addEventListener("click", () => {
+          void applyMethodBundle(bundle, "enable");
+        });
+
+        const disableBtn = doc.createElement("button");
+        disableBtn.type = "button";
+        disableBtn.className = "talaria-vela-btn talaria-vela-btn-secondary";
+        disableBtn.dataset.testid = `talaria-bundle-disable-${bundle.id}`;
+        disableBtn.disabled = bundleBlocked;
+        disableBtn.textContent = isPending
+          ? isZh
+            ? "处理中…"
+            : "Applying…"
+          : isZh
+            ? "一键关闭"
+            : "Disable All";
+        disableBtn.addEventListener("click", () => {
+          void applyMethodBundle(bundle, "disable");
+        });
+
+        actionsEl.append(enableBtn, disableBtn);
+        card.append(head, descEl, actionsEl);
+        grid.appendChild(card);
+      }
+
+      presetsWrap.appendChild(grid);
     }
 
     const prevScrollTop = listEl.scrollTop;

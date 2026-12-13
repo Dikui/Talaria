@@ -1265,4 +1265,81 @@ describe("vela-core-projections", () => {
     controller.destroy();
     harness.chart.destroy();
   });
+
+  it("projects a dashed 50% midline alongside structure.trading-range zone overlays without affecting non-range zones", () => {
+    const bars = makeSampleOhlcvBars(4);
+    const overlays: ChartOverlay[] = [
+      {
+        overlayId: "ov-range-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        kind: "zone",
+        source: "SCRIPT",
+        title: "Trading Range (68000-70000 | Mid 69000)",
+        pluginId: "structure.trading-range",
+        geometry: {
+          kind: "zone",
+          lowerPrice: assertDecimalStr("68000"),
+          upperPrice: assertDecimalStr("70000"),
+          startTs: bars[0]!.time,
+          endTs: bars[3]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+      {
+        overlayId: "ov-fvg-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        kind: "zone",
+        source: "SCRIPT",
+        title: "Bullish FVG",
+        pluginId: "structure.fvg",
+        geometry: {
+          kind: "zone",
+          lowerPrice: assertDecimalStr("68200"),
+          upperPrice: assertDecimalStr("68600"),
+          startTs: bars[1]!.time,
+        },
+        lineage: [],
+        createdTs: BASE_TS,
+        updatedTs: BASE_TS,
+        active: true,
+      },
+    ];
+
+    const rangeOut = projectCorePluginOutput({
+      pluginId: "structure.trading-range",
+      bars,
+      seriesByPlugin: {},
+      overlays,
+      includeEditableOverlays: true,
+    });
+    expect(rangeOut.boxes).toHaveLength(1);
+    expect(rangeOut.boxes![0]!.id).toBe("ov-range-1");
+    expect(rangeOut.lines).toEqual([
+      expect.objectContaining({
+        id: "ov-range-1:midline",
+        paneId: "price",
+        x1: bars[0]!.time,
+        y1: 69000,
+        x2: bars[3]!.time,
+        y2: 69000,
+        style: "dashed",
+        extend: "none",
+      }),
+    ]);
+
+    const fvgOut = projectCorePluginOutput({
+      pluginId: "structure.fvg",
+      bars,
+      seriesByPlugin: {},
+      overlays,
+      includeEditableOverlays: true,
+    });
+    expect(fvgOut.boxes).toHaveLength(1);
+    expect(fvgOut.lines).toBeUndefined();
+  });
 });

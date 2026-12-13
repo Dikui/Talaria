@@ -1738,4 +1738,301 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(within(dialog).queryByTestId("talaria-remove-native-ema")).toBeNull();
     expect(within(dialog).getByTestId("talaria-add-native-ema").textContent).toBe("添加");
   });
+
+  it("supports Method 1 PA bundle idempotent enable, safe scoped disable, search hiding, and snapshot replay lock", async () => {
+    const bundlePlugins: PluginDescriptor[] = [
+      ...SAMPLE_PLUGINS,
+      {
+        manifest: {
+          id: "structure.swing-key-level",
+          version: "1.0.0",
+          kind: "structure",
+          displayName: "Swing Key Levels",
+          paramsSchema: { confirmBars: { type: "integer", label: "Confirmation Bars", defaultValue: 3 } },
+        },
+        config: {
+          pluginId: "structure.swing-key-level",
+          enabled: true,
+          params: { confirmBars: 5 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "structure.bos-choch",
+          version: "1.0.0",
+          kind: "structure",
+          displayName: "BOS / CHoCH",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "structure.bos-choch",
+          enabled: false,
+          params: { confirmBars: 4 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "structure.trading-range",
+          version: "0.1.0",
+          kind: "structure",
+          displayName: "Trading Range (Double-Test Box)",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "structure.trading-range",
+          enabled: false,
+          params: { maxRanges: 6 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+      {
+        manifest: {
+          id: "signal.liquidity-sweep",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Liquidity Sweep Reclaim & CHoCH",
+          paramsSchema: {},
+        },
+        config: {
+          pluginId: "signal.liquidity-sweep",
+          enabled: false,
+          params: { maxReclaimBars: 2 },
+          updatedTs: 1_700_000_000_000,
+        },
+      },
+    ];
+
+    const bundleNativeStudies: readonly NativeIndicatorInfo[] = [
+      ...SAMPLE_NATIVE_STUDIES,
+      { type: "bar-overlap-efficiency", title: "Bar Overlap & Push Efficiency", supported: true, present: false },
+      { type: "average-true-range", title: "Average True Range", supported: true, present: true },
+      { type: "disparity-index", title: "Disparity Index", supported: true, present: false },
+    ];
+
+    const activeNativeHandles = new Map<string, { id: string; nativeType: string; remove: () => void }>();
+    const addHandle = (type: string) => {
+      activeNativeHandles.set(type, {
+        id: `h-${type}`,
+        nativeType: type,
+        remove: () => {
+          activeNativeHandles.delete(type);
+        },
+      });
+    };
+    addHandle("average-true-range");
+    addHandle("ema");
+
+    let currentPlugins = bundlePlugins;
+    let rerenderFn!: (ui: React.ReactElement) => void;
+    const togglePlugin = vi.fn(async (pluginId: string, enabled: boolean, params: Record<string, unknown>) => {
+      currentPlugins = currentPlugins.map((p) =>
+        p.manifest.id === pluginId
+          ? {
+              ...p,
+              config: {
+                pluginId,
+                enabled,
+                params,
+                updatedTs: 1_700_000_001_000,
+              },
+            }
+          : p,
+      );
+      rerenderFn(buildUi(null));
+    });
+
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+    const origCreate = spy.createWorkspace;
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: Parameters<typeof origCreate>[1]) => {
+      const ws = origCreate(container, options);
+      const cell = ws.cells()[0]!;
+      const chartAny = cell.chart as unknown as {
+        availableNativeIndicators: () => Promise<NativeIndicatorInfo[]>;
+        indicators: () => Array<{ id: string; nativeType: string; remove: () => void }>;
+      };
+      chartAny.availableNativeIndicators = async () =>
+        bundleNativeStudies.map((s) => ({
+          ...s,
+          present: activeNativeHandles.has(s.type),
+        }));
+      chartAny.indicators = () => Array.from(activeNativeHandles.values());
+      spy.addNativeIndicator.mockImplementation((type: string) => {
+        addHandle(type);
+      });
+      return ws;
+    });
+
+    const buildUi = (snapshotReplay: { snapshotId: string } | null) => (
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          theme: "dark",
+          plugins: currentPlugins,
+          togglePlugin,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={snapshotReplay}
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>
+    );
+
+    const { rerender } = render(buildUi(null));
+    rerenderFn = rerender;
+
+    const override = topbarActionOverride("indicators")!;
+    const ctx = spy.getContext();
+    await act(async () => {
+      override.run(ctx);
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-pa-swing").textContent).toBe("2/6");
+    });
+
+    // Preserves 4 orthogonal tabs and renders both Method Bundles
+    expect(within(dialog).getByTestId("talaria-bundle-card-pa-swing")).toBeTruthy();
+    expect(within(dialog).getByTestId("talaria-bundle-card-nison-candlesticks")).toBeTruthy();
+    expect(within(dialog).getByTestId("talaria-indicator-tab-market-data")).toBeTruthy();
+    expect(within(dialog).getByTestId("talaria-indicator-tab-signal")).toBeTruthy();
+
+    // Searching hides the preset bar and restoring search shows it again
+    const searchInput = within(dialog).getByTestId("talaria-indicator-search") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "EMA" } });
+    expect((within(dialog).getByTestId("talaria-method-bundles") as HTMLElement).hidden).toBe(true);
+    fireEvent.change(searchInput, { target: { value: "" } });
+    expect((within(dialog).getByTestId("talaria-method-bundles") as HTMLElement).hidden).toBe(false);
+
+    // Idempotent enable on pa-swing: skips already-present ATR and already-enabled swing-key-level
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-bundle-enable-pa-swing"));
+    });
+    expect(spy.addNativeIndicator).toHaveBeenCalledTimes(1);
+    expect(spy.addNativeIndicator).toHaveBeenCalledWith("bar-overlap-efficiency");
+    expect(togglePlugin.mock.calls).toEqual([
+      ["structure.bos-choch", true, { confirmBars: 4 }],
+      ["structure.trading-range", true, { maxRanges: 6 }],
+      ["signal.liquidity-sweep", true, { maxReclaimBars: 2 }],
+    ]);
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-pa-swing").textContent).toBe("6/6");
+    });
+
+    // Safe scoped disable: removes ONLY pa-swing native studies (keeps unrelated `ema`) and plugins (keeps `structure.fvg`)
+    togglePlugin.mockClear();
+    spy.addNativeIndicator.mockClear();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-bundle-disable-pa-swing"));
+    });
+    expect(activeNativeHandles.has("bar-overlap-efficiency")).toBe(false);
+    expect(activeNativeHandles.has("average-true-range")).toBe(false);
+    expect(activeNativeHandles.has("ema")).toBe(true);
+    expect(togglePlugin.mock.calls).toEqual([
+      ["structure.swing-key-level", false, { confirmBars: 5 }],
+      ["structure.bos-choch", false, { confirmBars: 4 }],
+      ["structure.trading-range", false, { maxRanges: 6 }],
+      ["signal.liquidity-sweep", false, { maxReclaimBars: 2 }],
+    ]);
+    expect(currentPlugins.find((p) => p.manifest.id === "structure.fvg")?.config?.enabled).toBe(true);
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-pa-swing").textContent).toBe("0/6");
+    });
+
+    // Snapshot Chart Replay locks bundle buttons
+    togglePlugin.mockClear();
+    spy.addNativeIndicator.mockClear();
+    rerender(buildUi({ snapshotId: "snap-pa-1" }));
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-method-bundles-replay-badge")).toBeTruthy();
+    });
+    const enableBtnReplay = within(dialog).getByTestId("talaria-bundle-enable-pa-swing") as HTMLButtonElement;
+    const disableBtnReplay = within(dialog).getByTestId("talaria-bundle-disable-pa-swing") as HTMLButtonElement;
+    expect(enableBtnReplay.disabled).toBe(true);
+    expect(disableBtnReplay.disabled).toBe(true);
+    fireEvent.click(enableBtnReplay);
+    fireEvent.click(disableBtnReplay);
+    expect(spy.addNativeIndicator).not.toHaveBeenCalled();
+    expect(togglePlugin).not.toHaveBeenCalled();
+  });
+
+  it("batches core plugin toggles into one togglePluginsBatch call per Method Bundle click when supported", async () => {
+    const togglePlugin = vi.fn(async () => {});
+    const togglePluginsBatch = vi.fn(async () => {});
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+
+    const bundlePlugins: PluginDescriptor[] = [
+      {
+        manifest: { id: "structure.swing-key-level", version: "1.0.0", kind: "structure", displayName: "Swing Key Levels", paramsSchema: {} },
+        config: { pluginId: "structure.swing-key-level", enabled: true, params: { confirmBars: 3 }, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.bos-choch", version: "1.0.0", kind: "structure", displayName: "BOS / CHoCH", paramsSchema: {} },
+        config: { pluginId: "structure.bos-choch", enabled: false, params: { confirmBars: 3 }, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.trading-range", version: "0.1.0", kind: "structure", displayName: "Trading Range", paramsSchema: {} },
+        config: { pluginId: "structure.trading-range", enabled: false, params: { maxRanges: 4 }, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "signal.liquidity-sweep", version: "0.1.0", kind: "signal", displayName: "Liquidity Sweep", paramsSchema: {} },
+        config: { pluginId: "signal.liquidity-sweep", enabled: false, params: { requireChochOnly: false }, updatedTs: 1_700_000_000_000 },
+      },
+    ];
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          theme: "dark",
+          plugins: bundlePlugins,
+          togglePlugin,
+          togglePluginsBatch,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const override = topbarActionOverride("indicators")!;
+    await act(async () => {
+      override.run(spy.getContext());
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-pa-swing")).toBeTruthy();
+    });
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-bundle-enable-pa-swing"));
+    });
+
+    expect(togglePlugin).not.toHaveBeenCalled();
+    expect(togglePluginsBatch).toHaveBeenCalledTimes(1);
+    expect(togglePluginsBatch).toHaveBeenCalledWith([
+      { pluginId: "structure.bos-choch", enabled: true, params: { confirmBars: 3 } },
+      { pluginId: "structure.trading-range", enabled: true, params: { maxRanges: 4 } },
+      { pluginId: "signal.liquidity-sweep", enabled: true, params: { requireChochOnly: false } },
+    ]);
+  });
 });

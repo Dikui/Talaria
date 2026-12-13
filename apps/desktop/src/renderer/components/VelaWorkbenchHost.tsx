@@ -542,6 +542,17 @@ export function VelaWorkbenchHost({
     onTogglePlugin: async (pluginId, enabled, params) => {
       await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
     },
+    onTogglePluginsBatch: async (updates) => {
+      const wb = workbenchCtxRef.current;
+      if (!wb || updates.length === 0) return;
+      if (wb.togglePluginsBatch) {
+        await wb.togglePluginsBatch(updates);
+        return;
+      }
+      for (const upd of updates) {
+        await wb.togglePlugin(upd.pluginId, upd.enabled, upd.params);
+      }
+    },
     onRemoveUserPlugin: async (pluginId) => {
       await workbenchCtxRef.current?.removeUserPlugin?.(pluginId);
     },
@@ -1083,6 +1094,9 @@ export function VelaWorkbenchHost({
         chromeCallbacksRef.current.onReleaseLatchingStop?.() ?? Promise.resolve(),
       onTogglePlugin: (pluginId, enabled, params) =>
         chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
+        Promise.resolve(),
+      onTogglePluginsBatch: (updates) =>
+        chromeCallbacksRef.current.onTogglePluginsBatch?.(updates) ??
         Promise.resolve(),
       onRemoveUserPlugin: (pluginId) =>
         chromeCallbacksRef.current.onRemoveUserPlugin?.(pluginId) ?? Promise.resolve(),

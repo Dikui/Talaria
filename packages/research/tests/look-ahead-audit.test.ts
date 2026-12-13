@@ -153,17 +153,25 @@ describe("Look-Ahead Parity Audit", () => {
     expect(report.mismatches).toEqual([]);
     expect(report.checkedCutoffs).toEqual(cutoffs);
     expect(report.checkedPlugins).toEqual([
+      "indicator.kagi-state",
       "indicator.liquidation-flow",
       "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
+      "indicator.renko-state",
+      "indicator.three-line-break",
       "signal.bos-pullback",
+      "signal.candlestick-patterns",
+      "signal.liquidity-sweep",
+      "signal.record-sessions",
       "signal.structure-touch",
       "structure.bos-choch",
       "structure.confluence-band",
       "structure.fvg",
       "structure.liquidation-clusters",
+      "structure.nison-zones",
       "structure.swing-key-level",
+      "structure.trading-range",
     ]);
   });
 

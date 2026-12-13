@@ -1,10 +1,11 @@
-import { assertDecimalStr, cmpDec } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  TalariaPlugin,
+import { assertDecimalStr } from "@talaria/types";
+import {
+  findConfirmedSwingPivots,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_SWING_KEY_LEVEL_ID = "structure.swing-key-level" as const;
@@ -69,58 +70,32 @@ export const swingKeyLevelPlugin: TalariaPlugin<SwingKeyLevelParams, PluginCompu
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 
-    const overlays: ChartOverlayPrimitive[] = [];
-
-    for (let i = confirmBars; i + confirmBars < bars.length; i += 1) {
-      const pivot = bars[i]!;
-      const pivotHigh = assertDecimalStr(pivot.high);
-      const pivotLow = assertDecimalStr(pivot.low);
-
-      let isSwingHigh = true;
-      let isSwingLow = true;
-
-      for (let offset = -confirmBars; offset <= confirmBars; offset += 1) {
-        if (offset === 0) continue;
-        const neighbor = bars[i + offset]!;
-        if (isSwingHigh && cmpDec(pivotHigh, assertDecimalStr(neighbor.high)) <= 0) {
-          isSwingHigh = false;
-        }
-        if (isSwingLow && cmpDec(pivotLow, assertDecimalStr(neighbor.low)) >= 0) {
-          isSwingLow = false;
-        }
-        if (!isSwingHigh && !isSwingLow) {
-          break;
-        }
-      }
-
-      if (isSwingHigh) {
-        overlays.push({
-          key: `swing-high:${ctx.instrument.instrumentId}:${ctx.timeframe}:${pivot.tsEvent}`,
-          kind: "key_level",
-          title: `Swing High (${pivotHigh})`,
-          timeframe: ctx.timeframe,
-          geometry: {
+    const pivots = findConfirmedSwingPivots(bars, confirmBars);
+    const overlays: ChartOverlayPrimitive[] = pivots.map((pivot) =>
+      pivot.kind === "high"
+        ? {
+            key: `swing-high:${ctx.instrument.instrumentId}:${ctx.timeframe}:${pivot.tsEvent}`,
             kind: "key_level",
-            price: pivotHigh,
-            startTs: pivot.tsEvent,
-          },
-        });
-      }
-
-      if (isSwingLow) {
-        overlays.push({
-          key: `swing-low:${ctx.instrument.instrumentId}:${ctx.timeframe}:${pivot.tsEvent}`,
-          kind: "key_level",
-          title: `Swing Low (${pivotLow})`,
-          timeframe: ctx.timeframe,
-          geometry: {
+            title: `Swing High (${pivot.price})`,
+            timeframe: ctx.timeframe,
+            geometry: {
+              kind: "key_level",
+              price: pivot.price,
+              startTs: pivot.tsEvent,
+            },
+          }
+        : {
+            key: `swing-low:${ctx.instrument.instrumentId}:${ctx.timeframe}:${pivot.tsEvent}`,
             kind: "key_level",
-            price: pivotLow,
-            startTs: pivot.tsEvent,
+            title: `Swing Low (${pivot.price})`,
+            timeframe: ctx.timeframe,
+            geometry: {
+              kind: "key_level",
+              price: pivot.price,
+              startTs: pivot.tsEvent,
+            },
           },
-        });
-      }
-    }
+    );
 
     const bounded = overlays.length > maxLevels ? overlays.slice(-maxLevels) : overlays;
     return { overlays: bounded };

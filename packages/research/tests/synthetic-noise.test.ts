@@ -203,6 +203,7 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
       includeClassicIndicators: false,
       pluginIds: [
         "signal.candlestick-patterns",
+        "signal.liquidity-sweep",
         "signal.record-sessions",
         "signal.structure-touch",
         "signal.bos-pullback",

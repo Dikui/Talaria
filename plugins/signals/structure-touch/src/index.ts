@@ -7,12 +7,13 @@ import {
   type BarRecord,
   type DecimalStr,
 } from "@talaria/types";
-import type {
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  findConfirmedSwingPivots,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_STRUCTURE_TOUCH_ID = "signal.structure-touch" as const;
@@ -134,56 +135,26 @@ function findConfirmedSwings(
   confirmBars: number,
 ): ConfirmedSwing[] {
   const swings: ConfirmedSwing[] = [];
-  for (let i = confirmBars; i + confirmBars < priorBars.length; i += 1) {
-    const pivot = priorBars[i]!;
-    const pivotHigh = assertDecimalStr(pivot.high);
-    const pivotLow = assertDecimalStr(pivot.low);
-    let isHigh = true;
-    let isLow = true;
-
-    for (let offset = -confirmBars; offset <= confirmBars; offset += 1) {
-      if (offset === 0) continue;
-      const neighbor = priorBars[i + offset]!;
-      if (isHigh && cmpDec(pivotHigh, assertDecimalStr(neighbor.high)) <= 0) {
-        isHigh = false;
-      }
-      if (isLow && cmpDec(pivotLow, assertDecimalStr(neighbor.low)) >= 0) {
-        isLow = false;
-      }
-      if (!isHigh && !isLow) break;
-    }
-
-    if (isHigh) {
-      let broken = false;
-      for (let k = i + 1; k < priorBars.length; k += 1) {
-        if (cmpDec(assertDecimalStr(priorBars[k]!.close), pivotHigh) > 0) {
-          broken = true;
-          break;
-        }
-      }
-      if (!broken) {
-        swings.push({
-          kind: "high",
-          key: `swing-high:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
-          price: pivotHigh,
-        });
+  const pivots = findConfirmedSwingPivots(priorBars, confirmBars);
+  for (const pivot of pivots) {
+    let broken = false;
+    for (let k = pivot.pivotIndex + 1; k < priorBars.length; k += 1) {
+      const barClose = assertDecimalStr(priorBars[k]!.close);
+      if (
+        pivot.kind === "high"
+          ? cmpDec(barClose, pivot.price) > 0
+          : cmpDec(barClose, pivot.price) < 0
+      ) {
+        broken = true;
+        break;
       }
     }
-    if (isLow) {
-      let broken = false;
-      for (let k = i + 1; k < priorBars.length; k += 1) {
-        if (cmpDec(assertDecimalStr(priorBars[k]!.close), pivotLow) < 0) {
-          broken = true;
-          break;
-        }
-      }
-      if (!broken) {
-        swings.push({
-          kind: "low",
-          key: `swing-low:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
-          price: pivotLow,
-        });
-      }
+    if (!broken) {
+      swings.push({
+        kind: pivot.kind,
+        key: `swing-${pivot.kind}:${instrumentId}:${timeframe}:${pivot.tsEvent}`,
+        price: pivot.price,
+      });
     }
   }
   return swings;

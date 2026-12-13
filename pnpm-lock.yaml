@@ -353,6 +353,18 @@ importers:
         specifier: ^10.6.0
         version: 10.6.0
 
+  plugins/signals/liquidity-sweep:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
   plugins/signals/record-sessions:
     dependencies:
       '@talaria/plugin-sdk':
@@ -435,6 +447,18 @@ importers:
         version: 10.6.0
 
   plugins/structures/swing-key-level:
+    dependencies:
+      '@talaria/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
+      '@talaria/types':
+        specifier: workspace:*
+        version: link:../../../packages/types
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
+
+  plugins/structures/trading-range:
     dependencies:
       '@talaria/plugin-sdk':
         specifier: workspace:*

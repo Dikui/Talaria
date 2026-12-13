@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 17 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 19 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -43,6 +43,7 @@ describe("PluginRegistry", () => {
       "indicator.three-line-break",
       "signal.bos-pullback",
       "signal.candlestick-patterns",
+      "signal.liquidity-sweep",
       "signal.record-sessions",
       "signal.structure-touch",
       "structure.bos-choch",
@@ -51,8 +52,9 @@ describe("PluginRegistry", () => {
       "structure.liquidation-clusters",
       "structure.nison-zones",
       "structure.swing-key-level",
+      "structure.trading-range",
     ]);
-    expect(registry.list()).toHaveLength(17);
+    expect(registry.list()).toHaveLength(19);
     expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.orderbook-liquidity")?.manifest.kind).toBe("indicator");
@@ -101,6 +103,23 @@ describe("PluginRegistry", () => {
       confirmBars: 3,
       tolerancePct: "0.05",
       minGapPct: "0",
+    });
+    expect(registry.validateParams("structure.trading-range", {})).toEqual({
+      confirmBars: 3,
+      tolerancePct: "0.4",
+      minTouchesPerSide: 2,
+      minRangePct: "0.5",
+      maxBreakPct: "0.5",
+      onlyActive: true,
+      maxRanges: 4,
+    });
+    expect(registry.validateParams("signal.liquidity-sweep", {})).toEqual({
+      confirmBars: 3,
+      maxReclaimBars: 3,
+      maxBreakAtrMult: "0.5",
+      atrLength: 14,
+      chochWindowBars: 6,
+      requireChochOnly: false,
     });
     expect(() =>
       registry.validateParams("signal.bos-pullback", { maxPullbackBars: 0 }),
@@ -261,7 +280,7 @@ describe("PluginRegistry", () => {
       userPluginsDir,
     });
     const first = await registry.reload();
-    expect(first.builtinCount).toBe(17);
+    expect(first.builtinCount).toBe(19);
     expect(first.userCount).toBe(0);
 
     registry.saveUserPluginFiles({
@@ -302,7 +321,7 @@ describe("PluginRegistry", () => {
     );
 
     const second = await registry.reload();
-    expect(second.builtinCount).toBe(17);
+    expect(second.builtinCount).toBe(19);
     expect(second.userCount).toBe(1);
     expect(registry.getMetadata("structure.fvg")).toMatchObject({
       origin: "BUILTIN",

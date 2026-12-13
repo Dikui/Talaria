@@ -232,7 +232,9 @@ describe('classic catalog registration', () => {
         const catalogShort: Record<string, string> = {
             'advance-decline': 'Advance/Decline',
             'average-price': 'Average Price',
+            'bar-overlap-efficiency': 'Overlap',
             'chop-zone': 'Chop Zone',
+            'disparity-index': 'Disparity',
             'ema-cross': 'EMA Cross',
             'guppy-multiple-moving-average': 'GMMA',
             'ma-cross': 'MA Cross',

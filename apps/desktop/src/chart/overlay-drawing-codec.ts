@@ -383,6 +383,9 @@ export function overlayToSerializedDrawing(
           { time: endTs, price: lower },
         ],
         style: baseStyle,
+        ...(overlay.pluginId === "structure.trading-range"
+          ? { props: { midline: true, midStyle: "dashed" } }
+          : {}),
         ...(opts?.includeLabelText || overlay.source !== "HUMAN"
           ? {
               text: {

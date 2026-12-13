@@ -437,4 +437,43 @@ describe("overlay-drawing-codec", () => {
       priceScaleMode: "log",
     });
   });
+
+  it("enables dashed 50% Box midline props for structure.trading-range zones without altering ordinary zones", () => {
+    const rangeOverlay = makeOverlay({
+      overlayId: "ov-range-codec-1",
+      kind: "zone",
+      source: "SCRIPT",
+      pluginId: "structure.trading-range",
+      title: "Trading Range (68000-70000 | Mid 69000)",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("68000"),
+        upperPrice: assertDecimalStr("70000"),
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_043_200_000,
+      },
+    });
+    const fvgOverlay = makeOverlay({
+      overlayId: "ov-fvg-codec-1",
+      kind: "zone",
+      source: "SCRIPT",
+      pluginId: "structure.fvg",
+      title: "Bullish FVG",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("68200"),
+        upperPrice: assertDecimalStr("68600"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+
+    const rangeDrawing = overlayToSerializedDrawing(rangeOverlay, { fallbackEndTs: 1_700_086_400_000 });
+    expect(rangeDrawing).toMatchObject({
+      type: "box",
+      props: { midline: true, midStyle: "dashed" },
+    });
+
+    const fvgDrawing = overlayToSerializedDrawing(fvgOverlay, { fallbackEndTs: 1_700_086_400_000 });
+    expect(fvgDrawing?.props).toBeUndefined();
+  });
 });

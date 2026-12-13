@@ -312,6 +312,22 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
       kagiYangYinRatio: { label: "Yang / Yin Length Ratio", pane: "subpane", style: "line" },
     },
   },
+  {
+    pluginId: "structure.trading-range",
+    defaultTitle: "Trading Range (Double-Test Box)",
+    shortTitle: "Range",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
+  {
+    pluginId: "signal.liquidity-sweep",
+    defaultTitle: "Liquidity Sweep Reclaim & CHoCH",
+    shortTitle: "Sweep",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
 ];
 
 const BUILTIN_CORE_PLUGIN_MAP = new Map<string, BuiltinCorePluginSpec>(
@@ -921,14 +937,16 @@ function projectOverlaysToNativePrimitives(
       case "zone":
       case "confluence_band": {
         const isWallZone = overlay.pluginId === "indicator.orderbook-liquidity";
+        const top = Number(g.upperPrice);
+        const bottom = Number(g.lowerPrice);
         boxes.push({
           id: overlay.overlayId,
           paneId: "price",
           xloc: "bar_time",
           left: g.startTs,
           right: g.endTs ?? lastTs,
-          top: Number(g.upperPrice),
-          bottom: Number(g.lowerPrice),
+          top,
+          bottom,
           extend: g.endTs ? "none" : "right",
           bgColor: `${color}26`,
           borderColor: color,
@@ -945,6 +963,28 @@ function projectOverlaysToNativePrimitives(
           italic: false,
           ...(forceOverlay ? { overlay: true } : {}),
         });
+        if (g.kind === "zone" && overlay.pluginId === "structure.trading-range") {
+          const midPrice = (top + bottom) / 2;
+          if (Number.isFinite(midPrice)) {
+            lines.push({
+              id: `${overlay.overlayId}:midline`,
+              paneId: "price",
+              xloc: "bar_time",
+              x1: g.startTs,
+              y1: midPrice,
+              x2: g.endTs ?? lastTs,
+              y2: midPrice,
+              extend: g.endTs ? "none" : "right",
+              color,
+              invisible: false,
+              width: 1,
+              style: "dashed",
+              arrowLeft: false,
+              arrowRight: false,
+              ...(forceOverlay ? { overlay: true } : {}),
+            });
+          }
+        }
         break;
       }
       case "trendline":

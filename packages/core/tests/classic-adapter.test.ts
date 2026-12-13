@@ -153,17 +153,17 @@ class InMemoryDataFoundation implements DataFoundationPort {
 }
 
 describe("Classic Indicator Core Adapter & Multi-Instance Snapshot/Replay", () => {
-  it("mounts all ~102 single-symbol classic studies with ADR-0011 exceptions and structure classifications", () => {
+  it("mounts all ~104 single-symbol classic studies with ADR-0011 exceptions and structure classifications", () => {
     const adapted = getClassicAdaptedPlugins();
     const expectedCount = classicSpecs.filter(
       (s) => !EXCLUDED_CLASSIC_SPEC_TYPES.has(s.type),
     ).length;
 
-    expect(expectedCount).toBe(102);
-    expect(adapted).toHaveLength(102);
+    expect(expectedCount).toBe(104);
+    expect(adapted).toHaveLength(104);
 
     const registry = new PluginRegistry({ includeClassic: true });
-    expect(registry.list()).toHaveLength(102);
+    expect(registry.list()).toHaveLength(104);
 
     // Physical exceptions must NEVER be mounted
     expect(registry.get("classic.volume")).toBeUndefined();
@@ -171,7 +171,7 @@ describe("Classic Indicator Core Adapter & Multi-Instance Snapshot/Replay", () =
     expect(registry.get("classic.correlation-coefficient")).toBeUndefined();
     expect(registry.get("classic.correlation-log")).toBeUndefined();
 
-    // Classification check: 4 structure studies vs 98 indicator studies
+    // Classification check: 4 structure studies vs 100 indicator studies
     for (const type of CLASSIC_STRUCTURE_SPEC_TYPES) {
       const plugin = registry.get(toClassicPluginId(type));
       expect(plugin, type).toBeDefined();

@@ -3184,6 +3184,9 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "三线反向突破状态",
   "indicator.renko-state": "砖形图状态 (Renko)",
   "indicator.kagi-state": "钥匙图状态 (Kagi)",
+  "classic.bar-overlap-efficiency": "K 线重叠度与推进效率",
+  "structure.trading-range": "二次测试箱体与中线",
+  "signal.liquidity-sweep": "流动性扫损回收 (2B / 假突破)",
 };
 
 const PLUGIN_KIND_ZH: Readonly<Record<string, string>> = {
@@ -3270,6 +3273,14 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   reversalFixed: "固定点数转向值",
   breakoutLevel: "粗细突破级别 (1~3 级)",
   extremePivotCount: "连续抬高肩/下沉腰警戒",
+  minTouchesPerSide: "每侧最少触碰次数",
+  minRangePct: "最小箱体高度 %",
+  maxBreakPct: "破位容差 %",
+  maxRanges: "最多保留箱体数",
+  maxReclaimBars: "最大收回 K 线数",
+  maxBreakAtrMult: "最大允许破位 (ATR 倍数)",
+  chochWindowBars: "CHoCH 确认窗口 K 线数",
+  requireChochOnly: "仅限逆势 CHoCH 反转",
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -3409,6 +3420,9 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "Three-Line Break State",
   "indicator.renko-state": "Renko State",
   "indicator.kagi-state": "Kagi State",
+  "classic.bar-overlap-efficiency": "Bar Overlap & Push Efficiency",
+  "structure.trading-range": "Trading Range (Double-Test Box)",
+  "signal.liquidity-sweep": "Liquidity Sweep Reclaim & CHoCH",
 };
 
 export function localizePluginDisplayName(

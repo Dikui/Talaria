@@ -66,6 +66,12 @@ export type { MarketDataSubpaneKey };
 
 export type WorkbenchTheme = "dark" | "light";
 
+export interface PluginConfigToggleUpdate {
+  readonly pluginId: string;
+  readonly enabled: boolean;
+  readonly params: Record<string, unknown>;
+}
+
 export type CreateAlertRuleInput =
   | {
       readonly name: string;
@@ -212,6 +218,7 @@ export interface WorkbenchContextValue {
   toggleSourceFilter(source: OutputSource): void;
   toggleKindGroupFilter(group: OverlayKindFilterGroup): void;
   togglePlugin(pluginId: string, enabled: boolean, params: Record<string, unknown>): Promise<void>;
+  togglePluginsBatch?(updates: readonly PluginConfigToggleUpdate[]): Promise<void>;
   reloadPlugins?(): Promise<void>;
   removeUserPlugin?(pluginId: string): Promise<void>;
   addHumanKeyLevel(title: string, price: DecimalStr): Promise<void>;
