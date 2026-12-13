@@ -1630,4 +1630,112 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(btnAfterSettle.disabled).toBe(false);
     expect(btnAfterSettle.textContent).toBe("启用");
   });
+
+  it("allows removing added native studies from the dialog and syncs with chart indicator:added/removed events", async () => {
+    const chartListeners = new Map<string, Set<(payload?: unknown) => void>>();
+    const activeNativeHandles = new Map<string, { id: string; nativeType: string; remove: () => void }>();
+
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+    const baseCtx = makeWorkbenchContextValue({
+      locale: "zh-CN",
+      theme: "dark",
+      plugins: SAMPLE_PLUGINS,
+    });
+
+    const origCreate = spy.createWorkspace;
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: Parameters<typeof origCreate>[1]) => {
+      const ws = origCreate(container, options);
+      const cell = ws.cells()[0]!;
+      const chartAny = cell.chart as unknown as {
+        on: (evt: string, fn: (payload?: unknown) => void) => () => void;
+        availableNativeIndicators: () => Promise<NativeIndicatorInfo[]>;
+        indicators: () => Array<{ id: string; nativeType: string; remove: () => void }>;
+      };
+      chartAny.on = (evt, fn) => {
+        const set = chartListeners.get(evt) ?? new Set();
+        set.add(fn);
+        chartListeners.set(evt, set);
+        return () => {
+          set.delete(fn);
+        };
+      };
+      chartAny.availableNativeIndicators = async () =>
+        SAMPLE_NATIVE_STUDIES.map((s) => ({
+          ...s,
+          present: activeNativeHandles.has(s.type),
+        }));
+      chartAny.indicators = () => Array.from(activeNativeHandles.values());
+
+      spy.addNativeIndicator.mockImplementation((type: string) => {
+        const id = `h-${type}`;
+        const removeSpy = vi.fn(() => {
+          activeNativeHandles.delete(type);
+          for (const fn of chartListeners.get("indicator:removed") ?? []) fn({ id });
+        });
+        activeNativeHandles.set(type, { id, nativeType: type, remove: () => removeSpy() });
+      });
+      return ws;
+    });
+
+    render(
+      <WorkbenchContext.Provider value={baseCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const override = topbarActionOverride("indicators")!;
+    const ctx = spy.getContext();
+    await act(async () => {
+      override.run(ctx);
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
+    });
+    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-technical"));
+
+    // 1. Single-instance study (vpvr): initially shows 添加, no 移除
+    expect(within(dialog).getByTestId("talaria-add-native-vpvr").textContent).toBe("添加");
+    expect(within(dialog).queryByTestId("talaria-remove-native-vpvr")).toBeNull();
+
+    // Add vpvr -> switches to 移除 button (and no 添加 button since single-instance)
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-add-native-vpvr"));
+    });
+    expect(within(dialog).queryByTestId("talaria-add-native-vpvr")).toBeNull();
+    expect(within(dialog).getByTestId("talaria-remove-native-vpvr").textContent).toBe("移除");
+
+    // Remove vpvr from the dialog -> removes handle and switches back to 添加
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-remove-native-vpvr"));
+    });
+    expect(activeNativeHandles.has("vpvr")).toBe(false);
+    expect(within(dialog).getByTestId("talaria-add-native-vpvr").textContent).toBe("添加");
+    expect(within(dialog).queryByTestId("talaria-remove-native-vpvr")).toBeNull();
+
+    // 2. Multi-instance study (ema): when present, shows BOTH 移除 and 添加
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-add-native-ema"));
+    });
+    expect(within(dialog).getByTestId("talaria-remove-native-ema").textContent).toBe("移除");
+    expect(within(dialog).getByTestId("talaria-add-native-ema").textContent).toBe("添加");
+
+    // 3. External removal on chart (e.g. legend ×) emits indicator:removed -> dialog syncs automatically
+    await act(async () => {
+      activeNativeHandles.delete("ema");
+      for (const fn of chartListeners.get("indicator:removed") ?? []) fn({ id: "h-ema" });
+    });
+    expect(within(dialog).queryByTestId("talaria-remove-native-ema")).toBeNull();
+    expect(within(dialog).getByTestId("talaria-add-native-ema").textContent).toBe("添加");
+  });
 });

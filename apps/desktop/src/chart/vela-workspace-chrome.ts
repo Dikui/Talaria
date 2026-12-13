@@ -1129,6 +1129,44 @@ function createIndicatorsDialogController(
   root.append(searchWrap, tabsBar, listEl);
 
   let dialogOpen = false;
+  let subscribedChart: WidgetContext["chart"] | null = null;
+  let chartUnsubs: Array<() => void> = [];
+  let nativeLoadSeq = 0;
+  let lastNativeInstrumentKey = "";
+
+  function unbindChartEvents(): void {
+    for (const off of chartUnsubs) {
+      try {
+        off();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    chartUnsubs = [];
+    subscribedChart = null;
+  }
+
+  function bindChartEvents(ctx: WidgetContext): void {
+    const chart = ctx.chart;
+    if (!chart || chart === subscribedChart) return;
+    unbindChartEvents();
+    const chartWithOn = chart as unknown as {
+      on?: (event: string, handler: () => void) => () => void;
+    };
+    if (typeof chartWithOn.on !== "function") return;
+    subscribedChart = chart;
+    const refreshNatives = () => {
+      if (!(dialog.open || dialogOpen)) return;
+      void loadNativeStudies(controller.lastCtx ?? ctx, { silent: true });
+    };
+    for (const evt of ["indicator:added", "indicator:removed", "symbol:facts"] as const) {
+      const off = chartWithOn.on(evt, refreshNatives);
+      if (typeof off === "function") {
+        chartUnsubs.push(off);
+      }
+    }
+  }
+
   const dialog = new Dialog({
     title: getTalariaIndicatorsDialogTitle(state.snapshot.locale),
     host: mountCtx.host,
@@ -1139,6 +1177,9 @@ function createIndicatorsDialogController(
     content: root,
     onOpenChange: (open) => {
       dialogOpen = open;
+      if (!open) {
+        unbindChartEvents();
+      }
     },
   });
 
@@ -1180,17 +1221,28 @@ function createIndicatorsDialogController(
     show(ctx: WidgetContext) {
       controller.lastCtx = ctx;
       dialogOpen = true;
+      bindChartEvents(ctx);
       dialog.setI18n(ctx.i18n);
       void loadNativeStudies(ctx);
       renderDialog();
       dialog.show();
     },
     refresh() {
-      if ((dialog.open || dialogOpen) && getDialogRenderSignature() !== lastRenderedSignature) {
+      if (!(dialog.open || dialogOpen)) return;
+      const snap = state.snapshot;
+      const contractType =
+        snap.activeInstrument?.contractType ??
+        (snap.instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+      const instrumentKey = `${snap.instrumentId}\0${contractType}`;
+      if (instrumentKey !== lastNativeInstrumentKey) {
+        void loadNativeStudies(controller.lastCtx ?? mountCtx, { silent: true });
+      }
+      if (getDialogRenderSignature() !== lastRenderedSignature) {
         renderDialog();
       }
     },
     destroy() {
+      unbindChartEvents();
       controller.pendingPluginActions.clear();
       lastRenderedSignature = null;
       dialogOpen = false;
@@ -1198,7 +1250,17 @@ function createIndicatorsDialogController(
     },
   };
 
-  async function loadNativeStudies(ctx: WidgetContext): Promise<void> {
+  async function loadNativeStudies(
+    ctx: WidgetContext,
+    opts?: { readonly silent?: boolean },
+  ): Promise<void> {
+    const seq = ++nativeLoadSeq;
+    const snap = state.snapshot;
+    const contractType =
+      snap.activeInstrument?.contractType ??
+      (snap.instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
+    lastNativeInstrumentKey = `${snap.instrumentId}\0${contractType}`;
+
     const chartAny = ctx.chart as unknown as {
       availableNativeIndicators?: () => Promise<NativeIndicatorInfo[]>;
     };
@@ -1208,18 +1270,37 @@ function createIndicatorsDialogController(
       renderDialog();
       return;
     }
-    controller.loadingNatives = true;
-    renderDialog();
+    if (!opts?.silent && controller.nativeStudies.length === 0) {
+      controller.loadingNatives = true;
+      renderDialog();
+    }
     try {
       const list = await chartAny.availableNativeIndicators();
+      if (seq !== nativeLoadSeq) return;
       const all = Array.isArray(list) ? list : [];
       controller.nativeStudies = all.filter((item) => isBuiltInChartStudy(item));
     } catch {
+      if (seq !== nativeLoadSeq) return;
       controller.nativeStudies = [];
     } finally {
-      controller.loadingNatives = false;
-      renderDialog();
+      if (seq === nativeLoadSeq) {
+        controller.loadingNatives = false;
+        renderDialog();
+      }
     }
+  }
+
+  function removeNativeStudy(ctx: WidgetContext, type: string): void {
+    const chartAny = ctx.chart as unknown as {
+      indicators?: () => IndicatorHandle[];
+    };
+    if (typeof chartAny?.indicators === "function") {
+      const handles = chartAny.indicators().filter((h) => h.nativeType === type);
+      for (const handle of handles) {
+        handle.remove();
+      }
+    }
+    void loadNativeStudies(ctx, { silent: true });
   }
 
   function renderDialog(): void {
@@ -1473,7 +1554,7 @@ function createIndicatorsDialogController(
   ): HTMLElement {
     const isZh = locale === "zh-CN";
     const row = doc.createElement("div");
-    row.className = "talaria-indicator-row";
+    row.className = `talaria-indicator-row ${study.present ? "is-enabled" : ""}`;
     row.style.minWidth = "0";
     row.dataset.testid = `talaria-native-row-${study.type}`;
     row.dataset.tab = tabId;
@@ -1509,31 +1590,42 @@ function createIndicatorsDialogController(
     const actionsEl = doc.createElement("div");
     actionsEl.className = "talaria-indicator-actions";
 
-    const btn = doc.createElement("button");
-    btn.type = "button";
-    btn.className = "talaria-vela-btn talaria-vela-btn-primary";
-    btn.dataset.testid = `talaria-add-native-${study.type}`;
-    const alreadySingle = study.present && !study.multiInstance;
-    btn.disabled = !study.supported || alreadySingle;
-    btn.textContent = !study.supported
-      ? isZh
-        ? "不支持"
-        : "Unsupported"
-      : alreadySingle
-        ? isZh
-          ? "已添加"
-          : "Added"
-        : isZh
-          ? "添加"
-          : "Add";
+    if (!study.supported) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "talaria-vela-btn talaria-vela-btn-primary";
+      btn.dataset.testid = `talaria-add-native-${study.type}`;
+      btn.disabled = true;
+      btn.textContent = isZh ? "不支持" : "Unsupported";
+      actionsEl.appendChild(btn);
+    } else {
+      if (study.present) {
+        const removeBtn = doc.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "talaria-vela-btn talaria-vela-btn-secondary";
+        removeBtn.dataset.testid = `talaria-remove-native-${study.type}`;
+        removeBtn.textContent = isZh ? "移除" : "Remove";
+        removeBtn.addEventListener("click", () => {
+          const ctx = controller.lastCtx ?? mountCtx;
+          removeNativeStudy(ctx, study.type);
+        });
+        actionsEl.appendChild(removeBtn);
+      }
+      if (!study.present || study.multiInstance) {
+        const addBtn = doc.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
+        addBtn.dataset.testid = `talaria-add-native-${study.type}`;
+        addBtn.textContent = isZh ? "添加" : "Add";
+        addBtn.addEventListener("click", () => {
+          const ctx = controller.lastCtx ?? mountCtx;
+          ctx.addNativeIndicator(study.type);
+          void loadNativeStudies(ctx, { silent: true });
+        });
+        actionsEl.appendChild(addBtn);
+      }
+    }
 
-    btn.addEventListener("click", () => {
-      const ctx = controller.lastCtx ?? mountCtx;
-      ctx.addNativeIndicator(study.type);
-      void loadNativeStudies(ctx);
-    });
-
-    actionsEl.appendChild(btn);
     row.append(infoCol, actionsEl);
     return row;
   }
