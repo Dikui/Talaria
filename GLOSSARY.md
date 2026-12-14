@@ -188,6 +188,10 @@ _Avoid_: Gross-only backtest return, unattributed fee estimate
 由研究工具异步调度、复用核心同源定仓/风控/两阶段账本与六条诚实仿真法则的历史事件驱动回测任务，支持进度汇报、取消、多组手动参数对比、防过拟合样本外/Walk-Forward/邻域平坦度评估与图表逐笔复盘。
 _Avoid_: Overfitted grid optimizer, optimistic same-bar fill
 
+**Agent Historical Replay（Agent 历史盯盘回测）**:
+在双时间防前视与同源风控/两阶段账本内核上按历史唤醒点（`cutoffTs`）由智能体逐步决策的事件驱动回测模式，支持 `built_in_stochastic`（多轮蒙特卡洛分布与确定性基线 A/B 对照）、`external_mcp` 与 `llm_endpoint` 三种驱动、决策轨迹持久化于 `agent_replays.sqlite`（零密钥落盘），以及匿名脱敏下仅开放目标会话 3 个步进工具的硬隔离沙箱 MCP 端点（`/mcp?replaySessionId=<id>`）。
+_Avoid_: Look-ahead LLM prompt backtest, unisolated replay MCP
+
 **Latching Stop（单向停止）**:
 允许外部智能体、风控熔断器或对账引擎单向触发系统进入停止保护态并锁死、但仅允许人工身份核实后手动解锁恢复的单向安全开关。
 _Avoid_: Auto-recovery toggle

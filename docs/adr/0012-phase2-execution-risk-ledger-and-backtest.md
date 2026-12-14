@@ -62,6 +62,16 @@ status: accepted
 - **凭据安全红线**：实盘交易所 API 密钥仅存本机系统钥匙串/加密凭据库（Electron `safeStorage` 适配或 `0o600` 本地加密存储），仅在桌面主进程与本机实盘适配器签名边界内解密使用；`Permission Gateway`、HTTP/WS 响应、MCP 工具与渲染进程严禁读取或回传任何密钥明文。
 - **Fail-Closed 对账红线**：启动进入 `ACTIVE` 或周期/重连增量对账时，以交易所显式返回为准；任何超时、缺失字段或网络异常绝不推断为空仓或已平仓，立即降级或触发 `LATCHED_STOP`。
 
+### 4. Agent 历史盯盘回测（Agent Historical Replay）与防作弊沙箱
+
+- **同源执行与复式结算复用**：历史事件驱动的 Agent 盯盘回测（`AgentReplayManager` / `AgentReplayRunStepper`）同样严格复用 `@talaria/core` 定仓器、七步风控、两阶段复式账本、`PositionRound` 保护状态机，以及 `@talaria/research` 诚实撮合与六维全成本归因瀑布，禁止另起简化口径。
+- **三种可对比驱动模式**：
+  1. `built_in_stochastic`：基于确定性随机种子产生可控扰动决策与多轮蒙特卡洛分布（中位数、`P10/P90`、最差回撤与一致率），支持与确定性静态基线同区间 A/B 对比；
+  2. `external_mcp`：外部智能体按历史 `cutoffTs` 逐个唤醒步进，思考与决策到达耗时计入 $\Delta t_{\text{order}}$ 延迟墙；
+  3. `llm_endpoint`：由用户配置兼容 OpenAI Chat Completions 的外部模型端点实时步进，强制结构化输出并在格式异常或超时时安全回退 `HOLD`。
+- **匿名脱敏与硬隔离沙箱 MCP**：当 `anonymize.enabled = true` 时，唤醒快照与图表序列替换真实标的别名（默认 `ASSET-A`）、平移时间戳并归一化基准价；若通过隔离沙箱端点 `/mcp?replaySessionId=<id>`（或请求头 `x-talaria-replay-session`）连接 MCP，服务器仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具，跨会话请求强制返回 `403`（`SANDBOX_SCOPE_MISMATCH`）并写入 `DENY` 审计，同时由 `redactAnonymizedReplayRecord` 剥离真实标的、真实时间戳与基线对照数据，防止历史记忆作弊。
+- **会话持久化与密钥零落盘**：回测会话、蒙特卡洛结果与决策轨迹持久化于 `agent_replays.sqlite`（WAL 模式）；存储与对外返回前强制经 `sanitizeAgentReplayRequest` 剥离 `llmEndpoint.apiKey`（严禁密钥明文落盘），守护进程重启后恢复已完成轨迹并将中断中的 `queued`/`running`（`failed`）与 `awaiting_decision`（`cancelled`）收敛为安全终态。
+
 ## 考虑过的备选方案
 
 - **独立于 `@talaria/core` 另写一套回测撮合与简化版风控公式**：极易产生手续费、滑点、保证金分层与 R 单位定仓的口径漂移，导致回测盈利但模拟/实盘风控拒单或盈亏不符。
@@ -71,4 +81,4 @@ status: accepted
 ## 后果
 
 - **正面**：回测、模拟盘与受控实盘共享唯一确定性执行内核；资金状态具备原子两阶段借贷守恒保证；人机协作兼顾了新风险计划防漂移审阅与紧急减风险零延迟保护；全成本归因与 `Trade Journal` 打通了数学正确性与交易行为纪律闭环。
-- **约束与成本**：核心包代码量与 SQLite 事务表结构增加（新增 `execution_ledger.sqlite`），需要在 `Permission Gateway`、`apps/daemon`、`apps/desktop` 中严格维护双通道权限校验与 `DRAFT_STALE` / `COMMAND_STALE` 状态机。
+- **约束与成本**：核心包代码量与 SQLite 事务表结构增加（新增 `execution_ledger.sqlite` 与 `agent_replays.sqlite`），需要在 `Permission Gateway`、`apps/daemon`、`apps/desktop` 中严格维护双通道权限校验、`DRAFT_STALE` / `COMMAND_STALE` 状态机及匿名沙箱 MCP 隔离边界。

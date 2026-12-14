@@ -31,4 +31,14 @@ packages/vela/tests/pane-management.test.ts  const token = req\.prepared\.token 
 apps/desktop/tests/system-health-e2e.test.tsx  humanToken: daemon[12]\.descriptor\.tokens\.HUMAN,$
 apps/desktop/tests/system-health-ui.test.tsx  humanToken: "(tok-human|human-tok)",$
 apps/desktop/tests/unified-indicators-e2e.test.tsx  humanToken: daemon\.descriptor\.tokens\.HUMAN,$
+packages/core/src/execution/binance-futures-adapter.ts  (this\.api(Key|Secret) = options\.api(Key|Secret);|"X-MBX-APIKEY": this\.apiKey,)$
+packages/core/src/execution/okx-v5-adapter.ts  (this\.api(Key|Secret) = options\.api(Key|Secret);|"OK-ACCESS-KEY": this\.apiKey,)$
+packages/core/tests/live-adapters-and-reconciliation.test.ts  (apiKey: "ABCDEF1234567890WXYZ"|apiSecret: "super-secret-hmac-key"),$
+apps/desktop/src/electron/credential-vault.ts  (const api(Key|Secret) = input\.api(Key|Secret)\.trim\(\);|api(Key|Secret): decoded\.api(Key|Secret),)$
+apps/desktop/tests/phase2-execution-workbench.test.tsx  (apiKey: "(secret-key|okx-api-1)"|apiSecret: "(secret-val|okx-sec-1)"),$
+apps/desktop/src/renderer/components/AgentReplayLabView.tsx  \.\.\.\(llmApiKey\.trim\(\) \? \{ apiKey: llmApiKey\.trim\(\) \} : \{\}\),$
+packages/gateway/tests/agent-replay-gateway.test.ts  (humanToken: started\.tokens\.HUMAN|agentToken: started\.tokens\.EXTERNAL_AGENT|apiKey: "sk-gw-secret-token"),$
+packages/research/src/backtest/agent-replay-engine.ts  const \{ apiKey: _strippedKey, \.\.\.safeEndpoint \} = request\.llmEndpoint;$
+packages/research/tests/agent-replay-engine.test.ts  (apiKey: "sk-(super-secret-do-not-leak|persist-secret)",|expect\(JSON\.stringify\(created\)\)\.not\.toContain\("sk-super-secret-do-not-leak"\);)$
+packages/types/src/research.ts  apiKey: z\.string\(\)\.optional\(\),$
 ```

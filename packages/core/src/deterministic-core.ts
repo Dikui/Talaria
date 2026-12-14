@@ -420,7 +420,6 @@ export class DeterministicCore implements DeterministicCorePort {
     this.maxStreamRetries = options.maxStreamRetries ?? 5;
     this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
     this.healthReader = resolveHealthReader(options.healthReader, options.health);
-    this.hydrateRestoredPluginErrors();
     const executionEnabled = options.execution?.enabled !== false;
     if (executionEnabled) {
       const ledgerDbPath =
@@ -1536,22 +1535,6 @@ export class DeterministicCore implements DeterministicCorePort {
         ...(pluginWarnings.length > 0 ? { pluginWarnings } : {}),
       };
     });
-  }
-
-  private hydrateRestoredPluginErrors(): void {
-    try {
-      const active = this.healthReader.listAnomalies({
-        status: "active",
-        code: "PLUGIN_COMPUTE_ERROR",
-      });
-      for (const record of active) {
-        if (record.pluginId && record.instrumentId) {
-          this.failingPluginKeys.add(`${record.pluginId}|${record.instrumentId}`);
-        }
-      }
-    } catch {
-      // Startup health hydration never throws.
-    }
   }
 
   private reportPluginComputeError(

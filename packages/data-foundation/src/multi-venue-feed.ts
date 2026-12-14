@@ -159,13 +159,6 @@ export class MultiVenueMarketFeed implements MarketFeed {
     return this.feedForVenue(venue).discoverInstruments?.(venue) ?? Promise.resolve([]);
   }
 
-  async checkClockSkew(signal?: AbortSignal): Promise<void> {
-    await Promise.allSettled([
-      this.okxFeed.checkClockSkew?.(signal),
-      this.binanceFeed.checkClockSkew?.(signal),
-    ]);
-  }
-
   async close(): Promise<void> {
     await Promise.allSettled([this.okxFeed.close?.(), this.binanceFeed.close?.()]);
   }
