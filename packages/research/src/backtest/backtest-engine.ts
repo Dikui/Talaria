@@ -115,7 +115,7 @@ interface RoundAnalyticsState {
   exitReason: string;
 }
 
-function computeAtrDecimal(bars: readonly BarRecord[], endIndex: number, period = 14): DecimalStr {
+export function computeAtrDecimal(bars: readonly BarRecord[], endIndex: number, period = 14): DecimalStr {
   const start = Math.max(1, endIndex - period + 1);
   let sum = dec("0");
   let count = 0;
@@ -158,6 +158,36 @@ export class BacktestEngine {
         includeClassic: options.includeClassicIndicators !== false,
       });
     this.ledgerRunsDir = options.ledgerRunsDir;
+  }
+
+  async loadHistoricalDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
+    return this.loadDataset(request);
+  }
+
+  evaluateBarSignalAt(params: {
+    readonly bars: readonly BarRecord[];
+    readonly barIndex: number;
+    readonly instrument: Instrument;
+    readonly strategy: BacktestStrategyConfig;
+    readonly signalGenerator?: BacktestSignalGenerator;
+    readonly conditionPlan: ReturnType<typeof resolveIndicatorConditionsPlan> | null;
+  }): BacktestSignal | null {
+    return this.evaluateBarSignal(params);
+  }
+
+  resolveStopsAndTargets(params: {
+    readonly direction: TradeDirection;
+    readonly refPrice: DecimalStr;
+    readonly bars: readonly BarRecord[];
+    readonly barIndex: number;
+    readonly instrument: Instrument;
+    readonly strategy: BacktestStrategyConfig;
+    readonly signal: BacktestSignal;
+  }): {
+    readonly stopLossPrice: DecimalStr;
+    readonly takeProfitTargets: readonly { readonly price: DecimalStr; readonly ratioPct: DecimalStr; readonly label?: string }[];
+  } {
+    return this.resolveTradeStopsAndTargets(params);
   }
 
   private async loadDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {

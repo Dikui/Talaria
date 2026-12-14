@@ -11,7 +11,12 @@ import {
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { SystemHealthMonitor, type SystemHealthMonitorOptions } from "@talaria/health";
-import { BacktestEngine, ResearchJobManager, createResearchScanner } from "@talaria/research";
+import {
+  AgentReplayManager,
+  BacktestEngine,
+  ResearchJobManager,
+  createResearchScanner,
+} from "@talaria/research";
 import {
   GatewayServer,
   PermissionGateway,
@@ -280,6 +285,11 @@ export async function startTalariaDaemon(
     ledgerRunsDir: path.join(dataDir, "backtest_runs"),
   });
 
+  const agentReplayManager = new AgentReplayManager({
+    backtestEngine,
+    now,
+  });
+
   const defaultResearchScanner = options.researchScanner
     ? undefined
     : createResearchScanner({
@@ -308,6 +318,7 @@ export async function startTalariaDaemon(
       options.researchScanner ??
       ((request) => defaultResearchScanner!.scan(request)),
     backtestEngine,
+    agentReplayManager,
     ...(researchJobManager ? { researchJobManager } : {}),
     maxPendingDraftsPerInstrument: options.maxPendingDraftsPerInstrument,
     now,
@@ -343,6 +354,7 @@ export async function startTalariaDaemon(
     }
     streamStops.length = 0;
     fixtureFeed?.complete();
+    await agentReplayManager.dispose();
     await researchJobManager?.dispose();
     await server.stop();
     await gateway.dispose();

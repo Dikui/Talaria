@@ -2,6 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
+  AgentReplayActionTypeSchema,
+  AgentReplayAnonymizeConfigSchema,
+  AgentReplayDriverModeSchema,
+  AgentReplayLlmEndpointConfigSchema,
+  AgentReplayTriggerModeSchema,
   AlertConditionSchema,
   AlertRuleStatusSchema,
   AnalysisModeSchema,
@@ -19,6 +24,7 @@ import {
   DecimalStrSchema,
   DownloadJobStateSchema,
   DownloadRangePresetSchema,
+  EntryOrderTypeSchema,
   IndicatorAlertConditionSchema,
   InstanceParamsMapSchema,
   MAX_RESEARCH_PARAMETER_SETS,
@@ -90,6 +96,11 @@ export const MCP_TOOL_NAMES = [
   "list_backtest_jobs",
   "get_backtest_job",
   "cancel_backtest_job",
+  "create_agent_replay_session",
+  "list_agent_replay_sessions",
+  "get_agent_replay_session",
+  "submit_agent_replay_decision",
+  "cancel_agent_replay_session",
   "trigger_latching_stop",
 ] as const;
 
@@ -1197,6 +1208,104 @@ export function createMcpServer(
       },
     },
     async (args) => runTool(() => gateway.cancelBacktestJob(ctxFor(), args.jobId)),
+  );
+
+  server.registerTool(
+    "create_agent_replay_session",
+    {
+      description:
+        "Create an Agent Historical Replay backtest session (supports external_mcp step-by-step wakeup loop, built_in_stochastic multi-run Monte Carlo, or llm_endpoint) with optional symbol/price/time anonymization and A/B deterministic baseline.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        timeframe: TimeframeSchema,
+        startTs: z.number().int().nonnegative(),
+        endTs: z.number().int().nonnegative(),
+        initialCapital: DecimalStrSchema.optional(),
+        warmupBars: z.number().int().nonnegative().optional(),
+        driverMode: AgentReplayDriverModeSchema,
+        triggerMode: AgentReplayTriggerModeSchema.optional(),
+        decisionStrideBars: z.number().int().min(1).max(200).optional(),
+        maxWakeups: z.number().int().min(1).max(500).optional(),
+        thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
+        orderLatencyMs: z.number().int().nonnegative().optional(),
+        makerFeeRate: DecimalStrSchema.optional(),
+        takerFeeRate: DecimalStrSchema.optional(),
+        liquidationFeeRate: DecimalStrSchema.optional(),
+        slippageModel: BacktestSlippageModelSchema.optional(),
+        strategy: BacktestStrategyConfigSchema,
+        runs: z.number().int().min(1).max(10).optional(),
+        temperature: DecimalStrSchema.optional(),
+        seed: z.number().int().nonnegative().optional(),
+        anonymize: AgentReplayAnonymizeConfigSchema.optional(),
+        compareWithDeterministicBaseline: z.boolean().optional(),
+        llmEndpoint: AgentReplayLlmEndpointConfigSchema.optional(),
+        promptPersona: z.string().max(1000).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.createAgentReplaySession(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "list_agent_replay_sessions",
+    {
+      description: "List Agent Historical Replay backtest session summaries.",
+      inputSchema: {
+        limit: z.number().int().positive().max(100).optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.listAgentReplaySessions(ctxFor(), args.limit)),
+  );
+
+  server.registerTool(
+    "get_agent_replay_session",
+    {
+      description:
+        "Get full Agent Historical Replay session state including the currently awaiting point-in-time wakeup packet, completed runs, traces, and Monte Carlo / A/B baseline comparison.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.getAgentReplaySession(ctxFor(), args.sessionId)),
+  );
+
+  server.registerTool(
+    "submit_agent_replay_decision",
+    {
+      description:
+        "Submit a historical decision (HOLD, OPEN_PLAN, TIGHTEN_STOP, MOVE_TO_BREAKEVEN, REDUCE_POSITION, CLOSE_POSITION) for an external_mcp replay session awaiting_decision and advance to the next wakeup or completion.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+        action: AgentReplayActionTypeSchema,
+        direction: TradeDirectionSchema.optional(),
+        entryType: EntryOrderTypeSchema.optional(),
+        entryPrice: DecimalStrSchema.optional(),
+        stopLossPrice: DecimalStrSchema.optional(),
+        takeProfitPrice: DecimalStrSchema.optional(),
+        rUnitPct: DecimalStrSchema.optional(),
+        reduceRatioPct: DecimalStrSchema.optional(),
+        rationale: z.string().min(1).max(2000),
+        confidence: DecimalStrSchema.optional(),
+        thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) => {
+      const { sessionId, ...decision } = args;
+      return runTool(() =>
+        gateway.submitAgentReplayDecision(ctxFor(args.actorId), sessionId, decision),
+      );
+    },
+  );
+
+  server.registerTool(
+    "cancel_agent_replay_session",
+    {
+      description: "Cancel a running or awaiting_decision Agent Historical Replay session.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+      },
+    },
+    async (args) => runTool(() => gateway.cancelAgentReplaySession(ctxFor(), args.sessionId)),
   );
 
   server.registerTool(

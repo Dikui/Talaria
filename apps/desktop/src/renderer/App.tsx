@@ -7,6 +7,10 @@ import {
   assertDecimalStr,
   liquidationDedupKey,
   resolveAlertStatus,
+  type AgentReplayDecisionInput,
+  type AgentReplayRequest,
+  type AgentReplaySessionRecord,
+  type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
@@ -1271,6 +1275,20 @@ export function App({
     [gatewayClient, syncFallbackFocusedStream],
   );
 
+  const fetchMergedAudits = useCallback(async (): Promise<readonly AuditRecord[]> => {
+    const [recent, denied] = await Promise.all([
+      gatewayClient.listAuditRecords(100),
+      gatewayClient
+        .listAuditRecords(50, { decision: "DENY" })
+        .catch(() => [] as readonly AuditRecord[]),
+    ]);
+    const byId = new Map<string, AuditRecord>();
+    for (const item of [...recent, ...denied]) {
+      byId.set(item.requestId, item);
+    }
+    return Array.from(byId.values()).sort((a, b) => b.tsUtc - a.tsUtc);
+  }, [gatewayClient]);
+
   const refreshAll = useCallback(async () => {
     const reqSeq = ++marketReqSeqRef.current;
     marketAbortRef.current?.abort();
@@ -1371,7 +1389,7 @@ export function App({
         gatewayClient.listSnapshots
           ? gatewayClient.listSnapshots({ limit: 50 }).catch(() => [])
           : Promise.resolve([] as readonly EvidenceSnapshot[]),
-        gatewayClient.listAuditRecords(20),
+        fetchMergedAudits(),
         gatewayClient.getSystemState(),
         gatewayClient.getLatestDerivatives
           ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
@@ -1535,7 +1553,7 @@ export function App({
         marketAbortRef.current = null;
       }
     }
-  }, [gatewayClient, setInstrumentId, syncFallbackFocusedStream]);
+  }, [fetchMergedAudits, gatewayClient, setInstrumentId, syncFallbackFocusedStream]);
 
   useEffect(() => {
     if (bootstrappedClientRef.current !== gatewayClient) {
@@ -2373,6 +2391,7 @@ export function App({
           journalSum,
           reconcileList,
           sysState,
+          mergedAudits,
         ] = await Promise.all([
           gatewayClient.listSubAccounts ? gatewayClient.listSubAccounts().catch(() => []) : Promise.resolve([]),
           gatewayClient.getAccountSummary
@@ -2394,6 +2413,7 @@ export function App({
             ? gatewayClient.listReconciliationReports(targetSub, 20).catch(() => [])
             : Promise.resolve([]),
           gatewayClient.getSystemState().catch(() => null),
+          fetchMergedAudits().catch(() => null),
         ]);
         setSubAccounts(accounts);
         setAccountSummary(summary);
@@ -2405,11 +2425,14 @@ export function App({
         if (sysState) {
           setSystemMode(sysState.mode);
         }
+        if (mergedAudits) {
+          setAudits(mergedAudits);
+        }
       } catch {
         // Execution state reads fail softly when running against a read-only mock
       }
     },
-    [gatewayClient],
+    [fetchMergedAudits, gatewayClient],
   );
 
   const reviewDraft = useCallback(
@@ -2420,7 +2443,7 @@ export function App({
         const market = activeMarketRef.current;
         const [draftList, auditList, overlayList] = await Promise.all([
           gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
-          gatewayClient.listAuditRecords(20),
+          fetchMergedAudits(),
           gatewayClient.listOverlays(market.instrumentId, market.timeframe),
         ]);
         setDrafts(draftList);
@@ -2437,7 +2460,7 @@ export function App({
         }
       }
     },
-    [gatewayClient, refreshExecutionState],
+    [fetchMergedAudits, gatewayClient, refreshExecutionState],
   );
 
   const createAlertRule = useCallback(
@@ -3112,10 +3135,10 @@ export function App({
         throw new Error("Backtest submission API not configured");
       }
       const job = await gatewayClient.submitBacktestJob(request);
-      void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
+      void fetchMergedAudits().then(setAudits).catch(() => {});
       return job;
     },
-    [gatewayClient],
+    [fetchMergedAudits, gatewayClient],
   );
 
   const listBacktestJobsAction = useCallback(
@@ -3142,6 +3165,61 @@ export function App({
         throw new Error("Backtest cancel API not configured");
       }
       return gatewayClient.cancelBacktestJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const createAgentReplaySessionAction = useCallback(
+    async (request: AgentReplayRequest): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.createAgentReplaySession) {
+        throw new Error("Agent replay creation API not configured");
+      }
+      const session = await gatewayClient.createAgentReplaySession(request);
+      void fetchMergedAudits().then(setAudits).catch(() => {});
+      return session;
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
+  const listAgentReplaySessionsAction = useCallback(
+    async (limit?: number): Promise<readonly AgentReplaySessionSummary[]> => {
+      if (!gatewayClient.listAgentReplaySessions) return [];
+      return gatewayClient.listAgentReplaySessions(limit);
+    },
+    [gatewayClient],
+  );
+
+  const getAgentReplaySessionAction = useCallback(
+    async (sessionId: string): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.getAgentReplaySession) {
+        throw new Error("Agent replay query API not configured");
+      }
+      return gatewayClient.getAgentReplaySession(sessionId);
+    },
+    [gatewayClient],
+  );
+
+  const submitAgentReplayDecisionAction = useCallback(
+    async (
+      sessionId: string,
+      decision: AgentReplayDecisionInput,
+    ): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.submitAgentReplayDecision) {
+        throw new Error("Agent replay decision API not configured");
+      }
+      const session = await gatewayClient.submitAgentReplayDecision(sessionId, decision);
+      void fetchMergedAudits().then(setAudits).catch(() => {});
+      return session;
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
+  const cancelAgentReplaySessionAction = useCallback(
+    async (sessionId: string): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.cancelAgentReplaySession) {
+        throw new Error("Agent replay cancel API not configured");
+      }
+      return gatewayClient.cancelAgentReplaySession(sessionId);
     },
     [gatewayClient],
   );
@@ -3722,6 +3800,11 @@ export function App({
     listBacktestJobs: listBacktestJobsAction,
     getBacktestJob: getBacktestJobAction,
     cancelBacktestJob: cancelBacktestJobAction,
+    createAgentReplaySession: createAgentReplaySessionAction,
+    listAgentReplaySessions: listAgentReplaySessionsAction,
+    getAgentReplaySession: getAgentReplaySessionAction,
+    submitAgentReplayDecision: submitAgentReplayDecisionAction,
+    cancelAgentReplaySession: cancelAgentReplaySessionAction,
     enterBacktestTradeReplay,
     exitBacktestTradeReplay,
   };

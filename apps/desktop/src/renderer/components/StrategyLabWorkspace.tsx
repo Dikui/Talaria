@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Play, Square } from "lucide-react";
+import { Bot, Play, Square } from "lucide-react";
 import {
   TIMEFRAMES,
   assertDecimalStr,
@@ -18,9 +18,11 @@ import {
   timeframeToMs,
 } from "../lib/format.js";
 import { localizePluginDisplayName } from "../lib/i18n.js";
+import { AgentReplayLabView } from "./AgentReplayLabView.js";
 import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 
 const DAY_MS = 86_400_000;
+type LabMode = "deterministic" | "agent";
 type LabAnalyticsTab = "overview" | "trades" | "validation";
 
 /**
@@ -65,6 +67,7 @@ export function StrategyLabWorkspace() {
   const [activeJob, setActiveJob] = useState<BacktestJobRecord | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [labMode, setLabMode] = useState<LabMode>("deterministic");
   const [analyticsTab, setAnalyticsTab] = useState<LabAnalyticsTab>("overview");
 
   const signalPlugins = useMemo(
@@ -180,7 +183,35 @@ export function StrategyLabWorkspace() {
 
   return (
     <section className="strategy-lab-workspace" data-testid="workspace-strategy-lab">
-      <div className="lab-runtime-banner" data-testid="lab-runtime-banner">
+      <div className="lab-mode-bar" role="tablist" data-testid="lab-mode-bar">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={labMode === "deterministic"}
+          data-testid="lab-mode-deterministic"
+          className={`audit-subtab-btn ${labMode === "deterministic" ? "is-active" : ""}`}
+          onClick={() => setLabMode("deterministic")}
+        >
+          <span>{bu.lab.deterministicModeBtn}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={labMode === "agent"}
+          data-testid="lab-mode-agent"
+          className={`audit-subtab-btn ${labMode === "agent" ? "is-active" : ""}`}
+          onClick={() => setLabMode("agent")}
+        >
+          <Bot size={13} aria-hidden="true" />
+          <span>{bu.lab.agentReplayModeBtn}</span>
+        </button>
+      </div>
+
+      {labMode === "agent" ? (
+        <AgentReplayLabView />
+      ) : (
+        <>
+          <div className="lab-runtime-banner" data-testid="lab-runtime-banner">
         <div className="lab-kpi-card">
           <span className="lab-kpi-label">{bu.lab.title}</span>
           <strong className="mono-small">
@@ -639,6 +670,8 @@ export function StrategyLabWorkspace() {
           )}
         </main>
       </div>
+        </>
+      )}
     </section>
   );
 }

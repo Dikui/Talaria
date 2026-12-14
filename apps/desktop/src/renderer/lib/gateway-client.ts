@@ -1,10 +1,15 @@
 import { assertDecimalStr } from "@talaria/types";
 import type {
+  AgentReplayDecisionInput,
+  AgentReplayRequest,
+  AgentReplaySessionRecord,
+  AgentReplaySessionSummary,
   AlertCondition,
   AlertRule,
   AlertRuleStatus,
   AlertTriggerEvent,
   AnomalyListFilter,
+  AuditDecision,
   AuditRecord,
   BacktestJobRecord,
   BacktestJobSummary,
@@ -50,6 +55,7 @@ import type {
   PluginValidationReport,
   PointInTimeView,
   PositionRound,
+  Principal,
   ProposalDraft,
   ProposalDraftKind,
   ReconciliationReport,
@@ -509,7 +515,13 @@ export interface TalariaGatewayClient {
   listSnapshots?(filter?: ListEvidenceSnapshotsFilter): Promise<readonly EvidenceSnapshot[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
   replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
-  listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
+  listAuditRecords(
+    limit?: number,
+    filter?: {
+      readonly decision?: AuditDecision;
+      readonly principal?: Principal;
+    },
+  ): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
   getSystemHealth?(): Promise<SystemHealthSummary>;
   listSystemAnomalies?(filter?: AnomalyListFilter): Promise<readonly SystemAnomalyRecord[]>;
@@ -597,6 +609,14 @@ export interface TalariaGatewayClient {
   listBacktestJobs?(limit?: number): Promise<readonly BacktestJobSummary[]>;
   getBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
   cancelBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  createAgentReplaySession?(request: AgentReplayRequest): Promise<AgentReplaySessionRecord>;
+  listAgentReplaySessions?(limit?: number): Promise<readonly AgentReplaySessionSummary[]>;
+  getAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
+  submitAgentReplayDecision?(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord>;
+  cancelAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
   getExternalAgentActivity?(): Promise<ExternalAgentActivitySummary>;
   getExternalAgentConnectInfo?(): Promise<ExternalAgentConnectionInfo>;
   rotateExternalAgentToken?(): Promise<ExternalAgentConnectionInfo>;
@@ -1032,8 +1052,18 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/snapshots/${encodeURIComponent(snapshotId)}/replay`);
   }
 
-  listAuditRecords(limit = 20): Promise<readonly AuditRecord[]> {
-    return this.requestJson(`/api/audit?limit=${limit}`);
+  listAuditRecords(
+    limit = 20,
+    filter?: {
+      readonly decision?: AuditDecision;
+      readonly principal?: Principal;
+    },
+  ): Promise<readonly AuditRecord[]> {
+    const params = new URLSearchParams();
+    params.set("limit", String(limit));
+    if (filter?.decision) params.set("decision", filter.decision);
+    if (filter?.principal) params.set("principal", filter.principal);
+    return this.requestJson(`/api/audit?${params.toString()}`);
   }
 
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
@@ -1402,6 +1432,45 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       method: "POST",
       body: JSON.stringify({}),
     });
+  }
+
+  createAgentReplaySession(request: AgentReplayRequest): Promise<AgentReplaySessionRecord> {
+    return this.requestJson("/api/research/agent-replays", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listAgentReplaySessions(limit?: number): Promise<readonly AgentReplaySessionSummary[]> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/research/agent-replays${qs}`);
+  }
+
+  getAgentReplaySession(sessionId: string): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(`/api/research/agent-replays/${encodeURIComponent(sessionId)}`);
+  }
+
+  submitAgentReplayDecision(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(
+      `/api/research/agent-replays/${encodeURIComponent(sessionId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(decision),
+      },
+    );
+  }
+
+  cancelAgentReplaySession(sessionId: string): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(
+      `/api/research/agent-replays/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    );
   }
 
   getExternalAgentActivity(): Promise<ExternalAgentActivitySummary> {

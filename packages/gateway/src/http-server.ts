@@ -23,6 +23,8 @@ import {
   WakeupSourceSchema,
   WakeupStatusSchema,
   type AlertRuleStatus,
+  type AgentReplayDecisionInput,
+  type AgentReplayRequest,
   type AnalysisMode,
   type AnomalyCategory,
   type AnomalySeverity,
@@ -2179,6 +2181,52 @@ export class GatewayServer {
         const jobId = decodePathParam(backtestDetailMatch[1]!);
         const job = await this.gateway.getBacktestJob(ctx, jobId);
         sendJson(res, 200, job);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/research/agent-replays") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as AgentReplayRequest;
+        const session = await this.gateway.createAgentReplaySession(ctx, body);
+        sendJson(res, 202, session);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/research/agent-replays") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const sessions = await this.gateway.listAgentReplaySessions(ctx, limit);
+        sendJson(res, 200, sessions);
+        return;
+      }
+
+      const agentReplayDecisionMatch = /^\/api\/research\/agent-replays\/([^/]+)\/decision$/.exec(
+        pathname,
+      );
+      if (method === "POST" && agentReplayDecisionMatch) {
+        const sessionId = decodePathParam(agentReplayDecisionMatch[1]!);
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as AgentReplayDecisionInput;
+        const session = await this.gateway.submitAgentReplayDecision(ctx, sessionId, body);
+        sendJson(res, 200, session);
+        return;
+      }
+
+      const agentReplayCancelMatch = /^\/api\/research\/agent-replays\/([^/]+)\/cancel$/.exec(
+        pathname,
+      );
+      if (method === "POST" && agentReplayCancelMatch) {
+        const sessionId = decodePathParam(agentReplayCancelMatch[1]!);
+        const session = await this.gateway.cancelAgentReplaySession(ctx, sessionId);
+        sendJson(res, 200, session);
+        return;
+      }
+
+      const agentReplayDetailMatch = /^\/api\/research\/agent-replays\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && agentReplayDetailMatch) {
+        const sessionId = decodePathParam(agentReplayDetailMatch[1]!);
+        const session = await this.gateway.getAgentReplaySession(ctx, sessionId);
+        sendJson(res, 200, session);
         return;
       }
 

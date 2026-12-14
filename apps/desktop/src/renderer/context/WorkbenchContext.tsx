@@ -1,5 +1,9 @@
 import { createContext, useContext } from "react";
 import type {
+  AgentReplayDecisionInput,
+  AgentReplayRequest,
+  AgentReplaySessionRecord,
+  AgentReplaySessionSummary,
   AlertRule,
   AlertTriggerEvent,
   AuditRecord,
@@ -332,6 +336,14 @@ export interface WorkbenchContextValue {
   listBacktestJobs?(limit?: number): Promise<readonly BacktestJobSummary[]>;
   getBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
   cancelBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  createAgentReplaySession?(request: AgentReplayRequest): Promise<AgentReplaySessionRecord>;
+  listAgentReplaySessions?(limit?: number): Promise<readonly AgentReplaySessionSummary[]>;
+  getAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
+  submitAgentReplayDecision?(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord>;
+  cancelAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
   enterBacktestTradeReplay?(report: BacktestReport): void;
   exitBacktestTradeReplay?(): void;
 }

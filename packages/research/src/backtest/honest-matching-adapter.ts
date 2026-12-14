@@ -238,8 +238,11 @@ export class BacktestMatchingAdapter {
         const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(takerRate));
         const slipCost = fmtDec(dec(fillPrice).minus(dec(arrivalBeforeSlip)).abs().times(qtyDec));
         const dirSign = order.side === "BUY" ? dec("1") : dec("-1");
+        const isEntryOrder = order.purpose === "ENTRY" || order.purpose === "ADD_ON";
+        const isInterventionExit =
+          order.purpose === "INTERVENTION_REDUCE" || order.purpose === "INTERVENTION_CLOSE";
         const latencyDrift =
-          order.purpose === "ENTRY" || order.purpose === "ADD_ON"
+          isEntryOrder || isInterventionExit
             ? dec(arrivalBeforeSlip).minus(dec(item.signalRefPrice)).times(qtyDec).times(dirSign)
             : dec("0");
 
@@ -253,6 +256,7 @@ export class BacktestMatchingAdapter {
           slippageCost: slipCost,
           latencyDriftCost: fmtDec(latencyDrift),
           ...(order.purpose === "TIME_STOP" ? { refExitPrice: arrivalBeforeSlip } : {}),
+          ...(isInterventionExit ? { refExitPrice: item.signalRefPrice } : {}),
           tsUtc: barCloseTs,
         });
         if (order.reduceOnly) {

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import {
+  AgentReplayDecisionInputSchema,
+  AgentReplayRequestSchema,
   AlertRuleSchema,
   AnomalyListFilterSchema,
   BacktestRequestSchema,
@@ -40,6 +42,10 @@ import {
   mulDec,
   resolveDownloadJobSource,
   roundToTick,
+  type AgentReplayDecisionInput,
+  type AgentReplayRequest,
+  type AgentReplaySessionRecord,
+  type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
   type AnomalyListFilter,
@@ -150,6 +156,9 @@ import {
   type WatchlistListFilter,
 } from "@talaria/core";
 import {
+  AgentReplayConflictError,
+  AgentReplayManager,
+  AgentReplayNotFoundError,
   BacktestCancelledError,
   BacktestEngine,
   ResearchJobManager,
@@ -330,6 +339,8 @@ export interface PermissionGatewayOptions {
   readonly dbPath?: string;
   readonly researchScanner?: HistoricalScanInput;
   readonly backtestEngine?: BacktestJobRunner;
+  readonly agentReplayManager?: AgentReplayManager;
+  readonly llmFetch?: typeof fetch;
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
   readonly webhookFetch?: typeof fetch;
@@ -680,6 +691,8 @@ export class PermissionGateway {
   private readonly healthReader: HealthReader;
   private researchScanner: HistoricalScanHandler | undefined;
   private backtestEngine: BacktestJobRunner;
+  private agentReplayManager: AgentReplayManager;
+  private ownsAgentReplayManager: boolean;
   private researchJobManager: ResearchJobManager;
   private ownsResearchJobManager: boolean;
   private readonly maxPendingDraftsPerInstrument: number;
@@ -771,6 +784,24 @@ export class PermissionGateway {
       });
       this.ownsResearchJobManager = true;
     }
+    if (options.agentReplayManager) {
+      this.agentReplayManager = options.agentReplayManager;
+      this.ownsAgentReplayManager = false;
+    } else {
+      const replayBacktestEngine =
+        this.backtestEngine instanceof BacktestEngine
+          ? this.backtestEngine
+          : new BacktestEngine({
+              dataFoundation: createReadOnlyResearchDataFoundation(this.dataFoundation),
+              registry: this.core.registry,
+            });
+      this.agentReplayManager = new AgentReplayManager({
+        backtestEngine: replayBacktestEngine,
+        now: this.now,
+        llmFetch: options.llmFetch,
+      });
+      this.ownsAgentReplayManager = true;
+    }
     this.maxPendingDraftsPerInstrument =
       options.maxPendingDraftsPerInstrument ?? DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT;
   }
@@ -829,6 +860,9 @@ export class PermissionGateway {
     this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       await this.researchJobManager.dispose();
+    }
+    if (this.ownsAgentReplayManager) {
+      await this.agentReplayManager.dispose();
     }
     this.store.close();
   }
@@ -5081,5 +5115,147 @@ export class PermissionGateway {
       `Cancelled backtest job ${normalizedId} (${job.status})`,
     );
     return job;
+  }
+
+  async createAgentReplaySession(
+    ctx: GatewayCallerContext,
+    request: AgentReplayRequest,
+  ): Promise<AgentReplaySessionRecord> {
+    const raw = (request && typeof request === "object" ? request : {}) as Partial<AgentReplayRequest>;
+    const resource = `research:agent-replay:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+
+    const parsed = AgentReplayRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+
+    try {
+      const session = await this.agentReplayManager.createSession(parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        `research:agent-replay:${session.sessionId}`,
+        "ALLOW",
+        `Created agent replay session ${session.sessionId} (${session.driverMode}, runs=${session.plannedRuns}, anonymized=${session.anonymized})`,
+      );
+      return session;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async listAgentReplaySessions(
+    ctx: GatewayCallerContext,
+    limit?: number,
+  ): Promise<readonly AgentReplaySessionSummary[]> {
+    this.authorizeOrThrow(ctx, "research.backtest", "research:agent-replays");
+    return this.agentReplayManager.listSessions(limit);
+  }
+
+  async getAgentReplaySession(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    try {
+      const session = this.agentReplayManager.getSession(normalizedId);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Read agent replay session ${normalizedId} (${session.status})`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async submitAgentReplayDecision(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}:decision`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    const parsed = AgentReplayDecisionInputSchema.safeParse(decision);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      const session = this.agentReplayManager.submitDecision(normalizedId, parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Submitted agent replay decision (${parsed.data.action}) on ${normalizedId} -> ${session.status}`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      if (error instanceof AgentReplayConflictError) {
+        this.denyGate(ctx, "research.backtest", resource, "CONFLICT", 409, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async cancelAgentReplaySession(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    try {
+      const session = this.agentReplayManager.cancelSession(normalizedId);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Cancelled agent replay session ${normalizedId} (${session.status})`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
   }
 }

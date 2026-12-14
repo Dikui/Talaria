@@ -918,6 +918,8 @@ export interface WorkbenchMessages {
     };
     readonly lab: {
       readonly title: string;
+      readonly deterministicModeBtn: string;
+      readonly agentReplayModeBtn: string;
       readonly overviewTab: string;
       readonly tradesTab: string;
       readonly validationTab: string;
@@ -932,11 +934,79 @@ export interface WorkbenchMessages {
       readonly warmupDriftLabel: string;
       readonly flatnessLabel: string;
     };
+    readonly agentReplay: {
+      readonly title: string;
+      readonly driverLabel: string;
+      readonly driverStochastic: string;
+      readonly driverExternalMcp: string;
+      readonly driverLlmEndpoint: string;
+      readonly driverHintStochastic: string;
+      readonly driverHintExternalMcp: string;
+      readonly driverHintLlmEndpoint: string;
+      readonly triggerModeLabel: string;
+      readonly triggerHybrid: string;
+      readonly triggerBarClose: string;
+      readonly triggerSignalPlugin: string;
+      readonly strideBarsLabel: string;
+      readonly runsLabel: string;
+      readonly temperatureLabel: string;
+      readonly thinkingLatencyLabel: string;
+      readonly anonymizeLabel: string;
+      readonly baselineLabel: string;
+      readonly llmBaseUrlLabel: string;
+      readonly llmModelLabel: string;
+      readonly llmApiKeyLabel: string;
+      readonly llmApiKeyNote: string;
+      readonly llmPromptLabel: string;
+      readonly startReplayBtn: string;
+      readonly startingBtn: string;
+      readonly cancelReplayBtn: string;
+      readonly sessionsHistoryLabel: string;
+      readonly emptyHint: string;
+      readonly driverKpiLabel: string;
+      readonly medianP10P90Label: string;
+      readonly abAlphaLabel: string;
+      readonly medianWorstDdLabel: string;
+      readonly agreementLatencyLabel: string;
+      readonly sandboxResidualLabel: string;
+      readonly sandboxOn: string;
+      readonly sandboxOff: string;
+      readonly overviewTab: string;
+      readonly distributionTab: string;
+      readonly tracesTab: string;
+      readonly tradesTab: string;
+      readonly wakeupConsoleTitle: string;
+      readonly mcpHintLabel: string;
+      readonly stepActionLabel: string;
+      readonly stepDirectionLabel: string;
+      readonly stepRationaleLabel: string;
+      readonly stepLatencyLabel: string;
+      readonly stepSubmitBtn: string;
+      readonly abComparisonTitle: string;
+      readonly distributionTitle: string;
+      readonly runsTableTitle: string;
+      readonly tracesTitle: string;
+      readonly jumpToChartBtn: string;
+      readonly selectRunLabel: string;
+    };
     readonly audit: {
       readonly title: string;
+      readonly journalTab: string;
+      readonly ledgerTab: string;
+      readonly securityTab: string;
+      readonly filterAll: string;
+      readonly filterViolation: string;
+      readonly filterCompliant: string;
+      readonly filterDenyOnly: string;
+      readonly filterAllowOnly: string;
+      readonly principalAll: string;
       readonly ledgerSectionTitle: string;
       readonly journalSectionTitle: string;
       readonly auditSectionTitle: string;
+      readonly reconcileSectionTitle: string;
+      readonly emptyReconcile: string;
+      readonly emptyDenyHint: string;
+      readonly showAllAuditsBtn: string;
       readonly zeroSumBadge: string;
       readonly blockedAttemptsLabel: string;
       readonly triggerReconcileBtn: string;
@@ -2192,6 +2262,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     },
     lab: {
       title: "离线研究与全成本回测工作区",
+      deterministicModeBtn: "确定性策略回测",
+      agentReplayModeBtn: "Agent 盯盘回测",
       overviewTab: "概览与六维瀑布",
       tradesTab: "成交明细",
       validationTab: "样本外与防前视校验",
@@ -2206,11 +2278,79 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       warmupDriftLabel: "预热漂移",
       flatnessLabel: "邻域平坦度",
     },
+    agentReplay: {
+      title: "Agent 历史盯盘与随机分布回测",
+      driverLabel: "驱动引擎模式",
+      driverStochastic: "内置随机驱动 (多轮蒙特卡洛)",
+      driverExternalMcp: "外部 MCP Agent 步进 (Claude/Codex)",
+      driverLlmEndpoint: "内置 LLM API Endpoint 一键跑",
+      driverHintStochastic: "无需外部密钥：同源 PIT 唤醒 + 温度随机扰动，多轮对比静态基线。",
+      driverHintExternalMcp: "外部客户端通过 get/submit_agent_replay_decision 逐唤醒点交互步进。",
+      driverHintLlmEndpoint: "由守护进程按历史唤醒包自动调用兼容 OpenAI 接口；密钥仅驻留内存。",
+      triggerModeLabel: "唤醒触发条件",
+      triggerHybrid: "混合 (信号插件 + 周期检查点)",
+      triggerBarClose: "固定周期检查点",
+      triggerSignalPlugin: "仅策略信号触发",
+      strideBarsLabel: "检查点步长 (K线数)",
+      runsLabel: "蒙特卡洛轮次 N",
+      temperatureLabel: "采样温度 Temp",
+      thinkingLatencyLabel: "思考延迟 (ms)",
+      anonymizeLabel: "防记忆脱敏沙盒 (ASSET-A + 时间平移 + 价格归一化)",
+      baselineLabel: "同窗口运行静态策略 A/B 对照",
+      llmBaseUrlLabel: "API Base URL",
+      llmModelLabel: "模型名 (Model)",
+      llmApiKeyLabel: "API Key (可选·不落盘)",
+      llmApiKeyNote: "仅本次内存调用携带，严禁存入历史会话或审计。",
+      llmPromptLabel: "系统角色提示词",
+      startReplayBtn: "启动 Agent 盯盘回测",
+      startingBtn: "初始化回放...",
+      cancelReplayBtn: "停止回放",
+      sessionsHistoryLabel: "历史回放会话",
+      emptyHint: "选择驱动模式并启动回放，系统将严格按 ts_available <= cutoffTs 投喂历史切片，计量思考延迟与随机分布。",
+      driverKpiLabel: "驱动与会话进度",
+      medianP10P90Label: "中位收益 (P10 ~ P90)",
+      abAlphaLabel: "vs 静态基线 Alpha (胜率)",
+      medianWorstDdLabel: "中位 / 最差最大回撤",
+      agreementLatencyLabel: "决策一致率 / 思考延迟",
+      sandboxResidualLabel: "防记忆沙盒 / 账本残差",
+      sandboxOn: "脱敏沙盒 ON",
+      sandboxOff: "原始标的",
+      overviewTab: "收益瀑布与 A/B 对照",
+      distributionTab: "多轮蒙特卡洛分布",
+      tracesTab: "AI 决策轨迹",
+      tradesTab: "成交明细",
+      wakeupConsoleTitle: "当前等待决策的历史唤醒包 (PIT 截断)",
+      mcpHintLabel: "MCP 工具：get_agent_replay_session → submit_agent_replay_decision",
+      stepActionLabel: "决策动作",
+      stepDirectionLabel: "方向",
+      stepRationaleLabel: "推理理由",
+      stepLatencyLabel: "思考耗时 (ms)",
+      stepSubmitBtn: "提交决策并步进",
+      abComparisonTitle: "Agent 盯盘 vs 静态确定性基线 A/B 对照",
+      distributionTitle: "多轮收益区间分布 (Worst / P10 / Median / P90 / Best)",
+      runsTableTitle: "各随机种子运行明细",
+      tracesTitle: "逐唤醒点决策轨迹与风控裁决",
+      jumpToChartBtn: "跳主图",
+      selectRunLabel: "查看轮次",
+    },
     audit: {
       title: "两阶段复式账本与行为复盘中心",
+      journalTab: "交易复盘 (Trade Journal)",
+      ledgerTab: "资金账本 (复式流水)",
+      securityTab: "安全审计与对账",
+      filterAll: "全部",
+      filterViolation: "仅违规漏损",
+      filterCompliant: "仅守规",
+      filterDenyOnly: "仅看越权拦截 (DENY)",
+      filterAllowOnly: "仅看放行 (ALLOW)",
+      principalAll: "全部主体",
       ledgerSectionTitle: "execution_ledger.sqlite 两阶段复式流水",
       journalSectionTitle: "Trade Journal：守规执行 vs 违规越权拆账归因",
-      auditSectionTitle: "PermissionGateway 安全审计与场外对账",
+      auditSectionTitle: "PermissionGateway 安全审计日志",
+      reconcileSectionTitle: "场外交易所对账报告 (Fail-Closed)",
+      emptyReconcile: "暂无场外对账报告，可点击右上角「执行场外对账」。",
+      emptyDenyHint: "当前暂无 DENY 越权拦截记录。",
+      showAllAuditsBtn: "查看全部审计日志",
       zeroSumBadge: "全账本借贷守恒 = 0",
       blockedAttemptsLabel: "越权拦截 (DENY)",
       triggerReconcileBtn: "执行场外对账",
@@ -3461,6 +3601,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     },
     lab: {
       title: "Offline Research & Full-Cost Backtest Lab",
+      deterministicModeBtn: "Deterministic Backtest",
+      agentReplayModeBtn: "Agent Replay",
       overviewTab: "Overview & 6D Waterfall",
       tradesTab: "List of Trades",
       validationTab: "OOS & Anti-Lookahead",
@@ -3475,11 +3617,79 @@ const EN_MESSAGES: WorkbenchMessages = {
       warmupDriftLabel: "Warmup Drift",
       flatnessLabel: "Flatness",
     },
+    agentReplay: {
+      title: "Agent Historical Replay & Stochastic Distribution Lab",
+      driverLabel: "Driver Mode",
+      driverStochastic: "Built-in Stochastic (Monte Carlo)",
+      driverExternalMcp: "External MCP Agent (Claude/Codex)",
+      driverLlmEndpoint: "Built-in LLM API Endpoint",
+      driverHintStochastic: "Zero-config PIT wakeup + temperature sampling across seeds vs static baseline.",
+      driverHintExternalMcp: "External agent drives each historical wakeup via get/submit_agent_replay_decision.",
+      driverHintLlmEndpoint: "Daemon calls OpenAI-compatible HTTP endpoint per wakeup; API key stays memory-only.",
+      triggerModeLabel: "Wakeup Trigger",
+      triggerHybrid: "Hybrid (Signal + Stride)",
+      triggerBarClose: "Bar Close Stride",
+      triggerSignalPlugin: "Signal Plugin Only",
+      strideBarsLabel: "Decision Stride (Bars)",
+      runsLabel: "Monte Carlo Runs (N)",
+      temperatureLabel: "Temperature",
+      thinkingLatencyLabel: "Thinking Latency (ms)",
+      anonymizeLabel: "Anti-Memorization Sandbox (ASSET-A + Time Shift + Price Norm)",
+      baselineLabel: "Run Deterministic Baseline A/B",
+      llmBaseUrlLabel: "API Base URL",
+      llmModelLabel: "Model",
+      llmApiKeyLabel: "API Key (Memory-only)",
+      llmApiKeyNote: "Never stored in session history or audit logs.",
+      llmPromptLabel: "System Persona Prompt",
+      startReplayBtn: "Start Agent Replay",
+      startingBtn: "Starting Replay...",
+      cancelReplayBtn: "Cancel Replay",
+      sessionsHistoryLabel: "Replay Sessions",
+      emptyHint: "Choose a driver mode and start an Agent Historical Replay. Wakeups enforce ts_available <= cutoffTs and charge thinking latency.",
+      driverKpiLabel: "Driver & Progress",
+      medianP10P90Label: "Median Return (P10 ~ P90)",
+      abAlphaLabel: "vs Baseline Alpha (Win Count)",
+      medianWorstDdLabel: "Median / Worst MaxDD",
+      agreementLatencyLabel: "Agreement / Mean Latency",
+      sandboxResidualLabel: "Sandbox / Ledger Residual",
+      sandboxOn: "Anonymized ON",
+      sandboxOff: "Raw Symbol",
+      overviewTab: "Waterfall & A/B",
+      distributionTab: "Monte Carlo Distribution",
+      tracesTab: "Decision Traces",
+      tradesTab: "Trades",
+      wakeupConsoleTitle: "Awaiting Decision — Point-in-Time Wakeup Packet",
+      mcpHintLabel: "MCP: get_agent_replay_session → submit_agent_replay_decision",
+      stepActionLabel: "Action",
+      stepDirectionLabel: "Side",
+      stepRationaleLabel: "Rationale",
+      stepLatencyLabel: "Thinking ms",
+      stepSubmitBtn: "Submit Decision & Step",
+      abComparisonTitle: "Agent Replay vs Deterministic Baseline A/B Comparison",
+      distributionTitle: "Monte Carlo Return Spread (Worst / P10 / Median / P90 / Best)",
+      runsTableTitle: "Individual Seed Runs",
+      tracesTitle: "Agent Wakeup Decision Traces & Risk Outcomes",
+      jumpToChartBtn: "Chart",
+      selectRunLabel: "Inspect Run",
+    },
     audit: {
       title: "Two-Phase Ledger & Compliance Audit Center",
+      journalTab: "Trade Journal",
+      ledgerTab: "Double-Entry Ledger",
+      securityTab: "Security Audit & Reconcile",
+      filterAll: "All",
+      filterViolation: "Violations Only",
+      filterCompliant: "Compliant Only",
+      filterDenyOnly: "DENY Only",
+      filterAllowOnly: "ALLOW Only",
+      principalAll: "All Principals",
       ledgerSectionTitle: "execution_ledger.sqlite Two-Phase Ledger Transfers",
       journalSectionTitle: "Trade Journal: Compliant vs Violation R-Leakage",
-      auditSectionTitle: "PermissionGateway Audit Log & Venue Reconciliation",
+      auditSectionTitle: "PermissionGateway Security Audit Log",
+      reconcileSectionTitle: "Venue Reconciliation Reports (Fail-Closed)",
+      emptyReconcile: "No venue reconciliation reports yet. Click 'Reconcile Venue' above.",
+      emptyDenyHint: "No DENY blocks recorded yet.",
+      showAllAuditsBtn: "Show All Audit Records",
       zeroSumBadge: "Double-Entry Sum = 0",
       blockedAttemptsLabel: "Blocked Calls (DENY)",
       triggerReconcileBtn: "Reconcile Venue",
