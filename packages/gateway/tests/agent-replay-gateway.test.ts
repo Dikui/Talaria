@@ -15,6 +15,7 @@ import {
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { GatewayServer } from "../src/http-server.js";
+import { AGENT_REPLAY_SANDBOX_TOOL_NAMES } from "../src/mcp-server.js";
 import { PermissionGateway } from "../src/permission-gateway.js";
 
 const tempDirs: string[] = [];
@@ -294,5 +295,99 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
     expect(cancelOut.isError).toBeFalsy();
     const cancelled = parseMcpText(cancelOut as never) as AgentReplaySessionRecord;
     expect(cancelled.status).toBe("cancelled");
+  });
+
+  it("enforces hard sandbox isolation when connecting to /mcp?replaySessionId=<id>", async () => {
+    const env = await setupAgentReplayGateway();
+    const headers = {
+      authorization: `Bearer ${env.humanToken}`,
+      "content-type": "application/json",
+    };
+
+    const createRes = await fetch(`${env.baseUrl}/api/research/agent-replays`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: env.startTs,
+        endTs: env.endTs,
+        warmupBars: 5,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 4,
+        anonymize: { enabled: true, aliasSymbol: "ANON-LOCKED", normalizePriceBase: "100" },
+        compareWithDeterministicBaseline: true,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      }),
+    });
+    expect(createRes.status).toBe(202);
+    const created = (await createRes.json()) as AgentReplaySessionRecord;
+
+    const sandboxUrl = new URL(env.mcpUrl);
+    sandboxUrl.searchParams.set("replaySessionId", created.sessionId);
+    const transport = new StreamableHTTPClientTransport(sandboxUrl, {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${env.agentToken}`,
+        },
+      },
+    });
+    const client = new Client({ name: "sandbox-mcp-test", version: "1.0.0" });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      await client.close();
+      await transport.close();
+    });
+
+    const listed = await client.listTools();
+    expect(listed.tools.map((t) => t.name).sort()).toEqual(
+      [...AGENT_REPLAY_SANDBOX_TOOL_NAMES].sort(),
+    );
+
+    const getRes = await client.callTool({
+      name: "get_agent_replay_session",
+      arguments: { sessionId: created.sessionId },
+    });
+    expect(getRes.isError).toBeFalsy();
+    const text = (getRes as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(text).toContain("ANON-LOCKED");
+    expect(text).not.toContain("BTC");
+    expect(text).not.toContain("BINANCE");
+
+    // Cross-session access must be denied & audited
+    const wrongRes = await client.callTool({
+      name: "get_agent_replay_session",
+      arguments: { sessionId: "ar-other-session" },
+    });
+    expect(wrongRes.isError).toBe(true);
+    expect((wrongRes as { content: Array<{ text: string }> }).content[0]!.text).toContain(
+      "SANDBOX_SCOPE_MISMATCH",
+    );
+
+    // Decision submission on scoped session works cleanly
+    const stepRes = await client.callTool({
+      name: "submit_agent_replay_decision",
+      arguments: {
+        sessionId: created.sessionId,
+        action: "OPEN_PLAN",
+        direction: "long",
+        rationale: "Sandboxed MCP entry",
+      },
+    });
+    expect(stepRes.isError).toBeFalsy();
+    const steppedText = (stepRes as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(steppedText).not.toContain("BTC");
+
+    const audits = await env.gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "test" },
+      { decision: "DENY", limit: 20 },
+    );
+    expect(audits.some((a) => a.resource === "research:agent-replay:ar-other-session")).toBe(true);
   });
 });

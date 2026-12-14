@@ -920,6 +920,9 @@ export interface WorkbenchMessages {
       readonly title: string;
       readonly deterministicModeBtn: string;
       readonly agentReplayModeBtn: string;
+      readonly startDateLabel: string;
+      readonly endDateLabel: string;
+      readonly rangePresetAll: string;
       readonly overviewTab: string;
       readonly tradesTab: string;
       readonly validationTab: string;
@@ -977,6 +980,7 @@ export interface WorkbenchMessages {
       readonly tradesTab: string;
       readonly wakeupConsoleTitle: string;
       readonly mcpHintLabel: string;
+      readonly sandboxMcpHint: string;
       readonly stepActionLabel: string;
       readonly stepDirectionLabel: string;
       readonly stepRationaleLabel: string;
@@ -2264,6 +2268,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       title: "离线研究与全成本回测工作区",
       deterministicModeBtn: "确定性策略回测",
       agentReplayModeBtn: "Agent 盯盘回测",
+      startDateLabel: "开始日期 (UTC)",
+      endDateLabel: "结束日期 (UTC)",
+      rangePresetAll: "全部",
       overviewTab: "概览与六维瀑布",
       tradesTab: "成交明细",
       validationTab: "样本外与防前视校验",
@@ -2321,6 +2328,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       tradesTab: "成交明细",
       wakeupConsoleTitle: "当前等待决策的历史唤醒包 (PIT 截断)",
       mcpHintLabel: "MCP 工具：get_agent_replay_session → submit_agent_replay_decision",
+      sandboxMcpHint: "隔离防作弊 MCP 端点（仅暴露本会话 3 个步进工具）",
       stepActionLabel: "决策动作",
       stepDirectionLabel: "方向",
       stepRationaleLabel: "推理理由",
@@ -3603,6 +3611,9 @@ const EN_MESSAGES: WorkbenchMessages = {
       title: "Offline Research & Full-Cost Backtest Lab",
       deterministicModeBtn: "Deterministic Backtest",
       agentReplayModeBtn: "Agent Replay",
+      startDateLabel: "Start Date (UTC)",
+      endDateLabel: "End Date (UTC)",
+      rangePresetAll: "All",
       overviewTab: "Overview & 6D Waterfall",
       tradesTab: "List of Trades",
       validationTab: "OOS & Anti-Lookahead",
@@ -3660,6 +3671,7 @@ const EN_MESSAGES: WorkbenchMessages = {
       tradesTab: "Trades",
       wakeupConsoleTitle: "Awaiting Decision — Point-in-Time Wakeup Packet",
       mcpHintLabel: "MCP: get_agent_replay_session → submit_agent_replay_decision",
+      sandboxMcpHint: "Sandboxed MCP Endpoint (scoped strictly to this session)",
       stepActionLabel: "Action",
       stepDirectionLabel: "Side",
       stepRationaleLabel: "Rationale",

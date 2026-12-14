@@ -25,6 +25,24 @@ const DAY_MS = 86_400_000;
 type LabMode = "deterministic" | "agent";
 type LabAnalyticsTab = "overview" | "trades" | "validation";
 
+function toUtcDateString(ts: number): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function parseUtcDateStartTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 0, 0, 0, 0);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function parseUtcDateEndTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 23, 59, 59, 999);
+  return Number.isFinite(ts) ? ts : null;
+}
+
 /**
  * Full-width offline Strategy Lab & Full-Cost Backtest workspace modeled on
  * QuantConnect Backtest Results, TradingView Strategy Tester, and NinjaTrader Strategy Analyzer.
@@ -109,15 +127,51 @@ export function StrategyLabWorkspace() {
     };
   }, [activeJob, getBacktestJob]);
 
-  const anchorEndTs = useMemo(() => {
+  const anchorCoverage = useMemo(() => {
     const dataset = localDatasets.find((d) => d.instrumentId === selectedInstrumentId);
     const tfCov = dataset?.timeframes.find((item) => item.timeframe === selectedTimeframe);
-    if (tfCov?.latestBarTs !== undefined) return tfCov.latestBarTs;
-    if (selectedInstrumentId === instrumentId && bars.length > 0) {
-      return bars[bars.length - 1]!.tsEvent;
-    }
-    return Date.now();
+    const earliestTs =
+      tfCov?.earliestBarTs ??
+      (selectedInstrumentId === instrumentId && bars.length > 0 ? bars[0]!.tsEvent : undefined);
+    const latestTs =
+      tfCov?.latestBarTs ??
+      (selectedInstrumentId === instrumentId && bars.length > 0
+        ? bars[bars.length - 1]!.tsEvent
+        : Date.now());
+    return { earliestTs, latestTs };
   }, [bars, instrumentId, localDatasets, selectedInstrumentId, selectedTimeframe]);
+  const anchorEndTs = anchorCoverage.latestTs;
+
+  const [startDate, setStartDate] = useState<string>(() =>
+    toUtcDateString(Math.max(0, anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(timeframe)))),
+  );
+  const [endDate, setEndDate] = useState<string>(() => toUtcDateString(anchorEndTs));
+  const [dateRangeTouched, setDateRangeTouched] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (dateRangeTouched) return;
+    const defaultStart =
+      anchorCoverage.earliestTs !== undefined
+        ? Math.max(
+            anchorCoverage.earliestTs,
+            anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)),
+          )
+        : Math.max(0, anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)));
+    setStartDate(toUtcDateString(defaultStart));
+    setEndDate(toUtcDateString(anchorEndTs));
+  }, [anchorCoverage.earliestTs, anchorEndTs, dateRangeTouched, selectedTimeframe]);
+
+  const applyDatePreset = (days: 7 | 30 | 90 | "all") => {
+    setDateRangeTouched(true);
+    setEndDate(toUtcDateString(anchorEndTs));
+    if (days === "all") {
+      const start =
+        anchorCoverage.earliestTs ?? Math.max(0, anchorEndTs - 365 * DAY_MS);
+      setStartDate(toUtcDateString(start));
+    } else {
+      setStartDate(toUtcDateString(Math.max(0, anchorEndTs - days * DAY_MS)));
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -131,12 +185,23 @@ export function StrategyLabWorkspace() {
       const slDec = assertDecimalStr(slPct.trim() || "2");
       const tpDec = assertDecimalStr(tpRr.trim() || "2");
       const slipDec = assertDecimalStr(slipBps.trim() || "5");
-      const startTs = Math.max(0, anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)));
+      const parsedStart = parseUtcDateStartTs(startDate);
+      const parsedEnd = parseUtcDateEndTs(endDate);
+      if (parsedStart === null || parsedEnd === null) {
+        setErrorMsg("Invalid start/end date (expected YYYY-MM-DD)");
+        return;
+      }
+      if (parsedEnd < parsedStart) {
+        setErrorMsg("endTs must be >= startTs");
+        return;
+      }
+      const startTs = parsedStart;
+      const endTs = parsedEnd;
       const req: BacktestRequest = {
         instrumentId: selectedInstrumentId,
         timeframe: selectedTimeframe,
         startTs,
-        endTs: anchorEndTs,
+        endTs,
         warmupBars: 10,
         slippageModel: {
           mode: useObSlippage ? "orderbook_enhanced" : "fixed_bps",
@@ -315,6 +380,66 @@ export function StrategyLabWorkspace() {
                   <option value="LIMIT">LIMIT</option>
                   <option value="POST_ONLY">POST_ONLY</option>
                 </select>
+              </label>
+            </div>
+
+            <div className="badge-row">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(7)}
+              >
+                7D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(30)}
+              >
+                30D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(90)}
+              >
+                90D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset("all")}
+              >
+                {bu.lab.rangePresetAll}
+              </button>
+            </div>
+
+            <div className="research-grid-2">
+              <label className="research-field">
+                <span className="research-field-label">{bu.lab.startDateLabel}</span>
+                <input
+                  type="date"
+                  className="compact-input"
+                  data-testid="lab-start-date-input"
+                  value={startDate}
+                  onChange={(e) => {
+                    setDateRangeTouched(true);
+                    setStartDate(e.target.value);
+                  }}
+                />
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{bu.lab.endDateLabel}</span>
+                <input
+                  type="date"
+                  className="compact-input"
+                  data-testid="lab-end-date-input"
+                  value={endDate}
+                  onChange={(e) => {
+                    setDateRangeTouched(true);
+                    setEndDate(e.target.value);
+                  }}
+                />
               </label>
             </div>
 

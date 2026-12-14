@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   assertDecimalStr,
   type BarRecord,
@@ -16,6 +19,21 @@ import {
   aggregateSyntheticBars,
   generateRandomWalkBars,
 } from "../src/index.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-ar-engine-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function makeInstrument(): Instrument {
   return {
@@ -489,6 +507,84 @@ describe("Agent Historical Replay Engine", () => {
       expect(done.runs[0]!.report.waterfall.identityResidual).toBe("0");
     } finally {
       await manager.dispose();
+    }
+  });
+
+  it("persists completed sessions and traces in SQLite across restart without storing llmEndpoint apiKey", async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "agent_replays.sqlite");
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m = generateRandomWalkBars({
+      seed: 33,
+      barCount: 25,
+      instrumentId: instrument.instrumentId,
+      timeframe: "1m",
+      startTs,
+      initialPrice: 50_000,
+      volatilityPerBar: 0.002,
+      priceDecimals: 1,
+    });
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+
+    const mockLlmFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ action: "HOLD", rationale: "Persist check hold" }) } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const manager1 = new AgentReplayManager({
+      backtestEngine,
+      dbPath,
+      llmFetch: mockLlmFetch,
+    });
+    const created = await manager1.createSession({
+      instrumentId: instrument.instrumentId,
+      timeframe: "1m",
+      startTs,
+      endTs: bars1m[bars1m.length - 1]!.tsEvent,
+      warmupBars: 4,
+      driverMode: "llm_endpoint",
+      triggerMode: "bar_close",
+      decisionStrideBars: 5,
+      runs: 1,
+      compareWithDeterministicBaseline: false,
+      llmEndpoint: {
+        baseUrl: "https://mock.local/v1",
+        model: "gpt-persist",
+        apiKey: "sk-persist-secret",
+      },
+      strategy: {
+        entryType: "MARKET",
+        rUnitPct: assertDecimalStr("1"),
+        fixedStopLossPct: assertDecimalStr("2"),
+        takeProfitRR: assertDecimalStr("2"),
+      },
+    });
+    const done = await waitForTerminalSession(manager1, created.sessionId);
+    expect(done.status).toBe("completed");
+    await manager1.dispose();
+
+    // Verify raw sqlite file on disk does not contain apiKey
+    const rawSqlite = readFileSync(dbPath, "utf8");
+    expect(rawSqlite).not.toContain("sk-persist-secret");
+
+    // Reload from same dbPath in a fresh AgentReplayManager instance
+    const manager2 = new AgentReplayManager({ backtestEngine, dbPath });
+    try {
+      const summaries = manager2.listSessions(10);
+      expect(summaries.some((s) => s.sessionId === created.sessionId)).toBe(true);
+      const restored = manager2.getSession(created.sessionId);
+      expect(restored.status).toBe("completed");
+      expect(restored.runs).toHaveLength(1);
+      expect(restored.activeRunTraces.length).toBeGreaterThan(0);
+      expect("apiKey" in (restored.request.llmEndpoint ?? {})).toBe(false);
+    } finally {
+      await manager2.dispose();
     }
   });
 });

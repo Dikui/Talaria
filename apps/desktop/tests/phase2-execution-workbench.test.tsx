@@ -1329,8 +1329,38 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
       pendingWakeup: null,
     }));
 
+    const submitBacktestMock = vi.fn(async (_req: unknown) => ({
+      jobId: "bt-custom-1",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m" as const,
+      startTs: Date.UTC(2025, 0, 1),
+      endTs: Date.UTC(2025, 0, 10, 23, 59, 59, 999),
+      status: "queued" as const,
+      progress: {
+        completedSets: 0,
+        totalSets: 1,
+        currentSetIndex: 0,
+        currentSetLabel: "Default",
+        barsProcessed: 0,
+        totalBars: 0,
+        percent: 0,
+      },
+      createdTs: 1_700_000_000_000,
+      request: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        startTs: Date.UTC(2025, 0, 1),
+        endTs: Date.UTC(2025, 0, 10, 23, 59, 59, 999),
+        strategy: { entryType: "MARKET" as const },
+      },
+      sets: [],
+    }));
+    const createAgentReplayMock = vi.fn(async (_req: unknown) => awaitingSession);
+
     const ctx = makeBaseContext({
+      submitBacktestJob: submitBacktestMock,
       listBacktestJobs: async () => [],
+      createAgentReplaySession: createAgentReplayMock,
       listAgentReplaySessions: async () => [awaitingSession],
       getAgentReplaySession: async () => awaitingSession,
       submitAgentReplayDecision: submitDecisionMock,
@@ -1343,10 +1373,43 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     );
 
     const lab = within(container).getByTestId("workspace-strategy-lab");
+    fireEvent.change(within(lab).getByTestId("lab-start-date-input"), {
+      target: { value: "2025-01-01" },
+    });
+    fireEvent.change(within(lab).getByTestId("lab-end-date-input"), {
+      target: { value: "2025-01-10" },
+    });
+    fireEvent.click(within(lab).getByTestId("lab-submit-btn"));
+    await waitFor(() => expect(submitBacktestMock).toHaveBeenCalledTimes(1));
+    expect(submitBacktestMock.mock.calls[0]?.[0]).toMatchObject({
+      startTs: Date.UTC(2025, 0, 1, 0, 0, 0, 0),
+      endTs: Date.UTC(2025, 0, 10, 23, 59, 59, 999),
+    });
+
     fireEvent.click(within(lab).getByTestId("lab-mode-agent"));
 
     await waitFor(() => expect(within(lab).getByTestId("agent-wakeup-console")).toBeTruthy());
+    expect(within(lab).getByTestId("agent-sandbox-mcp-hint").textContent).toContain(
+      "/mcp?replaySessionId=ar-mcp-1",
+    );
     expect(within(lab).getByTestId("agent-ab-table").textContent).toContain("+1%");
+    fireEvent.change(within(lab).getByTestId("agent-start-date-input"), {
+      target: { value: "2025-02-01" },
+    });
+    fireEvent.change(within(lab).getByTestId("agent-end-date-input"), {
+      target: { value: "2025-02-15" },
+    });
+    fireEvent.change(within(lab).getByTestId("agent-entry-type-select"), {
+      target: { value: "POST_ONLY" },
+    });
+    fireEvent.click(within(lab).getByTestId("agent-replay-submit-btn"));
+    await waitFor(() => expect(createAgentReplayMock).toHaveBeenCalledTimes(1));
+    expect(createAgentReplayMock.mock.calls[0]?.[0]).toMatchObject({
+      startTs: Date.UTC(2025, 1, 1, 0, 0, 0, 0),
+      endTs: Date.UTC(2025, 1, 15, 23, 59, 59, 999),
+      strategy: { entryType: "POST_ONLY" },
+    });
+
     fireEvent.click(within(lab).getByTestId("agent-tab-traces"));
     expect(within(lab).getByTestId("agent-traces-table").textContent).toContain("Breakout confirmation");
     fireEvent.click(within(lab).getByTestId("agent-step-submit-btn"));

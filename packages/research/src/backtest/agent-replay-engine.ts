@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   AgentReplayDecisionInputSchema,
   AgentReplayRequestSchema,
+  AgentReplaySessionRecordSchema,
   NOOP_HEALTH_READER,
   assertDecimalStr,
   type AgentReplayActionType,
@@ -2094,9 +2098,94 @@ interface InternalReplaySession {
 
 export interface AgentReplayManagerOptions {
   readonly backtestEngine: BacktestEngine;
+  readonly dbPath?: string;
   readonly now?: () => number;
   readonly maxSessions?: number;
   readonly llmFetch?: typeof fetch;
+}
+
+class AgentReplaySqliteStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS agent_replay_sessions (
+        session_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        driver_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_replay_created ON agent_replay_sessions(created_ts DESC);
+    `);
+  }
+
+  save(record: AgentReplaySessionRecord, updatedTs: number): void {
+    if (this.closed) return;
+    this.db
+      .prepare(
+        `
+        INSERT INTO agent_replay_sessions (
+          session_id, instrument_id, timeframe, driver_mode, status, created_ts, updated_ts, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          status = excluded.status,
+          updated_ts = excluded.updated_ts,
+          payload_json = excluded.payload_json
+      `,
+      )
+      .run(
+        record.sessionId,
+        record.instrumentId,
+        record.timeframe,
+        record.driverMode,
+        record.status,
+        record.createdTs,
+        updatedTs,
+        JSON.stringify(record),
+      );
+  }
+
+  loadRecent(limit: number): AgentReplaySessionRecord[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT payload_json FROM agent_replay_sessions ORDER BY created_ts DESC LIMIT ?",
+      )
+      .all(limit) as Array<{ payload_json: string }>;
+    const restored: AgentReplaySessionRecord[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = AgentReplaySessionRecordSchema.safeParse(JSON.parse(row.payload_json));
+        if (parsed.success) {
+          restored.push(parsed.data);
+        }
+      } catch {
+        // Ignore corrupt JSON rows
+      }
+    }
+    return restored.reverse();
+  }
+
+  delete(sessionId: string): void {
+    if (this.closed) return;
+    this.db.prepare("DELETE FROM agent_replay_sessions WHERE session_id = ?").run(sessionId);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
 }
 
 function toSessionSummary(s: InternalReplaySession): AgentReplaySessionSummary {
@@ -2140,6 +2229,7 @@ function toSessionRecord(s: InternalReplaySession): AgentReplaySessionRecord {
  */
 export class AgentReplayManager {
   private readonly backtestEngine: BacktestEngine;
+  private readonly store: AgentReplaySqliteStore | null;
   private readonly now: () => number;
   private readonly maxSessions: number;
   private readonly llmFetch: typeof fetch;
@@ -2149,9 +2239,62 @@ export class AgentReplayManager {
 
   constructor(options: AgentReplayManagerOptions) {
     this.backtestEngine = options.backtestEngine;
+    this.store = options.dbPath ? new AgentReplaySqliteStore(options.dbPath) : null;
     this.now = options.now ?? (() => Date.now());
     this.maxSessions = options.maxSessions ?? DEFAULT_MAX_REPLAY_SESSIONS;
     this.llmFetch = options.llmFetch ?? ((input, init) => fetch(input, init));
+
+    if (this.store) {
+      const restored = this.store.loadRecent(this.maxSessions);
+      for (const rec of restored) {
+        let status = rec.status;
+        let error = rec.error;
+        let completedTs = rec.completedTs;
+        let pendingWakeup = rec.pendingWakeup;
+        let mutated = false;
+
+        if (status === "queued" || status === "running") {
+          status = "failed";
+          error = "Interrupted by daemon restart";
+          completedTs = completedTs ?? this.now();
+          pendingWakeup = null;
+          mutated = true;
+        } else if (status === "awaiting_decision") {
+          status = "cancelled";
+          error = "Interactive stepping session ended on daemon restart (prior traces preserved)";
+          completedTs = completedTs ?? this.now();
+          pendingWakeup = null;
+          mutated = true;
+        }
+
+        const entry: InternalReplaySession = {
+          sessionId: rec.sessionId,
+          request: sanitizeAgentReplayRequest(rec.request),
+          createdTs: rec.createdTs,
+          ...(rec.startedTs !== undefined ? { startedTs: rec.startedTs } : {}),
+          ...(completedTs !== undefined ? { completedTs } : {}),
+          status,
+          progress: rec.progress,
+          pendingWakeup,
+          runs: [...rec.runs],
+          activeRunTraces: [...rec.activeRunTraces],
+          ...(rec.monteCarlo ? { monteCarlo: rec.monteCarlo } : {}),
+          ...(rec.baselineReport ? { baselineReport: rec.baselineReport } : {}),
+          ...(error !== undefined ? { error } : {}),
+          abortController: new AbortController(),
+          cancelRequested: false,
+        };
+        this.sessions.set(entry.sessionId, entry);
+        if (mutated) {
+          this.persistSession(entry);
+        }
+      }
+    }
+  }
+
+  private persistSession(entry: InternalReplaySession): void {
+    if (!this.store) return;
+    this.store.save(toSessionRecord(entry), this.now());
   }
 
   private pruneHistory(): void {
@@ -2161,6 +2304,7 @@ export class AgentReplayManager {
       if (s.status === "completed" || s.status === "cancelled" || s.status === "failed") {
         s.stepper?.dispose();
         this.sessions.delete(id);
+        this.store?.delete(id);
       }
     }
   }
@@ -2218,6 +2362,7 @@ export class AgentReplayManager {
     };
     this.sessions.set(sessionId, entry);
     this.pruneHistory();
+    this.persistSession(entry);
 
     if (parsed.driverMode === "external_mcp") {
       entry.startedTs = this.now();
@@ -2286,6 +2431,7 @@ export class AgentReplayManager {
         entry.stepper?.dispose();
         entry.stepper = undefined;
       }
+      this.persistSession(entry);
       return toSessionRecord(entry);
     }
 
@@ -2304,11 +2450,13 @@ export class AgentReplayManager {
     if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
       entry.status = "cancelled";
       entry.completedTs = this.now();
+      this.persistSession(entry);
       return;
     }
 
     entry.status = "running";
     entry.startedTs = this.now();
+    this.persistSession(entry);
     const plannedRuns = entry.progress.totalRuns;
     const baseSeed = runtimeRequest.seed ?? 42;
 
@@ -2363,6 +2511,7 @@ export class AgentReplayManager {
                 totalBars: prog.totalBars,
                 percent: Math.min(99, Math.round(((runIdx + 1) / plannedRuns) * 100)),
               };
+              this.persistSession(entry);
               break;
             }
 
@@ -2409,6 +2558,7 @@ export class AgentReplayManager {
           ...entry.progress,
           percent: 100,
         };
+        this.persistSession(entry);
       }
     } catch (error) {
       if (
@@ -2419,11 +2569,13 @@ export class AgentReplayManager {
       ) {
         entry.status = "cancelled";
         entry.completedTs = entry.completedTs ?? this.now();
+        this.persistSession(entry);
         return;
       }
       entry.status = "failed";
       entry.completedTs = this.now();
       entry.error = error instanceof Error ? error.message : String(error);
+      this.persistSession(entry);
     }
   }
 
@@ -2479,6 +2631,7 @@ export class AgentReplayManager {
             : 0,
       };
     }
+    this.persistSession(entry);
     return toSessionRecord(entry);
   }
 
@@ -2515,6 +2668,7 @@ export class AgentReplayManager {
       entry.pendingWakeup = null;
       entry.stepper?.dispose();
       entry.stepper = undefined;
+      this.persistSession(entry);
     }
     return toSessionRecord(entry);
   }
@@ -2528,5 +2682,6 @@ export class AgentReplayManager {
       s.stepper = undefined;
     }
     await Promise.allSettled(Array.from(this.activeTasks));
+    this.store?.close();
   }
 }

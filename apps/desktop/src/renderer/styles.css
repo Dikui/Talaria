@@ -8595,9 +8595,21 @@ body,
 
 .ledger-audit-workspace select.compact-input,
 .ledger-audit-workspace input.compact-input,
+.strategy-lab-workspace select.compact-input,
+.strategy-lab-workspace input.compact-input,
 .agent-replay-view select.compact-input,
 .agent-replay-view input.compact-input {
   background: var(--talaria-card);
   color: var(--talaria-fg);
   border: 1px solid var(--talaria-border);
+  color-scheme: dark;
+}
+
+.agent-sandbox-mcp-hint {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.08);
+  color: var(--talaria-up);
 }

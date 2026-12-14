@@ -992,6 +992,13 @@ export class GatewayServer {
 
     const sessionIdHeader = req.headers["mcp-session-id"];
     const sessionId = typeof sessionIdHeader === "string" ? sessionIdHeader : undefined;
+    const mcpUrlObj = new URL(req.url ?? "/mcp", "http://127.0.0.1");
+    const rawSandboxHeader = req.headers["x-talaria-replay-session"];
+    const sandboxParam =
+      mcpUrlObj.searchParams.get("replaySessionId") ??
+      (typeof rawSandboxHeader === "string" ? rawSandboxHeader : null);
+    const replaySandboxSessionId =
+      sandboxParam && sandboxParam.trim().length > 0 ? sandboxParam.trim() : undefined;
 
     if (req.method === "POST") {
       const parsedBody = await readJsonBody(req, this.maxBodyBytes);
@@ -1022,6 +1029,7 @@ export class GatewayServer {
         const mcpServer = createMcpServer(this.gateway, {
           actorId: ctx.actorId,
           ...(resolvedReportedActor !== undefined ? { reportedActor: resolvedReportedActor } : {}),
+          ...(replaySandboxSessionId ? { replaySandboxSessionId } : {}),
         });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),

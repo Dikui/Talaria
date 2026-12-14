@@ -31,6 +31,24 @@ import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 const DAY_MS = 86_400_000;
 type AgentAnalyticsTab = "overview" | "distribution" | "traces" | "trades";
 
+function toUtcDateString(ts: number): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function parseUtcDateStartTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 0, 0, 0, 0);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function parseUtcDateEndTs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const ts = Date.UTC(y!, m! - 1, d!, 23, 59, 59, 999);
+  return Number.isFinite(ts) ? ts : null;
+}
+
 function DistributionSpreadSvg(props: {
   readonly summary: AgentReplayMonteCarloSummary;
   readonly title: string;
@@ -235,15 +253,51 @@ export function AgentReplayLabView() {
     };
   }, [activeSession, getAgentReplaySession, listAgentReplaySessions]);
 
-  const anchorEndTs = useMemo(() => {
+  const anchorCoverage = useMemo(() => {
     const dataset = localDatasets.find((d) => d.instrumentId === selectedInstrumentId);
     const tfCov = dataset?.timeframes.find((item) => item.timeframe === selectedTimeframe);
-    if (tfCov?.latestBarTs !== undefined) return tfCov.latestBarTs;
-    if (selectedInstrumentId === instrumentId && bars.length > 0) {
-      return bars[bars.length - 1]!.tsEvent;
-    }
-    return Date.now();
+    const earliestTs =
+      tfCov?.earliestBarTs ??
+      (selectedInstrumentId === instrumentId && bars.length > 0 ? bars[0]!.tsEvent : undefined);
+    const latestTs =
+      tfCov?.latestBarTs ??
+      (selectedInstrumentId === instrumentId && bars.length > 0
+        ? bars[bars.length - 1]!.tsEvent
+        : Date.now());
+    return { earliestTs, latestTs };
   }, [bars, instrumentId, localDatasets, selectedInstrumentId, selectedTimeframe]);
+  const anchorEndTs = anchorCoverage.latestTs;
+
+  const [startDate, setStartDate] = useState<string>(() =>
+    toUtcDateString(Math.max(0, anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(timeframe)))),
+  );
+  const [endDate, setEndDate] = useState<string>(() => toUtcDateString(anchorEndTs));
+  const [dateRangeTouched, setDateRangeTouched] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (dateRangeTouched) return;
+    const defaultStart =
+      anchorCoverage.earliestTs !== undefined
+        ? Math.max(
+            anchorCoverage.earliestTs,
+            anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)),
+          )
+        : Math.max(0, anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)));
+    setStartDate(toUtcDateString(defaultStart));
+    setEndDate(toUtcDateString(anchorEndTs));
+  }, [anchorCoverage.earliestTs, anchorEndTs, dateRangeTouched, selectedTimeframe]);
+
+  const applyDatePreset = (days: 7 | 30 | 90 | "all") => {
+    setDateRangeTouched(true);
+    setEndDate(toUtcDateString(anchorEndTs));
+    if (days === "all") {
+      setStartDate(
+        toUtcDateString(anchorCoverage.earliestTs ?? Math.max(0, anchorEndTs - 365 * DAY_MS)),
+      );
+    } else {
+      setStartDate(toUtcDateString(Math.max(0, anchorEndTs - days * DAY_MS)));
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -253,10 +307,18 @@ export function AgentReplayLabView() {
       return;
     }
     try {
-      const startTs = Math.max(
-        0,
-        anchorEndTs - Math.max(7 * DAY_MS, 60 * timeframeToMs(selectedTimeframe)),
-      );
+      const parsedStart = parseUtcDateStartTs(startDate);
+      const parsedEnd = parseUtcDateEndTs(endDate);
+      if (parsedStart === null || parsedEnd === null) {
+        setErrorMsg("Invalid start/end date (expected YYYY-MM-DD)");
+        return;
+      }
+      if (parsedEnd < parsedStart) {
+        setErrorMsg("endTs must be >= startTs");
+        return;
+      }
+      const startTs = parsedStart;
+      const endTs = parsedEnd;
       const parsedStride = Math.max(1, Math.min(200, Number.parseInt(strideBars || "4", 10) || 4));
       const parsedRuns =
         driverMode === "external_mcp"
@@ -268,7 +330,7 @@ export function AgentReplayLabView() {
         instrumentId: selectedInstrumentId,
         timeframe: selectedTimeframe,
         startTs,
-        endTs: anchorEndTs,
+        endTs,
         warmupBars: 10,
         driverMode,
         triggerMode,
@@ -523,6 +585,80 @@ export function AgentReplayLabView() {
               </label>
             </div>
 
+            <div className="badge-row">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(7)}
+              >
+                7D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(30)}
+              >
+                30D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset(90)}
+              >
+                90D
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => applyDatePreset("all")}
+              >
+                {bu.lab.rangePresetAll}
+              </button>
+            </div>
+
+            <div className="research-grid-2">
+              <label className="research-field">
+                <span className="research-field-label">{bu.lab.startDateLabel}</span>
+                <input
+                  type="date"
+                  className="compact-input"
+                  data-testid="agent-start-date-input"
+                  value={startDate}
+                  onChange={(e) => {
+                    setDateRangeTouched(true);
+                    setStartDate(e.target.value);
+                  }}
+                />
+              </label>
+              <label className="research-field">
+                <span className="research-field-label">{bu.lab.endDateLabel}</span>
+                <input
+                  type="date"
+                  className="compact-input"
+                  data-testid="agent-end-date-input"
+                  value={endDate}
+                  onChange={(e) => {
+                    setDateRangeTouched(true);
+                    setEndDate(e.target.value);
+                  }}
+                />
+              </label>
+            </div>
+
+            <label className="research-field">
+              <span className="research-field-label">{ep.entryTypeLabel}</span>
+              <select
+                className="compact-input"
+                data-testid="agent-entry-type-select"
+                value={entryType}
+                onChange={(e) => setEntryType(e.target.value as EntryOrderType)}
+              >
+                <option value="MARKET">MARKET</option>
+                <option value="LIMIT">LIMIT</option>
+                <option value="POST_ONLY">POST_ONLY</option>
+              </select>
+            </label>
+
             {signalPlugins.length > 0 && (
               <label className="research-field">
                 <span className="research-field-label">{rp.pluginsLabel}</span>
@@ -748,6 +884,14 @@ export function AgentReplayLabView() {
               <div className="mono-small muted-count" style={{ marginTop: 4 }}>
                 {ar.mcpHintLabel} · {activeSession.pendingWakeup.promptSummary}
               </div>
+              {activeSession.pendingWakeup.anonymized && (
+                <div
+                  className="mono-small agent-sandbox-mcp-hint"
+                  data-testid="agent-sandbox-mcp-hint"
+                >
+                  {ar.sandboxMcpHint}: <code>/mcp?replaySessionId={activeSession.sessionId}</code>
+                </div>
+              )}
 
               {activeSession.pendingWakeup.recentBars.length > 0 && (
                 <div style={{ overflowX: "auto", marginTop: 6 }}>

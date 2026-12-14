@@ -498,4 +498,62 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
     expect(jm.listBacktestJobs()).toHaveLength(1);
     await jm.dispose();
   });
+
+  it("tracks bar close as latestMarkPrice fallback when markPrices is empty so trailing stops do not trip prematurely", async () => {
+    const inst = makeInstrument();
+    const baseTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const px = String(50000 + i * 200);
+      bars1m.push(makeBar("1m", baseTs + i * 60_000, px, String(50060 + i * 200), String(49940 + i * 200), px));
+    }
+    const df = makeFakeDf({
+      instrument: inst,
+      bars15m: bars1m,
+      bars1m,
+      markPrices: [],
+    });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const engine = new BacktestEngine({ dataFoundation: df, registry });
+    let fired = false;
+    const report = await engine.run(
+      {
+        instrumentId: inst.instrumentId,
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 11 * 60_000,
+        warmupBars: 1,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("2") },
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("1.5"),
+          takeProfitRR: assertDecimalStr("4"),
+          trailingStop: {
+            enabled: true,
+            activationR: assertDecimalStr("0.5"),
+            callbackPct: assertDecimalStr("0.8"),
+          },
+        },
+        runLookAheadAudit: false,
+        runWarmupDriftAudit: false,
+      },
+      {
+        skipValidationSuite: true,
+        signalGenerator: ({ barIndex }) => {
+          if (!fired && barIndex === 1) {
+            fired = true;
+            return { direction: "long" };
+          }
+          return null;
+        },
+      },
+    );
+
+    expect(report.trades).toHaveLength(1);
+    expect(report.trades[0]!.exitReason).toBe("END_OF_BACKTEST");
+    expect(Number(report.trades[0]!.exitPrice)).toBeGreaterThan(51000);
+    expect(report.waterfall.identityResidual).toBe("0");
+  });
 });

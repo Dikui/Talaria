@@ -340,6 +340,7 @@ export interface PermissionGatewayOptions {
   readonly researchScanner?: HistoricalScanInput;
   readonly backtestEngine?: BacktestJobRunner;
   readonly agentReplayManager?: AgentReplayManager;
+  readonly agentReplayDbPath?: string;
   readonly llmFetch?: typeof fetch;
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
@@ -797,6 +798,7 @@ export class PermissionGateway {
             });
       this.agentReplayManager = new AgentReplayManager({
         backtestEngine: replayBacktestEngine,
+        ...(options.agentReplayDbPath ? { dbPath: options.agentReplayDbPath } : {}),
         now: this.now,
         llmFetch: options.llmFetch,
       });

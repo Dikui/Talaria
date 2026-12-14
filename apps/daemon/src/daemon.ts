@@ -287,6 +287,7 @@ export async function startTalariaDaemon(
 
   const agentReplayManager = new AgentReplayManager({
     backtestEngine,
+    dbPath: path.join(dataDir, "agent_replays.sqlite"),
     now,
   });
 

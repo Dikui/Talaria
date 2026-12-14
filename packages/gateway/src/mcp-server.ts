@@ -42,6 +42,7 @@ import {
   WakeupSourceSchema,
   WakeupStatusSchema,
   resolveDownloadJobSource,
+  type AgentReplaySessionRecord,
 } from "@talaria/types";
 import { ScreenerDerivativeFilterSchema } from "./agent-context-service.js";
 import { registerMcpResourcesAndPrompts } from "./mcp-resources-prompts.js";
@@ -104,11 +105,76 @@ export const MCP_TOOL_NAMES = [
   "trigger_latching_stop",
 ] as const;
 
+export const AGENT_REPLAY_SANDBOX_TOOL_NAMES = [
+  "get_agent_replay_session",
+  "submit_agent_replay_decision",
+  "cancel_agent_replay_session",
+] as const;
+
 export interface CreateMcpServerOptions {
   readonly actorId?: string;
   readonly reportedActor?: string;
   readonly name?: string;
   readonly version?: string;
+  readonly replaySandboxSessionId?: string;
+}
+
+const ANONYMIZED_EPOCH_MS = 946_684_800_000;
+
+function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentReplaySessionRecord {
+  if (!record.anonymized) {
+    return record;
+  }
+  const alias = record.request.anonymize?.aliasSymbol ?? "ASSET-A";
+  const timeShift =
+    record.request.anonymize?.timeOffsetMs !== undefined
+      ? record.request.anonymize.timeOffsetMs
+      : ANONYMIZED_EPOCH_MS - record.startTs;
+
+  const redactTraces = (traces: AgentReplaySessionRecord["activeRunTraces"]) =>
+    traces.map((tr) => ({
+      ...tr,
+      tsEvent: tr.displayTs,
+      outcomeDetail: tr.executionOutcome,
+    }));
+
+  const { baselineReport: _dropBaseline, monteCarlo, ...rest } = record;
+  const redactedMonteCarlo = monteCarlo
+    ? (() => {
+        const { baselineComparison: _dropCmp, ...mcRest } = monteCarlo;
+        return mcRest;
+      })()
+    : undefined;
+
+  return {
+    ...rest,
+    instrumentId: alias,
+    startTs: Math.max(0, record.startTs + timeShift),
+    endTs: Math.max(0, record.endTs + timeShift),
+    request: {
+      ...record.request,
+      instrumentId: alias,
+      startTs: Math.max(0, record.request.startTs + timeShift),
+      endTs: Math.max(0, record.request.endTs + timeShift),
+    },
+    activeRunTraces: redactTraces(record.activeRunTraces),
+    runs: record.runs.map((run) => ({
+      ...run,
+      traces: redactTraces(run.traces),
+      report: {
+        ...run.report,
+        instrumentId: alias,
+        startTs: Math.max(0, run.report.startTs + timeShift),
+        endTs: Math.max(0, run.report.endTs + timeShift),
+        trades: [],
+        equityCurve: run.report.equityCurve.map((pt) => ({
+          ...pt,
+          tsEvent: Math.max(0, pt.tsEvent + timeShift),
+        })),
+      },
+    })),
+    ...(redactedMonteCarlo ? { monteCarlo: redactedMonteCarlo } : {}),
+  };
 }
 
 function toToolSuccess(payload: unknown): CallToolResult {
@@ -172,19 +238,113 @@ export function createMcpServer(
     };
   };
 
+  const sandboxSessionId = options.replaySandboxSessionId?.trim() || undefined;
   const server = new McpServer(
     {
       name: options.name ?? "talaria-gateway-mcp",
       version: options.version ?? "0.1.0",
     },
     {
-      capabilities: {
-        tools: { listChanged: true },
-        resources: { subscribe: true, listChanged: true },
-        prompts: { listChanged: true },
-      },
+      capabilities: sandboxSessionId
+        ? { tools: { listChanged: true } }
+        : {
+            tools: { listChanged: true },
+            resources: { subscribe: true, listChanged: true },
+            prompts: { listChanged: true },
+          },
     },
   );
+
+  if (sandboxSessionId) {
+    const assertSandboxScope = (requestedSessionId: string, action: string): void => {
+      if (requestedSessionId.trim() !== sandboxSessionId) {
+        const ctx = ctxFor();
+        gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          action,
+          `research:agent-replay:${requestedSessionId}`,
+          `Sandboxed replay MCP locked to ${sandboxSessionId}; access to ${requestedSessionId} denied`,
+          null,
+          ctx.reportedActor,
+        );
+        throw new GatewayError(
+          "SANDBOX_SCOPE_MISMATCH",
+          403,
+          `Sandboxed replay MCP is scoped strictly to session ${sandboxSessionId}`,
+        );
+      }
+    };
+
+    server.registerTool(
+      "get_agent_replay_session",
+      {
+        description:
+          "Sandboxed replay reader: inspect the scoped replay session state and awaiting wakeup packet (real symbols/timestamps redacted when anonymized).",
+        inputSchema: {
+          sessionId: z.string().min(1),
+        },
+      },
+      async (args) =>
+        runTool(async () => {
+          assertSandboxScope(args.sessionId, "research.backtest");
+          const rec = await gateway.getAgentReplaySession(ctxFor(), args.sessionId);
+          return redactAnonymizedReplayRecord(rec);
+        }),
+    );
+
+    server.registerTool(
+      "submit_agent_replay_decision",
+      {
+        description:
+          "Sandboxed replay stepper: submit a decision for the scoped replay session and receive the next wakeup packet or final redacted result.",
+        inputSchema: {
+          sessionId: z.string().min(1),
+          action: AgentReplayActionTypeSchema,
+          direction: TradeDirectionSchema.optional(),
+          entryType: EntryOrderTypeSchema.optional(),
+          entryPrice: DecimalStrSchema.optional(),
+          stopLossPrice: DecimalStrSchema.optional(),
+          takeProfitPrice: DecimalStrSchema.optional(),
+          rUnitPct: DecimalStrSchema.optional(),
+          reduceRatioPct: DecimalStrSchema.optional(),
+          rationale: z.string().min(1).max(2000),
+          confidence: DecimalStrSchema.optional(),
+          thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
+          actorId: z.string().min(1).optional(),
+        },
+      },
+      async (args) =>
+        runTool(async () => {
+          assertSandboxScope(args.sessionId, "research.backtest");
+          const { sessionId, ...decision } = args;
+          const rec = await gateway.submitAgentReplayDecision(
+            ctxFor(args.actorId),
+            sessionId,
+            decision,
+          );
+          return redactAnonymizedReplayRecord(rec);
+        }),
+    );
+
+    server.registerTool(
+      "cancel_agent_replay_session",
+      {
+        description: "Sandboxed replay cancel: cancel the scoped replay session.",
+        inputSchema: {
+          sessionId: z.string().min(1),
+        },
+      },
+      async (args) =>
+        runTool(async () => {
+          assertSandboxScope(args.sessionId, "research.backtest");
+          const rec = await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId);
+          return redactAnonymizedReplayRecord(rec);
+        }),
+    );
+
+    return server;
+  }
 
   registerMcpResourcesAndPrompts(server, gateway, ctxFor);
 

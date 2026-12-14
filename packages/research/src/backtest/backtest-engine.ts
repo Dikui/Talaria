@@ -720,9 +720,13 @@ export class BacktestEngine {
       };
 
       const processSettlementOnSubBar = (execBar: BarRecord, execCloseTs: number) => {
-        while (markIdx < markPrices.length && markPrices[markIdx]!.tsEvent <= execCloseTs) {
-          latestMarkPrice = markPrices[markIdx]!.value;
-          markIdx += 1;
+        if (markPrices.length === 0) {
+          latestMarkPrice = execBar.close;
+        } else {
+          while (markIdx < markPrices.length && markPrices[markIdx]!.tsEvent <= execCloseTs) {
+            latestMarkPrice = markPrices[markIdx]!.value;
+            markIdx += 1;
+          }
         }
         while (obIdx < obSummaries.length && obSummaries[obIdx]!.tsEvent <= execBar.tsEvent) {
           latestOb = obSummaries[obIdx]!;
