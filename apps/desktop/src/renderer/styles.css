@@ -8110,3 +8110,340 @@ body,
 .foreground-toast-close:hover {
   color: var(--talaria-text);
 }
+
+/* ============================================================================
+ * Benchmark 3-Workspace Shell & Bottom Full-Width Execution Terminal Dock
+ * ============================================================================ */
+
+.workspace-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-left: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-bg);
+}
+
+.workspace-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--talaria-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.workspace-mode-btn:hover {
+  color: var(--talaria-fg);
+  background: var(--talaria-hover);
+}
+
+.workspace-mode-btn.is-active {
+  background: var(--talaria-accent);
+  color: var(--talaria-accent-fg);
+}
+
+.workspace-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.25);
+}
+
+.header-market-ticker {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 10px;
+  margin: 0 auto 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-market-ticker .ticker-price {
+  color: var(--talaria-up);
+  font-weight: 700;
+}
+
+.header-market-ticker .ticker-meta {
+  color: var(--talaria-muted);
+}
+
+.header-subaccount-select {
+  max-width: 170px;
+  height: 24px;
+  font-size: 11px;
+}
+
+@media (max-width: 1200px) {
+  .header-market-ticker {
+    display: none;
+  }
+}
+
+.workspace-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-pane.is-hidden {
+  display: none;
+}
+
+/* Uniform dark/light form controls across all execution/research/dock panels */
+.panel-body select,
+.panel-body input[type="text"],
+.panel-body input[type="number"],
+.terminal-dock input[type="text"],
+.terminal-dock select,
+.strategy-lab-workspace input[type="text"],
+.strategy-lab-workspace select {
+  background: var(--talaria-card);
+  color: var(--talaria-fg);
+  border: 1px solid var(--talaria-border);
+  border-radius: 5px;
+}
+
+/* Bottom Full-Width Collapsible Terminal Dock */
+.terminal-dock {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--talaria-surface);
+  border-top: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--talaria-fg);
+}
+
+.terminal-dock-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 4px 10px;
+  background: var(--talaria-rail);
+  border-bottom: 1px solid var(--talaria-border);
+}
+
+.terminal-dock.is-collapsed .terminal-dock-bar {
+  border-bottom: none;
+}
+
+.terminal-dock-tabs,
+.terminal-dock-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dock-account-pill {
+  color: var(--talaria-muted);
+}
+
+.dock-account-pill strong {
+  color: var(--talaria-fg);
+}
+
+.dock-zerosum-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--talaria-up);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.terminal-dock-body {
+  max-height: 184px;
+  overflow: auto;
+  padding: 6px 10px;
+}
+
+.terminal-empty {
+  padding: 10px 6px;
+  color: var(--talaria-muted);
+  text-align: center;
+}
+
+.terminal-widen-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.terminal-table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+}
+
+.terminal-table th {
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--talaria-muted);
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--talaria-border);
+}
+
+.terminal-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+  vertical-align: middle;
+}
+
+.dock-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dock-stop-input {
+  width: 88px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* Dedicated Strategy Lab & Ledger/Journal Workspaces */
+.strategy-lab-workspace,
+.ledger-audit-workspace {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--talaria-bg);
+  color: var(--talaria-fg);
+}
+
+.ledger-audit-workspace {
+  padding: 12px;
+  gap: 10px;
+}
+
+.lab-runtime-banner,
+.audit-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--talaria-surface);
+  border-bottom: 1px solid var(--talaria-border);
+}
+
+.audit-summary-strip {
+  padding: 0;
+  background: transparent;
+  border-bottom: none;
+}
+
+.lab-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+}
+
+.lab-kpi-label {
+  font-size: 10.5px;
+  color: var(--talaria-muted);
+}
+
+.lab-shell {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  min-height: 0;
+}
+
+@media (max-width: 860px) {
+  .lab-shell {
+    grid-template-columns: 1fr;
+  }
+}
+
+.lab-config-sidebar {
+  padding: 12px;
+  background: var(--talaria-rail);
+  border-right: 1px solid var(--talaria-border);
+  overflow-y: auto;
+}
+
+.lab-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lab-analytics-main {
+  padding: 12px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lab-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 10px;
+}
+
+.lab-validation-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audit-kpi-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.audit-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

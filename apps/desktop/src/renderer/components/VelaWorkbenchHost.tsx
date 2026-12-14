@@ -64,6 +64,7 @@ import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
+import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
 import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
@@ -2055,7 +2056,6 @@ export function VelaWorkbenchHost({
           minWidth: 0,
           minHeight: 0,
           width: "100%",
-          height: "100%",
         }}
       >
         <div
@@ -2089,6 +2089,8 @@ export function VelaWorkbenchHost({
           </div>
         )}
       </div>
+
+      {workbenchCtx && <ExecutionTerminalDock />}
 
       <footer
         data-testid="vela-attribution"

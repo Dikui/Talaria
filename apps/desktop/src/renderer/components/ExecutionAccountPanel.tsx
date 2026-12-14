@@ -4,17 +4,24 @@ import {
   SYSTEM_TRADING_MODES,
   assertDecimalStr,
   type PositionRound,
+  type SizingDecision,
   type SystemTradingMode,
+  type TradeDirection,
 } from "@talaria/types";
 import { classifyStopDragIntervention } from "../../chart/execution-chart-helpers.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-import { formatLocalTimestamp } from "../lib/format.js";
+import {
+  formatDisplayPrice,
+  formatLocalTimestamp,
+  formatReadableDecimal,
+  formatSignedReadableDecimal,
+} from "../lib/format.js";
 
 export interface ExecutionAccountPanelProps {
   readonly compactHeader?: boolean;
 }
 
-type ExecutionPanelTab = "positions" | "ledger" | "journal";
+type ExecutionPanelTab = "positions" | "ledger" | "journal" | "ticket";
 
 function makeCommandId(prefix: string): string {
   const rand =
@@ -29,6 +36,8 @@ export function ExecutionAccountPanel({
 }: ExecutionAccountPanelProps = {}) {
   const {
     messages: t,
+    instrumentId = "BINANCE:BTC-USDT-PERP",
+    bars = [],
     systemMode,
     subAccounts = [],
     activeSubAccountId = "paper-default",
@@ -42,9 +51,12 @@ export function ExecutionAccountPanel({
     releaseLatchingStop,
     interveneExecution,
     reconcileExecutionVenue,
+    previewPositionSizing,
+    submitTradePlanDraft,
   } = useWorkbench();
 
   const ep = t.executionPanel;
+  const bu = t.benchmarkUi;
   const [activeTab, setActiveTab] = useState<ExecutionPanelTab>("positions");
   const [reconciling, setReconciling] = useState(false);
   const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
@@ -53,6 +65,21 @@ export function ExecutionAccountPanel({
     readonly newStopLossPrice: string;
   } | null>(null);
   const [interventionError, setInterventionError] = useState<string | null>(null);
+
+  const defaultClose = bars.length > 0 ? bars[bars.length - 1]!.close : "50000";
+  const [ticketDir, setTicketDir] = useState<TradeDirection>("long");
+  const [ticketEntry, setTicketEntry] = useState<string>(() => defaultClose);
+  const [ticketSl, setTicketSl] = useState<string>(() =>
+    String(Math.round(Number(defaultClose) * 0.985 * 10) / 10),
+  );
+  const [ticketTp, setTicketTp] = useState<string>(() =>
+    String(Math.round(Number(defaultClose) * 1.03 * 10) / 10),
+  );
+  const [ticketRUnit, setTicketRUnit] = useState<string>("1");
+  const [ticketLeverage, setTicketLeverage] = useState<string>("10");
+  const [ticketSizing, setTicketSizing] = useState<SizingDecision | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const [ticketStatus, setTicketStatus] = useState<string | null>(null);
 
   const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
 
@@ -124,6 +151,68 @@ export function ExecutionAccountPanel({
     }
   };
 
+  const handlePreviewTicket = async () => {
+    if (!previewPositionSizing || ticketBusy) return;
+    setTicketBusy(true);
+    setTicketStatus(null);
+    setInterventionError(null);
+    try {
+      const decision = await previewPositionSizing({
+        subAccountId: activeSubAccountId,
+        instrumentId,
+        direction: ticketDir,
+        entryPrice: assertDecimalStr(ticketEntry.trim() || defaultClose),
+        stopLossPrice: assertDecimalStr(ticketSl.trim()),
+        ...(ticketTp.trim() ? { takeProfitPrice: assertDecimalStr(ticketTp.trim()) } : {}),
+        sizingMode: "r_unit",
+        rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
+        leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
+        marginMode: accountSummary?.config.marginMode ?? "isolated",
+      });
+      setTicketSizing(decision);
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  const handleCreateTicketDraft = async () => {
+    if (!submitTradePlanDraft || ticketBusy) return;
+    setTicketBusy(true);
+    setTicketStatus(null);
+    setInterventionError(null);
+    try {
+      const entryDec = assertDecimalStr(ticketEntry.trim() || defaultClose);
+      const slDec = assertDecimalStr(ticketSl.trim());
+      const tpDec = ticketTp.trim() ? assertDecimalStr(ticketTp.trim()) : undefined;
+      await submitTradePlanDraft({
+        instrumentId,
+        title: `${ticketDir.toUpperCase()} ${instrumentId} (${ticketRUnit}% R)`,
+        rationale: "Created from Execution Sizing Ticket",
+        payload: {
+          subAccountId: activeSubAccountId,
+          instrumentId,
+          direction: ticketDir,
+          entryType: "MARKET",
+          entryPrice: entryDec,
+          stopLossPrice: slDec,
+          ...(tpDec ? { takeProfitTargets: [{ price: tpDec, ratioPct: assertDecimalStr("100") }] } : {}),
+          sizingMode: "r_unit",
+          rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
+          leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
+          marginMode: accountSummary?.config.marginMode ?? "isolated",
+          validUntilTs: Date.now() + 30 * 60_000,
+        },
+      });
+      setTicketStatus(bu.ticket.draftCreatedMsg);
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
   return (
     <div className="panel-body" data-testid="panel-execution">
       <section className="panel-section">
@@ -164,6 +253,7 @@ export function ExecutionAccountPanel({
           <label className="mono-small">
             {ep.subAccountLabel}:{" "}
             <select
+              className="compact-input"
               data-testid="execution-subaccount-select"
               value={activeSubAccountId}
               onChange={(e) => setActiveSubAccountId?.(e.target.value)}
@@ -201,22 +291,32 @@ export function ExecutionAccountPanel({
               gap: "4px 10px",
             }}
           >
-            <div>
-              {ep.equityLabel}: <strong>{accountSummary.equity}</strong> {accountSummary.config.quoteAsset}
+            <div title={accountSummary.equity}>
+              {ep.equityLabel}:{" "}
+              <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
+              {accountSummary.config.quoteAsset}
             </div>
-            <div>
-              {ep.availableLabel}: <strong>{accountSummary.balances.ASSET_AVAILABLE ?? "0"}</strong>
+            <div title={accountSummary.balances.ASSET_AVAILABLE ?? "0"}>
+              {ep.availableLabel}:{" "}
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_AVAILABLE ?? "0", 2)}
+              </strong>
             </div>
-            <div>
+            <div title={accountSummary.balances.ASSET_PENDING_RESERVE ?? "0"}>
               {ep.pendingReserveLabel}:{" "}
-              <strong>{accountSummary.balances.ASSET_PENDING_RESERVE ?? "0"}</strong>
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_PENDING_RESERVE ?? "0", 2)}
+              </strong>
             </div>
-            <div>
+            <div title={accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0"}>
               {ep.lockedMarginLabel}:{" "}
-              <strong>{accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0"}</strong>
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0", 2)}
+              </strong>
             </div>
-            <div>
-              {ep.compositeLeverageLabel}: <strong>{accountSummary.compositeLeverage}x</strong>
+            <div title={`${accountSummary.compositeLeverage}x`}>
+              {ep.compositeLeverageLabel}:{" "}
+              <strong>{formatReadableDecimal(accountSummary.compositeLeverage, 2)}x</strong>
             </div>
             <div>
               {ep.lossStreakLabel}: <strong>{accountSummary.consecutiveLosses}</strong>
@@ -237,6 +337,14 @@ export function ExecutionAccountPanel({
             {ep.tabs[tabKey]}
           </button>
         ))}
+        <button
+          type="button"
+          data-testid="execution-tab-ticket"
+          className={activeTab === "ticket" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+          onClick={() => setActiveTab("ticket")}
+        >
+          {bu.ticket.tabLabel}
+        </button>
       </div>
 
       {interventionError && (
@@ -284,12 +392,20 @@ export function ExecutionAccountPanel({
                     </div>
 
                     <div className="mono-small" style={{ marginTop: 4 }}>
-                      Qty: {round.currentQty} (peak {round.peakQty}) · Entry: {round.entryAvgPrice} ·
-                      SL: {round.stopLossPrice} · {round.marginMode} {round.leverage}x
+                      Qty: {formatReadableDecimal(round.currentQty, 4)} (peak{" "}
+                      {formatReadableDecimal(round.peakQty, 4)}) · Entry:{" "}
+                      {formatDisplayPrice(round.entryAvgPrice)} · SL:{" "}
+                      {formatDisplayPrice(round.stopLossPrice)} · {round.marginMode}{" "}
+                      {round.leverage}x
                     </div>
-                    <div className="mono-small">
-                      Realized: {round.realizedPnl} · Unrealized: {round.unrealizedPnl} · Fees:{" "}
-                      {round.totalFees} · Funding: {round.netFunding}
+                    <div
+                      className="mono-small"
+                      title={`Realized=${round.realizedPnl} Unrealized=${round.unrealizedPnl} Fees=${round.totalFees} Funding=${round.netFunding}`}
+                    >
+                      Realized: {formatSignedReadableDecimal(round.realizedPnl, 2)} · Unrealized:{" "}
+                      {formatSignedReadableDecimal(round.unrealizedPnl, 2)} · Fees:{" "}
+                      {formatReadableDecimal(round.totalFees, 2)} · Funding:{" "}
+                      {formatSignedReadableDecimal(round.netFunding, 2)}
                     </div>
 
                     {!isClosed && interveneExecution && (
@@ -297,6 +413,7 @@ export function ExecutionAccountPanel({
                         <div className="item-row" style={{ gap: 4 }}>
                           <input
                             type="text"
+                            className="compact-input"
                             data-testid={`execution-stop-input-${round.roundId}`}
                             placeholder={ep.newStopPlaceholder}
                             value={stopInputs[round.roundId] ?? ""}
@@ -424,8 +541,8 @@ export function ExecutionAccountPanel({
                     <strong>{tr.purpose}</strong>
                     <span className="kind-badge">{tr.status}</span>
                   </div>
-                  <div>
-                    #{tr.seq} · {tr.amount} {tr.asset} ({tr.entries.length} postings) ·{" "}
+                  <div title={`${tr.amount} ${tr.asset}`}>
+                    #{tr.seq} · {formatReadableDecimal(tr.amount, 2)} {tr.asset} ({tr.entries.length} postings) ·{" "}
                     {formatLocalTimestamp(tr.createdTs)}
                   </div>
                 </article>
@@ -451,9 +568,12 @@ export function ExecutionAccountPanel({
                   <ShieldCheck size={12} aria-hidden="true" /> {ep.compliantLabel}:{" "}
                   <strong>{tradeJournalSummary.compliantTrades}</strong> / {tradeJournalSummary.totalTrades}
                 </span>
-                <span className="is-up">
-                  {ep.compliantPnlLabel}: {tradeJournalSummary.compliantPnl} (
-                  {tradeJournalSummary.compliantTotalR}R)
+                <span
+                  className="is-up"
+                  title={`${tradeJournalSummary.compliantPnl} (${tradeJournalSummary.compliantTotalR}R)`}
+                >
+                  {ep.compliantPnlLabel}: {formatReadableDecimal(tradeJournalSummary.compliantPnl, 2)} (
+                  {formatReadableDecimal(tradeJournalSummary.compliantTotalR, 2)}R)
                 </span>
               </div>
               <div className="item-row" style={{ marginTop: 4 }}>
@@ -461,9 +581,13 @@ export function ExecutionAccountPanel({
                   <ShieldAlert size={12} aria-hidden="true" /> {ep.violationLabel}:{" "}
                   <strong>{tradeJournalSummary.violationTrades}</strong>
                 </span>
-                <span className="is-down">
-                  {ep.violationPnlLabel}: {tradeJournalSummary.violationPnl} · {ep.rLeakageLabel}:{" "}
-                  {tradeJournalSummary.totalComplianceLeakageR}R
+                <span
+                  className="is-down"
+                  title={`${tradeJournalSummary.violationPnl} / ${tradeJournalSummary.totalComplianceLeakageR}R`}
+                >
+                  {ep.violationPnlLabel}: {formatReadableDecimal(tradeJournalSummary.violationPnl, 2)} ·{" "}
+                  {ep.rLeakageLabel}:{" "}
+                  {formatReadableDecimal(tradeJournalSummary.totalComplianceLeakageR, 2)}R
                 </span>
               </div>
             </div>
@@ -490,13 +614,139 @@ export function ExecutionAccountPanel({
                       {entry.complianceStatus}
                     </span>
                   </div>
-                  <div>
-                    Planned: {entry.plannedR}R · Actual: {entry.actualR}R · Leakage:{" "}
-                    {entry.complianceLeakageR}R · Net: {entry.realizedNetPnl}
+                  <div
+                    title={`Planned ${entry.plannedR}R / Actual ${entry.actualR}R / Leakage ${entry.complianceLeakageR}R / Net ${entry.realizedNetPnl}`}
+                  >
+                    Planned: {formatReadableDecimal(entry.plannedR, 2)}R · Actual:{" "}
+                    {formatReadableDecimal(entry.actualR, 2)}R · Leakage:{" "}
+                    {formatReadableDecimal(entry.complianceLeakageR, 2)}R · Net:{" "}
+                    {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}
                   </div>
                   {entry.interventionsSummary && <div>{entry.interventionsSummary}</div>}
                 </article>
               ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "ticket" && (
+        <section className="panel-section" data-testid="execution-sizing-ticket">
+          <div className="section-header">
+            <h3>{bu.ticket.title}</h3>
+            <span className="muted-count">{instrumentId}</span>
+          </div>
+          <div className="badge-row" style={{ marginBottom: 6 }}>
+            {(["long", "short"] as const).map((dir) => (
+              <button
+                key={dir}
+                type="button"
+                className={ticketDir === dir ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+                data-testid={`execution-ticket-dir-${dir}`}
+                onClick={() => setTicketDir(dir)}
+              >
+                {dir.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <div className="research-grid-2">
+            <label className="research-sub-field">
+              <span>{bu.ticket.entryLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-entry"
+                value={ticketEntry}
+                onChange={(e) => setTicketEntry(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.stopLossLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-sl"
+                value={ticketSl}
+                onChange={(e) => setTicketSl(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.takeProfitLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-tp"
+                value={ticketTp}
+                onChange={(e) => setTicketTp(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.riskPctLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-runit"
+                value={ticketRUnit}
+                onChange={(e) => setTicketRUnit(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.leverageLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-leverage"
+                value={ticketLeverage}
+                onChange={(e) => setTicketLeverage(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="action-row" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="execution-ticket-preview-btn"
+              disabled={!previewPositionSizing || ticketBusy}
+              onClick={() => void handlePreviewTicket()}
+            >
+              {bu.ticket.previewBtn}
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              data-testid="execution-ticket-submit-draft-btn"
+              disabled={!submitTradePlanDraft || ticketBusy}
+              onClick={() => void handleCreateTicketDraft()}
+            >
+              {bu.ticket.createDraftBtn}
+            </button>
+          </div>
+          {ticketStatus && (
+            <p className="mono-small is-up" style={{ marginTop: 6 }}>
+              {ticketStatus}
+            </p>
+          )}
+          {ticketSizing && (
+            <div
+              className="item-card mono-small"
+              data-testid="execution-ticket-result"
+              style={{ marginTop: 8, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}
+            >
+              <div>
+                {bu.ticket.qtyLabel}: <strong>{formatReadableDecimal(ticketSizing.qty, 4)}</strong>
+              </div>
+              <div>
+                {bu.ticket.marginLabel}:{" "}
+                <strong>{formatReadableDecimal(ticketSizing.initialMargin, 2)}</strong>
+              </div>
+              <div>
+                {bu.ticket.liqLabel}:{" "}
+                <strong>{formatDisplayPrice(ticketSizing.estimatedLiquidationPrice)}</strong>
+              </div>
+              <div>
+                {bu.ticket.netRrLabel}:{" "}
+                <strong>{formatReadableDecimal(ticketSizing.netRR, 2)}</strong>
+              </div>
             </div>
           )}
         </section>

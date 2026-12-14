@@ -85,7 +85,9 @@ import {
   type NotificationDedupState,
 } from "../shared/notification-payload.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
+import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
   SystemHealthPanel,
   computeStatusbarHealthIndicator,
@@ -104,6 +106,7 @@ import {
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
   type WorkbenchTheme,
+  type WorkbenchWorkspaceMode,
 } from "./context/WorkbenchContext.js";
 import {
   computeTailLagSummary,
@@ -115,7 +118,12 @@ import {
   summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
-import { formatLocalMinuteLabel } from "./lib/format.js";
+import {
+  formatDisplayPrice,
+  formatFundingPct,
+  formatLocalMinuteLabel,
+  formatReadableDecimal,
+} from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
@@ -470,6 +478,7 @@ export function App({
     readonly ReconciliationReport[]
   >([]);
   const [activeBacktestReplay, setActiveBacktestReplay] = useState<BacktestReport | null>(null);
+  const [activeWorkspaceMode, setActiveWorkspaceMode] = useState<WorkbenchWorkspaceMode>("trade");
   const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
     NOOP_HEALTH_READER.getSummary(),
   );
@@ -3701,6 +3710,8 @@ export function App({
     tradeJournalSummary,
     reconciliationReports,
     activeBacktestReplay,
+    activeWorkspaceMode,
+    setActiveWorkspaceMode,
     refreshExecutionState,
     setTradingMode: setTradingModeAction,
     previewPositionSizing,
@@ -3855,20 +3866,125 @@ export function App({
     wsStatus,
   ]);
 
+  const activeOpenRoundCount = executionRounds.filter(
+    (r) => r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
+  ).length;
+  const pendingDraftBadgeCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
+  const latestTickerClose =
+    focusedEffectiveBars.length > 0
+      ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.close
+      : undefined;
+  const latestFundingValue = focusedEffectiveLatestDerivatives.funding_rate?.value;
+
   return (
     <WorkbenchContext.Provider value={contextValue}>
       <div
         className={`workbench-shell theme-${theme}`}
         data-workbench-theme={theme}
         data-workbench-locale={locale}
+        data-workspace-mode={activeWorkspaceMode}
       >
         <header className="workbench-header">
           <div className="header-brand">
             <TalariaLogoMark className="brand-logo" />
             <span className="brand-mark">TALARIA</span>
+            <nav
+              className="workspace-mode-tabs"
+              data-testid="workspace-mode-tabs"
+              role="tablist"
+              aria-label="Workspace modes"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "trade"}
+                data-testid="workspace-tab-trade"
+                className={`workspace-mode-btn${activeWorkspaceMode === "trade" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("trade")}
+              >
+                {messages.benchmarkUi.workspaces.trade}
+                {activeOpenRoundCount > 0 && (
+                  <span className="workspace-tab-badge">{activeOpenRoundCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "lab"}
+                data-testid="workspace-tab-lab"
+                className={`workspace-mode-btn${activeWorkspaceMode === "lab" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("lab")}
+              >
+                {messages.benchmarkUi.workspaces.lab}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "audit"}
+                data-testid="workspace-tab-audit"
+                className={`workspace-mode-btn${activeWorkspaceMode === "audit" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("audit")}
+              >
+                {messages.benchmarkUi.workspaces.audit}
+                {pendingDraftBadgeCount > 0 && (
+                  <span className="workspace-tab-badge">{pendingDraftBadgeCount}</span>
+                )}
+              </button>
+            </nav>
+          </div>
+
+          <div className="header-market-ticker mono-small" data-testid="header-market-ticker">
+            <strong>{focusedEffectiveInstrumentId}</strong>
+            {latestTickerClose && (
+              <span className="ticker-price">
+                {formatDisplayPrice(latestTickerClose, activeInstrument?.priceScale)}
+              </span>
+            )}
+            {latestFundingValue && (
+              <span className="ticker-meta">FR {formatFundingPct(latestFundingValue)}</span>
+            )}
+            {accountSummary && (
+              <span className="ticker-meta" title={accountSummary.equity}>
+                {messages.executionPanel.equityLabel}{" "}
+                <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
+                {accountSummary.config.quoteAsset}
+              </span>
+            )}
           </div>
 
           <div className="header-status">
+            {subAccounts.length > 0 && (
+              <select
+                className="compact-input header-subaccount-select"
+                data-testid="header-subaccount-select"
+                aria-label={messages.executionPanel.subAccountLabel}
+                value={activeSubAccountId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setActiveSubAccountId(nextId);
+                  void refreshExecutionState(nextId);
+                }}
+              >
+                {subAccounts.map((sa) => (
+                  <option key={sa.subAccountId} value={sa.subAccountId}>
+                    {sa.displayName} ({sa.mode})
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              className={`btn-xs ${systemMode === "LATCHED_STOP" ? "btn-primary" : "btn-danger-outline"}`}
+              data-testid="header-stop-btn"
+              onClick={() =>
+                systemMode === "LATCHED_STOP"
+                  ? void releaseLatchingStop()
+                  : void triggerLatchingStop("Header manual latching stop")
+              }
+            >
+              {messages.systemMode[systemMode]}
+            </button>
             <button
               type="button"
               className={`background-mode-indicator ${
@@ -4074,33 +4190,40 @@ export function App({
         )}
 
         <main className="workbench-main">
-          <VelaWorkbenchHost
-            gatewayClient={gatewayClient}
-            venues={venues}
-            venueCapabilities={venueCapabilities}
-            instruments={instruments}
-            theme={theme}
-            locale={locale}
-            initialSymbol={instrumentId}
-            initialTimeframe={timeframe}
-            snapshotReplay={focusedReplay}
-            onExitSnapshotReplay={exitSnapshotReplay}
-            onAlertCreated={() => {
-              void refreshVelaAlertsAndAudits();
-            }}
-            onPluginConfigSynced={() => {
-              void refreshVelaPluginsAndAudits();
-            }}
-            onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
-            onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
-            onRegisterNavigator={handleRegisterNavigator}
-            onRegisterPanelNavigator={handleRegisterPanelNavigator}
-            onRegisterChartReloader={handleRegisterChartReloader}
-            onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
-            onActiveBarsLoaded={handleVelaActiveBarsLoaded}
-            canMountWorkspace={canMountWorkspace}
-            createWorkspace={createWorkspace}
-          />
+          <div
+            className={`workspace-pane ${activeWorkspaceMode === "trade" ? "is-active" : "is-hidden"}`}
+            data-testid="workspace-pane-trade"
+          >
+            <VelaWorkbenchHost
+              gatewayClient={gatewayClient}
+              venues={venues}
+              venueCapabilities={venueCapabilities}
+              instruments={instruments}
+              theme={theme}
+              locale={locale}
+              initialSymbol={instrumentId}
+              initialTimeframe={timeframe}
+              snapshotReplay={focusedReplay}
+              onExitSnapshotReplay={exitSnapshotReplay}
+              onAlertCreated={() => {
+                void refreshVelaAlertsAndAudits();
+              }}
+              onPluginConfigSynced={() => {
+                void refreshVelaPluginsAndAudits();
+              }}
+              onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
+              onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
+              onRegisterNavigator={handleRegisterNavigator}
+              onRegisterPanelNavigator={handleRegisterPanelNavigator}
+              onRegisterChartReloader={handleRegisterChartReloader}
+              onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
+              onActiveBarsLoaded={handleVelaActiveBarsLoaded}
+              canMountWorkspace={canMountWorkspace}
+              createWorkspace={createWorkspace}
+            />
+          </div>
+          {activeWorkspaceMode === "lab" && <StrategyLabWorkspace />}
+          {activeWorkspaceMode === "audit" && <LedgerJournalWorkspace />}
         </main>
 
         <footer className="workbench-statusbar" data-testid="workbench-statusbar">

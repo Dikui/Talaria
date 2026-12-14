@@ -31,9 +31,13 @@ import {
 import { SafeStorageCredentialVault } from "../src/electron/credential-vault.js";
 import { registerWorkbenchIpcHandlers } from "../src/electron/main.js";
 import { ExecutionAccountPanel } from "../src/renderer/components/ExecutionAccountPanel.js";
+import { ExecutionTerminalDock } from "../src/renderer/components/ExecutionTerminalDock.js";
+import { LedgerJournalWorkspace } from "../src/renderer/components/LedgerJournalWorkspace.js";
 import { ProposalDraftInboxPanel } from "../src/renderer/components/ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "../src/renderer/components/ResearchPanel.js";
+import { StrategyLabWorkspace } from "../src/renderer/components/StrategyLabWorkspace.js";
 import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
+import { formatReadableDecimal } from "../src/renderer/lib/format.js";
 import { GatewayHttpError } from "../src/renderer/lib/gateway-client.js";
 import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
 import { TALARIA_IPC_CHANNELS } from "../src/shared/bridge.js";
@@ -749,5 +753,334 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     expect(within(research).getByTestId("backtest-equity-svg")).toBeTruthy();
     fireEvent.click(within(research).getByTestId("backtest-chart-replay-btn"));
     expect(enterReplayMock).toHaveBeenCalledWith(completedBtReport);
+  });
+
+  it("formats high-precision decimals cleanly and supports Benchmark Dock, Strategy Lab, and Ledger/Journal Workspaces", async () => {
+    expect(formatReadableDecimal("10000", 2)).toBe("10000");
+    expect(formatReadableDecimal("1.5", 2)).toBe("1.5");
+    expect(formatReadableDecimal("0.4861256359477727494586495708163991", 2)).toBe("0.49");
+    expect(formatReadableDecimal("-2.115329859798529532392234842790391", 2)).toBe("-2.12");
+
+    const interveneMock = vi.fn(async () => null);
+    const enterReplayMock = vi.fn();
+    const navMock = vi.fn(async () => {});
+    const setWsMock = vi.fn();
+    const reconcileMock = vi.fn(async () => {});
+    const completedReport: BacktestReport = {
+      runId: "bt-lab-1",
+      deterministicDigest: "d".repeat(64),
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_000_600_000,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10185.5"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("220"),
+        latencyDriftCost: assertDecimalStr("0"),
+        slippageCost: assertDecimalStr("14.5"),
+        tradingFees: assertDecimalStr("20"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("185.5"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: {
+        netPnl: assertDecimalStr("185.5"),
+        netReturnPct: assertDecimalStr("1.855"),
+        cagrPct: assertDecimalStr("45"),
+        maxDrawdown: assertDecimalStr("30"),
+        maxDrawdownPct: assertDecimalStr("0.3"),
+        maxUnderwaterMs: 60_000,
+        calmarRatio: assertDecimalStr("2"),
+        sharpeRatio: assertDecimalStr("2.1"),
+        sortinoRatio: assertDecimalStr("2.8"),
+        profitFactor: assertDecimalStr("3.1"),
+        totalRounds: 1,
+        wins: 1,
+        losses: 0,
+        even: 0,
+        winRatePct: assertDecimalStr("100"),
+        payoffRatio: assertDecimalStr("2"),
+        meanR: assertDecimalStr("1.85"),
+        medianR: assertDecimalStr("1.85"),
+        maxConsecutiveLosses: 0,
+        meanMfePct: assertDecimalStr("2.4"),
+        meanMaePct: assertDecimalStr("0.3"),
+        meanHoldingMs: 120_000,
+        costToGrossRatio: assertDecimalStr("0.15"),
+        turnoverNotional: assertDecimalStr("10000"),
+        buyHoldReturnPct: assertDecimalStr("1.0"),
+        buyHoldPnl: assertDecimalStr("100"),
+        outperformancePct: assertDecimalStr("0.855"),
+      },
+      trades: [
+        {
+          roundId: "bt-r1",
+          side: "long",
+          entryTs: 1_700_000_120_000,
+          exitTs: 1_700_000_240_000,
+          entryPrice: assertDecimalStr("50000"),
+          exitPrice: assertDecimalStr("51200"),
+          qty: assertDecimalStr("0.2"),
+          stopLossPrice: assertDecimalStr("49500"),
+          status: "CLOSED",
+          grossPnl: assertDecimalStr("220"),
+          netPnl: assertDecimalStr("185.5"),
+          fees: assertDecimalStr("20"),
+          slippageCost: assertDecimalStr("14.5"),
+          latencyDriftCost: assertDecimalStr("0"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("1.855"),
+          mfePct: assertDecimalStr("2.4"),
+          maePct: assertDecimalStr("0.3"),
+          holdingMs: 120_000,
+          exitReason: "TAKE_PROFIT",
+        },
+      ],
+      equityCurve: [
+        {
+          tsEvent: 1_700_000_120_000,
+          equity: assertDecimalStr("10000"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10000"),
+        },
+        {
+          tsEvent: 1_700_000_240_000,
+          equity: assertDecimalStr("10185.5"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10100"),
+        },
+      ],
+      orderBookCoveragePct: assertDecimalStr("0"),
+      warnings: [],
+    };
+
+    const listBtMock = vi.fn(async () => [
+      {
+        jobId: "bt-job-lab",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m" as const,
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_600_000,
+        status: "completed" as const,
+        progress: {
+          completedSets: 1,
+          totalSets: 1,
+          currentSetIndex: 0,
+          currentSetLabel: "base",
+          barsProcessed: 20,
+          totalBars: 20,
+          percent: 100,
+        },
+        createdTs: 1_700_000_500_000,
+      },
+    ]);
+    const getBtMock = vi.fn(async (): Promise<BacktestJobRecord> => ({
+      jobId: "bt-job-lab",
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_000_600_000,
+      status: "completed",
+      progress: {
+        completedSets: 1,
+        totalSets: 1,
+        currentSetIndex: 0,
+        currentSetLabel: "base",
+        barsProcessed: 20,
+        totalBars: 20,
+        percent: 100,
+      },
+      createdTs: 1_700_000_500_000,
+      request: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_000_600_000,
+        strategy: {},
+      },
+      sets: [{ label: "base", strategy: {}, report: completedReport }],
+    }));
+
+    const ctx = makeBaseContext({
+      accountSummary: {
+        config: {
+          subAccountId: "paper-default",
+          displayName: "Paper Default",
+          mode: "paper",
+          venue: "binance",
+          marginMode: "isolated",
+          positionMode: "one_way",
+          initialBalance: assertDecimalStr("10000"),
+          quoteAsset: "USDT",
+          maxLeverage: 20,
+          maxCompositeLeverage: assertDecimalStr("10"),
+          defaultRUnitPct: assertDecimalStr("1"),
+          maxSingleRPct: assertDecimalStr("2"),
+          maxOpenRiskR: assertDecimalStr("5"),
+          maxClusterRiskR: assertDecimalStr("3"),
+          minNetRR: assertDecimalStr("1"),
+          liqSafetyBufferPct: assertDecimalStr("1"),
+          dailyLossLimitPct: assertDecimalStr("5"),
+          peakDrawdownSoftPct: assertDecimalStr("8"),
+          peakDrawdownHardPct: assertDecimalStr("15"),
+          maxConsecutiveLosses: 4,
+          highVolPercentileThreshold: assertDecimalStr("85"),
+          highVolRiskScale: assertDecimalStr("0.5"),
+          minProfitRForBreakeven: assertDecimalStr("0.5"),
+          active: true,
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+        balances: {
+          EQUITY_CAPITAL: assertDecimalStr("-10000"),
+          ASSET_AVAILABLE: assertDecimalStr("9500"),
+          ASSET_PENDING_RESERVE: assertDecimalStr("0"),
+          ASSET_MARGIN_LOCKED: assertDecimalStr("500"),
+          PNL_REALIZED: assertDecimalStr("0"),
+          EXPENSE_TRADING_FEE: assertDecimalStr("0"),
+          REBATE_TRADING_FEE: assertDecimalStr("0"),
+          INCOME_FUNDING: assertDecimalStr("0"),
+          EXPENSE_FUNDING: assertDecimalStr("0"),
+          EXPENSE_LIQUIDATION_PENALTY: assertDecimalStr("0"),
+        },
+        equity: assertDecimalStr("10000"),
+        unrealizedPnl: assertDecimalStr("0"),
+        compositeLeverage: assertDecimalStr("0.4861256"),
+        openRiskR: assertDecimalStr("1"),
+        dailyPnl: assertDecimalStr("0"),
+        peakEquity: assertDecimalStr("10000"),
+        drawdownPct: assertDecimalStr("0"),
+        consecutiveLosses: 0,
+        activeRoundCount: 1,
+        ledgerSeq: 3,
+      },
+      executionRounds: [
+        {
+          roundId: "r-dock-1",
+          subAccountId: "paper-default",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          mode: "paper",
+          marginMode: "isolated",
+          status: "ACTIVE_PROTECTED",
+          source: "HUMAN",
+          entryAvgPrice: assertDecimalStr("50000"),
+          plannedEntryPrice: assertDecimalStr("50000"),
+          currentQty: assertDecimalStr("0.1"),
+          peakQty: assertDecimalStr("0.1"),
+          lastEntrySliceQty: assertDecimalStr("0.1"),
+          addOnCount: 0,
+          stopLossPrice: assertDecimalStr("49000"),
+          initialStopLossPrice: assertDecimalStr("49000"),
+          takeProfitTargets: [{ price: assertDecimalStr("52000"), ratioPct: assertDecimalStr("100") }],
+          openedTs: 1_700_000_000_000,
+          leverage: 10,
+          lockedMargin: assertDecimalStr("500"),
+          plannedRiskAmount: assertDecimalStr("100"),
+          initialRiskAmount: assertDecimalStr("100"),
+          realizedPnl: assertDecimalStr("0"),
+          unrealizedPnl: assertDecimalStr("40"),
+          totalFees: assertDecimalStr("4"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          slippageCost: assertDecimalStr("0"),
+          latencyDriftCost: assertDecimalStr("0"),
+          interventionCount: 0,
+          complianceStatus: "COMPLIANT",
+          ledgerSeq: 3,
+        },
+      ],
+      ledgerTransfers: [
+        {
+          transferId: "tr-bal-1",
+          subAccountId: "paper-default",
+          venue: "binance",
+          asset: "USDT",
+          status: "posted",
+          purpose: "INITIAL_DEPOSIT",
+          amount: assertDecimalStr("10000"),
+          createdTs: 1_700_000_000_000,
+          seq: 1,
+          entries: [
+            {
+              entryId: "e-1",
+              transferId: "tr-bal-1",
+              subAccountId: "paper-default",
+              venue: "binance",
+              asset: "USDT",
+              accountCode: "ASSET_AVAILABLE",
+              amount: assertDecimalStr("10000"),
+              tsUtc: 1_700_000_000_000,
+            },
+            {
+              entryId: "e-2",
+              transferId: "tr-bal-1",
+              subAccountId: "paper-default",
+              venue: "binance",
+              asset: "USDT",
+              accountCode: "EQUITY_CAPITAL",
+              amount: assertDecimalStr("-10000"),
+              tsUtc: 1_700_000_000_000,
+            },
+          ],
+        },
+      ],
+      audits: [
+        {
+          requestId: "req-deny-1",
+          tsUtc: 1_700_000_000_000,
+          principal: "EXTERNAL_AGENT",
+          actorId: "ext-1",
+          action: "execution.mode.set",
+          resource: "/api/system/mode",
+          snapshotId: null,
+          decision: "DENY",
+          reason: "Forbidden for EXTERNAL_AGENT",
+        },
+      ],
+      interveneExecution: interveneMock,
+      reconcileExecutionVenue: reconcileMock,
+      listBacktestJobs: listBtMock,
+      getBacktestJob: getBtMock,
+      enterBacktestTradeReplay: enterReplayMock,
+      navigateToTimestamp: navMock,
+      setActiveWorkspaceMode: setWsMock,
+    });
+
+    const { container } = render(
+      <WorkbenchContext.Provider value={ctx}>
+        <ExecutionTerminalDock />
+        <StrategyLabWorkspace />
+        <LedgerJournalWorkspace />
+      </WorkbenchContext.Provider>,
+    );
+
+    const dock = within(container).getByTestId("execution-terminal-dock");
+    expect(within(dock).getByTestId("dock-positions-table").textContent).toContain("49000");
+    fireEvent.click(within(dock).getByTestId("dock-be-all-btn"));
+    await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(dock).getByTestId("dock-tab-orders"));
+    expect(within(dock).getByTestId("dock-orders-table").textContent).toContain("HARD_STOP");
+    fireEvent.click(within(dock).getByTestId("dock-toggle-btn"));
+    expect(dock.getAttribute("data-collapsed")).toBe("true");
+
+    const lab = within(container).getByTestId("workspace-strategy-lab");
+    await waitFor(() => expect(within(lab).getByTestId("lab-waterfall-svg")).toBeTruthy());
+    expect(within(lab).getByTestId("lab-equity-svg")).toBeTruthy();
+    fireEvent.click(within(lab).getByTestId("lab-tab-trades"));
+    fireEvent.click(within(lab).getByTestId("lab-replay-trade-0"));
+    expect(enterReplayMock).toHaveBeenCalledWith(completedReport);
+    expect(navMock).toHaveBeenCalled();
+    expect(setWsMock).toHaveBeenCalledWith("trade");
+
+    const audit = within(container).getByTestId("workspace-ledger-audit");
+    expect(within(audit).getByTestId("audit-zerosum-status").textContent).toContain("0 unbalanced");
+    expect(within(audit).getByTestId("audit-ledger-table").textContent).toContain("INITIAL_DEPOSIT");
+    expect(within(audit).getByTestId("audit-security-table").textContent).toContain("DENY");
   });
 });

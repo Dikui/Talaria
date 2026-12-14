@@ -18,7 +18,13 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-import { formatDisplayPrice, formatLocalMinuteLabel, timeframeToMs } from "../lib/format.js";
+import {
+  formatDisplayPrice,
+  formatLocalMinuteLabel,
+  formatReadableDecimal,
+  formatSignedReadableDecimal,
+  timeframeToMs,
+} from "../lib/format.js";
 import {
   buildPluginParamDraft,
   coercePluginParamDraft,
@@ -340,14 +346,20 @@ function CoverageWarningsBanner({
   );
 }
 
-function SixDimWaterfallSvg({
+export function SixDimWaterfallSvg({
   waterfall,
   title,
   residualLabel,
+  width = 320,
+  height = 110,
+  testIdPrefix = "backtest",
 }: {
   readonly waterfall: SixDimCostWaterfall;
   readonly title: string;
   readonly residualLabel: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly testIdPrefix?: string;
 }) {
   const steps = [
     { label: "Gross", value: Number(waterfall.grossTheoreticalPnl) || 0 },
@@ -358,29 +370,26 @@ function SixDimWaterfallSvg({
     { label: "Liq", value: -(Number(waterfall.liquidationPenalty) || 0) },
     { label: "Net", value: Number(waterfall.netPnl) || 0 },
   ];
-  const maxMag = Math.max(
-    1,
-    ...steps.map((s) => Math.abs(s.value)),
-  );
-  const w = 320;
-  const h = 110;
-  const zeroY = 56;
-  const barW = 28;
-  const gap = 14;
+  const maxMag = Math.max(1, ...steps.map((s) => Math.abs(s.value)));
+  const padX = 16;
+  const zeroY = Math.round(height * 0.5);
+  const slotW = (width - padX * 2) / steps.length;
+  const barW = Math.max(18, slotW * 0.66);
+  const maxBarH = Math.max(20, height * 0.34);
 
   return (
-    <div className="research-chart-card" data-testid="backtest-waterfall-svg">
+    <div className="research-chart-card" data-testid={`${testIdPrefix}-waterfall-svg`}>
       <div className="research-chart-title">
-        {title}{" "}
-        <span className="mono-small" data-testid="backtest-waterfall-residual">
+        <span>{title}</span>
+        <span className="mono-small" data-testid={`${testIdPrefix}-waterfall-residual`}>
           ({residualLabel}: {waterfall.identityResidual})
         </span>
       </div>
-      <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-label={title}>
-        <line x1={8} y1={zeroY} x2={w - 8} y2={zeroY} stroke="#475569" strokeWidth={1} />
+      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} aria-label={title}>
+        <line x1={8} y1={zeroY} x2={width - 8} y2={zeroY} stroke="#475569" strokeWidth={1} />
         {steps.map((step, idx) => {
-          const magH = Math.max(2, (Math.abs(step.value) / maxMag) * 38);
-          const x = 14 + idx * (barW + gap);
+          const magH = Math.max(2, (Math.abs(step.value) / maxMag) * maxBarH);
+          const x = padX + idx * slotW + (slotW - barW) / 2;
           const y = step.value >= 0 ? zeroY - magH : zeroY;
           const color =
             idx === steps.length - 1
@@ -390,12 +399,22 @@ function SixDimWaterfallSvg({
               : step.value >= 0
                 ? "#34d399"
                 : "#fb923c";
+          const valLabelY = step.value >= 0 ? Math.max(11, y - 3) : Math.min(height - 16, y + magH + 10);
           return (
             <g key={step.label}>
-              <rect x={x} y={y} width={barW} height={magH} fill={color} rx={2} />
+              <rect x={x} y={y} width={barW} height={magH} fill={color} rx={3} />
               <text
                 x={x + barW / 2}
-                y={h - 6}
+                y={valLabelY}
+                textAnchor="middle"
+                fontSize={8.5}
+                fill="var(--talaria-muted)"
+              >
+                {formatSignedReadableDecimal(String(step.value), 1)}
+              </text>
+              <text
+                x={x + barW / 2}
+                y={height - 4}
                 textAnchor="middle"
                 fontSize={9}
                 fill="currentColor"
@@ -410,15 +429,19 @@ function SixDimWaterfallSvg({
   );
 }
 
-function BacktestEquityCurveSvg({
+export function BacktestEquityCurveSvg({
   points,
   title,
+  width = 320,
+  height = 90,
+  testIdPrefix = "backtest",
 }: {
   readonly points: readonly BacktestEquityPoint[];
   readonly title: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly testIdPrefix?: string;
 }) {
-  const w = 320;
-  const h = 90;
   if (points.length === 0) return null;
   const eqVals = points.map((p) => Number(p.equity) || 0);
   const bhVals = points.map((p) => Number(p.benchmarkEquity) || 0);
@@ -428,16 +451,16 @@ function BacktestEquityCurveSvg({
   const toPath = (vals: readonly number[]) =>
     vals
       .map((v, i) => {
-        const x = vals.length === 1 ? 8 : 8 + (i / (vals.length - 1)) * (w - 16);
-        const y = h - 10 - ((v - minV) / span) * (h - 20);
+        const x = vals.length === 1 ? 8 : 8 + (i / (vals.length - 1)) * (width - 16);
+        const y = height - 10 - ((v - minV) / span) * (height - 20);
         return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
 
   return (
-    <div className="research-chart-card" data-testid="backtest-equity-svg">
+    <div className="research-chart-card" data-testid={`${testIdPrefix}-equity-svg`}>
       <div className="research-chart-title">{title}</div>
-      <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} aria-label={title}>
+      <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} aria-label={title}>
         <path d={toPath(bhVals)} fill="none" stroke="#64748b" strokeWidth={1.2} strokeDasharray="3 2" />
         <path d={toPath(eqVals)} fill="none" stroke="#38bdf8" strokeWidth={1.8} />
       </svg>
@@ -1117,17 +1140,25 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
             <section style={{ marginTop: 10 }} data-testid="backtest-results">
               <div className="item-card mono-small" data-testid="backtest-metrics-grid">
                 <div>
-                  CAGR: {btReport.metrics.cagrPct}% · MaxDD: {btReport.metrics.maxDrawdownPct}% ·
-                  Sharpe: {btReport.metrics.sharpeRatio} · Sortino: {btReport.metrics.sortinoRatio}
+                  CAGR: {formatReadableDecimal(btReport.metrics.cagrPct, 2)}% · MaxDD:{" "}
+                  {formatReadableDecimal(btReport.metrics.maxDrawdownPct, 2)}% · Sharpe:{" "}
+                  {formatReadableDecimal(btReport.metrics.sharpeRatio, 2)} · Sortino:{" "}
+                  {formatReadableDecimal(btReport.metrics.sortinoRatio, 2)}
                 </div>
                 <div>
-                  Calmar: {btReport.metrics.calmarRatio} · PF: {btReport.metrics.profitFactor} · ExpR:{" "}
-                  {btReport.metrics.meanR}R · Win: {btReport.metrics.winRatePct}%
+                  Calmar: {formatReadableDecimal(btReport.metrics.calmarRatio, 2)} · PF:{" "}
+                  {formatReadableDecimal(btReport.metrics.profitFactor, 2)} · ExpR:{" "}
+                  {formatReadableDecimal(btReport.metrics.meanR, 2)}R · Win:{" "}
+                  {formatReadableDecimal(btReport.metrics.winRatePct, 1)}%
                 </div>
                 {btReport.validation?.neighborhoodFlatness && (
-                  <div data-testid="backtest-validation-summary">
-                    Flatness: {btReport.validation.neighborhoodFlatness.flatnessScore} · LookAhead:{" "}
-                    {btReport.validation.lookAheadAuditPassed ? "PASS" : "FAIL"}
+                  <div
+                    data-testid="backtest-validation-summary"
+                    title={btReport.validation.neighborhoodFlatness.flatnessScore}
+                  >
+                    Flatness:{" "}
+                    {formatReadableDecimal(btReport.validation.neighborhoodFlatness.flatnessScore, 3)}{" "}
+                    · LookAhead: {btReport.validation.lookAheadAuditPassed ? "PASS" : "FAIL"}
                   </div>
                 )}
               </div>
@@ -1182,11 +1213,16 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                       }
                     >
                       <span>
-                        {tr.side.toUpperCase()} {tr.qty} @ {tr.entryPrice} → {tr.exitPrice} (
+                        {tr.side.toUpperCase()} {formatReadableDecimal(tr.qty, 4)} @{" "}
+                        {formatDisplayPrice(tr.entryPrice)} → {formatDisplayPrice(tr.exitPrice)} (
                         {tr.exitReason})
                       </span>
-                      <span className={Number(tr.netPnl) >= 0 ? "is-up" : "is-down"}>
-                        {tr.netPnl} ({tr.rMultiple}R)
+                      <span
+                        className={Number(tr.netPnl) >= 0 ? "is-up" : "is-down"}
+                        title={`${tr.netPnl} (${tr.rMultiple}R)`}
+                      >
+                        {formatSignedReadableDecimal(tr.netPnl, 2)} (
+                        {formatReadableDecimal(tr.rMultiple, 2)}R)
                       </span>
                     </button>
                   ))}

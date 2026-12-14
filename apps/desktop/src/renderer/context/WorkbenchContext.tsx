@@ -145,6 +145,8 @@ export type OverlayKindFilterGroup =
   | "ANNOTATION"
   | "DRAWING";
 
+export type WorkbenchWorkspaceMode = "trade" | "lab" | "audit";
+
 export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly ChartOverlayKind[]> = {
   KEY_LEVEL: ["key_level"],
   MARKET_STRUCTURE: ["zone", "confluence_band"],
@@ -225,6 +227,8 @@ export interface WorkbenchContextValue {
   readonly tradeJournalSummary?: TradeJournalSummary | null;
   readonly reconciliationReports?: readonly ReconciliationReport[];
   readonly activeBacktestReplay?: BacktestReport | null;
+  readonly activeWorkspaceMode?: WorkbenchWorkspaceMode;
+  setActiveWorkspaceMode?(mode: WorkbenchWorkspaceMode): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;

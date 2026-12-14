@@ -879,6 +879,70 @@ export interface WorkbenchMessages {
     readonly useObSlippageLabel: string;
     readonly enableValidationLabel: string;
   };
+  readonly benchmarkUi: {
+    readonly workspaces: {
+      readonly trade: string;
+      readonly lab: string;
+      readonly audit: string;
+    };
+    readonly dock: {
+      readonly positionsTab: string;
+      readonly ordersTab: string;
+      readonly draftsTab: string;
+      readonly historyTab: string;
+      readonly collapseBtn: string;
+      readonly expandBtn: string;
+      readonly beAllBtn: string;
+      readonly openAuditBtn: string;
+      readonly zeroSumOk: string;
+      readonly emptyPositions: string;
+      readonly emptyOrders: string;
+      readonly emptyDrafts: string;
+      readonly emptyHistory: string;
+    };
+    readonly ticket: {
+      readonly tabLabel: string;
+      readonly title: string;
+      readonly previewBtn: string;
+      readonly riskPctLabel: string;
+      readonly entryLabel: string;
+      readonly stopLossLabel: string;
+      readonly takeProfitLabel: string;
+      readonly leverageLabel: string;
+      readonly qtyLabel: string;
+      readonly marginLabel: string;
+      readonly liqLabel: string;
+      readonly netRrLabel: string;
+      readonly createDraftBtn: string;
+      readonly draftCreatedMsg: string;
+    };
+    readonly lab: {
+      readonly title: string;
+      readonly overviewTab: string;
+      readonly tradesTab: string;
+      readonly validationTab: string;
+      readonly runBacktestBtn: string;
+      readonly cancelBtn: string;
+      readonly replayOnChartBtn: string;
+      readonly noReportHint: string;
+      readonly waterfallFormulaLabel: string;
+      readonly splitsTitle: string;
+      readonly sensitivityTitle: string;
+      readonly lookAheadLabel: string;
+      readonly warmupDriftLabel: string;
+      readonly flatnessLabel: string;
+    };
+    readonly audit: {
+      readonly title: string;
+      readonly ledgerSectionTitle: string;
+      readonly journalSectionTitle: string;
+      readonly auditSectionTitle: string;
+      readonly zeroSumBadge: string;
+      readonly blockedAttemptsLabel: string;
+      readonly triggerReconcileBtn: string;
+      readonly emptyAudit: string;
+    };
+  };
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -2089,6 +2153,70 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     useObSlippageLabel: "启用盘口增强滑点",
     enableValidationLabel: "启用 OOS + Embargo + 步进 + 平坦度检验",
   },
+  benchmarkUi: {
+    workspaces: {
+      trade: "交易看盘",
+      lab: "研究回测",
+      audit: "账本与复盘",
+    },
+    dock: {
+      positionsTab: "当前持仓",
+      ordersTab: "保护条件单",
+      draftsTab: "待审交易计划",
+      historyTab: "历史回合",
+      collapseBtn: "折叠",
+      expandBtn: "展开终端",
+      beAllBtn: "全部保本 BE",
+      openAuditBtn: "账本明细",
+      zeroSumOk: "守恒",
+      emptyPositions: "当前无活跃持仓回合。",
+      emptyOrders: "当前无活跃保护止损/止盈单。",
+      emptyDrafts: "当前无待审批交易计划草稿。",
+      emptyHistory: "暂无已结束回合记录。",
+    },
+    ticket: {
+      tabLabel: "定仓试算",
+      title: "r_unit 定仓器下单票",
+      previewBtn: "试算仓位",
+      riskPctLabel: "单笔风险比例 (%)",
+      entryLabel: "计划入场价",
+      stopLossLabel: "硬止损价 (SL)",
+      takeProfitLabel: "目标止盈价 (TP)",
+      leverageLabel: "杠杆倍数",
+      qtyLabel: "建议手数",
+      marginLabel: "所需保证金",
+      liqLabel: "预估强平价",
+      netRrLabel: "扣成本净 R:R",
+      createDraftBtn: "生成交易计划草稿",
+      draftCreatedMsg: "已提交交易计划草稿，请在收件箱确认。",
+    },
+    lab: {
+      title: "离线研究与全成本回测工作区",
+      overviewTab: "概览与六维瀑布",
+      tradesTab: "成交明细",
+      validationTab: "样本外与防前视校验",
+      runBacktestBtn: "运行全成本回测",
+      cancelBtn: "取消回测",
+      replayOnChartBtn: "跳主图复盘",
+      noReportHint: "配置右侧/左侧参数后点击「运行全成本回测」，即可查看六维成本瀑布、权益曲线与逐笔成交复盘。",
+      waterfallFormulaLabel: "六维恒等式：毛盈亏 − 延迟 − 滑点 − 费用 + 净资金费 − 强平罚金 ≡ 净盈亏",
+      splitsTitle: "Train / Validation / Holdout OOS 切分",
+      sensitivityTitle: "参数邻域扰动平坦度 (±5% / ±10%)",
+      lookAheadLabel: "防前视审计",
+      warmupDriftLabel: "预热漂移",
+      flatnessLabel: "邻域平坦度",
+    },
+    audit: {
+      title: "两阶段复式账本与行为复盘中心",
+      ledgerSectionTitle: "execution_ledger.sqlite 两阶段复式流水",
+      journalSectionTitle: "Trade Journal：守规执行 vs 违规越权拆账归因",
+      auditSectionTitle: "PermissionGateway 安全审计与场外对账",
+      zeroSumBadge: "全账本借贷守恒 = 0",
+      blockedAttemptsLabel: "越权拦截 (DENY)",
+      triggerReconcileBtn: "执行场外对账",
+      emptyAudit: "暂无安全审计日志。",
+    },
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -3293,6 +3421,70 @@ const EN_MESSAGES: WorkbenchMessages = {
     slippageBpsLabel: "Fixed Slippage (bps)",
     useObSlippageLabel: "OrderBook-Enhanced Slippage",
     enableValidationLabel: "OOS + Embargo + Walk-Forward + Flatness",
+  },
+  benchmarkUi: {
+    workspaces: {
+      trade: "Trade",
+      lab: "Strategy Lab",
+      audit: "Ledger & Journal",
+    },
+    dock: {
+      positionsTab: "Positions",
+      ordersTab: "Protective Orders",
+      draftsTab: "Pending Plans",
+      historyTab: "Round History",
+      collapseBtn: "Collapse",
+      expandBtn: "Expand Dock",
+      beAllBtn: "BE All",
+      openAuditBtn: "Audit Center",
+      zeroSumOk: "Zero-Sum",
+      emptyPositions: "No active position rounds.",
+      emptyOrders: "No active stop-loss or take-profit barriers.",
+      emptyDrafts: "No pending trade plan drafts.",
+      emptyHistory: "No closed round history yet.",
+    },
+    ticket: {
+      tabLabel: "Sizing Ticket",
+      title: "r_unit Position Sizer Ticket",
+      previewBtn: "Preview Sizing",
+      riskPctLabel: "Risk per Trade (%)",
+      entryLabel: "Entry Price",
+      stopLossLabel: "Hard Stop (SL)",
+      takeProfitLabel: "Target (TP)",
+      leverageLabel: "Leverage",
+      qtyLabel: "Sized Qty",
+      marginLabel: "Initial Margin",
+      liqLabel: "Est. Liquidation",
+      netRrLabel: "Net R:R",
+      createDraftBtn: "Create Trade Plan Draft",
+      draftCreatedMsg: "Trade plan draft created in inbox for review.",
+    },
+    lab: {
+      title: "Offline Research & Full-Cost Backtest Lab",
+      overviewTab: "Overview & 6D Waterfall",
+      tradesTab: "List of Trades",
+      validationTab: "OOS & Anti-Lookahead",
+      runBacktestBtn: "Run Full-Cost Backtest",
+      cancelBtn: "Cancel Backtest",
+      replayOnChartBtn: "Replay on Chart",
+      noReportHint: "Configure strategy parameters and run a full-cost backtest to inspect the 6-dimension waterfall, equity curve, and trade list.",
+      waterfallFormulaLabel: "Identity: Gross − Latency − Slippage − Fees + Net Funding − Liq Penalty ≡ Net PnL",
+      splitsTitle: "Train / Validation / Holdout OOS Splits",
+      sensitivityTitle: "Parameter Neighborhood Flatness (±5% / ±10%)",
+      lookAheadLabel: "Look-Ahead Audit",
+      warmupDriftLabel: "Warmup Drift",
+      flatnessLabel: "Flatness",
+    },
+    audit: {
+      title: "Two-Phase Ledger & Compliance Audit Center",
+      ledgerSectionTitle: "execution_ledger.sqlite Two-Phase Ledger Transfers",
+      journalSectionTitle: "Trade Journal: Compliant vs Violation R-Leakage",
+      auditSectionTitle: "PermissionGateway Audit Log & Venue Reconciliation",
+      zeroSumBadge: "Double-Entry Sum = 0",
+      blockedAttemptsLabel: "Blocked Calls (DENY)",
+      triggerReconcileBtn: "Reconcile Venue",
+      emptyAudit: "No audit records yet.",
+    },
   },
 };
 
