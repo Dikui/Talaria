@@ -37,3 +37,11 @@ status: accepted
 
 - **正面**：六大业务模块依赖拓扑不变，全系统拥有唯一全局健康真相源，实时热路径零阻塞，人、预警与外部智能体均不再基于坏数据或断流盲跑。
 - **约束与成本**：需在 `scripts/check-boundaries.mjs` 新增 `@talaria/health` 白名单规则并维护独立的 `health.sqlite` 滚动清理；标的处于严重数据异常暂停预警期间，若恰好发生极端瞬间波动将等待流恢复后再恢复求值。
+
+## 演进修订（2026-12-14）
+
+在多日实盘运行与代理网络抖动复盘后，为避免监控状态机自身成为次生故障源、并保持实时状态与历史日志边界清晰，对首期实现做如下精简：
+
+1. **实时健康态与历史日志彻底分离**：`health.sqlite` 仅作为 7 天只读历史留痕。进程重启时，上次进程遗留的 `active` 异常记录一律自动归档为 `resolved`（`resolutionReason: "process_restarted"`），新进程以干净的 `healthy` 实时状态启动，不再跨重启复活历史活跃异常或维护各模块启动对账逻辑。
+2. **精简四类高噪/双写状态机**：从全局健康监控中移除 `DOWNLOAD_JOB_FAILED`（下载状态以 `downloads.sqlite` 与下载列表为唯一真相源）、`DATA_INGEST_LAG_HIGH`（高频代理抖动噪声，保留 `DATA_FUTURE_EVENT_TS` 硬拒收与流静默 Watchdog）、`NET_CLOCK_SKEW`（首期非执行阶段不需要定时请求时钟接口，待二期执行接入时按 RTT 中点算法按需启用）及 `DATA_GAP_OR_DEGRADED`（查询返回已自带 `coverage.missingRanges` 与 `degraded` 标记）。
+3. **实时流短抖统一抑制**：`Data Foundation` 侧对实时流触发的 `STREAM_STALE` 纳入 10 秒抖动抑制窗口（`transient: true`），使 1–3 秒内自动重连自愈的 Watchdog 切换不再误报 `error` 或暂停预警；持续超过 10 秒未恢复仍正常升级为活跃故障。

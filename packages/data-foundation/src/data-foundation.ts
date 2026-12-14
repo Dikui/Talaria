@@ -92,10 +92,8 @@ import {
   sleepWithAbort,
 } from "./feed-microstructure-helpers.js";
 import {
-  DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
-  listActiveHealthAnomalies,
 } from "./health-probes.js";
 import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
@@ -123,7 +121,6 @@ export interface TalariaDataFoundationOptions {
   readonly viewingCacheMaxDays?: number;
   readonly viewingCacheMaxBars?: number;
   readonly degradedFetchCooldownMs?: number;
-  readonly sessionFetchAnomalyTtlMs?: number;
   readonly autoCompactionDelayMs?: number;
   readonly barStreamWatchdogIntervalMs?: number;
   readonly barStreamInitialTickTimeoutMs?: number;
@@ -137,7 +134,6 @@ export interface TalariaDataFoundationOptions {
   readonly derivStaleTimeoutMs?: number;
   readonly orderBookStaleTimeoutMs?: number;
   readonly auxStreamWatchdogIntervalMs?: number;
-  readonly clockSkewCheckIntervalMs?: number;
   readonly integrityThresholds?: DataIntegrityThresholds;
 }
 
@@ -172,7 +168,6 @@ const MAX_SESSION_BACKFILL_CHUNKS = 6;
 const SESSION_HISTORY_MAX_DERIVATIVES = 20_000;
 const DERIV_WARMUP_MAX_DAYS = 29;
 const DEFAULT_DEGRADED_FETCH_COOLDOWN_MS = 15_000;
-const DEFAULT_SESSION_FETCH_ANOMALY_TTL_MS = 60_000;
 const DEGRADED_COOLDOWN_MAX_KEYS = 500;
 const DEFAULT_AUTO_COMPACTION_MIN_PARTITIONS = 4;
 const DEFAULT_AUTO_COMPACTION_MAX_BUCKETS = 10;
@@ -293,7 +288,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly viewingCacheMaxDays: number;
   private readonly viewingCacheMaxBars: number;
   private readonly degradedFetchCooldownMs: number;
-  private readonly sessionFetchAnomalyTtlMs: number;
   private readonly autoCompactionDelayMs: number;
   private readonly barStreamWatchdogIntervalMs: number;
   private readonly barStreamInitialTickTimeoutMs: number;
@@ -305,7 +299,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly derivStaleTimeoutMs: number;
   private readonly orderBookStaleTimeoutMs: number;
   private readonly auxStreamWatchdogIntervalMs: number;
-  private readonly clockSkewCheckIntervalMs: number;
   private readonly integrityGuard: DataIntegrityGuard;
   private readonly manifestStore: ManifestStore;
   private readonly duckSession: DuckDbSession;
@@ -345,12 +338,8 @@ export class TalariaDataFoundation implements DataFoundation {
       lastCheckStatus?: ComponentCheckStatus;
     }
   >();
-  private readonly degradedFetchStreamKeys = new Set<string>();
-  private readonly unhealedGapStreamKeys = new Set<string>();
-  private readonly sessionFetchRecoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private storageFlushFailedActive = false;
   private storageHotBacklogActive = false;
-  private clockSkewTimer: ReturnType<typeof setInterval> | null = null;
   private readonly feedStatusListeners = new Set<(status: FeedStreamStatus) => void>();
   private readonly derivativeListeners = new Set<(record: DerivativeRecord) => void>();
   private readonly liquidationListeners = new Set<(record: LiquidationRecord) => void>();
@@ -428,10 +417,6 @@ export class TalariaDataFoundation implements DataFoundation {
     this.viewingCacheMaxBars = this.viewingCache.maxBarsPerInstrument;
     this.degradedFetchCooldownMs =
       options.degradedFetchCooldownMs ?? DEFAULT_DEGRADED_FETCH_COOLDOWN_MS;
-    this.sessionFetchAnomalyTtlMs = Math.max(
-      0,
-      options.sessionFetchAnomalyTtlMs ?? DEFAULT_SESSION_FETCH_ANOMALY_TTL_MS,
-    );
     this.autoCompactionDelayMs = Math.max(
       0,
       options.autoCompactionDelayMs ?? DEFAULT_AUTO_COMPACTION_DELAY_MS,
@@ -471,10 +456,6 @@ export class TalariaDataFoundation implements DataFoundation {
       options.auxStreamWatchdogIntervalMs !== undefined
         ? Math.max(0, options.auxStreamWatchdogIntervalMs)
         : Math.min(DEFAULT_AUX_WATCHDOG_INTERVAL_MS, Math.max(10, Math.floor(minAuxTimeout / 3)));
-    this.clockSkewCheckIntervalMs = Math.max(
-      0,
-      options.clockSkewCheckIntervalMs ?? DEFAULT_CLOCK_SKEW_INTERVAL_MS,
-    );
     this.manifestStore = new ManifestStore(this.dataDir, { readOnly: this.readOnly });
     if (!this.readOnly) {
       this.reconcileLegacyArchivedInstruments();
@@ -557,18 +538,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     });
     if (!this.readOnly) {
-      this.reconcileRestoredHealthState();
       this.scheduleBackgroundCompactionBatch(this.autoCompactionDelayMs);
-      if (
-        this.feedMode === "LIVE" &&
-        this.clockSkewCheckIntervalMs > 0 &&
-        this.feed.checkClockSkew
-      ) {
-        this.clockSkewTimer = setInterval(() => {
-          void this.feed.checkClockSkew?.().catch(() => {});
-        }, this.clockSkewCheckIntervalMs);
-        this.clockSkewTimer.unref?.();
-      }
     }
   }
 
@@ -1280,17 +1250,22 @@ export class TalariaDataFoundation implements DataFoundation {
       });
     }
 
+    const nonEmptyMessage = (msg: string | undefined, fallback: string): string =>
+      msg !== undefined && msg.trim().length > 0 ? msg : fallback;
+
     if (status.mode === "STALE") {
       this.health.reportAnomaly({
         code: "STREAM_STALE",
         category: "data_freshness",
         severity: "error",
+        transient: true,
+        suppressTransientMs: TRANSIENT_RECONNECT_SUPPRESS_MS,
         sourceLayer: "data-foundation",
         ...(venue !== undefined ? { venue } : {}),
         instrumentId: status.instrumentId,
         streamKey: status.streamKey,
         ts: status.updatedTs,
-        message: status.message ?? `Stream ${status.streamKey} is stale`,
+        message: nonEmptyMessage(status.message, `Stream ${status.streamKey} is stale`),
         metadata: {
           componentId,
           kind: status.kind,
@@ -1323,9 +1298,10 @@ export class TalariaDataFoundation implements DataFoundation {
           instrumentId: status.instrumentId,
           streamKey: status.streamKey,
           ts: status.updatedTs,
-          message:
-            status.message ??
+          message: nonEmptyMessage(
+            status.message,
             `WebSocket reconnect storm on ${status.streamKey} (${state.reconnectTimestamps.length} reconnects in 5m)`,
+          ),
           metadata: {
             componentId,
             kind: status.kind,
@@ -1346,9 +1322,10 @@ export class TalariaDataFoundation implements DataFoundation {
           instrumentId: status.instrumentId,
           streamKey: status.streamKey,
           ts: status.updatedTs,
-          message:
-            status.message ??
+          message: nonEmptyMessage(
+            status.message,
             `Reconnecting ${status.streamKey} (attempt ${status.reconnectAttempt})`,
+          ),
           metadata: {
             componentId,
             kind: status.kind,
@@ -1368,7 +1345,7 @@ export class TalariaDataFoundation implements DataFoundation {
         instrumentId: status.instrumentId,
         streamKey: status.streamKey,
         ts: status.updatedTs,
-        message: status.message ?? `Stream ${status.streamKey} is offline`,
+        message: nonEmptyMessage(status.message, `Stream ${status.streamKey} is offline`),
         metadata: { componentId, kind: status.kind },
       });
       state.activeAnomalyCodes.add("NET_STREAM_OFFLINE");
@@ -1391,207 +1368,6 @@ export class TalariaDataFoundation implements DataFoundation {
     state.lastMode = status.mode;
     state.lastReconnectAttempt = status.reconnectAttempt;
     state.lastCheckStatus = checkStatus;
-  }
-
-  private clearSessionFetchRecoveryTimer(streamKey: string): void {
-    const existing = this.sessionFetchRecoveryTimers.get(streamKey);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      this.sessionFetchRecoveryTimers.delete(streamKey);
-    }
-  }
-
-  private reportDataGapOrDegraded(params: {
-    readonly instrument: Instrument;
-    readonly timeframe: Timeframe;
-    readonly streamKey: string;
-    readonly source: "fetch" | "gap";
-    readonly sessionHistory?: boolean;
-    readonly message: string;
-    readonly metadata?: Readonly<Record<string, unknown>>;
-  }): void {
-    const { instrument, timeframe, streamKey, source, sessionHistory, message, metadata } = params;
-    if (source === "fetch") {
-      this.degradedFetchStreamKeys.add(streamKey);
-      this.clearSessionFetchRecoveryTimer(streamKey);
-      if (sessionHistory === true && this.sessionFetchAnomalyTtlMs > 0 && !this.closed) {
-        const timer = setTimeout(() => {
-          if (this.sessionFetchRecoveryTimers.get(streamKey) === timer) {
-            this.sessionFetchRecoveryTimers.delete(streamKey);
-          }
-          if (!this.closed && this.degradedFetchStreamKeys.has(streamKey)) {
-            this.resolveDataGapOrDegraded({
-              instrument,
-              streamKey,
-              source: "fetch",
-              reason: "session_fetch_cooldown_expired",
-            });
-          }
-        }, this.sessionFetchAnomalyTtlMs);
-        timer.unref?.();
-        this.sessionFetchRecoveryTimers.set(streamKey, timer);
-      }
-    } else {
-      this.unhealedGapStreamKeys.add(streamKey);
-    }
-    this.health.reportAnomaly({
-      code: "DATA_GAP_OR_DEGRADED",
-      category: "data_integrity",
-      severity: "warn",
-      sourceLayer: "data-foundation",
-      venue: instrument.venue,
-      instrumentId: instrument.instrumentId,
-      streamKey,
-      ts: this.now(),
-      message,
-      metadata: {
-        timeframe,
-        source,
-        ...(metadata ?? {}),
-      },
-    });
-  }
-
-  private reconcileRestoredHealthState(): void {
-    if (this.readOnly) {
-      return;
-    }
-    const nowTs = this.now();
-    for (const record of listActiveHealthAnomalies(this.health, {
-      sourceLayer: "data-foundation",
-    })) {
-      if (record.code === "DATA_GAP_OR_DEGRADED" && record.streamKey) {
-        const source = record.metadata?.source;
-        if (source === "fetch") {
-          this.health.resolveAnomaly({
-            fingerprint: record.fingerprint,
-            code: record.code,
-            ...(record.venue !== undefined ? { venue: record.venue } : {}),
-            ...(record.instrumentId !== undefined ? { instrumentId: record.instrumentId } : {}),
-            streamKey: record.streamKey,
-            immediate: true,
-            ts: nowTs,
-            reason: "session_reset_on_startup",
-          });
-        } else if (source === "gap") {
-          this.unhealedGapStreamKeys.add(record.streamKey);
-        }
-      } else if (record.code === "STORAGE_FLUSH_FAILED") {
-        this.storageFlushFailedActive = true;
-      } else if (record.code === "STORAGE_HOT_BACKLOG") {
-        this.storageHotBacklogActive = true;
-      }
-    }
-    if (this.storageHotBacklogActive) {
-      this.checkHotBacklog();
-    }
-  }
-
-  private resolveDataGapOrDegraded(params: {
-    readonly instrument: Instrument;
-    readonly streamKey: string;
-    readonly source: "fetch" | "gap";
-    readonly reason: string;
-  }): void {
-    const { instrument, streamKey, source, reason } = params;
-    if (source === "fetch") {
-      this.clearSessionFetchRecoveryTimer(streamKey);
-    }
-    const deleted =
-      source === "fetch"
-        ? this.degradedFetchStreamKeys.delete(streamKey)
-        : this.unhealedGapStreamKeys.delete(streamKey);
-    if (
-      this.degradedFetchStreamKeys.has(streamKey) ||
-      this.unhealedGapStreamKeys.has(streamKey)
-    ) {
-      return;
-    }
-    if (!deleted) {
-      const hasMatchingActive = listActiveHealthAnomalies(this.health, {
-        code: "DATA_GAP_OR_DEGRADED",
-        instrumentId: instrument.instrumentId,
-      }).some(
-        (r) =>
-          r.streamKey === streamKey &&
-          (r.metadata?.source === source || r.metadata?.source === undefined),
-      );
-      if (!hasMatchingActive) {
-        return;
-      }
-    }
-    this.health.resolveAnomaly({
-      code: "DATA_GAP_OR_DEGRADED",
-      venue: instrument.venue,
-      instrumentId: instrument.instrumentId,
-      streamKey,
-      ts: this.now(),
-      reason,
-    });
-  }
-
-  private reconcileGapAnomalyForView(
-    instrument: Instrument,
-    timeframe: Timeframe,
-    bars: readonly BarRecord[],
-    verifiedCoverage: readonly BarCoverageInterval[],
-  ): void {
-    const channelKey = `${instrument.instrumentId}:${timeframe}`;
-    const rawGaps = findBarGaps(bars);
-    const unhealed = rawGaps.filter(
-      (gap) => subtractCoverageIntervals(gap, verifiedCoverage).length > 0,
-    );
-    if (unhealed.length > 0) {
-      this.reportDataGapOrDegraded({
-        instrument,
-        timeframe,
-        streamKey: channelKey,
-        source: "gap",
-        message: `${unhealed.length} unhealed gap window(s) detected in ${instrument.instrumentId} (${timeframe})`,
-        metadata: { unhealedGapCount: unhealed.length },
-      });
-    } else {
-      this.resolveDataGapOrDegraded({
-        instrument,
-        streamKey: channelKey,
-        source: "gap",
-        reason: "gaps_healed",
-      });
-    }
-  }
-
-  private maybeResolveCleanLocalFetchAnomaly(params: {
-    readonly instrument: Instrument;
-    readonly timeframe: Timeframe;
-    readonly bars: readonly BarRecord[];
-    readonly verifiedCoverage: readonly BarCoverageInterval[];
-    readonly hadDegradedFetch: boolean;
-    readonly hasPendingGapOrCatchup: boolean;
-  }): void {
-    if (
-      this.closed ||
-      params.hadDegradedFetch ||
-      params.hasPendingGapOrCatchup ||
-      params.bars.length === 0
-    ) {
-      return;
-    }
-    const channelKey = `${params.instrument.instrumentId}:${params.timeframe}`;
-    if (!this.degradedFetchStreamKeys.has(channelKey)) {
-      return;
-    }
-    const unhealed = findBarGaps(params.bars).filter(
-      (gap) => subtractCoverageIntervals(gap, params.verifiedCoverage).length > 0,
-    );
-    if (unhealed.length > 0) {
-      return;
-    }
-    this.resolveDataGapOrDegraded({
-      instrument: params.instrument,
-      streamKey: channelKey,
-      source: "fetch",
-      reason: "local_view_clean",
-    });
   }
 
   private checkHotBacklog(): void {
@@ -3221,26 +2997,9 @@ export class TalariaDataFoundation implements DataFoundation {
     readonly degraded: boolean;
   }> {
     const fetchTs = this.now();
-    const streamKey = `${instrument.instrumentId}:${timeframe}`;
     if (this.feed.fetchHistoricalBarsWithMeta) {
       const res = await this.feed.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
       const degraded = res.degraded === true;
-      if (degraded) {
-        this.reportDataGapOrDegraded({
-          instrument,
-          timeframe,
-          streamKey,
-          source: "fetch",
-          message: `Degraded historical bar fetch for ${instrument.instrumentId} (${timeframe})`,
-        });
-      } else {
-        this.resolveDataGapOrDegraded({
-          instrument,
-          streamKey,
-          source: "fetch",
-          reason: "clean_historical_fetch",
-        });
-      }
       const coveredRanges =
         res.coveredRanges ??
         (degraded
@@ -3249,12 +3008,6 @@ export class TalariaDataFoundation implements DataFoundation {
       return { bars: res.bars, coveredRanges, degraded };
     }
     const bars = await this.feed.fetchHistoricalBars(instrument, timeframe, options);
-    this.resolveDataGapOrDegraded({
-      instrument,
-      streamKey,
-      source: "fetch",
-      reason: "clean_historical_fetch",
-    });
     return {
       bars,
       coveredRanges: this.deriveAuthoritativeCoverageFromBars(timeframe, options, bars, fetchTs),
@@ -3578,20 +3331,9 @@ export class TalariaDataFoundation implements DataFoundation {
           this.markCooldownKeys(cooldownKeys);
         }
         return res;
-      } catch (err) {
+      } catch {
         if (cooldownKeys.length > 0) {
           this.markCooldownKeys(cooldownKeys);
-        }
-        const instrument = this.instruments.get(options.instrumentId);
-        if (instrument) {
-          const detail = err instanceof Error ? err.message : String(err);
-          this.reportDataGapOrDegraded({
-            instrument,
-            timeframe: options.timeframe,
-            streamKey: `${options.instrumentId}:${options.timeframe}`,
-            source: "fetch",
-            message: `Backfill failed for ${options.instrumentId} (${options.timeframe}): ${detail}`,
-          });
         }
         return TalariaDataFoundation.emptyDegradedBackfillResult();
       }
@@ -4030,29 +3772,6 @@ export class TalariaDataFoundation implements DataFoundation {
       instrument,
     );
     const remainingGaps = findBarGaps(finalView.bars).length;
-    if (remainingGaps > 0 || degraded) {
-      this.reportDataGapOrDegraded({
-        instrument,
-        timeframe,
-        streamKey: channelKey,
-        source: "gap",
-        message: `Unhealed gaps (${remainingGaps}) or degraded refresh for ${instrumentId} (${timeframe})`,
-        metadata: { remainingGaps, degraded },
-      });
-    } else {
-      this.resolveDataGapOrDegraded({
-        instrument,
-        streamKey: channelKey,
-        source: "gap",
-        reason: "gaps_healed",
-      });
-      this.resolveDataGapOrDegraded({
-        instrument,
-        streamKey: channelKey,
-        source: "fetch",
-        reason: "refresh_clean",
-      });
-    }
 
     return {
       instrumentId,
@@ -4537,34 +4256,11 @@ export class TalariaDataFoundation implements DataFoundation {
                     });
                   }
                   if (res.degraded) {
-                    self.reportDataGapOrDegraded({
-                      instrument,
-                      timeframe,
-                      streamKey: key,
-                      source: "gap",
-                      message: `Gap backfill degraded for ${instrumentId} (${timeframe})`,
-                    });
                     break;
                   }
-                } catch (err) {
-                  const detail = err instanceof Error ? err.message : String(err);
-                  self.reportDataGapOrDegraded({
-                    instrument,
-                    timeframe,
-                    streamKey: key,
-                    source: "gap",
-                    message: `Gap backfill failed for ${instrumentId} (${timeframe}): ${detail}`,
-                  });
+                } catch {
                   break; // Keep in pendingGapWindows for retry on next bar/reconnect
                 }
-              }
-              if (pendingGapWindows.length === 0) {
-                self.resolveDataGapOrDegraded({
-                  instrument,
-                  streamKey: key,
-                  source: "gap",
-                  reason: "gaps_healed",
-                });
               }
             };
 
@@ -5598,16 +5294,7 @@ export class TalariaDataFoundation implements DataFoundation {
         degraded: fetched.degraded,
         ...(maxTsAvailable !== undefined ? { maxTsAvailable } : {}),
       };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      this.reportDataGapOrDegraded({
-        instrument,
-        timeframe,
-        streamKey: `${instrument.instrumentId}:${timeframe}`,
-        source: "fetch",
-        sessionHistory: true,
-        message: `Session history fetch failed for ${instrument.instrumentId} (${timeframe}): ${detail}`,
-      });
+    } catch {
       return {
         barsIngested: 0,
         derivativesIngested: 0,
@@ -5858,20 +5545,6 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       if (genesisTs !== undefined && targetEndTs - 1 <= genesisTs) {
-        const verifiedGenesisCoverage = mergeCoverageIntervals([
-          ...(archived
-            ? this.manifestStore.getBarCoverage(parsed.instrumentId, parsed.timeframe)
-            : this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe)),
-          ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
-        ]);
-        this.maybeResolveCleanLocalFetchAnomaly({
-          instrument,
-          timeframe: parsed.timeframe,
-          bars: currentView.bars,
-          verifiedCoverage: verifiedGenesisCoverage,
-          hadDegradedFetch: false,
-          hasPendingGapOrCatchup: false,
-        });
         return maybeWarmBeforeRange(currentView);
       }
 
@@ -5901,8 +5574,6 @@ export class TalariaDataFoundation implements DataFoundation {
       const maxSpanLimit = Math.min(1000, parsed.limitBars);
       let didHealGaps = false;
       let filledCount = 0;
-      let hadDegradedFetch = false;
-      let skippedCooldownGap = false;
 
       for (let i = missing.length - 1; i >= 0; i -= 1) {
         if (filledCount >= MAX_SESSION_BACKFILL_CHUNKS) {
@@ -5918,7 +5589,6 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         const gapKey = `${streamKey}|${gapStart}|${gap.endTs}`;
         if (this.isGapInCooldown(gapKey, nowTs)) {
-          skippedCooldownGap = true;
           continue;
         }
         filledCount += 1;
@@ -5957,7 +5627,6 @@ export class TalariaDataFoundation implements DataFoundation {
             ),
         );
         if (res.degraded) {
-          hadDegradedFetch = true;
           this.markGapCooldown(gapKey, this.now());
         }
         maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, res.maxTsAvailable);
@@ -5991,9 +5660,6 @@ export class TalariaDataFoundation implements DataFoundation {
         });
         currentView = deepResult.view;
         maxBackfilledTsAvailable = deepResult.maxBackfilledTsAvailable;
-        if (deepResult.degraded) {
-          hadDegradedFetch = true;
-        }
       }
 
       // If the window was pre-covered with genuine downtime gaps and bars remain short of limitBars,
@@ -6008,9 +5674,7 @@ export class TalariaDataFoundation implements DataFoundation {
           currentView.bars.length > 0 ? Math.min(targetStartTs, currentView.bars[0]!.tsEvent) : targetStartTs;
         const olderStartTs = stepBarWindowStart(olderEndTs, parsed.timeframe, remaining + 6);
         const olderKey = `${streamKey}|${olderStartTs}|${olderEndTs}`;
-        if (olderStartTs < olderEndTs && this.isGapInCooldown(olderKey, nowTs)) {
-          skippedCooldownGap = true;
-        } else if (olderStartTs < olderEndTs) {
+        if (olderStartTs < olderEndTs && !this.isGapInCooldown(olderKey, nowTs)) {
           const fetchLimit = Math.min(1000, remaining + 6);
           const { result: olderRes } = await this.runSingleFlightBackfill(
             `${streamKey}|before|${olderStartTs}|${olderEndTs}`,
@@ -6041,7 +5705,6 @@ export class TalariaDataFoundation implements DataFoundation {
               ),
           );
           if (olderRes.degraded) {
-            hadDegradedFetch = true;
             this.markGapCooldown(olderKey, this.now());
           }
           maxBackfilledTsAvailable = maxDefinedTs(
@@ -6055,20 +5718,6 @@ export class TalariaDataFoundation implements DataFoundation {
           );
         }
       }
-      const verifiedCoverage = mergeCoverageIntervals([
-        ...(archived
-          ? this.manifestStore.getBarCoverage(parsed.instrumentId, parsed.timeframe)
-          : this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe)),
-        ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
-      ]);
-      this.maybeResolveCleanLocalFetchAnomaly({
-        instrument,
-        timeframe: parsed.timeframe,
-        bars: currentView.bars,
-        verifiedCoverage,
-        hadDegradedFetch,
-        hasPendingGapOrCatchup: skippedCooldownGap,
-      });
       return maybeWarmBeforeRange(currentView);
     }
 
@@ -6160,8 +5809,6 @@ export class TalariaDataFoundation implements DataFoundation {
       readonly maxBackfilledTsAvailable: number | undefined;
       readonly coalescedAny: boolean;
       readonly lastDegraded: boolean;
-      readonly anyDegraded: boolean;
-      readonly skippedCooldown: boolean;
     }> => {
       const maxPersistedBefore = this.viewingCache.getMaxBarTsEvent(
         parsed.instrumentId,
@@ -6172,8 +5819,6 @@ export class TalariaDataFoundation implements DataFoundation {
       let maxBackfilledTsAvailable: number | undefined;
       let coalescedAny = false;
       let lastDegraded = false;
-      let anyDegraded = false;
-      let skippedCooldown = false;
       let filledGaps = 0;
 
       for (let i = missing.length - 1; i >= 0; i -= 1) {
@@ -6192,7 +5837,6 @@ export class TalariaDataFoundation implements DataFoundation {
           cooldownKeys.push(tailCooldownKey);
         }
         if (this.areAnyCooldownKeysActive(cooldownKeys, this.now())) {
-          skippedCooldown = true;
           continue;
         }
         filledGaps += 1;
@@ -6227,25 +5871,14 @@ export class TalariaDataFoundation implements DataFoundation {
         if (coalesced) {
           coalescedAny = true;
         }
-        if (result.degraded) {
-          anyDegraded = true;
-        }
         lastDegraded = result.degraded;
       }
       return {
         maxBackfilledTsAvailable,
         coalescedAny,
         lastDegraded,
-        anyDegraded,
-        skippedCooldown,
       };
     };
-
-    const resolveViewingVerifiedCoverage = (): BarCoverageInterval[] =>
-      mergeCoverageIntervals([
-        ...this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe),
-        ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
-      ]);
 
     // SWR local-first: when local bars already exist for a non-strict live query,
     // return immediately and catch up missing/tail bars in the background.
@@ -6262,19 +5895,11 @@ export class TalariaDataFoundation implements DataFoundation {
       if (missing.length > 0 || needsDeepWarm) {
         this.scheduleBackgroundCatchup(streamKey, async () => {
           let maxBackfilledTsAvailable: number | undefined;
-          let passDegraded = false;
-          let passSkippedCooldown = false;
           if (missing.length > 0) {
             const passRes = await runViewingMissingPass(true);
             maxBackfilledTsAvailable = passRes.maxBackfilledTsAvailable;
-            passDegraded = passRes.anyDegraded;
-            passSkippedCooldown = passRes.skippedCooldown;
           }
-          const channelKey = `${parsed.instrumentId}:${parsed.timeframe}`;
-          if (
-            this.closed ||
-            (!needsDeepWarm && !this.degradedFetchStreamKeys.has(channelKey))
-          ) {
+          if (this.closed || !needsDeepWarm) {
             return;
           }
           const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
@@ -6282,10 +5907,7 @@ export class TalariaDataFoundation implements DataFoundation {
             { ...parsed, cutoffTs: effectiveCutoffTs },
             instrument,
           );
-          let finalView = refreshed;
-          let deepDegraded = false;
           if (
-            needsDeepWarm &&
             !this.closed &&
             refreshed.bars.length > 0 &&
             refreshed.bars.length < requestedLimit
@@ -6301,8 +5923,6 @@ export class TalariaDataFoundation implements DataFoundation {
               resolveEffectiveCutoff,
               archived: false,
             });
-            deepDegraded = deepRes.degraded;
-            finalView = deepRes.view;
             this.emitNewlyLoadedBars(
               parsed.instrumentId,
               parsed.timeframe,
@@ -6310,25 +5930,6 @@ export class TalariaDataFoundation implements DataFoundation {
               deepRes.view.bars,
             );
           }
-          if (!this.closed) {
-            this.maybeResolveCleanLocalFetchAnomaly({
-              instrument,
-              timeframe: parsed.timeframe,
-              bars: finalView.bars,
-              verifiedCoverage: resolveViewingVerifiedCoverage(),
-              hadDegradedFetch: passDegraded || deepDegraded,
-              hasPendingGapOrCatchup: passSkippedCooldown,
-            });
-          }
-        });
-      } else {
-        this.maybeResolveCleanLocalFetchAnomaly({
-          instrument,
-          timeframe: parsed.timeframe,
-          bars: initialView.bars,
-          verifiedCoverage: resolveViewingVerifiedCoverage(),
-          hadDegradedFetch: false,
-          hasPendingGapOrCatchup: false,
         });
       }
       return initialView;
@@ -6339,8 +5940,6 @@ export class TalariaDataFoundation implements DataFoundation {
     if (missing.length > 0) {
       const passRes = await runViewingMissingPass(false);
       maxBackfilledTsAvailable = passRes.maxBackfilledTsAvailable;
-      let hadDegradedFetch = passRes.anyDegraded;
-      let hasPendingGapOrCatchup = passRes.skippedCooldown;
 
       let effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
       let refreshed = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
@@ -6367,9 +5966,6 @@ export class TalariaDataFoundation implements DataFoundation {
           "viewing",
           [emptyCooldownKey],
         );
-        if (retryRes.degraded) {
-          hadDegradedFetch = true;
-        }
         maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, retryRes.maxTsAvailable);
         effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
         refreshed = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
@@ -6390,19 +5986,7 @@ export class TalariaDataFoundation implements DataFoundation {
         refreshed = deepRes.view;
         maxBackfilledTsAvailable = deepRes.maxBackfilledTsAvailable;
         effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
-        if (deepRes.degraded) {
-          hadDegradedFetch = true;
-        }
       }
-
-      this.maybeResolveCleanLocalFetchAnomaly({
-        instrument,
-        timeframe: parsed.timeframe,
-        bars: refreshed.bars,
-        verifiedCoverage: resolveViewingVerifiedCoverage(),
-        hadDegradedFetch,
-        hasPendingGapOrCatchup,
-      });
 
       if (shouldWarmDerivatives) {
         this.scheduleBackgroundDerivativeWarmup(
@@ -6441,17 +6025,8 @@ export class TalariaDataFoundation implements DataFoundation {
           instrument,
         );
       }
-      if (currentView.bars.length > 0) {
-        this.reconcileGapAnomalyForView(
-          instrument,
-          parsed.timeframe,
-          currentView.bars,
-          this.viewingCache.getBarCoverage(parsed.instrumentId, parsed.timeframe),
-        );
-      }
     }
 
-    let deepDegraded = false;
     if (exceedsViewingRetention && currentView.bars.length > 0 && currentView.bars.length < requestedLimit) {
       const deepRes = await this.fillDeepSessionHistory({
         instrument,
@@ -6466,17 +6041,7 @@ export class TalariaDataFoundation implements DataFoundation {
       });
       currentView = deepRes.view;
       maxBackfilledTsAvailable = deepRes.maxBackfilledTsAvailable;
-      deepDegraded = deepRes.degraded;
     }
-
-    this.maybeResolveCleanLocalFetchAnomaly({
-      instrument,
-      timeframe: parsed.timeframe,
-      bars: currentView.bars,
-      verifiedCoverage: resolveViewingVerifiedCoverage(),
-      hadDegradedFetch: deepDegraded,
-      hasPendingGapOrCatchup: false,
-    });
 
     if (shouldWarmDerivatives) {
       this.scheduleBackgroundDerivativeWarmup(
@@ -6604,21 +6169,15 @@ export class TalariaDataFoundation implements DataFoundation {
     ): Promise<{
       readonly healedInternal: boolean;
       readonly maxTsAvailable: number | undefined;
-      readonly hadDegraded: boolean;
-      readonly skippedCooldown: boolean;
     }> => {
       if (this.closed || viewToInspect.bars.length <= 1) {
         return {
           healedInternal: false,
           maxTsAvailable: undefined,
-          hadDegraded: false,
-          skippedCooldown: false,
         };
       }
       const internalGaps = findBarGaps(viewToInspect.bars);
       let healedInternal = false;
-      let hadDegraded = false;
-      let skippedCooldown = false;
       let maxTsAvailable: number | undefined;
       let count = 0;
       for (let i = internalGaps.length - 1; i >= 0; i -= 1) {
@@ -6631,7 +6190,6 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         const gapKey = `${streamKey}|${gap.startTs}|${gap.endTs}`;
         if (this.isGapInCooldown(gapKey, this.now())) {
-          skippedCooldown = true;
           continue;
         }
         count += 1;
@@ -6670,22 +6228,13 @@ export class TalariaDataFoundation implements DataFoundation {
             reason: "catchup",
           });
         }
-        if (res.degraded) {
-          hadDegraded = true;
-        }
         maxTsAvailable = maxDefinedTs(maxTsAvailable, res.maxTsAvailable);
         if (res.barsIngested > 0) {
           healedInternal = true;
         }
       }
-      return { healedInternal, maxTsAvailable, hadDegraded, skippedCooldown };
+      return { healedInternal, maxTsAvailable };
     };
-
-    const resolveArchivedVerifiedCoverage = (): BarCoverageInterval[] =>
-      mergeCoverageIntervals([
-        ...this.manifestStore.getBarCoverage(parsed.instrumentId, parsed.timeframe),
-        ...(this.sessionHistoryCoverage.get(streamKey) ?? []),
-      ]);
 
     // SWR local-first: when archived local bars already exist for a non-strict live query,
     // return immediately and catch up tail/gaps/deep history in the background.
@@ -6716,14 +6265,9 @@ export class TalariaDataFoundation implements DataFoundation {
         this.scheduleBackgroundCatchup(streamKey, async () => {
           let maxBackfilledTsAvailable: number | undefined;
           let latestView = initialView;
-          let hadDegradedFetch = false;
-          let hasPendingGapOrCatchup = false;
           if (shouldRunCatchup) {
             const passRes = await runArchivedEmptyOrForwardPass();
             if (passRes) {
-              if (passRes.result.degraded) {
-                hadDegradedFetch = true;
-              }
               maxBackfilledTsAvailable = maxDefinedTs(
                 maxBackfilledTsAvailable,
                 passRes.result.maxTsAvailable,
@@ -6734,35 +6278,17 @@ export class TalariaDataFoundation implements DataFoundation {
                   instrument,
                 );
               }
-            } else if (needsForwardCatchup) {
-              hasPendingGapOrCatchup = true;
             }
-          } else if (needsForwardCatchup) {
-            hasPendingGapOrCatchup = true;
           }
           if (this.closed) {
             return;
           }
           const gapPass = await runArchivedInternalGapsPass(latestView, true);
-          if (gapPass.hadDegraded) {
-            hadDegradedFetch = true;
-          }
-          if (gapPass.skippedCooldown) {
-            hasPendingGapOrCatchup = true;
-          }
           maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, gapPass.maxTsAvailable);
           if (!this.closed && gapPass.healedInternal) {
             latestView = await this.readPitView(
               { ...parsed, cutoffTs: resolveEffectiveCutoff(maxBackfilledTsAvailable) },
               instrument,
-            );
-          }
-          if (!this.closed && latestView.bars.length > 0) {
-            this.reconcileGapAnomalyForView(
-              instrument,
-              parsed.timeframe,
-              latestView.bars,
-              this.manifestStore.getBarCoverage(parsed.instrumentId, parsed.timeframe),
             );
           }
           if (
@@ -6782,36 +6308,13 @@ export class TalariaDataFoundation implements DataFoundation {
               resolveEffectiveCutoff,
               archived: true,
             });
-            if (deepArchived.degraded) {
-              hadDegradedFetch = true;
-            }
             this.emitNewlyLoadedBars(
               parsed.instrumentId,
               parsed.timeframe,
               latestView.bars,
               deepArchived.view.bars,
             );
-            latestView = deepArchived.view;
           }
-          if (!this.closed) {
-            this.maybeResolveCleanLocalFetchAnomaly({
-              instrument,
-              timeframe: parsed.timeframe,
-              bars: latestView.bars,
-              verifiedCoverage: resolveArchivedVerifiedCoverage(),
-              hadDegradedFetch,
-              hasPendingGapOrCatchup,
-            });
-          }
-        });
-      } else {
-        this.maybeResolveCleanLocalFetchAnomaly({
-          instrument,
-          timeframe: parsed.timeframe,
-          bars: initialView.bars,
-          verifiedCoverage: resolveArchivedVerifiedCoverage(),
-          hadDegradedFetch: false,
-          hasPendingGapOrCatchup: needsForwardCatchup,
         });
       }
       return initialView;
@@ -6819,13 +6322,8 @@ export class TalariaDataFoundation implements DataFoundation {
 
     let currentView = initialView;
     let maxBackfilledTsAvailable: number | undefined;
-    let hadDegradedFetch = false;
-    let hasPendingGapOrCatchup = false;
     const firstPass = await runArchivedEmptyOrForwardPass();
     if (firstPass) {
-      if (firstPass.result.degraded) {
-        hadDegradedFetch = true;
-      }
       maxBackfilledTsAvailable = maxDefinedTs(
         maxBackfilledTsAvailable,
         firstPass.result.maxTsAvailable,
@@ -6842,9 +6340,6 @@ export class TalariaDataFoundation implements DataFoundation {
       ) {
         const retryPass = await runArchivedEmptyOrForwardPass();
         if (retryPass) {
-          if (retryPass.result.degraded) {
-            hadDegradedFetch = true;
-          }
           maxBackfilledTsAvailable = maxDefinedTs(
             maxBackfilledTsAvailable,
             retryPass.result.maxTsAvailable,
@@ -6856,32 +6351,13 @@ export class TalariaDataFoundation implements DataFoundation {
           );
         }
       }
-    } else if (
-      (needsEmptyFill || needsForwardCatchup) &&
-      this.isGapInCooldown(catchupCooldownKey, this.now())
-    ) {
-      hasPendingGapOrCatchup = true;
     }
 
     const gapPass = await runArchivedInternalGapsPass(currentView, false);
-    if (gapPass.hadDegraded) {
-      hadDegradedFetch = true;
-    }
-    if (gapPass.skippedCooldown) {
-      hasPendingGapOrCatchup = true;
-    }
     maxBackfilledTsAvailable = maxDefinedTs(maxBackfilledTsAvailable, gapPass.maxTsAvailable);
     if (gapPass.healedInternal) {
       const effectiveCutoffTs = resolveEffectiveCutoff(maxBackfilledTsAvailable);
       currentView = await this.readPitView({ ...parsed, cutoffTs: effectiveCutoffTs }, instrument);
-    }
-    if (currentView.bars.length > 0) {
-      this.reconcileGapAnomalyForView(
-        instrument,
-        parsed.timeframe,
-        currentView.bars,
-        this.manifestStore.getBarCoverage(parsed.instrumentId, parsed.timeframe),
-      );
     }
 
     if (
@@ -6902,19 +6378,7 @@ export class TalariaDataFoundation implements DataFoundation {
       });
       currentView = deepArchived.view;
       maxBackfilledTsAvailable = deepArchived.maxBackfilledTsAvailable;
-      if (deepArchived.degraded) {
-        hadDegradedFetch = true;
-      }
     }
-
-    this.maybeResolveCleanLocalFetchAnomaly({
-      instrument,
-      timeframe: parsed.timeframe,
-      bars: currentView.bars,
-      verifiedCoverage: resolveArchivedVerifiedCoverage(),
-      hadDegradedFetch,
-      hasPendingGapOrCatchup,
-    });
 
     if (shouldWarmDerivatives) {
       this.scheduleBackgroundDerivativeWarmup(
@@ -6968,14 +6432,6 @@ export class TalariaDataFoundation implements DataFoundation {
       this.compactionTimer = null;
       this.compactionScheduled = false;
     }
-    if (this.clockSkewTimer !== null) {
-      clearInterval(this.clockSkewTimer);
-      this.clockSkewTimer = null;
-    }
-    for (const timer of this.sessionFetchRecoveryTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.sessionFetchRecoveryTimers.clear();
     this.closeAbortController.abort();
     for (const channel of this.channels.values()) {
       channel.latestTick = undefined;

@@ -48,7 +48,6 @@ const IMMEDIATE_ANOMALY_CODES = new Set<string>([
   "PLUGIN_COMPUTE_ERROR",
   "STORAGE_FLUSH_FAILED",
   "STORAGE_HOT_BACKLOG",
-  "DOWNLOAD_JOB_FAILED",
   "DATA_BAR_OHLC_INVALID",
   "DATA_BOOK_CROSSED_OR_EMPTY",
   "DATA_FUTURE_EVENT_TS",
@@ -89,7 +88,7 @@ function isConnectivityRollupCandidate(record: SystemAnomalyRecord): boolean {
   if (record.venue === undefined || record.venue.length === 0) {
     return false;
   }
-  if (record.code === VENUE_UNREACHABLE_CODE || record.code === "NET_CLOCK_SKEW") {
+  if (record.code === VENUE_UNREACHABLE_CODE) {
     return false;
   }
   return (
@@ -281,23 +280,24 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
     if (this.store === null) {
       return;
     }
+    const restartTs = this.safeNow();
     const persisted = this.store.loadAll();
     for (const record of persisted) {
       this.idSeq += 1;
-      this.lastUpdatedTs = Math.max(this.lastUpdatedTs, record.lastSeenTs);
       if (record.status === "active") {
-        if (!this.activeByFingerprint.has(record.fingerprint)) {
-          const entry: InternalEntry = {
-            record: cloneRecord(record),
-            state: "active",
-            suppressTransientMs: 0,
-            autoResolveMs: this.autoResolveMs,
-            lastBroadcastTs: record.lastSeenTs,
-          };
-          this.activeByFingerprint.set(record.fingerprint, entry);
-          this.indexActiveEntry(entry.record);
-        }
+        const archivedTs = Math.max(record.lastSeenTs, restartTs);
+        const archived: SystemAnomalyRecord = {
+          ...cloneRecord(record),
+          status: "resolved",
+          lastSeenTs: archivedTs,
+          resolvedTs: archivedTs,
+          resolutionReason: "process_restarted",
+        };
+        this.lastUpdatedTs = Math.max(this.lastUpdatedTs, archived.lastSeenTs);
+        this.resolvedRecords.push(archived);
+        this.store.enqueue(cloneRecord(archived));
       } else {
+        this.lastUpdatedTs = Math.max(this.lastUpdatedTs, record.lastSeenTs);
         this.resolvedRecords.push(cloneRecord(record));
       }
     }

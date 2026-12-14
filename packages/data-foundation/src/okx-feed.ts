@@ -67,13 +67,10 @@ import {
   streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
 import {
-  DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   RateLimitCooldownError,
-  listActiveHealthAnomalies,
   parseRateLimitErrorInfo,
   parseRetryAfterUntilTs,
-  reportClockSkewCheck,
   type HeadersLike,
 } from "./health-probes.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
@@ -113,7 +110,6 @@ export interface CcxtOkxFeedOptions {
   readonly health?: HealthReporter;
   readonly okxOverloadThreshold?: number;
   readonly okxRateLimitBackoffMs?: number;
-  readonly clockSkewCheckIntervalMs?: number;
 }
 
 const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
@@ -327,16 +323,11 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly orderBookIntegrity = new OrderBookIntegrityTracker();
   private readonly okxOverloadThreshold: number;
   private readonly okxRateLimitBackoffMs: number;
-  private readonly clockSkewCheckIntervalMs: number;
   private okxRateLimitedUntilTs = 0;
   private consecutive50001Count = 0;
   private okxRateLimitAnomalyActive = false;
   private okxRestWarnOrFail = false;
-  private readonly degradedOkxFetchKeys = new Set<string>();
-  private lastClockSkewCheckTs = 0;
-  private clockSkewCheckInFlight: Promise<void> | null = null;
-  private clockSkewActive = false;
-  private clockSkewTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly derivPollWarnedInstruments = new Set<string>();
   private closed = false;
 
   constructor(options: CcxtOkxFeedOptions = {}) {
@@ -352,10 +343,6 @@ export class CcxtOkxFeed implements MarketFeed {
     this.okxRateLimitBackoffMs = Math.max(
       1,
       options.okxRateLimitBackoffMs ?? DEFAULT_RATE_LIMIT_BACKOFF_MS,
-    );
-    this.clockSkewCheckIntervalMs = Math.max(
-      0,
-      options.clockSkewCheckIntervalMs ?? DEFAULT_CLOCK_SKEW_INTERVAL_MS,
     );
     this.fetchFn =
       options.fetchFn ??
@@ -373,26 +360,6 @@ export class CcxtOkxFeed implements MarketFeed {
     this.liqPollIntervalMs = options.liqPollIntervalMs ?? this.derivPollIntervalMs;
     this.orderBookSampleIntervalMs =
       options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
-    if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
-      this.ensureClockSkewTimerStarted();
-    }
-    this.hydrateRestoredHealthState();
-  }
-
-  private hydrateRestoredHealthState(): void {
-    for (const record of listActiveHealthAnomalies(this.health, { venue: OKX_VENUE })) {
-      if (record.code === "RATE_LIMIT_EXCEEDED" && record.streamKey === "okx:rest") {
-        this.okxRateLimitAnomalyActive = true;
-        this.okxRestWarnOrFail = true;
-      } else if (record.code === "DATA_GAP_OR_DEGRADED" && record.streamKey) {
-        this.degradedOkxFetchKeys.add(record.streamKey);
-      } else if (
-        record.code === "NET_CLOCK_SKEW" &&
-        record.streamKey === `${OKX_VENUE}:clock`
-      ) {
-        this.clockSkewActive = true;
-      }
-    }
   }
 
   private resolveCcxtProxyOptions(targetUrl = OKX_API_BASE): Record<string, unknown> {
@@ -428,148 +395,6 @@ export class CcxtOkxFeed implements MarketFeed {
     if (!this.injectedWsClient && this.wsClient === stalledWs) {
       this.wsClient = null;
     }
-  }
-
-  private ensureClockSkewTimerStarted(): void {
-    if (
-      this.clockSkewTimer !== null ||
-      this.closed ||
-      this.clockSkewCheckIntervalMs <= 0 ||
-      this.injectedRestOnly ||
-      (this.injectedWsClient && !this.hasCustomFetchFn)
-    ) {
-      return;
-    }
-    this.clockSkewTimer = setInterval(() => {
-      this.maybeTriggerClockSkewCheck();
-    }, this.clockSkewCheckIntervalMs);
-    this.clockSkewTimer.unref?.();
-  }
-
-  private maybeTriggerClockSkewCheck(): void {
-    if (
-      this.closed ||
-      this.clockSkewCheckIntervalMs <= 0 ||
-      this.clockSkewCheckInFlight !== null ||
-      this.injectedRestOnly ||
-      (this.injectedWsClient && !this.hasCustomFetchFn)
-    ) {
-      return;
-    }
-    const nowTs = this.now();
-    if (
-      this.lastClockSkewCheckTs !== 0 &&
-      nowTs - this.lastClockSkewCheckTs < this.clockSkewCheckIntervalMs
-    ) {
-      return;
-    }
-    this.lastClockSkewCheckTs = nowTs;
-    const task = this.checkClockSkew()
-      .catch(() => {})
-      .finally(() => {
-        if (this.clockSkewCheckInFlight === task) {
-          this.clockSkewCheckInFlight = null;
-        }
-      });
-    this.clockSkewCheckInFlight = task;
-  }
-
-  async checkClockSkew(signal?: AbortSignal): Promise<void> {
-    if (this.closed || signal?.aborted) {
-      return;
-    }
-    if (this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs) {
-      return;
-    }
-    this.lastClockSkewCheckTs = this.now();
-    try {
-      const body = await runWithRequestTimeout(
-        this.restTimeoutMs,
-        signal,
-        async (effectiveSignal) => {
-          const res = await this.fetchFn(`${OKX_API_BASE}/api/v5/public/time`, {
-            signal: effectiveSignal,
-          });
-          if (!res.ok) {
-            return null;
-          }
-          return res.json();
-        },
-      );
-      if (!body || typeof body !== "object") {
-        return;
-      }
-      const envelope = body as { code?: unknown; data?: unknown };
-      if (envelope.code !== undefined && envelope.code !== "0") {
-        return;
-      }
-      const rows = Array.isArray(envelope.data) ? envelope.data : Array.isArray(body) ? body : null;
-      const first = rows?.[0] as { ts?: unknown } | undefined;
-      const serverTs = parseSafeInt(first?.ts);
-      if (serverTs === null) {
-        return;
-      }
-      const localTs = this.now();
-      this.clockSkewActive = reportClockSkewCheck({
-        health: this.health,
-        venue: OKX_VENUE,
-        serverTimeMs: serverTs,
-        localTs,
-        wasActive: this.clockSkewActive,
-      });
-    } catch {
-      // Non-blocking periodic clock check ignores transient transport errors
-    }
-  }
-
-  private reportDegradedFetch(streamKey: string, message: string, instrumentId?: string): void {
-    const nowTs = this.now();
-    this.degradedOkxFetchKeys.add(streamKey);
-    this.health.reportAnomaly({
-      code: "DATA_GAP_OR_DEGRADED",
-      category: "data_integrity",
-      severity: "warn",
-      sourceLayer: "data-foundation",
-      venue: OKX_VENUE,
-      ...(instrumentId !== undefined ? { instrumentId } : {}),
-      streamKey,
-      ts: nowTs,
-      message,
-    });
-    this.health.recordComponentCheck({
-      componentId: `feed:${streamKey}`,
-      sourceLayer: "data-foundation",
-      status: "warn",
-      venue: OKX_VENUE,
-      ...(instrumentId !== undefined ? { instrumentId } : {}),
-      streamKey,
-      checkedTs: nowTs,
-      message,
-    });
-  }
-
-  private resolveDegradedFetch(streamKey: string, instrumentId?: string): void {
-    if (!this.degradedOkxFetchKeys.delete(streamKey)) {
-      return;
-    }
-    const nowTs = this.now();
-    this.health.resolveAnomaly({
-      code: "DATA_GAP_OR_DEGRADED",
-      venue: OKX_VENUE,
-      ...(instrumentId !== undefined ? { instrumentId } : {}),
-      streamKey,
-      ts: nowTs,
-      reason: "fetch_succeeded",
-    });
-    this.health.recordComponentCheck({
-      componentId: `feed:${streamKey}`,
-      sourceLayer: "data-foundation",
-      status: "pass",
-      venue: OKX_VENUE,
-      ...(instrumentId !== undefined ? { instrumentId } : {}),
-      streamKey,
-      checkedTs: nowTs,
-    });
   }
 
   private throwIfOkxRateLimited(contextLabel: string): void {
@@ -796,7 +621,6 @@ export class CcxtOkxFeed implements MarketFeed {
     untilTs: number,
     dateAggrType: "daily" | "monthly" = "monthly",
   ): Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }> {
-    const archiveStreamKey = `okx:archive:${instId}`;
     try {
       const qs = new URLSearchParams({
         module: moduleCode,
@@ -808,7 +632,6 @@ export class CcxtOkxFeed implements MarketFeed {
       });
       const data = await this.fetchOkxJson(`/api/v5/public/market-data-history?${qs.toString()}`);
       if (!Array.isArray(data)) {
-        this.resolveDegradedFetch(archiveStreamKey);
         return { rows: [], failed: false };
       }
       const rows: (readonly string[])[] = [];
@@ -841,10 +664,6 @@ export class CcxtOkxFeed implements MarketFeed {
             );
             if (!zipFetch.buf) {
               anyZipFailed = true;
-              this.reportDegradedFetch(
-                archiveStreamKey,
-                `OKX archive ZIP fetch failed (HTTP ${zipFetch.status}) for ${instId}`,
-              );
               continue;
             }
             const parsedRows: (readonly string[])[] = [];
@@ -862,16 +681,8 @@ export class CcxtOkxFeed implements MarketFeed {
           }
         }
       }
-      if (!anyZipFailed) {
-        this.resolveDegradedFetch(archiveStreamKey);
-      }
       return { rows, failed: anyZipFailed };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      this.reportDegradedFetch(
-        archiveStreamKey,
-        `OKX archive fetch failed for ${instId}: ${detail}`,
-      );
+    } catch {
       return { rows: [], failed: true };
     }
   }
@@ -1114,11 +925,6 @@ export class CcxtOkxFeed implements MarketFeed {
               cause: err,
             });
           }
-          this.reportDegradedFetch(
-            `${instrument.instrumentId}:${timeframe}`,
-            `Partial OKX candle fetch degradation for ${instId}: ${detail}`,
-            instrument.instrumentId,
-          );
           degraded = true;
           completedNormally = true;
           break;
@@ -1213,8 +1019,6 @@ export class CcxtOkxFeed implements MarketFeed {
       coveredRanges = deriveCoverageFromBars(result);
     }
 
-    this.resolveDegradedFetch(`${instrument.instrumentId}:${timeframe}`, instrument.instrumentId);
-
     return {
       bars: result,
       coveredRanges,
@@ -1233,8 +1037,6 @@ export class CcxtOkxFeed implements MarketFeed {
     const out = new Map<number, DecimalStr>();
     let afterCursor: number | undefined = untilTs !== undefined ? untilTs + 60_000 : undefined;
 
-    const seriesKey = `okx:series:${instId}:${endpoint}`;
-    let hadSeriesError = false;
     for (let page = 0; page < maxPages; page += 1) {
       const qs = new URLSearchParams({ instId, bar, limit: "100" });
       if (afterCursor !== undefined) {
@@ -1243,13 +1045,7 @@ export class CcxtOkxFeed implements MarketFeed {
       let rows: unknown;
       try {
         rows = await this.fetchOkxJson(`${endpoint}?${qs.toString()}`);
-      } catch (err) {
-        hadSeriesError = true;
-        const detail = err instanceof Error ? err.message : String(err);
-        this.reportDegradedFetch(
-          seriesKey,
-          `OKX paginated candle series fetch failed (${endpoint} ${instId}): ${detail}`,
-        );
+      } catch {
         break;
       }
       if (!Array.isArray(rows) || rows.length === 0) break;
@@ -1272,9 +1068,6 @@ export class CcxtOkxFeed implements MarketFeed {
       if (sinceTs !== undefined && oldest <= sinceTs) break;
       if (afterCursor !== undefined && oldest >= afterCursor) break;
       afterCursor = oldest;
-    }
-    if (!hadSeriesError) {
-      this.resolveDegradedFetch(seriesKey);
     }
     return out;
   }
@@ -1439,21 +1232,13 @@ export class CcxtOkxFeed implements MarketFeed {
 
       if (untilTs >= fetchTs - 90 * 86_400_000) {
         let afterTs: number | undefined = untilTs + 1;
-        let hadFundingHistoryError = false;
         for (let page = 0; page < 30; page += 1) {
           const qs = new URLSearchParams({ instId, limit: "100" });
           if (afterTs !== undefined) qs.set("after", String(afterTs));
           let rows: unknown;
           try {
             rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
-          } catch (err) {
-            hadFundingHistoryError = true;
-            const detail = err instanceof Error ? err.message : String(err);
-            this.reportDegradedFetch(
-              `okx:funding:${instId}`,
-              `OKX funding-rate-history fetch failed for ${instId}: ${detail}`,
-              instrument.instrumentId,
-            );
+          } catch {
             break;
           }
           if (!Array.isArray(rows) || rows.length === 0) break;
@@ -1479,9 +1264,6 @@ export class CcxtOkxFeed implements MarketFeed {
           if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
           if (afterTs !== undefined && oldest >= afterTs) break;
           afterTs = oldest;
-        }
-        if (!hadFundingHistoryError) {
-          this.resolveDegradedFetch(`okx:funding:${instId}`, instrument.instrumentId);
         }
       }
     }
@@ -1842,8 +1624,6 @@ export class CcxtOkxFeed implements MarketFeed {
     let endCursor = untilTs + 1;
     const beginParam = Math.max(0, sinceTs - 1);
 
-    const rubikKey = `okx:rubik:${basePathWithParam}`;
-    let hadRubikError = false;
     for (let page = 0; page < maxPages; page += 1) {
       const qs = new URLSearchParams({
         period,
@@ -1855,13 +1635,7 @@ export class CcxtOkxFeed implements MarketFeed {
       let rows: unknown;
       try {
         rows = await this.fetchOkxJson(`${basePathWithParam}${sep}${qs.toString()}`);
-      } catch (err) {
-        hadRubikError = true;
-        const detail = err instanceof Error ? err.message : String(err);
-        this.reportDegradedFetch(
-          rubikKey,
-          `OKX Rubik stats fetch failed (${basePathWithParam}): ${detail}`,
-        );
+      } catch {
         break;
       }
       if (!Array.isArray(rows) || rows.length === 0) {
@@ -1886,9 +1660,6 @@ export class CcxtOkxFeed implements MarketFeed {
       }
       endCursor = oldestTs;
     }
-    if (!hadRubikError) {
-      this.resolveDegradedFetch(rubikKey);
-    }
 
     return collected;
   }
@@ -1898,7 +1669,6 @@ export class CcxtOkxFeed implements MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent> {
-    this.ensureClockSkewTimerStarted();
     const ws = this.getWs();
     let currentOpenBar: BarRecord | null = null;
     let lastClosedTsEvent = -1;
@@ -2155,7 +1925,6 @@ export class CcxtOkxFeed implements MarketFeed {
       if (needRealtimeRestPoll) {
         tasks.push(
           (async () => {
-            let derivPollWarned = false;
             while (!streamSignal.aborted) {
               if (!(this.okxRateLimitedUntilTs > 0 && this.now() < this.okxRateLimitedUntilTs)) {
                 try {
@@ -2239,8 +2008,7 @@ export class CcxtOkxFeed implements MarketFeed {
                   }
 
                   await waitForDrain();
-                  if (derivPollWarned) {
-                    derivPollWarned = false;
+                  if (this.derivPollWarnedInstruments.delete(instrument.instrumentId)) {
                     this.health.recordComponentCheck({
                       componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
                       sourceLayer: "data-foundation",
@@ -2255,7 +2023,7 @@ export class CcxtOkxFeed implements MarketFeed {
                   if (streamSignal.aborted || this.closed) {
                     break;
                   }
-                  derivPollWarned = true;
+                  this.derivPollWarnedInstruments.add(instrument.instrumentId);
                   const detail = err instanceof Error ? err.message : String(err);
                   this.health.recordComponentCheck({
                     componentId: `feed:okx:deriv_poll:${instrument.instrumentId}`,
@@ -2553,6 +2321,7 @@ export class CcxtOkxFeed implements MarketFeed {
             }
           }
         : undefined,
+      onStaleAbort: ws ? () => this.resetWsClient(ws) : undefined,
       fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
     });
   }
@@ -2665,10 +2434,6 @@ export class CcxtOkxFeed implements MarketFeed {
 
   async close(): Promise<void> {
     this.closed = true;
-    if (this.clockSkewTimer !== null) {
-      clearInterval(this.clockSkewTimer);
-      this.clockSkewTimer = null;
-    }
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
   }

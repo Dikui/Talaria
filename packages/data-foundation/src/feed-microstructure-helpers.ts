@@ -341,6 +341,7 @@ export async function* streamOrderBookSummariesWithFallback(params: {
   readonly health?: HealthReporter;
   readonly orderBookIntegrity?: OrderBookIntegrityTracker;
   readonly watchOrderBook?: (symbol: string, limit: number) => Promise<RawOrderBookSnapshot>;
+  readonly onStaleAbort?: () => Promise<void> | void;
   readonly fetchSummary: (
     instrument: Instrument,
     signal?: AbortSignal,
@@ -356,13 +357,21 @@ export async function* streamOrderBookSummariesWithFallback(params: {
     health,
     orderBookIntegrity,
     watchOrderBook,
+    onStaleAbort,
     fetchSummary,
   } = params;
 
   while (!signal?.aborted) {
     let summary: OrderBookSummaryRecord | null = null;
     if (watchOrderBook) {
-      const snap = await watchOrderBook(instrument.symbol, limit);
+      const raced = await raceWithAbort(watchOrderBook(instrument.symbol, limit), signal);
+      if (raced.aborted) {
+        if (isStaleStreamAbort(signal)) {
+          await onStaleAbort?.();
+        }
+        break;
+      }
+      const snap = raced.value;
       if (signal?.aborted) break;
       const tsAvailable = now();
       const tsEvent =

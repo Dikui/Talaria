@@ -254,9 +254,10 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     expect("dataHealthNotice" in recoveredMarket).toBe(false);
   });
 
-  it("flushes health.sqlite on shutdown and restores active & resolved anomaly history across daemon restarts", async () => {
+  it("flushes health.sqlite on shutdown, starts healthy on restart, and preserves resolved anomaly history", async () => {
     const dataDir = makeTempDir();
-    let clock = 1_700_000_000_000;
+    // Must be >= demoBundle.cutoffTs (1_700_000_000_000 + 30m) so historical demo bars do not trigger DATA_FUTURE_EVENT_TS
+    let clock = 1_700_002_000_000;
     const now = () => clock;
 
     const daemon1 = await startTalariaDaemon({
@@ -280,7 +281,7 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     // Clean shutdown flushes async health writes to health.sqlite
     await daemon1.stop();
 
-    // Restart daemon on the same dataDir
+    // Restart daemon on the same dataDir -> clean healthy live state with prior active faults archived
     const daemon2 = await startTalariaDaemon({
       dataDir,
       pluginsDir: WORKSPACE_PLUGINS_DIR,
@@ -296,18 +297,26 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     });
     expect(sysHealthRes.status).toBe(200);
     const summaryAfterRestart = (await sysHealthRes.json()) as SystemHealthSummary;
-    expect(summaryAfterRestart.status).toBe("unhealthy");
-    expect(summaryAfterRestart.counts.activeTotal).toBeGreaterThanOrEqual(1);
-    expect(summaryAfterRestart.counts.resolvedTotal).toBeGreaterThanOrEqual(1);
+    expect(summaryAfterRestart.status).toBe("healthy");
+    expect(summaryAfterRestart.counts.activeTotal).toBe(0);
+    expect(summaryAfterRestart.counts.resolvedTotal).toBeGreaterThanOrEqual(2);
 
     const activeRes = await fetch(
-      `${daemon2.descriptor.baseUrl}/api/system/anomalies?status=active&code=NET_VENUE_UNREACHABLE`,
+      `${daemon2.descriptor.baseUrl}/api/system/anomalies?status=active`,
       { headers: { authorization: `Bearer ${daemon2.descriptor.tokens.HUMAN}` } },
     );
     expect(activeRes.status).toBe(200);
-    const activeAfterRestart = (await activeRes.json()) as SystemAnomalyRecord[];
-    expect(activeAfterRestart).toHaveLength(1);
-    expect(activeAfterRestart[0]!.venue).toBe("binance");
+    expect(await activeRes.json()).toEqual([]);
+
+    const archivedVenueRes = await fetch(
+      `${daemon2.descriptor.baseUrl}/api/system/anomalies?status=resolved&code=NET_VENUE_UNREACHABLE`,
+      { headers: { authorization: `Bearer ${daemon2.descriptor.tokens.HUMAN}` } },
+    );
+    expect(archivedVenueRes.status).toBe(200);
+    const archivedVenue = (await archivedVenueRes.json()) as SystemAnomalyRecord[];
+    expect(archivedVenue).toHaveLength(1);
+    expect(archivedVenue[0]!.venue).toBe("binance");
+    expect(archivedVenue[0]!.resolutionReason).toBe("process_restarted");
 
     const resolvedRes = await fetch(
       `${daemon2.descriptor.baseUrl}/api/system/anomalies?status=resolved&instrumentId=OKX:BTC-USDT-PERP`,
@@ -318,7 +327,7 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     expect(resolvedAfterRestart.some((a) => a.code === "DATA_BAR_OHLC_INVALID")).toBe(true);
   });
 
-  it("wires healthMonitor into live MultiVenueMarketFeed, clears session fetch gaps on restart, and recovers restored HTTP 418", async () => {
+  it("wires healthMonitor into live MultiVenueMarketFeed, resolves HTTP 418 on clean probe, and archives active faults on restart", async () => {
     const dataDir = makeTempDir();
     let clock = Date.UTC(2026, 0, 15, 12, 0, 0);
     const now = () => clock;
@@ -341,14 +350,42 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
       const binanceFeed1 = (
         feed1 as unknown as { binanceFeed: { fetchFn: BinanceFetchLike } }
       ).binanceFeed;
-      binanceFeed1.fetchFn = async () => ({
-        ok: false,
-        status: 418,
-        headers: makeHeaders(),
-        json: async () => ({ msg: `IP banned until ${clock + 60_000}.` }),
-        text: async () => `IP banned until ${clock + 60_000}.`,
-        arrayBuffer: async () => new ArrayBuffer(0),
-      });
+      let banActive = true;
+      binanceFeed1.fetchFn = async () => {
+        if (banActive) {
+          return {
+            ok: false,
+            status: 418,
+            headers: makeHeaders(),
+            json: async () => ({ msg: `IP banned until ${clock + 60_000}.` }),
+            text: async () => `IP banned until ${clock + 60_000}.`,
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: makeHeaders(),
+          json: async () => [
+            [
+              clock - 60_000,
+              "50000",
+              "50100",
+              "49900",
+              "50050",
+              "5",
+              clock - 1,
+              "250000",
+              10,
+              "3",
+              "150000",
+              "0",
+            ],
+          ],
+          text: async () => "[]",
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      };
 
       const btcPerp1 = daemon1.dataFoundation.instruments.get("BINANCE:BTC-USDT-PERP")!;
       await expect(
@@ -362,17 +399,48 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
       expect(active418).toHaveLength(1);
       expect(active418[0]?.severity).toBe("critical");
 
-      daemon1.healthMonitor.reportAnomaly({
-        code: "DATA_GAP_OR_DEGRADED",
-        category: "data_integrity",
-        severity: "warn",
-        sourceLayer: "data-foundation",
-        venue: "binance",
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        streamKey: "BINANCE:BTC-USDT-PERP:1d",
-        message: "Session history fetch failed for BINANCE:BTC-USDT-PERP (1d)",
-        metadata: { timeframe: "1d", source: "fetch" },
-      });
+      clock += 61_000;
+      banActive = false;
+      const recoveredBars = await (feed1 as MultiVenueMarketFeed).fetchHistoricalBars(
+        btcPerp1,
+        "1m",
+        { limit: 1 },
+      );
+      expect(recoveredBars).toHaveLength(1);
+
+      clock += 30_000;
+      daemon1.healthMonitor.tick();
+      expect(
+        daemon1.healthMonitor.listAnomalies({
+          code: "RATE_LIMIT_IP_BANNED",
+          status: "active",
+        }),
+      ).toHaveLength(0);
+      expect(
+        daemon1.healthMonitor.listAnomalies({
+          code: "RATE_LIMIT_IP_BANNED",
+          status: "resolved",
+        }),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            streamKey: "binance:fapi",
+            resolutionReason: "clean_response",
+          }),
+        ]),
+      );
+
+      // Leave an active fault on shutdown -> next process archives it as process_restarted
+      banActive = true;
+      await expect(
+        (feed1 as MultiVenueMarketFeed).fetchHistoricalBars(btcPerp1, "1m", { limit: 1 }),
+      ).rejects.toThrow(/418/);
+      expect(
+        daemon1.healthMonitor.listAnomalies({
+          code: "RATE_LIMIT_IP_BANNED",
+          status: "active",
+        }),
+      ).toHaveLength(1);
     } finally {
       await daemon1.stop();
     }
@@ -386,76 +454,8 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
     });
     cleanups.push(() => daemon2.stop());
 
-    // Ephemeral session fetch failure from prior run must already be cleared on startup
-    expect(
-      daemon2.healthMonitor.listAnomalies({
-        code: "DATA_GAP_OR_DEGRADED",
-        status: "active",
-      }),
-    ).toHaveLength(0);
-    expect(
-      daemon2.healthMonitor.listAnomalies({
-        code: "DATA_GAP_OR_DEGRADED",
-        status: "resolved",
-      }),
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          streamKey: "BINANCE:BTC-USDT-PERP:1d",
-          resolutionReason: "session_reset_on_startup",
-        }),
-      ]),
-    );
-
-    // Restored RATE_LIMIT_IP_BANNED stays active until a clean probe succeeds and 30s auto-resolve elapses
-    expect(
-      daemon2.healthMonitor.listAnomalies({
-        code: "RATE_LIMIT_IP_BANNED",
-        status: "active",
-      }),
-    ).toHaveLength(1);
-
-    const feed2 = (daemon2.dataFoundation as unknown as { feed: MultiVenueMarketFeed }).feed;
-    const binanceFeed2 = (
-      feed2 as unknown as { binanceFeed: { fetchFn: BinanceFetchLike } }
-    ).binanceFeed;
-    binanceFeed2.fetchFn = async () => ({
-      ok: true,
-      status: 200,
-      headers: makeHeaders(),
-      json: async () => [
-        [
-          clock - 60_000,
-          "50000",
-          "50100",
-          "49900",
-          "50050",
-          "5",
-          clock - 1,
-          "250000",
-          10,
-          "3",
-          "150000",
-          "0",
-        ],
-      ],
-      text: async () => "[]",
-      arrayBuffer: async () => new ArrayBuffer(0),
-    });
-
-    const btcPerp2 = daemon2.dataFoundation.instruments.get("BINANCE:BTC-USDT-PERP")!;
-    const recoveredBars = await feed2.fetchHistoricalBars(btcPerp2, "1m", { limit: 1 });
-    expect(recoveredBars).toHaveLength(1);
-
-    clock += 30_000;
-    daemon2.healthMonitor.tick();
-
-    expect(
-      daemon2.healthMonitor.listAnomalies({
-        code: "RATE_LIMIT_IP_BANNED",
-        status: "active",
-      }),
-    ).toHaveLength(0);
+    expect(daemon2.healthMonitor.getSummary().status).toBe("healthy");
+    expect(daemon2.healthMonitor.listAnomalies({ status: "active" })).toHaveLength(0);
     expect(
       daemon2.healthMonitor.listAnomalies({
         code: "RATE_LIMIT_IP_BANNED",
@@ -465,10 +465,9 @@ describe("TalariaDaemon SystemHealthMonitor Composition Root (Ticket 05)", () =>
       expect.arrayContaining([
         expect.objectContaining({
           streamKey: "binance:fapi",
-          resolutionReason: "clean_response",
+          resolutionReason: "process_restarted",
         }),
       ]),
     );
-    expect(daemon2.healthMonitor.getSummary().status).toBe("healthy");
   });
 });
