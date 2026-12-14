@@ -91,4 +91,35 @@ describe('bar-overlap-efficiency classic indicator', () => {
         expect(bridged.plots.map((p) => p.key)).toEqual(['overlap', 'efficiency']);
         expect(Number(bridged.plots[0]!.values[15])).toBeGreaterThanOrEqual(0.75);
     });
+
+    it('uses calibrated 0.55 default barbedWireLevel and flags 0.55..0.75 overlap bars', () => {
+        const defaultInput = spec!.inputs.find((i) => i.key === 'barbedWireLevel');
+        expect(defaultInput?.defval).toBe(0.55);
+
+        // Adjacent bars with ~60% overlap: [100..108] then [103..111] -> union=11, overlap=5 -> ~0.4545;
+        // use alternating [100..110] and [102..112] -> overlap = 8 / 12 = 0.6667 (in [0.55, 0.75))
+        const start = 1_700_000_000_000;
+        const midChopBars: OHLCV[] = Array.from({ length: 16 }, (_, i) => {
+            const shift = i % 2 === 0 ? 0 : 2;
+            const low = 100 + shift;
+            const high = 110 + shift;
+            return {
+                time: start + i * 60_000,
+                open: low + 2,
+                high,
+                low,
+                close: high - 2,
+                volume: 1_000,
+            };
+        });
+
+        const out = spec!.compute(midChopBars, { length: 10 });
+        const overlapPlot = out.plots.find((p) => p.key === 'overlap')!;
+        const bwLevel = out.levels?.find((l) => l.key === 'barbedWire');
+
+        expect(bwLevel?.price).toBe(0.55);
+        expect(overlapPlot.values[15]!).toBeGreaterThanOrEqual(0.55);
+        expect(overlapPlot.values[15]!).toBeLessThan(0.75);
+        expect(overlapPlot.colors?.[15]).toBe('#f23645');
+    });
 });

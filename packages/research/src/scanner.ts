@@ -29,6 +29,7 @@ import {
 import {
   computeBarCloseTs,
   createPluginReadonlyContext,
+  type ChartOverlayPrimitive,
   type PluginComputedResult,
 } from "@talaria/plugin-sdk";
 import {
@@ -77,6 +78,17 @@ export class ResearchScanCancelledError extends Error {
   constructor(message = "Historical scan cancelled") {
     super(message);
     this.name = "ResearchScanCancelledError";
+  }
+}
+
+function overlayDedupSignature(overlay: ChartOverlayPrimitive): string {
+  switch (overlay.geometry.kind) {
+    case "key_level":
+      return `${overlay.key}|${overlay.geometry.price}|${overlay.geometry.startTs ?? ""}`;
+    case "zone":
+      return `${overlay.key}|${overlay.geometry.lowerPrice}|${overlay.geometry.upperPrice}|${overlay.geometry.startTs}`;
+    default:
+      return overlay.key;
   }
 }
 
@@ -729,7 +741,7 @@ export class ResearchScanner {
           : (result.overlays ?? []);
         const seenOverlays = seenOverlayKeysByPlugin.get(plugin.manifest.id)!;
         for (const ov of overlays) {
-          seenOverlays.add(ov.key);
+          seenOverlays.add(overlayDedupSignature(ov));
         }
         const seenSignals = seenSignalKeysByPlugin.get(plugin.manifest.id)!;
         for (const sig of result.signals ?? []) {
@@ -807,10 +819,11 @@ export class ResearchScanner {
         const pluginHits = hitsByPlugin.get(pluginId)!;
 
         for (const overlay of overlays) {
-          if (seenOverlays.has(overlay.key)) {
+          const overlaySig = overlayDedupSignature(overlay);
+          if (seenOverlays.has(overlaySig)) {
             continue;
           }
-          seenOverlays.add(overlay.key);
+          seenOverlays.add(overlaySig);
           if (
             !isEvaluableStructureKind(overlay.kind) ||
             !hasForwardStructureProjection(overlay.geometry, bar.tsEvent)

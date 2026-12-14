@@ -2036,4 +2036,134 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       { pluginId: "signal.liquidity-sweep", enabled: true, params: { requireChochOnly: false } },
     ]);
   });
+
+  it("renders adaptive-level-commander bundle and toggles indicator.market-regime cleanly", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+
+    let bundlePlugins: PluginDescriptor[] = [
+      {
+        manifest: { id: "indicator.market-regime", version: "0.1.0", kind: "indicator", displayName: "Market Regime & BFTR", paramsSchema: {} },
+        config: { pluginId: "indicator.market-regime", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.swing-key-level", version: "1.0.0", kind: "structure", displayName: "Swing Key Levels", paramsSchema: {} },
+        config: { pluginId: "structure.swing-key-level", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.bos-choch", version: "1.0.0", kind: "structure", displayName: "BOS / CHoCH", paramsSchema: {} },
+        config: { pluginId: "structure.bos-choch", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.nison-zones", version: "0.1.0", kind: "structure", displayName: "Nison Zones", paramsSchema: {} },
+        config: { pluginId: "structure.nison-zones", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.trading-range", version: "0.1.0", kind: "structure", displayName: "Trading Range", paramsSchema: {} },
+        config: { pluginId: "structure.trading-range", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.three-line-break", version: "0.1.0", kind: "indicator", displayName: "Three-Line Break", paramsSchema: {} },
+        config: { pluginId: "indicator.three-line-break", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.renko-state", version: "0.1.0", kind: "indicator", displayName: "Renko State", paramsSchema: {} },
+        config: { pluginId: "indicator.renko-state", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.kagi-state", version: "0.1.0", kind: "indicator", displayName: "Kagi State", paramsSchema: {} },
+        config: { pluginId: "indicator.kagi-state", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+    ];
+
+    const nativeStudies: NativeIndicatorInfo[] = [
+      { type: "bar-overlap-efficiency", title: "Bar Overlap", supported: true, present: false },
+      { type: "choppiness-index", title: "CHOP", supported: true, present: false },
+      { type: "average-true-range", title: "ATR", supported: true, present: false },
+      { type: "disparity-index", title: "Disparity", supported: true, present: false },
+    ];
+    const activeNativeHandles = new Map<string, { id: string; nativeType: string; remove: () => void }>();
+
+    const origCreate = spy.createWorkspace;
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: Parameters<typeof origCreate>[1]) => {
+      const ws = origCreate(container, options);
+      const cell = ws.cells()[0]!;
+      const chartAny = cell.chart as unknown as {
+        availableNativeIndicators: () => Promise<NativeIndicatorInfo[]>;
+        indicators: () => Array<{ id: string; nativeType: string; remove: () => void }>;
+      };
+      chartAny.availableNativeIndicators = async () =>
+        nativeStudies.map((s) => ({
+          ...s,
+          present: activeNativeHandles.has(s.type),
+        }));
+      chartAny.indicators = () => Array.from(activeNativeHandles.values());
+      spy.addNativeIndicator.mockImplementation((type: string) => {
+        activeNativeHandles.set(type, {
+          id: `h-${type}`,
+          nativeType: type,
+          remove: () => {
+            activeNativeHandles.delete(type);
+          },
+        });
+      });
+      return ws;
+    });
+
+    const recordedUpdates: Array<readonly { pluginId: string; enabled: boolean; params: Record<string, unknown> }[]> = [];
+    const togglePluginsBatch = vi.fn(
+      async (updates: readonly { pluginId: string; enabled: boolean; params: Record<string, unknown> }[]) => {
+        recordedUpdates.push(updates);
+        bundlePlugins = bundlePlugins.map((p) => {
+          const hit = updates.find((u) => u.pluginId === p.manifest.id);
+          return hit
+            ? { ...p, config: { pluginId: hit.pluginId, enabled: hit.enabled, params: hit.params, updatedTs: 1_700_000_001_000 } }
+            : p;
+        });
+      },
+    );
+
+    const buildUi = () => (
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          theme: "dark",
+          plugins: bundlePlugins,
+          togglePluginsBatch,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>
+    );
+
+    const { rerender } = render(buildUi());
+    const override = topbarActionOverride("indicators")!;
+    await act(async () => {
+      override.run(spy.getContext());
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-card-adaptive-level-commander")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-bundle-count-adaptive-level-commander").textContent).toBe("0/12");
+    });
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-bundle-enable-adaptive-level-commander"));
+    });
+    expect(togglePluginsBatch).toHaveBeenCalledTimes(1);
+    expect(recordedUpdates[0]?.some((u) => u.pluginId === "indicator.market-regime" && u.enabled)).toBe(true);
+    rerender(buildUi());
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-adaptive-level-commander").textContent).toBe("12/12");
+    });
+  });
 });

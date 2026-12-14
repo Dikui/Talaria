@@ -11,13 +11,111 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  type AgentReplaySessionRecord,
   type BacktestJobRecord,
+  type ExecutionInterventionReceipt,
   type PositionRound,
   type ProposalDraft,
   type SubAccountSummary,
 } from "@talaria/types";
 import { TwoPhaseLedger } from "@talaria/core";
 import { startTalariaDaemon } from "../src/daemon.js";
+
+const WORKSPACE_PLUGINS_DIR = path.resolve(import.meta.dirname, "../../../plugins");
+
+async function callDaemonMcp(params: {
+  readonly url: string;
+  readonly bearer: string;
+  readonly sessionId?: string;
+  readonly method: string;
+  readonly rpcParams?: Record<string, unknown>;
+  readonly id?: number;
+}): Promise<{ readonly sessionId: string | null; readonly payload: Record<string, unknown> }> {
+  const res = await fetch(params.url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${params.bearer}`,
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      ...(params.sessionId ? { "mcp-session-id": params.sessionId } : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      ...(params.id !== undefined ? { id: params.id } : {}),
+      method: params.method,
+      params: params.rpcParams ?? {},
+    }),
+  });
+  expect(res.status).toBeGreaterThanOrEqual(200);
+  expect(res.status).toBeLessThan(300);
+  const nextSessionId = res.headers.get("mcp-session-id") ?? params.sessionId ?? null;
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("text/event-stream")) {
+    const raw = await res.text();
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        const jsonPart = line.slice("data:".length).trim();
+        if (jsonPart) {
+          return { sessionId: nextSessionId, payload: JSON.parse(jsonPart) as Record<string, unknown> };
+        }
+      }
+    }
+    return { sessionId: nextSessionId, payload: {} };
+  }
+  const text = await res.text();
+  return {
+    sessionId: nextSessionId,
+    payload: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+  };
+}
+
+async function initMcpHttpSession(url: string, bearer: string): Promise<string> {
+  const init = await callDaemonMcp({
+    url,
+    bearer,
+    id: 1,
+    method: "initialize",
+    rpcParams: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "adaptive-commander-e2e", version: "1.0.0" },
+    },
+  });
+  expect(init.sessionId).toBeTruthy();
+  await callDaemonMcp({
+    url,
+    bearer,
+    sessionId: init.sessionId!,
+    method: "notifications/initialized",
+  });
+  return init.sessionId!;
+}
+
+async function callMcpToolJson<T = unknown>(params: {
+  readonly url: string;
+  readonly bearer: string;
+  readonly sessionId: string;
+  readonly name: string;
+  readonly args?: Record<string, unknown>;
+  readonly id?: number;
+}): Promise<{ readonly isError?: boolean; readonly data: T }> {
+  const rpc = await callDaemonMcp({
+    url: params.url,
+    bearer: params.bearer,
+    sessionId: params.sessionId,
+    id: params.id ?? 2,
+    method: "tools/call",
+    rpcParams: { name: params.name, arguments: params.args ?? {} },
+  });
+  const result = rpc.payload.result as {
+    isError?: boolean;
+    content: Array<{ type: string; text: string }>;
+  };
+  return {
+    isError: result.isError,
+    data: JSON.parse(result.content[0]!.text) as T,
+  };
+}
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -220,6 +318,389 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     await activeDaemon.stop();
     activeDaemon = undefined as never;
     const auditDb = new TwoPhaseLedger({ dbPath: ledgerPath });
+    const audit = auditDb.verifyAllTransfersBalanced();
+    expect(audit.unbalancedTransferIds).toEqual([]);
+    expect(audit.globalSum).toBe("0");
+    auditDb.close();
+  });
+
+  it("runs Adaptive Commander Phase 2 E2E: 20 plugins + alerts + MCP trade_plan -> Paper partial reduce/BE/close + Journal + Sandboxed Replay", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.stop());
+
+    const baseUrl = daemon.descriptor.baseUrl;
+    const mcpUrl = daemon.descriptor.mcpUrl;
+    const humanAuth = { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` };
+    const agentAuth = { authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}` };
+
+    // Activate Paper execution mode
+    const modeRes = await fetch(`${baseUrl}/api/system/mode`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "ACTIVE", reason: "Adaptive Commander Phase 2 E2E" }),
+    });
+    expect(modeRes.status).toBe(200);
+
+    // Connect EXTERNAL_AGENT over Streamable HTTP /mcp
+    const mcpSessionId = await initMcpHttpSession(mcpUrl, daemon.descriptor.tokens.EXTERNAL_AGENT);
+
+    // 1. list_plugins exposes all 20 built-in non-classic plugins including indicator.market-regime
+    const pluginsCall = await callMcpToolJson<Array<{ manifest: { id: string }; classic?: boolean }>>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "list_plugins",
+      id: 10,
+    });
+    expect(pluginsCall.isError).toBeFalsy();
+    const nonClassic = pluginsCall.data.filter((p) => !p.classic);
+    expect(nonClassic).toHaveLength(20);
+    expect(nonClassic.some((p) => p.manifest.id === "indicator.market-regime")).toBe(true);
+
+    // 2. freeze_or_get_snapshot + upsert_alert for regime signal & key-level touch
+    const snapCall = await callMcpToolJson<{ snapshotId: string; view: { bars: Array<{ close: string }> } }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "freeze_or_get_snapshot",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: daemon.demoCutoffTs,
+        limitBars: 20,
+      },
+      id: 11,
+    });
+    expect(snapCall.isError).toBeFalsy();
+    const snapshotId = snapCall.data.snapshotId;
+    const latestClose = snapCall.data.view.bars.at(-1)?.close ?? "50000";
+
+    const regimeAlertCall = await callMcpToolJson<{ alertId: string; source: string }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "upsert_alert",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        name: "AI Regime Whipsaw Guard",
+        condition: {
+          kind: "plugin_signal",
+          pluginId: "indicator.market-regime",
+          signalName: "regime_whipsaw_chop",
+        },
+        snapshotId,
+      },
+      id: 12,
+    });
+    expect(regimeAlertCall.isError).toBeFalsy();
+    expect(regimeAlertCall.data.source).toBe("AI");
+
+    const keyLevelAlertCall = await callMcpToolJson<{ alertId: string }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "upsert_alert",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        name: "AI Key Level Resistance",
+        condition: {
+          kind: "price_cross_above",
+          threshold: String(Math.round(Number(latestClose) * 1.04)),
+        },
+        snapshotId,
+      },
+      id: 13,
+    });
+    expect(keyLevelAlertCall.isError).toBeFalsy();
+
+    // 3. get_execution_account_summary + preview_position_sizing + submit_trade_plan_draft
+    const acctCall = await callMcpToolJson<SubAccountSummary>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "get_execution_account_summary",
+      args: { subAccountId: "paper-default" },
+      id: 14,
+    });
+    expect(acctCall.isError).toBeFalsy();
+    expect(acctCall.data.config.mode).toBe("paper");
+
+    const slPrice = (Number(latestClose) * 0.98).toFixed(1);
+    const tp1Price = (Number(latestClose) * 1.04).toFixed(1);
+    const sizingCall = await callMcpToolJson<{ qty: string; estimatedLeverage: string }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "preview_position_sizing",
+      args: {
+        subAccountId: "paper-default",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: latestClose,
+        stopLossPrice: slPrice,
+        takeProfitPrice: tp1Price,
+        sizingMode: "r_unit",
+        rUnitPct: "0.5",
+        leverage: 3,
+      },
+      id: 15,
+    });
+    expect(sizingCall.isError).toBeFalsy();
+    expect(Number(sizingCall.data.qty)).toBeGreaterThan(0);
+
+    const draftCall = await callMcpToolJson<ProposalDraft>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "submit_trade_plan_draft",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        snapshotId,
+        title: "AI Adaptive 4H Breakout Plan",
+        rationale: "4H BFTR healthy + key level breakout",
+        evidenceRefs: [`${snapshotId}#bar`],
+        payload: {
+          subAccountId: "paper-default",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: latestClose,
+          stopLossPrice: slPrice,
+          takeProfitTargets: [{ price: tp1Price, ratioPct: "50", label: "T1_1D_WALL" }],
+          trailingStop: { enabled: true, callbackPct: "3" },
+          sizingMode: "r_unit",
+          rUnitPct: "0.5",
+          leverage: 3,
+          marginMode: "isolated",
+          validUntilTs: Date.now() + 600_000,
+        },
+      },
+      id: 16,
+    });
+    expect(draftCall.isError).toBeFalsy();
+    const draft = draftCall.data;
+
+    // EXTERNAL_AGENT cannot self-approve or execute interventions
+    const agentApprove = await fetch(`${baseUrl}/api/drafts/${draft.draftId}/review`, {
+      method: "POST",
+      headers: { ...agentAuth, "content-type": "application/json" },
+      body: JSON.stringify({ decision: "APPROVED" }),
+    });
+    expect(agentApprove.status).toBe(403);
+
+    // 4. HUMAN approves -> PaperExecutionAdapter fills -> REDUCE_RATIO(50%) -> MOVE_TO_BREAKEVEN -> CLOSE_ALL
+    const approveRes = await fetch(`${baseUrl}/api/drafts/${draft.draftId}/review`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        decision: "APPROVED",
+        expectedVersion: draft.version,
+        expectedContentHash: draft.contentHash,
+      }),
+    });
+    expect(approveRes.status).toBe(200);
+    const approved = (await approveRes.json()) as {
+      executionResult: { round: PositionRound };
+    };
+    const roundId = approved.executionResult.round.roundId;
+
+    const roundsCall = await callMcpToolJson<PositionRound[]>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "list_execution_rounds",
+      args: { subAccountId: "paper-default", activeOnly: true },
+      id: 17,
+    });
+    expect(roundsCall.data.some((r) => r.roundId === roundId)).toBe(true);
+
+    // Push +2.5% tick (+1.25R profit, below 4% TP1) so MOVE_TO_BREAKEVEN passes minProfitRForBreakeven guard
+    const profitTickPrice = (Number(latestClose) * 1.025).toFixed(1);
+    const tickTs = daemon.demoCutoffTs + 60_000;
+    await daemon.core.processMarketTick({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: tickTs,
+      tsAvailable: tickTs + 60_000,
+      isBarClosed: true,
+      bar: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: tickTs,
+        tsAvailable: tickTs + 60_000,
+        open: latestClose as never,
+        high: profitTickPrice as never,
+        low: latestClose as never,
+        close: profitTickPrice as never,
+        volume: "50" as never,
+        isClosed: true,
+      },
+    });
+
+    const refreshSeq = async () => {
+      const rounds = (await (
+        await fetch(`${baseUrl}/api/execution/rounds?subAccountId=paper-default`, {
+          headers: humanAuth,
+        })
+      ).json()) as PositionRound[];
+      return rounds.find((r) => r.roundId === roundId)!.ledgerSeq;
+    };
+
+    const reduceRes = await fetch(`${baseUrl}/api/execution/intervene`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        commandId: "cmd-cmdr-reduce",
+        subAccountId: "paper-default",
+        roundId,
+        kind: "REDUCE_RATIO",
+        reduceRatioPct: "50",
+        basedOnLedgerSeq: await refreshSeq(),
+        actorId: "human-1",
+        tsUtc: tickTs + 1000,
+      }),
+    });
+    expect(reduceRes.status).toBe(200);
+    expect(((await reduceRes.json()) as ExecutionInterventionReceipt).status).toBe("APPLIED");
+
+    const beRes = await fetch(`${baseUrl}/api/execution/intervene`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        commandId: "cmd-cmdr-be",
+        subAccountId: "paper-default",
+        roundId,
+        kind: "MOVE_TO_BREAKEVEN",
+        basedOnLedgerSeq: await refreshSeq(),
+        actorId: "human-1",
+        tsUtc: tickTs + 2000,
+      }),
+    });
+    expect(beRes.status).toBe(200);
+    expect(((await beRes.json()) as ExecutionInterventionReceipt).status).toBe("APPLIED");
+
+    const closeRes = await fetch(`${baseUrl}/api/execution/intervene`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        commandId: "cmd-cmdr-close",
+        subAccountId: "paper-default",
+        roundId,
+        kind: "CLOSE_ALL",
+        basedOnLedgerSeq: await refreshSeq(),
+        actorId: "human-1",
+        tsUtc: tickTs + 3000,
+      }),
+    });
+    expect(closeRes.status).toBe(200);
+
+    const journalCall = await callMcpToolJson<{ summary: { totalTrades: number }; entries: unknown[] }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "list_trade_journal",
+      args: { subAccountId: "paper-default" },
+      id: 18,
+    });
+    expect(journalCall.data.summary.totalTrades).toBeGreaterThanOrEqual(1);
+
+    // 5. Sandboxed AgentReplay over /mcp?replaySessionId=<id> exposes regime + key levels with anonymization
+    const replayStartTs = daemon.demoCutoffTs - 60 * 3_600_000;
+    const replayEndTs = daemon.demoCutoffTs - 3_600_000;
+    const createReplayCall = await callMcpToolJson<AgentReplaySessionRecord>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "create_agent_replay_session",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        startTs: replayStartTs,
+        endTs: replayEndTs,
+        warmupBars: 25,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 5,
+        anonymize: { enabled: true, aliasSymbol: "ANON-CMD", normalizePriceBase: "100" },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: "0.5",
+          fixedStopLossPct: "2",
+          takeProfitRR: "2",
+        },
+      },
+      id: 19,
+    });
+    expect(createReplayCall.isError).toBeFalsy();
+    const replaySessionId = createReplayCall.data.sessionId;
+
+    const sandboxUrl = `${mcpUrl}?replaySessionId=${encodeURIComponent(replaySessionId)}`;
+    const sandboxSessionId = await initMcpHttpSession(
+      sandboxUrl,
+      daemon.descriptor.tokens.EXTERNAL_AGENT,
+    );
+    const sandboxToolsRpc = await callDaemonMcp({
+      url: sandboxUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: sandboxSessionId,
+      method: "tools/list",
+      id: 20,
+    });
+    const sandboxToolNames = (
+      (sandboxToolsRpc.payload.result as { tools: Array<{ name: string }> }).tools
+    ).map((t) => t.name);
+    expect(sandboxToolNames.sort()).toEqual([
+      "cancel_agent_replay_session",
+      "get_agent_replay_session",
+      "submit_agent_replay_decision",
+    ]);
+
+    const getReplayCall = await callMcpToolJson<AgentReplaySessionRecord>({
+      url: sandboxUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: sandboxSessionId,
+      name: "get_agent_replay_session",
+      args: { sessionId: replaySessionId },
+      id: 21,
+    });
+    const wakeup = getReplayCall.data.pendingWakeup!;
+    expect(wakeup).toBeTruthy();
+    expect(wakeup.marketRegime).toBeDefined();
+    expect(wakeup.higherTfRegime).toBeDefined();
+    expect(wakeup.keyLevels?.length).toBeGreaterThan(0);
+    expect(JSON.stringify(getReplayCall.data)).toContain("ANON-CMD");
+    expect(JSON.stringify(getReplayCall.data)).not.toContain("BTC");
+    expect(JSON.stringify(getReplayCall.data)).not.toContain("BINANCE");
+
+    const stepCall = await callMcpToolJson<AgentReplaySessionRecord>({
+      url: sandboxUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: sandboxSessionId,
+      name: "submit_agent_replay_decision",
+      args: {
+        sessionId: replaySessionId,
+        action: "OPEN_PLAN",
+        direction: "long",
+        rationale: "Sandboxed Adaptive Commander long",
+      },
+      id: 22,
+    });
+    expect(stepCall.isError).toBeFalsy();
+    expect(stepCall.data.activeRunTraces.length).toBe(1);
+
+    // Zero-sum ledger check after full E2E
+    await daemon.stop();
+    const auditDb = new TwoPhaseLedger({ dbPath: path.join(dataDir, "execution_ledger.sqlite") });
     const audit = auditDb.verifyAllTransfersBalanced();
     expect(audit.unbalancedTransferIds).toEqual([]);
     expect(audit.globalSum).toBe("0");

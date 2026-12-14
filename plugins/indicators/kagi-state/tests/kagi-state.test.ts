@@ -94,4 +94,22 @@ describe("@talaria/plugin-kagi-state", () => {
     expect(() => kagiStatePlugin.validateParams?.({ breakoutLevel: 4 })).toThrow(RangeError);
     expect(() => kagiStatePlugin.validateParams?.({ extremePivotCount: 3 })).toThrow(RangeError);
   });
+
+  it("handles 2,500+ alternating bars in linear time without quadratic degradation", () => {
+    const closes: string[] = [];
+    for (let i = 0; i < 2600; i += 1) {
+      const wave = Math.sin(i * 0.22) * 120 + (i % 6 === 0 ? 90 : -90);
+      closes.push((10_000 + wave).toFixed(1));
+    }
+    const t0 = Date.now();
+    const res = kagiStatePlugin.compute(createPluginReadonlyContext(makeView(closes)), {
+      reversalMode: "atr",
+      atrMult: assertDecimalStr("1.5"),
+    });
+    const elapsedMs = Date.now() - t0;
+
+    expect(res.series?.kagiState?.length).toBe(2600);
+    expect((res.signals ?? []).length).toBeGreaterThan(20);
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
 });

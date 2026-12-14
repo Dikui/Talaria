@@ -587,4 +587,216 @@ describe("Agent Historical Replay Engine", () => {
       await manager2.dispose();
     }
   });
+
+  it("populates strictly causal marketRegime, higherTfRegime, and keyLevels with zero look-ahead and anonymization safety", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_006_400_000; // exact UTC hour & 4h boundary
+    const bars1h = generateRandomWalkBars({
+      seed: 404,
+      barCount: 220,
+      instrumentId: instrument.instrumentId,
+      timeframe: "1h",
+      startTs,
+      initialPrice: 50_000,
+      volatilityPerBar: 0.006,
+      priceDecimals: 1,
+    });
+    const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir, includeClassic: false });
+    await registry.reload();
+    expect(registry.get("indicator.market-regime")).toBeDefined();
+
+    // 1. Full dataset wakeup at barIndex = 140
+    const dfFull = makeFakeDf({ instrument, barsPrimary: bars1h, bars1m: [] });
+    const managerFull = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: dfFull, registry }),
+    });
+    // 2. Prefix-truncated dataset ending right after signal barIndex=140 (bar 141 is entry arrival slot)
+    const truncatedBars = bars1h.slice(0, 142);
+    const dfTrunc = makeFakeDf({ instrument, barsPrimary: truncatedBars, bars1m: [] });
+    const managerTrunc = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: dfTrunc, registry }),
+    });
+    // 3. Future-mutated dataset (bars 141..219 multiplied by 3x)
+    const mutatedBars = bars1h.map((b, idx) =>
+      idx <= 140
+        ? b
+        : {
+            ...b,
+            open: assertDecimalStr(String(Number(b.open) * 3)),
+            high: assertDecimalStr(String(Number(b.high) * 3)),
+            low: assertDecimalStr(String(Number(b.low) * 3)),
+            close: assertDecimalStr(String(Number(b.close) * 3)),
+          },
+    );
+    const dfMut = makeFakeDf({ instrument, barsPrimary: mutatedBars, bars1m: [] });
+    const managerMut = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: dfMut, registry }),
+    });
+
+    try {
+      const commonReq = {
+        instrumentId: instrument.instrumentId,
+        timeframe: "1h" as const,
+        startTs,
+        warmupBars: 140,
+        driverMode: "external_mcp" as const,
+        triggerMode: "bar_close" as const,
+        decisionStrideBars: 1,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET" as const,
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      };
+
+      const sessFull = await managerFull.createSession({
+        ...commonReq,
+        endTs: bars1h[bars1h.length - 1]!.tsEvent,
+      });
+      const sessTrunc = await managerTrunc.createSession({
+        ...commonReq,
+        endTs: truncatedBars[truncatedBars.length - 1]!.tsAvailable,
+      });
+      const sessMut = await managerMut.createSession({
+        ...commonReq,
+        endTs: mutatedBars[mutatedBars.length - 1]!.tsEvent,
+      });
+
+      const wFull = sessFull.pendingWakeup!;
+      const wTrunc = sessTrunc.pendingWakeup!;
+      const wMut = sessMut.pendingWakeup!;
+
+      // Multi-TF Regime + Key Levels populated cleanly
+      expect(wFull.marketRegime).toBeDefined();
+      expect(wFull.marketRegime!.timeframe).toBe("1h");
+      expect(wFull.marketRegime!.regimeCode).toBeGreaterThanOrEqual(-2);
+      expect(wFull.marketRegime!.regimeCode).toBeLessThanOrEqual(2);
+      expect(wFull.higherTfRegime).toBeDefined();
+      expect(wFull.higherTfRegime!.timeframe).toBe("4h");
+      expect(wFull.keyLevels?.length).toBeGreaterThan(0);
+      expect(wFull.keyLevels!.length).toBeLessThanOrEqual(8);
+      expect(wFull.keyLevels!.some((l) => l.timeframe === "1h")).toBe(true);
+      expect(wFull.keyLevels!.some((l) => l.timeframe === "4h")).toBe(true);
+      expect(wFull.promptSummary).toContain("Regime(1h)=");
+      expect(wFull.promptSummary).toContain("HTF(4h)=");
+      expect(wFull.promptSummary).toContain("Levels=[");
+
+      // Zero Look-Ahead: barIndex=140 wakeup is bit-identical across full, truncated, and future-mutated series
+      expect(wFull.displayCutoffTs).toBe(wTrunc.displayCutoffTs);
+      expect(wFull.displayCutoffTs).toBe(wMut.displayCutoffTs);
+      expect(wFull.marketRegime).toEqual(wTrunc.marketRegime);
+      expect(wFull.higherTfRegime).toEqual(wTrunc.higherTfRegime);
+      expect(wFull.keyLevels).toEqual(wTrunc.keyLevels);
+      expect(wFull.marketRegime).toEqual(wMut.marketRegime);
+      expect(wFull.higherTfRegime).toEqual(wMut.higherTfRegime);
+      expect(wFull.keyLevels).toEqual(wMut.keyLevels);
+      expect(wFull.promptSummary).toBe(wMut.promptSummary);
+
+      // Anonymized non-leakage on 1h+4h wakeup context
+      const sessAnon = await managerFull.createSession({
+        ...commonReq,
+        endTs: bars1h[bars1h.length - 1]!.tsEvent,
+        anonymize: {
+          enabled: true,
+          aliasSymbol: "ASSET-X",
+          normalizePriceBase: assertDecimalStr("100"),
+        },
+      });
+      const wAnon = sessAnon.pendingWakeup!;
+      const serialized = JSON.stringify(wAnon);
+      expect(serialized).toContain("ASSET-X");
+      expect(serialized).not.toContain("BTC");
+      expect(serialized).not.toContain("BINANCE");
+      expect(serialized).not.toContain("2023");
+      expect(serialized).not.toContain("2024");
+      expect(wAnon.keyLevels?.length).toBeGreaterThan(0);
+      for (const lv of wAnon.keyLevels!) {
+        expect(Number(lv.price)).toBeGreaterThan(50);
+        expect(Number(lv.price)).toBeLessThan(200);
+      }
+
+      // Graceful fallback when indicator.market-regime is NOT registered
+      const emptyRegManager = new AgentReplayManager({
+        backtestEngine: new BacktestEngine({
+          dataFoundation: dfFull,
+          registry: new PluginRegistry({ includeClassic: false }),
+        }),
+      });
+      try {
+        const sessNoReg = await emptyRegManager.createSession({
+          ...commonReq,
+          endTs: bars1h[bars1h.length - 1]!.tsEvent,
+        });
+        expect(sessNoReg.status).toBe("awaiting_decision");
+        expect(sessNoReg.pendingWakeup?.marketRegime).toBeUndefined();
+        expect(sessNoReg.pendingWakeup?.higherTfRegime).toBeUndefined();
+        expect(sessNoReg.pendingWakeup?.keyLevels?.length).toBeGreaterThan(0);
+      } finally {
+        await emptyRegManager.dispose();
+      }
+    } finally {
+      await managerFull.dispose();
+      await managerTrunc.dispose();
+      await managerMut.dispose();
+    }
+  });
+
+  it("executes BacktestEngine cleanly with indicator.market-regime condition + look-ahead audit", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_006_400_000;
+    const bars1h = generateRandomWalkBars({
+      seed: 515,
+      barCount: 120,
+      instrumentId: instrument.instrumentId,
+      timeframe: "1h",
+      startTs,
+      initialPrice: 50_000,
+      volatilityPerBar: 0.008,
+      priceDecimals: 1,
+    });
+    const df = makeFakeDf({ instrument, barsPrimary: bars1h, bars1m: [] });
+    const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");
+    const registry = new PluginRegistry({ pluginsDir, includeClassic: false });
+    await registry.reload();
+    const engine = new BacktestEngine({ dataFoundation: df, registry });
+
+    const report = await engine.run({
+      instrumentId: instrument.instrumentId,
+      timeframe: "1h",
+      startTs,
+      endTs: bars1h[bars1h.length - 1]!.tsEvent,
+      warmupBars: 65,
+      validation: {},
+      runLookAheadAudit: true,
+      runWarmupDriftAudit: true,
+      strategy: {
+        pluginId: "indicator.market-regime",
+        indicatorConditions: [
+          {
+            kind: "indicator_condition",
+            lhs: {
+              kind: "series",
+              pluginId: "indicator.market-regime",
+              seriesKey: "cleanScore",
+              params: {},
+            },
+            op: "gt",
+            rhs: { kind: "constant", value: assertDecimalStr("0.2") },
+            evaluationMode: "on_bar_close",
+          },
+        ],
+        entryType: "MARKET",
+        rUnitPct: assertDecimalStr("0.5"),
+        stopLossAtrMultiplier: assertDecimalStr("1.5"),
+        takeProfitRR: assertDecimalStr("2"),
+      },
+    });
+
+    expect(report.validation?.lookAheadAuditPassed).toBe(true);
+    expect(report.waterfall.identityResidual).toBe("0");
+    expect(report.trades.length).toBeGreaterThanOrEqual(1);
+  });
 });

@@ -181,6 +181,29 @@ export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [
       "signal.record-sessions",
     ],
   },
+  {
+    id: "adaptive-level-commander",
+    titleZh: "多周期状态自适应总控 (AI)",
+    titleEn: "Adaptive Regime Commander (AI)",
+    descriptionZh: "市场状态+BFTR 传感器 + 多周期关键位 (1D/4H/1H) + 气候加权切换与分段跟踪止盈",
+    descriptionEn: "Market Regime & BFTR + Multi-TF Levels (1D/4H/1H) + Climate-Weighted Allocation & Trailing Exits",
+    nativeStudies: [
+      { type: "bar-overlap-efficiency" },
+      { type: "choppiness-index" },
+      { type: "average-true-range" },
+      { type: "disparity-index" },
+    ],
+    corePluginIds: [
+      "indicator.market-regime",
+      "structure.swing-key-level",
+      "structure.bos-choch",
+      "structure.nison-zones",
+      "structure.trading-range",
+      "indicator.three-line-break",
+      "indicator.renko-state",
+      "indicator.kagi-state",
+    ],
+  },
 ];
 
 export interface TalariaChromeCallbacks {

@@ -321,6 +321,20 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
     },
   },
   {
+    pluginId: "indicator.market-regime",
+    defaultTitle: "Market Regime & BFTR",
+    shortTitle: "Regime",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      regimeCode: { label: "Regime Code (+2..-2)", pane: "subpane", style: "histogram" },
+      bftr: { label: "Breakout Follow-Through Rate (0..1)", pane: "subpane", style: "line" },
+      cleanScore: { label: "Market Cleanliness Score (0..1)", pane: "subpane", style: "line" },
+      volRatio: { label: "ATR Volatility Ratio (Short/Long)", pane: "subpane", style: "line" },
+    },
+  },
+  {
     pluginId: "structure.trading-range",
     defaultTitle: "Trading Range (Double-Test Box)",
     shortTitle: "Range",

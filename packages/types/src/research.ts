@@ -575,6 +575,53 @@ export const AgentReplayWakeupPositionSchema = z.object({
 });
 export type AgentReplayWakeupPosition = z.infer<typeof AgentReplayWakeupPositionSchema>;
 
+export const AGENT_REPLAY_REGIME_LABELS = [
+  "TREND_EXPANSION",
+  "TREND_MODERATE",
+  "WIDE_RANGE",
+  "COMPRESSION",
+  "WHIPSAW_CHOP",
+] as const;
+export const AgentReplayRegimeLabelSchema = z.enum(AGENT_REPLAY_REGIME_LABELS);
+export type AgentReplayRegimeLabel = z.infer<typeof AgentReplayRegimeLabelSchema>;
+
+export const AgentReplayRegimeContextSchema = z.object({
+  timeframe: TimeframeSchema,
+  regimeCode: z.number().int().min(-2).max(2),
+  regimeLabel: AgentReplayRegimeLabelSchema,
+  bftr: DecimalStrSchema,
+  cleanScore: DecimalStrSchema,
+  volRatio: DecimalStrSchema,
+});
+export type AgentReplayRegimeContext = z.infer<typeof AgentReplayRegimeContextSchema>;
+
+export const AGENT_REPLAY_KEY_LEVEL_SOURCES = [
+  "swing_high",
+  "swing_low",
+  "range_high",
+  "range_low",
+  "range_mid",
+] as const;
+export const AgentReplayKeyLevelSourceSchema = z.enum(AGENT_REPLAY_KEY_LEVEL_SOURCES);
+export type AgentReplayKeyLevelSource = z.infer<typeof AgentReplayKeyLevelSourceSchema>;
+
+export const AGENT_REPLAY_KEY_LEVEL_ROLES = [
+  "resistance",
+  "support",
+  "pivot",
+] as const;
+export const AgentReplayKeyLevelRoleSchema = z.enum(AGENT_REPLAY_KEY_LEVEL_ROLES);
+export type AgentReplayKeyLevelRole = z.infer<typeof AgentReplayKeyLevelRoleSchema>;
+
+export const AgentReplayKeyLevelSchema = z.object({
+  timeframe: TimeframeSchema,
+  source: AgentReplayKeyLevelSourceSchema,
+  role: AgentReplayKeyLevelRoleSchema,
+  price: DecimalStrSchema,
+  distancePct: DecimalStrSchema,
+});
+export type AgentReplayKeyLevel = z.infer<typeof AgentReplayKeyLevelSchema>;
+
 export const AgentReplayWakeupPacketSchema = z.object({
   wakeupIndex: z.number().int().positive(),
   runIndex: z.number().int().nonnegative(),
@@ -599,6 +646,9 @@ export const AgentReplayWakeupPacketSchema = z.object({
       title: z.string().min(1),
     }),
   ),
+  marketRegime: AgentReplayRegimeContextSchema.optional(),
+  higherTfRegime: AgentReplayRegimeContextSchema.optional(),
+  keyLevels: z.array(AgentReplayKeyLevelSchema).optional(),
   promptSummary: z.string(),
 });
 export type AgentReplayWakeupPacket = z.infer<typeof AgentReplayWakeupPacketSchema>;

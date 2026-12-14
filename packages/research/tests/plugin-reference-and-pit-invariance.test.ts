@@ -331,7 +331,7 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("enforces prefix-truncation & zero future-leak invariance across all discovered plugins", () => {
     const plugins = registry.list();
-    expect(plugins.length).toBe(11);
+    expect(plugins.length).toBe(20);
 
     const fullCtx = createPluginReadonlyContext(makeView(data, endCutoffTs));
     const fullResults = new Map<string, PluginComputedResult>();
@@ -398,7 +398,7 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("verifies per-bar causal replay and zero future leakage across all signal plugins", { timeout: 15_000 }, () => {
     const signalPlugins = registry.list().filter((p) => p.manifest.kind === "signal");
-    expect(signalPlugins.length).toBe(2);
+    expect(signalPlugins.length).toBe(5);
 
     const anyNeedsDeriv = signalPlugins.some((p) => (p.manifest.dataRequirements?.derivativeKinds?.length ?? 0) > 0);
     const anyNeedsLiq = signalPlugins.some((p) => p.manifest.dataRequirements?.microstructureKinds?.includes("liquidations"));

@@ -1260,6 +1260,38 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
         activePosition: null,
         recentBars: [],
         pluginSignals: [],
+        marketRegime: {
+          timeframe: "1m",
+          regimeCode: 2,
+          regimeLabel: "TREND_EXPANSION",
+          bftr: assertDecimalStr("0.62"),
+          cleanScore: assertDecimalStr("0.78"),
+          volRatio: assertDecimalStr("1.14"),
+        },
+        higherTfRegime: {
+          timeframe: "15m",
+          regimeCode: 1,
+          regimeLabel: "TREND_MODERATE",
+          bftr: assertDecimalStr("0.55"),
+          cleanScore: assertDecimalStr("0.69"),
+          volRatio: assertDecimalStr("1.05"),
+        },
+        keyLevels: [
+          {
+            timeframe: "15m",
+            source: "swing_low",
+            role: "support",
+            price: assertDecimalStr("99.5"),
+            distancePct: assertDecimalStr("-1.73"),
+          },
+          {
+            timeframe: "1m",
+            source: "swing_high",
+            role: "resistance",
+            price: assertDecimalStr("102.8"),
+            distancePct: assertDecimalStr("1.53"),
+          },
+        ],
         promptSummary: "Symbol=ASSET-A",
       },
       runs: [
@@ -1389,6 +1421,11 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     fireEvent.click(within(lab).getByTestId("lab-mode-agent"));
 
     await waitFor(() => expect(within(lab).getByTestId("agent-wakeup-console")).toBeTruthy());
+    expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("TREND_EXPANSION");
+    expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("BFTR 0.62");
+    expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("HTF 15m");
+    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("15m support 99.5");
+    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("1m resistance 102.8");
     expect(within(lab).getByTestId("agent-sandbox-mcp-hint").textContent).toContain(
       "/mcp?replaySessionId=ar-mcp-1",
     );

@@ -881,6 +881,64 @@ export function AgentReplayLabView() {
                 <span>ATR14: {formatReadableDecimal(activeSession.pendingWakeup.atr14, 4)}</span>
                 <span>Equity: {formatReadableDecimal(activeSession.pendingWakeup.equity, 2)}</span>
               </div>
+              {(activeSession.pendingWakeup.marketRegime ||
+                activeSession.pendingWakeup.higherTfRegime) && (
+                <div
+                  className="badge-row mono-small"
+                  data-testid="agent-wakeup-regime"
+                  style={{ marginTop: 4 }}
+                >
+                  {activeSession.pendingWakeup.marketRegime && (
+                    <span className="kind-badge">
+                      {activeSession.pendingWakeup.marketRegime.timeframe} Regime{" "}
+                      {activeSession.pendingWakeup.marketRegime.regimeCode > 0
+                        ? `+${activeSession.pendingWakeup.marketRegime.regimeCode}`
+                        : activeSession.pendingWakeup.marketRegime.regimeCode}{" "}
+                      ({activeSession.pendingWakeup.marketRegime.regimeLabel}) · BFTR{" "}
+                      {formatReadableDecimal(activeSession.pendingWakeup.marketRegime.bftr, 2)} ·
+                      Clean{" "}
+                      {formatReadableDecimal(
+                        activeSession.pendingWakeup.marketRegime.cleanScore,
+                        2,
+                      )}
+                    </span>
+                  )}
+                  {activeSession.pendingWakeup.higherTfRegime && (
+                    <span className="kind-badge">
+                      HTF {activeSession.pendingWakeup.higherTfRegime.timeframe}{" "}
+                      {activeSession.pendingWakeup.higherTfRegime.regimeCode > 0
+                        ? `+${activeSession.pendingWakeup.higherTfRegime.regimeCode}`
+                        : activeSession.pendingWakeup.higherTfRegime.regimeCode}{" "}
+                      ({activeSession.pendingWakeup.higherTfRegime.regimeLabel}) · BFTR{" "}
+                      {formatReadableDecimal(activeSession.pendingWakeup.higherTfRegime.bftr, 2)}
+                    </span>
+                  )}
+                </div>
+              )}
+              {activeSession.pendingWakeup.keyLevels &&
+                activeSession.pendingWakeup.keyLevels.length > 0 && (
+                  <div
+                    className="badge-row mono-small"
+                    data-testid="agent-wakeup-key-levels"
+                    style={{ marginTop: 4 }}
+                  >
+                    {activeSession.pendingWakeup.keyLevels.slice(0, 6).map((lv, idx) => (
+                      <span
+                        key={`${lv.timeframe}-${lv.source}-${idx}`}
+                        className={`kind-badge ${
+                          lv.role === "support"
+                            ? "is-up"
+                            : lv.role === "resistance"
+                              ? "is-down"
+                              : ""
+                        }`}
+                      >
+                        {lv.timeframe} {lv.role} {formatDisplayPrice(lv.price)} (
+                        {Number(lv.distancePct) >= 0 ? `+${lv.distancePct}` : lv.distancePct}%)
+                      </span>
+                    ))}
+                  </div>
+                )}
               <div className="mono-small muted-count" style={{ marginTop: 4 }}>
                 {ar.mcpHintLabel} · {activeSession.pendingWakeup.promptSummary}
               </div>

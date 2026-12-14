@@ -3769,6 +3769,7 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "三线反向突破状态",
   "indicator.renko-state": "砖形图状态 (Renko)",
   "indicator.kagi-state": "钥匙图状态 (Kagi)",
+  "indicator.market-regime": "市场状态与突破延续率 (Regime/BFTR)",
   "classic.bar-overlap-efficiency": "K 线重叠度与推进效率",
   "structure.trading-range": "二次测试箱体与中线",
   "signal.liquidity-sweep": "流动性扫损回收 (2B / 假突破)",
@@ -3866,6 +3867,16 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   maxBreakAtrMult: "最大允许破位 (ATR 倍数)",
   chochWindowBars: "CHoCH 确认窗口 K 线数",
   requireChochOnly: "仅限逆势 CHoCH 反转",
+  erLength: "推进效率周期 (ER)",
+  overlapLength: "K 线重叠统计期",
+  chopLength: "混沌震荡指数期 (CHOP)",
+  adxLength: "趋向指数周期 (ADX)",
+  atrShort: "短期 ATR 窗口",
+  atrLong: "长期 ATR 基准窗口",
+  bftrSwingConfirm: "BFTR 摆动确认 K 线数",
+  bftrHorizon: "突破延续观察窗",
+  bftrWindow: "BFTR 滚动统计样本数",
+  confirmPersist: "状态切换迟滞确认数",
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -3926,6 +3937,12 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
     kagiState: "钥匙图粗阳/细阴 (+1/-1)",
     kagiPivotTrendCount: "抬高肩/下沉腰计数",
     kagiYangYinRatio: "阳/阴线段长度比",
+  },
+  "indicator.market-regime": {
+    regimeCode: "市场状态编码 (+2 强趋势 ~ -2 锯齿)",
+    bftr: "突破延续率 (BFTR 0..1)",
+    cleanScore: "盘面流畅度综合分 (0..1)",
+    volRatio: "短/长波动率比 (ATR Ratio)",
   },
 };
 
@@ -4005,6 +4022,7 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "Three-Line Break State",
   "indicator.renko-state": "Renko State",
   "indicator.kagi-state": "Kagi State",
+  "indicator.market-regime": "Market Regime & BFTR",
   "classic.bar-overlap-efficiency": "Bar Overlap & Push Efficiency",
   "structure.trading-range": "Trading Range (Double-Test Box)",
   "signal.liquidity-sweep": "Liquidity Sweep Reclaim & CHoCH",

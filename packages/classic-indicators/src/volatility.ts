@@ -374,7 +374,7 @@ const barOverlapEfficiency: ClassicIndicatorSpec = {
     overlay: false,
     inputs: [
         { ...lengthInput(10, 'length', msg('indicator.barOverlapEfficiency.length', 'Length'), 5000, msg('indicator.barOverlapEfficiency.length.tooltip', 'Rolling lookback window in bars for adjacent-bar overlap and directional efficiency.')), min: 2 },
-        floatInput('barbedWireLevel', msg('indicator.barOverlapEfficiency.barbedWireLevel', 'Barbed Wire Level'), 0.75, 0, 1, 0.05, msg('indicator.barOverlapEfficiency.barbedWireLevel.tooltip', 'Overlap threshold at or above which overlapping choppy action suggests standing aside.')),
+        floatInput('barbedWireLevel', msg('indicator.barOverlapEfficiency.barbedWireLevel', 'Barbed Wire Level'), 0.55, 0, 1, 0.05, msg('indicator.barOverlapEfficiency.barbedWireLevel.tooltip', 'Overlap threshold at or above which overlapping choppy action suggests standing aside.')),
         floatInput('trendLevel', msg('indicator.barOverlapEfficiency.trendLevel', 'Trend Level'), 0.4, 0, 1, 0.05, msg('indicator.barOverlapEfficiency.trendLevel.tooltip', 'Overlap threshold below which clean directional movement dominates.')),
         colorInput(WARNING, msg('indicator.barOverlapEfficiency.overlapColor', 'Overlap'), 'overlapColor', msg('indicator.barOverlapEfficiency.overlapColor.tooltip', 'Color of the overlap line below the barbed wire level.')),
         colorInput(BEARISH, msg('indicator.barOverlapEfficiency.barbedWireColor', 'Barbed Wire'), 'barbedWireColor', msg('indicator.barOverlapEfficiency.barbedWireColor.tooltip', 'Color of the overlap line and reference level at or above the barbed wire threshold.')),
@@ -382,7 +382,7 @@ const barOverlapEfficiency: ClassicIndicatorSpec = {
     ],
     compute: (bars, inputs) => {
         const len = Math.max(2, Math.trunc(num(inputs, 'length', 10)));
-        const barbedWireLevel = num(inputs, 'barbedWireLevel', 0.75);
+        const barbedWireLevel = num(inputs, 'barbedWireLevel', 0.55);
         const trendLevel = num(inputs, 'trendLevel', 0.4);
         const overlapInk = str(inputs, 'overlapColor', WARNING);
         const barbedWireInk = str(inputs, 'barbedWireColor', BEARISH);

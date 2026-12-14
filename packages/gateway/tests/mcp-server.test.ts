@@ -572,7 +572,7 @@ describe("Talaria MCP Server", () => {
     expect(saved.saved).toBe(true);
     expect(saved.pluginId).toBe("indicator.mcp-ai-hl2");
     expect(saved.origin).toBe("AI");
-    expect(saved.reload.builtinCount).toBe(19);
+    expect(saved.reload.builtinCount).toBe(20);
     expect(saved.reload.userCount).toBe(1);
 
     // list_plugins reflects BUILTIN and AI user plugin

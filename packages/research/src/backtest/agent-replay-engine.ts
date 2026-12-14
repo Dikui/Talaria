@@ -12,8 +12,13 @@ import {
   type AgentReplayBaselineComparison,
   type AgentReplayDecisionInput,
   type AgentReplayExecutionOutcome,
+  type AgentReplayKeyLevel,
+  type AgentReplayKeyLevelRole,
+  type AgentReplayKeyLevelSource,
   type AgentReplayMonteCarloSummary,
   type AgentReplayProgress,
+  type AgentReplayRegimeContext,
+  type AgentReplayRegimeLabel,
   type AgentReplayRequest,
   type AgentReplayRunResult,
   type AgentReplaySessionRecord,
@@ -36,6 +41,7 @@ import {
   type PositionRound,
   type ResearchCoverageWarning,
   type SubAccountConfig,
+  type Timeframe,
   type TradeDirection,
   type TradePlanPayload,
 } from "@talaria/types";
@@ -55,7 +61,8 @@ import {
   shouldTriggerIsolatedLiquidation,
   ZERO_DEC,
 } from "@talaria/core";
-import { barCloseTs } from "@talaria/data-foundation";
+import { createPluginReadonlyContext, findConfirmedSwingPivots } from "@talaria/plugin-sdk";
+import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
 import { BacktestEngine, computeAtrDecimal } from "./backtest-engine.js";
@@ -194,6 +201,358 @@ function createPriceTimeTransform(
   };
 }
 
+function regimeLabelForCode(code: number): AgentReplayRegimeLabel {
+  switch (code) {
+    case 2:
+      return "TREND_EXPANSION";
+    case 1:
+      return "TREND_MODERATE";
+    case -1:
+      return "COMPRESSION";
+    case -2:
+      return "WHIPSAW_CHOP";
+    default:
+      return "WIDE_RANGE";
+  }
+}
+
+function resolveHigherTimeframe(tf: Timeframe): Timeframe | null {
+  switch (tf) {
+    case "1m":
+      return "15m";
+    case "3m":
+    case "5m":
+    case "15m":
+      return "1h";
+    case "30m":
+    case "1h":
+      return "4h";
+    case "2h":
+    case "4h":
+      return "1d";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Aggregates closed base-timeframe bars into strictly closed higher-timeframe bars
+ * without peeking at future buckets or incomplete trailing candles.
+ */
+function aggregateClosedHigherTfBars(
+  bars: readonly BarRecord[],
+  baseTf: Timeframe,
+  htf: Timeframe,
+): readonly BarRecord[] {
+  if (bars.length === 0 || baseTf === "1M" || htf === "1M") {
+    return [];
+  }
+  const baseMs = timeframeToMs(baseTf);
+  const htfMs = timeframeToMs(htf);
+  if (htfMs <= baseMs) {
+    return [];
+  }
+
+  const ordered = bars
+    .filter((b) => b.isClosed)
+    .slice()
+    .sort((a, b) => a.tsEvent - b.tsEvent);
+
+  const buckets = new Map<number, BarRecord[]>();
+  for (const bar of ordered) {
+    const bucketTs = Math.floor(bar.tsEvent / htfMs) * htfMs;
+    const list = buckets.get(bucketTs);
+    if (list) {
+      list.push(bar);
+    } else {
+      buckets.set(bucketTs, [bar]);
+    }
+  }
+
+  const out: BarRecord[] = [];
+  const sortedBuckets = Array.from(buckets.entries()).sort(([a], [b]) => a - b);
+  for (const [bucketTs, list] of sortedBuckets) {
+    const bucketCloseTs = bucketTs + htfMs;
+    const first = list[0]!;
+    if (first.tsEvent - bucketTs >= baseMs) {
+      // Skip incomplete leading partial bucket at start of series
+      continue;
+    }
+    let maxSubCloseTs = 0;
+    let maxSubAvailTs = 0;
+    let high = first.high;
+    let low = first.low;
+    let totalVol = dec("0");
+    for (const item of list) {
+      const subClose = barCloseTs(item.tsEvent, baseTf);
+      if (subClose > maxSubCloseTs) maxSubCloseTs = subClose;
+      if (item.tsAvailable > maxSubAvailTs) maxSubAvailTs = item.tsAvailable;
+      if (dec(item.high).gt(dec(high))) high = item.high;
+      if (dec(item.low).lt(dec(low))) low = item.low;
+      totalVol = totalVol.plus(dec(item.volume));
+    }
+    if (maxSubCloseTs < bucketCloseTs) {
+      // Never emit partial/unclosed HTF candles
+      continue;
+    }
+    const last = list[list.length - 1]!;
+    out.push({
+      instrumentId: first.instrumentId,
+      timeframe: htf,
+      tsEvent: bucketTs,
+      tsAvailable: Math.max(bucketCloseTs, maxSubAvailTs),
+      open: first.open,
+      high,
+      low,
+      close: last.close,
+      volume: fmtDec(totalVol),
+      isClosed: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Evaluates strictly causal `indicator.market-regime` across closed bars and indexes
+ * each bar's discrete regime state, BFTR, cleanliness score, and volatility ratio by `tsEvent`.
+ */
+function computeCausalRegimeMap(
+  registry: PluginRegistry,
+  bars: readonly BarRecord[],
+  instrument: Instrument,
+  timeframe: Timeframe,
+): ReadonlyMap<number, AgentReplayRegimeContext> {
+  const out = new Map<number, AgentReplayRegimeContext>();
+  const plugin = registry.get("indicator.market-regime");
+  if (!plugin || bars.length === 0) {
+    return out;
+  }
+  const closedOrdered = bars
+    .filter((b) => b.isClosed)
+    .slice()
+    .sort((a, b) => a.tsEvent - b.tsEvent);
+  if (closedOrdered.length === 0) {
+    return out;
+  }
+
+  let maxAvail = 0;
+  for (const b of closedOrdered) {
+    if (b.tsAvailable > maxAvail) maxAvail = b.tsAvailable;
+    const closeTs = barCloseTs(b.tsEvent, timeframe);
+    if (closeTs > maxAvail) maxAvail = closeTs;
+  }
+
+  const validatedParams = registry.validateParams(plugin.manifest.id, {});
+  const ctx = createPluginReadonlyContext({
+    instrument,
+    timeframe,
+    cutoffTs: maxAvail,
+    bars: closedOrdered,
+    derivatives: [],
+  });
+  const computed = plugin.compute(ctx, validatedParams);
+  const series = computed.series;
+  if (!series) {
+    return out;
+  }
+
+  const bftrByTs = new Map<number, DecimalStr>();
+  const cleanByTs = new Map<number, DecimalStr>();
+  const vrByTs = new Map<number, DecimalStr>();
+  for (const pt of series.bftr ?? []) {
+    if (pt.value !== null) bftrByTs.set(pt.tsEvent, pt.value);
+  }
+  for (const pt of series.cleanScore ?? []) {
+    if (pt.value !== null) cleanByTs.set(pt.tsEvent, pt.value);
+  }
+  for (const pt of series.volRatio ?? []) {
+    if (pt.value !== null) vrByTs.set(pt.tsEvent, pt.value);
+  }
+
+  for (const pt of series.regimeCode ?? []) {
+    if (pt.value === null) continue;
+    const code = Math.max(-2, Math.min(2, Math.round(Number(pt.value))));
+    out.set(pt.tsEvent, {
+      timeframe,
+      regimeCode: code,
+      regimeLabel: regimeLabelForCode(code),
+      bftr: bftrByTs.get(pt.tsEvent) ?? assertDecimalStr("0"),
+      cleanScore: cleanByTs.get(pt.tsEvent) ?? assertDecimalStr("0"),
+      volRatio: vrByTs.get(pt.tsEvent) ?? assertDecimalStr("1"),
+    });
+  }
+  return out;
+}
+
+interface RawKeyLevelCandidate {
+  readonly timeframe: Timeframe;
+  readonly source: AgentReplayKeyLevelSource;
+  readonly rawPrice: DecimalStr;
+  readonly role: AgentReplayKeyLevelRole;
+  readonly distPct: ReturnType<typeof dec>;
+  readonly absDistPct: ReturnType<typeof dec>;
+}
+
+const KEY_LEVEL_SOURCE_PRIORITY: Readonly<Record<AgentReplayKeyLevelSource, number>> = {
+  swing_high: 0,
+  swing_low: 0,
+  range_high: 1,
+  range_low: 1,
+  range_mid: 2,
+};
+
+function appendTimeframeLevelCandidates(params: {
+  readonly bars: readonly BarRecord[];
+  readonly timeframe: Timeframe;
+  readonly minBarsForRange: number;
+  readonly curPriceDec: ReturnType<typeof dec>;
+  readonly out: RawKeyLevelCandidate[];
+}): void {
+  const { bars, timeframe, minBarsForRange, curPriceDec, out } = params;
+  if (bars.length === 0) return;
+
+  const pushCandidate = (source: AgentReplayKeyLevelSource, rawPrice: DecimalStr): void => {
+    const pDec = dec(rawPrice);
+    if (!pDec.gt("0")) return;
+    const distPct = pDec.minus(curPriceDec).dividedBy(curPriceDec).times(dec("100"));
+    const absDistPct = distPct.abs();
+    const role: AgentReplayKeyLevelRole = absDistPct.lte("0.15")
+      ? "pivot"
+      : pDec.gt(curPriceDec)
+        ? "resistance"
+        : "support";
+    out.push({
+      timeframe,
+      source,
+      rawPrice,
+      role,
+      distPct,
+      absDistPct,
+    });
+  };
+
+  if (bars.length >= 7) {
+    const pivots = findConfirmedSwingPivots(bars, 3);
+    for (const p of pivots) {
+      pushCandidate(p.kind === "high" ? "swing_high" : "swing_low", p.price);
+    }
+  }
+
+  if (bars.length >= minBarsForRange) {
+    const recent = bars.slice(-20);
+    let rHigh = dec(recent[0]!.high);
+    let rLow = dec(recent[0]!.low);
+    for (const b of recent) {
+      const h = dec(b.high);
+      const l = dec(b.low);
+      if (h.gt(rHigh)) rHigh = h;
+      if (l.lt(rLow)) rLow = l;
+    }
+    const rMid = rHigh.plus(rLow).dividedBy(dec("2"));
+    pushCandidate("range_high", fmtDec(rHigh));
+    pushCandidate("range_low", fmtDec(rLow));
+    pushCandidate("range_mid", fmtDec(rMid));
+  }
+}
+
+/**
+ * Extracts strictly causal multi-timeframe swing pivots and closed range boundaries,
+ * deduplicates nearby levels per timeframe, and projects prices through `transform.toDisplayPrice`.
+ */
+function extractCausalKeyLevels(params: {
+  readonly baseBars: readonly BarRecord[];
+  readonly barIndex: number;
+  readonly baseTf: Timeframe;
+  readonly htfBars: readonly BarRecord[];
+  readonly htfTf: Timeframe | null;
+  readonly barEndTs: number;
+  readonly curPrice: DecimalStr;
+  readonly transform: PriceTimeTransform;
+}): readonly AgentReplayKeyLevel[] {
+  const { baseBars, barIndex, baseTf, htfBars, htfTf, barEndTs, curPrice, transform } = params;
+  const curPriceDec = dec(curPrice);
+  if (!curPriceDec.gt("0")) return [];
+
+  const visibleBase = baseBars
+    .slice(0, barIndex + 1)
+    .filter((b) => b.isClosed && b.tsAvailable <= barEndTs);
+  const rawCandidates: RawKeyLevelCandidate[] = [];
+  appendTimeframeLevelCandidates({
+    bars: visibleBase,
+    timeframe: baseTf,
+    minBarsForRange: 6,
+    curPriceDec,
+    out: rawCandidates,
+  });
+
+  if (htfTf !== null && htfBars.length > 0) {
+    const visibleHtf = htfBars.filter(
+      (b) => b.isClosed && barCloseTs(b.tsEvent, htfTf) <= barEndTs && b.tsAvailable <= barEndTs,
+    );
+    appendTimeframeLevelCandidates({
+      bars: visibleHtf,
+      timeframe: htfTf,
+      minBarsForRange: 4,
+      curPriceDec,
+      out: rawCandidates,
+    });
+  }
+
+  // Deduplicate nearby levels within 0.35% on the same timeframe
+  const deduped: RawKeyLevelCandidate[] = [];
+  for (const tf of htfTf ? [htfTf, baseTf] : [baseTf]) {
+    const tfCands = rawCandidates
+      .filter((c) => c.timeframe === tf)
+      .sort((a, b) => {
+        const cmpDist = a.absDistPct.cmp(b.absDistPct);
+        if (cmpDist !== 0) return cmpDist;
+        return KEY_LEVEL_SOURCE_PRIORITY[a.source] - KEY_LEVEL_SOURCE_PRIORITY[b.source];
+      });
+    const keptForTf: RawKeyLevelCandidate[] = [];
+    for (const c of tfCands) {
+      const cPrice = dec(c.rawPrice);
+      const tooClose = keptForTf.some((k) =>
+        cPrice.minus(dec(k.rawPrice)).abs().dividedBy(curPriceDec).lte("0.0035"),
+      );
+      if (!tooClose) {
+        keptForTf.push(c);
+        deduped.push(c);
+      }
+    }
+  }
+
+  deduped.sort((a, b) => a.absDistPct.cmp(b.absDistPct));
+  const selected: RawKeyLevelCandidate[] = [];
+  const pickedSet = new Set<RawKeyLevelCandidate>();
+  const pickBucket = (predicate: (c: RawKeyLevelCandidate) => boolean, limit: number): void => {
+    let taken = 0;
+    for (const c of deduped) {
+      if (pickedSet.has(c) || !predicate(c)) continue;
+      pickedSet.add(c);
+      selected.push(c);
+      taken += 1;
+      if (taken >= limit || selected.length >= 8) break;
+    }
+  };
+
+  if (htfTf) {
+    pickBucket((c) => c.timeframe === htfTf && c.role === "support", 2);
+    pickBucket((c) => c.timeframe === htfTf && c.role === "resistance", 2);
+  }
+  pickBucket((c) => c.timeframe === baseTf && c.role === "support", 2);
+  pickBucket((c) => c.timeframe === baseTf && c.role === "resistance", 2);
+  pickBucket(() => true, 8);
+
+  selected.sort((a, b) => a.absDistPct.cmp(b.absDistPct));
+  return selected.slice(0, 8).map((c) => ({
+    timeframe: c.timeframe,
+    source: c.source,
+    role: c.role,
+    price: transform.toDisplayPrice(c.rawPrice),
+    distancePct: fmtDec(c.distPct.toDecimalPlaces(2)),
+  }));
+}
+
 export type StepAdvanceOutcome =
   | { readonly done: false; readonly wakeup: AgentReplayWakeupPacket }
   | { readonly done: true; readonly result: AgentReplayRunResult };
@@ -260,6 +619,10 @@ export class AgentReplayRunStepper {
   private turnoverNotional = dec("0");
   private peakEq: ReturnType<typeof dec>;
   private readonly firstClose: DecimalStr;
+  private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
+  private readonly htfTf: Timeframe | null;
+  private readonly htfBars: readonly BarRecord[];
+  private readonly htfRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
 
   constructor(params: {
     readonly sessionId: string;
@@ -323,6 +686,30 @@ export class AgentReplayRunStepper {
     this.triggerMode = params.request.triggerMode ?? "hybrid";
     this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
     this.orderLatencyMs = params.request.orderLatencyMs ?? 1000;
+
+    this.baseRegimeByTs = computeCausalRegimeMap(
+      this.registry,
+      this.dataset.bars,
+      this.dataset.instrument,
+      this.request.timeframe,
+    );
+    this.htfTf = resolveHigherTimeframe(this.request.timeframe);
+    this.htfBars = this.htfTf
+      ? aggregateClosedHigherTfBars(
+          this.dataset.bars,
+          this.request.timeframe,
+          this.htfTf,
+        )
+      : [];
+    this.htfRegimeByTs =
+      this.htfTf && this.htfBars.length > 0
+        ? computeCausalRegimeMap(
+            this.registry,
+            this.htfBars,
+            this.dataset.instrument,
+            this.htfTf,
+          )
+        : new Map<number, AgentReplayRegimeContext>();
   }
 
   private nextCid(prefix: string): string {
@@ -964,9 +1351,60 @@ export class AgentReplayRunStepper {
       };
     }
 
+    const marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
+    let higherTfRegime: AgentReplayRegimeContext | undefined;
+    if (this.htfTf !== null && this.htfBars.length > 0 && this.htfRegimeByTs.size > 0) {
+      let latestClosedHtf: BarRecord | null = null;
+      for (const hb of this.htfBars) {
+        if (barCloseTs(hb.tsEvent, this.htfTf) <= barEndTs && hb.tsAvailable <= barEndTs) {
+          latestClosedHtf = hb;
+        } else if (hb.tsEvent > barEndTs) {
+          break;
+        }
+      }
+      if (latestClosedHtf) {
+        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
+      }
+    }
+
+    const keyLevels = extractCausalKeyLevels({
+      baseBars: allBars,
+      barIndex,
+      baseTf: this.request.timeframe,
+      htfBars: this.htfBars,
+      htfTf: this.htfTf,
+      barEndTs,
+      curPrice: curBar.close,
+      transform: this.transform,
+    });
+
     const posDesc = activePosition
       ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
       : "FLAT (no open position)";
+
+    const regimeSummaryParts: string[] = [];
+    if (marketRegime) {
+      regimeSummaryParts.push(
+        `Regime(${marketRegime.timeframe})=${marketRegime.regimeCode}:${marketRegime.regimeLabel} bftr=${marketRegime.bftr} clean=${marketRegime.cleanScore}`,
+      );
+    }
+    if (higherTfRegime) {
+      regimeSummaryParts.push(
+        `HTF(${higherTfRegime.timeframe})=${higherTfRegime.regimeCode}:${higherTfRegime.regimeLabel} bftr=${higherTfRegime.bftr}`,
+      );
+    }
+    if (keyLevels.length > 0) {
+      const levelDesc = keyLevels
+        .slice(0, 4)
+        .map((lv) => {
+          const signedPct = dec(lv.distancePct).gte("0")
+            ? `+${lv.distancePct}`
+            : lv.distancePct;
+          return `${lv.timeframe}:${lv.role}@${lv.price}(${signedPct}%)`;
+        })
+        .join(",");
+      regimeSummaryParts.push(`Levels=[${levelDesc}]`);
+    }
 
     const promptSummary = [
       `Symbol=${this.transform.displaySymbol} TF=${this.request.timeframe}`,
@@ -974,6 +1412,7 @@ export class AgentReplayRunStepper {
       `Price=${displayCurrentPrice} ATR14=${displayAtr14}`,
       `Equity=${fmtDec(eq.toDecimalPlaces(2))} Avail=${fmtDec(dec(snap.balances.ASSET_AVAILABLE).toDecimalPlaces(2))}`,
       `Trigger=${triggerReason} | Position=${posDesc}`,
+      ...regimeSummaryParts,
       this.request.promptPersona ? `Persona=${this.request.promptPersona}` : "",
     ]
       .filter(Boolean)
@@ -999,6 +1438,9 @@ export class AgentReplayRunStepper {
       activePosition,
       recentBars,
       pluginSignals: [...pluginSignals],
+      ...(marketRegime ? { marketRegime } : {}),
+      ...(higherTfRegime ? { higherTfRegime } : {}),
+      ...(keyLevels.length > 0 ? { keyLevels: [...keyLevels] } : {}),
       promptSummary,
     };
   }

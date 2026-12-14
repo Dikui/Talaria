@@ -1,0 +1,149 @@
+---
+name: adaptive-level-commander
+description: >-
+  加密永续合约「多周期关键位 + 状态自适应总控（AI Commander）」核心技能。当用户希望根据不同时期的 K 线物理特征（单边顺风、宽幅箱体、压缩蓄力、铁丝网锯齿与突破延续率 BFTR），在 1D / 4H / 1H 多周期之间动态切换适用策略、控制仓位、结合“关键位反应入场 → 固定止损 → 下一级关键位反馈与分步出场”完成 AI 实时跟盘与闭环预警时使用；若仅做单一静态 PA 读盘或纯 Nison 蜡烛图细节拆解，也可配合 price-action-pa 或 beyond-candlesticks 联合调用。
+---
+
+# 多周期状态自适应总控 · Talaria AI 实时指挥体系
+
+本技能把 **“不预判未来方向，聚焦各周期关键位与结构 → 观察 K 线到达位置后的真实反应决定入场 → 挂稳初始止损 → 依下一关键位反馈分步出场”** 的交易核心，升级为能够**实时感知行情气候变化（`indicator.market-regime`）并自主切换工具权重**的 AI 协同作业流程。
+
+---
+
+## 0. 数据边界、Phase 2 权限红线与防过拟合铁律
+
+1. **按序读取实时或唤醒上下文 + 账户状态**：
+   - 若由 `WakeupEvent` 唤醒，先调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
+   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时使用 `query_market_data`；
+   - 进入拟单前先调用 `get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
+2. **严格遵守 `LIVE` vs `BACKTEST` 无未来数据约束**：
+   - 在 `BACKTEST` 模式下，所有历史序列与插件读取必须严格限制 `tsAvailable <= cutoffTs`，只认已闭合 K 线（`isClosed: true`），严禁偷看未来任何走势或插件快照。
+3. **三来源隔离与 ADR-0012 Phase 2 权限红线（`Output Source = "AI"`）**：
+   - `HUMAN`（人工手绘）与 `SCRIPT`（脚本预警）严格只读，绝不删改；
+   - AI（`EXTERNAL_AGENT`）允许读取模拟盘/实盘账户与交易日志、调用 `preview_position_sizing` 校验风控仓位、并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 与 `evidenceRefs` 的可执行 `trade_plan` 草稿（或通过 `upsert_chart_overlay` / `upsert_alert` / `publish_briefing` 写入 `source: "AI"`）；
+   - **绝对禁止越界**：无论 `paper` 模拟盘还是 `live` 实盘，AI 均**严禁直接下单成交、严禁自批草稿、严禁直接调用平仓/改止损等快速干预、严禁修改交易模式或解除 `Latching Stop`**——所有真实/模拟开平仓与在途干预必须由 `HUMAN` 在桌面端审阅批准或触发；
+   - 若本次由唤醒触发，完成前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
+4. **反过拟合两大铁律（实证得出）**：
+   - **铁律 A · 严禁“近期赚钱策略轮动”（滚动 PnL 追涨）**：市场状态切换速度快于近 90 天收益统计；盲测显示“哪套最近赚就重仓哪套”会在震荡转折期反复挨打（2025 年单年回撤超 14%、收益被大幅打穿）。**AI 切换依据永远只认当期盘面物理特征与突破延续率，绝不看最近哪套赚钱去追仓。**
+   - **铁律 B · 严禁离散状态阈值滞后一刀切拒单**：大行情往往从低效率的宽幅箱体（`0`）或波动率压缩（`-1`）边界突破起步；若等到趋势信号确认满 3 根才允许突破单入场，反而会踏空最优起点。**气候状态用于调整武器权重与减仓阈值，不粗暴封杀边界刚突破的起爆点。**
+
+### 入场前账本与七步风控卫生检查（Phase 2 必查）
+
+在构思或提交 `submit_trade_plan_draft` 前，先核对账户是否满足核心风控红线：
+1. **单向持仓（One-Way）与禁浮亏加仓**：同一 `(subAccountId, instrumentId)` 至多持有一个方向活跃 `PositionRound`；仅当活跃回合处于浮盈或止损已移过入场均价锁零亏损时允许正金字塔递减加仓（`isAddOn: true`，名义数量严格小于前次），**严禁浮亏摊平**。
+2. **综合杠杆硬顶 ≤ `3.0x` 与连亏降档核验**：检查 `get_execution_account_summary` 返回的 `compositeLeverage`、可用保证金及 `lossStreak`；若高波动或已触发 `REDUCING`，主动收缩 `rUnitPct`（例如降至 `0.25%–0.5%`）或退回观望。
+
+---
+
+## 1. 第一步：多周期市场气候与突破延续率体检（`indicator.market-regime`）
+
+先读取 `1D`、`4H`、`1H` 三个周期已闭合 `indicator.market-regime` 的最新输出，建立当期盘面“天气坐标系”：
+
+| 输出字段 | 物理含义 | 实战读法与门槛 |
+| :--- | :--- | :--- |
+| **`regimeCode`** | 经 3 根迟滞确认的盘面状态编码（`+2` 到 `-2`） | **`+2` 强趋势扩张** / **`+1` 温和趋势** / **`0` 宽幅箱体** / **`-1` 波动压缩** / **`-2` 铁丝网无序拉锯** |
+| **`bftr`** | 近期已确认摆动突破在 8 根内是否真延续（`0..1`） | **`bftr < 0.38`**：突破普遍是假突破，追突破胜率骤降；**`bftr >= 0.45`**：突破大概率能走出延续波 |
+| **`cleanScore`** | 盘面流畅度综合分（`0..1`） | 结合重叠度、`CHOP`、效率比与 `BFTR`，用于平滑缩放攻击仓位，避免在临界线上下跳变 |
+| **`volRatio`** | 短/长波动率比（`ATR14 / ATR60`） | **`< 0.72`** 代表波幅压缩至极窄水平，提示大行情正在蓄力但尚未选出方向 |
+
+### 气候诊断快速对照表
+
+1. **`4H` 为 `+2 / +1` 且 `1D` 非 `-2`（顺风趋势气候）**：说明推进流畅、回踩重叠少、前期突破多数延续；适于顺势加权与移动止盈放跑利润。
+2. **`4H` 为 `0` 或 `-1` 且未进入 `-2`（箱体 / 蓄力临界气候）**：说明大趋势休整或收敛；放弃中轴无意义来回刷单，集中盯死 **`1D / 4H` 关键位边沿反应（Break-Retest、Nison 实体突破、BOS(5) 初破）**。
+3. **`4H` 为 `-2`（`overlap >= 0.55` 或 `chop >= 61.8` 或无效率且 `bftr < 0.38`）**：进入**铁丝网绞肉气候**，强制大幅下调原始追突破与 `2B CHoCH` 扫损信号权重（甚至停手观望），只保留高滤噪结构破位回踩与极端 `1H Renko(2×ATR)`。
+
+---
+
+## 2. 第二步：自上而下锚定“关键位置 + 结构”地图
+
+在确认气候后，按大带小原则标出各周期核心位置，绝不小周期倒推大周期：
+
+1. **`1D` 定方向与强墙壁（宏观天花板 / 地板）**：
+   - 消费 `1D` `structure.swing-key-level`、`structure.trading-range`（永续建议容差 `1.0%–1.5%`）、`structure.bos-choch(confirmBars: 3)` 与 `indicator.kagi-state(percent: 3%)`。
+   - 明确标出上方第一道 `1D` 强压墙、下方第一道 `1D` 强支撑墙与多空基准状态。
+2. **`4H` 主战场核心位与结构变化**：
+   - 消费 `4H` `structure.bos-choch(confirmBars: 5)`、`structure.nison-zones`（尚未穿破的长白/长黑 50% 关键区）、`structure.trading-range` 与关键前高前低回踩带。
+3. **`1H` 仅做两件事（拆路径验真 + 高滤噪趋势跟随）**：
+   - 用来拆解 `4H / 1D` 焦点 K 线内部先涨还是先跌（`1D→6×4H` / `4H→4×1H`）；
+   - 若要直接在 `1H` 级别执行趋势跟随，**仅允许使用高滤噪新价图 `indicator.renko-state(atrLength: 14, atrMult: 2.0)`（盲测证明裸 `1H` 回踩期望为负，而高门槛 `1H Renko 2×ATR` 稳健盈利）**。
+4. **`15m` 严格禁止独立开单**：
+   - 仅用于盘口微结构、插针真实度与进场精细化验真，绝不拿 `15m` 信号逆势对抗 `4H / 1D` 位置。
+
+---
+
+## 3. 第三步：按气候与关键位反应动态配权（核心自适应引擎）
+
+到达预设的关键位置后，观察**已闭合 K 线**是否给出有效反应，并依据当前盘面状态分配战术权限：
+
+| 盘面气候特征 | 首选激活策略（高权 / 默认 `1.0x–1.35x`） | 降权 / 屏蔽策略（`0x–0.3x` 或停手） | 关键位反应入场门槛 |
+| :--- | :--- | :--- | :--- |
+| **`+2 / +1` 顺风单边**（`bftr >= 0.45`） | `4H` `classic.disparity-index` 顺 `1D` 突破、`4H bos-choch(5)`、`1H Renko(2×ATR)`、`1D Renko/Disparity` | 逆大趋势抄顶摸底、高频低滤噪 `1H` 普通回踩 | 实体收盘站稳边界 + 不顶着距离 `< 1.5×ATR` 的 `1D` 强墙追单 |
+| **`0 / -1` 宽箱体 / 蓄力临界** | **`4H` Key-Level 破位回踩确认（Break-Retest）**、`4H` `structure.nison-zones` 实体突破、`4H bos-choch(5)`、`4H Kagi(2%)` | 箱体 `50% Mid` 中轴区内一切开单、钝化期盲目加杠杆 | 等“实体打破前边界 → 回踩不破原位 → 顺势再起动”或明确大实体突破 |
+| **`-2` 铁丝网锯齿** 或 **`bftr < 0.38`** | 仅观望或极轻仓关注 **`4H` 严谨破位回踩 / `1H Renko(2×ATR)` 极强过滤信号** | **屏蔽或强降权 `4H 2B CHoCH` 追单与无过滤 `BOS` 追突破**（实证 `-2` 环境下追突破期望显著转负） | 宁可错过边缘毛刺，等 `indicator.market-regime` 摆脱 `-2` 再恢复正常仓位 |
+
+### 位置到达后的“反应三件套”硬核检查
+
+无论处于哪一种气候，入场前必须同时确认：
+1. **收盘实体跨越而非影线毛刺**：拒绝仅凭单根针刺直接开仓，先由 `signal.liquidity-sweep` 唤醒后检查是否真完成下级结构反转或有效破位回踩；
+2. **四步量化 K 线结构达标**：收盘落在有利端三分之一，且下级周期（`4×1H` / `6×4H`）内部轨迹非“反弹钝化横磨”；
+3. **盈亏比底线**：到下一级强阻挡位置的净空间足够容纳初始止损并具备正期待空间（反转型至少留足 `>= 2R` 预期空间）。
+
+---
+
+## 4. 第四步：初始硬止损（`1R`）+ Phase 2 参数映射与分步出场
+
+1. **先定死 `1R` 市价硬止损（进场同时即刻明确）**：
+   - 止损摆在关键结构外缘再加适当 `ATR` 缓冲（约 `1.2×–1.8×ATR`，加密永续高波动环境严禁设置极窄 `0.3%` 止损，避免被插针洗出后错失整段主升/主跌）；提交 `trade_plan` 草稿时硬止损统一作为市价条件保护底线。
+2. **趋势突破单的 `minNetRR` 与 `trailingStop` 校准规则**：
+   - **防 `minNetRR` 误杀突破单**：对顺势动量突破（如 `4H bos-choch(5)` / `Disparity` 突破 / `Nison Zone` 实体破位），**严禁把近处小周期摆动高/低点当成 `takeProfitTargets`**，否则易被七步风控的静态净盈亏比门槛误拦；若需配置部分止盈 `T1`（`ratioPct: "50"`），应锚定在 **`1D` 宏观强结构墙**，其余交由移动保护线跑完趋势。
+   - **将 `3×ATR` 移动防线映射为 `trailingStop.callbackPct`**：当使用核心内置移动跟踪兜底时，按 `callbackPct ≈ (3 × ATR14 / entryPrice) × 100` 折算回撤百分比（并在草稿备注说明对应 `3×ATR` 与 `tlbReversalLevel` 参考价），每根 `4H` 收盘后结合结构变化再向 `HUMAN` 建议是否手动收紧。
+3. **结合下一关键位反馈与 `BFTR` 的分步出场与人工干预指引**：
+   - 样本内与全盲样本外实证均证实：**“物理气候动态加权 + 经典宽移动跟踪防线（`3×ATR` / `tlbReversalLevel`）”长期复合表现与回撤比最稳健**；
+   - 当持仓推进抵达**下一级 `1D` 强结构墙**、**未破坏的活跃箱体边界**，或同步监测到 **`bftr < 0.38`** 或 **`4H regimeCode` 跌回 `-2`** 时：
+     - 若 K 线在该阻挡位置出现**放量滞涨、长影拒绝 K（上影 ≥2 倍实体且收于下三分之一）或 `disparity` 顶/底背离**：
+       - 在简报中明确建议 `HUMAN` 于工作台「持仓与风控干预」面板点击 **减仓 `40%–50%`（`REDUCE_RATIO`）** 落袋为安；
+       - 并建议余下半仓执行 **推至保本（`MOVE_TO_BREAKEVEN`）+ 收紧止损（`TIGHTEN_STOP`）至 `2×ATR` 或最新 `tlbReversalLevel` / `4H` 结构拐点**；若后续强势放量实体突破该 `1D` 墙且 `bftr` 回升至 `>= 0.45`，则留余仓顺势扩大战果并在回踩站稳时评估 `isAddOn: true` 金字塔补仓。
+
+---
+
+## 5. 第五步：AI 实时闭环产出规范（落图 + 计划草稿 + 简报 + 双重预警）
+
+每次分析结束后，AI 必须向主图、草稿收件箱与告警系统交付完整闭环（统一 `source: "AI"`）：
+
+1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
+   - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
+   - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
+2. **风控预演与可执行交易计划草稿（`preview_position_sizing` → `submit_trade_plan_draft`）**：
+   - 若确认满足入场条件且未触及杠杆/连亏红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
+   - 通过 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱（由 `HUMAN` 在模拟盘或受控实盘一键审阅批准），必填规范参数：
+     - `payload`: `{ subAccountId: "paper-default"（或指定账户）, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage (<=3 综合杠杆约束内), marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
+     - `evidenceRefs`: 至少包含焦点闭合 K 线与 `indicator.market-regime` / 关键位证据索引。
+3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
+   - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；
+   - **气候变化唤醒预警**（`kind: "plugin_signal"` 监听 `indicator.market-regime` 的 `regime_trend_expansion`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy`，`evaluationMode: "on_bar_close"`）：即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，立即唤醒 AI 调整全盘权重与止盈松紧。
+4. **`publish_briefing` 五段式实时决策简报模板**：
+   - **① 三周期气候雷达（`indicator.market-regime`）**：`1D / 4H / 1H` 的 `regimeCode`、`bftr`、`cleanScore`、`volRatio` 及当前主战气候定性；
+   - **② 关键位置图谱（`1D` 墙壁 + `4H` 战场 + `1H` 拆路径）**：各关键价位坐标与所处箱体位置；
+   - **③ 动态激活策略、账本核查与 K 线反应结论**：当前启用/降权战术、账户杠杆/持仓现状、已闭合焦点 K 线量化表现；
+   - **④ `1R` 预演定仓、下一关键位反馈 `T1/T2`、移动追踪与分步/干预建议**；
+   - **⑤ 已落地 `AI` 标绘、`trade_plan` 草稿编号、预警编号与无条件收盘证伪红线**。
+
+---
+
+## 6. 第六步：Agent 历史盯盘回放（`AgentReplay`）与匿名防作弊沙箱协议
+
+当使用 Talaria Phase 2 的历史盯盘回放评估本方法论时（主会话可通过 `create_agent_replay_session` 发起；**隔离防作弊沙箱 `/mcp?replaySessionId=<id>` 仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具**）：
+
+1. **严格只消费 `pendingWakeup` 点时信息**：
+   - 若启用 `anonymize: true`，`displaySymbol`（如 `ASSET-A`）、`displayCutoffTs`、`recentBars`、`currentPrice`、`atr14` 与 `keyLevels[i].price` 均已同步做时间平移与价格归一化，严禁尝试猜真实年份或真实标的。
+   - 重点读取唤醒包自带的无未来泄漏结构与气候上下文：
+     - **`marketRegime`**（当前周期 `regimeCode`、`regimeLabel`、`bftr`、`cleanScore`、`volRatio`）；
+     - **`higherTfRegime`**（已严格闭合的上位大周期天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
+     - **`keyLevels`**（因果确认的上下方支撑/阻力/枢轴 `price` 与相对 `distancePct`）。
+2. **六个回放决策动作的映射准则**：
+   - **`OPEN_PLAN`**：仅在空仓（`activePosition === null`）、`marketRegime` 非 `-2` 铁丝网（或极端收敛边界突破）、`higherTfRegime` 不逆强单边、收盘突破或回踩 `keyLevels` 站稳且留足 `1.2×–1.8×ATR14` 止损缓冲时提交；`rUnitPct` 随 `cleanScore` 与 `bftr` 平滑缩放（`0.35`–`0.75`）。
+   - **`REDUCE_POSITION` (`reduceRatioPct: "50"`)**：已有盈利持仓且价格触达上位 `keyLevels` 强阻挡（`|distancePct| <= 0.35%`）同时 `bftr < 0.38` 或 `marketRegime.regimeCode === -2` 出现滞涨信号时减半锁利。
+   - **`MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`**：完成减半或浮盈稳固突破 `keyLevels` 后，将止损推进至保本价或新确认结构支撑/阻力外缘（遵守单调收紧，不放大风险）。
+   - **`CLOSE_POSITION`**：上位 `higherTfRegime` 与本地结构同时破坏反转，或贴墙彻底放量拒绝时全平。
+   - **`HOLD`**：铁丝网绞肉（`regimeCode === -2`）、位置不明确、或趋势顺畅持仓中继续让利润奔跑时默认持稳不动。
+3. **离线全成本批量回测对比**：若需先跑确定性对照基线再在同区间对比 Agent 分布，可配合 `submit_backtest_job`（含六维成本瀑布与防前视预检）验证基础参数稳定性。

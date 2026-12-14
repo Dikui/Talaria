@@ -182,17 +182,14 @@ function resolveReversalAmount(
   return pctAmt.gt("0") ? pctAmt : new FinDecimal("1");
 }
 
-function computePriorLongMidpoint(
+function computePriorLongMidpointFromSum(
   segments: readonly KagiSegment[],
+  totalLen: InstanceType<typeof FinDecimal>,
 ): { readonly price: InstanceType<typeof FinDecimal>; readonly tsEvent: number } | null {
   if (segments.length === 0) {
     return null;
   }
-  let sumLen = new FinDecimal("0");
-  for (const seg of segments) {
-    sumLen = sumLen.plus(seg.endPrice.minus(seg.startPrice).abs());
-  }
-  const avgLen = sumLen.dividedBy(String(segments.length));
+  const avgLen = totalLen.dividedBy(String(segments.length));
   for (let k = segments.length - 1; k >= 0; k -= 1) {
     const seg = segments[k]!;
     const segLen = seg.endPrice.minus(seg.startPrice).abs();
@@ -231,22 +228,25 @@ function detectDoubleWindowBottom(pivots: readonly KagiPivot[]): boolean {
   if (n < 5) return false;
   const w2 = pivots[n - 1]!;
   if (w2.kind !== "waist") return false;
+  let maxInnerShoulder: InstanceType<typeof FinDecimal> | null = null;
+  let minInnerWaist: InstanceType<typeof FinDecimal> | null = null;
   for (let i = n - 5; i >= 0; i -= 1) {
-    const w1 = pivots[i]!;
-    if (w1.kind !== "waist") continue;
-    let maxInnerShoulder: InstanceType<typeof FinDecimal> | null = null;
-    let minInnerWaist: InstanceType<typeof FinDecimal> | null = null;
-    for (let m = i + 2; m <= n - 3; m += 1) {
-      const p = pivots[m]!;
-      if (p.kind === "shoulder") {
-        maxInnerShoulder =
-          maxInnerShoulder === null || p.price.gt(maxInnerShoulder) ? p.price : maxInnerShoulder;
-      } else {
-        minInnerWaist =
-          minInnerWaist === null || p.price.lt(minInnerWaist) ? p.price : minInnerWaist;
+    const innerNew = pivots[i + 2]!;
+    if (innerNew.kind === "shoulder") {
+      maxInnerShoulder =
+        maxInnerShoulder === null || innerNew.price.gt(maxInnerShoulder)
+          ? innerNew.price
+          : maxInnerShoulder;
+      if (!w2.price.gt(maxInnerShoulder)) {
+        return false;
       }
+    } else {
+      minInnerWaist =
+        minInnerWaist === null || innerNew.price.lt(minInnerWaist) ? innerNew.price : minInnerWaist;
     }
+    const w1 = pivots[i]!;
     if (
+      w1.kind === "waist" &&
       maxInnerShoulder !== null &&
       w1.price.gt(maxInnerShoulder) &&
       w2.price.gt(maxInnerShoulder) &&
@@ -265,22 +265,25 @@ function detectDoubleWindowTop(pivots: readonly KagiPivot[]): boolean {
   if (n < 5) return false;
   const s2 = pivots[n - 1]!;
   if (s2.kind !== "shoulder") return false;
+  let minInnerWaist: InstanceType<typeof FinDecimal> | null = null;
+  let maxInnerShoulder: InstanceType<typeof FinDecimal> | null = null;
   for (let i = n - 5; i >= 0; i -= 1) {
-    const s1 = pivots[i]!;
-    if (s1.kind !== "shoulder") continue;
-    let minInnerWaist: InstanceType<typeof FinDecimal> | null = null;
-    let maxInnerShoulder: InstanceType<typeof FinDecimal> | null = null;
-    for (let m = i + 2; m <= n - 3; m += 1) {
-      const p = pivots[m]!;
-      if (p.kind === "waist") {
-        minInnerWaist =
-          minInnerWaist === null || p.price.lt(minInnerWaist) ? p.price : minInnerWaist;
-      } else {
-        maxInnerShoulder =
-          maxInnerShoulder === null || p.price.gt(maxInnerShoulder) ? p.price : maxInnerShoulder;
+    const innerNew = pivots[i + 2]!;
+    if (innerNew.kind === "waist") {
+      minInnerWaist =
+        minInnerWaist === null || innerNew.price.lt(minInnerWaist) ? innerNew.price : minInnerWaist;
+      if (!s2.price.lt(minInnerWaist)) {
+        return false;
       }
+    } else {
+      maxInnerShoulder =
+        maxInnerShoulder === null || innerNew.price.gt(maxInnerShoulder)
+          ? innerNew.price
+          : maxInnerShoulder;
     }
+    const s1 = pivots[i]!;
     if (
+      s1.kind === "shoulder" &&
       minInnerWaist !== null &&
       s1.price.lt(minInnerWaist) &&
       s2.price.lt(minInnerWaist) &&
@@ -468,6 +471,8 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
     const shoulders: KagiPivot[] = [];
     const waists: KagiPivot[] = [];
     const segments: KagiSegment[] = [];
+    let totalSegmentLen = new FinDecimal("0");
+    let cachedPriorMid: { readonly price: InstanceType<typeof FinDecimal>; readonly tsEvent: number } | null = null;
 
     let risingShoulders = 0;
     let fallingWaists = 0;
@@ -510,7 +515,7 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
 
           const latestShoulder = shoulders[shoulders.length - 1];
           const latestWaist = waists[waists.length - 1];
-          const priorMid = computePriorLongMidpoint(segments);
+          const priorMid = cachedPriorMid;
 
           if (latestShoulder !== undefined && closeDec.gt(latestShoulder.price)) {
             if (curThickness === "yin") {
@@ -577,13 +582,16 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
         } else if (closeDec.lte(curExtreme.minus(reversalThreshold))) {
           // Record shoulder and reverse downward
           const shoulder: KagiPivot = { kind: "shoulder", price: curExtreme, tsEvent: bar.tsEvent };
-          segments.push({
+          const seg: KagiSegment = {
             dir: "up",
             startPrice: curStart,
             endPrice: curExtreme,
             thickness: curThickness,
             tsEvent: bar.tsEvent,
-          });
+          };
+          segments.push(seg);
+          totalSegmentLen = totalSegmentLen.plus(seg.endPrice.minus(seg.startPrice).abs());
+          cachedPriorMid = computePriorLongMidpointFromSum(segments, totalSegmentLen);
           const prevShoulder = shoulders[shoulders.length - 1];
           shoulders.push(shoulder);
           pivots.push(shoulder);
@@ -655,7 +663,7 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
 
           const latestWaist = waists[waists.length - 1];
           const latestShoulder = shoulders[shoulders.length - 1];
-          const priorMid = computePriorLongMidpoint(segments);
+          const priorMid = cachedPriorMid;
 
           if (latestWaist !== undefined && closeDec.lt(latestWaist.price)) {
             if (curThickness === "yang") {
@@ -726,13 +734,16 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
         } else if (closeDec.gte(curExtreme.plus(reversalThreshold))) {
           // Record waist and reverse upward
           const waist: KagiPivot = { kind: "waist", price: curExtreme, tsEvent: bar.tsEvent };
-          segments.push({
+          const seg: KagiSegment = {
             dir: "down",
             startPrice: curStart,
             endPrice: curExtreme,
             thickness: curThickness,
             tsEvent: bar.tsEvent,
-          });
+          };
+          segments.push(seg);
+          totalSegmentLen = totalSegmentLen.plus(seg.endPrice.minus(seg.startPrice).abs());
+          cachedPriorMid = computePriorLongMidpointFromSum(segments, totalSegmentLen);
           const prevWaist = waists[waists.length - 1];
           waists.push(waist);
           pivots.push(waist);
@@ -815,7 +826,7 @@ export const kagiStatePlugin: TalariaPlugin<KagiStateParams, PluginComputedResul
     const overlays: ChartOverlayPrimitive[] = [];
     const latestShoulder = shoulders[shoulders.length - 1];
     const latestWaist = waists[waists.length - 1];
-    const priorMid = computePriorLongMidpoint(segments);
+    const priorMid = cachedPriorMid;
 
     if (latestShoulder !== undefined) {
       const sPrice = formatDec(latestShoulder.price);
