@@ -19,8 +19,6 @@ import {
   type ChartOverlay,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
@@ -501,7 +499,7 @@ describe("vela-core-projections", () => {
     expect(confluenceOut.boxes![0]!.bottom).toBe(50100);
   });
 
-  it("registers and projects all 5 raw market-data subpanes (oi, rates, ratio, liquidations, orderbook)", async () => {
+  it("registers and projects all 3 raw market-data subpanes (oi, rates, ratio)", async () => {
     const bars = makeSampleOhlcvBars(2);
     const barRecords = makeSampleBarRecords("BINANCE:BTC-USDT-PERP", 2);
     const derivatives: DerivativeRecord[] = [
@@ -534,49 +532,6 @@ describe("vela-core-projections", () => {
         value: assertDecimalStr("1.85"),
       },
     ];
-    const liquidations: LiquidationRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: barRecords[0]!.tsEvent + 1_000,
-        tsAvailable: barRecords[0]!.tsEvent + 2_000,
-        side: "long",
-        price: assertDecimalStr("50000"),
-        qty: assertDecimalStr("2"),
-        notional: assertDecimalStr("100000"),
-        source: "ws",
-      },
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: barRecords[1]!.tsEvent + 1_000,
-        tsAvailable: barRecords[1]!.tsEvent + 2_000,
-        side: "short",
-        price: assertDecimalStr("50100"),
-        qty: assertDecimalStr("1"),
-        notional: assertDecimalStr("50100"),
-        source: "ws",
-      },
-    ];
-    const orderBookSummaries: OrderBookSummaryRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: barRecords[0]!.tsEvent + 500,
-        tsAvailable: barRecords[0]!.tsEvent + 1_000,
-        bestBid: assertDecimalStr("50000"),
-        bestAsk: assertDecimalStr("50001"),
-        spreadBps: assertDecimalStr("0.2"),
-        bidDepth05Pct: assertDecimalStr("500000"),
-        askDepth05Pct: assertDecimalStr("300000"),
-        obi05Pct: assertDecimalStr("0.25"),
-        bidDepth20Pct: assertDecimalStr("1500000"),
-        askDepth20Pct: assertDecimalStr("1200000"),
-        obi20Pct: assertDecimalStr("0.11"),
-        wallBandPct: assertDecimalStr("1"),
-        bidWallPrice: assertDecimalStr("49800"),
-        bidWallNotional: assertDecimalStr("900000"),
-        askWallPrice: assertDecimalStr("50300"),
-        askWallNotional: assertDecimalStr("850000"),
-      },
-    ];
 
     const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
     await harness.chart.ready();
@@ -594,8 +549,6 @@ describe("vela-core-projections", () => {
       timeframe: "1h",
       contractType: "perpetual",
       derivatives,
-      liquidations,
-      orderBookSummaries,
     });
 
     await new Promise((r) => setTimeout(r, 0));
@@ -610,7 +563,7 @@ describe("vela-core-projections", () => {
       // Verify perpetual vs spot capability gating
       expect(
         descriptor?.isSupported?.("BINANCE:BTC-USDT-SPOT", harness.chart.data),
-      ).toBe(key === "orderbook");
+      ).toBe(false);
       expect(
         descriptor?.isSupported?.("BINANCE:BTC-USDT-PERP", harness.chart.data),
       ).toBe(true);
@@ -769,125 +722,6 @@ describe("vela-core-projections", () => {
     controller.destroy();
     chart1.chart.destroy();
     chart2.chart.destroy();
-  });
-
-  it("projects orderbook-liquidity walls and liquidation-flow markers onto price pane alongside subpane series, and handles plugin.evaluated events", async () => {
-    const bars = makeSampleOhlcvBars(3);
-    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
-    await harness.chart.ready();
-
-    const controller = new VelaCoreProjectionController({
-      instruments: INSTRUMENTS,
-    });
-    controller.bindChart("c1", harness.chart, {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-    });
-
-    const wallOverlay: ChartOverlay = {
-      overlayId: "ob-wall-bid-1",
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-      kind: "zone",
-      source: "SCRIPT",
-      pluginId: "indicator.orderbook-liquidity",
-      title: "Bid Wall $1.2M",
-      geometry: {
-        kind: "zone",
-        upperPrice: assertDecimalStr("49920"),
-        lowerPrice: assertDecimalStr("49900"),
-        startTs: bars[0]!.time,
-        endTs: bars[2]!.time,
-      },
-      lineage: [],
-      createdTs: BASE_TS,
-      updatedTs: BASE_TS,
-      active: true,
-    };
-
-    const liqMarker: ChartOverlay = {
-      overlayId: "liq-marker-1",
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-      kind: "annotation",
-      source: "SCRIPT",
-      pluginId: "indicator.liquidation-flow",
-      title: "Large Long Liq $500K",
-      geometry: {
-        kind: "annotation",
-        anchor: { ts: bars[1]!.time, price: assertDecimalStr("50010") },
-        text: "LIQ LONG $500K",
-      },
-      lineage: [],
-      createdTs: BASE_TS,
-      updatedTs: BASE_TS,
-      active: true,
-    };
-
-    controller.applyPluginEvaluated("c1", {
-      type: "plugin.evaluated",
-      tsUtc: BASE_TS + 2 * STEP_MS,
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-      pluginId: "indicator.orderbook-liquidity",
-      cutoffTs: BASE_TS + 3 * STEP_MS,
-      series: [
-        { tsEvent: bars[0]!.time, values: { obi05: assertDecimalStr("0.42") } },
-      ],
-      seriesMeta: {
-        obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-      },
-      overlays: [wallOverlay],
-    });
-
-    controller.applyPluginEvaluated("c1", {
-      type: "plugin.evaluated",
-      tsUtc: BASE_TS + 2 * STEP_MS,
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-      pluginId: "indicator.liquidation-flow",
-      cutoffTs: BASE_TS + 3 * STEP_MS,
-      series: [
-        { tsEvent: bars[1]!.time, values: { longLiqNotional: assertDecimalStr("500000") } },
-      ],
-      overlays: [liqMarker],
-    });
-
-    // Wrong instrument event must be ignored
-    controller.applyPluginEvaluated("c1", {
-      type: "plugin.evaluated",
-      tsUtc: BASE_TS + 2 * STEP_MS,
-      instrumentId: "OKX:ETH-USDT-PERP",
-      timeframe: "1h",
-      pluginId: "indicator.orderbook-liquidity",
-      cutoffTs: BASE_TS + 3 * STEP_MS,
-      series: [
-        { tsEvent: bars[0]!.time, values: { obi05: assertDecimalStr("-0.99") } },
-      ],
-      overlays: [],
-    });
-
-    await new Promise((r) => setTimeout(r, 0));
-
-    const obHandle = harness.chart
-      .indicators()
-      .find((h) => h.nativeType === corePluginToNativeType("indicator.orderbook-liquidity"))!;
-    const obModel = harness.getLatestModel(obHandle.id)!;
-    expect(obModel.boxes).toHaveLength(1);
-    expect(obModel.boxes![0]!.overlay).toBe(true);
-    if (obModel.series[0]?.kind === "columns") {
-      expect(obModel.series[0].points[0]?.value).toBe(0.42);
-    }
-
-    const liqHandle = harness.chart
-      .indicators()
-      .find((h) => h.nativeType === corePluginToNativeType("indicator.liquidation-flow"))!;
-    const liqModel = harness.getLatestModel(liqHandle.id)!;
-    expect(liqModel.labels).toHaveLength(1);
-    expect(liqModel.labels![0]!.overlay).toBe(true);
-
-    controller.destroy();
-    harness.chart.destroy();
   });
 
   it("routes handle.remove() on Core plugins and Market Data subpanes on first removal and ignores stale plugin.evaluated when disabled", async () => {
@@ -1157,8 +991,6 @@ describe("vela-core-projections", () => {
       parameterSource: "SNAPSHOT_CONTEXT",
       bars: makeSampleBarRecords("BINANCE:BTC-USDT-PERP", 4),
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {
         "classic.ema": [{ tsEvent: bars[0]!.time, values: { ema: assertDecimalStr("50010") } }],
         "indicator.orderflow-cvd": [{ tsEvent: bars[0]!.time, values: { cvd: assertDecimalStr("42") } }],

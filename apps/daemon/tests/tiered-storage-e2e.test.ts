@@ -15,9 +15,7 @@ import {
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
-  type LiquidationRecord,
   type MarketTickEvent,
-  type OrderBookSummaryRecord,
   type ResearchCoverageWarning,
 } from "@talaria/types";
 import {
@@ -299,36 +297,6 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
       makeBar(okxSol.instrumentId, t0 + MIN_MS, t0 + 2 * MIN_MS, "212.0"),
     ];
     const okxDeriv = makeDeriv(okxSol.instrumentId, "funding_rate", t0, t0 + 5_000, "0.0002");
-    const okxLiq: LiquidationRecord = {
-      instrumentId: okxSol.instrumentId,
-      tsEvent: t0 + 70_000,
-      tsAvailable: t0 + 70_200,
-      side: "short",
-      price: assertDecimalStr("211.8"),
-      qty: assertDecimalStr("100"),
-      notional: assertDecimalStr("21180"),
-      source: "ws",
-      eventId: "okx-sol-liq-1",
-    };
-    const okxOb: OrderBookSummaryRecord = {
-      instrumentId: okxSol.instrumentId,
-      tsEvent: t0 + 65_000,
-      tsAvailable: t0 + 65_100,
-      bestBid: assertDecimalStr("211.7"),
-      bestAsk: assertDecimalStr("211.9"),
-      spreadBps: assertDecimalStr("9.44"),
-      bidDepth05Pct: assertDecimalStr("400000"),
-      askDepth05Pct: assertDecimalStr("380000"),
-      obi05Pct: assertDecimalStr("0.0256"),
-      bidDepth20Pct: assertDecimalStr("1200000"),
-      askDepth20Pct: assertDecimalStr("1100000"),
-      obi20Pct: assertDecimalStr("0.0435"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("210.0"),
-      bidWallNotional: assertDecimalStr("600000"),
-      askWallPrice: assertDecimalStr("214.0"),
-      askWallNotional: assertDecimalStr("550000"),
-    };
 
     const mockFeed: MarketFeed = {
       async fetchHistoricalBars(inst) {
@@ -342,12 +310,6 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
           return [okxDeriv];
         }
         return [];
-      },
-      async fetchRecentLiquidations(inst) {
-        return inst.instrumentId === okxSol.instrumentId ? [okxLiq] : [];
-      },
-      async fetchOrderBookSummary(inst) {
-        return inst.instrumentId === okxSol.instrumentId ? okxOb : null;
       },
       async *streamBars() {},
       async *streamDerivatives() {},
@@ -405,15 +367,11 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
         cutoffTs,
         limitBars: 200,
         includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
       },
       "MANUAL_VIEW",
     );
     expect(frozen.view?.bars).toHaveLength(2);
     expect(frozen.view?.derivatives).toHaveLength(1);
-    expect(frozen.view?.liquidations).toHaveLength(1);
-    expect(frozen.view?.orderBookSummaries).toHaveLength(1);
     expect(frozen.sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(frozen.parquetPath).toBeTruthy();
 
@@ -448,8 +406,6 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
     expect(actualParquetHash).toBe(snapManifest.parquetSha256);
     expect(readback!.view?.bars).toHaveLength(2);
     expect(readback!.view?.derivatives).toHaveLength(1);
-    expect(readback!.view?.liquidations).toHaveLength(1);
-    expect(readback!.view?.orderBookSummaries).toHaveLength(1);
   });
 
   it("surfaces Research Tool coverage warnings via daemon /api/research/scan for pre-2020-09 Binance OI, pre-5d OKX taker volume, and isolated cross-venue data", async () => {

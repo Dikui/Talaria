@@ -154,8 +154,7 @@ describe("Look-Ahead Parity Audit", () => {
     expect(report.checkedCutoffs).toEqual(cutoffs);
     expect(report.checkedPlugins).toEqual([
       "indicator.kagi-state",
-      "indicator.liquidation-flow",
-      "indicator.orderbook-liquidity",
+      "indicator.market-regime",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
       "indicator.renko-state",
@@ -631,17 +630,11 @@ describe("Look-Ahead Parity Audit", () => {
             cutoffTs: pitView.cutoffTs,
             bars: pitView.bars,
             derivatives: [],
-            liquidations: [],
-            orderBookSummaries: [],
             getTimeframeBars: () => [],
             getDerivatives: () => [],
             getAlignedDerivative: () => null,
             alignDerivativesToBars: () => [],
             getDerivativesInBarWindows: () => [],
-            getLiquidations: () => [],
-            aggregateLiquidationsToBars: () => [],
-            getOrderBookSummaries: () => [],
-            alignOrderBookSummariesToBars: () => [],
           },
           registry.validateParams(cfg.pluginId, cfg.params),
         );

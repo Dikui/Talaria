@@ -12,6 +12,7 @@ import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 };
 
 import { VelaWorkspace } from '../src/workspace/VelaWorkspace';
+import { registerIcon } from '../src/core/icons';
 import { registerSidePanel, registerWidgetAction } from '../src/widget/contributions';
 import { composeSidebar, type SidebarSource } from '../src/widget/sidebar-composition';
 
@@ -209,6 +210,18 @@ describe('the sidebar option', () => {
         const rows = [...document.querySelectorAll('.vela-md-row .vela-md-row-label')].map((e) => e.textContent ?? '');
         expect(rows).toContain('Price alerts');
         expect(rows).toContain('Object tree');
+        ws.destroy();
+    });
+
+    it('injects explicit icon and svg sizing rules and renders custom registered icons', () => {
+        registerIcon('probe.custom-svg-no-size', '<svg viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg>');
+        disposers.push(registerSidePanel({ id: 'probe.custom-icon', title: 'Custom', icon: 'probe.custom-svg-no-size', mount: () => {} }));
+        const { ws, root } = mountWorkspace({ sidebar: true });
+
+        const styleText = document.getElementById('vela-sidebar')?.textContent ?? '';
+        expect(styleText).toMatch(/\.vela-sidebar-btn\s+\.vela-icon\s*\{[^}]*width:\s*1em;[^}]*height:\s*1em;/);
+        expect(styleText).toMatch(/\.vela-sidebar-btn\s+\.vela-icon\s+svg\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/);
+        expect(button(root, 'probe.custom-icon').querySelector('.vela-icon svg')).not.toBeNull();
         ws.destroy();
     });
 });

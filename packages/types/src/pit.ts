@@ -6,8 +6,6 @@ import {
   type BarRecord,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "./market.js";
 import { OutputSourceSchema, type OutputSource } from "./output-source.js";
@@ -21,8 +19,6 @@ export const PitQueryOptionsSchema = z.object({
   beforeTs: z.number().int().nonnegative().optional(),
   maxEventTs: z.number().int().nonnegative().optional(),
   includeDerivatives: z.boolean(),
-  includeLiquidations: z.boolean().optional(),
-  includeOrderBookSummaries: z.boolean().optional(),
   /** When true, live auto-backfill must not raise the effective read cutoff past `cutoffTs`. */
   strictCutoff: z.boolean().optional(),
   /** When true, read strictly from local archives/viewing cache and never trigger exchange backfill. */
@@ -37,8 +33,6 @@ export interface PointInTimeView {
   readonly cutoffTs: number;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
 }
 
@@ -101,8 +95,6 @@ export const EvidenceSnapshotSchema = z.object({
   createdTs: z.number().int().nonnegative(),
   barCount: z.number().int().nonnegative(),
   derivativeCount: z.number().int().nonnegative(),
-  liquidationCount: z.number().int().nonnegative().optional(),
-  orderBookSummaryCount: z.number().int().nonnegative().optional(),
   parquetPath: z.string().min(1).optional(),
   pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
 });
@@ -144,8 +136,6 @@ export interface SnapshotReplayPayload {
   readonly parameterSource: SnapshotReplayParameterSource;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly seriesMetaByPlugin: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>

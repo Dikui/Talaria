@@ -203,8 +203,6 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
     const hotFastView = await foundation.queryPit({
       ...baseOpts,
       includeDerivatives: false,
-      includeLiquidations: false,
-      includeOrderBookSummaries: false,
     });
     // 2. Derivatives-included DuckDB query (pre-flush)
     const hotDuckView = await foundation.queryPit({
@@ -218,7 +216,7 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
 
     // 3. Freeze & getVerified from hot path -> zero SHA-256 mismatch
     const frozenHot = await foundation.freezeEvidenceSnapshot(
-      { ...baseOpts, includeDerivatives: false, includeLiquidations: false, includeOrderBookSummaries: false },
+      { ...baseOpts, includeDerivatives: false },
       "RESEARCH_AUDIT",
     );
     const verifiedHot = await foundation.getEvidenceSnapshot(frozenHot.snapshotId);

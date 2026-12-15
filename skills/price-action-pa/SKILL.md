@@ -1,27 +1,30 @@
 ---
 name: price-action-pa
 description: >-
-  加密永续合约「裸 K 与价格行为（PA）」默认波段研判技能（整合道氏收盘定锚、1-2-3 / 2B 反转、二次测试箱体、LWP 最后批发价与永续插针核验）。当使用 Talaria MCP 进行通用裸 K 量化读盘、1D→4H→1H 三周期分层分析、下级周期拆路径验真、铁丝网震荡天气停手判定、流动性扫损回收（signal.liquidity-sweep）或交易计划门禁审查时使用；若显式要求 Steve Nison 日本蜡烛图形态、合成蜡烛、差异指数或三线突破/Renko/Kagi 新价图，则改用 beyond-candlesticks。
+  加密永续合约「裸 K 与价格行为（PA）」默认波段研判技能（整合道氏收盘定锚、1-2-3 / 2B 反转、二次测试箱体、LWP 最后批发价与永续插针核验）。当使用 Talaria MCP 进行通用裸 K 量化读盘、1D→4H→1H 三周期分层分析、下级周期拆路径验真、铁丝网震荡天气停手判定、流动性扫损回收（signal.liquidity-sweep）或交易计划门禁审查时使用；若需要消费 indicator.market-regime 按不同行情周期自适应切换战术与分步出场总控，请使用 adaptive-level-commander；若显式要求 Steve Nison 日本蜡烛图形态、合成蜡烛、差异指数或三线突破/Renko/Kagi 新价图，则改用 beyond-candlesticks。
 ---
 
 # 裸 K 与价格行为（PA）· Talaria 波段研判技能
 
-本技能沉淀 **Method 1：裸 K 与价格行为（PA）** 通过 Talaria MCP 协作的完整波段研判标准：**三周期分层（不投票）→ 盘面“天气”停手门禁 → 四步量化读 K 与拆小周期验路径 → 道氏 1-2-3 / 2B 扫损与永续插针核验 → LWP ≥2R 拍板门禁 → “有图有解释”成对落图**。
+本技能沉淀 **Method 1：裸 K 与价格行为（PA）** 通过 Talaria MCP 协作的完整波段研判标准：**三周期分层（不投票）→ 盘面“天气”停手门禁 → 四步量化读 K 与拆小周期验路径 → 道氏 1-2-3 / 2B 扫损与永续插针核验 → LWP ≥2R 拍板门禁 → “有图有解释”成对落图**。（如需按实时市场状态与 `BFTR` 在多周期与 PA/Nison 策略间自适应调度权重与分步出场，请协同调用 `adaptive-level-commander` 技能。）
 
 ---
 
-## 0. 数据边界、隔离与 Phase 1 非执行铁律
+## 0. 数据边界、三来源隔离与 ADR-0012 Phase 2 协同边界
 
-1. **按序读取上下文**：
+1. **按序读取上下文与健康/覆盖度状态**：
+   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；
    - 若由唤醒事件触发，先调用 `get_active_wakeup_focus({ markRead: true })` 获取当前聚焦 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`，再调用 `get_aggregated_context({ wakeupId })`；
-   - 否则先调用 `get_aggregated_context({ instrumentId, timeframe })` 与 `get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨周期补充更长样本时调用 `query_market_data`。
+   - 否则先调用 `get_aggregated_context({ instrumentId, timeframe })` 与 `get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨周期补充更长样本时调用 `query_market_data`；同时核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时核对 `list_local_datasets`）。
 2. **严格区分 `LIVE` vs `BACKTEST` 口径**：
    - 在 `BACKTEST` 模式下，所有 `query_market_data` 必须遵守 `tsAvailable <= cutoffTs`，绝对禁止读取或推演 `cutoffTs` 之后的任何未来 K 线；只依据已闭合 K 线（`isClosed: true`）与当期插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source = "AI"`）**：
    - 对 `HUMAN` 与 `SCRIPT` 图层/预警严格只读；任何 AI 新建标绘、市场简报与条件预警统一走 AI 写入接口（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆写、删除或干扰 `HUMAN` / `SCRIPT` 内容。
    - 若本次研判由 `WakeupEvent` 唤醒，结束前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
-4. **Phase 1 只研判不越界下单**：
-   - 严格停留在“研判计划 + 结构标绘 + 收盘预警 + 逐仓 `1R` 风控核算”，禁止代用户下单或假设实盘撮合。
+4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
+   - AI 可通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 读取模拟盘（`paper`）或实盘账户/持仓/合规日志，在系统与标的健康且无缺口时通过 `preview_position_sizing` 做确定性 `1R` 定仓预演，并通过 `submit_trade_plan_draft` 提交带 `snapshotId` 与 `evidenceRefs` 的 `trade_plan` 草稿供人工一键审阅批准（离线评估可调用 `submit_backtest_job` / `create_agent_replay_session`）；
+   - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓；
+   - **绝对红线不变**：无论模拟盘还是实盘，AI（`EXTERNAL_AGENT`）**严禁在 `live` 或 `DRAFT_ONLY` 账户直接下单、自批草稿、调用人工 `execution.intervene`、`WIDEN_STOP` 或解除 `Latching Stop`**；如需按盘面气候在多策略间动态调度或走沙箱盯盘回放协议，请联合调用 `adaptive-level-commander`。
 
 ---
 
@@ -33,13 +36,14 @@ description: >-
 
 按“自上而下分工、各司其职”执行，禁止把大/中/小周期指标当同权投票计数器：
 
-1. **`1D`（定外部结构与墙）**：
-   - 用 `structure.swing-key-level`、`structure.trading-range` 与 `structure.bos-choch` 标出宏观波段高低点、大周期箱体边界与顺逆大势方向。
+1. **`1D`（定外部结构、方向与墙）**：
+   - 用 `structure.swing-key-level`、`structure.trading-range`（永续推荐 `tolerancePct: 1.0%–1.5%`）、`structure.bos-choch`（推荐 `confirmBars: 3`）及 `indicator.kagi-state`（3% `yang/yin`）标出宏观波段高低点、大周期箱体边界与顺逆大势方向。
    - 画大周期斜向趋势线（`upsert_chart_overlay` 的 `trendline`）时，长跨度大级别波段优先使用对数坐标（`priceScaleMode: "log"`）。
-2. **`4H`（判盘面“天气”与核心承接/拒绝区）**：
-   - 结合 K 线重叠度与推进效率评估当前“天气”；识别核心支撑/阻力带、箱体边沿二次测试区与 `1-2-3` / `2B` 主战场。
-3. **`1H / 15m`（仅用于拆路径验真与入场时机观察）**：
-   - 仅在 `1D` 结构墙清晰且 `4H` 天气允许时，下切至 `1H/15m` 找触发节奏；**禁止小周期倒推或推翻日线结构**，也不在顶着 `1D` 强阻力处追高。
+2. **`4H`（主执行与核心 PA 评估周期）**：
+   - 作为通用裸 K 与 PA 策略的**主执行周期**：结合 K 线重叠度、推进效率与 `chop` 评估盘面“天气”；识别核心突破、`bos-choch`（结构跟随推荐 `confirmBars: 5`）、箱体边界测试与严格 CHoCH 扫损反转（`1H/1D` 独立跑通用扫损/破位稳健性显著低于 `4H`）。
+3. **`1H / 15m`（以拆路径验真为主，慎做独立开单周期）**：
+   - **`1H`**：优先用于拆分 `4H` 关键 K 线内部路径；受手续费与噪音拖累，**`1H` 禁止直接跑通用裸 K/扫损突破开单**（仅高滤噪新价图如 `indicator.renko-state` `2.0×ATR` 具备独立稳健性）。
+   - **`15m`**：**严格仅作路径验真与微结构观察，禁止作为独立裸 K 或趋势策略信号周期开单**；且所有操作禁止小周期倒推或推翻日线结构，也不在顶着 `1D` 强阻力处追高。
 
 ### 1.2 盘面“天气”与停手红线（输出前先过天气门禁）
 
@@ -47,10 +51,10 @@ description: >-
 
 | 盘面天气 | 核心观测指标口径 | 交易与仓位定性 |
 | :--- | :--- | :--- |
-| **晴朗强单边** | `classic.bar-overlap-efficiency`：`overlap < 0.4`、推进效率 `efficiency` 高；`classic.choppiness-index`（`chop`）< `38.2` | 顺势跟随为主，允许轻回踩或有效突破后顺势介入（仍受 LWP 约束） |
-| **进二退一弱通道** | `0.4 <= overlap < 0.75`，回撤较深且顺逆 K 线交替 | **禁止顶着阻力追突破**，只等通道边沿或回踩位测试后再看 |
-| **宽幅箱体震荡** | `structure.trading-range` 已锁定活跃箱体（上下沿各 ≥2 次摆动触碰确认） | **箱体中轴带（50% `Mid` 附近）硬性禁手**；仅在上下边界观察真破回踩或 `2B` 扫损收回 |
-| **铁丝网无序拉锯** | `classic.bar-overlap-efficiency`：`overlap >= 0.75`（多根实体/全长高度互吞、方向来回打脸）或 `chop > 61.8` 且无明确边界 | **强制亮红灯观望（Stand Aside）**，不给任何开仓入场价，只保留边界预警 |
+| **晴朗强单边** | `classic.bar-overlap-efficiency`：`overlap < 0.40`、推进效率 `efficiency` 高；`classic.choppiness-index`（`chop`）< `38.2` | 顺势跟随为主，收盘确认有效突破或轻回踩后顺势介入（见 4.2 分流规则） |
+| **进二退一 / 趋势延续区** | `0.40 <= overlap < 0.55` 且 `chop < 52–55`（健康结构突破与推进仍可顺势跟随）；若接近日线强阻或来回深撤 | 突破顺风且天气未破 `0.55` 可跟进并配 ATR 移动止损；顶着 `1D` 强墙处禁止追突破 |
+| **宽幅箱体震荡** | `structure.trading-range`（永续建议 `tolerancePct: 1.0%–1.5%`，默认 `0.4%` 在 `1D/4H` 易偏严漏检）锁定活跃箱体 | **箱体中轴带（50% `Mid` 附近）硬性禁手**；仅在上下边界观察真破或严格 `2B` 扫损 CHoCH 确认 |
+| **铁丝网无序拉锯** | `classic.bar-overlap-efficiency`：`overlap >= 0.55`（经 7 年全周期校准的高重叠阈值，覆盖最拥挤锯齿区间）或 `chop > 61.8` 且无明确边界 | **强制亮红灯观望（Stand Aside）**，不给任何开仓入场价，只保留边界预警 |
 
 ---
 
@@ -95,10 +99,10 @@ description: >-
 
 1. **前置唤醒观察（`sweep_reclaim`，`direction: "neutral"`）**：
    - 表示影线（或 ≤`0.5 ATR` 的微幅越线）刺穿已确认摆动高/低点后，在 `maxReclaimBars`（默认 `1–3` 根）内收盘缩回关键位内；
-   - **用途**：检查 `metadata.sweptSide`、`sweepExtremePrice`、`reclaimBars`，作为进入重点观察区、检查下级周期走法与盘口微结构的**唤醒信号**，禁止见 `neutral` 扫损立刻盲目满仓反手。
+   - **用途与硬性禁令**：检查 `metadata.sweptSide`、`sweepExtremePrice`、`reclaimBars`，作为进入重点观察区、检查下级周期走法与盘口微结构的**唤醒信号**。**严禁仅凭 `sweep_reclaim` 直接开仓**（即使叠加 `1D` 趋势过滤，样本外实证仍呈持续负期望），必须等待后续结构破位确认。
 2. **结构反转确认（`sweep_choch_bullish` / `sweep_choch_bearish`）**：
-   - 表示在扫损收回后的 `chochWindowBars`（默认 `6` 根）内，进一步收出反方向结构破位；默认（`requireChochOnly: false`）同时兼容顺势回踩扫损后的 BOS 延续与逆势反转 CHoCH（通过 `metadata.breakKind` 区分），若开启 `requireChochOnly: true` 则仅放行严格的逆势 CHoCH 反转；
-   - **用途**：构成可进入正式交易评估与 7×24 `Alert` 的方向性确认条件（可按 2B 早期轻量观察 vs CHoCH 后确认节奏分步推进）。
+   - 表示在扫损收回后的 `chochWindowBars`（默认 `6` 根）内，进一步收出反方向结构破位；推荐开启 `requireChochOnly: true`（仅放行严格逆势 CHoCH 反转），并搭配 **`4H` 推进效率确认（`efficiency >= 0.14`）** 与较低重叠度约束；
+   - **用途**：限定在 **`4H` 主执行周期** 内构成正式交易评估与 7×24 `Alert` 的方向性确认条件（`1H/1D` 单独采用扫损策略稳健性不足）。
 3. **三推楔形 / 衰竭语境参考（严格禁绝极窄止损）**：
    - 长期单边急跌后在整数关口/关键位频出长上影（或久涨后频出长下影）可作为**原趋势动能衰竭的辅助语境**；
    - **明确排除极窄止损做法**：绝不采用“针尖外 `0.3%` 机械超紧止损 + 见针盲目抄底”，**所有止损必须置于结构极值外并叠加 `0.5–1 ATR`（读取 `classic.average-true-range` `atr`）缓冲**，单笔最大计划亏损锁定在逐仓 `1R` 以内。
@@ -107,7 +111,7 @@ description: >-
 
 在做合约波段研判时，结合已有上下文与衍生品指标同步排雷：
 - **三价区分防误判**：区分**最新成交价（Last）**、**指数价（Index）**与**标记价（Mark）**；若某根极限影线主要由薄盘口合约单点爆仓甩针产生、而同刻现货指数并未有效打穿结构，不将该单点孤立尖刺视为有效趋势破坏，但须提醒小市值/低深度合约面临的标记价保护偏弱与滑点边界。
-- **量价与微结构排雷**：结合 `indicator.perp-derivatives`（OI 持仓量与费率）、`structure.liquidation-clusters` 与 `indicator.orderbook-liquidity`，确认突破或 `2B` 扫损是否伴随真实资金跟进，还是纯粹扫完密集清算区后的反抽衰竭；若 `1H/4H` OI 极度拥挤且价格滞涨（或横盘临近时间耗尽），标注高波动双向洗盘风险。
+- **量价与衍生品排雷**：结合 `indicator.perp-derivatives`（OI 持仓量与费率）与 `structure.liquidation-clusters`，确认突破或 `2B` 扫损是否伴随真实资金跟进，还是纯粹扫完密集清算区后的反抽衰竭；若 `1H/4H` OI 极度拥挤且价格滞涨（或横盘临近时间耗尽），标注高波动双向洗盘风险。
 
 ---
 
@@ -115,21 +119,22 @@ description: >-
 
 **下列四项门禁中只要有任何一项不通过，必须明确输出“观望 / 放弃当前价位 / 等待回调”，绝不硬凑入场计划：**
 
-### 4.1 LWP（最后批发价）与 ≥`2R` 盈亏比红线
+### 4.1 场景分流与 LWP（最后批发价）门禁
 
-**先算防守与阻力，再反推入场红线——绝不从现价倒推止损：**
+**先区分策略类型，再套用对应的风控与盈亏比口径：**
 
-1. **止损位（`SL`）**：放在明确结构边界（如 `2B` 扫损针尖、次高低点或箱体边界）之外 **`0.5–1 ATR`**，严禁主观“漂浮止损”。
-2. **第一目标位（`T1`）**：找出前方最近的强阻力/强支撑或 `structure.trading-range` 对侧边界/中轴。
-3. **计算 LWP（满足盈亏比 ≥ `2 : 1` 的极限成本线）**：
-   - **做多上限**：`LWP = (T1 + 2 × SL) / 3`（保证 `(T1 - Entry) >= 2 × (Entry - SL)`）；
-   - **做空下限**：`LWP = (T1 + 2 × SL) / 3`（保证 `(Entry - T1) >= 2 × (SL - Entry)`）。
-4. **一票否决规则**：当现价已经越过 `LWP`（进入“零售追单区”），哪怕大方向看对，也属于负期望买贵了，**硬性禁止追涨/追跌**；仅提供两个合法应对：① 在 `LWP` 内挂回踩观察条件；② 等待盘整形成新的次级结构高低点并重算更优 `LWP`。
+1. **区间震荡 / 逆势反转（如箱体边沿、严格 `2B` CHoCH）——严守 `LWP ≥ 2R` 限价纪律**：
+   - **止损位（`SL`）**：放在明确结构边界（如 `2B` 扫损针尖、次高低点或箱体边界）之外 **`0.5–1 ATR`**（或完整 `1.5 ATR` 结构保护），严禁主观“漂浮止损”。
+   - **第一目标位（`T1`）**：找出前方最近的强阻力/强支撑或 `structure.trading-range` 对侧边界/中轴。
+   - **计算 LWP（满足盈亏比 ≥ `2 : 1` 的极限成本线）**：`LWP = (T1 + 2 × SL) / 3`（做多为上限、做空为下限）。当现价越过 `LWP` 进入“零售追单区”时，**硬性禁止追单**，改为在 `LWP` 内挂回踩条件或重算新结构位。
+2. **已确认的结构动量突破（如 `4H` `bos-choch(5)` 或 `Nison Zone` 实体收破）——切勿用近端静态摆动墙机械否决**：
+   - 实证表明，对高动量趋势突破强行要求“最近局部摆动 `T1 >= 2R`”或死等深回踩限价单，会跳过 `90%+` 真实主升浪并使期望收益转负。
+   - 当 `4H` 天气满足 `overlap < 0.55`、`chop < 55` 且前方未紧贴 **`1D` 宏观大级别阻力/支撑墙** 时，允许在**收盘确认突破后按市价/轻回踩节奏顺势接入**，通过初始 ATR 结构止损（如 `1.75–2.0 ATR`）+ **移动止盈机制（`3.0 ATR` Chandelier 吊灯追踪或 `TLB(3)` 反转防线）** 让趋势自然奔跑实现 `> 2R` 长尾盈亏比。
 
 ### 4.2 追突破 vs 等回踩拍板标准
 
-- **仅在以下情形考虑顺势突破跟进**：`1D` 方向顺风 + `4H` 天气非铁丝网（`overlap < 0.75`）+ 收盘强进攻 K 实破边界（越过幅度健康、非贴近下一堵重阻力墙）+ 现价仍在 `LWP` 成本红线之内。
-- **以下情形一律等回踩，禁止现价追突破**：逆 `1D` 大势的初次反弹破位、刚离开长震荡区间立即撞到前方密集关键位、收盘仅为微幅刺穿或长影线滞涨，优先等 `0.382–0.618` 结构回踩或原边界极性转换二次确认。
+- **仅在以下情形执行突破动量跟随**：`4H` 收盘强实体确认有效破位 + `4H` 天气非铁丝网（`overlap < 0.55` 且 `chop < 55`）+ 未正面撞上 **`1D` 宏观重结构墙** + 使用 ATR/移动止盈跟踪而非死扛静态目标。
+- **以下情形一律等回踩或观望，禁止现价追突破**：逆 `1D` 大势的初次反弹破位、`4H overlap >= 0.55` 或 `chop > 61.8` 的铁丝网绞肉机期、紧贴 `1D` 重支撑阻力边界、收盘仅为微幅刺穿或长影线滞涨，优先等结构回踩或放弃本次入场。
 
 ### 4.3 反手做空（或逆当前主导波段反手）五问门禁
 
@@ -158,8 +163,8 @@ description: >-
 ### 5.2 收盘跟踪预警（推荐，`upsert_alert`）
 
 对尚未走完确认的候选机会，挂出 1 条 AI 跟踪预警避免盯盘拍脑袋：
-- **扫损确认**：`kind: "plugin_signal"` 监听 `signal.liquidity-sweep` 的 `sweep_choch_bullish` / `sweep_choch_bearish`；
-- **天气转晴解锁**：`kind: "indicator_condition"`（严格 `evaluationMode: "on_bar_close"`）监听 `classic.bar-overlap-efficiency` 的 `overlap` 下穿 `0.75`；
+- **扫损确认**：`kind: "plugin_signal"` 监听 `signal.liquidity-sweep`（推荐配置 `requireChochOnly: true`）的 `sweep_choch_bullish` / `sweep_choch_bearish`，避免直接用 `sweep_reclaim` 自动触发开仓；
+- **天气转晴解锁**：`kind: "indicator_condition"`（严格 `evaluationMode: "on_bar_close"`）监听 `classic.bar-overlap-efficiency` 的 `overlap` 下穿 `0.55`；
 - **LWP / 证伪触达**：`kind: "overlay_touch"` 关联上述 AI 证伪位或 LWP 线，或 `price_cross_above` / `price_cross_below`。
 
 ### 5.3 `publish_briefing` 五段式标准简报模板
@@ -176,16 +181,18 @@ description: >-
 
 ### 3. 交易拍板、LWP 测算与门禁校验
 - **结论定性**：[观望停手 / 等回踩至 LWP 内 / 轻仓顺破观察 / 2B 扫损待 CHoCH 确认]
-- **LWP 三线核算**：`SL = [价格]`（结构外 + `0.5–1 ATR`） | `T1 = [价格]` | **`LWP = [精确价格]`**（当前盈亏比 `X.XR`，严格 ≥ `2R` 才可进）
+- **LWP / 动量突破风控核算**：`SL = [价格]`（结构边界 + ATR 缓冲） | `[反转单填写 T1 与 LWP 线（≥2R）；结构突破单改填 ATR/TLB 移动止盈规则并确认未顶 1D 强墙]`
 - **追突破 vs 等回踩定性**：[依据当前天气与距阻力空间说明为什么追或为什么等]
 - **反手做空五问（若涉及偏空或反手时必填）**：
   1) 1-2-3 第 3 步收盘确认？ 2) 衰竭/2B vs 缩量回调？ 3) 留足 ATR 缓冲仍 ≥2R？ 4) 仅减仓保护还是独立开空？ 5) 上方收盘证伪价？
 
 ### 4. 已落地图表标绘与跟踪预警
 - **AI 标绘（`upsert_chart_overlay`）**：[列出证伪线、LWP 线、T1 线及观察区 `zone`]
+- **AI 交易计划草稿（`preview_position_sizing` → `submit_trade_plan_draft`，如满足门禁）**：[附上 `snapshotId`、逐仓 `1R` 数量、`SL` 与移动追踪/分批目标供人工审阅]
 - **AI 预警（`upsert_alert`）**：[条件类型与关闭/触发语义，标注 `on_bar_close` 或确认信号]
 
 ### 5. 交易纪律自检与收盘证伪清单
+- [x] 已核验 `get_system_health({ status: "active" })` 为 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口（否则仅观望、补数或只减风险干预）
 - [x] 已仅基于已闭合 K 线与 `LIVE/BACKTEST` 允许范围内的真实数据进行研判
 - [x] 严格区分 `sweep_reclaim`（`neutral` 唤醒）与 `sweep_choch_*`（方向确认），未使用 0.3% 极窄止损
 - [x] **收盘证伪红线**：**`[精确价格]`**（已在主图用 AI 线标出；**收盘价**穿透该位即无条件作废原计划）

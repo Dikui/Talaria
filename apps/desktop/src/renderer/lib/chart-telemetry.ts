@@ -4,8 +4,6 @@ import type {
   DerivativeRecord,
   FeedConnectionMode,
   FeedStreamStatus,
-  LiquidationRecord,
-  OrderBookSummaryRecord,
   Timeframe,
 } from "@talaria/types";
 import { formatCompactValue } from "./format.js";
@@ -159,51 +157,6 @@ export function alignDerivativesToBar(
 }
 
 /**
- * Finds the latest orderbook summary strictly inside `[bar.tsEvent, expectedBarCloseTs)`.
- */
-export function resolveBarOrderBookSummary(
-  orderBookSummaries: readonly OrderBookSummaryRecord[],
-  bar: BarRecord,
-  timeframe: Timeframe,
-): OrderBookSummaryRecord | null {
-  if (orderBookSummaries.length === 0) {
-    return null;
-  }
-  const barOpen = bar.tsEvent;
-  const barClose = expectedBarCloseTs(barOpen, timeframe);
-  let best: OrderBookSummaryRecord | null = null;
-  for (const rec of orderBookSummaries) {
-    if (rec.tsEvent < barOpen || rec.tsEvent >= barClose) {
-      continue;
-    }
-    if (
-      !best ||
-      rec.tsEvent > best.tsEvent ||
-      (rec.tsEvent === best.tsEvent && rec.tsAvailable >= best.tsAvailable)
-    ) {
-      best = rec;
-    }
-  }
-  return best;
-}
-
-/**
- * Returns liquidation records falling inside `[bar.tsEvent, expectedBarCloseTs)`.
- */
-export function resolveBarLiquidations(
-  liquidations: readonly LiquidationRecord[],
-  bar: BarRecord,
-  timeframe: Timeframe,
-): readonly LiquidationRecord[] {
-  if (liquidations.length === 0) {
-    return [];
-  }
-  const barOpen = bar.tsEvent;
-  const barClose = expectedBarCloseTs(barOpen, timeframe);
-  return liquidations.filter((ev) => ev.tsEvent >= barOpen && ev.tsEvent < barClose);
-}
-
-/**
  * Resolves basis ratio string from `premium_index`, falling back to `(mark - index) / index`.
  */
 export function resolveBasisRatioRaw(
@@ -333,65 +286,6 @@ export function upsertLiveDerivativeRecord(
   return [...otherKinds, ...cappedSameKind].sort(
     (a, b) => a.tsEvent - b.tsEvent || a.kind.localeCompare(b.kind),
   );
-}
-
-/**
- * Merges orderbook summaries using 1-minute bucketing and caps total records to `maxRecords`.
- */
-export function mergeOrderBookSummaries(
-  existing: readonly OrderBookSummaryRecord[],
-  incoming: readonly OrderBookSummaryRecord[],
-  maxRecords = 2000,
-): readonly OrderBookSummaryRecord[] {
-  if (incoming.length === 0) {
-    return existing;
-  }
-  const byBucket = new Map<number, OrderBookSummaryRecord>();
-  const add = (rec: OrderBookSummaryRecord) => {
-    const bucket = Math.floor(rec.tsEvent / 60_000);
-    const cur = byBucket.get(bucket);
-    if (
-      !cur ||
-      rec.tsEvent > cur.tsEvent ||
-      (rec.tsEvent === cur.tsEvent && rec.tsAvailable >= cur.tsAvailable)
-    ) {
-      byBucket.set(bucket, rec);
-    }
-  };
-  for (const rec of existing) add(rec);
-  for (const rec of incoming) add(rec);
-  const sorted = Array.from(byBucket.values()).sort(
-    (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
-  );
-  return sorted.length > maxRecords ? sorted.slice(-maxRecords) : sorted;
-}
-
-/**
- * Merges liquidation records deduplicating via `keyFn`, sorted ascending and capped to `maxRecords`.
- */
-export function mergeLiquidationRecords(
-  existing: readonly LiquidationRecord[],
-  incoming: readonly LiquidationRecord[],
-  keyFn: (record: LiquidationRecord) => string,
-  maxRecords = 2000,
-): readonly LiquidationRecord[] {
-  if (incoming.length === 0) {
-    return existing;
-  }
-  const byKey = new Map<string, LiquidationRecord>();
-  const add = (rec: LiquidationRecord) => {
-    const key = keyFn(rec);
-    const cur = byKey.get(key);
-    if (!cur || rec.tsAvailable >= cur.tsAvailable) {
-      byKey.set(key, rec);
-    }
-  };
-  for (const rec of existing) add(rec);
-  for (const rec of incoming) add(rec);
-  const sorted = Array.from(byKey.values()).sort(
-    (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
-  );
-  return sorted.length > maxRecords ? sorted.slice(-maxRecords) : sorted;
 }
 
 export interface DetectedChartGap {

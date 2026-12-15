@@ -5,8 +5,6 @@ import {
   type CoreIndicatorPoint,
   type DecimalStr,
   type DerivativeRecord,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type PluginSeriesRenderMeta,
   type Timeframe,
 } from "@talaria/types";
@@ -22,8 +20,6 @@ export const MARKET_DATA_SUBPANE_KEYS = [
   "oi",
   "rates",
   "ratio",
-  "liquidations",
-  "orderbook",
 ] as const;
 
 export type MarketDataSubpaneKey = (typeof MARKET_DATA_SUBPANE_KEYS)[number];
@@ -34,18 +30,14 @@ export const PERPETUAL_ONLY_MARKET_DATA_KEYS: ReadonlySet<MarketDataSubpaneKey> 
   "oi",
   "rates",
   "ratio",
-  "liquidations",
 ]);
 
 /**
  * Deterministic plugins whose raw historical subpanes are rendered separately via
- * per-pane Market Data view toggles. Their Core outputs still drive alerts, Research,
- * and main-chart overlays (order walls, liquidation markers).
+ * per-pane Market Data view toggles. Their Core outputs still drive alerts and Research.
  */
 export const RAW_MARKET_DATA_PLUGIN_IDS: ReadonlySet<string> = new Set([
   "indicator.perp-derivatives",
-  "indicator.liquidation-flow",
-  "indicator.orderbook-liquidity",
 ]);
 
 export function isValidMarketDataSubpaneKey(value: unknown): value is MarketDataSubpaneKey {
@@ -101,8 +93,6 @@ export interface BuildEffectiveChartSeriesInput {
   >;
   readonly enabledSubpanes: readonly MarketDataSubpaneKey[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
 }
 
 export interface EffectiveChartSeriesResult {
@@ -123,17 +113,6 @@ const RATES_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
 
 const RATIO_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
   topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line" },
-};
-
-const LIQUIDATIONS_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
-  longLiqNotional: { label: "Long Liquidations ($)", pane: "subpane", style: "histogram" },
-  shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
-  netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
-};
-
-const ORDERBOOK_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
-  obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-  obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
 };
 
 export function buildEffectiveChartSeries(
@@ -228,83 +207,6 @@ export function buildEffectiveChartSeries(
     if (wantRatio && hasRatio) {
       seriesByPlugin["market-data.ratio"] = ratioPoints;
       seriesMetaByPlugin["market-data.ratio"] = RATIO_META;
-    }
-  }
-
-  if (activeKeys.includes("liquidations") && input.liquidations.length > 0) {
-    const sortedLiqs = ensureSortedByTsEvent(input.liquidations);
-    const liqPoints: CoreIndicatorPoint[] = [];
-    let liqIdx = 0;
-    let hasLiq = false;
-
-    for (const bar of sortedBars) {
-      const barClose = expectedBarCloseTs(bar.tsEvent, input.timeframe);
-      while (liqIdx < sortedLiqs.length && sortedLiqs[liqIdx]!.tsEvent < bar.tsEvent) {
-        liqIdx += 1;
-      }
-      let longSum = 0;
-      let shortSum = 0;
-      while (liqIdx < sortedLiqs.length && sortedLiqs[liqIdx]!.tsEvent < barClose) {
-        const ev = sortedLiqs[liqIdx]!;
-        const notional = Number(ev.notional);
-        if (Number.isFinite(notional) && notional > 0) {
-          if (ev.side === "long") longSum += notional;
-          else shortSum += notional;
-          hasLiq = true;
-        }
-        liqIdx += 1;
-      }
-      liqPoints.push({
-        tsEvent: bar.tsEvent,
-        values: {
-          longLiqNotional: formatFixedDecimalStr(longSum, 4) ?? assertDecimalStr("0"),
-          shortLiqNotional: formatFixedDecimalStr(shortSum, 4) ?? assertDecimalStr("0"),
-          netLiqDelta: formatFixedDecimalStr(shortSum - longSum, 4) ?? assertDecimalStr("0"),
-        },
-      });
-    }
-
-    if (hasLiq) {
-      seriesByPlugin["market-data.liquidations"] = liqPoints;
-      seriesMetaByPlugin["market-data.liquidations"] = LIQUIDATIONS_META;
-    }
-  }
-
-  if (activeKeys.includes("orderbook") && input.orderBookSummaries.length > 0) {
-    const sortedOb = ensureSortedByTsEvent(input.orderBookSummaries);
-    const obPoints: CoreIndicatorPoint[] = [];
-    let obIdx = 0;
-    let hasOb = false;
-
-    for (const bar of sortedBars) {
-      const barClose = expectedBarCloseTs(bar.tsEvent, input.timeframe);
-      while (obIdx < sortedOb.length && sortedOb[obIdx]!.tsEvent < bar.tsEvent) {
-        obIdx += 1;
-      }
-      let best: OrderBookSummaryRecord | null = null;
-      while (obIdx < sortedOb.length && sortedOb[obIdx]!.tsEvent < barClose) {
-        const rec = sortedOb[obIdx]!;
-        if (
-          !best ||
-          rec.tsEvent > best.tsEvent ||
-          (rec.tsEvent === best.tsEvent && rec.tsAvailable >= best.tsAvailable)
-        ) {
-          best = rec;
-        }
-        obIdx += 1;
-      }
-      const obi05 = best ? assertDecimalStr(best.obi05Pct) : null;
-      const obi20 = best ? assertDecimalStr(best.obi20Pct) : null;
-      if (obi05 !== null || obi20 !== null) hasOb = true;
-      obPoints.push({
-        tsEvent: bar.tsEvent,
-        values: { obi05, obi20 },
-      });
-    }
-
-    if (hasOb) {
-      seriesByPlugin["market-data.orderbook"] = obPoints;
-      seriesMetaByPlugin["market-data.orderbook"] = ORDERBOOK_META;
     }
   }
 

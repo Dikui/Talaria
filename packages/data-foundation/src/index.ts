@@ -3,13 +3,17 @@ export {
   BINANCE_USDM_EXCHANGE_MARKETS,
   BINANCE_USDM_VENUE,
   BINANCE_VENUE,
+  DEFAULT_BINANCE_PERP_BRACKETS,
   DEFAULT_INSTRUMENTS,
+  DEFAULT_OKX_PERP_BRACKETS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   OKX_EXCHANGE_MARKETS,
   OKX_VENUE,
   instrumentStorageSlug,
+  resolveInstrumentExecutionSpec,
   type InstrumentInput,
+  type ResolvedInstrumentExecutionSpec,
   type VenueSymbolResolution,
 } from "./catalog.js";
 export { ColdStore, selectDerivativePartitionsForQuery } from "./cold-store.js";
@@ -60,8 +64,6 @@ export {
   HotStore,
   type HotBarRow,
   type HotDerivativeRow,
-  type HotLiquidationRow,
-  type HotOrderBookSummaryRow,
   type HotStoreStats,
 } from "./hot-store.js";
 export {
@@ -81,10 +83,8 @@ export {
   type HistoricalQueryOptions,
   type MarketFeed,
   type RawFundingRateEntry,
-  type RawLiquidationEntry,
   type RawOhlcvTuple,
   type RawOpenInterestEntry,
-  type RawOrderBookSnapshot,
   type WebSocketLike,
 } from "./market-feed.js";
 export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
@@ -101,28 +101,16 @@ export {
   DEFAULT_CLEAN_RECORDS_TO_RESOLVE_HARD,
   DEFAULT_CLEAN_RECORDS_TO_RESOLVE_SOFT,
   DEFAULT_FUTURE_EVENT_TS_TOLERANCE_MS,
-  DEFAULT_INGEST_LAG_CONSECUTIVE_COUNT,
-  DEFAULT_INGEST_LAG_WARN_MS,
   DEFAULT_SPIKE_MARK_DIVERGENCE_PCT,
   DEFAULT_SPIKE_MOVE_THRESHOLD_PCT,
-  OrderBookIntegrityTracker,
   checkBarHardOhlcInvariants,
   checkBarUnconfirmedPriceSpike,
   checkBarVolumeInconsistent,
   checkFutureEventTs,
-  checkOrderBookHardInvariants,
   type DataIntegrityGuardOptions,
   type DataIntegrityThresholds,
   type PriceSpikeCheckResult,
 } from "./data-integrity.js";
-export {
-  extractOrderBookSummary,
-  extractOrderBookSummaryWithReason,
-  type ExtractOrderBookSummaryParams,
-  type OrderBookRejectionDetail,
-  type OrderBookRejectionReason,
-  type OrderBookSummaryResult,
-} from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export {
   ConnectProxyAgent,

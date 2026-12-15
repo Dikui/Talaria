@@ -11,11 +11,13 @@ import { assertDecimalStr } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
   CcxtBinanceUsdmFeed,
+  DEFAULT_BINANCE_PERP_BRACKETS,
   DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
   FileInstrumentCatalog,
   OKX_EXCHANGE_MARKETS,
   TalariaDataFoundation,
+  resolveInstrumentExecutionSpec,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -55,6 +57,17 @@ describe("InstrumentCatalog (Seam 1)", () => {
       qtyStep: "0.001",
       priceScale: 1,
       qtyScale: 3,
+      fundingIntervalHours: 8,
+      minQty: "0.001",
+      maxQty: "1000000",
+      minNotional: "5",
+      maxLeverage: 125,
+      leverageBrackets: DEFAULT_BINANCE_PERP_BRACKETS,
+      defaultMakerFeeRate: "0.0002",
+      defaultTakerFeeRate: "0.0005",
+      liquidationFeeRate: "0.005",
+      supportedPositionModes: ["one_way"],
+      supportedMarginModes: ["isolated", "cross"],
       active: true,
     });
 
@@ -73,8 +86,20 @@ describe("InstrumentCatalog (Seam 1)", () => {
       qtyStep: "0.001",
       priceScale: 2,
       qtyScale: 3,
+      fundingIntervalHours: 8,
+      minQty: "0.001",
+      maxQty: "1000000",
+      minNotional: "5",
+      maxLeverage: 125,
+      leverageBrackets: DEFAULT_BINANCE_PERP_BRACKETS,
+      defaultMakerFeeRate: "0.0002",
+      defaultTakerFeeRate: "0.0005",
+      liquidationFeeRate: "0.005",
+      supportedPositionModes: ["one_way"],
+      supportedMarginModes: ["isolated", "cross"],
       active: true,
     });
+    expect(resolveInstrumentExecutionSpec(btc!).maxLeverage).toBe(125);
 
     expect(catalog.resolveVenueSymbol("BTC-USDT-PERP")).toEqual({
       venue: "binance",
@@ -179,9 +204,6 @@ describe("InstrumentCatalog (Seam 1)", () => {
       expect(binanceOi?.granularities.slice(1).every((g) => g.maxLookbackDays === 30)).toBe(true);
       const binanceMark = binanceCap?.derivatives.find((d) => d.kind === "mark_price");
       expect(binanceMark?.granularities).toHaveLength(15);
-      expect(binanceCap?.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
-        true,
-      );
 
       const okxCap = df.getVenueCapability("okx");
       expect(okxCap).not.toBeNull();
@@ -204,10 +226,6 @@ describe("InstrumentCatalog (Seam 1)", () => {
       expect(okxTakerBuy?.granularities).toHaveLength(9);
       const okxGlobalLs = okxCap?.derivatives.find((d) => d.kind === "global_long_short_ratio");
       expect(okxGlobalLs?.granularities.map((g) => g.granularity)).toEqual(["5m", "1h", "1d"]);
-      expect(okxCap?.microstructure.map((m) => m.kind).sort()).toEqual([
-        "liquidations",
-        "orderbook_summary",
-      ]);
 
       expect(df.getVenueCapability("bybit")).toBeNull();
     } finally {

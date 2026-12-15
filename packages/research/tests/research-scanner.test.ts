@@ -930,4 +930,81 @@ describe("ResearchScanner (read-only bar-by-bar PIT scan)", () => {
       { stepTs: h4Start + 15 * m15Step, h4Closes: ["49400", "50400"] },
     ]);
   });
+
+  it("records static-key key_level overlay updates when price or startTs changes while deduplicating unchanged bars", async () => {
+    const dataDir = makeTempDir();
+    const df = new TalariaDataFoundation({ dataDir, flushThreshold: 100 });
+    const bars: BarRecord[] = [
+      makeBar(0, "100", "102", "99", "101"),
+      makeBar(1, "101", "103", "100", "102"),
+      makeBar(2, "102", "106", "101", "105"),
+      makeBar(3, "105", "106", "101", "102"),
+      makeBar(4, "102", "109", "101", "108"),
+      makeBar(5, "108", "109", "106", "107"),
+    ];
+    for (const b of bars) {
+      await df.ingestBar(b);
+    }
+    await df.close();
+
+    const staticKeyPlugin: TalariaPlugin<Record<string, never>, PluginComputedResult> = {
+      manifest: {
+        id: "test.static-key-level",
+        version: "0.1.0",
+        kind: "indicator",
+        displayName: "Static Key Level",
+        paramsSchema: {},
+      },
+      compute(ctx) {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        const idx = ctx.bars.length - 1;
+        // Changes level at idx=1 (price 101, startTs bar[1]), stays identical at idx=2,
+        // changes again at idx=3 (price 104, startTs bar[3]), stays identical at idx=4.
+        const lvl =
+          idx >= 3
+            ? { price: assertDecimalStr("104"), startTs: ctx.bars[3]!.tsEvent }
+            : { price: assertDecimalStr("101"), startTs: ctx.bars[1]?.tsEvent ?? last.tsEvent };
+        return {
+          overlays: [
+            {
+              key: `static-flip:${ctx.instrument.instrumentId}:${ctx.timeframe}`,
+              kind: "key_level",
+              title: "Static Key Reversal Level",
+              timeframe: ctx.timeframe,
+              geometry: {
+                kind: "key_level",
+                price: lvl.price,
+                startTs: lvl.startTs,
+              },
+            },
+          ],
+        };
+      },
+      describeChartOverlays(out) {
+        return out.overlays ?? [];
+      },
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin(staticKeyPlugin);
+
+    const scanner = createResearchScanner({ dataDir, registry, now: () => bars[5]!.tsAvailable + 1000 });
+    const report = await scanner.scan({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: bars[1]!.tsEvent,
+      endTs: bars[4]!.tsEvent,
+      warmupBars: 1,
+      horizonBars: 1,
+      pluginIds: ["test.static-key-level"],
+    });
+    await scanner.close();
+
+    // Prime at idx=0 has startTs=bar[0].tsEvent (doesn't match idx=1), idx=1 changes to (101, bar[1]),
+    // idx=2 keeps (101, bar[1]) -> deduplicated, idx=3 changes to (104, bar[3]), idx=4 keeps (104, bar[3]) -> deduplicated.
+    expect(report.hits.map((h) => [h.activationTs, h.referencePrice])).toEqual([
+      [bars[1]!.tsEvent, "101"],
+      [bars[3]!.tsEvent, "104"],
+    ]);
+  });
 });

@@ -1,0 +1,642 @@
+import { createHmac } from "node:crypto";
+import {
+  assertDecimalStr,
+  type DecimalStr,
+  type ExecutionOrderStatus,
+  type Instrument,
+  type MarginMode,
+  type OrderSide,
+  type OrderType,
+} from "@talaria/types";
+import {
+  dec,
+  fmtDec,
+  normalizeApiDecimalStr,
+  ZERO_DEC,
+} from "./decimal-math.js";
+import type {
+  ExecutionVenuePort,
+  VenueBalanceSnapshot,
+  VenueCancelAck,
+  VenueFundingSnapshot,
+  VenueOrderAck,
+  VenueOrderSnapshot,
+  VenuePositionSnapshot,
+  VenueSubmitOrderRequest,
+} from "./venue-port.js";
+
+export interface OkxV5AdapterOptions {
+  readonly apiKey: string;
+  readonly apiSecret: string;
+  readonly passphrase: string;
+  readonly baseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
+  readonly timeoutMs?: number;
+  readonly simulated?: boolean;
+  readonly symbolToInstrumentId?: (instId: string) => string;
+}
+
+export interface OkxPrivateStreamEvent {
+  readonly channel: "orders" | "orders-algo" | "positions" | "account" | "unknown";
+  readonly tsUtc: number;
+  readonly orders?: readonly {
+    readonly clientOrderId: string;
+    readonly exchangeOrderId?: string;
+    readonly algoOrderId?: string;
+    readonly instId: string;
+    readonly side: OrderSide;
+    readonly status: ExecutionOrderStatus;
+    readonly fillPrice: DecimalStr;
+    readonly fillQtyContracts: DecimalStr;
+    readonly fee: DecimalStr;
+    readonly feeAsset: string;
+    readonly realizedPnl: DecimalStr;
+  }[];
+  readonly positions?: readonly {
+    readonly instId: string;
+    readonly contracts: DecimalStr;
+    readonly avgPrice: DecimalStr;
+    readonly markPrice: DecimalStr;
+    readonly mgnRatio: DecimalStr;
+    readonly fundingFee: DecimalStr;
+    readonly unrealizedPnl: DecimalStr;
+  }[];
+  readonly account?: {
+    readonly totalEq: DecimalStr;
+    readonly details: readonly {
+      readonly ccy: string;
+      readonly availBal: DecimalStr;
+      readonly eq: DecimalStr;
+    }[];
+  };
+}
+
+function toOkxInstId(instrument: Instrument): string {
+  const base = instrument.baseAsset.toUpperCase();
+  const quote = instrument.quoteAsset.toUpperCase();
+  return instrument.contractType === "perpetual"
+    ? `${base}-${quote}-SWAP`
+    : `${base}-${quote}`;
+}
+
+function mapOkxState(state: string): ExecutionOrderStatus {
+  switch (state.toLowerCase()) {
+    case "live":
+    case "effective":
+      return "OPEN";
+    case "partially_filled":
+    case "partially_effective":
+      return "PARTIALLY_FILLED";
+    case "filled":
+      return "FILLED";
+    case "canceled":
+    case "cancelled":
+      return "CANCELLED";
+    case "order_failed":
+    case "pause":
+      return "REJECTED";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+export function coinsToOkxContracts(qtyCoins: DecimalStr, instrument: Instrument): DecimalStr {
+  const ctVal = dec(instrument.contractSize ?? "1");
+  return fmtDec(dec(qtyCoins).dividedBy(ctVal));
+}
+
+export function okxContractsToCoins(contracts: DecimalStr, instrument?: Instrument): DecimalStr {
+  const ctVal = dec(instrument?.contractSize ?? "1");
+  return fmtDec(dec(contracts).times(ctVal));
+}
+
+export function parseOkxPrivateStreamEvent(raw: unknown): OkxPrivateStreamEvent {
+  if (!raw || typeof raw !== "object") {
+    return { channel: "unknown", tsUtc: 0 };
+  }
+  const msg = raw as Record<string, unknown>;
+  const arg = (msg.arg ?? {}) as Record<string, unknown>;
+  const channel = String(arg.channel ?? "");
+  const rows = Array.isArray(msg.data) ? (msg.data as Record<string, unknown>[]) : [];
+
+  if (channel === "orders" || channel === "orders-algo") {
+    return {
+      channel,
+      tsUtc: rows[0]?.uTime ? Number.parseInt(String(rows[0].uTime), 10) : 0,
+      orders: rows.map((r) => ({
+        clientOrderId: String(r.clOrdId ?? r.algoClOrdId ?? ""),
+        exchangeOrderId: r.ordId !== undefined ? String(r.ordId) : undefined,
+        algoOrderId: r.algoId !== undefined ? String(r.algoId) : undefined,
+        instId: String(r.instId ?? ""),
+        side: String(r.side ?? "buy").toUpperCase() === "SELL" ? "SELL" : "BUY",
+        status: mapOkxState(String(r.state ?? "live")),
+        fillPrice: normalizeApiDecimalStr(r.fillPx ?? r.avgPx ?? "0"),
+        fillQtyContracts: normalizeApiDecimalStr(r.accFillSz ?? r.sz ?? "0"),
+        fee: normalizeApiDecimalStr(r.fee ?? "0"),
+        feeAsset: String(r.feeCcy ?? "USDT"),
+        realizedPnl: normalizeApiDecimalStr(r.pnl ?? "0"),
+      })),
+    };
+  }
+
+  if (channel === "positions") {
+    return {
+      channel: "positions",
+      tsUtc: rows[0]?.uTime ? Number.parseInt(String(rows[0].uTime), 10) : 0,
+      positions: rows.map((r) => ({
+        instId: String(r.instId ?? ""),
+        contracts: normalizeApiDecimalStr(r.pos ?? "0"),
+        avgPrice: normalizeApiDecimalStr(r.avgPx ?? "0"),
+        markPrice: normalizeApiDecimalStr(r.markPx ?? "0"),
+        mgnRatio: normalizeApiDecimalStr(r.mgnRatio ?? "0"),
+        fundingFee: normalizeApiDecimalStr(r.fundingFee ?? "0"),
+        unrealizedPnl: normalizeApiDecimalStr(r.upl ?? "0"),
+      })),
+    };
+  }
+
+  if (channel === "account") {
+    const first = rows[0] ?? {};
+    const details = Array.isArray(first.details)
+      ? (first.details as Record<string, unknown>[])
+      : [];
+    return {
+      channel: "account",
+      tsUtc: first.uTime ? Number.parseInt(String(first.uTime), 10) : 0,
+      account: {
+        totalEq: normalizeApiDecimalStr(first.totalEq ?? "0"),
+        details: details.map((d) => ({
+          ccy: String(d.ccy ?? "USDT"),
+          availBal: normalizeApiDecimalStr(d.availBal ?? "0"),
+          eq: normalizeApiDecimalStr(d.eq ?? "0"),
+        })),
+      },
+    };
+  }
+
+  return { channel: "unknown", tsUtc: 0 };
+}
+
+export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
+  readonly venue = "okx";
+  readonly isLive = true;
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
+  private readonly passphrase: string;
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
+  private readonly timeoutMs: number;
+  private readonly simulated: boolean;
+  private readonly symbolToInstrumentId: (instId: string) => string;
+
+  constructor(options: OkxV5AdapterOptions) {
+    this.apiKey = options.apiKey;
+    this.apiSecret = options.apiSecret;
+    this.passphrase = options.passphrase;
+    this.baseUrl = (options.baseUrl ?? "https://www.okx.com").replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? (() => Date.now());
+    this.timeoutMs = options.timeoutMs ?? 8000;
+    this.simulated = options.simulated === true;
+    this.symbolToInstrumentId =
+      options.symbolToInstrumentId ??
+      ((instId) => {
+        if (instId.endsWith("-SWAP")) {
+          const core = instId.slice(0, instId.length - 5);
+          return `OKX:${core}-PERP`;
+        }
+        return `OKX:${instId}-SPOT`;
+      });
+  }
+
+  private sign(timestampIso: string, method: string, pathWithQuery: string, body: string): string {
+    const prehash = `${timestampIso}${method.toUpperCase()}${pathWithQuery}${body}`;
+    return createHmac("sha256", this.apiSecret).update(prehash).digest("base64");
+  }
+
+  private async requestJson<T>(
+    method: "GET" | "POST",
+    pathWithQuery: string,
+    bodyObj?: unknown,
+  ): Promise<T> {
+    const timestampIso = new Date(this.now()).toISOString();
+    const body = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
+    const signature = this.sign(timestampIso, method, pathWithQuery, body);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}${pathWithQuery}`, {
+        method,
+        headers: {
+          "OK-ACCESS-KEY": this.apiKey,
+          "OK-ACCESS-SIGN": signature,
+          "OK-ACCESS-TIMESTAMP": timestampIso,
+          "OK-ACCESS-PASSPHRASE": this.passphrase,
+          "Content-Type": "application/json",
+          ...(this.simulated ? { "x-simulated-trading": "1" } : {}),
+        },
+        ...(method === "POST" ? { body } : {}),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      const parsed = (text ? JSON.parse(text) : {}) as {
+        code?: string;
+        msg?: string;
+        data?: T;
+      };
+      if (!response.ok || (parsed.code !== undefined && parsed.code !== "0")) {
+        const err = new Error(
+          `OKX ${pathWithQuery} failed (${response.status}/${parsed.code ?? "?"}): ${parsed.msg ?? "error"}`,
+        ) as Error & { status?: number; definiteReject?: boolean };
+        err.status = response.status;
+        err.definiteReject = response.status >= 400 && response.status < 500 && response.status !== 429;
+        throw err;
+      }
+      return (parsed.data ?? []) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async submitOrder(request: VenueSubmitOrderRequest): Promise<VenueOrderAck> {
+    const instId = toOkxInstId(request.instrument);
+    const sz = coinsToOkxContracts(request.qty, request.instrument);
+    const tdMode = request.instrument.contractType === "spot" ? "cash" : request.marginMode;
+
+    if (request.type === "STOP_MARKET" || request.type === "TAKE_PROFIT_MARKET") {
+      const isTp = request.type === "TAKE_PROFIT_MARKET";
+      const rows = await this.requestJson<Record<string, unknown>[]>(
+        "POST",
+        "/api/v5/trade/order-algo",
+        {
+          instId,
+          tdMode,
+          side: request.side.toLowerCase(),
+          posSide: "net",
+          ordType: "conditional",
+          sz,
+          reduceOnly: request.reduceOnly,
+          algoClOrdId: request.clientOrderId,
+          ...(isTp
+            ? {
+                tpTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
+                tpOrdPx: "-1",
+                tpTriggerPxType: "mark",
+              }
+            : {
+                slTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
+                slOrdPx: "-1",
+                slTriggerPxType: "mark",
+              }),
+        },
+      );
+      const first = rows[0] ?? {};
+      return {
+        clientOrderId: String(first.algoClOrdId ?? request.clientOrderId),
+        algoOrderId: first.algoId !== undefined ? String(first.algoId) : undefined,
+        status: String(first.sCode ?? "0") === "0" ? "OPEN" : "REJECTED",
+        filledQty: ZERO_DEC,
+        fee: ZERO_DEC,
+        feeAsset: request.instrument.quoteAsset,
+        isMaker: false,
+        ...(first.sMsg && String(first.sCode) !== "0" ? { rejectReason: String(first.sMsg) } : {}),
+        tsUtc: this.now(),
+      };
+    }
+
+    const ordType =
+      request.type === "MARKET"
+        ? "market"
+        : request.postOnly || request.type === "POST_ONLY"
+          ? "post_only"
+          : "limit";
+
+    const payload: Record<string, unknown> = {
+      instId,
+      tdMode,
+      side: request.side.toLowerCase(),
+      posSide: "net",
+      ordType,
+      sz,
+      clOrdId: request.clientOrderId,
+      reduceOnly: request.reduceOnly,
+      ...(ordType !== "market" ? { px: request.price ?? ZERO_DEC } : {}),
+      ...(request.attachStopLoss
+        ? {
+            attachAlgoOrds: [
+              {
+                attachAlgoClOrdId: request.attachStopLoss.clientOrderId,
+                slTriggerPx: request.attachStopLoss.stopPrice,
+                slOrdPx: "-1",
+                slTriggerPxType: "mark",
+              },
+            ],
+          }
+        : {}),
+    };
+
+    const rows = await this.requestJson<Record<string, unknown>[]>(
+      "POST",
+      "/api/v5/trade/order",
+      payload,
+    );
+    const first = rows[0] ?? {};
+    const ok = String(first.sCode ?? "0") === "0";
+    return {
+      clientOrderId: String(first.clOrdId ?? request.clientOrderId),
+      exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
+      attachStopAlgoOrderId:
+        first.attachAlgoId !== undefined ? String(first.attachAlgoId) : undefined,
+      status: ok ? (request.type === "MARKET" ? "FILLED" : "OPEN") : "REJECTED",
+      filledQty: ok && request.type === "MARKET" ? request.qty : ZERO_DEC,
+      ...(ok && request.type === "MARKET" && request.price
+        ? { avgFillPrice: request.price }
+        : {}),
+      fee: ZERO_DEC,
+      feeAsset: request.instrument.quoteAsset,
+      isMaker: ordType === "post_only" || ordType === "limit",
+      ...(!ok && first.sMsg ? { rejectReason: String(first.sMsg) } : {}),
+      tsUtc: this.now(),
+    };
+  }
+
+  async cancelOrder(params: {
+    readonly instrument: Instrument;
+    readonly clientOrderId: string;
+    readonly exchangeOrderId?: string;
+    readonly algoOrderId?: string;
+    readonly isAlgo?: boolean;
+  }): Promise<VenueCancelAck> {
+    const instId = toOkxInstId(params.instrument);
+    if (params.isAlgo || params.algoOrderId) {
+      await this.requestJson("POST", "/api/v5/trade/cancel-algos", [
+        {
+          instId,
+          ...(params.algoOrderId
+            ? { algoId: params.algoOrderId }
+            : { algoClOrdId: params.clientOrderId }),
+        },
+      ]);
+    } else {
+      await this.requestJson("POST", "/api/v5/trade/cancel-order", {
+        instId,
+        ...(params.exchangeOrderId
+          ? { ordId: params.exchangeOrderId }
+          : { clOrdId: params.clientOrderId }),
+      });
+    }
+    return {
+      clientOrderId: params.clientOrderId,
+      cancelled: true,
+      tsUtc: this.now(),
+    };
+  }
+
+  async replaceStopOrder(params: {
+    readonly subAccountId: string;
+    readonly roundId: string;
+    readonly instrument: Instrument;
+    readonly oldClientOrderId?: string;
+    readonly oldAlgoOrderId?: string;
+    readonly newClientOrderId: string;
+    readonly side: OrderSide;
+    readonly qty: DecimalStr;
+    readonly stopPrice: DecimalStr;
+    readonly marginMode: MarginMode;
+    readonly leverage: number;
+    readonly tsUtc: number;
+  }): Promise<VenueOrderAck> {
+    if (params.oldAlgoOrderId || params.oldClientOrderId) {
+      try {
+        await this.cancelOrder({
+          instrument: params.instrument,
+          clientOrderId: params.oldClientOrderId ?? "",
+          algoOrderId: params.oldAlgoOrderId,
+          isAlgo: true,
+        });
+      } catch {
+        // Ignore if already filled/cancelled
+      }
+    }
+    return this.submitOrder({
+      subAccountId: params.subAccountId,
+      roundId: params.roundId,
+      instrument: params.instrument,
+      clientOrderId: params.newClientOrderId,
+      side: params.side,
+      type: "STOP_MARKET",
+      purpose: "HARD_STOP",
+      qty: params.qty,
+      stopPrice: params.stopPrice,
+      reduceOnly: true,
+      postOnly: false,
+      marginMode: params.marginMode,
+      leverage: params.leverage,
+      tsUtc: params.tsUtc,
+    });
+  }
+
+  async queryOrder(params: {
+    readonly instrument: Instrument;
+    readonly clientOrderId: string;
+    readonly isAlgo?: boolean;
+  }): Promise<VenueOrderSnapshot | null> {
+    const instId = toOkxInstId(params.instrument);
+    try {
+      if (params.isAlgo) {
+        const rows = await this.requestJson<Record<string, unknown>[]>(
+          "GET",
+          `/api/v5/trade/order-algo?instId=${encodeURIComponent(instId)}&algoClOrdId=${encodeURIComponent(params.clientOrderId)}`,
+        );
+        const first = rows[0];
+        if (!first) return null;
+        return {
+          clientOrderId: String(first.algoClOrdId ?? params.clientOrderId),
+          algoOrderId: first.algoId !== undefined ? String(first.algoId) : undefined,
+          instrumentId: params.instrument.instrumentId,
+          symbol: params.instrument.symbol,
+          side: String(first.side ?? "sell").toUpperCase() === "BUY" ? "BUY" : "SELL",
+          type: "STOP_MARKET",
+          isAlgo: true,
+          status: mapOkxState(String(first.state ?? "live")),
+          qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), params.instrument),
+          filledQty: ZERO_DEC,
+          stopPrice: normalizeApiDecimalStr(first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
+          reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
+          updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+        };
+      }
+      const rows = await this.requestJson<Record<string, unknown>[]>(
+        "GET",
+        `/api/v5/trade/order?instId=${encodeURIComponent(instId)}&clOrdId=${encodeURIComponent(params.clientOrderId)}`,
+      );
+      const first = rows[0];
+      if (!first) return null;
+      return {
+        clientOrderId: String(first.clOrdId ?? params.clientOrderId),
+        exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
+        instrumentId: params.instrument.instrumentId,
+        symbol: params.instrument.symbol,
+        side: String(first.side ?? "buy").toUpperCase() === "SELL" ? "SELL" : "BUY",
+        type: String(first.ordType ?? "limit").toUpperCase() === "MARKET" ? "MARKET" : "LIMIT",
+        isAlgo: false,
+        status: mapOkxState(String(first.state ?? "live")),
+        qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), params.instrument),
+        filledQty: okxContractsToCoins(
+          normalizeApiDecimalStr(first.accFillSz ?? "0"),
+          params.instrument,
+        ),
+        ...(first.px ? { price: normalizeApiDecimalStr(first.px) } : {}),
+        ...(first.avgPx && dec(normalizeApiDecimalStr(first.avgPx)).gt("0")
+          ? { avgFillPrice: normalizeApiDecimalStr(first.avgPx) }
+          : {}),
+        reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
+        updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async queryOpenOrders(instrument?: Instrument): Promise<readonly VenueOrderSnapshot[]> {
+    const query = instrument
+      ? `?instId=${encodeURIComponent(toOkxInstId(instrument))}`
+      : "";
+    const rows = await this.requestJson<Record<string, unknown>[]>(
+      "GET",
+      `/api/v5/trade/orders-pending${query}`,
+    );
+    return rows.map((first) => {
+      const instId = String(first.instId ?? "");
+      return {
+        clientOrderId: String(first.clOrdId ?? ""),
+        exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
+        instrumentId: instrument?.instrumentId ?? this.symbolToInstrumentId(instId),
+        symbol: instrument?.symbol ?? instId,
+        side: String(first.side ?? "buy").toUpperCase() === "SELL" ? "SELL" : "BUY",
+        type: String(first.ordType ?? "limit").toUpperCase() === "POST_ONLY" ? "POST_ONLY" : "LIMIT",
+        isAlgo: false,
+        status: mapOkxState(String(first.state ?? "live")),
+        qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), instrument),
+        filledQty: okxContractsToCoins(
+          normalizeApiDecimalStr(first.accFillSz ?? "0"),
+          instrument,
+        ),
+        ...(first.px ? { price: normalizeApiDecimalStr(first.px) } : {}),
+        reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
+        updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+      };
+    });
+  }
+
+  async queryOpenAlgoOrders(instrument?: Instrument): Promise<readonly VenueOrderSnapshot[]> {
+    const query = instrument
+      ? `?ordType=conditional&instId=${encodeURIComponent(toOkxInstId(instrument))}`
+      : "?ordType=conditional";
+    const rows = await this.requestJson<Record<string, unknown>[]>(
+      "GET",
+      `/api/v5/trade/orders-algo-pending${query}`,
+    );
+    return rows.map((first) => {
+      const instId = String(first.instId ?? "");
+      return {
+        clientOrderId: String(first.algoClOrdId ?? ""),
+        algoOrderId: first.algoId !== undefined ? String(first.algoId) : undefined,
+        instrumentId: instrument?.instrumentId ?? this.symbolToInstrumentId(instId),
+        symbol: instrument?.symbol ?? instId,
+        side: String(first.side ?? "sell").toUpperCase() === "BUY" ? "BUY" : "SELL",
+        type: "STOP_MARKET",
+        isAlgo: true,
+        status: mapOkxState(String(first.state ?? "live")),
+        qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), instrument),
+        filledQty: ZERO_DEC,
+        stopPrice: normalizeApiDecimalStr(first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
+        reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
+        updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+      };
+    });
+  }
+
+  async queryPositions(instrument?: Instrument): Promise<readonly VenuePositionSnapshot[]> {
+    const query = instrument
+      ? `?instId=${encodeURIComponent(toOkxInstId(instrument))}`
+      : "";
+    const rows = await this.requestJson<Record<string, unknown>[]>(
+      "GET",
+      `/api/v5/account/positions${query}`,
+    );
+    const out: VenuePositionSnapshot[] = [];
+    for (const row of rows) {
+      if (row.pos === undefined) {
+        throw new Error("OKX positions row missing required pos field");
+      }
+      const contracts = normalizeApiDecimalStr(row.pos);
+      const contractsDec = dec(contracts);
+      if (contractsDec.isZero()) {
+        continue;
+      }
+      const instId = String(row.instId ?? "");
+      const qtyCoins = okxContractsToCoins(fmtDec(contractsDec.abs()), instrument);
+      const posSideRaw = String(row.posSide ?? "net").toLowerCase();
+      const direction =
+        posSideRaw === "short"
+          ? "short"
+          : posSideRaw === "long"
+            ? "long"
+            : contractsDec.gt("0")
+              ? "long"
+              : "short";
+      out.push({
+        instrumentId: instrument?.instrumentId ?? this.symbolToInstrumentId(instId),
+        symbol: instrument?.symbol ?? instId,
+        direction,
+        qty: qtyCoins,
+        entryAvgPrice: normalizeApiDecimalStr(row.avgPx ?? "0"),
+        markPrice: normalizeApiDecimalStr(row.markPx ?? "0"),
+        unrealizedPnl: normalizeApiDecimalStr(row.upl ?? "0"),
+        marginMode: String(row.mgnMode ?? "isolated") === "cross" ? "cross" : "isolated",
+        leverage: Number.parseInt(String(row.lever ?? "1"), 10) || 1,
+        ...(row.mgnRatio !== undefined
+          ? { marginRatio: normalizeApiDecimalStr(row.mgnRatio) }
+          : {}),
+        updatedTs: row.uTime ? Number.parseInt(String(row.uTime), 10) : this.now(),
+      });
+    }
+    return out;
+  }
+
+  async queryBalances(): Promise<readonly VenueBalanceSnapshot[]> {
+    const rows = await this.requestJson<Record<string, unknown>[]>("GET", "/api/v5/account/balance");
+    const first = rows[0] ?? {};
+    const details = Array.isArray(first.details)
+      ? (first.details as Record<string, unknown>[])
+      : [];
+    return details.map((d) => ({
+      asset: String(d.ccy ?? "USDT"),
+      available: normalizeApiDecimalStr(d.availBal ?? d.availEq ?? "0"),
+      walletBalance: normalizeApiDecimalStr(d.cashBal ?? d.eq ?? "0"),
+      unrealizedPnl: normalizeApiDecimalStr(d.upl ?? "0"),
+    }));
+  }
+
+  async queryFundingHistory(sinceTs?: number): Promise<readonly VenueFundingSnapshot[]> {
+    const query = sinceTs !== undefined ? `?type=8&begin=${sinceTs}` : "?type=8";
+    const rows = await this.requestJson<Record<string, unknown>[]>(
+      "GET",
+      `/api/v5/account/bills${query}`,
+    );
+    return rows.map((row) => {
+      const instId = String(row.instId ?? "");
+      return {
+        fundingId: String(row.billId ?? `${instId}-${row.ts}`),
+        instrumentId: this.symbolToInstrumentId(instId),
+        symbol: instId,
+        amount: normalizeApiDecimalStr(row.balChg ?? row.pnl ?? "0"),
+        asset: String(row.ccy ?? "USDT"),
+        tsUtc: row.ts ? Number.parseInt(String(row.ts), 10) : this.now(),
+      };
+    });
+  }
+}

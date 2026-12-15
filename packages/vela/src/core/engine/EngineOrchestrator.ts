@@ -2781,6 +2781,7 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
             ...(out.polylines ? { polylines: out.polylines } : {}),
             ...(out.linefills ? { linefills: out.linefills } : {}),
             ...(out.tables ? { tables: out.tables } : {}),
+            ...(out.trades ? { trades: out.trades } : {}),
             inputs: d.inputsSchema(),
             inputValues: record.inputValues,
         };

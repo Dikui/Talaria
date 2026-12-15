@@ -127,18 +127,6 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       value: assertDecimalStr("0.0001"),
     });
 
-    await foundation.ingestLiquidation({
-      instrumentId,
-      side: "long",
-      tsEvent: T + 1_500,
-      tsAvailable: T + 2_000,
-      price: assertDecimalStr("90000"),
-      qty: assertDecimalStr("1"),
-      notional: assertDecimalStr("90000"),
-      source: "ws",
-      eventId: "late-1",
-    });
-
     return { foundation, getBackfillCalls };
   }
 
@@ -152,15 +140,12 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       cutoffTs: T,
       limitBars: 50,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
 
     expect(getBackfillCalls()).toBe(0);
     expect(view.cutoffTs).toBe(T);
     expect(view.bars).toHaveLength(30);
     expect(view.derivatives.filter((d) => d.tsAvailable > T)).toHaveLength(0);
-    expect((view.liquidations ?? []).filter((l) => l.tsAvailable > T)).toHaveLength(0);
 
     await foundation.close();
   });
@@ -187,8 +172,6 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       cutoffTs: T,
       limitBars: 50,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
 
     // SWR returns local 29 bars immediately without blocking on remote heal
@@ -204,8 +187,6 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       cutoffTs: nowTs,
       limitBars: 50,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     expect(viewAtNow.cutoffTs).toBe(nowTs);
     expect(viewAtNow.bars).toHaveLength(30);
@@ -227,15 +208,12 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
       strictCutoff: true,
       limitBars: 50,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
 
     expect(getBackfillCalls()).toBeGreaterThan(0);
     expect(strictView.cutoffTs).toBe(T);
     expect(strictView.bars.every((b) => b.tsAvailable <= T)).toBe(true);
     expect(strictView.derivatives.filter((d) => d.tsAvailable > T)).toHaveLength(0);
-    expect((strictView.liquidations ?? []).filter((l) => l.tsAvailable > T)).toHaveLength(0);
 
     // The healed bar 20 was persisted and becomes visible when querying at cutoffTs = nowTs
     const laterView = await foundation.queryPit({
@@ -264,8 +242,6 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
         cutoffTs: T,
         limitBars: 50,
         includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
       },
       "ALERT_TRIGGER",
     );
@@ -273,7 +249,6 @@ describe("queryPit and freezeEvidenceSnapshot strictCutoff boundary", () => {
     expect(getBackfillCalls()).toBeGreaterThan(0);
     expect(snapshot.cutoffTs).toBe(T);
     expect(snapshot.derivativeCount).toBe(0);
-    expect(snapshot.liquidationCount).toBe(0);
 
     await foundation.close();
   });

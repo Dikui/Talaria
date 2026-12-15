@@ -9,6 +9,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  safeStorage,
   session,
   Tray,
   type BrowserWindowConstructorOptions,
@@ -21,12 +22,44 @@ import {
   type DesktopLocale,
   type DesktopNotificationResult,
   type DesktopNotificationTarget,
+  type EncryptedCredentialSlotSummary,
+  type SaveEncryptedCredentialInput,
   type TalariaConnectionConfig,
 } from "../shared/bridge.js";
+import { SafeStorageCredentialVault } from "./credential-vault.js";
 import { DaemonManager, type DaemonRunMode } from "./daemon-manager.js";
 import { DESKTOP_DOMAIN_SOUNDS, DesktopRuntimeMonitor } from "./desktop-monitor.js";
 import { acquireGlobalSingleInstance } from "./single-instance.js";
 import { buildTalariaTrayIconPng, TrayController } from "./tray-controller.js";
+
+export interface ElectronCommandLineLike {
+  getSwitchValue(name: string): string;
+  appendSwitch(name: string, value?: string): void;
+}
+
+export const MACOS_DISABLED_CHROMIUM_FEATURES = ["MacWebContentsOcclusion"] as const;
+
+/**
+ * Disables Chromium's MacWebContentsOcclusion before `app.whenReady()` on macOS
+ * to prevent covered / Stage Manager windows from silently dropping mouse and
+ * keyboard input after returning to the foreground (Electron #56266).
+ * Preserves and merges any pre-existing `--disable-features` values.
+ */
+export function configureElectronRuntimeSwitches(
+  commandLine: ElectronCommandLineLike = app.commandLine,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== "darwin") {
+    return;
+  }
+  const existing = commandLine
+    .getSwitchValue("disable-features")
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const merged = Array.from(new Set([...existing, ...MACOS_DISABLED_CHROMIUM_FEATURES]));
+  commandLine.appendSwitch("disable-features", merged.join(","));
+}
 
 export function configureElectronSingleInstanceIdentity(): void {
   app.setName("Talaria");
@@ -208,6 +241,10 @@ export function registerWorkbenchIpcHandlers(
       domain?: NotificationDomain,
     ) => Promise<DesktopNotificationResult>;
     readonly consumePendingNotificationNavigation?: () => DesktopNotificationTarget | null;
+    readonly credentialVault?: Pick<
+      SafeStorageCredentialVault,
+      "listSlots" | "saveSlot" | "deleteSlot"
+    >;
   },
 ): void {
   const assertTrusted = (event: IpcEventSenderLike): void => {
@@ -286,6 +323,30 @@ export function registerWorkbenchIpcHandlers(
   ipc.handle(TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION, (event) => {
     assertTrusted(event);
     return deps.consumePendingNotificationNavigation?.() ?? null;
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_LIST_SLOTS, (event): readonly EncryptedCredentialSlotSummary[] => {
+    assertTrusted(event);
+    return deps.credentialVault?.listSlots() ?? [];
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_SET, (event, input: unknown): EncryptedCredentialSlotSummary => {
+    assertTrusted(event);
+    if (!deps.credentialVault) {
+      throw new Error("Credential vault unavailable");
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid credential payload");
+    }
+    return deps.credentialVault.saveSlot(input as SaveEncryptedCredentialInput);
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.CREDENTIAL_DELETE, (event, slotId: unknown): boolean => {
+    assertTrusted(event);
+    if (!deps.credentialVault || typeof slotId !== "string") {
+      return false;
+    }
+    return deps.credentialVault.deleteSlot(slotId);
   });
 }
 
@@ -816,6 +877,11 @@ export async function startElectronWorkbench(
     }
   });
 
+  const credentialVault = new SafeStorageCredentialVault({
+    filePath: path.join(args.dataDir ?? app.getPath("userData"), "credentials.enc.json"),
+    safeStorage,
+  });
+
   registerWorkbenchIpcHandlers(ipcMain, {
     getMainWindow: () => mainWindow,
     getConnection: () => currentConnection,
@@ -839,6 +905,7 @@ export async function startElectronWorkbench(
       pendingNavigation = null;
       return target;
     },
+    credentialVault,
   });
 
   async function openWorkbenchWindow(): Promise<void> {
@@ -958,6 +1025,7 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
+  configureElectronRuntimeSwitches();
   configureElectronSingleInstanceIdentity();
   if (!app.requestSingleInstanceLock()) {
     app.exit(0);

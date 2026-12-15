@@ -63,11 +63,14 @@ import type {
 import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
+import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
+import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
 import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
 import { WakeupCollabBar } from "./WakeupCollabBar.js";
+import { WatchlistPanel } from "./WatchlistPanel.js";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -342,9 +345,11 @@ export function VelaWorkbenchHost({
     marketDataSubpanesProp ?? enabledSubpanesByCell[activeCellId] ?? EMPTY_SUBPANES;
 
   const [portals, setPortals] = useState<TalariaChromePortals>({
+    watchlist: null,
     drafts: null,
     research: null,
     microstructure: null,
+    execution: null,
     alertsDockBody: null,
   });
   const [alertsDockState, setAlertsDockState] = useState<TalariaAlertsDockState>({
@@ -461,6 +466,21 @@ export function VelaWorkbenchHost({
     });
   }, []);
 
+  const watchedHumanInstrumentIds = useMemo(() => {
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    for (const wl of workbenchCtx?.watchlists ?? []) {
+      if (!wl.active || wl.source !== "HUMAN") continue;
+      for (const id of wl.instrumentIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          ordered.push(id);
+        }
+      }
+    }
+    return ordered;
+  }, [workbenchCtx?.watchlists]);
+
   const chromeSnapshot: TalariaChromeSnapshot = useMemo(() => {
     const pendingDraftCount =
       effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").length +
@@ -472,11 +492,16 @@ export function VelaWorkbenchHost({
       workbenchCtx?.latestDerivatives?.mark_price?.value ??
       bars[bars.length - 1]?.close ??
       null;
+    const activeRoundCount = (workbenchCtx?.executionRounds ?? []).filter(
+      (r) =>
+        r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
+    ).length;
+    const currentInstrumentId = workbenchCtx?.instrumentId ?? initialSymbol ?? "";
 
     return {
       locale,
       theme,
-      instrumentId: workbenchCtx?.instrumentId ?? initialSymbol ?? "",
+      instrumentId: currentInstrumentId,
       activeInstrument: workbenchCtx?.activeInstrument ?? null,
       systemMode: workbenchCtx?.systemMode ?? "ANALYSIS_ONLY",
       pendingDraftCount,
@@ -489,6 +514,11 @@ export function VelaWorkbenchHost({
       latestPrice,
       inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
+      activeRoundCount,
+      watchedInstrumentIds: watchedHumanInstrumentIds,
+      isCurrentInstrumentWatched:
+        currentInstrumentId.length > 0 &&
+        watchedHumanInstrumentIds.includes(currentInstrumentId),
       externalAgentActivity,
     };
   }, [
@@ -501,6 +531,7 @@ export function VelaWorkbenchHost({
     locale,
     snapshotReplayState.active,
     theme,
+    watchedHumanInstrumentIds,
     workbenchCtx,
   ]);
 
@@ -525,6 +556,15 @@ export function VelaWorkbenchHost({
     },
     onOpenExternalAiConnect: () => {
       setExternalAiConnectOpen(true);
+    },
+    onToggleWatchCurrent: async () => {
+      const targetId =
+        chromeSnapshotRef.current.instrumentId ||
+        workspaceRef.current?.active?.symbol ||
+        workbenchCtxRef.current?.instrumentId ||
+        "";
+      if (!targetId) return;
+      await workbenchCtxRef.current?.toggleWatchInstrument?.(targetId);
     },
     onFreezeSnapshot: async () => {
       const ctx = workbenchCtxRef.current;
@@ -1086,6 +1126,8 @@ export function VelaWorkbenchHost({
     const stableChromeCallbacks: TalariaChromeCallbacks = {
       onOpenDownloads: () => chromeCallbacksRef.current.onOpenDownloads?.(),
       onOpenExternalAiConnect: () => chromeCallbacksRef.current.onOpenExternalAiConnect?.(),
+      onToggleWatchCurrent: () =>
+        chromeCallbacksRef.current.onToggleWatchCurrent?.() ?? Promise.resolve(),
       onFreezeSnapshot: () =>
         chromeCallbacksRef.current.onFreezeSnapshot?.() ?? Promise.resolve(null),
       onTriggerLatchingStop: (reason) =>
@@ -1329,9 +1371,11 @@ export function VelaWorkbenchHost({
       intradayRangeByCellRef.current.clear();
       applyingIntradayCellRef.current.clear();
       setPortals({
+        watchlist: null,
         drafts: null,
         research: null,
         microstructure: null,
+        execution: null,
         alertsDockBody: null,
       });
       ws?.destroy();
@@ -1544,16 +1588,12 @@ export function VelaWorkbenchHost({
     }
   }, [activeCellId, marketDataSubpanesProp]);
 
-  // Sync live bars & Category 1 microstructure feeds from WorkbenchContext into raw market-data subpanes.
+  // Sync live bars & Category 1 derivatives feeds from WorkbenchContext into raw market-data subpanes.
   useEffect(() => {
     if (!workbenchCtx || workbenchCtx.focusedReplay || snapshotReplayState.active) return;
     bridgeRef.current?.syncMarketData(workbenchCtx.instrumentId, workbenchCtx.timeframe, {
       bars: workbenchCtx.bars,
       ...(workbenchCtx.derivatives ? { derivatives: workbenchCtx.derivatives } : {}),
-      ...(workbenchCtx.liquidations ? { liquidations: workbenchCtx.liquidations } : {}),
-      ...(workbenchCtx.orderBookSummaries
-        ? { orderBookSummaries: workbenchCtx.orderBookSummaries }
-        : {}),
     });
   }, [
     snapshotReplayState.active,
@@ -1562,8 +1602,6 @@ export function VelaWorkbenchHost({
     workbenchCtx?.derivatives,
     workbenchCtx?.focusedReplay,
     workbenchCtx?.instrumentId,
-    workbenchCtx?.liquidations,
-    workbenchCtx?.orderBookSummaries,
     workbenchCtx?.timeframe,
   ]);
 
@@ -1598,6 +1636,22 @@ export function VelaWorkbenchHost({
       cancelled = true;
     };
   }, [effectiveSnapshotId, effectiveTriggerMeta]);
+
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    bridge.setActiveExecutionRounds(workbenchCtx?.executionRounds ?? []);
+  }, [workbenchCtx?.executionRounds]);
+
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    if (workbenchCtx?.activeBacktestReplay) {
+      bridge.enterBacktestTradeReplay(workbenchCtx.activeBacktestReplay);
+    } else {
+      bridge.exitBacktestTradeReplay();
+    }
+  }, [workbenchCtx?.activeBacktestReplay]);
 
   const handleExitSnapshotReplay = useCallback(async () => {
     await bridgeRef.current?.exitSnapshotReplay();
@@ -1648,6 +1702,20 @@ export function VelaWorkbenchHost({
     ws.replay.step();
     refreshReplaySnapshot();
   }, [refreshReplaySnapshot]);
+
+  const handleSelectWatchlistInstrument = useCallback((targetInstrumentId: string) => {
+    const ws = workspaceRef.current;
+    const activeCell = ws?.active ?? ws?.cells()[0];
+    if (
+      activeCell &&
+      !snapshotReplayStateRef.current.active &&
+      typeof activeCell.setSymbol === "function" &&
+      activeCell.symbol !== targetInstrumentId
+    ) {
+      activeCell.setSymbol(targetInstrumentId);
+    }
+    workbenchCtxRef.current?.setInstrumentId(targetInstrumentId);
+  }, []);
 
   const registeredVenueList = Array.from(
     new Set([
@@ -2031,7 +2099,6 @@ export function VelaWorkbenchHost({
           minWidth: 0,
           minHeight: 0,
           width: "100%",
-          height: "100%",
         }}
       >
         <div
@@ -2066,6 +2133,8 @@ export function VelaWorkbenchHost({
         )}
       </div>
 
+      {workbenchCtx && <ExecutionTerminalDock />}
+
       <footer
         data-testid="vela-attribution"
         style={{
@@ -2098,6 +2167,12 @@ export function VelaWorkbenchHost({
       </footer>
 
       {workbenchCtx &&
+        portals.watchlist &&
+        createPortal(
+          <WatchlistPanel compactHeader onSelectInstrument={handleSelectWatchlistInstrument} />,
+          portals.watchlist,
+        )}
+      {workbenchCtx &&
         portals.drafts &&
         createPortal(<ProposalDraftInboxPanel compactHeader />, portals.drafts)}
       {workbenchCtx &&
@@ -2106,6 +2181,9 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.microstructure &&
         createPortal(<PerpMicrostructurePanel compactHeader />, portals.microstructure)}
+      {workbenchCtx &&
+        portals.execution &&
+        createPortal(<ExecutionAccountPanel compactHeader />, portals.execution)}
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { Decimal } from "decimal.js";
 import {
   DEFAULT_OVERLAY_EXTEND_RIGHT,
@@ -24,6 +25,7 @@ import {
   type DecimalStr,
   type DeterministicCorePort,
   type EvidenceSnapshot,
+  type ExecutionSeam,
   type FreezeEvidenceSnapshotOptions,
   type HealthReader,
   type HealthReporter,
@@ -40,6 +42,7 @@ import {
   type SnapshotReplayParameterSource,
   type SnapshotReplayPayload,
   type SnapshotReplaySignal,
+  type SubAccountConfig,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -67,6 +70,10 @@ import {
 import type { WatchlistListFilter } from "./watchlist-store.js";
 import { CoreEventStreamImpl } from "./event-stream.js";
 import { DisabledExecutionSeam } from "./execution-seam.js";
+import {
+  ExecutionEngine,
+  type PaperExecutionAdapter,
+} from "./execution/index.js";
 import { PluginRegistry, type PluginReloadSummary } from "./plugin-registry.js";
 
 const FinDecimal = Decimal.clone({
@@ -75,6 +82,13 @@ const FinDecimal = Decimal.clone({
 });
 
 export { MAX_PINNED_COLLECTORS };
+
+export interface DeterministicCoreExecutionOptions {
+  readonly enabled?: boolean;
+  readonly ledgerDbPath?: string;
+  readonly defaultSubAccount?: SubAccountConfig;
+  readonly paperAdapter?: PaperExecutionAdapter;
+}
 
 export interface DeterministicCoreOptions {
   readonly dataFoundation: DataFoundationPort;
@@ -91,6 +105,7 @@ export interface DeterministicCoreOptions {
   readonly healthReporter?: HealthReporter;
   readonly healthReader?: HealthReader;
   readonly health?: HealthReporter & Partial<HealthReader>;
+  readonly execution?: DeterministicCoreExecutionOptions;
 }
 
 function resolveHealthReader(
@@ -349,7 +364,8 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly store: CoreStateStore;
   private readonly eventStreamImpl: CoreEventStreamImpl;
   readonly eventStream: CoreEventStream;
-  readonly executionSeam: DisabledExecutionSeam;
+  readonly executionSeam: ExecutionSeam;
+  readonly executionEngine: ExecutionEngine | null;
   private readonly defaultLimitBars: number;
   private readonly defaultPluginEnabled: boolean;
   private readonly now: () => number;
@@ -377,13 +393,13 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly streamRetryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly managedBarStreams = new Map<string, () => void>();
   private readonly managedDerivStreams = new Map<string, AbortController>();
-  private readonly managedLiqStreams = new Map<string, AbortController>();
-  private readonly managedOrderBookStreams = new Map<string, AbortController>();
   private focusedStreamTargets: readonly {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
   }[] = [];
   private readonly foundationUnsubscribers: Array<() => void> = [];
+  private executionRoundUnsubscribe: (() => void) | null = null;
+  private lastActiveRoundInstrumentKey = "";
 
   constructor(options: DeterministicCoreOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -404,15 +420,56 @@ export class DeterministicCore implements DeterministicCorePort {
     this.maxStreamRetries = options.maxStreamRetries ?? 5;
     this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
     this.healthReader = resolveHealthReader(options.healthReader, options.health);
-    this.hydrateRestoredPluginErrors();
-    this.executionSeam = new DisabledExecutionSeam({
-      eventStream: this.eventStreamImpl,
-      initialMode: this.store.getSystemTradingMode(),
-      now: this.now,
-      onModeChange: (mode, tsUtc) => {
-        this.store.setSystemTradingMode(mode, tsUtc);
-      },
-    });
+    const executionEnabled = options.execution?.enabled !== false;
+    if (executionEnabled) {
+      const ledgerDbPath =
+        options.execution?.ledgerDbPath ??
+        (options.dbPath && options.dbPath !== ":memory:"
+          ? path.join(path.dirname(options.dbPath), "execution_ledger.sqlite")
+          : ":memory:");
+      this.executionEngine = new ExecutionEngine({
+        eventStream: this.eventStreamImpl,
+        ledgerDbPath,
+        instrumentCatalog: this.dataFoundation.instruments,
+        initialMode: this.store.getSystemTradingMode(),
+        now: this.now,
+        onModeChange: (mode, tsUtc) => {
+          this.store.setSystemTradingMode(mode, tsUtc);
+        },
+        healthReporter: this.healthReporter,
+        healthReader: this.healthReader,
+        defaultSubAccount: options.execution?.defaultSubAccount,
+        paperAdapter: options.execution?.paperAdapter,
+      });
+      this.executionSeam = this.executionEngine;
+      this.lastActiveRoundInstrumentKey = [...this.executionEngine.listActiveRoundInstruments()]
+        .sort()
+        .join(",");
+      this.executionRoundUnsubscribe = this.eventStreamImpl.subscribe((event) => {
+        if (this.isClosed || event.type !== "execution.round_updated" || !this.executionEngine) {
+          return;
+        }
+        const nextKey = [...this.executionEngine.listActiveRoundInstruments()].sort().join(",");
+        if (nextKey !== this.lastActiveRoundInstrumentKey) {
+          this.lastActiveRoundInstrumentKey = nextKey;
+          queueMicrotask(() => {
+            if (!this.isClosed) {
+              void this.refreshManagedStreams().catch(() => {});
+            }
+          });
+        }
+      });
+    } else {
+      this.executionEngine = null;
+      this.executionSeam = new DisabledExecutionSeam({
+        eventStream: this.eventStreamImpl,
+        initialMode: this.store.getSystemTradingMode(),
+        now: this.now,
+        onModeChange: (mode, tsUtc) => {
+          this.store.setSystemTradingMode(mode, tsUtc);
+        },
+      });
+    }
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
     this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
     this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
@@ -425,6 +482,9 @@ export class DeterministicCore implements DeterministicCorePort {
             tsUtc: this.now(),
             record,
           });
+          if (this.executionEngine) {
+            void this.enqueue(() => this.executionEngine!.processDerivativeRecord(record));
+          }
         }),
       );
     }
@@ -446,28 +506,6 @@ export class DeterministicCore implements DeterministicCorePort {
             type: "download.updated",
             tsUtc: this.now(),
             job,
-          });
-        }),
-      );
-    }
-    if (this.dataFoundation.onLiquidationTick) {
-      this.foundationUnsubscribers.push(
-        this.dataFoundation.onLiquidationTick((record) => {
-          this.eventStreamImpl.emit({
-            type: "market.liquidation",
-            tsUtc: this.now(),
-            record,
-          });
-        }),
-      );
-    }
-    if (this.dataFoundation.onOrderBookSummaryTick) {
-      this.foundationUnsubscribers.push(
-        this.dataFoundation.onOrderBookSummaryTick((record) => {
-          this.eventStreamImpl.emit({
-            type: "market.orderbook_summary",
-            tsUtc: this.now(),
-            record,
           });
         }),
       );
@@ -526,7 +564,7 @@ export class DeterministicCore implements DeterministicCorePort {
             anomaly: event.anomaly,
           });
           if (event.action !== "resolved" && event.anomaly.severity === "critical") {
-            void this.executionSeam.onCriticalHealthAnomaly(event.anomaly).catch(() => {});
+            void this.executionSeam.onCriticalHealthAnomaly?.(event.anomaly).catch(() => {});
           }
         } else if (event.type === "system.health") {
           this.eventStreamImpl.emit({
@@ -560,6 +598,13 @@ export class DeterministicCore implements DeterministicCorePort {
     }
     this.isClosed = true;
     this.stop();
+    if (this.executionRoundUnsubscribe !== null) {
+      try {
+        this.executionRoundUnsubscribe();
+      } finally {
+        this.executionRoundUnsubscribe = null;
+      }
+    }
     for (const timer of this.streamRetryTimers) {
       clearTimeout(timer);
     }
@@ -576,18 +621,11 @@ export class DeterministicCore implements DeterministicCorePort {
       ac.abort();
     }
     this.managedDerivStreams.clear();
-    for (const ac of this.managedLiqStreams.values()) {
-      ac.abort();
-    }
-    this.managedLiqStreams.clear();
-    for (const ac of this.managedOrderBookStreams.values()) {
-      ac.abort();
-    }
-    this.managedOrderBookStreams.clear();
     for (const stream of this.activeStreams) {
       stream.abort();
     }
     this.activeStreams.clear();
+    this.executionEngine?.close();
     this.store.close();
   }
 
@@ -611,7 +649,10 @@ export class DeterministicCore implements DeterministicCorePort {
         await this.dataFoundation.promoteToArchivedDataset?.(rule.instrumentId, "alert_rule");
       }
     }
-    if (pinned.length > 0) {
+    if (
+      pinned.length > 0 ||
+      (this.executionEngine?.listActiveRoundInstruments().length ?? 0) > 0
+    ) {
       await this.refreshManagedStreams();
     }
   }
@@ -1162,10 +1203,23 @@ export class DeterministicCore implements DeterministicCorePort {
         });
       }
     }
+    if (this.executionEngine) {
+      for (const instrumentId of this.executionEngine.listActiveRoundInstruments()) {
+        if (this.dataFoundation.instruments.get(instrumentId)) {
+          desiredBars.set(`${instrumentId}:1m`, {
+            instrumentId,
+            timeframe: "1m",
+          });
+        }
+      }
+    }
     return desiredBars;
   }
 
   async refreshManagedStreams(): Promise<void> {
+    if (this.isClosed) {
+      return;
+    }
     const desiredBars = this.computeDesiredBarTargets();
 
     for (const [key, stop] of this.managedBarStreams.entries()) {
@@ -1185,15 +1239,11 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const desiredPerpInstruments = new Set<string>();
-    const desiredOrderBookInstruments = new Set<string>();
     for (const target of desiredBars.values()) {
       const inst = this.dataFoundation.instruments.get(target.instrumentId);
       if (!inst) continue;
       if (inst.contractType === "perpetual") {
         desiredPerpInstruments.add(inst.instrumentId);
-      }
-      if (inst.contractType === "perpetual" || inst.contractType === "spot") {
-        desiredOrderBookInstruments.add(inst.instrumentId);
       }
     }
 
@@ -1202,20 +1252,6 @@ export class DeterministicCore implements DeterministicCorePort {
       desiredPerpInstruments,
       this.dataFoundation.subscribeDerivatives
         ? (instId, signal) => this.dataFoundation.subscribeDerivatives!(instId, undefined, signal)
-        : undefined,
-    );
-    this.reconcileInstrumentSubscriptionMap(
-      this.managedLiqStreams,
-      desiredPerpInstruments,
-      this.dataFoundation.subscribeLiquidations
-        ? (instId, signal) => this.dataFoundation.subscribeLiquidations!(instId, signal)
-        : undefined,
-    );
-    this.reconcileInstrumentSubscriptionMap(
-      this.managedOrderBookStreams,
-      desiredOrderBookInstruments,
-      this.dataFoundation.subscribeOrderBookSummaries
-        ? (instId, signal) => this.dataFoundation.subscribeOrderBookSummaries!(instId, signal)
         : undefined,
     );
   }
@@ -1478,8 +1514,6 @@ export class DeterministicCore implements DeterministicCorePort {
         parameterSource,
         bars: baseView.bars,
         derivatives: baseView.derivatives,
-        liquidations: baseView.liquidations ?? [],
-        orderBookSummaries: baseView.orderBookSummaries ?? [],
         seriesByPlugin,
         seriesMetaByPlugin,
         instances,
@@ -1490,22 +1524,6 @@ export class DeterministicCore implements DeterministicCorePort {
         ...(pluginWarnings.length > 0 ? { pluginWarnings } : {}),
       };
     });
-  }
-
-  private hydrateRestoredPluginErrors(): void {
-    try {
-      const active = this.healthReader.listAnomalies({
-        status: "active",
-        code: "PLUGIN_COMPUTE_ERROR",
-      });
-      for (const record of active) {
-        if (record.pluginId && record.instrumentId) {
-          this.failingPluginKeys.add(`${record.pluginId}|${record.instrumentId}`);
-        }
-      }
-    } catch {
-      // Startup health hydration never throws.
-    }
   }
 
   private reportPluginComputeError(
@@ -1613,8 +1631,6 @@ export class DeterministicCore implements DeterministicCorePort {
         cutoffTs,
         limitBars,
         includeDerivatives: false,
-        includeLiquidations: false,
-        includeOrderBookSummaries: false,
         ...(strictCutoff ? { strictCutoff: true } : {}),
       });
       extraTimeframeBars[extraTf] = extraView.bars;
@@ -1868,8 +1884,6 @@ export class DeterministicCore implements DeterministicCorePort {
     const computablePlugins: Array<(typeof enabledPlugins)[number]> = [];
     const allowAux = options.includeDerivatives ?? true;
     let needDerivatives = false;
-    let needLiquidations = false;
-    let needOrderBook = false;
 
     for (const entry of enabledPlugins) {
       try {
@@ -1882,18 +1896,8 @@ export class DeterministicCore implements DeterministicCorePort {
         if (allowAux) {
           if (reqs === undefined) {
             needDerivatives = true;
-            needLiquidations = true;
-            needOrderBook = true;
-          } else {
-            if ((reqs.derivativeKinds?.length ?? 0) > 0) {
-              needDerivatives = true;
-            }
-            if (reqs.microstructureKinds?.includes("liquidations")) {
-              needLiquidations = true;
-            }
-            if (reqs.microstructureKinds?.includes("orderbook_summary")) {
-              needOrderBook = true;
-            }
+          } else if ((reqs.derivativeKinds?.length ?? 0) > 0) {
+            needDerivatives = true;
           }
         }
         computablePlugins.push(entry);
@@ -1929,8 +1933,6 @@ export class DeterministicCore implements DeterministicCorePort {
       cutoffTs,
       limitBars,
       includeDerivatives: needDerivatives,
-      includeLiquidations: needLiquidations,
-      includeOrderBookSummaries: needOrderBook,
       ...(options.strictCutoff ? { strictCutoff: true } : {}),
     });
     const view = await this.attachExtraTimeframeBars(
@@ -2112,6 +2114,9 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const triggered = await this.evaluateAlertsForTick(tick, projection);
+      if (this.executionEngine) {
+        await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+      }
       const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
       const barClose = assertDecimalStr(tick.bar.close);
       const barHigh = assertDecimalStr(tick.bar.high);
@@ -2257,8 +2262,6 @@ export class DeterministicCore implements DeterministicCorePort {
           cutoffTs: tick.tsAvailable,
           limitBars: this.defaultLimitBars,
           includeDerivatives: true,
-          includeLiquidations: true,
-          includeOrderBookSummaries: true,
         },
         "ALERT_TRIGGER",
         { pluginContext },

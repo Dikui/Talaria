@@ -8,17 +8,10 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
   type MarketTickEvent,
-  type OrderBookSummaryRecord,
-  type Timeframe,
 } from "@talaria/types";
 import { barCloseTs } from "./decimal-normalize.js";
 import { extractVenueFromInstrumentId } from "./health-probes.js";
-import type {
-  OrderBookRejectionDetail,
-  OrderBookSummaryResult,
-} from "./orderbook-summary.js";
 
 const SafeDecimal = Decimal.clone({
   precision: 34,
@@ -32,24 +25,7 @@ export const DEFAULT_CLEAN_RECORDS_TO_RESOLVE_HARD = 5;
 export const DEFAULT_CLEAN_RECORDS_TO_RESOLVE_SOFT = 3;
 export const DEFAULT_SPIKE_MOVE_THRESHOLD_PCT: DecimalStr = assertDecimalStr("0.10");
 export const DEFAULT_SPIKE_MARK_DIVERGENCE_PCT: DecimalStr = assertDecimalStr("0.05");
-export const DEFAULT_INGEST_LAG_WARN_MS = 15_000;
-export const DEFAULT_INGEST_LAG_CONSECUTIVE_COUNT = 3;
 export const DEFAULT_MARK_REF_MAX_AGE_MS = 24 * 3_600_000;
-
-const PERIODIC_DERIVATIVE_KINDS = new Set<DerivativeKind>([
-  "top_long_short_position_ratio",
-  "top_long_short_account_ratio",
-  "global_long_short_ratio",
-  "taker_buy_volume",
-  "taker_sell_volume",
-]);
-
-function isPeriodicBucketDerivative(record: DerivativeRecord): boolean {
-  return (
-    (record.granularity !== undefined && record.granularity.length > 0) ||
-    PERIODIC_DERIVATIVE_KINDS.has(record.kind)
-  );
-}
 
 export interface DataIntegrityThresholds {
   readonly futureEventTsToleranceMs?: number;
@@ -57,8 +33,6 @@ export interface DataIntegrityThresholds {
   readonly cleanRecordsToResolveSoft?: number;
   readonly spikeMoveThresholdPct?: DecimalStr;
   readonly spikeMarkDivergencePct?: DecimalStr;
-  readonly ingestLagWarnMs?: number;
-  readonly ingestLagConsecutiveCount?: number;
   readonly markRefMaxAgeMs?: number;
 }
 
@@ -149,25 +123,6 @@ export function checkBarVolumeInconsistent(bar: BarRecord): string | null {
     if (tbv.gt(volume)) {
       return `takerBuyVolume (${bar.takerBuyVolume}) exceeds bar volume (${bar.volume}) on ${bar.instrumentId} (${bar.timeframe})`;
     }
-  }
-  return null;
-}
-
-/**
- * Checks hard OrderBookSummary invariants (`bestBid > 0`, `bestAsk > 0`, `bestAsk >= bestBid`)
- * using `decimal.js`.
- */
-export function checkOrderBookHardInvariants(record: OrderBookSummaryRecord): string | null {
-  const bestBid = parseSafeDecimal(record.bestBid);
-  const bestAsk = parseSafeDecimal(record.bestAsk);
-  if (!bestBid || !bestAsk) {
-    return `Non-finite BBO in orderbook summary for ${record.instrumentId}`;
-  }
-  if (bestBid.lte(ZERO_DEC) || bestAsk.lte(ZERO_DEC)) {
-    return `Non-positive BBO in orderbook summary for ${record.instrumentId} (bestBid=${record.bestBid}, bestAsk=${record.bestAsk})`;
-  }
-  if (bestAsk.lt(bestBid)) {
-    return `Crossed order book for ${record.instrumentId}: bestAsk (${record.bestAsk}) < bestBid (${record.bestBid})`;
   }
   return null;
 }
@@ -329,101 +284,6 @@ interface SpikeStreakState {
   preSpikeClose?: DecimalStr;
 }
 
-interface LagStreakState {
-  active: boolean;
-  highLagStreak: number;
-  lastHighLagEventRefTs?: number;
-  lastHighLagSubKeys?: Set<string>;
-}
-
-/**
- * Stateful per-stream tracker for raw L2 order book extraction rejections and recovery
- * (`DATA_BOOK_CROSSED_OR_EMPTY`) used by exchange feed adapters.
- */
-export class OrderBookIntegrityTracker {
-  private readonly states = new Map<string, StreakState>();
-  private readonly cleanRecordsToResolve: number;
-
-  constructor(cleanRecordsToResolve = DEFAULT_CLEAN_RECORDS_TO_RESOLVE_HARD) {
-    this.cleanRecordsToResolve = Math.max(1, cleanRecordsToResolve);
-  }
-
-  handleExtractionResult(
-    result: OrderBookSummaryResult,
-    instrument: Instrument,
-    health: HealthReporter,
-    nowTs: number,
-  ): OrderBookSummaryRecord | null {
-    const streamKey = `ob:${instrument.instrumentId}`;
-    let state = this.states.get(streamKey);
-    if (!state) {
-      state = { active: false, cleanStreak: 0 };
-      this.states.set(streamKey, state);
-    }
-
-    if (!result.ok) {
-      state.active = true;
-      state.cleanStreak = 0;
-      this.reportRejection(result.rejection, instrument.venue, health, nowTs);
-      return null;
-    }
-
-    if (state.active) {
-      state.cleanStreak += 1;
-      if (state.cleanStreak >= this.cleanRecordsToResolve) {
-        state.active = false;
-        state.cleanStreak = 0;
-        health.resolveAnomaly({
-          code: "DATA_BOOK_CROSSED_OR_EMPTY",
-          venue: instrument.venue,
-          instrumentId: instrument.instrumentId,
-          streamKey,
-          immediate: true,
-          ts: nowTs,
-          reason: "consecutive_valid_orderbooks",
-        });
-      }
-    }
-    return result.summary;
-  }
-
-  reportRejection(
-    rejection: OrderBookRejectionDetail,
-    venue: string | undefined,
-    health: HealthReporter,
-    nowTs: number,
-  ): void {
-    const resolvedVenue = venue ?? extractVenueFromInstrumentId(rejection.instrumentId);
-    const streamKey = `ob:${rejection.instrumentId}`;
-    let state = this.states.get(streamKey);
-    if (!state) {
-      state = { active: true, cleanStreak: 0 };
-      this.states.set(streamKey, state);
-    } else {
-      state.active = true;
-      state.cleanStreak = 0;
-    }
-    health.reportAnomaly({
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
-      category: "data_integrity",
-      severity: "error",
-      sourceLayer: "data-foundation",
-      ...(resolvedVenue !== undefined ? { venue: resolvedVenue } : {}),
-      instrumentId: rejection.instrumentId,
-      streamKey,
-      ts: nowTs,
-      message: rejection.message,
-      metadata: {
-        reason: rejection.reason,
-        tsEvent: rejection.tsEvent,
-        tsAvailable: rejection.tsAvailable,
-        ...(rejection.bestBid !== undefined ? { bestBid: rejection.bestBid } : {}),
-        ...(rejection.bestAsk !== undefined ? { bestAsk: rejection.bestAsk } : {}),
-      },
-    });
-  }
-}
-
 export interface DataIntegrityGuardOptions extends DataIntegrityThresholds {
   readonly health: HealthReporter;
   readonly now: () => number;
@@ -449,16 +309,12 @@ export class DataIntegrityGuard {
   private readonly cleanRecordsToResolveSoft: number;
   private readonly spikeMoveThresholdPct: DecimalStr;
   private readonly spikeMarkDivergencePct: DecimalStr;
-  private readonly ingestLagWarnMs: number;
-  private readonly ingestLagConsecutiveCount: number;
   private readonly markRefMaxAgeMs: number;
 
   private readonly ohlcStates = new Map<string, StreakState>();
-  private readonly bookStates = new Map<string, StreakState>();
   private readonly futureTsStates = new Map<string, StreakState>();
   private readonly spikeStates = new Map<string, SpikeStreakState>();
   private readonly volumeStates = new Map<string, StreakState>();
-  private readonly lagStates = new Map<string, LagStreakState>();
 
   constructor(options: DataIntegrityGuardOptions) {
     this.health = options.health;
@@ -484,14 +340,6 @@ export class DataIntegrityGuard {
       options.spikeMarkDivergencePct !== undefined
         ? assertDecimalStr(options.spikeMarkDivergencePct)
         : DEFAULT_SPIKE_MARK_DIVERGENCE_PCT;
-    this.ingestLagWarnMs = Math.max(
-      0,
-      options.ingestLagWarnMs ?? DEFAULT_INGEST_LAG_WARN_MS,
-    );
-    this.ingestLagConsecutiveCount = Math.max(
-      1,
-      options.ingestLagConsecutiveCount ?? DEFAULT_INGEST_LAG_CONSECUTIVE_COUNT,
-    );
     this.markRefMaxAgeMs = Math.max(
       0,
       options.markRefMaxAgeMs ?? DEFAULT_MARK_REF_MAX_AGE_MS,
@@ -602,79 +450,6 @@ export class DataIntegrityGuard {
           reason: params.resolveReason,
         });
       }
-    }
-  }
-
-  private recordRealtimeLag(params: {
-    readonly venue: string | undefined;
-    readonly instrumentId: string;
-    readonly streamKey: string;
-    readonly subKey?: string;
-    readonly eventRefTs: number;
-    readonly tsAvailable: number;
-    readonly nowTs: number;
-  }): void {
-    const lagMs = params.tsAvailable - params.eventRefTs;
-    let state = this.lagStates.get(params.streamKey);
-    if (!state) {
-      state = { active: false, highLagStreak: 0 };
-      this.lagStates.set(params.streamKey, state);
-    }
-
-    if (lagMs > this.ingestLagWarnMs) {
-      if (
-        params.subKey !== undefined &&
-        state.lastHighLagEventRefTs === params.eventRefTs &&
-        state.lastHighLagSubKeys !== undefined &&
-        !state.lastHighLagSubKeys.has(params.subKey)
-      ) {
-        state.lastHighLagSubKeys.add(params.subKey);
-        return;
-      }
-
-      state.lastHighLagEventRefTs = params.eventRefTs;
-      state.lastHighLagSubKeys =
-        params.subKey !== undefined ? new Set([params.subKey]) : undefined;
-      state.highLagStreak += 1;
-      if (state.highLagStreak >= this.ingestLagConsecutiveCount) {
-        state.active = true;
-        this.health.reportAnomaly({
-          code: "DATA_INGEST_LAG_HIGH",
-          category: "data_integrity",
-          severity: "warn",
-          transient: true,
-          sourceLayer: "data-foundation",
-          ...(params.venue !== undefined ? { venue: params.venue } : {}),
-          instrumentId: params.instrumentId,
-          streamKey: params.streamKey,
-          ts: params.nowTs,
-          message: `Sustained high ingest lag on ${params.streamKey}: ${lagMs}ms > ${this.ingestLagWarnMs}ms (${state.highLagStreak} consecutive updates)`,
-          metadata: {
-            lagMs,
-            thresholdMs: this.ingestLagWarnMs,
-            consecutiveCount: state.highLagStreak,
-            eventRefTs: params.eventRefTs,
-            tsAvailable: params.tsAvailable,
-          },
-        });
-      }
-      return;
-    }
-
-    state.highLagStreak = 0;
-    state.lastHighLagEventRefTs = undefined;
-    state.lastHighLagSubKeys = undefined;
-    if (state.active) {
-      state.active = false;
-      this.health.resolveAnomaly({
-        code: "DATA_INGEST_LAG_HIGH",
-        ...(params.venue !== undefined ? { venue: params.venue } : {}),
-        instrumentId: params.instrumentId,
-        streamKey: params.streamKey,
-        immediate: true,
-        ts: params.nowTs,
-        reason: "ingest_lag_within_threshold",
-      });
     }
   }
 
@@ -877,18 +652,6 @@ export class DataIntegrityGuard {
       this.evaluateBarPriceSpike(bar, venue, streamKey, nowTs);
     }
 
-    if (options.isRealtime && bar.isClosed) {
-      const tsAvail = options.tickTsAvailable ?? bar.tsAvailable;
-      this.recordRealtimeLag({
-        venue,
-        instrumentId: bar.instrumentId,
-        streamKey,
-        eventRefTs: barCloseTs(bar.tsEvent, bar.timeframe),
-        tsAvailable: tsAvail,
-        nowTs,
-      });
-    }
-
     return true;
   }
 
@@ -908,7 +671,7 @@ export class DataIntegrityGuard {
   validateDerivative(
     record: DerivativeRecord,
     instrument: Instrument | undefined,
-    options: { readonly isRealtime: boolean },
+    _options: { readonly isRealtime: boolean },
   ): boolean {
     const nowTs = this.now();
     const venue = instrument?.venue ?? extractVenueFromInstrumentId(record.instrumentId);
@@ -939,137 +702,6 @@ export class DataIntegrityGuard {
     });
     if (!futureOk) {
       return false;
-    }
-
-    if (options.isRealtime && !isPeriodicBucketDerivative(record)) {
-      this.recordRealtimeLag({
-        venue,
-        instrumentId: record.instrumentId,
-        streamKey,
-        subKey: record.kind,
-        eventRefTs: record.tsEvent,
-        tsAvailable: record.tsAvailable,
-        nowTs,
-      });
-    }
-
-    return true;
-  }
-
-  validateLiquidation(
-    record: LiquidationRecord,
-    instrument: Instrument | undefined,
-    options: { readonly isRealtime: boolean },
-  ): boolean {
-    const nowTs = this.now();
-    const venue = instrument?.venue ?? extractVenueFromInstrumentId(record.instrumentId);
-    const streamKey = `liq:${record.instrumentId}`;
-
-    const futureErr = checkFutureEventTs(
-      record.tsEvent,
-      nowTs,
-      this.futureEventTsToleranceMs,
-    );
-    const futureOk = this.recordHardCheck({
-      stateMap: this.futureTsStates,
-      code: "DATA_FUTURE_EVENT_TS",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: futureErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_timestamps",
-      metadata: {
-        kind: "liquidations",
-        tsEvent: record.tsEvent,
-        nowTs,
-        toleranceMs: this.futureEventTsToleranceMs,
-      },
-    });
-    if (!futureOk) {
-      return false;
-    }
-
-    if (options.isRealtime) {
-      this.recordRealtimeLag({
-        venue,
-        instrumentId: record.instrumentId,
-        streamKey,
-        eventRefTs: record.tsEvent,
-        tsAvailable: record.tsAvailable,
-        nowTs,
-      });
-    }
-
-    return true;
-  }
-
-  validateOrderBookSummary(
-    record: OrderBookSummaryRecord,
-    instrument: Instrument | undefined,
-    options: { readonly isRealtime: boolean },
-  ): boolean {
-    const nowTs = this.now();
-    const venue = instrument?.venue ?? extractVenueFromInstrumentId(record.instrumentId);
-    const streamKey = `ob:${record.instrumentId}`;
-
-    const bookErr = checkOrderBookHardInvariants(record);
-    const bookOk = this.recordHardCheck({
-      stateMap: this.bookStates,
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: bookErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_orderbooks",
-      metadata: {
-        tsEvent: record.tsEvent,
-        bestBid: record.bestBid,
-        bestAsk: record.bestAsk,
-      },
-    });
-    if (!bookOk) {
-      return false;
-    }
-
-    const futureErr = checkFutureEventTs(
-      record.tsEvent,
-      nowTs,
-      this.futureEventTsToleranceMs,
-    );
-    const futureOk = this.recordHardCheck({
-      stateMap: this.futureTsStates,
-      code: "DATA_FUTURE_EVENT_TS",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: futureErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_timestamps",
-      metadata: {
-        kind: "orderbook_summary",
-        tsEvent: record.tsEvent,
-        nowTs,
-        toleranceMs: this.futureEventTsToleranceMs,
-      },
-    });
-    if (!futureOk) {
-      return false;
-    }
-
-    if (options.isRealtime) {
-      this.recordRealtimeLag({
-        venue,
-        instrumentId: record.instrumentId,
-        streamKey,
-        eventRefTs: record.tsEvent,
-        tsAvailable: record.tsAvailable,
-        nowTs,
-      });
     }
 
     return true;

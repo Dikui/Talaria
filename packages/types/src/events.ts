@@ -1,14 +1,21 @@
 import type { AlertRule, AlertTriggerEvent } from "./alert.js";
 import type { DecimalStr } from "./decimal.js";
+import type {
+  ExecutionFill,
+  ExecutionInterventionReceipt,
+  ExecutionOrder,
+  LedgerTransfer,
+  PositionRound,
+  ReconciliationReport,
+  TradeJournalEntry,
+} from "./execution.js";
 import type { SystemTradingMode } from "./gateway.js";
 import type {
   BarRecord,
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
-  LiquidationRecord,
   MarketTickEvent,
-  OrderBookSummaryRecord,
   Timeframe,
 } from "./market.js";
 import type { SystemAnomalyAction, SystemAnomalyRecord, SystemHealthSummary } from "./health.js";
@@ -39,16 +46,6 @@ export type CoreEvent =
       readonly type: "market.derivative";
       readonly tsUtc: number;
       readonly record: DerivativeRecord;
-    }
-  | {
-      readonly type: "market.liquidation";
-      readonly tsUtc: number;
-      readonly record: LiquidationRecord;
-    }
-  | {
-      readonly type: "market.orderbook_summary";
-      readonly tsUtc: number;
-      readonly record: OrderBookSummaryRecord;
     }
   | {
       readonly type: "market.bars_backfilled";
@@ -161,6 +158,41 @@ export type CoreEvent =
       readonly type: "notification.config_updated";
       readonly tsUtc: number;
       readonly desktop: DesktopNotificationConfig;
+    }
+  | {
+      readonly type: "execution.order_updated";
+      readonly tsUtc: number;
+      readonly order: ExecutionOrder;
+    }
+  | {
+      readonly type: "execution.fill";
+      readonly tsUtc: number;
+      readonly fill: ExecutionFill;
+    }
+  | {
+      readonly type: "execution.round_updated";
+      readonly tsUtc: number;
+      readonly round: PositionRound;
+    }
+  | {
+      readonly type: "execution.ledger_posted";
+      readonly tsUtc: number;
+      readonly transfer: LedgerTransfer;
+    }
+  | {
+      readonly type: "execution.intervention";
+      readonly tsUtc: number;
+      readonly receipt: ExecutionInterventionReceipt;
+    }
+  | {
+      readonly type: "execution.reconciliation";
+      readonly tsUtc: number;
+      readonly report: ReconciliationReport;
+    }
+  | {
+      readonly type: "execution.journal_recorded";
+      readonly tsUtc: number;
+      readonly entry: TradeJournalEntry;
     };
 
 export type CoreEventListener = (event: CoreEvent) => void;

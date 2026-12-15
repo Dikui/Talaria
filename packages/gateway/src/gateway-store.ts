@@ -36,6 +36,11 @@ export interface DraftReviewUpdate {
   readonly reviewedTs: number;
   readonly reviewedBy: string;
   readonly reviewNote?: string;
+  readonly expectedVersion?: number;
+  readonly expectedContentHash?: string;
+  readonly executionPlanId?: string;
+  readonly executionRoundId?: string;
+  readonly deliberationMs?: number;
 }
 
 export class DraftReviewConflictError extends Error {
@@ -74,6 +79,11 @@ interface DraftRow {
   readonly evidence_refs_json: string;
   readonly payload_json: string;
   readonly status: string;
+  readonly version: number | null;
+  readonly content_hash: string | null;
+  readonly execution_plan_id: string | null;
+  readonly execution_round_id: string | null;
+  readonly deliberation_ms: number | null;
   readonly created_ts: number;
   readonly reviewed_ts: number | null;
   readonly reviewed_by: string | null;
@@ -107,6 +117,19 @@ function rowToProposalDraft(row: DraftRow): ProposalDraft {
     evidenceRefs: JSON.parse(row.evidence_refs_json),
     payload: JSON.parse(row.payload_json),
     status: row.status,
+    ...(row.version !== null && row.version !== undefined ? { version: row.version } : {}),
+    ...(row.content_hash !== null && row.content_hash !== undefined
+      ? { contentHash: row.content_hash }
+      : {}),
+    ...(row.execution_plan_id !== null && row.execution_plan_id !== undefined
+      ? { executionPlanId: row.execution_plan_id }
+      : {}),
+    ...(row.execution_round_id !== null && row.execution_round_id !== undefined
+      ? { executionRoundId: row.execution_round_id }
+      : {}),
+    ...(row.deliberation_ms !== null && row.deliberation_ms !== undefined
+      ? { deliberationMs: row.deliberation_ms }
+      : {}),
     createdTs: row.created_ts,
     ...(row.reviewed_ts !== null ? { reviewedTs: row.reviewed_ts } : {}),
     ...(row.reviewed_by !== null ? { reviewedBy: row.reviewed_by } : {}),
@@ -191,6 +214,11 @@ export class GatewayStore {
         evidence_refs_json TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED', 'EXPIRED')),
+        version INTEGER,
+        content_hash TEXT,
+        execution_plan_id TEXT,
+        execution_round_id TEXT,
+        deliberation_ms INTEGER,
         created_ts INTEGER NOT NULL,
         reviewed_ts INTEGER,
         reviewed_by TEXT,
@@ -200,6 +228,23 @@ export class GatewayStore {
       CREATE INDEX IF NOT EXISTS idx_proposal_drafts_lookup
         ON proposal_drafts (instrument_id, status, created_ts DESC);
     `);
+
+    const cols = this.db.prepare("PRAGMA table_info(proposal_drafts)").all() as Array<{
+      readonly name: string;
+    }>;
+    const existingCols = new Set(cols.map((c) => c.name));
+    const additions: Array<readonly [string, string]> = [
+      ["version", "INTEGER"],
+      ["content_hash", "TEXT"],
+      ["execution_plan_id", "TEXT"],
+      ["execution_round_id", "TEXT"],
+      ["deliberation_ms", "INTEGER"],
+    ];
+    for (const [col, ddl] of additions) {
+      if (!existingCols.has(col)) {
+        this.db.exec(`ALTER TABLE proposal_drafts ADD COLUMN ${col} ${ddl};`);
+      }
+    }
 
     this.db.exec(`
       UPDATE proposal_drafts SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
@@ -286,8 +331,9 @@ export class GatewayStore {
         `INSERT INTO proposal_drafts (
            draft_id, source, principal, instrument_id, snapshot_id, kind,
            title, rationale, evidence_refs_json, payload_json, status,
+           version, content_hash, execution_plan_id, execution_round_id, deliberation_ms,
            created_ts, reviewed_ts, reviewed_by, review_note
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         parsed.draftId,
@@ -301,6 +347,11 @@ export class GatewayStore {
         JSON.stringify(parsed.evidenceRefs),
         JSON.stringify(parsed.payload),
         parsed.status,
+        parsed.version ?? null,
+        parsed.contentHash ?? null,
+        parsed.executionPlanId ?? null,
+        parsed.executionRoundId ?? null,
+        parsed.deliberationMs ?? null,
         parsed.createdTs,
         parsed.reviewedTs ?? null,
         parsed.reviewedBy ?? null,
@@ -352,18 +403,37 @@ export class GatewayStore {
   }
 
   updateDraftReview(draftId: string, update: DraftReviewUpdate): ProposalDraft {
+    const expectedVersion = update.expectedVersion ?? null;
+    const expectedHash = update.expectedContentHash ?? null;
     const result = this.db
       .prepare(
         `UPDATE proposal_drafts
-         SET status = ?, reviewed_ts = ?, reviewed_by = ?, review_note = ?
-         WHERE draft_id = ? AND status = 'PENDING_REVIEW'`,
+         SET status = ?,
+             reviewed_ts = ?,
+             reviewed_by = ?,
+             review_note = ?,
+             version = COALESCE(version, 1) + 1,
+             execution_plan_id = COALESCE(?, execution_plan_id),
+             execution_round_id = COALESCE(?, execution_round_id),
+             deliberation_ms = COALESCE(?, deliberation_ms)
+         WHERE draft_id = ?
+           AND status = 'PENDING_REVIEW'
+           AND (? IS NULL OR COALESCE(version, 1) = ?)
+           AND (? IS NULL OR content_hash = ?)`,
       )
       .run(
         update.status,
         update.reviewedTs,
         update.reviewedBy,
         update.reviewNote ?? null,
+        update.executionPlanId ?? null,
+        update.executionRoundId ?? null,
+        update.deliberationMs ?? null,
         draftId,
+        expectedVersion,
+        expectedVersion,
+        expectedHash,
+        expectedHash,
       );
     if (Number(result.changes) !== 1) {
       const existing = this.getDraft(draftId);
@@ -373,5 +443,23 @@ export class GatewayStore {
       throw new DraftReviewConflictError(draftId, existing.status);
     }
     return this.getDraft(draftId)!;
+  }
+
+  markDraftExpired(draftId: string, reviewedTs: number, reviewNote: string): ProposalDraft | null {
+    const result = this.db
+      .prepare(
+        `UPDATE proposal_drafts
+         SET status = 'EXPIRED',
+             reviewed_ts = ?,
+             reviewed_by = 'system:expiry',
+             review_note = ?,
+             version = COALESCE(version, 1) + 1
+         WHERE draft_id = ? AND status = 'PENDING_REVIEW'`,
+      )
+      .run(reviewedTs, reviewNote, draftId);
+    if (Number(result.changes) === 1) {
+      return this.getDraft(draftId);
+    }
+    return this.getDraft(draftId);
   }
 }

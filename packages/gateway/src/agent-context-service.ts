@@ -27,12 +27,9 @@ import {
   type DerivativeRecord,
   type HealthReader,
   type Instrument,
-  type LiquidationRecord,
   type LocalDatasetSummary,
   type LocalTimeframeCoverage,
   type MarketBriefing,
-  type MicrostructureCoverageNotice,
-  type OrderBookSummaryRecord,
   type OutputSource,
   type PluginDescriptor,
   type PluginSeriesRenderMeta,
@@ -78,8 +75,6 @@ export const QueryMarketDataInputSchema = z.object({
   beforeTs: z.number().int().nonnegative().optional(),
   limitBars: z.number().int().positive().max(MAX_QUERY_LIMIT_BARS).optional(),
   includeDerivatives: z.boolean().optional(),
-  includeLiquidations: z.boolean().optional(),
-  includeOrderBookSummaries: z.boolean().optional(),
 });
 
 export type QueryMarketDataInput = z.infer<typeof QueryMarketDataInputSchema>;
@@ -97,7 +92,6 @@ export const GetAggregatedContextInputSchema = z.object({
   afterBars: z.number().int().nonnegative().max(MAX_QUERY_LIMIT_BARS).optional(),
   includePlugins: z.boolean().optional(),
   includeDerivatives: z.boolean().optional(),
-  includeMicrostructure: z.boolean().optional(),
   includeOverlaysAndAlerts: z.boolean().optional(),
 });
 
@@ -172,8 +166,6 @@ export interface QueryMarketDataResult {
   readonly truncatedToCutoff: boolean;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   readonly coverage: CoverageReport;
   readonly dataHealthNotice?: string;
 }
@@ -183,19 +175,6 @@ export interface DerivativesSummaryPayload {
   readonly basis: DecimalStr | null;
   readonly latestTs: number | null;
   readonly recordCount: number;
-}
-
-export interface MicrostructureSummaryPayload {
-  readonly latestOrderBook: OrderBookSummaryRecord | null;
-  readonly liquidationsSummary: {
-    readonly count: number;
-    readonly longCount: number;
-    readonly shortCount: number;
-    readonly totalLongNotional: DecimalStr;
-    readonly totalShortNotional: DecimalStr;
-    readonly recent: readonly LiquidationRecord[];
-  };
-  readonly coverage: MicrostructureCoverageNotice | null;
 }
 
 export interface AggregatedContextResult {
@@ -240,7 +219,6 @@ export interface AggregatedContextResult {
     readonly recentAlertTriggers: readonly AlertTriggerEvent[];
   };
   readonly derivativesSummary: DerivativesSummaryPayload;
-  readonly microstructureSummary: MicrostructureSummaryPayload;
   readonly dataHealthNotice?: string;
 }
 
@@ -790,67 +768,6 @@ function summarizeDerivatives(
   };
 }
 
-function summarizeMicrostructure(params: {
-  readonly pitLiquidations: readonly LiquidationRecord[];
-  readonly pitOrderBooks: readonly OrderBookSummaryRecord[];
-  readonly liveLatestOrderBook: OrderBookSummaryRecord | null;
-  readonly liveRecentLiquidations: readonly LiquidationRecord[];
-  readonly coverage: MicrostructureCoverageNotice | null;
-  readonly analysisMode: AnalysisMode;
-  readonly cutoffTs: number;
-}): MicrostructureSummaryPayload {
-  const filteredPitLiqs =
-    params.analysisMode === "BACKTEST"
-      ? params.pitLiquidations.filter((l) => l.tsAvailable <= params.cutoffTs)
-      : params.pitLiquidations;
-  const filteredPitObs =
-    params.analysisMode === "BACKTEST"
-      ? params.pitOrderBooks.filter((o) => o.tsAvailable <= params.cutoffTs)
-      : params.pitOrderBooks;
-
-  let latestOrderBook: OrderBookSummaryRecord | null =
-    filteredPitObs.length > 0 ? filteredPitObs[filteredPitObs.length - 1]! : null;
-  if (
-    params.analysisMode === "LIVE" &&
-    params.liveLatestOrderBook &&
-    (!latestOrderBook || params.liveLatestOrderBook.tsEvent >= latestOrderBook.tsEvent)
-  ) {
-    latestOrderBook = params.liveLatestOrderBook;
-  }
-
-  const liqs =
-    params.analysisMode === "LIVE" && filteredPitLiqs.length === 0
-      ? params.liveRecentLiquidations
-      : filteredPitLiqs;
-
-  let longCount = 0;
-  let shortCount = 0;
-  let totalLongNotional = assertDecimalStr("0");
-  let totalShortNotional = assertDecimalStr("0");
-  for (const liq of liqs) {
-    if (liq.side === "long") {
-      longCount += 1;
-      totalLongNotional = addDec(totalLongNotional, liq.notional);
-    } else {
-      shortCount += 1;
-      totalShortNotional = addDec(totalShortNotional, liq.notional);
-    }
-  }
-
-  return {
-    latestOrderBook,
-    liquidationsSummary: {
-      count: liqs.length,
-      longCount,
-      shortCount,
-      totalLongNotional,
-      totalShortNotional,
-      recent: liqs.slice(-20),
-    },
-    coverage: params.coverage,
-  };
-}
-
 function groupBySource<T>(
   items: readonly T[],
   getSource: (item: T) => OutputSource,
@@ -898,8 +815,6 @@ export async function queryMarketDataForGateway(
     ...(scope.effectiveBeforeTs !== undefined ? { beforeTs: scope.effectiveBeforeTs } : {}),
     maxEventTs: scope.effectiveEndTs,
     includeDerivatives: input.includeDerivatives ?? true,
-    includeLiquidations: input.includeLiquidations ?? false,
-    includeOrderBookSummaries: input.includeOrderBookSummaries ?? false,
     ...(scope.analysisMode === "BACKTEST" ? { strictCutoff: true } : {}),
   });
 
@@ -927,8 +842,6 @@ export async function queryMarketDataForGateway(
     bars = bars.slice(-input.limitBars);
   }
   const derivatives = filterTs(view.derivatives, false);
-  const liquidations = filterTs(view.liquidations, true);
-  const orderBookSummaries = filterTs(view.orderBookSummaries, false);
 
   const localCoverage = await resolveLocalCoverage(
     host.dataFoundation,
@@ -973,8 +886,6 @@ export async function queryMarketDataForGateway(
     truncatedToCutoff: scope.truncatedToCutoff,
     bars,
     derivatives,
-    liquidations,
-    orderBookSummaries,
     coverage,
     ...(dataHealthNotice !== undefined ? { dataHealthNotice } : {}),
   };
@@ -1048,7 +959,6 @@ export async function getAggregatedContextForGateway(
   const limitBars = input.limitBars ?? input.beforeBars ?? DEFAULT_CONTEXT_LIMIT_BARS;
   const includePlugins = input.includePlugins ?? true;
   const includeDerivatives = input.includeDerivatives ?? true;
-  const includeMicrostructure = input.includeMicrostructure ?? true;
   const includeOverlaysAndAlerts = input.includeOverlaysAndAlerts ?? true;
 
   const view = await host.dataFoundation.queryPit({
@@ -1058,8 +968,6 @@ export async function getAggregatedContextForGateway(
     limitBars,
     maxEventTs: effectiveEndTs,
     includeDerivatives,
-    includeLiquidations: includeMicrostructure,
-    includeOrderBookSummaries: includeMicrostructure,
     ...(initialScope.analysisMode === "BACKTEST" ? { strictCutoff: true } : {}),
   });
 
@@ -1077,8 +985,6 @@ export async function getAggregatedContextForGateway(
 
   const bars = filterPit(view.bars);
   const derivatives = filterPit(view.derivatives);
-  const liquidations = filterPit(view.liquidations);
-  const orderBookSummaries = filterPit(view.orderBookSummaries);
 
   const anchorBar =
     bars.find((b) => b.tsEvent === anchorTs) ??
@@ -1240,31 +1146,6 @@ export async function getAggregatedContextForGateway(
     initialScope.hardCutoffTs,
   );
 
-  const liveOrderBook =
-    initialScope.analysisMode === "LIVE" &&
-    includeMicrostructure &&
-    host.dataFoundation.getLatestOrderBookSummary
-      ? host.dataFoundation.getLatestOrderBookSummary(initialScope.instrument.instrumentId)
-      : null;
-  const liveLiqs =
-    initialScope.analysisMode === "LIVE" &&
-    includeMicrostructure &&
-    host.dataFoundation.getRecentLiquidations
-      ? host.dataFoundation.getRecentLiquidations(initialScope.instrument.instrumentId, 50)
-      : [];
-  const microCoverage = host.dataFoundation.getMicrostructureCoverage
-    ? host.dataFoundation.getMicrostructureCoverage(initialScope.instrument.instrumentId)
-    : null;
-  const microstructureSummary = summarizeMicrostructure({
-    pitLiquidations: liquidations,
-    pitOrderBooks: orderBookSummaries,
-    liveLatestOrderBook: liveOrderBook,
-    liveRecentLiquidations: liveLiqs,
-    coverage: microCoverage,
-    analysisMode: initialScope.analysisMode,
-    cutoffTs: initialScope.hardCutoffTs,
-  });
-
   host.recordAudit(
     ctx,
     "snapshot.read",
@@ -1300,7 +1181,6 @@ export async function getAggregatedContextForGateway(
       recentAlertTriggers,
     },
     derivativesSummary,
-    microstructureSummary,
     ...(dataHealthNotice !== undefined ? { dataHealthNotice } : {}),
   };
 }

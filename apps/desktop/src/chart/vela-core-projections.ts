@@ -26,6 +26,7 @@ import {
   type NativeIndicatorOutput,
 } from "@talaria/vela/plugin";
 import type {
+  BacktestReport,
   BarRecord,
   ChartOverlay,
   ContractType,
@@ -33,12 +34,11 @@ import type {
   CoreIndicatorPoint,
   DerivativeRecord,
   Instrument,
-  LiquidationRecord,
-  OrderBookSummaryRecord,
   OutputSource,
   PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
   PluginSignalDirection,
+  PositionRound,
   SnapshotReplayInstance,
   SnapshotReplayPayload,
   Timeframe,
@@ -57,6 +57,10 @@ import {
   type MarketDataSubpaneKey,
 } from "../renderer/lib/market-data-subpanes.js";
 import { isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
+import {
+  buildActiveRoundBarrierPriceLines,
+  projectBacktestReportToTradeExecutions,
+} from "./execution-chart-helpers.js";
 import { velaTimeframeToTalaria } from "./talaria-data-provider.js";
 
 export const TALARIA_CORE_NATIVE_PREFIX = "talaria.core." as const;
@@ -64,6 +68,7 @@ export const TALARIA_MARKET_NATIVE_PREFIX = "talaria.market." as const;
 export const TALARIA_REPLAY_INSTANCE_PREFIX = "talaria.replay." as const;
 export const CLASSIC_PLUGIN_PREFIX = "classic." as const;
 export const SNAPSHOT_REPLAY_NATIVE_TYPE = "talaria.core.snapshot-replay" as const;
+export const BACKTEST_TRADES_NATIVE_TYPE = "talaria.backtest.trades" as const;
 
 const EXEMPT_CLASSIC_NATIVE_TYPES: ReadonlySet<string> = new Set([
   "volume",
@@ -96,6 +101,7 @@ export function isExemptChartIndicatorNativeType(nativeType: string): boolean {
     nativeType.startsWith("correlation-") ||
     nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX) ||
     nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE ||
+    nativeType === BACKTEST_TRADES_NATIVE_TYPE ||
     isReplayInstanceNativeType(nativeType)
   );
 }
@@ -157,36 +163,6 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
       basisBps: { label: "Basis (bps)", pane: "subpane", style: "histogram", subpaneGroup: "rates" },
       fundingBps: { label: "Funding (bps)", pane: "subpane", style: "line", subpaneGroup: "rates" },
       topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line", subpaneGroup: "ratio" },
-    },
-  },
-  {
-    pluginId: "indicator.orderbook-liquidity",
-    defaultTitle: "Order Book Depth & Walls",
-    shortTitle: "OB",
-    paneHint: "new",
-    overlay: false,
-    perpetualOnly: true,
-    defaultSeriesMeta: {
-      obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-      bidDepth05: { label: "Bid Depth ±0.5% ($)", pane: "subpane", style: "line" },
-      askDepth05: { label: "Ask Depth ±0.5% ($)", pane: "subpane", style: "line" },
-      obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
-      bidDepth20: { label: "Bid Depth ±2% ($)", pane: "subpane", style: "line" },
-      askDepth20: { label: "Ask Depth ±2% ($)", pane: "subpane", style: "line" },
-      spreadBps: { label: "Spread (bps)", pane: "subpane", style: "line" },
-    },
-  },
-  {
-    pluginId: "indicator.liquidation-flow",
-    defaultTitle: "Liquidation Flow & Markers",
-    shortTitle: "LiqFlow",
-    paneHint: "new",
-    overlay: false,
-    perpetualOnly: true,
-    defaultSeriesMeta: {
-      longLiqNotional: { label: "Long Liquidations ($)", pane: "subpane", style: "histogram" },
-      shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
-      netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
     },
   },
   {
@@ -313,6 +289,20 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
     },
   },
   {
+    pluginId: "indicator.market-regime",
+    defaultTitle: "Market Regime & BFTR",
+    shortTitle: "Regime",
+    paneHint: "new",
+    overlay: false,
+    perpetualOnly: false,
+    defaultSeriesMeta: {
+      regimeCode: { label: "Regime Code (+2..-2)", pane: "subpane", style: "histogram" },
+      bftr: { label: "Breakout Follow-Through Rate (0..1)", pane: "subpane", style: "line" },
+      cleanScore: { label: "Market Cleanliness Score (0..1)", pane: "subpane", style: "line" },
+      volRatio: { label: "ATR Volatility Ratio (Short/Long)", pane: "subpane", style: "line" },
+    },
+  },
+  {
     pluginId: "structure.trading-range",
     defaultTitle: "Trading Range (Double-Test Box)",
     shortTitle: "Range",
@@ -389,29 +379,6 @@ export const RAW_MARKET_SUBPANE_SPECS: Readonly<Record<MarketDataSubpaneKey, Raw
     perpetualOnly: true,
     seriesMeta: {
       topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line" },
-    },
-  },
-  liquidations: {
-    key: "liquidations",
-    seriesPluginKey: "market-data.liquidations",
-    title: "Liquidation Flow ($)",
-    shortTitle: "Liq",
-    perpetualOnly: true,
-    seriesMeta: {
-      longLiqNotional: { label: "Long Liquidations ($)", pane: "subpane", style: "histogram" },
-      shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
-      netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
-    },
-  },
-  orderbook: {
-    key: "orderbook",
-    seriesPluginKey: "market-data.orderbook",
-    title: "Order Book Imbalance (OBI)",
-    shortTitle: "OBI",
-    perpetualOnly: false,
-    seriesMeta: {
-      obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-      obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
     },
   },
 };
@@ -1027,7 +994,6 @@ function projectOverlaysToNativePrimitives(
       }
       case "zone":
       case "confluence_band": {
-        const isWallZone = overlay.pluginId === "indicator.orderbook-liquidity";
         const isAutoFibGp = overlay.pluginId === "structure.auto-fibonacci";
         const top = Number(g.upperPrice);
         const bottom = Number(g.lowerPrice);
@@ -1048,7 +1014,7 @@ function projectOverlaysToNativePrimitives(
           text: overlay.title,
           textColor: color,
           textSize: "tiny",
-          hAlign: isWallZone || isAutoFibGp ? "right" : "left",
+          hAlign: isAutoFibGp ? "right" : "left",
           vAlign: "top",
           wrap: false,
           fontFamily: "monospace",
@@ -1305,8 +1271,6 @@ export interface MarketDataProjectionInput {
   readonly contractType?: ContractType;
   readonly enabledSubpanes?: readonly MarketDataSubpaneKey[];
   readonly derivatives?: readonly DerivativeRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly prealignedSeriesByPlugin?: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly prealignedSeriesMetaByPlugin?: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
@@ -1320,8 +1284,8 @@ export interface ProjectMarketSubpaneInput {
 }
 
 /**
- * Projects one of the 5 Category-1 raw market-data subpanes (`oi`, `rates`, `ratio`,
- * `liquidations`, `orderbook`) into a Vela `NativeIndicatorOutput`.
+ * Projects one of the 3 Category-1 raw market-data subpanes (`oi`, `rates`, `ratio`)
+ * into a Vela `NativeIndicatorOutput`.
  */
 export function projectMarketSubpaneOutput(
   input: ProjectMarketSubpaneInput,
@@ -1360,8 +1324,6 @@ export function projectMarketSubpaneOutput(
     pluginSeriesMetaByPlugin: {},
     enabledSubpanes: [input.key],
     derivatives: input.marketData.derivatives ?? [],
-    liquidations: input.marketData.liquidations ?? [],
-    orderBookSummaries: input.marketData.orderBookSummaries ?? [],
   });
 
   const points = effective.seriesByPlugin[spec.seriesPluginKey] ?? [];
@@ -1404,6 +1366,8 @@ interface ChartProjectionEntry {
   enabledMarketSubpanes: Set<MarketDataSubpaneKey>;
   readOnly: boolean;
   highlightBarRange: { readonly from: number; readonly to: number } | null;
+  backtestReplayReport: BacktestReport | null;
+  activeExecutionRounds: readonly PositionRound[];
   syncDepth: number;
   readonly instances: Map<string, ActiveNativeInstance>;
   readonly recentlyStoppedInstances: Map<
@@ -1692,6 +1656,85 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
   };
 }
 
+function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
+  return {
+    type: BACKTEST_TRADES_NATIVE_TYPE,
+    title: msg(BACKTEST_TRADES_NATIVE_TYPE, "Execution & Backtest Markers"),
+    paneHint: "price",
+    overlay: true,
+    legend: false,
+    inputsSchema: () => [],
+    defaultInputs: () => ({}),
+    create: (): NativeIndicator => {
+      let ctx: NativeIndicatorContext | null = null;
+      let suspended = false;
+      let boundEntry: ChartProjectionEntry | null = null;
+
+      const emitNow = () => {
+        if (!ctx || suspended) return;
+        const entry = boundEntry ?? projectionRegistry.findEntryForNativeContext(ctx);
+        if (!entry) {
+          ctx.emit({ series: [] });
+          return;
+        }
+        boundEntry = entry;
+        const trades = entry.backtestReplayReport
+          ? projectBacktestReportToTradeExecutions(entry.backtestReplayReport)
+          : [];
+        const priceLines = buildActiveRoundBarrierPriceLines(
+          entry.activeExecutionRounds,
+          entry.instrumentId,
+        );
+        ctx.emit({
+          series: [],
+          ...(priceLines.length > 0 ? { priceLines } : {}),
+          ...(trades.length > 0 ? { trades } : {}),
+        });
+      };
+
+      return {
+        start(nextCtx) {
+          ctx = nextCtx;
+          suspended = false;
+          boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          if (boundEntry) {
+            boundEntry.instances.set(nextCtx.id, {
+              nativeType: BACKTEST_TRADES_NATIVE_TYPE,
+              ctx: nextCtx,
+              inputs: {},
+              suspended: false,
+              emitLatest: emitNow,
+            });
+          }
+          nextCtx.setStatus("idle");
+          emitNow();
+        },
+        onBars() {
+          emitNow();
+        },
+        onViewport() {},
+        setInputs() {
+          emitNow();
+        },
+        suspend() {
+          suspended = true;
+        },
+        resume() {
+          suspended = false;
+          emitNow();
+        },
+        stop() {
+          if (boundEntry && ctx) {
+            boundEntry.instances.delete(ctx.id);
+          }
+          ctx = null;
+          boundEntry = null;
+        },
+      };
+    },
+  };
+}
+
 function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicatorDescriptor {
   const nativeType = marketSubpaneToNativeType(spec.key);
   return {
@@ -1838,6 +1881,10 @@ export function registerTalariaNativeIndicators(
   registerNativeIndicator(buildSnapshotReplayNativeDescriptor());
   projectionRegistry.registeredNativeTypes.add(SNAPSHOT_REPLAY_NATIVE_TYPE);
   registeredThisCall.push(SNAPSHOT_REPLAY_NATIVE_TYPE);
+
+  registerNativeIndicator(buildBacktestTradesNativeDescriptor());
+  projectionRegistry.registeredNativeTypes.add(BACKTEST_TRADES_NATIVE_TYPE);
+  registeredThisCall.push(BACKTEST_TRADES_NATIVE_TYPE);
 
   return () => {
     for (const nativeType of registeredThisCall) {
@@ -2291,6 +2338,8 @@ export class VelaCoreProjectionController {
       enabledMarketSubpanes: new Set(initial.enabledMarketSubpanes ?? []),
       readOnly: false,
       highlightBarRange: null,
+      backtestReplayReport: null,
+      activeExecutionRounds: [],
       syncDepth: 0,
       instances: new Map(),
       recentlyStoppedInstances: new Map(),
@@ -2519,6 +2568,49 @@ export class VelaCoreProjectionController {
       this.reconcileMarketSubpaneHandles(entry);
     }
     this.emitMarketInstances(entry);
+  }
+
+  setBacktestTradeReplay(chartId: string, report: BacktestReport | null): void {
+    const entry = projectionRegistry.charts.get(chartId);
+    if (!entry) return;
+    entry.backtestReplayReport = report;
+    this.reconcileBacktestTradesHandle(entry);
+  }
+
+  setActiveExecutionRounds(chartId: string, rounds: readonly PositionRound[]): void {
+    const entry = projectionRegistry.charts.get(chartId);
+    if (!entry) return;
+    entry.activeExecutionRounds = [...rounds];
+    this.reconcileBacktestTradesHandle(entry);
+  }
+
+  private reconcileBacktestTradesHandle(entry: ChartProjectionEntry): void {
+    const needsHandle =
+      entry.backtestReplayReport !== null ||
+      entry.activeExecutionRounds.some(
+        (r) =>
+          r.instrumentId === entry.instrumentId &&
+          r.status !== "CLOSED" &&
+          r.status !== "CANCELLED" &&
+          r.status !== "LIQUIDATED",
+      );
+    if (this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
+      const handle = this.findChartHandleByNativeType(entry.chart, BACKTEST_TRADES_NATIVE_TYPE);
+      if (needsHandle && !handle) {
+        this.withSyncGuard(entry, () => {
+          entry.chart.addNativeIndicator(BACKTEST_TRADES_NATIVE_TYPE);
+        });
+      } else if (!needsHandle && handle) {
+        this.withSyncGuard(entry, () => {
+          handle.remove();
+        });
+      }
+    }
+    for (const inst of entry.instances.values()) {
+      if (inst.nativeType === BACKTEST_TRADES_NATIVE_TYPE) {
+        inst.emitLatest();
+      }
+    }
   }
 
   emitAll(chartId: string): void {

@@ -1,0 +1,3122 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  AgentReplayDecisionInputSchema,
+  AgentReplayRequestSchema,
+  AgentReplaySessionRecordSchema,
+  NOOP_HEALTH_READER,
+  assertDecimalStr,
+  type AgentReplayActionType,
+  type AgentReplayBaselineComparison,
+  type AgentReplayDecisionInput,
+  type AgentReplayExecutionOutcome,
+  type AgentReplayKeyLevel,
+  type AgentReplayKeyLevelRole,
+  type AgentReplayKeyLevelSource,
+  type AgentReplayMonteCarloSummary,
+  type AgentReplayProgress,
+  type AgentReplayRegimeContext,
+  type AgentReplayRegimeLabel,
+  type AgentReplayRequest,
+  type AgentReplayRunResult,
+  type AgentReplaySessionRecord,
+  type AgentReplaySessionStatus,
+  type AgentReplaySessionSummary,
+  type AgentReplayTraceEntry,
+  type AgentReplayWakeupBar,
+  type AgentReplayWakeupPacket,
+  type AgentReplayWakeupPosition,
+  type BacktestEquityPoint,
+  type BacktestReport,
+  type BacktestRequest,
+  type BacktestTradeRecord,
+  type BarRecord,
+  type DecimalStr,
+  type ExecutionOrder,
+  type HistoricalRangeDataset,
+  type Instrument,
+  type PositionRound,
+  type ResearchCoverageWarning,
+  type SubAccountConfig,
+  type Timeframe,
+  type TradeDirection,
+  type TradePlanPayload,
+} from "@talaria/types";
+import {
+  PluginRegistry,
+  PositionRoundMachine,
+  TwoPhaseLedger,
+  calculateIsolatedLiquidationPrice,
+  calculateUnrealizedPnl,
+  createDefaultSubAccountConfig,
+  dec,
+  evaluateRiskPipeline,
+  fmtDec,
+  resolveExecutionInstrumentSpec,
+  roundDownToStep,
+  roundPriceToTick,
+  shouldTriggerIsolatedLiquidation,
+  ZERO_DEC,
+} from "@talaria/core";
+import { createPluginReadonlyContext, findConfirmedSwingPivots } from "@talaria/plugin-sdk";
+import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
+import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
+import { createSeededPrng } from "../synthetic-noise.js";
+import { BacktestEngine, computeAtrDecimal } from "./backtest-engine.js";
+import { BacktestMatchingAdapter } from "./honest-matching-adapter.js";
+import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
+
+const DEFAULT_MAX_REPLAY_SESSIONS = 50;
+const ANONYMIZED_EPOCH_START_MS = 946_684_800_000; // 2000-01-01T00:00:00.000Z
+
+export class AgentReplayNotFoundError extends Error {
+  readonly code = "NOT_FOUND";
+  constructor(sessionId: string) {
+    super(`Agent replay session not found: ${sessionId}`);
+    this.name = "AgentReplayNotFoundError";
+  }
+}
+
+export class AgentReplayConflictError extends Error {
+  readonly code = "CONFLICT";
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentReplayConflictError";
+  }
+}
+
+export class AgentReplayCancelledError extends Error {
+  constructor(message = "Agent replay session cancelled") {
+    super(message);
+    this.name = "AgentReplayCancelledError";
+  }
+}
+
+/**
+ * Strips any API key from llmEndpoint before storing or returning session records.
+ */
+export function sanitizeAgentReplayRequest(request: AgentReplayRequest): AgentReplayRequest {
+  if (!request.llmEndpoint) {
+    return request;
+  }
+  const { apiKey: _strippedKey, ...safeEndpoint } = request.llmEndpoint;
+  return {
+    ...request,
+    llmEndpoint: safeEndpoint,
+  };
+}
+
+function stableDigest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function normalizeLlmEndpointUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  try {
+    const parsed = new URL(trimmed);
+    const p = parsed.pathname.replace(/\/+$/, "");
+    if (p === "" || p === "/v1") {
+      parsed.pathname = `${p}/chat/completions`;
+      return parsed.toString();
+    }
+    return trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+interface RoundAnalyticsState {
+  readonly signalRefPrice: DecimalStr;
+  readonly initialStopLossPrice: DecimalStr;
+  readonly plannedRiskAmount: DecimalStr;
+  grossTheoreticalPnl: ReturnType<typeof dec>;
+  latencyDriftCost: ReturnType<typeof dec>;
+  slippageCost: ReturnType<typeof dec>;
+  bestHigh: ReturnType<typeof dec>;
+  worstLow: ReturnType<typeof dec>;
+  lastExitPrice: DecimalStr;
+  exitReason: string;
+}
+
+interface PendingStopUpdate {
+  readonly roundId: string;
+  readonly newStopLossPrice: DecimalStr;
+  readonly eligibleTs: number;
+}
+
+interface PriceTimeTransform {
+  readonly anonymized: boolean;
+  readonly displaySymbol: string;
+  readonly toDisplayPrice: (realPrice: DecimalStr) => DecimalStr;
+  readonly toDisplayPnl: (realPnl: DecimalStr) => DecimalStr;
+  readonly fromDisplayPrice: (
+    displayPrice: DecimalStr,
+    tick: DecimalStr,
+    rounding?: "nearest" | "floor" | "ceil",
+  ) => DecimalStr;
+  readonly toDisplayTs: (realTs: number) => number;
+}
+
+function createPriceTimeTransform(
+  request: AgentReplayRequest,
+  firstClose: DecimalStr,
+): PriceTimeTransform {
+  if (!request.anonymize?.enabled) {
+    return {
+      anonymized: false,
+      displaySymbol: request.instrumentId,
+      toDisplayPrice: (p) => p,
+      toDisplayPnl: (p) => p,
+      fromDisplayPrice: (p, tick, rounding = "nearest") =>
+        roundPriceToTick(dec(p), tick, rounding),
+      toDisplayTs: (ts) => ts,
+    };
+  }
+
+  const aliasSymbol = request.anonymize.aliasSymbol ?? "ASSET-A";
+  const normBase = dec(request.anonymize.normalizePriceBase ?? assertDecimalStr("100"));
+  const firstDec = dec(firstClose);
+  const priceScale = firstDec.gt("0") ? normBase.dividedBy(firstDec) : dec("1");
+  const timeShiftMs =
+    request.anonymize.timeOffsetMs !== undefined
+      ? request.anonymize.timeOffsetMs
+      : ANONYMIZED_EPOCH_START_MS - request.startTs;
+
+  return {
+    anonymized: true,
+    displaySymbol: aliasSymbol,
+    toDisplayPrice: (realPrice) =>
+      fmtDec(dec(realPrice).times(priceScale).toDecimalPlaces(6)),
+    toDisplayPnl: (realPnl) => fmtDec(dec(realPnl).toDecimalPlaces(4)),
+    fromDisplayPrice: (displayPrice, tick, rounding = "nearest") => {
+      const unscaled = priceScale.gt("0")
+        ? dec(displayPrice).dividedBy(priceScale)
+        : dec(displayPrice);
+      return roundPriceToTick(unscaled, tick, rounding);
+    },
+    toDisplayTs: (realTs) => realTs + timeShiftMs,
+  };
+}
+
+function regimeLabelForCode(code: number): AgentReplayRegimeLabel {
+  switch (code) {
+    case 2:
+      return "TREND_EXPANSION";
+    case 1:
+      return "TREND_MODERATE";
+    case -1:
+      return "COMPRESSION";
+    case -2:
+      return "WHIPSAW_CHOP";
+    default:
+      return "WIDE_RANGE";
+  }
+}
+
+function resolveHigherTimeframe(tf: Timeframe): Timeframe | null {
+  switch (tf) {
+    case "1m":
+      return "15m";
+    case "3m":
+    case "5m":
+    case "15m":
+      return "1h";
+    case "30m":
+    case "1h":
+      return "4h";
+    case "2h":
+    case "4h":
+      return "1d";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Aggregates closed base-timeframe bars into strictly closed higher-timeframe bars
+ * without peeking at future buckets or incomplete trailing candles.
+ */
+function aggregateClosedHigherTfBars(
+  bars: readonly BarRecord[],
+  baseTf: Timeframe,
+  htf: Timeframe,
+): readonly BarRecord[] {
+  if (bars.length === 0 || baseTf === "1M" || htf === "1M") {
+    return [];
+  }
+  const baseMs = timeframeToMs(baseTf);
+  const htfMs = timeframeToMs(htf);
+  if (htfMs <= baseMs) {
+    return [];
+  }
+
+  const ordered = bars
+    .filter((b) => b.isClosed)
+    .slice()
+    .sort((a, b) => a.tsEvent - b.tsEvent);
+
+  const buckets = new Map<number, BarRecord[]>();
+  for (const bar of ordered) {
+    const bucketTs = Math.floor(bar.tsEvent / htfMs) * htfMs;
+    const list = buckets.get(bucketTs);
+    if (list) {
+      list.push(bar);
+    } else {
+      buckets.set(bucketTs, [bar]);
+    }
+  }
+
+  const out: BarRecord[] = [];
+  const sortedBuckets = Array.from(buckets.entries()).sort(([a], [b]) => a - b);
+  for (const [bucketTs, list] of sortedBuckets) {
+    const bucketCloseTs = bucketTs + htfMs;
+    const first = list[0]!;
+    if (first.tsEvent - bucketTs >= baseMs) {
+      // Skip incomplete leading partial bucket at start of series
+      continue;
+    }
+    let maxSubCloseTs = 0;
+    let maxSubAvailTs = 0;
+    let high = first.high;
+    let low = first.low;
+    let totalVol = dec("0");
+    for (const item of list) {
+      const subClose = barCloseTs(item.tsEvent, baseTf);
+      if (subClose > maxSubCloseTs) maxSubCloseTs = subClose;
+      if (item.tsAvailable > maxSubAvailTs) maxSubAvailTs = item.tsAvailable;
+      if (dec(item.high).gt(dec(high))) high = item.high;
+      if (dec(item.low).lt(dec(low))) low = item.low;
+      totalVol = totalVol.plus(dec(item.volume));
+    }
+    if (maxSubCloseTs < bucketCloseTs) {
+      // Never emit partial/unclosed HTF candles
+      continue;
+    }
+    const last = list[list.length - 1]!;
+    out.push({
+      instrumentId: first.instrumentId,
+      timeframe: htf,
+      tsEvent: bucketTs,
+      tsAvailable: Math.max(bucketCloseTs, maxSubAvailTs),
+      open: first.open,
+      high,
+      low,
+      close: last.close,
+      volume: fmtDec(totalVol),
+      isClosed: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Evaluates strictly causal `indicator.market-regime` across closed bars and indexes
+ * each bar's discrete regime state, BFTR, cleanliness score, and volatility ratio by `tsEvent`.
+ */
+function computeCausalRegimeMap(
+  registry: PluginRegistry,
+  bars: readonly BarRecord[],
+  instrument: Instrument,
+  timeframe: Timeframe,
+): ReadonlyMap<number, AgentReplayRegimeContext> {
+  const out = new Map<number, AgentReplayRegimeContext>();
+  const plugin = registry.get("indicator.market-regime");
+  if (!plugin || bars.length === 0) {
+    return out;
+  }
+  const closedOrdered = bars
+    .filter((b) => b.isClosed)
+    .slice()
+    .sort((a, b) => a.tsEvent - b.tsEvent);
+  if (closedOrdered.length === 0) {
+    return out;
+  }
+
+  let maxAvail = 0;
+  for (const b of closedOrdered) {
+    if (b.tsAvailable > maxAvail) maxAvail = b.tsAvailable;
+    const closeTs = barCloseTs(b.tsEvent, timeframe);
+    if (closeTs > maxAvail) maxAvail = closeTs;
+  }
+
+  const validatedParams = registry.validateParams(plugin.manifest.id, {});
+  const ctx = createPluginReadonlyContext({
+    instrument,
+    timeframe,
+    cutoffTs: maxAvail,
+    bars: closedOrdered,
+    derivatives: [],
+  });
+  const computed = plugin.compute(ctx, validatedParams);
+  const series = computed.series;
+  if (!series) {
+    return out;
+  }
+
+  const bftrByTs = new Map<number, DecimalStr>();
+  const cleanByTs = new Map<number, DecimalStr>();
+  const vrByTs = new Map<number, DecimalStr>();
+  for (const pt of series.bftr ?? []) {
+    if (pt.value !== null) bftrByTs.set(pt.tsEvent, pt.value);
+  }
+  for (const pt of series.cleanScore ?? []) {
+    if (pt.value !== null) cleanByTs.set(pt.tsEvent, pt.value);
+  }
+  for (const pt of series.volRatio ?? []) {
+    if (pt.value !== null) vrByTs.set(pt.tsEvent, pt.value);
+  }
+
+  for (const pt of series.regimeCode ?? []) {
+    if (pt.value === null) continue;
+    const code = Math.max(-2, Math.min(2, Math.round(Number(pt.value))));
+    out.set(pt.tsEvent, {
+      timeframe,
+      regimeCode: code,
+      regimeLabel: regimeLabelForCode(code),
+      bftr: bftrByTs.get(pt.tsEvent) ?? assertDecimalStr("0"),
+      cleanScore: cleanByTs.get(pt.tsEvent) ?? assertDecimalStr("0"),
+      volRatio: vrByTs.get(pt.tsEvent) ?? assertDecimalStr("1"),
+    });
+  }
+  return out;
+}
+
+interface RawKeyLevelCandidate {
+  readonly timeframe: Timeframe;
+  readonly source: AgentReplayKeyLevelSource;
+  readonly rawPrice: DecimalStr;
+  readonly role: AgentReplayKeyLevelRole;
+  readonly distPct: ReturnType<typeof dec>;
+  readonly absDistPct: ReturnType<typeof dec>;
+}
+
+const KEY_LEVEL_SOURCE_PRIORITY: Readonly<Record<AgentReplayKeyLevelSource, number>> = {
+  swing_high: 0,
+  swing_low: 0,
+  range_high: 1,
+  range_low: 1,
+  range_mid: 2,
+};
+
+function appendTimeframeLevelCandidates(params: {
+  readonly bars: readonly BarRecord[];
+  readonly timeframe: Timeframe;
+  readonly minBarsForRange: number;
+  readonly curPriceDec: ReturnType<typeof dec>;
+  readonly out: RawKeyLevelCandidate[];
+}): void {
+  const { bars, timeframe, minBarsForRange, curPriceDec, out } = params;
+  if (bars.length === 0) return;
+
+  const pushCandidate = (source: AgentReplayKeyLevelSource, rawPrice: DecimalStr): void => {
+    const pDec = dec(rawPrice);
+    if (!pDec.gt("0")) return;
+    const distPct = pDec.minus(curPriceDec).dividedBy(curPriceDec).times(dec("100"));
+    const absDistPct = distPct.abs();
+    const role: AgentReplayKeyLevelRole = absDistPct.lte("0.15")
+      ? "pivot"
+      : pDec.gt(curPriceDec)
+        ? "resistance"
+        : "support";
+    out.push({
+      timeframe,
+      source,
+      rawPrice,
+      role,
+      distPct,
+      absDistPct,
+    });
+  };
+
+  if (bars.length >= 7) {
+    const pivots = findConfirmedSwingPivots(bars, 3);
+    for (const p of pivots) {
+      pushCandidate(p.kind === "high" ? "swing_high" : "swing_low", p.price);
+    }
+  }
+
+  if (bars.length >= minBarsForRange) {
+    const recent = bars.slice(-20);
+    let rHigh = dec(recent[0]!.high);
+    let rLow = dec(recent[0]!.low);
+    for (const b of recent) {
+      const h = dec(b.high);
+      const l = dec(b.low);
+      if (h.gt(rHigh)) rHigh = h;
+      if (l.lt(rLow)) rLow = l;
+    }
+    const rMid = rHigh.plus(rLow).dividedBy(dec("2"));
+    pushCandidate("range_high", fmtDec(rHigh));
+    pushCandidate("range_low", fmtDec(rLow));
+    pushCandidate("range_mid", fmtDec(rMid));
+  }
+}
+
+/**
+ * Extracts strictly causal multi-timeframe swing pivots and closed range boundaries,
+ * deduplicates nearby levels per timeframe, and projects prices through `transform.toDisplayPrice`.
+ */
+function extractCausalKeyLevels(params: {
+  readonly baseBars: readonly BarRecord[];
+  readonly barIndex: number;
+  readonly baseTf: Timeframe;
+  readonly htfBars: readonly BarRecord[];
+  readonly htfTf: Timeframe | null;
+  readonly barEndTs: number;
+  readonly curPrice: DecimalStr;
+  readonly transform: PriceTimeTransform;
+}): readonly AgentReplayKeyLevel[] {
+  const { baseBars, barIndex, baseTf, htfBars, htfTf, barEndTs, curPrice, transform } = params;
+  const curPriceDec = dec(curPrice);
+  if (!curPriceDec.gt("0")) return [];
+
+  const visibleBase = baseBars
+    .slice(0, barIndex + 1)
+    .filter((b) => b.isClosed && b.tsAvailable <= barEndTs);
+  const rawCandidates: RawKeyLevelCandidate[] = [];
+  appendTimeframeLevelCandidates({
+    bars: visibleBase,
+    timeframe: baseTf,
+    minBarsForRange: 6,
+    curPriceDec,
+    out: rawCandidates,
+  });
+
+  if (htfTf !== null && htfBars.length > 0) {
+    const visibleHtf = htfBars.filter(
+      (b) => b.isClosed && barCloseTs(b.tsEvent, htfTf) <= barEndTs && b.tsAvailable <= barEndTs,
+    );
+    appendTimeframeLevelCandidates({
+      bars: visibleHtf,
+      timeframe: htfTf,
+      minBarsForRange: 4,
+      curPriceDec,
+      out: rawCandidates,
+    });
+  }
+
+  // Deduplicate nearby levels within 0.35% on the same timeframe
+  const deduped: RawKeyLevelCandidate[] = [];
+  for (const tf of htfTf ? [htfTf, baseTf] : [baseTf]) {
+    const tfCands = rawCandidates
+      .filter((c) => c.timeframe === tf)
+      .sort((a, b) => {
+        const cmpDist = a.absDistPct.cmp(b.absDistPct);
+        if (cmpDist !== 0) return cmpDist;
+        return KEY_LEVEL_SOURCE_PRIORITY[a.source] - KEY_LEVEL_SOURCE_PRIORITY[b.source];
+      });
+    const keptForTf: RawKeyLevelCandidate[] = [];
+    for (const c of tfCands) {
+      const cPrice = dec(c.rawPrice);
+      const tooClose = keptForTf.some((k) =>
+        cPrice.minus(dec(k.rawPrice)).abs().dividedBy(curPriceDec).lte("0.0035"),
+      );
+      if (!tooClose) {
+        keptForTf.push(c);
+        deduped.push(c);
+      }
+    }
+  }
+
+  deduped.sort((a, b) => a.absDistPct.cmp(b.absDistPct));
+  const selected: RawKeyLevelCandidate[] = [];
+  const pickedSet = new Set<RawKeyLevelCandidate>();
+  const pickBucket = (predicate: (c: RawKeyLevelCandidate) => boolean, limit: number): void => {
+    let taken = 0;
+    for (const c of deduped) {
+      if (pickedSet.has(c) || !predicate(c)) continue;
+      pickedSet.add(c);
+      selected.push(c);
+      taken += 1;
+      if (taken >= limit || selected.length >= 8) break;
+    }
+  };
+
+  if (htfTf) {
+    pickBucket((c) => c.timeframe === htfTf && c.role === "support", 2);
+    pickBucket((c) => c.timeframe === htfTf && c.role === "resistance", 2);
+  }
+  pickBucket((c) => c.timeframe === baseTf && c.role === "support", 2);
+  pickBucket((c) => c.timeframe === baseTf && c.role === "resistance", 2);
+  pickBucket(() => true, 8);
+
+  selected.sort((a, b) => a.absDistPct.cmp(b.absDistPct));
+  return selected.slice(0, 8).map((c) => ({
+    timeframe: c.timeframe,
+    source: c.source,
+    role: c.role,
+    price: transform.toDisplayPrice(c.rawPrice),
+    distancePct: fmtDec(c.distPct.toDecimalPlaces(2)),
+  }));
+}
+
+export type StepAdvanceOutcome =
+  | { readonly done: false; readonly wakeup: AgentReplayWakeupPacket }
+  | { readonly done: true; readonly result: AgentReplayRunResult };
+
+/**
+ * Single-run pausable historical stepping simulation reusing @talaria/core
+ * TwoPhaseLedger, PositionRoundMachine, evaluateRiskPipeline, and BacktestMatchingAdapter.
+ */
+export class AgentReplayRunStepper {
+  private readonly sessionId: string;
+  private readonly runIndex: number;
+  private readonly runSeed: number;
+  private readonly request: AgentReplayRequest;
+  private readonly dataset: HistoricalRangeDataset;
+  private readonly backtestEngine: BacktestEngine;
+  private readonly registry: PluginRegistry;
+  private readonly ledger: TwoPhaseLedger;
+  private readonly subAccount: SubAccountConfig;
+  private readonly machine: PositionRoundMachine;
+  private readonly matcher: BacktestMatchingAdapter;
+  private readonly transform: PriceTimeTransform;
+  private readonly conditionPlan: ReturnType<typeof resolveIndicatorConditionsPlan> | null;
+  private readonly spec: ReturnType<typeof resolveExecutionInstrumentSpec>;
+  private readonly effLiqFeeRate: DecimalStr;
+  private readonly initialCapital: DecimalStr;
+  private readonly warmupBars: number;
+  private readonly decisionStrideBars: number;
+  private readonly maxWakeups: number;
+  private readonly triggerMode: "bar_close" | "signal_plugin" | "hybrid";
+  private readonly baseThinkingLatencyMs: number;
+  private readonly orderLatencyMs: number;
+
+  private currentBarIndex = 0;
+  private subBarIdx = 0;
+  private markIdx = 0;
+  private fundingIdx = 0;
+  private latestMarkPrice: DecimalStr;
+  private latestFundingRate: DecimalStr | undefined;
+  private orderSeq = 0;
+  private planSeq = 0;
+  private wakeupCount = 0;
+  private pendingBarIndex: number | null = null;
+  private pendingWakeup: AgentReplayWakeupPacket | null = null;
+  private pendingTriggerReason = "";
+  private finalizedResult: AgentReplayRunResult | null = null;
+  private disposed = false;
+
+  private readonly roundAnalytics = new Map<string, RoundAnalyticsState>();
+  private readonly pendingStopUpdates: PendingStopUpdate[] = [];
+  private readonly completedTrades: BacktestTradeRecord[] = [];
+  private readonly equityCurve: BacktestEquityPoint[] = [];
+  private readonly traces: AgentReplayTraceEntry[] = [];
+  private readonly actionCounts: Record<string, number> = {};
+  private totalThinkingLatencyMs = 0;
+
+  private totalGrossTheo = dec("0");
+  private totalLatencyDrift = dec("0");
+  private totalSlippage = dec("0");
+  private totalTradingFees = dec("0");
+  private totalNetFunding = dec("0");
+  private totalLiqPenalty = dec("0");
+  private turnoverNotional = dec("0");
+  private peakEq: ReturnType<typeof dec>;
+  private readonly firstClose: DecimalStr;
+  private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
+  private readonly htfTf: Timeframe | null;
+  private readonly htfBars: readonly BarRecord[];
+  private readonly htfRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
+
+  constructor(params: {
+    readonly sessionId: string;
+    readonly runIndex: number;
+    readonly runSeed: number;
+    readonly request: AgentReplayRequest;
+    readonly dataset: HistoricalRangeDataset;
+    readonly backtestEngine: BacktestEngine;
+    readonly registry: PluginRegistry;
+  }) {
+    this.sessionId = params.sessionId;
+    this.runIndex = params.runIndex;
+    this.runSeed = params.runSeed;
+    this.request = params.request;
+    this.dataset = params.dataset;
+    this.backtestEngine = params.backtestEngine;
+    this.registry = params.registry;
+
+    this.initialCapital = params.request.initialCapital ?? assertDecimalStr("10000");
+    this.peakEq = dec(this.initialCapital);
+    this.firstClose = params.dataset.bars[0]?.close ?? assertDecimalStr("1");
+    this.latestMarkPrice = this.firstClose;
+    this.transform = createPriceTimeTransform(params.request, this.firstClose);
+
+    this.ledger = new TwoPhaseLedger({ dbPath: ":memory:" });
+    const subAccountId = `ar-${params.sessionId}-r${params.runIndex}`;
+    this.subAccount = createDefaultSubAccountConfig(subAccountId, params.request.startTs, {
+      displayName: `Agent Replay ${params.request.instrumentId}`,
+      mode: "backtest",
+      venue: params.dataset.instrument.venue,
+      marginMode: params.request.strategy.marginMode ?? "isolated",
+      initialBalance: this.initialCapital,
+      quoteAsset: params.dataset.instrument.quoteAsset,
+      maxLeverage: params.request.strategy.leverage ?? 20,
+      defaultRUnitPct: params.request.strategy.rUnitPct ?? assertDecimalStr("1"),
+      minNetRR: assertDecimalStr("0"),
+    });
+    this.ledger.ensureSubAccount(this.subAccount);
+    this.machine = new PositionRoundMachine(this.ledger);
+    this.matcher = new BacktestMatchingAdapter({
+      slippageModel: params.request.slippageModel,
+      makerFeeRate: params.request.makerFeeRate,
+      takerFeeRate: params.request.takerFeeRate,
+      seed: params.runSeed,
+    });
+
+    this.conditionPlan = params.request.strategy.indicatorConditions
+      ? resolveIndicatorConditionsPlan(this.registry, params.request.strategy.indicatorConditions)
+      : null;
+    this.spec = resolveExecutionInstrumentSpec(params.dataset.instrument);
+    this.effLiqFeeRate = params.request.liquidationFeeRate ?? this.spec.liquidationFeeRate;
+
+    const totalBars = params.dataset.bars.length;
+    const defaultWarmup = totalBars > 15 ? 10 : Math.max(0, Math.floor(totalBars / 5));
+    this.warmupBars = Math.min(
+      Math.max(0, totalBars - 2),
+      params.request.warmupBars ?? defaultWarmup,
+    );
+    this.decisionStrideBars = Math.max(1, params.request.decisionStrideBars ?? 4);
+    this.maxWakeups = Math.max(1, params.request.maxWakeups ?? 60);
+    this.triggerMode = params.request.triggerMode ?? "hybrid";
+    this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
+    this.orderLatencyMs = params.request.orderLatencyMs ?? 1000;
+
+    this.baseRegimeByTs = computeCausalRegimeMap(
+      this.registry,
+      this.dataset.bars,
+      this.dataset.instrument,
+      this.request.timeframe,
+    );
+    this.htfTf = resolveHigherTimeframe(this.request.timeframe);
+    this.htfBars = this.htfTf
+      ? aggregateClosedHigherTfBars(
+          this.dataset.bars,
+          this.request.timeframe,
+          this.htfTf,
+        )
+      : [];
+    this.htfRegimeByTs =
+      this.htfTf && this.htfBars.length > 0
+        ? computeCausalRegimeMap(
+            this.registry,
+            this.htfBars,
+            this.dataset.instrument,
+            this.htfTf,
+          )
+        : new Map<number, AgentReplayRegimeContext>();
+  }
+
+  private nextCid(prefix: string): string {
+    this.orderSeq += 1;
+    return `${prefix}${this.orderSeq}`;
+  }
+
+  getTraces(): readonly AgentReplayTraceEntry[] {
+    return [...this.traces];
+  }
+
+  getProgressSnapshot(): {
+    readonly barsProcessed: number;
+    readonly totalBars: number;
+    readonly wakeupsProcessed: number;
+  } {
+    return {
+      barsProcessed: Math.min(this.currentBarIndex, this.dataset.bars.length),
+      totalBars: this.dataset.bars.length,
+      wakeupsProcessed: this.wakeupCount,
+    };
+  }
+
+  private getCurrentEquity(refMark: DecimalStr): ReturnType<typeof dec> {
+    const snap = this.ledger.getBalanceSnapshot(
+      this.subAccount.subAccountId,
+      this.subAccount.venue,
+      this.subAccount.quoteAsset,
+    );
+    let upnl = dec("0");
+    for (const r of this.ledger.listRounds({
+      subAccountId: this.subAccount.subAccountId,
+      activeOnly: true,
+    })) {
+      if (dec(r.currentQty).gt("0")) {
+        upnl = upnl.plus(
+          dec(
+            calculateUnrealizedPnl({
+              direction: r.direction,
+              entryAvgPrice: r.entryAvgPrice,
+              currentQty: r.currentQty,
+              markPrice: refMark,
+            }),
+          ),
+        );
+      }
+    }
+    return dec(snap.balances.ASSET_AVAILABLE)
+      .plus(dec(snap.balances.ASSET_PENDING_RESERVE))
+      .plus(dec(snap.balances.ASSET_MARGIN_LOCKED))
+      .plus(upnl);
+  }
+
+  private applyFundingWindow(maxTs: number, settleTs: number): void {
+    const fundingRates = this.dataset.fundingRates;
+    while (
+      this.fundingIdx < fundingRates.length &&
+      fundingRates[this.fundingIdx]!.tsEvent <= maxTs
+    ) {
+      const fr = fundingRates[this.fundingIdx]!;
+      this.fundingIdx += 1;
+      this.latestFundingRate = fr.value;
+      for (const round of this.ledger.listRounds({
+        subAccountId: this.subAccount.subAccountId,
+        activeOnly: true,
+      })) {
+        if (dec(round.currentQty).lte("0")) continue;
+        const notional = dec(round.currentQty).times(dec(this.latestMarkPrice));
+        const rawPayment = notional.times(dec(fr.value));
+        const signedCashflow =
+          round.direction === "long" ? rawPayment.negated() : rawPayment;
+        this.ledger.bookFunding({
+          transferId: `arfund-${round.roundId}-${fr.tsEvent}`,
+          subAccountId: this.subAccount.subAccountId,
+          venue: this.subAccount.venue,
+          asset: this.subAccount.quoteAsset,
+          roundId: round.roundId,
+          amount: fmtDec(signedCashflow),
+          tsUtc: settleTs,
+        });
+        this.ledger.saveRound(
+          {
+            ...round,
+            netFunding: fmtDec(dec(round.netFunding).plus(signedCashflow)),
+          },
+          settleTs,
+        );
+        this.totalNetFunding = this.totalNetFunding.plus(signedCashflow);
+      }
+    }
+  }
+
+  private submitProtectiveOrders(round: PositionRound, eligibleTs: number): void {
+    this.matcher.cancelOrdersForRound(round.roundId, [
+      "HARD_STOP",
+      "TRAILING_STOP",
+      "TAKE_PROFIT",
+    ]);
+    for (const existing of this.ledger.listOrders({
+      roundId: round.roundId,
+      activeOnly: true,
+    })) {
+      if (
+        existing.purpose === "HARD_STOP" ||
+        existing.purpose === "TRAILING_STOP" ||
+        existing.purpose === "TAKE_PROFIT"
+      ) {
+        this.ledger.saveOrder({
+          ...existing,
+          status: "CANCELLED",
+          updatedTs: eligibleTs,
+        });
+      }
+    }
+
+    const exitSide = round.direction === "long" ? "SELL" : "BUY";
+    const slCid = this.nextCid("sl");
+    const slOrder: ExecutionOrder = {
+      orderId: `ar-${this.runIndex}-${slCid}`,
+      clientOrderId: slCid,
+      subAccountId: this.subAccount.subAccountId,
+      roundId: round.roundId,
+      instrumentId: this.dataset.instrument.instrumentId,
+      side: exitSide,
+      type: "STOP_MARKET",
+      purpose: "HARD_STOP",
+      status: "OPEN",
+      stopPrice: round.stopLossPrice,
+      requestedQty: round.currentQty,
+      filledQty: ZERO_DEC,
+      fee: ZERO_DEC,
+      feeAsset: this.subAccount.quoteAsset,
+      reduceOnly: true,
+      postOnly: false,
+      createdTs: eligibleTs,
+      updatedTs: eligibleTs,
+    };
+    this.ledger.saveOrder(slOrder);
+    this.matcher.submitOrder({
+      order: slOrder,
+      eligibleTs,
+      signalRefPrice: round.stopLossPrice,
+    });
+
+    if (round.takeProfitTargets.length > 0) {
+      const totalQ = dec(round.currentQty);
+      for (const tp of round.takeProfitTargets) {
+        const tpQ = totalQ.times(dec(tp.ratioPct).dividedBy(dec("100")));
+        if (tpQ.lte("0")) continue;
+        const tpCid = this.nextCid("tp");
+        const tpOrder: ExecutionOrder = {
+          orderId: `ar-${this.runIndex}-${tpCid}`,
+          clientOrderId: tpCid,
+          subAccountId: this.subAccount.subAccountId,
+          roundId: round.roundId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          side: exitSide,
+          type: "TAKE_PROFIT_MARKET",
+          purpose: "TAKE_PROFIT",
+          status: "OPEN",
+          stopPrice: tp.price,
+          requestedQty: fmtDec(tpQ),
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: eligibleTs,
+          updatedTs: eligibleTs,
+        };
+        this.ledger.saveOrder(tpOrder);
+        this.matcher.submitOrder({
+          order: tpOrder,
+          eligibleTs,
+          signalRefPrice: tp.price,
+        });
+      }
+    }
+  }
+
+  private applyDuePendingStopUpdates(execCloseTs: number): void {
+    for (let i = this.pendingStopUpdates.length - 1; i >= 0; i -= 1) {
+      const upd = this.pendingStopUpdates[i]!;
+      if (execCloseTs < upd.eligibleTs) continue;
+      this.pendingStopUpdates.splice(i, 1);
+      const round = this.ledger.getRound(upd.roundId);
+      if (
+        !round ||
+        dec(round.currentQty).lte("0") ||
+        round.status === "CLOSED" ||
+        round.status === "CANCELLED" ||
+        round.status === "LIQUIDATED"
+      ) {
+        continue;
+      }
+      const updated: PositionRound = {
+        ...round,
+        stopLossPrice: upd.newStopLossPrice,
+        interventionCount: round.interventionCount + 1,
+      };
+      this.ledger.saveRound(updated, execCloseTs);
+      this.submitProtectiveOrders(updated, execCloseTs);
+    }
+  }
+
+  private recordClosedRoundTrade(
+    round: PositionRound,
+    meta: RoundAnalyticsState,
+    exitTs: number,
+  ): void {
+    const netPnl = dec(round.realizedPnl)
+      .minus(dec(round.totalFees))
+      .plus(dec(round.netFunding))
+      .minus(dec(round.liquidationPenalty));
+    const initRisk = dec(meta.plannedRiskAmount);
+    const rMultiple = initRisk.gt("0") ? netPnl.dividedBy(initRisk) : dec("0");
+    const entryAvg = dec(round.entryAvgPrice).gt("0")
+      ? dec(round.entryAvgPrice)
+      : dec(meta.signalRefPrice);
+    const mfePct = entryAvg.gt("0")
+      ? round.direction === "long"
+        ? meta.bestHigh.minus(entryAvg).dividedBy(entryAvg).times(dec("100"))
+        : entryAvg.minus(meta.worstLow).dividedBy(entryAvg).times(dec("100"))
+      : dec("0");
+    const maePct = entryAvg.gt("0")
+      ? round.direction === "long"
+        ? entryAvg.minus(meta.worstLow).dividedBy(entryAvg).times(dec("100"))
+        : meta.bestHigh.minus(entryAvg).dividedBy(entryAvg).times(dec("100"))
+      : dec("0");
+
+    this.completedTrades.push({
+      roundId: round.roundId,
+      side: round.direction,
+      entryTs: round.firstFillTs ?? round.openedTs,
+      exitTs,
+      entryPrice: round.entryAvgPrice,
+      exitPrice: meta.lastExitPrice,
+      qty: round.peakQty,
+      stopLossPrice: round.stopLossPrice,
+      ...(round.takeProfitTargets[0]
+        ? { takeProfitPrice: round.takeProfitTargets[0].price }
+        : {}),
+      status: round.status,
+      grossPnl: round.realizedPnl,
+      netPnl: fmtDec(netPnl),
+      fees: round.totalFees,
+      slippageCost: fmtDec(meta.slippageCost),
+      latencyDriftCost: fmtDec(meta.latencyDriftCost),
+      netFunding: round.netFunding,
+      liquidationPenalty: round.liquidationPenalty,
+      rMultiple: fmtDec(rMultiple),
+      mfePct: fmtDec(mfePct.gt("0") ? mfePct : dec("0")),
+      maePct: fmtDec(maePct.gt("0") ? maePct : dec("0")),
+      holdingMs: Math.max(0, exitTs - (round.firstFillTs ?? round.openedTs)),
+      exitReason: meta.exitReason,
+    });
+  }
+
+  private processSettlementOnSubBar(execBar: BarRecord, execCloseTs: number): void {
+    const markPrices = this.dataset.markPrices;
+    if (markPrices.length === 0) {
+      this.latestMarkPrice = execBar.close;
+    } else {
+      while (this.markIdx < markPrices.length && markPrices[this.markIdx]!.tsEvent <= execCloseTs) {
+        this.latestMarkPrice = markPrices[this.markIdx]!.value;
+        this.markIdx += 1;
+      }
+    }
+    this.applyDuePendingStopUpdates(execCloseTs);
+    this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
+
+    for (const round of this.ledger.listRounds({
+      subAccountId: this.subAccount.subAccountId,
+      activeOnly: true,
+    })) {
+      const qtyDec = dec(round.currentQty);
+      if (qtyDec.lte("0")) continue;
+      const meta = this.roundAnalytics.get(round.roundId);
+      if (meta) {
+        if (dec(execBar.high).gt(meta.bestHigh)) meta.bestHigh = dec(execBar.high);
+        if (dec(execBar.low).lt(meta.worstLow)) meta.worstLow = dec(execBar.low);
+      }
+      const liqPx = calculateIsolatedLiquidationPrice({
+        direction: round.direction,
+        entryPrice: round.entryAvgPrice,
+        qty: round.currentQty,
+        lockedMargin: round.lockedMargin,
+        brackets: this.spec.leverageBrackets,
+        liquidationFeeRate: this.effLiqFeeRate,
+      });
+      if (
+        shouldTriggerIsolatedLiquidation({
+          direction: round.direction,
+          markPrice: this.latestMarkPrice,
+          liquidationPrice: liqPx,
+        })
+      ) {
+        this.matcher.cancelOrdersForRound(round.roundId);
+        const exitSide = round.direction === "long" ? "SELL" : "BUY";
+        const liqCid = this.nextCid("liq");
+        const liqOrder: ExecutionOrder = {
+          orderId: `ar-${this.runIndex}-${liqCid}`,
+          clientOrderId: liqCid,
+          subAccountId: this.subAccount.subAccountId,
+          roundId: round.roundId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          side: exitSide,
+          type: "MARKET",
+          purpose: "LIQUIDATION",
+          status: "OPEN",
+          requestedQty: round.currentQty,
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: execCloseTs,
+          updatedTs: execCloseTs,
+        };
+        this.ledger.saveOrder(liqOrder);
+        const liqNotional = qtyDec.times(dec(liqPx));
+        const penalty = fmtDec(liqNotional.times(dec(this.effLiqFeeRate)));
+        this.turnoverNotional = this.turnoverNotional.plus(liqNotional);
+        const filled = this.machine.recordFill({
+          roundId: round.roundId,
+          orderId: liqOrder.orderId,
+          fillPrice: liqPx,
+          fillQty: round.currentQty,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          isMaker: false,
+          isLiquidation: true,
+          liquidationPenalty: penalty,
+          tsUtc: execCloseTs,
+          subAccount: this.subAccount,
+        });
+        this.totalLiqPenalty = this.totalLiqPenalty.plus(dec(penalty));
+        if (meta) {
+          const dirSign = round.direction === "long" ? dec("1") : dec("-1");
+          const sliceGrossTheo = dec(liqPx)
+            .minus(dec(meta.signalRefPrice))
+            .times(qtyDec)
+            .times(dirSign);
+          meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
+          meta.lastExitPrice = liqPx;
+          meta.exitReason = "LIQUIDATION";
+          this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
+          this.recordClosedRoundTrade(filled.round, meta, execCloseTs);
+        }
+      }
+    }
+
+    const { fills, rejections } = this.matcher.processExecutionBar({
+      bar: execBar,
+      barCloseTs: execCloseTs,
+      instrument: this.dataset.instrument,
+      markPrice: this.latestMarkPrice,
+    });
+
+    for (const rej of rejections) {
+      this.ledger.saveOrder({ ...rej.order, status: "REJECTED", updatedTs: rej.tsUtc });
+      if (rej.pendingTransferId) {
+        this.ledger.voidPendingReserve(rej.pendingTransferId, rej.tsUtc, "void");
+      }
+      const r = this.ledger.getRound(rej.order.roundId);
+      if (r && dec(r.currentQty).isZero()) {
+        this.ledger.saveRound({ ...r, status: "CANCELLED", closedTs: rej.tsUtc }, rej.tsUtc);
+      }
+    }
+
+    for (const fill of fills) {
+      const isEntry = fill.order.purpose === "ENTRY" || fill.order.purpose === "ADD_ON";
+      let effectiveFillQty = fill.fillQty;
+      let effectiveFee = fill.fee;
+      let effectiveSlippageCost = fill.slippageCost;
+      let effectiveLatencyDriftCost = fill.latencyDriftCost;
+
+      if (!isEntry) {
+        const preRound = this.ledger.getRound(fill.order.roundId);
+        if (!preRound || dec(preRound.currentQty).lte("0")) {
+          continue;
+        }
+        const preQty = dec(preRound.currentQty);
+        const rawQty = dec(fill.fillQty);
+        if (rawQty.gt(preQty)) {
+          const scale = preQty.dividedBy(rawQty);
+          effectiveFillQty = fmtDec(preQty);
+          effectiveFee = fmtDec(dec(fill.fee).times(scale));
+          effectiveSlippageCost = fmtDec(dec(fill.slippageCost).times(scale));
+          effectiveLatencyDriftCost = fmtDec(dec(fill.latencyDriftCost).times(scale));
+        }
+      }
+
+      const res = this.machine.recordFill({
+        roundId: fill.order.roundId,
+        orderId: fill.order.orderId,
+        fillPrice: fill.fillPrice,
+        fillQty: effectiveFillQty,
+        fee: effectiveFee,
+        feeAsset: fill.feeAsset,
+        isMaker: fill.isMaker,
+        slippageCost: effectiveSlippageCost,
+        latencyDriftCost: effectiveLatencyDriftCost,
+        tsUtc: fill.tsUtc,
+        subAccount: this.subAccount,
+        pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
+      });
+      this.turnoverNotional = this.turnoverNotional.plus(
+        dec(effectiveFillQty).times(dec(fill.fillPrice)),
+      );
+      this.totalTradingFees = this.totalTradingFees.plus(dec(effectiveFee));
+      this.totalSlippage = this.totalSlippage.plus(dec(effectiveSlippageCost));
+      this.totalLatencyDrift = this.totalLatencyDrift.plus(dec(effectiveLatencyDriftCost));
+
+      const meta = this.roundAnalytics.get(fill.order.roundId);
+      if (meta) {
+        meta.slippageCost = meta.slippageCost.plus(dec(effectiveSlippageCost));
+        meta.latencyDriftCost = meta.latencyDriftCost.plus(dec(effectiveLatencyDriftCost));
+      }
+
+      if (isEntry && res.protectiveStopNeeded && dec(res.round.currentQty).gt("0")) {
+        this.submitProtectiveOrders(res.round, execCloseTs);
+      } else if (!isEntry) {
+        if (meta) {
+          const dirSign = res.round.direction === "long" ? dec("1") : dec("-1");
+          const refExit = fill.refExitPrice ?? fill.fillPrice;
+          const sliceGrossTheo = dec(refExit)
+            .minus(dec(meta.signalRefPrice))
+            .times(dec(effectiveFillQty))
+            .times(dirSign);
+          meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
+          meta.lastExitPrice = fill.fillPrice;
+          meta.exitReason = fill.order.purpose;
+          this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
+        }
+        if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
+          this.matcher.cancelOrdersForRound(res.round.roundId);
+          if (meta) {
+            this.recordClosedRoundTrade(res.round, meta, execCloseTs);
+          }
+        } else if (
+          fill.order.purpose === "INTERVENTION_REDUCE" &&
+          dec(res.round.currentQty).gt("0")
+        ) {
+          this.submitProtectiveOrders(res.round, execCloseTs);
+        }
+      }
+    }
+
+    for (const round of this.ledger.listRounds({
+      subAccountId: this.subAccount.subAccountId,
+      activeOnly: true,
+    })) {
+      if (dec(round.currentQty).lte("0")) continue;
+      const trailed = this.machine.evaluateTrailingStopUpdate({
+        round,
+        instrument: this.dataset.instrument,
+        currentHigh: execBar.high,
+        currentLow: execBar.low,
+      });
+      if (trailed) {
+        this.ledger.saveRound(trailed, execCloseTs);
+        this.matcher.cancelOrdersForRound(trailed.roundId, ["HARD_STOP", "TRAILING_STOP"]);
+        const exitSide = trailed.direction === "long" ? "SELL" : "BUY";
+        const trCid = this.nextCid("tsl");
+        const trOrder: ExecutionOrder = {
+          orderId: `ar-${this.runIndex}-${trCid}`,
+          clientOrderId: trCid,
+          subAccountId: this.subAccount.subAccountId,
+          roundId: trailed.roundId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          side: exitSide,
+          type: "STOP_MARKET",
+          purpose: "TRAILING_STOP",
+          status: "OPEN",
+          stopPrice: trailed.stopLossPrice,
+          requestedQty: trailed.currentQty,
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: execCloseTs,
+          updatedTs: execCloseTs,
+        };
+        this.ledger.saveOrder(trOrder);
+        this.matcher.submitOrder({
+          order: trOrder,
+          eligibleTs: execCloseTs,
+          signalRefPrice: trailed.stopLossPrice,
+        });
+      }
+
+      const latestRound = trailed ?? round;
+      if (this.machine.isTimeStopTriggered(latestRound, execCloseTs)) {
+        this.matcher.cancelOrdersForRound(latestRound.roundId);
+        const exitSide = latestRound.direction === "long" ? "SELL" : "BUY";
+        const tsCid = this.nextCid("tstop");
+        const tsOrder: ExecutionOrder = {
+          orderId: `ar-${this.runIndex}-${tsCid}`,
+          clientOrderId: tsCid,
+          subAccountId: this.subAccount.subAccountId,
+          roundId: latestRound.roundId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          side: exitSide,
+          type: "MARKET",
+          purpose: "TIME_STOP",
+          status: "OPEN",
+          requestedQty: latestRound.currentQty,
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: execCloseTs,
+          updatedTs: execCloseTs,
+        };
+        this.ledger.saveOrder(tsOrder);
+        this.matcher.submitOrder({
+          order: tsOrder,
+          eligibleTs: execCloseTs,
+          signalRefPrice: execBar.close,
+        });
+      }
+    }
+
+    this.applyFundingWindow(execCloseTs, execCloseTs);
+  }
+
+  private collectPluginSignalsAtBar(barIndex: number): readonly {
+    readonly pluginId: string;
+    readonly direction: TradeDirection;
+    readonly title: string;
+  }[] {
+    const bar = this.dataset.bars[barIndex]!;
+    const out: Array<{
+      readonly pluginId: string;
+      readonly direction: TradeDirection;
+      readonly title: string;
+    }> = [];
+    const sig = this.backtestEngine.evaluateBarSignalAt({
+      bars: this.dataset.bars,
+      barIndex,
+      instrument: this.dataset.instrument,
+      strategy: this.request.strategy,
+      conditionPlan: this.conditionPlan,
+    });
+    if (sig) {
+      out.push({
+        pluginId: this.request.strategy.pluginId ?? "condition_plan",
+        direction: sig.direction,
+        title: `${sig.direction.toUpperCase()} trigger`,
+      });
+    } else if (this.request.strategy.pluginId) {
+      // No signal on this bar
+    }
+    void bar;
+    return out;
+  }
+
+  private findOpenPositionRound(): PositionRound | null {
+    const active = this.ledger.listRounds({
+      subAccountId: this.subAccount.subAccountId,
+      activeOnly: true,
+    });
+    return active.find((r) => dec(r.currentQty).gt("0")) ?? null;
+  }
+
+  private buildWakeupPacket(params: {
+    readonly barIndex: number;
+    readonly barEndTs: number;
+    readonly triggerReason: string;
+    readonly pluginSignals: readonly {
+      readonly pluginId: string;
+      readonly direction: TradeDirection;
+      readonly title: string;
+    }[];
+  }): AgentReplayWakeupPacket {
+    const { barIndex, barEndTs, triggerReason, pluginSignals } = params;
+    const allBars = this.dataset.bars;
+    const curBar = allBars[barIndex]!;
+    const recentSlice = allBars.slice(Math.max(0, barIndex - 19), barIndex + 1);
+    const recentBars: AgentReplayWakeupBar[] = recentSlice.map((b) => ({
+      displayTs: this.transform.toDisplayTs(barCloseTs(b.tsEvent, this.request.timeframe)),
+      open: this.transform.toDisplayPrice(b.open),
+      high: this.transform.toDisplayPrice(b.high),
+      low: this.transform.toDisplayPrice(b.low),
+      close: this.transform.toDisplayPrice(b.close),
+      volume: b.volume,
+    }));
+
+    const atr14Real = computeAtrDecimal(allBars, barIndex, 14);
+    const displayCurrentPrice = this.transform.toDisplayPrice(curBar.close);
+    const displayMarkPrice = this.transform.toDisplayPrice(this.latestMarkPrice);
+    const displayAtr14 = this.transform.toDisplayPrice(atr14Real);
+    const displayCutoffTs = this.transform.toDisplayTs(barEndTs);
+
+    const eq = this.getCurrentEquity(this.latestMarkPrice);
+    const snap = this.ledger.getBalanceSnapshot(
+      this.subAccount.subAccountId,
+      this.subAccount.venue,
+      this.subAccount.quoteAsset,
+    );
+
+    const openRound = this.findOpenPositionRound();
+    let activePosition: AgentReplayWakeupPosition | null = null;
+    if (openRound) {
+      const upnl = calculateUnrealizedPnl({
+        direction: openRound.direction,
+        entryAvgPrice: openRound.entryAvgPrice,
+        currentQty: openRound.currentQty,
+        markPrice: this.latestMarkPrice,
+      });
+      activePosition = {
+        roundId: openRound.roundId,
+        direction: openRound.direction,
+        qty: openRound.currentQty,
+        entryAvgPrice: this.transform.toDisplayPrice(openRound.entryAvgPrice),
+        stopLossPrice: this.transform.toDisplayPrice(openRound.stopLossPrice),
+        ...(openRound.takeProfitTargets[0]
+          ? {
+              takeProfitPrice: this.transform.toDisplayPrice(
+                openRound.takeProfitTargets[0].price,
+              ),
+            }
+          : {}),
+        unrealizedPnl: this.transform.toDisplayPnl(upnl),
+        openedDisplayTs: this.transform.toDisplayTs(
+          openRound.firstFillTs ?? openRound.openedTs,
+        ),
+      };
+    }
+
+    const marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
+    let higherTfRegime: AgentReplayRegimeContext | undefined;
+    if (this.htfTf !== null && this.htfBars.length > 0 && this.htfRegimeByTs.size > 0) {
+      let latestClosedHtf: BarRecord | null = null;
+      for (const hb of this.htfBars) {
+        if (barCloseTs(hb.tsEvent, this.htfTf) <= barEndTs && hb.tsAvailable <= barEndTs) {
+          latestClosedHtf = hb;
+        } else if (hb.tsEvent > barEndTs) {
+          break;
+        }
+      }
+      if (latestClosedHtf) {
+        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
+      }
+    }
+
+    const keyLevels = extractCausalKeyLevels({
+      baseBars: allBars,
+      barIndex,
+      baseTf: this.request.timeframe,
+      htfBars: this.htfBars,
+      htfTf: this.htfTf,
+      barEndTs,
+      curPrice: curBar.close,
+      transform: this.transform,
+    });
+
+    const posDesc = activePosition
+      ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
+      : "FLAT (no open position)";
+
+    const regimeSummaryParts: string[] = [];
+    if (marketRegime) {
+      regimeSummaryParts.push(
+        `Regime(${marketRegime.timeframe})=${marketRegime.regimeCode}:${marketRegime.regimeLabel} bftr=${marketRegime.bftr} clean=${marketRegime.cleanScore}`,
+      );
+    }
+    if (higherTfRegime) {
+      regimeSummaryParts.push(
+        `HTF(${higherTfRegime.timeframe})=${higherTfRegime.regimeCode}:${higherTfRegime.regimeLabel} bftr=${higherTfRegime.bftr}`,
+      );
+    }
+    if (keyLevels.length > 0) {
+      const levelDesc = keyLevels
+        .slice(0, 4)
+        .map((lv) => {
+          const signedPct = dec(lv.distancePct).gte("0")
+            ? `+${lv.distancePct}`
+            : lv.distancePct;
+          return `${lv.timeframe}:${lv.role}@${lv.price}(${signedPct}%)`;
+        })
+        .join(",");
+      regimeSummaryParts.push(`Levels=[${levelDesc}]`);
+    }
+
+    const promptSummary = [
+      `Symbol=${this.transform.displaySymbol} TF=${this.request.timeframe}`,
+      `Cutoff=${new Date(displayCutoffTs).toISOString()}`,
+      `Price=${displayCurrentPrice} ATR14=${displayAtr14}`,
+      `Equity=${fmtDec(eq.toDecimalPlaces(2))} Avail=${fmtDec(dec(snap.balances.ASSET_AVAILABLE).toDecimalPlaces(2))}`,
+      `Trigger=${triggerReason} | Position=${posDesc}`,
+      ...regimeSummaryParts,
+      this.request.promptPersona ? `Persona=${this.request.promptPersona}` : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    return {
+      wakeupIndex: this.wakeupCount,
+      runIndex: this.runIndex,
+      displaySymbol: this.transform.displaySymbol,
+      timeframe: this.request.timeframe,
+      displayCutoffTs,
+      anonymized: this.transform.anonymized,
+      priceNormalized: this.transform.anonymized,
+      triggerReason,
+      currentPrice: displayCurrentPrice,
+      markPrice: displayMarkPrice,
+      atr14: displayAtr14,
+      ...(this.latestFundingRate !== undefined
+        ? { fundingRate: this.latestFundingRate }
+        : {}),
+      equity: fmtDec(eq.toDecimalPlaces(4)),
+      availableMargin: fmtDec(dec(snap.balances.ASSET_AVAILABLE).toDecimalPlaces(4)),
+      activePosition,
+      recentBars,
+      pluginSignals: [...pluginSignals],
+      ...(marketRegime ? { marketRegime } : {}),
+      ...(higherTfRegime ? { higherTfRegime } : {}),
+      ...(keyLevels.length > 0 ? { keyLevels: [...keyLevels] } : {}),
+      promptSummary,
+    };
+  }
+
+  private finalizeRun(): AgentReplayRunResult {
+    if (this.finalizedResult) {
+      return this.finalizedResult;
+    }
+
+    const allBars = this.dataset.bars;
+    const warnings: ResearchCoverageWarning[] = [];
+    if (allBars.length === 0) {
+      const emptyWaterfall = computeSixDimWaterfall({
+        initialCapital: this.initialCapital,
+        finalEquity: this.initialCapital,
+        trades: [],
+        netFundingTotal: ZERO_DEC,
+        tradingFeesTotal: ZERO_DEC,
+        liquidationPenaltyTotal: ZERO_DEC,
+        slippageCostTotal: ZERO_DEC,
+        latencyDriftTotal: ZERO_DEC,
+        grossTheoreticalPnlTotal: ZERO_DEC,
+      });
+      const metrics = computeBacktestMetrics({
+        initialCapital: this.initialCapital,
+        finalEquity: this.initialCapital,
+        startTs: this.request.startTs,
+        endTs: this.request.endTs,
+        trades: [],
+        equityCurve: [],
+        waterfall: emptyWaterfall,
+        buyHoldFirstClose: ZERO_DEC,
+        buyHoldLastClose: ZERO_DEC,
+        turnoverNotional: ZERO_DEC,
+      });
+      const emptyReport: BacktestReport = {
+        runId: `ar-${this.sessionId}-r${this.runIndex}`,
+        deterministicDigest: stableDigest({ waterfall: emptyWaterfall, metrics, trades: [] }),
+        instrumentId: this.request.instrumentId,
+        timeframe: this.request.timeframe,
+        startTs: this.request.startTs,
+        endTs: this.request.endTs,
+        initialCapital: this.initialCapital,
+        finalEquity: this.initialCapital,
+        waterfall: emptyWaterfall,
+        metrics,
+        trades: [],
+        equityCurve: [],
+        warnings,
+      };
+      this.finalizedResult = {
+        runIndex: this.runIndex,
+        seed: this.runSeed,
+        report: emptyReport,
+        traces: [...this.traces],
+        wakeupCount: this.wakeupCount,
+        actionCounts: { ...this.actionCounts },
+        meanThinkingLatencyMs: 0,
+      };
+      this.dispose();
+      return this.finalizedResult;
+    }
+
+    const finalBar = allBars[allBars.length - 1]!;
+    const finalEndTs = barCloseTs(finalBar.tsEvent, this.request.timeframe);
+    for (const round of this.ledger.listRounds({
+      subAccountId: this.subAccount.subAccountId,
+      activeOnly: true,
+    })) {
+      this.matcher.cancelOrdersForRound(round.roundId);
+      if (dec(round.currentQty).lte("0")) {
+        for (const ord of this.ledger.listOrders({
+          roundId: round.roundId,
+          activeOnly: true,
+        })) {
+          this.ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: finalEndTs });
+          if (ord.planId) {
+            this.ledger.voidPendingReserve(`pend-${ord.planId}`, finalEndTs, "void");
+          }
+        }
+        this.ledger.saveRound({ ...round, status: "CANCELLED", closedTs: finalEndTs }, finalEndTs);
+        continue;
+      }
+      const exitSide = round.direction === "long" ? "SELL" : "BUY";
+      const eodCid = this.nextCid("eod");
+      const eodOrder: ExecutionOrder = {
+        orderId: `ar-${this.runIndex}-${eodCid}`,
+        clientOrderId: eodCid,
+        subAccountId: this.subAccount.subAccountId,
+        roundId: round.roundId,
+        instrumentId: this.dataset.instrument.instrumentId,
+        side: exitSide,
+        type: "MARKET",
+        purpose: "TIME_STOP",
+        status: "OPEN",
+        requestedQty: round.currentQty,
+        filledQty: ZERO_DEC,
+        fee: ZERO_DEC,
+        feeAsset: this.subAccount.quoteAsset,
+        reduceOnly: true,
+        postOnly: false,
+        createdTs: finalEndTs,
+        updatedTs: finalEndTs,
+      };
+      this.ledger.saveOrder(eodOrder);
+      const takerRate = dec(this.request.takerFeeRate ?? this.spec.defaultTakerFeeRate);
+      const qtyDec = dec(round.currentQty);
+      const fillPrice = finalBar.close;
+      const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(takerRate));
+      const res = this.machine.recordFill({
+        roundId: round.roundId,
+        orderId: eodOrder.orderId,
+        fillPrice,
+        fillQty: round.currentQty,
+        fee,
+        feeAsset: this.subAccount.quoteAsset,
+        isMaker: false,
+        slippageCost: ZERO_DEC,
+        latencyDriftCost: ZERO_DEC,
+        tsUtc: finalEndTs,
+        subAccount: this.subAccount,
+      });
+      this.turnoverNotional = this.turnoverNotional.plus(qtyDec.times(dec(fillPrice)));
+      this.totalTradingFees = this.totalTradingFees.plus(dec(fee));
+      const meta = this.roundAnalytics.get(round.roundId);
+      if (meta) {
+        const dirSign = round.direction === "long" ? dec("1") : dec("-1");
+        const sliceGrossTheo = dec(fillPrice)
+          .minus(dec(meta.signalRefPrice))
+          .times(qtyDec)
+          .times(dirSign);
+        meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
+        meta.lastExitPrice = fillPrice;
+        meta.exitReason = "END_OF_BACKTEST";
+        this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
+        this.recordClosedRoundTrade(res.round, meta, finalEndTs);
+      }
+    }
+
+    const ledgerCheck = this.ledger.verifyAllTransfersBalanced();
+    if (ledgerCheck.unbalancedTransferIds.length > 0 || ledgerCheck.globalSum !== "0") {
+      throw new Error(
+        `Agent replay ledger invariant violated: unbalanced=${ledgerCheck.unbalancedTransferIds.join(",")}, globalSum=${ledgerCheck.globalSum}`,
+      );
+    }
+
+    const finalEquity = fmtDec(this.getCurrentEquity(finalBar.close));
+    const waterfall = computeSixDimWaterfall({
+      initialCapital: this.initialCapital,
+      finalEquity,
+      trades: this.completedTrades,
+      netFundingTotal: fmtDec(this.totalNetFunding),
+      tradingFeesTotal: fmtDec(this.totalTradingFees),
+      liquidationPenaltyTotal: fmtDec(this.totalLiqPenalty),
+      slippageCostTotal: fmtDec(this.totalSlippage),
+      latencyDriftTotal: fmtDec(this.totalLatencyDrift),
+      grossTheoreticalPnlTotal: fmtDec(this.totalGrossTheo),
+    });
+    const metrics = computeBacktestMetrics({
+      initialCapital: this.initialCapital,
+      finalEquity,
+      startTs: this.request.startTs,
+      endTs: this.request.endTs,
+      trades: this.completedTrades,
+      equityCurve: this.equityCurve,
+      waterfall,
+      buyHoldFirstClose: this.firstClose,
+      buyHoldLastClose: finalBar.close,
+      turnoverNotional: fmtDec(this.turnoverNotional),
+    });
+
+    const report: BacktestReport = {
+      runId: `ar-${this.sessionId}-r${this.runIndex}`,
+      deterministicDigest: stableDigest({
+        waterfall,
+        metrics,
+        trades: this.completedTrades,
+        equityCurve: this.equityCurve,
+        traces: this.traces,
+      }),
+      instrumentId: this.request.instrumentId,
+      timeframe: this.request.timeframe,
+      startTs: this.request.startTs,
+      endTs: this.request.endTs,
+      initialCapital: this.initialCapital,
+      finalEquity,
+      waterfall,
+      metrics,
+      trades: [...this.completedTrades],
+      equityCurve: [...this.equityCurve],
+      warnings,
+    };
+
+    const meanThinkingLatencyMs =
+      this.traces.length > 0 ? Math.round(this.totalThinkingLatencyMs / this.traces.length) : 0;
+
+    this.finalizedResult = {
+      runIndex: this.runIndex,
+      seed: this.runSeed,
+      report,
+      traces: [...this.traces],
+      wakeupCount: this.wakeupCount,
+      actionCounts: { ...this.actionCounts },
+      meanThinkingLatencyMs,
+    };
+    this.dispose();
+    return this.finalizedResult;
+  }
+
+  /**
+   * Advances simulation bars until either a decision wakeup triggers or the backtest completes.
+   */
+  advanceToNextWakeup(): StepAdvanceOutcome {
+    if (this.finalizedResult) {
+      return { done: true, result: this.finalizedResult };
+    }
+    if (this.pendingWakeup !== null) {
+      return { done: false, wakeup: this.pendingWakeup };
+    }
+
+    const allBars = this.dataset.bars;
+    const execBars1m = this.dataset.executionBars1m;
+
+    while (this.currentBarIndex < allBars.length) {
+      const i = this.currentBarIndex;
+      const bar = allBars[i]!;
+      const barEndTs = barCloseTs(bar.tsEvent, this.request.timeframe);
+
+      let processed1m = 0;
+      while (
+        this.subBarIdx < execBars1m.length &&
+        execBars1m[this.subBarIdx]!.tsEvent < barEndTs
+      ) {
+        const eb = execBars1m[this.subBarIdx]!;
+        this.subBarIdx += 1;
+        if (eb.tsAvailable > barEndTs) {
+          continue;
+        }
+        const ebClose = barCloseTs(eb.tsEvent, "1m");
+        this.processSettlementOnSubBar(eb, ebClose);
+        processed1m += 1;
+      }
+      if (processed1m === 0) {
+        this.processSettlementOnSubBar(bar, barEndTs);
+      }
+
+      const curEq = this.getCurrentEquity(this.latestMarkPrice);
+      if (curEq.gt(this.peakEq)) this.peakEq = curEq;
+      const dd = this.peakEq.gt(curEq) ? this.peakEq.minus(curEq) : dec("0");
+      const ddPct = this.peakEq.gt("0")
+        ? dd.dividedBy(this.peakEq).times(dec("100"))
+        : dec("0");
+      const benchEq = dec(this.initialCapital).times(
+        dec(bar.close).dividedBy(dec(this.firstClose)),
+      );
+      this.equityCurve.push({
+        tsEvent: barEndTs,
+        equity: fmtDec(curEq),
+        drawdown: fmtDec(dd),
+        drawdownPct: fmtDec(ddPct),
+        benchmarkEquity: fmtDec(benchEq),
+      });
+
+      const eligibleForDecision =
+        this.wakeupCount < this.maxWakeups &&
+        i >= this.warmupBars &&
+        i < allBars.length - 1 &&
+        bar.isClosed &&
+        bar.tsAvailable <= barEndTs;
+
+      if (eligibleForDecision) {
+        const pluginSignals = this.collectPluginSignalsAtBar(i);
+        const isStrideBar = (i - this.warmupBars) % this.decisionStrideBars === 0;
+        const hasPluginSignal = pluginSignals.length > 0;
+        const shouldWake =
+          this.triggerMode === "signal_plugin"
+            ? hasPluginSignal
+            : this.triggerMode === "bar_close"
+              ? isStrideBar
+              : hasPluginSignal || isStrideBar;
+
+        if (shouldWake) {
+          this.wakeupCount += 1;
+          const openPos = this.findOpenPositionRound();
+          const triggerReason = hasPluginSignal
+            ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
+            : openPos
+              ? `POSITION_CHECKPOINT (stride=${this.decisionStrideBars})`
+              : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
+          const packet = this.buildWakeupPacket({
+            barIndex: i,
+            barEndTs,
+            triggerReason,
+            pluginSignals,
+          });
+          this.pendingBarIndex = i;
+          this.pendingWakeup = packet;
+          this.pendingTriggerReason = triggerReason;
+          return { done: false, wakeup: packet };
+        }
+      }
+
+      this.currentBarIndex += 1;
+    }
+
+    return { done: true, result: this.finalizeRun() };
+  }
+
+  /**
+   * Applies the agent's decision for the currently awaiting wakeup, enforcing the dual
+   * latency wall (thinkingLatencyMs + orderLatencyMs) and deterministic risk pipeline.
+   */
+  applyDecision(rawDecision: AgentReplayDecisionInput): AgentReplayTraceEntry {
+    if (this.pendingBarIndex === null || this.pendingWakeup === null) {
+      throw new AgentReplayConflictError(
+        `Run ${this.runIndex} of session ${this.sessionId} is not awaiting a decision`,
+      );
+    }
+    const decision = AgentReplayDecisionInputSchema.parse(rawDecision);
+    const barIndex = this.pendingBarIndex;
+    const wakeup = this.pendingWakeup;
+    const bar = this.dataset.bars[barIndex]!;
+    const barEndTs = barCloseTs(bar.tsEvent, this.request.timeframe);
+
+    const thinkingMs = decision.thinkingLatencyMs ?? this.baseThinkingLatencyMs;
+    const effectiveLatencyMs = thinkingMs + this.orderLatencyMs;
+    const eligibleTs = Math.max(barEndTs, bar.tsAvailable) + effectiveLatencyMs;
+    this.totalThinkingLatencyMs += thinkingMs;
+    this.actionCounts[decision.action] = (this.actionCounts[decision.action] ?? 0) + 1;
+
+    let executionOutcome: AgentReplayExecutionOutcome = "HOLD";
+    let outcomeDetail = decision.rationale;
+    let roundId: string | undefined;
+    let riskVerdictStatus: "ALLOW" | "RESIZE" | "DENY" | undefined;
+
+    if (decision.action === "HOLD") {
+      executionOutcome = "HOLD";
+      outcomeDetail = `HOLD: ${decision.rationale}`;
+    } else if (decision.action === "OPEN_PLAN") {
+      if (!decision.direction) {
+        executionOutcome = "RISK_DENIED";
+        riskVerdictStatus = "DENY";
+        outcomeDetail = "OPEN_PLAN requires direction (long/short)";
+      } else {
+        const direction = decision.direction;
+        const entryType = decision.entryType ?? this.request.strategy.entryType ?? "MARKET";
+        let entryPrice = bar.close;
+        if (decision.entryPrice) {
+          entryPrice = this.transform.fromDisplayPrice(
+            decision.entryPrice,
+            this.dataset.instrument.priceTick,
+            direction === "long" ? "floor" : "ceil",
+          );
+        }
+
+        const defaultStops = this.backtestEngine.resolveStopsAndTargets({
+          direction,
+          refPrice: entryPrice,
+          bars: this.dataset.bars,
+          barIndex,
+          instrument: this.dataset.instrument,
+          strategy: this.request.strategy,
+          signal: { direction },
+        });
+        const stopLossPrice = decision.stopLossPrice
+          ? this.transform.fromDisplayPrice(
+              decision.stopLossPrice,
+              this.dataset.instrument.priceTick,
+              direction === "long" ? "floor" : "ceil",
+            )
+          : defaultStops.stopLossPrice;
+
+        const takeProfitTargets = decision.takeProfitPrice
+          ? [
+              {
+                price: this.transform.fromDisplayPrice(
+                  decision.takeProfitPrice,
+                  this.dataset.instrument.priceTick,
+                  direction === "long" ? "ceil" : "floor",
+                ),
+                ratioPct: assertDecimalStr("100"),
+                label: "TP1",
+              },
+            ]
+          : [...defaultStops.takeProfitTargets];
+
+        const planCandidate: TradePlanPayload = {
+          subAccountId: this.subAccount.subAccountId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          direction,
+          entryType,
+          entryPrice,
+          stopLossPrice,
+          takeProfitTargets,
+          ...(this.request.strategy.trailingStop
+            ? { trailingStop: this.request.strategy.trailingStop }
+            : {}),
+          ...(this.request.strategy.maxHoldingMs !== undefined
+            ? { maxHoldingMs: this.request.strategy.maxHoldingMs }
+            : {}),
+          sizingMode: this.request.strategy.sizingMode ?? "r_unit",
+          rUnitPct: decision.rUnitPct ?? this.request.strategy.rUnitPct ?? assertDecimalStr("1"),
+          ...(this.request.strategy.fixedNotional
+            ? { fixedNotional: this.request.strategy.fixedNotional }
+            : {}),
+          ...(this.request.strategy.fixedQty
+            ? { fixedQty: this.request.strategy.fixedQty }
+            : {}),
+          leverage: this.request.strategy.leverage ?? 10,
+          marginMode: this.request.strategy.marginMode ?? "isolated",
+          validUntilTs: this.request.endTs + 86_400_000,
+          source: "AI",
+        };
+
+        this.planSeq += 1;
+        const verdict = evaluateRiskPipeline({
+          plan: planCandidate,
+          instrument: this.dataset.instrument,
+          subAccount: this.subAccount,
+          systemMode: "ACTIVE",
+          principal: "RESEARCH_SCRIPT",
+          marketPrice: bar.close,
+          markPrice: this.latestMarkPrice,
+          nowTs: barEndTs,
+          ledger: this.ledger,
+          healthReader: NOOP_HEALTH_READER,
+          planIdOverride: `ar-plan-${this.runIndex}-${this.planSeq}`,
+          roundIdOverride: `ar-round-${this.runIndex}-${this.planSeq}`,
+        });
+        riskVerdictStatus = verdict.status;
+
+        if (
+          (verdict.status === "ALLOW" || verdict.status === "RESIZE") &&
+          verdict.approvedPlan
+        ) {
+          const plan = verdict.approvedPlan;
+          roundId = plan.roundId;
+          const entryCid = this.nextCid("ent");
+          const ordId = `ar-${this.runIndex}-${entryCid}`;
+          const { entryOrder } = this.machine.openOrPrepareRound({
+            plan,
+            mode: "backtest",
+            clientOrderId: entryCid,
+            orderId: ordId,
+          });
+          this.roundAnalytics.set(plan.roundId, {
+            signalRefPrice: entryPrice,
+            initialStopLossPrice: plan.stopLossPrice,
+            plannedRiskAmount: plan.riskAmount,
+            grossTheoreticalPnl: dec("0"),
+            latencyDriftCost: dec("0"),
+            slippageCost: dec("0"),
+            bestHigh: dec(entryPrice),
+            worstLow: dec(entryPrice),
+            lastExitPrice: entryPrice,
+            exitReason: "END_OF_BACKTEST",
+          });
+          this.matcher.submitOrder({
+            order: entryOrder,
+            eligibleTs,
+            signalRefPrice: entryPrice,
+            pendingTransferId: plan.pendingTransferId,
+          });
+          executionOutcome = verdict.status === "RESIZE" ? "RESIZED" : "APPLIED";
+          outcomeDetail = `Queued ${direction.toUpperCase()} ${plan.qty} (SL=${plan.stopLossPrice}) eligible after ${effectiveLatencyMs}ms`;
+        } else {
+          executionOutcome = "RISK_DENIED";
+          outcomeDetail =
+            verdict.reason || "Risk pipeline denied OPEN_PLAN";
+        }
+      }
+    } else if (decision.action === "TIGHTEN_STOP") {
+      const openRound = this.findOpenPositionRound();
+      if (!openRound) {
+        executionOutcome = "NO_ACTIVE_POSITION";
+        outcomeDetail = "No open filled position for TIGHTEN_STOP";
+      } else if (!decision.stopLossPrice) {
+        executionOutcome = "INVALID_STOP";
+        outcomeDetail = "TIGHTEN_STOP requires stopLossPrice";
+      } else {
+        roundId = openRound.roundId;
+        const candidateSl = this.transform.fromDisplayPrice(
+          decision.stopLossPrice,
+          this.dataset.instrument.priceTick,
+          "nearest",
+        );
+        const curSl = dec(openRound.stopLossPrice);
+        const newSl = dec(candidateSl);
+        const curPx = dec(bar.close);
+        const isTighter =
+          openRound.direction === "long"
+            ? newSl.gt(curSl) && newSl.lt(curPx)
+            : newSl.lt(curSl) && newSl.gt(curPx);
+        if (!isTighter) {
+          executionOutcome = "INVALID_STOP";
+          outcomeDetail = `TIGHTEN_STOP ${candidateSl} violates monotonic reduction (currentSL=${openRound.stopLossPrice}, price=${bar.close})`;
+        } else {
+          this.pendingStopUpdates.push({
+            roundId: openRound.roundId,
+            newStopLossPrice: candidateSl,
+            eligibleTs,
+          });
+          executionOutcome = "APPLIED";
+          outcomeDetail = `Scheduled stop tighten to ${candidateSl} after ${effectiveLatencyMs}ms`;
+        }
+      }
+    } else if (decision.action === "MOVE_TO_BREAKEVEN") {
+      const openRound = this.findOpenPositionRound();
+      if (!openRound) {
+        executionOutcome = "NO_ACTIVE_POSITION";
+        outcomeDetail = "No open filled position for MOVE_TO_BREAKEVEN";
+      } else {
+        roundId = openRound.roundId;
+        const entry = dec(openRound.entryAvgPrice);
+        const curPx = dec(bar.close);
+        const curSl = dec(openRound.stopLossPrice);
+        const inProfit =
+          openRound.direction === "long" ? curPx.gt(entry) : curPx.lt(entry);
+        const alignedBe = roundPriceToTick(
+          entry,
+          this.dataset.instrument.priceTick,
+          openRound.direction === "long" ? "ceil" : "floor",
+        );
+        const tightens =
+          openRound.direction === "long"
+            ? dec(alignedBe).gt(curSl) && dec(alignedBe).lt(curPx)
+            : dec(alignedBe).lt(curSl) && dec(alignedBe).gt(curPx);
+        if (!inProfit || !tightens) {
+          executionOutcome = "INVALID_STOP";
+          outcomeDetail = `Cannot move stop to breakeven ${alignedBe} (price=${bar.close}, currentSL=${openRound.stopLossPrice})`;
+        } else {
+          this.pendingStopUpdates.push({
+            roundId: openRound.roundId,
+            newStopLossPrice: alignedBe,
+            eligibleTs,
+          });
+          executionOutcome = "APPLIED";
+          outcomeDetail = `Scheduled breakeven stop ${alignedBe} after ${effectiveLatencyMs}ms`;
+        }
+      }
+    } else if (decision.action === "REDUCE_POSITION") {
+      const openRound = this.findOpenPositionRound();
+      if (!openRound) {
+        executionOutcome = "NO_ACTIVE_POSITION";
+        outcomeDetail = "No open filled position for REDUCE_POSITION";
+      } else {
+        roundId = openRound.roundId;
+        const curQty = dec(openRound.currentQty);
+        const ratioPct = dec(decision.reduceRatioPct ?? assertDecimalStr("50"));
+        const clampedRatio = ratioPct.lte("0")
+          ? dec("50")
+          : ratioPct.gt("100")
+            ? dec("100")
+            : ratioPct;
+        const rawReduce = curQty.times(clampedRatio.dividedBy(dec("100")));
+        const reduceQty = clampedRatio.eq("100")
+          ? fmtDec(curQty)
+          : roundDownToStep(rawReduce, this.dataset.instrument.qtyStep);
+        if (dec(reduceQty).lte("0")) {
+          executionOutcome = "NO_ACTIVE_POSITION";
+          outcomeDetail = "Computed reduce qty below qtyStep";
+        } else {
+          const exitSide = openRound.direction === "long" ? "SELL" : "BUY";
+          const redCid = this.nextCid("red");
+          const redOrder: ExecutionOrder = {
+            orderId: `ar-${this.runIndex}-${redCid}`,
+            clientOrderId: redCid,
+            subAccountId: this.subAccount.subAccountId,
+            roundId: openRound.roundId,
+            instrumentId: this.dataset.instrument.instrumentId,
+            side: exitSide,
+            type: "MARKET",
+            purpose: "INTERVENTION_REDUCE",
+            status: "OPEN",
+            requestedQty: reduceQty,
+            filledQty: ZERO_DEC,
+            fee: ZERO_DEC,
+            feeAsset: this.subAccount.quoteAsset,
+            reduceOnly: true,
+            postOnly: false,
+            createdTs: barEndTs,
+            updatedTs: barEndTs,
+          };
+          this.ledger.saveOrder(redOrder);
+          this.matcher.submitOrder({
+            order: redOrder,
+            eligibleTs,
+            signalRefPrice: bar.close,
+          });
+          executionOutcome = "APPLIED";
+          outcomeDetail = `Queued reduce ${reduceQty} at ref ${bar.close} (latency ${effectiveLatencyMs}ms)`;
+        }
+      }
+    } else if (decision.action === "CLOSE_POSITION") {
+      const openRound = this.findOpenPositionRound();
+      if (!openRound) {
+        // Cancel any unfilled PENDING_ENTRY round cleanly
+        const pendingRounds = this.ledger.listRounds({
+          subAccountId: this.subAccount.subAccountId,
+          activeOnly: true,
+        });
+        if (pendingRounds.length > 0) {
+          for (const pr of pendingRounds) {
+            this.matcher.cancelOrdersForRound(pr.roundId);
+            for (const ord of this.ledger.listOrders({ roundId: pr.roundId, activeOnly: true })) {
+              this.ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: barEndTs });
+              if (ord.planId) {
+                this.ledger.voidPendingReserve(`pend-${ord.planId}`, barEndTs, "void");
+              }
+            }
+            this.ledger.saveRound({ ...pr, status: "CANCELLED", closedTs: barEndTs }, barEndTs);
+          }
+          roundId = pendingRounds[0]!.roundId;
+          executionOutcome = "APPLIED";
+          outcomeDetail = "Cancelled unfilled pending entry round";
+        } else {
+          executionOutcome = "NO_ACTIVE_POSITION";
+          outcomeDetail = "No open position to close";
+        }
+      } else {
+        roundId = openRound.roundId;
+        this.matcher.cancelOrdersForRound(openRound.roundId, ["TAKE_PROFIT"]);
+        const exitSide = openRound.direction === "long" ? "SELL" : "BUY";
+        const clsCid = this.nextCid("cls");
+        const clsOrder: ExecutionOrder = {
+          orderId: `ar-${this.runIndex}-${clsCid}`,
+          clientOrderId: clsCid,
+          subAccountId: this.subAccount.subAccountId,
+          roundId: openRound.roundId,
+          instrumentId: this.dataset.instrument.instrumentId,
+          side: exitSide,
+          type: "MARKET",
+          purpose: "INTERVENTION_CLOSE",
+          status: "OPEN",
+          requestedQty: openRound.currentQty,
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: this.subAccount.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: barEndTs,
+          updatedTs: barEndTs,
+        };
+        this.ledger.saveOrder(clsOrder);
+        this.matcher.submitOrder({
+          order: clsOrder,
+          eligibleTs,
+          signalRefPrice: bar.close,
+        });
+        executionOutcome = "APPLIED";
+        outcomeDetail = `Queued close ${openRound.currentQty} at ref ${bar.close} (latency ${effectiveLatencyMs}ms)`;
+      }
+    }
+
+    const trace: AgentReplayTraceEntry = {
+      traceId: `tr-${this.runIndex}-${wakeup.wakeupIndex}`,
+      runIndex: this.runIndex,
+      wakeupIndex: wakeup.wakeupIndex,
+      tsEvent: barEndTs,
+      displayTs: wakeup.displayCutoffTs,
+      triggerReason: this.pendingTriggerReason,
+      anonymized: this.transform.anonymized,
+      marketPrice: wakeup.currentPrice,
+      decision,
+      effectiveLatencyMs,
+      executionOutcome,
+      outcomeDetail,
+      ...(roundId ? { roundId } : {}),
+      ...(riskVerdictStatus ? { riskVerdictStatus } : {}),
+      equityAtDecision: fmtDec(this.getCurrentEquity(this.latestMarkPrice).toDecimalPlaces(4)),
+    };
+    this.traces.push(trace);
+    this.pendingBarIndex = null;
+    this.pendingWakeup = null;
+    this.pendingTriggerReason = "";
+    this.currentBarIndex += 1;
+    return trace;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.ledger.close();
+  }
+}
+
+/**
+ * Seeded temperature-controlled contextual stochastic driver that decides strictly from
+ * the point-in-time AgentReplayWakeupPacket (supports Monte Carlo sampling across seeds).
+ */
+export function decideBuiltInStochastic(params: {
+  readonly wakeup: AgentReplayWakeupPacket;
+  readonly request: AgentReplayRequest;
+  readonly runSeed: number;
+}): AgentReplayDecisionInput {
+  const { wakeup, request, runSeed } = params;
+  const prng = createSeededPrng(runSeed + wakeup.wakeupIndex * 97 + wakeup.runIndex * 7);
+  const rawTemp = Number(request.temperature ?? "0.7");
+  const temp = Number.isFinite(rawTemp) ? Math.min(2, Math.max(0, rawTemp)) : 0.7;
+  const baseThinking = request.thinkingLatencyMs ?? 5000;
+  const thinkingJitter = Math.round(baseThinking * (0.8 + prng.next() * 0.4));
+
+  const bars = wakeup.recentBars;
+  const curClose = Number(wakeup.currentPrice) || 1;
+  const prevClose = bars.length >= 4 ? Number(bars[bars.length - 4]!.close) || curClose : curClose;
+  const lookbackFirst = bars.length > 0 ? Number(bars[0]!.close) || curClose : curClose;
+  const atr = Math.max(curClose * 0.002, Number(wakeup.atr14) || curClose * 0.01);
+
+  const shortMom = (curClose - prevClose) / atr;
+  const trendBias = (curClose - lookbackFirst) / (atr * Math.max(1, bars.length / 4));
+  let pluginBias = 0;
+  for (const s of wakeup.pluginSignals) {
+    pluginBias += s.direction === "long" ? 0.9 : -0.9;
+  }
+  const noise = (prng.next() * 2 - 1) * temp * 1.15;
+  const score = shortMom * 0.65 + trendBias * 0.35 + pluginBias + noise;
+  const confidence = Math.min(0.95, Math.max(0.35, 0.5 + Math.abs(score) * 0.18));
+
+  const pos = wakeup.activePosition;
+  if (pos) {
+    const entry = Number(pos.entryAvgPrice) || curClose;
+    const stop = Number(pos.stopLossPrice) || entry;
+    const profitAtr =
+      pos.direction === "long" ? (curClose - entry) / atr : (entry - curClose) / atr;
+    const stopPastBe = pos.direction === "long" ? stop >= entry : stop <= entry;
+
+    if (profitAtr >= 0.8 && !stopPastBe && prng.next() < 0.72) {
+      return {
+        action: "MOVE_TO_BREAKEVEN",
+        rationale: `Stochastic agent locks breakeven (+${profitAtr.toFixed(2)} ATR unrealized, score=${score.toFixed(2)})`,
+        confidence: assertDecimalStr(confidence.toFixed(2)),
+        thinkingLatencyMs: thinkingJitter,
+        actorId: "stochastic-agent",
+      };
+    }
+
+    if (
+      (pos.direction === "long" && score < -0.95) ||
+      (pos.direction === "short" && score > 0.95)
+    ) {
+      const doFullClose = Math.abs(score) > 1.35 || prng.next() < 0.45;
+      return {
+        action: doFullClose ? "CLOSE_POSITION" : "REDUCE_POSITION",
+        ...(doFullClose ? {} : { reduceRatioPct: assertDecimalStr("50") }),
+        rationale: `Counter-momentum exit signal (score=${score.toFixed(2)}, temp=${temp.toFixed(2)})`,
+        confidence: assertDecimalStr(confidence.toFixed(2)),
+        thinkingLatencyMs: thinkingJitter,
+        actorId: "stochastic-agent",
+      };
+    }
+
+    if (profitAtr >= 1.2 && prng.next() < 0.55) {
+      const candidateSl =
+        pos.direction === "long"
+          ? Math.max(stop, curClose - atr * 0.75)
+          : Math.min(stop, curClose + atr * 0.75);
+      const validTighten =
+        pos.direction === "long"
+          ? candidateSl > stop && candidateSl < curClose
+          : candidateSl < stop && candidateSl > curClose;
+      if (validTighten) {
+        return {
+          action: "TIGHTEN_STOP",
+          stopLossPrice: assertDecimalStr(candidateSl.toFixed(6)),
+          rationale: `Trailing profit lock (+${profitAtr.toFixed(2)} ATR, score=${score.toFixed(2)})`,
+          confidence: assertDecimalStr(confidence.toFixed(2)),
+          thinkingLatencyMs: thinkingJitter,
+          actorId: "stochastic-agent",
+        };
+      }
+    }
+
+    return {
+      action: "HOLD",
+      rationale: `Hold active ${pos.direction} (${profitAtr.toFixed(2)} ATR, score=${score.toFixed(2)})`,
+      confidence: assertDecimalStr(confidence.toFixed(2)),
+      thinkingLatencyMs: thinkingJitter,
+      actorId: "stochastic-agent",
+    };
+  }
+
+  const threshold = Math.max(0.2, 0.42 - temp * 0.12);
+  if (Math.abs(score) >= threshold) {
+    const dir: TradeDirection = score >= 0 ? "long" : "short";
+    if (
+      request.strategy.directionFilter &&
+      request.strategy.directionFilter !== "both" &&
+      request.strategy.directionFilter !== dir
+    ) {
+      return {
+        action: "HOLD",
+        rationale: `Filtered out ${dir} entry by directionFilter=${request.strategy.directionFilter}`,
+        confidence: assertDecimalStr("0.40"),
+        thinkingLatencyMs: thinkingJitter,
+        actorId: "stochastic-agent",
+      };
+    }
+    const slDistPct = Number(request.strategy.fixedStopLossPct ?? "2") / 100;
+    const slPrice =
+      dir === "long"
+        ? Math.min(curClose * (1 - slDistPct), curClose - atr * 1.3)
+        : Math.max(curClose * (1 + slDistPct), curClose + atr * 1.3);
+    const rr = Number(request.strategy.takeProfitRR ?? "2");
+    const riskDist = Math.abs(curClose - slPrice);
+    const tpPrice = dir === "long" ? curClose + riskDist * rr : Math.max(0.0001, curClose - riskDist * rr);
+    const baseR = Number(request.strategy.rUnitPct ?? "1");
+    const scaledR = Math.max(0.25, Math.min(baseR * 1.25, baseR * (0.7 + confidence * 0.5)));
+
+    return {
+      action: "OPEN_PLAN",
+      direction: dir,
+      entryType: request.strategy.entryType ?? "MARKET",
+      stopLossPrice: assertDecimalStr(Math.max(0.0001, slPrice).toFixed(6)),
+      takeProfitPrice: assertDecimalStr(tpPrice.toFixed(6)),
+      rUnitPct: assertDecimalStr(scaledR.toFixed(2)),
+      rationale: `Context score=${score.toFixed(2)} (mom=${shortMom.toFixed(2)}, trend=${trendBias.toFixed(2)}, temp=${temp.toFixed(2)})`,
+      confidence: assertDecimalStr(confidence.toFixed(2)),
+      thinkingLatencyMs: thinkingJitter,
+      actorId: "stochastic-agent",
+    };
+  }
+
+  return {
+    action: "HOLD",
+    rationale: `No edge (score=${score.toFixed(2)}, threshold=${threshold.toFixed(2)})`,
+    confidence: assertDecimalStr(confidence.toFixed(2)),
+    thinkingLatencyMs: thinkingJitter,
+    actorId: "stochastic-agent",
+  };
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return match ? match[1]!.trim() : trimmed;
+}
+
+/**
+ * Calls an OpenAI-compatible chat completions endpoint with the point-in-time wakeup packet
+ * and records real elapsed inference latency.
+ */
+export async function decideViaLlmEndpoint(params: {
+  readonly wakeup: AgentReplayWakeupPacket;
+  readonly request: AgentReplayRequest;
+  readonly llmFetch: typeof fetch;
+  readonly signal?: AbortSignal;
+}): Promise<AgentReplayDecisionInput> {
+  const { wakeup, request, llmFetch, signal } = params;
+  const cfg = request.llmEndpoint;
+  if (!cfg) {
+    throw new Error("llmEndpoint configuration missing");
+  }
+
+  const endpointUrl = normalizeLlmEndpointUrl(cfg.baseUrl);
+  const temp = Number(cfg.temperature ?? request.temperature ?? "0.7");
+  const systemPrompt =
+    cfg.systemPrompt ??
+    [
+      "You are a disciplined quantitative futures execution agent.",
+      "You receive ONLY historical point-in-time market context (no future bars).",
+      "Respond strictly with a single JSON object matching:",
+      '{"action":"HOLD|OPEN_PLAN|TIGHTEN_STOP|MOVE_TO_BREAKEVEN|REDUCE_POSITION|CLOSE_POSITION","direction":"long|short (for OPEN_PLAN)","stopLossPrice":"string decimal (optional)","takeProfitPrice":"string decimal (optional)","rUnitPct":"string decimal (optional)","reduceRatioPct":"string decimal (optional)","rationale":"concise reason","confidence":"0.00-1.00"}',
+    ].join("\n");
+
+  const startMs = Date.now();
+  const timeoutMs = cfg.timeoutMs ?? 30_000;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal
+    ? AbortSignal.any([signal, timeoutSignal])
+    : timeoutSignal;
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (cfg.apiKey) {
+    headers.authorization = `Bearer ${cfg.apiKey}`;
+  }
+
+  let res: Response;
+  try {
+    res = await llmFetch(endpointUrl, {
+      method: "POST",
+      headers,
+      signal: combinedSignal,
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: Number.isFinite(temp) ? temp : 0.7,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: JSON.stringify(wakeup) },
+        ],
+      }),
+    });
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new AgentReplayCancelledError("Agent replay cancelled during LLM request");
+    }
+    const elapsedMs = Math.max(request.thinkingLatencyMs ?? 1000, Date.now() - startMs);
+    return {
+      action: "HOLD",
+      rationale: `LLM fallback HOLD: ${err instanceof Error ? err.message : String(err)}`,
+      thinkingLatencyMs: elapsedMs,
+      actorId: cfg.model,
+    };
+  }
+
+  const elapsedMs = Math.max(request.thinkingLatencyMs ?? 1000, Date.now() - startMs);
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`LLM endpoint authentication rejected (HTTP ${res.status})`);
+  }
+  if (!res.ok) {
+    return {
+      action: "HOLD",
+      rationale: `LLM HTTP ${res.status} fallback HOLD`,
+      thinkingLatencyMs: elapsedMs,
+      actorId: cfg.model,
+    };
+  }
+
+  try {
+    const payload = (await res.json()) as {
+      readonly choices?: readonly {
+        readonly message?: { readonly content?: unknown };
+      }[];
+      readonly action?: unknown;
+    };
+    const rawContent =
+      payload.choices?.[0]?.message?.content !== undefined
+        ? payload.choices[0].message.content
+        : payload.action !== undefined
+          ? JSON.stringify(payload)
+          : null;
+    if (typeof rawContent !== "string") {
+      return {
+        action: "HOLD",
+        rationale: "LLM empty content fallback HOLD",
+        thinkingLatencyMs: elapsedMs,
+        actorId: cfg.model,
+      };
+    }
+    const parsedJson = JSON.parse(stripJsonCodeFence(rawContent)) as unknown;
+    const validated = AgentReplayDecisionInputSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return {
+        action: "HOLD",
+        rationale: `LLM schema fallback HOLD: ${validated.error.issues[0]?.message ?? "invalid JSON"}`,
+        thinkingLatencyMs: elapsedMs,
+        actorId: cfg.model,
+      };
+    }
+    return {
+      ...validated.data,
+      thinkingLatencyMs: validated.data.thinkingLatencyMs ?? elapsedMs,
+      actorId: validated.data.actorId ?? cfg.model,
+    };
+  } catch (err) {
+    return {
+      action: "HOLD",
+      rationale: `LLM parse fallback HOLD: ${err instanceof Error ? err.message : String(err)}`,
+      thinkingLatencyMs: elapsedMs,
+      actorId: cfg.model,
+    };
+  }
+}
+
+function quantileDecimal(sortedAsc: readonly number[], q: number): DecimalStr {
+  if (sortedAsc.length === 0) return ZERO_DEC;
+  if (sortedAsc.length === 1) return assertDecimalStr(sortedAsc[0]!.toFixed(4));
+  const pos = (sortedAsc.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const frac = pos - lo;
+  const val = sortedAsc[lo]! * (1 - frac) + sortedAsc[hi]! * frac;
+  return assertDecimalStr(val.toFixed(4));
+}
+
+export function computeMonteCarloSummary(params: {
+  readonly runs: readonly AgentReplayRunResult[];
+  readonly plannedRuns: number;
+  readonly baselineReport?: BacktestReport;
+}): AgentReplayMonteCarloSummary {
+  const { runs, plannedRuns, baselineReport } = params;
+  if (runs.length === 0) {
+    return {
+      completedRuns: 0,
+      plannedRuns,
+      medianReturnPct: ZERO_DEC,
+      meanReturnPct: ZERO_DEC,
+      p10ReturnPct: ZERO_DEC,
+      p90ReturnPct: ZERO_DEC,
+      bestReturnPct: ZERO_DEC,
+      worstReturnPct: ZERO_DEC,
+      medianMaxDrawdownPct: ZERO_DEC,
+      worstMaxDrawdownPct: ZERO_DEC,
+      medianSharpe: ZERO_DEC,
+      meanTradesPerRun: ZERO_DEC,
+      decisionAgreementRatePct: ZERO_DEC,
+    };
+  }
+
+  const returns = runs.map((r) => Number(r.report.metrics.netReturnPct)).sort((a, b) => a - b);
+  const dds = runs.map((r) => Number(r.report.metrics.maxDrawdownPct)).sort((a, b) => a - b);
+  const sharpes = runs.map((r) => Number(r.report.metrics.sharpeRatio)).sort((a, b) => a - b);
+  const meanRet = returns.reduce((a, b) => a + b, 0) / returns.length;
+  const meanTrades =
+    runs.reduce((acc, r) => acc + r.report.trades.length, 0) / runs.length;
+
+  // Decision agreement rate across runs per wakeupIndex
+  const byWakeup = new Map<number, Map<AgentReplayActionType, number>>();
+  for (const run of runs) {
+    for (const tr of run.traces) {
+      let counts = byWakeup.get(tr.wakeupIndex);
+      if (!counts) {
+        counts = new Map();
+        byWakeup.set(tr.wakeupIndex, counts);
+      }
+      counts.set(tr.decision.action, (counts.get(tr.decision.action) ?? 0) + 1);
+    }
+  }
+  let agreementSum = 0;
+  for (const counts of byWakeup.values()) {
+    let total = 0;
+    let maxCount = 0;
+    for (const c of counts.values()) {
+      total += c;
+      if (c > maxCount) maxCount = c;
+    }
+    if (total > 0) agreementSum += (maxCount / total) * 100;
+  }
+  const agreementPct = byWakeup.size > 0 ? agreementSum / byWakeup.size : 100;
+
+  const medianReturnPct = quantileDecimal(returns, 0.5);
+
+  let baselineComparison: AgentReplayBaselineComparison | undefined;
+  if (baselineReport) {
+    const netPnls = runs.map((r) => Number(r.report.metrics.netPnl)).sort((a, b) => a - b);
+    const medianNetPnl = quantileDecimal(netPnls, 0.5);
+    const baseRet = dec(baselineReport.metrics.netReturnPct);
+    const basePnl = dec(baselineReport.metrics.netPnl);
+    const medianRunLatency = runs
+      .map((r) => Number(r.report.waterfall.latencyDriftCost))
+      .sort((a, b) => a - b);
+    const medLatCost = quantileDecimal(medianRunLatency, 0.5);
+    const baseLatCost = dec(baselineReport.waterfall.latencyDriftCost);
+    const winsVsBase = runs.filter((r) =>
+      dec(r.report.metrics.netReturnPct).gt(baseRet),
+    ).length;
+
+    baselineComparison = {
+      baselineReport,
+      medianAlphaReturnPct: fmtDec(dec(medianReturnPct).minus(baseRet).toDecimalPlaces(4)),
+      medianAlphaNetPnl: fmtDec(dec(medianNetPnl).minus(basePnl).toDecimalPlaces(4)),
+      winVsBaselineCount: winsVsBase,
+      latencyCostDelta: fmtDec(dec(medLatCost).minus(baseLatCost).toDecimalPlaces(4)),
+    };
+  }
+
+  return {
+    completedRuns: runs.length,
+    plannedRuns,
+    medianReturnPct,
+    meanReturnPct: assertDecimalStr(meanRet.toFixed(4)),
+    p10ReturnPct: quantileDecimal(returns, 0.1),
+    p90ReturnPct: quantileDecimal(returns, 0.9),
+    bestReturnPct: assertDecimalStr(returns[returns.length - 1]!.toFixed(4)),
+    worstReturnPct: assertDecimalStr(returns[0]!.toFixed(4)),
+    medianMaxDrawdownPct: quantileDecimal(dds, 0.5),
+    worstMaxDrawdownPct: assertDecimalStr(dds[dds.length - 1]!.toFixed(4)),
+    medianSharpe: quantileDecimal(sharpes, 0.5),
+    meanTradesPerRun: assertDecimalStr(meanTrades.toFixed(2)),
+    decisionAgreementRatePct: assertDecimalStr(agreementPct.toFixed(2)),
+    ...(baselineComparison ? { baselineComparison } : {}),
+  };
+}
+
+interface InternalReplaySession {
+  readonly sessionId: string;
+  readonly request: AgentReplayRequest; // sanitized, NO apiKey
+  readonly createdTs: number;
+  startedTs?: number;
+  completedTs?: number;
+  status: AgentReplaySessionStatus;
+  progress: AgentReplayProgress;
+  pendingWakeup: AgentReplayWakeupPacket | null;
+  readonly runs: AgentReplayRunResult[];
+  activeRunTraces: AgentReplayTraceEntry[];
+  monteCarlo?: AgentReplayMonteCarloSummary;
+  baselineReport?: BacktestReport;
+  error?: string;
+  readonly abortController: AbortController;
+  cancelRequested: boolean;
+  stepper?: AgentReplayRunStepper;
+}
+
+export interface AgentReplayManagerOptions {
+  readonly backtestEngine: BacktestEngine;
+  readonly dbPath?: string;
+  readonly now?: () => number;
+  readonly maxSessions?: number;
+  readonly llmFetch?: typeof fetch;
+}
+
+class AgentReplaySqliteStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS agent_replay_sessions (
+        session_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        driver_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_replay_created ON agent_replay_sessions(created_ts DESC);
+    `);
+  }
+
+  save(record: AgentReplaySessionRecord, updatedTs: number): void {
+    if (this.closed) return;
+    this.db
+      .prepare(
+        `
+        INSERT INTO agent_replay_sessions (
+          session_id, instrument_id, timeframe, driver_mode, status, created_ts, updated_ts, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          status = excluded.status,
+          updated_ts = excluded.updated_ts,
+          payload_json = excluded.payload_json
+      `,
+      )
+      .run(
+        record.sessionId,
+        record.instrumentId,
+        record.timeframe,
+        record.driverMode,
+        record.status,
+        record.createdTs,
+        updatedTs,
+        JSON.stringify(record),
+      );
+  }
+
+  loadRecent(limit: number): AgentReplaySessionRecord[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT payload_json FROM agent_replay_sessions ORDER BY created_ts DESC LIMIT ?",
+      )
+      .all(limit) as Array<{ payload_json: string }>;
+    const restored: AgentReplaySessionRecord[] = [];
+    for (const row of rows) {
+      try {
+        const rawObj = JSON.parse(row.payload_json) as {
+          request?: { slippageModel?: { mode?: unknown } };
+        };
+        if (rawObj?.request?.slippageModel?.mode === "orderbook_enhanced") {
+          rawObj.request.slippageModel.mode = "fixed_bps";
+        }
+        const parsed = AgentReplaySessionRecordSchema.safeParse(rawObj);
+        if (parsed.success) {
+          restored.push(parsed.data);
+        }
+      } catch {
+        // Ignore corrupt JSON rows
+      }
+    }
+    return restored.reverse();
+  }
+
+  delete(sessionId: string): void {
+    if (this.closed) return;
+    this.db.prepare("DELETE FROM agent_replay_sessions WHERE session_id = ?").run(sessionId);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}
+
+function toSessionSummary(s: InternalReplaySession): AgentReplaySessionSummary {
+  return {
+    sessionId: s.sessionId,
+    instrumentId: s.request.instrumentId,
+    timeframe: s.request.timeframe,
+    startTs: s.request.startTs,
+    endTs: s.request.endTs,
+    driverMode: s.request.driverMode,
+    status: s.status,
+    progress: { ...s.progress },
+    createdTs: s.createdTs,
+    ...(s.startedTs !== undefined ? { startedTs: s.startedTs } : {}),
+    ...(s.completedTs !== undefined ? { completedTs: s.completedTs } : {}),
+    anonymized: Boolean(s.request.anonymize?.enabled),
+    plannedRuns: s.progress.totalRuns,
+    completedRuns: s.runs.length,
+    ...(s.monteCarlo ? { medianReturnPct: s.monteCarlo.medianReturnPct } : {}),
+    ...(s.error !== undefined ? { error: s.error } : {}),
+  };
+}
+
+function toSessionRecord(s: InternalReplaySession): AgentReplaySessionRecord {
+  return {
+    ...toSessionSummary(s),
+    request: s.request,
+    pendingWakeup: s.pendingWakeup,
+    runs: [...s.runs],
+    activeRunTraces: [...s.activeRunTraces],
+    ...(s.monteCarlo ? { monteCarlo: s.monteCarlo } : {}),
+    ...(s.baselineReport ? { baselineReport: s.baselineReport } : {}),
+  };
+}
+
+/**
+ * Manages Agent Historical Replay sessions across three unified drivers:
+ * - external_mcp: step-by-step interactive wakeup/decision protocol
+ * - built_in_stochastic: multi-run seeded stochastic Monte Carlo driver
+ * - llm_endpoint: OpenAI-compatible HTTP endpoint driver (API key never persisted)
+ */
+export class AgentReplayManager {
+  private readonly backtestEngine: BacktestEngine;
+  private readonly store: AgentReplaySqliteStore | null;
+  private readonly now: () => number;
+  private readonly maxSessions: number;
+  private readonly llmFetch: typeof fetch;
+  private readonly sessions = new Map<string, InternalReplaySession>();
+  private readonly activeTasks = new Set<Promise<void>>();
+  private disposed = false;
+
+  constructor(options: AgentReplayManagerOptions) {
+    this.backtestEngine = options.backtestEngine;
+    this.store = options.dbPath ? new AgentReplaySqliteStore(options.dbPath) : null;
+    this.now = options.now ?? (() => Date.now());
+    this.maxSessions = options.maxSessions ?? DEFAULT_MAX_REPLAY_SESSIONS;
+    this.llmFetch = options.llmFetch ?? ((input, init) => fetch(input, init));
+
+    if (this.store) {
+      const restored = this.store.loadRecent(this.maxSessions);
+      for (const rec of restored) {
+        let status = rec.status;
+        let error = rec.error;
+        let completedTs = rec.completedTs;
+        let pendingWakeup = rec.pendingWakeup;
+        let mutated = false;
+
+        if (status === "queued" || status === "running") {
+          status = "failed";
+          error = "Interrupted by daemon restart";
+          completedTs = completedTs ?? this.now();
+          pendingWakeup = null;
+          mutated = true;
+        } else if (status === "awaiting_decision") {
+          status = "cancelled";
+          error = "Interactive stepping session ended on daemon restart (prior traces preserved)";
+          completedTs = completedTs ?? this.now();
+          pendingWakeup = null;
+          mutated = true;
+        }
+
+        const entry: InternalReplaySession = {
+          sessionId: rec.sessionId,
+          request: sanitizeAgentReplayRequest(rec.request),
+          createdTs: rec.createdTs,
+          ...(rec.startedTs !== undefined ? { startedTs: rec.startedTs } : {}),
+          ...(completedTs !== undefined ? { completedTs } : {}),
+          status,
+          progress: rec.progress,
+          pendingWakeup,
+          runs: [...rec.runs],
+          activeRunTraces: [...rec.activeRunTraces],
+          ...(rec.monteCarlo ? { monteCarlo: rec.monteCarlo } : {}),
+          ...(rec.baselineReport ? { baselineReport: rec.baselineReport } : {}),
+          ...(error !== undefined ? { error } : {}),
+          abortController: new AbortController(),
+          cancelRequested: false,
+        };
+        this.sessions.set(entry.sessionId, entry);
+        if (mutated) {
+          this.persistSession(entry);
+        }
+      }
+    }
+  }
+
+  private persistSession(entry: InternalReplaySession): void {
+    if (!this.store) return;
+    this.store.save(toSessionRecord(entry), this.now());
+  }
+
+  private pruneHistory(): void {
+    if (this.sessions.size <= this.maxSessions) return;
+    for (const [id, s] of this.sessions.entries()) {
+      if (this.sessions.size <= this.maxSessions) break;
+      if (s.status === "completed" || s.status === "cancelled" || s.status === "failed") {
+        s.stepper?.dispose();
+        this.sessions.delete(id);
+        this.store?.delete(id);
+      }
+    }
+  }
+
+  private async runDeterministicBaseline(request: AgentReplayRequest): Promise<BacktestReport> {
+    const btReq: BacktestRequest = {
+      instrumentId: request.instrumentId,
+      timeframe: request.timeframe,
+      startTs: request.startTs,
+      endTs: request.endTs,
+      ...(request.initialCapital ? { initialCapital: request.initialCapital } : {}),
+      ...(request.warmupBars !== undefined ? { warmupBars: request.warmupBars } : {}),
+      ...(request.orderLatencyMs !== undefined ? { orderLatencyMs: request.orderLatencyMs } : {}),
+      ...(request.makerFeeRate ? { makerFeeRate: request.makerFeeRate } : {}),
+      ...(request.takerFeeRate ? { takerFeeRate: request.takerFeeRate } : {}),
+      ...(request.liquidationFeeRate ? { liquidationFeeRate: request.liquidationFeeRate } : {}),
+      ...(request.slippageModel ? { slippageModel: request.slippageModel } : {}),
+      strategy: request.strategy,
+      runLookAheadAudit: false,
+      runWarmupDriftAudit: false,
+      seed: request.seed ?? 42,
+      persistLedger: false,
+    };
+    return this.backtestEngine.run(btReq, { skipValidationSuite: true });
+  }
+
+  async createSession(rawRequest: AgentReplayRequest): Promise<AgentReplaySessionRecord> {
+    if (this.disposed) {
+      throw new Error("AgentReplayManager has been disposed");
+    }
+    const parsed = AgentReplayRequestSchema.parse(rawRequest);
+    const sanitized = sanitizeAgentReplayRequest(parsed);
+    const plannedRuns =
+      parsed.driverMode === "external_mcp" ? 1 : Math.min(10, Math.max(1, parsed.runs ?? 3));
+
+    const sessionId = `ar-${randomUUID().slice(0, 12)}`;
+    const entry: InternalReplaySession = {
+      sessionId,
+      request: sanitized,
+      createdTs: this.now(),
+      status: parsed.driverMode === "external_mcp" ? "running" : "queued",
+      progress: {
+        currentRunIndex: 0,
+        totalRuns: plannedRuns,
+        wakeupsProcessed: 0,
+        barsProcessed: 0,
+        totalBars: 0,
+        percent: 0,
+      },
+      pendingWakeup: null,
+      runs: [],
+      activeRunTraces: [],
+      abortController: new AbortController(),
+      cancelRequested: false,
+    };
+    this.sessions.set(sessionId, entry);
+    this.pruneHistory();
+    this.persistSession(entry);
+
+    if (parsed.driverMode === "external_mcp") {
+      entry.startedTs = this.now();
+      try {
+        const dataset = await this.backtestEngine.loadHistoricalDataset({
+          instrumentId: sanitized.instrumentId,
+          timeframe: sanitized.timeframe,
+          startTs: sanitized.startTs,
+          endTs: sanitized.endTs,
+          strategy: sanitized.strategy,
+        });
+        if (sanitized.compareWithDeterministicBaseline !== false) {
+          entry.baselineReport = await this.runDeterministicBaseline(sanitized);
+        }
+        const stepper = new AgentReplayRunStepper({
+          sessionId,
+          runIndex: 0,
+          runSeed: sanitized.seed ?? 42,
+          request: sanitized,
+          dataset,
+          backtestEngine: this.backtestEngine,
+          registry: this.backtestEngine.registry,
+        });
+        entry.stepper = stepper;
+        const step = stepper.advanceToNextWakeup();
+        const prog = stepper.getProgressSnapshot();
+        if (step.done) {
+          entry.runs.push(step.result);
+          entry.activeRunTraces = [...step.result.traces];
+          entry.monteCarlo = computeMonteCarloSummary({
+            runs: entry.runs,
+            plannedRuns: 1,
+            baselineReport: entry.baselineReport,
+          });
+          entry.status = "completed";
+          entry.completedTs = this.now();
+          entry.pendingWakeup = null;
+          entry.stepper = undefined;
+          entry.progress = {
+            currentRunIndex: 0,
+            totalRuns: 1,
+            wakeupsProcessed: prog.wakeupsProcessed,
+            barsProcessed: prog.totalBars,
+            totalBars: prog.totalBars,
+            percent: 100,
+          };
+        } else {
+          entry.status = "awaiting_decision";
+          entry.pendingWakeup = step.wakeup;
+          entry.progress = {
+            currentRunIndex: 0,
+            totalRuns: 1,
+            wakeupsProcessed: prog.wakeupsProcessed,
+            barsProcessed: prog.barsProcessed,
+            totalBars: prog.totalBars,
+            percent:
+              prog.totalBars > 0
+                ? Math.min(99, Math.round((prog.barsProcessed / prog.totalBars) * 100))
+                : 0,
+          };
+        }
+      } catch (err) {
+        entry.status = "failed";
+        entry.completedTs = this.now();
+        entry.error = err instanceof Error ? err.message : String(err);
+        entry.stepper?.dispose();
+        entry.stepper = undefined;
+      }
+      this.persistSession(entry);
+      return toSessionRecord(entry);
+    }
+
+    // Keep full request (including memory-only apiKey) strictly inside the async closure
+    const task = this.executeAutoSession(entry, parsed).finally(() => {
+      this.activeTasks.delete(task);
+    });
+    this.activeTasks.add(task);
+    return toSessionRecord(entry);
+  }
+
+  private async executeAutoSession(
+    entry: InternalReplaySession,
+    runtimeRequest: AgentReplayRequest,
+  ): Promise<void> {
+    if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+      entry.status = "cancelled";
+      entry.completedTs = this.now();
+      this.persistSession(entry);
+      return;
+    }
+
+    entry.status = "running";
+    entry.startedTs = this.now();
+    this.persistSession(entry);
+    const plannedRuns = entry.progress.totalRuns;
+    const baseSeed = runtimeRequest.seed ?? 42;
+
+    try {
+      const dataset = await this.backtestEngine.loadHistoricalDataset({
+        instrumentId: runtimeRequest.instrumentId,
+        timeframe: runtimeRequest.timeframe,
+        startTs: runtimeRequest.startTs,
+        endTs: runtimeRequest.endTs,
+        strategy: runtimeRequest.strategy,
+      });
+
+      if (runtimeRequest.compareWithDeterministicBaseline !== false) {
+        entry.baselineReport = await this.runDeterministicBaseline(entry.request);
+      }
+
+      for (let runIdx = 0; runIdx < plannedRuns; runIdx += 1) {
+        if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+          throw new AgentReplayCancelledError();
+        }
+        const runSeed = baseSeed + runIdx * 1009;
+        const stepper = new AgentReplayRunStepper({
+          sessionId: entry.sessionId,
+          runIndex: runIdx,
+          runSeed,
+          request: entry.request,
+          dataset,
+          backtestEngine: this.backtestEngine,
+          registry: this.backtestEngine.registry,
+        });
+
+        try {
+          while (true) {
+            if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
+              throw new AgentReplayCancelledError();
+            }
+            const step = stepper.advanceToNextWakeup();
+            const prog = stepper.getProgressSnapshot();
+            if (step.done) {
+              entry.runs.push(step.result);
+              entry.activeRunTraces = [...step.result.traces];
+              entry.monteCarlo = computeMonteCarloSummary({
+                runs: entry.runs,
+                plannedRuns,
+                baselineReport: entry.baselineReport,
+              });
+              entry.progress = {
+                currentRunIndex: runIdx,
+                totalRuns: plannedRuns,
+                wakeupsProcessed: prog.wakeupsProcessed,
+                barsProcessed: prog.totalBars,
+                totalBars: prog.totalBars,
+                percent: Math.min(99, Math.round(((runIdx + 1) / plannedRuns) * 100)),
+              };
+              this.persistSession(entry);
+              break;
+            }
+
+            const decision =
+              runtimeRequest.driverMode === "llm_endpoint"
+                ? await decideViaLlmEndpoint({
+                    wakeup: step.wakeup,
+                    request: runtimeRequest,
+                    llmFetch: this.llmFetch,
+                    signal: entry.abortController.signal,
+                  })
+                : decideBuiltInStochastic({
+                    wakeup: step.wakeup,
+                    request: runtimeRequest,
+                    runSeed,
+                  });
+
+            const trace = stepper.applyDecision(decision);
+            if (runIdx === 0) {
+              entry.activeRunTraces = [...entry.activeRunTraces, trace];
+            }
+            const barFrac = prog.totalBars > 0 ? prog.barsProcessed / prog.totalBars : 0;
+            entry.progress = {
+              currentRunIndex: runIdx,
+              totalRuns: plannedRuns,
+              wakeupsProcessed: prog.wakeupsProcessed,
+              barsProcessed: prog.barsProcessed,
+              totalBars: prog.totalBars,
+              percent: Math.min(99, Math.round(((runIdx + barFrac) / plannedRuns) * 100)),
+            };
+            if (prog.wakeupsProcessed % 4 === 0) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+          }
+        } finally {
+          stepper.dispose();
+        }
+      }
+
+      if (!entry.cancelRequested) {
+        entry.status = "completed";
+        entry.completedTs = this.now();
+        entry.progress = {
+          ...entry.progress,
+          percent: 100,
+        };
+        this.persistSession(entry);
+      }
+    } catch (error) {
+      if (
+        error instanceof AgentReplayCancelledError ||
+        entry.cancelRequested ||
+        entry.abortController.signal.aborted ||
+        this.disposed
+      ) {
+        entry.status = "cancelled";
+        entry.completedTs = entry.completedTs ?? this.now();
+        this.persistSession(entry);
+        return;
+      }
+      entry.status = "failed";
+      entry.completedTs = this.now();
+      entry.error = error instanceof Error ? error.message : String(error);
+      this.persistSession(entry);
+    }
+  }
+
+  submitDecision(sessionId: string, rawDecision: AgentReplayDecisionInput): AgentReplaySessionRecord {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) {
+      throw new AgentReplayNotFoundError(sessionId);
+    }
+    if (entry.status !== "awaiting_decision" || !entry.stepper || !entry.pendingWakeup) {
+      throw new AgentReplayConflictError(
+        `Session ${sessionId} is ${entry.status}, not awaiting_decision`,
+      );
+    }
+
+    const trace = entry.stepper.applyDecision(rawDecision);
+    entry.activeRunTraces = [...entry.activeRunTraces, trace];
+    const step = entry.stepper.advanceToNextWakeup();
+    const prog = entry.stepper.getProgressSnapshot();
+
+    if (step.done) {
+      entry.runs.push(step.result);
+      entry.activeRunTraces = [...step.result.traces];
+      entry.monteCarlo = computeMonteCarloSummary({
+        runs: entry.runs,
+        plannedRuns: 1,
+        baselineReport: entry.baselineReport,
+      });
+      entry.status = "completed";
+      entry.completedTs = this.now();
+      entry.pendingWakeup = null;
+      entry.stepper.dispose();
+      entry.stepper = undefined;
+      entry.progress = {
+        currentRunIndex: 0,
+        totalRuns: 1,
+        wakeupsProcessed: prog.wakeupsProcessed,
+        barsProcessed: prog.totalBars,
+        totalBars: prog.totalBars,
+        percent: 100,
+      };
+    } else {
+      entry.status = "awaiting_decision";
+      entry.pendingWakeup = step.wakeup;
+      entry.progress = {
+        currentRunIndex: 0,
+        totalRuns: 1,
+        wakeupsProcessed: prog.wakeupsProcessed,
+        barsProcessed: prog.barsProcessed,
+        totalBars: prog.totalBars,
+        percent:
+          prog.totalBars > 0
+            ? Math.min(99, Math.round((prog.barsProcessed / prog.totalBars) * 100))
+            : 0,
+      };
+    }
+    this.persistSession(entry);
+    return toSessionRecord(entry);
+  }
+
+  listSessions(limit = 20): readonly AgentReplaySessionSummary[] {
+    const safeLimit = Math.max(1, Math.min(100, limit));
+    return Array.from(this.sessions.values())
+      .sort((a, b) => b.createdTs - a.createdTs)
+      .slice(0, safeLimit)
+      .map(toSessionSummary);
+  }
+
+  getSession(sessionId: string): AgentReplaySessionRecord {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) {
+      throw new AgentReplayNotFoundError(sessionId);
+    }
+    return toSessionRecord(entry);
+  }
+
+  cancelSession(sessionId: string): AgentReplaySessionRecord {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) {
+      throw new AgentReplayNotFoundError(sessionId);
+    }
+    if (
+      entry.status === "queued" ||
+      entry.status === "running" ||
+      entry.status === "awaiting_decision"
+    ) {
+      entry.cancelRequested = true;
+      entry.abortController.abort();
+      entry.status = "cancelled";
+      entry.completedTs = this.now();
+      entry.pendingWakeup = null;
+      entry.stepper?.dispose();
+      entry.stepper = undefined;
+      this.persistSession(entry);
+    }
+    return toSessionRecord(entry);
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    for (const s of this.sessions.values()) {
+      s.cancelRequested = true;
+      s.abortController.abort();
+      s.stepper?.dispose();
+      s.stepper = undefined;
+    }
+    await Promise.allSettled(Array.from(this.activeTasks));
+    this.store?.close();
+  }
+}

@@ -189,11 +189,6 @@ const VELA_TYPE_TO_KIND: Readonly<
   pricenote: "drawing",
 };
 
-const READ_ONLY_MICROSTRUCTURE_PLUGINS = new Set<string>([
-  "indicator.orderbook-liquidity",
-  "indicator.liquidation-flow",
-]);
-
 /**
  * Resolves the positive tick size `DecimalStr` from instrument `priceTick` or `priceScale`.
  */
@@ -258,9 +253,6 @@ export function isEditableDrawingOverlay(overlay: ChartOverlay): boolean {
   if (overlay.kind === "confluence_band") {
     return false;
   }
-  if (overlay.pluginId && READ_ONLY_MICROSTRUCTURE_PLUGINS.has(overlay.pluginId)) {
-    return false;
-  }
   return (
     overlay.kind === "key_level" ||
     overlay.kind === "trendline" ||
@@ -292,7 +284,7 @@ export function getOverlayDrawingStyle(source: OutputSource): DrawingStyle {
 
 /**
  * Converts a persistent/projected `ChartOverlay` into a Vela `SerializedDrawing`.
- * Returns `null` for read-only overlays such as `confluence_band` or microstructure walls/markers.
+ * Returns `null` for read-only overlays such as `confluence_band`.
  */
 export function overlayToSerializedDrawing(
   overlay: ChartOverlay,

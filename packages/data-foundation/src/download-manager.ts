@@ -5,7 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import {
   CreateDownloadJobInputSchema,
   DownloadJobSchema,
-  NOOP_HEALTH_REPORTER,
   resolveDownloadJobSource,
   type CreateDownloadJobInput,
   type DerivativeKind,
@@ -21,7 +20,6 @@ import {
 import { BINANCE_VENUE, OKX_VENUE, resolvePathInsideRoot } from "./catalog.js";
 import { alignBarOpenFloor } from "./coverage-intervals.js";
 import { timeframeToMs } from "./decimal-normalize.js";
-import { listActiveHealthAnomalies } from "./health-probes.js";
 import type { HotStore } from "./hot-store.js";
 import type { ManifestStore } from "./manifest-store.js";
 import {
@@ -166,14 +164,12 @@ export class DownloadManager {
   private readonly manifestStore: ManifestStore;
   private readonly runner: DownloadBackfillRunner;
   private readonly now: () => number;
-  private readonly health: HealthReporter;
   private readonly listeners = new Set<(job: DownloadJob) => void>();
 
   private activeWorker: Promise<void> | null = null;
   private closed = false;
   private completionSeq = 0;
   private readonly completedSeqByJobId = new Map<string, number>();
-  private readonly activeFailedJobIds = new Set<string>();
 
   constructor(options: DownloadManagerOptions) {
     this.dataDir = options.dataDir;
@@ -182,7 +178,6 @@ export class DownloadManager {
     this.manifestStore = options.manifestStore;
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
-    this.health = options.health ?? NOOP_HEALTH_REPORTER;
     if (!this.readOnly) {
       mkdirSync(this.dataDir, { recursive: true });
       this.db = new DatabaseSync(this.dbPath);
@@ -190,36 +185,6 @@ export class DownloadManager {
       this.db.exec("PRAGMA synchronous = NORMAL;");
       this.db.exec("PRAGMA busy_timeout = 5000;");
       this.initSchema();
-      this.reconcileRestoredHealthState();
-    }
-  }
-
-  private reconcileRestoredHealthState(): void {
-    for (const record of listActiveHealthAnomalies(this.health, { code: "DOWNLOAD_JOB_FAILED" })) {
-      const jobId =
-        typeof record.metadata?.jobId === "string" && record.metadata.jobId.length > 0
-          ? record.metadata.jobId
-          : record.streamKey?.startsWith("download:")
-            ? record.streamKey.slice("download:".length)
-            : undefined;
-      if (!jobId) {
-        continue;
-      }
-      const job = this.getJob(jobId);
-      if (job && job.state === "FAILED") {
-        this.activeFailedJobIds.add(jobId);
-      } else {
-        this.health.resolveAnomaly({
-          fingerprint: record.fingerprint,
-          code: "DOWNLOAD_JOB_FAILED",
-          ...(record.venue !== undefined ? { venue: record.venue } : {}),
-          ...(record.instrumentId !== undefined ? { instrumentId: record.instrumentId } : {}),
-          ...(record.streamKey !== undefined ? { streamKey: record.streamKey } : {}),
-          immediate: true,
-          ts: this.now(),
-          reason: "download_job_state_reconciled",
-        });
-      }
     }
   }
 
@@ -731,24 +696,6 @@ export class DownloadManager {
       updatedTs: this.now(),
     };
     this.saveJob(updated);
-    if (nextState === "CANCELLED" && this.activeFailedJobIds.delete(jobId)) {
-      this.health.resolveAnomaly({
-        code: "DOWNLOAD_JOB_FAILED",
-        venue: updated.venue,
-        instrumentId: updated.instrumentId,
-        streamKey: `download:${jobId}`,
-        ts: updated.updatedTs,
-        reason: "download_job_cancelled",
-      });
-      if (this.activeFailedJobIds.size === 0) {
-        this.health.recordComponentCheck({
-          componentId: "storage:download_manager",
-          sourceLayer: "data-foundation",
-          status: "pass",
-          checkedTs: updated.updatedTs,
-        });
-      }
-    }
     if (nextState === "QUEUED") {
       this.ensureWorker();
     }
@@ -1024,24 +971,6 @@ export class DownloadManager {
           updatedTs: completedTs,
         };
         this.saveJob(job);
-        if (this.activeFailedJobIds.delete(job.jobId)) {
-          this.health.resolveAnomaly({
-            code: "DOWNLOAD_JOB_FAILED",
-            venue: job.venue,
-            instrumentId: job.instrumentId,
-            streamKey: `download:${job.jobId}`,
-            ts: completedTs,
-            reason: "download_job_completed",
-          });
-          if (this.activeFailedJobIds.size === 0) {
-            this.health.recordComponentCheck({
-              componentId: "storage:download_manager",
-              sourceLayer: "data-foundation",
-              status: "pass",
-              checkedTs: completedTs,
-            });
-          }
-        }
       } catch (innerError) {
         if (inFlightFlush) {
           await (inFlightFlush as Promise<void>).catch(() => {});
@@ -1066,37 +995,6 @@ export class DownloadManager {
         updatedTs: failedTs,
       };
       this.saveJob(failedJob);
-      this.activeFailedJobIds.add(failedJob.jobId);
-      this.health.reportAnomaly({
-        code: "DOWNLOAD_JOB_FAILED",
-        category: "storage",
-        severity: "error",
-        sourceLayer: "data-foundation",
-        venue: failedJob.venue,
-        instrumentId: failedJob.instrumentId,
-        streamKey: `download:${failedJob.jobId}`,
-        ts: failedTs,
-        message: `Download job ${failedJob.jobId} failed for ${failedJob.instrumentId}: ${message}`,
-        metadata: {
-          componentId: "storage:download_manager",
-          jobId: failedJob.jobId,
-          rangePreset: failedJob.rangePreset,
-          timeframes: failedJob.timeframes,
-        },
-      });
-      this.health.recordComponentCheck({
-        componentId: "storage:download_manager",
-        sourceLayer: "data-foundation",
-        status: "fail",
-        checkedTs: failedTs,
-        instrumentId: failedJob.instrumentId,
-        streamKey: `download:${failedJob.jobId}`,
-        message: `Download job ${failedJob.jobId} failed: ${message}`,
-        details: {
-          jobId: failedJob.jobId,
-          activeFailedCount: this.activeFailedJobIds.size,
-        },
-      });
     }
   }
 

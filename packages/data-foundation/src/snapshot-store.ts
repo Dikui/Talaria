@@ -10,9 +10,7 @@ import {
   type DerivativeRecord,
   type EvidenceSnapshot,
   type FreezeEvidenceSnapshotOptions,
-  type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
-  type OrderBookSummaryRecord,
   type PointInTimeView,
   type SnapshotPluginContextEntry,
   type SnapshotReason,
@@ -24,8 +22,6 @@ import {
   DuckDbSession,
   mapDuckBarRow,
   mapDuckDerivativeRow,
-  mapDuckLiquidationRow,
-  mapDuckOrderBookSummaryRow,
   sha256Buffer,
   sha256File,
   sqlStringLiteral,
@@ -148,42 +144,6 @@ function canonicalPayloadHash(
     bars: canonicalBars,
     derivatives: canonicalDerivs,
   };
-  if (view.liquidations && view.liquidations.length > 0) {
-    payloadObj.liquidations = view.liquidations.map((l) => ({
-      instrumentId: l.instrumentId,
-      tsEvent: l.tsEvent,
-      tsAvailable: l.tsAvailable,
-      side: l.side,
-      price: l.price,
-      qty: l.qty,
-      notional: l.notional,
-      source: l.source,
-      ...(l.eventId !== undefined ? { eventId: l.eventId } : {}),
-      revision: l.revision ?? 1,
-    }));
-  }
-  if (view.orderBookSummaries && view.orderBookSummaries.length > 0) {
-    payloadObj.orderBookSummaries = view.orderBookSummaries.map((ob) => ({
-      instrumentId: ob.instrumentId,
-      tsEvent: ob.tsEvent,
-      tsAvailable: ob.tsAvailable,
-      bestBid: ob.bestBid,
-      bestAsk: ob.bestAsk,
-      spreadBps: ob.spreadBps,
-      bidDepth05Pct: ob.bidDepth05Pct,
-      askDepth05Pct: ob.askDepth05Pct,
-      obi05Pct: ob.obi05Pct,
-      bidDepth20Pct: ob.bidDepth20Pct,
-      askDepth20Pct: ob.askDepth20Pct,
-      obi20Pct: ob.obi20Pct,
-      wallBandPct: ob.wallBandPct,
-      bidWallPrice: ob.bidWallPrice,
-      bidWallNotional: ob.bidWallNotional,
-      askWallPrice: ob.askWallPrice,
-      askWallNotional: ob.askWallNotional,
-      revision: ob.revision ?? 1,
-    }));
-  }
   if (pluginContext !== undefined) {
     payloadObj.pluginContext = normalizePluginContext(pluginContext);
   }
@@ -258,8 +218,6 @@ export class SnapshotStore {
         created_ts INTEGER NOT NULL,
         bar_count INTEGER NOT NULL,
         derivative_count INTEGER NOT NULL,
-        liquidation_count INTEGER NOT NULL DEFAULT 0,
-        orderbook_summary_count INTEGER NOT NULL DEFAULT 0,
         parquet_path TEXT NOT NULL,
         instrument_json TEXT NOT NULL,
         plugin_context_json TEXT
@@ -269,8 +227,6 @@ export class SnapshotStore {
       CREATE INDEX IF NOT EXISTS idx_snapshots_created
         ON evidence_snapshots (created_ts DESC);
     `);
-    this.ensureColumn("evidence_snapshots", "liquidation_count", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("evidence_snapshots", "orderbook_summary_count", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("evidence_snapshots", "plugin_context_json", "TEXT");
   }
 
@@ -328,41 +284,13 @@ export class SnapshotStore {
       ...d,
       value: alignDecimalToScale(d.value, 12),
     }));
-    const alignedLiqs: LiquidationRecord[] = (view.liquidations ?? []).map((l) => ({
-      ...l,
-      price: alignDecimalToScale(l.price, priceScale),
-      qty: alignDecimalToScale(l.qty, qtyScale),
-      notional: alignDecimalToScale(l.notional, 12),
-    }));
-    const alignedObs: OrderBookSummaryRecord[] = (view.orderBookSummaries ?? []).map((ob) => ({
-      ...ob,
-      bestBid: alignDecimalToScale(ob.bestBid, priceScale),
-      bestAsk: alignDecimalToScale(ob.bestAsk, priceScale),
-      spreadBps: alignDecimalToScale(ob.spreadBps, 12),
-      bidDepth05Pct: alignDecimalToScale(ob.bidDepth05Pct, 12),
-      askDepth05Pct: alignDecimalToScale(ob.askDepth05Pct, 12),
-      obi05Pct: alignDecimalToScale(ob.obi05Pct, 12),
-      bidDepth20Pct: alignDecimalToScale(ob.bidDepth20Pct, 12),
-      askDepth20Pct: alignDecimalToScale(ob.askDepth20Pct, 12),
-      obi20Pct: alignDecimalToScale(ob.obi20Pct, 12),
-      wallBandPct: alignDecimalToScale(ob.wallBandPct, 12),
-      bidWallPrice: alignDecimalToScale(ob.bidWallPrice, priceScale),
-      bidWallNotional: alignDecimalToScale(ob.bidWallNotional, 12),
-      askWallPrice: alignDecimalToScale(ob.askWallPrice, priceScale),
-      askWallNotional: alignDecimalToScale(ob.askWallNotional, 12),
-    }));
     const normalizedView: PointInTimeView = {
       ...view,
       bars: alignedBars,
       derivatives: alignedDerivs,
-      ...(view.liquidations !== undefined ? { liquidations: alignedLiqs } : {}),
-      ...(view.orderBookSummaries !== undefined ? { orderBookSummaries: alignedObs } : {}),
     };
     const normalizedPluginContext = resolveFreezePluginContext(freezeOptions);
     const sha256 = canonicalPayloadHash(normalizedView, normalizedPluginContext);
-
-    const liquidations = alignedLiqs;
-    const orderBookSummaries = alignedObs;
 
     await this.session.withConnection(async (conn) => {
       await conn.run(`
@@ -387,26 +315,6 @@ export class SnapshotStore {
           next_funding_ts BIGINT,
           funding_interval_hours INTEGER,
           revision INTEGER,
-          liq_side VARCHAR,
-          liq_price DECIMAL(28, ${priceScale}),
-          liq_qty DECIMAL(28, ${qtyScale}),
-          liq_notional DECIMAL(38, 12),
-          liq_source VARCHAR,
-          liq_event_id VARCHAR,
-          ob_best_bid DECIMAL(28, ${priceScale}),
-          ob_best_ask DECIMAL(28, ${priceScale}),
-          ob_spread_bps DECIMAL(38, 12),
-          ob_bid_depth_05_pct DECIMAL(38, 12),
-          ob_ask_depth_05_pct DECIMAL(38, 12),
-          ob_obi_05_pct DECIMAL(38, 12),
-          ob_bid_depth_20_pct DECIMAL(38, 12),
-          ob_ask_depth_20_pct DECIMAL(38, 12),
-          ob_obi_20_pct DECIMAL(38, 12),
-          ob_wall_band_pct DECIMAL(38, 12),
-          ob_bid_wall_price DECIMAL(28, ${priceScale}),
-          ob_bid_wall_notional DECIMAL(38, 12),
-          ob_ask_wall_price DECIMAL(28, ${priceScale}),
-          ob_ask_wall_notional DECIMAL(38, 12),
           granularity VARCHAR
         )
       `);
@@ -423,27 +331,7 @@ export class SnapshotStore {
           CAST($15 AS DECIMAL(38, ${qScale})),
           $16,
           CAST($17 AS DECIMAL(38, 12)),
-          $18, $19, $20,
-          $21,
-          CAST($22 AS DECIMAL(28, ${priceScale})),
-          CAST($23 AS DECIMAL(28, ${qtyScale})),
-          CAST($24 AS DECIMAL(38, 12)),
-          $25, $26,
-          CAST($27 AS DECIMAL(28, ${priceScale})),
-          CAST($28 AS DECIMAL(28, ${priceScale})),
-          CAST($29 AS DECIMAL(38, 12)),
-          CAST($30 AS DECIMAL(38, 12)),
-          CAST($31 AS DECIMAL(38, 12)),
-          CAST($32 AS DECIMAL(38, 12)),
-          CAST($33 AS DECIMAL(38, 12)),
-          CAST($34 AS DECIMAL(38, 12)),
-          CAST($35 AS DECIMAL(38, 12)),
-          CAST($36 AS DECIMAL(38, 12)),
-          CAST($37 AS DECIMAL(28, ${priceScale})),
-          CAST($38 AS DECIMAL(38, 12)),
-          CAST($39 AS DECIMAL(28, ${priceScale})),
-          CAST($40 AS DECIMAL(38, 12)),
-          $41
+          $18, $19, $20, $21
         )
       `);
       const bindNullRange = (fromIdx: number, toIdx: number): void => {
@@ -485,7 +373,7 @@ export class SnapshotStore {
           stmt.bindBoolean(16, bar.isClosed);
           bindNullRange(17, 19);
           stmt.bindInteger(20, bar.revision ?? 1);
-          bindNullRange(21, 41);
+          stmt.bindNull(21);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -511,67 +399,11 @@ export class SnapshotStore {
             stmt.bindNull(19);
           }
           stmt.bindInteger(20, deriv.revision ?? 1);
-          bindNullRange(21, 40);
           if (deriv.granularity !== undefined) {
-            stmt.bindVarchar(41, deriv.granularity);
+            stmt.bindVarchar(21, deriv.granularity);
           } else {
-            stmt.bindNull(41);
+            stmt.bindNull(21);
           }
-          await stmt.run();
-          stmt.clearBindings();
-        }
-        for (const liq of liquidations) {
-          seq += 1;
-          stmt.bindVarchar(1, "liquidation");
-          stmt.bindInteger(2, seq);
-          stmt.bindVarchar(3, liq.instrumentId);
-          stmt.bindNull(4);
-          stmt.bindNull(5);
-          stmt.bindBigInt(6, BigInt(liq.tsEvent));
-          stmt.bindBigInt(7, BigInt(liq.tsAvailable));
-          bindNullRange(8, 19);
-          stmt.bindInteger(20, liq.revision ?? 1);
-          stmt.bindVarchar(21, liq.side);
-          stmt.bindVarchar(22, liq.price);
-          stmt.bindVarchar(23, liq.qty);
-          stmt.bindVarchar(24, liq.notional);
-          stmt.bindVarchar(25, liq.source);
-          if (liq.eventId !== undefined) {
-            stmt.bindVarchar(26, liq.eventId);
-          } else {
-            stmt.bindNull(26);
-          }
-          bindNullRange(27, 41);
-          await stmt.run();
-          stmt.clearBindings();
-        }
-        for (const ob of orderBookSummaries) {
-          seq += 1;
-          stmt.bindVarchar(1, "orderbook_summary");
-          stmt.bindInteger(2, seq);
-          stmt.bindVarchar(3, ob.instrumentId);
-          stmt.bindNull(4);
-          stmt.bindNull(5);
-          stmt.bindBigInt(6, BigInt(ob.tsEvent));
-          stmt.bindBigInt(7, BigInt(ob.tsAvailable));
-          bindNullRange(8, 19);
-          stmt.bindInteger(20, ob.revision ?? 1);
-          bindNullRange(21, 26);
-          stmt.bindVarchar(27, ob.bestBid);
-          stmt.bindVarchar(28, ob.bestAsk);
-          stmt.bindVarchar(29, ob.spreadBps);
-          stmt.bindVarchar(30, ob.bidDepth05Pct);
-          stmt.bindVarchar(31, ob.askDepth05Pct);
-          stmt.bindVarchar(32, ob.obi05Pct);
-          stmt.bindVarchar(33, ob.bidDepth20Pct);
-          stmt.bindVarchar(34, ob.askDepth20Pct);
-          stmt.bindVarchar(35, ob.obi20Pct);
-          stmt.bindVarchar(36, ob.wallBandPct);
-          stmt.bindVarchar(37, ob.bidWallPrice);
-          stmt.bindVarchar(38, ob.bidWallNotional);
-          stmt.bindVarchar(39, ob.askWallPrice);
-          stmt.bindVarchar(40, ob.askWallNotional);
-          stmt.bindNull(41);
           await stmt.run();
           stmt.clearBindings();
         }
@@ -597,8 +429,6 @@ export class SnapshotStore {
       createdTs,
       barCount: view.bars.length,
       derivativeCount: view.derivatives.length,
-      liquidationCount: liquidations.length,
-      orderBookSummaryCount: orderBookSummaries.length,
       parquetPath: relParquetPath,
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     };
@@ -615,9 +445,8 @@ export class SnapshotStore {
           INSERT INTO evidence_snapshots (
             snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
             sha256, parquet_sha256, created_ts, bar_count, derivative_count,
-            liquidation_count, orderbook_summary_count,
             parquet_path, instrument_json, plugin_context_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         )
         .run(
@@ -631,8 +460,6 @@ export class SnapshotStore {
           createdTs,
           normalizedView.bars.length,
           normalizedView.derivatives.length,
-          liquidations.length,
-          orderBookSummaries.length,
           relParquetPath,
           JSON.stringify(normalizedView.instrument),
           pluginContextJson,
@@ -653,8 +480,6 @@ export class SnapshotStore {
       createdTs,
       barCount: normalizedView.bars.length,
       derivativeCount: normalizedView.derivatives.length,
-      liquidationCount: liquidations.length,
-      orderBookSummaryCount: orderBookSummaries.length,
       parquetPath: absParquetPath,
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     });
@@ -672,8 +497,6 @@ export class SnapshotStore {
     if (cols.length === 0) {
       return [];
     }
-    const hasLiqCol = cols.some((c) => c.name === "liquidation_count");
-    const hasObCol = cols.some((c) => c.name === "orderbook_summary_count");
     const hasPluginContextCol = cols.some((c) => c.name === "plugin_context_json");
 
     const conditions: string[] = [];
@@ -698,8 +521,6 @@ export class SnapshotStore {
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
                sha256, created_ts, bar_count, derivative_count,
-               ${hasLiqCol ? "liquidation_count" : "0 AS liquidation_count"},
-               ${hasObCol ? "orderbook_summary_count" : "0 AS orderbook_summary_count"},
                parquet_path${hasPluginContextCol ? ", plugin_context_json" : ""}
         FROM evidence_snapshots
         ${whereClause}
@@ -735,10 +556,6 @@ export class SnapshotStore {
           createdTs: row.created_ts,
           barCount: row.bar_count,
           derivativeCount: row.derivative_count,
-          liquidationCount:
-            typeof row.liquidation_count === "number" ? row.liquidation_count : 0,
-          orderBookSummaryCount:
-            typeof row.orderbook_summary_count === "number" ? row.orderbook_summary_count : 0,
           parquetPath: absParquetPath,
           ...(pluginContext !== undefined ? { pluginContext } : {}),
         }),
@@ -761,7 +578,6 @@ export class SnapshotStore {
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
                sha256, parquet_sha256, created_ts, bar_count, derivative_count,
-               liquidation_count, orderbook_summary_count,
                parquet_path, instrument_json${hasPluginContextCol ? ", plugin_context_json" : ""}
         FROM evidence_snapshots
         WHERE snapshot_id = ?
@@ -790,163 +606,60 @@ export class SnapshotStore {
     const timeframe = row.timeframe as Timeframe;
     const cutoffTs = row.cutoff_ts as number;
 
-    const { bars, derivatives, liquidations, orderBookSummaries } =
+    const { bars, derivatives, ignoredLegacyRowCount } =
       await this.session.withConnection(async (conn) => {
-        await conn.run(`
-          CREATE TEMP TABLE read_snap_rows (
-            record_type VARCHAR,
-            seq INTEGER,
-            instrument_id VARCHAR,
-            timeframe VARCHAR,
-            kind VARCHAR,
-            ts_event BIGINT,
-            ts_available BIGINT,
-            open VARCHAR,
-            high VARCHAR,
-            low VARCHAR,
-            close VARCHAR,
-            volume VARCHAR,
-            quote_volume VARCHAR,
-            taker_buy_volume VARCHAR,
-            taker_buy_quote_volume VARCHAR,
-            is_closed BOOLEAN,
-            deriv_value VARCHAR,
-            next_funding_ts BIGINT,
-            funding_interval_hours INTEGER,
-            revision INTEGER,
-            liq_side VARCHAR,
-            liq_price VARCHAR,
-            liq_qty VARCHAR,
-            liq_notional VARCHAR,
-            liq_source VARCHAR,
-            liq_event_id VARCHAR,
-            ob_best_bid VARCHAR,
-            ob_best_ask VARCHAR,
-            ob_spread_bps VARCHAR,
-            ob_bid_depth_05_pct VARCHAR,
-            ob_ask_depth_05_pct VARCHAR,
-            ob_obi_05_pct VARCHAR,
-            ob_bid_depth_20_pct VARCHAR,
-            ob_ask_depth_20_pct VARCHAR,
-            ob_obi_20_pct VARCHAR,
-            ob_wall_band_pct VARCHAR,
-            ob_bid_wall_price VARCHAR,
-            ob_bid_wall_notional VARCHAR,
-            ob_ask_wall_price VARCHAR,
-            ob_ask_wall_notional VARCHAR,
-            granularity VARCHAR
-          );
-          INSERT INTO read_snap_rows BY NAME
-          SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)});
-        `);
+        const descRes = await conn.run(
+          `DESCRIBE SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)})`,
+        );
+        const descRows = await descRes.getRowObjectsJS();
+        const colNames = new Set(descRows.map((r) => String(r.column_name)));
+        const granExpr = colNames.has("granularity")
+          ? "CAST(granularity AS VARCHAR) AS granularity"
+          : "CAST(NULL AS VARCHAR) AS granularity";
         const res = await conn.run(`
           SELECT
-            record_type,
-            seq,
-            instrument_id,
-            timeframe,
-            kind,
-            granularity,
-            ts_event,
-            ts_available,
-            open,
-            high,
-            low,
-            close,
-            volume,
-            quote_volume,
-            taker_buy_volume,
-            taker_buy_quote_volume,
-            is_closed,
-            deriv_value,
-            next_funding_ts,
-            funding_interval_hours,
-            revision,
-            liq_side,
-            liq_price,
-            liq_qty,
-            liq_notional,
-            liq_source,
-            liq_event_id,
-            ob_best_bid,
-            ob_best_ask,
-            ob_spread_bps,
-            ob_bid_depth_05_pct,
-            ob_ask_depth_05_pct,
-            ob_obi_05_pct,
-            ob_bid_depth_20_pct,
-            ob_ask_depth_20_pct,
-            ob_obi_20_pct,
-            ob_wall_band_pct,
-            ob_bid_wall_price,
-            ob_bid_wall_notional,
-            ob_ask_wall_price,
-            ob_ask_wall_notional
-          FROM read_snap_rows
+            CAST(record_type AS VARCHAR) AS record_type,
+            CAST(seq AS INTEGER) AS seq,
+            CAST(instrument_id AS VARCHAR) AS instrument_id,
+            CAST(timeframe AS VARCHAR) AS timeframe,
+            CAST(kind AS VARCHAR) AS kind,
+            ${granExpr},
+            CAST(ts_event AS BIGINT) AS ts_event,
+            CAST(ts_available AS BIGINT) AS ts_available,
+            CAST(open AS VARCHAR) AS open,
+            CAST(high AS VARCHAR) AS high,
+            CAST(low AS VARCHAR) AS low,
+            CAST(close AS VARCHAR) AS close,
+            CAST(volume AS VARCHAR) AS volume,
+            CAST(quote_volume AS VARCHAR) AS quote_volume,
+            CAST(taker_buy_volume AS VARCHAR) AS taker_buy_volume,
+            CAST(taker_buy_quote_volume AS VARCHAR) AS taker_buy_quote_volume,
+            CAST(is_closed AS BOOLEAN) AS is_closed,
+            CAST(deriv_value AS VARCHAR) AS deriv_value,
+            CAST(next_funding_ts AS BIGINT) AS next_funding_ts,
+            CAST(funding_interval_hours AS INTEGER) AS funding_interval_hours,
+            CAST(revision AS INTEGER) AS revision
+          FROM read_parquet(${sqlStringLiteral(absParquetPath)})
           ORDER BY seq ASC
         `);
         const rows = await res.getRowObjectsJS();
         const loadedBars: BarRecord[] = [];
         const loadedDerivs: DerivativeRecord[] = [];
-        const loadedLiqs: LiquidationRecord[] = [];
-        const loadedObs: OrderBookSummaryRecord[] = [];
+        let ignoredCount = 0;
 
         for (const item of rows) {
           if (item.record_type === "bar") {
             loadedBars.push(mapDuckBarRow(item, "snap.bar"));
           } else if (item.record_type === "derivative") {
             loadedDerivs.push(mapDuckDerivativeRow(item, "deriv_value", "snap.deriv"));
-          } else if (item.record_type === "liquidation") {
-            loadedLiqs.push(
-              mapDuckLiquidationRow(
-                {
-                  instrument_id: item.instrument_id,
-                  ts_event: item.ts_event,
-                  ts_available: item.ts_available,
-                  side: item.liq_side,
-                  price: item.liq_price,
-                  qty: item.liq_qty,
-                  notional: item.liq_notional,
-                  source: item.liq_source,
-                  event_id: item.liq_event_id,
-                  revision: item.revision,
-                },
-                "snap.liq",
-              ),
-            );
-          } else if (item.record_type === "orderbook_summary") {
-            loadedObs.push(
-              mapDuckOrderBookSummaryRow(
-                {
-                  instrument_id: item.instrument_id,
-                  ts_event: item.ts_event,
-                  ts_available: item.ts_available,
-                  best_bid: item.ob_best_bid,
-                  best_ask: item.ob_best_ask,
-                  spread_bps: item.ob_spread_bps,
-                  bid_depth_05_pct: item.ob_bid_depth_05_pct,
-                  ask_depth_05_pct: item.ob_ask_depth_05_pct,
-                  obi_05_pct: item.ob_obi_05_pct,
-                  bid_depth_20_pct: item.ob_bid_depth_20_pct,
-                  ask_depth_20_pct: item.ob_ask_depth_20_pct,
-                  obi_20_pct: item.ob_obi_20_pct,
-                  wall_band_pct: item.ob_wall_band_pct,
-                  bid_wall_price: item.ob_bid_wall_price,
-                  bid_wall_notional: item.ob_bid_wall_notional,
-                  ask_wall_price: item.ob_ask_wall_price,
-                  ask_wall_notional: item.ob_ask_wall_notional,
-                  revision: item.revision,
-                },
-                "snap.ob",
-              ),
-            );
+          } else {
+            ignoredCount += 1;
           }
         }
         return {
           bars: loadedBars,
           derivatives: loadedDerivs,
-          liquidations: loadedLiqs,
-          orderBookSummaries: loadedObs,
+          ignoredLegacyRowCount: ignoredCount,
         };
       });
 
@@ -956,8 +669,6 @@ export class SnapshotStore {
       cutoffTs,
       bars,
       derivatives,
-      liquidations,
-      orderBookSummaries,
     };
 
     let pluginContext: SnapshotPluginContextEntry[] | undefined;
@@ -979,7 +690,7 @@ export class SnapshotStore {
     }
 
     const recomputedSha = canonicalPayloadHash(view, pluginContext);
-    if (recomputedSha !== row.sha256) {
+    if (ignoredLegacyRowCount === 0 && recomputedSha !== row.sha256) {
       throw new Error(
         `Snapshot payload SHA-256 mismatch for ${snapshotId}: expected ${String(row.sha256)}, got ${recomputedSha}`,
       );
@@ -995,9 +706,6 @@ export class SnapshotStore {
       createdTs: row.created_ts,
       barCount: row.bar_count,
       derivativeCount: row.derivative_count,
-      liquidationCount: typeof row.liquidation_count === "number" ? row.liquidation_count : 0,
-      orderBookSummaryCount:
-        typeof row.orderbook_summary_count === "number" ? row.orderbook_summary_count : 0,
       parquetPath: absParquetPath,
       ...(pluginContext !== undefined ? { pluginContext } : {}),
     });

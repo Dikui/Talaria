@@ -74,7 +74,6 @@ const VENUE_CAPS: readonly VenueDataCapability[] = [
       note: "Binance Futures",
     },
     derivatives: [],
-    microstructure: [],
     summaryNote: "Binance",
   },
 ];
@@ -408,18 +407,10 @@ function makeFakeAppGatewayClient(options?: {
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 0,
       maxRetentionDays: 30,
       maxBarsPerInstrument: 50_000,
-    })),
-    getMicrostructureState: vi.fn(async () => ({
-      instrumentId: BINANCE_BTC.instrumentId,
-      latestOrderBook: null,
-      recentLiquidations: [],
-      coverage: null,
     })),
     listPinnedCollectors: vi.fn(async () => ({ instrumentIds: [] })),
     subscribeEvents: vi.fn((onEvent: (e: CoreEvent) => void, onStatus?: (s: "connected" | "connecting" | "disconnected") => void) => {

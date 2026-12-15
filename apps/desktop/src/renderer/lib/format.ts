@@ -105,6 +105,39 @@ export function formatSignedDecimal(raw: string | undefined, decimals = 4): stri
   return `${num >= 0 ? "+" : ""}${num.toFixed(decimals)}`;
 }
 
+/**
+ * Formats an arbitrary-precision DecimalStr for clean terminal display without
+ * overflowing narrow cards, while allowing callers to keep the raw string in tooltips.
+ */
+export function formatReadableDecimal(raw: string | undefined, maxDecimals = 2): string {
+  if (!raw) return "—";
+  const trimmed = raw.trim();
+  if (!trimmed) return "—";
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || Math.abs(num) >= 1e15) return trimmed;
+
+  const dotIdx = trimmed.indexOf(".");
+  if (dotIdx === -1) {
+    return trimmed === "-0" ? "0" : trimmed;
+  }
+  const fracLen = trimmed.length - dotIdx - 1;
+  if (fracLen <= maxDecimals) {
+    const cleaned = trimmed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+    return cleaned === "-0" ? "0" : cleaned;
+  }
+  const rounded = num
+    .toFixed(Math.max(0, Math.min(8, maxDecimals)))
+    .replace(/(\.\d*?[1-9])0+$/, "$1")
+    .replace(/\.0+$/, "");
+  return rounded === "-0" ? "0" : rounded;
+}
+
+export function formatSignedReadableDecimal(raw: string | undefined, maxDecimals = 2): string {
+  const formatted = formatReadableDecimal(raw, maxDecimals);
+  if (formatted === "—" || formatted === "0") return formatted;
+  return formatted.startsWith("-") || formatted.startsWith("+") ? formatted : `+${formatted}`;
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }

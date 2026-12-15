@@ -9,6 +9,7 @@ import {
   type AlertTriggerEvent,
   type AnalysisMode,
   type CoreEvent,
+  type DecimalStr,
   type HealthReporter,
   type SetWebhookConfigInput,
   type Timeframe,
@@ -372,6 +373,43 @@ export class WakeupHub {
         note: trigger.message,
         alertId: trigger.alertId,
         triggerId: trigger.triggerId,
+      },
+      { setActive: !preserveHumanFocus },
+    );
+    return wakeup;
+  }
+
+  handleExecutionLifecycleEvent(params: {
+    readonly instrumentId: string;
+    readonly timeframe?: Timeframe;
+    readonly snapshotId: string;
+    readonly cutoffTs: number;
+    readonly price?: DecimalStr;
+    readonly label: string;
+    readonly note: string;
+  }): WakeupEvent {
+    const activeId = this.getActiveWakeupId();
+    const active = activeId ? this.getWakeup(activeId) : null;
+    const preserveHumanFocus =
+      active !== null && active.source === "HUMAN" && active.status === "WAITING_AGENT";
+
+    const { wakeup } = this.createWakeup(
+      {
+        source: "SCRIPT",
+        instrumentId: params.instrumentId,
+        timeframe: params.timeframe ?? "1m",
+        snapshotId: params.snapshotId,
+        cutoffTs: params.cutoffTs,
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: params.cutoffTs,
+          endTs: params.cutoffTs,
+          barCount: 1,
+          ...(params.price !== undefined ? { price: params.price } : {}),
+          label: params.label,
+        },
+        note: params.note,
       },
       { setActive: !preserveHumanFocus },
     );

@@ -1293,10 +1293,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
           </div>
         ) : (
           <div className="card-stack">
-            {filteredSnapshots.slice(0, 20).map((snap) => {
-              const liqCount = snap.liquidationCount ?? 0;
-              const obCount = snap.orderBookSummaryCount ?? 0;
-              return (
+            {filteredSnapshots.slice(0, 20).map((snap) => (
                 <div
                   className="item-card trigger-card"
                   key={snap.snapshotId}
@@ -1334,13 +1331,9 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                         formatLocalTimestamp(snap.cutoffTs),
                       )}
                     </span>
-                    {(liqCount > 0 || obCount > 0) && (
-                      <span> · {t.snapshotMicroStats(liqCount, obCount)}</span>
-                    )}
                   </div>
                 </div>
-              );
-            })}
+              ))}
           </div>
         )}
 

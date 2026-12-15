@@ -4,6 +4,7 @@ import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  iconMarkup,
   legendActions,
   sidePanels,
   topbarActionOverride,
@@ -245,28 +246,15 @@ function makeWorkbenchContextValue(
     ],
     seriesByPlugin: {},
     seriesMetaByPlugin: {},
-    latestDerivatives: {},
-    latestOrderBook: {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      tsEvent: 1_700_000_000_000,
-      tsAvailable: 1_700_000_000_000,
-      bestBid: assertDecimalStr("69199"),
-      bestAsk: assertDecimalStr("69201"),
-      spreadBps: assertDecimalStr("0.29"),
-      bidDepth05Pct: assertDecimalStr("500000"),
-      askDepth05Pct: assertDecimalStr("480000"),
-      obi05Pct: assertDecimalStr("12.4"),
-      bidDepth20Pct: assertDecimalStr("2000000"),
-      askDepth20Pct: assertDecimalStr("1900000"),
-      obi20Pct: assertDecimalStr("8.1"),
-      wallBandPct: assertDecimalStr("2"),
-      bidWallPrice: assertDecimalStr("68500"),
-      bidWallNotional: assertDecimalStr("1500000"),
-      askWallPrice: assertDecimalStr("70000"),
-      askWallNotional: assertDecimalStr("1800000"),
+    latestDerivatives: {
+      mark_price: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "mark_price",
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+        value: assertDecimalStr("69200"),
+      },
     },
-    recentLiquidations: [],
-    microstructureCoverage: null,
     pinnedCollectors: [],
     feedStatuses: [],
     downloadJobs: [],
@@ -498,9 +486,11 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     ensureTalariaWorkspaceChromeRegistered();
     const registeredPanels = sidePanels().filter((p) => p.id.startsWith("talaria."));
     expect(registeredPanels.map((p) => p.id)).toEqual([
+      TALARIA_SIDE_PANEL_IDS.watchlist,
       TALARIA_SIDE_PANEL_IDS.drafts,
       TALARIA_SIDE_PANEL_IDS.research,
       TALARIA_SIDE_PANEL_IDS.microstructure,
+      TALARIA_SIDE_PANEL_IDS.execution,
     ]);
     for (const panel of registeredPanels) {
       expect(panel.resizable).toBe(true);
@@ -533,7 +523,7 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     // Portal content shares live WorkbenchContext across all 3 panels
     expect(screen.getByTestId("panel-draft-inbox").textContent).toContain("AI Key Support @ 68000");
     expect(screen.getByTestId("panel-research")).toBeTruthy();
-    expect(screen.getByTestId("panel-orderbook-inspector").textContent).toContain("69199 / 69201");
+    expect(screen.getByTestId("panel-orderbook-inspector").textContent).toContain("69200");
     expect(screen.queryByTestId("panel-plugins-overlays")).toBeNull();
 
     // Reviewing draft updates unread badge to null when 0 pending drafts remain
@@ -903,12 +893,12 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(sigTab.textContent).toContain("交易信号");
 
     await waitFor(() => {
-      // Market Data has 5 raw subpanes + 1 native volume = 6 (no duplicated talaria.market.* rows!)
+      // Market Data has 3 raw subpanes + 1 native volume = 4 (no duplicated talaria.market.* rows!)
       expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
       expect(within(dialog).getByTestId("talaria-raw-subpane-row-oi")).toBeTruthy();
     });
     expect(within(dialog).queryByTestId("talaria-market-native-row-talaria.market.oi")).toBeNull();
-    expect(marketTab.textContent).toContain("6");
+    expect(marketTab.textContent).toContain("4");
     const volumeRowZh = within(dialog).getByTestId("talaria-native-row-volume");
     expect(volumeRowZh.textContent).toContain("内置");
     expect(volumeRowZh.textContent).not.toContain("仅看盘");
@@ -1278,8 +1268,6 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
         },
       ],
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       overlays: [],
@@ -2034,5 +2022,232 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       { pluginId: "structure.trading-range", enabled: true, params: { maxRanges: 4 } },
       { pluginId: "signal.liquidity-sweep", enabled: true, params: { requireChochOnly: false } },
     ]);
+  });
+
+  it("renders adaptive-level-commander bundle and toggles indicator.market-regime cleanly", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const gw = makeFakeGatewayClient();
+
+    let bundlePlugins: PluginDescriptor[] = [
+      {
+        manifest: { id: "indicator.market-regime", version: "0.1.0", kind: "indicator", displayName: "Market Regime & BFTR", paramsSchema: {} },
+        config: { pluginId: "indicator.market-regime", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.swing-key-level", version: "1.0.0", kind: "structure", displayName: "Swing Key Levels", paramsSchema: {} },
+        config: { pluginId: "structure.swing-key-level", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.bos-choch", version: "1.0.0", kind: "structure", displayName: "BOS / CHoCH", paramsSchema: {} },
+        config: { pluginId: "structure.bos-choch", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.nison-zones", version: "0.1.0", kind: "structure", displayName: "Nison Zones", paramsSchema: {} },
+        config: { pluginId: "structure.nison-zones", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "structure.trading-range", version: "0.1.0", kind: "structure", displayName: "Trading Range", paramsSchema: {} },
+        config: { pluginId: "structure.trading-range", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.three-line-break", version: "0.1.0", kind: "indicator", displayName: "Three-Line Break", paramsSchema: {} },
+        config: { pluginId: "indicator.three-line-break", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.renko-state", version: "0.1.0", kind: "indicator", displayName: "Renko State", paramsSchema: {} },
+        config: { pluginId: "indicator.renko-state", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+      {
+        manifest: { id: "indicator.kagi-state", version: "0.1.0", kind: "indicator", displayName: "Kagi State", paramsSchema: {} },
+        config: { pluginId: "indicator.kagi-state", enabled: false, params: {}, updatedTs: 1_700_000_000_000 },
+      },
+    ];
+
+    const nativeStudies: NativeIndicatorInfo[] = [
+      { type: "bar-overlap-efficiency", title: "Bar Overlap", supported: true, present: false },
+      { type: "choppiness-index", title: "CHOP", supported: true, present: false },
+      { type: "average-true-range", title: "ATR", supported: true, present: false },
+      { type: "disparity-index", title: "Disparity", supported: true, present: false },
+    ];
+    const activeNativeHandles = new Map<string, { id: string; nativeType: string; remove: () => void }>();
+
+    const origCreate = spy.createWorkspace;
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: Parameters<typeof origCreate>[1]) => {
+      const ws = origCreate(container, options);
+      const cell = ws.cells()[0]!;
+      const chartAny = cell.chart as unknown as {
+        availableNativeIndicators: () => Promise<NativeIndicatorInfo[]>;
+        indicators: () => Array<{ id: string; nativeType: string; remove: () => void }>;
+      };
+      chartAny.availableNativeIndicators = async () =>
+        nativeStudies.map((s) => ({
+          ...s,
+          present: activeNativeHandles.has(s.type),
+        }));
+      chartAny.indicators = () => Array.from(activeNativeHandles.values());
+      spy.addNativeIndicator.mockImplementation((type: string) => {
+        activeNativeHandles.set(type, {
+          id: `h-${type}`,
+          nativeType: type,
+          remove: () => {
+            activeNativeHandles.delete(type);
+          },
+        });
+      });
+      return ws;
+    });
+
+    const recordedUpdates: Array<readonly { pluginId: string; enabled: boolean; params: Record<string, unknown> }[]> = [];
+    const togglePluginsBatch = vi.fn(
+      async (updates: readonly { pluginId: string; enabled: boolean; params: Record<string, unknown> }[]) => {
+        recordedUpdates.push(updates);
+        bundlePlugins = bundlePlugins.map((p) => {
+          const hit = updates.find((u) => u.pluginId === p.manifest.id);
+          return hit
+            ? { ...p, config: { pluginId: hit.pluginId, enabled: hit.enabled, params: hit.params, updatedTs: 1_700_000_001_000 } }
+            : p;
+        });
+      },
+    );
+
+    const buildUi = () => (
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          theme: "dark",
+          plugins: bundlePlugins,
+          togglePluginsBatch,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gw}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>
+    );
+
+    const { rerender } = render(buildUi());
+    const override = topbarActionOverride("indicators")!;
+    await act(async () => {
+      override.run(spy.getContext());
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-card-adaptive-level-commander")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-bundle-count-adaptive-level-commander").textContent).toBe("0/12");
+    });
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-bundle-enable-adaptive-level-commander"));
+    });
+    expect(togglePluginsBatch).toHaveBeenCalledTimes(1);
+    expect(recordedUpdates[0]?.some((u) => u.pluginId === "indicator.market-regime" && u.enabled)).toBe(true);
+    rerender(buildUi());
+    await waitFor(() => {
+      expect(within(dialog).getByTestId("talaria-bundle-count-adaptive-level-commander").textContent).toBe("12/12");
+    });
+  });
+
+  it("registers topbar Watch button, syncs watched state + badge, and invokes toggleWatchInstrument", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const client = makeFakeGatewayClient();
+    const toggleWatchInstrument = vi.fn(async () => {});
+
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: VelaWorkspaceOptions) => {
+      const ws = spy.createWorkspace(container, options);
+      const watchBtn = document.createElement("button");
+      watchBtn.type = "button";
+      watchBtn.dataset.actionId = TALARIA_ACTION_IDS.toggleWatch;
+      ws.root.appendChild(watchBtn);
+      return ws;
+    });
+
+    const buildUi = (watched: boolean) => (
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          watchlists: watched
+            ? [
+                {
+                  watchlistId: "wl-human-favorites",
+                  name: "My Watchlist",
+                  source: "HUMAN",
+                  instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+                  createdTs: 1_700_000_000_000,
+                  updatedTs: 1_700_000_000_000,
+                  active: true,
+                },
+              ]
+            : [],
+          toggleWatchInstrument,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>
+    );
+
+    const { rerender, container } = render(buildUi(false));
+    const ctx = spy.getContext();
+    const watchAct = widgetActions("topbar", ctx).find((a) => a.id === TALARIA_ACTION_IDS.toggleWatch);
+    expect(watchAct).toBeDefined();
+
+    const btn = container.querySelector<HTMLButtonElement>(
+      `[data-action-id="${TALARIA_ACTION_IDS.toggleWatch}"]`,
+    )!;
+    expect(btn.dataset.watched).toBe("false");
+    expect(btn.classList.contains("is-watched")).toBe(false);
+    expect(spy.getBadge(TALARIA_SIDE_PANEL_IDS.watchlist)).toBeNull();
+    expect(screen.getByTestId("panel-watchlist")).toBeTruthy();
+
+    await act(async () => {
+      watchAct!.run(ctx);
+    });
+    expect(toggleWatchInstrument).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP");
+
+    rerender(buildUi(true));
+    await waitFor(() => {
+      expect(btn.dataset.watched).toBe("true");
+      expect(btn.getAttribute("aria-pressed")).toBe("true");
+      expect(btn.classList.contains("is-watched")).toBe(true);
+      expect(spy.getBadge(TALARIA_SIDE_PANEL_IDS.watchlist)).toBe(2);
+    });
+  });
+
+  it("registers all Talaria chrome icons with explicit 1em dimensions via svg16", () => {
+    ensureTalariaWorkspaceChromeRegistered();
+    const iconIds = [
+      "talaria-watchlist",
+      "talaria-watch-star",
+      "talaria-drafts",
+      "talaria-research",
+      "talaria-microstructure",
+      "talaria-execution",
+      "talaria-downloads",
+      "talaria-connect",
+      "talaria-snapshot",
+      "talaria-stop",
+      "talaria-bell",
+    ];
+    for (const id of iconIds) {
+      const markup = iconMarkup(id);
+      expect(markup).not.toBeNull();
+      expect(markup).toContain('viewBox="0 0 16 16"');
+      expect(markup).toContain('width="1em"');
+      expect(markup).toContain('height="1em"');
+    }
   });
 });

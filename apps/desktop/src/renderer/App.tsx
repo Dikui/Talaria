@@ -2,14 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+  MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   assertDecimalStr,
-  liquidationDedupKey,
   resolveAlertStatus,
+  type AgentReplayDecisionInput,
+  type AgentReplayRequest,
+  type AgentReplaySessionRecord,
+  type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
   type AuditRecord,
+  type BacktestJobRecord,
+  type BacktestJobSummary,
+  type BacktestReport,
+  type BacktestRequest,
   type BarRecord,
   type ChartOverlay,
   type ClearViewingCacheResult,
@@ -24,30 +32,40 @@ import {
   type DesktopNotificationConfig,
   type DownloadJob,
   type EvidenceSnapshot,
+  type ExecutionIntervention,
+  type ExecutionInterventionReceipt,
   type FeedStreamStatus,
   type IncrementalSyncResult,
   type IndicatorOperand,
   type Instrument,
-  type LiquidationRecord,
+  type LedgerTransfer,
   type LocalDatasetSummary,
   type MarketBriefing,
-  type MicrostructureCoverageNotice,
   type NotificationDomain,
-  type OrderBookSummaryRecord,
+  type ObservationWatchlist,
   type OutputSource,
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
+  type PositionRound,
   type ProposalDraft,
+  type ReconciliationReport,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type SetWebhookConfigInput,
+  type SizingDecision,
+  type SizingPreviewRequest,
   type SnapshotReplayPayload,
+  type SubAccountConfig,
+  type SubAccountSummary,
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type SystemTradingMode,
   type Timeframe,
+  type TradeJournalEntry,
+  type TradeJournalSummary,
+  type TradePlanPayload,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
   type UpdateWakeupStatusInput,
@@ -69,7 +87,9 @@ import {
   type NotificationDedupState,
 } from "../shared/notification-payload.js";
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
+import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
+import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
   SystemHealthPanel,
   computeStatusbarHealthIndicator,
@@ -88,22 +108,28 @@ import {
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
   type WorkbenchTheme,
+  type WorkbenchWorkspaceMode,
 } from "./context/WorkbenchContext.js";
 import {
   computeTailLagSummary,
   detectOhlcvBarGaps,
   formatCompactDuration,
   mergeDerivativeRecords,
-  mergeLiquidationRecords,
-  mergeOrderBookSummaries,
   summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
-import { formatLocalMinuteLabel } from "./lib/format.js";
+import {
+  formatDisplayPrice,
+  formatFundingPct,
+  formatLocalMinuteLabel,
+  formatReadableDecimal,
+} from "./lib/format.js";
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
+  type PatchWatchlistPayload,
   type PluginDescriptor,
+  type ReviewDraftOptions,
   type TalariaGatewayClient,
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
@@ -151,8 +177,6 @@ interface MarketRuntimeState {
   readonly overlays: readonly ChartOverlay[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives: readonly DerivativeRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
   readonly lastPluginCutoffTs?: Readonly<Record<string, number>>;
 }
 
@@ -166,8 +190,6 @@ interface ReplayRuntimeState extends ChartPaneReplayBinding {
   readonly triggerOverlay: ChartOverlay | null;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives: readonly DerivativeRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
 }
 
 function resolveReplayMarkerBar(
@@ -247,8 +269,6 @@ function buildReplayState(
     triggerOverlay,
     latestDerivatives,
     derivatives: payload.derivatives ?? [],
-    orderBookSummaries: payload.orderBookSummaries ?? [],
-    liquidations: payload.liquidations ?? [],
   };
 }
 
@@ -290,8 +310,6 @@ const EMPTY_MARKET_RUNTIME_STATE: MarketRuntimeState = {
   overlays: [],
   latestDerivatives: {},
   derivatives: [],
-  orderBookSummaries: [],
-  liquidations: [],
   lastPluginCutoffTs: {},
 };
 
@@ -390,17 +408,6 @@ function reconcileOverlays(
   return mergeOverlays(persisted, unpersistedScript);
 }
 
-function extendTsBounds(
-  earliest: number | undefined,
-  latest: number | undefined,
-  ts: number,
-): { readonly earliest: number; readonly latest: number } {
-  return {
-    earliest: earliest !== undefined ? Math.min(earliest, ts) : ts,
-    latest: latest !== undefined ? Math.max(latest, ts) : ts,
-  };
-}
-
 function isAbortError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
     return false;
@@ -440,6 +447,20 @@ export function App({
   const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
+  const [subAccounts, setSubAccounts] = useState<readonly SubAccountConfig[]>([]);
+  const [activeSubAccountId, setActiveSubAccountId] = useState<string>("paper-default");
+  const activeSubAccountIdRef = useRef<string>(activeSubAccountId);
+  activeSubAccountIdRef.current = activeSubAccountId;
+  const [accountSummary, setAccountSummary] = useState<SubAccountSummary | null>(null);
+  const [executionRounds, setExecutionRounds] = useState<readonly PositionRound[]>([]);
+  const [ledgerTransfers, setLedgerTransfers] = useState<readonly LedgerTransfer[]>([]);
+  const [tradeJournalEntries, setTradeJournalEntries] = useState<readonly TradeJournalEntry[]>([]);
+  const [tradeJournalSummary, setTradeJournalSummary] = useState<TradeJournalSummary | null>(null);
+  const [reconciliationReports, setReconciliationReports] = useState<
+    readonly ReconciliationReport[]
+  >([]);
+  const [activeBacktestReplay, setActiveBacktestReplay] = useState<BacktestReport | null>(null);
+  const [activeWorkspaceMode, setActiveWorkspaceMode] = useState<WorkbenchWorkspaceMode>("trade");
   const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
     NOOP_HEALTH_READER.getSummary(),
   );
@@ -561,11 +582,8 @@ export function App({
     };
   }, []);
 
-  const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
-  const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
-  const [microstructureCoverage, setMicrostructureCoverage] =
-    useState<MicrostructureCoverageNotice | null>(null);
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
+  const [watchlists, setWatchlists] = useState<readonly ObservationWatchlist[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
@@ -618,8 +636,6 @@ export function App({
     overlays,
     latestDerivatives,
     derivatives,
-    orderBookSummaries,
-    liquidations,
   } = marketData;
   const loadedMarket = marketData.loadedMarket ?? activeMarket;
 
@@ -835,12 +851,7 @@ export function App({
               break;
             }
           }
-          const incomingObs = barsView.orderBookSummaries ?? [];
-          const incomingLiqs = barsView.liquidations ?? [];
-          const hasPotentialAux =
-            barsView.derivatives.length > 0 ||
-            incomingObs.length > 0 ||
-            incomingLiqs.length > 0;
+          const hasPotentialAux = barsView.derivatives.length > 0;
           if (!hasDelta && !hasPotentialAux) {
             return;
           }
@@ -851,28 +862,14 @@ export function App({
               cur.derivatives,
               barsView.derivatives,
             );
-            const nextObs = mergeOrderBookSummaries(cur.orderBookSummaries, incomingObs);
-            const nextLiqs = mergeLiquidationRecords(
-              cur.liquidations,
-              incomingLiqs,
-              liquidationDedupKey,
-            );
             const derivChanged =
               nextDerivatives !== cur.derivatives &&
               (nextDerivatives.length !== cur.derivatives.length ||
                 nextDerivatives.some((r, i) => r !== cur.derivatives[i]));
-            const obChanged =
-              nextObs !== cur.orderBookSummaries &&
-              (nextObs.length !== cur.orderBookSummaries.length ||
-                nextObs.some((r, i) => r !== cur.orderBookSummaries[i]));
-            const liqChanged =
-              nextLiqs !== cur.liquidations &&
-              (nextLiqs.length !== cur.liquidations.length ||
-                nextLiqs.some((r, i) => r !== cur.liquidations[i]));
-            if (derivChanged || obChanged || liqChanged) {
+            if (derivChanged) {
               auxChanged = true;
             }
-            if (!hasDelta && !derivChanged && !obChanged && !liqChanged) {
+            if (!hasDelta && !derivChanged) {
               return cur;
             }
             let nextBars = cur.bars;
@@ -904,8 +901,6 @@ export function App({
               ...cur,
               bars: nextBars,
               derivatives: nextDerivatives,
-              orderBookSummaries: nextObs,
-              liquidations: nextLiqs,
             };
           });
           if (hasDelta || auxChanged) {
@@ -948,27 +943,9 @@ export function App({
     async (targetInstrumentId: string) => {
       const seq = ++focusMetaSeqRef.current;
       try {
-        const [alertList, microState] = await Promise.all([
-          gatewayClient.listAlertRules(targetInstrumentId),
-          gatewayClient.getMicrostructureState
-            ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-                instrumentId: targetInstrumentId,
-                latestOrderBook: null,
-                recentLiquidations: [] as readonly LiquidationRecord[],
-                coverage: null,
-              }))
-            : Promise.resolve({
-                instrumentId: targetInstrumentId,
-                latestOrderBook: null,
-                recentLiquidations: [] as readonly LiquidationRecord[],
-                coverage: null,
-              }),
-        ]);
+        const alertList = await gatewayClient.listAlertRules(targetInstrumentId);
         if (seq !== focusMetaSeqRef.current) return;
         setAlerts(alertList);
-        setLatestOrderBook(microState.latestOrderBook);
-        setRecentLiquidations(microState.recentLiquidations);
-        setMicrostructureCoverage(microState.coverage);
       } catch {
         // Keep existing snapshot on transient metadata error
       }
@@ -1035,14 +1012,9 @@ export function App({
           loadingMoreHistory: false,
           hasMoreHistory: true,
           ...(instrumentChanged
-            ? { latestDerivatives: {}, derivatives: [], orderBookSummaries: [], liquidations: [] }
+            ? { latestDerivatives: {}, derivatives: [] }
             : {}),
         }));
-      }
-      if (instrumentChanged) {
-        setLatestOrderBook(null);
-        setRecentLiquidations([]);
-        setMicrostructureCoverage(null);
       }
       setErrorBanner(null);
 
@@ -1074,14 +1046,6 @@ export function App({
           : Promise.resolve(null),
         instrumentChanged && gatewayClient.getLatestDerivatives
           ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
-          : Promise.resolve(null),
-        instrumentChanged && gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [] as readonly LiquidationRecord[],
-              coverage: null,
-            }))
           : Promise.resolve(null),
         gatewayClient.getFeedStatuses
           ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
@@ -1125,27 +1089,9 @@ export function App({
               ? {
                   latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives },
                   derivatives: mergeDerivativeRecords(barsView.derivatives, cur.derivatives),
-                  orderBookSummaries: mergeOrderBookSummaries(
-                    barsView.orderBookSummaries ?? [],
-                    cur.orderBookSummaries,
-                  ),
-                  liquidations: mergeLiquidationRecords(
-                    barsView.liquidations ?? [],
-                    cur.liquidations,
-                    liquidationDedupKey,
-                  ),
                 }
               : {
                   derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
-                  orderBookSummaries: mergeOrderBookSummaries(
-                    cur.orderBookSummaries,
-                    barsView.orderBookSummaries ?? [],
-                  ),
-                  liquidations: mergeLiquidationRecords(
-                    cur.liquidations,
-                    barsView.liquidations ?? [],
-                    liquidationDedupKey,
-                  ),
                 }),
           }));
           syncFallbackFocusedStream();
@@ -1166,7 +1112,6 @@ export function App({
           overlayList,
           alertList,
           latestDerivMap,
-          microState,
           feedStatusList,
         ] = await secondaryPromise;
         if (signal.aborted || reqSeq !== marketReqSeqRef.current) {
@@ -1193,27 +1138,10 @@ export function App({
                   derivatives: mergeDerivativeRecords(cur.derivatives, latestDerivRecords),
                 }
               : {}),
-            ...(microState !== null
-              ? {
-                  orderBookSummaries: microState.latestOrderBook
-                    ? mergeOrderBookSummaries(cur.orderBookSummaries, [microState.latestOrderBook])
-                    : cur.orderBookSummaries,
-                  liquidations: mergeLiquidationRecords(
-                    cur.liquidations,
-                    microState.recentLiquidations,
-                    liquidationDedupKey,
-                  ),
-                }
-              : {}),
           };
         });
         if (alertList !== null) {
           setAlerts(alertList);
-        }
-        if (microState !== null) {
-          setLatestOrderBook(microState.latestOrderBook);
-          setRecentLiquidations(microState.recentLiquidations);
-          setMicrostructureCoverage(microState.coverage);
         }
         if (feedStatusList !== null) {
           setFeedStatuses(feedStatusList);
@@ -1231,6 +1159,20 @@ export function App({
     },
     [gatewayClient, syncFallbackFocusedStream],
   );
+
+  const fetchMergedAudits = useCallback(async (): Promise<readonly AuditRecord[]> => {
+    const [recent, denied] = await Promise.all([
+      gatewayClient.listAuditRecords(100),
+      gatewayClient
+        .listAuditRecords(50, { decision: "DENY" })
+        .catch(() => [] as readonly AuditRecord[]),
+    ]);
+    const byId = new Map<string, AuditRecord>();
+    for (const item of [...recent, ...denied]) {
+      byId.set(item.requestId, item);
+    }
+    return Array.from(byId.values()).sort((a, b) => b.tsUtc - a.tsUtc);
+  }, [gatewayClient]);
 
   const refreshAll = useCallback(async () => {
     const reqSeq = ++marketReqSeqRef.current;
@@ -1305,8 +1247,8 @@ export function App({
         feedStatusList,
         downloadJobList,
         viewingCacheStatsRes,
-        microState,
         pinnedState,
+        watchlistList,
         wakeupFocusRes,
         wakeupListRes,
         webhookStateRes,
@@ -1332,7 +1274,7 @@ export function App({
         gatewayClient.listSnapshots
           ? gatewayClient.listSnapshots({ limit: 50 }).catch(() => [])
           : Promise.resolve([] as readonly EvidenceSnapshot[]),
-        gatewayClient.listAuditRecords(20),
+        fetchMergedAudits(),
         gatewayClient.getSystemState(),
         gatewayClient.getLatestDerivatives
           ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
@@ -1346,22 +1288,12 @@ export function App({
         gatewayClient.getViewingCacheStats
           ? gatewayClient.getViewingCacheStats().catch(() => null)
           : Promise.resolve(null as ViewingCacheStats | null),
-        gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [],
-              coverage: null,
-            }))
-          : Promise.resolve({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [] as readonly LiquidationRecord[],
-              coverage: null,
-            }),
         gatewayClient.listPinnedCollectors
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
+        gatewayClient.listWatchlists
+          ? gatewayClient.listWatchlists().catch(() => [] as readonly ObservationWatchlist[])
+          : Promise.resolve([] as readonly ObservationWatchlist[]),
         gatewayClient.getActiveWakeupFocus
           ? gatewayClient.getActiveWakeupFocus(false).catch(() => ({
               status: "IDLE" as const,
@@ -1402,10 +1334,8 @@ export function App({
       ) {
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
-      setLatestOrderBook(microState.latestOrderBook);
-      setRecentLiquidations(microState.recentLiquidations);
-      setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
+      setWatchlists(watchlistList);
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
@@ -1431,6 +1361,7 @@ export function App({
       knownDownloadJobIdsRef.current = new Set(downloadJobList.map((j) => j.jobId));
       setDownloadJobs(downloadJobList);
       setViewingCacheStats(viewingCacheStatsRes);
+      void refreshExecutionState();
       bootstrappedRef.current = true;
 
       const [barsView, chartState] = await Promise.all([barsPromise, chartStatePromise]);
@@ -1450,15 +1381,6 @@ export function App({
         barsView.derivatives,
         Object.values(latestDerivMap).filter((rec): rec is DerivativeRecord => Boolean(rec)),
       );
-      const mergedOrderBookRecords = mergeOrderBookSummaries(
-        barsView.orderBookSummaries ?? [],
-        microState.latestOrderBook ? [microState.latestOrderBook] : [],
-      );
-      const mergedLiquidationRecords = mergeLiquidationRecords(
-        barsView.liquidations ?? [],
-        microState.recentLiquidations,
-        liquidationDedupKey,
-      );
       marketBarsRef.current = barsView.bars;
       marketLoadingRef.current = false;
       loadedMarketRef.current = {
@@ -1475,8 +1397,6 @@ export function App({
         },
         latestDerivatives: mergedDerivs,
         derivatives: mergedDerivRecords,
-        orderBookSummaries: mergedOrderBookRecords,
-        liquidations: mergedLiquidationRecords,
         seriesByPlugin: chartState.seriesByPlugin,
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
         overlays: mergeOverlays(overlayList, chartState.overlays),
@@ -1495,7 +1415,7 @@ export function App({
         marketAbortRef.current = null;
       }
     }
-  }, [gatewayClient, setInstrumentId, syncFallbackFocusedStream]);
+  }, [fetchMergedAudits, gatewayClient, setInstrumentId, syncFallbackFocusedStream]);
 
   useEffect(() => {
     if (bootstrappedClientRef.current !== gatewayClient) {
@@ -1634,77 +1554,21 @@ export function App({
               marketReqSeqRef.current,
             );
           }
-        } else if (event.type === "market.liquidation") {
-          if (replaying) return;
-          if (event.record.instrumentId === market.instrumentId) {
-            setMarketData((cur) => ({
-              ...cur,
-              liquidations: mergeLiquidationRecords(
-                cur.liquidations,
-                [event.record],
-                liquidationDedupKey,
-              ),
-            }));
-            setRecentLiquidations((prev) => {
-              const next = [...prev];
-              const key = liquidationDedupKey(event.record);
-              const existingIdx = next.findIndex((item) => liquidationDedupKey(item) === key);
-              if (existingIdx >= 0) {
-                next[existingIdx] = event.record;
-              } else {
-                next.push(event.record);
-              }
-              next.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
-              return next.slice(-50);
-            });
-            setMicrostructureCoverage((prev) => {
-              if (!prev) return prev;
-              const bounds = extendTsBounds(
-                prev.earliestLiquidationTs,
-                prev.latestLiquidationTs,
-                event.record.tsEvent,
-              );
-              return {
-                ...prev,
-                earliestLiquidationTs: bounds.earliest,
-                latestLiquidationTs: bounds.latest,
-              };
-            });
-          }
-        } else if (event.type === "market.orderbook_summary") {
-          if (replaying) return;
-          if (event.record.instrumentId === market.instrumentId) {
-            setMarketData((cur) => ({
-              ...cur,
-              orderBookSummaries: mergeOrderBookSummaries(cur.orderBookSummaries, [event.record]),
-            }));
-            setLatestOrderBook((prev) => {
-              if (
-                !prev ||
-                event.record.tsEvent > prev.tsEvent ||
-                (event.record.tsEvent === prev.tsEvent &&
-                  event.record.tsAvailable >= prev.tsAvailable)
-              ) {
-                return event.record;
-              }
-              return prev;
-            });
-            setMicrostructureCoverage((prev) => {
-              if (!prev) return prev;
-              const bounds = extendTsBounds(
-                prev.earliestOrderBookTs,
-                prev.latestOrderBookTs,
-                event.record.tsEvent,
-              );
-              return {
-                ...prev,
-                earliestOrderBookTs: bounds.earliest,
-                latestOrderBookTs: bounds.latest,
-              };
-            });
-          }
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);
+        } else if (event.type === "watchlist.updated") {
+          setWatchlists((prev) => {
+            if (!event.watchlist.active) {
+              return prev.filter((wl) => wl.watchlistId !== event.watchlist.watchlistId);
+            }
+            const idx = prev.findIndex((wl) => wl.watchlistId === event.watchlist.watchlistId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = event.watchlist;
+              return next;
+            }
+            return [event.watchlist, ...prev];
+          });
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -1921,6 +1785,17 @@ export function App({
           }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
+          void refreshExecutionState();
+        } else if (
+          event.type === "execution.round_updated" ||
+          event.type === "execution.order_updated" ||
+          event.type === "execution.fill" ||
+          event.type === "execution.ledger_posted" ||
+          event.type === "execution.intervention" ||
+          event.type === "execution.journal_recorded" ||
+          event.type === "execution.reconciliation"
+        ) {
+          void refreshExecutionState();
         } else if (event.type === "system.health") {
           setSystemHealth(event.summary);
         } else if (event.type === "system.anomaly") {
@@ -2309,14 +2184,72 @@ export function App({
     });
   }, [briefings, gatewayClient, overlays, runMutation]);
 
+  const refreshExecutionState = useCallback(
+    async (subIdOverride?: string) => {
+      const targetSub = subIdOverride ?? activeSubAccountIdRef.current ?? "paper-default";
+      try {
+        const [
+          accounts,
+          summary,
+          rounds,
+          transfers,
+          journal,
+          journalSum,
+          reconcileList,
+          sysState,
+          mergedAudits,
+        ] = await Promise.all([
+          gatewayClient.listSubAccounts ? gatewayClient.listSubAccounts().catch(() => []) : Promise.resolve([]),
+          gatewayClient.getAccountSummary
+            ? gatewayClient.getAccountSummary(targetSub).catch(() => null)
+            : Promise.resolve(null),
+          gatewayClient.listExecutionRounds
+            ? gatewayClient.listExecutionRounds({ subAccountId: targetSub }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.listLedgerTransfers
+            ? gatewayClient.listLedgerTransfers({ subAccountId: targetSub, limit: 100 }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.listTradeJournal
+            ? gatewayClient.listTradeJournal({ subAccountId: targetSub, limit: 100 }).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.getTradeJournalSummary
+            ? gatewayClient.getTradeJournalSummary(targetSub).catch(() => null)
+            : Promise.resolve(null),
+          gatewayClient.listReconciliationReports
+            ? gatewayClient.listReconciliationReports(targetSub, 20).catch(() => [])
+            : Promise.resolve([]),
+          gatewayClient.getSystemState().catch(() => null),
+          fetchMergedAudits().catch(() => null),
+        ]);
+        setSubAccounts(accounts);
+        setAccountSummary(summary);
+        setExecutionRounds(rounds);
+        setLedgerTransfers(transfers);
+        setTradeJournalEntries(journal);
+        setTradeJournalSummary(journalSum);
+        setReconciliationReports(reconcileList);
+        if (sysState) {
+          setSystemMode(sysState.mode);
+        }
+        if (mergedAudits) {
+          setAudits(mergedAudits);
+        }
+      } catch {
+        // Execution state reads fail softly when running against a read-only mock
+      }
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
   const reviewDraft = useCallback(
-    async (draftId: string, decision: "APPROVED" | "REJECTED") => {
-      await runMutation(async () => {
-        await gatewayClient.reviewDraft(draftId, decision);
+    async (draftId: string, decision: "APPROVED" | "REJECTED", options?: ReviewDraftOptions) => {
+      setErrorBanner(null);
+      try {
+        await gatewayClient.reviewDraft(draftId, decision, options);
         const market = activeMarketRef.current;
         const [draftList, auditList, overlayList] = await Promise.all([
           gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
-          gatewayClient.listAuditRecords(20),
+          fetchMergedAudits(),
           gatewayClient.listOverlays(market.instrumentId, market.timeframe),
         ]);
         setDrafts(draftList);
@@ -2325,9 +2258,15 @@ export function App({
           ...cur,
           overlays: reconcileOverlays(overlayList, cur.overlays),
         }));
-      });
+        void refreshExecutionState();
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        if (error instanceof GatewayHttpError && error.code === "DRAFT_STALE") {
+          throw error;
+        }
+      }
     },
-    [gatewayClient, runMutation],
+    [fetchMergedAudits, gatewayClient, refreshExecutionState],
   );
 
   const createAlertRule = useCallback(
@@ -2497,6 +2436,7 @@ export function App({
   const inspectSnapshot = useCallback(
     async (snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta) => {
       setErrorBanner(null);
+      setActiveBacktestReplay(null);
       try {
         if (gatewayClient.replaySnapshot) {
           const payload = await gatewayClient.replaySnapshot(snapshotId);
@@ -2578,8 +2518,6 @@ export function App({
         cutoffTs: Date.now(),
         limitBars,
         includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
         reason: "MANUAL_VIEW",
         ...(pluginInstances.length > 0 ? { pluginInstances } : {}),
       });
@@ -2779,6 +2717,141 @@ export function App({
     [gatewayClient, pinnedCollectors, runMutation],
   );
 
+  const upsertWatchlistState = useCallback((saved: ObservationWatchlist) => {
+    setWatchlists((prev) => {
+      if (!saved.active) {
+        return prev.filter((wl) => wl.watchlistId !== saved.watchlistId);
+      }
+      const idx = prev.findIndex((wl) => wl.watchlistId === saved.watchlistId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
+      return [saved, ...prev];
+    });
+  }, []);
+
+  const autoPinPerpetualsIfSpace = useCallback(
+    async (candidateIds: readonly string[]) => {
+      if (candidateIds.length === 0) return;
+      const availableSlots = MAX_PINNED_COLLECTORS - pinnedCollectors.length;
+      if (availableSlots <= 0) return;
+      const toPin: string[] = [];
+      for (const candidateId of candidateIds) {
+        if (pinnedCollectors.includes(candidateId) || toPin.includes(candidateId)) continue;
+        const inst = instruments.find((i) => i.instrumentId === candidateId);
+        if (inst?.contractType === "perpetual") {
+          toPin.push(candidateId);
+          if (toPin.length >= availableSlots) break;
+        }
+      }
+      if (toPin.length === 0) return;
+      try {
+        if (gatewayClient.addPinnedCollectors) {
+          const res = await gatewayClient.addPinnedCollectors(toPin);
+          setPinnedCollectors(res.instrumentIds);
+        } else if (gatewayClient.setPinnedCollectors) {
+          const res = await gatewayClient.setPinnedCollectors([...pinnedCollectors, ...toPin]);
+          setPinnedCollectors(res.instrumentIds);
+        }
+      } catch {
+        // Auto-pin is best-effort; watchlist update still stands.
+      }
+    },
+    [gatewayClient, instruments, pinnedCollectors],
+  );
+
+  const toggleWatchInstrument = useCallback(
+    async (targetInstrumentId: string) => {
+      const normalized = targetInstrumentId.trim();
+      if (!normalized) return;
+      await runMutation(async () => {
+        if (!gatewayClient.upsertWatchlist || !gatewayClient.patchWatchlist) return;
+        const humanLists = watchlists.filter((wl) => wl.active && wl.source === "HUMAN");
+        const containingLists = humanLists.filter((wl) => wl.instrumentIds.includes(normalized));
+        if (containingLists.length > 0) {
+          for (const wl of containingLists) {
+            const saved = await gatewayClient.patchWatchlist(wl.watchlistId, {
+              removeInstrumentIds: [normalized],
+            });
+            upsertWatchlistState(saved);
+          }
+        } else {
+          const preferred =
+            humanLists.find((wl) => wl.watchlistId === "wl-human-favorites") ?? humanLists[0];
+          const saved = preferred
+            ? await gatewayClient.patchWatchlist(preferred.watchlistId, {
+                addInstrumentIds: [normalized],
+              })
+            : await gatewayClient.upsertWatchlist({
+                watchlistId: "wl-human-favorites",
+                name: locale === "zh-CN" ? "我的关注" : "My Watchlist",
+                instrumentIds: [normalized],
+              });
+          upsertWatchlistState(saved);
+          await autoPinPerpetualsIfSpace([normalized]);
+        }
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
+  );
+
+  const createHumanWatchlist = useCallback(
+    async (
+      name: string,
+      instrumentIds: readonly string[] = [],
+    ): Promise<ObservationWatchlist | null> => {
+      const trimmed = name.trim();
+      if (!trimmed || !gatewayClient.upsertWatchlist) return null;
+      let created: ObservationWatchlist | null = null;
+      await runMutation(async () => {
+        created = await gatewayClient.upsertWatchlist!({
+          name: trimmed,
+          instrumentIds: [...instrumentIds],
+        });
+        upsertWatchlistState(created);
+        await autoPinPerpetualsIfSpace(created.instrumentIds);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+      return created;
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+  );
+
+  const updateHumanWatchlist = useCallback(
+    async (
+      watchlistId: string,
+      patch: PatchWatchlistPayload,
+    ): Promise<ObservationWatchlist | null> => {
+      if (!gatewayClient.patchWatchlist) return null;
+      let updated: ObservationWatchlist | null = null;
+      await runMutation(async () => {
+        updated = await gatewayClient.patchWatchlist!(watchlistId, patch);
+        upsertWatchlistState(updated);
+        if (patch.addInstrumentIds && patch.addInstrumentIds.length > 0) {
+          await autoPinPerpetualsIfSpace(patch.addInstrumentIds);
+        }
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+      return updated;
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+  );
+
+  const deactivateHumanWatchlist = useCallback(
+    async (watchlistId: string): Promise<void> => {
+      if (!gatewayClient.deactivateWatchlist) return;
+      await runMutation(async () => {
+        const deactivated = await gatewayClient.deactivateWatchlist!(watchlistId);
+        upsertWatchlistState(deactivated);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, runMutation, upsertWatchlistState],
+  );
+
   const loadMoreHistory = useCallback(
     async (explicitBeforeTs?: number) => {
       if (focusedReplayRef.current) return;
@@ -2832,15 +2905,6 @@ export function App({
             ...cur,
             bars: merged,
             derivatives: mergeDerivativeRecords(cur.derivatives, olderView.derivatives),
-            orderBookSummaries: mergeOrderBookSummaries(
-              cur.orderBookSummaries,
-              olderView.orderBookSummaries ?? [],
-            ),
-            liquidations: mergeLiquidationRecords(
-              cur.liquidations,
-              olderView.liquidations ?? [],
-              liquidationDedupKey,
-            ),
           };
         });
 
@@ -2907,6 +2971,215 @@ export function App({
     },
     [gatewayClient],
   );
+
+  const setTradingModeAction = useCallback(
+    async (mode: SystemTradingMode, reason: string) => {
+      if (!gatewayClient.setTradingMode) return;
+      await runMutation(async () => {
+        const res = await gatewayClient.setTradingMode!(mode, reason);
+        setSystemMode(res.mode);
+        await refreshExecutionState();
+      });
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const upsertSubAccountAction = useCallback(
+    async (config: SubAccountConfig): Promise<SubAccountConfig | null> => {
+      if (!gatewayClient.upsertSubAccount) return null;
+      let updated: SubAccountConfig | null = null;
+      await runMutation(async () => {
+        updated = await gatewayClient.upsertSubAccount!(config);
+        await refreshExecutionState();
+      });
+      return updated;
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const previewPositionSizing = useCallback(
+    async (request: SizingPreviewRequest): Promise<SizingDecision | null> => {
+      if (!gatewayClient.previewSizing) return null;
+      return gatewayClient.previewSizing(request);
+    },
+    [gatewayClient],
+  );
+
+  const submitTradePlanDraft = useCallback(
+    async (input: {
+      readonly instrumentId: string;
+      readonly title: string;
+      readonly rationale: string;
+      readonly payload: TradePlanPayload;
+    }): Promise<ProposalDraft | null> => {
+      if (!gatewayClient.submitDraft || !gatewayClient.freezeSnapshot) {
+        return null;
+      }
+      let created: ProposalDraft | null = null;
+      await runMutation(async () => {
+        const market = activeMarketRef.current;
+        const cutoffTs =
+          marketBarsRef.current.length > 0
+            ? marketBarsRef.current[marketBarsRef.current.length - 1]!.tsEvent
+            : Date.now();
+        const snap = await gatewayClient.freezeSnapshot!({
+          instrumentId: input.instrumentId,
+          timeframe: market.timeframe,
+          cutoffTs,
+          limitBars: 120,
+          includeDerivatives: false,
+          reason: "MANUAL_VIEW",
+        });
+        created = await gatewayClient.submitDraft!({
+          instrumentId: input.instrumentId,
+          snapshotId: snap.snapshotId,
+          kind: "trade_plan",
+          title: input.title,
+          rationale: input.rationale,
+          evidenceRefs: [`${snap.snapshotId}#bar`],
+          payload: { ...input.payload, snapshotId: snap.snapshotId },
+          source: "HUMAN",
+        });
+        const draftList = await gatewayClient.listDrafts(undefined, "PENDING_REVIEW");
+        setDrafts(draftList);
+      });
+      return created;
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const interveneExecutionAction = useCallback(
+    async (intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt | null> => {
+      if (!gatewayClient.interveneExecution) return null;
+      let receipt: ExecutionInterventionReceipt | null = null;
+      await runMutation(async () => {
+        receipt = await gatewayClient.interveneExecution!(intervention);
+        await refreshExecutionState();
+      });
+      return receipt;
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const reconcileExecutionVenueAction = useCallback(
+    async (subAccountId?: string) => {
+      if (!gatewayClient.reconcileExecutionVenue) return;
+      await runMutation(async () => {
+        await gatewayClient.reconcileExecutionVenue!(subAccountId ?? activeSubAccountIdRef.current);
+        await refreshExecutionState();
+      });
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const submitBacktestJobAction = useCallback(
+    async (request: BacktestRequest): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.submitBacktestJob) {
+        throw new Error("Backtest submission API not configured");
+      }
+      const job = await gatewayClient.submitBacktestJob(request);
+      void fetchMergedAudits().then(setAudits).catch(() => {});
+      return job;
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
+  const listBacktestJobsAction = useCallback(
+    async (limit?: number): Promise<readonly BacktestJobSummary[]> => {
+      if (!gatewayClient.listBacktestJobs) return [];
+      return gatewayClient.listBacktestJobs(limit);
+    },
+    [gatewayClient],
+  );
+
+  const getBacktestJobAction = useCallback(
+    async (jobId: string): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.getBacktestJob) {
+        throw new Error("Backtest query API not configured");
+      }
+      return gatewayClient.getBacktestJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const cancelBacktestJobAction = useCallback(
+    async (jobId: string): Promise<BacktestJobRecord> => {
+      if (!gatewayClient.cancelBacktestJob) {
+        throw new Error("Backtest cancel API not configured");
+      }
+      return gatewayClient.cancelBacktestJob(jobId);
+    },
+    [gatewayClient],
+  );
+
+  const createAgentReplaySessionAction = useCallback(
+    async (request: AgentReplayRequest): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.createAgentReplaySession) {
+        throw new Error("Agent replay creation API not configured");
+      }
+      const session = await gatewayClient.createAgentReplaySession(request);
+      void fetchMergedAudits().then(setAudits).catch(() => {});
+      return session;
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
+  const listAgentReplaySessionsAction = useCallback(
+    async (limit?: number): Promise<readonly AgentReplaySessionSummary[]> => {
+      if (!gatewayClient.listAgentReplaySessions) return [];
+      return gatewayClient.listAgentReplaySessions(limit);
+    },
+    [gatewayClient],
+  );
+
+  const getAgentReplaySessionAction = useCallback(
+    async (sessionId: string): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.getAgentReplaySession) {
+        throw new Error("Agent replay query API not configured");
+      }
+      return gatewayClient.getAgentReplaySession(sessionId);
+    },
+    [gatewayClient],
+  );
+
+  const submitAgentReplayDecisionAction = useCallback(
+    async (
+      sessionId: string,
+      decision: AgentReplayDecisionInput,
+    ): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.submitAgentReplayDecision) {
+        throw new Error("Agent replay decision API not configured");
+      }
+      const session = await gatewayClient.submitAgentReplayDecision(sessionId, decision);
+      void fetchMergedAudits().then(setAudits).catch(() => {});
+      return session;
+    },
+    [fetchMergedAudits, gatewayClient],
+  );
+
+  const cancelAgentReplaySessionAction = useCallback(
+    async (sessionId: string): Promise<AgentReplaySessionRecord> => {
+      if (!gatewayClient.cancelAgentReplaySession) {
+        throw new Error("Agent replay cancel API not configured");
+      }
+      return gatewayClient.cancelAgentReplaySession(sessionId);
+    },
+    [gatewayClient],
+  );
+
+  const enterBacktestTradeReplay = useCallback(
+    (report: BacktestReport) => {
+      if (focusedReplayRef.current) {
+        exitSnapshotReplay();
+      }
+      setActiveBacktestReplay(report);
+    },
+    [exitSnapshotReplay],
+  );
+
+  const exitBacktestTradeReplay = useCallback(() => {
+    setActiveBacktestReplay(null);
+  }, []);
 
   const navigateToTimestamp = useCallback(
     async (
@@ -3313,10 +3586,6 @@ export function App({
     ? focusedReplay.latestDerivatives
     : latestDerivatives;
   const focusedEffectiveDerivatives = focusedReplay ? focusedReplay.derivatives : derivatives;
-  const focusedEffectiveOrderBookSummaries = focusedReplay
-    ? focusedReplay.orderBookSummaries
-    : orderBookSummaries;
-  const focusedEffectiveLiquidations = focusedReplay ? focusedReplay.liquidations : liquidations;
   const focusedEffectiveLoadedMarket = focusedReplay
     ? {
         instrumentId: focusedReplay.snapshot.instrumentId,
@@ -3355,12 +3624,8 @@ export function App({
     seriesMetaByPlugin: focusedEffectiveSeriesMetaByPlugin,
     latestDerivatives: focusedEffectiveLatestDerivatives,
     derivatives: focusedEffectiveDerivatives,
-    orderBookSummaries: focusedEffectiveOrderBookSummaries,
-    liquidations: focusedEffectiveLiquidations,
-    latestOrderBook: focusedReplay ? null : latestOrderBook,
-    recentLiquidations: focusedReplay ? [] : recentLiquidations,
-    microstructureCoverage: focusedReplay ? null : microstructureCoverage,
     pinnedCollectors,
+    watchlists,
     feedStatuses,
     downloadJobs,
     localDatasets,
@@ -3427,6 +3692,10 @@ export function App({
     clearViewingCache,
     deleteArchivedDataset,
     togglePinnedCollector,
+    toggleWatchInstrument,
+    createHumanWatchlist,
+    updateHumanWatchlist,
+    deactivateHumanWatchlist,
     refreshAll,
     loadMoreHistory,
     submitResearchJob,
@@ -3445,6 +3714,39 @@ export function App({
     toggleNotificationSettings,
     refreshSystemHealth,
     clearAiUnreadCount,
+    subAccounts,
+    activeSubAccountId,
+    setActiveSubAccountId: (subId: string) => {
+      setActiveSubAccountId(subId);
+      void refreshExecutionState(subId);
+    },
+    accountSummary,
+    executionRounds,
+    ledgerTransfers,
+    tradeJournalEntries,
+    tradeJournalSummary,
+    reconciliationReports,
+    activeBacktestReplay,
+    activeWorkspaceMode,
+    setActiveWorkspaceMode,
+    refreshExecutionState,
+    setTradingMode: setTradingModeAction,
+    upsertSubAccount: upsertSubAccountAction,
+    previewPositionSizing,
+    submitTradePlanDraft,
+    interveneExecution: interveneExecutionAction,
+    reconcileExecutionVenue: reconcileExecutionVenueAction,
+    submitBacktestJob: submitBacktestJobAction,
+    listBacktestJobs: listBacktestJobsAction,
+    getBacktestJob: getBacktestJobAction,
+    cancelBacktestJob: cancelBacktestJobAction,
+    createAgentReplaySession: createAgentReplaySessionAction,
+    listAgentReplaySessions: listAgentReplaySessionsAction,
+    getAgentReplaySession: getAgentReplaySessionAction,
+    submitAgentReplayDecision: submitAgentReplayDecisionAction,
+    cancelAgentReplaySession: cancelAgentReplaySessionAction,
+    enterBacktestTradeReplay,
+    exitBacktestTradeReplay,
   };
 
   const [statusbarNowTs, setStatusbarNowTs] = useState<number>(() => Date.now());
@@ -3587,20 +3889,125 @@ export function App({
     wsStatus,
   ]);
 
+  const activeOpenRoundCount = executionRounds.filter(
+    (r) => r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
+  ).length;
+  const pendingDraftBadgeCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
+  const latestTickerClose =
+    focusedEffectiveBars.length > 0
+      ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.close
+      : undefined;
+  const latestFundingValue = focusedEffectiveLatestDerivatives.funding_rate?.value;
+
   return (
     <WorkbenchContext.Provider value={contextValue}>
       <div
         className={`workbench-shell theme-${theme}`}
         data-workbench-theme={theme}
         data-workbench-locale={locale}
+        data-workspace-mode={activeWorkspaceMode}
       >
         <header className="workbench-header">
           <div className="header-brand">
             <TalariaLogoMark className="brand-logo" />
             <span className="brand-mark">TALARIA</span>
+            <nav
+              className="workspace-mode-tabs"
+              data-testid="workspace-mode-tabs"
+              role="tablist"
+              aria-label="Workspace modes"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "trade"}
+                data-testid="workspace-tab-trade"
+                className={`workspace-mode-btn${activeWorkspaceMode === "trade" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("trade")}
+              >
+                {messages.benchmarkUi.workspaces.trade}
+                {activeOpenRoundCount > 0 && (
+                  <span className="workspace-tab-badge">{activeOpenRoundCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "lab"}
+                data-testid="workspace-tab-lab"
+                className={`workspace-mode-btn${activeWorkspaceMode === "lab" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("lab")}
+              >
+                {messages.benchmarkUi.workspaces.lab}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeWorkspaceMode === "audit"}
+                data-testid="workspace-tab-audit"
+                className={`workspace-mode-btn${activeWorkspaceMode === "audit" ? " is-active" : ""}`}
+                onClick={() => setActiveWorkspaceMode("audit")}
+              >
+                {messages.benchmarkUi.workspaces.audit}
+                {pendingDraftBadgeCount > 0 && (
+                  <span className="workspace-tab-badge">{pendingDraftBadgeCount}</span>
+                )}
+              </button>
+            </nav>
+          </div>
+
+          <div className="header-market-ticker mono-small" data-testid="header-market-ticker">
+            <strong>{focusedEffectiveInstrumentId}</strong>
+            {latestTickerClose && (
+              <span className="ticker-price">
+                {formatDisplayPrice(latestTickerClose, activeInstrument?.priceScale)}
+              </span>
+            )}
+            {latestFundingValue && (
+              <span className="ticker-meta">FR {formatFundingPct(latestFundingValue)}</span>
+            )}
+            {accountSummary && (
+              <span className="ticker-meta" title={accountSummary.equity}>
+                {messages.executionPanel.equityLabel}{" "}
+                <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
+                {accountSummary.config.quoteAsset}
+              </span>
+            )}
           </div>
 
           <div className="header-status">
+            {subAccounts.length > 0 && (
+              <select
+                className="compact-input header-subaccount-select"
+                data-testid="header-subaccount-select"
+                aria-label={messages.executionPanel.subAccountLabel}
+                value={activeSubAccountId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setActiveSubAccountId(nextId);
+                  void refreshExecutionState(nextId);
+                }}
+              >
+                {subAccounts.map((sa) => (
+                  <option key={sa.subAccountId} value={sa.subAccountId}>
+                    {sa.displayName} ({sa.mode})
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              className={`btn-xs ${systemMode === "LATCHED_STOP" ? "btn-primary" : "btn-danger-outline"}`}
+              data-testid="header-stop-btn"
+              onClick={() =>
+                systemMode === "LATCHED_STOP"
+                  ? void releaseLatchingStop()
+                  : void triggerLatchingStop("Header manual latching stop")
+              }
+            >
+              {messages.systemMode[systemMode]}
+            </button>
             <button
               type="button"
               className={`background-mode-indicator ${
@@ -3806,33 +4213,40 @@ export function App({
         )}
 
         <main className="workbench-main">
-          <VelaWorkbenchHost
-            gatewayClient={gatewayClient}
-            venues={venues}
-            venueCapabilities={venueCapabilities}
-            instruments={instruments}
-            theme={theme}
-            locale={locale}
-            initialSymbol={instrumentId}
-            initialTimeframe={timeframe}
-            snapshotReplay={focusedReplay}
-            onExitSnapshotReplay={exitSnapshotReplay}
-            onAlertCreated={() => {
-              void refreshVelaAlertsAndAudits();
-            }}
-            onPluginConfigSynced={() => {
-              void refreshVelaPluginsAndAudits();
-            }}
-            onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
-            onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
-            onRegisterNavigator={handleRegisterNavigator}
-            onRegisterPanelNavigator={handleRegisterPanelNavigator}
-            onRegisterChartReloader={handleRegisterChartReloader}
-            onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
-            onActiveBarsLoaded={handleVelaActiveBarsLoaded}
-            canMountWorkspace={canMountWorkspace}
-            createWorkspace={createWorkspace}
-          />
+          <div
+            className={`workspace-pane ${activeWorkspaceMode === "trade" ? "is-active" : "is-hidden"}`}
+            data-testid="workspace-pane-trade"
+          >
+            <VelaWorkbenchHost
+              gatewayClient={gatewayClient}
+              venues={venues}
+              venueCapabilities={venueCapabilities}
+              instruments={instruments}
+              theme={theme}
+              locale={locale}
+              initialSymbol={instrumentId}
+              initialTimeframe={timeframe}
+              snapshotReplay={focusedReplay}
+              onExitSnapshotReplay={exitSnapshotReplay}
+              onAlertCreated={() => {
+                void refreshVelaAlertsAndAudits();
+              }}
+              onPluginConfigSynced={() => {
+                void refreshVelaPluginsAndAudits();
+              }}
+              onProtectedDeleteBlocked={handleProtectedDeleteBlocked}
+              onOpenDownloads={() => openDownloadsModal(activeInstrument ?? undefined)}
+              onRegisterNavigator={handleRegisterNavigator}
+              onRegisterPanelNavigator={handleRegisterPanelNavigator}
+              onRegisterChartReloader={handleRegisterChartReloader}
+              onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
+              onActiveBarsLoaded={handleVelaActiveBarsLoaded}
+              canMountWorkspace={canMountWorkspace}
+              createWorkspace={createWorkspace}
+            />
+          </div>
+          {activeWorkspaceMode === "lab" && <StrategyLabWorkspace />}
+          {activeWorkspaceMode === "audit" && <LedgerJournalWorkspace />}
         </main>
 
         <footer className="workbench-statusbar" data-testid="workbench-statusbar">

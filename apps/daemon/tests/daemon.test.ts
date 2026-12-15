@@ -333,7 +333,7 @@ describe("TalariaDaemon", () => {
     expect(() => parseDaemonCliArgs(["--port", "not-a-number"])).toThrow(/port/i);
   });
 
-  it("populates OKX & Binance microstructure demo fixtures (walls + whale liqs + quiet bars) and restores pinned collectors on restart", async () => {
+  it("populates OKX & Binance demo fixtures and restores pinned collectors on restart", async () => {
     const dataDir = makeTempDir();
     const daemon = await startTalariaDaemon({
       dataDir,
@@ -345,28 +345,6 @@ describe("TalariaDaemon", () => {
     });
     cleanups.push(() => daemon.stop());
 
-    for (const targetId of [
-      "BINANCE:BTC-USDT-PERP",
-      "OKX:BTC-USDT-PERP",
-      "BINANCE:ETH-USDT-PERP",
-      "OKX:ETH-USDT-PERP",
-    ] as const) {
-      const microRes = await fetch(
-        `${daemon.descriptor.baseUrl}/api/microstructure/latest?instrumentId=${encodeURIComponent(targetId)}&limit=50`,
-        { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
-      );
-      expect(microRes.status).toBe(200);
-      const micro = (await microRes.json()) as {
-        latestOrderBook: { spreadBps: string; bidWallNotional: string } | null;
-        recentLiquidations: Array<{ notional: string }>;
-        coverage: { earliestLiquidationTs?: number; earliestOrderBookTs?: number } | null;
-      };
-      expect(micro.latestOrderBook).not.toBeNull();
-      expect(micro.recentLiquidations.some((l) => Number(l.notional) >= 150_000)).toBe(true);
-      expect(micro.coverage?.earliestLiquidationTs).toBeTypeOf("number");
-      expect(micro.coverage?.earliestOrderBookTs).toBeTypeOf("number");
-    }
-
     const stateRes = await fetch(
       `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
@@ -376,17 +354,7 @@ describe("TalariaDaemon", () => {
       seriesByPlugin: Record<string, Array<{ values: Record<string, string | null> }>>;
       overlays: Array<{ pluginId?: string; kind: string; title: string }>;
     };
-
-    const obOverlays = state.overlays.filter((o) => o.pluginId === "indicator.orderbook-liquidity");
-    expect(obOverlays.some((o) => o.title.includes("Bid Wall"))).toBe(true);
-    expect(obOverlays.some((o) => o.title.includes("Ask Wall"))).toBe(true);
-
-    const liqOverlays = state.overlays.filter((o) => o.pluginId === "indicator.liquidation-flow");
-    expect(liqOverlays.some((o) => o.kind === "annotation")).toBe(true);
-
-    const liqSeries = state.seriesByPlugin["indicator.liquidation-flow"] ?? [];
-    expect(liqSeries.some((pt) => pt.values.longLiqNotional === "0" && pt.values.shortLiqNotional === "0")).toBe(true);
-    expect(liqSeries.some((pt) => Number(pt.values.longLiqNotional ?? "0") >= 150_000)).toBe(true);
+    expect(Object.keys(state.seriesByPlugin).length).toBeGreaterThan(0);
 
     // Pin BINANCE:BTC-USDT-PERP, restart daemon on same dataDir, verify restoration
     const pinRes = await fetch(`${daemon.descriptor.baseUrl}/api/streams/pinned`, {

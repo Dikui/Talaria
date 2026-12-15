@@ -63,7 +63,7 @@ _Avoid_: Global latest config assumption, unverified plugin metadata
 _Avoid_: Hidden scraper, blocking fetch
 
 **Pinned Collector（常驻采集标的）**:
-被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线、衍生品、强平流与盘口摘要。
+被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线与衍生品数据。
 _Avoid_: Watchlist only, unbounded background scraper
 
 **Archived Dataset（归档数据集）**:
@@ -116,10 +116,6 @@ _Avoid_: AI support line
 基于历史成交量、持仓量变化与常见杠杆倍数确定性推算出的多空强平密集价格区间，属于市场结构的一种并按 `Output Source` 标明来源，价格扫过即核销。
 _Avoid_: Exchange real liquidation book
 
-**Order Wall（挂单墙）**:
-盘口深度摘要中近端价格带内按固定比例价格带归并后累计名义深度最大的买方或卖方挂单区，经持续出现时间过滤后可在主图作为支撑或阻力参考叠加。
-_Avoid_: Spoof wall, single-tick peak, raw L2 book
-
 **Trendline（趋势线）**:
 连接价格锚点形成的斜向支撑或阻力线段与射线（支持线性与对数坐标），按 `Output Source` 标明来源。
 _Avoid_: AI trendline, repainted ray
@@ -133,7 +129,7 @@ _Avoid_: Cron poll
 _Avoid_: Ad-hoc prompt copy, alert-only log
 
 **Proposal Draft（提议草稿）**:
-经权限与接口层提交的待人工审阅产物，现收敛为预留给未来高危指令（如二期交易计划草稿）的门禁队列，未经人工在界面确认不得升格执行。
+经权限与接口层提交的待人工审阅产物（含图表标记、解读简报与二期强结构化 `trade_plan` 交易计划草稿），其中 `trade_plan` 经防漂移（`DRAFT_STALE`）校验与 `HUMAN` 确认后方可转发执行边界。
 _Avoid_: Direct agent write, auto-executed order
 
 **Audit Record（审计记录）**:
@@ -150,12 +146,52 @@ _Avoid_: Core health mixin, external scraper, APM dashboard
 系统运行期间在网络连通、限频、行情新鲜度、数据完整性、存储落盘、插件求值或外部回调环节产生的结构化故障或降级事件，按指纹去重并经历活跃与自动恢复生命周期。
 _Avoid_: Raw error log, unhandled exception, silent drop
 
-## 预留的交易与安全边界
+## 执行、风控与全成本回测
+
+**Sub-Account（子账户）**:
+在单一守护进程内按 `subAccountId` 逻辑隔离的交易执行与账本单元，独立持有交易模式（回测/模拟盘/实盘）、保证金模式（默认逐仓或全仓）、风控参数、两阶段账本余额与仓位回合状态。
+_Avoid_: Separate daemon per strategy, shared untagged wallet
+
+**Trade Plan（交易计划 / `trade_plan`）**:
+包含标的、方向、入场方式与价格带、必填硬止损价、可选分段止盈、可选移动止损与最大持仓时间以及风险定仓模式的强结构化新建/加仓意图；在人工或 AI 提出后作为 `Proposal Draft` 进入网关门禁，确认瞬间须经过期与防漂移（`DRAFT_STALE`）校验后方可进入风控流水线。
+_Avoid_: Unbounded market buy, draft without stop loss
+
+**Position Round（仓位回合）**:
+同一 `(subAccountId, instrumentId)` 从开仓挂单到完全平仓或强平的完整生命周期状态机（`PENDING_ENTRY -> PARTIALLY_FILLED_PROTECTED -> ACTIVE_PROTECTED -> EXITING -> CLOSED | CANCELLED | LIQUIDATED`），首笔成交即按实际成交数量激活硬止损、分段止盈、移动止损与时间止损四重保护屏障。
+_Avoid_: Bare net position float, unprotected fill
+
+**Two-Phase Double-Entry Ledger（两阶段十进制复式账本）**:
+借鉴 TigerBeetle 两阶段转账模型的零浮点复式账本（`pending -> posted | void | expire`），在风控放行瞬间原子冻结预留资金，按实际成交结算并自动退还余量，每次写入强制校验全部分录借贷和严格等于 `Decimal("0")`。
+_Avoid_: Float balance column, in-memory-only margin lock
+
+**Execution Outbox（幂等执行发件箱）**:
+实盘下单前先持久化确定性 `clientOrderId` 与请求意图的本地事务队列；若网络超时或 5xx 返回 `UNKNOWN`，严禁直接重试下单，必须先按 `clientOrderId` 查询交易所普通单与条件单状态机确认真相后再恢复。
+_Avoid_: Blind retry on timeout, non-deterministic order ID
+
+**Execution Intervention（只减风险快速干预）**:
+在交易员对活跃回合执行收紧止损、推保本、撤除入场挂单、按比例减仓或一键全平时使用的直达减风险命令通道；跳过 `Proposal Draft` 队列但强制校验风险单调不增、`commandId` 幂等与 `basedOnLedgerSeq` 防过期（`COMMAND_STALE`），绝对禁止 `EXTERNAL_AGENT` 调用。
+_Avoid_: Risk-increasing shortcut, unguarded cancel-replace
+
+**Trade Journal（交易行为与合规日志）**:
+随每个 `Position Round` 完结自动记录的行为复盘账目，关联原始 `Proposal Draft` 与执行期间的 `Execution Intervention`，拆分按计划守规执行收益与人工越规/提前干预造成的 `R` 净值漏损。
+_Avoid_: Freeform note without R attribution
+
+**Six-Dimension Cost Waterfall（六维全成本归因瀑布）**:
+回测与完结回合在账本层面严格满足的数学恒等拆解：`Net PnL ≡ Gross Theoretical PnL - Latency Drift - Slippage - Trading Fees + Net Funding - Liquidation Penalty`。
+_Avoid_: Gross-only backtest return, unattributed fee estimate
+
+**Backtest Job（全成本回测任务）**:
+由研究工具异步调度、复用核心同源定仓/风控/两阶段账本与六条诚实仿真法则的历史事件驱动回测任务，支持进度汇报、取消、多组手动参数对比、防过拟合样本外/Walk-Forward/邻域平坦度评估与图表逐笔复盘。
+_Avoid_: Overfitted grid optimizer, optimistic same-bar fill
+
+**Agent Historical Replay（Agent 历史盯盘回测）**:
+在双时间防前视与同源风控/两阶段账本内核上按历史唤醒点（`cutoffTs`）由智能体逐步决策的事件驱动回测模式，支持 `built_in_stochastic`（多轮蒙特卡洛分布与确定性基线 A/B 对照）、`external_mcp` 与 `llm_endpoint` 三种驱动、决策轨迹持久化于 `agent_replays.sqlite`（零密钥落盘），以及匿名脱敏下仅开放目标会话 3 个步进工具的硬隔离沙箱 MCP 端点（`/mcp?replaySessionId=<id>`）。
+_Avoid_: Look-ahead LLM prompt backtest, unisolated replay MCP
 
 **Latching Stop（单向停止）**:
-允许外部智能体或风控模块单向触发系统进入停止保护态并锁死、但仅允许人工身份核实后手动解锁恢复的单向安全开关。
+允许外部智能体、风控熔断器或对账引擎单向触发系统进入停止保护态并锁死、但仅允许人工身份核实后手动解锁恢复的单向安全开关。
 _Avoid_: Auto-recovery toggle
 
 **Execution Seam（执行边界）**:
-确定性核心内部为后续接入风控、订单执行、两阶段账本与外部场所对账预留的标准隔离接口，首期以空实现占位而不引入下单逻辑。
+确定性核心内部托管风控校验、两阶段账本、仓位回合状态机、模拟/实盘适配器与外部对账的标准隔离边界（[ADR-0012](./docs/adr/0012-phase2-execution-risk-ledger-and-backtest.md)），支持通过显式开关在纯研究占位与完整二期执行引擎间切换。
 _Avoid_: Ad-hoc exchange order call

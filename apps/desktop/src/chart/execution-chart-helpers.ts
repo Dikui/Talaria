@@ -1,0 +1,220 @@
+import type { PriceLine, SerializedDrawing, TradeExecution } from "@talaria/vela";
+import {
+  assertDecimalStr,
+  cmpDec,
+  type BacktestReport,
+  type DecimalStr,
+  type PositionRound,
+  type SizingPreviewRequest,
+  type TradeDirection,
+  type TradePlanPayload,
+} from "@talaria/types";
+
+export interface PositionToolPlanCandidate {
+  readonly direction: TradeDirection;
+  readonly sizingRequest: SizingPreviewRequest;
+  readonly planPayload: TradePlanPayload;
+}
+
+/**
+ * Extracts deterministic SizingPreviewRequest + TradePlanPayload from a Vela `PositionTool`
+ * drawing (anchors `[entry, stop, target]`). Returns null when anchors are missing or degenerate.
+ */
+export function extractPositionToolPlanCandidate(
+  drawing: SerializedDrawing,
+  instrumentId: string,
+  subAccountId = "paper-default",
+  nowTs = Date.now(),
+): PositionToolPlanCandidate | null {
+  if (drawing.type !== "position") return null;
+  const pts = Array.isArray(drawing.anchors) ? drawing.anchors : [];
+  const entryPt = pts[0];
+  const stopPt = pts[1];
+  const targetPt = pts[2];
+  if (!entryPt || !stopPt) return null;
+  if (!Number.isFinite(entryPt.price) || !Number.isFinite(stopPt.price)) return null;
+  if (entryPt.price === stopPt.price) return null;
+
+  const direction: TradeDirection = entryPt.price > stopPt.price ? "long" : "short";
+  const entryPrice = assertDecimalStr(String(entryPt.price));
+  const stopLossPrice = assertDecimalStr(String(stopPt.price));
+  const takeProfitPrice =
+    targetPt && Number.isFinite(targetPt.price) && targetPt.price > 0
+      ? assertDecimalStr(String(targetPt.price))
+      : undefined;
+
+  const propsRecord = (drawing.props ?? {}) as Record<string, unknown>;
+  const rawRiskPct = propsRecord.riskPercent;
+  const rUnitPct =
+    typeof rawRiskPct === "number" && Number.isFinite(rawRiskPct) && rawRiskPct > 0
+      ? assertDecimalStr(String(rawRiskPct))
+      : assertDecimalStr("1");
+
+  const sizingRequest: SizingPreviewRequest = {
+    subAccountId,
+    instrumentId,
+    direction,
+    entryPrice,
+    stopLossPrice,
+    ...(takeProfitPrice ? { takeProfitPrice } : {}),
+    sizingMode: "r_unit",
+    rUnitPct,
+    marginMode: "isolated",
+    leverage: 10,
+  };
+
+  const planPayload: TradePlanPayload = {
+    subAccountId,
+    instrumentId,
+    direction,
+    entryType: "MARKET",
+    entryPrice,
+    stopLossPrice,
+    ...(takeProfitPrice
+      ? {
+          takeProfitTargets: [
+            {
+              price: takeProfitPrice,
+              ratioPct: assertDecimalStr("100"),
+              label: "PositionTool TP",
+            },
+          ],
+        }
+      : {}),
+    sizingMode: "r_unit",
+    rUnitPct,
+    leverage: 10,
+    marginMode: "isolated",
+    validUntilTs: nowTs + 15 * 60_000,
+    maxPriceDriftBps: 50,
+    source: "HUMAN",
+  };
+
+  return {
+    direction,
+    sizingRequest,
+    planPayload,
+  };
+}
+
+export interface StopDragInterventionClassification {
+  readonly kind: "TIGHTEN_STOP" | "WIDEN_STOP" | "NOOP";
+  readonly requiresConfirm: boolean;
+}
+
+/**
+ * Classifies whether moving a PositionRound's stop-loss monotonically tightens risk
+ * (eligible for direct risk-reducing intervention) or widens risk (requires confirmation + RiskGuard).
+ */
+export function classifyStopDragIntervention(
+  round: Pick<PositionRound, "direction" | "stopLossPrice">,
+  newStopPrice: DecimalStr,
+): StopDragInterventionClassification {
+  const cmp = cmpDec(newStopPrice, round.stopLossPrice);
+  if (cmp === 0) {
+    return { kind: "NOOP", requiresConfirm: false };
+  }
+  const tightened = round.direction === "long" ? cmp > 0 : cmp < 0;
+  return tightened
+    ? { kind: "TIGHTEN_STOP", requiresConfirm: false }
+    : { kind: "WIDEN_STOP", requiresConfirm: true };
+}
+
+/**
+ * Projects active PositionRound entry / hard SL / TP targets into Vela PriceLine overlays.
+ */
+export function buildActiveRoundBarrierPriceLines(
+  rounds: readonly PositionRound[],
+  instrumentId: string,
+): PriceLine[] {
+  const lines: PriceLine[] = [];
+  for (const round of rounds) {
+    if (round.instrumentId !== instrumentId) continue;
+    if (
+      round.status === "CLOSED" ||
+      round.status === "CANCELLED" ||
+      round.status === "LIQUIDATED"
+    ) {
+      continue;
+    }
+    const entryNum = Number(round.entryAvgPrice);
+    if (Number.isFinite(entryNum) && entryNum > 0) {
+      lines.push({
+        id: `barrier-entry-${round.roundId}`,
+        paneId: "price",
+        price: entryNum,
+        color: round.direction === "long" ? "#26a69a" : "#ef5350",
+        title: `ENTRY (${round.direction.toUpperCase()})`,
+        lineStyle: "solid",
+        width: 1,
+      });
+    }
+    const slNum = Number(round.stopLossPrice);
+    if (Number.isFinite(slNum) && slNum > 0) {
+      lines.push({
+        id: `barrier-sl-${round.roundId}`,
+        paneId: "price",
+        price: slNum,
+        color: "#ef4444",
+        title: "HARD SL",
+        lineStyle: "dashed",
+        width: 2,
+      });
+    }
+    for (let idx = 0; idx < round.takeProfitTargets.length; idx += 1) {
+      const tp = round.takeProfitTargets[idx]!;
+      const tpNum = Number(tp.price);
+      if (Number.isFinite(tpNum) && tpNum > 0) {
+        lines.push({
+          id: `barrier-tp-${round.roundId}-${idx}`,
+          paneId: "price",
+          price: tpNum,
+          color: "#22c55e",
+          title: tp.label ?? `TP ${idx + 1}`,
+          lineStyle: "dotted",
+          width: 1,
+        });
+      }
+    }
+  }
+  return lines;
+}
+
+/**
+ * Projects BacktestReport closed round-trip trades into Vela native `TradeExecution[]` markers.
+ */
+export function projectBacktestReportToTradeExecutions(
+  report: BacktestReport,
+): TradeExecution[] {
+  const markers: TradeExecution[] = [];
+  for (const trade of report.trades) {
+    const qtyNum = Number(trade.qty);
+    const entryPrice = Number(trade.entryPrice);
+    const exitPrice = Number(trade.exitPrice);
+    const isLong = trade.side === "long";
+    if (Number.isFinite(entryPrice) && entryPrice > 0) {
+      markers.push({
+        time: trade.entryTs,
+        price: entryPrice,
+        side: isLong ? "buy" : "sell",
+        kind: "entry",
+        label: isLong ? "BT LONG" : "BT SHORT",
+        ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
+        tradeId: trade.roundId,
+      });
+    }
+    if (Number.isFinite(exitPrice) && exitPrice > 0) {
+      markers.push({
+        time: trade.exitTs,
+        price: exitPrice,
+        side: isLong ? "sell" : "buy",
+        kind: "exit",
+        label: trade.exitReason,
+        ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
+        tradeId: trade.roundId,
+      });
+    }
+  }
+  markers.sort((a, b) => a.time - b.time);
+  return markers;
+}

@@ -1,8 +1,16 @@
 import { createContext, useContext } from "react";
 import type {
+  AgentReplayDecisionInput,
+  AgentReplayRequest,
+  AgentReplaySessionRecord,
+  AgentReplaySessionSummary,
   AlertRule,
   AlertTriggerEvent,
   AuditRecord,
+  BacktestJobRecord,
+  BacktestJobSummary,
+  BacktestReport,
+  BacktestRequest,
   BarRecord,
   ChartOverlay,
   ChartOverlayGeometry,
@@ -17,29 +25,39 @@ import type {
   DerivativeRecord,
   DownloadJob,
   EvidenceSnapshot,
+  ExecutionIntervention,
+  ExecutionInterventionReceipt,
   FeedStreamStatus,
   IncrementalSyncResult,
   IndicatorConditionOperator,
   IndicatorOperand,
   Instrument,
-  LiquidationRecord,
+  LedgerTransfer,
   LocalDatasetSummary,
   MarketBriefing,
-  MicrostructureCoverageNotice,
-  OrderBookSummaryRecord,
+  ObservationWatchlist,
   OutputSource,
   PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
+  PositionRound,
   ProposalDraft,
+  ReconciliationReport,
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
   SetWebhookConfigInput,
+  SizingDecision,
+  SizingPreviewRequest,
   SnapshotReplayParameterSource,
+  SubAccountConfig,
+  SubAccountSummary,
   SystemAnomalyRecord,
   SystemHealthSummary,
   SystemTradingMode,
   Timeframe,
+  TradeJournalEntry,
+  TradeJournalSummary,
+  TradePlanPayload,
   TriggerWakeupInput,
   TriggerWakeupResult,
   UpdateWakeupStatusInput,
@@ -56,7 +74,9 @@ import type {
 } from "../../shared/bridge.js";
 import type {
   HumanOverlayEditInput,
+  PatchWatchlistPayload,
   PluginDescriptor,
+  ReviewDraftOptions,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
@@ -128,6 +148,8 @@ export type OverlayKindFilterGroup =
   | "ANNOTATION"
   | "DRAWING";
 
+export type WorkbenchWorkspaceMode = "trade" | "lab" | "audit";
+
 export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly ChartOverlayKind[]> = {
   KEY_LEVEL: ["key_level"],
   MARKET_STRUCTURE: ["zone", "confluence_band"],
@@ -170,12 +192,8 @@ export interface WorkbenchContextValue {
   >;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives?: readonly DerivativeRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly latestOrderBook: OrderBookSummaryRecord | null;
-  readonly recentLiquidations: readonly LiquidationRecord[];
-  readonly microstructureCoverage: MicrostructureCoverageNotice | null;
   readonly pinnedCollectors: readonly string[];
+  readonly watchlists?: readonly ObservationWatchlist[];
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
   readonly localDatasets: readonly LocalDatasetSummary[];
@@ -198,6 +216,18 @@ export interface WorkbenchContextValue {
   readonly wakeupFocus?: WakeupFocusState;
   readonly recentWakeups?: readonly WakeupEvent[];
   readonly webhookState?: WebhookState | null;
+  readonly subAccounts?: readonly SubAccountConfig[];
+  readonly activeSubAccountId?: string;
+  readonly setActiveSubAccountId?: (subAccountId: string) => void;
+  readonly accountSummary?: SubAccountSummary | null;
+  readonly executionRounds?: readonly PositionRound[];
+  readonly ledgerTransfers?: readonly LedgerTransfer[];
+  readonly tradeJournalEntries?: readonly TradeJournalEntry[];
+  readonly tradeJournalSummary?: TradeJournalSummary | null;
+  readonly reconciliationReports?: readonly ReconciliationReport[];
+  readonly activeBacktestReplay?: BacktestReport | null;
+  readonly activeWorkspaceMode?: WorkbenchWorkspaceMode;
+  setActiveWorkspaceMode?(mode: WorkbenchWorkspaceMode): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;
@@ -230,7 +260,11 @@ export interface WorkbenchContextValue {
   deactivateOverlay?(overlayId: string): Promise<void>;
   deactivateBriefing?(briefingId: string): Promise<void>;
   clearAiOutputs?(): Promise<void>;
-  reviewDraft(draftId: string, decision: "APPROVED" | "REJECTED"): Promise<void>;
+  reviewDraft(
+    draftId: string,
+    decision: "APPROVED" | "REJECTED",
+    options?: ReviewDraftOptions,
+  ): Promise<void>;
   createAlertRule(input: CreateAlertRuleInput): Promise<void>;
   openIndicatorAlertComposer?(prefill: IndicatorAlertPrefill): void;
   clearIndicatorAlertPrefill?(): void;
@@ -259,6 +293,16 @@ export interface WorkbenchContextValue {
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   togglePinnedCollector(instrumentId: string): Promise<void>;
+  toggleWatchInstrument?(instrumentId: string): Promise<void>;
+  createHumanWatchlist?(
+    name: string,
+    instrumentIds?: readonly string[],
+  ): Promise<ObservationWatchlist | null>;
+  updateHumanWatchlist?(
+    watchlistId: string,
+    patch: PatchWatchlistPayload,
+  ): Promise<ObservationWatchlist | null>;
+  deactivateHumanWatchlist?(watchlistId: string): Promise<void>;
   refreshAll(): Promise<void>;
   loadMoreHistory?(beforeTs?: number): Promise<void>;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
@@ -280,6 +324,34 @@ export interface WorkbenchContextValue {
   toggleNotificationSettings?(): void;
   refreshSystemHealth?(): Promise<boolean | void>;
   clearAiUnreadCount?(): void;
+  refreshExecutionState?(): Promise<void>;
+  setTradingMode?(mode: SystemTradingMode, reason: string): Promise<void>;
+  upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig | null>;
+  previewPositionSizing?(request: SizingPreviewRequest): Promise<SizingDecision | null>;
+  submitTradePlanDraft?(input: {
+    readonly instrumentId: string;
+    readonly title: string;
+    readonly rationale: string;
+    readonly payload: TradePlanPayload;
+  }): Promise<ProposalDraft | null>;
+  interveneExecution?(
+    intervention: ExecutionIntervention,
+  ): Promise<ExecutionInterventionReceipt | null>;
+  reconcileExecutionVenue?(subAccountId?: string): Promise<void>;
+  submitBacktestJob?(request: BacktestRequest): Promise<BacktestJobRecord>;
+  listBacktestJobs?(limit?: number): Promise<readonly BacktestJobSummary[]>;
+  getBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  cancelBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  createAgentReplaySession?(request: AgentReplayRequest): Promise<AgentReplaySessionRecord>;
+  listAgentReplaySessions?(limit?: number): Promise<readonly AgentReplaySessionSummary[]>;
+  getAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
+  submitAgentReplayDecision?(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord>;
+  cancelAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
+  enterBacktestTradeReplay?(report: BacktestReport): void;
+  exitBacktestTradeReplay?(): void;
 }
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);

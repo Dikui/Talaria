@@ -11,7 +11,12 @@ import {
 } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { SystemHealthMonitor, type SystemHealthMonitorOptions } from "@talaria/health";
-import { ResearchJobManager, createResearchScanner } from "@talaria/research";
+import {
+  AgentReplayManager,
+  BacktestEngine,
+  ResearchJobManager,
+  createResearchScanner,
+} from "@talaria/research";
 import {
   GatewayServer,
   PermissionGateway,
@@ -20,8 +25,6 @@ import {
 } from "@talaria/gateway";
 import {
   buildDefaultDemoFixtures,
-  buildDemoLiquidation,
-  buildDemoOrderBookSummary,
   buildDemoTick,
   createDemoHealthFaultController,
   type DemoHealthFaultController,
@@ -119,17 +122,11 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
     getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives(id),
     getFeedStatuses: () => dataFoundation.getFeedStatuses(),
+    getFeedMode: () => dataFoundation.getFeedMode(),
     onFeedStatus: (listener) => dataFoundation.onFeedStatus(listener),
     onDerivativeTick: (listener) => dataFoundation.onDerivativeTick(listener),
     onBarsBackfilled: (listener) => dataFoundation.onBarsBackfilled(listener),
     onDerivativesBackfilled: (listener) => dataFoundation.onDerivativesBackfilled(listener),
-    subscribeLiquidations: () => forbidWrite("subscribeLiquidations"),
-    subscribeOrderBookSummaries: () => forbidWrite("subscribeOrderBookSummaries"),
-    getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary(id),
-    getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations(id, limit),
-    getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage(id),
-    onLiquidationTick: (listener) => dataFoundation.onLiquidationTick(listener),
-    onOrderBookSummaryTick: (listener) => dataFoundation.onOrderBookSummaryTick(listener),
     enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
     listDownloadJobs: () => dataFoundation.listDownloadJobs(),
     controlDownloadJob: () => forbidWrite("controlDownloadJob"),
@@ -265,14 +262,31 @@ export async function startTalariaDaemon(
     dbPath: path.join(dataDir, "core_state.sqlite"),
     healthReporter: healthMonitor,
     healthReader: healthMonitor,
+    execution: {
+      enabled: true,
+      ledgerDbPath: path.join(dataDir, "execution_ledger.sqlite"),
+    },
     now,
   });
   await core.initialize();
 
+  const readOnlyResearchDf = createReadOnlyScanDataFoundation(dataFoundation);
+  const backtestEngine = new BacktestEngine({
+    dataFoundation: readOnlyResearchDf,
+    registry,
+    ledgerRunsDir: path.join(dataDir, "backtest_runs"),
+  });
+
+  const agentReplayManager = new AgentReplayManager({
+    backtestEngine,
+    dbPath: path.join(dataDir, "agent_replays.sqlite"),
+    now,
+  });
+
   const defaultResearchScanner = options.researchScanner
     ? undefined
     : createResearchScanner({
-        dataFoundation: createReadOnlyScanDataFoundation(dataFoundation),
+        dataFoundation: readOnlyResearchDf,
         registry,
         healthReporter: healthMonitor,
         now,
@@ -281,6 +295,7 @@ export async function startTalariaDaemon(
   const researchJobManager = defaultResearchScanner
     ? new ResearchJobManager({
         scanner: defaultResearchScanner,
+        backtestEngine,
         healthReporter: healthMonitor,
         now,
       })
@@ -295,6 +310,8 @@ export async function startTalariaDaemon(
     researchScanner:
       options.researchScanner ??
       ((request) => defaultResearchScanner!.scan(request)),
+    backtestEngine,
+    agentReplayManager,
     ...(researchJobManager ? { researchJobManager } : {}),
     maxPendingDraftsPerInstrument: options.maxPendingDraftsPerInstrument,
     now,
@@ -330,6 +347,7 @@ export async function startTalariaDaemon(
     }
     streamStops.length = 0;
     fixtureFeed?.complete();
+    await agentReplayManager.dispose();
     await researchJobManager?.dispose();
     await server.stop();
     await gateway.dispose();
@@ -343,19 +361,6 @@ export async function startTalariaDaemon(
 
   try {
     if (options.demoFixtures) {
-      if (
-        !options.fixtureFilePath &&
-        !options.fixturePayload &&
-        demoBundle?.payload.orderBookSummaries
-      ) {
-        const sortedSummaries = [...demoBundle.payload.orderBookSummaries].sort(
-          (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
-        );
-        for (const summary of sortedSummaries) {
-          await dataFoundation.ingestOrderBookSummary(summary, { throttleStream: true });
-        }
-      }
-
       for (const id of ["BINANCE:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
         await dataFoundation.backfill({
           instrumentId: id,
@@ -415,31 +420,12 @@ export async function startTalariaDaemon(
             "BINANCE:BTC-USDT-PERP",
           );
           const legacyTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "BTC-USDT-PERP");
-          const obSummary = buildDemoOrderBookSummary(
-            step,
-            demoBundle.lastBtcBarTs,
-            binanceTick.bar.close,
-            "BINANCE:BTC-USDT-PERP",
-          );
-          const maybeLiq =
-            step % 3 === 0
-              ? buildDemoLiquidation(
-                  step,
-                  demoBundle.lastBtcBarTs,
-                  binanceTick.bar.close,
-                  "BINANCE:BTC-USDT-PERP",
-                )
-              : null;
           step += 1;
           if (binanceTick.isBarClosed) {
             lastAnchor = binanceTick.bar.close;
           }
           fixtureFeed?.pushTick(binanceTick);
           fixtureFeed?.pushTick(legacyTick);
-          fixtureFeed?.pushOrderBookSummary(obSummary);
-          if (maybeLiq) {
-            fixtureFeed?.pushLiquidation(maybeLiq);
-          }
         }, tickIntervalMs);
         demoTimer.unref();
       }

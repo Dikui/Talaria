@@ -14,8 +14,6 @@ import {
   type DecimalStr,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type PluginManifestDescriptor,
   type PluginValidationDiagnostic,
   type PluginValidationReport,
@@ -1034,8 +1032,6 @@ function buildDeterministicSampleDataset(extraTimeframes: readonly Timeframe[]):
 } {
   const allBars: BarRecord[] = [];
   const allDerivatives: DerivativeRecord[] = [];
-  const allLiquidations: LiquidationRecord[] = [];
-  const allOrderBookSummaries: OrderBookSummaryRecord[] = [];
 
   let priceDec = new Decimal("65000");
   const stepPrice = new Decimal("25");
@@ -1096,39 +1092,6 @@ function buildDeterministicSampleDataset(extraTimeframes: readonly Timeframe[]):
         value: assertDecimalStr(closeDec.minus("5").toFixed()),
       },
     );
-
-    if (i % 4 === 0) {
-      allLiquidations.push({
-        instrumentId: SAMPLE_INSTRUMENT.instrumentId,
-        tsEvent: tsEvent + 15_000,
-        tsAvailable: tsEvent + 15_100,
-        side: i % 8 === 0 ? "long" : "short",
-        price: assertDecimalStr(closeDec.toFixed()),
-        qty: assertDecimalStr("2"),
-        notional: assertDecimalStr(closeDec.times("2").toFixed()),
-        source: "ws",
-      });
-    }
-
-    allOrderBookSummaries.push({
-      instrumentId: SAMPLE_INSTRUMENT.instrumentId,
-      tsEvent,
-      tsAvailable,
-      bestBid: assertDecimalStr(closeDec.minus("1").toFixed()),
-      bestAsk: assertDecimalStr(closeDec.plus("1").toFixed()),
-      spreadBps: assertDecimalStr("0.3"),
-      bidDepth05Pct: assertDecimalStr("1500000"),
-      askDepth05Pct: assertDecimalStr("1350000"),
-      bidDepth20Pct: assertDecimalStr("4200000"),
-      askDepth20Pct: assertDecimalStr("4000000"),
-      obi05Pct: assertDecimalStr("0.05"),
-      obi20Pct: assertDecimalStr("0.02"),
-      wallBandPct: assertDecimalStr("0.5"),
-      bidWallPrice: assertDecimalStr(lowDec.toFixed()),
-      bidWallNotional: assertDecimalStr("950000"),
-      askWallPrice: assertDecimalStr(highDec.toFixed()),
-      askWallNotional: assertDecimalStr("880000"),
-    });
   }
 
   const prefixBars = allBars.slice(0, PREFIX_BAR_COUNT);
@@ -1176,8 +1139,6 @@ function buildDeterministicSampleDataset(extraTimeframes: readonly Timeframe[]):
     cutoffTs: prefixCutoffTs,
     bars: prefixBars,
     derivatives: allDerivatives.filter((d) => d.tsAvailable <= prefixCutoffTs),
-    liquidations: allLiquidations.filter((l) => l.tsAvailable <= prefixCutoffTs),
-    orderBookSummaries: allOrderBookSummaries.filter((o) => o.tsAvailable <= prefixCutoffTs),
     ...(prefixExtra ? { extraTimeframeBars: prefixExtra } : {}),
   };
 
@@ -1187,8 +1148,6 @@ function buildDeterministicSampleDataset(extraTimeframes: readonly Timeframe[]):
     cutoffTs: extendedCutoffTs,
     bars: allBars,
     derivatives: allDerivatives,
-    liquidations: allLiquidations,
-    orderBookSummaries: allOrderBookSummaries,
     ...(extendedExtra ? { extraTimeframeBars: extendedExtra } : {}),
   };
 
@@ -1206,8 +1165,6 @@ function buildDeterministicSampleDataset(extraTimeframes: readonly Timeframe[]):
       },
     ],
     derivatives: allDerivatives,
-    liquidations: allLiquidations,
-    orderBookSummaries: allOrderBookSummaries,
     ...(extendedExtra ? { extraTimeframeBars: extendedExtra } : {}),
   };
 

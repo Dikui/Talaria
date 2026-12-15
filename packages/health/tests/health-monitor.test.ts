@@ -157,6 +157,33 @@ describe("@talaria/health SystemHealthMonitor", () => {
     expect(monitor.listAnomalies()).toHaveLength(0);
     expect(monitor.getSummary().status).toBe("healthy");
 
+    // Transient STREAM_STALE recovering within <10s is suppressed silently; >=10s activates
+    monitor.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      transient: true,
+      suppressTransientMs: 10_000,
+      sourceLayer: "data-foundation",
+      message: "Kline stream silent while mark price is updating; reconnecting",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1h",
+    });
+    clock += 2_000;
+    expect(monitor.listAnomalies({ code: "STREAM_STALE" })).toHaveLength(0);
+    expect(monitor.getSummary().status).toBe("healthy");
+    expect(monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP").pauseAlerts).toBe(false);
+    monitor.resolveAnomaly({
+      code: "STREAM_STALE",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      streamKey: "BINANCE:BTC-USDT-PERP:1h",
+    });
+    clock += 15_000;
+    monitor.tick();
+    expect(monitor.listAnomalies({ code: "STREAM_STALE" })).toHaveLength(0);
+
     // Transient anomaly persisting >= 10s must escalate to active
     monitor.reportAnomaly({
       code: "NET_WS_RECONNECT",
@@ -479,11 +506,11 @@ describe("@talaria/health SystemHealthMonitor", () => {
 
     // Hard data integrity error -> pauseAlerts: true
     monitor.reportAnomaly({
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
+      code: "DATA_BAR_OHLC_INVALID",
       category: "data_integrity",
       severity: "error",
       sourceLayer: "data-foundation",
-      message: "bestAsk < bestBid",
+      message: "high < low",
       venue: "okx",
       instrumentId: "OKX:ETH-USDT-PERP",
     });
@@ -598,7 +625,8 @@ describe("@talaria/health SystemHealthMonitor", () => {
     }
     await m1.close();
 
-    // Re-open in a fresh SystemHealthMonitor instance (simulating daemon restart)
+    // Re-open in a fresh SystemHealthMonitor instance (simulating daemon restart):
+    // active faults from prior process are archived as resolved (`process_restarted`)
     const m2 = createMonitor({
       dbPath,
       now: () => clock,
@@ -606,12 +634,22 @@ describe("@talaria/health SystemHealthMonitor", () => {
       retentionMs: 7 * 24 * 60 * 60 * 1000,
     });
 
+    expect(m2.getSummary().status).toBe("healthy");
+    expect(m2.getSummary().counts.activeTotal).toBe(0);
+    expect(m2.listAnomalies({ status: "active" })).toHaveLength(0);
+
     const restored = m2.listAnomalies();
     expect(restored.length).toBeLessThanOrEqual(4);
     expect(restored.some((r) => r.code === "OLD_ANOMALY")).toBe(false);
-    expect(restored.some((r) => r.code === "STORAGE_ERR_5" && r.status === "active")).toBe(true);
+    expect(
+      restored.some(
+        (r) =>
+          r.code === "STORAGE_ERR_5" &&
+          r.status === "resolved" &&
+          r.resolutionReason === "process_restarted",
+      ),
+    ).toBe(true);
     expect(restored.some((r) => r.code === "STORAGE_ERR_3" && r.status === "resolved")).toBe(true);
-    expect(m2.getSummary().status).toBe("unhealthy");
   });
 
   it("never throws on malformed hot-path calls or throwing subscribers", () => {

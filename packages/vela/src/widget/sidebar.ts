@@ -63,6 +63,8 @@ const CSS = css`@layer vela.chrome {
 .vela-sidebar-btn:hover { background: ${t.hover}; color: ${t.fg.bright}; }
 .vela-sidebar-btn[data-active='1'] { background: ${t.hover}; color: ${t.fg.bright}; }
 .vela-sidebar-btn:focus-visible { outline: 2px solid ${t.focus}; outline-offset: -2px; }
+.vela-sidebar-btn .vela-icon { width: 1em; height: 1em; justify-content: center; }
+.vela-sidebar-btn .vela-icon svg { width: 100%; height: 100%; }
 .vela-sidebar-badge {
     position: absolute;
     top: 1px;

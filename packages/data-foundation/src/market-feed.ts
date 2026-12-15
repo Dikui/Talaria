@@ -3,8 +3,6 @@ import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
-  LiquidationRecordSchema,
-  OrderBookSummaryRecordSchema,
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
@@ -15,9 +13,7 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
   type MarketTickEvent,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
@@ -45,28 +41,19 @@ import {
   timeframeToMs,
 } from "./decimal-normalize.js";
 import {
-  BoundedDedupSet,
   PERIODIC_DERIV_BUCKET_MS,
   PERIODIC_DERIV_SETTLE_DELAY_MS,
   isStaleStreamAbort,
-  normalizeRawLiquidationEntry,
   raceWithAbort,
   runPeriodicDerivPoller,
   sleepWithAbort,
-  streamOrderBookSummariesWithFallback,
-  streamWatchLiquidations,
 } from "./feed-microstructure-helpers.js";
-import { OrderBookIntegrityTracker } from "./data-integrity.js";
-import { extractOrderBookSummaryWithReason } from "./orderbook-summary.js";
 import {
-  DEFAULT_CLOCK_SKEW_INTERVAL_MS,
   MIN_RATE_LIMIT_BACKOFF_MS,
   RateLimitCooldownError,
-  listActiveHealthAnomalies,
   parseBinanceUsedWeightHeaders,
   parseRateLimitErrorInfo,
   parseRetryAfterUntilTs,
-  reportClockSkewCheck,
   type HeadersLike,
 } from "./health-probes.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
@@ -112,25 +99,7 @@ export interface MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord>;
-  fetchRecentLiquidations?(
-    instrument: Instrument,
-    options?: HistoricalQueryOptions & { readonly signal?: AbortSignal },
-  ): Promise<readonly LiquidationRecord[]>;
-  fetchOrderBookSummary?(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): Promise<OrderBookSummaryRecord | null>;
-  streamLiquidations?(
-    instrument: Instrument,
-    signal?: AbortSignal,
-    options?: { readonly onConnected?: () => void },
-  ): AsyncIterable<LiquidationRecord>;
-  streamOrderBookSummaries?(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): AsyncIterable<OrderBookSummaryRecord>;
   discoverInstruments?(venue: string): Promise<readonly Instrument[]>;
-  checkClockSkew?(signal?: AbortSignal): Promise<void>;
   close?(): Promise<void>;
 }
 
@@ -156,25 +125,6 @@ export interface RawOpenInterestEntry {
   readonly symbol?: string;
   readonly openInterestAmount?: number | string;
   readonly openInterestValue?: number | string;
-  readonly timestamp?: number;
-}
-
-export interface RawLiquidationEntry {
-  readonly id?: string;
-  readonly timestamp?: number;
-  readonly side?: string;
-  readonly posSide?: string;
-  readonly price?: number | string;
-  readonly amount?: number | string;
-  readonly qty?: number | string;
-  readonly contracts?: number | string;
-  readonly notional?: number | string;
-  readonly info?: unknown;
-}
-
-export interface RawOrderBookSnapshot {
-  readonly bids?: readonly (readonly [unknown, unknown])[];
-  readonly asks?: readonly (readonly [unknown, unknown])[];
   readonly timestamp?: number;
 }
 
@@ -207,8 +157,6 @@ export interface CcxtWsLike {
   watchOHLCV(symbol: string, timeframe: string): Promise<readonly RawOhlcvTuple[]>;
   watchMarkPrice?(symbol: string): Promise<RawFundingRateEntry>;
   watchFundingRate?(symbol: string): Promise<RawFundingRateEntry>;
-  watchOrderBook?(symbol: string, limit?: number): Promise<RawOrderBookSnapshot>;
-  watchLiquidations?(symbol: string): Promise<readonly RawLiquidationEntry[]>;
   close?(): Promise<void>;
 }
 
@@ -242,21 +190,18 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly spotRestClient?: CcxtRestLike;
   readonly spotWsClient?: CcxtWsLike;
   readonly fetchFn?: BinanceFetchLike;
-  readonly forceOrderWsFactory?: (url: string) => WebSocketLike;
   readonly klineWsFactory?: (url: string) => WebSocketLike;
   readonly markPriceWsFactory?: (url: string) => WebSocketLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
   readonly periodicDerivSettleDelayMs?: number;
-  readonly orderBookSampleIntervalMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
   readonly health?: HealthReporter;
   readonly fapiWeightLimit1m?: number;
   readonly spotWeightLimit1m?: number;
   readonly weightWarnThresholdPct?: number;
-  readonly clockSkewCheckIntervalMs?: number;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
@@ -277,7 +222,6 @@ const BINANCE_ZIP_CACHE_LIMIT = 24;
 const VISION_ZIP_CONCURRENCY = 4;
 const VISION_METRICS_CONCURRENCY = 8;
 const DEFAULT_POLL_MS = 60_000;
-const DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS = 1_000;
 const DEFAULT_FAPI_WEIGHT_LIMIT_1M = 2_400;
 const DEFAULT_SPOT_WEIGHT_LIMIT_1M = 6_000;
 const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 80;
@@ -389,6 +333,123 @@ function normalizeOhlcvTuple(
   });
 }
 
+function extractWebSocketErrorMessage(event: unknown, fallback: string): string {
+  const errObj = event as { message?: unknown; error?: unknown } | null | undefined;
+  if (errObj?.error instanceof Error) {
+    const msg = errObj.error.message.trim();
+    if (msg.length > 0) {
+      return msg;
+    }
+    const agg = errObj.error as { errors?: unknown };
+    if (Array.isArray(agg.errors)) {
+      const sub = agg.errors
+        .map((e) => (e instanceof Error ? e.message.trim() : String(e ?? "").trim()))
+        .find((m) => m.length > 0);
+      if (sub) {
+        return sub;
+      }
+    }
+    const code = (errObj.error as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim().length > 0) {
+      return `${fallback} (${code.trim()})`;
+    }
+  }
+  const msg = typeof errObj?.message === "string" ? errObj.message.trim() : "";
+  return msg.length > 0 ? msg : fallback;
+}
+
+interface ManagedNativeWsSession {
+  readonly isClosed: () => boolean;
+  readonly getError: () => unknown;
+  readonly dispose: () => void;
+}
+
+function bindManagedNativeWebSocket(params: {
+  readonly socket: WebSocketLike;
+  readonly activeSockets: Set<WebSocketLike>;
+  readonly signal: AbortSignal | undefined;
+  readonly isFeedClosed: () => boolean;
+  readonly label: string;
+  readonly onMessage: (event: unknown) => void;
+  readonly onOpen?: () => void;
+  readonly onSignalOrStateChange: (fatalError: unknown) => void;
+}): ManagedNativeWsSession {
+  const {
+    socket,
+    activeSockets,
+    signal,
+    isFeedClosed,
+    label,
+    onMessage,
+    onOpen,
+    onSignalOrStateChange,
+  } = params;
+  activeSockets.add(socket);
+  let closed = false;
+  let streamError: unknown = null;
+
+  const isStopped = (): boolean => Boolean(signal?.aborted) || isFeedClosed();
+
+  const onError = (event: unknown): void => {
+    if (isStopped()) {
+      onSignalOrStateChange(null);
+      return;
+    }
+    if (!streamError) {
+      streamError = new Error(extractWebSocketErrorMessage(event, `${label} WebSocket error`));
+    }
+    onSignalOrStateChange(streamError);
+  };
+
+  const onClose = (event: unknown): void => {
+    closed = true;
+    let fatalError: unknown = null;
+    if (!isStopped() && !streamError) {
+      const code =
+        event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
+      streamError = new Error(
+        typeof code === "number"
+          ? `${label} WebSocket closed unexpectedly (code ${code})`
+          : `${label} WebSocket closed unexpectedly`,
+      );
+      fatalError = streamError;
+    }
+    onSignalOrStateChange(fatalError);
+  };
+
+  const onAbort = (): void => {
+    onSignalOrStateChange(null);
+  };
+
+  if (onOpen) {
+    socket.addEventListener("open", onOpen);
+  }
+  socket.addEventListener("message", onMessage);
+  socket.addEventListener("error", onError);
+  socket.addEventListener("close", onClose);
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  return {
+    isClosed: () => closed,
+    getError: () => streamError,
+    dispose: () => {
+      activeSockets.delete(socket);
+      signal?.removeEventListener("abort", onAbort);
+      if (onOpen) {
+        socket.removeEventListener?.("open", onOpen);
+      }
+      socket.removeEventListener?.("message", onMessage);
+      socket.removeEventListener?.("error", onError);
+      socket.removeEventListener?.("close", onClose);
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    },
+  };
+}
+
 function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
   return (
     a.tsEvent === b.tsEvent &&
@@ -449,10 +510,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly hasInjectedClients: boolean;
   private readonly hasCustomFetchFn: boolean;
   private readonly fetchFn: BinanceFetchLike;
-  private readonly forceOrderWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly klineWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly markPriceWsFactory: ((url: string) => WebSocketLike) | undefined;
-  private readonly activeForceOrderSockets = new Set<WebSocketLike>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private closed = false;
@@ -460,7 +519,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly periodicDerivBucketMs: number;
   private readonly periodicDerivSettleDelayMs: number;
-  private readonly orderBookSampleIntervalMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
   private readonly inFlightZipFetches = new Map<
     string,
@@ -483,18 +541,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     fapi: false,
     spot: false,
   };
+  private readonly derivPollWarnedInstruments = new Set<string>();
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
   private readonly health: HealthReporter;
-  private readonly orderBookIntegrity = new OrderBookIntegrityTracker();
   private readonly fapiWeightLimit1m: number;
   private readonly spotWeightLimit1m: number;
   private readonly weightWarnThresholdPct: number;
-  private readonly clockSkewCheckIntervalMs: number;
-  private lastClockSkewCheckTs = 0;
-  private clockSkewCheckInFlight: Promise<void> | null = null;
-  private clockSkewActive = false;
-  private clockSkewTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.restClient = options.restClient ?? null;
@@ -524,14 +577,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       1,
       Math.min(100, options.weightWarnThresholdPct ?? DEFAULT_WEIGHT_WARN_THRESHOLD_PCT),
     );
-    this.clockSkewCheckIntervalMs = Math.max(
-      0,
-      options.clockSkewCheckIntervalMs ?? DEFAULT_CLOCK_SKEW_INTERVAL_MS,
-    );
     this.fetchFn =
       options.fetchFn ??
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
-    this.forceOrderWsFactory = options.forceOrderWsFactory;
     this.klineWsFactory = options.klineWsFactory;
     this.markPriceWsFactory = options.markPriceWsFactory;
     this.now = options.now ?? (() => Date.now());
@@ -544,42 +592,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       0,
       options.periodicDerivSettleDelayMs ?? PERIODIC_DERIV_SETTLE_DELAY_MS,
     );
-    this.orderBookSampleIntervalMs =
-      options.orderBookSampleIntervalMs ?? DEFAULT_ORDERBOOK_SAMPLE_INTERVAL_MS;
-    if (options.clockSkewCheckIntervalMs !== undefined && this.clockSkewCheckIntervalMs > 0) {
-      this.ensureClockSkewTimerStarted();
-    }
-    this.hydrateRestoredHealthState();
-  }
-
-  private hydrateRestoredHealthState(): void {
-    for (const record of listActiveHealthAnomalies(this.health, { venue: BINANCE_VENUE })) {
-      const scope: "fapi" | "spot" | "spot_vision" | null =
-        record.streamKey === "binance:fapi"
-          ? "fapi"
-          : record.streamKey === "binance:spot"
-            ? "spot"
-            : record.streamKey === "binance:spot_vision"
-              ? "spot_vision"
-              : null;
-      if (
-        scope !== null &&
-        (record.code === "RATE_LIMIT_IP_BANNED" || record.code === "RATE_LIMIT_EXCEEDED")
-      ) {
-        // Hydrate active anomaly code without restoring backoff timer so recovery probes succeed after IP/proxy change.
-        this.activeRateLimitCodesByScope[scope].add(record.code);
-      } else if (
-        (scope === "fapi" || scope === "spot") &&
-        record.code === "RATE_LIMIT_APPROACHING"
-      ) {
-        this.activeWeightWarnByScope[scope] = true;
-      } else if (
-        record.code === "NET_CLOCK_SKEW" &&
-        record.streamKey === `${BINANCE_VENUE}:clock`
-      ) {
-        this.clockSkewActive = true;
-      }
-    }
   }
 
   private resolveBinanceScope(url: string): "fapi" | "spot" | "spot_vision" | null {
@@ -660,96 +672,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         checkedTs: nowTs,
         details: { usedWeight: primary.usedWeight, limit },
       });
-    }
-  }
-
-  private ensureClockSkewTimerStarted(): void {
-    if (
-      this.clockSkewTimer !== null ||
-      this.closed ||
-      this.clockSkewCheckIntervalMs <= 0 ||
-      this.injectedRestOnly ||
-      (this.injectedWsClient && !this.hasCustomFetchFn)
-    ) {
-      return;
-    }
-    this.clockSkewTimer = setInterval(() => {
-      this.maybeTriggerClockSkewCheck();
-    }, this.clockSkewCheckIntervalMs);
-    this.clockSkewTimer.unref?.();
-  }
-
-  private maybeTriggerClockSkewCheck(): void {
-    if (
-      this.closed ||
-      this.clockSkewCheckIntervalMs <= 0 ||
-      this.clockSkewCheckInFlight !== null ||
-      this.injectedRestOnly ||
-      (this.injectedWsClient && !this.hasCustomFetchFn)
-    ) {
-      return;
-    }
-    const nowTs = this.now();
-    if (
-      this.lastClockSkewCheckTs !== 0 &&
-      nowTs - this.lastClockSkewCheckTs < this.clockSkewCheckIntervalMs
-    ) {
-      return;
-    }
-    this.lastClockSkewCheckTs = nowTs;
-    const task = this.checkClockSkew()
-      .catch(() => {})
-      .finally(() => {
-        if (this.clockSkewCheckInFlight === task) {
-          this.clockSkewCheckInFlight = null;
-        }
-      });
-    this.clockSkewCheckInFlight = task;
-  }
-
-  async checkClockSkew(signal?: AbortSignal): Promise<void> {
-    if (this.closed || signal?.aborted) {
-      return;
-    }
-    if (
-      this.rateLimitedUntilByScope.fapi > 0 &&
-      this.now() < this.rateLimitedUntilByScope.fapi
-    ) {
-      return;
-    }
-    const nowBefore = this.now();
-    this.lastClockSkewCheckTs = nowBefore;
-    try {
-      const payload = await runWithRequestTimeout(
-        this.restTimeoutMs,
-        signal,
-        async (effectiveSignal) => {
-          const res = await this.fetchFn(`${BINANCE_FAPI_BASE}/fapi/v1/time`, {
-            signal: effectiveSignal,
-          });
-          if (!res.ok) {
-            return null;
-          }
-          return res.json();
-        },
-      );
-      if (!payload || typeof payload !== "object") {
-        return;
-      }
-      const serverTime = parseSafeInt((payload as { serverTime?: unknown }).serverTime);
-      if (serverTime === null) {
-        return;
-      }
-      const localTs = this.now();
-      this.clockSkewActive = reportClockSkewCheck({
-        health: this.health,
-        venue: BINANCE_VENUE,
-        serverTimeMs: serverTime,
-        localTs,
-        wasActive: this.clockSkewActive,
-      });
-    } catch {
-      // Non-blocking periodic clock check ignores transient transport errors
     }
   }
 
@@ -2512,7 +2434,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (signal?.aborted || this.closed) {
       return;
     }
-    this.ensureClockSkewTimerStarted();
 
     const useInjectedCcxtWs =
       !this.klineWsFactory &&
@@ -2633,12 +2554,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           explicitProxy: this.explicitProxyUrl,
         }) as unknown as WebSocketLike);
     const socket = factory(url);
-    this.activeKlineSockets.add(socket);
-
     const queue: MarketTickEvent[] = [];
     let wake: (() => void) | null = null;
-    let closed = false;
-    let streamError: unknown = null;
     let currentOpenBar: BarRecord | null = null;
     let lastClosedTsEvent = -1;
 
@@ -2750,41 +2667,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     };
 
-    const onError = (event: unknown): void => {
-      if (signal?.aborted || this.closed) return;
-      const errObj = event as { message?: unknown; error?: unknown };
-      const detail =
-        errObj?.error instanceof Error
-          ? errObj.error.message
-          : typeof errObj?.message === "string"
-            ? errObj.message
-            : "Binance kline WebSocket error";
-      streamError = new Error(detail);
-      notifyWake();
-    };
-
-    const onClose = (event: unknown): void => {
-      closed = true;
-      if (!signal?.aborted && !this.closed && !streamError) {
-        const code =
-          event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
-        streamError = new Error(
-          typeof code === "number"
-            ? `Binance kline WebSocket closed unexpectedly (code ${code})`
-            : "Binance kline WebSocket closed unexpectedly",
-        );
-      }
-      notifyWake();
-    };
-
-    const onAbort = (): void => {
-      notifyWake();
-    };
-
-    socket.addEventListener("message", onMessage);
-    socket.addEventListener("error", onError);
-    socket.addEventListener("close", onClose);
-    signal?.addEventListener("abort", onAbort, { once: true });
+    const session = bindManagedNativeWebSocket({
+      socket,
+      activeSockets: this.activeKlineSockets,
+      signal,
+      isFeedClosed: () => this.closed,
+      label: "Binance kline",
+      onMessage,
+      onSignalOrStateChange: () => notifyWake(),
+    });
 
     try {
       while (!signal?.aborted && !this.closed) {
@@ -2793,10 +2684,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           yield next;
           if (signal?.aborted || this.closed) return;
         }
-        if (streamError) {
-          throw streamError;
+        const err = session.getError();
+        if (err) {
+          throw err;
         }
-        if (closed) {
+        if (session.isClosed()) {
           return;
         }
         await new Promise<void>((resolve) => {
@@ -2804,16 +2696,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         });
       }
     } finally {
-      this.activeKlineSockets.delete(socket);
-      signal?.removeEventListener("abort", onAbort);
-      socket.removeEventListener?.("message", onMessage);
-      socket.removeEventListener?.("error", onError);
-      socket.removeEventListener?.("close", onClose);
-      try {
-        socket.close();
-      } catch {
-        // Ignore close errors during teardown
-      }
+      session.dispose();
     }
   }
 
@@ -2962,7 +2845,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const rawSymbol = toBinanceRawSymbol(instrument);
           const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@markPrice@1s`;
           const socket = this.openMarkPriceWebSocket(url);
-          this.activeMarkPriceSockets.add(socket);
 
           let done = false;
           let resolveDone: (() => void) | null = null;
@@ -3013,71 +2895,32 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             }
           };
 
-          const onError = (event: unknown): void => {
-            if (!streamSignal.aborted && !this.closed) {
-              const errObj = event as { message?: unknown; error?: unknown };
-              const detail =
-                errObj?.error instanceof Error
-                  ? errObj.error.message
-                  : typeof errObj?.message === "string"
-                    ? errObj.message
-                    : "Binance markPrice WebSocket error";
-              streamError = new Error(detail);
-              streamController.abort();
-              notifyWake();
-              notifyDrain();
-            }
-            finish();
-          };
-
-          const onClose = (event: unknown): void => {
-            if (!streamSignal.aborted && !this.closed && !streamError) {
-              const code =
-                event && typeof event === "object"
-                  ? (event as { code?: unknown }).code
-                  : undefined;
-              streamError = new Error(
-                typeof code === "number"
-                  ? `Binance markPrice WebSocket closed unexpectedly (code ${code})`
-                  : "Binance markPrice WebSocket closed unexpectedly",
-              );
-              streamController.abort();
-              notifyWake();
-              notifyDrain();
-            }
-            finish();
-          };
-
-          const onAbort = (): void => {
-            finish();
-          };
-
-          socket.addEventListener("message", onMessage);
-          socket.addEventListener("error", onError);
-          socket.addEventListener("close", onClose);
-          if (streamSignal.aborted) {
-            finish();
-          } else {
-            streamSignal.addEventListener("abort", onAbort, { once: true });
-          }
+          const session = bindManagedNativeWebSocket({
+            socket,
+            activeSockets: this.activeMarkPriceSockets,
+            signal: streamSignal,
+            isFeedClosed: () => this.closed,
+            label: "Binance markPrice",
+            onMessage,
+            onSignalOrStateChange: (fatalError) => {
+              if (fatalError && !streamSignal.aborted && !this.closed) {
+                streamError = fatalError;
+                streamController.abort();
+                notifyWake();
+                notifyDrain();
+              }
+              finish();
+            },
+          });
 
           try {
-            if (!done) {
+            if (!done && !session.isClosed() && !streamSignal.aborted) {
               await new Promise<void>((resolve) => {
                 resolveDone = resolve;
               });
             }
           } finally {
-            this.activeMarkPriceSockets.delete(socket);
-            streamSignal.removeEventListener("abort", onAbort);
-            socket.removeEventListener?.("message", onMessage);
-            socket.removeEventListener?.("error", onError);
-            socket.removeEventListener?.("close", onClose);
-            try {
-              socket.close();
-            } catch {
-              // Ignore close errors during teardown
-            }
+            session.dispose();
           }
         })(),
       );
@@ -3124,7 +2967,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         tasks.push(
           (async () => {
             const rawSymbol = toBinanceRawSymbol(instrument);
-            let derivPollWarned = false;
             while (!streamSignal.aborted) {
               const pollStartTs = this.now();
               if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
@@ -3147,8 +2989,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                     );
                     await waitForDrain();
                   }
-                  if (derivPollWarned) {
-                    derivPollWarned = false;
+                  if (this.derivPollWarnedInstruments.delete(instrument.instrumentId)) {
                     this.health.recordComponentCheck({
                       componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
                       sourceLayer: "data-foundation",
@@ -3163,7 +3004,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                   if (streamSignal.aborted || this.closed) {
                     break;
                   }
-                  derivPollWarned = true;
+                  this.derivPollWarnedInstruments.add(instrument.instrumentId);
                   const detail = err instanceof Error ? err.message : String(err);
                   this.health.recordComponentCheck({
                     componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
@@ -3256,265 +3097,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
-  private resolveMicrostructureWs(instrument: Instrument): CcxtWsLike | null {
-    if (instrument.contractType === "spot") {
-      if (this.spotWsClient) return this.spotWsClient;
-      if (this.injectedWsOnly && this.wsClient) return this.wsClient;
-      if (!this.hasCustomFetchFn && !this.injectedRestOnly) return this.getWsFor(instrument);
-      return null;
-    }
-    if (this.wsClient) return this.wsClient;
-    if (!this.hasCustomFetchFn && !this.injectedRestOnly) return this.getWs();
-    return null;
-  }
-
-  async fetchRecentLiquidations(
-    _instrument: Instrument,
-    _options?: HistoricalQueryOptions,
-  ): Promise<readonly LiquidationRecord[]> {
-    // Binance USD-M has no public historical liquidation REST/Vision archive.
-    return [];
-  }
-
-  protected openForceOrderWebSocket(url: string): WebSocketLike {
-    if (this.forceOrderWsFactory) {
-      return this.forceOrderWsFactory(url);
-    }
-    return createProxiedWebSocket(url, {
-      explicitProxy: this.explicitProxyUrl,
-    }) as unknown as WebSocketLike;
-  }
-
-  async *streamLiquidations(
-    instrument: Instrument,
-    signal?: AbortSignal,
-    options?: { readonly onConnected?: () => void },
-  ): AsyncIterable<LiquidationRecord> {
-    if (instrument.contractType !== "perpetual" || signal?.aborted || this.closed) {
-      return;
-    }
-
-    // Use watchLiquidations only when an explicit wsClient with watchLiquidations was injected;
-    // in live production default to Binance's native @forceOrder WS for raw decimal string precision.
-    if (!this.forceOrderWsFactory && this.injectedWsClient && this.wsClient?.watchLiquidations) {
-      const watchFn = this.wsClient.watchLiquidations.bind(this.wsClient);
-      yield* streamWatchLiquidations({
-        instrument,
-        signal,
-        watchLiquidations: watchFn,
-        now: this.now,
-        convertContractSize: false,
-        seen: new BoundedDedupSet(2_000),
-      });
-      return;
-    }
-
-    const rawSymbol = toBinanceRawSymbol(instrument);
-    const url = `${BINANCE_FSTREAM_WS_BASE}/${rawSymbol.toLowerCase()}@forceOrder`;
-    const socket = this.openForceOrderWebSocket(url);
-    this.activeForceOrderSockets.add(socket);
-    const queue: LiquidationRecord[] = [];
-    let wake: (() => void) | null = null;
-    let closed = false;
-    let streamError: unknown = null;
-
-    const notifyWake = (): void => {
-      const fn = wake;
-      wake = null;
-      fn?.();
-    };
-
-    const onMessage = (event: unknown): void => {
-      try {
-        const msgEvent = event as { data?: unknown };
-        const parsed = parseWsMessageJson(msgEvent?.data);
-        if (!parsed || typeof parsed !== "object") return;
-        const envelope = parsed as { E?: unknown; o?: unknown };
-        const order =
-          envelope.o && typeof envelope.o === "object"
-            ? (envelope.o as Record<string, unknown>)
-            : (parsed as Record<string, unknown>);
-        if (typeof order.s === "string" && order.s.toUpperCase() !== rawSymbol.toUpperCase()) {
-          return;
-        }
-        const sideStr = typeof order.S === "string" ? order.S.toUpperCase() : "";
-        if (sideStr !== "SELL" && sideStr !== "BUY") {
-          return;
-        }
-        const rawPrice = order.ap ?? order.p;
-        const rawQty = order.z ?? order.q;
-        if (rawPrice === undefined || rawQty === undefined) {
-          return;
-        }
-        const tsAvailable = this.now();
-        const tsEvent = parseSafeInt(order.T) ?? parseSafeInt(envelope.E) ?? tsAvailable;
-        const rec = normalizeRawLiquidationEntry({
-          instrument,
-          entry: {
-            ...(typeof order.i === "string" ? { id: order.i } : {}),
-            timestamp: tsEvent,
-            side: sideStr,
-            price: rawPrice as string | number,
-            qty: rawQty as string | number,
-          },
-          tsAvailable,
-          source: "ws",
-          convertContractSize: false,
-        });
-        if (rec) {
-          queue.push(rec);
-          notifyWake();
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    };
-
-    const onError = (event: unknown): void => {
-      if (signal?.aborted || this.closed) return;
-      const errObj = event as { message?: unknown; error?: unknown };
-      const detail =
-        errObj?.error instanceof Error
-          ? errObj.error.message
-          : typeof errObj?.message === "string"
-            ? errObj.message
-            : "Binance forceOrder WebSocket error";
-      streamError = new Error(detail);
-      notifyWake();
-    };
-
-    const onClose = (event: unknown): void => {
-      closed = true;
-      if (!signal?.aborted && !this.closed && !streamError) {
-        const code =
-          event && typeof event === "object" ? (event as { code?: unknown }).code : undefined;
-        streamError = new Error(
-          typeof code === "number"
-            ? `Binance forceOrder WebSocket closed unexpectedly (code ${code})`
-            : "Binance forceOrder WebSocket closed unexpectedly",
-        );
-      }
-      notifyWake();
-    };
-
-    const onOpen = (): void => {
-      options?.onConnected?.();
-    };
-
-    const onAbort = (): void => {
-      notifyWake();
-    };
-
-    socket.addEventListener("open", onOpen);
-    socket.addEventListener("message", onMessage);
-    socket.addEventListener("error", onError);
-    socket.addEventListener("close", onClose);
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      while (!signal?.aborted && !this.closed) {
-        while (queue.length > 0) {
-          const next = queue.shift()!;
-          yield next;
-          if (signal?.aborted || this.closed) return;
-        }
-        if (streamError) {
-          throw streamError;
-        }
-        if (closed) {
-          return;
-        }
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-        });
-      }
-    } finally {
-      this.activeForceOrderSockets.delete(socket);
-      signal?.removeEventListener("abort", onAbort);
-      socket.removeEventListener?.("open", onOpen);
-      socket.removeEventListener?.("message", onMessage);
-      socket.removeEventListener?.("error", onError);
-      socket.removeEventListener?.("close", onClose);
-      try {
-        socket.close();
-      } catch {
-        // Ignore close errors during teardown
-      }
-    }
-  }
-
-  async fetchOrderBookSummary(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): Promise<OrderBookSummaryRecord | null> {
-    const rawSymbol = toBinanceRawSymbol(instrument);
-    const isSpot = instrument.contractType === "spot";
-    const obScope = isSpot ? "spot" : "fapi";
-    if (this.now() < this.rateLimitedUntilByScope[obScope]) {
-      return null;
-    }
-    const url = isSpot
-      ? `${BINANCE_SPOT_BASE}/api/v3/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`
-      : `${BINANCE_FAPI_BASE}/fapi/v1/depth?symbol=${encodeURIComponent(rawSymbol)}&limit=500`;
-    const payload = await this.fetchBinanceJson(url, signal);
-    const tsAvailable = this.now();
-    if (!payload || typeof payload !== "object") {
-      return null;
-    }
-    const book = payload as {
-      bids?: readonly (readonly [unknown, unknown])[];
-      asks?: readonly (readonly [unknown, unknown])[];
-      T?: unknown;
-      E?: unknown;
-    };
-    const tsEvent = parseSafeInt(book.T) ?? parseSafeInt(book.E) ?? tsAvailable;
-    const result = extractOrderBookSummaryWithReason({
-      instrument,
-      bids: book.bids ?? [],
-      asks: book.asks ?? [],
-      tsEvent,
-      tsAvailable,
-      convertContractSize: false,
-    });
-    return this.orderBookIntegrity.handleExtractionResult(
-      result,
-      instrument,
-      this.health,
-      tsAvailable,
-    );
-  }
-
-  async *streamOrderBookSummaries(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): AsyncIterable<OrderBookSummaryRecord> {
-    const ws = this.resolveMicrostructureWs(instrument);
-    const obScope: "fapi" | "spot" = instrument.contractType === "spot" ? "spot" : "fapi";
-    yield* streamOrderBookSummariesWithFallback({
-      instrument,
-      signal,
-      intervalMs: this.orderBookSampleIntervalMs,
-      now: this.now,
-      convertContractSize: false,
-      limit: 500,
-      health: this.health,
-      orderBookIntegrity: this.orderBookIntegrity,
-      watchOrderBook: ws?.watchOrderBook
-        ? async (symbol, limit) => {
-            this.throwIfScopeRateLimited(obScope, `watchOrderBook:${symbol}`);
-            try {
-              const snap = await ws.watchOrderBook!(symbol, limit);
-              this.resolveScopeRateLimitIfClear(obScope);
-              return snap;
-            } catch (err) {
-              this.handleCcxtRateLimitError(obScope, err);
-            }
-          }
-        : undefined,
-      fetchSummary: (inst, sig) => this.fetchOrderBookSummary(inst, sig),
-    });
-  }
-
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
     if (venue !== BINANCE_VENUE) {
       return [];
@@ -3603,18 +3185,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
   async close(): Promise<void> {
     this.closed = true;
-    if (this.clockSkewTimer !== null) {
-      clearInterval(this.clockSkewTimer);
-      this.clockSkewTimer = null;
-    }
-    for (const socket of this.activeForceOrderSockets) {
-      try {
-        socket.close();
-      } catch {
-        // Ignore close errors during teardown
-      }
-    }
-    this.activeForceOrderSockets.clear();
     for (const socket of this.activeKlineSockets) {
       try {
         socket.close();
@@ -3641,8 +3211,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 export interface FixtureFeedPayload {
   readonly bars?: readonly BarRecord[];
   readonly derivatives?: readonly DerivativeRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly ticks?: readonly MarketTickEvent[];
   readonly discoverableInstruments?: readonly Instrument[];
   readonly fallbackBarGenerator?: (
@@ -3658,8 +3226,6 @@ export interface FixtureFeedPayload {
 export class FixtureMarketFeed implements MarketFeed {
   private readonly historicalBars: BarRecord[] = [];
   private readonly historicalDerivatives: DerivativeRecord[] = [];
-  private readonly historicalLiquidations: LiquidationRecord[] = [];
-  private readonly historicalOrderBookSummaries: OrderBookSummaryRecord[] = [];
   private readonly scriptedTicks: MarketTickEvent[] = [];
   private readonly discoverableInstruments: readonly Instrument[] | undefined;
   private readonly fallbackBarGenerator:
@@ -3671,8 +3237,6 @@ export class FixtureMarketFeed implements MarketFeed {
     | undefined;
   private readonly liveListeners = new Set<(tick: MarketTickEvent) => void>();
   private readonly liveDerivListeners = new Set<(record: DerivativeRecord) => void>();
-  private readonly liveLiquidationListeners = new Set<(record: LiquidationRecord) => void>();
-  private readonly liveOrderBookListeners = new Set<(record: OrderBookSummaryRecord) => void>();
   private readonly completeListeners = new Set<() => void>();
   private completed = false;
 
@@ -3682,12 +3246,6 @@ export class FixtureMarketFeed implements MarketFeed {
     }
     for (const deriv of payload.derivatives ?? []) {
       this.historicalDerivatives.push(DerivativeRecordSchema.parse(deriv));
-    }
-    for (const liq of payload.liquidations ?? []) {
-      this.historicalLiquidations.push(LiquidationRecordSchema.parse(liq));
-    }
-    for (const summary of payload.orderBookSummaries ?? []) {
-      this.historicalOrderBookSummaries.push(OrderBookSummaryRecordSchema.parse(summary));
     }
     for (const tick of payload.ticks ?? []) {
       this.scriptedTicks.push({
@@ -3774,46 +3332,6 @@ export class FixtureMarketFeed implements MarketFeed {
     return matching;
   }
 
-  async fetchRecentLiquidations(
-    instrument: Instrument,
-    options: HistoricalQueryOptions = {},
-  ): Promise<readonly LiquidationRecord[]> {
-    const matching = this.historicalLiquidations.filter((record) => {
-      if (record.instrumentId !== instrument.instrumentId) {
-        return false;
-      }
-      if (options.sinceTs !== undefined && record.tsEvent < options.sinceTs) {
-        return false;
-      }
-      if (options.untilTs !== undefined && record.tsEvent > options.untilTs) {
-        return false;
-      }
-      return true;
-    });
-    matching.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
-    if (options.limit !== undefined && matching.length > options.limit) {
-      return matching.slice(matching.length - options.limit);
-    }
-    return matching;
-  }
-
-  async fetchOrderBookSummary(instrument: Instrument): Promise<OrderBookSummaryRecord | null> {
-    let latest: OrderBookSummaryRecord | null = null;
-    for (const record of this.historicalOrderBookSummaries) {
-      if (record.instrumentId !== instrument.instrumentId) {
-        continue;
-      }
-      if (
-        !latest ||
-        record.tsEvent > latest.tsEvent ||
-        (record.tsEvent === latest.tsEvent && record.tsAvailable >= latest.tsAvailable)
-      ) {
-        latest = record;
-      }
-    }
-    return latest;
-  }
-
   pushTick(tick: MarketTickEvent): void {
     const parsedTick: MarketTickEvent = {
       ...tick,
@@ -3827,20 +3345,6 @@ export class FixtureMarketFeed implements MarketFeed {
   pushDerivative(record: DerivativeRecord): void {
     const parsed = DerivativeRecordSchema.parse(record);
     for (const listener of this.liveDerivListeners) {
-      listener(parsed);
-    }
-  }
-
-  pushLiquidation(record: LiquidationRecord): void {
-    const parsed = LiquidationRecordSchema.parse(record);
-    for (const listener of this.liveLiquidationListeners) {
-      listener(parsed);
-    }
-  }
-
-  pushOrderBookSummary(record: OrderBookSummaryRecord): void {
-    const parsed = OrderBookSummaryRecordSchema.parse(record);
-    for (const listener of this.liveOrderBookListeners) {
       listener(parsed);
     }
   }
@@ -3880,29 +3384,6 @@ export class FixtureMarketFeed implements MarketFeed {
     yield* this.createAsyncPushStream(
       this.liveDerivListeners,
       (record) => record.instrumentId === instrument.instrumentId && want.has(record.kind),
-      signal,
-    );
-  }
-
-  async *streamLiquidations(
-    instrument: Instrument,
-    signal?: AbortSignal,
-    options?: { readonly onConnected?: () => void },
-  ): AsyncIterable<LiquidationRecord> {
-    yield* this.createAsyncPushStream(
-      this.liveLiquidationListeners,
-      (record) => record.instrumentId === instrument.instrumentId,
-      signal,
-    );
-  }
-
-  async *streamOrderBookSummaries(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): AsyncIterable<OrderBookSummaryRecord> {
-    yield* this.createAsyncPushStream(
-      this.liveOrderBookListeners,
-      (record) => record.instrumentId === instrument.instrumentId,
       signal,
     );
   }

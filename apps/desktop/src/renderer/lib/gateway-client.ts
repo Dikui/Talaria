@@ -1,11 +1,19 @@
 import { assertDecimalStr } from "@talaria/types";
 import type {
+  AgentReplayDecisionInput,
+  AgentReplayRequest,
+  AgentReplaySessionRecord,
+  AgentReplaySessionSummary,
   AlertCondition,
   AlertRule,
   AlertRuleStatus,
   AlertTriggerEvent,
   AnomalyListFilter,
+  AuditDecision,
   AuditRecord,
+  BacktestJobRecord,
+  BacktestJobSummary,
+  BacktestRequest,
   ChartOverlay,
   ChartOverlayGeometry,
   ChartOverlayKind,
@@ -19,19 +27,22 @@ import type {
   DerivativeRecord,
   DownloadJob,
   EvidenceSnapshot,
+  ExecutionFill,
+  ExecutionIntervention,
+  ExecutionInterventionReceipt,
+  ExecutionOrder,
+  ExecutionRiskResult,
   FeedStreamStatus,
   IncrementalSyncResult,
   InstanceParamsMap,
   Instrument,
-  LiquidationRecord,
+  LedgerTransfer,
   ListEvidenceSnapshotsFilter,
   LocalDatasetSummary,
   MarketBriefing,
   MarketDataRefreshResult,
-  MicrostructureCoverageNotice,
   NotificationRoutingState,
   ObservationWatchlist,
-  OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
   PluginInstanceDescriptor,
@@ -40,14 +51,22 @@ import type {
   PluginSignalSpec,
   PluginValidationReport,
   PointInTimeView,
+  PositionRound,
+  Principal,
   ProposalDraft,
+  ProposalDraftKind,
+  ReconciliationReport,
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
   SetWebhookConfigInput,
+  SizingDecision,
+  SizingPreviewRequest,
   SnapshotPluginContextEntry,
   SnapshotReason,
   SnapshotReplayPayload,
+  SubAccountConfig,
+  SubAccountSummary,
   SyncLocalDatasetsInput,
   SystemAnomalyRecord,
   SystemHealthSummary,
@@ -55,6 +74,8 @@ import type {
   TestNotificationReceiverInput,
   TestNotificationReceiverResult,
   Timeframe,
+  TradeJournalEntry,
+  TradeJournalSummary,
   TriggerWakeupInput,
   TriggerWakeupResult,
   UpdateDesktopNotificationConfigInput,
@@ -333,24 +354,36 @@ export interface FreezeSnapshotInput {
   readonly cutoffTs?: number;
   readonly limitBars?: number;
   readonly includeDerivatives?: boolean;
-  readonly includeLiquidations?: boolean;
-  readonly includeOrderBookSummaries?: boolean;
   readonly reason?: SnapshotReason;
   readonly pluginContext?: readonly SnapshotPluginContextEntry[];
   readonly pluginInstances?: readonly PluginInstanceDescriptor[];
   readonly instanceParams?: InstanceParamsMap;
 }
 
+export interface ReviewDraftOptions {
+  readonly reviewNote?: string;
+  readonly expectedVersion?: number;
+  readonly expectedContentHash?: string;
+  readonly acknowledgeStale?: boolean;
+  readonly deliberationMs?: number;
+}
+
+export interface SubmitDraftClientInput {
+  readonly instrumentId: string;
+  readonly snapshotId: string;
+  readonly kind: ProposalDraftKind;
+  readonly title: string;
+  readonly rationale: string;
+  readonly evidenceRefs: readonly string[];
+  readonly payload: unknown;
+  readonly source?: OutputSource;
+}
+
 export interface ReviewDraftResponse {
   readonly draft: ProposalDraft;
   readonly promotedOverlay?: ChartOverlay;
-}
-
-export interface MicrostructureStateResponse {
-  readonly instrumentId: string;
-  readonly latestOrderBook: OrderBookSummaryRecord | null;
-  readonly recentLiquidations: readonly LiquidationRecord[];
-  readonly coverage: MicrostructureCoverageNotice | null;
+  readonly riskVerdict?: ExecutionRiskResult;
+  readonly executionResult?: unknown;
 }
 
 export interface PinnedCollectorsResponse {
@@ -453,10 +486,11 @@ export interface TalariaGatewayClient {
   deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
   clearAiOutputs?(instrumentId?: string): Promise<CleanupAiOutputsResponse>;
   listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]>;
+  submitDraft?(input: SubmitDraftClientInput): Promise<ProposalDraft>;
   reviewDraft(
     draftId: string,
     decision: "APPROVED" | "REJECTED",
-    reviewNote?: string,
+    reviewNoteOrOptions?: string | ReviewDraftOptions,
   ): Promise<ReviewDraftResponse>;
   listAlertRules(instrumentId?: string, filter?: AlertRuleFilterInput): Promise<readonly AlertRule[]>;
   upsertAlertRule(rule: AlertRule): Promise<AlertRule>;
@@ -469,7 +503,13 @@ export interface TalariaGatewayClient {
   listSnapshots?(filter?: ListEvidenceSnapshotsFilter): Promise<readonly EvidenceSnapshot[]>;
   getSnapshot(snapshotId: string): Promise<EvidenceSnapshot | null>;
   replaySnapshot?(snapshotId: string): Promise<SnapshotReplayPayload>;
-  listAuditRecords(limit?: number): Promise<readonly AuditRecord[]>;
+  listAuditRecords(
+    limit?: number,
+    filter?: {
+      readonly decision?: AuditDecision;
+      readonly principal?: Principal;
+    },
+  ): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
   getSystemHealth?(): Promise<SystemHealthSummary>;
   listSystemAnomalies?(filter?: AnomalyListFilter): Promise<readonly SystemAnomalyRecord[]>;
@@ -498,10 +538,6 @@ export interface TalariaGatewayClient {
   getViewingCacheStats?(): Promise<ViewingCacheStats>;
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
-  getMicrostructureState?(
-    instrumentId: string,
-    limit?: number,
-  ): Promise<MicrostructureStateResponse>;
   listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
   addPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
@@ -514,6 +550,57 @@ export interface TalariaGatewayClient {
   listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
   getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
   cancelResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
+  previewSizing?(request: SizingPreviewRequest): Promise<SizingDecision>;
+  listSubAccounts?(): Promise<readonly SubAccountConfig[]>;
+  upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig>;
+  getAccountSummary?(subAccountId?: string): Promise<SubAccountSummary>;
+  listExecutionRounds?(filter?: {
+    readonly subAccountId?: string;
+    readonly instrumentId?: string;
+    readonly activeOnly?: boolean;
+  }): Promise<readonly PositionRound[]>;
+  listExecutionOrders?(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly ExecutionOrder[]>;
+  listExecutionFills?(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly ExecutionFill[]>;
+  listLedgerTransfers?(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly LedgerTransfer[]>;
+  listTradeJournal?(filter?: {
+    readonly subAccountId?: string;
+    readonly limit?: number;
+  }): Promise<readonly TradeJournalEntry[]>;
+  getTradeJournalSummary?(subAccountId?: string): Promise<TradeJournalSummary>;
+  interveneExecution?(intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt>;
+  reconcileExecutionVenue?(subAccountId?: string): Promise<unknown>;
+  listReconciliationReports?(
+    subAccountId?: string,
+    limit?: number,
+  ): Promise<readonly ReconciliationReport[]>;
+  setTradingMode?(
+    mode: SystemTradingMode,
+    reason: string,
+  ): Promise<{ readonly mode: SystemTradingMode }>;
+  submitBacktestJob?(request: BacktestRequest): Promise<BacktestJobRecord>;
+  listBacktestJobs?(limit?: number): Promise<readonly BacktestJobSummary[]>;
+  getBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  cancelBacktestJob?(jobId: string): Promise<BacktestJobRecord>;
+  createAgentReplaySession?(request: AgentReplayRequest): Promise<AgentReplaySessionRecord>;
+  listAgentReplaySessions?(limit?: number): Promise<readonly AgentReplaySessionSummary[]>;
+  getAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
+  submitAgentReplayDecision?(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord>;
+  cancelAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
   getExternalAgentActivity?(): Promise<ExternalAgentActivitySummary>;
   getExternalAgentConnectInfo?(): Promise<ExternalAgentConnectionInfo>;
   rotateExternalAgentToken?(): Promise<ExternalAgentConnectionInfo>;
@@ -825,16 +912,35 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/drafts${qs ? `?${qs}` : ""}`);
   }
 
+  submitDraft(input: SubmitDraftClientInput): Promise<ProposalDraft> {
+    return this.requestJson("/api/drafts", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
   reviewDraft(
     draftId: string,
     decision: "APPROVED" | "REJECTED",
-    reviewNote?: string,
+    reviewNoteOrOptions?: string | ReviewDraftOptions,
   ): Promise<ReviewDraftResponse> {
+    const opts: ReviewDraftOptions =
+      typeof reviewNoteOrOptions === "string"
+        ? { reviewNote: reviewNoteOrOptions }
+        : (reviewNoteOrOptions ?? {});
     return this.requestJson(`/api/drafts/${encodeURIComponent(draftId)}/review`, {
       method: "POST",
       body: JSON.stringify({
         decision,
-        ...(reviewNote ? { reviewNote } : {}),
+        ...(opts.reviewNote ? { reviewNote: opts.reviewNote } : {}),
+        ...(opts.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : {}),
+        ...(opts.expectedContentHash !== undefined
+          ? { expectedContentHash: opts.expectedContentHash }
+          : {}),
+        ...(opts.acknowledgeStale !== undefined
+          ? { acknowledgeStale: opts.acknowledgeStale }
+          : {}),
+        ...(opts.deliberationMs !== undefined ? { deliberationMs: opts.deliberationMs } : {}),
       }),
     });
   }
@@ -930,8 +1036,18 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/snapshots/${encodeURIComponent(snapshotId)}/replay`);
   }
 
-  listAuditRecords(limit = 20): Promise<readonly AuditRecord[]> {
-    return this.requestJson(`/api/audit?limit=${limit}`);
+  listAuditRecords(
+    limit = 20,
+    filter?: {
+      readonly decision?: AuditDecision;
+      readonly principal?: Principal;
+    },
+  ): Promise<readonly AuditRecord[]> {
+    const params = new URLSearchParams();
+    params.set("limit", String(limit));
+    if (filter?.decision) params.set("decision", filter.decision);
+    if (filter?.principal) params.set("principal", filter.principal);
+    return this.requestJson(`/api/audit?${params.toString()}`);
   }
 
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
@@ -1060,17 +1176,6 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     );
   }
 
-  getMicrostructureState(
-    instrumentId: string,
-    limit = 50,
-  ): Promise<MicrostructureStateResponse> {
-    const params = new URLSearchParams({
-      instrumentId,
-      limit: String(limit),
-    });
-    return this.requestJson(`/api/microstructure/latest?${params.toString()}`);
-  }
-
   listPinnedCollectors(): Promise<PinnedCollectorsResponse> {
     return this.requestJson("/api/streams/pinned");
   }
@@ -1152,6 +1257,193 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       method: "POST",
       body: JSON.stringify({}),
     });
+  }
+
+  previewSizing(request: SizingPreviewRequest): Promise<SizingDecision> {
+    return this.requestJson("/api/execution/sizing-preview", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listSubAccounts(): Promise<readonly SubAccountConfig[]> {
+    return this.requestJson("/api/execution/accounts");
+  }
+
+  upsertSubAccount(config: SubAccountConfig): Promise<SubAccountConfig> {
+    return this.requestJson("/api/execution/accounts", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  getAccountSummary(subAccountId = "paper-default"): Promise<SubAccountSummary> {
+    return this.requestJson(`/api/execution/accounts/${encodeURIComponent(subAccountId)}/summary`);
+  }
+
+  listExecutionRounds(filter?: {
+    readonly subAccountId?: string;
+    readonly instrumentId?: string;
+    readonly activeOnly?: boolean;
+  }): Promise<readonly PositionRound[]> {
+    const params = new URLSearchParams();
+    if (filter?.subAccountId) params.set("subAccountId", filter.subAccountId);
+    if (filter?.instrumentId) params.set("instrumentId", filter.instrumentId);
+    if (filter?.activeOnly !== undefined) params.set("activeOnly", String(filter.activeOnly));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/rounds${qs ? `?${qs}` : ""}`);
+  }
+
+  listExecutionOrders(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly ExecutionOrder[]> {
+    const params = new URLSearchParams();
+    if (filter?.subAccountId) params.set("subAccountId", filter.subAccountId);
+    if (filter?.roundId) params.set("roundId", filter.roundId);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/orders${qs ? `?${qs}` : ""}`);
+  }
+
+  listExecutionFills(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly ExecutionFill[]> {
+    const params = new URLSearchParams();
+    if (filter?.subAccountId) params.set("subAccountId", filter.subAccountId);
+    if (filter?.roundId) params.set("roundId", filter.roundId);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/fills${qs ? `?${qs}` : ""}`);
+  }
+
+  listLedgerTransfers(filter?: {
+    readonly subAccountId?: string;
+    readonly roundId?: string;
+    readonly limit?: number;
+  }): Promise<readonly LedgerTransfer[]> {
+    const params = new URLSearchParams();
+    if (filter?.subAccountId) params.set("subAccountId", filter.subAccountId);
+    if (filter?.roundId) params.set("roundId", filter.roundId);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/ledger${qs ? `?${qs}` : ""}`);
+  }
+
+  listTradeJournal(filter?: {
+    readonly subAccountId?: string;
+    readonly limit?: number;
+  }): Promise<readonly TradeJournalEntry[]> {
+    const params = new URLSearchParams();
+    if (filter?.subAccountId) params.set("subAccountId", filter.subAccountId);
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/journal${qs ? `?${qs}` : ""}`);
+  }
+
+  getTradeJournalSummary(subAccountId?: string): Promise<TradeJournalSummary> {
+    const qs = subAccountId ? `?subAccountId=${encodeURIComponent(subAccountId)}` : "";
+    return this.requestJson(`/api/execution/journal/summary${qs}`);
+  }
+
+  interveneExecution(intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt> {
+    return this.requestJson("/api/execution/intervene", {
+      method: "POST",
+      body: JSON.stringify(intervention),
+    });
+  }
+
+  reconcileExecutionVenue(subAccountId?: string): Promise<unknown> {
+    return this.requestJson("/api/execution/reconcile", {
+      method: "POST",
+      body: JSON.stringify(subAccountId ? { subAccountId } : {}),
+    });
+  }
+
+  listReconciliationReports(
+    subAccountId?: string,
+    limit?: number,
+  ): Promise<readonly ReconciliationReport[]> {
+    const params = new URLSearchParams();
+    if (subAccountId) params.set("subAccountId", subAccountId);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/execution/reconciliation-reports${qs ? `?${qs}` : ""}`);
+  }
+
+  setTradingMode(
+    mode: SystemTradingMode,
+    reason: string,
+  ): Promise<{ readonly mode: SystemTradingMode }> {
+    return this.requestJson("/api/system/mode", {
+      method: "POST",
+      body: JSON.stringify({ mode, reason }),
+    });
+  }
+
+  submitBacktestJob(request: BacktestRequest): Promise<BacktestJobRecord> {
+    return this.requestJson("/api/research/backtests", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listBacktestJobs(limit?: number): Promise<readonly BacktestJobSummary[]> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/research/backtests${qs}`);
+  }
+
+  getBacktestJob(jobId: string): Promise<BacktestJobRecord> {
+    return this.requestJson(`/api/research/backtests/${encodeURIComponent(jobId)}`);
+  }
+
+  cancelBacktestJob(jobId: string): Promise<BacktestJobRecord> {
+    return this.requestJson(`/api/research/backtests/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  createAgentReplaySession(request: AgentReplayRequest): Promise<AgentReplaySessionRecord> {
+    return this.requestJson("/api/research/agent-replays", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  listAgentReplaySessions(limit?: number): Promise<readonly AgentReplaySessionSummary[]> {
+    const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.requestJson(`/api/research/agent-replays${qs}`);
+  }
+
+  getAgentReplaySession(sessionId: string): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(`/api/research/agent-replays/${encodeURIComponent(sessionId)}`);
+  }
+
+  submitAgentReplayDecision(
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(
+      `/api/research/agent-replays/${encodeURIComponent(sessionId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(decision),
+      },
+    );
+  }
+
+  cancelAgentReplaySession(sessionId: string): Promise<AgentReplaySessionRecord> {
+    return this.requestJson(
+      `/api/research/agent-replays/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    );
   }
 
   getExternalAgentActivity(): Promise<ExternalAgentActivitySummary> {

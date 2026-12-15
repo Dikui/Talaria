@@ -113,7 +113,6 @@ export interface WorkbenchMessages {
   readonly venueCapabilityBarsLabel: string;
   readonly venueCapabilityDerivativesLabel: string;
   readonly venueCapabilityDerivativesSkippedNote: string;
-  readonly venueCapabilityMicrostructureLabel: string;
   readonly venueCapabilityTakerBuyYes: string;
   readonly venueCapabilityTakerBuyNo: string;
   readonly venueCapabilitySpotOnlyNote: string;
@@ -122,9 +121,7 @@ export interface WorkbenchMessages {
   venueCapabilitySince(dateStr: string): string;
   venueCapabilityLookbackDays(days: number): string;
   venueCapabilityMaxPoints(pts: number): string;
-  readonly venueCapabilityRealtimeBadge: string;
   readonly derivativeKindLabels: Readonly<Record<DerivativeKind, string>>;
-  readonly microstructureKindLabels: Readonly<Record<"liquidations" | "orderbook_summary", string>>;
   readonly startDownloadBtn: string;
   readonly startingDownloadBtn: string;
   readonly newDownloadHeading: string;
@@ -206,16 +203,6 @@ export interface WorkbenchMessages {
   readonly derivFunding: string;
   readonly derivOi: string;
   readonly derivTopLs: string;
-  readonly microBbo: string;
-  readonly microSpread: string;
-  readonly microObi05: string;
-  readonly microWalls: string;
-  readonly microBidWallShort: string;
-  readonly microAskWallShort: string;
-  readonly microTakerFlow: string;
-  readonly microRecentLiqs: string;
-  readonly microLiqLongShort: (longLabel: string, shortLabel: string, count: number) => string;
-  readonly microNone: string;
   pinCollectorBtn(pinned: boolean, count: number, max: number): string;
   readonly pinCollectorTitle: string;
   pinnedListToggleTitle: string;
@@ -223,7 +210,6 @@ export interface WorkbenchMessages {
   unpinInstrumentAria(instrumentId: string): string;
   coveragePerpBadge(count: number): string;
   readonly coveragePerpBadgeTooltip: string;
-  readonly coverageMicroLiveOnlyNote: string;
   readonly coverageBarsTitle: string;
   coverageBarsRangeText(earliestLabel: string, latestLabel: string, count: number): string;
   readonly coverageBarsEmpty: string;
@@ -239,7 +225,6 @@ export interface WorkbenchMessages {
   coverageDerivativesVenueWindow(venueLabel: string, detail: string): string;
   readonly coverageDerivativesGenericWindow: string;
   readonly coverageDerivativesGapNote: string;
-  readonly coverageMicroTitle: string;
   readonly coverageDownloadHistoryBtn: string;
   coverageSpotBadge(count: number): string;
   readonly coverageSpotBadgeTooltip: string;
@@ -418,7 +403,6 @@ export interface WorkbenchMessages {
   readonly snapshotReasonFilterAll: string;
   readonly snapshotReplayBtn: string;
   readonly snapshotFreezeCurrentBtn: string;
-  snapshotMicroStats(liqs: number, obs: number): string;
 
   readonly alertsTitle: string;
   activeAlertsCount(count: number): string;
@@ -500,7 +484,6 @@ export interface WorkbenchMessages {
   readonly inspectorPluginsTab: string;
   readonly inspectorOverlaysTab: string;
   readonly inspectorDraftsTab: string;
-  readonly inspectorOrderBookTab: string;
   readonly inspectorResearchTab: string;
   readonly researchTitle: string;
   readonly researchPanel: {
@@ -595,7 +578,6 @@ export interface WorkbenchMessages {
 
   readonly toolbarIndicatorsBtn: string;
   readonly toolbarOverlaysBtn: string;
-  readonly toolbarDepthBtn: string;
   readonly quickPluginsLabel: string;
   readonly quickSourcesLabel: string;
   readonly settingsBtnAria: string;
@@ -608,7 +590,6 @@ export interface WorkbenchMessages {
   readonly recoveringDaemonBtn: string;
   readonly spotDepthEmpty: string;
   readonly orderBookDepthTitle: string;
-  readonly obi20Label: string;
 
   readonly drawingToolbarAria: string;
   readonly drawingToolSelect: string;
@@ -822,6 +803,228 @@ export interface WorkbenchMessages {
     readonly toastCloseAria: string;
     readonly toastDomainTags: Readonly<Record<NotificationDomain, string>>;
   };
+  readonly executionPanel: {
+    readonly panelTitle: string;
+    readonly tabs: {
+      readonly positions: string;
+      readonly ledger: string;
+      readonly journal: string;
+    };
+    readonly modeLabel: string;
+    readonly releaseStopBtn: string;
+    readonly subAccountLabel: string;
+    readonly autonomyLabel: string;
+    readonly autonomyDraftOnly: string;
+    readonly autonomyEnabled: string;
+    readonly autonomyEnableBtn: string;
+    readonly autonomyDisableBtn: string;
+    readonly autonomyLiveLocked: string;
+    readonly reconcileBtn: string;
+    readonly reconcilingBtn: string;
+    readonly equityLabel: string;
+    readonly availableLabel: string;
+    readonly pendingReserveLabel: string;
+    readonly lockedMarginLabel: string;
+    readonly compositeLeverageLabel: string;
+    readonly lossStreakLabel: string;
+    readonly activeRoundsTitle: string;
+    readonly emptyRounds: string;
+    readonly tightenStopBtn: string;
+    readonly newStopPlaceholder: string;
+    readonly moveToBreakevenBtn: string;
+    readonly reduceHalfBtn: string;
+    readonly closeAllBtn: string;
+    readonly cancelEntryBtn: string;
+    readonly widenConfirmPrompt: string;
+    readonly confirmWidenBtn: string;
+    readonly cancelWidenBtn: string;
+    readonly ledgerTransfersTitle: string;
+    readonly emptyLedger: string;
+    readonly journalSummaryTitle: string;
+    readonly compliantLabel: string;
+    readonly violationLabel: string;
+    readonly rLeakageLabel: string;
+    readonly compliantPnlLabel: string;
+    readonly violationPnlLabel: string;
+    readonly emptyJournal: string;
+    readonly draftStaleTitle: string;
+    readonly draftStaleAckBtn: string;
+    readonly scanTab: string;
+    readonly backtestTab: string;
+    readonly backtestRunBtn: string;
+    readonly backtestRunningBtn: string;
+    readonly backtestReplayBtn: string;
+    readonly backtestStopReplayBtn: string;
+    readonly waterfallTitle: string;
+    readonly equityCurveTitle: string;
+    readonly residualZeroLabel: string;
+    readonly entryTypeLabel: string;
+    readonly rUnitPctLabel: string;
+    readonly stopLossPctLabel: string;
+    readonly takeProfitRRLabel: string;
+    readonly slippageBpsLabel: string;
+    readonly enableValidationLabel: string;
+  };
+  readonly benchmarkUi: {
+    readonly workspaces: {
+      readonly trade: string;
+      readonly lab: string;
+      readonly audit: string;
+    };
+    readonly dock: {
+      readonly positionsTab: string;
+      readonly ordersTab: string;
+      readonly draftsTab: string;
+      readonly historyTab: string;
+      readonly collapseBtn: string;
+      readonly expandBtn: string;
+      readonly beAllBtn: string;
+      readonly openAuditBtn: string;
+      readonly zeroSumOk: string;
+      readonly emptyPositions: string;
+      readonly emptyOrders: string;
+      readonly emptyDrafts: string;
+      readonly emptyHistory: string;
+    };
+    readonly ticket: {
+      readonly tabLabel: string;
+      readonly title: string;
+      readonly previewBtn: string;
+      readonly riskPctLabel: string;
+      readonly entryLabel: string;
+      readonly stopLossLabel: string;
+      readonly takeProfitLabel: string;
+      readonly leverageLabel: string;
+      readonly qtyLabel: string;
+      readonly marginLabel: string;
+      readonly liqLabel: string;
+      readonly netRrLabel: string;
+      readonly createDraftBtn: string;
+      readonly draftCreatedMsg: string;
+    };
+    readonly lab: {
+      readonly title: string;
+      readonly deterministicModeBtn: string;
+      readonly agentReplayModeBtn: string;
+      readonly startDateLabel: string;
+      readonly endDateLabel: string;
+      readonly rangePresetAll: string;
+      readonly overviewTab: string;
+      readonly tradesTab: string;
+      readonly validationTab: string;
+      readonly runBacktestBtn: string;
+      readonly cancelBtn: string;
+      readonly replayOnChartBtn: string;
+      readonly noReportHint: string;
+      readonly waterfallFormulaLabel: string;
+      readonly splitsTitle: string;
+      readonly sensitivityTitle: string;
+      readonly lookAheadLabel: string;
+      readonly warmupDriftLabel: string;
+      readonly flatnessLabel: string;
+    };
+    readonly agentReplay: {
+      readonly title: string;
+      readonly driverLabel: string;
+      readonly driverStochastic: string;
+      readonly driverExternalMcp: string;
+      readonly driverLlmEndpoint: string;
+      readonly driverHintStochastic: string;
+      readonly driverHintExternalMcp: string;
+      readonly driverHintLlmEndpoint: string;
+      readonly triggerModeLabel: string;
+      readonly triggerHybrid: string;
+      readonly triggerBarClose: string;
+      readonly triggerSignalPlugin: string;
+      readonly strideBarsLabel: string;
+      readonly runsLabel: string;
+      readonly temperatureLabel: string;
+      readonly thinkingLatencyLabel: string;
+      readonly anonymizeLabel: string;
+      readonly baselineLabel: string;
+      readonly llmBaseUrlLabel: string;
+      readonly llmModelLabel: string;
+      readonly llmApiKeyLabel: string;
+      readonly llmApiKeyNote: string;
+      readonly llmPromptLabel: string;
+      readonly startReplayBtn: string;
+      readonly startingBtn: string;
+      readonly cancelReplayBtn: string;
+      readonly sessionsHistoryLabel: string;
+      readonly emptyHint: string;
+      readonly driverKpiLabel: string;
+      readonly medianP10P90Label: string;
+      readonly abAlphaLabel: string;
+      readonly medianWorstDdLabel: string;
+      readonly agreementLatencyLabel: string;
+      readonly sandboxResidualLabel: string;
+      readonly sandboxOn: string;
+      readonly sandboxOff: string;
+      readonly overviewTab: string;
+      readonly distributionTab: string;
+      readonly tracesTab: string;
+      readonly tradesTab: string;
+      readonly wakeupConsoleTitle: string;
+      readonly mcpHintLabel: string;
+      readonly sandboxMcpHint: string;
+      readonly stepActionLabel: string;
+      readonly stepDirectionLabel: string;
+      readonly stepRationaleLabel: string;
+      readonly stepLatencyLabel: string;
+      readonly stepSubmitBtn: string;
+      readonly abComparisonTitle: string;
+      readonly distributionTitle: string;
+      readonly runsTableTitle: string;
+      readonly tracesTitle: string;
+      readonly jumpToChartBtn: string;
+      readonly selectRunLabel: string;
+    };
+    readonly audit: {
+      readonly title: string;
+      readonly journalTab: string;
+      readonly ledgerTab: string;
+      readonly securityTab: string;
+      readonly filterAll: string;
+      readonly filterViolation: string;
+      readonly filterCompliant: string;
+      readonly filterDenyOnly: string;
+      readonly filterAllowOnly: string;
+      readonly principalAll: string;
+      readonly ledgerSectionTitle: string;
+      readonly journalSectionTitle: string;
+      readonly auditSectionTitle: string;
+      readonly reconcileSectionTitle: string;
+      readonly emptyReconcile: string;
+      readonly emptyDenyHint: string;
+      readonly showAllAuditsBtn: string;
+      readonly zeroSumBadge: string;
+      readonly blockedAttemptsLabel: string;
+      readonly triggerReconcileBtn: string;
+      readonly emptyAudit: string;
+    };
+  };
+  readonly watchlist: {
+    readonly panelTitle: string;
+    readonly currentSymbolLabel: string;
+    readonly watchCurrentBtn: string;
+    readonly unwatchCurrentBtn: string;
+    readonly sourceFilterAll: string;
+    readonly sourceReadOnlyBadge: string;
+    readonly createListBtn: string;
+    readonly newListPlaceholder: string;
+    readonly createSubmitBtn: string;
+    readonly cancelBtn: string;
+    readonly deactivateListBtn: string;
+    readonly searchAddPlaceholder: string;
+    readonly openPositionBadge: string;
+    readonly pinToggleTitle: string;
+    readonly pinnedBadge: string;
+    readonly unpinnedBadge: string;
+    readonly removeInstrumentTitle: string;
+    readonly emptyWatchlist: string;
+    readonly pinnedSectionTitle: (count: number, max: number) => string;
+    readonly pinnedEmpty: string;
+  };
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -892,7 +1095,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   venueCapabilityBarsLabel: "K 线支持",
   venueCapabilityDerivativesLabel: "可下载衍生品与粒度级别",
   venueCapabilityDerivativesSkippedNote: "（未勾选同时下载衍生品，当前任务仅下载 K 线）",
-  venueCapabilityMicrostructureLabel: "实时微结构（不纳入历史下载）",
   venueCapabilityTakerBuyYes: "K 线自带主动买量",
   venueCapabilityTakerBuyNo: "K 线不含主动买量",
   venueCapabilitySpotOnlyNote: "现货标的仅支持历史 K 线下载，无永续衍生品。",
@@ -910,7 +1112,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   venueCapabilitySince: (dateStr) => `${dateStr} 起`,
   venueCapabilityLookbackDays: (days) => `近 ${days} 天`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} 点`,
-  venueCapabilityRealtimeBadge: "仅实时与证据快照",
   derivativeKindLabels: {
     funding_rate: "资金费率",
     mark_price: "标记价格",
@@ -923,10 +1124,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     top_long_short_position_ratio: "大户多空持仓比",
     top_long_short_account_ratio: "大户多空账户比",
     global_long_short_ratio: "全市场多空比",
-  },
-  microstructureKindLabels: {
-    liquidations: "强平流 (liquidations)",
-    orderbook_summary: "盘口摘要 (orderbook_summary)",
   },
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
@@ -1070,25 +1267,14 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   derivFunding: "资金费率",
   derivOi: "持仓量",
   derivTopLs: "大户多空比",
-  microBbo: "盘口 BBO",
-  microSpread: "价差",
-  microObi05: "OBI (±0.5%)",
-  microWalls: "挂单墙",
-  microBidWallShort: "买",
-  microAskWallShort: "卖",
-  microTakerFlow: "主动买/卖",
-  microRecentLiqs: "近期强平",
-  microLiqLongShort: (longLabel, shortLabel, count) => `${count}笔 · 多${longLabel} / 空${shortLabel}`,
-  microNone: "暂无",
   pinCollectorBtn: (pinned, count, max) =>
     pinned ? `已钉选后台 (${count}/${max})` : `钉选后台 (${count}/${max})`,
-  pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线、衍生品、强平与 1m 盘口摘要）",
+  pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线与衍生品）",
   pinnedListToggleTitle: "查看或管理全部已钉选的后台常驻采集标的",
   pinnedListHeading: "后台常驻采集清单",
   unpinInstrumentAria: (id) => `取消钉选 ${id}`,
   coveragePerpBadge: (count) => `数据覆盖 (${count})`,
-  coveragePerpBadgeTooltip: "查看当前已加载 K 线、衍生品历史覆盖与实时盘口说明",
-  coverageMicroLiveOnlyNote: "仅用于实时看盘与证据快照切片，不纳入历史下载归档。",
+  coveragePerpBadgeTooltip: "查看当前已加载 K 线与衍生品历史覆盖说明",
   coverageBarsTitle: "已加载 K 线",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel}（${count.toLocaleString()} 根）`,
@@ -1103,7 +1289,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   coverageDerivativesGenericWindow: "近 7 天或交易所最近窗口",
   coverageDerivativesGapNote:
     "注意：更早左滑 K 线仅包含 OHLCV 价格数据；如需更早衍生品指标，请先执行历史下载归档。",
-  coverageMicroTitle: "盘口微结构",
   coverageDownloadHistoryBtn: "下载 / 管理历史归档",
   coverageSpotBadge: (count) => `K 线区间 (${count})`,
   coverageSpotBadgeTooltip: "查看当前已加载 K 线时间覆盖边界与本地归档状态",
@@ -1261,15 +1446,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     oi: "OI/持仓量",
     rates: "FR/费率基差",
     ratio: "LS/大户多空比",
-    liquidations: "LIQ/强平流",
-    orderbook: "OBI/盘口失衡",
   },
   marketDataOptionTooltips: {
     oi: "显示交易所未平仓合约名义价值 (USDT) 历史副图",
     rates: "显示资金费率与基差 (bps) 历史副图",
     ratio: "显示大户持仓多空比历史副图",
-    liquidations: "显示真实多空强平金额与净强平差副图",
-    orderbook: "显示 ±0.5% / ±2% 盘口深度失衡度 OBI 副图",
   },
   ohlc: {
     open: "开",
@@ -1291,7 +1472,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "信号与异动监控",
   pluginKindSignalMonitor: "信号/标记",
   pluginMarketDataSeparationNote:
-    "原始市场数据（成交量 / OI / 费率基差 / 多空比 / 强平 / 盘口）请从 K 线下方「市场数据」栏直接点击开关。",
+    "原始市场数据（成交量 / OI / 费率基差 / 多空比）请从 K 线下方「市场数据」栏直接点击开关。",
   applyBtn: "应用",
   mustBeInteger: (label) => `${label} 必须为整数`,
   overlaysTitle: "单层图表标记",
@@ -1379,7 +1560,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   freezeSnapshotBtn: "冻结快照",
   freezingSnapshotBtn: "冻结中…",
   freezeSnapshotTooltip:
-    "冻结当前图表防前视证据快照（含行情、衍生品、强平、盘口摘要与插件参数）",
+    "冻结当前图表防前视证据快照（含行情、衍生品与插件参数）",
   snapshotsTitle: "证据快照",
   snapshotsCount: (count) => `${count} 条快照`,
   emptySnapshots:
@@ -1388,7 +1569,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   snapshotReasonFilterAll: "全部来源",
   snapshotReplayBtn: "图上回放",
   snapshotFreezeCurrentBtn: "冻结当前图表快照",
-  snapshotMicroStats: (liqs, obs) => `强平 ${liqs} · 盘口 ${obs}`,
 
   alertsTitle: "盘面预警",
   activeAlertsCount: (count) => `${count} 条生效中`,
@@ -1503,7 +1683,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   inspectorPluginsTab: "插件",
   inspectorOverlaysTab: "标记",
   inspectorDraftsTab: "草稿",
-  inspectorOrderBookTab: "盘口",
   inspectorResearchTab: "研究",
   researchTitle: "历史结构与信号研究",
   researchPanel: {
@@ -1519,7 +1698,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     pluginsLabel: "扫描指标与插件",
     pluginsSearchPlaceholder: "筛选经典指标或自定义插件...",
     classicGroupLabel: "经典技术指标",
-    customGroupLabel: "结构 / 微结构 / 信号插件",
+    customGroupLabel: "结构与信号插件",
     showAllPluginsBtn: (count) => `展开全部 (${count})`,
     selectedCountBadge: (count) => `已选 ${count} 项`,
     conditionsTitle: "指标条件扫描 (indicatorConditions · 可选)",
@@ -1607,7 +1786,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
 
   toolbarIndicatorsBtn: "指标",
   toolbarOverlaysBtn: "标记",
-  toolbarDepthBtn: "盘口明细",
   quickPluginsLabel: "图层",
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
@@ -1623,9 +1801,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   recoverDaemonBtn: "重新启动守护进程",
   recoveringDaemonBtn: "正在恢复...",
-  spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
-  orderBookDepthTitle: "盘口深度与微结构",
-  obi20Label: "OBI (±2.0%)",
+  spotDepthEmpty: "当前合约类型暂不支持永续衍生品明细。",
+  orderBookDepthTitle: "永续衍生品明细",
 
   drawingToolbarAria: "图表画线工具栏",
   drawingToolSelect: "选择与移动 (Esc)",
@@ -1975,6 +2152,228 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       system_health: "健康",
     },
   },
+  executionPanel: {
+    panelTitle: "交易执行与两阶段账本",
+    tabs: {
+      positions: "持仓与风控干预",
+      ledger: "两阶段复式账本",
+      journal: "合规/违规拆账",
+    },
+    modeLabel: "交易系统状态",
+    releaseStopBtn: "解除急停锁定",
+    subAccountLabel: "子账户",
+    autonomyLabel: "模拟盘 AI 自治",
+    autonomyDraftOnly: "DRAFT_ONLY（人工审阅）",
+    autonomyEnabled: "PAPER_AUTONOMOUS（AI 全接管）",
+    autonomyEnableBtn: "开启模拟盘 AI 全接管",
+    autonomyDisableBtn: "切回人工审阅",
+    autonomyLiveLocked: "实盘锁定（仅人工审批）",
+    reconcileBtn: "对账核验",
+    reconcilingBtn: "对账中...",
+    equityLabel: "总权益",
+    availableLabel: "可用保证金",
+    pendingReserveLabel: "两阶段预留",
+    lockedMarginLabel: "已锁定保证金",
+    compositeLeverageLabel: "综合杠杆",
+    lossStreakLabel: "连亏计数",
+    activeRoundsTitle: "仓位回合 (PositionRound)",
+    emptyRounds: "当前无活跃或历史仓位回合。",
+    tightenStopBtn: "调整硬止损",
+    newStopPlaceholder: "输入新止损价",
+    moveToBreakevenBtn: "推保本",
+    reduceHalfBtn: "减仓 50%",
+    closeAllBtn: "全平",
+    cancelEntryBtn: "撤单",
+    widenConfirmPrompt: "检测到放宽止损将扩大单笔风险敞口，是否人工二次确认通过风控重算执行？",
+    confirmWidenBtn: "确认放宽止损",
+    cancelWidenBtn: "取消",
+    ledgerTransfersTitle: "两阶段账本分录",
+    emptyLedger: "暂无账本预留或记账流水。",
+    journalSummaryTitle: "守规 vs 违规行为拆账",
+    compliantLabel: "守规回合",
+    violationLabel: "违规回合",
+    rLeakageLabel: "违规净 R 漏损",
+    compliantPnlLabel: "守规净盈亏",
+    violationPnlLabel: "违规净盈亏",
+    emptyJournal: "暂无已平仓回合复盘记录。",
+    draftStaleTitle: "价格已显著偏离草案锚定价 (DRAFT_STALE)",
+    draftStaleAckBtn: "知悉偏离并确认执行",
+    scanTab: "结构反应扫描",
+    backtestTab: "全成本回测",
+    backtestRunBtn: "运行全成本回测",
+    backtestRunningBtn: "回测运行中...",
+    backtestReplayBtn: "在图表上复盘买卖点",
+    backtestStopReplayBtn: "退出回测复盘",
+    waterfallTitle: "六维全成本归因瀑布",
+    equityCurveTitle: "权益与基准对比曲线",
+    residualZeroLabel: "恒等归因残差",
+    entryTypeLabel: "入场类型",
+    rUnitPctLabel: "单笔风险 R (%)",
+    stopLossPctLabel: "止损幅度 (%)",
+    takeProfitRRLabel: "止盈 R:R",
+    slippageBpsLabel: "基础滑点 (bps)",
+    enableValidationLabel: "启用 OOS + Embargo + 步进 + 平坦度检验",
+  },
+  benchmarkUi: {
+    workspaces: {
+      trade: "交易看盘",
+      lab: "研究回测",
+      audit: "账本与复盘",
+    },
+    dock: {
+      positionsTab: "当前持仓",
+      ordersTab: "保护条件单",
+      draftsTab: "待审交易计划",
+      historyTab: "历史回合",
+      collapseBtn: "折叠",
+      expandBtn: "展开终端",
+      beAllBtn: "全部保本 BE",
+      openAuditBtn: "账本明细",
+      zeroSumOk: "守恒",
+      emptyPositions: "当前无活跃持仓回合。",
+      emptyOrders: "当前无活跃保护止损/止盈单。",
+      emptyDrafts: "当前无待审批交易计划草稿。",
+      emptyHistory: "暂无已结束回合记录。",
+    },
+    ticket: {
+      tabLabel: "定仓试算",
+      title: "r_unit 定仓器下单票",
+      previewBtn: "试算仓位",
+      riskPctLabel: "单笔风险比例 (%)",
+      entryLabel: "计划入场价",
+      stopLossLabel: "硬止损价 (SL)",
+      takeProfitLabel: "目标止盈价 (TP)",
+      leverageLabel: "杠杆倍数",
+      qtyLabel: "建议手数",
+      marginLabel: "所需保证金",
+      liqLabel: "预估强平价",
+      netRrLabel: "扣成本净 R:R",
+      createDraftBtn: "生成交易计划草稿",
+      draftCreatedMsg: "已提交交易计划草稿，请在收件箱确认。",
+    },
+    lab: {
+      title: "离线研究与全成本回测工作区",
+      deterministicModeBtn: "确定性策略回测",
+      agentReplayModeBtn: "Agent 盯盘回测",
+      startDateLabel: "开始日期 (UTC)",
+      endDateLabel: "结束日期 (UTC)",
+      rangePresetAll: "全部",
+      overviewTab: "概览与六维瀑布",
+      tradesTab: "成交明细",
+      validationTab: "样本外与防前视校验",
+      runBacktestBtn: "运行全成本回测",
+      cancelBtn: "取消回测",
+      replayOnChartBtn: "跳主图复盘",
+      noReportHint: "配置右侧/左侧参数后点击「运行全成本回测」，即可查看六维成本瀑布、权益曲线与逐笔成交复盘。",
+      waterfallFormulaLabel: "六维恒等式：毛盈亏 − 延迟 − 滑点 − 费用 + 净资金费 − 强平罚金 ≡ 净盈亏",
+      splitsTitle: "Train / Validation / Holdout OOS 切分",
+      sensitivityTitle: "参数邻域扰动平坦度 (±5% / ±10%)",
+      lookAheadLabel: "防前视审计",
+      warmupDriftLabel: "预热漂移",
+      flatnessLabel: "邻域平坦度",
+    },
+    agentReplay: {
+      title: "Agent 历史盯盘与随机分布回测",
+      driverLabel: "驱动引擎模式",
+      driverStochastic: "内置随机驱动 (多轮蒙特卡洛)",
+      driverExternalMcp: "外部 MCP Agent 步进 (Claude/Codex)",
+      driverLlmEndpoint: "内置 LLM API Endpoint 一键跑",
+      driverHintStochastic: "无需外部密钥：同源 PIT 唤醒 + 温度随机扰动，多轮对比静态基线。",
+      driverHintExternalMcp: "外部客户端通过 get/submit_agent_replay_decision 逐唤醒点交互步进。",
+      driverHintLlmEndpoint: "由守护进程按历史唤醒包自动调用兼容 OpenAI 接口；密钥仅驻留内存。",
+      triggerModeLabel: "唤醒触发条件",
+      triggerHybrid: "混合 (信号插件 + 周期检查点)",
+      triggerBarClose: "固定周期检查点",
+      triggerSignalPlugin: "仅策略信号触发",
+      strideBarsLabel: "检查点步长 (K线数)",
+      runsLabel: "蒙特卡洛轮次 N",
+      temperatureLabel: "采样温度 Temp",
+      thinkingLatencyLabel: "思考延迟 (ms)",
+      anonymizeLabel: "防记忆脱敏沙盒 (ASSET-A + 时间平移 + 价格归一化)",
+      baselineLabel: "同窗口运行静态策略 A/B 对照",
+      llmBaseUrlLabel: "API Base URL",
+      llmModelLabel: "模型名 (Model)",
+      llmApiKeyLabel: "API Key (可选·不落盘)",
+      llmApiKeyNote: "仅本次内存调用携带，严禁存入历史会话或审计。",
+      llmPromptLabel: "系统角色提示词",
+      startReplayBtn: "启动 Agent 盯盘回测",
+      startingBtn: "初始化回放...",
+      cancelReplayBtn: "停止回放",
+      sessionsHistoryLabel: "历史回放会话",
+      emptyHint: "选择驱动模式并启动回放，系统将严格按 ts_available <= cutoffTs 投喂历史切片，计量思考延迟与随机分布。",
+      driverKpiLabel: "驱动与会话进度",
+      medianP10P90Label: "中位收益 (P10 ~ P90)",
+      abAlphaLabel: "vs 静态基线 Alpha (胜率)",
+      medianWorstDdLabel: "中位 / 最差最大回撤",
+      agreementLatencyLabel: "决策一致率 / 思考延迟",
+      sandboxResidualLabel: "防记忆沙盒 / 账本残差",
+      sandboxOn: "脱敏沙盒 ON",
+      sandboxOff: "原始标的",
+      overviewTab: "收益瀑布与 A/B 对照",
+      distributionTab: "多轮蒙特卡洛分布",
+      tracesTab: "AI 决策轨迹",
+      tradesTab: "成交明细",
+      wakeupConsoleTitle: "当前等待决策的历史唤醒包 (PIT 截断)",
+      mcpHintLabel: "MCP 工具：get_agent_replay_session → submit_agent_replay_decision",
+      sandboxMcpHint: "隔离防作弊 MCP 端点（仅暴露本会话 3 个步进工具）",
+      stepActionLabel: "决策动作",
+      stepDirectionLabel: "方向",
+      stepRationaleLabel: "推理理由",
+      stepLatencyLabel: "思考耗时 (ms)",
+      stepSubmitBtn: "提交决策并步进",
+      abComparisonTitle: "Agent 盯盘 vs 静态确定性基线 A/B 对照",
+      distributionTitle: "多轮收益区间分布 (Worst / P10 / Median / P90 / Best)",
+      runsTableTitle: "各随机种子运行明细",
+      tracesTitle: "逐唤醒点决策轨迹与风控裁决",
+      jumpToChartBtn: "跳主图",
+      selectRunLabel: "查看轮次",
+    },
+    audit: {
+      title: "两阶段复式账本与行为复盘中心",
+      journalTab: "交易复盘 (Trade Journal)",
+      ledgerTab: "资金账本 (复式流水)",
+      securityTab: "安全审计与对账",
+      filterAll: "全部",
+      filterViolation: "仅违规漏损",
+      filterCompliant: "仅守规",
+      filterDenyOnly: "仅看越权拦截 (DENY)",
+      filterAllowOnly: "仅看放行 (ALLOW)",
+      principalAll: "全部主体",
+      ledgerSectionTitle: "execution_ledger.sqlite 两阶段复式流水",
+      journalSectionTitle: "Trade Journal：守规执行 vs 违规越权拆账归因",
+      auditSectionTitle: "PermissionGateway 安全审计日志",
+      reconcileSectionTitle: "场外交易所对账报告 (Fail-Closed)",
+      emptyReconcile: "暂无场外对账报告，可点击右上角「执行场外对账」。",
+      emptyDenyHint: "当前暂无 DENY 越权拦截记录。",
+      showAllAuditsBtn: "查看全部审计日志",
+      zeroSumBadge: "全账本借贷守恒 = 0",
+      blockedAttemptsLabel: "越权拦截 (DENY)",
+      triggerReconcileBtn: "执行场外对账",
+      emptyAudit: "暂无安全审计日志。",
+    },
+  },
+  watchlist: {
+    panelTitle: "观察清单",
+    currentSymbolLabel: "当前标的",
+    watchCurrentBtn: "关注当前",
+    unwatchCurrentBtn: "已关注",
+    sourceFilterAll: "全部来源",
+    sourceReadOnlyBadge: "只读",
+    createListBtn: "+ 新建清单",
+    newListPlaceholder: "输入新清单名称...",
+    createSubmitBtn: "创建",
+    cancelBtn: "取消",
+    deactivateListBtn: "停用",
+    searchAddPlaceholder: "搜索币种加入关注 (如 BTC, SOL)...",
+    openPositionBadge: "持仓中",
+    pinToggleTitle: "切换 7×24 后台常驻采集（K线/衍生品）",
+    pinnedBadge: "常驻",
+    unpinnedBadge: "常驻",
+    removeInstrumentTitle: "移出当前清单",
+    emptyWatchlist: "暂无关注标的。点击顶栏「关注」或在上方搜索加入。",
+    pinnedSectionTitle: (count, max) => `后台常驻采集 (${count}/${max})`,
+    pinnedEmpty: "暂无后台常驻采集永续标的。",
+  },
 };
 
 const EN_MESSAGES: WorkbenchMessages = {
@@ -2045,7 +2444,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   venueCapabilityBarsLabel: "Klines",
   venueCapabilityDerivativesLabel: "Downloadable Derivatives & Granularities",
   venueCapabilityDerivativesSkippedNote: "(Derivatives unchecked — this job will download klines only)",
-  venueCapabilityMicrostructureLabel: "Realtime Microstructure (Excluded from History)",
   venueCapabilityTakerBuyYes: "Klines include taker buy vol",
   venueCapabilityTakerBuyNo: "Klines exclude taker buy vol",
   venueCapabilitySpotOnlyNote:
@@ -2064,7 +2462,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   venueCapabilitySince: (dateStr) => `Since ${dateStr}`,
   venueCapabilityLookbackDays: (days) => `${days}d`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} pts`,
-  venueCapabilityRealtimeBadge: "Realtime & Snapshot Only",
   derivativeKindLabels: {
     funding_rate: "Funding Rate",
     mark_price: "Mark Price",
@@ -2077,10 +2474,6 @@ const EN_MESSAGES: WorkbenchMessages = {
     top_long_short_position_ratio: "Top L/S Pos Ratio",
     top_long_short_account_ratio: "Top L/S Acct Ratio",
     global_long_short_ratio: "Global L/S Ratio",
-  },
-  microstructureKindLabels: {
-    liquidations: "Liquidations",
-    orderbook_summary: "Orderbook Summary",
   },
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
@@ -2227,26 +2620,15 @@ const EN_MESSAGES: WorkbenchMessages = {
   derivFunding: "Funding",
   derivOi: "OI",
   derivTopLs: "Top L/S",
-  microBbo: "BBO",
-  microSpread: "Spread",
-  microObi05: "OBI (±0.5%)",
-  microWalls: "Walls",
-  microBidWallShort: "B",
-  microAskWallShort: "A",
-  microTakerFlow: "Taker B/S",
-  microRecentLiqs: "Recent Liq",
-  microLiqLongShort: (longLabel, shortLabel, count) => `${count} · L ${longLabel} / S ${shortLabel}`,
-  microNone: "None",
   pinCollectorBtn: (pinned, count, max) =>
     pinned ? `Pinned (${count}/${max})` : `Pin Collector (${count}/${max})`,
   pinCollectorTitle:
-    "Toggle persistent background collection (1m bars, derivatives, liquidations & orderbook summary)",
+    "Toggle persistent background collection (1m bars & derivatives)",
   pinnedListToggleTitle: "Inspect or unpin active background collectors",
   pinnedListHeading: "Pinned Collectors",
   unpinInstrumentAria: (id) => `Unpin ${id}`,
   coveragePerpBadge: (count) => `Coverage (${count})`,
-  coveragePerpBadgeTooltip: "Inspect loaded K-line, derivatives coverage, and live microstructure notes",
-  coverageMicroLiveOnlyNote: "Live viewing & Evidence Snapshot slices only; excluded from historical archive downloads.",
+  coveragePerpBadgeTooltip: "Inspect loaded K-line and derivatives coverage notes",
   coverageBarsTitle: "Loaded K-Lines",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel} (${count.toLocaleString()} bars)`,
@@ -2261,7 +2643,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   coverageDerivativesGenericWindow: "rolling 7d / recent REST window",
   coverageDerivativesGapNote:
     "Note: Earlier scrolled candles only carry OHLCV price data until you download historical derivatives.",
-  coverageMicroTitle: "Microstructure",
   coverageDownloadHistoryBtn: "Download / Manage History",
   coverageSpotBadge: (count) => `Kline Range (${count})`,
   coverageSpotBadgeTooltip: "Inspect loaded K-line coverage bounds and archive status",
@@ -2421,15 +2802,11 @@ const EN_MESSAGES: WorkbenchMessages = {
     oi: "OI",
     rates: "Funding / Basis",
     ratio: "Top L/S",
-    liquidations: "Liquidations",
-    orderbook: "Order Book OBI",
   },
   marketDataOptionTooltips: {
     oi: "Show historical Open Interest (USDT) subpane",
     rates: "Show Funding Rate & Basis (bps) subpane",
     ratio: "Show Top Trader Long/Short Ratio subpane",
-    liquidations: "Show real Long/Short Liquidations & Net Delta subpane",
-    orderbook: "Show ±0.5% / ±2% Order Book Imbalance (OBI) subpane",
   },
   ohlc: {
     open: "O",
@@ -2451,7 +2828,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "Signals & Event Monitors",
   pluginKindSignalMonitor: "monitor",
   pluginMarketDataSeparationNote:
-    "Raw market data (Volume / OI / Funding & Basis / L/S Ratio / Liquidations / Order Book) can be toggled directly from the Market Data bar below the chart.",
+    "Raw market data (Volume / OI / Funding & Basis / L/S Ratio) can be toggled directly from the Market Data bar below the chart.",
   applyBtn: "Apply",
   mustBeInteger: (label) => `${label} must be an integer`,
   overlaysTitle: "Single-Layer Chart Overlays",
@@ -2532,7 +2909,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   freezeSnapshotBtn: "Snapshot",
   freezingSnapshotBtn: "Freezing…",
   freezeSnapshotTooltip:
-    "Freeze a Point-in-Time Evidence Snapshot (bars, derivatives, liquidations, order book & plugin config)",
+    "Freeze a Point-in-Time Evidence Snapshot (bars, derivatives & plugin config)",
   snapshotsTitle: "Evidence Snapshots",
   snapshotsCount: (count) => `${count} snapshots`,
   emptySnapshots:
@@ -2541,7 +2918,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   snapshotReasonFilterAll: "All reasons",
   snapshotReplayBtn: "Replay",
   snapshotFreezeCurrentBtn: "Freeze current chart",
-  snapshotMicroStats: (liqs, obs) => `Liqs ${liqs} · OB ${obs}`,
 
   alertsTitle: "Alerts",
   activeAlertsCount: (count) => `${count} active`,
@@ -2649,7 +3025,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   inspectorPluginsTab: "Plugins",
   inspectorOverlaysTab: "Overlays",
   inspectorDraftsTab: "Drafts",
-  inspectorOrderBookTab: "Depth",
   inspectorResearchTab: "Research",
   researchTitle: "Historical Research Scanner",
   researchPanel: {
@@ -2665,7 +3040,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     pluginsLabel: "Indicators & Plugins",
     pluginsSearchPlaceholder: "Filter classic indicators or plugins...",
     classicGroupLabel: "Classic Indicators",
-    customGroupLabel: "Structure / Microstructure / Signal Plugins",
+    customGroupLabel: "Structure & Signal Plugins",
     showAllPluginsBtn: (count) => `Show all (${count})`,
     selectedCountBadge: (count) => `${count} selected`,
     conditionsTitle: "Indicator Conditions (Optional)",
@@ -2753,7 +3128,6 @@ const EN_MESSAGES: WorkbenchMessages = {
 
   toolbarIndicatorsBtn: "Indicators",
   toolbarOverlaysBtn: "Overlays",
-  toolbarDepthBtn: "Depth",
   quickPluginsLabel: "Plugins",
   quickSourcesLabel: "Source",
   settingsBtnAria: "Workbench settings",
@@ -2770,9 +3144,8 @@ const EN_MESSAGES: WorkbenchMessages = {
   recoverDaemonBtn: "Restart Daemon",
   recoveringDaemonBtn: "Recovering...",
   spotDepthEmpty:
-    "Order book microstructure is not supported for this contract type.",
-  orderBookDepthTitle: "Order Book & Microstructure",
-  obi20Label: "OBI (±2.0%)",
+    "Perpetual derivatives telemetry is not available for this contract type.",
+  orderBookDepthTitle: "Perp Derivatives",
 
   drawingToolbarAria: "Chart drawing toolbar",
   drawingToolSelect: "Select / Cursor (Esc)",
@@ -3123,6 +3496,228 @@ const EN_MESSAGES: WorkbenchMessages = {
       system_health: "Health",
     },
   },
+  executionPanel: {
+    panelTitle: "Execution & Two-Phase Ledger",
+    tabs: {
+      positions: "Rounds & Interventions",
+      ledger: "Two-Phase Ledger",
+      journal: "Trade Journal Attribution",
+    },
+    modeLabel: "Trading Mode",
+    releaseStopBtn: "Release Latching Stop",
+    subAccountLabel: "Sub-Account",
+    autonomyLabel: "Paper AI Autonomy",
+    autonomyDraftOnly: "DRAFT_ONLY (Human Review)",
+    autonomyEnabled: "PAPER_AUTONOMOUS (AI Full Control)",
+    autonomyEnableBtn: "Enable AI Autonomy",
+    autonomyDisableBtn: "Switch to Draft-Only",
+    autonomyLiveLocked: "Locked (Human Gate Only)",
+    reconcileBtn: "Reconcile",
+    reconcilingBtn: "Reconciling...",
+    equityLabel: "Equity",
+    availableLabel: "Available",
+    pendingReserveLabel: "Pending Reserve",
+    lockedMarginLabel: "Locked Margin",
+    compositeLeverageLabel: "Composite Leverage",
+    lossStreakLabel: "Loss Streak",
+    activeRoundsTitle: "Position Rounds",
+    emptyRounds: "No active or historical position rounds yet.",
+    tightenStopBtn: "Adjust Stop",
+    newStopPlaceholder: "New stop price",
+    moveToBreakevenBtn: "Move to BE",
+    reduceHalfBtn: "Reduce 50%",
+    closeAllBtn: "Close All",
+    cancelEntryBtn: "Cancel Entry",
+    widenConfirmPrompt: "Widening stop-loss increases risk beyond original plan. Confirm manual risk-increase override?",
+    confirmWidenBtn: "Confirm Widen Stop",
+    cancelWidenBtn: "Cancel",
+    ledgerTransfersTitle: "Two-Phase Ledger Transfers",
+    emptyLedger: "No ledger reserves or postings yet.",
+    journalSummaryTitle: "Compliant vs Violation Attribution",
+    compliantLabel: "Compliant",
+    violationLabel: "Violations",
+    rLeakageLabel: "R Leakage",
+    compliantPnlLabel: "Compliant PnL",
+    violationPnlLabel: "Violation PnL",
+    emptyJournal: "No closed trade journal entries yet.",
+    draftStaleTitle: "Market price drifted from draft reference (DRAFT_STALE)",
+    draftStaleAckBtn: "Acknowledge Drift & Approve",
+    scanTab: "Historical Scan",
+    backtestTab: "Full-Cost Backtest",
+    backtestRunBtn: "Run Full-Cost Backtest",
+    backtestRunningBtn: "Running Backtest...",
+    backtestReplayBtn: "Replay Trades on Chart",
+    backtestStopReplayBtn: "Exit Backtest Replay",
+    waterfallTitle: "Six-Dimension Cost Waterfall",
+    equityCurveTitle: "Equity vs Buy & Hold Curve",
+    residualZeroLabel: "Waterfall Identity Residual",
+    entryTypeLabel: "Entry Type",
+    rUnitPctLabel: "Risk per Trade (R%)",
+    stopLossPctLabel: "Stop Distance (%)",
+    takeProfitRRLabel: "Take-Profit R:R",
+    slippageBpsLabel: "Fixed Slippage (bps)",
+    enableValidationLabel: "OOS + Embargo + Walk-Forward + Flatness",
+  },
+  benchmarkUi: {
+    workspaces: {
+      trade: "Trade",
+      lab: "Strategy Lab",
+      audit: "Ledger & Journal",
+    },
+    dock: {
+      positionsTab: "Positions",
+      ordersTab: "Protective Orders",
+      draftsTab: "Pending Plans",
+      historyTab: "Round History",
+      collapseBtn: "Collapse",
+      expandBtn: "Expand Dock",
+      beAllBtn: "BE All",
+      openAuditBtn: "Audit Center",
+      zeroSumOk: "Zero-Sum",
+      emptyPositions: "No active position rounds.",
+      emptyOrders: "No active stop-loss or take-profit barriers.",
+      emptyDrafts: "No pending trade plan drafts.",
+      emptyHistory: "No closed round history yet.",
+    },
+    ticket: {
+      tabLabel: "Sizing Ticket",
+      title: "r_unit Position Sizer Ticket",
+      previewBtn: "Preview Sizing",
+      riskPctLabel: "Risk per Trade (%)",
+      entryLabel: "Entry Price",
+      stopLossLabel: "Hard Stop (SL)",
+      takeProfitLabel: "Target (TP)",
+      leverageLabel: "Leverage",
+      qtyLabel: "Sized Qty",
+      marginLabel: "Initial Margin",
+      liqLabel: "Est. Liquidation",
+      netRrLabel: "Net R:R",
+      createDraftBtn: "Create Trade Plan Draft",
+      draftCreatedMsg: "Trade plan draft created in inbox for review.",
+    },
+    lab: {
+      title: "Offline Research & Full-Cost Backtest Lab",
+      deterministicModeBtn: "Deterministic Backtest",
+      agentReplayModeBtn: "Agent Replay",
+      startDateLabel: "Start Date (UTC)",
+      endDateLabel: "End Date (UTC)",
+      rangePresetAll: "All",
+      overviewTab: "Overview & 6D Waterfall",
+      tradesTab: "List of Trades",
+      validationTab: "OOS & Anti-Lookahead",
+      runBacktestBtn: "Run Full-Cost Backtest",
+      cancelBtn: "Cancel Backtest",
+      replayOnChartBtn: "Replay on Chart",
+      noReportHint: "Configure strategy parameters and run a full-cost backtest to inspect the 6-dimension waterfall, equity curve, and trade list.",
+      waterfallFormulaLabel: "Identity: Gross − Latency − Slippage − Fees + Net Funding − Liq Penalty ≡ Net PnL",
+      splitsTitle: "Train / Validation / Holdout OOS Splits",
+      sensitivityTitle: "Parameter Neighborhood Flatness (±5% / ±10%)",
+      lookAheadLabel: "Look-Ahead Audit",
+      warmupDriftLabel: "Warmup Drift",
+      flatnessLabel: "Flatness",
+    },
+    agentReplay: {
+      title: "Agent Historical Replay & Stochastic Distribution Lab",
+      driverLabel: "Driver Mode",
+      driverStochastic: "Built-in Stochastic (Monte Carlo)",
+      driverExternalMcp: "External MCP Agent (Claude/Codex)",
+      driverLlmEndpoint: "Built-in LLM API Endpoint",
+      driverHintStochastic: "Zero-config PIT wakeup + temperature sampling across seeds vs static baseline.",
+      driverHintExternalMcp: "External agent drives each historical wakeup via get/submit_agent_replay_decision.",
+      driverHintLlmEndpoint: "Daemon calls OpenAI-compatible HTTP endpoint per wakeup; API key stays memory-only.",
+      triggerModeLabel: "Wakeup Trigger",
+      triggerHybrid: "Hybrid (Signal + Stride)",
+      triggerBarClose: "Bar Close Stride",
+      triggerSignalPlugin: "Signal Plugin Only",
+      strideBarsLabel: "Decision Stride (Bars)",
+      runsLabel: "Monte Carlo Runs (N)",
+      temperatureLabel: "Temperature",
+      thinkingLatencyLabel: "Thinking Latency (ms)",
+      anonymizeLabel: "Anti-Memorization Sandbox (ASSET-A + Time Shift + Price Norm)",
+      baselineLabel: "Run Deterministic Baseline A/B",
+      llmBaseUrlLabel: "API Base URL",
+      llmModelLabel: "Model",
+      llmApiKeyLabel: "API Key (Memory-only)",
+      llmApiKeyNote: "Never stored in session history or audit logs.",
+      llmPromptLabel: "System Persona Prompt",
+      startReplayBtn: "Start Agent Replay",
+      startingBtn: "Starting Replay...",
+      cancelReplayBtn: "Cancel Replay",
+      sessionsHistoryLabel: "Replay Sessions",
+      emptyHint: "Choose a driver mode and start an Agent Historical Replay. Wakeups enforce ts_available <= cutoffTs and charge thinking latency.",
+      driverKpiLabel: "Driver & Progress",
+      medianP10P90Label: "Median Return (P10 ~ P90)",
+      abAlphaLabel: "vs Baseline Alpha (Win Count)",
+      medianWorstDdLabel: "Median / Worst MaxDD",
+      agreementLatencyLabel: "Agreement / Mean Latency",
+      sandboxResidualLabel: "Sandbox / Ledger Residual",
+      sandboxOn: "Anonymized ON",
+      sandboxOff: "Raw Symbol",
+      overviewTab: "Waterfall & A/B",
+      distributionTab: "Monte Carlo Distribution",
+      tracesTab: "Decision Traces",
+      tradesTab: "Trades",
+      wakeupConsoleTitle: "Awaiting Decision — Point-in-Time Wakeup Packet",
+      mcpHintLabel: "MCP: get_agent_replay_session → submit_agent_replay_decision",
+      sandboxMcpHint: "Sandboxed MCP Endpoint (scoped strictly to this session)",
+      stepActionLabel: "Action",
+      stepDirectionLabel: "Side",
+      stepRationaleLabel: "Rationale",
+      stepLatencyLabel: "Thinking ms",
+      stepSubmitBtn: "Submit Decision & Step",
+      abComparisonTitle: "Agent Replay vs Deterministic Baseline A/B Comparison",
+      distributionTitle: "Monte Carlo Return Spread (Worst / P10 / Median / P90 / Best)",
+      runsTableTitle: "Individual Seed Runs",
+      tracesTitle: "Agent Wakeup Decision Traces & Risk Outcomes",
+      jumpToChartBtn: "Chart",
+      selectRunLabel: "Inspect Run",
+    },
+    audit: {
+      title: "Two-Phase Ledger & Compliance Audit Center",
+      journalTab: "Trade Journal",
+      ledgerTab: "Double-Entry Ledger",
+      securityTab: "Security Audit & Reconcile",
+      filterAll: "All",
+      filterViolation: "Violations Only",
+      filterCompliant: "Compliant Only",
+      filterDenyOnly: "DENY Only",
+      filterAllowOnly: "ALLOW Only",
+      principalAll: "All Principals",
+      ledgerSectionTitle: "execution_ledger.sqlite Two-Phase Ledger Transfers",
+      journalSectionTitle: "Trade Journal: Compliant vs Violation R-Leakage",
+      auditSectionTitle: "PermissionGateway Security Audit Log",
+      reconcileSectionTitle: "Venue Reconciliation Reports (Fail-Closed)",
+      emptyReconcile: "No venue reconciliation reports yet. Click 'Reconcile Venue' above.",
+      emptyDenyHint: "No DENY blocks recorded yet.",
+      showAllAuditsBtn: "Show All Audit Records",
+      zeroSumBadge: "Double-Entry Sum = 0",
+      blockedAttemptsLabel: "Blocked Calls (DENY)",
+      triggerReconcileBtn: "Reconcile Venue",
+      emptyAudit: "No audit records yet.",
+    },
+  },
+  watchlist: {
+    panelTitle: "Watchlist",
+    currentSymbolLabel: "Active",
+    watchCurrentBtn: "Watch",
+    unwatchCurrentBtn: "Watching",
+    sourceFilterAll: "All",
+    sourceReadOnlyBadge: "Read-Only",
+    createListBtn: "+ New List",
+    newListPlaceholder: "New watchlist name...",
+    createSubmitBtn: "Create",
+    cancelBtn: "Cancel",
+    deactivateListBtn: "Archive",
+    searchAddPlaceholder: "Search symbol to watch (e.g. BTC, SOL)...",
+    openPositionBadge: "OPEN",
+    pinToggleTitle: "Toggle 7x24 Pinned Collector background stream",
+    pinnedBadge: "Pinned",
+    unpinnedBadge: "Pin",
+    removeInstrumentTitle: "Remove from watchlist",
+    emptyWatchlist: "No watched instruments yet. Click Watch in the topbar or search above.",
+    pinnedSectionTitle: (count, max) => `Pinned Collectors (${count}/${max})`,
+    pinnedEmpty: "No active pinned perpetual collectors.",
+  },
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {
@@ -3164,13 +3759,9 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.orderflow-cvd": "CVD 主动买卖量与累计成交量差",
   "indicator.perp-derivatives": "永续衍生品异动信号 (OI / 费率)",
-  "indicator.orderbook-liquidity": "盘口异动信号与主图挂单墙",
-  "indicator.liquidation-flow": "强平连环信号与主图爆仓标记",
   "market-data.oi": "OI 持仓量 (USDT)",
   "market-data.rates": "基差 / 资金费率 (bps)",
   "market-data.ratio": "大户多空比",
-  "market-data.liquidations": "强平流 ($)",
-  "market-data.orderbook": "盘口失衡度 OBI",
   "structure.swing-key-level": "波段高低关键位",
   "structure.bos-choch": "BOS / CHoCH 结构破坏与趋势转换",
   "structure.confluence-band": "MTF 多周期共振带",
@@ -3184,6 +3775,7 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "三线反向突破状态",
   "indicator.renko-state": "砖形图状态 (Renko)",
   "indicator.kagi-state": "钥匙图状态 (Kagi)",
+  "indicator.market-regime": "市场状态与突破延续率 (Regime/BFTR)",
   "classic.bar-overlap-efficiency": "K 线重叠度与推进效率",
   "structure.trading-range": "二次测试箱体与中线",
   "signal.liquidity-sweep": "流动性扫损回收 (2B / 假突破)",
@@ -3283,6 +3875,16 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   maxBreakAtrMult: "最大允许破位 (ATR 倍数)",
   chochWindowBars: "CHoCH 确认窗口 K 线数",
   requireChochOnly: "仅限逆势 CHoCH 反转",
+  erLength: "推进效率周期 (ER)",
+  overlapLength: "K 线重叠统计期",
+  chopLength: "混沌震荡指数期 (CHOP)",
+  adxLength: "趋向指数周期 (ADX)",
+  atrShort: "短期 ATR 窗口",
+  atrLong: "长期 ATR 基准窗口",
+  bftrSwingConfirm: "BFTR 摆动确认 K 线数",
+  bftrHorizon: "突破延续观察窗",
+  bftrWindow: "BFTR 滚动统计样本数",
+  confirmPersist: "状态切换迟滞确认数",
   engine: "计算引擎",
   envelopeLookbackBars: "滚动包络回看 K 线数",
   swingLeft: "左侧摆动 K 线数",
@@ -3304,20 +3906,6 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  "indicator.orderbook-liquidity": {
-    obi05: "失衡度 OBI (±0.5%)",
-    bidDepth05: "买盘深度 ±0.5% ($)",
-    askDepth05: "卖盘深度 ±0.5% ($)",
-    obi20: "失衡度 OBI (±2%)",
-    bidDepth20: "买盘深度 ±2% ($)",
-    askDepth20: "卖盘深度 ±2% ($)",
-    spreadBps: "价差 (bps)",
-  },
-  "indicator.liquidation-flow": {
-    longLiqNotional: "多头强平 ($)",
-    shortLiqNotional: "空头强平 ($)",
-    netLiqDelta: "净强平差 ($)",
-  },
   "indicator.perp-derivatives": {
     openInterestUsd: "持仓量 (USDT)",
     basisBps: "基差 (bps)",
@@ -3333,15 +3921,6 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
   },
   "market-data.ratio": {
     topTraderLsRatio: "大户多空比",
-  },
-  "market-data.liquidations": {
-    longLiqNotional: "多头强平 ($)",
-    shortLiqNotional: "空头强平 ($)",
-    netLiqDelta: "净强平差 ($)",
-  },
-  "market-data.orderbook": {
-    obi05: "失衡度 OBI (±0.5%)",
-    obi20: "失衡度 OBI (±2%)",
   },
   "signal.record-sessions": {
     recordHighCount: "连创新高计数",
@@ -3361,6 +3940,12 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
     kagiState: "钥匙图粗阳/细阴 (+1/-1)",
     kagiPivotTrendCount: "抬高肩/下沉腰计数",
     kagiYangYinRatio: "阳/阴线段长度比",
+  },
+  "indicator.market-regime": {
+    regimeCode: "市场状态编码 (+2 强趋势 ~ -2 锯齿)",
+    bftr: "突破延续率 (BFTR 0..1)",
+    cleanScore: "盘面流畅度综合分 (0..1)",
+    volRatio: "短/长波动率比 (ATR Ratio)",
   },
 };
 
@@ -3420,13 +4005,9 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
 const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.orderflow-cvd": "Taker Volume & CVD",
   "indicator.perp-derivatives": "Perp Derivatives Signals (OI / Funding)",
-  "indicator.orderbook-liquidity": "Order Book Signals & Liquidity Walls",
-  "indicator.liquidation-flow": "Liquidation Cascade Signals & Markers",
   "market-data.oi": "Open Interest (USDT)",
   "market-data.rates": "Basis / Funding (bps)",
   "market-data.ratio": "Top Trader L/S Ratio",
-  "market-data.liquidations": "Liquidation Flow ($)",
-  "market-data.orderbook": "Order Book Imbalance (OBI)",
   "structure.swing-key-level": "Swing Key Levels",
   "structure.bos-choch": "BOS / CHoCH",
   "structure.confluence-band": "MTF Confluence Bands",
@@ -3440,6 +4021,7 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.three-line-break": "Three-Line Break State",
   "indicator.renko-state": "Renko State",
   "indicator.kagi-state": "Kagi State",
+  "indicator.market-regime": "Market Regime & BFTR",
   "classic.bar-overlap-efficiency": "Bar Overlap & Push Efficiency",
   "structure.trading-range": "Trading Range (Double-Test Box)",
   "signal.liquidity-sweep": "Liquidity Sweep Reclaim & CHoCH",

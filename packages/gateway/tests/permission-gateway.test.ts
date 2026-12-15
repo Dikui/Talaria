@@ -70,6 +70,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 async function setupGateway(options?: {
   maxPendingDraftsPerInstrument?: number;
   withScanner?: boolean;
+  disableExecution?: boolean;
   dataFoundationOverrides?: Partial<DataFoundationPort>;
 }) {
   const dir = makeTempDir();
@@ -102,6 +103,7 @@ async function setupGateway(options?: {
   const core = new DeterministicCore({
     dataFoundation,
     dbPath: path.join(dir, "core_state.sqlite"),
+    ...(options?.disableExecution ? { execution: { enabled: false } } : {}),
     now,
   });
 
@@ -337,8 +339,8 @@ describe("PermissionGateway", () => {
     expect(coreOverlays.some((ov) => ov.overlayId === reviewed.promotedOverlay?.overlayId)).toBe(true);
   });
 
-  it("blocks approving trade_plan drafts in Phase 1", async () => {
-    const { gateway, snapshot } = await setupGateway();
+  it("blocks approving trade_plan drafts when Phase-1 disabled seam is configured", async () => {
+    const { gateway, snapshot, baseTs } = await setupGateway({ disableExecution: true });
 
     const tradeDraft = await gateway.submitDraft(AGENT_CTX, {
       instrumentId: "BTC-USDT-PERP",
@@ -347,7 +349,16 @@ describe("PermissionGateway", () => {
       title: "Long setup",
       rationale: "Breakout",
       evidenceRefs: ["snap#1"],
-      payload: { side: "BUY", size: "0.01" },
+      payload: {
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: "50600",
+        stopLossPrice: "49800",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+        validUntilTs: baseTs + 1_000_000,
+      },
     });
 
     await expect(
@@ -438,46 +449,8 @@ describe("PermissionGateway", () => {
     ).rejects.toThrow(/empty snapshot/i);
   });
 
-  it("exposes microstructure state and enforces HUMAN-only pinned-collector mutations with AuditRecords", async () => {
-    const { gateway, dataFoundation, baseTs } = await setupGateway();
-
-    await dataFoundation.ingestOrderBookSummary({
-      instrumentId: "OKX:BTC-USDT-PERP",
-      tsEvent: baseTs + 60_000,
-      tsAvailable: baseTs + 60_100,
-      bestBid: assertDecimalStr("50000.0"),
-      bestAsk: assertDecimalStr("50002.0"),
-      spreadBps: assertDecimalStr("0.40"),
-      bidDepth05Pct: assertDecimalStr("1200000"),
-      askDepth05Pct: assertDecimalStr("900000"),
-      obi05Pct: assertDecimalStr("0.1429"),
-      bidDepth20Pct: assertDecimalStr("4500000"),
-      askDepth20Pct: assertDecimalStr("4100000"),
-      obi20Pct: assertDecimalStr("0.0465"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("49850.0"),
-      bidWallNotional: assertDecimalStr("620000"),
-      askWallPrice: assertDecimalStr("50250.0"),
-      askWallNotional: assertDecimalStr("580000"),
-    });
-    await dataFoundation.ingestLiquidation({
-      instrumentId: "OKX:BTC-USDT-PERP",
-      tsEvent: baseTs + 61_000,
-      tsAvailable: baseTs + 61_200,
-      side: "long",
-      price: assertDecimalStr("49950.0"),
-      qty: assertDecimalStr("4.000"),
-      notional: assertDecimalStr("199800"),
-      source: "ws",
-      eventId: "liq-gw-1",
-    });
-
-    const micro = await gateway.getMicrostructureState(AGENT_CTX, "OKX:BTC-USDT-PERP", 10);
-    expect(micro.instrumentId).toBe("OKX:BTC-USDT-PERP");
-    expect(micro.latestOrderBook?.spreadBps).toBe("0.40");
-    expect(micro.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-gw-1"]);
-    expect(micro.coverage?.venue).toBe("okx");
-    expect(micro.coverage?.earliestLiquidationTs).toBe(baseTs + 61_000);
+  it("enforces HUMAN-only pinned-collector mutations with AuditRecords", async () => {
+    const { gateway } = await setupGateway();
 
     expect(await gateway.listPinnedCollectors(AGENT_CTX)).toEqual({ instrumentIds: [] });
 
@@ -696,9 +669,6 @@ describe("PermissionGateway", () => {
 
     const okxCap = await gateway.getVenueCapability(AGENT_CTX, "okx");
     expect(okxCap.venue).toBe("okx");
-    expect(okxCap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
-      true,
-    );
 
     await expect(gateway.getVenueCapability(HUMAN_CTX, "")).rejects.toMatchObject({
       code: "BAD_REQUEST",
@@ -736,8 +706,6 @@ describe("PermissionGateway", () => {
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 4096,
       maxRetentionDays: 7,

@@ -1,0 +1,829 @@
+import { useState } from "react";
+import { ShieldAlert, ShieldCheck } from "lucide-react";
+import {
+  SYSTEM_TRADING_MODES,
+  assertDecimalStr,
+  resolveSubAccountAutonomyMode,
+  type PositionRound,
+  type SizingDecision,
+  type SystemTradingMode,
+  type TradeDirection,
+} from "@talaria/types";
+import { classifyStopDragIntervention } from "../../chart/execution-chart-helpers.js";
+import { useWorkbench } from "../context/WorkbenchContext.js";
+import {
+  formatDisplayPrice,
+  formatLocalTimestamp,
+  formatReadableDecimal,
+  formatSignedReadableDecimal,
+} from "../lib/format.js";
+
+export interface ExecutionAccountPanelProps {
+  readonly compactHeader?: boolean;
+}
+
+type ExecutionPanelTab = "positions" | "ledger" | "journal" | "ticket";
+
+function makeCommandId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  return `${prefix}-${rand}`;
+}
+
+export function ExecutionAccountPanel({
+  compactHeader = false,
+}: ExecutionAccountPanelProps = {}) {
+  const {
+    messages: t,
+    instrumentId = "BINANCE:BTC-USDT-PERP",
+    bars = [],
+    systemMode,
+    subAccounts = [],
+    activeSubAccountId = "paper-default",
+    setActiveSubAccountId,
+    accountSummary = null,
+    executionRounds = [],
+    ledgerTransfers = [],
+    tradeJournalEntries = [],
+    tradeJournalSummary = null,
+    setTradingMode,
+    upsertSubAccount,
+    releaseLatchingStop,
+    interveneExecution,
+    reconcileExecutionVenue,
+    previewPositionSizing,
+    submitTradePlanDraft,
+  } = useWorkbench();
+
+  const ep = t.executionPanel;
+  const bu = t.benchmarkUi;
+  const [activeTab, setActiveTab] = useState<ExecutionPanelTab>("positions");
+  const [reconciling, setReconciling] = useState(false);
+  const [togglingAutonomy, setTogglingAutonomy] = useState(false);
+  const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
+  const [pendingWiden, setPendingWiden] = useState<{
+    readonly roundId: string;
+    readonly newStopLossPrice: string;
+  } | null>(null);
+  const [interventionError, setInterventionError] = useState<string | null>(null);
+
+  const defaultClose = bars.length > 0 ? bars[bars.length - 1]!.close : "50000";
+  const [ticketDir, setTicketDir] = useState<TradeDirection>("long");
+  const [ticketEntry, setTicketEntry] = useState<string>(() => defaultClose);
+  const [ticketSl, setTicketSl] = useState<string>(() =>
+    String(Math.round(Number(defaultClose) * 0.985 * 10) / 10),
+  );
+  const [ticketTp, setTicketTp] = useState<string>(() =>
+    String(Math.round(Number(defaultClose) * 1.03 * 10) / 10),
+  );
+  const [ticketRUnit, setTicketRUnit] = useState<string>("1");
+  const [ticketLeverage, setTicketLeverage] = useState<string>("10");
+  const [ticketSizing, setTicketSizing] = useState<SizingDecision | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const [ticketStatus, setTicketStatus] = useState<string | null>(null);
+
+  const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
+  const selectedSubAccount =
+    subAccounts.find((sa) => sa.subAccountId === activeSubAccountId) ??
+    accountSummary?.config ??
+    null;
+  const autonomyMode = selectedSubAccount
+    ? resolveSubAccountAutonomyMode(selectedSubAccount)
+    : "DRAFT_ONLY";
+  const isPaperSubAccount = selectedSubAccount?.mode === "paper";
+
+  const handleToggleAutonomy = async () => {
+    if (
+      !upsertSubAccount ||
+      !selectedSubAccount ||
+      selectedSubAccount.mode !== "paper" ||
+      togglingAutonomy
+    ) {
+      return;
+    }
+    setTogglingAutonomy(true);
+    setInterventionError(null);
+    try {
+      const nextAutonomy = autonomyMode === "PAPER_AUTONOMOUS" ? "DRAFT_ONLY" : "PAPER_AUTONOMOUS";
+      await upsertSubAccount({
+        ...selectedSubAccount,
+        agentAutonomyMode: nextAutonomy,
+        updatedTs: Date.now(),
+      });
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTogglingAutonomy(false);
+    }
+  };
+
+  const dispatchIntervention = async (
+    round: PositionRound,
+    kind:
+      | "TIGHTEN_STOP"
+      | "WIDEN_STOP"
+      | "MOVE_TO_BREAKEVEN"
+      | "REDUCE_RATIO"
+      | "CLOSE_ALL"
+      | "CANCEL_ENTRY",
+    extra?: {
+      readonly newStopLossPrice?: string;
+      readonly reduceRatioPct?: string;
+      readonly humanConfirmedRiskIncrease?: boolean;
+    },
+  ) => {
+    if (!interveneExecution) return;
+    setInterventionError(null);
+    try {
+      await interveneExecution({
+        commandId: makeCommandId(`cmd-${kind.toLowerCase()}`),
+        subAccountId: round.subAccountId,
+        roundId: round.roundId,
+        kind,
+        basedOnLedgerSeq: Math.max(round.ledgerSeq, ledgerSeq),
+        ...(extra?.newStopLossPrice
+          ? { newStopLossPrice: assertDecimalStr(extra.newStopLossPrice.trim()) }
+          : {}),
+        ...(extra?.reduceRatioPct
+          ? { reduceRatioPct: assertDecimalStr(extra.reduceRatioPct) }
+          : {}),
+        ...(extra?.humanConfirmedRiskIncrease ? { humanConfirmedRiskIncrease: true } : {}),
+        actorId: "human-workbench",
+        tsUtc: Date.now(),
+      });
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleStopAdjust = async (round: PositionRound) => {
+    const raw = (stopInputs[round.roundId] ?? "").trim();
+    if (!raw) return;
+    let stopDec;
+    try {
+      stopDec = assertDecimalStr(raw);
+    } catch {
+      setInterventionError(`Invalid stop price: ${raw}`);
+      return;
+    }
+    const cls = classifyStopDragIntervention(round, stopDec);
+    if (cls.kind === "NOOP") return;
+    if (cls.requiresConfirm) {
+      setPendingWiden({ roundId: round.roundId, newStopLossPrice: stopDec });
+      return;
+    }
+    await dispatchIntervention(round, "TIGHTEN_STOP", { newStopLossPrice: stopDec });
+  };
+
+  const handleReconcile = async () => {
+    if (!reconcileExecutionVenue || reconciling) return;
+    setReconciling(true);
+    try {
+      await reconcileExecutionVenue(activeSubAccountId);
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const handlePreviewTicket = async () => {
+    if (!previewPositionSizing || ticketBusy) return;
+    setTicketBusy(true);
+    setTicketStatus(null);
+    setInterventionError(null);
+    try {
+      const decision = await previewPositionSizing({
+        subAccountId: activeSubAccountId,
+        instrumentId,
+        direction: ticketDir,
+        entryPrice: assertDecimalStr(ticketEntry.trim() || defaultClose),
+        stopLossPrice: assertDecimalStr(ticketSl.trim()),
+        ...(ticketTp.trim() ? { takeProfitPrice: assertDecimalStr(ticketTp.trim()) } : {}),
+        sizingMode: "r_unit",
+        rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
+        leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
+        marginMode: accountSummary?.config.marginMode ?? "isolated",
+      });
+      setTicketSizing(decision);
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  const handleCreateTicketDraft = async () => {
+    if (!submitTradePlanDraft || ticketBusy) return;
+    setTicketBusy(true);
+    setTicketStatus(null);
+    setInterventionError(null);
+    try {
+      const entryDec = assertDecimalStr(ticketEntry.trim() || defaultClose);
+      const slDec = assertDecimalStr(ticketSl.trim());
+      const tpDec = ticketTp.trim() ? assertDecimalStr(ticketTp.trim()) : undefined;
+      await submitTradePlanDraft({
+        instrumentId,
+        title: `${ticketDir.toUpperCase()} ${instrumentId} (${ticketRUnit}% R)`,
+        rationale: "Created from Execution Sizing Ticket",
+        payload: {
+          subAccountId: activeSubAccountId,
+          instrumentId,
+          direction: ticketDir,
+          entryType: "MARKET",
+          entryPrice: entryDec,
+          stopLossPrice: slDec,
+          ...(tpDec ? { takeProfitTargets: [{ price: tpDec, ratioPct: assertDecimalStr("100") }] } : {}),
+          sizingMode: "r_unit",
+          rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
+          leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
+          marginMode: accountSummary?.config.marginMode ?? "isolated",
+          validUntilTs: Date.now() + 30 * 60_000,
+        },
+      });
+      setTicketStatus(bu.ticket.draftCreatedMsg);
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  return (
+    <div className="panel-body" data-testid="panel-execution">
+      <section className="panel-section">
+        <div className="section-header">
+          {!compactHeader && <h3>{ep.panelTitle}</h3>}
+          {compactHeader && <h3>{ep.panelTitle}</h3>}
+          <span className="kind-badge" data-testid="execution-current-mode">
+            {systemMode}
+          </span>
+        </div>
+
+        <div className="badge-row" role="group" aria-label={ep.modeLabel}>
+          {SYSTEM_TRADING_MODES.map((mode: SystemTradingMode) => (
+            <button
+              key={mode}
+              type="button"
+              data-testid={`execution-mode-btn-${mode}`}
+              className={systemMode === mode ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+              disabled={!setTradingMode || (systemMode === "LATCHED_STOP" && mode !== "LATCHED_STOP")}
+              onClick={() => void setTradingMode?.(mode, `Workbench mode -> ${mode}`)}
+            >
+              {mode}
+            </button>
+          ))}
+          {systemMode === "LATCHED_STOP" && (
+            <button
+              type="button"
+              data-testid="execution-release-stop-btn"
+              className="btn-danger-outline btn-xs"
+              onClick={() => void releaseLatchingStop()}
+            >
+              {ep.releaseStopBtn}
+            </button>
+          )}
+        </div>
+
+        <div className="item-row" style={{ marginTop: 8 }}>
+          <label className="mono-small">
+            {ep.subAccountLabel}:{" "}
+            <select
+              className="compact-input"
+              data-testid="execution-subaccount-select"
+              value={activeSubAccountId}
+              onChange={(e) => setActiveSubAccountId?.(e.target.value)}
+            >
+              {subAccounts.length === 0 ? (
+                <option value={activeSubAccountId}>{activeSubAccountId}</option>
+              ) : (
+                subAccounts.map((sa) => (
+                  <option key={sa.subAccountId} value={sa.subAccountId}>
+                    {sa.displayName} ({sa.mode})
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="btn-secondary btn-xs"
+            data-testid="execution-reconcile-btn"
+            disabled={!reconcileExecutionVenue || reconciling}
+            onClick={() => void handleReconcile()}
+          >
+            {reconciling ? ep.reconcilingBtn : ep.reconcileBtn}
+          </button>
+        </div>
+
+        {selectedSubAccount && (
+          <div className="item-row" style={{ marginTop: 6 }}>
+            <span className="mono-small">
+              {ep.autonomyLabel}:{" "}
+              <span
+                className={
+                  isPaperSubAccount && autonomyMode === "PAPER_AUTONOMOUS"
+                    ? "kind-badge is-up"
+                    : "kind-badge"
+                }
+                data-testid="execution-autonomy-badge"
+              >
+                {isPaperSubAccount
+                  ? autonomyMode === "PAPER_AUTONOMOUS"
+                    ? ep.autonomyEnabled
+                    : ep.autonomyDraftOnly
+                  : ep.autonomyLiveLocked}
+              </span>
+            </span>
+            {isPaperSubAccount && upsertSubAccount && (
+              <button
+                type="button"
+                className={
+                  autonomyMode === "PAPER_AUTONOMOUS" ? "btn-secondary btn-xs" : "btn-primary btn-xs"
+                }
+                data-testid="execution-autonomy-toggle-btn"
+                disabled={togglingAutonomy}
+                onClick={() => void handleToggleAutonomy()}
+              >
+                {autonomyMode === "PAPER_AUTONOMOUS"
+                  ? ep.autonomyDisableBtn
+                  : ep.autonomyEnableBtn}
+              </button>
+            )}
+          </div>
+        )}
+
+        {accountSummary && (
+          <div
+            className="item-card mono-small"
+            data-testid="execution-account-summary"
+            style={{
+              marginTop: 8,
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr",
+              gap: "4px 10px",
+            }}
+          >
+            <div title={accountSummary.equity}>
+              {ep.equityLabel}:{" "}
+              <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
+              {accountSummary.config.quoteAsset}
+            </div>
+            <div title={accountSummary.balances.ASSET_AVAILABLE ?? "0"}>
+              {ep.availableLabel}:{" "}
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_AVAILABLE ?? "0", 2)}
+              </strong>
+            </div>
+            <div title={accountSummary.balances.ASSET_PENDING_RESERVE ?? "0"}>
+              {ep.pendingReserveLabel}:{" "}
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_PENDING_RESERVE ?? "0", 2)}
+              </strong>
+            </div>
+            <div title={accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0"}>
+              {ep.lockedMarginLabel}:{" "}
+              <strong>
+                {formatReadableDecimal(accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0", 2)}
+              </strong>
+            </div>
+            <div title={`${accountSummary.compositeLeverage}x`}>
+              {ep.compositeLeverageLabel}:{" "}
+              <strong>{formatReadableDecimal(accountSummary.compositeLeverage, 2)}x</strong>
+            </div>
+            <div>
+              {ep.lossStreakLabel}: <strong>{accountSummary.consecutiveLosses}</strong>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <div className="badge-row" style={{ marginBottom: 8 }}>
+        {(["positions", "ledger", "journal"] as const).map((tabKey) => (
+          <button
+            key={tabKey}
+            type="button"
+            data-testid={`execution-tab-${tabKey}`}
+            className={activeTab === tabKey ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            onClick={() => setActiveTab(tabKey)}
+          >
+            {ep.tabs[tabKey]}
+          </button>
+        ))}
+        <button
+          type="button"
+          data-testid="execution-tab-ticket"
+          className={activeTab === "ticket" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+          onClick={() => setActiveTab("ticket")}
+        >
+          {bu.ticket.tabLabel}
+        </button>
+      </div>
+
+      {interventionError && (
+        <div className="empty-state empty-state-compact" role="alert">
+          <span className="is-down">{interventionError}</span>
+        </div>
+      )}
+
+      {activeTab === "positions" && (
+        <section className="panel-section" data-testid="execution-rounds-section">
+          <div className="section-header">
+            <h3>{ep.activeRoundsTitle}</h3>
+            <span className="muted-count">{executionRounds.length}</span>
+          </div>
+
+          {executionRounds.length === 0 ? (
+            <div className="empty-state empty-state-compact" data-testid="execution-empty-rounds">
+              <span>{ep.emptyRounds}</span>
+            </div>
+          ) : (
+            <div className="card-stack">
+              {executionRounds.map((round) => {
+                const isClosed =
+                  round.status === "CLOSED" ||
+                  round.status === "CANCELLED" ||
+                  round.status === "LIQUIDATED";
+                const showWidenPrompt = pendingWiden?.roundId === round.roundId;
+                return (
+                  <article
+                    key={round.roundId}
+                    className="item-card"
+                    data-testid={`execution-round-card-${round.roundId}`}
+                  >
+                    <div className="item-row">
+                      <div className="badge-row">
+                        <span className="kind-badge">{round.direction.toUpperCase()}</span>
+                        <span className="kind-badge">{round.status}</span>
+                        <span
+                          className={`kind-badge ${round.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
+                        >
+                          {round.complianceStatus}
+                        </span>
+                      </div>
+                      <span className="mono-small">{round.instrumentId}</span>
+                    </div>
+
+                    <div className="mono-small" style={{ marginTop: 4 }}>
+                      Qty: {formatReadableDecimal(round.currentQty, 4)} (peak{" "}
+                      {formatReadableDecimal(round.peakQty, 4)}) · Entry:{" "}
+                      {formatDisplayPrice(round.entryAvgPrice)} · SL:{" "}
+                      {formatDisplayPrice(round.stopLossPrice)} · {round.marginMode}{" "}
+                      {round.leverage}x
+                    </div>
+                    <div
+                      className="mono-small"
+                      title={`Realized=${round.realizedPnl} Unrealized=${round.unrealizedPnl} Fees=${round.totalFees} Funding=${round.netFunding}`}
+                    >
+                      Realized: {formatSignedReadableDecimal(round.realizedPnl, 2)} · Unrealized:{" "}
+                      {formatSignedReadableDecimal(round.unrealizedPnl, 2)} · Fees:{" "}
+                      {formatReadableDecimal(round.totalFees, 2)} · Funding:{" "}
+                      {formatSignedReadableDecimal(round.netFunding, 2)}
+                    </div>
+
+                    {!isClosed && interveneExecution && (
+                      <div style={{ marginTop: 6 }}>
+                        <div className="item-row" style={{ gap: 4 }}>
+                          <input
+                            type="text"
+                            className="compact-input"
+                            data-testid={`execution-stop-input-${round.roundId}`}
+                            placeholder={ep.newStopPlaceholder}
+                            value={stopInputs[round.roundId] ?? ""}
+                            onChange={(e) =>
+                              setStopInputs((prev) => ({
+                                ...prev,
+                                [round.roundId]: e.target.value,
+                              }))
+                            }
+                            style={{ width: 110 }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            data-testid={`execution-stop-btn-${round.roundId}`}
+                            onClick={() => void handleStopAdjust(round)}
+                          >
+                            {ep.tightenStopBtn}
+                          </button>
+                        </div>
+
+                        {showWidenPrompt && pendingWiden && (
+                          <div
+                            className="item-card"
+                            data-testid={`execution-widen-confirm-${round.roundId}`}
+                            style={{ marginTop: 6 }}
+                          >
+                            <p className="mono-small is-down">{ep.widenConfirmPrompt}</p>
+                            <div className="action-row">
+                              <button
+                                type="button"
+                                className="btn-danger-outline btn-xs"
+                                data-testid={`execution-widen-confirm-btn-${round.roundId}`}
+                                onClick={() => {
+                                  const target = pendingWiden.newStopLossPrice;
+                                  setPendingWiden(null);
+                                  void dispatchIntervention(round, "WIDEN_STOP", {
+                                    newStopLossPrice: target,
+                                    humanConfirmedRiskIncrease: true,
+                                  });
+                                }}
+                              >
+                                {ep.confirmWidenBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary btn-xs"
+                                onClick={() => setPendingWiden(null)}
+                              >
+                                {ep.cancelWidenBtn}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="action-row" style={{ marginTop: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            data-testid={`execution-MOVE_TO_BREAKEVEN-${round.roundId}`}
+                            onClick={() => void dispatchIntervention(round, "MOVE_TO_BREAKEVEN")}
+                          >
+                            {ep.moveToBreakevenBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            data-testid={`execution-REDUCE_RATIO-${round.roundId}`}
+                            onClick={() =>
+                              void dispatchIntervention(round, "REDUCE_RATIO", {
+                                reduceRatioPct: "50",
+                              })
+                            }
+                          >
+                            {ep.reduceHalfBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-danger-outline btn-xs"
+                            data-testid={`execution-CLOSE_ALL-${round.roundId}`}
+                            onClick={() => void dispatchIntervention(round, "CLOSE_ALL")}
+                          >
+                            {ep.closeAllBtn}
+                          </button>
+                          {round.status === "PENDING_ENTRY" && (
+                            <button
+                              type="button"
+                              className="btn-danger-outline btn-xs"
+                              data-testid={`execution-CANCEL_ENTRY-${round.roundId}`}
+                              onClick={() => void dispatchIntervention(round, "CANCEL_ENTRY")}
+                            >
+                              {ep.cancelEntryBtn}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "ledger" && (
+        <section className="panel-section" data-testid="execution-ledger-list">
+          <div className="section-header">
+            <h3>{ep.ledgerTransfersTitle}</h3>
+            <span className="muted-count">{ledgerTransfers.length}</span>
+          </div>
+          {ledgerTransfers.length === 0 ? (
+            <div className="empty-state empty-state-compact">
+              <span>{ep.emptyLedger}</span>
+            </div>
+          ) : (
+            <div className="card-stack">
+              {ledgerTransfers.map((tr) => (
+                <article
+                  key={tr.transferId}
+                  className="item-card mono-small"
+                  data-testid={`execution-ledger-transfer-${tr.transferId}`}
+                >
+                  <div className="item-row">
+                    <strong>{tr.purpose}</strong>
+                    <span className="kind-badge">{tr.status}</span>
+                  </div>
+                  <div title={`${tr.amount} ${tr.asset}`}>
+                    #{tr.seq} · {formatReadableDecimal(tr.amount, 2)} {tr.asset} ({tr.entries.length} postings) ·{" "}
+                    {formatLocalTimestamp(tr.createdTs)}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "journal" && (
+        <section className="panel-section" data-testid="execution-journal-list">
+          <div className="section-header">
+            <h3>{ep.journalSummaryTitle}</h3>
+          </div>
+          {tradeJournalSummary && (
+            <div
+              className="item-card mono-small"
+              data-testid="execution-journal-summary"
+              style={{ marginBottom: 8 }}
+            >
+              <div className="item-row">
+                <span>
+                  <ShieldCheck size={12} aria-hidden="true" /> {ep.compliantLabel}:{" "}
+                  <strong>{tradeJournalSummary.compliantTrades}</strong> / {tradeJournalSummary.totalTrades}
+                </span>
+                <span
+                  className="is-up"
+                  title={`${tradeJournalSummary.compliantPnl} (${tradeJournalSummary.compliantTotalR}R)`}
+                >
+                  {ep.compliantPnlLabel}: {formatReadableDecimal(tradeJournalSummary.compliantPnl, 2)} (
+                  {formatReadableDecimal(tradeJournalSummary.compliantTotalR, 2)}R)
+                </span>
+              </div>
+              <div className="item-row" style={{ marginTop: 4 }}>
+                <span>
+                  <ShieldAlert size={12} aria-hidden="true" /> {ep.violationLabel}:{" "}
+                  <strong>{tradeJournalSummary.violationTrades}</strong>
+                </span>
+                <span
+                  className="is-down"
+                  title={`${tradeJournalSummary.violationPnl} / ${tradeJournalSummary.totalComplianceLeakageR}R`}
+                >
+                  {ep.violationPnlLabel}: {formatReadableDecimal(tradeJournalSummary.violationPnl, 2)} ·{" "}
+                  {ep.rLeakageLabel}:{" "}
+                  {formatReadableDecimal(tradeJournalSummary.totalComplianceLeakageR, 2)}R
+                </span>
+              </div>
+            </div>
+          )}
+          {tradeJournalEntries.length === 0 ? (
+            <div className="empty-state empty-state-compact">
+              <span>{ep.emptyJournal}</span>
+            </div>
+          ) : (
+            <div className="card-stack">
+              {tradeJournalEntries.map((entry) => (
+                <article
+                  key={entry.journalId}
+                  className="item-card mono-small"
+                  data-testid={`execution-journal-entry-${entry.journalId}`}
+                >
+                  <div className="item-row">
+                    <strong>
+                      {entry.instrumentId} ({entry.direction.toUpperCase()})
+                    </strong>
+                    <span
+                      className={`kind-badge ${entry.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
+                    >
+                      {entry.complianceStatus}
+                    </span>
+                  </div>
+                  <div
+                    title={`Planned ${entry.plannedR}R / Actual ${entry.actualR}R / Leakage ${entry.complianceLeakageR}R / Net ${entry.realizedNetPnl}`}
+                  >
+                    Planned: {formatReadableDecimal(entry.plannedR, 2)}R · Actual:{" "}
+                    {formatReadableDecimal(entry.actualR, 2)}R · Leakage:{" "}
+                    {formatReadableDecimal(entry.complianceLeakageR, 2)}R · Net:{" "}
+                    {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}
+                  </div>
+                  {entry.interventionsSummary && <div>{entry.interventionsSummary}</div>}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "ticket" && (
+        <section className="panel-section" data-testid="execution-sizing-ticket">
+          <div className="section-header">
+            <h3>{bu.ticket.title}</h3>
+            <span className="muted-count">{instrumentId}</span>
+          </div>
+          <div className="badge-row" style={{ marginBottom: 6 }}>
+            {(["long", "short"] as const).map((dir) => (
+              <button
+                key={dir}
+                type="button"
+                className={ticketDir === dir ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+                data-testid={`execution-ticket-dir-${dir}`}
+                onClick={() => setTicketDir(dir)}
+              >
+                {dir.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <div className="research-grid-2">
+            <label className="research-sub-field">
+              <span>{bu.ticket.entryLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-entry"
+                value={ticketEntry}
+                onChange={(e) => setTicketEntry(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.stopLossLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-sl"
+                value={ticketSl}
+                onChange={(e) => setTicketSl(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.takeProfitLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-tp"
+                value={ticketTp}
+                onChange={(e) => setTicketTp(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.riskPctLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-runit"
+                value={ticketRUnit}
+                onChange={(e) => setTicketRUnit(e.target.value)}
+              />
+            </label>
+            <label className="research-sub-field">
+              <span>{bu.ticket.leverageLabel}</span>
+              <input
+                type="text"
+                className="compact-input"
+                data-testid="execution-ticket-leverage"
+                value={ticketLeverage}
+                onChange={(e) => setTicketLeverage(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="action-row" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              data-testid="execution-ticket-preview-btn"
+              disabled={!previewPositionSizing || ticketBusy}
+              onClick={() => void handlePreviewTicket()}
+            >
+              {bu.ticket.previewBtn}
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              data-testid="execution-ticket-submit-draft-btn"
+              disabled={!submitTradePlanDraft || ticketBusy}
+              onClick={() => void handleCreateTicketDraft()}
+            >
+              {bu.ticket.createDraftBtn}
+            </button>
+          </div>
+          {ticketStatus && (
+            <p className="mono-small is-up" style={{ marginTop: 6 }}>
+              {ticketStatus}
+            </p>
+          )}
+          {ticketSizing && (
+            <div
+              className="item-card mono-small"
+              data-testid="execution-ticket-result"
+              style={{ marginTop: 8, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}
+            >
+              <div>
+                {bu.ticket.qtyLabel}: <strong>{formatReadableDecimal(ticketSizing.qty, 4)}</strong>
+              </div>
+              <div>
+                {bu.ticket.marginLabel}:{" "}
+                <strong>{formatReadableDecimal(ticketSizing.initialMargin, 2)}</strong>
+              </div>
+              <div>
+                {bu.ticket.liqLabel}:{" "}
+                <strong>{formatDisplayPrice(ticketSizing.estimatedLiquidationPrice)}</strong>
+              </div>
+              <div>
+                {bu.ticket.netRrLabel}:{" "}
+                <strong>{formatReadableDecimal(ticketSizing.netRR, 2)}</strong>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

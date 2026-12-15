@@ -11,8 +11,6 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -21,7 +19,6 @@ import {
   FixtureMarketFeed,
   TalariaDataFoundation,
   type BinanceFetchLike,
-  type MarketFeed,
   type OkxFetchLike,
 } from "../src/index.js";
 
@@ -282,100 +279,7 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
     await foundation.close();
   });
 
-  it("reports and resolves DATA_BOOK_CROSSED_OR_EMPTY across Binance/OKX feed callers and ingestOrderBookSummary", async () => {
-    const spy = new SpyHealthReporter();
-    let clock = 1_700_000_000_000;
-    let crossed = true;
-
-    const binanceFetch: BinanceFetchLike = async () =>
-      makeOkxRes(
-        crossed
-          ? { bids: [["50010", "1"]], asks: [["50000", "1"]], T: clock }
-          : { bids: [["49990", "1"]], asks: [["50000", "1"]], T: clock },
-      );
-
-    const okxFetch: OkxFetchLike = async () =>
-      makeOkxRes({
-        code: "0",
-        data: [
-          crossed
-            ? { bids: [], asks: [["50000", "1"]], ts: String(clock) }
-            : { bids: [["49990", "1"]], asks: [["50000", "1"]], ts: String(clock) },
-        ],
-      });
-
-    const binanceFeed = new CcxtBinanceUsdmFeed({
-      fetchFn: binanceFetch,
-      health: spy,
-      now: () => clock,
-    });
-    const okxFeed = new CcxtOkxFeed({
-      fetchFn: okxFetch,
-      health: spy,
-      now: () => clock,
-    });
-
-    const dataDir = makeTempDir();
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      health: spy,
-      now: () => clock,
-    });
-    const binanceInst = foundation.instruments.get(BINANCE_PERP_ID)!;
-    const okxInst = foundation.instruments.get(OKX_PERP_ID)!;
-
-    expect(await binanceFeed.fetchOrderBookSummary(binanceInst)).toBeNull();
-    expect(await okxFeed.fetchOrderBookSummary(okxInst)).toBeNull();
-
-    const bookReports = spy.reports.filter((r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY");
-    expect(bookReports).toHaveLength(2);
-    expect(bookReports.some((r) => r.venue === "binance" && r.metadata?.reason === "crossed_book")).toBe(true);
-    expect(bookReports.some((r) => r.venue === "okx" && r.metadata?.reason === "empty_bids")).toBe(true);
-
-    // 5 consecutive valid books resolve both venues
-    crossed = false;
-    for (let i = 0; i < 5; i += 1) {
-      clock += 1_000;
-      expect(await binanceFeed.fetchOrderBookSummary(binanceInst)).not.toBeNull();
-      expect(await okxFeed.fetchOrderBookSummary(okxInst)).not.toBeNull();
-    }
-    const feedResolves = spy.resolves.filter((r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY");
-    expect(feedResolves).toHaveLength(2);
-
-    // Also test direct ingestOrderBookSummary hard rejection on crossed summary
-    const badSummary: OrderBookSummaryRecord = {
-      instrumentId: BINANCE_PERP_ID,
-      tsEvent: clock,
-      tsAvailable: clock + 10,
-      bestBid: assertDecimalStr("50010"),
-      bestAsk: assertDecimalStr("50000"),
-      spreadBps: assertDecimalStr("0"),
-      bidDepth05Pct: assertDecimalStr("1000"),
-      askDepth05Pct: assertDecimalStr("1000"),
-      obi05Pct: assertDecimalStr("0"),
-      bidDepth20Pct: assertDecimalStr("2000"),
-      askDepth20Pct: assertDecimalStr("2000"),
-      obi20Pct: assertDecimalStr("0"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("50000"),
-      bidWallNotional: assertDecimalStr("1000"),
-      askWallPrice: assertDecimalStr("50000"),
-      askWallNotional: assertDecimalStr("1000"),
-    };
-    await foundation.ingestOrderBookSummary(badSummary);
-    expect(foundation.getHotStats().hotOrderBookSummaryCount ?? 0).toBe(0);
-    expect(
-      spy.reports.filter(
-        (r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY" && r.instrumentId === BINANCE_PERP_ID,
-      ),
-    ).toHaveLength(2);
-
-    await binanceFeed.close();
-    await okxFeed.close();
-    await foundation.close();
-  });
-
-  it("hard-rejects DATA_FUTURE_EVENT_TS (> now + 60s) across bars, derivatives, liquidations, and orderbooks, resolving after 5 valid records", async () => {
+  it("hard-rejects DATA_FUTURE_EVENT_TS (> now + 60s) across bars and derivatives, resolving after 5 valid records", async () => {
     const dataDir = makeTempDir();
     const spy = new SpyHealthReporter();
     const nowTs = 1_700_000_000_000;
@@ -397,19 +301,8 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
       tsAvailable: nowTs,
       value: assertDecimalStr("50000"),
     });
-    await foundation.ingestLiquidation({
-      instrumentId: BINANCE_PERP_ID,
-      tsEvent: nowTs + 90_000,
-      tsAvailable: nowTs,
-      side: "long",
-      price: assertDecimalStr("50000"),
-      qty: assertDecimalStr("1"),
-      notional: assertDecimalStr("50000"),
-      source: "ws",
-      eventId: "future-liq",
-    });
 
-    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(3);
+    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(2);
     expect(foundation.getHotStats().totalHotCount).toBe(0);
 
     // Exact boundary (now + 60_000) is accepted, and 5 valid bars resolve the bar stream anomaly
@@ -571,235 +464,6 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
       includeDerivatives: false,
     });
     expect(view.bars).toHaveLength(5);
-
-    await foundation.close();
-  });
-
-  it("soft-flags DATA_INGEST_LAG_HIGH only after 3 consecutive high-lag realtime updates and resolves when lag normalizes", async () => {
-    const dataDir = makeTempDir();
-    const spy = new SpyHealthReporter();
-    const t0 = 1_700_000_000_000;
-    const clock = t0 + 300_000;
-
-    const derivStreamQueue: DerivativeRecord[] = [
-      { instrumentId: BINANCE_PERP_ID, kind: "mark_price", tsEvent: t0, tsAvailable: t0 + 20_000, value: assertDecimalStr("50000") },
-      { instrumentId: BINANCE_PERP_ID, kind: "mark_price", tsEvent: t0 + 1_000, tsAvailable: t0 + 21_000, value: assertDecimalStr("50001") },
-      { instrumentId: BINANCE_PERP_ID, kind: "mark_price", tsEvent: t0 + 2_000, tsAvailable: t0 + 22_000, value: assertDecimalStr("50002") },
-      // Normal lag (500ms <= 15_000ms) resolves
-      { instrumentId: BINANCE_PERP_ID, kind: "mark_price", tsEvent: t0 + 60_000, tsAvailable: t0 + 60_500, value: assertDecimalStr("50003") },
-    ];
-
-    const mockFeed: MarketFeed = {
-      async fetchHistoricalBars() {
-        return [];
-      },
-      async fetchHistoricalDerivatives() {
-        return [];
-      },
-      async *streamBars() {},
-      async *streamDerivatives() {
-        for (const rec of derivStreamQueue) {
-          yield rec;
-        }
-      },
-    };
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed: mockFeed,
-      health: spy,
-      now: () => clock,
-    });
-
-    const received: DerivativeRecord[] = [];
-    for await (const rec of foundation.subscribeDerivatives(BINANCE_PERP_ID, ["mark_price"])) {
-      received.push(rec);
-    }
-
-    // All 4 records yielded & preserved
-    expect(received).toHaveLength(4);
-    const lagReports = spy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
-    expect(lagReports).toHaveLength(1);
-    expect(lagReports[0]?.severity).toBe("warn");
-    expect(lagReports[0]?.streamKey).toBe(`deriv:${BINANCE_PERP_ID}`);
-
-    const lagResolves = spy.resolves.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
-    expect(lagResolves).toHaveLength(1);
-    expect(lagResolves[0]?.immediate).toBe(true);
-
-    // Also verify realtime closed bar lag uses barCloseTs (zero false-positive when lag=0, triggers on 3x >15s)
-    const barFeed = new FixtureMarketFeed();
-    const barDataDir = makeTempDir();
-    const barSpy = new SpyHealthReporter();
-    const barFoundation = new TalariaDataFoundation({
-      dataDir: barDataDir,
-      feed: barFeed,
-      health: barSpy,
-      now: () => t0 + 600_000,
-    });
-    const m1 = 60_000;
-    const barIter = (async () => {
-      const out: number[] = [];
-      for await (const tick of barFoundation.subscribeRealtime(BINANCE_PERP_ID, "1m")) {
-        out.push(tick.tsEvent);
-        if (out.length >= 4) break;
-      }
-      return out;
-    })();
-
-    for (let i = 0; i < 3; i += 1) {
-      const openTs = t0 + i * m1;
-      const avail = openTs + m1 + 20_000; // 20s after bar close
-      barFeed.pushTick({
-        instrumentId: BINANCE_PERP_ID,
-        timeframe: "1m",
-        tsEvent: openTs,
-        tsAvailable: avail,
-        isBarClosed: true,
-        bar: makeBar(BINANCE_PERP_ID, "1m", openTs, avail),
-      });
-    }
-    const cleanOpen = t0 + 3 * m1;
-    barFeed.pushTick({
-      instrumentId: BINANCE_PERP_ID,
-      timeframe: "1m",
-      tsEvent: cleanOpen,
-      tsAvailable: cleanOpen + m1 + 100, // 100ms after bar close
-      isBarClosed: true,
-      bar: makeBar(BINANCE_PERP_ID, "1m", cleanOpen, cleanOpen + m1 + 100),
-    });
-    expect(await barIter).toHaveLength(4);
-    expect(barSpy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH")).toHaveLength(1);
-    expect(barSpy.resolves.filter((r) => r.code === "DATA_INGEST_LAG_HIGH")).toHaveLength(1);
-
-    await barFoundation.close();
-    await foundation.close();
-  });
-
-  it("skips DATA_INGEST_LAG_HIGH for 5m periodic bucket derivatives while preserving DATA_FUTURE_EVENT_TS and realtime lag alerts", async () => {
-    const dataDir = makeTempDir();
-    const spy = new SpyHealthReporter();
-    const t0 = 1_700_000_100_000; // 5m-aligned
-    const clock = t0 + 300_000;
-
-    const periodicRecords: DerivativeRecord[] = [
-      { instrumentId: BINANCE_PERP_ID, kind: "top_long_short_position_ratio", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("1.25") },
-      { instrumentId: BINANCE_PERP_ID, kind: "global_long_short_ratio", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("1.10") },
-      { instrumentId: BINANCE_PERP_ID, kind: "open_interest_value", granularity: "5m", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("500000000") },
-      { instrumentId: BINANCE_PERP_ID, kind: "taker_buy_volume", tsEvent: t0, tsAvailable: clock, value: assertDecimalStr("100") },
-      // Future event timestamp must still be rejected and flagged on periodic derivatives
-      { instrumentId: BINANCE_PERP_ID, kind: "top_long_short_position_ratio", granularity: "5m", tsEvent: clock + 120_000, tsAvailable: clock, value: assertDecimalStr("1.30") },
-      // Realtime open_interest with 3x >15s lag must still flag DATA_INGEST_LAG_HIGH
-      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50000") },
-      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50001") },
-      { instrumentId: BINANCE_PERP_ID, kind: "open_interest", tsEvent: clock - 20_000, tsAvailable: clock, value: assertDecimalStr("50002") },
-    ];
-
-    const mockFeed: MarketFeed = {
-      async fetchHistoricalBars() {
-        return [];
-      },
-      async fetchHistoricalDerivatives() {
-        return [];
-      },
-      async *streamBars() {},
-      async *streamDerivatives() {
-        for (const rec of periodicRecords) {
-          yield rec;
-        }
-      },
-    };
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed: mockFeed,
-      health: spy,
-      now: () => clock,
-    });
-
-    const received: DerivativeRecord[] = [];
-    for await (const rec of foundation.subscribeDerivatives(BINANCE_PERP_ID, [
-      "top_long_short_position_ratio",
-      "global_long_short_ratio",
-      "open_interest_value",
-      "taker_buy_volume",
-      "open_interest",
-    ])) {
-      received.push(rec);
-    }
-
-    // Future record dropped (7 of 8 kept) and flagged as DATA_FUTURE_EVENT_TS
-    expect(received).toHaveLength(7);
-    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(1);
-
-    // Only the 3 realtime open_interest records trigger DATA_INGEST_LAG_HIGH (single open report)
-    const lagReports = spy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
-    expect(lagReports).toHaveLength(1);
-    expect(lagReports[0]?.message).toContain("3 consecutive updates");
-
-    await foundation.close();
-  });
-
-  it("deduplicates fanned-out derivative kinds sharing the same eventRefTs and marks DATA_INGEST_LAG_HIGH transient", async () => {
-    const dataDir = makeTempDir();
-    const spy = new SpyHealthReporter();
-    const t0 = 1_700_000_000_000;
-    const clock = t0 + 300_000;
-
-    const frameKinds = ["mark_price", "index_price", "premium_index", "funding_rate"] as const;
-    const makeFrame = (eventTs: number, availTs: number, val: string): DerivativeRecord[] =>
-      frameKinds.map((kind) => ({
-        instrumentId: BINANCE_PERP_ID,
-        kind,
-        tsEvent: eventTs,
-        tsAvailable: availTs,
-        value: assertDecimalStr(val),
-      }));
-
-    // 2 delayed frames (8 records) -> must NOT trigger yet; 3rd delayed frame -> triggers ONCE (transient: true)
-    const queue: DerivativeRecord[] = [
-      ...makeFrame(t0, t0 + 20_000, "50000"),
-      ...makeFrame(t0 + 1_000, t0 + 21_000, "50001"),
-      ...makeFrame(t0 + 2_000, t0 + 22_000, "50002"),
-      ...makeFrame(t0 + 60_000, t0 + 60_200, "50003"),
-    ];
-
-    const mockFeed: MarketFeed = {
-      async fetchHistoricalBars() {
-        return [];
-      },
-      async fetchHistoricalDerivatives() {
-        return [];
-      },
-      async *streamBars() {},
-      async *streamDerivatives() {
-        for (const rec of queue) {
-          yield rec;
-        }
-      },
-    };
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed: mockFeed,
-      health: spy,
-      now: () => clock,
-    });
-
-    const received: DerivativeRecord[] = [];
-    for await (const rec of foundation.subscribeDerivatives(BINANCE_PERP_ID, [...frameKinds])) {
-      received.push(rec);
-    }
-
-    expect(received).toHaveLength(16);
-    const lagReports = spy.reports.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
-    expect(lagReports).toHaveLength(1);
-    expect(lagReports[0]?.transient).toBe(true);
-    expect(lagReports[0]?.metadata).toMatchObject({ consecutiveCount: 3 });
-
-    const lagResolves = spy.resolves.filter((r) => r.code === "DATA_INGEST_LAG_HIGH");
-    expect(lagResolves).toHaveLength(1);
-    expect(lagResolves[0]?.immediate).toBe(true);
 
     await foundation.close();
   });

@@ -1,44 +1,50 @@
 ---
 name: beyond-candlesticks
 description: >-
-  《日本蜡烛图技术新解（典藏版）》专属读盘与交易纪律技能（Steve Nison）。仅在显式使用 Steve Nison 日本蜡烛图形态（signal.candlestick-patterns）、合成非标准蜡烛线（Blended Candles）、横盘实体群组对比、长实体 50% 区间与窗口（structure.nison-zones）、差异指数（classic.disparity-index）或三线突破/Renko/Kagi 新价图做研判与止损审查时使用；通用裸 K、道氏结构、1-2-3/2B 扫损与波段价格行为（PA）请改用 price-action-pa。
+  《日本蜡烛图技术新解（典藏版）》专属读盘与交易纪律技能（Steve Nison）。仅在显式使用 Steve Nison 日本蜡烛图形态（signal.candlestick-patterns）、合成非标准蜡烛线（Blended Candles）、横盘实体群组对比、长实体 50% 区间与窗口（structure.nison-zones）、差异指数（classic.disparity-index）或三线突破/Renko/Kagi 新价图做研判与止损审查时使用；若需要消费 indicator.market-regime 执行跨周期动态权重调度与自适应跟踪总控，请使用 adaptive-level-commander；通用裸 K、道氏结构、1-2-3/2B 扫损与波段价格行为（PA）请改用 price-action-pa。
 ---
 
 # 日本蜡烛图技术新解 · Talaria 协同研判技能
 
-本技能将《日本蜡烛图技术新解（典藏版）》的核心方法论沉淀为外部 Agent 通过 Talaria MCP 运作的标准流程：**先见林（宏观过滤）→ 再见树（微观破译）→ 严守第 4 章交易纪律门禁 → 输出“有图有解释”的简报与 AI 图表标绘**。
+本技能将《日本蜡烛图技术新解（典藏版）》的核心方法论沉淀为外部 Agent 通过 Talaria MCP 运作的标准流程：**先见林（宏观过滤）→ 再见树（微观破译）→ 严守第 4 章交易纪律门禁 → 输出“有图有解释”的简报与 AI 图表标绘**。（如需按不同时段 K 线物理特征自动调权并在多策略之间实时切换，请搭配 `adaptive-level-commander` 协同执行。）
 
 ---
 
-## 0. 数据边界与隔离铁律
+## 0. 数据边界、来源隔离与 ADR-0012 Phase 2 协同边界
 
-1. **按序读取上下文**：
+1. **按序读取上下文与健康/覆盖度状态**：
+   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；
    - 若由唤醒触发，先调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
-   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，需要更长 K 线或更大周期时调用 `query_market_data`。
+   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，需要更长 K 线或更大周期时调用 `query_market_data`；同时核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时核对 `list_local_datasets`）。
 2. **严格遵守 `LIVE` vs `BACKTEST` 口径**：
    - 在 `BACKTEST` 模式下，绝对不读取或推断 `cutoffTs` 之后的任何未来 K 线；只基于截断前已闭合数据与插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source`）**：
    - 只读 `HUMAN` 与 `SCRIPT` 图层/预警；任何新建标绘、简报与跟踪预警统一走 `source: "AI"`（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆盖或删除 `HUMAN` / `SCRIPT` 内容。
    - 若基于 `WakeupEvent` 完成分析，结尾调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
+4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
+   - 如需对接模拟盘或实盘账户，可先通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 核查账本与持仓，在系统与标的健康且无缺口时通过 `preview_position_sizing` 校验 `1R` 仓位，并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 的 `trade_plan` 草稿等待 `HUMAN` 审阅批准；亦可调用 `submit_backtest_job` / `create_agent_replay_session` 执行全成本或沙箱回测。
+   - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓。
+   - **绝对禁止越界**：AI（`EXTERNAL_AGENT`）在 `live` 或 `DRAFT_ONLY` 模式下严禁直接下单、自批草稿或执行人工 `execution.intervene`、`WIDEN_STOP` 及解除 `Latching Stop`；跨周期动态气候权重切换与沙箱回放流程请参阅 `adaptive-level-commander`。
 
 ---
 
 ## 1. 第一步：宏观定局（见林）
 
-先读取大周期与宏观滤噪工具，禁止脱离宏观背景单独看单根 K 线：
+先读取大周期与宏观滤噪工具，禁止脱离宏观背景单独看单根 K 线；在加密永续合约中，**统一以 `4H` 作为默认核心执行周期**，`1D` 主管大势锚定及 `Disparity` / `Renko(2×ATR)` 长波段趋势，`1H` 仅建议配合高滤噪的 `Renko(2.0×ATR)` 趋势翻转（其余 `1H` 形态及全部 `15m` 信号严禁独立裸跑开单）：
 
-1. **大周期趋势与日本常用均线**：
-   - 参考短线 `5 / 9 / 25`、中长线 `75 / 200` 及周线 `13 / 26` 均线位置与黄金/死亡交叉方向。
-2. **三大新价图状态（见林定趋势与平仓防线）**：
-   - 读取 `indicator.three-line-break`（连柱方向、反转防线 `tlbReversalLevel`、是否逼近 `8~10` 根同色极限或出现“黑鞋+白套装+脖颈”）；
-   - 读取 `indicator.renko-state`（砖向与翻转触发线；**注意：横向盘整期 Renko 极易来回拉锯，此时降权不追单**）；
-   - 读取 `indicator.kagi-state`（粗阳 `yang` / 细阴 `yin` 状态、最新肩/腰水平线、**前长钥匙线 50% 中点回踩支撑/阻力**、多级突破、双窗顶/底与 `9` 肩/`9` 腰警戒）；
+1. **大周期趋势与宏观定锚**：
+   - 参考短线 `5 / 9 / 25`、中长线 `75 / 200` 及周线 `13 / 26` 均线位置与黄金/死亡交叉方向；
+   - **最佳蜡烛信号过滤器**：将 **`1D structure.bos-choch(confirmBars: 3)`** 或 **`1D indicator.kagi-state(percent: 3%)` 的 `yang / yin` 状态** 作为日线级多空总开关——统计上单根蜡烛形态本身并无稳定正收益，必须处于 `1D` 顺势结构下才具备正期望。
+2. **三大新价图状态（见林定趋势与移动止盈防线）**：
+   - 读取 `indicator.three-line-break`（推荐重点消费 **`tlbReversalLevel` 作为动量/突破策略的移动止盈防线**，例如叠加 `3×ATR` 构成混合追踪停损；**加密永续特殊纠偏**：连出 `8~10` 根同色线 `tlb_extreme` 代表强势动量加速而非机械抄顶/抄底依据，严禁见极限连柱直接逆势做空/反手，只用于停止追高并收紧移动止损）；
+   - 读取 `indicator.renko-state`（推荐使用 **ATR 模式：`4H` 取 `1.5–2.0×ATR`、`1D` 与 `1H` 取 `2.0×ATR`**，顺 `brick_flip` 方向趋势跟随；横向盘整期降权避免反复磨损）；
+   - 读取 `indicator.kagi-state`（粗阳 `yang` / 细阴 `yin` 状态、`4H` 推荐 **`percent 2%–3%`** 趋势跟随，兼顾最新肩/腰水平线、**前长钥匙线 50% 中点**、双窗顶/底与 `9` 肩/`9` 腰警戒；`1D` `3%` Kagi 为优质日线状态过滤器）；
    - **债市 / 收益率品种特殊规则**：若标的为债券收益率类，新价图信号反向解读（黑线=收益率跌=债价涨=看多）。
 3. **差异指数 / 偏离指数（`classic.disparity-index`）**：
-   - 检查是否触及或穿破滚动 `95% / 5%` 置信极值带（超买/超卖滤网）；
-   - 监测**背离**：价格创出新高但差异指数峰值走低构成看空背离（新低对称）。
-4. **市场结构与极性转换**：
-   - 检查 `structure.nison-zones`（尚未被收盘价完全穿透的**长白/长黑 50% 支撑阻力带**与可选**窗口**）；
+   - **加密永续顺势解读（关键纠偏）**：在比特币等高动量永续合约上，差异指数上穿 `95%` / 下穿 `5%` 滚动置信带**不是传统均值回归反向做空/抄底信号**（机械逆势反做呈显著负期望）；当与 **`1D structure.bos-choch(confirmBars: 3)` 同向顺风** 时，属于核心的**动量突破加速延续信号**（配合宽 ATR/吊灯移动止损持有主升浪）；
+   - **背离用途**：价格新高但差异指数峰值走低构成顶背离（新低对称），仅作**收紧保护、减仓锁利或停止加仓**信号，不可直接当作逆势重仓开仓信号。
+4. **市场结构与 Nison 区间交易方向（突破优于被动反手）**：
+   - 检查 `structure.nison-zones`（尚未被收盘价完全穿透的**长白/长黑 50% 支撑阻力带**与可选**窗口**）：在加密永续中，收盘实体确认**有效突破 Nison Zone（配合 `4H` 非铁丝网天气 `overlap < 0.55`、`chop < 52–55`）**的顺势延续期望显著优于在区间边缘被动挂“触碰反手”（`touch_bounce` 长期偏负期望）；
    - 结合 `structure.swing-key-level` / `structure.fvg` 等结构执行**极性转换原则**：旧支撑被收盘跌破转为新阻力，旧阻力被收盘突破转为新支撑。
 
 ---
@@ -66,10 +72,10 @@ description: >-
 
 ### 2.3 细微形态语境与中西工具共振
 
-读取 `signal.candlestick-patterns` 与 `signal.record-sessions` 的信号及 `metadata`（`patternFamily`、`confirmationState`、`invalidationPrice`、`trendContext`、`extraNote`）：
+读取 `signal.candlestick-patterns` 与 `signal.record-sessions` 的信号及 `metadata`（`patternFamily`、`confirmationState`、`invalidationPrice`、`trendContext`、`extraNote`）；**核心前提**：裸版 `signal.candlestick-patterns` 信号在无宏观滤网时独立期望为负，**必须叠加大周期结构锚定（`1D indicator.kagi-state(3%)` 或 `1D structure.bos-choch(3)`）与关键结构位置**才允许进入候选项：
 - **吞噬分化（`sideways_risk` / `after_doji`）**：长实体吞噬极小实体反转最强，十字星后空头吞噬尤为看空；若两根实体长度相近，提示行情往往转为**横盘**而非立即单边反转；
 - **包孕分化（`harami_mid` / `harami_high` / `harami_low`）**：第二根位于母线中点易反转；位于母线上端（高价包孕）或下端（低价包孕）更易演变为横向盘整；突破母线高低点延续原趋势；
-- **酒田骨架极值**：连创新高/新低达 `8~10` 根时提示停止追涨杀跌，等待回撤或横盘消化；
+- **酒田骨架极值（`signal.record-sessions`）**：连创新高/新低达 `8~10` 根时提示**停止追涨杀跌、优先保护既有利润或减仓锁利，严禁机械当作逆势重仓反手开仓信号**；
 - **中西共振**：识别锤子线是否同时构成**西方弹簧线**（跌破支撑后迅速弹回）、流星线是否刺穿阻力形成**上插线**，以及双顶（镊子顶）/ 三佛顶底（头肩）形态验证。
 
 ---
@@ -78,15 +84,15 @@ description: >-
 
 **任何研判结论输出前，必须逐条通过以下 5 项硬性门禁；任一项不满足时，必须显式降级或建议观望：**
 
-1. **位置优先于形态**：形态出现在横盘中位或远离关键支撑阻力时，直接标为低价值噪音。
-2. **顺大势开新仓，逆大势仅平仓或保护性对冲**：
-   - 当大周期均线与新价图趋势向上时，顶部看跌蜡烛信号**只能建议多单减仓、收紧止损或保护性对冲**，绝不顺口鼓动逆势重仓做空（下降趋势对称）。
+1. **位置优先于形态**：形态出现在横盘中位或远离关键支撑阻力、或逆 `1D kagi-state` / `1D bos-choch` 裸发时，直接标为低价值噪音。
+2. **顺大势开新仓，逆大势仅收紧跟踪或保护**：
+   - 当大周期均线与新价图趋势向上时，顶部看跌蜡烛或 `8~10` 连柱极值信号**优先建议多单部分减仓、将移动止盈收紧至 `tlbReversalLevel` 或 `3×ATR` 吊灯止损**（避免因单根逆向 K 线惊慌全平而过早丢掉主趋势，也绝不顺口鼓动逆势重仓做空；下降趋势对称）。
 3. **盈亏比与“8级地震”盘面体检**：
-   - 借助前期关键位、趋势线、双顶量度幅或斐波那契估算第一目标空间；若形态虽标准但距前方强阻力/支撑过近、盈亏比不佳，**必须明确建议观望**；
-   - 若当前处于长阴长阳剧烈交错的**“8级地震”震荡期**，**必须明确建议观望**。
-4. **严格止损 & 市场变色龙证伪价**：
-   - 每一份分析**必须给出一个明确的收盘证伪价格**（如乌云盖顶/吞噬高点之上、锤子低点之下、长白 50% 底端或新价图反转防线），并说明“一旦以**收盘价**突破该临界位，原判断立即作废”；
-   - 对锤子线、三线突破等入场场景，提醒“先轻仓试探，待回踩/收盘确认后再加码”的节奏。
+   - 借助前期关键位、趋势线、双顶量度幅估算第一目标空间，或对动量突破单明确配置 ATR / 新价图移动止盈追踪规则；若处于盘整撞墙区间且盈亏比不佳，**必须明确建议观望**；
+   - 将“8级地震”剧烈双向洗盘量化为：`classic.bar-overlap-efficiency` **`overlap >= 0.55`** 或 `classic.choppiness-index` **`chop > 61.8`** 且无明确突破方向，**触发停手红灯，明确建议观望**。
+4. **严格止损、移动追踪与市场变色龙证伪价**：
+   - 每一份分析**必须给出一个明确的收盘证伪价格或移动止盈防线**（如乌云盖顶/吞噬高点之上、锤子低点之下、长白 50% 底端、`indicator.three-line-break` 的 `tlbReversalLevel` 或 `3×ATR` Chandelier 线），并说明“一旦以**收盘价**突破该临界位，原判断立即作废”；
+   - 对锤子线、三线突破或 Nison Zone 突破入场场景，顺势突破按初始 ATR 保护 + 移动止盈控制回撤，反向形态则坚持轻仓试探、等结构确认再加码。
 5. **《三猿金钱录》核查**：
    - **不见邪**：单边趋势极值中保持反向反转警惕；
    - **不听邪**：不直接按消息做多空，而是检查放量或催化下市场是否出现**“该涨不涨 / 该跌不跌”**的反应背离；
@@ -101,7 +107,8 @@ description: >-
 ### 4.1 必须配套落图的 `AI` 图表标记（`upsert_chart_overlay`）
 
 - 至少落地 **1 条收盘证伪警戒线**（`kind: "key_level"`，标题简明标出证伪语义，如 `AI 证伪位：收盘破位作废`）；
-- 若使用了合成蜡烛线或横盘多空区，可补充 1 个对应区间框（`kind: "zone"`）或在触发 K 线处加简短 `annotation`（如 `3根合成=流星线`）。
+- 若使用了合成蜡烛线或横盘多空区，可补充 1 个对应区间框（`kind: "zone"`）或在触发 K 线处加简短 `annotation`（如 `3根合成=流星线`）；
+- 若结合 `1D` 结构确认并满足入场条件，先以 `preview_position_sizing` 校验 `1R` 风险后通过 `submit_trade_plan_draft` 提交带 `snapshotId`、市价硬止损与 `tlbReversalLevel` / `3×ATR` 追踪参数的交易计划草稿供人工确认；
 - 必要时通过 `upsert_alert` 挂出 1 条跟踪预警（例如等待次根收盘确认，或触及证伪价格提醒）。
 
 ### 4.2 `publish_briefing` 简报标准模板

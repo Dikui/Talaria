@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TradePlanPayloadSchema } from "./execution.js";
 import { ChartOverlayGeometrySchema, OutputSourceSchema } from "./overlay.js";
 
 export const PRINCIPALS = ["HUMAN", "EXTERNAL_AGENT", "RESEARCH_SCRIPT"] as const;
@@ -42,6 +43,7 @@ export const ProposalDraftPayloadSchema = z.union([
     summary: z.string().min(1),
     keyFindings: z.array(z.string().min(1)),
   }),
+  TradePlanPayloadSchema,
   z.record(z.string(), z.unknown()),
 ]);
 
@@ -57,6 +59,11 @@ export const ProposalDraftSchema = z.object({
   evidenceRefs: z.array(z.string().min(1)).min(1),
   payload: ProposalDraftPayloadSchema,
   status: ProposalDraftStatusSchema,
+  version: z.number().int().positive().optional(),
+  contentHash: z.string().min(1).optional(),
+  executionPlanId: z.string().min(1).optional(),
+  executionRoundId: z.string().min(1).optional(),
+  deliberationMs: z.number().int().nonnegative().optional(),
   createdTs: z.number().int().nonnegative(),
   reviewedTs: z.number().int().nonnegative().optional(),
   reviewedBy: z.string().min(1).optional(),
@@ -77,12 +84,21 @@ export type SystemTradingMode = z.infer<typeof SystemTradingModeSchema>;
 export type GatewayAction =
   | "snapshot.read"
   | "core.read"
+  | "execution.read"
   | "overlay.write"
   | "watchlist.write"
   | "download.write"
   | "catalog.write"
   | "draft.submit"
   | "draft.review"
+  | "trade_plan.approve"
+  | "paper_agent.execute"
+  | "paper_agent.intervene"
+  | "execution.intervene"
+  | "execution.mode.set"
+  | "execution.account.write"
+  | "execution.reconcile"
   | "research.scan"
+  | "research.backtest"
   | "stop.latch"
   | "stop.release";

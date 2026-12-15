@@ -203,8 +203,6 @@ function makeMockGatewayClient(opts?: {
       cutoffTs: Date.now(),
       bars: SAMPLE_BARS.map((b) => ({ ...b, instrumentId, timeframe })),
       derivatives: [],
-      orderBookSummaries: [],
-      liquidations: [],
     })),
     computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs) => ({
       instrumentId,

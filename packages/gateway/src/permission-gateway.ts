@@ -1,11 +1,18 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 import {
+  AUTONOMOUS_INTERVENTION_KINDS,
+  AgentReplayDecisionInputSchema,
+  AgentReplayRequestSchema,
   AlertRuleSchema,
   AnomalyListFilterSchema,
+  AutonomousInterventionKindSchema,
+  BacktestRequestSchema,
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
   CreateDownloadJobInputSchema,
+  ExecutionInterventionSchema,
   FreezeEvidenceSnapshotOptionsSchema,
   MarketBriefingSchema,
   NOOP_HEALTH_READER,
@@ -16,26 +23,41 @@ import {
   ProposalDraftKindSchema,
   ResearchScanJobRequestSchema,
   SetWebhookConfigInputSchema,
+  SizingPreviewRequestSchema,
   SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
+  SubAccountConfigSchema,
   SyncLocalDatasetsInputSchema,
+  SystemTradingModeSchema,
   TimeframeSchema,
+  TradePlanPayloadSchema,
   TriggerWakeupInputSchema,
   UpdateWakeupStatusInputSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
+  addDec,
   assertDecimalStr,
   cmpDec,
+  divDec,
   maxDec,
   minDec,
   mulDec,
   resolveDownloadJobSource,
+  resolveSubAccountAutonomyMode,
   roundToTick,
+  type AgentReplayDecisionInput,
+  type AgentReplayRequest,
+  type AgentReplaySessionRecord,
+  type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
   type AnomalyListFilter,
   type AuditDecision,
   type AuditRecord,
+  type AutonomousInterventionKind,
+  type BacktestJobRecord,
+  type BacktestJobSummary,
+  type BacktestRequest,
   type ChartOverlay,
   type ChartOverlayGeometry,
   type ClearViewingCacheResult,
@@ -51,23 +73,28 @@ import {
   type DerivativeRecord,
   type DownloadJob,
   type EvidenceSnapshot,
+  type ExecutionFill,
+  type ExecutionIntervention,
+  type ExecutionInterventionReceipt,
+  type ExecutionOrder,
+  type ExecutionRiskResult,
+  type FeedConnectionMode,
   type FeedStreamStatus,
   type FreezeEvidenceSnapshotOptions,
   type GatewayAction,
   type HealthReader,
   type HealthReporter,
+  type HealthState,
   type IncrementalSyncResult,
   type Instrument,
   type InstrumentHealthStatus,
-  type LiquidationRecord,
+  type LedgerTransfer,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type MarketBriefing,
   type MarketDataRefreshResult,
-  type MicrostructureCoverageNotice,
   type NotificationRoutingState,
   type ObservationWatchlist,
-  type OrderBookSummaryRecord,
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
@@ -76,16 +103,23 @@ import {
   type PluginSeriesRenderMeta,
   type PluginValidationReport,
   type PointInTimeView,
+  type PositionRound,
+  type PositionRoundStatus,
   type Principal,
   type ProposalDraft,
   type ProposalDraftKind,
+  type ReconciliationReport,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
   type SetWebhookConfigInput,
+  type SizingDecision,
+  type SizingPreviewRequest,
   type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SnapshotReplayPayload,
+  type SubAccountConfig,
+  type SubAccountSummary,
   type SyncLocalDatasetsInput,
   type SystemAnomalyRecord,
   type SystemHealthSummary,
@@ -93,6 +127,9 @@ import {
   type TestNotificationReceiverInput,
   type TestNotificationReceiverResult,
   type Timeframe,
+  type TradeJournalEntry,
+  type TradeJournalSummary,
+  type TradePlanPayload,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
   type UpdateDesktopNotificationConfigInput,
@@ -112,6 +149,7 @@ import {
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
+  evaluateHealthGate,
   validateUserPluginSource,
   type AlertRuleListFilter,
   type BriefingListFilter,
@@ -123,10 +161,17 @@ import {
   type PluginReloadSummary,
   type WatchlistListFilter,
 } from "@talaria/core";
+import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import {
+  AgentReplayConflictError,
+  AgentReplayManager,
+  AgentReplayNotFoundError,
+  BacktestCancelledError,
+  BacktestEngine,
   ResearchJobManager,
   ResearchScanCancelledError,
   createResearchScanner,
+  type BacktestJobRunner,
   type HistoricalScanReport,
   type ResearchJobScanner,
 } from "@talaria/research";
@@ -221,11 +266,17 @@ export interface SubmitDraftInput {
 export interface ReviewDraftInput {
   readonly decision: "APPROVED" | "REJECTED";
   readonly reviewNote?: string;
+  readonly expectedVersion?: number;
+  readonly expectedContentHash?: string;
+  readonly acknowledgeStale?: boolean;
+  readonly deliberationMs?: number;
 }
 
 export interface ReviewDraftResult {
   readonly draft: ProposalDraft;
   readonly promotedOverlay?: ChartOverlay;
+  readonly riskVerdict?: ExecutionRiskResult;
+  readonly executionResult?: unknown;
 }
 
 export interface PublishBriefingInput {
@@ -294,6 +345,10 @@ export interface PermissionGatewayOptions {
   readonly core: DeterministicCore;
   readonly dbPath?: string;
   readonly researchScanner?: HistoricalScanInput;
+  readonly backtestEngine?: BacktestJobRunner;
+  readonly agentReplayManager?: AgentReplayManager;
+  readonly agentReplayDbPath?: string;
+  readonly llmFetch?: typeof fetch;
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
   readonly webhookFetch?: typeof fetch;
@@ -501,14 +556,8 @@ function createReadOnlyResearchDataFoundation(
     ...(dataFoundation.getFeedStatuses
       ? { getFeedStatuses: () => dataFoundation.getFeedStatuses!() }
       : {}),
-    ...(dataFoundation.getLatestOrderBookSummary
-      ? { getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary!(id) }
-      : {}),
-    ...(dataFoundation.getRecentLiquidations
-      ? { getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations!(id, limit) }
-      : {}),
-    ...(dataFoundation.getMicrostructureCoverage
-      ? { getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage!(id) }
+    ...(dataFoundation.getFeedMode
+      ? { getFeedMode: () => dataFoundation.getFeedMode!() }
       : {}),
     enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
     controlDownloadJob: () => forbidWrite("controlDownloadJob"),
@@ -525,6 +574,9 @@ function createReadOnlyResearchDataFoundation(
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
     refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
+    ...(dataFoundation.queryHistoricalRange
+      ? { queryHistoricalRange: (opts) => dataFoundation.queryHistoricalRange!(opts) }
+      : {}),
     freezeEvidenceSnapshot: () => forbidWrite("freezeEvidenceSnapshot"),
     getEvidenceSnapshot: (id) => dataFoundation.getEvidenceSnapshot(id),
     ...(dataFoundation.listEvidenceSnapshots
@@ -598,6 +650,91 @@ function extractGeometryPrices(geometry: ChartOverlayGeometry): readonly Decimal
   }
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, canonicalizeValue(v)]);
+    return Object.fromEntries(entries);
+  }
+  return value;
+}
+
+function computeDraftContentHash(input: {
+  readonly instrumentId: string;
+  readonly snapshotId: string;
+  readonly kind: ProposalDraftKind;
+  readonly title: string;
+  readonly rationale: string;
+  readonly payload: unknown;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizeValue(input)))
+    .digest("hex");
+}
+
+const EXECUTION_KEY_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
+const TAIL_GAP_CLOSE_GRACE_MS = 15_000;
+const DEGRADED_FEED_MODES = new Set<FeedConnectionMode>([
+  "RECONNECTING",
+  "BACKFILLING",
+  "STALE",
+  "OFFLINE",
+]);
+
+interface EntryDataGapIssue {
+  readonly timeframe: Timeframe;
+  readonly kind: "internal_gap" | "unsynced_tail_gap" | "pending_sync";
+  readonly gapCount?: number;
+  readonly missingTailBars?: number;
+  readonly latestBarTs?: number;
+}
+
+export interface ExternalAgentEntryHealthVerdict {
+  readonly allowed: boolean;
+  readonly code?: "INSTRUMENT_HEALTH_UNSAFE" | "HEALTH_DEGRADED_ENTRY_BLOCKED" | "DATA_GAP_UNREPAIRED";
+  readonly reason: string;
+  readonly systemHealthStatus: HealthState;
+  readonly systemSummaryNotice: string | null;
+  readonly instrumentHealthStatus: HealthState;
+  readonly pauseAlerts: boolean;
+  readonly degradedNotice: string | null;
+  readonly degradedFeeds: readonly {
+    readonly streamKey: string;
+    readonly mode: FeedConnectionMode;
+    readonly timeframe?: Timeframe;
+  }[];
+  readonly dataGaps: readonly EntryDataGapIssue[];
+}
+
+function computeUnsyncedTailBars(
+  latestBarTs: number,
+  timeframe: Timeframe,
+  nowTs: number,
+  closeGraceMs: number,
+): number {
+  const effectiveEndTs = nowTs - closeGraceMs;
+  if (effectiveEndTs <= latestBarTs) {
+    return 0;
+  }
+  if (timeframe === "1M") {
+    let cursor = barCloseTs(latestBarTs, "1M");
+    let count = 0;
+    while (barCloseTs(cursor, "1M") <= effectiveEndTs) {
+      count += 1;
+      cursor = barCloseTs(cursor, "1M");
+    }
+    return count;
+  }
+  const tfMs = timeframeToMs(timeframe);
+  const steps = Math.floor((effectiveEndTs - latestBarTs) / tfMs) - 1;
+  return steps > 0 ? steps : 0;
+}
+
 /**
  * Sole online access gate for Talaria v2 (`@talaria/gateway`).
  * Evaluates 4-tuple authorization, enforces ProposalDraft hard gates,
@@ -613,11 +750,18 @@ export class PermissionGateway {
   private readonly healthReporter: HealthReporter;
   private readonly healthReader: HealthReader;
   private researchScanner: HistoricalScanHandler | undefined;
+  private backtestEngine: BacktestJobRunner;
+  private agentReplayManager: AgentReplayManager;
+  private ownsAgentReplayManager: boolean;
   private researchJobManager: ResearchJobManager;
   private ownsResearchJobManager: boolean;
   private readonly maxPendingDraftsPerInstrument: number;
   private readonly now: () => number;
   private readonly inFlightDraftReviews = new Set<string>();
+  private readonly lastRoundWakeupState = new Map<
+    string,
+    { readonly status: PositionRoundStatus; readonly currentQty: string }
+  >();
 
   constructor(options: PermissionGatewayOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -629,6 +773,10 @@ export class PermissionGateway {
     this.gatewayEventStream = new GatewayEventStream(this.core.eventStream, (event) => {
       if (event.type === "alert.triggered") {
         this.wakeupHub.handleAlertTriggered(event.trigger);
+      } else if (event.type === "execution.round_updated") {
+        this.handleExecutionRoundEventForWakeup(event.round, event.tsUtc);
+      } else if (event.type === "system.mode_changed") {
+        this.handleSystemModeEventForWakeup(event);
       }
       this.notificationHub?.handleCoreEvent(event);
     });
@@ -680,6 +828,12 @@ export class PermissionGateway {
       },
     });
     this.researchScanner = normalizeScanner(options.researchScanner);
+    this.backtestEngine =
+      options.backtestEngine ??
+      new BacktestEngine({
+        dataFoundation: createReadOnlyResearchDataFoundation(this.dataFoundation),
+        registry: this.core.registry,
+      });
     if (options.researchJobManager) {
       this.researchJobManager = options.researchJobManager;
       this.ownsResearchJobManager = false;
@@ -692,10 +846,30 @@ export class PermissionGateway {
           this.now,
           this.healthReporter,
         ),
+        backtestEngine: this.backtestEngine,
         healthReporter: this.healthReporter,
         now: this.now,
       });
       this.ownsResearchJobManager = true;
+    }
+    if (options.agentReplayManager) {
+      this.agentReplayManager = options.agentReplayManager;
+      this.ownsAgentReplayManager = false;
+    } else {
+      const replayBacktestEngine =
+        this.backtestEngine instanceof BacktestEngine
+          ? this.backtestEngine
+          : new BacktestEngine({
+              dataFoundation: createReadOnlyResearchDataFoundation(this.dataFoundation),
+              registry: this.core.registry,
+            });
+      this.agentReplayManager = new AgentReplayManager({
+        backtestEngine: replayBacktestEngine,
+        ...(options.agentReplayDbPath ? { dbPath: options.agentReplayDbPath } : {}),
+        now: this.now,
+        llmFetch: options.llmFetch,
+      });
+      this.ownsAgentReplayManager = true;
     }
     this.maxPendingDraftsPerInstrument =
       options.maxPendingDraftsPerInstrument ?? DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT;
@@ -716,6 +890,7 @@ export class PermissionGateway {
         this.now,
         this.healthReporter,
       ),
+      backtestEngine: this.backtestEngine,
       healthReporter: this.healthReporter,
       now: this.now,
     });
@@ -737,6 +912,7 @@ export class PermissionGateway {
           this.now,
           this.healthReporter,
         ),
+        backtestEngine: this.backtestEngine,
         healthReporter: this.healthReporter,
         now: this.now,
       });
@@ -753,6 +929,9 @@ export class PermissionGateway {
     this.gatewayEventStream.dispose();
     if (this.ownsResearchJobManager) {
       await this.researchJobManager.dispose();
+    }
+    if (this.ownsAgentReplayManager) {
+      await this.agentReplayManager.dispose();
     }
     this.store.close();
   }
@@ -851,6 +1030,263 @@ export class PermissionGateway {
   ): never {
     this.recordAudit(ctx, action, resource, "DENY", message, snapshotId);
     throw new GatewayError(code, statusCode, message, details);
+  }
+
+  private async evaluateExternalAgentEntryHealthGate(
+    instrumentId: string,
+    snapshot?: EvidenceSnapshot | null,
+  ): Promise<ExternalAgentEntryHealthVerdict> {
+    const healthVerdict = evaluateHealthGate({
+      instrumentId,
+      healthReader: this.healthReader,
+      blockOnDegradedHealth: true,
+    });
+
+    const instrumentFeeds = (this.dataFoundation.getFeedStatuses?.() ?? []).filter(
+      (f) => f.instrumentId === instrumentId,
+    );
+    const degradedFeeds = instrumentFeeds
+      .filter((f) => DEGRADED_FEED_MODES.has(f.mode))
+      .map((f) => ({
+        streamKey: f.streamKey,
+        mode: f.mode,
+        ...(f.timeframe !== undefined ? { timeframe: f.timeframe } : {}),
+      }));
+
+    const isLiveDataContext =
+      this.dataFoundation.getFeedMode?.() === "LIVE" ||
+      instrumentFeeds.some((f) => f.mode === "LIVE");
+
+    const keyTimeframes = new Set<Timeframe>(EXECUTION_KEY_TIMEFRAMES);
+    if (snapshot?.timeframe) {
+      keyTimeframes.add(snapshot.timeframe);
+    }
+    for (const f of instrumentFeeds) {
+      if (f.kind === "bars" && f.timeframe) {
+        keyTimeframes.add(f.timeframe);
+      }
+    }
+
+    const nowTs = this.now();
+    const dataGaps: EntryDataGapIssue[] = [];
+
+    if (this.dataFoundation.instruments.get(instrumentId)) {
+      const datasets = this.dataFoundation.listLocalDatasets
+        ? await this.dataFoundation.listLocalDatasets()
+        : [];
+      const dataset = datasets.find((d) => d.instrumentId === instrumentId);
+      const checkedTfs = new Set<Timeframe>();
+      let sawExplicitMissingTailField = false;
+
+      if (dataset) {
+        for (const tfSummary of dataset.timeframes) {
+          if (!keyTimeframes.has(tfSummary.timeframe)) {
+            continue;
+          }
+          checkedTfs.add(tfSummary.timeframe);
+          if (tfSummary.gapWindows.length > 0) {
+            dataGaps.push({
+              timeframe: tfSummary.timeframe,
+              kind: "internal_gap",
+              gapCount: tfSummary.gapWindows.length,
+              latestBarTs: tfSummary.latestBarTs,
+            });
+          }
+          if (isLiveDataContext) {
+            if (tfSummary.missingTailBars !== undefined) {
+              sawExplicitMissingTailField = true;
+              if (tfSummary.missingTailBars >= 2) {
+                dataGaps.push({
+                  timeframe: tfSummary.timeframe,
+                  kind: "unsynced_tail_gap",
+                  missingTailBars: tfSummary.missingTailBars,
+                  latestBarTs: tfSummary.latestBarTs,
+                });
+              } else if (tfSummary.missingTailBars === 1) {
+                const nextClosedBarEndTs =
+                  tfSummary.timeframe === "1M"
+                    ? barCloseTs(barCloseTs(tfSummary.latestBarTs, "1M"), "1M")
+                    : tfSummary.latestBarTs + 2 * timeframeToMs(tfSummary.timeframe);
+                if (
+                  !(
+                    nowTs >= nextClosedBarEndTs &&
+                    nowTs < nextClosedBarEndTs + TAIL_GAP_CLOSE_GRACE_MS
+                  )
+                ) {
+                  dataGaps.push({
+                    timeframe: tfSummary.timeframe,
+                    kind: "unsynced_tail_gap",
+                    missingTailBars: tfSummary.missingTailBars,
+                    latestBarTs: tfSummary.latestBarTs,
+                  });
+                }
+              }
+            } else {
+              const missing = computeUnsyncedTailBars(
+                tfSummary.latestBarTs,
+                tfSummary.timeframe,
+                nowTs,
+                TAIL_GAP_CLOSE_GRACE_MS,
+              );
+              if (missing > 0) {
+                dataGaps.push({
+                  timeframe: tfSummary.timeframe,
+                  kind: "unsynced_tail_gap",
+                  missingTailBars: missing,
+                  latestBarTs: tfSummary.latestBarTs,
+                });
+              }
+            }
+          }
+        }
+
+        if (
+          isLiveDataContext &&
+          dataset.hasPendingSync === true &&
+          !sawExplicitMissingTailField &&
+          dataGaps.length === 0
+        ) {
+          dataGaps.push({
+            timeframe: snapshot?.timeframe ?? "1m",
+            kind: "pending_sync",
+          });
+        }
+      }
+
+      if (this.dataFoundation.getLocalTimeframeCoverage) {
+        const extraTfsToCheck: Timeframe[] = [];
+        if (!dataset) {
+          for (const tf of keyTimeframes) {
+            extraTfsToCheck.push(tf);
+          }
+        } else if (snapshot?.timeframe && !checkedTfs.has(snapshot.timeframe)) {
+          extraTfsToCheck.push(snapshot.timeframe);
+        }
+
+        for (const tf of extraTfsToCheck) {
+          const cov = await this.dataFoundation.getLocalTimeframeCoverage(instrumentId, tf);
+          if (cov.gapWindows.length > 0) {
+            dataGaps.push({
+              timeframe: cov.timeframe,
+              kind: "internal_gap",
+              gapCount: cov.gapWindows.length,
+              ...(cov.latestBarTs !== null ? { latestBarTs: cov.latestBarTs } : {}),
+            });
+          }
+          if (isLiveDataContext && cov.barCount > 0 && cov.latestBarTs !== null) {
+            const missing = computeUnsyncedTailBars(
+              cov.latestBarTs,
+              cov.timeframe,
+              nowTs,
+              TAIL_GAP_CLOSE_GRACE_MS,
+            );
+            if (missing > 0) {
+              dataGaps.push({
+                timeframe: cov.timeframe,
+                kind: "unsynced_tail_gap",
+                missingTailBars: missing,
+                latestBarTs: cov.latestBarTs,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const baseInfo = {
+      systemHealthStatus: healthVerdict.systemHealth.status,
+      systemSummaryNotice: healthVerdict.systemHealth.summaryNotice,
+      instrumentHealthStatus: healthVerdict.instrumentHealth.status,
+      pauseAlerts: healthVerdict.instrumentHealth.pauseAlerts,
+      degradedNotice: healthVerdict.instrumentHealth.degradedNotice,
+      degradedFeeds,
+      dataGaps,
+    };
+
+    if (!healthVerdict.allowed) {
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: healthVerdict.code ?? "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: `${healthVerdict.reason}; EXTERNAL_AGENT new entries are blocked until health recovers to 'healthy' (stand aside, trigger enqueue_download_job, or use risk-reducing interventions only)`,
+      };
+    }
+
+    if (degradedFeeds.length > 0) {
+      const allBackfilling = degradedFeeds.every((f) => f.mode === "BACKFILLING");
+      const feedDesc = degradedFeeds.map((f) => `${f.streamKey}(${f.mode})`).join(", ");
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: allBackfilling ? "DATA_GAP_UNREPAIRED" : "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: `Instrument ${instrumentId} feed stream is degraded [${feedDesc}]; EXTERNAL_AGENT new entries are blocked until live streams recover (stand aside, trigger enqueue_download_job, or use risk-reducing interventions only)`,
+      };
+    }
+
+    if (dataGaps.length > 0) {
+      const gapDesc = dataGaps
+        .map((g) => {
+          if (g.kind === "internal_gap") {
+            return `${g.timeframe}:internal_gap(${g.gapCount ?? 1})`;
+          }
+          if (g.kind === "unsynced_tail_gap") {
+            return `${g.timeframe}:unsynced_tail(${g.missingTailBars ?? 1} bar(s))`;
+          }
+          return `${g.timeframe}:pending_sync`;
+        })
+        .join(", ");
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: "DATA_GAP_UNREPAIRED",
+        reason: `Instrument ${instrumentId} has unrepaired data gap(s) [${gapDesc}]; EXTERNAL_AGENT new entries are blocked until gaps are repaired via enqueue_download_job`,
+      };
+    }
+
+    return {
+      ...baseInfo,
+      allowed: true,
+      reason: `Instrument ${instrumentId} and system health are healthy with complete key-timeframe coverage`,
+    };
+  }
+
+  private async assertExternalAgentEntryHealthAllowed(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    instrumentId: string,
+    snapshot?: EvidenceSnapshot | null,
+  ): Promise<void> {
+    const verdict = await this.evaluateExternalAgentEntryHealthGate(instrumentId, snapshot);
+    if (verdict.allowed) {
+      return;
+    }
+    this.denyGate(
+      ctx,
+      action,
+      resource,
+      verdict.code ?? "HEALTH_DEGRADED_ENTRY_BLOCKED",
+      503,
+      verdict.reason,
+      snapshot?.snapshotId ?? null,
+      {
+        gate: "external_agent_health_and_data_guard",
+        instrumentId,
+        systemHealthStatus: verdict.systemHealthStatus,
+        systemSummaryNotice: verdict.systemSummaryNotice,
+        instrumentHealthStatus: verdict.instrumentHealthStatus,
+        pauseAlerts: verdict.pauseAlerts,
+        degradedNotice: verdict.degradedNotice,
+        degradedFeeds: verdict.degradedFeeds,
+        dataGaps: verdict.dataGaps,
+        allowedActions: [
+          "stand_aside",
+          "enqueue_download_job",
+          "intervene_paper_position",
+          "trigger_latching_stop",
+        ],
+      },
+    );
   }
 
   async listVenues(ctx: GatewayCallerContext): Promise<readonly VenueDescriptor[]> {
@@ -2468,8 +2904,6 @@ export class PermissionGateway {
           cutoffTs: resolvedCutoffTs,
           limitBars: 200,
           includeDerivatives: true,
-          includeLiquidations: true,
-          includeOrderBookSummaries: true,
           strictCutoff: true,
         },
         "MANUAL_VIEW",
@@ -3169,18 +3603,39 @@ export class PermissionGateway {
       }
       validatedPayload = parsedBrief.data;
     } else {
-      if (input.payload === null || typeof input.payload !== "object" || Array.isArray(input.payload)) {
+      const parsedTradePlan = TradePlanPayloadSchema.safeParse(input.payload);
+      if (!parsedTradePlan.success) {
         this.denyGate(
           ctx,
           "draft.submit",
           resource,
-          "INVALID_PAYLOAD",
+          "INVALID_TRADE_PLAN",
           400,
-          "trade_plan payload must be an object",
+          parsedTradePlan.error.message,
           snapshot.snapshotId,
         );
       }
-      validatedPayload = input.payload as Record<string, unknown>;
+      if (parsedTradePlan.data.instrumentId !== input.instrumentId) {
+        this.denyGate(
+          ctx,
+          "draft.submit",
+          resource,
+          "INVALID_TRADE_PLAN",
+          400,
+          `TradePlanPayload.instrumentId (${parsedTradePlan.data.instrumentId}) does not match draft instrumentId (${input.instrumentId})`,
+          snapshot.snapshotId,
+        );
+      }
+      if (ctx.principal === "EXTERNAL_AGENT") {
+        await this.assertExternalAgentEntryHealthAllowed(
+          ctx,
+          "draft.submit",
+          resource,
+          input.instrumentId,
+          snapshot,
+        );
+      }
+      validatedPayload = parsedTradePlan.data;
     }
 
     const pendingCount = this.store.countPendingDrafts(input.instrumentId);
@@ -3196,6 +3651,17 @@ export class PermissionGateway {
       );
     }
 
+    const trimmedTitle = input.title.trim();
+    const trimmedRationale = input.rationale.trim();
+    const contentHash = computeDraftContentHash({
+      instrumentId: input.instrumentId,
+      snapshotId: snapshot.snapshotId,
+      kind: parsedKind.data,
+      title: trimmedTitle,
+      rationale: trimmedRationale,
+      payload: validatedPayload,
+    });
+
     const draft: ProposalDraft = {
       draftId: `draft-${randomUUID()}`,
       source: resolvedSource,
@@ -3203,11 +3669,13 @@ export class PermissionGateway {
       instrumentId: input.instrumentId,
       snapshotId: snapshot.snapshotId,
       kind: parsedKind.data,
-      title: input.title.trim(),
-      rationale: input.rationale.trim(),
+      title: trimmedTitle,
+      rationale: trimmedRationale,
       evidenceRefs: cleanedEvidence,
       payload: validatedPayload,
       status: "PENDING_REVIEW",
+      version: 1,
+      contentHash,
       createdTs: this.now(),
     };
 
@@ -3273,36 +3741,204 @@ export class PermissionGateway {
 
     this.inFlightDraftReviews.add(draftId);
     try {
+      const reviewedTs = this.now();
+      let promotedOverlay: ChartOverlay | undefined;
+      let riskVerdict: ExecutionRiskResult | undefined;
+      let executionResult: unknown;
+      let executionPlanId: string | undefined;
+      let executionRoundId: string | undefined;
+      let deliberationMs: number | undefined;
+
       if (review.decision === "APPROVED" && existing.kind === "trade_plan") {
-        try {
-          await this.core.executionSeam.submitApprovedPlan(existing.payload);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
+        const seam = this.core.executionSeam;
+        const seamEnabled =
+          typeof seam.previewSizing === "function" && typeof seam.setMode === "function";
+        if (!seamEnabled) {
+          try {
+            await seam.submitApprovedPlan(existing.payload);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            this.denyGate(
+              ctx,
+              "draft.review",
+              `draft:trade_plan:execute:${draftId}`,
+              "PHASE1_EXECUTION_DISABLED",
+              403,
+              msg,
+              existing.snapshotId,
+            );
+          }
           this.denyGate(
             ctx,
             "draft.review",
             `draft:trade_plan:execute:${draftId}`,
             "PHASE1_EXECUTION_DISABLED",
             403,
-            msg,
+            "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled in Phase 1 (ADR-0005)",
             existing.snapshotId,
           );
         }
-        this.denyGate(
-          ctx,
-          "draft.review",
-          `draft:trade_plan:execute:${draftId}`,
-          "PHASE1_EXECUTION_DISABLED",
-          403,
-          "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled in Phase 1 (ADR-0005)",
-          existing.snapshotId,
+
+        const approveResource = `draft:trade_plan:${draftId}`;
+        this.authorizeOrThrow(ctx, "trade_plan.approve", approveResource, existing.snapshotId, true);
+
+        if (
+          review.expectedVersion !== undefined &&
+          (existing.version ?? 1) !== review.expectedVersion
+        ) {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "CONFLICT",
+            409,
+            `Draft ${draftId} version conflict (expected=${review.expectedVersion}, actual=${existing.version ?? 1})`,
+            existing.snapshotId,
+          );
+        }
+        if (
+          review.expectedContentHash !== undefined &&
+          existing.contentHash !== review.expectedContentHash
+        ) {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "CONFLICT",
+            409,
+            `Draft ${draftId} contentHash mismatch`,
+            existing.snapshotId,
+          );
+        }
+
+        const parsedPlan = TradePlanPayloadSchema.safeParse(existing.payload);
+        if (!parsedPlan.success) {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "INVALID_TRADE_PLAN",
+            400,
+            parsedPlan.error.message,
+            existing.snapshotId,
+          );
+        }
+
+        if (parsedPlan.data.validUntilTs <= reviewedTs) {
+          this.store.markDraftExpired(
+            draftId,
+            reviewedTs,
+            `Trade plan expired at validUntilTs=${parsedPlan.data.validUntilTs}`,
+          );
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "DRAFT_EXPIRED",
+            409,
+            `DRAFT_EXPIRED: trade_plan ${draftId} expired at ${parsedPlan.data.validUntilTs} (now=${reviewedTs})`,
+            existing.snapshotId,
+          );
+        }
+
+        const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
+        const latestPrice = await this.resolveCurrentExecutionPrice(
+          existing.instrumentId,
+          snapshot,
+          reviewedTs,
         );
-      }
+        const snapshotRefPrice =
+          snapshot?.view && snapshot.view.bars.length > 0
+            ? snapshot.view.bars[snapshot.view.bars.length - 1]!.close
+            : undefined;
+        const refPrice = parsedPlan.data.entryPrice ?? snapshotRefPrice ?? latestPrice;
 
-      const reviewedTs = this.now();
-      let promotedOverlay: ChartOverlay | undefined;
+        if (latestPrice && refPrice) {
+          const refDec = new Decimal(refPrice);
+          const latestDec = new Decimal(latestPrice);
+          if (refDec.gt(0)) {
+            const driftBps = latestDec.minus(refDec).abs().dividedBy(refDec).times(10_000);
+            const maxDriftBps = parsedPlan.data.maxPriceDriftBps ?? 50;
+            if (driftBps.gt(maxDriftBps) && !review.acknowledgeStale) {
+              this.denyGate(
+                ctx,
+                "trade_plan.approve",
+                approveResource,
+                "DRAFT_STALE",
+                409,
+                `DRAFT_STALE: market price ${latestPrice} drifted ${driftBps.toFixed(2)} bps from reference ${refPrice} (limit ${maxDriftBps} bps)`,
+                existing.snapshotId,
+                {
+                  latestPrice,
+                  referencePrice: refPrice,
+                  driftBps: driftBps.toFixed(2),
+                  maxPriceDriftBps: maxDriftBps,
+                },
+              );
+            }
+          }
+        }
 
-      if (review.decision === "APPROVED" && existing.kind === "chart_overlay") {
+        deliberationMs = review.deliberationMs ?? Math.max(0, reviewedTs - existing.createdTs);
+        riskVerdict = await seam.evaluateRisk({
+          plan: parsedPlan.data,
+          principal: ctx.principal,
+          ...(latestPrice ? { marketPrice: latestPrice } : {}),
+          allowResize: true,
+        });
+
+        if (riskVerdict.status === "DISABLED_IN_PHASE1") {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "PHASE1_EXECUTION_DISABLED",
+            403,
+            "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled",
+            existing.snapshotId,
+          );
+        }
+        if (riskVerdict.status === "IGNORED_ANALYSIS_ONLY") {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "RISK_DENIED",
+            422,
+            "System trading mode is ANALYSIS_ONLY; switch to ACTIVE before approving trade plans",
+            existing.snapshotId,
+            riskVerdict,
+          );
+        }
+        if (riskVerdict.status === "DENY") {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            riskVerdict.code ?? "RISK_DENIED",
+            422,
+            riskVerdict.reason,
+            existing.snapshotId,
+            riskVerdict,
+          );
+        }
+        if (!riskVerdict.approvedPlan) {
+          this.denyGate(
+            ctx,
+            "trade_plan.approve",
+            approveResource,
+            "RISK_DENIED",
+            422,
+            "Risk Guard did not issue an ApprovedExecutionPlan",
+            existing.snapshotId,
+            riskVerdict,
+          );
+        }
+
+        executionResult = await seam.submitApprovedPlan(riskVerdict.approvedPlan);
+        executionPlanId = riskVerdict.approvedPlan.planId;
+        executionRoundId = riskVerdict.approvedPlan.roundId;
+      } else if (review.decision === "APPROVED" && existing.kind === "chart_overlay") {
         const geometry = ChartOverlayGeometrySchema.parse(existing.payload);
         const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
         const overlay: ChartOverlay = {
@@ -3337,12 +3973,19 @@ export class PermissionGateway {
           reviewedTs,
           reviewedBy: ctx.actorId,
           reviewNote: review.reviewNote,
+          ...(review.expectedVersion !== undefined ? { expectedVersion: review.expectedVersion } : {}),
+          ...(review.expectedContentHash !== undefined
+            ? { expectedContentHash: review.expectedContentHash }
+            : {}),
+          ...(executionPlanId ? { executionPlanId } : {}),
+          ...(executionRoundId ? { executionRoundId } : {}),
+          ...(deliberationMs !== undefined ? { deliberationMs } : {}),
         });
       } catch (error) {
         if (error instanceof DraftReviewConflictError) {
           this.denyGate(
             ctx,
-            "draft.review",
+            existing.kind === "trade_plan" ? "trade_plan.approve" : "draft.review",
             resource,
             "CONFLICT",
             409,
@@ -3355,17 +3998,545 @@ export class PermissionGateway {
 
       this.recordAudit(
         ctx,
-        "draft.review",
+        existing.kind === "trade_plan" && review.decision === "APPROVED"
+          ? "trade_plan.approve"
+          : "draft.review",
         `draft:${draftId}`,
         "ALLOW",
-        `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}`,
+        `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}${executionPlanId ? ` -> plan ${executionPlanId} round ${executionRoundId}` : ""}`,
         existing.snapshotId,
       );
 
-      return promotedOverlay ? { draft: updatedDraft, promotedOverlay } : { draft: updatedDraft };
+      return {
+        draft: updatedDraft,
+        ...(promotedOverlay ? { promotedOverlay } : {}),
+        ...(riskVerdict ? { riskVerdict } : {}),
+        ...(executionResult !== undefined ? { executionResult } : {}),
+      };
     } finally {
       this.inFlightDraftReviews.delete(draftId);
     }
+  }
+
+  private handleExecutionRoundEventForWakeup(round: PositionRound, tsUtc: number): void {
+    if (round.mode === "backtest") {
+      return;
+    }
+    const prev = this.lastRoundWakeupState.get(round.roundId);
+    this.lastRoundWakeupState.set(round.roundId, {
+      status: round.status,
+      currentQty: round.currentQty,
+    });
+    while (this.lastRoundWakeupState.size > 2_000) {
+      const oldest = this.lastRoundWakeupState.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastRoundWakeupState.delete(oldest);
+    }
+
+    const isProtectedStatus = (status: PositionRoundStatus): boolean =>
+      status === "PARTIALLY_FILLED_PROTECTED" || status === "ACTIVE_PROTECTED";
+    const isOpenOrExiting = (status: PositionRoundStatus): boolean =>
+      isProtectedStatus(status) || status === "EXITING";
+
+    let tag: string | null = null;
+    if ((!prev || prev.status === "PENDING_ENTRY") && isProtectedStatus(round.status)) {
+      tag = "EXECUTION_ROUND_FILLED";
+    } else if (
+      prev &&
+      isOpenOrExiting(prev.status) &&
+      isOpenOrExiting(round.status) &&
+      new Decimal(round.currentQty).gt(0) &&
+      new Decimal(round.currentQty).lt(prev.currentQty)
+    ) {
+      tag = "EXECUTION_ROUND_REDUCED";
+    } else if (
+      prev?.status !== round.status &&
+      (round.status === "CLOSED" || round.status === "LIQUIDATED" || round.status === "CANCELLED")
+    ) {
+      tag = `EXECUTION_ROUND_${round.status}`;
+    }
+
+    if (!tag) {
+      return;
+    }
+
+    const displayPrice =
+      cmpDec(round.entryAvgPrice, assertDecimalStr("0")) > 0
+        ? round.entryAvgPrice
+        : round.plannedEntryPrice;
+    const snapshotId = round.snapshotId ?? `exec-${round.roundId}`;
+    this.wakeupHub.handleExecutionLifecycleEvent({
+      instrumentId: round.instrumentId,
+      timeframe: "1m",
+      snapshotId,
+      cutoffTs: tsUtc,
+      price: displayPrice,
+      label: `[${tag}] ${round.instrumentId} (${round.direction})`,
+      note: `[${tag}] subAccount=${round.subAccountId} roundId=${round.roundId} instrument=${round.instrumentId} direction=${round.direction} status=${round.status} qty=${round.currentQty} entryAvg=${round.entryAvgPrice} sl=${round.stopLossPrice} realizedPnl=${round.realizedPnl} totalFees=${round.totalFees} netFunding=${round.netFunding}`,
+    });
+  }
+
+  private handleSystemModeEventForWakeup(
+    event: Extract<CoreEvent, { readonly type: "system.mode_changed" }>,
+  ): void {
+    if (
+      event.previousMode === event.nextMode ||
+      (event.nextMode !== "REDUCING" && event.nextMode !== "LATCHED_STOP")
+    ) {
+      return;
+    }
+    const coreWithEngine = this.core as unknown as {
+      readonly executionEngine?: { listActiveRoundInstruments?(): readonly string[] } | null;
+    };
+    const activeInstruments = coreWithEngine.executionEngine?.listActiveRoundInstruments?.() ?? [];
+    const activeCandidate = activeInstruments.find(
+      (id) => this.dataFoundation.instruments.get(id) !== undefined,
+    );
+    const catalogInstrument =
+      activeCandidate ??
+      this.dataFoundation.instruments.list({ activeOnly: true })[0]?.instrumentId ??
+      this.dataFoundation.instruments.list()[0]?.instrumentId;
+    if (!catalogInstrument) {
+      return;
+    }
+    const tag = `SYSTEM_MODE_${event.nextMode}`;
+    this.wakeupHub.handleExecutionLifecycleEvent({
+      instrumentId: catalogInstrument,
+      timeframe: "1m",
+      snapshotId: `mode-${event.nextMode.toLowerCase()}-${event.tsUtc}`,
+      cutoffTs: event.tsUtc,
+      label: `[${tag}] ${event.previousMode} -> ${event.nextMode}`,
+      note: `[${tag}] Trading mode transitioned ${event.previousMode} -> ${event.nextMode} by ${event.actorId}: ${event.reason}`,
+    });
+  }
+
+  async executePaperTradePlan(
+    ctx: GatewayCallerContext,
+    input: SubmitDraftInput,
+  ): Promise<ReviewDraftResult> {
+    const raw = (input && typeof input === "object" ? input : {}) as Partial<SubmitDraftInput>;
+    const rawPayload =
+      raw.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload)
+        ? (raw.payload as { readonly subAccountId?: unknown })
+        : {};
+    const requestedSubAccountId =
+      typeof rawPayload.subAccountId === "string" && rawPayload.subAccountId.trim().length > 0
+        ? rawPayload.subAccountId.trim()
+        : "paper-default";
+    const resource = `paper_agent:execute:${requestedSubAccountId}:${String(raw.instrumentId ?? "unknown")}`;
+    const snapId = typeof raw.snapshotId === "string" && raw.snapshotId ? raw.snapshotId : null;
+    this.authorizeOrThrow(ctx, "paper_agent.execute", resource, snapId, true);
+
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Trade plan payload must be an object",
+        snapId,
+      );
+    }
+    if (typeof input.title !== "string" || input.title.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Trade plan title must be non-empty",
+        snapId,
+      );
+    }
+    if (typeof input.rationale !== "string" || input.rationale.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Trade plan rationale must be non-empty",
+        snapId,
+      );
+    }
+
+    const cleanedEvidence = Array.isArray(input.evidenceRefs)
+      ? input.evidenceRefs
+          .filter((ref): ref is string => typeof ref === "string")
+          .map((ref) => ref.trim())
+          .filter((ref) => ref.length > 0)
+      : [];
+    if (cleanedEvidence.length < 1) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "MISSING_EVIDENCE",
+        400,
+        "Autonomous trade plan requires at least one non-empty evidenceRef",
+        snapId,
+      );
+    }
+
+    const instrument =
+      typeof input.instrumentId === "string"
+        ? this.dataFoundation.instruments.get(input.instrumentId)
+        : null;
+    if (!instrument) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${String(input.instrumentId)}`,
+        snapId,
+      );
+    }
+
+    if (typeof input.snapshotId !== "string" || input.snapshotId.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "MISSING_SNAPSHOT",
+        400,
+        "Autonomous trade plan requires a valid snapshotId",
+        null,
+      );
+    }
+
+    let snapshot: EvidenceSnapshot | null = null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(input.snapshotId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "SNAPSHOT_INVALID",
+        400,
+        `Failed to load EvidenceSnapshot ${input.snapshotId}: ${msg}`,
+        input.snapshotId,
+      );
+    }
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "SNAPSHOT_NOT_FOUND",
+        400,
+        `Referenced EvidenceSnapshot not found: ${input.snapshotId}`,
+        input.snapshotId,
+      );
+    }
+    if (snapshot.instrumentId !== input.instrumentId) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "SNAPSHOT_MISMATCH",
+        400,
+        `Snapshot ${snapshot.snapshotId} belongs to ${snapshot.instrumentId}, not ${input.instrumentId}`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const resolvedSource: OutputSource =
+      input.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN");
+    if (ctx.principal === "EXTERNAL_AGENT" && resolvedSource !== "AI") {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `EXTERNAL_AGENT cannot execute trade plan with source '${resolvedSource}'; must be AI`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const parsedTradePlan = TradePlanPayloadSchema.safeParse(input.payload);
+    if (!parsedTradePlan.success) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "INVALID_TRADE_PLAN",
+        400,
+        parsedTradePlan.error.message,
+        snapshot.snapshotId,
+      );
+    }
+    if (parsedTradePlan.data.instrumentId !== input.instrumentId) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "INVALID_TRADE_PLAN",
+        400,
+        `TradePlanPayload.instrumentId (${parsedTradePlan.data.instrumentId}) does not match instrumentId (${input.instrumentId})`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const seam = this.core.executionSeam;
+    const seamEnabled =
+      typeof seam.previewSizing === "function" &&
+      typeof seam.setMode === "function" &&
+      typeof seam.listSubAccounts === "function";
+    if (!seamEnabled) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "PHASE1_EXECUTION_DISABLED",
+        403,
+        "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled",
+        snapshot.snapshotId,
+      );
+    }
+
+    const listSubAccountsFn = this.requireExecutionSeamCapability(
+      ctx,
+      "paper_agent.execute",
+      resource,
+      "listSubAccounts",
+    );
+    const subAccounts = await listSubAccountsFn.call(seam);
+    const targetSubAccountId = parsedTradePlan.data.subAccountId ?? "paper-default";
+    const subAccount = subAccounts.find((s) => s.subAccountId === targetSubAccountId);
+    if (!subAccount) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "UNKNOWN_SUB_ACCOUNT",
+        404,
+        `Unknown subAccountId: ${targetSubAccountId}`,
+        snapshot.snapshotId,
+      );
+    }
+    if (
+      subAccount.mode !== "paper" ||
+      resolveSubAccountAutonomyMode(subAccount) !== "PAPER_AUTONOMOUS"
+    ) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "PAPER_AUTONOMY_REQUIRED",
+        403,
+        subAccount.mode !== "paper"
+          ? `PAPER_AUTONOMY_REQUIRED: sub-account ${subAccount.subAccountId} is in '${subAccount.mode}' mode; autonomous execution is strictly forbidden outside opted-in paper sub-accounts`
+          : `PAPER_AUTONOMY_REQUIRED: sub-account ${subAccount.subAccountId} agentAutonomyMode is ${subAccount.agentAutonomyMode ?? "DRAFT_ONLY"}; use submit_trade_plan_draft for human review`,
+        snapshot.snapshotId,
+      );
+    }
+
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      await this.assertExternalAgentEntryHealthAllowed(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        input.instrumentId,
+        snapshot,
+      );
+    }
+
+    const reviewedTs = this.now();
+    if (parsedTradePlan.data.validUntilTs <= reviewedTs) {
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "DRAFT_EXPIRED",
+        409,
+        `DRAFT_EXPIRED: trade_plan expired at ${parsedTradePlan.data.validUntilTs} (now=${reviewedTs})`,
+        snapshot.snapshotId,
+      );
+    }
+
+    const latestPrice = await this.resolveCurrentExecutionPrice(
+      input.instrumentId,
+      snapshot,
+      reviewedTs,
+    );
+    const snapshotRefPrice =
+      snapshot.view && snapshot.view.bars.length > 0
+        ? snapshot.view.bars[snapshot.view.bars.length - 1]!.close
+        : undefined;
+    const refPrice = parsedTradePlan.data.entryPrice ?? snapshotRefPrice ?? latestPrice;
+    if (latestPrice && refPrice) {
+      const refDec = new Decimal(refPrice);
+      const latestDec = new Decimal(latestPrice);
+      if (refDec.gt(0)) {
+        const driftBps = latestDec.minus(refDec).abs().dividedBy(refDec).times(10_000);
+        const maxDriftBps = parsedTradePlan.data.maxPriceDriftBps ?? 50;
+        if (driftBps.gt(maxDriftBps)) {
+          this.denyGate(
+            ctx,
+            "paper_agent.execute",
+            resource,
+            "DRAFT_STALE",
+            409,
+            `DRAFT_STALE: market price ${latestPrice} drifted ${driftBps.toFixed(2)} bps from reference ${refPrice} (limit ${maxDriftBps} bps)`,
+            snapshot.snapshotId,
+            {
+              latestPrice,
+              referencePrice: refPrice,
+              driftBps: driftBps.toFixed(2),
+              maxPriceDriftBps: maxDriftBps,
+            },
+          );
+        }
+      }
+    }
+
+    const trimmedTitle = input.title.trim();
+    const trimmedRationale = input.rationale.trim();
+    const draftPayload: TradePlanPayload = {
+      ...parsedTradePlan.data,
+      subAccountId: subAccount.subAccountId,
+      snapshotId: snapshot.snapshotId,
+      source: resolvedSource,
+    };
+    const contentHash = computeDraftContentHash({
+      instrumentId: input.instrumentId,
+      snapshotId: snapshot.snapshotId,
+      kind: "trade_plan",
+      title: trimmedTitle,
+      rationale: trimmedRationale,
+      payload: draftPayload,
+    });
+    const savedDraft = this.store.insertDraft({
+      draftId: `draft-${randomUUID()}`,
+      source: resolvedSource,
+      principal: ctx.principal,
+      instrumentId: input.instrumentId,
+      snapshotId: snapshot.snapshotId,
+      kind: "trade_plan",
+      title: trimmedTitle,
+      rationale: trimmedRationale,
+      evidenceRefs: cleanedEvidence,
+      payload: draftPayload,
+      status: "PENDING_REVIEW",
+      version: 1,
+      contentHash,
+      createdTs: reviewedTs,
+    });
+
+    const riskVerdict = await seam.evaluateRisk({
+      plan: {
+        ...draftPayload,
+        draftId: savedDraft.draftId,
+      },
+      principal: ctx.principal,
+      blockOnDegradedHealth: ctx.principal === "EXTERNAL_AGENT",
+      ...(latestPrice ? { marketPrice: latestPrice } : {}),
+      allowResize: true,
+    });
+
+    const rejectDraft = (reason: string): void => {
+      this.store.updateDraftReview(savedDraft.draftId, {
+        status: "REJECTED",
+        reviewedTs: this.now(),
+        reviewedBy: ctx.actorId,
+        reviewNote: reason,
+      });
+    };
+
+    if (riskVerdict.status === "DISABLED_IN_PHASE1") {
+      const msg = "PHASE1_EXECUTION_DISABLED: trade_plan execution is disabled";
+      rejectDraft(msg);
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "PHASE1_EXECUTION_DISABLED",
+        403,
+        msg,
+        snapshot.snapshotId,
+      );
+    }
+    if (riskVerdict.status === "IGNORED_ANALYSIS_ONLY") {
+      const msg = "System trading mode is ANALYSIS_ONLY; switch to ACTIVE before autonomous paper execution";
+      rejectDraft(msg);
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "RISK_DENIED",
+        422,
+        msg,
+        snapshot.snapshotId,
+        riskVerdict,
+      );
+    }
+    if (riskVerdict.status === "DENY") {
+      rejectDraft(riskVerdict.reason);
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        riskVerdict.code ?? "RISK_DENIED",
+        422,
+        riskVerdict.reason,
+        snapshot.snapshotId,
+        riskVerdict,
+      );
+    }
+    if (!riskVerdict.approvedPlan) {
+      const msg = "Risk Guard did not issue an ApprovedExecutionPlan";
+      rejectDraft(msg);
+      this.denyGate(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        "RISK_DENIED",
+        422,
+        msg,
+        snapshot.snapshotId,
+        riskVerdict,
+      );
+    }
+
+    let executionResult: unknown;
+    try {
+      executionResult = await seam.submitApprovedPlan(riskVerdict.approvedPlan);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      rejectDraft(`Autonomous paper execution failed: ${msg}`);
+      throw error;
+    }
+
+    const updatedDraft = this.store.updateDraftReview(savedDraft.draftId, {
+      status: "APPROVED",
+      reviewedTs: this.now(),
+      reviewedBy: ctx.actorId,
+      reviewNote: "Autonomous paper execution (PAPER_AUTONOMOUS)",
+      executionPlanId: riskVerdict.approvedPlan.planId,
+      executionRoundId: riskVerdict.approvedPlan.roundId,
+      deliberationMs: 0,
+    });
+
+    this.recordAudit(
+      ctx,
+      "paper_agent.execute",
+      `draft:${savedDraft.draftId}`,
+      "ALLOW",
+      `Autonomous paper execution ${savedDraft.draftId} -> plan ${riskVerdict.approvedPlan.planId} round ${riskVerdict.approvedPlan.roundId}`,
+      snapshot.snapshotId,
+    );
+
+    return {
+      draft: updatedDraft,
+      riskVerdict,
+      executionResult,
+    };
   }
 
   async runHistoricalScan(
@@ -3561,65 +4732,6 @@ export class PermissionGateway {
       ? this.dataFoundation.getLatestDerivatives(instrumentId)
       : {};
     return { instrumentId, latest };
-  }
-
-  async getMicrostructureState(
-    ctx: GatewayCallerContext,
-    instrumentId: string,
-    limit = 50,
-  ): Promise<{
-    readonly instrumentId: string;
-    readonly latestOrderBook: OrderBookSummaryRecord | null;
-    readonly recentLiquidations: readonly LiquidationRecord[];
-    readonly coverage: MicrostructureCoverageNotice | null;
-  }> {
-    const resource = `microstructure:latest:${instrumentId}`;
-    this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
-
-    if (!this.dataFoundation.instruments.get(instrumentId)) {
-      this.denyGate(
-        ctx,
-        "snapshot.read",
-        resource,
-        "UNKNOWN_INSTRUMENT",
-        404,
-        `Unknown instrumentId: ${instrumentId}`,
-      );
-    }
-    if (!Number.isInteger(limit) || limit <= 0) {
-      this.denyGate(
-        ctx,
-        "snapshot.read",
-        resource,
-        "BAD_REQUEST",
-        400,
-        "limit must be a positive integer",
-      );
-    }
-
-    const latestOrderBook = this.dataFoundation.getLatestOrderBookSummary
-      ? this.dataFoundation.getLatestOrderBookSummary(instrumentId)
-      : null;
-    const recentLiquidations = this.dataFoundation.getRecentLiquidations
-      ? this.dataFoundation.getRecentLiquidations(instrumentId, limit)
-      : [];
-    const coverage = this.dataFoundation.getMicrostructureCoverage
-      ? this.dataFoundation.getMicrostructureCoverage(instrumentId)
-      : null;
-
-    this.recordAudit(
-      ctx,
-      "snapshot.read",
-      resource,
-      "ALLOW",
-      `Read microstructure state for ${instrumentId} (liquidations=${recentLiquidations.length})`,
-    );
-    return {
-      instrumentId,
-      latestOrderBook,
-      recentLiquidations,
-      coverage,
-    };
   }
 
   async getFeedStatuses(
@@ -4037,8 +5149,6 @@ export class PermissionGateway {
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 0,
       maxRetentionDays: 7,
@@ -4290,6 +5400,824 @@ export class PermissionGateway {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.denyGate(ctx, "stop.release", resource, "FORBIDDEN", 403, msg);
+    }
+  }
+
+  private async resolveCurrentExecutionPrice(
+    instrumentId: string,
+    snapshot: EvidenceSnapshot | null,
+    asOfTs: number,
+  ): Promise<DecimalStr | undefined> {
+    const enginePrice = this.core.executionSeam.getLatestMarketPrice?.(instrumentId);
+    if (enginePrice) {
+      return enginePrice;
+    }
+    for (const tf of [snapshot?.timeframe ?? "1m", "1m"] as const) {
+      try {
+        const pit = await this.dataFoundation.queryPit({
+          instrumentId,
+          timeframe: tf,
+          cutoffTs: asOfTs,
+          limitBars: 1,
+          includeDerivatives: false,
+        });
+        if (pit.bars.length > 0) {
+          return pit.bars[pit.bars.length - 1]!.close;
+        }
+      } catch {
+        // Fall back to next source
+      }
+    }
+    if (snapshot?.view && snapshot.view.bars.length > 0) {
+      return snapshot.view.bars[snapshot.view.bars.length - 1]!.close;
+    }
+    return undefined;
+  }
+
+  private requireExecutionSeamCapability<K extends keyof DeterministicCore["executionSeam"]>(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    cap: K,
+  ): NonNullable<DeterministicCore["executionSeam"][K]> {
+    const fn = this.core.executionSeam[cap];
+    if (typeof fn !== "function") {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "EXECUTION_UNAVAILABLE",
+        503,
+        `Execution capability '${String(cap)}' is not enabled on current ExecutionSeam`,
+      );
+    }
+    return fn as NonNullable<DeterministicCore["executionSeam"][K]>;
+  }
+
+  async previewSizing(
+    ctx: GatewayCallerContext,
+    request: SizingPreviewRequest,
+  ): Promise<SizingDecision> {
+    const raw = (request && typeof request === "object"
+      ? request
+      : {}) as Partial<SizingPreviewRequest>;
+    const resource = `execution:sizing:${String(raw.instrumentId ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource, null, true);
+
+    const parsed = SizingPreviewRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "execution.read", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "previewSizing");
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      await this.assertExternalAgentEntryHealthAllowed(
+        ctx,
+        "execution.read",
+        resource,
+        parsed.data.instrumentId,
+        null,
+      );
+    }
+    try {
+      const decision = await fn.call(this.core.executionSeam, parsed.data);
+      this.recordAudit(
+        ctx,
+        "execution.read",
+        resource,
+        "ALLOW",
+        `Previewed sizing for ${parsed.data.instrumentId} (${parsed.data.sizingMode}, qty=${decision.qty})`,
+      );
+      return decision;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "execution.read", resource, "BAD_REQUEST", 400, msg);
+    }
+  }
+
+  async interveneExecution(
+    ctx: GatewayCallerContext,
+    input: ExecutionIntervention,
+  ): Promise<ExecutionInterventionReceipt> {
+    const raw = (input && typeof input === "object"
+      ? input
+      : {}) as Partial<ExecutionIntervention>;
+    const resource = `execution:round:${String(raw.roundId ?? "unknown")}:intervene`;
+    this.authorizeOrThrow(ctx, "execution.intervene", resource, null, true);
+
+    const parsed = ExecutionInterventionSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(
+        ctx,
+        "execution.intervene",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsed.error.message,
+      );
+    }
+
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.intervene", resource, "intervene");
+    const receipt = await fn.call(this.core.executionSeam, parsed.data);
+    if (receipt.status === "COMMAND_STALE") {
+      this.denyGate(
+        ctx,
+        "execution.intervene",
+        resource,
+        "COMMAND_STALE",
+        409,
+        receipt.message,
+        null,
+        receipt,
+      );
+    }
+    if (receipt.status === "REJECTED") {
+      this.denyGate(
+        ctx,
+        "execution.intervene",
+        resource,
+        "INTERVENTION_REJECTED",
+        422,
+        receipt.message,
+        null,
+        receipt,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "execution.intervene",
+      resource,
+      "ALLOW",
+      `Execution intervention ${parsed.data.kind} (${parsed.data.commandId}) -> ${receipt.status}`,
+    );
+    return receipt;
+  }
+
+  async intervenePaperPosition(
+    ctx: GatewayCallerContext,
+    input: {
+      readonly commandId: string;
+      readonly subAccountId?: string;
+      readonly roundId: string;
+      readonly kind: AutonomousInterventionKind;
+      readonly basedOnLedgerSeq?: number;
+      readonly newStopLossPrice?: DecimalStr;
+      readonly reduceRatioPct?: DecimalStr;
+      readonly reason?: string;
+    },
+  ): Promise<ExecutionInterventionReceipt> {
+    const raw = (input && typeof input === "object" ? input : {}) as {
+      readonly roundId?: unknown;
+      readonly kind?: unknown;
+    };
+    const resource = `paper_agent:round:${String(raw.roundId ?? "unknown")}:intervene`;
+    this.authorizeOrThrow(ctx, "paper_agent.intervene", resource, null, true);
+
+    const parsedKind = AutonomousInterventionKindSchema.safeParse(raw.kind);
+    if (!parsedKind.success) {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "FORBIDDEN_AUTONOMOUS_INTERVENTION",
+        403,
+        `FORBIDDEN_AUTONOMOUS_INTERVENTION: autonomous paper intervention only allows ${AUTONOMOUS_INTERVENTION_KINDS.join(", ")} (got '${String(raw.kind)}')`,
+      );
+    }
+
+    const roundId = typeof input?.roundId === "string" ? input.roundId.trim() : "";
+    if (!roundId) {
+      this.denyGate(ctx, "paper_agent.intervene", resource, "BAD_REQUEST", 400, "roundId is required");
+    }
+
+    const listRoundsFn = this.requireExecutionSeamCapability(
+      ctx,
+      "paper_agent.intervene",
+      resource,
+      "listRounds",
+    );
+    const listSubAccountsFn = this.requireExecutionSeamCapability(
+      ctx,
+      "paper_agent.intervene",
+      resource,
+      "listSubAccounts",
+    );
+    const interveneFn = this.requireExecutionSeamCapability(
+      ctx,
+      "paper_agent.intervene",
+      resource,
+      "intervene",
+    );
+
+    const rounds = await listRoundsFn.call(this.core.executionSeam);
+    const round = rounds.find((r) => r.roundId === roundId);
+    if (!round) {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "NOT_FOUND",
+        404,
+        `PositionRound not found: ${roundId}`,
+      );
+    }
+    if (input.subAccountId && round.subAccountId !== input.subAccountId) {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "ROUND_SUB_ACCOUNT_MISMATCH",
+        403,
+        `Round ${round.roundId} belongs to ${round.subAccountId}, not ${input.subAccountId}`,
+      );
+    }
+
+    const subAccounts = await listSubAccountsFn.call(this.core.executionSeam);
+    const subAccount = subAccounts.find((s) => s.subAccountId === round.subAccountId);
+    if (
+      !subAccount ||
+      subAccount.mode !== "paper" ||
+      resolveSubAccountAutonomyMode(subAccount) !== "PAPER_AUTONOMOUS"
+    ) {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "PAPER_AUTONOMY_REQUIRED",
+        403,
+        `PAPER_AUTONOMY_REQUIRED: sub-account ${round.subAccountId} must be paper with agentAutonomyMode='PAPER_AUTONOMOUS'`,
+      );
+    }
+
+    const currentLedgerSeq = await this.core.executionSeam.getLedgerSeq?.(subAccount.subAccountId);
+    const basedOnLedgerSeq =
+      input.basedOnLedgerSeq ?? Math.max(round.ledgerSeq, currentLedgerSeq ?? round.ledgerSeq);
+
+    const interventionCandidate: ExecutionIntervention = {
+      commandId: input.commandId,
+      subAccountId: subAccount.subAccountId,
+      roundId: round.roundId,
+      kind: parsedKind.data,
+      basedOnLedgerSeq,
+      ...(input.newStopLossPrice !== undefined ? { newStopLossPrice: input.newStopLossPrice } : {}),
+      ...(input.reduceRatioPct !== undefined ? { reduceRatioPct: input.reduceRatioPct } : {}),
+      humanConfirmedRiskIncrease: false,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      actorId: ctx.actorId,
+      tsUtc: this.now(),
+    };
+
+    const parsed = ExecutionInterventionSchema.safeParse(interventionCandidate);
+    if (!parsed.success) {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsed.error.message,
+      );
+    }
+
+    const receipt = await interveneFn.call(this.core.executionSeam, parsed.data, {
+      principal: ctx.principal,
+    });
+    if (receipt.status === "COMMAND_STALE") {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "COMMAND_STALE",
+        409,
+        receipt.message,
+        null,
+        receipt,
+      );
+    }
+    if (receipt.status === "REJECTED") {
+      this.denyGate(
+        ctx,
+        "paper_agent.intervene",
+        resource,
+        "INTERVENTION_REJECTED",
+        422,
+        receipt.message,
+        null,
+        receipt,
+      );
+    }
+
+    this.recordAudit(
+      ctx,
+      "paper_agent.intervene",
+      resource,
+      "ALLOW",
+      `Autonomous paper intervention ${parsed.data.kind} (${parsed.data.commandId}) -> ${receipt.status}`,
+    );
+    return receipt;
+  }
+
+  async setTradingMode(
+    ctx: GatewayCallerContext,
+    mode: SystemTradingMode,
+    reason: string,
+  ): Promise<{ readonly mode: SystemTradingMode }> {
+    const resource = `system:mode:${String(mode)}`;
+    this.authorizeOrThrow(ctx, "execution.mode.set", resource, null, true);
+
+    const parsedMode = SystemTradingModeSchema.safeParse(mode);
+    if (!parsedMode.success) {
+      this.denyGate(
+        ctx,
+        "execution.mode.set",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsedMode.error.message,
+      );
+    }
+    if (typeof reason !== "string" || reason.trim().length === 0) {
+      this.denyGate(
+        ctx,
+        "execution.mode.set",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "setTradingMode requires a non-empty reason",
+      );
+    }
+
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.mode.set", resource, "setMode");
+    try {
+      const updatedMode = await fn.call(
+        this.core.executionSeam,
+        parsedMode.data,
+        ctx.actorId,
+        reason.trim(),
+        ctx.principal,
+      );
+      this.recordAudit(
+        ctx,
+        "execution.mode.set",
+        resource,
+        "ALLOW",
+        `Changed trading mode to ${updatedMode}: ${reason.trim()}`,
+      );
+      return { mode: updatedMode };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const statusCode = /LATCHED_STOP|FORBIDDEN/i.test(msg) ? 403 : 400;
+      const code = statusCode === 403 ? "FORBIDDEN" : "BAD_REQUEST";
+      this.denyGate(ctx, "execution.mode.set", resource, code, statusCode, msg);
+    }
+  }
+
+  async listSubAccounts(ctx: GatewayCallerContext): Promise<readonly SubAccountConfig[]> {
+    const resource = "execution:accounts";
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "listSubAccounts");
+    return fn.call(this.core.executionSeam);
+  }
+
+  async upsertSubAccount(
+    ctx: GatewayCallerContext,
+    configInput: SubAccountConfig,
+  ): Promise<SubAccountConfig> {
+    const raw = (configInput && typeof configInput === "object"
+      ? configInput
+      : {}) as Partial<SubAccountConfig>;
+    const resource = `execution:account:${String(raw.subAccountId ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "execution.account.write", resource, null, true);
+
+    const parsed = SubAccountConfigSchema.safeParse(configInput);
+    if (!parsed.success) {
+      this.denyGate(
+        ctx,
+        "execution.account.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsed.error.message,
+      );
+    }
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.account.write",
+      resource,
+      "upsertSubAccount",
+    );
+    const saved = await fn.call(this.core.executionSeam, parsed.data);
+    this.recordAudit(
+      ctx,
+      "execution.account.write",
+      resource,
+      "ALLOW",
+      `Upserted sub-account ${saved.subAccountId} (${saved.mode}, ${saved.venue})`,
+    );
+    return saved;
+  }
+
+  async getAccountSummary(
+    ctx: GatewayCallerContext,
+    subAccountId?: string,
+  ): Promise<SubAccountSummary> {
+    const targetId = subAccountId?.trim() || "paper-default";
+    const resource = `execution:account:${targetId}:summary`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.read",
+      resource,
+      "getAccountSummary",
+    );
+    const summary = await fn.call(this.core.executionSeam, targetId);
+    if (!summary) {
+      this.denyGate(
+        ctx,
+        "execution.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Sub-account not found: ${targetId}`,
+      );
+    }
+    return summary;
+  }
+
+  async listExecutionRounds(
+    ctx: GatewayCallerContext,
+    filter?: {
+      readonly subAccountId?: string;
+      readonly instrumentId?: string;
+      readonly activeOnly?: boolean;
+    },
+  ): Promise<readonly PositionRound[]> {
+    const resource = `execution:rounds:${filter?.subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "listRounds");
+    return fn.call(this.core.executionSeam, filter);
+  }
+
+  async listExecutionOrders(
+    ctx: GatewayCallerContext,
+    filter?: {
+      readonly subAccountId?: string;
+      readonly roundId?: string;
+      readonly limit?: number;
+    },
+  ): Promise<readonly ExecutionOrder[]> {
+    const resource = `execution:orders:${filter?.subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "listOrders");
+    return fn.call(this.core.executionSeam, filter);
+  }
+
+  async listExecutionFills(
+    ctx: GatewayCallerContext,
+    filter?: {
+      readonly subAccountId?: string;
+      readonly roundId?: string;
+      readonly limit?: number;
+    },
+  ): Promise<readonly ExecutionFill[]> {
+    const resource = `execution:fills:${filter?.subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "listFills");
+    return fn.call(this.core.executionSeam, filter);
+  }
+
+  async listLedgerTransfers(
+    ctx: GatewayCallerContext,
+    filter?: {
+      readonly subAccountId?: string;
+      readonly roundId?: string;
+      readonly limit?: number;
+    },
+  ): Promise<readonly LedgerTransfer[]> {
+    const resource = `execution:ledger:${filter?.subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.read",
+      resource,
+      "listLedgerTransfers",
+    );
+    return fn.call(this.core.executionSeam, filter);
+  }
+
+  async listTradeJournal(
+    ctx: GatewayCallerContext,
+    filter?: {
+      readonly subAccountId?: string;
+      readonly limit?: number;
+    },
+  ): Promise<readonly TradeJournalEntry[]> {
+    const resource = `execution:journal:${filter?.subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.read",
+      resource,
+      "listJournalEntries",
+    );
+    return fn.call(this.core.executionSeam, filter);
+  }
+
+  async getTradeJournalSummary(
+    ctx: GatewayCallerContext,
+    subAccountId?: string,
+  ): Promise<TradeJournalSummary> {
+    const resource = `execution:journal:${subAccountId ?? "all"}:summary`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.read",
+      resource,
+      "getJournalSummary",
+    );
+    return fn.call(this.core.executionSeam, subAccountId);
+  }
+
+  async reconcileExecutionVenue(
+    ctx: GatewayCallerContext,
+    subAccountId?: string,
+  ): Promise<unknown> {
+    const resource = `execution:reconcile:${subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.reconcile", resource, null, true);
+    const result = await this.core.executionSeam.reconcileWithVenue(subAccountId);
+    this.recordAudit(
+      ctx,
+      "execution.reconcile",
+      resource,
+      "ALLOW",
+      `Triggered execution reconciliation (${subAccountId ?? "all"})`,
+    );
+    return result;
+  }
+
+  async listReconciliationReports(
+    ctx: GatewayCallerContext,
+    subAccountId?: string,
+    limit?: number,
+  ): Promise<readonly ReconciliationReport[]> {
+    const resource = `execution:reconciliation-reports:${subAccountId ?? "all"}`;
+    this.authorizeOrThrow(ctx, "execution.read", resource);
+    const fn = this.requireExecutionSeamCapability(
+      ctx,
+      "execution.read",
+      resource,
+      "listReconciliationReports",
+    );
+    return fn.call(this.core.executionSeam, subAccountId, limit);
+  }
+
+  async submitBacktestJob(
+    ctx: GatewayCallerContext,
+    request: BacktestRequest,
+  ): Promise<BacktestJobRecord> {
+    const raw = (request && typeof request === "object" ? request : {}) as Partial<BacktestRequest>;
+    const resource = `research:backtest:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+
+    const parsed = BacktestRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+    if (parsed.data.endTs < parsed.data.startTs) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "endTs must be >= startTs");
+    }
+
+    try {
+      const job = this.researchJobManager.submitBacktestJob(parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        `research:backtest:${job.jobId}`,
+        "ALLOW",
+        `Submitted backtest job ${job.jobId} on ${parsed.data.instrumentId} (${parsed.data.timeframe})`,
+      );
+      return job;
+    } catch (error) {
+      if (error instanceof BacktestCancelledError) {
+        this.denyGate(ctx, "research.backtest", resource, "CANCELLED", 409, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "BACKTEST_SUBMIT_FAILED", 500, msg);
+    }
+  }
+
+  async listBacktestJobs(
+    ctx: GatewayCallerContext,
+    limit?: number,
+  ): Promise<readonly BacktestJobSummary[]> {
+    this.authorizeOrThrow(ctx, "research.backtest", "research:backtests");
+    return this.researchJobManager.listBacktestJobs(limit);
+  }
+
+  async getBacktestJob(ctx: GatewayCallerContext, jobId: string): Promise<BacktestJobRecord> {
+    const normalizedId = typeof jobId === "string" ? jobId.trim() : "";
+    const resource = `research:backtest:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "jobId is required");
+    }
+    const job = this.researchJobManager.getBacktestJob(normalizedId);
+    if (!job) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Backtest job not found: ${normalizedId}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "research.backtest",
+      resource,
+      "ALLOW",
+      `Read backtest job ${normalizedId} (${job.status})`,
+    );
+    return job;
+  }
+
+  async cancelBacktestJob(ctx: GatewayCallerContext, jobId: string): Promise<BacktestJobRecord> {
+    const normalizedId = typeof jobId === "string" ? jobId.trim() : "";
+    const resource = `research:backtest:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "jobId is required");
+    }
+    const job = this.researchJobManager.cancelBacktestJob(normalizedId);
+    if (!job) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "NOT_FOUND",
+        404,
+        `Backtest job not found: ${normalizedId}`,
+      );
+    }
+    this.recordAudit(
+      ctx,
+      "research.backtest",
+      resource,
+      "ALLOW",
+      `Cancelled backtest job ${normalizedId} (${job.status})`,
+    );
+    return job;
+  }
+
+  async createAgentReplaySession(
+    ctx: GatewayCallerContext,
+    request: AgentReplayRequest,
+  ): Promise<AgentReplaySessionRecord> {
+    const raw = (request && typeof request === "object" ? request : {}) as Partial<AgentReplayRequest>;
+    const resource = `research:agent-replay:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+
+    const parsed = AgentReplayRequestSchema.safeParse(request);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "UNKNOWN_INSTRUMENT",
+        404,
+        `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+
+    try {
+      const session = await this.agentReplayManager.createSession(parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        `research:agent-replay:${session.sessionId}`,
+        "ALLOW",
+        `Created agent replay session ${session.sessionId} (${session.driverMode}, runs=${session.plannedRuns}, anonymized=${session.anonymized})`,
+      );
+      return session;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async listAgentReplaySessions(
+    ctx: GatewayCallerContext,
+    limit?: number,
+  ): Promise<readonly AgentReplaySessionSummary[]> {
+    this.authorizeOrThrow(ctx, "research.backtest", "research:agent-replays");
+    return this.agentReplayManager.listSessions(limit);
+  }
+
+  async getAgentReplaySession(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    try {
+      const session = this.agentReplayManager.getSession(normalizedId);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Read agent replay session ${normalizedId} (${session.status})`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async submitAgentReplayDecision(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+    decision: AgentReplayDecisionInput,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}:decision`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    const parsed = AgentReplayDecisionInputSchema.safeParse(decision);
+    if (!parsed.success) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+    }
+    try {
+      const session = this.agentReplayManager.submitDecision(normalizedId, parsed.data);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Submitted agent replay decision (${parsed.data.action}) on ${normalizedId} -> ${session.status}`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      if (error instanceof AgentReplayConflictError) {
+        this.denyGate(ctx, "research.backtest", resource, "CONFLICT", 409, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+    }
+  }
+
+  async cancelAgentReplaySession(
+    ctx: GatewayCallerContext,
+    sessionId: string,
+  ): Promise<AgentReplaySessionRecord> {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resource = `research:agent-replay:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
+    if (!normalizedId) {
+      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, "sessionId is required");
+    }
+    try {
+      const session = this.agentReplayManager.cancelSession(normalizedId);
+      this.recordAudit(
+        ctx,
+        "research.backtest",
+        resource,
+        "ALLOW",
+        `Cancelled agent replay session ${normalizedId} (${session.status})`,
+      );
+      return session;
+    } catch (error) {
+      if (error instanceof AgentReplayNotFoundError) {
+        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
     }
   }
 }

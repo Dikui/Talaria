@@ -6,9 +6,6 @@ import type {
   DerivativeKind,
   DerivativeRecord,
   Instrument,
-  LiquidationRecord,
-  LiquidationSide,
-  OrderBookSummaryRecord,
   PluginKind,
   PluginSignalDirection,
   PluginSignalSpec,
@@ -68,7 +65,6 @@ export interface PluginSeriesSpec {
 
 export interface PluginDataRequirements {
   readonly derivativeKinds?: readonly DerivativeKind[];
-  readonly microstructureKinds?: readonly ("liquidations" | "orderbook_summary")[];
   readonly prefersBarTakerBuyVolume?: boolean;
   readonly requiresPerpetual?: boolean;
   readonly extraTimeframes?: readonly Timeframe[];
@@ -86,37 +82,17 @@ export interface PluginManifest {
   readonly dataRequirements?: PluginDataRequirements;
 }
 
-export interface BarLiquidationSummary {
-  readonly barTsEvent: number;
-  readonly longNotional: DecimalStr;
-  readonly shortNotional: DecimalStr;
-  readonly longQty: DecimalStr;
-  readonly shortQty: DecimalStr;
-  readonly longCount: number;
-  readonly shortCount: number;
-  readonly maxSingleNotional: DecimalStr;
-}
-
 export interface PluginReadonlyContext {
   readonly instrument: Instrument;
   readonly timeframe: Timeframe;
   readonly cutoffTs: number;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
   getTimeframeBars(timeframe: Timeframe): readonly BarRecord[];
   getDerivatives(kind: DerivativeKind): readonly DerivativeRecord[];
   getAlignedDerivative(kind: DerivativeKind, targetTs: number): DerivativeRecord | null;
   alignDerivativesToBars(kind: DerivativeKind): readonly (DerivativeRecord | null)[];
   getDerivativesInBarWindows(kind: DerivativeKind): readonly (readonly DerivativeRecord[])[];
-  getLiquidations(filter?: {
-    readonly side?: LiquidationSide;
-    readonly minNotional?: DecimalStr;
-  }): readonly LiquidationRecord[];
-  aggregateLiquidationsToBars(): readonly BarLiquidationSummary[];
-  getOrderBookSummaries(): readonly OrderBookSummaryRecord[];
-  alignOrderBookSummariesToBars(): readonly (OrderBookSummaryRecord | null)[];
 }
 
 export interface ChartOverlayPrimitive {

@@ -584,7 +584,7 @@ describe("Ticket 06 — Full E2E System Health Loop (Fault -> UI/OS/MCP/Alert ->
     await daemon1.stop();
     cleanups.length = 0;
 
-    // 3. Restart daemon on same dataDir -> persisted history & active fault reload into Workbench UI
+    // 3. Restart daemon on same dataDir -> clean healthy state & persisted resolved history reload into UI
     const daemon2 = await startTalariaDaemon({
       dataDir,
       pluginsDir: WORKSPACE_PLUGINS_DIR,
@@ -612,15 +612,15 @@ describe("Ticket 06 — Full E2E System Health Loop (Fault -> UI/OS/MCP/Alert ->
 
     const triggerAfterRestart = await screen.findByTestId("statusbar-health-trigger");
     await waitFor(() => {
-      expect(triggerAfterRestart.getAttribute("data-health-state")).toBe("unhealthy");
+      expect(triggerAfterRestart.getAttribute("data-health-state")).toBe("healthy");
     });
 
     fireEvent.click(triggerAfterRestart);
     const panelAfterRestart = await screen.findByTestId("system-health-panel");
-    expect(panelAfterRestart.textContent).toContain("NET_VENUE_UNREACHABLE");
 
     fireEvent.click(screen.getByTestId("health-status-filter-resolved"));
     await waitFor(() => {
+      expect(panelAfterRestart.textContent).toContain("NET_VENUE_UNREACHABLE");
       expect(panelAfterRestart.textContent).toContain("STREAM_STALE");
     });
   }, 30_000);

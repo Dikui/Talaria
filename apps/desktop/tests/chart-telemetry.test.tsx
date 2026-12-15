@@ -7,8 +7,6 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import { PerpMicrostructurePanel } from "../src/renderer/components/PerpMicrostructurePanel.js";
@@ -24,9 +22,6 @@ import {
   ensureSortedBars,
   formatCompactDuration,
   formatOpenInterestReadout,
-  mergeOrderBookSummaries,
-  resolveBarLiquidations,
-  resolveBarOrderBookSummary,
   resolveBasisRatioRaw,
   resolveHoveredBar,
   summarizeUpstreamFeedHealth,
@@ -70,45 +65,6 @@ function makeDeriv(
     tsAvailable: overrides.tsAvailable ?? tsEvent + 100,
     value: assertDecimalStr(value),
     ...overrides,
-  };
-}
-
-function makeOrderBook(tsEvent: number, bestBid: string, bestAsk: string): OrderBookSummaryRecord {
-  return {
-    instrumentId: INST_ID,
-    tsEvent,
-    tsAvailable: tsEvent + 50,
-    bestBid: assertDecimalStr(bestBid),
-    bestAsk: assertDecimalStr(bestAsk),
-    spreadBps: assertDecimalStr("0.50"),
-    bidDepth05Pct: assertDecimalStr("1000000"),
-    askDepth05Pct: assertDecimalStr("900000"),
-    obi05Pct: assertDecimalStr("0.0526"),
-    bidDepth20Pct: assertDecimalStr("4000000"),
-    askDepth20Pct: assertDecimalStr("3800000"),
-    obi20Pct: assertDecimalStr("0.0256"),
-    wallBandPct: assertDecimalStr("0.05"),
-    bidWallPrice: assertDecimalStr(String(Number(bestBid) - 100)),
-    bidWallNotional: assertDecimalStr("500000"),
-    askWallPrice: assertDecimalStr(String(Number(bestAsk) + 100)),
-    askWallNotional: assertDecimalStr("450000"),
-  };
-}
-
-function makeLiquidation(
-  tsEvent: number,
-  side: "long" | "short",
-  notional: string,
-): LiquidationRecord {
-  return {
-    instrumentId: INST_ID,
-    tsEvent,
-    tsAvailable: tsEvent + 20,
-    side,
-    price: assertDecimalStr("50000"),
-    qty: assertDecimalStr("1"),
-    notional: assertDecimalStr(notional),
-    source: "ws",
   };
 }
 
@@ -161,11 +117,6 @@ function makeMockContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     seriesMetaByPlugin: {},
     latestDerivatives: {},
     derivatives: [],
-    orderBookSummaries: [],
-    liquidations: [],
-    latestOrderBook: null,
-    recentLiquidations: [],
-    microstructureCoverage: null,
     pinnedCollectors: [],
     feedStatuses: [],
     downloadJobs: [],
@@ -308,24 +259,7 @@ describe("chart-telemetry helpers", () => {
     expect(formatOpenInterestReadout(undefined, undefined)).toBe("—");
   });
 
-  it("scopes orderbook summaries and liquidations strictly to the bar window", () => {
-    const bar0 = makeBar(0);
-    const bar1 = makeBar(1);
-    const ob0a = makeOrderBook(BASE_TS + 10_000, "50000.1", "50000.2");
-    const ob0b = makeOrderBook(BASE_TS + 20_000, "50010.1", "50010.2");
-    const ob1 = makeOrderBook(BASE_TS + 4 * HOUR_MS + 5_000, "50100.1", "50100.2");
-
-    expect(resolveBarOrderBookSummary([ob0a, ob0b, ob1], bar0, "4h")?.bestBid).toBe("50010.1");
-    expect(resolveBarOrderBookSummary([ob1], bar0, "4h")).toBeNull();
-    expect(resolveBarOrderBookSummary([ob0a, ob0b, ob1], bar1, "4h")?.bestBid).toBe("50100.1");
-
-    const liq0 = makeLiquidation(BASE_TS + 60_000, "long", "120000");
-    const liq1 = makeLiquidation(BASE_TS + 4 * HOUR_MS + 60_000, "short", "250000");
-    expect(resolveBarLiquidations([liq0, liq1], bar0, "4h")).toEqual([liq0]);
-    expect(resolveBarLiquidations([liq0, liq1], bar1, "4h")).toEqual([liq1]);
-  });
-
-  it("buckets live derivative ticks and orderbook summaries per minute to bound memory", () => {
+  it("buckets live derivative ticks per minute to bound memory", () => {
     let derivs: readonly DerivativeRecord[] = [];
     derivs = upsertLiveDerivativeRecord(
       derivs,
@@ -349,22 +283,11 @@ describe("chart-telemetry helpers", () => {
     }
     expect(derivs).toHaveLength(5);
     expect(derivs[0]!.tsEvent).toBe(BASE_TS + 2 * 60_000);
-
-    const obs = mergeOrderBookSummaries(
-      [makeOrderBook(BASE_TS + 5_000, "50000", "50001")],
-      [
-        makeOrderBook(BASE_TS + 45_000, "50005", "50006"),
-        makeOrderBook(BASE_TS + 65_000, "50010", "50011"),
-      ],
-    );
-    expect(obs).toHaveLength(2);
-    expect(obs[0]!.bestBid).toBe("50005");
-    expect(obs[1]!.bestBid).toBe("50010");
   });
 });
 
 describe("PerpMicrostructurePanel telemetry readout", () => {
-  it("renders live mark/index/basis/funding/OI/orderbook/liquidations from WorkbenchContext", () => {
+  it("renders live mark/index/basis/funding/OI/L-S ratio from WorkbenchContext", () => {
     const bar0 = makeBar(0);
     const derivs: DerivativeRecord[] = [
       makeDeriv("mark_price", bar0.tsEvent, "46839.6"),
@@ -384,17 +307,11 @@ describe("PerpMicrostructurePanel telemetry readout", () => {
       open_interest_value: derivs[5],
       top_long_short_position_ratio: derivs[6],
     };
-    const liveOb = makeOrderBook(bar0.tsEvent + 10_000, "46839.3", "46839.4");
-    const liveLiq = makeLiquidation(bar0.tsEvent + 60_000, "short", "300000");
 
     const ctx = makeMockContext({
       bars: [bar0],
       derivatives: derivs,
       latestDerivatives,
-      orderBookSummaries: [liveOb],
-      latestOrderBook: liveOb,
-      liquidations: [liveLiq],
-      recentLiquidations: [liveLiq],
     });
 
     render(
@@ -408,8 +325,6 @@ describe("PerpMicrostructurePanel telemetry readout", () => {
     expect(panel.textContent).toContain("46830.0");
     expect(panel.textContent).toContain("30.7K ($1.44B)");
     expect(panel.textContent).toContain("0.9896");
-    expect(panel.textContent).toContain("46839.3 / 46839.4");
-    expect(panel.textContent).toContain("$300.0K");
   });
 });
 

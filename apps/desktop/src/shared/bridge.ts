@@ -51,6 +51,23 @@ export interface DesktopNotificationResult {
   readonly forcedWhileDisabled?: boolean;
 }
 
+export interface EncryptedCredentialSlotSummary {
+  readonly slotId: string;
+  readonly venue: "binance" | "okx";
+  readonly label: string;
+  readonly updatedTs: number;
+  readonly encryptedWithSafeStorage: boolean;
+}
+
+export interface SaveEncryptedCredentialInput {
+  readonly slotId: string;
+  readonly venue: "binance" | "okx";
+  readonly label: string;
+  readonly apiKey: string;
+  readonly apiSecret: string;
+  readonly passphrase?: string;
+}
+
 export interface TalariaBridge {
   getConnectionConfig(): Promise<TalariaConnectionConfig>;
   setKeepDaemonOnClose(keep: boolean): Promise<void>;
@@ -61,6 +78,11 @@ export interface TalariaBridge {
   recoverDaemon?: () => Promise<TalariaConnectionConfig>;
   sendTestNotification?: (domain?: NotificationDomain) => Promise<DesktopNotificationResult>;
   consumePendingNotificationNavigation?: () => Promise<DesktopNotificationTarget | null>;
+  listCredentialSlots?: () => Promise<readonly EncryptedCredentialSlotSummary[]>;
+  saveCredentialSlot?: (
+    input: SaveEncryptedCredentialInput,
+  ) => Promise<EncryptedCredentialSlotSummary>;
+  deleteCredentialSlot?: (slotId: string) => Promise<boolean>;
   onKeepDaemonOnCloseChanged?: (listener: (keep: boolean) => void) => () => void;
   onNotificationNavigate?: (listener: (target: DesktopNotificationTarget) => void) => () => void;
   onDaemonStatusChanged?: (listener: (status: DesktopDaemonStatus) => void) => () => void;
@@ -77,6 +99,9 @@ export const TALARIA_IPC_CHANNELS = {
   RECOVER_DAEMON: "talaria:recoverDaemon",
   SEND_TEST_NOTIFICATION: "talaria:sendTestNotification",
   CONSUME_PENDING_NOTIFICATION_NAVIGATION: "talaria:consumePendingNotificationNavigation",
+  CREDENTIAL_LIST_SLOTS: "talaria:credential:listSlots",
+  CREDENTIAL_SET: "talaria:credential:set",
+  CREDENTIAL_DELETE: "talaria:credential:delete",
   KEEP_DAEMON_ON_CLOSE_CHANGED: "talaria:keepDaemonOnCloseChanged",
   NOTIFICATION_NAVIGATE: "talaria:notificationNavigate",
   DAEMON_STATUS_CHANGED: "talaria:daemonStatusChanged",

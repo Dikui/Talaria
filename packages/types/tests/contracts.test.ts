@@ -28,15 +28,10 @@ import {
   IndicatorAlertConditionSchema,
   IndicatorOperandSchema,
   InstrumentSchema,
-  LIQUIDATION_SIDES,
-  LIQUIDATION_SOURCES,
-  LiquidationRecordSchema,
   LocalDatasetSummarySchema,
   MarketBriefingSchema,
-  MicrostructureCoverageNoticeSchema,
   migrateLegacyOutputSource,
   ObservationWatchlistSchema,
-  OrderBookSummaryRecordSchema,
   OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginDescriptorSchema,
@@ -335,180 +330,38 @@ describe("@talaria/types domain contracts and schemas", () => {
     expect(checkPorts(null, null)).toBe(true);
   });
 
-  it("validates LiquidationRecord, OrderBookSummaryRecord, MicrostructureCoverageNotice, extended FeedStreamStatus, CoreEvent, and Port contracts", () => {
-    expect(LIQUIDATION_SIDES).toEqual(["long", "short"]);
-    expect(LIQUIDATION_SOURCES).toEqual(["ws", "rest"]);
-
-    const liq = LiquidationRecordSchema.parse({
+  it("validates extended FeedStreamStatus, CoreEvent, and Port contracts", () => {
+    const barsStatus = FeedStreamStatusSchema.parse({
+      streamKey: "bars:OKX:BTC-USDT-SWAP:1m",
       instrumentId: "OKX:BTC-USDT-SWAP",
-      tsEvent: 1_700_000_000_000,
-      tsAvailable: 1_700_000_000_120,
-      side: "long",
-      price: "50000.5",
-      qty: "2.5",
-      notional: "125001.25",
-      source: "ws",
-      eventId: "okx-liq-1",
-      revision: 1,
-    });
-    expect(liq.side).toBe("long");
-    expect(() =>
-      LiquidationRecordSchema.parse({
-        instrumentId: "OKX:BTC-USDT-SWAP",
-        tsEvent: 1_700_000_000_000,
-        tsAvailable: 1_700_000_000_120,
-        side: "invalid",
-        price: "50000.5",
-        qty: "2.5",
-        notional: "125001.25",
-        source: "ws",
-      }),
-    ).toThrow();
-    expect(() =>
-      LiquidationRecordSchema.parse({
-        instrumentId: "OKX:BTC-USDT-SWAP",
-        tsEvent: 1_700_000_000_000,
-        tsAvailable: 1_700_000_000_120,
-        side: "short",
-        price: 50000.5,
-        qty: "2.5",
-        notional: "125001.25",
-        source: "rest",
-      }),
-    ).toThrow();
-
-    const ob = OrderBookSummaryRecordSchema.parse({
-      instrumentId: "OKX:BTC-USDT-SWAP",
-      tsEvent: 1_700_000_000_000,
-      tsAvailable: 1_700_000_000_050,
-      bestBid: "50000.0",
-      bestAsk: "50000.5",
-      spreadBps: "0.1",
-      bidDepth05Pct: "1500000",
-      askDepth05Pct: "1400000",
-      obi05Pct: "0.03448276",
-      bidDepth20Pct: "8500000",
-      askDepth20Pct: "7900000",
-      obi20Pct: "0.03658537",
-      wallBandPct: "0.05",
-      bidWallPrice: "49800.0",
-      bidWallNotional: "3200000",
-      askWallPrice: "50250.0",
-      askWallNotional: "2900000",
-      revision: 1,
-    });
-    expect(ob.spreadBps).toBe("0.1");
-
-    const notice = MicrostructureCoverageNoticeSchema.parse({
-      instrumentId: "OKX:BTC-USDT-SWAP",
-      venue: "okx",
-      earliestLiquidationTs: 1_700_000_000_000,
-      latestLiquidationTs: 1_700_000_060_000,
-      earliestOrderBookTs: 1_700_000_000_000,
-      latestOrderBookTs: 1_700_000_060_000,
-      liquidationNote: "OKX WS + recent REST",
-      orderBookNote: "OKX L2 books 1m",
-    });
-    expect(notice.venue).toBe("okx");
-
-    const liqStatus = FeedStreamStatusSchema.parse({
-      streamKey: "liq:OKX:BTC-USDT-SWAP",
-      instrumentId: "OKX:BTC-USDT-SWAP",
-      kind: "liquidations",
+      timeframe: "1m",
+      kind: "bars",
       mode: "LIVE",
       reconnectAttempt: 0,
       gapCount: 0,
       updatedTs: 1_700_000_000_000,
     });
-    const obStatus = FeedStreamStatusSchema.parse({
-      streamKey: "ob:OKX:BTC-USDT-SWAP",
+    const derivStatus = FeedStreamStatusSchema.parse({
+      streamKey: "deriv:OKX:BTC-USDT-SWAP",
       instrumentId: "OKX:BTC-USDT-SWAP",
-      kind: "orderbook_summary",
+      kind: "derivatives",
       mode: "LIVE",
       reconnectAttempt: 0,
       gapCount: 0,
       updatedTs: 1_700_000_000_000,
     });
-    expect([liqStatus.kind, obStatus.kind]).toEqual(["liquidations", "orderbook_summary"]);
-
-    const pitOpts = PitQueryOptionsSchema.parse({
-      instrumentId: "OKX:BTC-USDT-SWAP",
-      timeframe: "1m",
-      cutoffTs: 1_700_000_060_000,
-      limitBars: 100,
-      includeDerivatives: false,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
-    });
-    expect(pitOpts.includeLiquidations).toBe(true);
-    expect(pitOpts.includeOrderBookSummaries).toBe(true);
-
-    const viewWithMicro: PointInTimeView = {
-      instrument: {
-        instrumentId: "OKX:BTC-USDT-SWAP",
-        venue: "okx",
-        symbol: "BTC/USDT:USDT",
-        baseAsset: "BTC",
-        quoteAsset: "USDT",
-        contractType: "perpetual",
-        priceTick: assertDecimalStr("0.1"),
-        qtyStep: assertDecimalStr("0.01"),
-        priceScale: 1,
-        qtyScale: 2,
-        active: true,
-      },
-      timeframe: "1m",
-      cutoffTs: 1_700_000_060_000,
-      bars: [],
-      derivatives: [],
-      liquidations: [liq],
-      orderBookSummaries: [ob],
-    };
-    expect(viewWithMicro.liquidations).toHaveLength(1);
-    expect(viewWithMicro.orderBookSummaries).toHaveLength(1);
-
-    const snap = EvidenceSnapshotSchema.parse({
-      snapshotId: "snap-micro-1",
-      instrumentId: "OKX:BTC-USDT-SWAP",
-      timeframe: "1m",
-      cutoffTs: 1_700_000_060_000,
-      reason: "MANUAL_VIEW",
-      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      createdTs: 1_700_000_060_500,
-      barCount: 0,
-      derivativeCount: 0,
-      liquidationCount: 1,
-      orderBookSummaryCount: 1,
-    });
-    expect(snap.liquidationCount).toBe(1);
-    expect(snap.orderBookSummaryCount).toBe(1);
+    expect([barsStatus.kind, derivStatus.kind]).toEqual(["bars", "derivatives"]);
 
     const events: CoreEvent[] = [
-      { type: "market.liquidation", tsUtc: 1_700_000_000_120, record: liq },
-      { type: "market.orderbook_summary", tsUtc: 1_700_000_000_050, record: ob },
       { type: "streams.pinned_updated", tsUtc: 1_700_000_001_000, instrumentIds: ["OKX:BTC-USDT-SWAP"] },
     ];
-    expect(events.map((e) => e.type)).toEqual([
-      "market.liquidation",
-      "market.orderbook_summary",
-      "streams.pinned_updated",
-    ]);
+    expect(events.map((e) => e.type)).toEqual(["streams.pinned_updated"]);
 
-    const checkOptionalPortMethods = (
-      data: DataFoundationPort | null,
-      core: DeterministicCorePort | null,
-    ) => ({
-      hasSubscribeLiq: data?.subscribeLiquidations,
-      hasSubscribeOb: data?.subscribeOrderBookSummaries,
-      hasLatestOb: data?.getLatestOrderBookSummary,
-      hasRecentLiq: data?.getRecentLiquidations,
-      hasCoverage: data?.getMicrostructureCoverage,
-      hasOnLiq: data?.onLiquidationTick,
-      hasOnOb: data?.onOrderBookSummaryTick,
+    const checkOptionalPortMethods = (core: DeterministicCorePort | null) => ({
       hasListPinned: core?.listPinnedCollectors,
       hasSetPinned: core?.setPinnedCollectors,
     });
-    expect(checkOptionalPortMethods(null, null).hasListPinned).toBeUndefined();
+    expect(checkOptionalPortMethods(null).hasListPinned).toBeUndefined();
   });
 
   it("validates incremental download preset, LocalDatasetSummary, SyncLocalDatasetsInput, IncrementalSyncResult, and DataFoundationPort sync methods", () => {
@@ -639,26 +492,9 @@ describe("@talaria/types domain contracts and schemas", () => {
           summaryNote: "1,440-point Rubik cap",
         },
       ],
-      microstructure: [
-        {
-          kind: "liquidations",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime only",
-        },
-        {
-          kind: "orderbook_summary",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime 1m snapshots only",
-        },
-      ],
       summaryNote: "OKX venue capability",
     });
     expect(cap.venue).toBe("okx");
-    expect(cap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(true);
 
     const cov = DerivativeCoverageSummarySchema.parse({
       kind: "open_interest",
@@ -730,9 +566,7 @@ describe("@talaria/types domain contracts and schemas", () => {
       instrumentCount: 1,
       barCount: 200,
       derivativeCount: 12,
-      liquidationCount: 3,
-      orderBookSummaryCount: 2,
-      totalRowCount: 217,
+      totalRowCount: 212,
       bytesOnDisk: 32768,
       maxRetentionDays: 7,
       maxBarsPerInstrument: 1000,
@@ -742,21 +576,19 @@ describe("@talaria/types domain contracts and schemas", () => {
 
     const cleared = ClearViewingCacheResultSchema.parse({
       clearedInstrumentIds: ["BINANCE:SOL-USDT-PERP"],
-      clearedRowCount: 217,
+      clearedRowCount: 212,
       remainingStats: {
         instrumentIds: [],
         instrumentCount: 0,
         barCount: 0,
         derivativeCount: 0,
-        liquidationCount: 0,
-        orderBookSummaryCount: 0,
         totalRowCount: 0,
         bytesOnDisk: 4096,
         maxRetentionDays: 7,
         maxBarsPerInstrument: 1000,
       },
     });
-    expect(cleared.clearedRowCount).toBe(217);
+    expect(cleared.clearedRowCount).toBe(212);
 
     const deleted = DeleteArchivedDatasetResultSchema.parse({
       instrumentId: "OKX:BTC-USDT-PERP",

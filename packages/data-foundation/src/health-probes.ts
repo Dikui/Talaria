@@ -1,14 +1,3 @@
-import type {
-  AnomalyListFilter,
-  ComponentCheckStatus,
-  HealthReader,
-  HealthReporter,
-  SystemAnomalyRecord,
-} from "@talaria/types";
-
-export const CLOCK_SKEW_WARN_MS = 2_000;
-export const CLOCK_SKEW_ERROR_MS = 5_000;
-export const DEFAULT_CLOCK_SKEW_INTERVAL_MS = 300_000;
 export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
 export const MIN_RATE_LIMIT_BACKOFF_MS = 5_000;
 
@@ -252,121 +241,10 @@ export function parseBinanceUsedWeightHeaders(
   return Array.from(byHeader.values());
 }
 
-/**
- * Evaluates local vs exchange clock drift and emits or resolves `NET_CLOCK_SKEW`.
- * Returns whether `NET_CLOCK_SKEW` is currently active after this evaluation.
- */
-export function reportClockSkewCheck(params: {
-  readonly health: HealthReporter;
-  readonly venue: string;
-  readonly serverTimeMs: number;
-  readonly localTs: number;
-  readonly wasActive: boolean;
-}): boolean {
-  const { health, venue, serverTimeMs, localTs, wasActive } = params;
-  const driftMs = Math.abs(serverTimeMs - localTs);
-  const streamKey = `${venue}:clock`;
-  const componentId = `clock:${venue}`;
-
-  if (driftMs > CLOCK_SKEW_ERROR_MS) {
-    health.reportAnomaly({
-      code: "NET_CLOCK_SKEW",
-      category: "network",
-      severity: "error",
-      sourceLayer: "data-foundation",
-      venue,
-      streamKey,
-      ts: localTs,
-      message: `Clock skew ${driftMs}ms exceeds 5000ms threshold against ${venue} server time`,
-      metadata: { componentId, driftMs, serverTimeMs, localTs },
-    });
-    health.recordComponentCheck({
-      componentId,
-      sourceLayer: "data-foundation",
-      status: "warn",
-      venue,
-      streamKey,
-      checkedTs: localTs,
-      message: `Clock skew ${driftMs}ms (>5000ms)`,
-      details: { driftMs, severity: "error" },
-    });
-    return true;
-  }
-
-  if (driftMs > CLOCK_SKEW_WARN_MS) {
-    health.reportAnomaly({
-      code: "NET_CLOCK_SKEW",
-      category: "network",
-      severity: "warn",
-      sourceLayer: "data-foundation",
-      venue,
-      streamKey,
-      ts: localTs,
-      message: `Clock skew ${driftMs}ms exceeds 2000ms threshold against ${venue} server time`,
-      metadata: { componentId, driftMs, serverTimeMs, localTs },
-    });
-    health.recordComponentCheck({
-      componentId,
-      sourceLayer: "data-foundation",
-      status: "warn",
-      venue,
-      streamKey,
-      checkedTs: localTs,
-      message: `Clock skew ${driftMs}ms (>2000ms)`,
-      details: { driftMs, severity: "warn" },
-    });
-    return true;
-  }
-
-  if (wasActive) {
-    health.resolveAnomaly({
-      code: "NET_CLOCK_SKEW",
-      venue,
-      streamKey,
-      ts: localTs,
-      reason: "clock_skew_within_threshold",
-    });
-  }
-  const passStatus: ComponentCheckStatus = "pass";
-  health.recordComponentCheck({
-    componentId,
-    sourceLayer: "data-foundation",
-    status: passStatus,
-    venue,
-    streamKey,
-    checkedTs: localTs,
-    details: { driftMs },
-  });
-  return false;
-}
-
 export function extractVenueFromInstrumentId(instrumentId: string): string | undefined {
   const idx = instrumentId.indexOf(":");
   if (idx <= 0) {
     return undefined;
   }
   return instrumentId.slice(0, idx).toLowerCase();
-}
-
-export function isHealthReader(
-  health: HealthReporter,
-): health is HealthReporter & HealthReader {
-  return typeof (health as Partial<HealthReader>).listAnomalies === "function";
-}
-
-export function listActiveHealthAnomalies(
-  health: HealthReporter,
-  filter?: Omit<AnomalyListFilter, "status">,
-): readonly SystemAnomalyRecord[] {
-  if (!isHealthReader(health)) {
-    return [];
-  }
-  try {
-    return health.listAnomalies({
-      ...(filter ?? {}),
-      status: "active",
-    });
-  } catch {
-    return [];
-  }
 }

@@ -39,9 +39,37 @@ export {
 } from "./coverage-guard.js";
 export {
   ResearchJobManager,
+  type BacktestJobRunner,
   type ResearchJobManagerOptions,
   type ResearchJobScanner,
 } from "./job-manager.js";
+export {
+  AgentReplayCancelledError,
+  AgentReplayConflictError,
+  AgentReplayManager,
+  AgentReplayNotFoundError,
+  AgentReplayRunStepper,
+  BacktestCancelledError,
+  BacktestEngine,
+  BacktestMatchingAdapter,
+  BacktestPreFlightAuditError,
+  computeAtrDecimal,
+  computeBacktestMetrics,
+  computeMonteCarloSummary,
+  computeSixDimWaterfall,
+  decideBuiltInStochastic,
+  decideViaLlmEndpoint,
+  sanitizeAgentReplayRequest,
+  type AgentReplayManagerOptions,
+  type BacktestEngineOptions,
+  type BacktestPendingOrder,
+  type BacktestRejectedOrder,
+  type BacktestRunOptions,
+  type BacktestSignal,
+  type BacktestSignalGenerator,
+  type BacktestSimulatedFill,
+  type StepAdvanceOutcome,
+} from "./backtest/index.js";
 export {
   ResearchScanCancelledError,
   ResearchScanner,

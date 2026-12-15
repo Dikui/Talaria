@@ -1,8 +1,6 @@
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
-  LiquidationRecordSchema,
-  OrderBookSummaryRecordSchema,
   TIMEFRAMES,
   addDec,
   assertDecimalStr,
@@ -17,9 +15,7 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
   type MarketTickEvent,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -402,19 +398,10 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     }
   }
 
-  const { liquidations, orderBookSummaries } = generateMicrostructureFixtures({
-    btcBars: btc1mSeries.bars,
-    ethBars: eth1mSeries.bars,
-    btcTick,
-    ethTick,
-  });
-
   return {
     payload: {
       bars: allBars,
       derivatives,
-      liquidations,
-      orderBookSummaries,
       discoverableInstruments: [...BINANCE_EXCHANGE_MARKETS, ...OKX_EXCHANGE_MARKETS],
       fallbackBarGenerator: (instrument, timeframe) =>
         generateInstrumentDemoBars(instrument, timeframe, cutoffTs, DEMO_BAR_COUNT),
@@ -423,235 +410,6 @@ export function buildDefaultDemoFixtures(baseTs: number = DEMO_BASE_TS): DemoFix
     lastBtcBarTs: btc1mSeries.lastTs,
     lastBtcClose: btc1mSeries.lastClose,
   };
-}
-
-function buildOrderBookSummaryRecord(params: {
-  readonly instrumentId: string;
-  readonly tsEvent: number;
-  readonly tsAvailable: number;
-  readonly anchorPrice: DecimalStr;
-  readonly priceTick: DecimalStr;
-  readonly spreadStep: DecimalStr;
-  readonly bidDepth05Pct: DecimalStr;
-  readonly askDepth05Pct: DecimalStr;
-  readonly bidWallPrice: DecimalStr;
-  readonly bidWallNotional: DecimalStr;
-  readonly askWallPrice: DecimalStr;
-  readonly askWallNotional: DecimalStr;
-}): OrderBookSummaryRecord {
-  const bestBid = roundToTick(
-    subDec(params.anchorPrice, divDec(params.spreadStep, assertDecimalStr("2"))),
-    params.priceTick,
-    "floor",
-  );
-  const bestAsk = addDec(bestBid, params.spreadStep);
-  const spreadBps = assertDecimalStr(
-    ((Number(params.spreadStep) / Number(params.anchorPrice)) * 10_000).toFixed(2),
-  );
-  const obi05Pct = assertDecimalStr(
-    (
-      (Number(params.bidDepth05Pct) - Number(params.askDepth05Pct)) /
-      (Number(params.bidDepth05Pct) + Number(params.askDepth05Pct))
-    ).toFixed(4),
-  );
-  const bidDepth20Pct = mulDec(params.bidDepth05Pct, assertDecimalStr("3.8"));
-  const askDepth20Pct = mulDec(params.askDepth05Pct, assertDecimalStr("3.6"));
-  const obi20Pct = assertDecimalStr(
-    (
-      (Number(bidDepth20Pct) - Number(askDepth20Pct)) /
-      (Number(bidDepth20Pct) + Number(askDepth20Pct))
-    ).toFixed(4),
-  );
-
-  return OrderBookSummaryRecordSchema.parse({
-    instrumentId: params.instrumentId,
-    tsEvent: params.tsEvent,
-    tsAvailable: params.tsAvailable,
-    bestBid,
-    bestAsk,
-    spreadBps,
-    bidDepth05Pct: params.bidDepth05Pct,
-    askDepth05Pct: params.askDepth05Pct,
-    obi05Pct,
-    bidDepth20Pct,
-    askDepth20Pct,
-    obi20Pct,
-    wallBandPct: assertDecimalStr("0.05"),
-    bidWallPrice: params.bidWallPrice,
-    bidWallNotional: params.bidWallNotional,
-    askWallPrice: params.askWallPrice,
-    askWallNotional: params.askWallNotional,
-  });
-}
-
-function generateMicrostructureFixtures(params: {
-  readonly btcBars: readonly BarRecord[];
-  readonly ethBars: readonly BarRecord[];
-  readonly btcTick: DecimalStr;
-  readonly ethTick: DecimalStr;
-}): {
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
-} {
-  const liquidations: LiquidationRecord[] = [];
-  const orderBookSummaries: OrderBookSummaryRecord[] = [];
-
-  const microTargets = [
-    {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      bars: params.btcBars,
-      priceTick: params.btcTick,
-      spreadStep: assertDecimalStr("2.5"),
-      bidWallBase: assertDecimalStr("49940.0"),
-      askWallBase: assertDecimalStr("50350.0"),
-      spoofPrice: assertDecimalStr("49810.0"),
-      notionalMult: assertDecimalStr("0.92"),
-    },
-    {
-      instrumentId: "OKX:BTC-USDT-PERP",
-      bars: params.btcBars,
-      priceTick: params.btcTick,
-      spreadStep: assertDecimalStr("2.0"),
-      bidWallBase: assertDecimalStr("49950.0"),
-      askWallBase: assertDecimalStr("50340.0"),
-      spoofPrice: assertDecimalStr("49820.0"),
-      notionalMult: assertDecimalStr("1"),
-    },
-    {
-      instrumentId: "BINANCE:ETH-USDT-PERP",
-      bars: params.ethBars,
-      priceTick: params.ethTick,
-      spreadStep: assertDecimalStr("0.15"),
-      bidWallBase: assertDecimalStr("2997.00"),
-      askWallBase: assertDecimalStr("3020.40"),
-      spoofPrice: assertDecimalStr("2989.00"),
-      notionalMult: assertDecimalStr("0.75"),
-    },
-    {
-      instrumentId: "OKX:ETH-USDT-PERP",
-      bars: params.ethBars,
-      priceTick: params.ethTick,
-      spreadStep: assertDecimalStr("0.15"),
-      bidWallBase: assertDecimalStr("2997.00"),
-      askWallBase: assertDecimalStr("3020.40"),
-      spoofPrice: assertDecimalStr("2989.00"),
-      notionalMult: assertDecimalStr("0.75"),
-    },
-    {
-      instrumentId: "BTC-USDT-PERP",
-      bars: params.btcBars,
-      priceTick: params.btcTick,
-      spreadStep: assertDecimalStr("2.0"),
-      bidWallBase: assertDecimalStr("49950.0"),
-      askWallBase: assertDecimalStr("50340.0"),
-      spoofPrice: assertDecimalStr("49820.0"),
-      notionalMult: assertDecimalStr("1"),
-    },
-  ] as const;
-
-  const liqSchedule = [
-    { barIdx: 10, side: "long" as const, rawNotional: "220000", useLow: true },
-    { barIdx: 18, side: "short" as const, rawNotional: "48000", useLow: false },
-    { barIdx: 26, side: "short" as const, rawNotional: "260000", useLow: false },
-    { barIdx: 39, side: "long" as const, rawNotional: "210000", useLow: true },
-    { barIdx: 55, side: "short" as const, rawNotional: "320000", useLow: false },
-  ] as const;
-
-  for (const target of microTargets) {
-    for (const item of liqSchedule) {
-      const bar = target.bars[item.barIdx];
-      if (!bar) continue;
-      const price = item.useLow ? bar.low : bar.high;
-      const notional = roundToTick(
-        mulDec(assertDecimalStr(item.rawNotional), target.notionalMult),
-        assertDecimalStr("1"),
-        "nearest",
-      );
-      const qty = roundToTick(divDec(notional, price), assertDecimalStr("0.001"), "nearest");
-      liquidations.push(
-        LiquidationRecordSchema.parse({
-          instrumentId: target.instrumentId,
-          tsEvent: bar.tsEvent + 15_000,
-          tsAvailable: bar.tsEvent + 15_500,
-          side: item.side,
-          price,
-          qty,
-          notional,
-          source: target.instrumentId.startsWith("BINANCE:") ? "ws" : "rest",
-          eventId: `demo-liq-${target.instrumentId}-${item.barIdx}`,
-        }),
-      );
-    }
-
-    const totalBars = target.bars.length;
-    for (let idx = Math.max(0, totalBars - 20); idx < totalBars; idx += 1) {
-      const bar = target.bars[idx]!;
-      const isPersistentWindow = idx >= totalBars - 5;
-      const isSpoofMinute = idx === totalBars - 8;
-      const bestBidRef = roundToTick(
-        subDec(bar.close, divDec(target.spreadStep, assertDecimalStr("2"))),
-        target.priceTick,
-        "floor",
-      );
-      const bestAskRef = addDec(bestBidRef, target.spreadStep);
-      const wave = Math.sin((idx - 40) * 0.45);
-      const bidDepth05 = roundToTick(
-        mulDec(assertDecimalStr(String(Math.round(950_000 + wave * 240_000))), target.notionalMult),
-        assertDecimalStr("1"),
-        "nearest",
-      );
-      const askDepth05 = roundToTick(
-        mulDec(assertDecimalStr(String(Math.round(880_000 - wave * 210_000))), target.notionalMult),
-        assertDecimalStr("1"),
-        "nearest",
-      );
-
-      const bidWallPrice = isPersistentWindow
-        ? target.bidWallBase
-        : isSpoofMinute
-          ? target.spoofPrice
-          : roundToTick(
-              subDec(bestBidRef, mulDec(target.priceTick, assertDecimalStr(String(40 + (idx % 5) * 35)))),
-              target.priceTick,
-              "floor",
-            );
-      const bidWallNotional = isPersistentWindow
-        ? roundToTick(mulDec(assertDecimalStr("860000"), target.notionalMult), assertDecimalStr("1"), "nearest")
-        : isSpoofMinute
-          ? roundToTick(mulDec(assertDecimalStr("2400000"), target.notionalMult), assertDecimalStr("1"), "nearest")
-          : roundToTick(mulDec(assertDecimalStr("310000"), target.notionalMult), assertDecimalStr("1"), "nearest");
-
-      const askWallPrice = isPersistentWindow
-        ? target.askWallBase
-        : roundToTick(
-            addDec(bestAskRef, mulDec(target.priceTick, assertDecimalStr(String(50 + (idx % 4) * 40)))),
-            target.priceTick,
-            "ceil",
-          );
-      const askWallNotional = isPersistentWindow
-        ? roundToTick(mulDec(assertDecimalStr("790000"), target.notionalMult), assertDecimalStr("1"), "nearest")
-        : roundToTick(mulDec(assertDecimalStr("295000"), target.notionalMult), assertDecimalStr("1"), "nearest");
-
-      orderBookSummaries.push(
-        buildOrderBookSummaryRecord({
-          instrumentId: target.instrumentId,
-          tsEvent: bar.tsEvent + 30_000,
-          tsAvailable: bar.tsEvent + 30_200,
-          anchorPrice: bar.close,
-          priceTick: target.priceTick,
-          spreadStep: target.spreadStep,
-          bidDepth05Pct: bidDepth05,
-          askDepth05Pct: askDepth05,
-          bidWallPrice,
-          bidWallNotional,
-          askWallPrice,
-          askWallNotional,
-        }),
-      );
-    }
-  }
-
-  return { liquidations, orderBookSummaries };
 }
 
 /**
@@ -697,66 +455,6 @@ export function buildDemoTick(
       isClosed,
     }),
   };
-}
-
-export function buildDemoOrderBookSummary(
-  step: number,
-  baseBarTs: number,
-  anchorClose: DecimalStr,
-  instrumentId = "BINANCE:BTC-USDT-PERP",
-  priceTick = assertDecimalStr("0.1"),
-): OrderBookSummaryRecord {
-  const barIndex = Math.floor(step / 3) + 1;
-  const subStep = step % 3;
-  const tsEvent = baseBarTs + barIndex * 60_000 + subStep * 15_000;
-  return buildOrderBookSummaryRecord({
-    instrumentId,
-    tsEvent,
-    tsAvailable: tsEvent + 250,
-    anchorPrice: anchorClose,
-    priceTick,
-    spreadStep: assertDecimalStr("2.0"),
-    bidDepth05Pct: assertDecimalStr(String(960_000 + (step % 5) * 45_000)),
-    askDepth05Pct: assertDecimalStr(String(840_000 + ((step + 2) % 5) * 38_000)),
-    bidWallPrice: assertDecimalStr("49950.0"),
-    bidWallNotional: assertDecimalStr("865000"),
-    askWallPrice: assertDecimalStr("50340.0"),
-    askWallNotional: assertDecimalStr("795000"),
-  });
-}
-
-export function buildDemoLiquidation(
-  step: number,
-  baseBarTs: number,
-  anchorClose: DecimalStr,
-  instrumentId = "BINANCE:BTC-USDT-PERP",
-  priceTick = assertDecimalStr("0.1"),
-): LiquidationRecord {
-  const barIndex = Math.floor(step / 3) + 1;
-  const subStep = step % 3;
-  const tsEvent = baseBarTs + barIndex * 60_000 + subStep * 15_000 + 2_000;
-  const side = step % 2 === 0 ? "long" : "short";
-  const price = roundToTick(
-    side === "long"
-      ? subDec(anchorClose, assertDecimalStr("18.0"))
-      : addDec(anchorClose, assertDecimalStr("22.0")),
-    priceTick,
-    "nearest",
-  );
-  const notional = assertDecimalStr(step % 6 === 0 ? "185000" : "42000");
-  const qty = roundToTick(divDec(notional, price), assertDecimalStr("0.001"), "nearest");
-
-  return LiquidationRecordSchema.parse({
-    instrumentId,
-    tsEvent,
-    tsAvailable: tsEvent + 300,
-    side,
-    price,
-    qty,
-    notional,
-    source: "ws",
-    eventId: `demo-live-liq-${instrumentId}-${step}`,
-  });
 }
 
 export type DemoHealthFaultScenario =

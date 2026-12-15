@@ -3,6 +3,7 @@ import type { PaneAxis } from '../model/indicator';
 import type { SeriesSpec } from '../model/series';
 import type { Fill, Background, PriceLine } from '../model/scene';
 import type { DrawingLine, DrawingBox, DrawingLabel, DrawingPolyline, DrawingLinefill, DrawingTable } from '../model/drawings';
+import type { TradeExecution } from '../model/trades';
 import type { InputSchema, InputValue } from '../model/inputs';
 import type { VisibleRange, IndicatorStatus } from '../ports/IChartRenderer';
 import type { BarRange } from '../ports/MarketDataFeed';
@@ -36,6 +37,7 @@ export interface NativeIndicatorOutput {
     polylines?: DrawingPolyline[];
     linefills?: DrawingLinefill[];
     tables?: DrawingTable[];
+    trades?: TradeExecution[];
 }
 
 /** Services the host gives a running native indicator. */
