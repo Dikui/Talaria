@@ -4,12 +4,15 @@ import {
   assertDecimalStr,
   type HealthReader,
   type Instrument,
+  type InstrumentHealthStatus,
   type PositionRound,
+  type SystemHealthSummary,
   type TradePlanPayload,
 } from "@talaria/types";
 import {
   TwoPhaseLedger,
   createDefaultSubAccountConfig,
+  evaluateHealthGate,
   evaluateRiskPipeline,
 } from "../src/execution/index.js";
 
@@ -491,5 +494,282 @@ describe("7-Step Deterministic Risk Guard", () => {
     });
     expect(allowAuto.status).toBe("ALLOW");
     expect(allowAuto.approvedPlan?.principal).toBe("EXTERNAL_AGENT");
+  });
+
+  it("blocks EXTERNAL_AGENT on degraded/unhealthy system or instrument health while preserving HUMAN mild-degraded tolerance", () => {
+    const ledger = new TwoPhaseLedger();
+    const btc = makeInstrument();
+    const autoPaper = createDefaultSubAccountConfig("paper-agent-lab", 1_700_000_000_000, {
+      mode: "paper",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+      maxDailyAutonomousTrades: 10,
+      maxHourlyAutonomousTrades: 5,
+    });
+    const humanPaper = createDefaultSubAccountConfig("paper-human", 1_700_000_000_000, {
+      mode: "paper",
+    });
+    ledger.ensureSubAccount(autoPaper);
+    ledger.ensureSubAccount(humanPaper);
+
+    const makeSummary = (overrides: Partial<SystemHealthSummary> = {}): SystemHealthSummary => ({
+      ...NOOP_HEALTH_READER.getSummary(),
+      ...overrides,
+    });
+    const makeInstHealth = (
+      overrides: Partial<InstrumentHealthStatus> = {},
+    ): InstrumentHealthStatus => ({
+      ...NOOP_HEALTH_READER.getInstrumentHealth(btc.instrumentId),
+      ...overrides,
+    });
+
+    let currentSummary = makeSummary();
+    let currentInstHealth = makeInstHealth();
+    const dynamicHealth: HealthReader = {
+      ...NOOP_HEALTH_READER,
+      getSummary: () => currentSummary,
+      getInstrumentHealth: (instrumentId) => ({ ...currentInstHealth, instrumentId }),
+    };
+
+    // 1. Direct evaluateHealthGate checks
+    currentInstHealth = makeInstHealth({
+      status: "degraded",
+      pauseAlerts: false,
+      degradedNotice: "[WARN] NET_WS_RECONNECT: reconnecting",
+      activeAnomalyCount: 1,
+    });
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader: dynamicHealth,
+        blockOnDegradedHealth: false,
+      }).allowed,
+    ).toBe(true);
+    const strictInstDegraded = evaluateHealthGate({
+      instrumentId: btc.instrumentId,
+      healthReader: dynamicHealth,
+      blockOnDegradedHealth: true,
+    });
+    expect(strictInstDegraded.allowed).toBe(false);
+    expect(strictInstDegraded.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // Non-empty degradedNotice even with status="healthy" is blocked when blockOnDegradedHealth=true
+    currentInstHealth = makeInstHealth({
+      status: "healthy",
+      degradedNotice: "Residual degradation notice",
+    });
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader: dynamicHealth,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // Global system degraded (e.g. another venue/component) blocks blockOnDegradedHealth=true
+    currentInstHealth = makeInstHealth();
+    currentSummary = makeSummary({
+      status: "degraded",
+      counts: {
+        ...NOOP_HEALTH_READER.getSummary().counts,
+        activeTotal: 1,
+        bySeverity: { info: 0, warn: 1, error: 0, critical: 0 },
+        byCategory: {
+          ...NOOP_HEALTH_READER.getSummary().counts.byCategory,
+          rate_limit: 1,
+        },
+      },
+      summaryNotice: "[WARN] RATE_LIMIT_APPROACHING: okx weight 85%",
+    });
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader: dynamicHealth,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // ComponentHealthCheck warn also blocks blockOnDegradedHealth=true
+    currentSummary = makeSummary({
+      checks: [
+        {
+          componentId: "stream:BINANCE:BTC-USDT-PERP:1m",
+          sourceLayer: "data-foundation",
+          status: "warn",
+          checkedTs: 1_700_000_000_000,
+          message: "Backfilling gap",
+        },
+      ],
+    });
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader: dynamicHealth,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // 2. HUMAN in mild degraded stays ALLOWED; EXTERNAL_AGENT is DENIED (new entry & add-on)
+    currentInstHealth = makeInstHealth({
+      status: "degraded",
+      pauseAlerts: false,
+      degradedNotice: "[WARN] RATE_LIMIT_APPROACHING: weight 85%",
+      activeAnomalyCount: 1,
+    });
+    currentSummary = makeSummary({
+      status: "degraded",
+      summaryNotice: "[WARN] RATE_LIMIT_APPROACHING: weight 85%",
+    });
+
+    const humanMildDegraded = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-human" }),
+      instrument: btc,
+      subAccount: humanPaper,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: dynamicHealth,
+    });
+    expect(humanMildDegraded.status).toBe("ALLOW");
+
+    const agentDegradedEntry = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-agent-lab", source: "AI" }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: dynamicHealth,
+    });
+    expect(agentDegradedEntry.status).toBe("DENY");
+    expect(agentDegradedEntry.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // Seed an active profitable round and verify EXTERNAL_AGENT add-on is also blocked on degraded
+    ledger.saveRound(
+      {
+        roundId: "round-profit-1",
+        subAccountId: "paper-agent-lab",
+        instrumentId: btc.instrumentId,
+        direction: "long",
+        mode: "paper",
+        marginMode: "isolated",
+        status: "ACTIVE_PROTECTED",
+        source: "AI",
+        entryAvgPrice: assertDecimalStr("50000"),
+        plannedEntryPrice: assertDecimalStr("50000"),
+        currentQty: assertDecimalStr("0.08"),
+        peakQty: assertDecimalStr("0.08"),
+        lastEntrySliceQty: assertDecimalStr("0.08"),
+        addOnCount: 0,
+        stopLossPrice: assertDecimalStr("49000"),
+        initialStopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [],
+        openedTs: 1_700_000_000_000,
+        firstFillTs: 1_700_000_000_000,
+        leverage: 10,
+        lockedMargin: assertDecimalStr("400"),
+        plannedRiskAmount: assertDecimalStr("80"),
+        initialRiskAmount: assertDecimalStr("80"),
+        realizedPnl: assertDecimalStr("0"),
+        unrealizedPnl: assertDecimalStr("80"),
+        totalFees: assertDecimalStr("1"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        slippageCost: assertDecimalStr("0"),
+        latencyDriftCost: assertDecimalStr("0"),
+        interventionCount: 0,
+        complianceStatus: "COMPLIANT",
+        ledgerSeq: 1,
+      },
+      1_700_000_000_000,
+    );
+
+    const agentDegradedAddOn = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: "paper-agent-lab",
+        source: "AI",
+        isAddOn: true,
+        entryPrice: assertDecimalStr("51000"),
+        stopLossPrice: assertDecimalStr("50000"),
+        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "fixed_qty",
+        fixedQty: assertDecimalStr("0.03"),
+      }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("51000"),
+      markPrice: assertDecimalStr("51000"),
+      nowTs: 1_700_000_001_000,
+      ledger,
+      healthReader: dynamicHealth,
+    });
+    expect(agentDegradedAddOn.status).toBe("DENY");
+    expect(agentDegradedAddOn.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // 3. Unhealthy / pauseAlerts blocks both HUMAN and EXTERNAL_AGENT with INSTRUMENT_HEALTH_UNSAFE
+    currentInstHealth = makeInstHealth({
+      status: "unhealthy",
+      pauseAlerts: true,
+      degradedNotice: "[ERROR] STREAM_STALE",
+      activeAnomalyCount: 1,
+    });
+    currentSummary = makeSummary({
+      status: "unhealthy",
+      summaryNotice: "[ERROR] STREAM_STALE",
+    });
+    const agentUnhealthy = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: "paper-agent-lab",
+        source: "AI",
+        isAddOn: true,
+        entryPrice: assertDecimalStr("51000"),
+        stopLossPrice: assertDecimalStr("50000"),
+        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "fixed_qty",
+        fixedQty: assertDecimalStr("0.03"),
+      }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("51000"),
+      markPrice: assertDecimalStr("51000"),
+      nowTs: 1_700_000_002_000,
+      ledger,
+      healthReader: dynamicHealth,
+    });
+    expect(agentUnhealthy.status).toBe("DENY");
+    expect(agentUnhealthy.code).toBe("INSTRUMENT_HEALTH_UNSAFE");
+
+    // 4. Recovered to healthy -> EXTERNAL_AGENT entry/add-on allowed again
+    currentInstHealth = makeInstHealth();
+    currentSummary = makeSummary();
+    const agentRecovered = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: "paper-agent-lab",
+        source: "AI",
+        isAddOn: true,
+        entryPrice: assertDecimalStr("51000"),
+        stopLossPrice: assertDecimalStr("50000"),
+        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "fixed_qty",
+        fixedQty: assertDecimalStr("0.03"),
+      }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("51000"),
+      markPrice: assertDecimalStr("51000"),
+      nowTs: 1_700_000_003_000,
+      ledger,
+      healthReader: dynamicHealth,
+    });
+    expect(agentRecovered.status).toBe("ALLOW");
   });
 });

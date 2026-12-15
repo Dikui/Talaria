@@ -456,6 +456,7 @@ export class ExecutionEngine implements ExecutionSeam {
         readonly principal?: Principal;
         readonly marketPrice?: DecimalStr;
         readonly markPrice?: DecimalStr;
+        readonly blockOnDegradedHealth?: boolean;
         readonly allowResize?: boolean;
         readonly createPendingReserve?: boolean;
       };
@@ -516,6 +517,7 @@ export class ExecutionEngine implements ExecutionSeam {
         nowTs,
         ledger: this.ledger,
         healthReader: this.healthReader,
+        blockOnDegradedHealth: candidate.blockOnDegradedHealth ?? (principal === "EXTERNAL_AGENT"),
         allowResize: candidate.allowResize,
         dailyScriptTradesCount: this.scriptDailyCount.get(dayKey) ?? 0,
         ...(dailyAutonomousTradesCount !== undefined ? { dailyAutonomousTradesCount } : {}),

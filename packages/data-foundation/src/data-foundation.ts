@@ -1433,6 +1433,10 @@ export class TalariaDataFoundation implements DataFoundation {
     return Array.from(this.feedStatuses.values());
   }
 
+  getFeedMode(): "LIVE" | "DEMO" {
+    return this.feedMode;
+  }
+
   onFeedStatus(listener: (status: FeedStreamStatus) => void): () => void {
     this.feedStatusListeners.add(listener);
     return () => {

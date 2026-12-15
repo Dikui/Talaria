@@ -5,12 +5,14 @@ import {
   type DecimalStr,
   type HealthReader,
   type Instrument,
+  type InstrumentHealthStatus,
   type PositionRound,
   type Principal,
   type RiskCheckStepResult,
   type RiskVerdict,
   type SizingDecision,
   type SubAccountConfig,
+  type SystemHealthSummary,
   type SystemTradingMode,
   type TradePlanPayload,
 } from "@talaria/types";
@@ -42,6 +44,8 @@ export interface EvaluateRiskInput {
   readonly nowTs: number;
   readonly ledger: TwoPhaseLedger;
   readonly healthReader: HealthReader;
+  /** When true, rejects `degraded` instrument/system health (default true for EXTERNAL_AGENT, false for HUMAN). */
+  readonly blockOnDegradedHealth?: boolean;
   readonly allowResize?: boolean;
   readonly dailyScriptTradesCount?: number;
   readonly dailyAutonomousTradesCount?: number;
@@ -51,6 +55,92 @@ export interface EvaluateRiskInput {
   readonly createPendingReserve?: boolean;
   readonly planIdOverride?: string;
   readonly roundIdOverride?: string;
+}
+
+export interface EvaluateHealthGateInput {
+  readonly instrumentId: string;
+  readonly healthReader: HealthReader;
+  readonly blockOnDegradedHealth?: boolean;
+}
+
+export interface HealthGateVerdict {
+  readonly allowed: boolean;
+  readonly code?: "INSTRUMENT_HEALTH_UNSAFE" | "HEALTH_DEGRADED_ENTRY_BLOCKED";
+  readonly reason: string;
+  readonly instrumentHealth: InstrumentHealthStatus;
+  readonly systemHealth: SystemHealthSummary;
+}
+
+/**
+ * Shared deterministic health gate used by both Risk Guard Step 6 and PermissionGateway.
+ * HUMAN preserves legacy semantics (blocks unhealthy / pauseAlerts); EXTERNAL_AGENT sets
+ * `blockOnDegradedHealth: true` so any degraded/unhealthy system or instrument state blocks new entries.
+ */
+export function evaluateHealthGate(input: EvaluateHealthGateInput): HealthGateVerdict {
+  const instrumentHealth = input.healthReader.getInstrumentHealth(input.instrumentId);
+  const systemHealth = input.healthReader.getSummary();
+
+  if (instrumentHealth.pauseAlerts || instrumentHealth.status === "unhealthy") {
+    return {
+      allowed: false,
+      code: "INSTRUMENT_HEALTH_UNSAFE",
+      reason:
+        instrumentHealth.degradedNotice ??
+        `Instrument ${input.instrumentId} health status is ${instrumentHealth.status}`,
+      instrumentHealth,
+      systemHealth,
+    };
+  }
+
+  if (input.blockOnDegradedHealth === true) {
+    const instNotice = instrumentHealth.degradedNotice?.trim() || null;
+    if (
+      instrumentHealth.status !== "healthy" ||
+      instrumentHealth.activeAnomalyCount > 0 ||
+      instNotice !== null
+    ) {
+      return {
+        allowed: false,
+        code: "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: instNotice
+          ? `Instrument ${input.instrumentId} health is ${instrumentHealth.status}: ${instNotice}`
+          : `Instrument ${input.instrumentId} health status is ${instrumentHealth.status}`,
+        instrumentHealth,
+        systemHealth,
+      };
+    }
+
+    const sysNotice = systemHealth.summaryNotice?.trim() || null;
+    const unhealthyCheck = systemHealth.checks.find(
+      (c) => c.status === "warn" || c.status === "fail",
+    );
+    if (
+      systemHealth.status !== "healthy" ||
+      systemHealth.counts.activeTotal > 0 ||
+      sysNotice !== null ||
+      unhealthyCheck !== undefined
+    ) {
+      const detail =
+        sysNotice ??
+        (unhealthyCheck
+          ? `component ${unhealthyCheck.componentId} (${unhealthyCheck.status})${unhealthyCheck.message ? `: ${unhealthyCheck.message}` : ""}`
+          : `${systemHealth.counts.activeTotal} active system anomaly(s)`);
+      return {
+        allowed: false,
+        code: "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: `System health is ${systemHealth.status}: ${detail}`,
+        instrumentHealth,
+        systemHealth,
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    reason: `Instrument health ${instrumentHealth.status}`,
+    instrumentHealth,
+    systemHealth,
+  };
 }
 
 export interface EvaluateBarrierIncreaseInput {
@@ -738,14 +828,19 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     });
   }
 
-  // Step 6: Instrument data health gate
-  const instHealth = healthReader.getInstrumentHealth(instrument.instrumentId);
-  if (instHealth.pauseAlerts || instHealth.status === "unhealthy") {
+  // Step 6: Instrument & system data health gate
+  const blockOnDegraded = input.blockOnDegradedHealth ?? (principal === "EXTERNAL_AGENT");
+  const healthGate = evaluateHealthGate({
+    instrumentId: instrument.instrumentId,
+    healthReader,
+    blockOnDegradedHealth: blockOnDegraded,
+  });
+  if (!healthGate.allowed) {
     return deny(
       6,
       "instrument_health_gate",
-      "INSTRUMENT_HEALTH_UNSAFE",
-      instHealth.degradedNotice ?? `Instrument ${instrument.instrumentId} health status is ${instHealth.status}`,
+      healthGate.code ?? "INSTRUMENT_HEALTH_UNSAFE",
+      healthGate.reason,
       sizing,
     );
   }
@@ -753,7 +848,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     step: 6,
     name: "instrument_health_gate",
     passed: true,
-    message: `Instrument health ${instHealth.status}`,
+    message: healthGate.reason,
   });
 
   // Step 7: Atomic two-phase pending reserve + immutable ApprovedExecutionPlan

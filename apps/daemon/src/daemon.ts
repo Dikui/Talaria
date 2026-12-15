@@ -124,6 +124,7 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
     getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives(id),
     getFeedStatuses: () => dataFoundation.getFeedStatuses(),
+    getFeedMode: () => dataFoundation.getFeedMode(),
     onFeedStatus: (listener) => dataFoundation.onFeedStatus(listener),
     onDerivativeTick: (listener) => dataFoundation.onDerivativeTick(listener),
     onBarsBackfilled: (listener) => dataFoundation.onBarsBackfilled(listener),

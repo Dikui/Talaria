@@ -1206,7 +1206,7 @@ export function createMcpServer(
     "submit_trade_plan_draft",
     {
       description:
-        "Submit an AI trade_plan ProposalDraft grounded in an EvidenceSnapshot for human review (never executes directly).",
+        "Submit an AI trade_plan ProposalDraft grounded in an EvidenceSnapshot for human review (never executes directly). Hard-blocked when system/instrument health is degraded/unhealthy or key timeframes have unrepaired data gaps.",
       inputSchema: {
         instrumentId: z.string().min(1),
         snapshotId: z.string().min(1),
@@ -1235,7 +1235,8 @@ export function createMcpServer(
   server.registerTool(
     "preview_position_sizing",
     {
-      description: "Read-only deterministic Risk Unit position sizing and leverage/liquidation preview.",
+      description:
+        "Read-only deterministic Risk Unit position sizing and leverage/liquidation preview. Blocked for EXTERNAL_AGENT when system/instrument health is degraded/unhealthy or key timeframes have unrepaired data gaps.",
       inputSchema: {
         subAccountId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -1500,7 +1501,7 @@ export function createMcpServer(
     "execute_paper_trade_plan",
     {
       description:
-        "Autonomously execute an AI trade_plan grounded in an EvidenceSnapshot ONLY on an opted-in paper sub-account (mode='paper' AND agentAutonomyMode='PAPER_AUTONOMOUS') through the 7-step deterministic Risk Guard and Two-Phase Ledger. Forbidden on live and DRAFT_ONLY accounts.",
+        "Autonomously execute an AI trade_plan grounded in an EvidenceSnapshot ONLY on an opted-in paper sub-account (mode='paper' AND agentAutonomyMode='PAPER_AUTONOMOUS') through the 7-step deterministic Risk Guard and Two-Phase Ledger. Forbidden on live and DRAFT_ONLY accounts, and hard-blocked when system/instrument health is degraded/unhealthy or key timeframes have unrepaired data gaps.",
       inputSchema: {
         instrumentId: z.string().min(1),
         snapshotId: z.string().min(1),
@@ -1530,7 +1531,7 @@ export function createMcpServer(
     "intervene_paper_position",
     {
       description:
-        "Perform a monotonic risk-reducing intervention (TIGHTEN_STOP, MOVE_TO_BREAKEVEN, CANCEL_ENTRY, REDUCE_RATIO, CLOSE_ALL) ONLY on an active round belonging to an opted-in PAPER_AUTONOMOUS paper sub-account. Stop widening is forbidden.",
+        "Perform a monotonic risk-reducing intervention (TIGHTEN_STOP, MOVE_TO_BREAKEVEN, CANCEL_ENTRY, REDUCE_RATIO, CLOSE_ALL) ONLY on an active round belonging to an opted-in PAPER_AUTONOMOUS paper sub-account (always permitted during degraded/unhealthy states as a risk-reduction escape hatch). Stop widening is forbidden.",
       inputSchema: {
         commandId: z.string().min(1),
         subAccountId: z.string().min(1).optional(),

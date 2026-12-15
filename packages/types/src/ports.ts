@@ -99,6 +99,7 @@ export interface DataFoundationPort {
     instrumentId: string,
   ): Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   getFeedStatuses?(): readonly FeedStreamStatus[];
+  getFeedMode?(): "LIVE" | "DEMO";
   onFeedStatus?(listener: (status: FeedStreamStatus) => void): () => void;
   onDerivativeTick?(listener: (record: DerivativeRecord) => void): () => void;
   onBarsBackfilled?(

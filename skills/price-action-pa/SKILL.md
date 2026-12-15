@@ -12,17 +12,19 @@ description: >-
 
 ## 0. 数据边界、三来源隔离与 ADR-0012 Phase 2 协同边界
 
-1. **按序读取上下文**：
+1. **按序读取上下文与健康/覆盖度状态**：
+   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；
    - 若由唤醒事件触发，先调用 `get_active_wakeup_focus({ markRead: true })` 获取当前聚焦 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`，再调用 `get_aggregated_context({ wakeupId })`；
-   - 否则先调用 `get_aggregated_context({ instrumentId, timeframe })` 与 `get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨周期补充更长样本时调用 `query_market_data`。
+   - 否则先调用 `get_aggregated_context({ instrumentId, timeframe })` 与 `get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨周期补充更长样本时调用 `query_market_data`；同时核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时核对 `list_local_datasets`）。
 2. **严格区分 `LIVE` vs `BACKTEST` 口径**：
    - 在 `BACKTEST` 模式下，所有 `query_market_data` 必须遵守 `tsAvailable <= cutoffTs`，绝对禁止读取或推演 `cutoffTs` 之后的任何未来 K 线；只依据已闭合 K 线（`isClosed: true`）与当期插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source = "AI"`）**：
    - 对 `HUMAN` 与 `SCRIPT` 图层/预警严格只读；任何 AI 新建标绘、市场简报与条件预警统一走 AI 写入接口（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆写、删除或干扰 `HUMAN` / `SCRIPT` 内容。
    - 若本次研判由 `WakeupEvent` 唤醒，结束前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
-4. **ADR-0012 Phase 2 协同执行与风控红线**：
-   - AI 可通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 读取模拟盘（`paper`）或实盘账户/持仓/合规日志，通过 `preview_position_sizing` 做确定性 `1R` 定仓预演，并通过 `submit_trade_plan_draft` 提交带 `snapshotId` 与 `evidenceRefs` 的 `trade_plan` 草稿供人工一键审阅批准（离线评估可调用 `submit_backtest_job` / `create_agent_replay_session`）；
-   - **绝对红线不变**：无论模拟盘还是实盘，AI（`EXTERNAL_AGENT`）**严禁直接下单成交、自批草稿、调用只减风险干预（`REDUCE_RATIO` / `MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`）或解除 `Latching Stop`**；如需按盘面气候在多策略间动态调度或走沙箱盯盘回放协议，请联合调用 `adaptive-level-commander`。
+4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
+   - AI 可通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 读取模拟盘（`paper`）或实盘账户/持仓/合规日志，在系统与标的健康且无缺口时通过 `preview_position_sizing` 做确定性 `1R` 定仓预演，并通过 `submit_trade_plan_draft` 提交带 `snapshotId` 与 `evidenceRefs` 的 `trade_plan` 草稿供人工一键审阅批准（离线评估可调用 `submit_backtest_job` / `create_agent_replay_session`）；
+   - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓；
+   - **绝对红线不变**：无论模拟盘还是实盘，AI（`EXTERNAL_AGENT`）**严禁在 `live` 或 `DRAFT_ONLY` 账户直接下单、自批草稿、调用人工 `execution.intervene`、`WIDEN_STOP` 或解除 `Latching Stop`**；如需按盘面气候在多策略间动态调度或走沙箱盯盘回放协议，请联合调用 `adaptive-level-commander`。
 
 ---
 
@@ -190,6 +192,7 @@ description: >-
 - **AI 预警（`upsert_alert`）**：[条件类型与关闭/触发语义，标注 `on_bar_close` 或确认信号]
 
 ### 5. 交易纪律自检与收盘证伪清单
+- [x] 已核验 `get_system_health({ status: "active" })` 为 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口（否则仅观望、补数或只减风险干预）
 - [x] 已仅基于已闭合 K 线与 `LIVE/BACKTEST` 允许范围内的真实数据进行研判
 - [x] 严格区分 `sweep_reclaim`（`neutral` 唤醒）与 `sweep_choch_*`（方向确认），未使用 0.3% 极窄止损
 - [x] **收盘证伪红线**：**`[精确价格]`**（已在主图用 AI 线标出；**收盘价**穿透该位即无条件作废原计划）

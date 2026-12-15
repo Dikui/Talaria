@@ -12,17 +12,19 @@ description: >-
 
 ## 0. 数据边界、来源隔离与 ADR-0012 Phase 2 协同边界
 
-1. **按序读取上下文**：
+1. **按序读取上下文与健康/覆盖度状态**：
+   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；
    - 若由唤醒触发，先调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
-   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，需要更长 K 线或更大周期时调用 `query_market_data`。
+   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，需要更长 K 线或更大周期时调用 `query_market_data`；同时核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时核对 `list_local_datasets`）。
 2. **严格遵守 `LIVE` vs `BACKTEST` 口径**：
    - 在 `BACKTEST` 模式下，绝对不读取或推断 `cutoffTs` 之后的任何未来 K 线；只基于截断前已闭合数据与插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source`）**：
    - 只读 `HUMAN` 与 `SCRIPT` 图层/预警；任何新建标绘、简报与跟踪预警统一走 `source: "AI"`（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆盖或删除 `HUMAN` / `SCRIPT` 内容。
    - 若基于 `WakeupEvent` 完成分析，结尾调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
-4. **ADR-0012 Phase 2 协同执行与风控红线**：
-   - 如需对接模拟盘或实盘账户，可先通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 与 `preview_position_sizing` 核查账本与 `1R` 仓位，并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 的 `trade_plan` 草稿等待 `HUMAN` 审阅批准；亦可调用 `submit_backtest_job` / `create_agent_replay_session` 执行全成本或沙箱回测。
-   - **绝对禁止越界**：AI（`EXTERNAL_AGENT`）在任何模式下均不得直接下单、自批草稿或直接执行人工干预；跨周期动态气候权重切换与沙箱回放流程请参阅 `adaptive-level-commander`。
+4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
+   - 如需对接模拟盘或实盘账户，可先通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 核查账本与持仓，在系统与标的健康且无缺口时通过 `preview_position_sizing` 校验 `1R` 仓位，并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 的 `trade_plan` 草稿等待 `HUMAN` 审阅批准；亦可调用 `submit_backtest_job` / `create_agent_replay_session` 执行全成本或沙箱回测。
+   - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓。
+   - **绝对禁止越界**：AI（`EXTERNAL_AGENT`）在 `live` 或 `DRAFT_ONLY` 模式下严禁直接下单、自批草稿或执行人工 `execution.intervene`、`WIDEN_STOP` 及解除 `Latching Stop`；跨周期动态气候权重切换与沙箱回放流程请参阅 `adaptive-level-commander`。
 
 ---
 

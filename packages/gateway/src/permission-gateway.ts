@@ -78,11 +78,13 @@ import {
   type ExecutionInterventionReceipt,
   type ExecutionOrder,
   type ExecutionRiskResult,
+  type FeedConnectionMode,
   type FeedStreamStatus,
   type FreezeEvidenceSnapshotOptions,
   type GatewayAction,
   type HealthReader,
   type HealthReporter,
+  type HealthState,
   type IncrementalSyncResult,
   type Instrument,
   type InstrumentHealthStatus,
@@ -150,6 +152,7 @@ import {
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
+  evaluateHealthGate,
   validateUserPluginSource,
   type AlertRuleListFilter,
   type BriefingListFilter,
@@ -161,6 +164,7 @@ import {
   type PluginReloadSummary,
   type WatchlistListFilter,
 } from "@talaria/core";
+import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import {
   AgentReplayConflictError,
   AgentReplayManager,
@@ -555,6 +559,9 @@ function createReadOnlyResearchDataFoundation(
     ...(dataFoundation.getFeedStatuses
       ? { getFeedStatuses: () => dataFoundation.getFeedStatuses!() }
       : {}),
+    ...(dataFoundation.getFeedMode
+      ? { getFeedMode: () => dataFoundation.getFeedMode!() }
+      : {}),
     ...(dataFoundation.getLatestOrderBookSummary
       ? { getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary!(id) }
       : {}),
@@ -680,6 +687,64 @@ function computeDraftContentHash(input: {
   return createHash("sha256")
     .update(JSON.stringify(canonicalizeValue(input)))
     .digest("hex");
+}
+
+const EXECUTION_KEY_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
+const TAIL_GAP_CLOSE_GRACE_MS = 15_000;
+const DEGRADED_FEED_MODES = new Set<FeedConnectionMode>([
+  "RECONNECTING",
+  "BACKFILLING",
+  "STALE",
+  "OFFLINE",
+]);
+
+interface EntryDataGapIssue {
+  readonly timeframe: Timeframe;
+  readonly kind: "internal_gap" | "unsynced_tail_gap" | "pending_sync";
+  readonly gapCount?: number;
+  readonly missingTailBars?: number;
+  readonly latestBarTs?: number;
+}
+
+export interface ExternalAgentEntryHealthVerdict {
+  readonly allowed: boolean;
+  readonly code?: "INSTRUMENT_HEALTH_UNSAFE" | "HEALTH_DEGRADED_ENTRY_BLOCKED" | "DATA_GAP_UNREPAIRED";
+  readonly reason: string;
+  readonly systemHealthStatus: HealthState;
+  readonly systemSummaryNotice: string | null;
+  readonly instrumentHealthStatus: HealthState;
+  readonly pauseAlerts: boolean;
+  readonly degradedNotice: string | null;
+  readonly degradedFeeds: readonly {
+    readonly streamKey: string;
+    readonly mode: FeedConnectionMode;
+    readonly timeframe?: Timeframe;
+  }[];
+  readonly dataGaps: readonly EntryDataGapIssue[];
+}
+
+function computeUnsyncedTailBars(
+  latestBarTs: number,
+  timeframe: Timeframe,
+  nowTs: number,
+  closeGraceMs: number,
+): number {
+  const effectiveEndTs = nowTs - closeGraceMs;
+  if (effectiveEndTs <= latestBarTs) {
+    return 0;
+  }
+  if (timeframe === "1M") {
+    let cursor = barCloseTs(latestBarTs, "1M");
+    let count = 0;
+    while (barCloseTs(cursor, "1M") <= effectiveEndTs) {
+      count += 1;
+      cursor = barCloseTs(cursor, "1M");
+    }
+    return count;
+  }
+  const tfMs = timeframeToMs(timeframe);
+  const steps = Math.floor((effectiveEndTs - latestBarTs) / tfMs) - 1;
+  return steps > 0 ? steps : 0;
 }
 
 /**
@@ -977,6 +1042,263 @@ export class PermissionGateway {
   ): never {
     this.recordAudit(ctx, action, resource, "DENY", message, snapshotId);
     throw new GatewayError(code, statusCode, message, details);
+  }
+
+  private async evaluateExternalAgentEntryHealthGate(
+    instrumentId: string,
+    snapshot?: EvidenceSnapshot | null,
+  ): Promise<ExternalAgentEntryHealthVerdict> {
+    const healthVerdict = evaluateHealthGate({
+      instrumentId,
+      healthReader: this.healthReader,
+      blockOnDegradedHealth: true,
+    });
+
+    const instrumentFeeds = (this.dataFoundation.getFeedStatuses?.() ?? []).filter(
+      (f) => f.instrumentId === instrumentId,
+    );
+    const degradedFeeds = instrumentFeeds
+      .filter((f) => DEGRADED_FEED_MODES.has(f.mode))
+      .map((f) => ({
+        streamKey: f.streamKey,
+        mode: f.mode,
+        ...(f.timeframe !== undefined ? { timeframe: f.timeframe } : {}),
+      }));
+
+    const isLiveDataContext =
+      this.dataFoundation.getFeedMode?.() === "LIVE" ||
+      instrumentFeeds.some((f) => f.mode === "LIVE");
+
+    const keyTimeframes = new Set<Timeframe>(EXECUTION_KEY_TIMEFRAMES);
+    if (snapshot?.timeframe) {
+      keyTimeframes.add(snapshot.timeframe);
+    }
+    for (const f of instrumentFeeds) {
+      if (f.kind === "bars" && f.timeframe) {
+        keyTimeframes.add(f.timeframe);
+      }
+    }
+
+    const nowTs = this.now();
+    const dataGaps: EntryDataGapIssue[] = [];
+
+    if (this.dataFoundation.instruments.get(instrumentId)) {
+      const datasets = this.dataFoundation.listLocalDatasets
+        ? await this.dataFoundation.listLocalDatasets()
+        : [];
+      const dataset = datasets.find((d) => d.instrumentId === instrumentId);
+      const checkedTfs = new Set<Timeframe>();
+      let sawExplicitMissingTailField = false;
+
+      if (dataset) {
+        for (const tfSummary of dataset.timeframes) {
+          if (!keyTimeframes.has(tfSummary.timeframe)) {
+            continue;
+          }
+          checkedTfs.add(tfSummary.timeframe);
+          if (tfSummary.gapWindows.length > 0) {
+            dataGaps.push({
+              timeframe: tfSummary.timeframe,
+              kind: "internal_gap",
+              gapCount: tfSummary.gapWindows.length,
+              latestBarTs: tfSummary.latestBarTs,
+            });
+          }
+          if (isLiveDataContext) {
+            if (tfSummary.missingTailBars !== undefined) {
+              sawExplicitMissingTailField = true;
+              if (tfSummary.missingTailBars >= 2) {
+                dataGaps.push({
+                  timeframe: tfSummary.timeframe,
+                  kind: "unsynced_tail_gap",
+                  missingTailBars: tfSummary.missingTailBars,
+                  latestBarTs: tfSummary.latestBarTs,
+                });
+              } else if (tfSummary.missingTailBars === 1) {
+                const nextClosedBarEndTs =
+                  tfSummary.timeframe === "1M"
+                    ? barCloseTs(barCloseTs(tfSummary.latestBarTs, "1M"), "1M")
+                    : tfSummary.latestBarTs + 2 * timeframeToMs(tfSummary.timeframe);
+                if (
+                  !(
+                    nowTs >= nextClosedBarEndTs &&
+                    nowTs < nextClosedBarEndTs + TAIL_GAP_CLOSE_GRACE_MS
+                  )
+                ) {
+                  dataGaps.push({
+                    timeframe: tfSummary.timeframe,
+                    kind: "unsynced_tail_gap",
+                    missingTailBars: tfSummary.missingTailBars,
+                    latestBarTs: tfSummary.latestBarTs,
+                  });
+                }
+              }
+            } else {
+              const missing = computeUnsyncedTailBars(
+                tfSummary.latestBarTs,
+                tfSummary.timeframe,
+                nowTs,
+                TAIL_GAP_CLOSE_GRACE_MS,
+              );
+              if (missing > 0) {
+                dataGaps.push({
+                  timeframe: tfSummary.timeframe,
+                  kind: "unsynced_tail_gap",
+                  missingTailBars: missing,
+                  latestBarTs: tfSummary.latestBarTs,
+                });
+              }
+            }
+          }
+        }
+
+        if (
+          isLiveDataContext &&
+          dataset.hasPendingSync === true &&
+          !sawExplicitMissingTailField &&
+          dataGaps.length === 0
+        ) {
+          dataGaps.push({
+            timeframe: snapshot?.timeframe ?? "1m",
+            kind: "pending_sync",
+          });
+        }
+      }
+
+      if (this.dataFoundation.getLocalTimeframeCoverage) {
+        const extraTfsToCheck: Timeframe[] = [];
+        if (!dataset) {
+          for (const tf of keyTimeframes) {
+            extraTfsToCheck.push(tf);
+          }
+        } else if (snapshot?.timeframe && !checkedTfs.has(snapshot.timeframe)) {
+          extraTfsToCheck.push(snapshot.timeframe);
+        }
+
+        for (const tf of extraTfsToCheck) {
+          const cov = await this.dataFoundation.getLocalTimeframeCoverage(instrumentId, tf);
+          if (cov.gapWindows.length > 0) {
+            dataGaps.push({
+              timeframe: cov.timeframe,
+              kind: "internal_gap",
+              gapCount: cov.gapWindows.length,
+              ...(cov.latestBarTs !== null ? { latestBarTs: cov.latestBarTs } : {}),
+            });
+          }
+          if (isLiveDataContext && cov.barCount > 0 && cov.latestBarTs !== null) {
+            const missing = computeUnsyncedTailBars(
+              cov.latestBarTs,
+              cov.timeframe,
+              nowTs,
+              TAIL_GAP_CLOSE_GRACE_MS,
+            );
+            if (missing > 0) {
+              dataGaps.push({
+                timeframe: cov.timeframe,
+                kind: "unsynced_tail_gap",
+                missingTailBars: missing,
+                latestBarTs: cov.latestBarTs,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const baseInfo = {
+      systemHealthStatus: healthVerdict.systemHealth.status,
+      systemSummaryNotice: healthVerdict.systemHealth.summaryNotice,
+      instrumentHealthStatus: healthVerdict.instrumentHealth.status,
+      pauseAlerts: healthVerdict.instrumentHealth.pauseAlerts,
+      degradedNotice: healthVerdict.instrumentHealth.degradedNotice,
+      degradedFeeds,
+      dataGaps,
+    };
+
+    if (!healthVerdict.allowed) {
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: healthVerdict.code ?? "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: `${healthVerdict.reason}; EXTERNAL_AGENT new entries are blocked until health recovers to 'healthy' (stand aside, trigger enqueue_download_job, or use risk-reducing interventions only)`,
+      };
+    }
+
+    if (degradedFeeds.length > 0) {
+      const allBackfilling = degradedFeeds.every((f) => f.mode === "BACKFILLING");
+      const feedDesc = degradedFeeds.map((f) => `${f.streamKey}(${f.mode})`).join(", ");
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: allBackfilling ? "DATA_GAP_UNREPAIRED" : "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        reason: `Instrument ${instrumentId} feed stream is degraded [${feedDesc}]; EXTERNAL_AGENT new entries are blocked until live streams recover (stand aside, trigger enqueue_download_job, or use risk-reducing interventions only)`,
+      };
+    }
+
+    if (dataGaps.length > 0) {
+      const gapDesc = dataGaps
+        .map((g) => {
+          if (g.kind === "internal_gap") {
+            return `${g.timeframe}:internal_gap(${g.gapCount ?? 1})`;
+          }
+          if (g.kind === "unsynced_tail_gap") {
+            return `${g.timeframe}:unsynced_tail(${g.missingTailBars ?? 1} bar(s))`;
+          }
+          return `${g.timeframe}:pending_sync`;
+        })
+        .join(", ");
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: "DATA_GAP_UNREPAIRED",
+        reason: `Instrument ${instrumentId} has unrepaired data gap(s) [${gapDesc}]; EXTERNAL_AGENT new entries are blocked until gaps are repaired via enqueue_download_job`,
+      };
+    }
+
+    return {
+      ...baseInfo,
+      allowed: true,
+      reason: `Instrument ${instrumentId} and system health are healthy with complete key-timeframe coverage`,
+    };
+  }
+
+  private async assertExternalAgentEntryHealthAllowed(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    instrumentId: string,
+    snapshot?: EvidenceSnapshot | null,
+  ): Promise<void> {
+    const verdict = await this.evaluateExternalAgentEntryHealthGate(instrumentId, snapshot);
+    if (verdict.allowed) {
+      return;
+    }
+    this.denyGate(
+      ctx,
+      action,
+      resource,
+      verdict.code ?? "HEALTH_DEGRADED_ENTRY_BLOCKED",
+      503,
+      verdict.reason,
+      snapshot?.snapshotId ?? null,
+      {
+        gate: "external_agent_health_and_data_guard",
+        instrumentId,
+        systemHealthStatus: verdict.systemHealthStatus,
+        systemSummaryNotice: verdict.systemSummaryNotice,
+        instrumentHealthStatus: verdict.instrumentHealthStatus,
+        pauseAlerts: verdict.pauseAlerts,
+        degradedNotice: verdict.degradedNotice,
+        degradedFeeds: verdict.degradedFeeds,
+        dataGaps: verdict.dataGaps,
+        allowedActions: [
+          "stand_aside",
+          "enqueue_download_job",
+          "intervene_paper_position",
+          "trigger_latching_stop",
+        ],
+      },
+    );
   }
 
   async listVenues(ctx: GatewayCallerContext): Promise<readonly VenueDescriptor[]> {
@@ -3318,6 +3640,15 @@ export class PermissionGateway {
           snapshot.snapshotId,
         );
       }
+      if (ctx.principal === "EXTERNAL_AGENT") {
+        await this.assertExternalAgentEntryHealthAllowed(
+          ctx,
+          "draft.submit",
+          resource,
+          input.instrumentId,
+          snapshot,
+        );
+      }
       validatedPayload = parsedTradePlan.data;
     }
 
@@ -4020,6 +4351,16 @@ export class PermissionGateway {
       );
     }
 
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      await this.assertExternalAgentEntryHealthAllowed(
+        ctx,
+        "paper_agent.execute",
+        resource,
+        input.instrumentId,
+        snapshot,
+      );
+    }
+
     const reviewedTs = this.now();
     if (parsedTradePlan.data.validUntilTs <= reviewedTs) {
       this.denyGate(
@@ -4108,6 +4449,7 @@ export class PermissionGateway {
         draftId: savedDraft.draftId,
       },
       principal: ctx.principal,
+      blockOnDegradedHealth: ctx.principal === "EXTERNAL_AGENT",
       ...(latestPrice ? { marketPrice: latestPrice } : {}),
       allowResize: true,
     });
@@ -5206,6 +5548,15 @@ export class PermissionGateway {
       this.denyGate(ctx, "execution.read", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     const fn = this.requireExecutionSeamCapability(ctx, "execution.read", resource, "previewSizing");
+    if (ctx.principal === "EXTERNAL_AGENT") {
+      await this.assertExternalAgentEntryHealthAllowed(
+        ctx,
+        "execution.read",
+        resource,
+        parsed.data.instrumentId,
+        null,
+      );
+    }
     try {
       const decision = await fn.call(this.core.executionSeam, parsed.data);
       this.recordAudit(

@@ -12,10 +12,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type AgentReplaySessionRecord,
+  type AuditRecord,
   type BacktestJobRecord,
+  type DownloadJob,
   type ExecutionInterventionReceipt,
   type PositionRound,
   type ProposalDraft,
+  type SubAccountConfig,
   type SubAccountSummary,
 } from "@talaria/types";
 import { TwoPhaseLedger } from "@talaria/core";
@@ -705,5 +708,285 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     expect(audit.unbalancedTransferIds).toEqual([]);
     expect(audit.globalSum).toBe("0");
     auditDb.close();
+  });
+
+  it("blocks EXTERNAL_AGENT entries/drafts/sizing on daemon degraded/unhealthy health while allowing escape hatches and downloads", async () => {
+    const dataDir = makeTempDir();
+    const daemon = await startTalariaDaemon({
+      dataDir,
+      pluginsDir: WORKSPACE_PLUGINS_DIR,
+      demoFixtures: true,
+      port: 0,
+      demoTickIntervalMs: 0,
+    });
+    cleanups.push(() => daemon.stop());
+
+    const baseUrl = daemon.descriptor.baseUrl;
+    const mcpUrl = daemon.descriptor.mcpUrl;
+    const humanAuth = { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` };
+
+    // 1. Create PAPER_AUTONOMOUS sub-account and activate trading mode
+    const subs = (await (
+      await fetch(`${baseUrl}/api/execution/accounts`, { headers: humanAuth })
+    ).json()) as SubAccountConfig[];
+    const template = subs[0]!;
+    const createLabRes = await fetch(`${baseUrl}/api/execution/accounts`, {
+      method: "PUT",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...template,
+        subAccountId: "paper-agent-health-e2e",
+        displayName: "Paper Health Lab",
+        mode: "paper",
+        agentAutonomyMode: "PAPER_AUTONOMOUS",
+        maxDailyAutonomousTrades: 10,
+        maxHourlyAutonomousTrades: 5,
+        updatedTs: daemon.demoCutoffTs,
+      }),
+    });
+    expect(createLabRes.status).toBe(200);
+
+    const modeRes = await fetch(`${baseUrl}/api/system/mode`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "ACTIVE", reason: "Daemon health guard E2E" }),
+    });
+    expect(modeRes.status).toBe(200);
+
+    const mcpSessionId = await initMcpHttpSession(mcpUrl, daemon.descriptor.tokens.EXTERNAL_AGENT);
+
+    // 2. Freeze snapshot & open initial paper position while healthy
+    const snapCall = await callMcpToolJson<{ snapshotId: string; view: { bars: Array<{ close: string }> } }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "freeze_or_get_snapshot",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        cutoffTs: daemon.demoCutoffTs,
+        limitBars: 20,
+      },
+      id: 100,
+    });
+    expect(snapCall.isError).toBeFalsy();
+    const snapshotId = snapCall.data.snapshotId;
+    const latestClose = snapCall.data.view.bars.at(-1)?.close ?? "50000";
+    const slPrice = (Number(latestClose) * 0.98).toFixed(1);
+    const tpPrice = (Number(latestClose) * 1.04).toFixed(1);
+
+    const openCall = await callMcpToolJson<{
+      executionResult: { round: { roundId: string; ledgerSeq: number } };
+    }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "execute_paper_trade_plan",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        snapshotId,
+        title: "Healthy Paper Entry",
+        rationale: "Initial healthy entry",
+        evidenceRefs: [`${snapshotId}#last`],
+        payload: {
+          subAccountId: "paper-agent-health-e2e",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: latestClose,
+          stopLossPrice: slPrice,
+          takeProfitTargets: [{ price: tpPrice, ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: Date.now() + 600_000,
+        },
+      },
+      id: 101,
+    });
+    expect(openCall.isError).toBeFalsy();
+    const roundId = openCall.data.executionResult.round.roundId;
+
+    // 3. Inject global warn-level fault -> system is degraded
+    daemon.demoFaults.inject("rate_limit_warn", { venue: "okx" });
+    expect(daemon.healthMonitor.getSummary().status).toBe("degraded");
+
+    const blockedSizing = await callMcpToolJson<{ code?: string; statusCode?: number }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "preview_position_sizing",
+      args: {
+        subAccountId: "paper-agent-health-e2e",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: latestClose,
+        stopLossPrice: slPrice,
+        takeProfitPrice: tpPrice,
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+      id: 102,
+    });
+    expect(blockedSizing.isError).toBe(true);
+    expect(blockedSizing.data.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+    expect(blockedSizing.data.statusCode).toBe(503);
+
+    const blockedDraft = await callMcpToolJson<{ code?: string; statusCode?: number }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "submit_trade_plan_draft",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        snapshotId,
+        title: "Blocked Degraded Draft",
+        rationale: "Should be rejected",
+        evidenceRefs: [`${snapshotId}#last`],
+        payload: {
+          subAccountId: "paper-default",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: latestClose,
+          stopLossPrice: slPrice,
+          takeProfitTargets: [{ price: tpPrice, ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: Date.now() + 600_000,
+        },
+      },
+      id: 103,
+    });
+    expect(blockedDraft.isError).toBe(true);
+    expect(blockedDraft.data.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    const blockedExec = await callMcpToolJson<{ code?: string; statusCode?: number }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "execute_paper_trade_plan",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        snapshotId,
+        title: "Blocked Degraded Exec",
+        rationale: "Should be rejected",
+        evidenceRefs: [`${snapshotId}#last`],
+        payload: {
+          subAccountId: "paper-agent-health-e2e",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: latestClose,
+          stopLossPrice: slPrice,
+          takeProfitTargets: [{ price: tpPrice, ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: Date.now() + 600_000,
+        },
+      },
+      id: 104,
+    });
+    expect(blockedExec.isError).toBe(true);
+    expect(blockedExec.data.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // 4. Escalate to instrument unhealthy (stream_stale) -> entry still blocked, escape hatches & download remain ALLOWED
+    daemon.demoFaults.recover("rate_limit_warn", { venue: "okx" });
+    daemon.demoFaults.inject("stream_stale", { instrumentId: "BINANCE:BTC-USDT-PERP" });
+    expect(daemon.healthMonitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP").status).toBe("unhealthy");
+
+    const dlCall = await callMcpToolJson<DownloadJob>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "enqueue_download_job",
+      args: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        rangePreset: "7d",
+        includeDerivatives: false,
+      },
+      id: 105,
+    });
+    expect(dlCall.isError).toBeFalsy();
+    expect(dlCall.data.jobId).toBeTruthy();
+
+    const reduceCall = await callMcpToolJson<ExecutionInterventionReceipt>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "intervene_paper_position",
+      args: {
+        commandId: "cmd-e2e-unhealthy-reduce",
+        subAccountId: "paper-agent-health-e2e",
+        roundId,
+        kind: "CLOSE_ALL",
+      },
+      id: 106,
+    });
+    expect(reduceCall.isError).toBeFalsy();
+    expect(reduceCall.data.status).toBe("APPLIED");
+
+    const stopCall = await callMcpToolJson<{ mode: string }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "trigger_latching_stop",
+      args: { reason: "E2E emergency stop under unhealthy stream" },
+      id: 107,
+    });
+    expect(stopCall.isError).toBeFalsy();
+    expect(stopCall.data.mode).toBe("LATCHED_STOP");
+
+    // 5. Recover health & release latching stop -> entries allowed again
+    daemon.demoFaults.recover("stream_stale", { instrumentId: "BINANCE:BTC-USDT-PERP" });
+    expect(daemon.healthMonitor.getSummary().status).toBe("healthy");
+
+    const releaseRes = await fetch(`${baseUrl}/api/system/release-stop`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(releaseRes.status).toBe(200);
+    const reactivateRes = await fetch(`${baseUrl}/api/system/mode`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "ACTIVE", reason: "Recovered healthy" }),
+    });
+    expect(reactivateRes.status).toBe(200);
+
+    const recoveredSizing = await callMcpToolJson<{ qty: string }>({
+      url: mcpUrl,
+      bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
+      sessionId: mcpSessionId,
+      name: "preview_position_sizing",
+      args: {
+        subAccountId: "paper-agent-health-e2e",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: latestClose,
+        stopLossPrice: slPrice,
+        takeProfitPrice: tpPrice,
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+      id: 108,
+    });
+    expect(recoveredSizing.isError).toBeFalsy();
+    expect(Number(recoveredSizing.data.qty)).toBeGreaterThan(0);
+
+    const audits = (await (
+      await fetch(`${baseUrl}/api/audit?principal=EXTERNAL_AGENT&decision=DENY&limit=50`, {
+        headers: humanAuth,
+      })
+    ).json()) as AuditRecord[];
+    expect(audits.some((a) => a.action === "execution.read")).toBe(true);
+    expect(audits.some((a) => a.action === "draft.submit")).toBe(true);
+    expect(audits.some((a) => a.action === "paper_agent.execute")).toBe(true);
   });
 });

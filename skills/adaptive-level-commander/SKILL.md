@@ -12,9 +12,10 @@ description: >-
 
 ## 0. 数据边界、Phase 2 权限红线与防过拟合铁律
 
-1. **按序读取实时或唤醒上下文 + 账户状态**：
-   - 若由 `WakeupEvent` 唤醒，先调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
-   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时使用 `query_market_data`；
+1. **按序读取实时或唤醒上下文 + 健康/覆盖度 + 账户状态**：
+   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局 `summary.status` 与目标标的 `instrumentHealth`；
+   - 若由 `WakeupEvent` 唤醒，调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
+   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时使用 `query_market_data`；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时结合 `list_local_datasets`）；
    - 进入拟单前先调用 `list_execution_sub_accounts`、`get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查子账户 `mode` 与 `agentAutonomyMode`（`DRAFT_ONLY` vs `PAPER_AUTONOMOUS`）、模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
 2. **严格遵守 `LIVE` vs `BACKTEST` 无未来数据约束**：
    - 在 `BACKTEST` 模式下，所有历史序列与插件读取必须严格限制 `tsAvailable <= cutoffTs`，只认已闭合 K 线（`isClosed: true`），严禁偷看未来任何走势或插件快照。
@@ -30,9 +31,14 @@ description: >-
 
 ### 入场前账本与七步风控卫生检查（Phase 2 必查）
 
-在构思或提交 `submit_trade_plan_draft` 前，先核对账户是否满足核心风控红线：
+在构思或提交 `submit_trade_plan_draft` / `execute_paper_trade_plan` 前，先核对账户与系统健康是否满足核心风控红线：
 1. **单向持仓（One-Way）与禁浮亏加仓**：同一 `(subAccountId, instrumentId)` 至多持有一个方向活跃 `PositionRound`；仅当活跃回合处于浮盈或止损已移过入场均价锁零亏损时允许正金字塔递减加仓（`isAddOn: true`，名义数量严格小于前次），**严禁浮亏摊平**。
 2. **综合杠杆硬顶 ≤ `3.0x` 与连亏降档核验**：检查 `get_execution_account_summary` 返回的 `compositeLeverage`、可用保证金及 `lossStreak`；若高波动或已触发 `REDUCING`，主动收缩 `rUnitPct`（例如降至 `0.25%–0.5%`）或退回观望。
+3. **系统与标的健康/数据完整性硬门禁（`degraded` / 缺口期严禁新开仓）**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 以及 `get_aggregated_context` / `query_market_data` 返回的 `dataHealthNotice` 与 `coverage`（含 `list_local_datasets`）。**一旦全局或目标标的健康处于 `degraded` 或 `unhealthy`（含 `pauseAlerts === true` 或 `degradedNotice` / `dataHealthNotice` 非空），或目标标的当前关键周期（`1m` / `15m` / `1h` / `4h` / `1d` 及当前焦点周期）存在未修复内部缺口/实盘未同步尾部缺口时，一律禁止新开仓或加仓**（网关对 `preview_position_sizing`、`submit_trade_plan_draft` 与 `execute_paper_trade_plan` 均实施硬拦截并写入 `DENY` 审计）。降级/缺口期间**仅允许**：
+   - 保持观望并输出分析简报（`publish_briefing`）、图元标绘（`upsert_chart_overlay`）与预警（`upsert_alert`）；
+   - 调用 `enqueue_download_job` 触发增量数据补齐；
+   - 对既有持仓执行只减风险干预（`PAPER_AUTONOMOUS` 下 `intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`，或极端情况下调用 `trigger_latching_stop`）。
+   - **必须等待系统与标的健康恢复为 `healthy` 且所有关键周期缺口补齐后，方可重新拟单或恢复开仓。**
 
 ---
 
@@ -114,8 +120,9 @@ description: >-
 1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
    - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
-2. **风控预演与交易计划提交（`preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
-   - 若确认满足入场条件且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
+2. **健康门禁预检 → 风控预演与交易计划提交（`get_system_health` → `preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
+   - 提交前先确认 `get_system_health({ status: "active", instrumentId })` 返回全局与目标标的均处于 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口；若处于 `degraded` / `unhealthy` 或存在未补齐缺口，立即中止拟单并改为观望、`enqueue_download_job` 补数或只减风险干预；
+   - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
    - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下必填规范参数：
      - `payload`: `{ subAccountId, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage (<=3 综合杠杆约束内), marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
      - `evidenceRefs`: 至少包含焦点闭合 K 线与 `indicator.market-regime` / 关键位证据索引。
