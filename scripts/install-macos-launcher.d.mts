@@ -76,3 +76,13 @@ export function swapAppBundleWithBackup(
   targetPath: string,
   options?: ValidateLauncherTargetOptions,
 ): void;
+
+export interface BuildLauncherSourceOptions {
+  readonly repoRoot: string;
+  readonly desktopDir: string;
+  readonly mainEntry: string;
+  readonly rendererHtml: string;
+  readonly defaultArgs: readonly string[];
+}
+
+export function buildLauncherSource(options: BuildLauncherSourceOptions): string;

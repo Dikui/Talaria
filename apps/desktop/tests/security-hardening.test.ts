@@ -11,9 +11,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   attachWindowSecurityGuards,
   buildRendererLoadTarget,
+  configureElectronRuntimeSwitches,
   installDesktopRendererOriginBridge,
   isAllowedRendererNavigation,
   isTrustedIpcSender,
+  MACOS_DISABLED_CHROMIUM_FEATURES,
   registerWorkbenchIpcHandlers,
 } from "../src/electron/main.js";
 import { TALARIA_IPC_CHANNELS } from "../src/shared/bridge.js";
@@ -22,6 +24,7 @@ import viteConfig, {
   talariaConnectionPlugin,
 } from "../vite.config.js";
 import {
+  buildLauncherSource,
   installAppIcon,
   parseArgs,
   parseCodesignIdentities,
@@ -842,5 +845,69 @@ describe("P3-2 check-boundaries global network API ban", () => {
     const badReport = checkBoundaries(tmpRoot);
     expect(badReport.violations.length).toBeGreaterThanOrEqual(3);
     expect(badReport.violations.every((v) => v.rule === "ZERO_IO_VIOLATION")).toBe(true);
+  });
+});
+
+describe("macOS Electron runtime switches (Electron #56266)", () => {
+  it("disables MacWebContentsOcclusion on darwin when no existing disable-features switch is set", () => {
+    const appendSwitch = vi.fn();
+    configureElectronRuntimeSwitches(
+      {
+        getSwitchValue: () => "",
+        appendSwitch,
+      },
+      "darwin",
+    );
+
+    expect(MACOS_DISABLED_CHROMIUM_FEATURES).toContain("MacWebContentsOcclusion");
+    expect(appendSwitch).toHaveBeenCalledTimes(1);
+    expect(appendSwitch).toHaveBeenCalledWith("disable-features", "MacWebContentsOcclusion");
+  });
+
+  it("preserves and deduplicates pre-existing disable-features flags on darwin", () => {
+    const appendSwitch = vi.fn();
+    configureElectronRuntimeSwitches(
+      {
+        getSwitchValue: () => "FooFeature, MacWebContentsOcclusion, BarFeature, FooFeature",
+        appendSwitch,
+      },
+      "darwin",
+    );
+
+    expect(appendSwitch).toHaveBeenCalledTimes(1);
+    expect(appendSwitch).toHaveBeenCalledWith(
+      "disable-features",
+      "FooFeature,MacWebContentsOcclusion,BarFeature",
+    );
+  });
+
+  it("is a no-op on non-darwin platforms", () => {
+    for (const platform of ["linux", "win32"] as const) {
+      const appendSwitch = vi.fn();
+      configureElectronRuntimeSwitches(
+        {
+          getSwitchValue: () => "",
+          appendSwitch,
+        },
+        platform,
+      );
+      expect(appendSwitch).not.toHaveBeenCalled();
+    }
+  });
+
+  it("emits MacWebContentsOcclusion disable-features switch before app.whenReady() in macOS launcher", () => {
+    const source = buildLauncherSource({
+      repoRoot: "/repo",
+      desktopDir: "/repo/apps/desktop",
+      mainEntry: "/repo/apps/desktop/dist/electron/main.js",
+      rendererHtml: "/repo/apps/desktop/dist/renderer/index.html",
+      defaultArgs: ["--live"],
+    });
+
+    const switchIdx = source.indexOf('appendSwitch("disable-features"');
+    const readyIdx = source.indexOf("app.whenReady()");
+    expect(source).toContain("MacWebContentsOcclusion");
+    expect(switchIdx).toBeGreaterThan(-1);
+    expect(readyIdx).toBeGreaterThan(switchIdx);
   });
 });

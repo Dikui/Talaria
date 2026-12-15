@@ -454,7 +454,7 @@ async function stopExistingInstances(target, electronAppPath) {
   return initialPids.filter((pid) => !isPidAlive(pid)).length;
 }
 
-function buildLauncherSource({ repoRoot, desktopDir, mainEntry, rendererHtml, defaultArgs }) {
+export function buildLauncherSource({ repoRoot, desktopDir, mainEntry, rendererHtml, defaultArgs }) {
   return `"use strict";
 const { existsSync, mkdirSync, appendFileSync } = require("node:fs");
 const os = require("node:os");
@@ -485,6 +485,18 @@ app.setPath("userData", path.join(app.getPath("appData"), "Talaria"));
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
   process.exit(0);
+}
+
+if (process.platform === "darwin") {
+  const disabledFeatures = app.commandLine
+    .getSwitchValue("disable-features")
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (!disabledFeatures.includes("MacWebContentsOcclusion")) {
+    disabledFeatures.push("MacWebContentsOcclusion");
+  }
+  app.commandLine.appendSwitch("disable-features", disabledFeatures.join(","));
 }
 
 void app.whenReady().then(async () => {

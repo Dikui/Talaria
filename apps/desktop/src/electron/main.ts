@@ -32,6 +32,35 @@ import { DESKTOP_DOMAIN_SOUNDS, DesktopRuntimeMonitor } from "./desktop-monitor.
 import { acquireGlobalSingleInstance } from "./single-instance.js";
 import { buildTalariaTrayIconPng, TrayController } from "./tray-controller.js";
 
+export interface ElectronCommandLineLike {
+  getSwitchValue(name: string): string;
+  appendSwitch(name: string, value?: string): void;
+}
+
+export const MACOS_DISABLED_CHROMIUM_FEATURES = ["MacWebContentsOcclusion"] as const;
+
+/**
+ * Disables Chromium's MacWebContentsOcclusion before `app.whenReady()` on macOS
+ * to prevent covered / Stage Manager windows from silently dropping mouse and
+ * keyboard input after returning to the foreground (Electron #56266).
+ * Preserves and merges any pre-existing `--disable-features` values.
+ */
+export function configureElectronRuntimeSwitches(
+  commandLine: ElectronCommandLineLike = app.commandLine,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== "darwin") {
+    return;
+  }
+  const existing = commandLine
+    .getSwitchValue("disable-features")
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const merged = Array.from(new Set([...existing, ...MACOS_DISABLED_CHROMIUM_FEATURES]));
+  commandLine.appendSwitch("disable-features", merged.join(","));
+}
+
 export function configureElectronSingleInstanceIdentity(): void {
   app.setName("Talaria");
   const customUserData = process.env.TALARIA_USER_DATA_DIR?.trim();
@@ -996,6 +1025,7 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
+  configureElectronRuntimeSwitches();
   configureElectronSingleInstanceIdentity();
   if (!app.requestSingleInstanceLock()) {
     app.exit(0);
