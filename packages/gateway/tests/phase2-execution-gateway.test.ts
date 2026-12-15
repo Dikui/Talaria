@@ -20,6 +20,8 @@ import {
   type CoreEvent,
   type MarketTickEvent,
   type ProposalDraft,
+  type SubAccountConfig,
+  type WakeupEvent,
 } from "@talaria/types";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
@@ -606,5 +608,254 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     }
     expect(finalBt?.status).toBe("completed");
     expect(finalBt?.sets[0]?.report.waterfall.identityResidual).toBe("0");
+  });
+
+  it("enforces paper-only AI autonomy on PAPER_AUTONOMOUS sub-account with lifecycle reverse wakeups while blocking DRAFT_ONLY, live, and WIDEN_STOP", async () => {
+    const env = await setupPhase2Gateway(36);
+    const { descriptor, snapshot, core, gateway, getClock, setClock } = env;
+    const baseUrl = descriptor.baseUrl;
+    const humanAuth = { authorization: `Bearer ${descriptor.tokens.HUMAN}` };
+    const agentAuth = { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` };
+    const nowTs = getClock();
+
+    const mcpTransport = new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), {
+      requestInit: { headers: agentAuth },
+    });
+    const mcpClient = new Client({ name: "phase2-paper-autonomy", version: "1.0.0" });
+    await mcpClient.connect(mcpTransport);
+    cleanups.push(() => mcpClient.close());
+
+    // 1. Live sub-account cannot enable PAPER_AUTONOMOUS (rejected at HTTP/schema gate)
+    const baseSub = parseMcpText(
+      (await mcpClient.callTool({
+        name: "list_execution_sub_accounts",
+        arguments: {},
+      })) as never,
+    ) as SubAccountConfig[];
+    expect(baseSub.some((s) => s.subAccountId === "paper-default")).toBe(true);
+    const templateSub = baseSub[0]!;
+
+    const forbiddenLiveAutoRes = await fetch(`${baseUrl}/api/execution/accounts`, {
+      method: "PUT",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...templateSub,
+        subAccountId: "live-bad",
+        displayName: "Bad Live Auto",
+        mode: "live",
+        agentAutonomyMode: "PAPER_AUTONOMOUS",
+        updatedTs: nowTs,
+      }),
+    });
+    expect(forbiddenLiveAutoRes.status).toBe(400);
+
+    // 2. Create valid live (DRAFT_ONLY) and opted-in autonomous paper sub-account
+    const createLiveRes = await fetch(`${baseUrl}/api/execution/accounts`, {
+      method: "PUT",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...templateSub,
+        subAccountId: "live-acct",
+        displayName: "Live Account",
+        mode: "live",
+        agentAutonomyMode: "DRAFT_ONLY",
+        updatedTs: nowTs,
+      }),
+    });
+    expect(createLiveRes.status).toBe(200);
+
+    const createAutoPaperRes = await fetch(`${baseUrl}/api/execution/accounts`, {
+      method: "PUT",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...templateSub,
+        subAccountId: "paper-agent-lab",
+        displayName: "Paper Agent Lab",
+        mode: "paper",
+        agentAutonomyMode: "PAPER_AUTONOMOUS",
+        maxDailyAutonomousTrades: 10,
+        maxHourlyAutonomousTrades: 4,
+        updatedTs: nowTs,
+      }),
+    });
+    expect(createAutoPaperRes.status).toBe(200);
+
+    core.executionEngine?.setReconcileHandler(async (subAccountId, trigger) => ({
+      reportId: `rec-${subAccountId}`,
+      subAccountId,
+      venue: "binance",
+      trigger,
+      status: "MATCHED",
+      checkedTs: getClock(),
+      venuePositionCount: 0,
+      venueOpenOrderCount: 0,
+      venueAlgoOrderCount: 0,
+      voidedPendingOrders: 0,
+      resolvedUnknownOutbox: 0,
+      discrepancies: [],
+      recommendedMode: "ACTIVE",
+    }));
+
+    // Switch mode ACTIVE
+    const modeRes = await fetch(`${baseUrl}/api/system/mode`, {
+      method: "POST",
+      headers: { ...humanAuth, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "ACTIVE", reason: "Enable autonomous paper test" }),
+    });
+    expect(modeRes.status).toBe(200);
+
+    // 3. Autonomous execution rejected on DRAFT_ONLY paper-default and live-acct
+    for (const blockedSubId of ["paper-default", "live-acct"] as const) {
+      const blockedRes = await mcpClient.callTool({
+        name: "execute_paper_trade_plan",
+        arguments: {
+          instrumentId: "BTC-USDT-PERP",
+          snapshotId: snapshot.snapshotId,
+          title: `Attempt on ${blockedSubId}`,
+          rationale: "Should be blocked",
+          evidenceRefs: [`${snapshot.snapshotId}#close`],
+          payload: {
+            subAccountId: blockedSubId,
+            instrumentId: "BTC-USDT-PERP",
+            direction: "long",
+            entryType: "MARKET",
+            entryPrice: "50000",
+            stopLossPrice: "49000",
+            takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+            sizingMode: "r_unit",
+            rUnitPct: "1",
+            leverage: 5,
+            marginMode: "isolated",
+            validUntilTs: nowTs + 600_000,
+          },
+        },
+      });
+      expect(blockedRes.isError).toBe(true);
+      const errBody = parseMcpText(blockedRes as never) as { code?: string };
+      expect(errBody.code).toBe("PAPER_AUTONOMY_REQUIRED");
+    }
+
+    // 4. Execute autonomously on paper-agent-lab
+    const execRes = await mcpClient.callTool({
+      name: "execute_paper_trade_plan",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snapshot.snapshotId,
+        title: "Autonomous Paper Long",
+        rationale: "Breakout above 50000",
+        evidenceRefs: [`${snapshot.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-agent-lab",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "50000",
+          stopLossPrice: "49000",
+          takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: nowTs + 600_000,
+        },
+      },
+    });
+    expect(execRes.isError).toBeFalsy();
+    const execBody = parseMcpText(execRes as never) as {
+      draft: ProposalDraft;
+      executionResult: { round: { roundId: string; ledgerSeq: number; status: string } };
+    };
+    expect(execBody.draft.status).toBe("APPROVED");
+    const roundId = execBody.executionResult.round.roundId;
+    expect(roundId).toBeTruthy();
+
+    // Reverse wakeup on fill must be created
+    const wakeupsAfterFill = parseMcpText(
+      (await mcpClient.callTool({
+        name: "list_wakeup_events",
+        arguments: { limit: 10 },
+      })) as never,
+    ) as { wakeups: WakeupEvent[] };
+    expect(wakeupsAfterFill.wakeups.some((w) => w.note?.includes("[EXECUTION_ROUND_FILLED]"))).toBe(
+      true,
+    );
+
+    // 5. WIDEN_STOP is forbidden via direct gateway call and MCP schema
+    await expect(
+      gateway.intervenePaperPosition(
+        { principal: "EXTERNAL_AGENT", actorId: "mcp-test" },
+        {
+          commandId: "cmd-widen-denied",
+          subAccountId: "paper-agent-lab",
+          roundId,
+          kind: "WIDEN_STOP" as never,
+          newStopLossPrice: assertDecimalStr("48000"),
+        },
+      ),
+    ).rejects.toThrow(/FORBIDDEN_AUTONOMOUS_INTERVENTION/);
+
+    // 6. TIGHTEN_STOP -> REDUCE_RATIO -> CLOSE_ALL succeed on paper-agent-lab and emit lifecycle wakeups
+    setClock(nowTs + 1_000);
+    const tightenRes = await mcpClient.callTool({
+      name: "intervene_paper_position",
+      arguments: {
+        commandId: "cmd-auto-tighten",
+        subAccountId: "paper-agent-lab",
+        roundId,
+        kind: "TIGHTEN_STOP",
+        newStopLossPrice: "49500",
+      },
+    });
+    expect(tightenRes.isError).toBeFalsy();
+    expect((parseMcpText(tightenRes as never) as { status: string }).status).toBe("APPLIED");
+
+    setClock(nowTs + 2_000);
+    const reduceRes = await mcpClient.callTool({
+      name: "intervene_paper_position",
+      arguments: {
+        commandId: "cmd-auto-reduce",
+        subAccountId: "paper-agent-lab",
+        roundId,
+        kind: "REDUCE_RATIO",
+        reduceRatioPct: "50",
+      },
+    });
+    expect(reduceRes.isError).toBeFalsy();
+    expect((parseMcpText(reduceRes as never) as { status: string }).status).toBe("APPLIED");
+
+    setClock(nowTs + 3_000);
+    const closeRes = await mcpClient.callTool({
+      name: "intervene_paper_position",
+      arguments: {
+        commandId: "cmd-auto-close",
+        subAccountId: "paper-agent-lab",
+        roundId,
+        kind: "CLOSE_ALL",
+      },
+    });
+    expect(closeRes.isError).toBeFalsy();
+    expect((parseMcpText(closeRes as never) as { status: string }).status).toBe("APPLIED");
+
+    const wakeupsAfterClose = parseMcpText(
+      (await mcpClient.callTool({
+        name: "list_wakeup_events",
+        arguments: { limit: 20 },
+      })) as never,
+    ) as { wakeups: WakeupEvent[] };
+    expect(
+      wakeupsAfterClose.wakeups.some((w) => w.note?.includes("[EXECUTION_ROUND_REDUCED]")),
+    ).toBe(true);
+    expect(
+      wakeupsAfterClose.wakeups.some((w) => w.note?.includes("[EXECUTION_ROUND_CLOSED]")),
+    ).toBe(true);
+
+    // Audits contain both DENY (PAPER_AUTONOMY_REQUIRED / FORBIDDEN_AUTONOMOUS_INTERVENTION) and ALLOW entries
+    const auditsRes = await fetch(`${baseUrl}/api/audit?limit=50`, { headers: humanAuth });
+    expect(auditsRes.status).toBe(200);
+    const audits = (await auditsRes.json()) as AuditRecord[];
+    expect(audits.some((a) => a.action === "paper_agent.execute" && a.decision === "ALLOW")).toBe(true);
+    expect(audits.some((a) => a.action === "paper_agent.execute" && a.decision === "DENY")).toBe(true);
+    expect(audits.some((a) => a.action === "paper_agent.intervene" && a.decision === "ALLOW")).toBe(true);
+    expect(audits.some((a) => a.action === "paper_agent.intervene" && a.decision === "DENY")).toBe(true);
   });
 });

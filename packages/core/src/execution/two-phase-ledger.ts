@@ -120,6 +120,16 @@ export function createDefaultSubAccountConfig(
     highVolPercentileThreshold: overrides.highVolPercentileThreshold ?? assertDecimalStr("85"),
     highVolRiskScale: overrides.highVolRiskScale ?? assertDecimalStr("0.5"),
     minProfitRForBreakeven: overrides.minProfitRForBreakeven ?? assertDecimalStr("0.8"),
+    agentAutonomyMode: overrides.agentAutonomyMode ?? "DRAFT_ONLY",
+    ...(overrides.maxDailyAutonomousTrades !== undefined
+      ? { maxDailyAutonomousTrades: overrides.maxDailyAutonomousTrades }
+      : {}),
+    ...(overrides.maxHourlyAutonomousTrades !== undefined
+      ? { maxHourlyAutonomousTrades: overrides.maxHourlyAutonomousTrades }
+      : {}),
+    ...(overrides.autonomousAllowedInstruments !== undefined
+      ? { autonomousAllowedInstruments: overrides.autonomousAllowedInstruments }
+      : {}),
     active: overrides.active ?? true,
     createdTs: overrides.createdTs ?? nowTs,
     updatedTs: overrides.updatedTs ?? nowTs,
@@ -1248,6 +1258,26 @@ export class TwoPhaseLedger {
       .prepare(`SELECT payload_json FROM execution_orders ${where} ORDER BY updated_ts DESC LIMIT ?`)
       .all(...params, limit) as { payload_json: string }[];
     return rows.map((r) => ExecutionOrderSchema.parse(JSON.parse(r.payload_json)));
+  }
+
+  countEntryOrdersSince(subAccountId: string, sinceTs: number): number {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM execution_orders
+         WHERE sub_account_id = ? AND updated_ts >= ? AND status != 'REJECTED'`,
+      )
+      .all(subAccountId, sinceTs) as { payload_json: string }[];
+    let count = 0;
+    for (const row of rows) {
+      const order = ExecutionOrderSchema.parse(JSON.parse(row.payload_json));
+      if (
+        (order.purpose === "ENTRY" || order.purpose === "ADD_ON") &&
+        order.createdTs >= sinceTs
+      ) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   saveFill(fillInput: ExecutionFill): ExecutionFill {

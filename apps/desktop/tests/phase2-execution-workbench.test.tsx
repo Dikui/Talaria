@@ -1452,4 +1452,85 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     fireEvent.click(within(lab).getByTestId("agent-step-submit-btn"));
     await waitFor(() => expect(submitDecisionMock).toHaveBeenCalledTimes(1));
   });
+
+  it("renders paper sub-account AI autonomy toggle and hides it for live sub-accounts", async () => {
+    const baseSub = {
+      displayName: "Paper Lab",
+      venue: "binance",
+      marginMode: "isolated" as const,
+      positionMode: "one_way" as const,
+      initialBalance: assertDecimalStr("10000"),
+      quoteAsset: "USDT",
+      maxLeverage: 20,
+      maxCompositeLeverage: assertDecimalStr("10"),
+      defaultRUnitPct: assertDecimalStr("1"),
+      maxSingleRPct: assertDecimalStr("2"),
+      maxOpenRiskR: assertDecimalStr("6"),
+      maxClusterRiskR: assertDecimalStr("3"),
+      minNetRR: assertDecimalStr("1.5"),
+      liqSafetyBufferPct: assertDecimalStr("1"),
+      dailyLossLimitPct: assertDecimalStr("5"),
+      peakDrawdownSoftPct: assertDecimalStr("10"),
+      peakDrawdownHardPct: assertDecimalStr("15"),
+      maxConsecutiveLosses: 5,
+      highVolPercentileThreshold: assertDecimalStr("85"),
+      highVolRiskScale: assertDecimalStr("0.5"),
+      minProfitRForBreakeven: assertDecimalStr("0.8"),
+      active: true,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    };
+
+    const paperDraftSub = {
+      ...baseSub,
+      subAccountId: "paper-lab",
+      mode: "paper" as const,
+      agentAutonomyMode: "DRAFT_ONLY" as const,
+    };
+    const liveSub = {
+      ...baseSub,
+      subAccountId: "live-main",
+      displayName: "Live Main",
+      mode: "live" as const,
+      agentAutonomyMode: "DRAFT_ONLY" as const,
+    };
+
+    const upsertMock = vi.fn(async (cfg: typeof paperDraftSub) => cfg);
+    const { container, rerender } = render(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          activeSubAccountId: "paper-lab",
+          subAccounts: [paperDraftSub, liveSub],
+          upsertSubAccount: upsertMock as never,
+        })}
+      >
+        <ExecutionAccountPanel compactHeader />
+      </WorkbenchContext.Provider>,
+    );
+
+    const panel = within(container).getByTestId("panel-execution");
+    expect(within(panel).getByTestId("execution-autonomy-badge").textContent).toContain("DRAFT_ONLY");
+    fireEvent.click(within(panel).getByTestId("execution-autonomy-toggle-btn"));
+    await waitFor(() => expect(upsertMock).toHaveBeenCalledTimes(1));
+    expect(upsertMock.mock.calls[0]?.[0]).toMatchObject({
+      subAccountId: "paper-lab",
+      mode: "paper",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+    });
+
+    // Switch to live sub-account -> toggle button must NOT exist
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          activeSubAccountId: "live-main",
+          subAccounts: [paperDraftSub, liveSub],
+          upsertSubAccount: upsertMock as never,
+        })}
+      >
+        <ExecutionAccountPanel compactHeader />
+      </WorkbenchContext.Provider>,
+    );
+    expect(within(panel).getByTestId("execution-autonomy-badge").textContent).toContain("Human Gate Only");
+    expect(within(panel).queryByTestId("execution-autonomy-toggle-btn")).toBeNull();
+  });
 });

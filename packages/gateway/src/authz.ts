@@ -22,6 +22,8 @@ export const GATEWAY_ACTIONS: readonly GatewayAction[] = [
   "draft.submit",
   "draft.review",
   "trade_plan.approve",
+  "paper_agent.execute",
+  "paper_agent.intervene",
   "execution.intervene",
   "execution.mode.set",
   "execution.account.write",
@@ -64,6 +66,8 @@ export const PRINCIPAL_ALLOWED_ACTIONS: Readonly<Record<Principal, ReadonlySet<G
     "watchlist.write",
     "download.write",
     "draft.submit",
+    "paper_agent.execute",
+    "paper_agent.intervene",
     "research.scan",
     "research.backtest",
     "stop.latch",
@@ -125,10 +129,24 @@ export function authorizeAction(
     };
   }
 
+  if (action === "paper_agent.execute" && systemState !== "ACTIVE") {
+    return {
+      decision: "DENY",
+      reason: `Action 'paper_agent.execute' on ${resource} requires ACTIVE trading mode (current mode=${systemState})`,
+    };
+  }
+
   if (action === "execution.intervene" && systemState === "ANALYSIS_ONLY") {
     return {
       decision: "DENY",
       reason: `Action 'execution.intervene' on ${resource} is disabled in ANALYSIS_ONLY mode`,
+    };
+  }
+
+  if (action === "paper_agent.intervene" && systemState === "ANALYSIS_ONLY") {
+    return {
+      decision: "DENY",
+      reason: `Action 'paper_agent.intervene' on ${resource} is disabled in ANALYSIS_ONLY mode`,
     };
   }
 

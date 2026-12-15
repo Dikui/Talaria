@@ -15,13 +15,14 @@ description: >-
 1. **按序读取实时或唤醒上下文 + 账户状态**：
    - 若由 `WakeupEvent` 唤醒，先调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
    - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时使用 `query_market_data`；
-   - 进入拟单前先调用 `get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
+   - 进入拟单前先调用 `list_execution_sub_accounts`、`get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查子账户 `mode` 与 `agentAutonomyMode`（`DRAFT_ONLY` vs `PAPER_AUTONOMOUS`）、模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
 2. **严格遵守 `LIVE` vs `BACKTEST` 无未来数据约束**：
    - 在 `BACKTEST` 模式下，所有历史序列与插件读取必须严格限制 `tsAvailable <= cutoffTs`，只认已闭合 K 线（`isClosed: true`），严禁偷看未来任何走势或插件快照。
 3. **三来源隔离与 ADR-0012 Phase 2 权限红线（`Output Source = "AI"`）**：
    - `HUMAN`（人工手绘）与 `SCRIPT`（脚本预警）严格只读，绝不删改；
-   - AI（`EXTERNAL_AGENT`）允许读取模拟盘/实盘账户与交易日志、调用 `preview_position_sizing` 校验风控仓位、并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 与 `evidenceRefs` 的可执行 `trade_plan` 草稿（或通过 `upsert_chart_overlay` / `upsert_alert` / `publish_briefing` 写入 `source: "AI"`）；
-   - **绝对禁止越界**：无论 `paper` 模拟盘还是 `live` 实盘，AI 均**严禁直接下单成交、严禁自批草稿、严禁直接调用平仓/改止损等快速干预、严禁修改交易模式或解除 `Latching Stop`**——所有真实/模拟开平仓与在途干预必须由 `HUMAN` 在桌面端审阅批准或触发；
+   - **默认 `DRAFT_ONLY` 与全部 `live` 实盘账户**：AI（`EXTERNAL_AGENT`）允许读取账户与交易日志、调用 `preview_position_sizing` 校验风控仓位、并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 与 `evidenceRefs` 的可执行 `trade_plan` 草稿（或写入 `source: "AI"` 图元/预警/简报）；**严禁**直接下单成交、自批草稿、直接平仓/改止损、修改交易模式或解除 `Latching Stop`；
+   - **显式开启的模拟盘全接管子账户（`mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`）**：仅在该隔离模拟子账户上，AI 可在 `preview_position_sizing` 后通过 `execute_paper_trade_plan` 经同源 `DRAFT_STALE` 校验与七步风控（含每小时/每日开仓上限与可选标的允许列表）自动执行模拟开平/加仓，并通过 `intervene_paper_position` 执行**单调不增风险**的在途保护调整（仅限 `TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`，严禁 `WIDEN_STOP`）；**系统模式切换、`releaseLatchingStop` 与 `live` 账户仍然 100% 禁止 AI 越界**；
+   - **响应执行生命周期反向唤醒**：当收到 `[EXECUTION_ROUND_FILLED]`、`[EXECUTION_ROUND_REDUCED]`、`[EXECUTION_ROUND_CLOSED]`、`[EXECUTION_ROUND_LIQUIDATED]`、`[EXECUTION_ROUND_CANCELLED]` 或 `[SYSTEM_MODE_REDUCING]` / `[SYSTEM_MODE_LATCHED_STOP]` 唤醒时，优先读取持仓与账本状态、更新下一组位置/气候预警、总结复盘简报后再结束唤醒；
    - 若本次由唤醒触发，完成前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
 4. **反过拟合两大铁律（实证得出）**：
    - **铁律 A · 严禁“近期赚钱策略轮动”（滚动 PnL 追涨）**：市场状态切换速度快于近 90 天收益统计；盲测显示“哪套最近赚就重仓哪套”会在震荡转折期反复挨打（2025 年单年回撤超 14%、收益被大幅打穿）。**AI 切换依据永远只认当期盘面物理特征与突破延续率，绝不看最近哪套赚钱去追仓。**
@@ -101,8 +102,8 @@ description: >-
    - 样本内与全盲样本外实证均证实：**“物理气候动态加权 + 经典宽移动跟踪防线（`3×ATR` / `tlbReversalLevel`）”长期复合表现与回撤比最稳健**；
    - 当持仓推进抵达**下一级 `1D` 强结构墙**、**未破坏的活跃箱体边界**，或同步监测到 **`bftr < 0.38`** 或 **`4H regimeCode` 跌回 `-2`** 时：
      - 若 K 线在该阻挡位置出现**放量滞涨、长影拒绝 K（上影 ≥2 倍实体且收于下三分之一）或 `disparity` 顶/底背离**：
-       - 在简报中明确建议 `HUMAN` 于工作台「持仓与风控干预」面板点击 **减仓 `40%–50%`（`REDUCE_RATIO`）** 落袋为安；
-       - 并建议余下半仓执行 **推至保本（`MOVE_TO_BREAKEVEN`）+ 收紧止损（`TIGHTEN_STOP`）至 `2×ATR` 或最新 `tlbReversalLevel` / `4H` 结构拐点**；若后续强势放量实体突破该 `1D` 墙且 `bftr` 回升至 `>= 0.45`，则留余仓顺势扩大战果并在回踩站稳时评估 `isAddOn: true` 金字塔补仓。
+       - 若目标子账户处于 `DRAFT_ONLY` 或 `live` 模式：在简报中明确建议 `HUMAN` 于工作台「持仓与风控干预」面板点击 **减仓 `40%–50%`（`REDUCE_RATIO`）**，并建议余下半仓执行 **推至保本（`MOVE_TO_BREAKEVEN`）+ 收紧止损（`TIGHTEN_STOP`）至 `2×ATR` 或最新 `tlbReversalLevel` / `4H` 结构拐点**；
+       - 若目标子账户处于 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`：直接调用 `intervene_paper_position` 执行 `REDUCE_RATIO`（`reduceRatioPct: "50"`），并在满足 `minProfitRForBreakeven` 或结构确认后按需调用 `MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`（**绝不放宽止损**），同步通过 `publish_briefing` 留痕；若后续强势放量实体突破该 `1D` 墙且 `bftr` 回升至 `>= 0.45`，则留余仓顺势扩大战果并在回踩站稳时评估 `isAddOn: true` 金字塔补仓。
 
 ---
 
@@ -113,10 +114,10 @@ description: >-
 1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
    - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
-2. **风控预演与可执行交易计划草稿（`preview_position_sizing` → `submit_trade_plan_draft`）**：
-   - 若确认满足入场条件且未触及杠杆/连亏红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
-   - 通过 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱（由 `HUMAN` 在模拟盘或受控实盘一键审阅批准），必填规范参数：
-     - `payload`: `{ subAccountId: "paper-default"（或指定账户）, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage (<=3 综合杠杆约束内), marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
+2. **风控预演与交易计划提交（`preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
+   - 若确认满足入场条件且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
+   - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下必填规范参数：
+     - `payload`: `{ subAccountId, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage (<=3 综合杠杆约束内), marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
      - `evidenceRefs`: 至少包含焦点闭合 K 线与 `indicator.market-regime` / 关键位证据索引。
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；

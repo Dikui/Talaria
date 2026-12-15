@@ -92,6 +92,8 @@ export type GatewayAction =
   | "draft.submit"
   | "draft.review"
   | "trade_plan.approve"
+  | "paper_agent.execute"
+  | "paper_agent.intervene"
   | "execution.intervene"
   | "execution.mode.set"
   | "execution.account.write"

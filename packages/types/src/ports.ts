@@ -191,7 +191,10 @@ export interface ExecutionSeam {
   releaseLatchingStop(actorId: string, principal?: Principal): Promise<void>;
   setMode?(mode: SystemTradingMode, actorId: string, reason: string, principal?: Principal): Promise<SystemTradingMode>;
   previewSizing?(request: SizingPreviewRequest): Promise<SizingDecision>;
-  intervene?(intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt>;
+  intervene?(
+    intervention: ExecutionIntervention,
+    options?: { readonly principal?: Principal },
+  ): Promise<ExecutionInterventionReceipt>;
   getLatestMarketPrice?(instrumentId: string): DecimalStr | undefined;
   getLedgerSeq?(subAccountId?: string): Promise<number>;
   listSubAccounts?(): Promise<readonly SubAccountConfig[]>;

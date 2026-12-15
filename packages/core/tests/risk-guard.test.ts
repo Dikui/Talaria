@@ -364,4 +364,132 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(healthDeny.status).toBe("DENY");
     expect(healthDeny.code).toBe("INSTRUMENT_HEALTH_UNSAFE");
   });
+
+  it("enforces PAPER_AUTONOMOUS paper-only isolation, allowlist, and hourly/daily caps for EXTERNAL_AGENT", () => {
+    const ledger = new TwoPhaseLedger();
+    const btc = makeInstrument();
+    const eth: Instrument = {
+      ...btc,
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      symbol: "ETH/USDT:USDT",
+      baseAsset: "ETH",
+    };
+
+    const draftPaper = createDefaultSubAccountConfig("paper-draft", 1_700_000_000_000, {
+      mode: "paper",
+    });
+    const liveSub = createDefaultSubAccountConfig("live-1", 1_700_000_000_000, {
+      mode: "live",
+    });
+    const autoPaper = createDefaultSubAccountConfig("paper-agent-lab", 1_700_000_000_000, {
+      mode: "paper",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+      maxDailyAutonomousTrades: 5,
+      maxHourlyAutonomousTrades: 2,
+      autonomousAllowedInstruments: ["BINANCE:BTC-USDT-PERP"],
+    });
+    ledger.ensureSubAccount(draftPaper);
+    ledger.ensureSubAccount(liveSub);
+    ledger.ensureSubAccount(autoPaper);
+
+    // 1. Denied on DRAFT_ONLY paper and live
+    const denyDraft = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-draft" }),
+      instrument: btc,
+      subAccount: draftPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(denyDraft.status).toBe("DENY");
+    expect(denyDraft.code).toBe("EXTERNAL_AGENT_CANNOT_EXECUTE");
+
+    const denyLive = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "live-1" }),
+      instrument: btc,
+      subAccount: liveSub,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(denyLive.status).toBe("DENY");
+    expect(denyLive.code).toBe("EXTERNAL_AGENT_CANNOT_EXECUTE");
+
+    // 2. Denied if instrument not in autonomousAllowedInstruments
+    const denyInstrument = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: "paper-agent-lab",
+        instrumentId: "BINANCE:ETH-USDT-PERP",
+        entryPrice: assertDecimalStr("3000"),
+        stopLossPrice: assertDecimalStr("2900"),
+        takeProfitTargets: [{ price: assertDecimalStr("3300"), ratioPct: assertDecimalStr("100") }],
+      }),
+      instrument: eth,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("3000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(denyInstrument.status).toBe("DENY");
+    expect(denyInstrument.code).toBe("AUTONOMOUS_INSTRUMENT_NOT_ALLOWED");
+
+    // 3. Denied at hourly and daily trade caps
+    const denyHourly = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-agent-lab" }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+      hourlyAutonomousTradesCount: 2,
+      dailyAutonomousTradesCount: 2,
+    });
+    expect(denyHourly.status).toBe("DENY");
+    expect(denyHourly.code).toBe("AUTONOMOUS_HOURLY_TRADE_LIMIT");
+
+    const denyDaily = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-agent-lab" }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+      hourlyAutonomousTradesCount: 0,
+      dailyAutonomousTradesCount: 5,
+    });
+    expect(denyDaily.status).toBe("DENY");
+    expect(denyDaily.code).toBe("AUTONOMOUS_DAILY_TRADE_LIMIT");
+
+    // 4. Allowed on PAPER_AUTONOMOUS paper within caps & allowlist
+    const allowAuto = evaluateRiskPipeline({
+      plan: makeBasePlan({ subAccountId: "paper-agent-lab", source: "AI" }),
+      instrument: btc,
+      subAccount: autoPaper,
+      systemMode: "ACTIVE",
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+      hourlyAutonomousTradesCount: 1,
+      dailyAutonomousTradesCount: 4,
+    });
+    expect(allowAuto.status).toBe("ALLOW");
+    expect(allowAuto.approvedPlan?.principal).toBe("EXTERNAL_AGENT");
+  });
 });

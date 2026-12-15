@@ -59,6 +59,8 @@ const HANDLED_NOTIFICATION_EVENT_TYPES = new Set<CoreEvent["type"]>([
   "plugin.reloaded",
   "system.anomaly",
   "system.mode_changed",
+  "execution.round_updated",
+  "execution.journal_recorded",
 ]);
 
 interface NotificationPayloadEnvelope {
@@ -427,6 +429,8 @@ export class NotificationHub {
   private readonly seenAlertIds = new Set<string>();
   private readonly seenCompletedWakeupIds = new Set<string>();
   private readonly seenPluginReloadKeys = new Set<string>();
+  private readonly seenExecutionRoundTransitions = new Set<string>();
+  private readonly seenJournalIds = new Set<string>();
   private readonly receiverAnomalyStates = new Map<string, ReceiverAnomalyState>();
   private readonly consecutiveFailuresByReceiver = new Map<string, number>();
   private readonly inFlightDeliveries = new Set<AbortController>();
@@ -965,12 +969,22 @@ export class NotificationHub {
       let severity: AnomalySeverity | null = null;
       if (event.nextMode === "LATCHED_STOP") {
         severity = "critical";
-      } else if (event.previousMode === "LATCHED_STOP") {
+      } else if (
+        event.previousMode === "LATCHED_STOP" ||
+        (event.previousMode !== "REDUCING" && event.nextMode === "REDUCING")
+      ) {
         severity = "warn";
       }
       if (!severity) {
         return;
       }
+
+      const title =
+        event.nextMode === "LATCHED_STOP"
+          ? "Latching Stop Triggered"
+          : event.previousMode === "LATCHED_STOP"
+            ? "Latching Stop Released"
+            : "Risk Reduction Mode Activated";
 
       const subscribed = receivers.filter(
         (r) =>
@@ -984,10 +998,7 @@ export class NotificationHub {
           eventType: event.type,
           tsUtc: event.tsUtc,
           severity,
-          title:
-            event.nextMode === "LATCHED_STOP"
-              ? "Latching Stop Triggered"
-              : "Latching Stop Released",
+          title,
           message: `${event.previousMode} -> ${event.nextMode}: ${event.reason}`,
           data: {
             previousMode: event.previousMode,
@@ -995,6 +1006,61 @@ export class NotificationHub {
             actorId: event.actorId,
             reason: event.reason,
           },
+        });
+      }
+      return;
+    }
+
+    if (event.type === "execution.round_updated") {
+      const round = event.round;
+      if (
+        round.mode === "backtest" ||
+        (round.status !== "ACTIVE_PROTECTED" &&
+          round.status !== "CLOSED" &&
+          round.status !== "LIQUIDATED")
+      ) {
+        return;
+      }
+      const transitionKey = `${round.roundId}:${round.status}`;
+      if (!addBoundedId(this.seenExecutionRoundTransitions, transitionKey)) {
+        return;
+      }
+      const subscribed = receivers.filter((r) => r.domains.includes("trading_alerts"));
+      const actionLabel =
+        round.status === "ACTIVE_PROTECTED"
+          ? "Opened"
+          : round.status === "LIQUIDATED"
+            ? "Liquidated"
+            : "Closed";
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "trading_alerts", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "trading_alerts",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title: `Execution Round ${actionLabel} · ${round.instrumentId}`,
+          message: `[${round.subAccountId}] ${round.direction.toUpperCase()} qty=${round.currentQty} entry=${round.entryAvgPrice} sl=${round.stopLossPrice} realizedPnl=${round.realizedPnl}`,
+          data: round,
+        });
+      }
+      return;
+    }
+
+    if (event.type === "execution.journal_recorded") {
+      const entry = event.entry;
+      if (!addBoundedId(this.seenJournalIds, entry.journalId)) {
+        return;
+      }
+      const subscribed = receivers.filter((r) => r.domains.includes("trading_alerts"));
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "trading_alerts", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "trading_alerts",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title: `Trade Journal Recorded · ${entry.instrumentId}`,
+          message: `[${entry.subAccountId}] ${entry.direction.toUpperCase()} netPnl=${entry.realizedNetPnl} actualR=${entry.actualR} (${entry.complianceStatus})`,
+          data: entry,
         });
       }
     }

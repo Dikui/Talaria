@@ -14,6 +14,7 @@ import {
   AnomalySeveritySchema,
   AnomalySourceLayerSchema,
   AnomalyStatusSchema,
+  AutonomousInterventionKindSchema,
   BacktestParameterSetSchema,
   BacktestSlippageModelSchema,
   BacktestStrategyConfigSchema,
@@ -89,7 +90,10 @@ export const MCP_TOOL_NAMES = [
   "publish_briefing",
   "deactivate_briefing",
   "submit_trade_plan_draft",
+  "execute_paper_trade_plan",
+  "intervene_paper_position",
   "preview_position_sizing",
+  "list_execution_sub_accounts",
   "get_execution_account_summary",
   "list_execution_rounds",
   "list_trade_journal",
@@ -1480,6 +1484,82 @@ export function createMcpServer(
     },
     async (args) =>
       runTool(() => gateway.triggerLatchingStop(ctxFor(args.actorId), args.reason)),
+  );
+
+  server.registerTool(
+    "list_execution_sub_accounts",
+    {
+      description:
+        "List execution sub-account configurations including mode (paper/live), agentAutonomyMode (DRAFT_ONLY vs PAPER_AUTONOMOUS), risk budgets, and autonomous limits.",
+      inputSchema: {},
+    },
+    async () => runTool(() => gateway.listSubAccounts(ctxFor())),
+  );
+
+  server.registerTool(
+    "execute_paper_trade_plan",
+    {
+      description:
+        "Autonomously execute an AI trade_plan grounded in an EvidenceSnapshot ONLY on an opted-in paper sub-account (mode='paper' AND agentAutonomyMode='PAPER_AUTONOMOUS') through the 7-step deterministic Risk Guard and Two-Phase Ledger. Forbidden on live and DRAFT_ONLY accounts.",
+      inputSchema: {
+        instrumentId: z.string().min(1),
+        snapshotId: z.string().min(1),
+        title: z.string().min(1),
+        rationale: z.string().min(1),
+        evidenceRefs: z.array(z.string().min(1)).min(1),
+        payload: TradePlanPayloadSchema,
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.executePaperTradePlan(ctxFor(args.actorId), {
+          instrumentId: args.instrumentId,
+          snapshotId: args.snapshotId,
+          kind: "trade_plan",
+          title: args.title,
+          rationale: args.rationale,
+          evidenceRefs: args.evidenceRefs,
+          payload: args.payload,
+          source: "AI",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "intervene_paper_position",
+    {
+      description:
+        "Perform a monotonic risk-reducing intervention (TIGHTEN_STOP, MOVE_TO_BREAKEVEN, CANCEL_ENTRY, REDUCE_RATIO, CLOSE_ALL) ONLY on an active round belonging to an opted-in PAPER_AUTONOMOUS paper sub-account. Stop widening is forbidden.",
+      inputSchema: {
+        commandId: z.string().min(1),
+        subAccountId: z.string().min(1).optional(),
+        roundId: z.string().min(1),
+        kind: AutonomousInterventionKindSchema,
+        basedOnLedgerSeq: z.number().int().nonnegative().optional(),
+        newStopLossPrice: DecimalStrSchema.optional(),
+        reduceRatioPct: DecimalStrSchema.optional(),
+        reason: z.string().min(1).optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.intervenePaperPosition(ctxFor(args.actorId), {
+          commandId: args.commandId,
+          ...(args.subAccountId !== undefined ? { subAccountId: args.subAccountId } : {}),
+          roundId: args.roundId,
+          kind: args.kind,
+          ...(args.basedOnLedgerSeq !== undefined
+            ? { basedOnLedgerSeq: args.basedOnLedgerSeq }
+            : {}),
+          ...(args.newStopLossPrice !== undefined
+            ? { newStopLossPrice: args.newStopLossPrice }
+            : {}),
+          ...(args.reduceRatioPct !== undefined ? { reduceRatioPct: args.reduceRatioPct } : {}),
+          ...(args.reason !== undefined ? { reason: args.reason } : {}),
+        }),
+      ),
   );
 
   return server;

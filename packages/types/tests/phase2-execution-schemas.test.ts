@@ -18,6 +18,7 @@ import {
   TradeJournalEntrySchema,
   TradePlanPayloadSchema,
   assertDecimalStr,
+  resolveSubAccountAutonomyMode,
 } from "../src/index.js";
 
 describe("@talaria/types Phase 2 execution & backtest schemas", () => {
@@ -424,5 +425,70 @@ describe("@talaria/types Phase 2 execution & backtest schemas", () => {
       warnings: [],
     });
     expect(report.finalEquity).toBe("10460");
+  });
+
+  it("validates PAPER_AUTONOMOUS on paper sub-accounts only and rejects it on live/backtest", () => {
+    const baseSub = {
+      subAccountId: "sub-test",
+      displayName: "Sub Test",
+      venue: "binance",
+      marginMode: "isolated" as const,
+      positionMode: "one_way" as const,
+      initialBalance: "10000",
+      quoteAsset: "USDT",
+      maxLeverage: 20,
+      maxCompositeLeverage: "10",
+      defaultRUnitPct: "1",
+      maxSingleRPct: "2",
+      maxOpenRiskR: "6",
+      maxClusterRiskR: "3",
+      minNetRR: "1.5",
+      liqSafetyBufferPct: "1",
+      dailyLossLimitPct: "5",
+      peakDrawdownSoftPct: "10",
+      peakDrawdownHardPct: "15",
+      maxConsecutiveLosses: 5,
+      highVolPercentileThreshold: "85",
+      highVolRiskScale: "0.5",
+      minProfitRForBreakeven: "0.8",
+      active: true,
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+    };
+
+    const legacyPaper = SubAccountConfigSchema.parse({ ...baseSub, mode: "paper" });
+    expect(resolveSubAccountAutonomyMode(legacyPaper)).toBe("DRAFT_ONLY");
+
+    const autonomousPaper = SubAccountConfigSchema.parse({
+      ...baseSub,
+      mode: "paper",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+      maxDailyAutonomousTrades: 8,
+      maxHourlyAutonomousTrades: 2,
+      autonomousAllowedInstruments: ["BINANCE:BTC-USDT-PERP"],
+    });
+    expect(autonomousPaper.agentAutonomyMode).toBe("PAPER_AUTONOMOUS");
+    expect(resolveSubAccountAutonomyMode(autonomousPaper)).toBe("PAPER_AUTONOMOUS");
+
+    const liveAutonomous = SubAccountConfigSchema.safeParse({
+      ...baseSub,
+      mode: "live",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+    });
+    expect(liveAutonomous.success).toBe(false);
+
+    const backtestAutonomous = SubAccountConfigSchema.safeParse({
+      ...baseSub,
+      mode: "backtest",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+    });
+    expect(backtestAutonomous.success).toBe(false);
+
+    const liveDraftOnly = SubAccountConfigSchema.parse({
+      ...baseSub,
+      mode: "live",
+      agentAutonomyMode: "DRAFT_ONLY",
+    });
+    expect(resolveSubAccountAutonomyMode(liveDraftOnly)).toBe("DRAFT_ONLY");
   });
 });

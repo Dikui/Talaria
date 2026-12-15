@@ -37,6 +37,7 @@ import type {
   LocalDatasetSummary,
   MarketBriefing,
   MicrostructureCoverageNotice,
+  ObservationWatchlist,
   OrderBookSummaryRecord,
   OutputSource,
   PluginInstanceDescriptor,
@@ -76,6 +77,7 @@ import type {
 } from "../../shared/bridge.js";
 import type {
   HumanOverlayEditInput,
+  PatchWatchlistPayload,
   PluginDescriptor,
   ReviewDraftOptions,
   WsConnectionStatus,
@@ -199,6 +201,7 @@ export interface WorkbenchContextValue {
   readonly recentLiquidations: readonly LiquidationRecord[];
   readonly microstructureCoverage: MicrostructureCoverageNotice | null;
   readonly pinnedCollectors: readonly string[];
+  readonly watchlists?: readonly ObservationWatchlist[];
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
   readonly localDatasets: readonly LocalDatasetSummary[];
@@ -298,6 +301,16 @@ export interface WorkbenchContextValue {
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
   togglePinnedCollector(instrumentId: string): Promise<void>;
+  toggleWatchInstrument?(instrumentId: string): Promise<void>;
+  createHumanWatchlist?(
+    name: string,
+    instrumentIds?: readonly string[],
+  ): Promise<ObservationWatchlist | null>;
+  updateHumanWatchlist?(
+    watchlistId: string,
+    patch: PatchWatchlistPayload,
+  ): Promise<ObservationWatchlist | null>;
+  deactivateHumanWatchlist?(watchlistId: string): Promise<void>;
   refreshAll(): Promise<void>;
   loadMoreHistory?(beforeTs?: number): Promise<void>;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
@@ -321,6 +334,7 @@ export interface WorkbenchContextValue {
   clearAiUnreadCount?(): void;
   refreshExecutionState?(): Promise<void>;
   setTradingMode?(mode: SystemTradingMode, reason: string): Promise<void>;
+  upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig | null>;
   previewPositionSizing?(request: SizingPreviewRequest): Promise<SizingDecision | null>;
   submitTradePlanDraft?(input: {
     readonly instrumentId: string;

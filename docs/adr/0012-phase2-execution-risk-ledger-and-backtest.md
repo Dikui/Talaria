@@ -21,10 +21,13 @@ status: accepted
    - 首期实盘与模拟盘统一采用 **单向持仓模式（One-Way：`BOTH` / `net`）**，保证金模式支持每子账户/交易计划配置 `isolated`（默认）或 `cross`；
    - 与核心硬不变量 **“同一 `(subAccountId, instrumentId)` 同一时刻至多保持一个方向活跃 `PositionRound`”** 天然对齐，从契约层杜绝双向对冲单引起的净敞口误判与反向开仓冲突。
 
-3. **`SCRIPT`（内置确定性插件/策略）实盘自动执行权限**
-   - **实盘（`live`）默认关闭 `SCRIPT` 直连自动下单**：`SCRIPT` 在实盘下默认必须生成待人工审阅的 `Proposal Draft (kind: "trade_plan")`，经 `HUMAN` 确认后方可执行；仅当人工针对特定 **`(subAccountId, strategyId, strategyVersionHash)`** 显式配置预授权（且受单笔/日内/总敞口硬上限约束）时，方可在策略版本哈希未变更前自动提交至七步风控门禁；策略逻辑变更导致哈希变化时预授权立即失效；
-   - **回测（`backtest`）与模拟盘（`paper`）**：`SCRIPT` 经七步风控门禁后可直接驱动执行；
-   - **`EXTERNAL_AGENT`（`AI`）红线不变**：在任何模式（含模拟盘与实盘）下均绝对禁止直接下单、确认 `trade_plan` 草稿、调用快速干预、修改系统交易模式或解锁 `Latching Stop`。
+3. **`SCRIPT`（内置确定性插件/策略）与隔离 `paper` 子账户下 `EXTERNAL_AGENT`（`AI`）的执行权限边界**
+   - **实盘（`live`）与未开启自治的模拟盘（`agentAutonomyMode = "DRAFT_ONLY"`，默认）**：`SCRIPT` 在实盘下默认必须生成待人工审阅的 `Proposal Draft (kind: "trade_plan")`，经 `HUMAN` 确认后方可执行；仅当人工针对特定 **`(subAccountId, strategyId, strategyVersionHash)`** 显式配置预授权（且受单笔/日内/总敞口硬上限约束）时，方可在策略版本哈希未变更前自动提交至七步风控门禁；策略逻辑变更导致哈希变化时预授权立即失效；`EXTERNAL_AGENT`（`AI`）在 `live` 及 `DRAFT_ONLY` 账户下绝对禁止直接下单、确认草稿、调用快速干预、修改系统交易模式或解锁 `Latching Stop`；
+   - **回测（`backtest`）与模拟盘（`paper`）下的 `SCRIPT`**：经七步风控门禁后可直接驱动执行；
+   - **显式启用的模拟盘实验室子账户（`mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`，2026-12-15 修订）**：
+     - 仅当人工显式在独立 `paper` 子账户开启 `agentAutonomyMode = "PAPER_AUTONOMOUS"`（`SubAccountConfigSchema` 强校验 `mode !== "paper"` 时禁止开启）时，才允许 `EXTERNAL_AGENT` 通过专属隔离通道 `execute_paper_trade_plan`（复用同源 `DRAFT_STALE` 检查、审计留痕草稿、七步风控、每小时/每日自主开仓上限及可选白名单）自动提交模拟盘开仓，并通过 `intervene_paper_position` 执行**严格单调不增风险**的在途保护调整（仅限 `TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`，硬禁止 `WIDEN_STOP` 与 `humanConfirmedRiskIncrease`）；
+     - 模拟自治同样不绕过任何风控红线、连亏/回撤熔断与 `Latching Stop` 单向锁死；`live` 实盘红线、禁用 `trade_plan.approve` / `execution.intervene`、`set_trading_mode` 与 `releaseLatchingStop` 仍 100% 保持人工独占；
+   - **7×24 无人值守长跑保流与反向生命周期唤醒**：`DeterministicCore` 将存在活跃 `PositionRound` 的标的（`1m` 柱、衍生品与盘口摘要）自动并入常驻流协调器，避免切换视图或未手动钉选时漏触发模拟盘保护单；网关在真实持仓状态跃迁（开仓成交、减仓/部分止盈、平仓/强平/撤单）及系统切入 `REDUCING` / `LATCHED_STOP` 时自动向 `WakeupHub` 与 `NotificationHub` 发布反向唤醒与告警事件。
 
 4. **实盘止损托管位置：交易所条件单 + 本地核心监控双保险**
    - 入场成交（含首笔部分成交）后，硬止损保护立即按已成交实际数量**同步挂出交易所条件市价单**——Binance USD-M 严格使用 `POST /fapi/v1/algoOrder`（`algoType=CONDITIONAL`、`STOP_MARKET`、`workingType=MARK_PRICE`，规避 `/fapi/v1/order` 的 `-4120` 报错；改价走撤旧建新），OKX v5 使用主单 `attachAlgoOrds`（`slOrdPx: "-1"`、`slTriggerPxType: "mark"`）或独立条件单——同时由本地核心持续监控兜底，防止断网或本机宕机造成裸奔；

@@ -920,4 +920,142 @@ describe("NotificationHub 3-domain routing & per-receiver subscriptions", () => 
     const afterDelete = (await deleteRes.json()) as NotificationRoutingState;
     expect(afterDelete.receivers).toHaveLength(0);
   });
+
+  it("delivers execution.round_updated, execution.journal_recorded, and REDUCING mode transition notifications while skipping backtest rounds", async () => {
+    const dir = makeTempDir();
+    const db = new DatabaseSync(path.join(dir, "gateway.sqlite"));
+    const nowTs = 1_700_000_000_000;
+    const delivered: Array<{
+      readonly domain: string;
+      readonly eventType: string;
+      readonly title: string;
+      readonly severity?: string;
+    }> = [];
+
+    const hub = new NotificationHub({
+      db,
+      now: () => nowTs,
+      webhookFetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          domain: string;
+          eventType: string;
+          title: string;
+          severity?: string;
+        };
+        delivered.push(body);
+        return new Response("ok", { status: 200 });
+      },
+    });
+    cleanups.push(() => {
+      hub.dispose();
+      db.close();
+    });
+
+    hub.createReceiver({
+      name: "Trading & Ops",
+      enabled: true,
+      targetUrl: "https://hooks.example.test/all",
+      domains: ["trading_alerts", "system_health"],
+      minHealthSeverity: "warn",
+    });
+
+    const baseRound = {
+      roundId: "r-notif-1",
+      subAccountId: "paper-agent-lab",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      direction: "long" as const,
+      mode: "paper" as const,
+      marginMode: "isolated" as const,
+      status: "ACTIVE_PROTECTED" as const,
+      source: "AI" as const,
+      entryAvgPrice: assertDecimalStr("50000"),
+      plannedEntryPrice: assertDecimalStr("50000"),
+      currentQty: assertDecimalStr("0.1"),
+      peakQty: assertDecimalStr("0.1"),
+      lastEntrySliceQty: assertDecimalStr("0.1"),
+      addOnCount: 0,
+      stopLossPrice: assertDecimalStr("49000"),
+      initialStopLossPrice: assertDecimalStr("49000"),
+      takeProfitTargets: [],
+      openedTs: nowTs,
+      leverage: 5,
+      lockedMargin: assertDecimalStr("1000"),
+      plannedRiskAmount: assertDecimalStr("100"),
+      initialRiskAmount: assertDecimalStr("100"),
+      realizedPnl: assertDecimalStr("0"),
+      unrealizedPnl: assertDecimalStr("0"),
+      totalFees: assertDecimalStr("2"),
+      netFunding: assertDecimalStr("0"),
+      liquidationPenalty: assertDecimalStr("0"),
+      slippageCost: assertDecimalStr("1"),
+      latencyDriftCost: assertDecimalStr("0"),
+      interventionCount: 0,
+      complianceStatus: "COMPLIANT" as const,
+      ledgerSeq: 1,
+    };
+
+    // Backtest round ignored
+    hub.handleCoreEvent({
+      type: "execution.round_updated",
+      tsUtc: nowTs,
+      round: { ...baseRound, roundId: "r-bt-skip", mode: "backtest" },
+    });
+
+    // Paper opened (deduped on duplicate emission)
+    hub.handleCoreEvent({ type: "execution.round_updated", tsUtc: nowTs, round: baseRound });
+    hub.handleCoreEvent({ type: "execution.round_updated", tsUtc: nowTs + 10, round: baseRound });
+
+    // Paper closed
+    hub.handleCoreEvent({
+      type: "execution.round_updated",
+      tsUtc: nowTs + 1_000,
+      round: { ...baseRound, status: "CLOSED", currentQty: assertDecimalStr("0"), realizedPnl: assertDecimalStr("180") },
+    });
+
+    // Journal recorded
+    hub.handleCoreEvent({
+      type: "execution.journal_recorded",
+      tsUtc: nowTs + 1_100,
+      entry: {
+        journalId: "j-notif-1",
+        subAccountId: "paper-agent-lab",
+        roundId: "r-notif-1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        source: "AI",
+        complianceStatus: "COMPLIANT",
+        plannedR: assertDecimalStr("2"),
+        actualR: assertDecimalStr("1.8"),
+        complianceLeakageR: assertDecimalStr("0"),
+        realizedNetPnl: assertDecimalStr("180"),
+        interventionCount: 0,
+        interventionsSummary: "",
+        openedTs: nowTs,
+        closedTs: nowTs + 1_000,
+      },
+    });
+
+    // REDUCING circuit breaker mode change
+    hub.handleCoreEvent({
+      type: "system.mode_changed",
+      tsUtc: nowTs + 2_000,
+      previousMode: "ACTIVE",
+      nextMode: "REDUCING",
+      actorId: "circuit-breaker",
+      reason: "Max consecutive losses",
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(delivered.map((d) => [d.domain, d.eventType])).toEqual([
+      ["trading_alerts", "execution.round_updated"],
+      ["trading_alerts", "execution.round_updated"],
+      ["trading_alerts", "execution.journal_recorded"],
+      ["system_health", "system.mode_changed"],
+    ]);
+    expect(delivered[0]!.title).toContain("Opened");
+    expect(delivered[1]!.title).toContain("Closed");
+    expect(delivered[3]!.severity).toBe("warn");
+    expect(delivered[3]!.title).toContain("Risk Reduction");
+  });
 });

@@ -3,6 +3,7 @@ import { ShieldAlert, ShieldCheck } from "lucide-react";
 import {
   SYSTEM_TRADING_MODES,
   assertDecimalStr,
+  resolveSubAccountAutonomyMode,
   type PositionRound,
   type SizingDecision,
   type SystemTradingMode,
@@ -48,6 +49,7 @@ export function ExecutionAccountPanel({
     tradeJournalEntries = [],
     tradeJournalSummary = null,
     setTradingMode,
+    upsertSubAccount,
     releaseLatchingStop,
     interveneExecution,
     reconcileExecutionVenue,
@@ -59,6 +61,7 @@ export function ExecutionAccountPanel({
   const bu = t.benchmarkUi;
   const [activeTab, setActiveTab] = useState<ExecutionPanelTab>("positions");
   const [reconciling, setReconciling] = useState(false);
+  const [togglingAutonomy, setTogglingAutonomy] = useState(false);
   const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
   const [pendingWiden, setPendingWiden] = useState<{
     readonly roundId: string;
@@ -82,6 +85,39 @@ export function ExecutionAccountPanel({
   const [ticketStatus, setTicketStatus] = useState<string | null>(null);
 
   const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
+  const selectedSubAccount =
+    subAccounts.find((sa) => sa.subAccountId === activeSubAccountId) ??
+    accountSummary?.config ??
+    null;
+  const autonomyMode = selectedSubAccount
+    ? resolveSubAccountAutonomyMode(selectedSubAccount)
+    : "DRAFT_ONLY";
+  const isPaperSubAccount = selectedSubAccount?.mode === "paper";
+
+  const handleToggleAutonomy = async () => {
+    if (
+      !upsertSubAccount ||
+      !selectedSubAccount ||
+      selectedSubAccount.mode !== "paper" ||
+      togglingAutonomy
+    ) {
+      return;
+    }
+    setTogglingAutonomy(true);
+    setInterventionError(null);
+    try {
+      const nextAutonomy = autonomyMode === "PAPER_AUTONOMOUS" ? "DRAFT_ONLY" : "PAPER_AUTONOMOUS";
+      await upsertSubAccount({
+        ...selectedSubAccount,
+        agentAutonomyMode: nextAutonomy,
+        updatedTs: Date.now(),
+      });
+    } catch (error) {
+      setInterventionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTogglingAutonomy(false);
+    }
+  };
 
   const dispatchIntervention = async (
     round: PositionRound,
@@ -279,6 +315,43 @@ export function ExecutionAccountPanel({
             {reconciling ? ep.reconcilingBtn : ep.reconcileBtn}
           </button>
         </div>
+
+        {selectedSubAccount && (
+          <div className="item-row" style={{ marginTop: 6 }}>
+            <span className="mono-small">
+              {ep.autonomyLabel}:{" "}
+              <span
+                className={
+                  isPaperSubAccount && autonomyMode === "PAPER_AUTONOMOUS"
+                    ? "kind-badge is-up"
+                    : "kind-badge"
+                }
+                data-testid="execution-autonomy-badge"
+              >
+                {isPaperSubAccount
+                  ? autonomyMode === "PAPER_AUTONOMOUS"
+                    ? ep.autonomyEnabled
+                    : ep.autonomyDraftOnly
+                  : ep.autonomyLiveLocked}
+              </span>
+            </span>
+            {isPaperSubAccount && upsertSubAccount && (
+              <button
+                type="button"
+                className={
+                  autonomyMode === "PAPER_AUTONOMOUS" ? "btn-secondary btn-xs" : "btn-primary btn-xs"
+                }
+                data-testid="execution-autonomy-toggle-btn"
+                disabled={togglingAutonomy}
+                onClick={() => void handleToggleAutonomy()}
+              >
+                {autonomyMode === "PAPER_AUTONOMOUS"
+                  ? ep.autonomyDisableBtn
+                  : ep.autonomyEnableBtn}
+              </button>
+            )}
+          </div>
+        )}
 
         {accountSummary && (
           <div

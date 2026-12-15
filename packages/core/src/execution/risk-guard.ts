@@ -44,6 +44,8 @@ export interface EvaluateRiskInput {
   readonly healthReader: HealthReader;
   readonly allowResize?: boolean;
   readonly dailyScriptTradesCount?: number;
+  readonly dailyAutonomousTradesCount?: number;
+  readonly hourlyAutonomousTradesCount?: number;
   readonly expectedFundingRatePerInterval?: DecimalStr;
   readonly slippageBps?: DecimalStr;
   readonly createPendingReserve?: boolean;
@@ -139,7 +141,46 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     return deny(1, "system_mode_and_geometry", "SUB_ACCOUNT_INACTIVE", `Sub-account ${subAccount.subAccountId} is inactive`);
   }
   if (principal === "EXTERNAL_AGENT") {
-    return deny(1, "system_mode_and_geometry", "EXTERNAL_AGENT_CANNOT_EXECUTE", "EXTERNAL_AGENT cannot directly execute trades");
+    if (subAccount.mode !== "paper" || subAccount.agentAutonomyMode !== "PAPER_AUTONOMOUS") {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "EXTERNAL_AGENT_CANNOT_EXECUTE",
+        subAccount.mode !== "paper"
+          ? `EXTERNAL_AGENT cannot directly execute trades on ${subAccount.mode} sub-account ${subAccount.subAccountId} (ADR-0012 live red line)`
+          : `EXTERNAL_AGENT cannot directly execute trades when sub-account ${subAccount.subAccountId} agentAutonomyMode is ${subAccount.agentAutonomyMode ?? "DRAFT_ONLY"}`,
+      );
+    }
+    if (
+      subAccount.autonomousAllowedInstruments &&
+      subAccount.autonomousAllowedInstruments.length > 0 &&
+      !subAccount.autonomousAllowedInstruments.includes(instrument.instrumentId)
+    ) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "AUTONOMOUS_INSTRUMENT_NOT_ALLOWED",
+        `Instrument ${instrument.instrumentId} is not in autonomousAllowedInstruments for ${subAccount.subAccountId}`,
+      );
+    }
+    const maxDailyAutonomous = subAccount.maxDailyAutonomousTrades ?? 12;
+    if ((input.dailyAutonomousTradesCount ?? 0) >= maxDailyAutonomous) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "AUTONOMOUS_DAILY_TRADE_LIMIT",
+        `Autonomous daily trade limit (${maxDailyAutonomous}) reached for ${subAccount.subAccountId}`,
+      );
+    }
+    const maxHourlyAutonomous = subAccount.maxHourlyAutonomousTrades ?? 3;
+    if ((input.hourlyAutonomousTradesCount ?? 0) >= maxHourlyAutonomous) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "AUTONOMOUS_HOURLY_TRADE_LIMIT",
+        `Autonomous hourly trade limit (${maxHourlyAutonomous}) reached for ${subAccount.subAccountId}`,
+      );
+    }
   }
 
   const walletBalances = ledger.getBalanceSnapshot(

@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
+  AUTONOMOUS_INTERVENTION_KINDS,
   ApprovedExecutionPlanSchema,
   ExecutionInterventionSchema,
   SizingPreviewRequestSchema,
   TradePlanPayloadSchema,
   assertDecimalStr,
   type ApprovedExecutionPlan,
+  type AutonomousInterventionKind,
   type BarRecord,
   type DecimalStr,
   type DerivativeRecord,
@@ -265,6 +267,20 @@ export class ExecutionEngine implements ExecutionSeam {
       });
     }
     this.paperAdapter.hydrateOpenOrders(reqs);
+
+    for (const round of this.ledger.listRounds({ activeOnly: true })) {
+      const sub = subAccounts.get(round.subAccountId);
+      if (!sub || sub.mode !== "paper") {
+        continue;
+      }
+      if (
+        dec(round.entryAvgPrice).gt("0") &&
+        !this.latestPriceByInstrument.has(round.instrumentId)
+      ) {
+        this.latestPriceByInstrument.set(round.instrumentId, round.entryAvgPrice);
+        this.paperAdapter.updateMarketPrice(round.instrumentId, round.entryAvgPrice);
+      }
+    }
   }
 
   private transitionMode(
@@ -478,12 +494,23 @@ export class ExecutionEngine implements ExecutionSeam {
       }
       const nowTs = this.now();
       const dayKey = `${subAccountId}:${Math.floor(nowTs / 86_400_000)}`;
+      const principal = candidate.principal ?? "HUMAN";
+      const dayStartTs = Math.floor(nowTs / 86_400_000) * 86_400_000;
+      const hourAgoTs = nowTs - 3_600_000;
+      const dailyAutonomousTradesCount =
+        principal === "EXTERNAL_AGENT"
+          ? this.ledger.countEntryOrdersSince(subAccount.subAccountId, dayStartTs)
+          : undefined;
+      const hourlyAutonomousTradesCount =
+        principal === "EXTERNAL_AGENT"
+          ? this.ledger.countEntryOrdersSince(subAccount.subAccountId, hourAgoTs)
+          : undefined;
       const verdict = evaluateRiskPipeline({
         plan: parsedPlan,
         instrument,
         subAccount,
         systemMode: this.currentMode,
-        principal: candidate.principal ?? "HUMAN",
+        principal,
         marketPrice,
         markPrice,
         nowTs,
@@ -491,6 +518,8 @@ export class ExecutionEngine implements ExecutionSeam {
         healthReader: this.healthReader,
         allowResize: candidate.allowResize,
         dailyScriptTradesCount: this.scriptDailyCount.get(dayKey) ?? 0,
+        ...(dailyAutonomousTradesCount !== undefined ? { dailyAutonomousTradesCount } : {}),
+        ...(hourlyAutonomousTradesCount !== undefined ? { hourlyAutonomousTradesCount } : {}),
         createPendingReserve: candidate.createPendingReserve,
       });
       if (verdict.approvedPlan) {
@@ -879,7 +908,10 @@ export class ExecutionEngine implements ExecutionSeam {
     }
   }
 
-  async intervene(interventionInput: ExecutionIntervention): Promise<ExecutionInterventionReceipt> {
+  async intervene(
+    interventionInput: ExecutionIntervention,
+    options?: { readonly principal?: Principal },
+  ): Promise<ExecutionInterventionReceipt> {
     return this.enqueue(async () => {
       const intervention = ExecutionInterventionSchema.parse(interventionInput);
       const subAccount = this.ledger.getSubAccount(intervention.subAccountId);
@@ -896,6 +928,42 @@ export class ExecutionEngine implements ExecutionSeam {
           message: `Round ${intervention.roundId} not found`,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
+      }
+      if (round.subAccountId !== subAccount.subAccountId) {
+        return {
+          commandId: intervention.commandId,
+          roundId: intervention.roundId,
+          kind: intervention.kind,
+          status: "REJECTED",
+          message: `ROUND_SUB_ACCOUNT_MISMATCH: Round ${round.roundId} belongs to ${round.subAccountId}, not ${subAccount.subAccountId}`,
+          ledgerSeq: round.ledgerSeq,
+        };
+      }
+      if (options?.principal === "EXTERNAL_AGENT") {
+        if (subAccount.mode !== "paper" || subAccount.agentAutonomyMode !== "PAPER_AUTONOMOUS") {
+          return {
+            commandId: intervention.commandId,
+            roundId: intervention.roundId,
+            kind: intervention.kind,
+            status: "REJECTED",
+            message: `PAPER_AUTONOMY_REQUIRED: EXTERNAL_AGENT intervention requires paper sub-account with PAPER_AUTONOMOUS (got mode=${subAccount.mode}, autonomy=${subAccount.agentAutonomyMode ?? "DRAFT_ONLY"})`,
+            ledgerSeq: round.ledgerSeq,
+          };
+        }
+        const allowedKinds = new Set<string>(AUTONOMOUS_INTERVENTION_KINDS);
+        if (
+          !allowedKinds.has(intervention.kind) ||
+          intervention.humanConfirmedRiskIncrease === true
+        ) {
+          return {
+            commandId: intervention.commandId,
+            roundId: intervention.roundId,
+            kind: intervention.kind,
+            status: "REJECTED",
+            message: `FORBIDDEN_AUTONOMOUS_INTERVENTION: EXTERNAL_AGENT cannot perform ${intervention.kind}`,
+            ledgerSeq: round.ledgerSeq,
+          };
+        }
       }
       const instrument = this.resolveInstrument(round.instrumentId);
       const markPrice =
@@ -969,6 +1037,15 @@ export class ExecutionEngine implements ExecutionSeam {
 
         if (result.exitOrderSpec) {
           const adapter = this.getVenueAdapter(subAccount);
+          if (
+            subAccount.mode === "paper" &&
+            !this.latestMarkByInstrument.has(round.instrumentId) &&
+            !this.latestPriceByInstrument.has(round.instrumentId) &&
+            dec(markPrice).gt("0")
+          ) {
+            this.latestPriceByInstrument.set(round.instrumentId, markPrice);
+            this.paperAdapter.updateMarketPrice(round.instrumentId, markPrice);
+          }
           const exitSide = updatedRound.direction === "long" ? "SELL" : "BUY";
           const exitCid = makeClientOrderId("int");
           const exitOrder: ExecutionOrder = {
@@ -1441,6 +1518,17 @@ export class ExecutionEngine implements ExecutionSeam {
       activeRoundCount: activeRounds.length,
       ledgerSeq: snap.ledgerSeq,
     };
+  }
+
+  listActiveRoundInstruments(): readonly string[] {
+    const active = this.ledger.listRounds({ activeOnly: true });
+    const unique = new Set<string>();
+    for (const round of active) {
+      if (round.mode !== "backtest") {
+        unique.add(round.instrumentId);
+      }
+    }
+    return Array.from(unique);
   }
 
   async listRounds(filter?: {

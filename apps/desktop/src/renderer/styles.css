@@ -8613,3 +8613,256 @@ body,
   background: rgba(16, 185, 129, 0.08);
   color: var(--talaria-up);
 }
+
+/* ── Watchlist Topbar Action & Side Panel ── */
+
+[data-action-id="talaria.toggle-watch"].is-watched {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.watchlist-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.watchlist-current-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+}
+
+.watchlist-current-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.watchlist-current-symbol {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watchlist-toggle-btn.is-watched {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.watchlist-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.watchlist-source-tabs {
+  display: inline-flex;
+  border: 1px solid var(--talaria-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.watchlist-source-tab {
+  border: none;
+  background: transparent;
+  color: var(--talaria-muted);
+  padding: 3px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.watchlist-source-tab.is-active {
+  background: var(--talaria-accent);
+  color: var(--talaria-accent-fg);
+  font-weight: 600;
+}
+
+.watchlist-create-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.watchlist-create-form .compact-input {
+  flex: 1 1 auto;
+}
+
+.watchlist-selector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.watchlist-selector-row .compact-input {
+  flex: 1 1 auto;
+}
+
+.watchlist-active-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.watchlist-search-wrap {
+  position: relative;
+  margin-top: 8px;
+}
+
+.watchlist-search-wrap .compact-input {
+  width: 100%;
+}
+
+.watchlist-search-results {
+  margin-top: 4px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 6px;
+  background: var(--talaria-card);
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.watchlist-search-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--talaria-border);
+  background: transparent;
+  color: var(--talaria-fg);
+  padding: 6px 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.watchlist-search-item:last-child {
+  border-bottom: none;
+}
+
+.watchlist-search-item:hover {
+  background: var(--talaria-hover);
+}
+
+.watchlist-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.watchlist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-surface);
+}
+
+.watchlist-row.is-active {
+  border-color: var(--talaria-accent);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.watchlist-row-jump {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+
+.watchlist-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.watchlist-row-pair {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--talaria-fg);
+}
+
+.watchlist-row-id {
+  color: var(--talaria-muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watchlist-row-tags,
+.watchlist-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.watchlist-pin-btn {
+  border: 1px solid var(--talaria-border);
+  background: transparent;
+  color: var(--talaria-muted);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.watchlist-pin-btn.is-pinned {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+}
+
+.watchlist-remove-btn {
+  border: none;
+  background: transparent;
+  color: var(--talaria-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.watchlist-remove-btn:hover {
+  color: var(--talaria-danger);
+}
+
+.watchlist-chip-jump {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}

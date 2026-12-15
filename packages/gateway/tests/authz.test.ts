@@ -94,4 +94,45 @@ describe("authorizeAction", () => {
     );
     expect(badAction.decision).toBe("DENY");
   });
+
+  it("scopes paper_agent.execute and paper_agent.intervene exclusively to EXTERNAL_AGENT with trading-mode gates", () => {
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "ACTIVE").decision,
+    ).toBe("ALLOW");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "ANALYSIS_ONLY").decision,
+    ).toBe("DENY");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "REDUCING").decision,
+    ).toBe("DENY");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "LATCHED_STOP").decision,
+    ).toBe("DENY");
+
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.intervene", "paper_agent:round:r1:intervene", "ACTIVE").decision,
+    ).toBe("ALLOW");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.intervene", "paper_agent:round:r1:intervene", "REDUCING").decision,
+    ).toBe("ALLOW");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.intervene", "paper_agent:round:r1:intervene", "LATCHED_STOP").decision,
+    ).toBe("ALLOW");
+    expect(
+      authorizeAction("EXTERNAL_AGENT", "paper_agent.intervene", "paper_agent:round:r1:intervene", "ANALYSIS_ONLY").decision,
+    ).toBe("DENY");
+
+    expect(
+      authorizeAction("RESEARCH_SCRIPT", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "ACTIVE").decision,
+    ).toBe("DENY");
+    expect(
+      authorizeAction("RESEARCH_SCRIPT", "paper_agent.intervene", "paper_agent:round:r1:intervene", "ACTIVE").decision,
+    ).toBe("DENY");
+    expect(
+      authorizeAction("HUMAN", "paper_agent.execute", "paper_agent:execute:paper-lab:BTC", "ACTIVE").decision,
+    ).toBe("DENY");
+    expect(
+      authorizeAction("HUMAN", "paper_agent.intervene", "paper_agent:round:r1:intervene", "ACTIVE").decision,
+    ).toBe("DENY");
+  });
 });

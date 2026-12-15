@@ -519,4 +519,96 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("keeps 1m, derivative, and orderbook streams active for open PositionRound instruments, restores on initialize(), and releases on close", async () => {
+    const t0 = 1_760_000_000_000;
+    const stub = createStubDataFoundation(t0);
+    const tempDir = mkdtempSync(path.join(tmpdir(), "talaria-round-streams-"));
+    const dbPath = path.join(tempDir, "core_state.sqlite");
+    const ledgerDbPath = path.join(tempDir, "execution_ledger.sqlite");
+
+    try {
+      const core1 = new DeterministicCore({
+        dataFoundation: stub.port,
+        dbPath,
+        includeClassicIndicators: false,
+        execution: { enabled: true, ledgerDbPath },
+        now: () => t0 + 120_000,
+      });
+      await core1.initialize();
+      await core1.setFocusedStreams([{ instrumentId: "OKX:BTC-USDT-PERP", timeframe: "1m" }]);
+      await core1.executionSeam.setMode?.("ACTIVE", "human-1", "Start paper", "HUMAN");
+
+      // Open round on OKX:ETH-USDT-PERP which is NOT focused and NOT pinned
+      const verdict = await core1.executionSeam.evaluateRisk({
+        plan: {
+          subAccountId: "paper-default",
+          instrumentId: "OKX:ETH-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: assertDecimalStr("3000"),
+          stopLossPrice: assertDecimalStr("2900"),
+          takeProfitTargets: [{ price: assertDecimalStr("3300"), ratioPct: assertDecimalStr("100") }],
+          sizingMode: "r_unit",
+          rUnitPct: assertDecimalStr("1"),
+          leverage: 5,
+          validUntilTs: t0 + 600_000,
+        },
+        principal: "HUMAN",
+        marketPrice: assertDecimalStr("3000"),
+      });
+      expect(verdict.status).toBe("ALLOW");
+      if (verdict.status !== "ALLOW" || !verdict.approvedPlan) {
+        throw new Error("Expected ALLOW");
+      }
+      const opened = (await core1.executionSeam.submitApprovedPlan(verdict.approvedPlan)) as {
+        readonly round: { readonly roundId: string; readonly ledgerSeq: number };
+      };
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(core1.getManagedStreamKeys()).toContain("OKX:ETH-USDT-PERP:1m");
+      expect(stub.activeDerivStreams.has("OKX:ETH-USDT-PERP")).toBe(true);
+      expect(stub.activeObStreams.has("OKX:ETH-USDT-PERP")).toBe(true);
+
+      // Focus moves to SOL -> ETH stays subscribed because of active round
+      await core1.setFocusedStreams([{ instrumentId: "OKX:SOL-USDT-PERP", timeframe: "15m" }]);
+      expect(core1.getManagedStreamKeys()).toContain("OKX:ETH-USDT-PERP:1m");
+      expect(core1.getManagedStreamKeys()).toContain("OKX:SOL-USDT-PERP:15m");
+      core1.close();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Restart restores ETH:1m stream automatically via initialize()
+      const core2 = new DeterministicCore({
+        dataFoundation: stub.port,
+        dbPath,
+        includeClassicIndicators: false,
+        execution: { enabled: true, ledgerDbPath },
+        now: () => t0 + 180_000,
+      });
+      await core2.initialize();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(core2.getManagedStreamKeys()).toContain("OKX:ETH-USDT-PERP:1m");
+      expect(stub.activeDerivStreams.has("OKX:ETH-USDT-PERP")).toBe(true);
+
+      // Closing the round releases ETH:1m stream
+      const receipt = await core2.executionSeam.intervene?.({
+        commandId: "cmd-close-stream",
+        subAccountId: "paper-default",
+        roundId: opened.round.roundId,
+        kind: "CLOSE_ALL",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        actorId: "human-1",
+        tsUtc: t0 + 185_000,
+      });
+      expect(receipt?.status).toBe("APPLIED");
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(core2.getManagedStreamKeys()).not.toContain("OKX:ETH-USDT-PERP:1m");
+      expect(stub.activeDerivStreams.has("OKX:ETH-USDT-PERP")).toBe(false);
+      core2.close();
+    } finally {
+      stub.cleanup();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

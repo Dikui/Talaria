@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
+  MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   assertDecimalStr,
@@ -44,6 +45,7 @@ import {
   type MarketBriefing,
   type MicrostructureCoverageNotice,
   type NotificationDomain,
+  type ObservationWatchlist,
   type OrderBookSummaryRecord,
   type OutputSource,
   type PluginInstanceDescriptor,
@@ -131,6 +133,7 @@ import {
 import {
   GatewayHttpError,
   type HumanOverlayEditInput,
+  type PatchWatchlistPayload,
   type PluginDescriptor,
   type ReviewDraftOptions,
   type TalariaGatewayClient,
@@ -609,6 +612,7 @@ export function App({
   const [microstructureCoverage, setMicrostructureCoverage] =
     useState<MicrostructureCoverageNotice | null>(null);
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
+  const [watchlists, setWatchlists] = useState<readonly ObservationWatchlist[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
@@ -1364,6 +1368,7 @@ export function App({
         viewingCacheStatsRes,
         microState,
         pinnedState,
+        watchlistList,
         wakeupFocusRes,
         wakeupListRes,
         webhookStateRes,
@@ -1419,6 +1424,9 @@ export function App({
         gatewayClient.listPinnedCollectors
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
+        gatewayClient.listWatchlists
+          ? gatewayClient.listWatchlists().catch(() => [] as readonly ObservationWatchlist[])
+          : Promise.resolve([] as readonly ObservationWatchlist[]),
         gatewayClient.getActiveWakeupFocus
           ? gatewayClient.getActiveWakeupFocus(false).catch(() => ({
               status: "IDLE" as const,
@@ -1463,6 +1471,7 @@ export function App({
       setRecentLiquidations(microState.recentLiquidations);
       setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
+      setWatchlists(watchlistList);
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
@@ -1763,6 +1772,19 @@ export function App({
           }
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);
+        } else if (event.type === "watchlist.updated") {
+          setWatchlists((prev) => {
+            if (!event.watchlist.active) {
+              return prev.filter((wl) => wl.watchlistId !== event.watchlist.watchlistId);
+            }
+            const idx = prev.findIndex((wl) => wl.watchlistId === event.watchlist.watchlistId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = event.watchlist;
+              return next;
+            }
+            return [event.watchlist, ...prev];
+          });
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -2913,6 +2935,141 @@ export function App({
     [gatewayClient, pinnedCollectors, runMutation],
   );
 
+  const upsertWatchlistState = useCallback((saved: ObservationWatchlist) => {
+    setWatchlists((prev) => {
+      if (!saved.active) {
+        return prev.filter((wl) => wl.watchlistId !== saved.watchlistId);
+      }
+      const idx = prev.findIndex((wl) => wl.watchlistId === saved.watchlistId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
+      return [saved, ...prev];
+    });
+  }, []);
+
+  const autoPinPerpetualsIfSpace = useCallback(
+    async (candidateIds: readonly string[]) => {
+      if (candidateIds.length === 0) return;
+      const availableSlots = MAX_PINNED_COLLECTORS - pinnedCollectors.length;
+      if (availableSlots <= 0) return;
+      const toPin: string[] = [];
+      for (const candidateId of candidateIds) {
+        if (pinnedCollectors.includes(candidateId) || toPin.includes(candidateId)) continue;
+        const inst = instruments.find((i) => i.instrumentId === candidateId);
+        if (inst?.contractType === "perpetual") {
+          toPin.push(candidateId);
+          if (toPin.length >= availableSlots) break;
+        }
+      }
+      if (toPin.length === 0) return;
+      try {
+        if (gatewayClient.addPinnedCollectors) {
+          const res = await gatewayClient.addPinnedCollectors(toPin);
+          setPinnedCollectors(res.instrumentIds);
+        } else if (gatewayClient.setPinnedCollectors) {
+          const res = await gatewayClient.setPinnedCollectors([...pinnedCollectors, ...toPin]);
+          setPinnedCollectors(res.instrumentIds);
+        }
+      } catch {
+        // Auto-pin is best-effort; watchlist update still stands.
+      }
+    },
+    [gatewayClient, instruments, pinnedCollectors],
+  );
+
+  const toggleWatchInstrument = useCallback(
+    async (targetInstrumentId: string) => {
+      const normalized = targetInstrumentId.trim();
+      if (!normalized) return;
+      await runMutation(async () => {
+        if (!gatewayClient.upsertWatchlist || !gatewayClient.patchWatchlist) return;
+        const humanLists = watchlists.filter((wl) => wl.active && wl.source === "HUMAN");
+        const containingLists = humanLists.filter((wl) => wl.instrumentIds.includes(normalized));
+        if (containingLists.length > 0) {
+          for (const wl of containingLists) {
+            const saved = await gatewayClient.patchWatchlist(wl.watchlistId, {
+              removeInstrumentIds: [normalized],
+            });
+            upsertWatchlistState(saved);
+          }
+        } else {
+          const preferred =
+            humanLists.find((wl) => wl.watchlistId === "wl-human-favorites") ?? humanLists[0];
+          const saved = preferred
+            ? await gatewayClient.patchWatchlist(preferred.watchlistId, {
+                addInstrumentIds: [normalized],
+              })
+            : await gatewayClient.upsertWatchlist({
+                watchlistId: "wl-human-favorites",
+                name: locale === "zh-CN" ? "我的关注" : "My Watchlist",
+                instrumentIds: [normalized],
+              });
+          upsertWatchlistState(saved);
+          await autoPinPerpetualsIfSpace([normalized]);
+        }
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
+  );
+
+  const createHumanWatchlist = useCallback(
+    async (
+      name: string,
+      instrumentIds: readonly string[] = [],
+    ): Promise<ObservationWatchlist | null> => {
+      const trimmed = name.trim();
+      if (!trimmed || !gatewayClient.upsertWatchlist) return null;
+      let created: ObservationWatchlist | null = null;
+      await runMutation(async () => {
+        created = await gatewayClient.upsertWatchlist!({
+          name: trimmed,
+          instrumentIds: [...instrumentIds],
+        });
+        upsertWatchlistState(created);
+        await autoPinPerpetualsIfSpace(created.instrumentIds);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+      return created;
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+  );
+
+  const updateHumanWatchlist = useCallback(
+    async (
+      watchlistId: string,
+      patch: PatchWatchlistPayload,
+    ): Promise<ObservationWatchlist | null> => {
+      if (!gatewayClient.patchWatchlist) return null;
+      let updated: ObservationWatchlist | null = null;
+      await runMutation(async () => {
+        updated = await gatewayClient.patchWatchlist!(watchlistId, patch);
+        upsertWatchlistState(updated);
+        if (patch.addInstrumentIds && patch.addInstrumentIds.length > 0) {
+          await autoPinPerpetualsIfSpace(patch.addInstrumentIds);
+        }
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+      return updated;
+    },
+    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+  );
+
+  const deactivateHumanWatchlist = useCallback(
+    async (watchlistId: string): Promise<void> => {
+      if (!gatewayClient.deactivateWatchlist) return;
+      await runMutation(async () => {
+        const deactivated = await gatewayClient.deactivateWatchlist!(watchlistId);
+        upsertWatchlistState(deactivated);
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, runMutation, upsertWatchlistState],
+  );
+
   const loadMoreHistory = useCallback(
     async (explicitBeforeTs?: number) => {
       if (focusedReplayRef.current) return;
@@ -3050,6 +3207,19 @@ export function App({
         setSystemMode(res.mode);
         await refreshExecutionState();
       });
+    },
+    [gatewayClient, refreshExecutionState, runMutation],
+  );
+
+  const upsertSubAccountAction = useCallback(
+    async (config: SubAccountConfig): Promise<SubAccountConfig | null> => {
+      if (!gatewayClient.upsertSubAccount) return null;
+      let updated: SubAccountConfig | null = null;
+      await runMutation(async () => {
+        updated = await gatewayClient.upsertSubAccount!(config);
+        await refreshExecutionState();
+      });
+      return updated;
     },
     [gatewayClient, refreshExecutionState, runMutation],
   );
@@ -3691,6 +3861,7 @@ export function App({
     recentLiquidations: focusedReplay ? [] : recentLiquidations,
     microstructureCoverage: focusedReplay ? null : microstructureCoverage,
     pinnedCollectors,
+    watchlists,
     feedStatuses,
     downloadJobs,
     localDatasets,
@@ -3757,6 +3928,10 @@ export function App({
     clearViewingCache,
     deleteArchivedDataset,
     togglePinnedCollector,
+    toggleWatchInstrument,
+    createHumanWatchlist,
+    updateHumanWatchlist,
+    deactivateHumanWatchlist,
     refreshAll,
     loadMoreHistory,
     submitResearchJob,
@@ -3792,6 +3967,7 @@ export function App({
     setActiveWorkspaceMode,
     refreshExecutionState,
     setTradingMode: setTradingModeAction,
+    upsertSubAccount: upsertSubAccountAction,
     previewPositionSizing,
     submitTradePlanDraft,
     interveneExecution: interveneExecutionAction,

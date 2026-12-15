@@ -6,9 +6,11 @@ import {
   NOOP_HEALTH_READER,
   assertDecimalStr,
   type CoreEvent,
+  type DataFoundationPort,
   type Instrument,
   type InstrumentCatalog,
 } from "@talaria/types";
+import { DeterministicCore } from "../src/deterministic-core.js";
 import { CoreEventStreamImpl } from "../src/event-stream.js";
 import {
   ExecutionEngine,
@@ -187,5 +189,269 @@ describe("ExecutionEngine + PaperExecutionAdapter lifecycle & restart safety", (
       lastSeenTs: clock,
     });
     expect(engine2.mode).toBe("LATCHED_STOP");
+  });
+
+  it("enforces EXTERNAL_AGENT autonomous paper interventions and preserves SystemTradingMode across DeterministicCore restarts", async () => {
+    const dbPath = makeTempDb();
+    let clock = 1_700_000_000_000;
+    const stream = new CoreEventStreamImpl();
+    const engine = new ExecutionEngine({
+      eventStream: stream,
+      ledgerDbPath: dbPath,
+      instrumentCatalog: makeCatalog(),
+      initialMode: "ACTIVE",
+      now: () => clock,
+      healthReader: NOOP_HEALTH_READER,
+      defaultSubAccount: createDefaultSubAccountConfig("paper-draft", clock),
+    });
+    engines.push(engine);
+
+    const autoPaper = createDefaultSubAccountConfig("paper-auto", clock, {
+      mode: "paper",
+      agentAutonomyMode: "PAPER_AUTONOMOUS",
+      maxDailyAutonomousTrades: 5,
+      maxHourlyAutonomousTrades: 3,
+    });
+    const liveSub = createDefaultSubAccountConfig("live-1", clock, { mode: "live" });
+    await engine.upsertSubAccount(autoPaper);
+    await engine.upsertSubAccount(liveSub);
+
+    // Denied on paper-draft & live-1 for EXTERNAL_AGENT
+    const draftVerdict = await engine.evaluateRisk({
+      plan: {
+        subAccountId: "paper-draft",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("53000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "r_unit",
+        rUnitPct: assertDecimalStr("1"),
+        leverage: 5,
+        validUntilTs: clock + 600_000,
+      },
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+    });
+    expect(draftVerdict.status).toBe("DENY");
+
+    // Allowed on paper-auto for EXTERNAL_AGENT
+    const autoVerdict = await engine.evaluateRisk({
+      plan: {
+        subAccountId: "paper-auto",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("53000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "r_unit",
+        rUnitPct: assertDecimalStr("1"),
+        leverage: 5,
+        validUntilTs: clock + 600_000,
+      },
+      principal: "EXTERNAL_AGENT",
+      marketPrice: assertDecimalStr("50000"),
+    });
+    expect(autoVerdict.status).toBe("ALLOW");
+    if (autoVerdict.status !== "ALLOW" || !autoVerdict.approvedPlan) {
+      throw new Error("Expected autoVerdict ALLOW");
+    }
+    const opened = await engine.submitApprovedPlan(autoVerdict.approvedPlan);
+
+    // Reject WIDEN_STOP and humanConfirmedRiskIncrease for EXTERNAL_AGENT
+    const widenReceipt = await engine.intervene(
+      {
+        commandId: "cmd-ext-widen",
+        subAccountId: "paper-auto",
+        roundId: opened.round.roundId,
+        kind: "WIDEN_STOP",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        newStopLossPrice: assertDecimalStr("48000"),
+        humanConfirmedRiskIncrease: true,
+        actorId: "external_agent",
+        tsUtc: clock + 1_000,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(widenReceipt.status).toBe("REJECTED");
+    expect(widenReceipt.message).toContain("FORBIDDEN_AUTONOMOUS_INTERVENTION");
+
+    const spoofHumanFlag = await engine.intervene(
+      {
+        commandId: "cmd-ext-spoof",
+        subAccountId: "paper-auto",
+        roundId: opened.round.roundId,
+        kind: "TIGHTEN_STOP",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        newStopLossPrice: assertDecimalStr("49500"),
+        humanConfirmedRiskIncrease: true,
+        actorId: "external_agent",
+        tsUtc: clock + 1_500,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(spoofHumanFlag.status).toBe("REJECTED");
+
+    const crossSub = await engine.intervene(
+      {
+        commandId: "cmd-ext-cross",
+        subAccountId: "paper-draft",
+        roundId: opened.round.roundId,
+        kind: "TIGHTEN_STOP",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        newStopLossPrice: assertDecimalStr("49500"),
+        actorId: "external_agent",
+        tsUtc: clock + 1_800,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(crossSub.status).toBe("REJECTED");
+    expect(crossSub.message).toContain("ROUND_SUB_ACCOUNT_MISMATCH");
+
+    // Allow TIGHTEN_STOP -> REDUCE_RATIO -> CLOSE_ALL for EXTERNAL_AGENT on paper-auto
+    const tightenReceipt = await engine.intervene(
+      {
+        commandId: "cmd-ext-tighten",
+        subAccountId: "paper-auto",
+        roundId: opened.round.roundId,
+        kind: "TIGHTEN_STOP",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        newStopLossPrice: assertDecimalStr("49500"),
+        actorId: "external_agent",
+        tsUtc: clock + 2_000,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(tightenReceipt.status).toBe("APPLIED");
+
+    const reduceReceipt = await engine.intervene(
+      {
+        commandId: "cmd-ext-reduce",
+        subAccountId: "paper-auto",
+        roundId: opened.round.roundId,
+        kind: "REDUCE_RATIO",
+        basedOnLedgerSeq: tightenReceipt.ledgerSeq,
+        reduceRatioPct: assertDecimalStr("50"),
+        actorId: "external_agent",
+        tsUtc: clock + 3_000,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(reduceReceipt.status).toBe("APPLIED");
+
+    const closeReceipt = await engine.intervene(
+      {
+        commandId: "cmd-ext-close",
+        subAccountId: "paper-auto",
+        roundId: opened.round.roundId,
+        kind: "CLOSE_ALL",
+        basedOnLedgerSeq: reduceReceipt.ledgerSeq,
+        actorId: "external_agent",
+        tsUtc: clock + 4_000,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(closeReceipt.status).toBe("APPLIED");
+    expect(closeReceipt.round?.status).toBe("CLOSED");
+
+    // Verify HUMAN-opened round on paper-draft cannot be intervened by EXTERNAL_AGENT
+    const humanVerdict = await engine.evaluateRisk({
+      plan: {
+        subAccountId: "paper-draft",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        direction: "long",
+        entryType: "MARKET",
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("53000"), ratioPct: assertDecimalStr("100") }],
+        sizingMode: "r_unit",
+        rUnitPct: assertDecimalStr("1"),
+        leverage: 5,
+        validUntilTs: clock + 600_000,
+      },
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+    });
+    if (humanVerdict.status !== "ALLOW" || !humanVerdict.approvedPlan) {
+      throw new Error("Expected humanVerdict ALLOW");
+    }
+    const humanRound = await engine.submitApprovedPlan(humanVerdict.approvedPlan);
+    const forbiddenOnDraft = await engine.intervene(
+      {
+        commandId: "cmd-ext-draft",
+        subAccountId: "paper-draft",
+        roundId: humanRound.round.roundId,
+        kind: "CLOSE_ALL",
+        basedOnLedgerSeq: humanRound.round.ledgerSeq,
+        actorId: "external_agent",
+        tsUtc: clock + 5_000,
+      },
+      { principal: "EXTERNAL_AGENT" },
+    );
+    expect(forbiddenOnDraft.status).toBe("REJECTED");
+    expect(forbiddenOnDraft.message).toContain("PAPER_AUTONOMY_REQUIRED");
+
+    // Verify SystemTradingMode persists ACTIVE and LATCHED_STOP across DeterministicCore restarts
+    const coreDir = mkdtempSync(path.join(tmpdir(), "talaria-mode-persist-"));
+    tempDirs.push(coreDir);
+    const coreDbPath = path.join(coreDir, "core_state.sqlite");
+    const stubDf: DataFoundationPort = {
+      instruments: makeCatalog(),
+      subscribeRealtime: () => ({ async *[Symbol.asyncIterator]() {} }),
+      queryPit: async (opts) => ({
+        instrument: makeCatalog().get(opts.instrumentId)!,
+        timeframe: opts.timeframe,
+        cutoffTs: opts.cutoffTs,
+        bars: [],
+        derivatives: [],
+      }),
+      freezeEvidenceSnapshot: async (opts, reason) => ({
+        snapshotId: "snap-1",
+        instrumentId: opts.instrumentId,
+        timeframe: opts.timeframe,
+        cutoffTs: opts.cutoffTs,
+        reason,
+        sha256: "a".repeat(64),
+        createdTs: clock,
+        barCount: 0,
+        derivativeCount: 0,
+      }),
+      getEvidenceSnapshot: async () => null,
+    };
+
+    const core1 = new DeterministicCore({
+      dataFoundation: stubDf,
+      dbPath: coreDbPath,
+      includeClassicIndicators: false,
+      execution: { enabled: true },
+      now: () => clock,
+    });
+    await core1.executionSeam.setMode?.("ACTIVE", "human-1", "Enable 7x24 paper", "HUMAN");
+    expect(core1.executionSeam.mode).toBe("ACTIVE");
+    core1.close();
+
+    const core2 = new DeterministicCore({
+      dataFoundation: stubDf,
+      dbPath: coreDbPath,
+      includeClassicIndicators: false,
+      execution: { enabled: true },
+      now: () => clock + 10_000,
+    });
+    expect(core2.executionSeam.mode).toBe("ACTIVE");
+    await core2.executionSeam.triggerLatchingStop("Emergency stop", "external-agent");
+    expect(core2.executionSeam.mode).toBe("LATCHED_STOP");
+    core2.close();
+
+    const core3 = new DeterministicCore({
+      dataFoundation: stubDf,
+      dbPath: coreDbPath,
+      includeClassicIndicators: false,
+      execution: { enabled: true },
+      now: () => clock + 20_000,
+    });
+    expect(core3.executionSeam.mode).toBe("LATCHED_STOP");
+    core3.close();
   });
 });

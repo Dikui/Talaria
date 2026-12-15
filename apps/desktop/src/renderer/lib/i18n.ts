@@ -832,6 +832,12 @@ export interface WorkbenchMessages {
     readonly modeLabel: string;
     readonly releaseStopBtn: string;
     readonly subAccountLabel: string;
+    readonly autonomyLabel: string;
+    readonly autonomyDraftOnly: string;
+    readonly autonomyEnabled: string;
+    readonly autonomyEnableBtn: string;
+    readonly autonomyDisableBtn: string;
+    readonly autonomyLiveLocked: string;
     readonly reconcileBtn: string;
     readonly reconcilingBtn: string;
     readonly equityLabel: string;
@@ -1016,6 +1022,28 @@ export interface WorkbenchMessages {
       readonly triggerReconcileBtn: string;
       readonly emptyAudit: string;
     };
+  };
+  readonly watchlist: {
+    readonly panelTitle: string;
+    readonly currentSymbolLabel: string;
+    readonly watchCurrentBtn: string;
+    readonly unwatchCurrentBtn: string;
+    readonly sourceFilterAll: string;
+    readonly sourceReadOnlyBadge: string;
+    readonly createListBtn: string;
+    readonly newListPlaceholder: string;
+    readonly createSubmitBtn: string;
+    readonly cancelBtn: string;
+    readonly deactivateListBtn: string;
+    readonly searchAddPlaceholder: string;
+    readonly openPositionBadge: string;
+    readonly pinToggleTitle: string;
+    readonly pinnedBadge: string;
+    readonly unpinnedBadge: string;
+    readonly removeInstrumentTitle: string;
+    readonly emptyWatchlist: string;
+    readonly pinnedSectionTitle: (count: number, max: number) => string;
+    readonly pinnedEmpty: string;
   };
 }
 
@@ -2180,6 +2208,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     modeLabel: "交易系统状态",
     releaseStopBtn: "解除急停锁定",
     subAccountLabel: "子账户",
+    autonomyLabel: "模拟盘 AI 自治",
+    autonomyDraftOnly: "DRAFT_ONLY（人工审阅）",
+    autonomyEnabled: "PAPER_AUTONOMOUS（AI 全接管）",
+    autonomyEnableBtn: "开启模拟盘 AI 全接管",
+    autonomyDisableBtn: "切回人工审阅",
+    autonomyLiveLocked: "实盘锁定（仅人工审批）",
     reconcileBtn: "对账核验",
     reconcilingBtn: "对账中...",
     equityLabel: "总权益",
@@ -2364,6 +2398,28 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       triggerReconcileBtn: "执行场外对账",
       emptyAudit: "暂无安全审计日志。",
     },
+  },
+  watchlist: {
+    panelTitle: "观察清单",
+    currentSymbolLabel: "当前标的",
+    watchCurrentBtn: "关注当前",
+    unwatchCurrentBtn: "已关注",
+    sourceFilterAll: "全部来源",
+    sourceReadOnlyBadge: "只读",
+    createListBtn: "+ 新建清单",
+    newListPlaceholder: "输入新清单名称...",
+    createSubmitBtn: "创建",
+    cancelBtn: "取消",
+    deactivateListBtn: "停用",
+    searchAddPlaceholder: "搜索币种加入关注 (如 BTC, SOL)...",
+    openPositionBadge: "持仓中",
+    pinToggleTitle: "切换 7×24 后台常驻采集（K线/衍生品/强平/盘口）",
+    pinnedBadge: "常驻",
+    unpinnedBadge: "常驻",
+    removeInstrumentTitle: "移出当前清单",
+    emptyWatchlist: "暂无关注标的。点击顶栏「关注」或在上方搜索加入。",
+    pinnedSectionTitle: (count, max) => `后台常驻采集 (${count}/${max})`,
+    pinnedEmpty: "暂无后台常驻采集永续标的。",
   },
 };
 
@@ -3523,6 +3579,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     modeLabel: "Trading Mode",
     releaseStopBtn: "Release Latching Stop",
     subAccountLabel: "Sub-Account",
+    autonomyLabel: "Paper AI Autonomy",
+    autonomyDraftOnly: "DRAFT_ONLY (Human Review)",
+    autonomyEnabled: "PAPER_AUTONOMOUS (AI Full Control)",
+    autonomyEnableBtn: "Enable AI Autonomy",
+    autonomyDisableBtn: "Switch to Draft-Only",
+    autonomyLiveLocked: "Locked (Human Gate Only)",
     reconcileBtn: "Reconcile",
     reconcilingBtn: "Reconciling...",
     equityLabel: "Equity",
@@ -3707,6 +3769,28 @@ const EN_MESSAGES: WorkbenchMessages = {
       triggerReconcileBtn: "Reconcile Venue",
       emptyAudit: "No audit records yet.",
     },
+  },
+  watchlist: {
+    panelTitle: "Watchlist",
+    currentSymbolLabel: "Active",
+    watchCurrentBtn: "Watch",
+    unwatchCurrentBtn: "Watching",
+    sourceFilterAll: "All",
+    sourceReadOnlyBadge: "Read-Only",
+    createListBtn: "+ New List",
+    newListPlaceholder: "New watchlist name...",
+    createSubmitBtn: "Create",
+    cancelBtn: "Cancel",
+    deactivateListBtn: "Archive",
+    searchAddPlaceholder: "Search symbol to watch (e.g. BTC, SOL)...",
+    openPositionBadge: "OPEN",
+    pinToggleTitle: "Toggle 7x24 Pinned Collector background stream",
+    pinnedBadge: "Pinned",
+    unpinnedBadge: "Pin",
+    removeInstrumentTitle: "Remove from watchlist",
+    emptyWatchlist: "No watched instruments yet. Click Watch in the topbar or search above.",
+    pinnedSectionTitle: (count, max) => `Pinned Collectors (${count}/${max})`,
+    pinnedEmpty: "No active pinned perpetual collectors.",
   },
 };
 

@@ -51,6 +51,7 @@ import {
 } from "./vela-core-projections.js";
 
 export const TALARIA_SIDE_PANEL_IDS = {
+  watchlist: "talaria.watchlist",
   drafts: "talaria.drafts",
   research: "talaria.research",
   microstructure: "talaria.microstructure",
@@ -59,6 +60,7 @@ export const TALARIA_SIDE_PANEL_IDS = {
 
 export const TALARIA_ACTION_IDS = {
   indicators: "indicators",
+  toggleWatch: "talaria.toggle-watch",
   downloads: "talaria.downloads",
   externalAiConnect: "talaria.external-ai-connect",
   freezeSnapshot: "talaria.freeze-snapshot",
@@ -79,6 +81,7 @@ export type TalariaIndicatorTabId = "market-data" | "technical" | "structure" | 
 export type AlertsDockSection = "all" | "alerts" | "triggers" | "snapshots" | "audit";
 
 export interface TalariaChromePortals {
+  readonly watchlist: HTMLElement | null;
   readonly drafts: HTMLElement | null;
   readonly research: HTMLElement | null;
   readonly microstructure: HTMLElement | null;
@@ -111,6 +114,8 @@ export interface TalariaChromeSnapshot {
   readonly inSnapshotReplay: boolean;
   readonly freezingSnapshot: boolean;
   readonly activeRoundCount?: number;
+  readonly watchedInstrumentIds?: readonly string[];
+  readonly isCurrentInstrumentWatched?: boolean;
   readonly externalAgentActivity?: ExternalAgentActivitySummary | null;
 }
 
@@ -209,6 +214,7 @@ export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [
 export interface TalariaChromeCallbacks {
   readonly onOpenDownloads?: () => void;
   readonly onOpenExternalAiConnect?: () => void;
+  readonly onToggleWatchCurrent?: () => Promise<void> | void;
   readonly onFreezeSnapshot?: () => Promise<unknown>;
   readonly onTriggerLatchingStop?: (reason: string) => Promise<void>;
   readonly onReleaseLatchingStop?: () => Promise<void>;
@@ -300,6 +306,7 @@ const DEFAULT_SNAPSHOT: TalariaChromeSnapshot = {
 };
 
 const EMPTY_PORTALS: TalariaChromePortals = {
+  watchlist: null,
   drafts: null,
   research: null,
   microstructure: null,
@@ -313,11 +320,13 @@ const activeHostStates = new Set<ChromeHostState>();
 let chromeRegistered = false;
 let iconsAndLocalesRegistered = false;
 
+const MSG_PANEL_WATCHLIST = msg("talaria.panel.watchlist", "Watchlist");
 const MSG_PANEL_DRAFTS = msg("talaria.panel.drafts", "AI Drafts");
 const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
 const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Microstructure");
 const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account");
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
+const MSG_ACTION_TOGGLE_WATCH = msg("talaria.action.toggleWatch", "Watch");
 const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
 const MSG_ACTION_EXTERNAL_AI_CONNECT = msg("talaria.action.externalAiConnect", "External AI");
 const MSG_ACTION_FREEZE_SNAPSHOT = msg("talaria.action.freezeSnapshot", "Freeze Evidence Snapshot");
@@ -338,11 +347,13 @@ const MSG_ACTION_LEGEND_CREATE_ALERT = msg(
 const TALARIA_LOCALE_EN: LocalePack = {
   locale: "en",
   messages: {
+    "talaria.panel.watchlist": "Watchlist",
     "talaria.panel.drafts": "AI Drafts",
     "talaria.panel.research": "Offline Research",
     "talaria.panel.microstructure": "Perp Microstructure",
     "talaria.panel.execution": "Execution & Account",
     "talaria.action.indicators": "Indicators & Plugins",
+    "talaria.action.toggleWatch": "Watch",
     "talaria.action.downloads": "Data Downloads",
     "talaria.action.externalAiConnect": "External AI",
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
@@ -356,11 +367,13 @@ const TALARIA_LOCALE_EN: LocalePack = {
 const TALARIA_LOCALE_ZH_HANS: LocalePack = {
   locale: "zh-Hans",
   messages: {
+    "talaria.panel.watchlist": "观察清单",
     "talaria.panel.drafts": "AI 提议草稿箱",
     "talaria.panel.research": "离线历史研究",
     "talaria.panel.microstructure": "永续微结构明细",
     "talaria.panel.execution": "交易执行与账本",
     "talaria.action.indicators": "指标与插件",
+    "talaria.action.toggleWatch": "关注",
     "talaria.action.downloads": "历史数据下载",
     "talaria.action.externalAiConnect": "外部 AI",
     "talaria.action.freezeSnapshot": "冻结证据快照",
@@ -377,6 +390,14 @@ function wrapSvg(body: string): string {
 
 function ensureIconsAndLocales(): void {
   if (iconsAndLocalesRegistered) return;
+  registerIcon(
+    "talaria-watchlist",
+    wrapSvg('<path d="M2.5 4h11"/><path d="M2.5 8h7.5"/><path d="M2.5 12h6.5"/><path d="m12.5 8.5.9 1.8 2 .3-1.4 1.4.3 2-1.8-.9-1.8.9.3-2-1.4-1.4 2-.3z"/>'),
+  );
+  registerIcon(
+    "talaria-watch-star",
+    wrapSvg('<path d="m8 2.1 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.2l-3.6 1.9.7-4-2.9-2.8 4-.6z"/>'),
+  );
   registerIcon(
     "talaria-drafts",
     wrapSvg(
@@ -492,6 +513,8 @@ function syncBottombarRangeTooltips(state: ChromeHostState): void {
 export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocale): string {
   const isZh = locale === "zh-CN";
   switch (panelId) {
+    case TALARIA_SIDE_PANEL_IDS.watchlist:
+      return isZh ? "观察清单" : "Watchlist";
     case TALARIA_SIDE_PANEL_IDS.drafts:
       return isZh ? "AI 提议草稿箱" : "AI Drafts";
     case TALARIA_SIDE_PANEL_IDS.research:
@@ -785,11 +808,44 @@ function emitAlertsDockState(state: ChromeHostState): void {
   });
 }
 
+function setTopbarActionLabel(btn: HTMLButtonElement, label: string): void {
+  const textNode = Array.from(btn.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
+  if (textNode) {
+    textNode.textContent = label;
+  } else {
+    btn.appendChild(btn.ownerDocument.createTextNode(label));
+  }
+}
+
 function syncSidebarBadge(state: ChromeHostState): void {
+  const watchedCount = state.snapshot.watchedInstrumentIds?.length ?? 0;
+  state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.watchlist, watchedCount > 0 ? watchedCount : null);
   const count = state.snapshot.pendingDraftCount;
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.drafts, count > 0 ? count : null);
   const activeRounds = state.snapshot.activeRoundCount ?? 0;
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.execution, activeRounds > 0 ? activeRounds : null);
+}
+
+function syncWatchButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.toggleWatch}"]`,
+  );
+  if (!btn) return;
+  const isZh = state.snapshot.locale === "zh-CN";
+  const watched = Boolean(state.snapshot.isCurrentInstrumentWatched);
+  const instrumentId = state.snapshot.instrumentId || "";
+  btn.dataset.watched = watched ? "true" : "false";
+  btn.setAttribute("aria-pressed", watched ? "true" : "false");
+  btn.classList.toggle("is-watched", watched);
+  const label = watched ? (isZh ? "已关注" : "Watching") : isZh ? "关注" : "Watch";
+  setTopbarActionLabel(btn, label);
+  btn.title = watched
+    ? isZh
+      ? `已将 ${instrumentId} 加入 HUMAN 观察清单（点击移出）`
+      : `${instrumentId} is in HUMAN Watchlist (click to remove)`
+    : isZh
+      ? `将 ${instrumentId} 加入 HUMAN 观察清单并同步常驻采集`
+      : `Add ${instrumentId} to HUMAN Watchlist (and auto-pin perpetual collector)`;
 }
 
 function syncExternalAiConnectButton(state: ChromeHostState): void {
@@ -811,12 +867,7 @@ function syncExternalAiConnectButton(state: ChromeHostState): void {
     : isZh
       ? "外部 AI"
       : "External AI";
-  const textNode = Array.from(btn.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
-  if (textNode) {
-    textNode.textContent = label;
-  } else {
-    btn.appendChild(btn.ownerDocument.createTextNode(label));
-  }
+  setTopbarActionLabel(btn, label);
   btn.title = online
     ? isZh
       ? `外部 AI 接入（在线 ${activeCount} 个客户端）`
@@ -847,12 +898,7 @@ function syncLatchingStopButton(state: ChromeHostState): void {
       : isZh
         ? "紧急停机"
         : "Latching Stop";
-  const textNode = Array.from(btn.childNodes).find((n) => n.nodeType === Node.TEXT_NODE);
-  if (textNode) {
-    textNode.textContent = label;
-  } else {
-    btn.appendChild(btn.ownerDocument.createTextNode(label));
-  }
+  setTopbarActionLabel(btn, label);
   btn.title = latched
     ? isZh
       ? "当前处于 Latching Stop 锁定态，点击解除"
@@ -2243,7 +2289,7 @@ function ensureIndicatorsDialog(state: ChromeHostState, ctx: WidgetContext): Ind
 
 function registerPortalSidePanel(
   id: string,
-  portalKey: "drafts" | "research" | "microstructure" | "execution",
+  portalKey: "watchlist" | "drafts" | "research" | "microstructure" | "execution",
   title: ReturnType<typeof msg>,
   icon: string,
   order: number,
@@ -2413,6 +2459,14 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
   if (chromeRegistered) return;
 
   registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.watchlist,
+    "watchlist",
+    MSG_PANEL_WATCHLIST,
+    "talaria-watchlist",
+    20,
+    340,
+  );
+  registerPortalSidePanel(
     TALARIA_SIDE_PANEL_IDS.drafts,
     "drafts",
     MSG_PANEL_DRAFTS,
@@ -2455,6 +2509,21 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       state.lastCtx = ctx;
       const controller = ensureIndicatorsDialog(state, ctx);
       controller.show(ctx);
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.toggleWatch,
+    target: "topbar",
+    label: MSG_ACTION_TOGGLE_WATCH,
+    icon: "talaria-watch-star",
+    iconOnly: false,
+    align: "right",
+    order: 5,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      void state.callbacks.onToggleWatchCurrent?.();
     },
   });
 
@@ -2602,6 +2671,7 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       state.dockStrip = dockStrip;
       state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
       syncDockStripUI(state);
+      syncWatchButton(state);
       syncLatchingStopButton(state);
       syncExternalAiConnectButton(state);
       emitPortals(state);
@@ -2716,6 +2786,7 @@ export function bindTalariaWorkspaceChrome(
   state.callbacks = callbacks;
   syncSidebarBadge(state);
   syncDockStripUI(state);
+  syncWatchButton(state);
   syncLatchingStopButton(state);
   syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);
@@ -2741,6 +2812,7 @@ export function updateTalariaWorkspaceChrome(
   state.snapshot = snapshot;
   syncSidebarBadge(state);
   syncDockStripUI(state);
+  syncWatchButton(state);
   syncLatchingStopButton(state);
   syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);

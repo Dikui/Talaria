@@ -400,6 +400,8 @@ export class DeterministicCore implements DeterministicCorePort {
     readonly timeframe: Timeframe;
   }[] = [];
   private readonly foundationUnsubscribers: Array<() => void> = [];
+  private executionRoundUnsubscribe: (() => void) | null = null;
+  private lastActiveRoundInstrumentKey = "";
 
   constructor(options: DeterministicCoreOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -442,6 +444,23 @@ export class DeterministicCore implements DeterministicCorePort {
         paperAdapter: options.execution?.paperAdapter,
       });
       this.executionSeam = this.executionEngine;
+      this.lastActiveRoundInstrumentKey = [...this.executionEngine.listActiveRoundInstruments()]
+        .sort()
+        .join(",");
+      this.executionRoundUnsubscribe = this.eventStreamImpl.subscribe((event) => {
+        if (this.isClosed || event.type !== "execution.round_updated" || !this.executionEngine) {
+          return;
+        }
+        const nextKey = [...this.executionEngine.listActiveRoundInstruments()].sort().join(",");
+        if (nextKey !== this.lastActiveRoundInstrumentKey) {
+          this.lastActiveRoundInstrumentKey = nextKey;
+          queueMicrotask(() => {
+            if (!this.isClosed) {
+              void this.refreshManagedStreams().catch(() => {});
+            }
+          });
+        }
+      });
     } else {
       this.executionEngine = null;
       this.executionSeam = new DisabledExecutionSeam({
@@ -604,6 +623,13 @@ export class DeterministicCore implements DeterministicCorePort {
     }
     this.isClosed = true;
     this.stop();
+    if (this.executionRoundUnsubscribe !== null) {
+      try {
+        this.executionRoundUnsubscribe();
+      } finally {
+        this.executionRoundUnsubscribe = null;
+      }
+    }
     for (const timer of this.streamRetryTimers) {
       clearTimeout(timer);
     }
@@ -656,7 +682,10 @@ export class DeterministicCore implements DeterministicCorePort {
         await this.dataFoundation.promoteToArchivedDataset?.(rule.instrumentId, "alert_rule");
       }
     }
-    if (pinned.length > 0) {
+    if (
+      pinned.length > 0 ||
+      (this.executionEngine?.listActiveRoundInstruments().length ?? 0) > 0
+    ) {
       await this.refreshManagedStreams();
     }
   }
@@ -1207,10 +1236,23 @@ export class DeterministicCore implements DeterministicCorePort {
         });
       }
     }
+    if (this.executionEngine) {
+      for (const instrumentId of this.executionEngine.listActiveRoundInstruments()) {
+        if (this.dataFoundation.instruments.get(instrumentId)) {
+          desiredBars.set(`${instrumentId}:1m`, {
+            instrumentId,
+            timeframe: "1m",
+          });
+        }
+      }
+    }
     return desiredBars;
   }
 
   async refreshManagedStreams(): Promise<void> {
+    if (this.isClosed) {
+      return;
+    }
     const desiredBars = this.computeDesiredBarTargets();
 
     for (const [key, stop] of this.managedBarStreams.entries()) {

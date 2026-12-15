@@ -110,6 +110,20 @@ export const INTERVENTION_KINDS = [
 export const InterventionKindSchema = z.enum(INTERVENTION_KINDS);
 export type InterventionKind = z.infer<typeof InterventionKindSchema>;
 
+export const AGENT_AUTONOMY_MODES = ["DRAFT_ONLY", "PAPER_AUTONOMOUS"] as const;
+export const AgentAutonomyModeSchema = z.enum(AGENT_AUTONOMY_MODES);
+export type AgentAutonomyMode = z.infer<typeof AgentAutonomyModeSchema>;
+
+export const AUTONOMOUS_INTERVENTION_KINDS = [
+  "TIGHTEN_STOP",
+  "MOVE_TO_BREAKEVEN",
+  "CANCEL_ENTRY",
+  "REDUCE_RATIO",
+  "CLOSE_ALL",
+] as const;
+export const AutonomousInterventionKindSchema = z.enum(AUTONOMOUS_INTERVENTION_KINDS);
+export type AutonomousInterventionKind = z.infer<typeof AutonomousInterventionKindSchema>;
+
 export const INTERVENTION_RECEIPT_STATUSES = [
   "APPLIED",
   "NOOP",
@@ -286,35 +300,58 @@ export const RiskVerdictSchema = z.object({
 });
 export type RiskVerdict = z.infer<typeof RiskVerdictSchema>;
 
-export const SubAccountConfigSchema = z.object({
-  subAccountId: z.string().min(1),
-  displayName: z.string().min(1),
-  mode: ExecutionAccountModeSchema,
-  venue: z.string().min(1),
-  marginMode: MarginModeSchema,
-  positionMode: PositionModeSchema,
-  initialBalance: DecimalStrSchema,
-  quoteAsset: z.string().min(1),
-  maxLeverage: z.number().int().positive(),
-  maxCompositeLeverage: DecimalStrSchema,
-  defaultRUnitPct: DecimalStrSchema,
-  maxSingleRPct: DecimalStrSchema,
-  maxOpenRiskR: DecimalStrSchema,
-  maxClusterRiskR: DecimalStrSchema,
-  minNetRR: DecimalStrSchema,
-  liqSafetyBufferPct: DecimalStrSchema,
-  dailyLossLimitPct: DecimalStrSchema,
-  peakDrawdownSoftPct: DecimalStrSchema,
-  peakDrawdownHardPct: DecimalStrSchema,
-  maxConsecutiveLosses: z.number().int().positive(),
-  highVolPercentileThreshold: DecimalStrSchema,
-  highVolRiskScale: DecimalStrSchema,
-  minProfitRForBreakeven: DecimalStrSchema,
-  active: z.boolean(),
-  createdTs: z.number().int().nonnegative(),
-  updatedTs: z.number().int().nonnegative(),
-});
+export const SubAccountConfigSchema = z
+  .object({
+    subAccountId: z.string().min(1),
+    displayName: z.string().min(1),
+    mode: ExecutionAccountModeSchema,
+    venue: z.string().min(1),
+    marginMode: MarginModeSchema,
+    positionMode: PositionModeSchema,
+    initialBalance: DecimalStrSchema,
+    quoteAsset: z.string().min(1),
+    maxLeverage: z.number().int().positive(),
+    maxCompositeLeverage: DecimalStrSchema,
+    defaultRUnitPct: DecimalStrSchema,
+    maxSingleRPct: DecimalStrSchema,
+    maxOpenRiskR: DecimalStrSchema,
+    maxClusterRiskR: DecimalStrSchema,
+    minNetRR: DecimalStrSchema,
+    liqSafetyBufferPct: DecimalStrSchema,
+    dailyLossLimitPct: DecimalStrSchema,
+    peakDrawdownSoftPct: DecimalStrSchema,
+    peakDrawdownHardPct: DecimalStrSchema,
+    maxConsecutiveLosses: z.number().int().positive(),
+    highVolPercentileThreshold: DecimalStrSchema,
+    highVolRiskScale: DecimalStrSchema,
+    minProfitRForBreakeven: DecimalStrSchema,
+    agentAutonomyMode: AgentAutonomyModeSchema.optional(),
+    maxDailyAutonomousTrades: z.number().int().positive().optional(),
+    maxHourlyAutonomousTrades: z.number().int().positive().optional(),
+    autonomousAllowedInstruments: z.array(z.string().min(1)).optional(),
+    active: z.boolean(),
+    createdTs: z.number().int().nonnegative(),
+    updatedTs: z.number().int().nonnegative(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.agentAutonomyMode === "PAPER_AUTONOMOUS" && data.mode !== "paper") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agentAutonomyMode"],
+        message:
+          "agentAutonomyMode='PAPER_AUTONOMOUS' is strictly forbidden unless sub-account mode is 'paper' (ADR-0012)",
+      });
+    }
+  });
 export type SubAccountConfig = z.infer<typeof SubAccountConfigSchema>;
+
+export function resolveSubAccountAutonomyMode(
+  config: Pick<SubAccountConfig, "mode" | "agentAutonomyMode">,
+): AgentAutonomyMode {
+  return config.mode === "paper" && config.agentAutonomyMode === "PAPER_AUTONOMOUS"
+    ? "PAPER_AUTONOMOUS"
+    : "DRAFT_ONLY";
+}
 
 export const ScriptLiveAuthorizationSchema = z.object({
   authId: z.string().min(1),

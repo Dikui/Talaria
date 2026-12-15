@@ -498,6 +498,7 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     ensureTalariaWorkspaceChromeRegistered();
     const registeredPanels = sidePanels().filter((p) => p.id.startsWith("talaria."));
     expect(registeredPanels.map((p) => p.id)).toEqual([
+      TALARIA_SIDE_PANEL_IDS.watchlist,
       TALARIA_SIDE_PANEL_IDS.drafts,
       TALARIA_SIDE_PANEL_IDS.research,
       TALARIA_SIDE_PANEL_IDS.microstructure,
@@ -2164,6 +2165,79 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     rerender(buildUi());
     await waitFor(() => {
       expect(within(dialog).getByTestId("talaria-bundle-count-adaptive-level-commander").textContent).toBe("12/12");
+    });
+  });
+
+  it("registers topbar Watch button, syncs watched state + badge, and invokes toggleWatchInstrument", async () => {
+    const spy = createChromeIntegratedWorkspace();
+    const client = makeFakeGatewayClient();
+    const toggleWatchInstrument = vi.fn(async () => {});
+
+    const customCreateWorkspace = vi.fn((container: HTMLElement, options: VelaWorkspaceOptions) => {
+      const ws = spy.createWorkspace(container, options);
+      const watchBtn = document.createElement("button");
+      watchBtn.type = "button";
+      watchBtn.dataset.actionId = TALARIA_ACTION_IDS.toggleWatch;
+      ws.root.appendChild(watchBtn);
+      return ws;
+    });
+
+    const buildUi = (watched: boolean) => (
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          watchlists: watched
+            ? [
+                {
+                  watchlistId: "wl-human-favorites",
+                  name: "My Watchlist",
+                  source: "HUMAN",
+                  instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+                  createdTs: 1_700_000_000_000,
+                  updatedTs: 1_700_000_000_000,
+                  active: true,
+                },
+              ]
+            : [],
+          toggleWatchInstrument,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={customCreateWorkspace}
+        />
+      </WorkbenchContext.Provider>
+    );
+
+    const { rerender, container } = render(buildUi(false));
+    const ctx = spy.getContext();
+    const watchAct = widgetActions("topbar", ctx).find((a) => a.id === TALARIA_ACTION_IDS.toggleWatch);
+    expect(watchAct).toBeDefined();
+
+    const btn = container.querySelector<HTMLButtonElement>(
+      `[data-action-id="${TALARIA_ACTION_IDS.toggleWatch}"]`,
+    )!;
+    expect(btn.dataset.watched).toBe("false");
+    expect(btn.classList.contains("is-watched")).toBe(false);
+    expect(spy.getBadge(TALARIA_SIDE_PANEL_IDS.watchlist)).toBeNull();
+    expect(screen.getByTestId("panel-watchlist")).toBeTruthy();
+
+    await act(async () => {
+      watchAct!.run(ctx);
+    });
+    expect(toggleWatchInstrument).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP");
+
+    rerender(buildUi(true));
+    await waitFor(() => {
+      expect(btn.dataset.watched).toBe("true");
+      expect(btn.getAttribute("aria-pressed")).toBe("true");
+      expect(btn.classList.contains("is-watched")).toBe(true);
+      expect(spy.getBadge(TALARIA_SIDE_PANEL_IDS.watchlist)).toBe(2);
     });
   });
 });
