@@ -14,7 +14,7 @@ import {
   type SidebarControl,
   type WidgetContext,
 } from "@talaria/vela/plugin";
-import { Dialog, Tooltip, ensureUIHost } from "@talaria/vela/ui";
+import { Dialog, Tooltip, ensureUIHost, svg16 } from "@talaria/vela/ui";
 import {
   assertDecimalStr,
   type Instrument,
@@ -385,7 +385,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
 };
 
 function wrapSvg(body: string): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+  return svg16(body);
 }
 
 function ensureIconsAndLocales(): void {

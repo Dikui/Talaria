@@ -4,6 +4,7 @@ import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  iconMarkup,
   legendActions,
   sidePanels,
   topbarActionOverride,
@@ -2239,5 +2240,29 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       expect(btn.classList.contains("is-watched")).toBe(true);
       expect(spy.getBadge(TALARIA_SIDE_PANEL_IDS.watchlist)).toBe(2);
     });
+  });
+
+  it("registers all Talaria chrome icons with explicit 1em dimensions via svg16", () => {
+    ensureTalariaWorkspaceChromeRegistered();
+    const iconIds = [
+      "talaria-watchlist",
+      "talaria-watch-star",
+      "talaria-drafts",
+      "talaria-research",
+      "talaria-microstructure",
+      "talaria-execution",
+      "talaria-downloads",
+      "talaria-connect",
+      "talaria-snapshot",
+      "talaria-stop",
+      "talaria-bell",
+    ];
+    for (const id of iconIds) {
+      const markup = iconMarkup(id);
+      expect(markup).not.toBeNull();
+      expect(markup).toContain('viewBox="0 0 16 16"');
+      expect(markup).toContain('width="1em"');
+      expect(markup).toContain('height="1em"');
+    }
   });
 });
