@@ -670,7 +670,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
   });
 
   // Scale: medium | Kind: regression | Provenance: capability-constrained-downloads-and-sync
-  it("enforces VenueDataCapability in DownloadManager & syncLocalDatasets (clips Binance pre-2020-09 OI/LS, OKX bounded 5m lookback, and never schedules microstructure)", async () => {
+  it("enforces VenueDataCapability in DownloadManager & syncLocalDatasets (clips Binance pre-2020-09 OI/LS and OKX bounded 5m lookback)", async () => {
     const dataDir = makeTempDir();
     const dayMs = 86_400_000;
     const nowTs = Date.UTC(2025, 0, 15, 0, 0, 0);
@@ -684,8 +684,6 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       readonly sinceTs: number | undefined;
       readonly untilTs: number | undefined;
     }> = [];
-    let liqBackfillCalls = 0;
-    let obBackfillCalls = 0;
 
     const spyFeed: MarketFeed = {
       async fetchHistoricalBars(inst, tf, opts) {
@@ -709,14 +707,6 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
             value: assertDecimalStr("0.0001"),
           },
         ];
-      },
-      async fetchRecentLiquidations() {
-        liqBackfillCalls += 1;
-        return [];
-      },
-      async fetchOrderBookSummary() {
-        obBackfillCalls += 1;
-        return null;
       },
       async *streamBars() {},
     };
@@ -843,11 +833,7 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       expect.arrayContaining(["funding_rate", "mark_price", "index_price", "premium_index"]),
     );
 
-    // 4) Microstructure never scheduled during DownloadManager historical jobs
-    expect(liqBackfillCalls).toBe(0);
-    expect(obBackfillCalls).toBe(0);
-
-    // 5) syncLocalDatasets clips derivative backfill start to venue earliestHistoryTs (2019-09-01)
+    // 4) syncLocalDatasets clips derivative backfill start to venue earliestHistoryTs (2019-09-01)
     const preHistoryTs = Date.UTC(2018, 5, 1);
     await foundation.ingestBar(makeBar("OKX:ETH-USDT-PERP", "1d", preHistoryTs, nowTs, "200"));
     const syncRes = await foundation.syncLocalDatasets({

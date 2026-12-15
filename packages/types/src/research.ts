@@ -176,7 +176,7 @@ export const ResearchScanJobRecordSchema = ResearchScanJobSummarySchema.extend({
 });
 export type ResearchScanJobRecord = z.infer<typeof ResearchScanJobRecordSchema>;
 
-export const BACKTEST_SLIPPAGE_MODES = ["fixed_bps", "impact", "orderbook_enhanced"] as const;
+export const BACKTEST_SLIPPAGE_MODES = ["fixed_bps", "impact"] as const;
 export const BacktestSlippageModeSchema = z.enum(BACKTEST_SLIPPAGE_MODES);
 export type BacktestSlippageMode = z.infer<typeof BacktestSlippageModeSchema>;
 
@@ -184,7 +184,6 @@ export const BacktestSlippageModelSchema = z.object({
   mode: BacktestSlippageModeSchema,
   fixedBps: DecimalStrSchema,
   impactFactor: DecimalStrSchema.optional(),
-  useOrderBookSummaryWhenAvailable: z.boolean().optional(),
   probFillOnLimit: DecimalStrSchema.optional(),
 });
 export type BacktestSlippageModel = z.infer<typeof BacktestSlippageModelSchema>;
@@ -393,7 +392,6 @@ export const BacktestReportSchema = z.object({
   metrics: BacktestPerformanceMetricsSchema,
   trades: z.array(BacktestTradeRecordSchema),
   equityCurve: z.array(BacktestEquityPointSchema),
-  orderBookCoveragePct: DecimalStrSchema,
   warnings: z.array(ResearchCoverageWarningSchema),
   validation: BacktestValidationSummarySchema.optional(),
 });

@@ -37,7 +37,6 @@ import {
   type ExecutionOrder,
   type HistoricalRangeDataset,
   type Instrument,
-  type OrderBookSummaryRecord,
   type PositionRound,
   type ResearchCoverageWarning,
   type SubAccountConfig,
@@ -589,10 +588,8 @@ export class AgentReplayRunStepper {
   private subBarIdx = 0;
   private markIdx = 0;
   private fundingIdx = 0;
-  private obIdx = 0;
   private latestMarkPrice: DecimalStr;
   private latestFundingRate: DecimalStr | undefined;
-  private latestOb: OrderBookSummaryRecord | null = null;
   private orderSeq = 0;
   private planSeq = 0;
   private wakeupCount = 0;
@@ -978,13 +975,6 @@ export class AgentReplayRunStepper {
         this.markIdx += 1;
       }
     }
-    const obSummaries = this.dataset.orderBookSummaries;
-    while (this.obIdx < obSummaries.length && obSummaries[this.obIdx]!.tsEvent <= execBar.tsEvent) {
-      this.latestOb = obSummaries[this.obIdx]!;
-      this.matcher.updateOrderBookSummary(this.latestOb);
-      this.obIdx += 1;
-    }
-
     this.applyDuePendingStopUpdates(execCloseTs);
     this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
 
@@ -1074,7 +1064,6 @@ export class AgentReplayRunStepper {
       barCloseTs: execCloseTs,
       instrument: this.dataset.instrument,
       markPrice: this.latestMarkPrice,
-      orderBookSummary: this.latestOb,
     });
 
     for (const rej of rejections) {
@@ -1489,7 +1478,6 @@ export class AgentReplayRunStepper {
         metrics,
         trades: [],
         equityCurve: [],
-        orderBookCoveragePct: ZERO_DEC,
         warnings,
       };
       this.finalizedResult = {
@@ -1632,7 +1620,6 @@ export class AgentReplayRunStepper {
       metrics,
       trades: [...this.completedTrades],
       equityCurve: [...this.equityCurve],
-      orderBookCoveragePct: this.matcher.getOrderBookCoveragePct(),
       warnings,
     };
 
@@ -2607,7 +2594,13 @@ class AgentReplaySqliteStore {
     const restored: AgentReplaySessionRecord[] = [];
     for (const row of rows) {
       try {
-        const parsed = AgentReplaySessionRecordSchema.safeParse(JSON.parse(row.payload_json));
+        const rawObj = JSON.parse(row.payload_json) as {
+          request?: { slippageModel?: { mode?: unknown } };
+        };
+        if (rawObj?.request?.slippageModel?.mode === "orderbook_enhanced") {
+          rawObj.request.slippageModel.mode = "fixed_bps";
+        }
+        const parsed = AgentReplaySessionRecordSchema.safeParse(rawObj);
         if (parsed.success) {
           restored.push(parsed.data);
         }

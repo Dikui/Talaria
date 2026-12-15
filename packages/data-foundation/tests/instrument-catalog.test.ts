@@ -204,9 +204,6 @@ describe("InstrumentCatalog (Seam 1)", () => {
       expect(binanceOi?.granularities.slice(1).every((g) => g.maxLookbackDays === 30)).toBe(true);
       const binanceMark = binanceCap?.derivatives.find((d) => d.kind === "mark_price");
       expect(binanceMark?.granularities).toHaveLength(15);
-      expect(binanceCap?.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
-        true,
-      );
 
       const okxCap = df.getVenueCapability("okx");
       expect(okxCap).not.toBeNull();
@@ -229,10 +226,6 @@ describe("InstrumentCatalog (Seam 1)", () => {
       expect(okxTakerBuy?.granularities).toHaveLength(9);
       const okxGlobalLs = okxCap?.derivatives.find((d) => d.kind === "global_long_short_ratio");
       expect(okxGlobalLs?.granularities.map((g) => g.granularity)).toEqual(["5m", "1h", "1d"]);
-      expect(okxCap?.microstructure.map((m) => m.kind).sort()).toEqual([
-        "liquidations",
-        "orderbook_summary",
-      ]);
 
       expect(df.getVenueCapability("bybit")).toBeNull();
     } finally {

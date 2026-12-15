@@ -110,7 +110,6 @@ function makeFakeDf(params: {
         fundingRates: [],
         markPrices: [],
         indexPrices: [],
-        orderBookSummaries: [],
       };
     },
     async freezeEvidenceSnapshot() {

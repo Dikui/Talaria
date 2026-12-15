@@ -569,8 +569,6 @@ export function createInMemorySyntheticDataFoundation(
         cutoffTs: queryOpts.cutoffTs,
         bars: sliced,
         derivatives: [],
-        ...(queryOpts.includeLiquidations ? { liquidations: [] } : {}),
-        ...(queryOpts.includeOrderBookSummaries ? { orderBookSummaries: [] } : {}),
       };
     },
     async freezeEvidenceSnapshot(

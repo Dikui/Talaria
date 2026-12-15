@@ -5,7 +5,6 @@ import {
   type DecimalStr,
   type ExecutionOrder,
   type Instrument,
-  type OrderBookSummaryRecord,
   type OrderPurpose,
   type OrderSide,
 } from "@talaria/types";
@@ -52,9 +51,6 @@ export class BacktestMatchingAdapter {
   private readonly takerFeeRateOverride?: DecimalStr;
   private readonly prng: SeededPrng;
   private readonly pendingOrders: BacktestPendingOrder[] = [];
-  private latestOrderBook: OrderBookSummaryRecord | null = null;
-  private totalMatchedBars = 0;
-  private orderBookCoveredBars = 0;
 
   constructor(options: {
     readonly slippageModel?: BacktestSlippageModel;
@@ -66,28 +62,10 @@ export class BacktestMatchingAdapter {
       mode: "impact",
       fixedBps: assertDecimalStr("5"),
       impactFactor: assertDecimalStr("0.1"),
-      useOrderBookSummaryWhenAvailable: false,
     };
     this.makerFeeRateOverride = options.makerFeeRate;
     this.takerFeeRateOverride = options.takerFeeRate;
     this.prng = createSeededPrng(options.seed ?? 42);
-  }
-
-  getOrderBookCoveragePct(): DecimalStr {
-    if (this.totalMatchedBars === 0) {
-      return ZERO_DEC;
-    }
-    return fmtDec(
-      dec(String(this.orderBookCoveredBars))
-        .dividedBy(dec(String(this.totalMatchedBars)))
-        .times(dec("100")),
-    );
-  }
-
-  updateOrderBookSummary(ob: OrderBookSummaryRecord | null): void {
-    if (ob) {
-      this.latestOrderBook = ob;
-    }
   }
 
   submitOrder(entry: BacktestPendingOrder): void {
@@ -116,7 +94,6 @@ export class BacktestMatchingAdapter {
     bar: BarRecord,
     qty: DecimalStr,
     refPrice: DecimalStr,
-    obRecord: OrderBookSummaryRecord | null,
   ): ReturnType<typeof dec> {
     const fixedRate = bpsToRate(this.slippageModel.fixedBps);
     const barRange = dec(bar.high).minus(dec(bar.low)).abs();
@@ -128,19 +105,6 @@ export class BacktestMatchingAdapter {
       : dec(bar.volume).times(closeDec);
     const volShare = barQuoteVol.gt("0") ? notional.dividedBy(barQuoteVol) : dec("0");
     const impactFactor = dec(this.slippageModel.impactFactor ?? assertDecimalStr("0.1"));
-
-    if (
-      (this.slippageModel.mode === "orderbook_enhanced" ||
-        this.slippageModel.useOrderBookSummaryWhenAvailable) &&
-      obRecord &&
-      obRecord.tsEvent <= bar.tsEvent
-    ) {
-      const halfSpreadRate = bpsToRate(obRecord.spreadBps).dividedBy(dec("2"));
-      const depth = dec(obRecord.askDepth05Pct).plus(dec(obRecord.bidDepth05Pct)).dividedBy(dec("2"));
-      const depthImpact = depth.gt("0") ? notional.dividedBy(depth).times(bpsToRate(assertDecimalStr("20"))) : dec("0");
-      const baseRate = halfSpreadRate.gt(fixedRate) ? halfSpreadRate : fixedRate;
-      return baseRate.plus(depthImpact);
-    }
 
     if (this.slippageModel.mode === "fixed_bps") {
       return fixedRate;
@@ -166,17 +130,11 @@ export class BacktestMatchingAdapter {
     readonly barCloseTs: number;
     readonly instrument: Instrument;
     readonly markPrice?: DecimalStr;
-    readonly orderBookSummary?: OrderBookSummaryRecord | null;
   }): {
     readonly fills: readonly BacktestSimulatedFill[];
     readonly rejections: readonly BacktestRejectedOrder[];
   } {
     const { bar, barCloseTs, instrument } = params;
-    const ob = params.orderBookSummary ?? this.latestOrderBook;
-    this.totalMatchedBars += 1;
-    if (ob && ob.tsEvent <= bar.tsEvent) {
-      this.orderBookCoveredBars += 1;
-    }
 
     const fills: BacktestSimulatedFill[] = [];
     const rejections: BacktestRejectedOrder[] = [];
@@ -226,7 +184,6 @@ export class BacktestMatchingAdapter {
           bar,
           order.requestedQty,
           arrivalBeforeSlip,
-          ob,
         );
         const fillPrice = this.applyAdverseSlippage(
           arrivalBeforeSlip,
@@ -334,7 +291,6 @@ export class BacktestMatchingAdapter {
             bar,
             order.requestedQty,
             beforeSlip,
-            ob,
           );
           const fillPrice = this.applyAdverseSlippage(beforeSlip, order.side, slipRate, instrument);
           const qtyDec = dec(order.requestedQty);
@@ -373,7 +329,6 @@ export class BacktestMatchingAdapter {
             bar,
             order.requestedQty,
             beforeSlip,
-            ob,
           );
           const fillPrice = this.applyAdverseSlippage(beforeSlip, order.side, slipRate, instrument);
           const qtyDec = dec(order.requestedQty);

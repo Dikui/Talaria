@@ -3,15 +3,12 @@ import path from "node:path";
 import {
   NOOP_HEALTH_REPORTER,
   assertDecimalStr,
-  liquidationDedupKey,
   type BarRecord,
   type DataFoundationPort,
   type DecimalStr,
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type PluginDescriptor,
   type PluginKind,
   type PointInTimeView,
@@ -149,12 +146,6 @@ function applyCausalViewBounds(
 ): PointInTimeView {
   const bars = filterCausalItems(view.bars, cutoffTs, barTsEvent, (b) => b.isClosed);
   const derivatives = filterCausalItems(view.derivatives, cutoffTs, maxEventTs);
-  const liquidations = view.liquidations
-    ? filterCausalItems(view.liquidations, cutoffTs, maxEventTs)
-    : undefined;
-  const orderBookSummaries = view.orderBookSummaries
-    ? filterCausalItems(view.orderBookSummaries, cutoffTs, maxEventTs)
-    : undefined;
   let extraTimeframeBars = view.extraTimeframeBars;
   let extraChanged = false;
   if (view.extraTimeframeBars) {
@@ -184,8 +175,6 @@ function applyCausalViewBounds(
   if (
     bars === view.bars &&
     derivatives === view.derivatives &&
-    liquidations === view.liquidations &&
-    orderBookSummaries === view.orderBookSummaries &&
     !extraChanged
   ) {
     return view;
@@ -195,8 +184,6 @@ function applyCausalViewBounds(
     ...view,
     bars,
     derivatives,
-    ...(liquidations !== undefined ? { liquidations } : {}),
-    ...(orderBookSummaries !== undefined ? { orderBookSummaries } : {}),
     ...(extraTimeframeBars !== undefined ? { extraTimeframeBars } : {}),
   };
 }
@@ -330,15 +317,11 @@ export class ResearchScanner {
     readonly horizonBars: number;
     readonly warmupBars: number;
     readonly includeDerivatives: boolean;
-    readonly includeLiquidations: boolean;
-    readonly includeOrderBookSummaries: boolean;
     readonly signal?: AbortSignal;
   }): Promise<{
     readonly instrument: Instrument;
     readonly bars: readonly BarRecord[];
     readonly derivatives: readonly DerivativeRecord[];
-    readonly liquidations: readonly LiquidationRecord[];
-    readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
     readonly truncated: boolean;
   }> {
     const {
@@ -349,8 +332,6 @@ export class ResearchScanner {
       horizonBars,
       warmupBars,
       includeDerivatives,
-      includeLiquidations,
-      includeOrderBookSummaries,
     } = params;
     const instrument = this.dataFoundation.instruments.get(instrumentId);
     if (!instrument) {
@@ -359,8 +340,6 @@ export class ResearchScanner {
 
     const barsByTs = new Map<number, BarRecord>();
     const derivsByKey = new Map<string, DerivativeRecord>();
-    const liqsByKey = new Map<string, LiquidationRecord>();
-    const obsByKey = new Map<string, OrderBookSummaryRecord>();
 
     const minWarmupNeeded = Math.max(1, warmupBars);
     let beforeTs = computeHorizonBeforeTs(endTs, timeframe, horizonBars);
@@ -391,8 +370,6 @@ export class ResearchScanner {
         beforeTs,
         ...(beforeTs > 0 ? { maxEventTs: beforeTs - 1 } : {}),
         includeDerivatives,
-        includeLiquidations,
-        includeOrderBookSummaries,
       });
 
       if (pageView.bars.length === 0) {
@@ -435,32 +412,6 @@ export class ResearchScanner {
         }
       }
 
-      for (const l of pageView.liquidations ?? []) {
-        const key = liquidationDedupKey(l);
-        const existing = liqsByKey.get(key);
-        if (
-          !existing ||
-          l.tsAvailable > existing.tsAvailable ||
-          (l.tsAvailable === existing.tsAvailable &&
-            (l.revision ?? 0) >= (existing.revision ?? 0))
-        ) {
-          liqsByKey.set(key, l);
-        }
-      }
-
-      for (const o of pageView.orderBookSummaries ?? []) {
-        const key = `${o.instrumentId}|${o.tsEvent}`;
-        const existing = obsByKey.get(key);
-        if (
-          !existing ||
-          o.tsAvailable > existing.tsAvailable ||
-          (o.tsAvailable === existing.tsAvailable &&
-            (o.revision ?? 0) >= (existing.revision ?? 0))
-        ) {
-          obsByKey.set(key, o);
-        }
-      }
-
       if (warmupCount >= minWarmupNeeded) {
         break;
       }
@@ -481,8 +432,6 @@ export class ResearchScanner {
       instrument,
       bars: Array.from(barsByTs.values()).sort((a, b) => a.tsEvent - b.tsEvent),
       derivatives: Array.from(derivsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
-      liquidations: Array.from(liqsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
-      orderBookSummaries: Array.from(obsByKey.values()).sort((a, b) => a.tsEvent - b.tsEvent),
       truncated,
     };
   }
@@ -598,8 +547,6 @@ export class ResearchScanner {
       horizonBars,
       warmupBars,
       includeDerivatives: requirements.needsDerivatives,
-      includeLiquidations: requirements.needsLiquidations,
-      includeOrderBookSummaries: requirements.needsOrderBookSummaries,
       signal,
     });
     throwIfAborted(signal);
@@ -631,9 +578,6 @@ export class ResearchScanner {
     const isArchived = this.dataFoundation.isArchivedInstrument
       ? this.dataFoundation.isArchivedInstrument(discovery.instrument.instrumentId)
       : undefined;
-    const microstructureCoverage = this.dataFoundation.getMicrostructureCoverage
-      ? this.dataFoundation.getMicrostructureCoverage(discovery.instrument.instrumentId)
-      : undefined;
 
     const latestKnownBarTs =
       localDataset?.timeframes.find((tf) => tf.timeframe === request.timeframe)?.latestBarTs ??
@@ -655,13 +599,10 @@ export class ResearchScanner {
       allBars,
       scanBars,
       discoveryDerivatives: discovery.derivatives,
-      discoveryLiquidations: discovery.liquidations,
-      discoveryOrderBookSummaries: discovery.orderBookSummaries,
       requirements,
       venueCapability,
       localDataset,
       isArchived,
-      microstructureCoverage,
       referenceNowTs,
     });
     if (discovery.truncated) {
@@ -715,8 +656,6 @@ export class ResearchScanner {
         maxEventTs: preMaxEventTs,
         limitBars: preLimitBars,
         includeDerivatives: requirements.needsDerivatives,
-        includeLiquidations: requirements.needsLiquidations,
-        includeOrderBookSummaries: requirements.needsOrderBookSummaries,
       });
       const preView = await attachExtraTimeframeBars({
         dataFoundation: this.dataFoundation,
@@ -778,8 +717,6 @@ export class ResearchScanner {
         maxEventTs: barMaxEventTs,
         limitBars: stepLimitBars,
         includeDerivatives: requirements.needsDerivatives,
-        includeLiquidations: requirements.needsLiquidations,
-        includeOrderBookSummaries: requirements.needsOrderBookSummaries,
       });
       const pitView = await attachExtraTimeframeBars({
         dataFoundation: this.dataFoundation,

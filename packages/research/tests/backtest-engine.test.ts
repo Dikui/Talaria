@@ -112,7 +112,6 @@ function makeFakeDf(params: {
         fundingRates: fundingRates.filter((d) => d.tsAvailable <= opts.cutoffTs),
         markPrices: markPrices.filter((d) => d.tsAvailable <= opts.cutoffTs),
         indexPrices: [],
-        orderBookSummaries: [],
       };
     },
     async freezeEvidenceSnapshot() {

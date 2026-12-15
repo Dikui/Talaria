@@ -18,8 +18,6 @@ import {
   type DerivativeRecord,
   type EvidenceSnapshot,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type OutputSource,
   type PluginInstanceDescriptor,
   type PositionRound,
@@ -36,8 +34,6 @@ import {
 } from "../renderer/context/WorkbenchContext.js";
 import {
   expectedBarCloseTs,
-  mergeLiquidationRecords,
-  mergeOrderBookSummaries,
   upsertLiveDerivativeRecord,
 } from "../renderer/lib/chart-telemetry.js";
 import {
@@ -505,8 +501,6 @@ interface CellBindingRecord {
   persistedOverlays: readonly ChartOverlay[];
   projectedOverlays: readonly ChartOverlay[];
   derivatives: readonly DerivativeRecord[];
-  liquidations: readonly LiquidationRecord[];
-  orderBookSummaries: readonly OrderBookSummaryRecord[];
   bars: readonly BarRecord[];
   savedLiveIndicators?: SavedLiveChartIndicator[];
   lockedSetSymbol?: (symbol: string) => void;
@@ -1044,8 +1038,6 @@ export class VelaCellBridgeCoordinator {
     binding.bars = sortedBars;
     binding.fallbackEndTs = sortedBars[sortedBars.length - 1]?.tsEvent;
     binding.derivatives = payload.derivatives ?? [];
-    binding.liquidations = payload.liquidations ?? [];
-    binding.orderBookSummaries = payload.orderBookSummaries ?? [];
 
     this.projectionController.setChartReadOnly(targetCell.id, true, highlightBarRange);
     this.projectionController.syncChartState(targetCell.id, {
@@ -1057,8 +1049,6 @@ export class VelaCellBridgeCoordinator {
       timeframe: payload.snapshot.timeframe,
       contractType: resolveContractTypeForSymbol(payload.snapshot.instrumentId, this.instruments),
       derivatives: binding.derivatives,
-      liquidations: binding.liquidations,
-      orderBookSummaries: binding.orderBookSummaries,
     });
 
     this.syncBindingOverlays(binding);
@@ -1439,8 +1429,6 @@ export class VelaCellBridgeCoordinator {
       persistedOverlays: [],
       projectedOverlays: [],
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       bars: [],
     };
 
@@ -1597,8 +1585,6 @@ export class VelaCellBridgeCoordinator {
       record.persistedOverlays = [];
       record.projectedOverlays = [];
       record.derivatives = [];
-      record.liquidations = [];
-      record.orderBookSummaries = [];
       record.drawingBridge.onInstrumentChanged(nextInstrumentId);
     }
     this.projectionController.setChartMarket(record.cell.id, nextInstrumentId, nextTimeframe);
@@ -3159,29 +3145,6 @@ export class VelaCellBridgeCoordinator {
         }
         break;
       }
-      case "market.liquidation": {
-        for (const binding of this.cellBindings.values()) {
-          if (binding.readOnly || binding.instrumentId !== event.record.instrumentId) continue;
-          binding.liquidations = mergeLiquidationRecords(
-            binding.liquidations,
-            [event.record],
-            (r) => r.eventId ?? `${r.instrumentId}|${r.tsEvent}|${r.side}|${r.price}|${r.qty}`,
-          );
-          this.pushLiveMarketData(binding);
-        }
-        break;
-      }
-      case "market.orderbook_summary": {
-        for (const binding of this.cellBindings.values()) {
-          if (binding.readOnly || binding.instrumentId !== event.record.instrumentId) continue;
-          binding.orderBookSummaries = mergeOrderBookSummaries(
-            binding.orderBookSummaries,
-            [event.record],
-          );
-          this.pushLiveMarketData(binding);
-        }
-        break;
-      }
       default:
         break;
     }
@@ -3200,12 +3163,6 @@ export class VelaCellBridgeCoordinator {
       if (data.derivatives) {
         binding.derivatives = data.derivatives;
       }
-      if (data.liquidations) {
-        binding.liquidations = data.liquidations;
-      }
-      if (data.orderBookSummaries) {
-        binding.orderBookSummaries = data.orderBookSummaries;
-      }
       this.pushLiveMarketData(binding);
     }
   }
@@ -3216,8 +3173,6 @@ export class VelaCellBridgeCoordinator {
       timeframe: binding.timeframe,
       contractType: resolveContractTypeForSymbol(binding.instrumentId, this.instruments),
       derivatives: binding.derivatives,
-      liquidations: binding.liquidations,
-      orderBookSummaries: binding.orderBookSummaries,
     };
     this.projectionController.syncMarketData(binding.cell.id, input);
   }

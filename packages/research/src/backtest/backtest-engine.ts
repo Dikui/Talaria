@@ -21,7 +21,6 @@ import {
   type ExecutionOrder,
   type HistoricalRangeDataset,
   type Instrument,
-  type OrderBookSummaryRecord,
   type PositionRound,
   type ResearchCoverageWarning,
   type TradeDirection,
@@ -201,7 +200,6 @@ export class BacktestEngine {
         includeExecutionBars1m: true,
         includeDerivatives: true,
         derivativeKinds: ["funding_rate", "mark_price", "index_price"],
-        includeOrderBookSummaries: true,
         localOnly: true,
       });
     }
@@ -213,7 +211,6 @@ export class BacktestEngine {
       limitBars: 1_000_000,
       maxEventTs: request.endTs,
       includeDerivatives: true,
-      includeOrderBookSummaries: true,
       localOnly: true,
     });
     const view1m =
@@ -241,7 +238,6 @@ export class BacktestEngine {
       fundingRates: primary.derivatives.filter((d) => d.kind === "funding_rate"),
       markPrices: primary.derivatives.filter((d) => d.kind === "mark_price"),
       indexPrices: primary.derivatives.filter((d) => d.kind === "index_price"),
-      orderBookSummaries: primary.orderBookSummaries ?? [],
     };
   }
 
@@ -614,7 +610,6 @@ export class BacktestEngine {
           metrics,
           trades: [],
           equityCurve: [],
-          orderBookCoveragePct: ZERO_DEC,
           warnings,
         };
       }
@@ -628,13 +623,10 @@ export class BacktestEngine {
       const execBars1m = dataset.executionBars1m;
       const markPrices = dataset.markPrices;
       const fundingRates = dataset.fundingRates;
-      const obSummaries = dataset.orderBookSummaries;
       let subBarIdx = 0;
       let markIdx = 0;
       let fundingIdx = 0;
-      let obIdx = 0;
       let latestMarkPrice = allBars[0]!.close;
-      let latestOb: OrderBookSummaryRecord | null = null;
 
       let orderSeq = 0;
       let planSeq = 0;
@@ -728,11 +720,6 @@ export class BacktestEngine {
             markIdx += 1;
           }
         }
-        while (obIdx < obSummaries.length && obSummaries[obIdx]!.tsEvent <= execBar.tsEvent) {
-          latestOb = obSummaries[obIdx]!;
-          matcher.updateOrderBookSummary(latestOb);
-          obIdx += 1;
-        }
         // Apply any funding event up to bar open BEFORE new entries fill in this sub-bar
         applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
 
@@ -820,7 +807,6 @@ export class BacktestEngine {
           barCloseTs: execCloseTs,
           instrument: dataset.instrument,
           markPrice: latestMarkPrice,
-          orderBookSummary: latestOb,
         });
 
         for (const rej of rejections) {
@@ -1377,7 +1363,6 @@ export class BacktestEngine {
         metrics,
         trades: completedTrades,
         equityCurve,
-        orderBookCoveragePct: matcher.getOrderBookCoveragePct(),
         warnings,
       };
     } finally {
@@ -1404,9 +1389,6 @@ export class BacktestEngine {
       ),
       markPrices: dataset.markPrices.filter((d) => d.tsEvent >= startTs && d.tsEvent <= endTs),
       indexPrices: dataset.indexPrices.filter((d) => d.tsEvent >= startTs && d.tsEvent <= endTs),
-      orderBookSummaries: dataset.orderBookSummaries.filter(
-        (o) => o.tsEvent >= startTs && o.tsEvent <= endTs,
-      ),
     };
   }
 

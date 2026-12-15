@@ -504,7 +504,6 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
   const [btSlPct, setBtSlPct] = useState("2");
   const [btTpRr, setBtTpRr] = useState("2");
   const [btSlipBps, setBtSlipBps] = useState("5");
-  const [btUseObSlippage, setBtUseObSlippage] = useState(false);
   const [btEnableValidation, setBtEnableValidation] = useState(false);
   const [activeBtJob, setActiveBtJob] = useState<BacktestJobRecord | null>(null);
   const [btSubmitting, setBtSubmitting] = useState(false);
@@ -574,9 +573,8 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
       endTs,
       warmupBars: 10,
       slippageModel: {
-        mode: btUseObSlippage ? "orderbook_enhanced" : "fixed_bps",
+        mode: "fixed_bps",
         fixedBps: slipBpsDec,
-        useOrderBookSummaryWhenAvailable: btUseObSlippage,
       },
       strategy: {
         ...(primaryPluginId ? { pluginId: primaryPluginId } : {}),
@@ -1089,15 +1087,6 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                 />
               </label>
             </div>
-            <label className="mono-small" style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <input
-                type="checkbox"
-                data-testid="backtest-ob-slippage-check"
-                checked={btUseObSlippage}
-                onChange={(e) => setBtUseObSlippage(e.target.checked)}
-              />
-              <span>{ep.useObSlippageLabel}</span>
-            </label>
             <label className="mono-small" style={{ display: "flex", gap: 6, alignItems: "center" }}>
               <input
                 type="checkbox"

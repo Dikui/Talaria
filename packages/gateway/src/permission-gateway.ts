@@ -89,15 +89,12 @@ import {
   type Instrument,
   type InstrumentHealthStatus,
   type LedgerTransfer,
-  type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type MarketBriefing,
   type MarketDataRefreshResult,
-  type MicrostructureCoverageNotice,
   type NotificationRoutingState,
   type ObservationWatchlist,
-  type OrderBookSummaryRecord,
   type OutputSource,
   type PitQueryOptions,
   type PluginConfig,
@@ -561,15 +558,6 @@ function createReadOnlyResearchDataFoundation(
       : {}),
     ...(dataFoundation.getFeedMode
       ? { getFeedMode: () => dataFoundation.getFeedMode!() }
-      : {}),
-    ...(dataFoundation.getLatestOrderBookSummary
-      ? { getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary!(id) }
-      : {}),
-    ...(dataFoundation.getRecentLiquidations
-      ? { getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations!(id, limit) }
-      : {}),
-    ...(dataFoundation.getMicrostructureCoverage
-      ? { getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage!(id) }
       : {}),
     enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
     controlDownloadJob: () => forbidWrite("controlDownloadJob"),
@@ -2916,8 +2904,6 @@ export class PermissionGateway {
           cutoffTs: resolvedCutoffTs,
           limitBars: 200,
           includeDerivatives: true,
-          includeLiquidations: true,
-          includeOrderBookSummaries: true,
           strictCutoff: true,
         },
         "MANUAL_VIEW",
@@ -4748,65 +4734,6 @@ export class PermissionGateway {
     return { instrumentId, latest };
   }
 
-  async getMicrostructureState(
-    ctx: GatewayCallerContext,
-    instrumentId: string,
-    limit = 50,
-  ): Promise<{
-    readonly instrumentId: string;
-    readonly latestOrderBook: OrderBookSummaryRecord | null;
-    readonly recentLiquidations: readonly LiquidationRecord[];
-    readonly coverage: MicrostructureCoverageNotice | null;
-  }> {
-    const resource = `microstructure:latest:${instrumentId}`;
-    this.authorizeOrThrow(ctx, "snapshot.read", resource, null, true);
-
-    if (!this.dataFoundation.instruments.get(instrumentId)) {
-      this.denyGate(
-        ctx,
-        "snapshot.read",
-        resource,
-        "UNKNOWN_INSTRUMENT",
-        404,
-        `Unknown instrumentId: ${instrumentId}`,
-      );
-    }
-    if (!Number.isInteger(limit) || limit <= 0) {
-      this.denyGate(
-        ctx,
-        "snapshot.read",
-        resource,
-        "BAD_REQUEST",
-        400,
-        "limit must be a positive integer",
-      );
-    }
-
-    const latestOrderBook = this.dataFoundation.getLatestOrderBookSummary
-      ? this.dataFoundation.getLatestOrderBookSummary(instrumentId)
-      : null;
-    const recentLiquidations = this.dataFoundation.getRecentLiquidations
-      ? this.dataFoundation.getRecentLiquidations(instrumentId, limit)
-      : [];
-    const coverage = this.dataFoundation.getMicrostructureCoverage
-      ? this.dataFoundation.getMicrostructureCoverage(instrumentId)
-      : null;
-
-    this.recordAudit(
-      ctx,
-      "snapshot.read",
-      resource,
-      "ALLOW",
-      `Read microstructure state for ${instrumentId} (liquidations=${recentLiquidations.length})`,
-    );
-    return {
-      instrumentId,
-      latestOrderBook,
-      recentLiquidations,
-      coverage,
-    };
-  }
-
   async getFeedStatuses(
     ctx: GatewayCallerContext,
   ): Promise<{ readonly statuses: readonly FeedStreamStatus[] }> {
@@ -5222,8 +5149,6 @@ export class PermissionGateway {
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 0,
       maxRetentionDays: 7,
@@ -5486,10 +5411,6 @@ export class PermissionGateway {
     const enginePrice = this.core.executionSeam.getLatestMarketPrice?.(instrumentId);
     if (enginePrice) {
       return enginePrice;
-    }
-    const ob = this.dataFoundation.getLatestOrderBookSummary?.(instrumentId);
-    if (ob) {
-      return divDec(addDec(ob.bestBid, ob.bestAsk), assertDecimalStr("2"));
     }
     for (const tf of [snapshot?.timeframe ?? "1m", "1m"] as const) {
       try {

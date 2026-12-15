@@ -323,7 +323,7 @@ let iconsAndLocalesRegistered = false;
 const MSG_PANEL_WATCHLIST = msg("talaria.panel.watchlist", "Watchlist");
 const MSG_PANEL_DRAFTS = msg("talaria.panel.drafts", "AI Drafts");
 const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
-const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Microstructure");
+const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Perp Derivatives");
 const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account");
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
 const MSG_ACTION_TOGGLE_WATCH = msg("talaria.action.toggleWatch", "Watch");
@@ -350,7 +350,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.panel.watchlist": "Watchlist",
     "talaria.panel.drafts": "AI Drafts",
     "talaria.panel.research": "Offline Research",
-    "talaria.panel.microstructure": "Perp Microstructure",
+    "talaria.panel.microstructure": "Perp Derivatives",
     "talaria.panel.execution": "Execution & Account",
     "talaria.action.indicators": "Indicators & Plugins",
     "talaria.action.toggleWatch": "Watch",
@@ -370,7 +370,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.panel.watchlist": "观察清单",
     "talaria.panel.drafts": "AI 提议草稿箱",
     "talaria.panel.research": "离线历史研究",
-    "talaria.panel.microstructure": "永续微结构明细",
+    "talaria.panel.microstructure": "永续衍生品明细",
     "talaria.panel.execution": "交易执行与账本",
     "talaria.action.indicators": "指标与插件",
     "talaria.action.toggleWatch": "关注",
@@ -520,7 +520,7 @@ export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocal
     case TALARIA_SIDE_PANEL_IDS.research:
       return isZh ? "离线历史研究" : "Offline Research";
     case TALARIA_SIDE_PANEL_IDS.microstructure:
-      return isZh ? "永续微结构明细" : "Perp Microstructure";
+      return isZh ? "永续衍生品明细" : "Perp Derivatives";
     case TALARIA_SIDE_PANEL_IDS.execution:
       return isZh ? "交易执行与账本" : "Execution & Account";
     default:
@@ -753,10 +753,6 @@ function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): st
       return isZh ? "资金费率 / 基差 (bps)" : "Funding / Basis (bps)";
     case "ratio":
       return isZh ? "大户多空比" : "Top Trader L/S Ratio";
-    case "liquidations":
-      return isZh ? "强平流 (Liquidations)" : "Liquidation Flow";
-    case "orderbook":
-      return isZh ? "盘口失衡度 (OBI)" : "Order Book Imbalance (OBI)";
   }
 }
 

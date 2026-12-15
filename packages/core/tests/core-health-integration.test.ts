@@ -123,8 +123,6 @@ class FakeDataFoundation implements DataFoundationPort {
       cutoffTs: options.cutoffTs,
       bars: visible,
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
     };
   }
 

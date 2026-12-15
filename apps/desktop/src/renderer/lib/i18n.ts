@@ -113,7 +113,6 @@ export interface WorkbenchMessages {
   readonly venueCapabilityBarsLabel: string;
   readonly venueCapabilityDerivativesLabel: string;
   readonly venueCapabilityDerivativesSkippedNote: string;
-  readonly venueCapabilityMicrostructureLabel: string;
   readonly venueCapabilityTakerBuyYes: string;
   readonly venueCapabilityTakerBuyNo: string;
   readonly venueCapabilitySpotOnlyNote: string;
@@ -122,9 +121,7 @@ export interface WorkbenchMessages {
   venueCapabilitySince(dateStr: string): string;
   venueCapabilityLookbackDays(days: number): string;
   venueCapabilityMaxPoints(pts: number): string;
-  readonly venueCapabilityRealtimeBadge: string;
   readonly derivativeKindLabels: Readonly<Record<DerivativeKind, string>>;
-  readonly microstructureKindLabels: Readonly<Record<"liquidations" | "orderbook_summary", string>>;
   readonly startDownloadBtn: string;
   readonly startingDownloadBtn: string;
   readonly newDownloadHeading: string;
@@ -206,16 +203,6 @@ export interface WorkbenchMessages {
   readonly derivFunding: string;
   readonly derivOi: string;
   readonly derivTopLs: string;
-  readonly microBbo: string;
-  readonly microSpread: string;
-  readonly microObi05: string;
-  readonly microWalls: string;
-  readonly microBidWallShort: string;
-  readonly microAskWallShort: string;
-  readonly microTakerFlow: string;
-  readonly microRecentLiqs: string;
-  readonly microLiqLongShort: (longLabel: string, shortLabel: string, count: number) => string;
-  readonly microNone: string;
   pinCollectorBtn(pinned: boolean, count: number, max: number): string;
   readonly pinCollectorTitle: string;
   pinnedListToggleTitle: string;
@@ -223,7 +210,6 @@ export interface WorkbenchMessages {
   unpinInstrumentAria(instrumentId: string): string;
   coveragePerpBadge(count: number): string;
   readonly coveragePerpBadgeTooltip: string;
-  readonly coverageMicroLiveOnlyNote: string;
   readonly coverageBarsTitle: string;
   coverageBarsRangeText(earliestLabel: string, latestLabel: string, count: number): string;
   readonly coverageBarsEmpty: string;
@@ -239,7 +225,6 @@ export interface WorkbenchMessages {
   coverageDerivativesVenueWindow(venueLabel: string, detail: string): string;
   readonly coverageDerivativesGenericWindow: string;
   readonly coverageDerivativesGapNote: string;
-  readonly coverageMicroTitle: string;
   readonly coverageDownloadHistoryBtn: string;
   coverageSpotBadge(count: number): string;
   readonly coverageSpotBadgeTooltip: string;
@@ -418,7 +403,6 @@ export interface WorkbenchMessages {
   readonly snapshotReasonFilterAll: string;
   readonly snapshotReplayBtn: string;
   readonly snapshotFreezeCurrentBtn: string;
-  snapshotMicroStats(liqs: number, obs: number): string;
 
   readonly alertsTitle: string;
   activeAlertsCount(count: number): string;
@@ -500,7 +484,6 @@ export interface WorkbenchMessages {
   readonly inspectorPluginsTab: string;
   readonly inspectorOverlaysTab: string;
   readonly inspectorDraftsTab: string;
-  readonly inspectorOrderBookTab: string;
   readonly inspectorResearchTab: string;
   readonly researchTitle: string;
   readonly researchPanel: {
@@ -595,7 +578,6 @@ export interface WorkbenchMessages {
 
   readonly toolbarIndicatorsBtn: string;
   readonly toolbarOverlaysBtn: string;
-  readonly toolbarDepthBtn: string;
   readonly quickPluginsLabel: string;
   readonly quickSourcesLabel: string;
   readonly settingsBtnAria: string;
@@ -608,7 +590,6 @@ export interface WorkbenchMessages {
   readonly recoveringDaemonBtn: string;
   readonly spotDepthEmpty: string;
   readonly orderBookDepthTitle: string;
-  readonly obi20Label: string;
 
   readonly drawingToolbarAria: string;
   readonly drawingToolSelect: string;
@@ -882,7 +863,6 @@ export interface WorkbenchMessages {
     readonly stopLossPctLabel: string;
     readonly takeProfitRRLabel: string;
     readonly slippageBpsLabel: string;
-    readonly useObSlippageLabel: string;
     readonly enableValidationLabel: string;
   };
   readonly benchmarkUi: {
@@ -1115,7 +1095,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   venueCapabilityBarsLabel: "K 线支持",
   venueCapabilityDerivativesLabel: "可下载衍生品与粒度级别",
   venueCapabilityDerivativesSkippedNote: "（未勾选同时下载衍生品，当前任务仅下载 K 线）",
-  venueCapabilityMicrostructureLabel: "实时微结构（不纳入历史下载）",
   venueCapabilityTakerBuyYes: "K 线自带主动买量",
   venueCapabilityTakerBuyNo: "K 线不含主动买量",
   venueCapabilitySpotOnlyNote: "现货标的仅支持历史 K 线下载，无永续衍生品。",
@@ -1133,7 +1112,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   venueCapabilitySince: (dateStr) => `${dateStr} 起`,
   venueCapabilityLookbackDays: (days) => `近 ${days} 天`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} 点`,
-  venueCapabilityRealtimeBadge: "仅实时与证据快照",
   derivativeKindLabels: {
     funding_rate: "资金费率",
     mark_price: "标记价格",
@@ -1146,10 +1124,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     top_long_short_position_ratio: "大户多空持仓比",
     top_long_short_account_ratio: "大户多空账户比",
     global_long_short_ratio: "全市场多空比",
-  },
-  microstructureKindLabels: {
-    liquidations: "强平流 (liquidations)",
-    orderbook_summary: "盘口摘要 (orderbook_summary)",
   },
   startDownloadBtn: "开始后台下载",
   startingDownloadBtn: "提交中...",
@@ -1293,25 +1267,14 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   derivFunding: "资金费率",
   derivOi: "持仓量",
   derivTopLs: "大户多空比",
-  microBbo: "盘口 BBO",
-  microSpread: "价差",
-  microObi05: "OBI (±0.5%)",
-  microWalls: "挂单墙",
-  microBidWallShort: "买",
-  microAskWallShort: "卖",
-  microTakerFlow: "主动买/卖",
-  microRecentLiqs: "近期强平",
-  microLiqLongShort: (longLabel, shortLabel, count) => `${count}笔 · 多${longLabel} / 空${shortLabel}`,
-  microNone: "暂无",
   pinCollectorBtn: (pinned, count, max) =>
     pinned ? `已钉选后台 (${count}/${max})` : `钉选后台 (${count}/${max})`,
-  pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线、衍生品、强平与 1m 盘口摘要）",
+  pinCollectorTitle: "切换当前永续标的后台常驻录制（K 线与衍生品）",
   pinnedListToggleTitle: "查看或管理全部已钉选的后台常驻采集标的",
   pinnedListHeading: "后台常驻采集清单",
   unpinInstrumentAria: (id) => `取消钉选 ${id}`,
   coveragePerpBadge: (count) => `数据覆盖 (${count})`,
-  coveragePerpBadgeTooltip: "查看当前已加载 K 线、衍生品历史覆盖与实时盘口说明",
-  coverageMicroLiveOnlyNote: "仅用于实时看盘与证据快照切片，不纳入历史下载归档。",
+  coveragePerpBadgeTooltip: "查看当前已加载 K 线与衍生品历史覆盖说明",
   coverageBarsTitle: "已加载 K 线",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel}（${count.toLocaleString()} 根）`,
@@ -1326,7 +1289,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   coverageDerivativesGenericWindow: "近 7 天或交易所最近窗口",
   coverageDerivativesGapNote:
     "注意：更早左滑 K 线仅包含 OHLCV 价格数据；如需更早衍生品指标，请先执行历史下载归档。",
-  coverageMicroTitle: "盘口微结构",
   coverageDownloadHistoryBtn: "下载 / 管理历史归档",
   coverageSpotBadge: (count) => `K 线区间 (${count})`,
   coverageSpotBadgeTooltip: "查看当前已加载 K 线时间覆盖边界与本地归档状态",
@@ -1484,15 +1446,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     oi: "OI/持仓量",
     rates: "FR/费率基差",
     ratio: "LS/大户多空比",
-    liquidations: "LIQ/强平流",
-    orderbook: "OBI/盘口失衡",
   },
   marketDataOptionTooltips: {
     oi: "显示交易所未平仓合约名义价值 (USDT) 历史副图",
     rates: "显示资金费率与基差 (bps) 历史副图",
     ratio: "显示大户持仓多空比历史副图",
-    liquidations: "显示真实多空强平金额与净强平差副图",
-    orderbook: "显示 ±0.5% / ±2% 盘口深度失衡度 OBI 副图",
   },
   ohlc: {
     open: "开",
@@ -1514,7 +1472,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "信号与异动监控",
   pluginKindSignalMonitor: "信号/标记",
   pluginMarketDataSeparationNote:
-    "原始市场数据（成交量 / OI / 费率基差 / 多空比 / 强平 / 盘口）请从 K 线下方「市场数据」栏直接点击开关。",
+    "原始市场数据（成交量 / OI / 费率基差 / 多空比）请从 K 线下方「市场数据」栏直接点击开关。",
   applyBtn: "应用",
   mustBeInteger: (label) => `${label} 必须为整数`,
   overlaysTitle: "单层图表标记",
@@ -1602,7 +1560,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   freezeSnapshotBtn: "冻结快照",
   freezingSnapshotBtn: "冻结中…",
   freezeSnapshotTooltip:
-    "冻结当前图表防前视证据快照（含行情、衍生品、强平、盘口摘要与插件参数）",
+    "冻结当前图表防前视证据快照（含行情、衍生品与插件参数）",
   snapshotsTitle: "证据快照",
   snapshotsCount: (count) => `${count} 条快照`,
   emptySnapshots:
@@ -1611,7 +1569,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   snapshotReasonFilterAll: "全部来源",
   snapshotReplayBtn: "图上回放",
   snapshotFreezeCurrentBtn: "冻结当前图表快照",
-  snapshotMicroStats: (liqs, obs) => `强平 ${liqs} · 盘口 ${obs}`,
 
   alertsTitle: "盘面预警",
   activeAlertsCount: (count) => `${count} 条生效中`,
@@ -1726,7 +1683,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   inspectorPluginsTab: "插件",
   inspectorOverlaysTab: "标记",
   inspectorDraftsTab: "草稿",
-  inspectorOrderBookTab: "盘口",
   inspectorResearchTab: "研究",
   researchTitle: "历史结构与信号研究",
   researchPanel: {
@@ -1742,7 +1698,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     pluginsLabel: "扫描指标与插件",
     pluginsSearchPlaceholder: "筛选经典指标或自定义插件...",
     classicGroupLabel: "经典技术指标",
-    customGroupLabel: "结构 / 微结构 / 信号插件",
+    customGroupLabel: "结构与信号插件",
     showAllPluginsBtn: (count) => `展开全部 (${count})`,
     selectedCountBadge: (count) => `已选 ${count} 项`,
     conditionsTitle: "指标条件扫描 (indicatorConditions · 可选)",
@@ -1830,7 +1786,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
 
   toolbarIndicatorsBtn: "指标",
   toolbarOverlaysBtn: "标记",
-  toolbarDepthBtn: "盘口明细",
   quickPluginsLabel: "图层",
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
@@ -1846,9 +1801,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   recoverDaemonBtn: "重新启动守护进程",
   recoveringDaemonBtn: "正在恢复...",
-  spotDepthEmpty: "当前合约类型暂不支持盘口深度与微结构采集。",
-  orderBookDepthTitle: "盘口深度与微结构",
-  obi20Label: "OBI (±2.0%)",
+  spotDepthEmpty: "当前合约类型暂不支持永续衍生品明细。",
+  orderBookDepthTitle: "永续衍生品明细",
 
   drawingToolbarAria: "图表画线工具栏",
   drawingToolSelect: "选择与移动 (Esc)",
@@ -2258,7 +2212,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     stopLossPctLabel: "止损幅度 (%)",
     takeProfitRRLabel: "止盈 R:R",
     slippageBpsLabel: "基础滑点 (bps)",
-    useObSlippageLabel: "启用盘口增强滑点",
     enableValidationLabel: "启用 OOS + Embargo + 步进 + 平坦度检验",
   },
   benchmarkUi: {
@@ -2413,7 +2366,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     deactivateListBtn: "停用",
     searchAddPlaceholder: "搜索币种加入关注 (如 BTC, SOL)...",
     openPositionBadge: "持仓中",
-    pinToggleTitle: "切换 7×24 后台常驻采集（K线/衍生品/强平/盘口）",
+    pinToggleTitle: "切换 7×24 后台常驻采集（K线/衍生品）",
     pinnedBadge: "常驻",
     unpinnedBadge: "常驻",
     removeInstrumentTitle: "移出当前清单",
@@ -2491,7 +2444,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   venueCapabilityBarsLabel: "Klines",
   venueCapabilityDerivativesLabel: "Downloadable Derivatives & Granularities",
   venueCapabilityDerivativesSkippedNote: "(Derivatives unchecked — this job will download klines only)",
-  venueCapabilityMicrostructureLabel: "Realtime Microstructure (Excluded from History)",
   venueCapabilityTakerBuyYes: "Klines include taker buy vol",
   venueCapabilityTakerBuyNo: "Klines exclude taker buy vol",
   venueCapabilitySpotOnlyNote:
@@ -2510,7 +2462,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   venueCapabilitySince: (dateStr) => `Since ${dateStr}`,
   venueCapabilityLookbackDays: (days) => `${days}d`,
   venueCapabilityMaxPoints: (pts) => `≤ ${pts.toLocaleString()} pts`,
-  venueCapabilityRealtimeBadge: "Realtime & Snapshot Only",
   derivativeKindLabels: {
     funding_rate: "Funding Rate",
     mark_price: "Mark Price",
@@ -2523,10 +2474,6 @@ const EN_MESSAGES: WorkbenchMessages = {
     top_long_short_position_ratio: "Top L/S Pos Ratio",
     top_long_short_account_ratio: "Top L/S Acct Ratio",
     global_long_short_ratio: "Global L/S Ratio",
-  },
-  microstructureKindLabels: {
-    liquidations: "Liquidations",
-    orderbook_summary: "Orderbook Summary",
   },
   startDownloadBtn: "Start Background Download",
   startingDownloadBtn: "Starting...",
@@ -2673,26 +2620,15 @@ const EN_MESSAGES: WorkbenchMessages = {
   derivFunding: "Funding",
   derivOi: "OI",
   derivTopLs: "Top L/S",
-  microBbo: "BBO",
-  microSpread: "Spread",
-  microObi05: "OBI (±0.5%)",
-  microWalls: "Walls",
-  microBidWallShort: "B",
-  microAskWallShort: "A",
-  microTakerFlow: "Taker B/S",
-  microRecentLiqs: "Recent Liq",
-  microLiqLongShort: (longLabel, shortLabel, count) => `${count} · L ${longLabel} / S ${shortLabel}`,
-  microNone: "None",
   pinCollectorBtn: (pinned, count, max) =>
     pinned ? `Pinned (${count}/${max})` : `Pin Collector (${count}/${max})`,
   pinCollectorTitle:
-    "Toggle persistent background collection (1m bars, derivatives, liquidations & orderbook summary)",
+    "Toggle persistent background collection (1m bars & derivatives)",
   pinnedListToggleTitle: "Inspect or unpin active background collectors",
   pinnedListHeading: "Pinned Collectors",
   unpinInstrumentAria: (id) => `Unpin ${id}`,
   coveragePerpBadge: (count) => `Coverage (${count})`,
-  coveragePerpBadgeTooltip: "Inspect loaded K-line, derivatives coverage, and live microstructure notes",
-  coverageMicroLiveOnlyNote: "Live viewing & Evidence Snapshot slices only; excluded from historical archive downloads.",
+  coveragePerpBadgeTooltip: "Inspect loaded K-line and derivatives coverage notes",
   coverageBarsTitle: "Loaded K-Lines",
   coverageBarsRangeText: (earliestLabel, latestLabel, count) =>
     `${earliestLabel} ~ ${latestLabel} (${count.toLocaleString()} bars)`,
@@ -2707,7 +2643,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   coverageDerivativesGenericWindow: "rolling 7d / recent REST window",
   coverageDerivativesGapNote:
     "Note: Earlier scrolled candles only carry OHLCV price data until you download historical derivatives.",
-  coverageMicroTitle: "Microstructure",
   coverageDownloadHistoryBtn: "Download / Manage History",
   coverageSpotBadge: (count) => `Kline Range (${count})`,
   coverageSpotBadgeTooltip: "Inspect loaded K-line coverage bounds and archive status",
@@ -2867,15 +2802,11 @@ const EN_MESSAGES: WorkbenchMessages = {
     oi: "OI",
     rates: "Funding / Basis",
     ratio: "Top L/S",
-    liquidations: "Liquidations",
-    orderbook: "Order Book OBI",
   },
   marketDataOptionTooltips: {
     oi: "Show historical Open Interest (USDT) subpane",
     rates: "Show Funding Rate & Basis (bps) subpane",
     ratio: "Show Top Trader Long/Short Ratio subpane",
-    liquidations: "Show real Long/Short Liquidations & Net Delta subpane",
-    orderbook: "Show ±0.5% / ±2% Order Book Imbalance (OBI) subpane",
   },
   ohlc: {
     open: "O",
@@ -2897,7 +2828,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   pluginGroupSignals: "Signals & Event Monitors",
   pluginKindSignalMonitor: "monitor",
   pluginMarketDataSeparationNote:
-    "Raw market data (Volume / OI / Funding & Basis / L/S Ratio / Liquidations / Order Book) can be toggled directly from the Market Data bar below the chart.",
+    "Raw market data (Volume / OI / Funding & Basis / L/S Ratio) can be toggled directly from the Market Data bar below the chart.",
   applyBtn: "Apply",
   mustBeInteger: (label) => `${label} must be an integer`,
   overlaysTitle: "Single-Layer Chart Overlays",
@@ -2978,7 +2909,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   freezeSnapshotBtn: "Snapshot",
   freezingSnapshotBtn: "Freezing…",
   freezeSnapshotTooltip:
-    "Freeze a Point-in-Time Evidence Snapshot (bars, derivatives, liquidations, order book & plugin config)",
+    "Freeze a Point-in-Time Evidence Snapshot (bars, derivatives & plugin config)",
   snapshotsTitle: "Evidence Snapshots",
   snapshotsCount: (count) => `${count} snapshots`,
   emptySnapshots:
@@ -2987,7 +2918,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   snapshotReasonFilterAll: "All reasons",
   snapshotReplayBtn: "Replay",
   snapshotFreezeCurrentBtn: "Freeze current chart",
-  snapshotMicroStats: (liqs, obs) => `Liqs ${liqs} · OB ${obs}`,
 
   alertsTitle: "Alerts",
   activeAlertsCount: (count) => `${count} active`,
@@ -3095,7 +3025,6 @@ const EN_MESSAGES: WorkbenchMessages = {
   inspectorPluginsTab: "Plugins",
   inspectorOverlaysTab: "Overlays",
   inspectorDraftsTab: "Drafts",
-  inspectorOrderBookTab: "Depth",
   inspectorResearchTab: "Research",
   researchTitle: "Historical Research Scanner",
   researchPanel: {
@@ -3111,7 +3040,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     pluginsLabel: "Indicators & Plugins",
     pluginsSearchPlaceholder: "Filter classic indicators or plugins...",
     classicGroupLabel: "Classic Indicators",
-    customGroupLabel: "Structure / Microstructure / Signal Plugins",
+    customGroupLabel: "Structure & Signal Plugins",
     showAllPluginsBtn: (count) => `Show all (${count})`,
     selectedCountBadge: (count) => `${count} selected`,
     conditionsTitle: "Indicator Conditions (Optional)",
@@ -3199,7 +3128,6 @@ const EN_MESSAGES: WorkbenchMessages = {
 
   toolbarIndicatorsBtn: "Indicators",
   toolbarOverlaysBtn: "Overlays",
-  toolbarDepthBtn: "Depth",
   quickPluginsLabel: "Plugins",
   quickSourcesLabel: "Source",
   settingsBtnAria: "Workbench settings",
@@ -3216,9 +3144,8 @@ const EN_MESSAGES: WorkbenchMessages = {
   recoverDaemonBtn: "Restart Daemon",
   recoveringDaemonBtn: "Recovering...",
   spotDepthEmpty:
-    "Order book microstructure is not supported for this contract type.",
-  orderBookDepthTitle: "Order Book & Microstructure",
-  obi20Label: "OBI (±2.0%)",
+    "Perpetual derivatives telemetry is not available for this contract type.",
+  orderBookDepthTitle: "Perp Derivatives",
 
   drawingToolbarAria: "Chart drawing toolbar",
   drawingToolSelect: "Select / Cursor (Esc)",
@@ -3629,7 +3556,6 @@ const EN_MESSAGES: WorkbenchMessages = {
     stopLossPctLabel: "Stop Distance (%)",
     takeProfitRRLabel: "Take-Profit R:R",
     slippageBpsLabel: "Fixed Slippage (bps)",
-    useObSlippageLabel: "OrderBook-Enhanced Slippage",
     enableValidationLabel: "OOS + Embargo + Walk-Forward + Flatness",
   },
   benchmarkUi: {
@@ -3833,13 +3759,9 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
 const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.orderflow-cvd": "CVD 主动买卖量与累计成交量差",
   "indicator.perp-derivatives": "永续衍生品异动信号 (OI / 费率)",
-  "indicator.orderbook-liquidity": "盘口异动信号与主图挂单墙",
-  "indicator.liquidation-flow": "强平连环信号与主图爆仓标记",
   "market-data.oi": "OI 持仓量 (USDT)",
   "market-data.rates": "基差 / 资金费率 (bps)",
   "market-data.ratio": "大户多空比",
-  "market-data.liquidations": "强平流 ($)",
-  "market-data.orderbook": "盘口失衡度 OBI",
   "structure.swing-key-level": "波段高低关键位",
   "structure.bos-choch": "BOS / CHoCH 结构破坏与趋势转换",
   "structure.confluence-band": "MTF 多周期共振带",
@@ -3964,20 +3886,6 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  "indicator.orderbook-liquidity": {
-    obi05: "失衡度 OBI (±0.5%)",
-    bidDepth05: "买盘深度 ±0.5% ($)",
-    askDepth05: "卖盘深度 ±0.5% ($)",
-    obi20: "失衡度 OBI (±2%)",
-    bidDepth20: "买盘深度 ±2% ($)",
-    askDepth20: "卖盘深度 ±2% ($)",
-    spreadBps: "价差 (bps)",
-  },
-  "indicator.liquidation-flow": {
-    longLiqNotional: "多头强平 ($)",
-    shortLiqNotional: "空头强平 ($)",
-    netLiqDelta: "净强平差 ($)",
-  },
   "indicator.perp-derivatives": {
     openInterestUsd: "持仓量 (USDT)",
     basisBps: "基差 (bps)",
@@ -3993,15 +3901,6 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
   },
   "market-data.ratio": {
     topTraderLsRatio: "大户多空比",
-  },
-  "market-data.liquidations": {
-    longLiqNotional: "多头强平 ($)",
-    shortLiqNotional: "空头强平 ($)",
-    netLiqDelta: "净强平差 ($)",
-  },
-  "market-data.orderbook": {
-    obi05: "失衡度 OBI (±0.5%)",
-    obi20: "失衡度 OBI (±2%)",
   },
   "signal.record-sessions": {
     recordHighCount: "连创新高计数",
@@ -4086,13 +3985,9 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
 const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "indicator.orderflow-cvd": "Taker Volume & CVD",
   "indicator.perp-derivatives": "Perp Derivatives Signals (OI / Funding)",
-  "indicator.orderbook-liquidity": "Order Book Signals & Liquidity Walls",
-  "indicator.liquidation-flow": "Liquidation Cascade Signals & Markers",
   "market-data.oi": "Open Interest (USDT)",
   "market-data.rates": "Basis / Funding (bps)",
   "market-data.ratio": "Top Trader L/S Ratio",
-  "market-data.liquidations": "Liquidation Flow ($)",
-  "market-data.orderbook": "Order Book Imbalance (OBI)",
   "structure.swing-key-level": "Swing Key Levels",
   "structure.bos-choch": "BOS / CHoCH",
   "structure.confluence-band": "MTF Confluence Bands",

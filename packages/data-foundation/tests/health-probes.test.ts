@@ -16,8 +16,6 @@ import {
   type HealthReporter,
   type Instrument,
   type InstrumentHealthStatus,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type Timeframe,
@@ -29,7 +27,6 @@ import {
   FileInstrumentCatalog,
   MultiVenueMarketFeed,
   TalariaDataFoundation,
-  extractOrderBookSummary,
   type BinanceFetchLike,
   type CcxtWsLike,
   type HistoricalQueryOptions,
@@ -529,7 +526,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await expect(feed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toThrow(
       /Spot(?: Vision)? rate-limited/,
     );
-    expect(await feed.fetchOrderBookSummary(btcSpot)).toBeNull();
     // FAPI still succeeds cleanly and resolves FAPI weight warning
     fapiMode = "clean";
     await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
@@ -728,13 +724,11 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await feed.close();
   });
 
-  it("detects silent stalls on derivatives and orderbook_summary streams while never false-staling quiet liquidations", async () => {
+  it("detects silent stalls on derivatives streams", async () => {
     const dataDir = makeTempDir();
     const spy = new SpyHealthReporter();
 
     let derivAttempt = 0;
-    let obAttempt = 0;
-    let liqAttempt = 0;
 
     const mockFeed: MarketFeed = {
       async fetchHistoricalBars() {
@@ -762,57 +756,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
           value: assertDecimalStr("50000"),
         } satisfies DerivativeRecord;
       },
-      async *streamOrderBookSummaries(instrument, signal) {
-        obAttempt += 1;
-        if (obAttempt === 1) {
-          await new Promise<void>((resolve) => {
-            signal?.addEventListener("abort", () => resolve(), { once: true });
-          });
-          return;
-        }
-        const nowTs = Date.now();
-        const ob = extractOrderBookSummary({
-          instrument,
-          bids: [["49999", "10"]],
-          asks: [["50001", "10"]],
-          tsEvent: nowTs,
-          tsAvailable: nowTs,
-          convertContractSize: false,
-        });
-        if (ob) {
-          yield ob;
-        }
-      },
-      async *streamLiquidations(instrument, signal) {
-        liqAttempt += 1;
-        // Wait quietly past deriv/ob stale thresholds with zero events, then yield or error
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 140);
-          signal?.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        });
-        if (liqAttempt === 1) {
-          // Unexpected WS error after quiet period -> reconnects via catch
-          throw new Error("forceOrder WS unexpected close");
-        }
-        const nowTs = Date.now();
-        yield {
-          instrumentId: instrument.instrumentId,
-          tsEvent: nowTs,
-          tsAvailable: nowTs,
-          side: "long",
-          price: assertDecimalStr("49900"),
-          qty: assertDecimalStr("2"),
-          notional: assertDecimalStr("99800"),
-          source: "ws",
-        } satisfies LiquidationRecord;
-      },
     };
 
     const foundation = new TalariaDataFoundation({
@@ -822,7 +765,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
       initialBackoffMs: 10,
       maxBackoffMs: 20,
       derivStaleTimeoutMs: 60,
-      orderBookStaleTimeoutMs: 60,
       auxStreamWatchdogIntervalMs: 15,
     });
 
@@ -846,44 +788,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     expect(
       spy.resolves.some(
         (r) => r.code === "STREAM_STALE" && r.streamKey === "deriv:BINANCE:BTC-USDT-PERP",
-      ),
-    ).toBe(true);
-
-    const obOut: OrderBookSummaryRecord[] = [];
-    for await (const ob of foundation.subscribeOrderBookSummaries(
-      "BINANCE:BTC-USDT-PERP",
-      ac.signal,
-    )) {
-      obOut.push(ob);
-      break;
-    }
-    expect(obAttempt).toBe(2);
-    expect(obOut).toHaveLength(1);
-    expect(
-      spy.reports.some(
-        (r) => r.code === "STREAM_STALE" && r.streamKey === "ob:BINANCE:BTC-USDT-PERP",
-      ),
-    ).toBe(true);
-
-    // Liquidations quiet for > 2x stale timeout -> NEVER emits STREAM_STALE
-    const liqOut: LiquidationRecord[] = [];
-    for await (const liq of foundation.subscribeLiquidations(
-      "BINANCE:BTC-USDT-PERP",
-      ac.signal,
-    )) {
-      liqOut.push(liq);
-      break;
-    }
-    expect(liqAttempt).toBe(2);
-    expect(liqOut).toHaveLength(1);
-    expect(
-      spy.reports.some(
-        (r) => r.code === "STREAM_STALE" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
-      ),
-    ).toBe(false);
-    expect(
-      spy.reports.some(
-        (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
       ),
     ).toBe(true);
 
@@ -1029,112 +933,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await feed.close();
   });
 
-  it("preserves disconnect error message on NET_WS_RECONNECT and recovers sparse liq stream to LIVE on WS open without liquidation events", async () => {
-    const dataDir = makeTempDir();
-    const spy = new SpyHealthReporter();
-    let clock = 1_760_000_000_000;
-
-    type ListenerMap = Map<string, Set<(event: unknown) => void>>;
-    const sockets: Array<{ listeners: ListenerMap }> = [];
-
-    const feed = new CcxtBinanceUsdmFeed({
-      now: () => clock,
-      forceOrderWsFactory: () => {
-        const listeners: ListenerMap = new Map();
-        const sock = {
-          listeners,
-          addEventListener(type: "open" | "message" | "error" | "close", fn: (event: unknown) => void) {
-            let set = listeners.get(type);
-            if (!set) {
-              set = new Set();
-              listeners.set(type, set);
-            }
-            set.add(fn);
-          },
-          removeEventListener(type: "open" | "message" | "error" | "close", fn: (event: unknown) => void) {
-            listeners.get(type)?.delete(fn);
-          },
-          close() {},
-        };
-        sockets.push(sock);
-        return sock;
-      },
-    });
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed,
-      feedMode: "LIVE",
-      health: spy,
-      initialBackoffMs: 5,
-      maxBackoffMs: 10,
-      now: () => clock,
-    });
-
-    const statuses: Array<{ mode: string; message?: string }> = [];
-    foundation.onFeedStatus((s) => {
-      if (s.streamKey === "liq:BINANCE:BTC-USDT-PERP") {
-        statuses.push({ mode: s.mode, message: s.message });
-      }
-    });
-
-    const ac = new AbortController();
-    const received: LiquidationRecord[] = [];
-    const iterPromise = (async () => {
-      for await (const rec of foundation.subscribeLiquidations("BINANCE:BTC-USDT-PERP", ac.signal)) {
-        received.push(rec);
-      }
-    })();
-
-    // Wait for initial WS connection
-    await vi.waitFor(() => expect(sockets.length).toBe(1));
-    for (const fn of sockets[0]!.listeners.get("open") ?? []) fn({});
-
-    // Simulate unexpected WS disconnect with close code 1006
-    clock += 1_000;
-    for (const fn of sockets[0]!.listeners.get("close") ?? []) fn({ code: 1006 });
-
-    // Wait for reconnect socket creation
-    await vi.waitFor(() => expect(sockets.length).toBe(2));
-
-    // Verify NET_WS_RECONNECT preserves the actual disconnect error message
-    const reconnectAnomaly = spy.reports.find(
-      (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
-    );
-    expect(reconnectAnomaly).toBeDefined();
-    expect(reconnectAnomaly?.message).toBe(
-      "Binance forceOrder WebSocket closed unexpectedly (code 1006)",
-    );
-    expect(statuses.some((s) => s.mode === "RECONNECTING" && s.message?.includes("code 1006"))).toBe(
-      true,
-    );
-    expect(
-      statuses.some((s) => s.mode === "RECONNECTING" && s.message === undefined),
-    ).toBe(false);
-
-    // Fire WS "open" on socket 2 with ZERO liquidation messages arriving
-    clock += 2_000;
-    for (const fn of sockets[1]!.listeners.get("open") ?? []) fn({});
-
-    await vi.waitFor(() => {
-      expect(
-        spy.resolves.some(
-          (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
-        ),
-      ).toBe(true);
-    });
-    expect(received).toHaveLength(0);
-    expect(statuses.at(-1)?.mode).toBe("LIVE");
-    expect(
-      spy.checks.at(-1)?.componentId,
-    ).toBe("stream:liq:BINANCE:BTC-USDT-PERP");
-    expect(spy.checks.at(-1)?.status).toBe("pass");
-
-    ac.abort();
-    await iterPromise;
-    await foundation.close();
-  });
-
   it("does not resolve RATE_LIMIT_IP_BANNED or RATE_LIMIT_EXCEEDED early on in-flight 200 responses before retryUntilTs", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
@@ -1276,106 +1074,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await okxFeed.close();
   });
 
-  it("gates CCXT watchOrderBook retries and sleeps aux reconnect loop until Binance 418 cooldown expires", async () => {
-    vi.useFakeTimers();
-    const baseTs = 1_700_000_000_000;
-    vi.setSystemTime(baseTs);
-
-    const dataDir = makeTempDir();
-    const catalog = new FileInstrumentCatalog(dataDir);
-    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
-    const spy = new StatefulSpyHealth();
-
-    const banUntilTs = baseTs + 120_000;
-    let obCalls = 0;
-    let banActive = true;
-
-    const mockWs: CcxtWsLike = {
-      async watchOHLCV() {
-        return [];
-      },
-      async watchOrderBook() {
-        obCalls += 1;
-        if (banActive) {
-          throw new Error(
-            `binanceusdm 418 I'm a Teapot {"code":-1003,"msg":"Way too many requests; IP(198.51.100.1) banned until ${banUntilTs}."}`,
-          );
-        }
-        return {
-          bids: [["50000", "2"]],
-          asks: [["50001", "2"]],
-          timestamp: Date.now(),
-        };
-      },
-    };
-
-    const feed = new CcxtBinanceUsdmFeed({
-      wsClient: mockWs,
-      fetchFn: async () => {
-        throw new Error("skip initial REST snapshot");
-      },
-      now: () => Date.now(),
-      health: spy,
-    });
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed,
-      feedMode: "LIVE",
-      health: spy,
-      now: () => Date.now(),
-      maxBackoffMs: 15_000,
-    });
-
-    const ac = new AbortController();
-    const received: OrderBookSummaryRecord[] = [];
-    const consumer = (async () => {
-      for await (const rec of foundation.subscribeOrderBookSummaries(
-        btcPerp.instrumentId,
-        ac.signal,
-      )) {
-        received.push(rec);
-        if (received.length >= 1) {
-          ac.abort();
-        }
-      }
-    })();
-
-    await vi.advanceTimersByTimeAsync(100);
-    expect(obCalls).toBe(1);
-    expect(spy.listAnomalies({ code: "RATE_LIMIT_IP_BANNED", status: "active" })).toHaveLength(1);
-
-    // Direct call during cooldown is blocked locally with RateLimitCooldownError without touching wsClient
-    await expect(async () => {
-      for await (const _rec of feed.streamOrderBookSummaries(btcPerp)) {
-        // consume
-      }
-    }).rejects.toBeInstanceOf(RateLimitCooldownError);
-    expect(obCalls).toBe(1);
-
-    // Advance 60s (4x the 15s maxBackoffMs): zero extra attempts and zero NET_WS_RECONNECT_STORM
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(obCalls).toBe(1);
-    expect(spy.reports.some((r) => r.code === "NET_WS_RECONNECT_STORM")).toBe(false);
-
-    // Lift ban and advance past retryUntilTs + 1_000ms -> reconnect succeeds and resolves active anomalies
-    banActive = false;
-    await vi.advanceTimersByTimeAsync(62_000);
-    await consumer;
-
-    expect(obCalls).toBe(2);
-    expect(received).toHaveLength(1);
-    expect(received[0]?.bestBid).toBe("50000");
-    expect(
-      spy.resolves.some((r) => r.code === "RATE_LIMIT_IP_BANNED" && r.reason === "clean_response"),
-    ).toBe(true);
-    expect(
-      spy.resolves.some((r) => r.code === "NET_WS_RECONNECT" && r.reason === "stream_live"),
-    ).toBe(true);
-
-    await foundation.close();
-  });
-
   it("streams Binance mark_price, index_price, premium_index, and funding_rate via native @markPrice@1s WS without REST loadMarkets", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
@@ -1477,12 +1175,12 @@ describe("Ticket 02 — Data Foundation health probes", () => {
       }
     ).updateFeedStatus.bind(foundation);
 
-    const streamKey = "ob:BINANCE:BTC-USDT-PERP";
+    const streamKey = "deriv:BINANCE:BTC-USDT-PERP";
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       clock += 10_000;
       update(streamKey, {
         instrumentId: "BINANCE:BTC-USDT-PERP",
-        kind: "orderbook_summary",
+        kind: "derivatives",
         mode: "RECONNECTING",
         reconnectAttempt: attempt,
         gapCount: 0,
@@ -1588,83 +1286,6 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await feed.close();
   });
 
-  it("aborts hanging CCXT watchOrderBook immediately on watchdog STALE abort without blocking iter.return()", async () => {
-    const dataDir = makeTempDir();
-    const spy = new SpyHealthReporter();
-    let obCalls = 0;
-    let wsCloseCount = 0;
-
-    const mockWs: CcxtWsLike = {
-      async watchOHLCV() {
-        return [];
-      },
-      async watchOrderBook() {
-        obCalls += 1;
-        if (obCalls === 1) {
-          // Hang indefinitely so only raceWithAbort + resetCcxtWsClient can break out on STALE abort
-          return await new Promise<never>(() => {});
-        }
-        return {
-          bids: [["50000", "2"]],
-          asks: [["50001", "2"]],
-          timestamp: Date.now(),
-        };
-      },
-      async close() {
-        wsCloseCount += 1;
-      },
-    };
-
-    const feed = new CcxtBinanceUsdmFeed({
-      wsClient: mockWs,
-      fetchFn: async () => {
-        throw new Error("skip initial REST snapshot");
-      },
-      health: spy,
-      orderBookSampleIntervalMs: 5,
-    });
-
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      feed,
-      feedMode: "LIVE",
-      health: spy,
-      initialBackoffMs: 5,
-      maxBackoffMs: 10,
-      orderBookStaleTimeoutMs: 40,
-      auxStreamWatchdogIntervalMs: 10,
-    });
-
-    const ac = new AbortController();
-    const received: OrderBookSummaryRecord[] = [];
-    const consumer = (async () => {
-      for await (const ob of foundation.subscribeOrderBookSummaries(
-        "BINANCE:BTC-USDT-PERP",
-        ac.signal,
-      )) {
-        received.push(ob);
-        ac.abort();
-      }
-    })();
-
-    await consumer;
-    expect(obCalls).toBe(2);
-    expect(wsCloseCount).toBeGreaterThanOrEqual(1);
-    expect(received).toHaveLength(1);
-    expect(
-      spy.reports.some(
-        (r) => r.code === "STREAM_STALE" && r.streamKey === "ob:BINANCE:BTC-USDT-PERP",
-      ),
-    ).toBe(true);
-    expect(
-      spy.resolves.some(
-        (r) => r.code === "STREAM_STALE" && r.streamKey === "ob:BINANCE:BTC-USDT-PERP",
-      ),
-    ).toBe(true);
-
-    await foundation.close();
-  });
-
   it("clears feed:binance:deriv_poll warn back to pass on successful poll after streamDerivatives reconnects", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
@@ -1746,7 +1367,7 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     });
 
     const feed = new CcxtBinanceUsdmFeed({
-      forceOrderWsFactory: () => {
+      markPriceWsFactory: () => {
         attempt += 1;
         const map = attempt === 1 ? listeners1 : new Map<string, Set<(ev: unknown) => void>>();
         const sock = makeMockSocket(map);
@@ -1779,7 +1400,9 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     });
 
     const ac = new AbortController();
-    const iter = foundation.subscribeLiquidations("BINANCE:BTC-USDT-PERP", ac.signal)[Symbol.asyncIterator]();
+    const iter = foundation.subscribeDerivatives("BINANCE:BTC-USDT-PERP", ["mark_price"], ac.signal)[
+      Symbol.asyncIterator
+    ]();
     const nextPromise = iter.next();
 
     for (
@@ -1793,11 +1416,10 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await nextPromise.catch(() => {});
 
     const reconnect = spy.reports.find(
-      (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "liq:BINANCE:BTC-USDT-PERP",
+      (r) => r.code === "NET_WS_RECONNECT" && r.streamKey === "deriv:BINANCE:BTC-USDT-PERP",
     );
     expect(reconnect).toBeDefined();
     expect(reconnect?.message.trim().length).toBeGreaterThan(0);
-    expect(reconnect?.message).toContain("Binance forceOrder WebSocket error");
 
     await foundation.close();
   });

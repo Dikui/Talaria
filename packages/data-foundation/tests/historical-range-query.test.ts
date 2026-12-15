@@ -27,7 +27,7 @@ afterEach(async () => {
 });
 
 describe("TalariaDataFoundation.queryHistoricalRange", () => {
-  it("returns primary bars, 1m execution bars, funding_rate, mark_price, and optional orderbook_summary respecting cutoffTs", async () => {
+  it("returns primary bars, 1m execution bars, funding_rate, and mark_price respecting cutoffTs", async () => {
     const dataDir = makeTempDir();
     const df = new TalariaDataFoundation({ dataDir });
     foundations.push(df);
@@ -115,25 +115,6 @@ describe("TalariaDataFoundation.queryHistoricalRange", () => {
       tsAvailable: baseTs + 180_000,
       value: assertDecimalStr("50045.0"),
     });
-    await df.ingestOrderBookSummary({
-      instrumentId,
-      tsEvent: baseTs + 60_000,
-      tsAvailable: baseTs + 60_000,
-      bestBid: assertDecimalStr("50010.0"),
-      bestAsk: assertDecimalStr("50012.0"),
-      spreadBps: assertDecimalStr("0.4"),
-      bidDepth05Pct: assertDecimalStr("250000"),
-      askDepth05Pct: assertDecimalStr("240000"),
-      obi05Pct: assertDecimalStr("0.02"),
-      bidDepth20Pct: assertDecimalStr("900000"),
-      askDepth20Pct: assertDecimalStr("880000"),
-      obi20Pct: assertDecimalStr("0.01"),
-      wallBandPct: assertDecimalStr("0.1"),
-      bidWallPrice: assertDecimalStr("49990.0"),
-      bidWallNotional: assertDecimalStr("120000"),
-      askWallPrice: assertDecimalStr("50050.0"),
-      askWallNotional: assertDecimalStr("135000"),
-    });
 
     await df.flushColdStore();
 
@@ -145,7 +126,6 @@ describe("TalariaDataFoundation.queryHistoricalRange", () => {
       cutoffTs: baseTs + 1_800_000,
       includeExecutionBars1m: true,
       includeDerivatives: true,
-      includeOrderBookSummaries: true,
     });
 
     expect(range.bars).toHaveLength(2);
@@ -153,7 +133,5 @@ describe("TalariaDataFoundation.queryHistoricalRange", () => {
     expect(range.fundingRates).toHaveLength(1);
     expect(range.fundingRates[0]?.value).toBe("0.0001");
     expect(range.markPrices).toHaveLength(2);
-    expect(range.orderBookSummaries).toHaveLength(1);
-    expect(range.orderBookSummaries[0]?.spreadBps).toBe("0.4");
   });
 });

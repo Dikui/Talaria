@@ -34,8 +34,8 @@ flowchart TB
 
 | 模块 | 首期实做职责 | 预留接口槽位（暂不实现业务逻辑） | 禁止越界红线 |
 |---|---|---|---|
-| `Data Foundation` | 币安默认主市场与主力研究冷库、欧易等多场所独立接入（`BINANCE:...` / `OKX:...`）、按 `Venue Data Capability` 分级下载与增量续更、`Archived Dataset` 与 `Viewing Cache` 物理隔离、断线补取与 `maxGapBars` 零缺口追平（自动入队去重 `"incremental"` `Download Job` 桥接）、`syncLocalDatasets` 增量同步、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录（含 `minQty`、`maxQty`、`minNotional`、`leverageBrackets` 与默认 Maker/Taker 费率）、SQLite 热内联 + `DECIMAL(18, s)` / `DECIMAL(28/38, s)` Parquet 冷库（含 `liquidations` 与 `orderbook_summary` 实时微结构数据集）、`(ts_event, ts_available)` 双时间防前视查询、`queryHistoricalRange` 回测批量区间查询与唯一向后兼容的 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
-| `Deterministic Core` | 动态加载并执行同构 `Plugin`（精确结构/微结构/信号插件 + 经统一适配器按需包装的 `@talaria/classic-indicators` 单标的经典指标，支持多实例独立参数）、支持多周期防前视输入（`extraTimeframes`）与 `signalsSchema` 信号求值；承担在线看盘、7×24 `Alert` 求值、只读 `Snapshot Chart Replay`、将活跃 `PositionRound` 标的纳入常驻 `1m`/衍生品流协调及单线程事件循环；二期在 `Execution Seam` 内实装同源 `decimal.js` 定仓器（`<5ms` `previewSizing`）、七步前置风控流水线（含仅对显式启用 `PAPER_AUTONOMOUS` 的 `paper` 子账户开放且受频次/白名单约束的模拟自治校验）、两阶段十进制复式账本（`execution_ledger.sqlite`）、`PositionRound` 四重保护状态机、`PaperExecutionAdapter`、本机加密凭据与 `execution_outbox`、Binance/OKX 实盘适配器、Fail-Closed 外部对账与健康/回撤熔断联动 | 可选扩展更多实盘场所适配器（Bybit 等） | 不信任原生 JS `number`（除显式隔离于 `@talaria/classic-indicators` 的单标的连续 OHLCV 统计公式外），不承担离线大跨度历史回测统计 |
+| `Data Foundation` | 币安默认主市场与主力研究冷库、欧易等多场所独立接入（`BINANCE:...` / `OKX:...`）、按 `Venue Data Capability` 分级下载与增量续更、`Archived Dataset` 与 `Viewing Cache` 物理隔离、断线补取与 `maxGapBars` 零缺口追平（自动入队去重 `"incremental"` `Download Job` 桥接）、`syncLocalDatasets` 增量同步、后台 `Download Job` 队列与进度追踪、统一 `Instrument` 目录（含 `minQty`、`maxQty`、`minNotional`、`leverageBrackets` 与默认 Maker/Taker 费率）、SQLite 热内联 + `DECIMAL(18, s)` Parquet 冷库（已收盘 K 线与衍生品，参见 [ADR-0013](./adr/0013-retire-internal-microstructure-recording.md)）、`(ts_event, ts_available)` 双时间防前视查询、`queryHistoricalRange` 回测批量区间查询与唯一向后兼容的 `Evidence Snapshot` 固化 | 跨市场连接器插槽（美股、Bybit、Coinbase 等） | 不感知图表状态、不感知风控或智能体会话，严禁跨场所混用数据 |
+| `Deterministic Core` | 动态加载并执行同构 `Plugin`（精确特征/结构/信号插件 + 经统一适配器按需包装的 `@talaria/classic-indicators` 单标的经典指标，支持多实例独立参数）、支持多周期防前视输入（`extraTimeframes`）与 `signalsSchema` 信号求值；承担在线看盘、7×24 `Alert` 求值、只读 `Snapshot Chart Replay`、将活跃 `PositionRound` 标的纳入常驻 `1m`/衍生品流协调及单线程事件循环；二期在 `Execution Seam` 内实装同源 `decimal.js` 定仓器（`<5ms` `previewSizing`）、七步前置风控流水线（含仅对显式启用 `PAPER_AUTONOMOUS` 的 `paper` 子账户开放且受频次/白名单约束的模拟自治校验）、两阶段十进制复式账本（`execution_ledger.sqlite`）、`PositionRound` 四重保护状态机、`PaperExecutionAdapter`、本机加密凭据与 `execution_outbox`、Binance/OKX 实盘适配器、Fail-Closed 外部对账与健康/回撤熔断联动 | 可选扩展更多实盘场所适配器（Bybit 等） | 不信任原生 JS `number`（除显式隔离于 `@talaria/classic-indicators` 的单标的连续 OHLCV 统计公式外），不承担离线大跨度历史回测统计 |
 | `Permission Gateway` | 所有在线交互的唯一网关（本机回环 HTTP/WS + 官方 `@modelcontextprotocol/sdk` MCP Server）、四元组鉴权、系统运行态控制、全量 `Audit Record` 追加库、`Proposal Draft` 状态机（含 `trade_plan` 强校验、`DRAFT_STALE` 复核与并发乐观锁）、只减风险快速干预通道、限定 `PAPER_AUTONOMOUS` 模拟子账户的隔离自治通道（`execute_paper_trade_plan` / `intervene_paper_position`）、定仓预演、系统交易模式与 `Latching Stop` 管控、活跃回合与熔断状态变更反向 `Wakeup Event` 与通知分发、MCP 只读账户/持仓/回测工具、`/api/research/backtests` 与 `/api/research/agent-replays`（含匿名硬隔离沙箱 MCP 端点 `/mcp?replaySessionId=<id>` / `x-talaria-replay-session`）、以及 `/api/research/jobs`（含 `BacktestJob`）与 `/api/snapshots/:id/replay` 编排入口 | — | 外部智能体绝对无法直接修改冷库、确认 `trade_plan` 草稿、在 `live` 或 `DRAFT_ONLY` 账户下直接下单或放宽止损、切换模式或解锁 `Latching Stop`；沙箱连接绝对无法跨会话或读取脱敏前的真实标的与时间戳 |
 | `Workbench` | Electron 桌面壳（管理后台 `daemon` 与本机 `safeStorage` 加密凭据隔离）、`@talaria/vela/workspace` 主工作台（`交易看盘` + 底部可折叠终端 `ExecutionTerminalDock` / `研究回测` 含确定性回测与 Agent 盯盘回测及自定义 UTC 日期范围 / `账本与复盘` 拆分为交易复盘、复式账本与安全审计对账三子页签）与扩展槽 + React Portal、统一 `/` 指标与插件弹窗、`PositionTool` 图表交易计划手势与 `<5ms` 定仓预演气泡、活跃止损/止盈屏障渲染与拖拽干预（收紧直达快速干预，放宽二次确认）、草稿审阅面板、全成本回测瀑布图与逐笔 `TradeExecution` 图表复盘，以及只读 `Snapshot Chart Replay`（与 `workspace.replay` 及回测复盘严格互斥） | — | **不在前端自行实现特征/结构或策略信号**，严禁直接读取交易所 WS/REST 或冷库文件，严禁在渲染进程持有或访问实盘 API 密钥明文，严禁引入 AGPL-3.0 包（`@luxalgo/vela-pinets`），回放模式禁用下单与干预交互 |
 | `Research Tool` | 复用 `Data Foundation` 只读查询、`PluginRegistry` 与 `Deterministic Core` 同源定仓/七步风控/两阶段账本/仓位回合内核，承担过去历史区间的离线结构/信号扫描、防前视一致性审计、事件驱动全成本回测引擎（6 条诚实仿真法则、1m 悲观路径、资金费率与 `Mark Price` 强平、六维成本瀑布）、`AgentReplayManager` 历史盯盘回测（三驱动模式、多轮蒙特卡洛与确定性基线 A/B 对照、`agent_replays.sqlite` 持久化与密钥零落盘）、OOS + embargo / Walk-Forward / 参数邻域平坦度检验，以及 `ResearchJobManager`（含 `ResearchScanJob` 与 `BacktestJob`）异步调度 | — | 不接实时行情流、不发实时预警通知，绝不回写实时核心或冷库状态 |
@@ -96,7 +96,7 @@ Talaria/
 2. **`plugins/` 只依赖 `types` 与 `plugin-sdk`**：插件不得引入内部核心、网关或数据库包，不得调用 `Date.now()` 或发起网络请求，确保相同输入快照下逐字符确定。
 3. **严格单向层级**：`data-foundation` 不依赖 `core` / `gateway` / `desktop`；`research` 不依赖 `core` 的在线状态或 `gateway` 写入接口；`desktop` 渲染进程只通过 `gateway` 暴露的受控接口通信，绝不直连冷库或核心内部对象；`vela`、`core` 与 `research` 可单向引入 `@talaria/classic-indicators`。
 4. **健康监控支撑层单向隔离**：`packages/health` 仅允许依赖 `@talaria/types`（零业务模块依赖、零网络 I/O）；六大业务包仅通过 `@talaria/types` 的无副作用门面接口（`HealthReporter` / `HealthReader`）交互，不直接引入 `@talaria/health`，仅由装配根 `apps/daemon` 实例化并注入。
-5. **分层精度边界（Tiered Precision，[ADR-0011](./adr/0011-unified-classic-indicators-tiered-precision-and-alerts.md)）**：`packages/core`、`packages/data-foundation`、`packages/plugin-sdk`、`packages/types`、`packages/health` 与 `plugins/`（含全部精确结构/微结构/信号插件及所有 `HUMAN`/`AI` 热加载插件）强制执行 `noRawFloat: true`，严禁使用原生 `number` 表达价格、数量、保证金或结构边界；唯独 L0 纯统计包 `@talaria/classic-indicators` 获显式统计 `number` 豁免以运行单标的连续 OHLCV 统计公式（在输入边界转换闭合 `BarRecord` 的 `DecimalStr`，并在所有比较与交叉判定中强制执行 9 位小数舍入消抖）。新增指标按两规则机械判定归属：纯单标的连续 OHLCV 统计公式进 `@talaria/classic-indicators`，其余一切（非 OHLCV 数据、精确价位/结构、资金账本、交易信号或人工/`AI` 热加载插件）进 `decimal.js` `Plugin`。
+5. **分层精度边界（Tiered Precision，[ADR-0011](./adr/0011-unified-classic-indicators-tiered-precision-and-alerts.md)）**：`packages/core`、`packages/data-foundation`、`packages/plugin-sdk`、`packages/types`、`packages/health` 与 `plugins/`（含全部精确特征/结构/信号插件及所有 `HUMAN`/`AI` 热加载插件）强制执行 `noRawFloat: true`，严禁使用原生 `number` 表达价格、数量、保证金或结构边界；唯独 L0 纯统计包 `@talaria/classic-indicators` 获显式统计 `number` 豁免以运行单标的连续 OHLCV 统计公式（在输入边界转换闭合 `BarRecord` 的 `DecimalStr`，并在所有比较与交叉判定中强制执行 9 位小数舍入消抖）。新增指标按两规则机械判定归属：纯单标的连续 OHLCV 统计公式进 `@talaria/classic-indicators`，其余一切（非 OHLCV 数据、精确价位/结构、资金账本、交易信号或人工/`AI` 热加载插件）进 `decimal.js` `Plugin`。
 
 ---
 
@@ -104,14 +104,14 @@ Talaria/
 
 ### 4.1 数据底座（`Data Foundation`）
 
-作为全系统唯一数据入口，数据底座对所有下游暴露统一的只读与冻结接口（[ADR-0003](./adr/0003-duckdb-parquet-bitemporal-data-foundation.md)）：
+作为全系统唯一数据入口，数据底座对所有下游暴露统一的只读与冻结接口（[ADR-0003](./adr/0003-duckdb-parquet-bitemporal-data-foundation.md)、[ADR-0013](./adr/0013-retire-internal-microstructure-recording.md)）：
 
 - **双时间追加契约**：所有持久化行情与衍生品记录必须携带 `ts_event: number`（UTC 毫秒）与 `ts_available: number`（本机确认可读的 UTC 毫秒）。同一 `ts_event` 出现 `Revision` 时，直接追加带更大 `ts_available` 的新记录，严禁原地覆盖。
 - **冷热两级存储**：
-  - 已收盘的 K 线（含 `quoteVolume` 与 `takerBuyVolume`）、资金费率、标记价格、指数价格、溢价指数、持仓量与多空比，以及实时强平事件流（`liquidations`）与每分钟 1 行的轻量盘口深度摘要（`orderbook_summary`，含价格带归并 `Order Wall`）先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入；高频实时标价/指数与盘口摘要分别按每分钟 1 条及费率结算点节流落库）；
-  - 达到批阈值或跨周期切分点时，由单一写入循环导出为按 `(venue, symbol, timeframe/kind, partition)` 组织的不可变 Parquet 文件（K 线/衍生品为 `DECIMAL(18, s)`，`liquidations` 与 `orderbook_summary` 为 `DECIMAL(28/38, s)`），并在同一事务中更新 `data_manifest.sqlite` 清单与清理已落盘热行；
+  - 已收盘的 K 线（含 `quoteVolume` 与 `takerBuyVolume`）、资金费率、标记价格、指数价格、溢价指数、持仓量与多空比先行进入 `data_hot.sqlite`（WAL 同步事务，内联承接小批量写入；高频实时标价/指数按每分钟 1 条及费率结算点节流落库）；
+  - 达到批阈值或跨周期切分点时，由单一写入循环导出为按 `(venue, symbol, timeframe/kind, partition)` 组织的不可变 `DECIMAL(18, s)` Parquet 文件，并在同一事务中更新 `data_manifest.sqlite` 清单与清理已落盘热行；
   - 后台 `Download Job` 队列状态持久化于 `downloads.sqlite`，实时汇报百分比进度、覆盖区间与磁盘占用，支持 `listLocalDatasets` 覆盖/缺口盘点与 `syncLocalDatasets` 批量去重 `"incremental"` 同步；
-  - 未收盘的实时 K 线、秒级衍生品与节流盘口快照仅通过内存事件流向界面推送，不进入持久化冷库。
+  - 未收盘的实时 K 线与秒级衍生品仅通过内存事件流向界面推送，不进入持久化冷库。
 - **防前视与证据快照接口**：
 
 ```ts
@@ -121,8 +121,6 @@ export interface PitQueryOptions {
   readonly cutoffTs: number;      // 强制截断条件：ts_available <= cutoffTs
   readonly limitBars: number;
   readonly includeDerivatives: boolean;
-  readonly includeLiquidations?: boolean;
-  readonly includeOrderBookSummaries?: boolean;
 }
 
 export interface DataFoundation {
@@ -136,12 +134,12 @@ export interface DataFoundation {
 }
 ```
 
-`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断：衍生品与 `orderbook_summary` 通过原生 `ASOF JOIN` 实现回望对齐，而 `liquidations` 严格使用 `[min_bar_ts, cutoffTs]` 窗口过滤（**零 `ASOF JOIN` 沿用前值**）；`PointInTimeView` 支持按同一 `cutoffTs` 附加只读 `extraTimeframeBars` 以供给多周期插件（[ADR-0007](./adr/0007-multi-timeframe-plugins-and-snapshot-plugin-context.md)）。`queryPit` 前向追平、历史补齐与断线恢复将前景拉取限幅在 `maxGapBars` 内，遇超限缺口时自动入队去重的 `"incremental"` `Download Job` 桥接历史空洞。`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，支持附带 `Snapshot Plugin Context` 持久化于 `snapshots.sqlite` 的 `plugin_context_json` 并纳入新快照 SHA-256 完整性校验，同时保持未记录插件上下文的旧快照哈希 100% 向后兼容）。
+`queryPit` 底层在 DuckDB 中对热表与清单列出的 Parquet 视图统一执行 `ts_available <= cutoffTs` 截断：衍生品通过原生 `ASOF JOIN` 实现回望对齐；`PointInTimeView` 支持按同一 `cutoffTs` 附加只读 `extraTimeframeBars` 以供给多周期插件（[ADR-0007](./adr/0007-multi-timeframe-plugins-and-snapshot-plugin-context.md)）。`queryPit` 前向追平、历史补齐与断线恢复将前景拉取限幅在 `maxGapBars` 内，遇超限缺口时自动入队去重的 `"incremental"` `Download Job` 桥接历史空洞。`freezeEvidenceSnapshot` 是全系统生成 `Evidence Snapshot` 的**唯一代码路径**（人工看盘、预警自动触发、外部智能体分析均调用同一函数，支持附带 `Snapshot Plugin Context` 持久化于 `snapshots.sqlite` 的 `plugin_context_json` 并纳入新快照 SHA-256 完整性校验，同时保持未记录插件上下文的旧快照哈希 100% 向后兼容）。
 
 ### 4.2 同构插件（`Plugin`）与确定性核心（`Deterministic Core`）
 
 1. **统一同构插件与共享经典指标引擎**（[ADR-0004](./adr/0004-isomorphic-typescript-plugin-architecture.md)、[ADR-0007](./adr/0007-multi-timeframe-plugins-and-snapshot-plugin-context.md)、[ADR-0011](./adr/0011-unified-classic-indicators-tiered-precision-and-alerts.md)）：
-   `plugins/` 目录承载精确 `decimal.js` 特征/微结构、市场结构与策略信号插件（含内置与人工/`AI` 热加载用户插件）；单标的经典 OHLCV 技术指标（约 102 项 `ClassicIndicatorSpec`）统一收归 L0 共享包 `@talaria/classic-indicators`，并由单个统一适配器按 `TalariaPlugin` 契约按需注册进 `Deterministic Core` 与 `Research Tool`（支持多实例独立参数执行，未挂载且无活跃预警时不耗后台 CPU）：
+   `plugins/` 目录承载精确 `decimal.js` 特征指标、市场结构与策略信号插件（含内置与人工/`AI` 热加载用户插件）；单标的经典 OHLCV 技术指标（104 项 `ClassicIndicatorSpec`）统一收归 L0 共享包 `@talaria/classic-indicators`，并由单个统一适配器按 `TalariaPlugin` 契约按需注册进 `Deterministic Core` 与 `Research Tool`（支持多实例独立参数执行，未挂载且无活跃预警时不耗后台 CPU）：
 
 ```ts
 export type PluginKind = "indicator" | "structure" | "signal";
@@ -166,11 +164,11 @@ export interface TalariaPlugin<TParams = Record<string, unknown>, TOutput = unkn
 ```
 
 - **动态增删与热插拔**：`plugins/` 下每个插件拥有独立清单与入口文件，启动或触发重载时扫描目录注册并校验 `signalsSchema`、`seriesSchema` 与参数约束；关闭、切换参数或启用某个指标/结构只改配置并重算受影响视图，不重启数据采集流。
-- **无前视与多周期上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列、对齐的衍生品/微结构数据，以及通过 `ctx.getTimeframeBars(tf)` 暴露的经三重防前视过滤（`isClosed && tsAvailable <= cutoffTs && barCloseTs <= cutoffTs`）的额外周期已收盘 K 线，插件代码无法看到未收盘柱或未来数据。
+- **无前视与多周期上下文**：`PluginReadonlyContext` 只暴露给定 `cutoffTs` 之前的已收盘柱序列、对齐的衍生品数据，以及通过 `ctx.getTimeframeBars(tf)` 暴露的经三重防前视过滤（`isClosed && tsAvailable <= cutoffTs && barCloseTs <= cutoffTs`）的额外周期已收盘 K 线，插件代码无法看到未收盘柱或未来数据。
 
 2. **确定性核心事件循环、通用指标预警、快照回放与预留 `Execution Seam`**：
-- **`Deterministic Core` 唯一后台求值与双轨同源**：特征/微结构、市场结构与策略信号均由 `Deterministic Core` 统一使用 `decimal.js` 计算并向界面投影；单标的经典 OHLCV 指标则由 `@talaria/vela` 与 `Deterministic Core` / `Research Tool` 共用同一份 `@talaria/classic-indicators` 纯函数执行（支持多实例独立参数及 `bands`/`levels`/`polylines` 完整投影；仅视口依赖的 `vpvr` 与双标的 `correlation-*` 按物理定义留在图表侧特例）；
-- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，按需运行已启用/被预警引用的插件与经典指标适配器，并评估 `price_cross_*`、`overlay_touch`、`plugin_signal` 与通用 **`indicator_condition`**（`LHS op RHS`，支持 `cross_above` / `cross_below` / `gt` / `lt` 对常数、K 线价格或另一指标线，严格在 `on_bar_close` 收盘柱上先经 `roundIndicatorValue9` / `compareIndicatorValues` / `detectSeriesCrossing` 做 9 位小数消抖再判定，且每条规则独立持有 `params` 快照隔离图表临时调参）；触发时自动收集含多实例配置在内的 `Snapshot Plugin Context` 并调用 `DataFoundation.freezeEvidenceSnapshot` 绑定 `ALERT_TRIGGER` 证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector ∪ 活跃 PositionRound 标的(1m)`（其中 `Pinned Collector` 仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表、持仓期间或无预警时仍持续录制 `1m` 基础柱、标记价、资金费率及微结构数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
+- **`Deterministic Core` 唯一后台求值与双轨同源**：特征指标、市场结构与策略信号均由 `Deterministic Core` 统一使用 `decimal.js` 计算并向界面投影；单标的经典 OHLCV 指标则由 `@talaria/vela` 与 `Deterministic Core` / `Research Tool` 共用同一份 `@talaria/classic-indicators` 纯函数执行（支持多实例独立参数及 `bands`/`levels`/`polylines` 完整投影；仅视口依赖的 `vpvr` 与双标的 `correlation-*` 按物理定义留在图表侧特例）；
+- `DeterministicCore` 以单线程确定性循环接收已收盘柱事件与实时价格阈值事件，按需运行已启用/被预警引用的插件与经典指标适配器，并评估 `price_cross_*`、`overlay_touch`、`plugin_signal` 与通用 **`indicator_condition`**（`LHS op RHS`，支持 `cross_above` / `cross_below` / `gt` / `lt` 对常数、K 线价格或另一指标线，严格在 `on_bar_close` 收盘柱上先经 `roundIndicatorValue9` / `compareIndicatorValues` / `detectSeriesCrossing` 做 9 位小数消抖再判定，且每条规则独立持有 `params` 快照隔离图表临时调参）；触发时自动收集含多实例配置在内的 `Snapshot Plugin Context` 并调用 `DataFoundation.freezeEvidenceSnapshot` 绑定 `ALERT_TRIGGER` 证据；内部 `StreamCoordinator` 将活跃采集订阅集合维护为 `当前看盘焦点 ∪ 启用态 Alert 规则 ∪ Pinned Collector ∪ 活跃 PositionRound 标的(1m)`（其中 `Pinned Collector` 仅限永续标的且受 `MAX_PINNED_COLLECTORS = 10` 上限约束，确保切换图表、持仓期间或无预警时仍持续录制 `1m` 基础柱、标记价、资金费率及衍生品数据）；过去历史区间的批量扫描与胜率统计则严格归属 `Research Tool`；
 - `DeterministicCore.computeSnapshotReplay(snapshot)` 对由 `PermissionGateway.replaySnapshot(ctx, snapshotId)` 经 `DataFoundation.getEvidenceSnapshot` 完成 SHA-256 校验的 `Evidence Snapshot` 执行只读同源重算：若快照记录了 `pluginContext`，则严格按当时的插件版本、启停状态与参数重算（标记 `SNAPSHOT_CONTEXT`）；若为未记录插件上下文的历史旧快照，则退回当前插件配置并标记 `CURRENT_CONFIG_FALLBACK`，供工作台显式提示；
 - 正式生效的 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发历史以及 `Pinned Collector` 清单持久化于核心独享的 `core_state.sqlite`；
 - 所有内部状态变化（最新指标/结构集合、预警触发事件、系统保护态）通过单向只读 **`CoreEventStream`** 向 `Permission Gateway` 与界面广播，绝不阻塞热路径；
@@ -211,8 +209,8 @@ export interface ExecutionSeam {
 ### 4.4 界面（`Workbench`）与研究工具（`Research Tool`）
 
 - **`Workbench`**：Electron 主进程负责启动与健康监控后台 `daemon`（支持配置“关窗保留后台运行”以持续采集行情与触发预警）。渲染进程采用 `@talaria/vela/workspace`（`VelaWorkspace`）作为多图联动主工作台，并通过 `@talaria/vela/plugin` 与 React Portal（共享 `WorkbenchContext`）挂载业务面板（[ADR-0008](./adr/0008-vela-workspace-shell-and-layer-taxonomy.md)）：
-  - **数据接入与统一同源边界（[ADR-0009](./adr/0009-three-source-isolation-unified-wakeup-and-functional-taxonomy.md)、[ADR-0011](./adr/0011-unified-classic-indicators-tiered-precision-and-alerts.md)）**：所有市场数据严格经 `Permission Gateway` 通过按场所隔离的 `TalariaGatewayProvider` 供给 `VelaWorkspace`（**严禁**引入外部 `@luxalgo/vela`、`providers/*` 与 `@luxalgo/vela-pinets`）；`@talaria/vela` 消费共享包 `@talaria/classic-indicators` 提供 60fps 经典指标画布渲染、~67 种画线工具与 `workspace.replay`，后端 `Deterministic Core` 与 `Research Tool` 运行完全同一份经典指标算子用于 7×24 `indicator_condition` 预警、多实例 `Evidence Snapshot` 与离线扫描（仅 `volume` 归入市场数据、视口工具 `vpvr` 与双标的 `correlation-*` 保留为物理例外）；精确结构/微结构/信号由 `Deterministic Core` 使用 `decimal.js` 计算后向前端投影；人机批注统一走 `ChartOverlay` + `Output Source`（`HUMAN` / `SCRIPT` / `AI` 三类隔离）经 `Permission Gateway` 持久化并通过 `DrawingBridge` 同步至 Vela（人工编辑非本人来源标记时保留原来源链并生成 `HUMAN` 新版本）；
-  - **统一 `/`「指标与插件」弹窗与停靠面板**：通过 `registerWidgetAction` + `registerWidgetAttachment` 覆盖 Vela 顶栏 `indicators` 槽位（继承 `/` 快捷键），取消「仅看盘 / 核心·可预警」双轨能力徽章与割裂提示，按正交交易功能分设「市场数据」「技术指标」「市场结构」「交易信号」四组 Tab 与 `Output Source`（`内置` / `人工` / `AI`）来源筛选；支持直接从图表指标图例动作或底部预警停靠条创建 `indicator_condition` 预警（预填实例 `pluginId`、`seriesKey` 与冻结 `params`，并支持双序列交叉）；右侧通过 `registerSidePanel` 挂载 3 个单开抽屉（`ProposalDraftInboxPanel`、`ResearchPanel`、`PerpMicrostructurePanel`）；底部通过 `ctx.dockStrip` 挂载可折叠预警/审计横条（`AlertsAuditPanel`）；顶栏与画线菜单挂接 `DataDownloadsModal`、手动冻结 `Evidence Snapshot`、`Latching Stop` 开关及一键创建预警；
+  - **数据接入与统一同源边界（[ADR-0009](./adr/0009-three-source-isolation-unified-wakeup-and-functional-taxonomy.md)、[ADR-0011](./adr/0011-unified-classic-indicators-tiered-precision-and-alerts.md)）**：所有市场数据严格经 `Permission Gateway` 通过按场所隔离的 `TalariaGatewayProvider` 供给 `VelaWorkspace`（**严禁**引入外部 `@luxalgo/vela`、`providers/*` 与 `@luxalgo/vela-pinets`）；`@talaria/vela` 消费共享包 `@talaria/classic-indicators` 提供 60fps 经典指标画布渲染、~67 种画线工具与 `workspace.replay`，后端 `Deterministic Core` 与 `Research Tool` 运行完全同一份经典指标算子用于 7×24 `indicator_condition` 预警、多实例 `Evidence Snapshot` 与离线扫描（仅 `volume` 归入市场数据、视口工具 `vpvr` 与双标的 `correlation-*` 保留为物理例外）；精确特征指标/市场结构/策略信号由 `Deterministic Core` 使用 `decimal.js` 计算后向前端投影；人机批注统一走 `ChartOverlay` + `Output Source`（`HUMAN` / `SCRIPT` / `AI` 三类隔离）经 `Permission Gateway` 持久化并通过 `DrawingBridge` 同步至 Vela（人工编辑非本人来源标记时保留原来源链并生成 `HUMAN` 新版本）；
+  - **统一 `/`「指标与插件」弹窗与停靠面板**：通过 `registerWidgetAction` + `registerWidgetAttachment` 覆盖 Vela 顶栏 `indicators` 槽位（继承 `/` 快捷键），取消「仅看盘 / 核心·可预警」双轨能力徽章与割裂提示，按正交交易功能分设「市场数据」（`oi` / `rates` / `ratio` 三类原生子图 + `volume`）「技术指标」「市场结构」「交易信号」四组 Tab 与 `Output Source`（`内置` / `人工` / `AI`）来源筛选；支持直接从图表指标图例动作或底部预警停靠条创建 `indicator_condition` 预警（预填实例 `pluginId`、`seriesKey` 与冻结 `params`，并支持双序列交叉）；右侧通过 `registerSidePanel` 挂载 3 个单开抽屉（`ProposalDraftInboxPanel`、`ResearchPanel`、以及展示永续衍生品实时明细的 `PerpMicrostructurePanel`，槽位 ID 保留 `talaria.microstructure`）；底部通过 `ctx.dockStrip` 挂载可折叠预警/审计横条（`AlertsAuditPanel`）；顶栏与画线菜单挂接 `DataDownloadsModal`、手动冻结 `Evidence Snapshot`、`Latching Stop` 开关及一键创建预警；
   - **可停靠研究面板（`ResearchPanel`）**：支持在工作台内选择标的、周期、时间范围与多组手动对比参数提交异步 `Research Scan Job`（`/api/research/jobs`），实时轮询进度与取消运行中任务，展示触及/反弹/跌破率、MFE/MAE 分布直方图、参数组对比表，并支持点击命中行定位聚焦图表至对应历史时间；
   - **双回放严格互斥与只读证据快照图上回放（`Snapshot Chart Replay`）**：`VelaWorkspace` 原生 `workspace.replay`（纯前端盘感推演，不写后端状态）与 Core `Snapshot Chart Replay` 在状态机上严格互斥。从预警触发记录或草稿审阅中点击 `snapshotId` 时，聚焦图表切入只读回放态（调用 `/api/snapshots/:id/replay`），展示回放横幅（快照 ID、截断时刻、触发原因及 `SNAPSHOT_CONTEXT` / `CURRENT_CONFIG_FALLBACK` 参数来源）、触发价格/K 线高亮标记，并隔离实时推送、禁用画线编辑与标的/周期切换；点击“退出回放”后恢复原标的、周期与可编辑态。
 - **`Research Tool`**：提供离线 CLI、只读扫描库接口与 `ResearchJobManager` 后台任务管理器，直接挂载本地数据目录与 `plugins/` 目录执行过去历史区间的批量扫描（含额外周期 K 线 PIT 过滤与未来追加不变性审计）、多组参数并行对比、结构/信号触及与突破后 MFE/MAE 分布统计；绝不向核心或冷库回写状态。
@@ -229,7 +227,7 @@ export interface ExecutionSeam {
 | 持久化与事件 | 热路径纯内存 O(1) 不抛错；向订阅者广播节流后的异常与健康事件；状态变更低频异步写入独立 `health.sqlite`（7 天 / 5000 条滚动清理） | 不做通用 Debug 日志库；不替代 `gateway.sqlite` 的不可变 `Audit Record`；不判定正常市场波动或交易信号；不管理 UI 渲染或桌面弹窗 |
 
 - **已敲定的边界划分**：
-  1. 数据完整性校验（`decimal.js` OHLC 几何、负价、倒挂盘口、时钟偏移）留在 `Data Foundation`，`@talaria/health` 不碰行情解析与 `decimal.js`；
+  1. 数据完整性校验（`decimal.js` OHLC 几何、负价、时钟偏移）留在 `Data Foundation`，`@talaria/health` 不碰行情解析与 `decimal.js`；
   2. 实时流的静默超时巡检（Watchdog）留在 `Data Foundation`（便于就地中断重连），`@talaria/health` 只管状态机自身计时（短抖迟滞与稳定恢复窗）；
   3. 首期采用真实恢复自动 `resolved` + 面板折叠，不提供手动强行覆盖为健康的开关。
 - **对外契约（位于 `@talaria/types`）**：`HealthReporter`（`reportAnomaly` / `resolveAnomaly` / `recordComponentCheck`，未注入时回退 `NOOP_HEALTH_REPORTER`）与 `HealthReader`（`getSummary` / `listAnomalies` / `getInstrumentHealth` / `subscribe`）。
@@ -244,10 +242,10 @@ export interface ExecutionSeam {
 
 | 存储文件 | 唯一写者 | 用途 |
 |---|---|---|
-| `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片（含 `DECIMAL(18, s)` K 线/衍生品与 `DECIMAL(28/38, s)` `liquidations` / `orderbook_summary`）与清单索引 |
-| `data_hot.sqlite` | `Data Foundation` | 已收盘 K 线、衍生品、原始 `liquidations` 与 1m `orderbook_summary` 热缓冲（刷盘后清理） |
+| `cold/<venue>/<symbol>/.../*.parquet` + `data_manifest.sqlite` | `Data Foundation` | 不可变十进制冷库分片（`DECIMAL(18, s)` 已收盘 K 线与衍生品）与清单索引 |
+| `data_hot.sqlite` | `Data Foundation` | 已收盘 K 线与衍生品热缓冲（刷盘后清理；存量旧微结构热表启动时清理） |
 | `downloads.sqlite` | `Data Foundation` | 后台 `Download Job` 队列状态（含 `"incremental"` 增量同步与缺口桥接任务）、覆盖区间与进度 |
-| `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据（含向后兼容哈希与可选微结构计数）及数据体 |
+| `snapshots.sqlite` + `snapshots/*.parquet` | `Data Foundation` | 固化后的 `Evidence Snapshot` 元数据（含向后兼容哈希）及数据体 |
 | `core_state.sqlite` | `Deterministic Core` | 正式 `Chart Overlay`、插件启用/参数配置、`Alert` 规则与触发记录、`Pinned Collector` 常驻采集清单 |
 | `execution_ledger.sqlite` | `Deterministic Core` | 二期子账户配置、两阶段十进制复式账本、仓位回合、订单与成交、幂等发件箱（`execution_outbox`）、快速干预、`Trade Journal` 与外部对账报告 |
 | `agent_replays.sqlite` | `Research Tool` | Agent 历史盯盘回测会话、蒙特卡洛统计与决策轨迹（WAL 模式，入库前强制剥离 `llmEndpoint.apiKey`） |

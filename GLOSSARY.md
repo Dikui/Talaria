@@ -63,7 +63,7 @@ _Avoid_: Global latest config assumption, unverified plugin metadata
 _Avoid_: Hidden scraper, blocking fetch
 
 **Pinned Collector（常驻采集标的）**:
-被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线、衍生品、强平流与盘口摘要。
+被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线与衍生品数据。
 _Avoid_: Watchlist only, unbounded background scraper
 
 **Archived Dataset（归档数据集）**:
@@ -115,10 +115,6 @@ _Avoid_: AI support line
 **Liquidation Cluster（预估爆仓清算区）**:
 基于历史成交量、持仓量变化与常见杠杆倍数确定性推算出的多空强平密集价格区间，属于市场结构的一种并按 `Output Source` 标明来源，价格扫过即核销。
 _Avoid_: Exchange real liquidation book
-
-**Order Wall（挂单墙）**:
-盘口深度摘要中近端价格带内按固定比例价格带归并后累计名义深度最大的买方或卖方挂单区，经持续出现时间过滤后可在主图作为支撑或阻力参考叠加。
-_Avoid_: Spoof wall, single-tick peak, raw L2 book
 
 **Trendline（趋势线）**:
 连接价格锚点形成的斜向支撑或阻力线段与射线（支持线性与对数坐标），按 `Output Source` 标明来源。

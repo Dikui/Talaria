@@ -80,7 +80,6 @@ export function StrategyLabWorkspace() {
   const [slPct, setSlPct] = useState<string>("2");
   const [tpRr, setTpRr] = useState<string>("2");
   const [slipBps, setSlipBps] = useState<string>("5");
-  const [useObSlippage, setUseObSlippage] = useState<boolean>(false);
   const [enableValidation, setEnableValidation] = useState<boolean>(true);
   const [activeJob, setActiveJob] = useState<BacktestJobRecord | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -204,9 +203,8 @@ export function StrategyLabWorkspace() {
         endTs,
         warmupBars: 10,
         slippageModel: {
-          mode: useObSlippage ? "orderbook_enhanced" : "fixed_bps",
+          mode: "fixed_bps",
           fixedBps: slipDec,
-          useOrderBookSummaryWhenAvailable: useObSlippage,
         },
         strategy: {
           ...(pluginId ? { pluginId } : {}),
@@ -505,14 +503,6 @@ export function StrategyLabWorkspace() {
               </label>
             </div>
 
-            <label className="mono-small lab-checkbox-row">
-              <input
-                type="checkbox"
-                checked={useObSlippage}
-                onChange={(e) => setUseObSlippage(e.target.checked)}
-              />
-              <span>{ep.useObSlippageLabel}</span>
-            </label>
             <label className="mono-small lab-checkbox-row">
               <input
                 type="checkbox"

@@ -417,7 +417,7 @@ export function createMcpServer(
     "list_venue_capabilities",
     {
       description:
-        "Inspect active VenueDataCapability declarations (supported timeframes, derivative granularities & lookback limits, and realtime-only microstructure exclusions).",
+        "Inspect active VenueDataCapability declarations (supported timeframes and derivative granularities & lookback limits).",
       inputSchema: {
         venue: z.string().min(1).optional(),
       },
@@ -465,8 +465,6 @@ export function createMcpServer(
         cutoffTs: z.number().int().nonnegative().optional(),
         limitBars: z.number().int().positive().optional(),
         includeDerivatives: z.boolean().optional(),
-        includeLiquidations: z.boolean().optional(),
-        includeOrderBookSummaries: z.boolean().optional(),
         reason: SnapshotReasonSchema.optional(),
         pluginContext: z.array(SnapshotPluginContextEntrySchema).optional(),
         pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
@@ -506,12 +504,6 @@ export function createMcpServer(
             cutoffTs: args.cutoffTs,
             limitBars: args.limitBars ?? 200,
             includeDerivatives: args.includeDerivatives ?? true,
-            ...(args.includeLiquidations !== undefined
-              ? { includeLiquidations: args.includeLiquidations }
-              : {}),
-            ...(args.includeOrderBookSummaries !== undefined
-              ? { includeOrderBookSummaries: args.includeOrderBookSummaries }
-              : {}),
           },
           args.reason ?? "AGENT_PROPOSAL",
           hasFreezeOptions
@@ -1019,8 +1011,6 @@ export function createMcpServer(
         beforeTs: z.number().int().nonnegative().optional(),
         limitBars: z.number().int().positive().max(2_000).optional(),
         includeDerivatives: z.boolean().optional(),
-        includeLiquidations: z.boolean().optional(),
-        includeOrderBookSummaries: z.boolean().optional(),
       },
     },
     async (args) => runTool(() => gateway.queryMarketData(ctxFor(), args)),
@@ -1030,7 +1020,7 @@ export function createMcpServer(
     "get_aggregated_context",
     {
       description:
-        "Single-call aggregated context returning bars, local coverage/gaps, online/snapshot plugin indicator & structure outputs, 3-source (HUMAN/SCRIPT/AI) overlays & alerts, and derivatives/microstructure summaries around a wakeupId or timestamp/instrument/timeframe.",
+        "Single-call aggregated context returning bars, local coverage/gaps, online/snapshot plugin indicator & structure outputs, 3-source (HUMAN/SCRIPT/AI) overlays & alerts, and derivatives summaries around a wakeupId or timestamp/instrument/timeframe.",
       inputSchema: {
         wakeupId: z.string().min(1).optional(),
         instrumentId: z.string().min(1).optional(),
@@ -1044,7 +1034,6 @@ export function createMcpServer(
         afterBars: z.number().int().nonnegative().max(2_000).optional(),
         includePlugins: z.boolean().optional(),
         includeDerivatives: z.boolean().optional(),
-        includeMicrostructure: z.boolean().optional(),
         includeOverlaysAndAlerts: z.boolean().optional(),
       },
     },

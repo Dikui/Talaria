@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { ArchivePromotionReason, Timeframe } from "@talaria/types";
 import { mergeCoverageIntervals, type BarCoverageInterval } from "./coverage-intervals.js";
 
-export type PartitionDataKind = "bars" | "derivatives" | "liquidations" | "orderbook_summary";
+export type PartitionDataKind = "bars" | "derivatives";
 
 export interface ColdPartitionEntry {
   readonly partitionId: string;
@@ -351,31 +351,11 @@ export class ManifestStore {
     };
   }
 
-  getMicrostructureCoverageSummary(instrumentId: string): {
-    readonly earliestLiquidationTs: number | undefined;
-    readonly latestLiquidationTs: number | undefined;
-    readonly earliestOrderBookTs: number | undefined;
-    readonly latestOrderBookTs: number | undefined;
-  } {
-    const liqBounds = this.getKindTsBounds(instrumentId, "liquidations");
-    const obBounds = this.getKindTsBounds(instrumentId, "orderbook_summary");
-    return {
-      earliestLiquidationTs: liqBounds.minTs,
-      latestLiquidationTs: liqBounds.maxTs,
-      earliestOrderBookTs: obBounds.minTs,
-      latestOrderBookTs: obBounds.maxTs,
-    };
-  }
-
   getCoverageSummary(instrumentId: string): {
     readonly earliestBarTs: number | undefined;
     readonly latestBarTs: number | undefined;
     readonly earliestDerivativeTs: number | undefined;
     readonly latestDerivativeTs: number | undefined;
-    readonly earliestLiquidationTs: number | undefined;
-    readonly latestLiquidationTs: number | undefined;
-    readonly earliestOrderBookTs: number | undefined;
-    readonly latestOrderBookTs: number | undefined;
     readonly knownBytesOnDisk: number;
     readonly unknownSizeFilePaths: readonly string[];
     readonly unknownSizeFiles: ReadonlyArray<{
@@ -386,14 +366,12 @@ export class ManifestStore {
   } {
     const barBounds = this.getKindTsBounds(instrumentId, "bars");
     const derivBounds = this.getKindTsBounds(instrumentId, "derivatives");
-    const microBounds = this.getMicrostructureCoverageSummary(instrumentId);
     if (!this.db) {
       return {
         earliestBarTs: barBounds.minTs,
         latestBarTs: barBounds.maxTs,
         earliestDerivativeTs: derivBounds.minTs,
         latestDerivativeTs: derivBounds.maxTs,
-        ...microBounds,
         knownBytesOnDisk: 0,
         unknownSizeFilePaths: [],
         unknownSizeFiles: [],
@@ -421,7 +399,6 @@ export class ManifestStore {
       latestBarTs: barBounds.maxTs,
       earliestDerivativeTs: derivBounds.minTs,
       latestDerivativeTs: derivBounds.maxTs,
-      ...microBounds,
       knownBytesOnDisk: typeof sizeRow?.total_bytes === "number" ? sizeRow.total_bytes : 0,
       unknownSizeFilePaths: unknownFiles.map((f) => f.file_path),
       unknownSizeFiles: unknownFiles.map((f) => ({
@@ -501,7 +478,7 @@ export class ManifestStore {
         `
         SELECT data_kind, instrument_id, sub_key, month_key, COUNT(*) AS cnt
         FROM cold_partitions
-        WHERE active = 1
+        WHERE active = 1 AND data_kind IN ('bars', 'derivatives')
         GROUP BY data_kind, instrument_id, sub_key, month_key
         HAVING COUNT(*) >= ?
         ORDER BY COUNT(*) DESC, month_key DESC, instrument_id ASC, sub_key ASC

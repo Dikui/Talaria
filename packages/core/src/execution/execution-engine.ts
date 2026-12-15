@@ -22,7 +22,6 @@ import {
   type Instrument,
   type InstrumentCatalog,
   type LedgerTransfer,
-  type OrderBookSummaryRecord,
   type PositionRound,
   type Principal,
   type ReconciliationReport,
@@ -1334,10 +1333,6 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
     });
-  }
-
-  processOrderBookSummary(record: OrderBookSummaryRecord): void {
-    this.paperAdapter.updateOrderBookSummary(record);
   }
 
   async reconcileWithVenue(

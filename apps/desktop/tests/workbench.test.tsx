@@ -39,11 +39,8 @@ import {
   type EvidenceSnapshot,
   type FeedStreamStatus,
   type Instrument,
-  type LiquidationRecord,
   type LocalDatasetSummary,
   type MarketBriefing,
-  type MicrostructureCoverageNotice,
-  type OrderBookSummaryRecord,
   type PointInTimeView,
   type ProposalDraft,
   type SnapshotReplayPayload,
@@ -177,7 +174,6 @@ function makeFakeGatewayClient(overrides?: {
   alerts?: AlertRule[];
   triggers?: AlertTriggerEvent[];
   plugins?: PluginDescriptor[];
-  emptyMicrostructureFor?: readonly string[];
   localDatasets?: LocalDatasetSummary[];
   viewingCacheStats?: ViewingCacheStats;
   snapshots?: EvidenceSnapshot[];
@@ -185,72 +181,6 @@ function makeFakeGatewayClient(overrides?: {
   const bars = makeSampleBars();
   let overlays = makeSampleOverlays(bars);
   let pinnedCollectors: string[] = [];
-  const latestOrderBookByInstrument: Record<string, OrderBookSummaryRecord | null> = {
-    "BINANCE:BTC-USDT-PERP": {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      tsEvent: 1_700_000_240_000,
-      tsAvailable: 1_700_000_240_100,
-      bestBid: assertDecimalStr("50050.0"),
-      bestAsk: assertDecimalStr("50052.0"),
-      spreadBps: assertDecimalStr("0.40"),
-      bidDepth05Pct: assertDecimalStr("1200000"),
-      askDepth05Pct: assertDecimalStr("950000"),
-      obi05Pct: assertDecimalStr("0.1163"),
-      bidDepth20Pct: assertDecimalStr("4500000"),
-      askDepth20Pct: assertDecimalStr("4100000"),
-      obi20Pct: assertDecimalStr("0.0465"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("49950.0"),
-      bidWallNotional: assertDecimalStr("860000"),
-      askWallPrice: assertDecimalStr("50340.0"),
-      askWallNotional: assertDecimalStr("790000"),
-    },
-    "OKX:BTC-USDT-PERP": {
-      instrumentId: "OKX:BTC-USDT-PERP",
-      tsEvent: 1_700_000_240_000,
-      tsAvailable: 1_700_000_240_100,
-      bestBid: assertDecimalStr("50050.0"),
-      bestAsk: assertDecimalStr("50052.0"),
-      spreadBps: assertDecimalStr("0.40"),
-      bidDepth05Pct: assertDecimalStr("1200000"),
-      askDepth05Pct: assertDecimalStr("950000"),
-      obi05Pct: assertDecimalStr("0.1163"),
-      bidDepth20Pct: assertDecimalStr("4500000"),
-      askDepth20Pct: assertDecimalStr("4100000"),
-      obi20Pct: assertDecimalStr("0.0465"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("49950.0"),
-      bidWallNotional: assertDecimalStr("860000"),
-      askWallPrice: assertDecimalStr("50340.0"),
-      askWallNotional: assertDecimalStr("790000"),
-    },
-  };
-  const recentLiquidationsByInstrument: Record<string, LiquidationRecord[]> = {
-    "BINANCE:BTC-USDT-PERP": [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: 1_700_000_210_000,
-        tsAvailable: 1_700_000_210_200,
-        side: "long",
-        price: assertDecimalStr("49980.0"),
-        qty: assertDecimalStr("4.400"),
-        notional: assertDecimalStr("219912"),
-        source: "ws",
-        eventId: "wb-liq-1",
-      },
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: 1_700_000_230_000,
-        tsAvailable: 1_700_000_230_200,
-        side: "short",
-        price: assertDecimalStr("50120.0"),
-        qty: assertDecimalStr("2.500"),
-        notional: assertDecimalStr("125300"),
-        source: "ws",
-        eventId: "wb-liq-2",
-      },
-    ],
-  };
   let briefings: MarketBriefing[] = overrides?.briefings ?? [];
 
   let mode: SystemTradingMode = overrides?.mode ?? "ANALYSIS_ONLY";
@@ -418,22 +348,6 @@ function makeFakeGatewayClient(overrides?: {
           summaryNote: "5m OI since 2020-09-01; 15m..1d 30d",
         },
       ],
-      microstructure: [
-        {
-          kind: "liquidations",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime only",
-        },
-        {
-          kind: "orderbook_summary",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime 1m snapshots only",
-        },
-      ],
       summaryNote: "Binance capability",
     },
     {
@@ -484,22 +398,6 @@ function makeFakeGatewayClient(overrides?: {
           ],
           maxLookbackDays: 1_440,
           summaryNote: "5m..1d (1,440 pt cap)",
-        },
-      ],
-      microstructure: [
-        {
-          kind: "liquidations",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime only",
-        },
-        {
-          kind: "orderbook_summary",
-          realtimeOnly: true,
-          includedInHistoricalDownload: false,
-          persistedForEvidenceSnapshot: true,
-          note: "Realtime 1m snapshots only",
         },
       ],
       summaryNote: "OKX capability",
@@ -699,8 +597,6 @@ function makeFakeGatewayClient(overrides?: {
     instrumentCount: 0,
     barCount: 0,
     derivativeCount: 0,
-    liquidationCount: 0,
-    orderBookSummaryCount: 0,
     totalRowCount: 0,
     bytesOnDisk: 4096,
     maxRetentionDays: 7,
@@ -959,8 +855,6 @@ function makeFakeGatewayClient(overrides?: {
         createdTs: input.cutoffTs ?? 1_700_000_250_000,
         barCount: bars.length,
         derivativeCount: 1,
-        liquidationCount: 2,
-        orderBookSummaryCount: 1,
         pluginContext: [],
       };
       snapshots = [created, ...snapshots];
@@ -1009,8 +903,6 @@ function makeFakeGatewayClient(overrides?: {
         parameterSource: "SNAPSHOT_CONTEXT",
         bars,
         derivatives: [],
-        liquidations: [],
-        orderBookSummaries: [],
         seriesByPlugin: {},
         seriesMetaByPlugin: {},
         overlays: [],
@@ -1150,8 +1042,6 @@ function makeFakeGatewayClient(overrides?: {
         instrumentCount: 0,
         barCount: 0,
         derivativeCount: 0,
-        liquidationCount: 0,
-        orderBookSummaryCount: 0,
         totalRowCount: 0,
         bytesOnDisk: 4096,
       };
@@ -1172,50 +1062,6 @@ function makeFakeGatewayClient(overrides?: {
         deletedHotRows: 0,
         freedBytesOnDisk: target?.bytesOnDisk ?? 0,
         removed: Boolean(target),
-      };
-    },
-    getMicrostructureState: async (instId) => {
-      if (overrides?.emptyMicrostructureFor?.includes(instId)) {
-        return {
-          instrumentId: instId,
-          latestOrderBook: null,
-          recentLiquidations: [],
-          coverage: {
-            instrumentId: instId,
-            venue: instId.startsWith("BINANCE:") ? "binance" : "okx",
-            liquidationNote: "Binance WS forceOrder (exchange-throttled); archived from local collection start.",
-            orderBookNote: "Binance L2 depth summary; archived from local collection start.",
-          } satisfies MicrostructureCoverageNotice,
-        };
-      }
-      const latestOrderBook = latestOrderBookByInstrument[instId] ?? null;
-      const recentLiquidations = recentLiquidationsByInstrument[instId] ?? [];
-      return {
-        instrumentId: instId,
-        latestOrderBook,
-        recentLiquidations,
-        coverage: {
-          instrumentId: instId,
-          venue: instId.startsWith("BINANCE:") ? "binance" : "okx",
-          ...(recentLiquidations.length > 0
-            ? {
-                earliestLiquidationTs: recentLiquidations[0]!.tsEvent,
-                latestLiquidationTs: recentLiquidations[recentLiquidations.length - 1]!.tsEvent,
-              }
-            : {}),
-          ...(latestOrderBook
-            ? {
-                earliestOrderBookTs: latestOrderBook.tsEvent,
-                latestOrderBookTs: latestOrderBook.tsEvent,
-              }
-            : {}),
-          liquidationNote: instId.startsWith("BINANCE:")
-            ? "Binance WS forceOrder (exchange-throttled); archived from local collection start."
-            : "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.",
-          orderBookNote: instId.startsWith("BINANCE:")
-            ? "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start."
-            : "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.",
-        },
       };
     },
     listPinnedCollectors: async () => ({ instrumentIds: pinnedCollectors }),
@@ -1812,9 +1658,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
         instrumentCount: 2,
         barCount: 240,
         derivativeCount: 18,
-        liquidationCount: 4,
-        orderBookSummaryCount: 2,
-        totalRowCount: 264,
+        totalRowCount: 258,
         bytesOnDisk: 65_536,
         maxRetentionDays: 7,
         maxBarsPerInstrument: 1000,
@@ -1927,7 +1771,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Clear Viewing Cache & delete Archived Dataset with confirmation
-    expect(screen.getByTestId("viewing-cache-summary").textContent).toContain("264");
+    expect(screen.getByTestId("viewing-cache-summary").textContent).toContain("258");
     fireEvent.click(screen.getByTestId("clear-viewing-cache-btn"));
     fireEvent.click(screen.getByTestId("confirm-clear-viewing-cache-btn"));
     await waitFor(() => {
@@ -2011,11 +1855,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(panel.textContent).toContain("43046.3");
       expect(panel.textContent).not.toContain("43046.30621739");
-      expect(panel.textContent).toContain("49950.0");
-      expect(panel.textContent).toContain("50340.0");
     });
 
-    // Switch active Vela cell to Spot instrument -> perp metrics disappear while orderbook remains
+    // Switch active Vela cell to Spot instrument -> perp metrics disappear
     await act(async () => {
       ws.getCell()?.setSymbol?.("OKX:SOL-USDT-SPOT");
       await ws.getChart()?.ready();
@@ -2187,8 +2029,6 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
         parameterSource: "CURRENT_CONFIG_FALLBACK",
         bars,
         derivatives: [],
-        liquidations: [],
-        orderBookSummaries: [],
         seriesByPlugin: {},
         seriesMetaByPlugin: {},
         overlays: [],
@@ -2247,8 +2087,6 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
           instrumentId: "BINANCE:BTC-USDT-PERP",
           timeframe: "1h",
           includeDerivatives: true,
-          includeLiquidations: true,
-          includeOrderBookSummaries: true,
           reason: "MANUAL_VIEW",
         }),
       );
@@ -3176,9 +3014,6 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       latestDerivatives: {},
-      latestOrderBook: null,
-      recentLiquidations: [],
-      microstructureCoverage: null,
       pinnedCollectors: [],
       feedStatuses: [],
       downloadJobs: [],

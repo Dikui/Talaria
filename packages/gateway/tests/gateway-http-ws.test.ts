@@ -685,8 +685,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(jobs.some((j) => j.jobId === agentJob.jobId && j.source === "AI")).toBe(true);
   });
 
-  it("serves microstructure latest + pinned collector REST routes and forwards WS microstructure/pinned events", async () => {
-    const { descriptor, dataFoundation, baseTs } = await setupServer();
+  it("serves pinned collector REST routes and forwards WS pinned events", async () => {
+    const { descriptor } = await setupServer();
 
     const ws = new WebSocket(`${descriptor.wsUrl}?token=${descriptor.tokens.HUMAN}`);
     await new Promise<void>((resolve, reject) => {
@@ -697,53 +697,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     ws.on("message", (raw) => {
       receivedEvents.push(JSON.parse(raw.toString("utf8")) as CoreEvent);
     });
-
-    await dataFoundation.ingestOrderBookSummary({
-      instrumentId: "OKX:BTC-USDT-PERP",
-      tsEvent: baseTs + 60_000,
-      tsAvailable: baseTs + 60_050,
-      bestBid: assertDecimalStr("50000.0"),
-      bestAsk: assertDecimalStr("50005.0"),
-      spreadBps: assertDecimalStr("1.00"),
-      bidDepth05Pct: assertDecimalStr("800000"),
-      askDepth05Pct: assertDecimalStr("700000"),
-      obi05Pct: assertDecimalStr("0.0667"),
-      bidDepth20Pct: assertDecimalStr("3000000"),
-      askDepth20Pct: assertDecimalStr("2800000"),
-      obi20Pct: assertDecimalStr("0.0345"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("49800.0"),
-      bidWallNotional: assertDecimalStr("450000"),
-      askWallPrice: assertDecimalStr("50250.0"),
-      askWallNotional: assertDecimalStr("420000"),
-    });
-    await dataFoundation.ingestLiquidation({
-      instrumentId: "OKX:BTC-USDT-PERP",
-      tsEvent: baseTs + 62_000,
-      tsAvailable: baseTs + 62_100,
-      side: "short",
-      price: assertDecimalStr("50200.0"),
-      qty: assertDecimalStr("3.500"),
-      notional: assertDecimalStr("175700"),
-      source: "ws",
-      eventId: "liq-http-1",
-    });
-
-    const microRes = await fetch(
-      `${descriptor.baseUrl}/api/microstructure/latest?instrumentId=OKX:BTC-USDT-PERP&limit=10`,
-      { headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` } },
-    );
-    expect(microRes.status).toBe(200);
-    const microBody = (await microRes.json()) as {
-      instrumentId: string;
-      latestOrderBook: { spreadBps: string } | null;
-      recentLiquidations: Array<{ eventId?: string }>;
-      coverage: { venue: string } | null;
-    };
-    expect(microBody.instrumentId).toBe("OKX:BTC-USDT-PERP");
-    expect(microBody.latestOrderBook?.spreadBps).toBe("1.00");
-    expect(microBody.recentLiquidations.map((r) => r.eventId)).toEqual(["liq-http-1"]);
-    expect(microBody.coverage?.venue).toBe("okx");
 
     const scriptPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
       method: "POST",
@@ -796,8 +749,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     await new Promise((r) => setTimeout(r, 80));
     ws.close();
 
-    expect(receivedEvents.some((e) => e.type === "market.orderbook_summary")).toBe(true);
-    expect(receivedEvents.some((e) => e.type === "market.liquidation")).toBe(true);
     expect(receivedEvents.some((e) => e.type === "streams.pinned_updated")).toBe(true);
   });
 
@@ -949,8 +900,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 4096,
       maxRetentionDays: 7,
@@ -1520,39 +1469,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(denyAudits.some((a) => a.resource === "snapshot:snap-missing-404:replay")).toBe(true);
   });
 
-  it("POST /api/snapshots freezes MANUAL_VIEW with microstructure and GET /api/snapshots lists and filters", async () => {
+  it("POST /api/snapshots freezes MANUAL_VIEW and GET /api/snapshots lists and filters", async () => {
     const { descriptor, dataFoundation, baseTs } = await setupServer();
-
-    await dataFoundation.ingestLiquidation({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent: baseTs + 30_000,
-      tsAvailable: baseTs + 30_100,
-      side: "long",
-      price: assertDecimalStr("50050"),
-      qty: assertDecimalStr("1.5"),
-      notional: assertDecimalStr("75075"),
-      source: "ws",
-      eventId: "http-liq-1",
-    });
-    await dataFoundation.ingestOrderBookSummary({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent: baseTs + 60_000,
-      tsAvailable: baseTs + 60_100,
-      bestBid: assertDecimalStr("50099"),
-      bestAsk: assertDecimalStr("50101"),
-      spreadBps: assertDecimalStr("0.4"),
-      bidDepth05Pct: assertDecimalStr("500000"),
-      askDepth05Pct: assertDecimalStr("450000"),
-      obi05Pct: assertDecimalStr("0.0526"),
-      bidDepth20Pct: assertDecimalStr("2000000"),
-      askDepth20Pct: assertDecimalStr("1900000"),
-      obi20Pct: assertDecimalStr("0.0256"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("49950"),
-      bidWallNotional: assertDecimalStr("300000"),
-      askWallPrice: assertDecimalStr("50250"),
-      askWallNotional: assertDecimalStr("280000"),
-    });
 
     const alertSnap = await dataFoundation.freezeEvidenceSnapshot(
       {
@@ -1577,8 +1495,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
         cutoffTs: baseTs + 180_000,
         limitBars: 10,
         includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
         reason: "MANUAL_VIEW",
       }),
     });
@@ -1586,12 +1502,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const manualSnap = (await manualRes.json()) as {
       snapshotId: string;
       reason: string;
-      liquidationCount?: number;
-      orderBookSummaryCount?: number;
     };
     expect(manualSnap.reason).toBe("MANUAL_VIEW");
-    expect(manualSnap.liquidationCount).toBe(1);
-    expect(manualSnap.orderBookSummaryCount).toBe(1);
 
     const listRes = await fetch(
       `${descriptor.baseUrl}/api/snapshots?reason=MANUAL_VIEW&instrumentId=BTC-USDT-PERP&timeframe=1m&limit=5`,
@@ -1879,7 +1791,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       saved: true,
       pluginId: "structure.http-user-level",
       origin: "HUMAN",
-      reload: { builtinCount: 20, userCount: 1 },
+      reload: { builtinCount: 18, userCount: 1 },
     });
 
     for (let i = 0; i < 30 && !receivedEvents.some((e) => e.type === "plugin.reloaded"); i += 1) {
@@ -1888,7 +1800,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const reloadEvent = receivedEvents.find((e) => e.type === "plugin.reloaded");
     expect(reloadEvent).toBeDefined();
     if (reloadEvent && reloadEvent.type === "plugin.reloaded") {
-      expect(reloadEvent.builtinCount).toBe(20);
+      expect(reloadEvent.builtinCount).toBe(18);
       expect(reloadEvent.userCount).toBe(1);
       expect(reloadEvent.loaded).toContain("structure.http-user-level");
     }
@@ -1900,7 +1812,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(reloadRes.status).toBe(200);
     const reloadBody = (await reloadRes.json()) as { builtinCount: number; userCount: number };
-    expect(reloadBody).toMatchObject({ builtinCount: 20, userCount: 1 });
+    expect(reloadBody).toMatchObject({ builtinCount: 18, userCount: 1 });
 
     // 5. Built-in plugin cannot be deleted (403 BUILTIN_PLUGIN_PROTECTED)
     const delBuiltinRes = await fetch(`${descriptor.baseUrl}/api/plugins/user/structure.fvg`, {
@@ -1936,8 +1848,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       classic?: boolean;
     }>;
     expect(listAfterJson.some((p) => p.manifest.id === "structure.http-user-level")).toBe(false);
-    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(20);
-    expect(listAfterJson).toHaveLength(124);
+    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(18);
+    expect(listAfterJson).toHaveLength(122);
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
@@ -2268,13 +2180,12 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       annotations: { overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] } };
       plugins: { activePlugins: Array<{ classic?: boolean }> };
       derivativesSummary: unknown;
-      microstructureSummary: unknown;
     };
     expect(ctxJson.analysisMode).toBe("BACKTEST");
     expect(ctxJson.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxJson.annotations.overlaysBySource.HUMAN).toHaveLength(1);
-    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(20);
-    expect(ctxJson.plugins.activePlugins).toHaveLength(124);
+    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(18);
+    expect(ctxJson.plugins.activePlugins).toHaveLength(122);
 
     // 5. Multi-instrument screener with derivative filter & gap reporting
     const screenerRes = await fetch(`${descriptor.baseUrl}/api/research/screener`, {

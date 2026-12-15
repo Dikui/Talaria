@@ -246,28 +246,15 @@ function makeWorkbenchContextValue(
     ],
     seriesByPlugin: {},
     seriesMetaByPlugin: {},
-    latestDerivatives: {},
-    latestOrderBook: {
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      tsEvent: 1_700_000_000_000,
-      tsAvailable: 1_700_000_000_000,
-      bestBid: assertDecimalStr("69199"),
-      bestAsk: assertDecimalStr("69201"),
-      spreadBps: assertDecimalStr("0.29"),
-      bidDepth05Pct: assertDecimalStr("500000"),
-      askDepth05Pct: assertDecimalStr("480000"),
-      obi05Pct: assertDecimalStr("12.4"),
-      bidDepth20Pct: assertDecimalStr("2000000"),
-      askDepth20Pct: assertDecimalStr("1900000"),
-      obi20Pct: assertDecimalStr("8.1"),
-      wallBandPct: assertDecimalStr("2"),
-      bidWallPrice: assertDecimalStr("68500"),
-      bidWallNotional: assertDecimalStr("1500000"),
-      askWallPrice: assertDecimalStr("70000"),
-      askWallNotional: assertDecimalStr("1800000"),
+    latestDerivatives: {
+      mark_price: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        kind: "mark_price",
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+        value: assertDecimalStr("69200"),
+      },
     },
-    recentLiquidations: [],
-    microstructureCoverage: null,
     pinnedCollectors: [],
     feedStatuses: [],
     downloadJobs: [],
@@ -536,7 +523,7 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     // Portal content shares live WorkbenchContext across all 3 panels
     expect(screen.getByTestId("panel-draft-inbox").textContent).toContain("AI Key Support @ 68000");
     expect(screen.getByTestId("panel-research")).toBeTruthy();
-    expect(screen.getByTestId("panel-orderbook-inspector").textContent).toContain("69199 / 69201");
+    expect(screen.getByTestId("panel-orderbook-inspector").textContent).toContain("69200");
     expect(screen.queryByTestId("panel-plugins-overlays")).toBeNull();
 
     // Reviewing draft updates unread badge to null when 0 pending drafts remain
@@ -906,12 +893,12 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(sigTab.textContent).toContain("交易信号");
 
     await waitFor(() => {
-      // Market Data has 5 raw subpanes + 1 native volume = 6 (no duplicated talaria.market.* rows!)
+      // Market Data has 3 raw subpanes + 1 native volume = 4 (no duplicated talaria.market.* rows!)
       expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
       expect(within(dialog).getByTestId("talaria-raw-subpane-row-oi")).toBeTruthy();
     });
     expect(within(dialog).queryByTestId("talaria-market-native-row-talaria.market.oi")).toBeNull();
-    expect(marketTab.textContent).toContain("6");
+    expect(marketTab.textContent).toContain("4");
     const volumeRowZh = within(dialog).getByTestId("talaria-native-row-volume");
     expect(volumeRowZh.textContent).toContain("内置");
     expect(volumeRowZh.textContent).not.toContain("仅看盘");
@@ -1281,8 +1268,6 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
         },
       ],
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       overlays: [],

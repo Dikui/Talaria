@@ -14,8 +14,6 @@ import {
   type BarRecord,
   type DerivativeKind,
   type DerivativeRecord,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
 } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
@@ -396,7 +394,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
     await scanner.close();
   });
 
-  it("warns on unarchived ViewingCache scans, spot instruments with perp plugins, and realtime-only microstructure gaps", async () => {
+  it("warns on unarchived ViewingCache scans and spot instruments with perp plugins", async () => {
     const dataDir = makeTempDir();
     const baseTs = Date.UTC(2026, 11, 10, 0, 0, 0);
 
@@ -415,44 +413,6 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       const ts = baseTs + i * HOUR_MS;
       await writer.ingestBar(makeHourlyBar("BINANCE:BTC-USDT-SPOT", ts, "95000", true));
     }
-
-    // Archived perp with bars + partial microstructure (only last bar has ob/liq)
-    for (let i = 0; i < 6; i += 1) {
-      const ts = baseTs + i * HOUR_MS;
-      await writer.ingestBar(makeHourlyBar("BINANCE:ETH-USDT-PERP", ts, "3200", true));
-    }
-    const lastOb: OrderBookSummaryRecord = {
-      instrumentId: "BINANCE:ETH-USDT-PERP",
-      tsEvent: baseTs + 5 * HOUR_MS + 10_000,
-      tsAvailable: baseTs + 5 * HOUR_MS + 10_200,
-      bestBid: assertDecimalStr("3199"),
-      bestAsk: assertDecimalStr("3201"),
-      spreadBps: assertDecimalStr("6.2"),
-      bidDepth05Pct: assertDecimalStr("500000"),
-      askDepth05Pct: assertDecimalStr("450000"),
-      obi05Pct: assertDecimalStr("0.05"),
-      bidDepth20Pct: assertDecimalStr("1000000"),
-      askDepth20Pct: assertDecimalStr("950000"),
-      obi20Pct: assertDecimalStr("0.03"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("3190"),
-      bidWallNotional: assertDecimalStr("800000"),
-      askWallPrice: assertDecimalStr("3210"),
-      askWallNotional: assertDecimalStr("750000"),
-    };
-    const lastLiq: LiquidationRecord = {
-      instrumentId: "BINANCE:ETH-USDT-PERP",
-      tsEvent: baseTs + 5 * HOUR_MS + 20_000,
-      tsAvailable: baseTs + 5 * HOUR_MS + 20_100,
-      side: "long",
-      price: assertDecimalStr("3195"),
-      qty: assertDecimalStr("50"),
-      notional: assertDecimalStr("159750"),
-      source: "ws",
-      eventId: "liq-last",
-    };
-    await writer.ingestOrderBookSummary(lastOb);
-    await writer.ingestLiquidation(lastLiq);
     await writer.close();
 
     // Unarchived OKX:SOL-USDT-PERP in ViewingCache only (via ensureRecentHistory)
@@ -520,27 +480,7 @@ describe("Research Tool Coverage Guard (Ticket 04)", () => {
       ),
     ).toBe(true);
 
-    // 2. Partial microstructure -> REALTIME_ONLY_MICROSTRUCTURE for both liquidations & orderbook_summary
-    const microReport = await scanner.scan({
-      instrumentId: "BINANCE:ETH-USDT-PERP",
-      timeframe: "1h",
-      startTs: baseTs,
-      endTs: baseTs + 5 * HOUR_MS,
-      pluginIds: ["indicator.liquidation-flow", "indicator.orderbook-liquidity"],
-      warmupBars: 2,
-    });
-    expect(
-      microReport.warnings.some(
-        (w) => w.code === "REALTIME_ONLY_MICROSTRUCTURE" && w.dataKind === "liquidations",
-      ),
-    ).toBe(true);
-    expect(
-      microReport.warnings.some(
-        (w) => w.code === "REALTIME_ONLY_MICROSTRUCTURE" && w.dataKind === "orderbook_summary",
-      ),
-    ).toBe(true);
-
-    // 3. Unarchived OKX:SOL-USDT-PERP -> UNARCHIVED_INSTRUMENT
+    // 2. Unarchived OKX:SOL-USDT-PERP -> UNARCHIVED_INSTRUMENT
     const unarchivedReport = await scanner.scan({
       instrumentId: "OKX:SOL-USDT-PERP",
       timeframe: "1h",

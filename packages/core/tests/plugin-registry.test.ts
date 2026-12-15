@@ -35,9 +35,7 @@ describe("PluginRegistry", () => {
 
     expect([...summary.loaded].sort()).toEqual([
       "indicator.kagi-state",
-      "indicator.liquidation-flow",
       "indicator.market-regime",
-      "indicator.orderbook-liquidity",
       "indicator.orderflow-cvd",
       "indicator.perp-derivatives",
       "indicator.renko-state",
@@ -55,11 +53,9 @@ describe("PluginRegistry", () => {
       "structure.swing-key-level",
       "structure.trading-range",
     ]);
-    expect(registry.list()).toHaveLength(20);
+    expect(registry.list()).toHaveLength(18);
     expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.orderbook-liquidity")?.manifest.kind).toBe("indicator");
-    expect(registry.get("indicator.liquidation-flow")?.manifest.kind).toBe("indicator");
     expect(registry.get("structure.bos-choch")?.manifest.kind).toBe("structure");
     expect(registry.get("structure.confluence-band")?.manifest.kind).toBe("structure");
     expect(registry.get("signal.structure-touch")?.manifest.kind).toBe("signal");
@@ -281,7 +277,7 @@ describe("PluginRegistry", () => {
       userPluginsDir,
     });
     const first = await registry.reload();
-    expect(first.builtinCount).toBe(20);
+    expect(first.builtinCount).toBe(18);
     expect(first.userCount).toBe(0);
 
     registry.saveUserPluginFiles({
@@ -322,7 +318,7 @@ describe("PluginRegistry", () => {
     );
 
     const second = await registry.reload();
-    expect(second.builtinCount).toBe(20);
+    expect(second.builtinCount).toBe(18);
     expect(second.userCount).toBe(1);
     expect(registry.getMetadata("structure.fvg")).toMatchObject({
       origin: "BUILTIN",

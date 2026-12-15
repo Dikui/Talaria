@@ -241,7 +241,6 @@ describe("TalariaGatewayProvider", () => {
           note: "OKX",
         },
         derivatives: [],
-        microstructure: [],
         summaryNote: "OKX",
       },
     ];

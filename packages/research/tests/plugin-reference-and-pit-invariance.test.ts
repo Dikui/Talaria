@@ -15,8 +15,6 @@ import {
   type DecimalStr,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
@@ -57,8 +55,6 @@ interface SyntheticMarketData {
   readonly bars4h: readonly BarRecord[];
   readonly bars1d: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
 }
 
 function aggregateBars(
@@ -108,8 +104,6 @@ function aggregateBars(
 function buildSyntheticMarketData(barCount = 360): SyntheticMarketData {
   const bars15m: BarRecord[] = [];
   const derivatives: DerivativeRecord[] = [];
-  const liquidations: LiquidationRecord[] = [];
-  const orderBookSummaries: OrderBookSummaryRecord[] = [];
 
   let prevClose = 40000;
   let prevOi = 1_000_000_000;
@@ -197,48 +191,6 @@ function buildSyntheticMarketData(barCount = 360): SyntheticMarketData {
         value: dec(Math.sin(i * 0.1) * 0.0006, 6),
       });
     }
-
-    if (i % 15 === 3) {
-      const side = i % 30 === 3 ? "long" : "short";
-      const notional = 600_000 + (i % 5) * 150_000;
-      const liqPrice = side === "long" ? low : high;
-      liquidations.push({
-        instrumentId: PERP_INSTRUMENT.instrumentId,
-        tsEvent: tsEvent + 300_000,
-        tsAvailable: tsEvent + 300_200,
-        side,
-        price: dec(liqPrice, 1),
-        qty: dec(notional / liqPrice, 3),
-        notional: dec(notional, 2),
-        source: "ws",
-        eventId: `liq-${i}`,
-      });
-    }
-
-    for (let m = 12; m <= 14; m += 1) {
-      const obTs = tsEvent + m * 60_000;
-      const bidDepth05 = 1_500_000 - (i % 20 === 0 && m === 14 ? 900_000 : 0);
-      const askDepth05 = 1_400_000;
-      orderBookSummaries.push({
-        instrumentId: PERP_INSTRUMENT.instrumentId,
-        tsEvent: obTs,
-        tsAvailable: obTs + 200,
-        bestBid: dec(close - 0.5, 1),
-        bestAsk: dec(close + 0.5, 1),
-        spreadBps: dec(i % 25 === 0 ? 12.5 : 0.25, 2),
-        bidDepth05Pct: dec(bidDepth05, 2),
-        askDepth05Pct: dec(askDepth05, 2),
-        obi05Pct: dec((bidDepth05 - askDepth05) / (bidDepth05 + askDepth05), 4),
-        bidDepth20Pct: dec(4_000_000, 2),
-        askDepth20Pct: dec(3_800_000, 2),
-        obi20Pct: dec(0.0256, 4),
-        wallBandPct: assertDecimalStr("0.05"),
-        bidWallPrice: dec(Math.floor(close / 100) * 100, 1),
-        bidWallNotional: dec(2_500_000, 2),
-        askWallPrice: dec(Math.ceil(close / 100) * 100, 1),
-        askWallNotional: dec(2_200_000, 2),
-      });
-    }
   }
 
   return {
@@ -247,8 +199,6 @@ function buildSyntheticMarketData(barCount = 360): SyntheticMarketData {
     bars4h: aggregateBars(bars15m, "4h", TF_4H),
     bars1d: aggregateBars(bars15m, "1d", TF_1D),
     derivatives,
-    liquidations,
-    orderBookSummaries,
   };
 }
 
@@ -310,8 +260,6 @@ function makeView(data: SyntheticMarketData, cutoffTs: number, injectFutureLeak 
     cutoffTs,
     bars,
     derivatives: filterByTs(data.derivatives),
-    liquidations: filterByTs(data.liquidations),
-    orderBookSummaries: filterByTs(data.orderBookSummaries),
     extraTimeframeBars: {
       "1h": makeExtra(data.bars1h, "1h"),
       "4h": makeExtra(data.bars4h, "4h"),
@@ -331,7 +279,7 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("enforces prefix-truncation & zero future-leak invariance across all discovered plugins", () => {
     const plugins = registry.list();
-    expect(plugins.length).toBe(20);
+    expect(plugins.length).toBe(18);
 
     const fullCtx = createPluginReadonlyContext(makeView(data, endCutoffTs));
     const fullResults = new Map<string, PluginComputedResult>();
@@ -380,8 +328,8 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
         }
       }
 
-      // Non-repainting structure check (note: fvg, confluence-band, liquidation-clusters, and
-      // orderbook-liquidity intentionally update/retire overlays as market state evolves and are excluded).
+      // Non-repainting structure check (note: fvg, confluence-band, and liquidation-clusters
+      // intentionally update/retire overlays as market state evolves and are excluded).
       for (const [id, overrideParams] of [
         ["structure.bos-choch", { maxEvents: 100 }],
         ["structure.swing-key-level", { maxLevels: 100 }],
@@ -401,8 +349,6 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
     expect(signalPlugins.length).toBe(5);
 
     const anyNeedsDeriv = signalPlugins.some((p) => (p.manifest.dataRequirements?.derivativeKinds?.length ?? 0) > 0);
-    const anyNeedsLiq = signalPlugins.some((p) => p.manifest.dataRequirements?.microstructureKinds?.includes("liquidations"));
-    const anyNeedsOb = signalPlugins.some((p) => p.manifest.dataRequirements?.microstructureKinds?.includes("orderbook_summary"));
 
     for (let i = 0; i < data.bars15m.length; i += 1) {
       const bar = data.bars15m[i]!;
@@ -412,14 +358,10 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
       const prefixCtx = createPluginReadonlyContext({
         ...basePrefix,
         ...(anyNeedsDeriv ? {} : { derivatives: [] }),
-        ...(anyNeedsLiq ? {} : { liquidations: [] }),
-        ...(anyNeedsOb ? {} : { orderBookSummaries: [] }),
       });
       const leakyCtx = createPluginReadonlyContext({
         ...baseLeaky,
         ...(anyNeedsDeriv ? {} : { derivatives: [] }),
-        ...(anyNeedsLiq ? {} : { liquidations: [] }),
-        ...(anyNeedsOb ? {} : { orderBookSummaries: [] }),
       });
 
       for (const sp of signalPlugins) {

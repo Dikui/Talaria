@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertDecimalStr, normalizeDecimalStr, type DecimalStr } from "./decimal.js";
+import { assertDecimalStr, type DecimalStr } from "./decimal.js";
 import { OutputSourceSchema, type OutputSource } from "./output-source.js";
 
 /**
@@ -81,15 +81,6 @@ export const VenueBarCapabilitySchema = z.object({
   note: z.string().min(1),
 });
 export type VenueBarCapability = z.infer<typeof VenueBarCapabilitySchema>;
-
-export const MicrostructureHistoryPolicySchema = z.object({
-  kind: z.enum(["liquidations", "orderbook_summary"]),
-  realtimeOnly: z.literal(true),
-  includedInHistoricalDownload: z.literal(false),
-  persistedForEvidenceSnapshot: z.literal(true),
-  note: z.string().min(1),
-});
-export type MicrostructureHistoryPolicy = z.infer<typeof MicrostructureHistoryPolicySchema>;
 
 export const MARGIN_MODES = ["isolated", "cross"] as const;
 export const MarginModeSchema = z.enum(MARGIN_MODES);
@@ -195,82 +186,6 @@ export const DerivativeRecordSchema = z.object({
 
 export type DerivativeRecord = z.infer<typeof DerivativeRecordSchema>;
 
-export const LIQUIDATION_SIDES = ["long", "short"] as const;
-export const LiquidationSideSchema = z.enum(LIQUIDATION_SIDES);
-/** `"long"` = liquidated long position; `"short"` = liquidated short position. */
-export type LiquidationSide = z.infer<typeof LiquidationSideSchema>;
-
-export const LIQUIDATION_SOURCES = ["ws", "rest"] as const;
-export const LiquidationSourceSchema = z.enum(LIQUIDATION_SOURCES);
-export type LiquidationSource = z.infer<typeof LiquidationSourceSchema>;
-
-export const LiquidationRecordSchema = z.object({
-  instrumentId: z.string().min(1),
-  tsEvent: z.number().int().nonnegative(),
-  tsAvailable: z.number().int().nonnegative(),
-  side: LiquidationSideSchema,
-  price: DecimalStrSchema,
-  qty: DecimalStrSchema,
-  notional: DecimalStrSchema,
-  source: LiquidationSourceSchema,
-  eventId: z.string().min(1).optional(),
-  revision: z.number().int().positive().optional(),
-});
-
-export type LiquidationRecord = z.infer<typeof LiquidationRecordSchema>;
-
-/**
- * Canonical deduplication key for LiquidationRecord revisions (prefers `eventId`,
- * otherwise normalizes `price` and `qty` so trailing zeros match across hot/cold stores).
- */
-export function liquidationDedupKey(
-  record: Pick<
-    LiquidationRecord,
-    "instrumentId" | "tsEvent" | "side" | "price" | "qty" | "eventId"
-  >,
-): string {
-  if (record.eventId !== undefined) {
-    return record.eventId;
-  }
-  return `${record.instrumentId}|${record.tsEvent}|${record.side}|${normalizeDecimalStr(record.price)}|${normalizeDecimalStr(record.qty)}`;
-}
-
-export const OrderBookSummaryRecordSchema = z.object({
-  instrumentId: z.string().min(1),
-  tsEvent: z.number().int().nonnegative(),
-  tsAvailable: z.number().int().nonnegative(),
-  bestBid: DecimalStrSchema,
-  bestAsk: DecimalStrSchema,
-  spreadBps: DecimalStrSchema,
-  bidDepth05Pct: DecimalStrSchema,
-  askDepth05Pct: DecimalStrSchema,
-  obi05Pct: DecimalStrSchema,
-  bidDepth20Pct: DecimalStrSchema,
-  askDepth20Pct: DecimalStrSchema,
-  obi20Pct: DecimalStrSchema,
-  wallBandPct: DecimalStrSchema,
-  bidWallPrice: DecimalStrSchema,
-  bidWallNotional: DecimalStrSchema,
-  askWallPrice: DecimalStrSchema,
-  askWallNotional: DecimalStrSchema,
-  revision: z.number().int().positive().optional(),
-});
-
-export type OrderBookSummaryRecord = z.infer<typeof OrderBookSummaryRecordSchema>;
-
-export const MicrostructureCoverageNoticeSchema = z.object({
-  instrumentId: z.string().min(1),
-  venue: z.string().min(1),
-  earliestLiquidationTs: z.number().int().nonnegative().optional(),
-  latestLiquidationTs: z.number().int().nonnegative().optional(),
-  earliestOrderBookTs: z.number().int().nonnegative().optional(),
-  latestOrderBookTs: z.number().int().nonnegative().optional(),
-  liquidationNote: z.string(),
-  orderBookNote: z.string(),
-});
-
-export type MicrostructureCoverageNotice = z.infer<typeof MicrostructureCoverageNoticeSchema>;
-
 export interface MarketTickEvent {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -296,7 +211,7 @@ export const FeedStreamStatusSchema = z.object({
   streamKey: z.string().min(1),
   instrumentId: z.string().min(1),
   timeframe: TimeframeSchema.optional(),
-  kind: z.enum(["bars", "derivatives", "liquidations", "orderbook_summary"]),
+  kind: z.enum(["bars", "derivatives"]),
   mode: FeedConnectionModeSchema,
   lastEventTs: z.number().int().nonnegative().optional(),
   lastAvailableTs: z.number().int().nonnegative().optional(),
@@ -432,7 +347,6 @@ export const VenueDataCapabilitySchema = z.object({
   supportedContractTypes: z.array(ContractTypeSchema).min(1),
   bars: VenueBarCapabilitySchema,
   derivatives: z.array(VenueDerivativeKindCapabilitySchema),
-  microstructure: z.array(MicrostructureHistoryPolicySchema),
   summaryNote: z.string().min(1),
 });
 export type VenueDataCapability = z.infer<typeof VenueDataCapabilitySchema>;
@@ -492,8 +406,6 @@ export const ViewingCacheStatsSchema = z.object({
   instrumentCount: z.number().int().nonnegative(),
   barCount: z.number().int().nonnegative(),
   derivativeCount: z.number().int().nonnegative(),
-  liquidationCount: z.number().int().nonnegative(),
-  orderBookSummaryCount: z.number().int().nonnegative(),
   totalRowCount: z.number().int().nonnegative(),
   bytesOnDisk: z.number().int().nonnegative(),
   maxRetentionDays: z.number().int().positive(),
@@ -525,8 +437,6 @@ export type ResearchCoverageWarningSeverity = z.infer<typeof ResearchCoverageWar
 export const ResearchCoverageDataKindSchema = z.enum([
   "bars",
   ...DERIVATIVE_KINDS,
-  "liquidations",
-  "orderbook_summary",
 ]);
 export type ResearchCoverageDataKind = z.infer<typeof ResearchCoverageDataKindSchema>;
 
@@ -540,7 +450,6 @@ export const RESEARCH_COVERAGE_WARNING_CODES = [
   "VENUE_DERIVATIVE_HISTORY_BOUND",
   "VENUE_DERIVATIVE_LOOKBACK_BOUND",
   "VENUE_DERIVATIVE_UNAVAILABLE",
-  "REALTIME_ONLY_MICROSTRUCTURE",
 ] as const;
 export const ResearchCoverageWarningCodeSchema = z.enum(RESEARCH_COVERAGE_WARNING_CODES);
 export type ResearchCoverageWarningCode = z.infer<typeof ResearchCoverageWarningCodeSchema>;
@@ -572,7 +481,6 @@ export const HistoricalRangeQueryOptionsSchema = z
     includeExecutionBars1m: z.boolean().optional(),
     includeDerivatives: z.boolean().optional(),
     derivativeKinds: z.array(DerivativeKindSchema).min(1).optional(),
-    includeOrderBookSummaries: z.boolean().optional(),
     localOnly: z.boolean().optional(),
   })
   .refine((value) => value.endTs >= value.startTs, {
@@ -592,5 +500,4 @@ export interface HistoricalRangeDataset {
   readonly fundingRates: readonly DerivativeRecord[];
   readonly markPrices: readonly DerivativeRecord[];
   readonly indexPrices: readonly DerivativeRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
 }

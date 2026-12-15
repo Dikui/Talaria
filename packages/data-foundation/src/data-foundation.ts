@@ -6,15 +6,11 @@ import {
   CreateDownloadJobInputSchema,
   DERIVATIVE_KINDS,
   DerivativeRecordSchema,
-  LiquidationRecordSchema,
-  MicrostructureCoverageNoticeSchema,
   NOOP_HEALTH_REPORTER,
-  OrderBookSummaryRecordSchema,
   PitQueryOptionsSchema,
   SnapshotReasonSchema,
   SyncLocalDatasetsInputSchema,
   TIMEFRAMES,
-  liquidationDedupKey,
   normalizeDecimalStr,
   type ArchivePromotionReason,
   type BarGapWindow,
@@ -39,14 +35,11 @@ import {
   type HistoricalRangeQueryOptions,
   type IncrementalSyncResult,
   type Instrument,
-  type LiquidationRecord,
   type ListEvidenceSnapshotsFilter,
   type LocalDatasetSummary,
   type LocalTimeframeCoverage,
   type MarketDataRefreshResult,
   type MarketTickEvent,
-  type MicrostructureCoverageNotice,
-  type OrderBookSummaryRecord,
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
@@ -89,7 +82,6 @@ import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
 import { DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
 import {
-  BoundedDedupSet,
   STALE_STREAM_ABORT_REASON,
   raceWithAbort,
   sleepWithAbort,
@@ -135,7 +127,6 @@ export interface TalariaDataFoundationOptions {
   readonly health?: HealthReporter;
   readonly hotBacklogThreshold?: number;
   readonly derivStaleTimeoutMs?: number;
-  readonly orderBookStaleTimeoutMs?: number;
   readonly auxStreamWatchdogIntervalMs?: number;
   readonly integrityThresholds?: DataIntegrityThresholds;
 }
@@ -143,8 +134,6 @@ export interface TalariaDataFoundationOptions {
 export interface FlushResult {
   readonly flushedBars: number;
   readonly flushedDerivatives: number;
-  readonly flushedLiquidations?: number;
-  readonly flushedOrderBookSummaries?: number;
   readonly partitions: readonly ColdPartitionEntry[];
 }
 
@@ -183,7 +172,6 @@ const MANUAL_RECONNECT_ABORT_REASON = "talaria_manual_reconnect";
 const DEFAULT_BAR_STREAM_MID_BAR_STALE_MS = 60_000;
 const DEFAULT_BAR_STREAM_MAX_SILENCE_MS = 180_000;
 const DEFAULT_DERIV_STALE_TIMEOUT_MS = 180_000;
-const DEFAULT_ORDERBOOK_STALE_TIMEOUT_MS = 90_000;
 const DEFAULT_AUX_WATCHDOG_INTERVAL_MS = 5_000;
 const DEFAULT_HOT_BACKLOG_THRESHOLD = 5_000;
 const RECONNECT_STORM_WINDOW_MS = 300_000;
@@ -300,7 +288,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly health: HealthReporter;
   private readonly hotBacklogThreshold: number;
   private readonly derivStaleTimeoutMs: number;
-  private readonly orderBookStaleTimeoutMs: number;
   private readonly auxStreamWatchdogIntervalMs: number;
   private readonly integrityGuard: DataIntegrityGuard;
   private readonly manifestStore: ManifestStore;
@@ -327,9 +314,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
   private readonly latestDerivativesByInstrument = new Map<string, Map<DerivativeKind, DerivativeRecord>>();
   private readonly throttledDerivativeBuckets = new Map<string, ThrottleEntry>();
-  private readonly latestOrderBookByInstrument = new Map<string, OrderBookSummaryRecord>();
-  private readonly recentLiquidationsByInstrument = new Map<string, LiquidationRecord[]>();
-  private readonly throttledOrderBookBuckets = new Map<string, number>();
   private readonly feedStatuses = new Map<string, FeedStreamStatus>();
   private readonly streamHealthStates = new Map<
     string,
@@ -345,8 +329,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private storageHotBacklogActive = false;
   private readonly feedStatusListeners = new Set<(status: FeedStreamStatus) => void>();
   private readonly derivativeListeners = new Set<(record: DerivativeRecord) => void>();
-  private readonly liquidationListeners = new Set<(record: LiquidationRecord) => void>();
-  private readonly orderBookListeners = new Set<(record: OrderBookSummaryRecord) => void>();
   private readonly downloadListeners = new Set<(job: DownloadJob) => void>();
   private readonly barsBackfilledListeners = new Set<
     (event: BarsBackfilledNotification) => void
@@ -358,8 +340,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private flushQueue: Promise<FlushResult> = Promise.resolve({
     flushedBars: 0,
     flushedDerivatives: 0,
-    flushedLiquidations: 0,
-    flushedOrderBookSummaries: 0,
     partitions: [],
   });
   private promotionQueue: Promise<unknown> = Promise.resolve();
@@ -448,13 +428,9 @@ export class TalariaDataFoundation implements DataFoundation {
       0,
       options.derivStaleTimeoutMs ?? DEFAULT_DERIV_STALE_TIMEOUT_MS,
     );
-    this.orderBookStaleTimeoutMs = Math.max(
-      0,
-      options.orderBookStaleTimeoutMs ?? DEFAULT_ORDERBOOK_STALE_TIMEOUT_MS,
-    );
-    const minAuxTimeout = [this.derivStaleTimeoutMs, this.orderBookStaleTimeoutMs]
-      .filter((v) => v > 0)
-      .reduce((acc, v) => Math.min(acc, v), DEFAULT_AUX_WATCHDOG_INTERVAL_MS * 3);
+    const minAuxTimeout = this.derivStaleTimeoutMs > 0
+      ? this.derivStaleTimeoutMs
+      : DEFAULT_AUX_WATCHDOG_INTERVAL_MS * 3;
     this.auxStreamWatchdogIntervalMs =
       options.auxStreamWatchdogIntervalMs !== undefined
         ? Math.max(0, options.auxStreamWatchdogIntervalMs)
@@ -588,8 +564,6 @@ export class TalariaDataFoundation implements DataFoundation {
       viewingCacheDbPath: this.viewingCache.dbPath,
       bars: bundle.bars,
       derivatives: bundle.derivatives,
-      liquidations: bundle.liquidations,
-      orderBookSummaries: bundle.orderBookSummaries,
     });
   }
 
@@ -1483,20 +1457,6 @@ export class TalariaDataFoundation implements DataFoundation {
     for (const listener of this.derivativesBackfilledListeners) {
       listener(event);
     }
-  }
-
-  onLiquidationTick(listener: (record: LiquidationRecord) => void): () => void {
-    this.liquidationListeners.add(listener);
-    return () => {
-      this.liquidationListeners.delete(listener);
-    };
-  }
-
-  onOrderBookSummaryTick(listener: (record: OrderBookSummaryRecord) => void): () => void {
-    this.orderBookListeners.add(listener);
-    return () => {
-      this.orderBookListeners.delete(listener);
-    };
   }
 
   onDownloadJobUpdated(listener: (job: DownloadJob) => void): () => void {
@@ -2524,94 +2484,6 @@ export class TalariaDataFoundation implements DataFoundation {
     return out;
   }
 
-  getLatestOrderBookSummary(instrumentId: string): OrderBookSummaryRecord | null {
-    return (
-      this.latestOrderBookByInstrument.get(instrumentId) ??
-      this.hotStore.readLatestOrderBookSummary(instrumentId) ??
-      this.viewingCache.readLatestOrderBookSummary(instrumentId)
-    );
-  }
-
-  getRecentLiquidations(instrumentId: string, limit = 100): readonly LiquidationRecord[] {
-    if (limit <= 0) {
-      return [];
-    }
-    const cached = this.recentLiquidationsByInstrument.get(instrumentId);
-    if (cached && cached.length > 0) {
-      return cached.slice(-limit);
-    }
-    if (this.isArchivedInstrument(instrumentId)) {
-      return this.hotStore.readRecentLiquidations(instrumentId, limit);
-    }
-    return this.viewingCache.readRecentLiquidations(instrumentId, limit);
-  }
-
-  getMicrostructureCoverage(instrumentId: string): MicrostructureCoverageNotice {
-    const instrument = this.instruments.get(instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${instrumentId}`);
-    }
-    const cold = this.manifestStore.getMicrostructureCoverageSummary(instrumentId);
-    const hot = this.hotStore.getMicrostructureTsBounds(instrumentId);
-    const viewing = this.viewingCache.getMicrostructureTsBounds(instrumentId);
-
-    const minDefined = (a: number | undefined, b: number | undefined): number | undefined => {
-      if (a === undefined) return b;
-      if (b === undefined) return a;
-      return Math.min(a, b);
-    };
-    const maxDefined = (a: number | undefined, b: number | undefined): number | undefined => {
-      if (a === undefined) return b;
-      if (b === undefined) return a;
-      return Math.max(a, b);
-    };
-
-    const earliestLiquidationTs = minDefined(
-      minDefined(cold.earliestLiquidationTs, hot.earliestLiquidationTs),
-      viewing.earliestLiquidationTs,
-    );
-    const latestLiquidationTs = maxDefined(
-      maxDefined(cold.latestLiquidationTs, hot.latestLiquidationTs),
-      viewing.latestLiquidationTs,
-    );
-    const earliestOrderBookTs = minDefined(
-      minDefined(cold.earliestOrderBookTs, hot.earliestOrderBookTs),
-      viewing.earliestOrderBookTs,
-    );
-    const latestOrderBookTs = maxDefined(
-      maxDefined(cold.latestOrderBookTs, hot.latestOrderBookTs),
-      viewing.latestOrderBookTs,
-    );
-
-    let liquidationNote: string;
-    let orderBookNote: string;
-    if (instrument.venue === BINANCE_VENUE) {
-      liquidationNote =
-        "Binance WS forceOrder (exchange-throttled 1 msg/sec/symbol, no official historical backfill); archived from local collection start.";
-      orderBookNote =
-        "Binance L2 depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
-    } else if (instrument.venue === OKX_VENUE) {
-      liquidationNote =
-        "OKX WS liquidation-orders + recent REST backfill; archived from local collection start.";
-      orderBookNote =
-        "OKX L2 books depth summary; 1s live stream, persisted at 1m UTC buckets from local collection start.";
-    } else {
-      liquidationNote = `${instrument.venue} liquidations; archived from local collection start.`;
-      orderBookNote = `${instrument.venue} L2 orderbook summary; persisted at 1m UTC buckets from local collection start.`;
-    }
-
-    return MicrostructureCoverageNoticeSchema.parse({
-      instrumentId: instrument.instrumentId,
-      venue: instrument.venue,
-      ...(earliestLiquidationTs !== undefined ? { earliestLiquidationTs } : {}),
-      ...(latestLiquidationTs !== undefined ? { latestLiquidationTs } : {}),
-      ...(earliestOrderBookTs !== undefined ? { earliestOrderBookTs } : {}),
-      ...(latestOrderBookTs !== undefined ? { latestOrderBookTs } : {}),
-      liquidationNote,
-      orderBookNote,
-    });
-  }
-
   listVenues(): readonly VenueDescriptor[] {
     return DEFAULT_VENUES;
   }
@@ -2820,56 +2692,6 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
-  private async persistLiquidationForTier(
-    record: LiquidationRecord,
-    target: "hot" | "viewing",
-  ): Promise<void> {
-    this.recordRecentLiquidation(record);
-    for (const listener of this.liquidationListeners) {
-      listener(record);
-    }
-    if (target === "hot") {
-      this.hotStore.appendLiquidation(record);
-      await this.maybeAutoFlush();
-    } else {
-      this.viewingCache.appendLiquidation(record);
-    }
-  }
-
-  private async persistOrderBookSummaryForTier(
-    record: OrderBookSummaryRecord,
-    throttleStream: boolean,
-    target: "hot" | "viewing",
-  ): Promise<void> {
-    const prevLatest = this.latestOrderBookByInstrument.get(record.instrumentId);
-    if (
-      !prevLatest ||
-      record.tsEvent > prevLatest.tsEvent ||
-      (record.tsEvent === prevLatest.tsEvent && record.tsAvailable >= prevLatest.tsAvailable)
-    ) {
-      this.latestOrderBookByInstrument.set(record.instrumentId, record);
-    }
-    for (const listener of this.orderBookListeners) {
-      listener(record);
-    }
-
-    if (throttleStream) {
-      const bucket = Math.floor(record.tsEvent / 60_000);
-      const prevBucket = this.throttledOrderBookBuckets.get(record.instrumentId);
-      if (prevBucket !== undefined && bucket <= prevBucket) {
-        return;
-      }
-      this.throttledOrderBookBuckets.set(record.instrumentId, bucket);
-    }
-
-    if (target === "hot") {
-      this.hotStore.appendOrderBookSummary(record);
-      await this.maybeAutoFlush();
-    } else {
-      this.viewingCache.appendOrderBookSummary(record);
-    }
-  }
-
   async ingestBar(bar: BarRecord): Promise<void> {
     this.assertWritable("ingestBar");
     const parsed = BarRecordSchema.parse(bar);
@@ -2913,68 +2735,6 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
     await this.persistDerivativeForTier(parsed, options.throttleStream === true, "hot");
-  }
-
-  private recordRecentLiquidation(record: LiquidationRecord): void {
-    const list = this.recentLiquidationsByInstrument.get(record.instrumentId) ?? [];
-    const targetKey = liquidationDedupKey(record);
-    const existingIdx = list.findIndex((item) => liquidationDedupKey(item) === targetKey);
-    if (existingIdx >= 0) {
-      const prev = list[existingIdx]!;
-      if (
-        record.tsAvailable > prev.tsAvailable ||
-        (record.tsAvailable === prev.tsAvailable &&
-          (record.revision ?? 1) >= (prev.revision ?? 1))
-      ) {
-        list[existingIdx] = record;
-      }
-    } else {
-      list.push(record);
-    }
-    list.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
-    if (list.length > 500) {
-      list.splice(0, list.length - 500);
-    }
-    this.recentLiquidationsByInstrument.set(record.instrumentId, list);
-  }
-
-  async ingestLiquidation(record: LiquidationRecord): Promise<void> {
-    this.assertWritable("ingestLiquidation");
-    const parsed = LiquidationRecordSchema.parse(record);
-    const instrument = this.instruments.get(parsed.instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
-    }
-    if (
-      !this.integrityGuard.validateLiquidation(parsed, instrument, {
-        isRealtime: false,
-      })
-    ) {
-      return;
-    }
-    await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
-    await this.persistLiquidationForTier(parsed, "hot");
-  }
-
-  async ingestOrderBookSummary(
-    record: OrderBookSummaryRecord,
-    options: { readonly throttleStream?: boolean } = {},
-  ): Promise<void> {
-    this.assertWritable("ingestOrderBookSummary");
-    const parsed = OrderBookSummaryRecordSchema.parse(record);
-    const instrument = this.instruments.get(parsed.instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${parsed.instrumentId}`);
-    }
-    if (
-      !this.integrityGuard.validateOrderBookSummary(parsed, instrument, {
-        isRealtime: options.throttleStream === true,
-      })
-    ) {
-      return;
-    }
-    await this.promoteToArchivedDataset(parsed.instrumentId, "manual_ingest");
-    await this.persistOrderBookSummaryForTier(parsed, options.throttleStream === true, "hot");
   }
 
   private deriveAuthoritativeCoverageFromBars(
@@ -3200,43 +2960,6 @@ export class TalariaDataFoundation implements DataFoundation {
         this.viewingCache.appendDerivatives(derivs);
       }
       derivativesIngested = derivs.length;
-
-      if (instrument.contractType === "perpetual") {
-        if (this.feed.fetchRecentLiquidations) {
-          try {
-            const liqs = await this.feed.fetchRecentLiquidations(instrument, options);
-            for (const liq of liqs) {
-              const parsedLiq = LiquidationRecordSchema.parse(liq);
-              if (
-                this.integrityGuard.validateLiquidation(parsedLiq, instrument, {
-                  isRealtime: false,
-                })
-              ) {
-                await this.persistLiquidationForTier(parsedLiq, target);
-              }
-            }
-          } catch {
-            // Non-fatal: liquidation REST backfill may be unavailable
-          }
-        }
-        if (this.feed.fetchOrderBookSummary) {
-          try {
-            const summary = await this.feed.fetchOrderBookSummary(instrument);
-            if (summary) {
-              const parsedOb = OrderBookSummaryRecordSchema.parse(summary);
-              if (
-                this.integrityGuard.validateOrderBookSummary(parsedOb, instrument, {
-                  isRealtime: false,
-                })
-              ) {
-                await this.persistOrderBookSummaryForTier(parsedOb, true, target);
-              }
-            }
-          } catch {
-            // Non-fatal: orderbook REST snapshot may be unavailable
-          }
-        }
-      }
     }
 
     if (target === "hot") {
@@ -3860,13 +3583,7 @@ export class TalariaDataFoundation implements DataFoundation {
       ? AbortSignal.any([this.closeAbortController.signal, signal])
       : this.closeAbortController.signal;
 
-    // Liquidations are event-driven and sparse in quiet markets — monitor WS connectivity/reconnects only, never silent stalls.
-    const staleTimeoutMs =
-      kind === "derivatives"
-        ? this.derivStaleTimeoutMs
-        : kind === "orderbook_summary"
-          ? this.orderBookStaleTimeoutMs
-          : 0;
+    const staleTimeoutMs = kind === "derivatives" ? this.derivStaleTimeoutMs : 0;
 
     while (!this.closed && !effectiveSignal.aborted) {
       if (reconnectAttempt === 0 || shouldEmitReconnectStatus) {
@@ -4060,128 +3777,6 @@ export class TalariaDataFoundation implements DataFoundation {
         await sleepWithAbort(backoff, effectiveSignal);
       }
     }
-  }
-
-  async *subscribeLiquidations(
-    instrumentId: string,
-    signal?: AbortSignal,
-  ): AsyncIterable<LiquidationRecord> {
-    this.assertOpen();
-    const instrument = this.instruments.get(instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${instrumentId}`);
-    }
-    if (instrument.contractType === "spot") {
-      return;
-    }
-
-    const seenKeys = new BoundedDedupSet(5_000);
-    if (this.feed.fetchRecentLiquidations) {
-      try {
-        const recent = await this.feed.fetchRecentLiquidations(instrument);
-        for (const rec of recent) {
-          if (signal?.aborted || this.closed) {
-            return;
-          }
-          const parsedRec = LiquidationRecordSchema.parse(rec);
-          if (
-            this.integrityGuard.validateLiquidation(parsedRec, instrument, {
-              isRealtime: false,
-            }) &&
-            seenKeys.add(liquidationDedupKey(parsedRec))
-          ) {
-            await this.persistLiquidationForTier(
-              parsedRec,
-              this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
-            );
-          }
-        }
-      } catch {
-        // Non-fatal: live stream proceeds even if initial REST seed fails
-      }
-    }
-
-    const streamFn = this.feed.streamLiquidations;
-    if (!streamFn) {
-      return;
-    }
-    yield* this.runSupervisedStream(
-      `liq:${instrumentId}`,
-      instrument,
-      "liquidations",
-      (sig, onConnected) => streamFn.call(this.feed, instrument, sig, { onConnected }),
-      (record) =>
-        this.persistLiquidationForTier(
-          LiquidationRecordSchema.parse(record),
-          this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
-        ),
-      signal,
-      (record) => {
-        const parsedRec = LiquidationRecordSchema.parse(record);
-        return (
-          this.integrityGuard.validateLiquidation(parsedRec, instrument, {
-            isRealtime: true,
-          }) && seenKeys.add(liquidationDedupKey(parsedRec))
-        );
-      },
-    );
-  }
-
-  async *subscribeOrderBookSummaries(
-    instrumentId: string,
-    signal?: AbortSignal,
-  ): AsyncIterable<OrderBookSummaryRecord> {
-    this.assertOpen();
-    const instrument = this.instruments.get(instrumentId);
-    if (!instrument) {
-      throw new Error(`Unknown instrumentId: ${instrumentId}`);
-    }
-
-    if (this.feed.fetchOrderBookSummary) {
-      try {
-        const initial = await this.feed.fetchOrderBookSummary(instrument);
-        if (initial && !signal?.aborted && !this.closed) {
-          const parsedOb = OrderBookSummaryRecordSchema.parse(initial);
-          if (
-            this.integrityGuard.validateOrderBookSummary(parsedOb, instrument, {
-              isRealtime: false,
-            })
-          ) {
-            await this.persistOrderBookSummaryForTier(
-              parsedOb,
-              true,
-              this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
-            );
-          }
-        }
-      } catch {
-        // Non-fatal: live stream proceeds even if initial REST snapshot fails
-      }
-    }
-
-    const streamFn = this.feed.streamOrderBookSummaries;
-    if (!streamFn) {
-      return;
-    }
-    yield* this.runSupervisedStream(
-      `ob:${instrumentId}`,
-      instrument,
-      "orderbook_summary",
-      (sig) => streamFn.call(this.feed, instrument, sig),
-      (record) =>
-        this.persistOrderBookSummaryForTier(
-          OrderBookSummaryRecordSchema.parse(record),
-          true,
-          this.isArchivedInstrument(instrumentId) ? "hot" : "viewing",
-        ),
-      signal,
-      (record) =>
-        this.integrityGuard.validateOrderBookSummary(
-          OrderBookSummaryRecordSchema.parse(record),
-          instrument,
-          { isRealtime: true },
-        ),
-    );
   }
 
   subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent> {
@@ -4804,8 +4399,6 @@ export class TalariaDataFoundation implements DataFoundation {
     this.flushQueue = run.catch(() => ({
       flushedBars: 0,
       flushedDerivatives: 0,
-      flushedLiquidations: 0,
-      flushedOrderBookSummaries: 0,
       partitions: [],
     }));
     return run;
@@ -4814,20 +4407,11 @@ export class TalariaDataFoundation implements DataFoundation {
   private async performFlush(): Promise<FlushResult> {
     const hotBars = this.hotStore.readAllBarsForFlush();
     const hotDerivs = this.hotStore.readAllDerivativesForFlush();
-    const hotLiqs = this.hotStore.readAllLiquidationsForFlush();
-    const hotObs = this.hotStore.readAllOrderBookSummariesForFlush();
 
-    if (
-      hotBars.length === 0 &&
-      hotDerivs.length === 0 &&
-      hotLiqs.length === 0 &&
-      hotObs.length === 0
-    ) {
+    if (hotBars.length === 0 && hotDerivs.length === 0) {
       return {
         flushedBars: 0,
         flushedDerivatives: 0,
-        flushedLiquidations: 0,
-        flushedOrderBookSummaries: 0,
         partitions: [],
       };
     }
@@ -4920,34 +4504,11 @@ export class TalariaDataFoundation implements DataFoundation {
         return this.coldStore.exportDerivativesPartition(inst, kind, mk, rows, createdTs, gran);
       },
     );
-    const flushedLiqRowIds = await flushBucketedRows(
-      hotLiqs,
-      (row) => ({
-        instrumentId: row.record.instrumentId,
-        subKey: "raw" as const,
-        monthKey: utcMonthKey(row.record.tsEvent),
-      }),
-      (inst, _subKey, mk, rows) =>
-        this.coldStore.exportLiquidationsPartition(inst, mk, rows, createdTs),
-    );
-    const flushedObRowIds = await flushBucketedRows(
-      hotObs,
-      (row) => ({
-        instrumentId: row.record.instrumentId,
-        subKey: "1m" as const,
-        monthKey: utcMonthKey(row.record.tsEvent),
-      }),
-      (inst, _subKey, mk, rows) =>
-        this.coldStore.exportOrderBookSummariesPartition(inst, mk, rows, createdTs),
-    );
-
     this.hotStore.commitFlushWithManifest(
       this.manifestStore.dbPath,
       createdPartitions,
       flushedBarRowIds,
       flushedDerivRowIds,
-      flushedLiqRowIds,
-      flushedObRowIds,
     );
     this.checkHotBacklog();
 
@@ -4958,8 +4519,6 @@ export class TalariaDataFoundation implements DataFoundation {
     return {
       flushedBars: flushedBarRowIds.length,
       flushedDerivatives: flushedDerivRowIds.length,
-      flushedLiquidations: flushedLiqRowIds.length,
-      flushedOrderBookSummaries: flushedObRowIds.length,
       partitions: createdPartitions,
     };
   }
@@ -5059,15 +4618,11 @@ export class TalariaDataFoundation implements DataFoundation {
       () => ({
         flushedBars: 0,
         flushedDerivatives: 0,
-        flushedLiquidations: 0,
-        flushedOrderBookSummaries: 0,
         partitions: [],
       }),
       () => ({
         flushedBars: 0,
         flushedDerivatives: 0,
-        flushedLiquidations: 0,
-        flushedOrderBookSummaries: 0,
         partitions: [],
       }),
     );
@@ -5146,8 +4701,6 @@ export class TalariaDataFoundation implements DataFoundation {
     parsed: PitQueryOptions,
     instrument: Instrument,
   ): Promise<PointInTimeView> {
-    const wantLiq = parsed.includeLiquidations ?? parsed.includeDerivatives;
-    const wantOb = parsed.includeOrderBookSummaries ?? parsed.includeDerivatives;
     const archived = this.isArchivedInstrument(parsed.instrumentId);
 
     const sessionBars = this.getSessionHistoryHotRows(
@@ -5179,12 +4732,6 @@ export class TalariaDataFoundation implements DataFoundation {
         : [];
       const mergedViewingDerivs =
         sessionDerivs.length > 0 ? [...viewingDerivs, ...sessionDerivs] : viewingDerivs;
-      const viewingLiqs = wantLiq
-        ? this.viewingCache.readLiquidationsForQuery(parsed.instrumentId, parsed.cutoffTs)
-        : [];
-      const viewingObs = wantOb
-        ? this.viewingCache.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
-        : [];
 
       return this.coldStore.queryPit(
         parsed,
@@ -5193,10 +4740,6 @@ export class TalariaDataFoundation implements DataFoundation {
         [],
         mergedViewingBars,
         mergedViewingDerivs,
-        [],
-        [],
-        viewingLiqs,
-        viewingObs,
       );
     }
 
@@ -5213,20 +4756,6 @@ export class TalariaDataFoundation implements DataFoundation {
           maxMinTsAvailable: parsed.cutoffTs,
         })
       : [];
-    const liqPartitions = wantLiq
-      ? this.manifestStore.listActivePartitions({
-          dataKind: "liquidations",
-          instrumentId: parsed.instrumentId,
-          maxMinTsAvailable: parsed.cutoffTs,
-        })
-      : [];
-    const obPartitions = wantOb
-      ? this.manifestStore.listActivePartitions({
-          dataKind: "orderbook_summary",
-          instrumentId: parsed.instrumentId,
-          maxMinTsAvailable: parsed.cutoffTs,
-        })
-      : [];
 
     const hotBars = this.hotStore.readBarsForQuery(
       parsed.instrumentId,
@@ -5239,12 +4768,6 @@ export class TalariaDataFoundation implements DataFoundation {
       : [];
     const mergedHotDerivs =
       sessionDerivs.length > 0 ? [...hotDerivs, ...sessionDerivs] : hotDerivs;
-    const hotLiqs = wantLiq
-      ? this.hotStore.readLiquidationsForQuery(parsed.instrumentId, parsed.cutoffTs)
-      : [];
-    const hotObs = wantOb
-      ? this.hotStore.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
-      : [];
 
     this.activeColdQueryCount += 1;
     try {
@@ -5255,10 +4778,6 @@ export class TalariaDataFoundation implements DataFoundation {
         derivPartitions,
         mergedHotBars,
         mergedHotDerivs,
-        liqPartitions,
-        obPartitions,
-        hotLiqs,
-        hotObs,
       );
     } finally {
       this.activeColdQueryCount = Math.max(0, this.activeColdQueryCount - 1);
@@ -5783,7 +5302,6 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const wantDerivatives = parsed.includeDerivatives ?? true;
     const want1m = parsed.includeExecutionBars1m ?? true;
-    const wantOb = parsed.includeOrderBookSummaries ?? false;
     const archived = this.isArchivedInstrument(parsed.instrumentId);
 
     const sessionPrimaryBars = this.getSessionHistoryHotRows(
@@ -5824,15 +5342,11 @@ export class TalariaDataFoundation implements DataFoundation {
       const viewingDerivs = wantDerivatives
         ? this.viewingCache.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
         : [];
-      const viewingObs = wantOb
-        ? this.viewingCache.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
-        : [];
 
       return this.coldStore.queryRange(parsed, instrument, {
         primaryBarPartitions: [],
         execution1mPartitions: [],
         derivPartitions: [],
-        obPartitions: [],
         hotPrimaryBars:
           sessionPrimaryBars.length > 0
             ? [...viewingPrimary, ...sessionPrimaryBars]
@@ -5840,7 +5354,6 @@ export class TalariaDataFoundation implements DataFoundation {
         hot1mBars: session1mBars.length > 0 ? [...viewing1m, ...session1mBars] : viewing1m,
         hotDerivatives:
           sessionDerivs.length > 0 ? [...viewingDerivs, ...sessionDerivs] : viewingDerivs,
-        hotOrderBookSummaries: viewingObs,
       });
     }
 
@@ -5866,13 +5379,6 @@ export class TalariaDataFoundation implements DataFoundation {
           maxMinTsAvailable: parsed.cutoffTs,
         })
       : [];
-    const obPartitions = wantOb
-      ? this.manifestStore.listActivePartitions({
-          dataKind: "orderbook_summary",
-          instrumentId: parsed.instrumentId,
-          maxMinTsAvailable: parsed.cutoffTs,
-        })
-      : [];
 
     const hotPrimaryBars = this.hotStore.readBarsForQuery(
       parsed.instrumentId,
@@ -5886,9 +5392,6 @@ export class TalariaDataFoundation implements DataFoundation {
     const hotDerivs = wantDerivatives
       ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
-    const hotObs = wantOb
-      ? this.hotStore.readOrderBookSummariesForQuery(parsed.instrumentId, parsed.cutoffTs)
-      : [];
 
     this.activeColdQueryCount += 1;
     try {
@@ -5896,7 +5399,6 @@ export class TalariaDataFoundation implements DataFoundation {
         primaryBarPartitions,
         execution1mPartitions,
         derivPartitions,
-        obPartitions,
         hotPrimaryBars:
           sessionPrimaryBars.length > 0
             ? [...hotPrimaryBars, ...sessionPrimaryBars]
@@ -5904,7 +5406,6 @@ export class TalariaDataFoundation implements DataFoundation {
         hot1mBars: session1mBars.length > 0 ? [...hot1mBars, ...session1mBars] : hot1mBars,
         hotDerivatives:
           sessionDerivs.length > 0 ? [...hotDerivs, ...sessionDerivs] : hotDerivs,
-        hotOrderBookSummaries: hotObs,
       });
     } finally {
       this.activeColdQueryCount = Math.max(0, this.activeColdQueryCount - 1);

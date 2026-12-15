@@ -15,9 +15,7 @@ import type {
   DerivativeRecord,
   DownloadJob,
   FeedStreamStatus,
-  LiquidationRecord,
   MarketTickEvent,
-  OrderBookSummaryRecord,
   Timeframe,
 } from "./market.js";
 import type { SystemAnomalyAction, SystemAnomalyRecord, SystemHealthSummary } from "./health.js";
@@ -48,16 +46,6 @@ export type CoreEvent =
       readonly type: "market.derivative";
       readonly tsUtc: number;
       readonly record: DerivativeRecord;
-    }
-  | {
-      readonly type: "market.liquidation";
-      readonly tsUtc: number;
-      readonly record: LiquidationRecord;
-    }
-  | {
-      readonly type: "market.orderbook_summary";
-      readonly tsUtc: number;
-      readonly record: OrderBookSummaryRecord;
     }
   | {
       readonly type: "market.bars_backfilled";

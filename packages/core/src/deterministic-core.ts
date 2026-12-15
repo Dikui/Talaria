@@ -393,8 +393,6 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly streamRetryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly managedBarStreams = new Map<string, () => void>();
   private readonly managedDerivStreams = new Map<string, AbortController>();
-  private readonly managedLiqStreams = new Map<string, AbortController>();
-  private readonly managedOrderBookStreams = new Map<string, AbortController>();
   private focusedStreamTargets: readonly {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
@@ -512,29 +510,6 @@ export class DeterministicCore implements DeterministicCorePort {
         }),
       );
     }
-    if (this.dataFoundation.onLiquidationTick) {
-      this.foundationUnsubscribers.push(
-        this.dataFoundation.onLiquidationTick((record) => {
-          this.eventStreamImpl.emit({
-            type: "market.liquidation",
-            tsUtc: this.now(),
-            record,
-          });
-        }),
-      );
-    }
-    if (this.dataFoundation.onOrderBookSummaryTick) {
-      this.foundationUnsubscribers.push(
-        this.dataFoundation.onOrderBookSummaryTick((record) => {
-          this.eventStreamImpl.emit({
-            type: "market.orderbook_summary",
-            tsUtc: this.now(),
-            record,
-          });
-          this.executionEngine?.processOrderBookSummary(record);
-        }),
-      );
-    }
     if (this.dataFoundation.onBarsBackfilled) {
       this.foundationUnsubscribers.push(
         this.dataFoundation.onBarsBackfilled((payload) => {
@@ -646,14 +621,6 @@ export class DeterministicCore implements DeterministicCorePort {
       ac.abort();
     }
     this.managedDerivStreams.clear();
-    for (const ac of this.managedLiqStreams.values()) {
-      ac.abort();
-    }
-    this.managedLiqStreams.clear();
-    for (const ac of this.managedOrderBookStreams.values()) {
-      ac.abort();
-    }
-    this.managedOrderBookStreams.clear();
     for (const stream of this.activeStreams) {
       stream.abort();
     }
@@ -1272,15 +1239,11 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const desiredPerpInstruments = new Set<string>();
-    const desiredOrderBookInstruments = new Set<string>();
     for (const target of desiredBars.values()) {
       const inst = this.dataFoundation.instruments.get(target.instrumentId);
       if (!inst) continue;
       if (inst.contractType === "perpetual") {
         desiredPerpInstruments.add(inst.instrumentId);
-      }
-      if (inst.contractType === "perpetual" || inst.contractType === "spot") {
-        desiredOrderBookInstruments.add(inst.instrumentId);
       }
     }
 
@@ -1289,20 +1252,6 @@ export class DeterministicCore implements DeterministicCorePort {
       desiredPerpInstruments,
       this.dataFoundation.subscribeDerivatives
         ? (instId, signal) => this.dataFoundation.subscribeDerivatives!(instId, undefined, signal)
-        : undefined,
-    );
-    this.reconcileInstrumentSubscriptionMap(
-      this.managedLiqStreams,
-      desiredPerpInstruments,
-      this.dataFoundation.subscribeLiquidations
-        ? (instId, signal) => this.dataFoundation.subscribeLiquidations!(instId, signal)
-        : undefined,
-    );
-    this.reconcileInstrumentSubscriptionMap(
-      this.managedOrderBookStreams,
-      desiredOrderBookInstruments,
-      this.dataFoundation.subscribeOrderBookSummaries
-        ? (instId, signal) => this.dataFoundation.subscribeOrderBookSummaries!(instId, signal)
         : undefined,
     );
   }
@@ -1565,8 +1514,6 @@ export class DeterministicCore implements DeterministicCorePort {
         parameterSource,
         bars: baseView.bars,
         derivatives: baseView.derivatives,
-        liquidations: baseView.liquidations ?? [],
-        orderBookSummaries: baseView.orderBookSummaries ?? [],
         seriesByPlugin,
         seriesMetaByPlugin,
         instances,
@@ -1684,8 +1631,6 @@ export class DeterministicCore implements DeterministicCorePort {
         cutoffTs,
         limitBars,
         includeDerivatives: false,
-        includeLiquidations: false,
-        includeOrderBookSummaries: false,
         ...(strictCutoff ? { strictCutoff: true } : {}),
       });
       extraTimeframeBars[extraTf] = extraView.bars;
@@ -1939,8 +1884,6 @@ export class DeterministicCore implements DeterministicCorePort {
     const computablePlugins: Array<(typeof enabledPlugins)[number]> = [];
     const allowAux = options.includeDerivatives ?? true;
     let needDerivatives = false;
-    let needLiquidations = false;
-    let needOrderBook = false;
 
     for (const entry of enabledPlugins) {
       try {
@@ -1953,18 +1896,8 @@ export class DeterministicCore implements DeterministicCorePort {
         if (allowAux) {
           if (reqs === undefined) {
             needDerivatives = true;
-            needLiquidations = true;
-            needOrderBook = true;
-          } else {
-            if ((reqs.derivativeKinds?.length ?? 0) > 0) {
-              needDerivatives = true;
-            }
-            if (reqs.microstructureKinds?.includes("liquidations")) {
-              needLiquidations = true;
-            }
-            if (reqs.microstructureKinds?.includes("orderbook_summary")) {
-              needOrderBook = true;
-            }
+          } else if ((reqs.derivativeKinds?.length ?? 0) > 0) {
+            needDerivatives = true;
           }
         }
         computablePlugins.push(entry);
@@ -2000,8 +1933,6 @@ export class DeterministicCore implements DeterministicCorePort {
       cutoffTs,
       limitBars,
       includeDerivatives: needDerivatives,
-      includeLiquidations: needLiquidations,
-      includeOrderBookSummaries: needOrderBook,
       ...(options.strictCutoff ? { strictCutoff: true } : {}),
     });
     const view = await this.attachExtraTimeframeBars(
@@ -2331,8 +2262,6 @@ export class DeterministicCore implements DeterministicCorePort {
           cutoffTs: tick.tsAvailable,
           limitBars: this.defaultLimitBars,
           includeDerivatives: true,
-          includeLiquidations: true,
-          includeOrderBookSummaries: true,
         },
         "ALERT_TRIGGER",
         { pluginContext },

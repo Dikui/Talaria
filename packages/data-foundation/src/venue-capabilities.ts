@@ -168,24 +168,8 @@ export const BINANCE_DATA_CAPABILITY: VenueDataCapability = VenueDataCapabilityS
       summaryNote: "5m global account L/S ratio since 2020-09-01; 15m..1d recent 30d via REST.",
     },
   ],
-  microstructure: [
-    {
-      kind: "liquidations",
-      realtimeOnly: true,
-      includedInHistoricalDownload: false,
-      persistedForEvidenceSnapshot: true,
-      note: "Realtime forceOrder stream only (1 msg/sec/symbol throttled); excluded from historical download management.",
-    },
-    {
-      kind: "orderbook_summary",
-      realtimeOnly: true,
-      includedInHistoricalDownload: false,
-      persistedForEvidenceSnapshot: true,
-      note: "Realtime L2 depth summary (1m persisted snapshots); excluded from historical download management.",
-    },
-  ],
   summaryNote:
-    "Binance: multi-year 15-timeframe klines, mark/index/premium & taker buy/sell since 2019-09; 5m OI & L/S ratios since 2020-09 (15m..1d recent 30d); liquidations & orderbook_summary realtime-only.",
+    "Binance: multi-year 15-timeframe klines, mark/index/premium & taker buy/sell since 2019-09; 5m OI & L/S ratios since 2020-09 (15m..1d recent 30d).",
 });
 
 export const OKX_DATA_CAPABILITY: VenueDataCapability = VenueDataCapabilitySchema.parse({
@@ -290,24 +274,8 @@ export const OKX_DATA_CAPABILITY: VenueDataCapability = VenueDataCapabilitySchem
       summaryNote: "Capped at 1,440 points per period: 5m(5d), 1H(60d), 1D(1440d).",
     },
   ],
-  microstructure: [
-    {
-      kind: "liquidations",
-      realtimeOnly: true,
-      includedInHistoricalDownload: false,
-      persistedForEvidenceSnapshot: true,
-      note: "Realtime WS liquidation stream only; excluded from historical download management.",
-    },
-    {
-      kind: "orderbook_summary",
-      realtimeOnly: true,
-      includedInHistoricalDownload: false,
-      persistedForEvidenceSnapshot: true,
-      note: "Realtime L2 depth summary (1m persisted snapshots); excluded from historical download management.",
-    },
-  ],
   summaryNote:
-    "OKX: multi-year 14-timeframe klines & mark/index/premium, funding; OI/top-L/S/taker 5m..1D (1,440 pts/period); global L/S 5m/1H/1D; liquidations & orderbook_summary realtime-only.",
+    "OKX: multi-year 14-timeframe klines & mark/index/premium, funding; OI/top-L/S/taker 5m..1D (1,440 pts/period); global L/S 5m/1H/1D.",
 });
 
 export const ACTIVE_VENUE_CAPABILITIES: readonly VenueDataCapability[] = [

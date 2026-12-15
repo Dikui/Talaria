@@ -5,10 +5,7 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
   type LocalDatasetSummary,
-  type MicrostructureCoverageNotice,
-  type OrderBookSummaryRecord,
   type ResearchCoverageWarning,
   type Timeframe,
   type VenueDataCapability,
@@ -45,25 +42,14 @@ const BUILTIN_PLUGIN_DATA_REQUIREMENTS: Readonly<Record<string, PluginDataRequir
     prefersBarTakerBuyVolume: true,
     derivativeKinds: ["taker_buy_volume", "taker_sell_volume"],
   },
-  "indicator.liquidation-flow": {
-    requiresPerpetual: true,
-    microstructureKinds: ["liquidations"],
-  },
-  "indicator.orderbook-liquidity": {
-    requiresPerpetual: true,
-    microstructureKinds: ["orderbook_summary"],
-  },
 };
 
 export interface AggregatedPluginRequirements {
   readonly allPluginIds: readonly string[];
   readonly derivativePluginIds: ReadonlyMap<DerivativeKind, readonly string[]>;
-  readonly microstructurePluginIds: ReadonlyMap<"liquidations" | "orderbook_summary", readonly string[]>;
   readonly takerBarPluginIds: readonly string[];
   readonly extraTimeframes: readonly Timeframe[];
   readonly needsDerivatives: boolean;
-  readonly needsLiquidations: boolean;
-  readonly needsOrderBookSummaries: boolean;
 }
 
 function addToMapSet<K>(map: Map<K, Set<string>>, key: K, pluginId: string): void {
@@ -76,7 +62,7 @@ function addToMapSet<K>(map: Map<K, Set<string>>, key: K, pluginId: string): voi
 }
 
 /**
- * Resolves required derivative, bar taker-volume, and microstructure inputs
+ * Resolves required derivative and bar taker-volume inputs
  * across selected plugins from manifest metadata (with built-in plugin fallback).
  */
 export function resolvePluginDataRequirements(
@@ -85,7 +71,6 @@ export function resolvePluginDataRequirements(
 ): AggregatedPluginRequirements {
   const allPluginIds: string[] = [];
   const derivMap = new Map<DerivativeKind, Set<string>>();
-  const microMap = new Map<"liquidations" | "orderbook_summary", Set<string>>();
   const takerBarPluginIds: string[] = [];
   const extraTimeframesSet = new Set<Timeframe>();
 
@@ -123,21 +108,11 @@ export function resolvePluginDataRequirements(
         addToMapSet(derivMap, kind, pluginId);
       }
     }
-
-    if (reqs.microstructureKinds) {
-      for (const microKind of reqs.microstructureKinds) {
-        addToMapSet(microMap, microKind, pluginId);
-      }
-    }
   }
 
   const derivativePluginIds = new Map<DerivativeKind, readonly string[]>();
   for (const [k, v] of derivMap.entries()) {
     derivativePluginIds.set(k, Array.from(v));
-  }
-  const microstructurePluginIds = new Map<"liquidations" | "orderbook_summary", readonly string[]>();
-  for (const [k, v] of microMap.entries()) {
-    microstructurePluginIds.set(k, Array.from(v));
   }
 
   const extraTimeframes = TIMEFRAMES.filter((tf) => extraTimeframesSet.has(tf));
@@ -145,12 +120,9 @@ export function resolvePluginDataRequirements(
   return {
     allPluginIds,
     derivativePluginIds,
-    microstructurePluginIds,
     takerBarPluginIds,
     extraTimeframes,
     needsDerivatives: derivativePluginIds.size > 0 || takerBarPluginIds.length > 0,
-    needsLiquidations: microstructurePluginIds.has("liquidations"),
-    needsOrderBookSummaries: microstructurePluginIds.has("orderbook_summary"),
   };
 }
 
@@ -257,44 +229,6 @@ function resolveDerivativeLocalBounds(
   return { hasLocal: true, earliestTs, latestTs };
 }
 
-function resolveMicrostructureLocalBounds(
-  instrumentId: string,
-  kind: "liquidations" | "orderbook_summary",
-  records: readonly (LiquidationRecord | OrderBookSummaryRecord)[],
-  notice: MicrostructureCoverageNotice | undefined,
-): {
-  readonly hasLocal: boolean;
-  readonly earliestTs?: number;
-  readonly latestTs?: number;
-} {
-  let earliestTs: number | undefined;
-  let latestTs: number | undefined;
-  let count = 0;
-  for (const rec of records) {
-    if (rec.instrumentId !== instrumentId) {
-      continue;
-    }
-    count += 1;
-    earliestTs = earliestTs === undefined ? rec.tsEvent : Math.min(earliestTs, rec.tsEvent);
-    latestTs = latestTs === undefined ? rec.tsEvent : Math.max(latestTs, rec.tsEvent);
-  }
-
-  if (count === 0 && notice && notice.instrumentId === instrumentId) {
-    const nEarliest =
-      kind === "liquidations" ? notice.earliestLiquidationTs : notice.earliestOrderBookTs;
-    const nLatest =
-      kind === "liquidations" ? notice.latestLiquidationTs : notice.latestOrderBookTs;
-    if (nEarliest !== undefined && nLatest !== undefined) {
-      return { hasLocal: true, earliestTs: nEarliest, latestTs: nLatest };
-    }
-  }
-
-  if (count === 0) {
-    return { hasLocal: false };
-  }
-  return { hasLocal: true, earliestTs, latestTs };
-}
-
 export interface EvaluateScanCoverageParams {
   readonly instrument: Instrument;
   readonly timeframe: Timeframe;
@@ -303,13 +237,10 @@ export interface EvaluateScanCoverageParams {
   readonly allBars: readonly BarRecord[];
   readonly scanBars: readonly BarRecord[];
   readonly discoveryDerivatives: readonly DerivativeRecord[];
-  readonly discoveryLiquidations: readonly LiquidationRecord[];
-  readonly discoveryOrderBookSummaries: readonly OrderBookSummaryRecord[];
   readonly requirements: AggregatedPluginRequirements;
   readonly venueCapability: VenueDataCapability | null;
   readonly localDataset: LocalDatasetSummary | undefined;
   readonly isArchived: boolean | undefined;
-  readonly microstructureCoverage: MicrostructureCoverageNotice | undefined;
   readonly referenceNowTs: number;
 }
 
@@ -327,13 +258,10 @@ export function evaluateScanCoverage(params: EvaluateScanCoverageParams): Resear
     allBars,
     scanBars,
     discoveryDerivatives,
-    discoveryLiquidations,
-    discoveryOrderBookSummaries,
     requirements,
     venueCapability,
     localDataset,
     isArchived,
-    microstructureCoverage,
     referenceNowTs,
   } = params;
 
@@ -574,43 +502,6 @@ export function evaluateScanCoverage(params: EvaluateScanCoverageParams): Resear
           ? { venueMaxLookbackDays: effectiveLookbackDays }
           : {}),
         message: `Local ${kind} coverage for ${instrument.instrumentId} [${localBounds.earliestTs !== undefined ? formatUtcDate(localBounds.earliestTs) : "?"}..${localBounds.latestTs !== undefined ? formatUtcDate(localBounds.latestTs) : "?"}] does not cover requested scan [${formatUtcDate(startTs)}..${formatUtcDate(endTs)}].`,
-      });
-    }
-  }
-
-  // 4. Realtime-only microstructure coverage checks (liquidations & orderbook_summary)
-  for (const microKind of ["liquidations", "orderbook_summary"] as const) {
-    const pluginIds = requirements.microstructurePluginIds.get(microKind);
-    if (!pluginIds || pluginIds.length === 0) {
-      continue;
-    }
-    const localMicro = resolveMicrostructureLocalBounds(
-      instrument.instrumentId,
-      microKind,
-      microKind === "liquidations" ? discoveryLiquidations : discoveryOrderBookSummaries,
-      microstructureCoverage,
-    );
-    const trailingTol = Math.max(tfMs, 60_000);
-    const coversMicroWindow =
-      localMicro.hasLocal &&
-      localMicro.earliestTs !== undefined &&
-      localMicro.latestTs !== undefined &&
-      localMicro.earliestTs <= firstBarCloseExclusive &&
-      localMicro.latestTs + trailingTol >= endTs;
-
-    if (!coversMicroWindow) {
-      warnings.push({
-        code: "REALTIME_ONLY_MICROSTRUCTURE",
-        severity: "warning",
-        instrumentId: instrument.instrumentId,
-        venue: instrument.venue,
-        dataKind: microKind,
-        pluginIds: [...pluginIds],
-        requestedStartTs: startTs,
-        requestedEndTs: endTs,
-        ...(localMicro.earliestTs !== undefined ? { localEarliestTs: localMicro.earliestTs } : {}),
-        ...(localMicro.latestTs !== undefined ? { localLatestTs: localMicro.latestTs } : {}),
-        message: `${microKind} is realtime-only (excluded from historical download management); local snapshots for ${instrument.instrumentId} do not fully cover [${formatUtcDate(startTs)}..${formatUtcDate(endTs)}].`,
       });
     }
   }

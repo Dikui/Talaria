@@ -35,12 +35,9 @@ import type {
   IncrementalSyncResult,
   Instrument,
   InstrumentCatalog,
-  LiquidationRecord,
   LocalDatasetSummary,
   LocalTimeframeCoverage,
   MarketTickEvent,
-  MicrostructureCoverageNotice,
-  OrderBookSummaryRecord,
   SyncLocalDatasetsInput,
   Timeframe,
   VenueDataCapability,
@@ -117,19 +114,6 @@ export interface DataFoundationPort {
       readonly reason: "warmup" | "history";
     }) => void,
   ): () => void;
-  subscribeLiquidations?(
-    instrumentId: string,
-    signal?: { readonly aborted: boolean },
-  ): AsyncIterable<LiquidationRecord>;
-  subscribeOrderBookSummaries?(
-    instrumentId: string,
-    signal?: { readonly aborted: boolean },
-  ): AsyncIterable<OrderBookSummaryRecord>;
-  getLatestOrderBookSummary?(instrumentId: string): OrderBookSummaryRecord | null;
-  getRecentLiquidations?(instrumentId: string, limit?: number): readonly LiquidationRecord[];
-  getMicrostructureCoverage?(instrumentId: string): MicrostructureCoverageNotice;
-  onLiquidationTick?(listener: (record: LiquidationRecord) => void): () => void;
-  onOrderBookSummaryTick?(listener: (record: OrderBookSummaryRecord) => void): () => void;
   enqueueDownloadJob?(input: CreateDownloadJobInput): Promise<DownloadJob>;
   listDownloadJobs?(): readonly DownloadJob[];
   controlDownloadJob?(

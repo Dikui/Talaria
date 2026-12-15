@@ -1311,8 +1311,6 @@ export class GatewayServer {
         const beforeTs = parseOptionalInt(url.searchParams.get("beforeTs"), "beforeTs");
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
         const includeDerivativesParam = url.searchParams.get("includeDerivatives");
-        const includeLiquidationsParam = url.searchParams.get("includeLiquidations");
-        const includeOrderBookParam = url.searchParams.get("includeOrderBookSummaries");
         const result = await this.gateway.queryMarketData(ctx, {
           instrumentId,
           timeframe,
@@ -1325,12 +1323,6 @@ export class GatewayServer {
           ...(limitBars !== undefined ? { limitBars } : {}),
           ...(includeDerivativesParam !== null
             ? { includeDerivatives: includeDerivativesParam !== "false" }
-            : {}),
-          ...(includeLiquidationsParam !== null
-            ? { includeLiquidations: includeLiquidationsParam === "true" }
-            : {}),
-          ...(includeOrderBookParam !== null
-            ? { includeOrderBookSummaries: includeOrderBookParam === "true" }
             : {}),
         });
         sendJson(res, 200, result);
@@ -1408,14 +1400,6 @@ export class GatewayServer {
         const instrumentId = parseRequiredStringParam(url, "instrumentId");
         const latest = await this.gateway.getLatestDerivatives(ctx, instrumentId);
         sendJson(res, 200, latest);
-        return;
-      }
-
-      if (method === "GET" && pathname === "/api/microstructure/latest") {
-        const instrumentId = parseRequiredStringParam(url, "instrumentId");
-        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
-        const state = await this.gateway.getMicrostructureState(ctx, instrumentId, limit);
-        sendJson(res, 200, state);
         return;
       }
 
@@ -1643,12 +1627,6 @@ export class GatewayServer {
             limitBars: typeof body.limitBars === "number" ? body.limitBars : 200,
             includeDerivatives:
               typeof body.includeDerivatives === "boolean" ? body.includeDerivatives : true,
-            ...(typeof body.includeLiquidations === "boolean"
-              ? { includeLiquidations: body.includeLiquidations }
-              : {}),
-            ...(typeof body.includeOrderBookSummaries === "boolean"
-              ? { includeOrderBookSummaries: body.includeOrderBookSummaries }
-              : {}),
           },
           (body.reason as SnapshotReason | undefined) ?? "MANUAL_VIEW",
           hasFreezeOptions ? freezeOptions : undefined,

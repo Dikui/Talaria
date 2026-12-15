@@ -4,9 +4,7 @@ import type {
   DerivativeRecord,
   HealthReporter,
   Instrument,
-  LiquidationRecord,
   MarketTickEvent,
-  OrderBookSummaryRecord,
   Timeframe,
 } from "@talaria/types";
 import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
@@ -113,46 +111,6 @@ export class MultiVenueMarketFeed implements MarketFeed {
       return (async function* () {})();
     }
     return target.streamDerivatives(instrument, kinds, signal);
-  }
-
-  fetchRecentLiquidations(
-    instrument: Instrument,
-    options?: HistoricalQueryOptions,
-  ): Promise<readonly LiquidationRecord[]> {
-    return (
-      this.feedForVenue(instrument.venue).fetchRecentLiquidations?.(instrument, options) ??
-      Promise.resolve([])
-    );
-  }
-
-  fetchOrderBookSummary(instrument: Instrument): Promise<OrderBookSummaryRecord | null> {
-    return (
-      this.feedForVenue(instrument.venue).fetchOrderBookSummary?.(instrument) ??
-      Promise.resolve(null)
-    );
-  }
-
-  streamLiquidations(
-    instrument: Instrument,
-    signal?: AbortSignal,
-    options?: { readonly onConnected?: () => void },
-  ): AsyncIterable<LiquidationRecord> {
-    const target = this.feedForVenue(instrument.venue);
-    if (!target.streamLiquidations) {
-      return (async function* () {})();
-    }
-    return target.streamLiquidations(instrument, signal, options);
-  }
-
-  streamOrderBookSummaries(
-    instrument: Instrument,
-    signal?: AbortSignal,
-  ): AsyncIterable<OrderBookSummaryRecord> {
-    const target = this.feedForVenue(instrument.venue);
-    if (!target.streamOrderBookSummaries) {
-      return (async function* () {})();
-    }
-    return target.streamOrderBookSummaries(instrument, signal);
   }
 
   discoverInstruments(venue: string): Promise<readonly Instrument[]> {

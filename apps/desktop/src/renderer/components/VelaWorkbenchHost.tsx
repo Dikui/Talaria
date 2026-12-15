@@ -1588,16 +1588,12 @@ export function VelaWorkbenchHost({
     }
   }, [activeCellId, marketDataSubpanesProp]);
 
-  // Sync live bars & Category 1 microstructure feeds from WorkbenchContext into raw market-data subpanes.
+  // Sync live bars & Category 1 derivatives feeds from WorkbenchContext into raw market-data subpanes.
   useEffect(() => {
     if (!workbenchCtx || workbenchCtx.focusedReplay || snapshotReplayState.active) return;
     bridgeRef.current?.syncMarketData(workbenchCtx.instrumentId, workbenchCtx.timeframe, {
       bars: workbenchCtx.bars,
       ...(workbenchCtx.derivatives ? { derivatives: workbenchCtx.derivatives } : {}),
-      ...(workbenchCtx.liquidations ? { liquidations: workbenchCtx.liquidations } : {}),
-      ...(workbenchCtx.orderBookSummaries
-        ? { orderBookSummaries: workbenchCtx.orderBookSummaries }
-        : {}),
     });
   }, [
     snapshotReplayState.active,
@@ -1606,8 +1602,6 @@ export function VelaWorkbenchHost({
     workbenchCtx?.derivatives,
     workbenchCtx?.focusedReplay,
     workbenchCtx?.instrumentId,
-    workbenchCtx?.liquidations,
-    workbenchCtx?.orderBookSummaries,
     workbenchCtx?.timeframe,
   ]);
 

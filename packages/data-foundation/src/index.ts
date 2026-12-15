@@ -64,8 +64,6 @@ export {
   HotStore,
   type HotBarRow,
   type HotDerivativeRow,
-  type HotLiquidationRow,
-  type HotOrderBookSummaryRow,
   type HotStoreStats,
 } from "./hot-store.js";
 export {
@@ -85,10 +83,8 @@ export {
   type HistoricalQueryOptions,
   type MarketFeed,
   type RawFundingRateEntry,
-  type RawLiquidationEntry,
   type RawOhlcvTuple,
   type RawOpenInterestEntry,
-  type RawOrderBookSnapshot,
   type WebSocketLike,
 } from "./market-feed.js";
 export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
@@ -107,24 +103,14 @@ export {
   DEFAULT_FUTURE_EVENT_TS_TOLERANCE_MS,
   DEFAULT_SPIKE_MARK_DIVERGENCE_PCT,
   DEFAULT_SPIKE_MOVE_THRESHOLD_PCT,
-  OrderBookIntegrityTracker,
   checkBarHardOhlcInvariants,
   checkBarUnconfirmedPriceSpike,
   checkBarVolumeInconsistent,
   checkFutureEventTs,
-  checkOrderBookHardInvariants,
   type DataIntegrityGuardOptions,
   type DataIntegrityThresholds,
   type PriceSpikeCheckResult,
 } from "./data-integrity.js";
-export {
-  extractOrderBookSummary,
-  extractOrderBookSummaryWithReason,
-  type ExtractOrderBookSummaryParams,
-  type OrderBookRejectionDetail,
-  type OrderBookRejectionReason,
-  type OrderBookSummaryResult,
-} from "./orderbook-summary.js";
 export { SnapshotStore } from "./snapshot-store.js";
 export {
   ConnectProxyAgent,

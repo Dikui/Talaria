@@ -481,7 +481,7 @@ export function registerMcpResourcesAndPrompts(
         : `First call get_active_wakeup_focus({ markRead: true }) (or read resource talaria://focus/active) to inspect the active wakeupId, then call get_aggregated_context({ wakeupId }).`;
       const questionLine = args.focusQuestion
         ? `Trader question: ${args.focusQuestion}`
-        : "Summarize price action, plugin indicators/structures, 3-source overlays/alerts, and derivatives/microstructure posture.";
+        : "Summarize price action, plugin indicators/structures, 3-source overlays/alerts, and derivatives posture.";
       return {
         description: "Analyze a Talaria WakeupEvent context cleanly in 1-2 round trips.",
         messages: [

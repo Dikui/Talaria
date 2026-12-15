@@ -8,16 +8,10 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
   type MarketTickEvent,
-  type OrderBookSummaryRecord,
 } from "@talaria/types";
 import { barCloseTs } from "./decimal-normalize.js";
 import { extractVenueFromInstrumentId } from "./health-probes.js";
-import type {
-  OrderBookRejectionDetail,
-  OrderBookSummaryResult,
-} from "./orderbook-summary.js";
 
 const SafeDecimal = Decimal.clone({
   precision: 34,
@@ -129,25 +123,6 @@ export function checkBarVolumeInconsistent(bar: BarRecord): string | null {
     if (tbv.gt(volume)) {
       return `takerBuyVolume (${bar.takerBuyVolume}) exceeds bar volume (${bar.volume}) on ${bar.instrumentId} (${bar.timeframe})`;
     }
-  }
-  return null;
-}
-
-/**
- * Checks hard OrderBookSummary invariants (`bestBid > 0`, `bestAsk > 0`, `bestAsk >= bestBid`)
- * using `decimal.js`.
- */
-export function checkOrderBookHardInvariants(record: OrderBookSummaryRecord): string | null {
-  const bestBid = parseSafeDecimal(record.bestBid);
-  const bestAsk = parseSafeDecimal(record.bestAsk);
-  if (!bestBid || !bestAsk) {
-    return `Non-finite BBO in orderbook summary for ${record.instrumentId}`;
-  }
-  if (bestBid.lte(ZERO_DEC) || bestAsk.lte(ZERO_DEC)) {
-    return `Non-positive BBO in orderbook summary for ${record.instrumentId} (bestBid=${record.bestBid}, bestAsk=${record.bestAsk})`;
-  }
-  if (bestAsk.lt(bestBid)) {
-    return `Crossed order book for ${record.instrumentId}: bestAsk (${record.bestAsk}) < bestBid (${record.bestBid})`;
   }
   return null;
 }
@@ -309,94 +284,6 @@ interface SpikeStreakState {
   preSpikeClose?: DecimalStr;
 }
 
-/**
- * Stateful per-stream tracker for raw L2 order book extraction rejections and recovery
- * (`DATA_BOOK_CROSSED_OR_EMPTY`) used by exchange feed adapters.
- */
-export class OrderBookIntegrityTracker {
-  private readonly states = new Map<string, StreakState>();
-  private readonly cleanRecordsToResolve: number;
-
-  constructor(cleanRecordsToResolve = DEFAULT_CLEAN_RECORDS_TO_RESOLVE_HARD) {
-    this.cleanRecordsToResolve = Math.max(1, cleanRecordsToResolve);
-  }
-
-  handleExtractionResult(
-    result: OrderBookSummaryResult,
-    instrument: Instrument,
-    health: HealthReporter,
-    nowTs: number,
-  ): OrderBookSummaryRecord | null {
-    const streamKey = `ob:${instrument.instrumentId}`;
-    let state = this.states.get(streamKey);
-    if (!state) {
-      state = { active: false, cleanStreak: 0 };
-      this.states.set(streamKey, state);
-    }
-
-    if (!result.ok) {
-      state.active = true;
-      state.cleanStreak = 0;
-      this.reportRejection(result.rejection, instrument.venue, health, nowTs);
-      return null;
-    }
-
-    if (state.active) {
-      state.cleanStreak += 1;
-      if (state.cleanStreak >= this.cleanRecordsToResolve) {
-        state.active = false;
-        state.cleanStreak = 0;
-        health.resolveAnomaly({
-          code: "DATA_BOOK_CROSSED_OR_EMPTY",
-          venue: instrument.venue,
-          instrumentId: instrument.instrumentId,
-          streamKey,
-          immediate: true,
-          ts: nowTs,
-          reason: "consecutive_valid_orderbooks",
-        });
-      }
-    }
-    return result.summary;
-  }
-
-  reportRejection(
-    rejection: OrderBookRejectionDetail,
-    venue: string | undefined,
-    health: HealthReporter,
-    nowTs: number,
-  ): void {
-    const resolvedVenue = venue ?? extractVenueFromInstrumentId(rejection.instrumentId);
-    const streamKey = `ob:${rejection.instrumentId}`;
-    let state = this.states.get(streamKey);
-    if (!state) {
-      state = { active: true, cleanStreak: 0 };
-      this.states.set(streamKey, state);
-    } else {
-      state.active = true;
-      state.cleanStreak = 0;
-    }
-    health.reportAnomaly({
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
-      category: "data_integrity",
-      severity: "error",
-      sourceLayer: "data-foundation",
-      ...(resolvedVenue !== undefined ? { venue: resolvedVenue } : {}),
-      instrumentId: rejection.instrumentId,
-      streamKey,
-      ts: nowTs,
-      message: rejection.message,
-      metadata: {
-        reason: rejection.reason,
-        tsEvent: rejection.tsEvent,
-        tsAvailable: rejection.tsAvailable,
-        ...(rejection.bestBid !== undefined ? { bestBid: rejection.bestBid } : {}),
-        ...(rejection.bestAsk !== undefined ? { bestAsk: rejection.bestAsk } : {}),
-      },
-    });
-  }
-}
-
 export interface DataIntegrityGuardOptions extends DataIntegrityThresholds {
   readonly health: HealthReporter;
   readonly now: () => number;
@@ -425,7 +312,6 @@ export class DataIntegrityGuard {
   private readonly markRefMaxAgeMs: number;
 
   private readonly ohlcStates = new Map<string, StreakState>();
-  private readonly bookStates = new Map<string, StreakState>();
   private readonly futureTsStates = new Map<string, StreakState>();
   private readonly spikeStates = new Map<string, SpikeStreakState>();
   private readonly volumeStates = new Map<string, StreakState>();
@@ -809,103 +695,6 @@ export class DataIntegrityGuard {
       metadata: {
         kind: "derivatives",
         derivativeKind: record.kind,
-        tsEvent: record.tsEvent,
-        nowTs,
-        toleranceMs: this.futureEventTsToleranceMs,
-      },
-    });
-    if (!futureOk) {
-      return false;
-    }
-
-    return true;
-  }
-
-  validateLiquidation(
-    record: LiquidationRecord,
-    instrument: Instrument | undefined,
-    _options: { readonly isRealtime: boolean },
-  ): boolean {
-    const nowTs = this.now();
-    const venue = instrument?.venue ?? extractVenueFromInstrumentId(record.instrumentId);
-    const streamKey = `liq:${record.instrumentId}`;
-
-    const futureErr = checkFutureEventTs(
-      record.tsEvent,
-      nowTs,
-      this.futureEventTsToleranceMs,
-    );
-    const futureOk = this.recordHardCheck({
-      stateMap: this.futureTsStates,
-      code: "DATA_FUTURE_EVENT_TS",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: futureErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_timestamps",
-      metadata: {
-        kind: "liquidations",
-        tsEvent: record.tsEvent,
-        nowTs,
-        toleranceMs: this.futureEventTsToleranceMs,
-      },
-    });
-    if (!futureOk) {
-      return false;
-    }
-
-    return true;
-  }
-
-  validateOrderBookSummary(
-    record: OrderBookSummaryRecord,
-    instrument: Instrument | undefined,
-    _options: { readonly isRealtime: boolean },
-  ): boolean {
-    const nowTs = this.now();
-    const venue = instrument?.venue ?? extractVenueFromInstrumentId(record.instrumentId);
-    const streamKey = `ob:${record.instrumentId}`;
-
-    const bookErr = checkOrderBookHardInvariants(record);
-    const bookOk = this.recordHardCheck({
-      stateMap: this.bookStates,
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: bookErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_orderbooks",
-      metadata: {
-        tsEvent: record.tsEvent,
-        bestBid: record.bestBid,
-        bestAsk: record.bestAsk,
-      },
-    });
-    if (!bookOk) {
-      return false;
-    }
-
-    const futureErr = checkFutureEventTs(
-      record.tsEvent,
-      nowTs,
-      this.futureEventTsToleranceMs,
-    );
-    const futureOk = this.recordHardCheck({
-      stateMap: this.futureTsStates,
-      code: "DATA_FUTURE_EVENT_TS",
-      venue,
-      instrumentId: record.instrumentId,
-      streamKey,
-      errorMessage: futureErr,
-      countTowardResolve: true,
-      nowTs,
-      resolveReason: "consecutive_valid_timestamps",
-      metadata: {
-        kind: "orderbook_summary",
         tsEvent: record.tsEvent,
         nowTs,
         toleranceMs: this.futureEventTsToleranceMs,

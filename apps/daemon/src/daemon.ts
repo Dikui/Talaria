@@ -25,8 +25,6 @@ import {
 } from "@talaria/gateway";
 import {
   buildDefaultDemoFixtures,
-  buildDemoLiquidation,
-  buildDemoOrderBookSummary,
   buildDemoTick,
   createDemoHealthFaultController,
   type DemoHealthFaultController,
@@ -129,13 +127,6 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     onDerivativeTick: (listener) => dataFoundation.onDerivativeTick(listener),
     onBarsBackfilled: (listener) => dataFoundation.onBarsBackfilled(listener),
     onDerivativesBackfilled: (listener) => dataFoundation.onDerivativesBackfilled(listener),
-    subscribeLiquidations: () => forbidWrite("subscribeLiquidations"),
-    subscribeOrderBookSummaries: () => forbidWrite("subscribeOrderBookSummaries"),
-    getLatestOrderBookSummary: (id) => dataFoundation.getLatestOrderBookSummary(id),
-    getRecentLiquidations: (id, limit) => dataFoundation.getRecentLiquidations(id, limit),
-    getMicrostructureCoverage: (id) => dataFoundation.getMicrostructureCoverage(id),
-    onLiquidationTick: (listener) => dataFoundation.onLiquidationTick(listener),
-    onOrderBookSummaryTick: (listener) => dataFoundation.onOrderBookSummaryTick(listener),
     enqueueDownloadJob: () => forbidWrite("enqueueDownloadJob"),
     listDownloadJobs: () => dataFoundation.listDownloadJobs(),
     controlDownloadJob: () => forbidWrite("controlDownloadJob"),
@@ -370,19 +361,6 @@ export async function startTalariaDaemon(
 
   try {
     if (options.demoFixtures) {
-      if (
-        !options.fixtureFilePath &&
-        !options.fixturePayload &&
-        demoBundle?.payload.orderBookSummaries
-      ) {
-        const sortedSummaries = [...demoBundle.payload.orderBookSummaries].sort(
-          (a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable,
-        );
-        for (const summary of sortedSummaries) {
-          await dataFoundation.ingestOrderBookSummary(summary, { throttleStream: true });
-        }
-      }
-
       for (const id of ["BINANCE:BTC-USDT-PERP", "BTC-USDT-PERP"] as const) {
         await dataFoundation.backfill({
           instrumentId: id,
@@ -442,31 +420,12 @@ export async function startTalariaDaemon(
             "BINANCE:BTC-USDT-PERP",
           );
           const legacyTick = buildDemoTick(step, demoBundle.lastBtcBarTs, lastAnchor, "BTC-USDT-PERP");
-          const obSummary = buildDemoOrderBookSummary(
-            step,
-            demoBundle.lastBtcBarTs,
-            binanceTick.bar.close,
-            "BINANCE:BTC-USDT-PERP",
-          );
-          const maybeLiq =
-            step % 3 === 0
-              ? buildDemoLiquidation(
-                  step,
-                  demoBundle.lastBtcBarTs,
-                  binanceTick.bar.close,
-                  "BINANCE:BTC-USDT-PERP",
-                )
-              : null;
           step += 1;
           if (binanceTick.isBarClosed) {
             lastAnchor = binanceTick.bar.close;
           }
           fixtureFeed?.pushTick(binanceTick);
           fixtureFeed?.pushTick(legacyTick);
-          fixtureFeed?.pushOrderBookSummary(obSummary);
-          if (maybeLiq) {
-            fixtureFeed?.pushLiquidation(maybeLiq);
-          }
         }, tickIntervalMs);
         demoTimer.unref();
       }

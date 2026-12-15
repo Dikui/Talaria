@@ -465,7 +465,7 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
   });
 
   // Scale: medium | Kind: regression | Provenance: P0-2-maxEventTs
-  it("enforces inclusive maxEventTs across hot-only fast-path and DuckDB cold/hot bars, derivatives, liquidations, and orderbook_summary", async () => {
+  it("enforces inclusive maxEventTs across hot-only fast-path and DuckDB cold/hot bars and derivatives", async () => {
     const dataDir = makeTempDataDir();
     const m15Ms = 900_000;
     const t0 = 1_700_000_000_000;
@@ -489,51 +489,8 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     await foundation.ingestDerivative(
       makeDeriv({ kind: "funding_rate", tsEvent: t2, tsAvailable: t2 + 1_000, value: "0.0003" }),
     );
-    await foundation.ingestLiquidation({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent: t0 + 5_000,
-      tsAvailable: t0 + 6_000,
-      side: "long",
-      price: assertDecimalStr("50000"),
-      qty: assertDecimalStr("1"),
-      notional: assertDecimalStr("50000"),
-      source: "ws",
-      eventId: "liq-0",
-    });
-    await foundation.ingestLiquidation({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent: t2 + 5_000,
-      tsAvailable: t2 + 6_000,
-      side: "short",
-      price: assertDecimalStr("50200"),
-      qty: assertDecimalStr("2"),
-      notional: assertDecimalStr("100400"),
-      source: "ws",
-      eventId: "liq-2",
-    });
-    const makeOb = (tsEvent: number, tsAvailable: number, bid: string) => ({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent,
-      tsAvailable,
-      bestBid: assertDecimalStr(bid),
-      bestAsk: assertDecimalStr("50010"),
-      spreadBps: assertDecimalStr("2"),
-      bidDepth05Pct: assertDecimalStr("100000"),
-      askDepth05Pct: assertDecimalStr("100000"),
-      obi05Pct: assertDecimalStr("0"),
-      bidDepth20Pct: assertDecimalStr("200000"),
-      askDepth20Pct: assertDecimalStr("200000"),
-      obi20Pct: assertDecimalStr("0"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr(bid),
-      bidWallNotional: assertDecimalStr("50000"),
-      askWallPrice: assertDecimalStr("50010"),
-      askWallNotional: assertDecimalStr("50000"),
-    });
-    await foundation.ingestOrderBookSummary(makeOb(t0 + 10_000, t0 + 10_100, "50000"));
-    await foundation.ingestOrderBookSummary(makeOb(t2 + 10_000, t2 + 10_100, "50200"));
 
-    // 1. Hot-only fast-path (includeDerivatives: false, no liquidations/orderbook)
+    // 1. Hot-only fast-path (includeDerivatives: false)
     const hotFast = await foundation.queryPit({
       instrumentId: "BTC-USDT-PERP",
       timeframe: "15m",
@@ -541,12 +498,10 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
       maxEventTs: t1,
       limitBars: 10,
       includeDerivatives: false,
-      includeLiquidations: false,
-      includeOrderBookSummaries: false,
     });
     expect(hotFast.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
 
-    // 2. Hot DuckDB path across bars, derivatives, liquidations, orderbook_summary
+    // 2. Hot DuckDB path across bars and derivatives
     const hotFull = await foundation.queryPit({
       instrumentId: "BTC-USDT-PERP",
       timeframe: "15m",
@@ -554,13 +509,9 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
       maxEventTs: t1,
       limitBars: 10,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     expect(hotFull.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
     expect(hotFull.derivatives.map((d) => d.tsEvent)).toEqual([t0]);
-    expect(hotFull.liquidations?.map((l) => l.eventId)).toEqual(["liq-0"]);
-    expect(hotFull.orderBookSummaries?.map((ob) => ob.tsEvent)).toEqual([t0 + 10_000]);
 
     // 3. Cold Parquet + DuckDB path after flushColdStore
     await foundation.flushColdStore();
@@ -571,13 +522,9 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
       maxEventTs: t1,
       limitBars: 10,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     expect(coldFull.bars.map((b) => b.tsEvent)).toEqual([t0, t1]);
     expect(coldFull.derivatives.map((d) => d.tsEvent)).toEqual([t0]);
-    expect(coldFull.liquidations?.map((l) => l.eventId)).toEqual(["liq-0"]);
-    expect(coldFull.orderBookSummaries?.map((ob) => ob.tsEvent)).toEqual([t0 + 10_000]);
 
     // Unbounded maxEventTs still sees t2 since ts_available <= cutoffTs
     const unbounded = await foundation.queryPit({
@@ -586,11 +533,9 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
       cutoffTs: cutoff,
       limitBars: 10,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     expect(unbounded.bars.map((b) => b.tsEvent)).toEqual([t0, t1, t2]);
-    expect(unbounded.liquidations?.map((l) => l.eventId)).toEqual(["liq-0", "liq-2"]);
+    expect(unbounded.derivatives.map((d) => d.tsEvent)).toEqual([t0, t2]);
 
     await foundation.close();
   });

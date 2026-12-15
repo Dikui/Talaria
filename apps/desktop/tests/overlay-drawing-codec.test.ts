@@ -137,30 +137,7 @@ describe("overlay-drawing-codec", () => {
     });
   });
 
-  it("keeps microstructure primitives and confluence bands read-only", () => {
-    const wall = makeOverlay({
-      overlayId: "wall-1",
-      kind: "zone",
-      source: "SCRIPT",
-      pluginId: "indicator.orderbook-liquidity",
-      geometry: {
-        kind: "zone",
-        upperPrice: assertDecimalStr("68000"),
-        lowerPrice: assertDecimalStr("67900"),
-        startTs: 1_700_000_000_000,
-      },
-    });
-    const liq = makeOverlay({
-      overlayId: "liq-1",
-      kind: "annotation",
-      source: "SCRIPT",
-      pluginId: "indicator.liquidation-flow",
-      geometry: {
-        kind: "annotation",
-        anchor: { ts: 1_700_000_000_000, price: assertDecimalStr("67000") },
-        text: "LIQ $250K",
-      },
-    });
+  it("keeps confluence bands read-only", () => {
     const band = makeOverlay({
       overlayId: "band-1",
       kind: "confluence_band",
@@ -184,12 +161,8 @@ describe("overlay-drawing-codec", () => {
       },
     });
 
-    expect(isEditableDrawingOverlay(wall)).toBe(false);
-    expect(isEditableDrawingOverlay(liq)).toBe(false);
     expect(isEditableDrawingOverlay(band)).toBe(false);
     expect(isEditableDrawingOverlay(detLevel)).toBe(true);
-    expect(overlayToSerializedDrawing(wall)).toBeNull();
-    expect(overlayToSerializedDrawing(liq)).toBeNull();
     expect(overlayToSerializedDrawing(band)).toBeNull();
   });
 

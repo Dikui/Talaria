@@ -506,11 +506,11 @@ describe("@talaria/health SystemHealthMonitor", () => {
 
     // Hard data integrity error -> pauseAlerts: true
     monitor.reportAnomaly({
-      code: "DATA_BOOK_CROSSED_OR_EMPTY",
+      code: "DATA_BAR_OHLC_INVALID",
       category: "data_integrity",
       severity: "error",
       sourceLayer: "data-foundation",
-      message: "bestAsk < bestBid",
+      message: "high < low",
       venue: "okx",
       instrumentId: "OKX:ETH-USDT-PERP",
     });

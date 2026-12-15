@@ -11,8 +11,6 @@ import {
   type DerivativeRecord,
   type HealthReporter,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -281,100 +279,7 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
     await foundation.close();
   });
 
-  it("reports and resolves DATA_BOOK_CROSSED_OR_EMPTY across Binance/OKX feed callers and ingestOrderBookSummary", async () => {
-    const spy = new SpyHealthReporter();
-    let clock = 1_700_000_000_000;
-    let crossed = true;
-
-    const binanceFetch: BinanceFetchLike = async () =>
-      makeOkxRes(
-        crossed
-          ? { bids: [["50010", "1"]], asks: [["50000", "1"]], T: clock }
-          : { bids: [["49990", "1"]], asks: [["50000", "1"]], T: clock },
-      );
-
-    const okxFetch: OkxFetchLike = async () =>
-      makeOkxRes({
-        code: "0",
-        data: [
-          crossed
-            ? { bids: [], asks: [["50000", "1"]], ts: String(clock) }
-            : { bids: [["49990", "1"]], asks: [["50000", "1"]], ts: String(clock) },
-        ],
-      });
-
-    const binanceFeed = new CcxtBinanceUsdmFeed({
-      fetchFn: binanceFetch,
-      health: spy,
-      now: () => clock,
-    });
-    const okxFeed = new CcxtOkxFeed({
-      fetchFn: okxFetch,
-      health: spy,
-      now: () => clock,
-    });
-
-    const dataDir = makeTempDir();
-    const foundation = new TalariaDataFoundation({
-      dataDir,
-      health: spy,
-      now: () => clock,
-    });
-    const binanceInst = foundation.instruments.get(BINANCE_PERP_ID)!;
-    const okxInst = foundation.instruments.get(OKX_PERP_ID)!;
-
-    expect(await binanceFeed.fetchOrderBookSummary(binanceInst)).toBeNull();
-    expect(await okxFeed.fetchOrderBookSummary(okxInst)).toBeNull();
-
-    const bookReports = spy.reports.filter((r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY");
-    expect(bookReports).toHaveLength(2);
-    expect(bookReports.some((r) => r.venue === "binance" && r.metadata?.reason === "crossed_book")).toBe(true);
-    expect(bookReports.some((r) => r.venue === "okx" && r.metadata?.reason === "empty_bids")).toBe(true);
-
-    // 5 consecutive valid books resolve both venues
-    crossed = false;
-    for (let i = 0; i < 5; i += 1) {
-      clock += 1_000;
-      expect(await binanceFeed.fetchOrderBookSummary(binanceInst)).not.toBeNull();
-      expect(await okxFeed.fetchOrderBookSummary(okxInst)).not.toBeNull();
-    }
-    const feedResolves = spy.resolves.filter((r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY");
-    expect(feedResolves).toHaveLength(2);
-
-    // Also test direct ingestOrderBookSummary hard rejection on crossed summary
-    const badSummary: OrderBookSummaryRecord = {
-      instrumentId: BINANCE_PERP_ID,
-      tsEvent: clock,
-      tsAvailable: clock + 10,
-      bestBid: assertDecimalStr("50010"),
-      bestAsk: assertDecimalStr("50000"),
-      spreadBps: assertDecimalStr("0"),
-      bidDepth05Pct: assertDecimalStr("1000"),
-      askDepth05Pct: assertDecimalStr("1000"),
-      obi05Pct: assertDecimalStr("0"),
-      bidDepth20Pct: assertDecimalStr("2000"),
-      askDepth20Pct: assertDecimalStr("2000"),
-      obi20Pct: assertDecimalStr("0"),
-      wallBandPct: assertDecimalStr("0.05"),
-      bidWallPrice: assertDecimalStr("50000"),
-      bidWallNotional: assertDecimalStr("1000"),
-      askWallPrice: assertDecimalStr("50000"),
-      askWallNotional: assertDecimalStr("1000"),
-    };
-    await foundation.ingestOrderBookSummary(badSummary);
-    expect(foundation.getHotStats().hotOrderBookSummaryCount ?? 0).toBe(0);
-    expect(
-      spy.reports.filter(
-        (r) => r.code === "DATA_BOOK_CROSSED_OR_EMPTY" && r.instrumentId === BINANCE_PERP_ID,
-      ),
-    ).toHaveLength(2);
-
-    await binanceFeed.close();
-    await okxFeed.close();
-    await foundation.close();
-  });
-
-  it("hard-rejects DATA_FUTURE_EVENT_TS (> now + 60s) across bars, derivatives, liquidations, and orderbooks, resolving after 5 valid records", async () => {
+  it("hard-rejects DATA_FUTURE_EVENT_TS (> now + 60s) across bars and derivatives, resolving after 5 valid records", async () => {
     const dataDir = makeTempDir();
     const spy = new SpyHealthReporter();
     const nowTs = 1_700_000_000_000;
@@ -396,19 +301,8 @@ describe("Ticket 03 — Data Foundation decimal data-integrity guards", () => {
       tsAvailable: nowTs,
       value: assertDecimalStr("50000"),
     });
-    await foundation.ingestLiquidation({
-      instrumentId: BINANCE_PERP_ID,
-      tsEvent: nowTs + 90_000,
-      tsAvailable: nowTs,
-      side: "long",
-      price: assertDecimalStr("50000"),
-      qty: assertDecimalStr("1"),
-      notional: assertDecimalStr("50000"),
-      source: "ws",
-      eventId: "future-liq",
-    });
 
-    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(3);
+    expect(spy.reports.filter((r) => r.code === "DATA_FUTURE_EVENT_TS")).toHaveLength(2);
     expect(foundation.getHotStats().totalHotCount).toBe(0);
 
     // Exact boundary (now + 60_000) is accepted, and 5 valid bars resolve the bar stream anomaly

@@ -86,8 +86,6 @@ export function canonicalizePitView(view: PointInTimeView): string {
     cutoffTs: view.cutoffTs,
     bars: view.bars,
     derivatives: view.derivatives,
-    liquidations: view.liquidations ?? [],
-    orderBookSummaries: view.orderBookSummaries ?? [],
     ...(view.extraTimeframeBars !== undefined
       ? { extraTimeframeBars: view.extraTimeframeBars }
       : {}),
@@ -127,20 +125,6 @@ export function findPitViolations(view: PointInTimeView, cutoffTs: number): stri
     if (deriv.tsAvailable > cutoffTs) {
       problems.push(
         `derivative ${deriv.kind} tsEvent=${deriv.tsEvent} has tsAvailable=${deriv.tsAvailable} > ${cutoffTs}`,
-      );
-    }
-  }
-  for (const liq of view.liquidations ?? []) {
-    if (liq.tsAvailable > cutoffTs) {
-      problems.push(
-        `liquidation ${liq.side} tsEvent=${liq.tsEvent} has tsAvailable=${liq.tsAvailable} > ${cutoffTs}`,
-      );
-    }
-  }
-  for (const ob of view.orderBookSummaries ?? []) {
-    if (ob.tsAvailable > cutoffTs) {
-      problems.push(
-        `orderbook_summary tsEvent=${ob.tsEvent} has tsAvailable=${ob.tsAvailable} > ${cutoffTs}`,
       );
     }
   }
@@ -188,8 +172,6 @@ export async function attachExtraTimeframeBars(options: {
       ...(maxCloseTs !== undefined && maxCloseTs > 0 ? { maxEventTs: maxCloseTs - 1 } : {}),
       limitBars,
       includeDerivatives: false,
-      includeLiquidations: false,
-      includeOrderBookSummaries: false,
     });
     extraTimeframeBars[extraTf] = extraView.bars;
   }
@@ -235,8 +217,6 @@ export async function executeLookAheadAudit(options: {
     cutoffTs: Number.MAX_SAFE_INTEGER,
     limitBars: Math.max(warmupBars, 1_000_000),
     includeDerivatives: true,
-    includeLiquidations: true,
-    includeOrderBookSummaries: true,
   });
   const { extraTimeframes } = resolvePluginDataRequirements(plugins, request.timeframe);
   const fullView = await attachExtraTimeframeBars({
@@ -279,8 +259,6 @@ export async function executeLookAheadAudit(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     const view = await attachExtraTimeframeBars({
       dataFoundation,
@@ -331,8 +309,6 @@ export async function executeLookAheadAudit(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     const reQueriedView = await attachExtraTimeframeBars({
       dataFoundation,
@@ -420,8 +396,6 @@ export async function executeFutureAppendInvariance(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     const pastView = await attachExtraTimeframeBars({
       dataFoundation: pastDataFoundation,
@@ -435,8 +409,6 @@ export async function executeFutureAppendInvariance(options: {
       cutoffTs,
       limitBars: warmupBars,
       includeDerivatives: true,
-      includeLiquidations: true,
-      includeOrderBookSummaries: true,
     });
     const extView = await attachExtraTimeframeBars({
       dataFoundation: extendedDataFoundation,

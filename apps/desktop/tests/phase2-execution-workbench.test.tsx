@@ -80,9 +80,6 @@ function makeBaseContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     seriesByPlugin: {},
     seriesMetaByPlugin: {},
     latestDerivatives: {},
-    latestOrderBook: null,
-    recentLiquidations: [],
-    microstructureCoverage: null,
     pinnedCollectors: [],
     feedStatuses: [],
     downloadJobs: [],
@@ -380,7 +377,6 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
           benchmarkEquity: assertDecimalStr("10050"),
         },
       ],
-      orderBookCoveragePct: assertDecimalStr("0"),
       warnings: [],
     };
 
@@ -580,7 +576,6 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
           benchmarkEquity: assertDecimalStr("10100"),
         },
       ],
-      orderBookCoveragePct: assertDecimalStr("0"),
       warnings: [],
     };
 
@@ -856,7 +851,6 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
           benchmarkEquity: assertDecimalStr("10100"),
         },
       ],
-      orderBookCoveragePct: assertDecimalStr("0"),
       warnings: [],
     };
 
@@ -1210,7 +1204,6 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
           benchmarkEquity: assertDecimalStr("10050"),
         },
       ],
-      orderBookCoveragePct: assertDecimalStr("0"),
       warnings: [],
     };
 

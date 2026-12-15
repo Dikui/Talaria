@@ -3,8 +3,6 @@ import {
   assertDecimalStr,
   type BarRecord,
   type DerivativeRecord,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
 } from "@talaria/types";
 import {
   buildEffectiveChartSeries,
@@ -45,20 +43,16 @@ describe("market-data-subpanes", () => {
   it("sanitizes market data subpane keys and checks contract availability", () => {
     expect(
       sanitizeMarketDataSubpanes(["ratio", "invalid", "oi", "ratio", 123, "orderbook"]),
-    ).toEqual(["oi", "ratio", "orderbook"]);
+    ).toEqual(["oi", "ratio"]);
     expect(sanitizeMarketDataSubpanes(null)).toEqual([]);
 
     expect(isMarketDataSubpaneAvailable("oi", "perpetual")).toBe(true);
     expect(isMarketDataSubpaneAvailable("rates", "perpetual")).toBe(true);
     expect(isMarketDataSubpaneAvailable("ratio", "perpetual")).toBe(true);
-    expect(isMarketDataSubpaneAvailable("liquidations", "perpetual")).toBe(true);
-    expect(isMarketDataSubpaneAvailable("orderbook", "perpetual")).toBe(true);
 
     expect(isMarketDataSubpaneAvailable("oi", "spot")).toBe(false);
     expect(isMarketDataSubpaneAvailable("rates", "spot")).toBe(false);
     expect(isMarketDataSubpaneAvailable("ratio", "spot")).toBe(false);
-    expect(isMarketDataSubpaneAvailable("liquidations", "spot")).toBe(false);
-    expect(isMarketDataSubpaneAvailable("orderbook", "spot")).toBe(true);
   });
 
   it("strips raw market-data plugin subpanes while preserving formula indicators", () => {
@@ -74,12 +68,6 @@ describe("market-data-subpanes", () => {
         "indicator.perp-derivatives": [
           { tsEvent: bars[0]!.tsEvent, values: { openInterestUsd: assertDecimalStr("1000000") } },
         ],
-        "indicator.liquidation-flow": [
-          { tsEvent: bars[0]!.tsEvent, values: { longLiqNotional: assertDecimalStr("50000") } },
-        ],
-        "indicator.orderbook-liquidity": [
-          { tsEvent: bars[0]!.tsEvent, values: { obi05: assertDecimalStr("0.2") } },
-        ],
       },
       pluginSeriesMetaByPlugin: {
         "indicator.orderflow-cvd": {
@@ -91,15 +79,13 @@ describe("market-data-subpanes", () => {
       },
       enabledSubpanes: [],
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
     });
 
     expect(Object.keys(res.seriesByPlugin)).toEqual(["indicator.orderflow-cvd"]);
     expect(Object.keys(res.seriesMetaByPlugin)).toEqual(["indicator.orderflow-cvd"]);
   });
 
-  it("builds OI, Rates, Ratio, Liquidations, and OrderBook subpanes from raw market records", () => {
+  it("builds OI, Rates, and Ratio subpanes from raw market records", () => {
     const bars = makeBars();
     const derivatives: DerivativeRecord[] = [
       {
@@ -145,49 +131,6 @@ describe("market-data-subpanes", () => {
         value: assertDecimalStr("1.45"),
       },
     ];
-    const liquidations: LiquidationRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: bars[0]!.tsEvent + 10_000,
-        tsAvailable: bars[0]!.tsEvent + 10_100,
-        side: "long",
-        price: assertDecimalStr("50000"),
-        qty: assertDecimalStr("2"),
-        notional: assertDecimalStr("100000"),
-        source: "ws",
-      },
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: bars[0]!.tsEvent + 20_000,
-        tsAvailable: bars[0]!.tsEvent + 20_100,
-        side: "short",
-        price: assertDecimalStr("50100"),
-        qty: assertDecimalStr("1"),
-        notional: assertDecimalStr("50100"),
-        source: "ws",
-      },
-    ];
-    const orderBookSummaries: OrderBookSummaryRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: bars[1]!.tsEvent + 5_000,
-        tsAvailable: bars[1]!.tsEvent + 5_050,
-        bestBid: assertDecimalStr("50099"),
-        bestAsk: assertDecimalStr("50101"),
-        spreadBps: assertDecimalStr("0.4"),
-        bidDepth05Pct: assertDecimalStr("2000000"),
-        askDepth05Pct: assertDecimalStr("1500000"),
-        obi05Pct: assertDecimalStr("14.28"),
-        bidDepth20Pct: assertDecimalStr("5000000"),
-        askDepth20Pct: assertDecimalStr("4500000"),
-        obi20Pct: assertDecimalStr("5.26"),
-        wallBandPct: assertDecimalStr("0.1"),
-        bidWallPrice: assertDecimalStr("50000"),
-        bidWallNotional: assertDecimalStr("900000"),
-        askWallPrice: assertDecimalStr("50200"),
-        askWallNotional: assertDecimalStr("800000"),
-      },
-    ];
 
     const res = buildEffectiveChartSeries({
       bars,
@@ -195,10 +138,8 @@ describe("market-data-subpanes", () => {
       contractType: "perpetual",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
-      enabledSubpanes: ["oi", "rates", "ratio", "liquidations", "orderbook"],
+      enabledSubpanes: ["oi", "rates", "ratio"],
       derivatives,
-      liquidations,
-      orderBookSummaries,
     });
 
     // Bar 0 computes OI USD fallback from open_interest * close (200 * 50050 = 10010000); bar 1 uses open_interest_value
@@ -215,28 +156,17 @@ describe("market-data-subpanes", () => {
       null,
       "1.45",
     ]);
-    expect(res.seriesByPlugin["market-data.liquidations"]?.[0]?.values).toEqual({
-      longLiqNotional: "100000",
-      shortLiqNotional: "50100",
-      netLiqDelta: "-49900",
-    });
-    expect(res.seriesByPlugin["market-data.orderbook"]?.[1]?.values).toEqual({
-      obi05: "14.28",
-      obi20: "5.26",
-    });
 
-    // Spot instrument ignores perpetual-only keys and keeps orderbook
+    // Spot instrument ignores perpetual-only keys
     const spotRes = buildEffectiveChartSeries({
       bars,
       timeframe: "1m",
       contractType: "spot",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
-      enabledSubpanes: ["oi", "rates", "ratio", "liquidations", "orderbook"],
+      enabledSubpanes: ["oi", "rates", "ratio"],
       derivatives,
-      liquidations,
-      orderBookSummaries,
     });
-    expect(Object.keys(spotRes.seriesByPlugin)).toEqual(["market-data.orderbook"]);
+    expect(Object.keys(spotRes.seriesByPlugin)).toEqual([]);
   });
 });

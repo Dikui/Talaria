@@ -45,7 +45,7 @@ export const plugin: TalariaPlugin<{ multiplier?: DecimalStr }> = {
 `;
 
 describe("validateUserPluginSource", () => {
-  it("passes all 20 built-in plugins through all 3 validation gates", async () => {
+  it("passes all 18 built-in plugins through all 3 validation gates", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.resolve(here, "../../../plugins");
     const entryFiles: string[] = [];
@@ -61,7 +61,7 @@ describe("validateUserPluginSource", () => {
       }
     }
 
-    expect(entryFiles).toHaveLength(20);
+    expect(entryFiles).toHaveLength(18);
     for (const file of entryFiles) {
       const source = readFileSync(file, "utf8");
       const report = await validateUserPluginSource(source);

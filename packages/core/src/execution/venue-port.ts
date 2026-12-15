@@ -8,7 +8,6 @@ import {
   type Instrument,
   type LeverageBracket,
   type MarginMode,
-  type OrderBookSummaryRecord,
   type OrderPurpose,
   type OrderSide,
   type OrderType,
@@ -181,7 +180,6 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
   private readonly openOrders = new Map<string, PaperPendingOrder>();
   private readonly latestPriceByInstrument = new Map<string, DecimalStr>();
   private readonly latestMarkByInstrument = new Map<string, DecimalStr>();
-  private readonly latestObByInstrument = new Map<string, OrderBookSummaryRecord>();
   private readonly slippageBps: DecimalStr;
 
   constructor(venue = "paper", slippageBps: DecimalStr = assertDecimalStr("5")) {
@@ -211,15 +209,7 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
     }
   }
 
-  updateOrderBookSummary(record: OrderBookSummaryRecord): void {
-    this.latestObByInstrument.set(record.instrumentId, record);
-  }
-
-  private computeSlippageRate(instrumentId: string): ReturnType<typeof dec> {
-    const ob = this.latestObByInstrument.get(instrumentId);
-    if (ob && dec(ob.spreadBps).gt("0")) {
-      return bpsToRate(ob.spreadBps).dividedBy(dec("2"));
-    }
+  private computeSlippageRate(): ReturnType<typeof dec> {
     return bpsToRate(this.slippageBps);
   }
 
@@ -229,7 +219,7 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
     instrument: Instrument,
   ): { readonly fillPrice: DecimalStr; readonly slippageRate: ReturnType<typeof dec> } {
     const base = dec(basePrice);
-    const rate = this.computeSlippageRate(instrument.instrumentId);
+    const rate = this.computeSlippageRate();
     const raw =
       side === "BUY" ? base.times(dec("1").plus(rate)) : base.times(dec("1").minus(rate));
     const fillPrice = roundPriceToTick(

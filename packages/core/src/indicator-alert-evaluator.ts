@@ -129,8 +129,6 @@ export async function evaluateIndicatorAlertRules(input: {
 
   const extraTimeframesSet = new Set<Timeframe>();
   let needDerivatives = false;
-  let needLiquidations = false;
-  let needOrderBook = false;
   const computableSpecs: ValidatedSeriesSpec[] = [];
 
   for (const spec of specByKey.values()) {
@@ -145,20 +143,8 @@ export async function evaluateIndicatorAlertRules(input: {
           extraTimeframesSet.add(extraTf);
         }
       }
-      if (reqs === undefined) {
+      if (reqs === undefined || (reqs.derivativeKinds?.length ?? 0) > 0) {
         needDerivatives = true;
-        needLiquidations = true;
-        needOrderBook = true;
-      } else {
-        if ((reqs.derivativeKinds?.length ?? 0) > 0) {
-          needDerivatives = true;
-        }
-        if (reqs.microstructureKinds?.includes("liquidations")) {
-          needLiquidations = true;
-        }
-        if (reqs.microstructureKinds?.includes("orderbook_summary")) {
-          needOrderBook = true;
-        }
       }
       computableSpecs.push(spec);
     } catch {
@@ -172,8 +158,6 @@ export async function evaluateIndicatorAlertRules(input: {
     cutoffTs: input.tick.tsAvailable,
     limitBars: input.defaultLimitBars,
     includeDerivatives: needDerivatives,
-    includeLiquidations: needLiquidations,
-    includeOrderBookSummaries: needOrderBook,
     strictCutoff: true,
   });
 

@@ -34,8 +34,6 @@ import type {
   CoreIndicatorPoint,
   DerivativeRecord,
   Instrument,
-  LiquidationRecord,
-  OrderBookSummaryRecord,
   OutputSource,
   PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
@@ -165,36 +163,6 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
       basisBps: { label: "Basis (bps)", pane: "subpane", style: "histogram", subpaneGroup: "rates" },
       fundingBps: { label: "Funding (bps)", pane: "subpane", style: "line", subpaneGroup: "rates" },
       topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line", subpaneGroup: "ratio" },
-    },
-  },
-  {
-    pluginId: "indicator.orderbook-liquidity",
-    defaultTitle: "Order Book Depth & Walls",
-    shortTitle: "OB",
-    paneHint: "new",
-    overlay: false,
-    perpetualOnly: true,
-    defaultSeriesMeta: {
-      obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-      bidDepth05: { label: "Bid Depth ±0.5% ($)", pane: "subpane", style: "line" },
-      askDepth05: { label: "Ask Depth ±0.5% ($)", pane: "subpane", style: "line" },
-      obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
-      bidDepth20: { label: "Bid Depth ±2% ($)", pane: "subpane", style: "line" },
-      askDepth20: { label: "Ask Depth ±2% ($)", pane: "subpane", style: "line" },
-      spreadBps: { label: "Spread (bps)", pane: "subpane", style: "line" },
-    },
-  },
-  {
-    pluginId: "indicator.liquidation-flow",
-    defaultTitle: "Liquidation Flow & Markers",
-    shortTitle: "LiqFlow",
-    paneHint: "new",
-    overlay: false,
-    perpetualOnly: true,
-    defaultSeriesMeta: {
-      longLiqNotional: { label: "Long Liquidations ($)", pane: "subpane", style: "histogram" },
-      shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
-      netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
     },
   },
   {
@@ -395,29 +363,6 @@ export const RAW_MARKET_SUBPANE_SPECS: Readonly<Record<MarketDataSubpaneKey, Raw
     perpetualOnly: true,
     seriesMeta: {
       topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line" },
-    },
-  },
-  liquidations: {
-    key: "liquidations",
-    seriesPluginKey: "market-data.liquidations",
-    title: "Liquidation Flow ($)",
-    shortTitle: "Liq",
-    perpetualOnly: true,
-    seriesMeta: {
-      longLiqNotional: { label: "Long Liquidations ($)", pane: "subpane", style: "histogram" },
-      shortLiqNotional: { label: "Short Liquidations ($)", pane: "subpane", style: "histogram" },
-      netLiqDelta: { label: "Net Liquidation Delta ($)", pane: "subpane", style: "histogram" },
-    },
-  },
-  orderbook: {
-    key: "orderbook",
-    seriesPluginKey: "market-data.orderbook",
-    title: "Order Book Imbalance (OBI)",
-    shortTitle: "OBI",
-    perpetualOnly: false,
-    seriesMeta: {
-      obi05: { label: "OBI (±0.5%)", pane: "subpane", style: "histogram" },
-      obi20: { label: "OBI (±2%)", pane: "subpane", style: "histogram" },
     },
   },
 };
@@ -958,7 +903,6 @@ function projectOverlaysToNativePrimitives(
         break;
       case "zone":
       case "confluence_band": {
-        const isWallZone = overlay.pluginId === "indicator.orderbook-liquidity";
         const top = Number(g.upperPrice);
         const bottom = Number(g.lowerPrice);
         boxes.push({
@@ -977,7 +921,7 @@ function projectOverlaysToNativePrimitives(
           text: overlay.title,
           textColor: color,
           textSize: "tiny",
-          hAlign: isWallZone ? "right" : "left",
+          hAlign: "left",
           vAlign: "top",
           wrap: false,
           fontFamily: "monospace",
@@ -1190,8 +1134,6 @@ export interface MarketDataProjectionInput {
   readonly contractType?: ContractType;
   readonly enabledSubpanes?: readonly MarketDataSubpaneKey[];
   readonly derivatives?: readonly DerivativeRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
   readonly prealignedSeriesByPlugin?: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly prealignedSeriesMetaByPlugin?: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
@@ -1205,8 +1147,8 @@ export interface ProjectMarketSubpaneInput {
 }
 
 /**
- * Projects one of the 5 Category-1 raw market-data subpanes (`oi`, `rates`, `ratio`,
- * `liquidations`, `orderbook`) into a Vela `NativeIndicatorOutput`.
+ * Projects one of the 3 Category-1 raw market-data subpanes (`oi`, `rates`, `ratio`)
+ * into a Vela `NativeIndicatorOutput`.
  */
 export function projectMarketSubpaneOutput(
   input: ProjectMarketSubpaneInput,
@@ -1245,8 +1187,6 @@ export function projectMarketSubpaneOutput(
     pluginSeriesMetaByPlugin: {},
     enabledSubpanes: [input.key],
     derivatives: input.marketData.derivatives ?? [],
-    liquidations: input.marketData.liquidations ?? [],
-    orderBookSummaries: input.marketData.orderBookSummaries ?? [],
   });
 
   const points = effective.seriesByPlugin[spec.seriesPluginKey] ?? [];

@@ -31,8 +31,6 @@ import {
   type ChartOverlay,
   type DerivativeRecord,
   type Instrument,
-  type LiquidationRecord,
-  type OrderBookSummaryRecord,
   type PluginInstanceDescriptor,
   type PointInTimeView,
   type ProposalDraft,
@@ -146,7 +144,6 @@ const VENUE_CAPS: readonly VenueDataCapability[] = [
       note: "Binance",
     },
     derivatives: [],
-    microstructure: [],
     summaryNote: "Binance",
   },
 ];
@@ -238,18 +235,10 @@ function makeFakeGatewayClient(instruments: readonly Instrument[] = INSTRUMENTS)
       instrumentCount: 0,
       barCount: 0,
       derivativeCount: 0,
-      liquidationCount: 0,
-      orderBookSummaryCount: 0,
       totalRowCount: 0,
       bytesOnDisk: 0,
       maxRetentionDays: 30,
       maxBarsPerInstrument: 50_000,
-    })),
-    getMicrostructureState: vi.fn(async (instrumentId: string) => ({
-      instrumentId,
-      latestOrderBook: null,
-      recentLiquidations: [],
-      coverage: null,
     })),
     listPinnedCollectors: vi.fn(async () => ({ instrumentIds: [] })),
     subscribeEvents: vi.fn(() => () => {}),
@@ -1003,11 +992,6 @@ function makeWorkbenchContextForHost(
     seriesMetaByPlugin: {},
     latestDerivatives: {},
     derivatives: [],
-    liquidations: [],
-    orderBookSummaries: [],
-    latestOrderBook: null,
-    recentLiquidations: [],
-    microstructureCoverage: null,
     pinnedCollectors: [],
     feedStatuses: [],
     downloadJobs: [],
@@ -1179,39 +1163,6 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
         value: assertDecimalStr("1.35"),
       },
     ];
-    const liquidations: LiquidationRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: sampleBars[0]!.tsEvent + 1000,
-        tsAvailable: sampleBars[0]!.tsEvent + 1000,
-        side: "long",
-        price: assertDecimalStr("50010"),
-        qty: assertDecimalStr("2.5"),
-        notional: assertDecimalStr("125025"),
-        source: "ws",
-      },
-    ];
-    const orderBookSummaries: OrderBookSummaryRecord[] = [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        tsEvent: sampleBars[0]!.tsEvent + 1000,
-        tsAvailable: sampleBars[0]!.tsEvent + 1000,
-        bestBid: assertDecimalStr("50009"),
-        bestAsk: assertDecimalStr("50011"),
-        spreadBps: assertDecimalStr("0.4"),
-        bidDepth05Pct: assertDecimalStr("500000"),
-        askDepth05Pct: assertDecimalStr("450000"),
-        obi05Pct: assertDecimalStr("5.2"),
-        bidDepth20Pct: assertDecimalStr("1200000"),
-        askDepth20Pct: assertDecimalStr("1100000"),
-        obi20Pct: assertDecimalStr("4.3"),
-        wallBandPct: assertDecimalStr("2"),
-        bidWallPrice: assertDecimalStr("49800"),
-        bidWallNotional: assertDecimalStr("800000"),
-        askWallPrice: assertDecimalStr("50400"),
-        askWallNotional: assertDecimalStr("900000"),
-      },
-    ];
 
     const { client } = makeFakeGatewayClient();
     vi.mocked(client.computeChartState).mockResolvedValue({
@@ -1236,8 +1187,6 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       drafts: [pendingDraft],
       bars: sampleBars,
       derivatives,
-      liquidations,
-      orderBookSummaries,
     });
 
     const { rerender } = render(
@@ -1248,7 +1197,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
           instruments={INSTRUMENTS}
           theme="dark"
           locale="en"
-          marketDataSubpanes={["oi", "rates", "ratio", "liquidations", "orderbook"]}
+          marketDataSubpanes={["oi", "rates", "ratio"]}
           canMountWorkspace={() => true}
           createWorkspace={wsHarness.createWorkspace}
         />
@@ -1262,13 +1211,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       expect(c1.getSyncedDrawings().length).toBe(3);
     });
 
-    // All 5 raw market-data subpanes should be mounted via talaria.market.* native indicators
+    // All 3 raw market-data subpanes should be mounted via talaria.market.* native indicators
     const mountedTitles = Array.from(c1.getMountedModels().values()).map((m) => m.title);
     expect(mountedTitles.some((t) => /Open Interest/i.test(t))).toBe(true);
     expect(mountedTitles.some((t) => /Funding|Basis/i.test(t))).toBe(true);
     expect(mountedTitles.some((t) => /L\/S Ratio/i.test(t))).toBe(true);
-    expect(mountedTitles.some((t) => /Liquidation/i.test(t))).toBe(true);
-    expect(mountedTitles.some((t) => /Order Book/i.test(t))).toBe(true);
 
     // Output Source × kind filter updates DrawingBridge immediately (hide AI and MARKET_STRUCTURE)
     rerender(
@@ -1278,8 +1225,6 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
           drafts: [pendingDraft],
           bars: sampleBars,
           derivatives,
-          liquidations,
-          orderBookSummaries,
           activeSources: ["HUMAN", "SCRIPT"],
           activeKindGroups: ["KEY_LEVEL"],
         })}
@@ -1290,7 +1235,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
           instruments={INSTRUMENTS}
           theme="dark"
           locale="en"
-          marketDataSubpanes={["oi", "rates", "ratio", "liquidations", "orderbook"]}
+          marketDataSubpanes={["oi", "rates", "ratio"]}
           canMountWorkspace={() => true}
           createWorkspace={wsHarness.createWorkspace}
         />
@@ -1425,11 +1370,9 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
         ],
       },
       parameterSource: "SNAPSHOT_CONTEXT",
-      pluginWarnings: ["Partial orderbook coverage"],
+      pluginWarnings: ["Partial derivative coverage"],
       bars: makeSampleBars("OKX:BTC-USDT-PERP"),
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       overlays: [],

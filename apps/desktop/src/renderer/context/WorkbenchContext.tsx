@@ -33,12 +33,9 @@ import type {
   IndicatorOperand,
   Instrument,
   LedgerTransfer,
-  LiquidationRecord,
   LocalDatasetSummary,
   MarketBriefing,
-  MicrostructureCoverageNotice,
   ObservationWatchlist,
-  OrderBookSummaryRecord,
   OutputSource,
   PluginInstanceDescriptor,
   PluginSeriesRenderMeta,
@@ -195,11 +192,6 @@ export interface WorkbenchContextValue {
   >;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives?: readonly DerivativeRecord[];
-  readonly orderBookSummaries?: readonly OrderBookSummaryRecord[];
-  readonly liquidations?: readonly LiquidationRecord[];
-  readonly latestOrderBook: OrderBookSummaryRecord | null;
-  readonly recentLiquidations: readonly LiquidationRecord[];
-  readonly microstructureCoverage: MicrostructureCoverageNotice | null;
   readonly pinnedCollectors: readonly string[];
   readonly watchlists?: readonly ObservationWatchlist[];
   readonly feedStatuses: readonly FeedStreamStatus[];

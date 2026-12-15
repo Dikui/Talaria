@@ -979,25 +979,6 @@ export function DataDownloadsModal({
                   </div>
                 </div>
               )}
-
-              {selectedVenueCapability.microstructure.length > 0 && (
-                <div
-                  className="venue-capability-micro"
-                  data-testid="venue-cap-microstructure"
-                >
-                  <span className="venue-cap-section-title">
-                    {t.venueCapabilityMicrostructureLabel}:
-                  </span>
-                  <div className="venue-cap-micro-chips">
-                    {selectedVenueCapability.microstructure.map((micro) => (
-                      <span key={micro.kind} className="venue-cap-micro-chip">
-                        {t.microstructureKindLabels[micro.kind]} ·{" "}
-                        {t.venueCapabilityRealtimeBadge}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           </details>
         ) : (

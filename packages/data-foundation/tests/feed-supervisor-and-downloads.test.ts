@@ -696,7 +696,6 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     const datasets = await ro.listLocalDatasets();
     expect(datasets.map((d) => d.instrumentId)).toEqual(["OKX:BTC-USDT-PERP"]);
-    expect(ro.getMicrostructureCoverage("OKX:BTC-USDT-PERP").instrumentId).toBe("OKX:BTC-USDT-PERP");
     const snap = await ro.getEvidenceSnapshot(frozen.snapshotId);
     expect(snap?.sha256).toBe(frozen.sha256);
 

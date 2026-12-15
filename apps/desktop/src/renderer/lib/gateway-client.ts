@@ -37,15 +37,12 @@ import type {
   InstanceParamsMap,
   Instrument,
   LedgerTransfer,
-  LiquidationRecord,
   ListEvidenceSnapshotsFilter,
   LocalDatasetSummary,
   MarketBriefing,
   MarketDataRefreshResult,
-  MicrostructureCoverageNotice,
   NotificationRoutingState,
   ObservationWatchlist,
-  OrderBookSummaryRecord,
   OutputSource,
   PluginConfig,
   PluginInstanceDescriptor,
@@ -357,8 +354,6 @@ export interface FreezeSnapshotInput {
   readonly cutoffTs?: number;
   readonly limitBars?: number;
   readonly includeDerivatives?: boolean;
-  readonly includeLiquidations?: boolean;
-  readonly includeOrderBookSummaries?: boolean;
   readonly reason?: SnapshotReason;
   readonly pluginContext?: readonly SnapshotPluginContextEntry[];
   readonly pluginInstances?: readonly PluginInstanceDescriptor[];
@@ -389,13 +384,6 @@ export interface ReviewDraftResponse {
   readonly promotedOverlay?: ChartOverlay;
   readonly riskVerdict?: ExecutionRiskResult;
   readonly executionResult?: unknown;
-}
-
-export interface MicrostructureStateResponse {
-  readonly instrumentId: string;
-  readonly latestOrderBook: OrderBookSummaryRecord | null;
-  readonly recentLiquidations: readonly LiquidationRecord[];
-  readonly coverage: MicrostructureCoverageNotice | null;
 }
 
 export interface PinnedCollectorsResponse {
@@ -550,10 +538,6 @@ export interface TalariaGatewayClient {
   getViewingCacheStats?(): Promise<ViewingCacheStats>;
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
-  getMicrostructureState?(
-    instrumentId: string,
-    limit?: number,
-  ): Promise<MicrostructureStateResponse>;
   listPinnedCollectors?(): Promise<PinnedCollectorsResponse>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
   addPinnedCollectors?(instrumentIds: readonly string[]): Promise<PinnedCollectorsResponse>;
@@ -1190,17 +1174,6 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       `/api/downloads/datasets/${encodeURIComponent(instrumentId)}`,
       { method: "DELETE" },
     );
-  }
-
-  getMicrostructureState(
-    instrumentId: string,
-    limit = 50,
-  ): Promise<MicrostructureStateResponse> {
-    const params = new URLSearchParams({
-      instrumentId,
-      limit: String(limit),
-    });
-    return this.requestJson(`/api/microstructure/latest?${params.toString()}`);
   }
 
   listPinnedCollectors(): Promise<PinnedCollectorsResponse> {

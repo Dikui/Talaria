@@ -421,7 +421,6 @@ describe("@talaria/types Phase 2 execution & backtest schemas", () => {
       },
       trades: [],
       equityCurve: [],
-      orderBookCoveragePct: "0",
       warnings: [],
     });
     expect(report.finalEquity).toBe("10460");

@@ -145,8 +145,6 @@ function makeMockGatewayClient(): TalariaGatewayClient {
       cutoffTs: Date.now(),
       bars: SAMPLE_BARS.map((b) => ({ ...b, instrumentId, timeframe })),
       derivatives: [],
-      orderBookSummaries: [],
-      liquidations: [],
     })),
     setPinnedCollectors: vi.fn(async (ids) => ({ instrumentIds: ids })),
     getFeedStatuses: vi.fn(async () => []),

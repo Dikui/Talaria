@@ -1,20 +1,15 @@
 import { Decimal } from "decimal.js";
 import {
   assertDecimalStr,
-  liquidationDedupKey,
   normalizeDecimalStr,
   type BarRecord,
   type DecimalStr,
   type DerivativeKind,
   type DerivativeRecord,
-  type LiquidationRecord,
-  type LiquidationSide,
-  type OrderBookSummaryRecord,
   type PointInTimeView,
   type Timeframe,
 } from "@talaria/types";
 import type {
-  BarLiquidationSummary,
   PluginComputedResult,
   PluginDataRequirements,
   PluginReadonlyContext,
@@ -26,7 +21,6 @@ const FinDecimal = Decimal.clone({
   rounding: Decimal.ROUND_HALF_UP,
 });
 
-const ZERO_DEC_STR: DecimalStr = assertDecimalStr("0");
 const EMPTY_BARS: readonly BarRecord[] = Object.freeze([]);
 
 export function resolveEffectivePluginDataRequirements<TParams>(
@@ -164,18 +158,6 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     (item) => `${item.instrumentId}:${item.kind}:${item.granularity ?? ""}:${item.tsEvent}`,
     () => true,
   );
-  const liquidations: readonly LiquidationRecord[] = latestVisibleByKey(
-    view.liquidations ?? [],
-    view.cutoffTs,
-    (item) => liquidationDedupKey(item),
-    () => true,
-  );
-  const orderBookSummaries: readonly OrderBookSummaryRecord[] = latestVisibleByKey(
-    view.orderBookSummaries ?? [],
-    view.cutoffTs,
-    (item) => `${item.instrumentId}|${item.tsEvent}`,
-    () => true,
-  );
   const extraTimeframeBarsByTf = new Map<Timeframe, readonly BarRecord[]>();
   if (view.extraTimeframeBars) {
     for (const [tfKey, rawBars] of Object.entries(view.extraTimeframeBars)) {
@@ -199,8 +181,6 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
   const derivativesByKind = new Map<DerivativeKind, readonly DerivativeRecord[]>();
   const alignedByKind = new Map<DerivativeKind, readonly (DerivativeRecord | null)[]>();
   const barWindowsByKind = new Map<DerivativeKind, readonly (readonly DerivativeRecord[])[]>();
-  let cachedBarLiquidations: readonly BarLiquidationSummary[] | null = null;
-  let cachedAlignedOrderBooks: readonly (OrderBookSummaryRecord | null)[] | null = null;
 
   const getDerivatives = (kind: DerivativeKind): readonly DerivativeRecord[] => {
     const cached = derivativesByKind.get(kind);
@@ -229,8 +209,6 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     cutoffTs: view.cutoffTs,
     bars,
     derivatives,
-    liquidations,
-    orderBookSummaries,
     getTimeframeBars(timeframe: Timeframe): readonly BarRecord[] {
       if (timeframe === view.timeframe) {
         return bars;
@@ -278,107 +256,6 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
       const frozen = Object.freeze(windows);
       barWindowsByKind.set(kind, frozen);
       return frozen;
-    },
-    getLiquidations(filter?: {
-      readonly side?: LiquidationSide;
-      readonly minNotional?: DecimalStr;
-    }): readonly LiquidationRecord[] {
-      if (!filter || (filter.side === undefined && filter.minNotional === undefined)) {
-        return liquidations;
-      }
-      const minNotionalDec =
-        filter.minNotional !== undefined
-          ? new FinDecimal(assertDecimalStr(filter.minNotional))
-          : null;
-      const filtered = liquidations.filter((item) => {
-        if (filter.side !== undefined && item.side !== filter.side) {
-          return false;
-        }
-        if (minNotionalDec !== null && new FinDecimal(item.notional).lessThan(minNotionalDec)) {
-          return false;
-        }
-        return true;
-      });
-      return Object.freeze(filtered);
-    },
-    aggregateLiquidationsToBars(): readonly BarLiquidationSummary[] {
-      if (cachedBarLiquidations) {
-        return cachedBarLiquidations;
-      }
-      let liqCursor = 0;
-      const summaries = bars.map((bar) => {
-        const barOpen = bar.tsEvent;
-        const barClose = computeBarCloseTs(barOpen, view.timeframe);
-        while (liqCursor < liquidations.length && liquidations[liqCursor]!.tsEvent < barOpen) {
-          liqCursor += 1;
-        }
-
-        let longNotional = new FinDecimal("0");
-        let shortNotional = new FinDecimal("0");
-        let longQty = new FinDecimal("0");
-        let shortQty = new FinDecimal("0");
-        let maxSingleNotional = new FinDecimal("0");
-        let longCount = 0;
-        let shortCount = 0;
-
-        for (let idx = liqCursor; idx < liquidations.length; idx += 1) {
-          const ev = liquidations[idx]!;
-          if (ev.tsEvent >= barClose || ev.tsEvent > view.cutoffTs) {
-            break;
-          }
-          const evNotional = new FinDecimal(ev.notional);
-          const evQty = new FinDecimal(ev.qty);
-          if (evNotional.greaterThan(maxSingleNotional)) {
-            maxSingleNotional = evNotional;
-          }
-          if (ev.side === "long") {
-            longNotional = longNotional.plus(evNotional);
-            longQty = longQty.plus(evQty);
-            longCount += 1;
-          } else {
-            shortNotional = shortNotional.plus(evNotional);
-            shortQty = shortQty.plus(evQty);
-            shortCount += 1;
-          }
-        }
-
-        if (longCount === 0 && shortCount === 0) {
-          return Object.freeze({
-            barTsEvent: barOpen,
-            longNotional: ZERO_DEC_STR,
-            shortNotional: ZERO_DEC_STR,
-            longQty: ZERO_DEC_STR,
-            shortQty: ZERO_DEC_STR,
-            longCount: 0,
-            shortCount: 0,
-            maxSingleNotional: ZERO_DEC_STR,
-          });
-        }
-
-        return Object.freeze({
-          barTsEvent: barOpen,
-          longNotional: formatFinDecimal(longNotional),
-          shortNotional: formatFinDecimal(shortNotional),
-          longQty: formatFinDecimal(longQty),
-          shortQty: formatFinDecimal(shortQty),
-          longCount,
-          shortCount,
-          maxSingleNotional: formatFinDecimal(maxSingleNotional),
-        });
-      });
-
-      cachedBarLiquidations = Object.freeze(summaries);
-      return cachedBarLiquidations;
-    },
-    getOrderBookSummaries(): readonly OrderBookSummaryRecord[] {
-      return orderBookSummaries;
-    },
-    alignOrderBookSummariesToBars(): readonly (OrderBookSummaryRecord | null)[] {
-      if (cachedAlignedOrderBooks) {
-        return cachedAlignedOrderBooks;
-      }
-      cachedAlignedOrderBooks = alignSeriesToBars(orderBookSummaries);
-      return cachedAlignedOrderBooks;
     },
   });
 }

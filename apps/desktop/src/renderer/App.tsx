@@ -6,7 +6,6 @@ import {
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   assertDecimalStr,
-  liquidationDedupKey,
   resolveAlertStatus,
   type AgentReplayDecisionInput,
   type AgentReplayRequest,
@@ -40,13 +39,10 @@ import {
   type IndicatorOperand,
   type Instrument,
   type LedgerTransfer,
-  type LiquidationRecord,
   type LocalDatasetSummary,
   type MarketBriefing,
-  type MicrostructureCoverageNotice,
   type NotificationDomain,
   type ObservationWatchlist,
-  type OrderBookSummaryRecord,
   type OutputSource,
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
@@ -119,8 +115,6 @@ import {
   detectOhlcvBarGaps,
   formatCompactDuration,
   mergeDerivativeRecords,
-  mergeLiquidationRecords,
-  mergeOrderBookSummaries,
   summarizeUpstreamFeedHealth,
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
@@ -183,8 +177,6 @@ interface MarketRuntimeState {
   readonly overlays: readonly ChartOverlay[];
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives: readonly DerivativeRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
   readonly lastPluginCutoffTs?: Readonly<Record<string, number>>;
 }
 
@@ -198,8 +190,6 @@ interface ReplayRuntimeState extends ChartPaneReplayBinding {
   readonly triggerOverlay: ChartOverlay | null;
   readonly latestDerivatives: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
   readonly derivatives: readonly DerivativeRecord[];
-  readonly orderBookSummaries: readonly OrderBookSummaryRecord[];
-  readonly liquidations: readonly LiquidationRecord[];
 }
 
 function resolveReplayMarkerBar(
@@ -279,8 +269,6 @@ function buildReplayState(
     triggerOverlay,
     latestDerivatives,
     derivatives: payload.derivatives ?? [],
-    orderBookSummaries: payload.orderBookSummaries ?? [],
-    liquidations: payload.liquidations ?? [],
   };
 }
 
@@ -322,8 +310,6 @@ const EMPTY_MARKET_RUNTIME_STATE: MarketRuntimeState = {
   overlays: [],
   latestDerivatives: {},
   derivatives: [],
-  orderBookSummaries: [],
-  liquidations: [],
   lastPluginCutoffTs: {},
 };
 
@@ -420,17 +406,6 @@ function reconcileOverlays(
     (ov) => ov.active && ov.source === "SCRIPT" && !supersededIds.has(ov.overlayId),
   );
   return mergeOverlays(persisted, unpersistedScript);
-}
-
-function extendTsBounds(
-  earliest: number | undefined,
-  latest: number | undefined,
-  ts: number,
-): { readonly earliest: number; readonly latest: number } {
-  return {
-    earliest: earliest !== undefined ? Math.min(earliest, ts) : ts,
-    latest: latest !== undefined ? Math.max(latest, ts) : ts,
-  };
 }
 
 function isAbortError(error: unknown): boolean {
@@ -607,10 +582,6 @@ export function App({
     };
   }, []);
 
-  const [latestOrderBook, setLatestOrderBook] = useState<OrderBookSummaryRecord | null>(null);
-  const [recentLiquidations, setRecentLiquidations] = useState<readonly LiquidationRecord[]>([]);
-  const [microstructureCoverage, setMicrostructureCoverage] =
-    useState<MicrostructureCoverageNotice | null>(null);
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [watchlists, setWatchlists] = useState<readonly ObservationWatchlist[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
@@ -665,8 +636,6 @@ export function App({
     overlays,
     latestDerivatives,
     derivatives,
-    orderBookSummaries,
-    liquidations,
   } = marketData;
   const loadedMarket = marketData.loadedMarket ?? activeMarket;
 
@@ -882,12 +851,7 @@ export function App({
               break;
             }
           }
-          const incomingObs = barsView.orderBookSummaries ?? [];
-          const incomingLiqs = barsView.liquidations ?? [];
-          const hasPotentialAux =
-            barsView.derivatives.length > 0 ||
-            incomingObs.length > 0 ||
-            incomingLiqs.length > 0;
+          const hasPotentialAux = barsView.derivatives.length > 0;
           if (!hasDelta && !hasPotentialAux) {
             return;
           }
@@ -898,28 +862,14 @@ export function App({
               cur.derivatives,
               barsView.derivatives,
             );
-            const nextObs = mergeOrderBookSummaries(cur.orderBookSummaries, incomingObs);
-            const nextLiqs = mergeLiquidationRecords(
-              cur.liquidations,
-              incomingLiqs,
-              liquidationDedupKey,
-            );
             const derivChanged =
               nextDerivatives !== cur.derivatives &&
               (nextDerivatives.length !== cur.derivatives.length ||
                 nextDerivatives.some((r, i) => r !== cur.derivatives[i]));
-            const obChanged =
-              nextObs !== cur.orderBookSummaries &&
-              (nextObs.length !== cur.orderBookSummaries.length ||
-                nextObs.some((r, i) => r !== cur.orderBookSummaries[i]));
-            const liqChanged =
-              nextLiqs !== cur.liquidations &&
-              (nextLiqs.length !== cur.liquidations.length ||
-                nextLiqs.some((r, i) => r !== cur.liquidations[i]));
-            if (derivChanged || obChanged || liqChanged) {
+            if (derivChanged) {
               auxChanged = true;
             }
-            if (!hasDelta && !derivChanged && !obChanged && !liqChanged) {
+            if (!hasDelta && !derivChanged) {
               return cur;
             }
             let nextBars = cur.bars;
@@ -951,8 +901,6 @@ export function App({
               ...cur,
               bars: nextBars,
               derivatives: nextDerivatives,
-              orderBookSummaries: nextObs,
-              liquidations: nextLiqs,
             };
           });
           if (hasDelta || auxChanged) {
@@ -995,27 +943,9 @@ export function App({
     async (targetInstrumentId: string) => {
       const seq = ++focusMetaSeqRef.current;
       try {
-        const [alertList, microState] = await Promise.all([
-          gatewayClient.listAlertRules(targetInstrumentId),
-          gatewayClient.getMicrostructureState
-            ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-                instrumentId: targetInstrumentId,
-                latestOrderBook: null,
-                recentLiquidations: [] as readonly LiquidationRecord[],
-                coverage: null,
-              }))
-            : Promise.resolve({
-                instrumentId: targetInstrumentId,
-                latestOrderBook: null,
-                recentLiquidations: [] as readonly LiquidationRecord[],
-                coverage: null,
-              }),
-        ]);
+        const alertList = await gatewayClient.listAlertRules(targetInstrumentId);
         if (seq !== focusMetaSeqRef.current) return;
         setAlerts(alertList);
-        setLatestOrderBook(microState.latestOrderBook);
-        setRecentLiquidations(microState.recentLiquidations);
-        setMicrostructureCoverage(microState.coverage);
       } catch {
         // Keep existing snapshot on transient metadata error
       }
@@ -1082,14 +1012,9 @@ export function App({
           loadingMoreHistory: false,
           hasMoreHistory: true,
           ...(instrumentChanged
-            ? { latestDerivatives: {}, derivatives: [], orderBookSummaries: [], liquidations: [] }
+            ? { latestDerivatives: {}, derivatives: [] }
             : {}),
         }));
-      }
-      if (instrumentChanged) {
-        setLatestOrderBook(null);
-        setRecentLiquidations([]);
-        setMicrostructureCoverage(null);
       }
       setErrorBanner(null);
 
@@ -1121,14 +1046,6 @@ export function App({
           : Promise.resolve(null),
         instrumentChanged && gatewayClient.getLatestDerivatives
           ? gatewayClient.getLatestDerivatives(targetInstrumentId).catch(() => ({}))
-          : Promise.resolve(null),
-        instrumentChanged && gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [] as readonly LiquidationRecord[],
-              coverage: null,
-            }))
           : Promise.resolve(null),
         gatewayClient.getFeedStatuses
           ? gatewayClient.getFeedStatuses().catch(() => [] as readonly FeedStreamStatus[])
@@ -1172,27 +1089,9 @@ export function App({
               ? {
                   latestDerivatives: { ...mergedDerivs, ...cur.latestDerivatives },
                   derivatives: mergeDerivativeRecords(barsView.derivatives, cur.derivatives),
-                  orderBookSummaries: mergeOrderBookSummaries(
-                    barsView.orderBookSummaries ?? [],
-                    cur.orderBookSummaries,
-                  ),
-                  liquidations: mergeLiquidationRecords(
-                    barsView.liquidations ?? [],
-                    cur.liquidations,
-                    liquidationDedupKey,
-                  ),
                 }
               : {
                   derivatives: mergeDerivativeRecords(cur.derivatives, barsView.derivatives),
-                  orderBookSummaries: mergeOrderBookSummaries(
-                    cur.orderBookSummaries,
-                    barsView.orderBookSummaries ?? [],
-                  ),
-                  liquidations: mergeLiquidationRecords(
-                    cur.liquidations,
-                    barsView.liquidations ?? [],
-                    liquidationDedupKey,
-                  ),
                 }),
           }));
           syncFallbackFocusedStream();
@@ -1213,7 +1112,6 @@ export function App({
           overlayList,
           alertList,
           latestDerivMap,
-          microState,
           feedStatusList,
         ] = await secondaryPromise;
         if (signal.aborted || reqSeq !== marketReqSeqRef.current) {
@@ -1240,27 +1138,10 @@ export function App({
                   derivatives: mergeDerivativeRecords(cur.derivatives, latestDerivRecords),
                 }
               : {}),
-            ...(microState !== null
-              ? {
-                  orderBookSummaries: microState.latestOrderBook
-                    ? mergeOrderBookSummaries(cur.orderBookSummaries, [microState.latestOrderBook])
-                    : cur.orderBookSummaries,
-                  liquidations: mergeLiquidationRecords(
-                    cur.liquidations,
-                    microState.recentLiquidations,
-                    liquidationDedupKey,
-                  ),
-                }
-              : {}),
           };
         });
         if (alertList !== null) {
           setAlerts(alertList);
-        }
-        if (microState !== null) {
-          setLatestOrderBook(microState.latestOrderBook);
-          setRecentLiquidations(microState.recentLiquidations);
-          setMicrostructureCoverage(microState.coverage);
         }
         if (feedStatusList !== null) {
           setFeedStatuses(feedStatusList);
@@ -1366,7 +1247,6 @@ export function App({
         feedStatusList,
         downloadJobList,
         viewingCacheStatsRes,
-        microState,
         pinnedState,
         watchlistList,
         wakeupFocusRes,
@@ -1408,19 +1288,6 @@ export function App({
         gatewayClient.getViewingCacheStats
           ? gatewayClient.getViewingCacheStats().catch(() => null)
           : Promise.resolve(null as ViewingCacheStats | null),
-        gatewayClient.getMicrostructureState
-          ? gatewayClient.getMicrostructureState(targetInstrumentId, 50).catch(() => ({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [],
-              coverage: null,
-            }))
-          : Promise.resolve({
-              instrumentId: targetInstrumentId,
-              latestOrderBook: null,
-              recentLiquidations: [] as readonly LiquidationRecord[],
-              coverage: null,
-            }),
         gatewayClient.listPinnedCollectors
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
@@ -1467,9 +1334,6 @@ export function App({
       ) {
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
-      setLatestOrderBook(microState.latestOrderBook);
-      setRecentLiquidations(microState.recentLiquidations);
-      setMicrostructureCoverage(microState.coverage);
       setPinnedCollectors(pinnedState.instrumentIds);
       setWatchlists(watchlistList);
       setWakeupFocus(wakeupFocusRes);
@@ -1517,15 +1381,6 @@ export function App({
         barsView.derivatives,
         Object.values(latestDerivMap).filter((rec): rec is DerivativeRecord => Boolean(rec)),
       );
-      const mergedOrderBookRecords = mergeOrderBookSummaries(
-        barsView.orderBookSummaries ?? [],
-        microState.latestOrderBook ? [microState.latestOrderBook] : [],
-      );
-      const mergedLiquidationRecords = mergeLiquidationRecords(
-        barsView.liquidations ?? [],
-        microState.recentLiquidations,
-        liquidationDedupKey,
-      );
       marketBarsRef.current = barsView.bars;
       marketLoadingRef.current = false;
       loadedMarketRef.current = {
@@ -1542,8 +1397,6 @@ export function App({
         },
         latestDerivatives: mergedDerivs,
         derivatives: mergedDerivRecords,
-        orderBookSummaries: mergedOrderBookRecords,
-        liquidations: mergedLiquidationRecords,
         seriesByPlugin: chartState.seriesByPlugin,
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
         overlays: mergeOverlays(overlayList, chartState.overlays),
@@ -1700,75 +1553,6 @@ export function App({
               marketBarsRef.current.length,
               marketReqSeqRef.current,
             );
-          }
-        } else if (event.type === "market.liquidation") {
-          if (replaying) return;
-          if (event.record.instrumentId === market.instrumentId) {
-            setMarketData((cur) => ({
-              ...cur,
-              liquidations: mergeLiquidationRecords(
-                cur.liquidations,
-                [event.record],
-                liquidationDedupKey,
-              ),
-            }));
-            setRecentLiquidations((prev) => {
-              const next = [...prev];
-              const key = liquidationDedupKey(event.record);
-              const existingIdx = next.findIndex((item) => liquidationDedupKey(item) === key);
-              if (existingIdx >= 0) {
-                next[existingIdx] = event.record;
-              } else {
-                next.push(event.record);
-              }
-              next.sort((a, b) => a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable);
-              return next.slice(-50);
-            });
-            setMicrostructureCoverage((prev) => {
-              if (!prev) return prev;
-              const bounds = extendTsBounds(
-                prev.earliestLiquidationTs,
-                prev.latestLiquidationTs,
-                event.record.tsEvent,
-              );
-              return {
-                ...prev,
-                earliestLiquidationTs: bounds.earliest,
-                latestLiquidationTs: bounds.latest,
-              };
-            });
-          }
-        } else if (event.type === "market.orderbook_summary") {
-          if (replaying) return;
-          if (event.record.instrumentId === market.instrumentId) {
-            setMarketData((cur) => ({
-              ...cur,
-              orderBookSummaries: mergeOrderBookSummaries(cur.orderBookSummaries, [event.record]),
-            }));
-            setLatestOrderBook((prev) => {
-              if (
-                !prev ||
-                event.record.tsEvent > prev.tsEvent ||
-                (event.record.tsEvent === prev.tsEvent &&
-                  event.record.tsAvailable >= prev.tsAvailable)
-              ) {
-                return event.record;
-              }
-              return prev;
-            });
-            setMicrostructureCoverage((prev) => {
-              if (!prev) return prev;
-              const bounds = extendTsBounds(
-                prev.earliestOrderBookTs,
-                prev.latestOrderBookTs,
-                event.record.tsEvent,
-              );
-              return {
-                ...prev,
-                earliestOrderBookTs: bounds.earliest,
-                latestOrderBookTs: bounds.latest,
-              };
-            });
           }
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);
@@ -2734,8 +2518,6 @@ export function App({
         cutoffTs: Date.now(),
         limitBars,
         includeDerivatives: true,
-        includeLiquidations: true,
-        includeOrderBookSummaries: true,
         reason: "MANUAL_VIEW",
         ...(pluginInstances.length > 0 ? { pluginInstances } : {}),
       });
@@ -3123,15 +2905,6 @@ export function App({
             ...cur,
             bars: merged,
             derivatives: mergeDerivativeRecords(cur.derivatives, olderView.derivatives),
-            orderBookSummaries: mergeOrderBookSummaries(
-              cur.orderBookSummaries,
-              olderView.orderBookSummaries ?? [],
-            ),
-            liquidations: mergeLiquidationRecords(
-              cur.liquidations,
-              olderView.liquidations ?? [],
-              liquidationDedupKey,
-            ),
           };
         });
 
@@ -3813,10 +3586,6 @@ export function App({
     ? focusedReplay.latestDerivatives
     : latestDerivatives;
   const focusedEffectiveDerivatives = focusedReplay ? focusedReplay.derivatives : derivatives;
-  const focusedEffectiveOrderBookSummaries = focusedReplay
-    ? focusedReplay.orderBookSummaries
-    : orderBookSummaries;
-  const focusedEffectiveLiquidations = focusedReplay ? focusedReplay.liquidations : liquidations;
   const focusedEffectiveLoadedMarket = focusedReplay
     ? {
         instrumentId: focusedReplay.snapshot.instrumentId,
@@ -3855,11 +3624,6 @@ export function App({
     seriesMetaByPlugin: focusedEffectiveSeriesMetaByPlugin,
     latestDerivatives: focusedEffectiveLatestDerivatives,
     derivatives: focusedEffectiveDerivatives,
-    orderBookSummaries: focusedEffectiveOrderBookSummaries,
-    liquidations: focusedEffectiveLiquidations,
-    latestOrderBook: focusedReplay ? null : latestOrderBook,
-    recentLiquidations: focusedReplay ? [] : recentLiquidations,
-    microstructureCoverage: focusedReplay ? null : microstructureCoverage,
     pinnedCollectors,
     watchlists,
     feedStatuses,

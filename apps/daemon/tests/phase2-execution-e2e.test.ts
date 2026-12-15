@@ -354,7 +354,7 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     // Connect EXTERNAL_AGENT over Streamable HTTP /mcp
     const mcpSessionId = await initMcpHttpSession(mcpUrl, daemon.descriptor.tokens.EXTERNAL_AGENT);
 
-    // 1. list_plugins exposes all 20 built-in non-classic plugins including indicator.market-regime
+    // 1. list_plugins exposes all 18 built-in non-classic plugins including indicator.market-regime
     const pluginsCall = await callMcpToolJson<Array<{ manifest: { id: string }; classic?: boolean }>>({
       url: mcpUrl,
       bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
@@ -364,7 +364,7 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     });
     expect(pluginsCall.isError).toBeFalsy();
     const nonClassic = pluginsCall.data.filter((p) => !p.classic);
-    expect(nonClassic).toHaveLength(20);
+    expect(nonClassic).toHaveLength(18);
     expect(nonClassic.some((p) => p.manifest.id === "indicator.market-regime")).toBe(true);
 
     // 2. freeze_or_get_snapshot + upsert_alert for regime signal & key-level touch

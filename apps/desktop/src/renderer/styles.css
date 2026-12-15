@@ -3282,29 +3282,6 @@ body,
   overflow-wrap: anywhere;
 }
 
-.venue-capability-micro {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.venue-cap-micro-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.venue-cap-micro-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 10.5px;
-  border: 1px solid rgba(56, 189, 248, 0.3);
-  background: rgba(56, 189, 248, 0.08);
-  color: var(--talaria-fg);
-}
-
 @media (max-width: 640px) {
   .local-dataset-timeframes,
   .dataset-deriv-coverage-grid,
@@ -4264,89 +4241,6 @@ body,
   font-size: 11.5px;
   font-weight: 600;
   color: var(--talaria-fg);
-}
-
-.depth-walls-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 6px;
-}
-
-.depth-wall-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.depth-wall-card.wall-bid {
-  background: rgba(16, 185, 129, 0.12);
-  border: 1px solid rgba(16, 185, 129, 0.35);
-}
-
-.depth-wall-card.wall-ask {
-  background: rgba(239, 68, 68, 0.12);
-  border: 1px solid rgba(239, 68, 68, 0.35);
-}
-
-.depth-wall-tag {
-  font-weight: 700;
-}
-
-.depth-wall-price {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 600;
-}
-
-.depth-wall-notional {
-  color: var(--talaria-muted);
-  font-size: 10.5px;
-}
-
-.liq-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.liq-row {
-  display: grid;
-  grid-template-columns: auto 1fr auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 7px;
-  border-radius: 5px;
-  background: var(--talaria-card);
-  border: 1px solid var(--talaria-border);
-  font-variant-numeric: tabular-nums;
-}
-
-.liq-side-badge {
-  padding: 1px 5px;
-  border-radius: 3px;
-  font-size: 9.5px;
-  font-weight: 700;
-}
-
-.liq-side-badge.side-long {
-  background: rgba(239, 68, 68, 0.18);
-  color: #f87171;
-}
-
-.liq-side-badge.side-short {
-  background: rgba(16, 185, 129, 0.18);
-  color: #10b981;
-}
-
-.depth-footer-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 @media (max-width: 767px) {

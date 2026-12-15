@@ -394,12 +394,8 @@ describe("Talaria MCP Server", () => {
     expect(okxCapRes.isError).toBeFalsy();
     const okxCap = parseTextContent(okxCapRes as never) as {
       venue: string;
-      microstructure: Array<{ kind: string; realtimeOnly: boolean; includedInHistoricalDownload: boolean }>;
     };
     expect(okxCap.venue).toBe("okx");
-    expect(okxCap.microstructure.every((m) => m.realtimeOnly && !m.includedInHistoricalDownload)).toBe(
-      true,
-    );
 
     // 9. list_local_datasets
     const datasetsRes = await client.callTool({
@@ -572,7 +568,7 @@ describe("Talaria MCP Server", () => {
     expect(saved.saved).toBe(true);
     expect(saved.pluginId).toBe("indicator.mcp-ai-hl2");
     expect(saved.origin).toBe("AI");
-    expect(saved.reload.builtinCount).toBe(20);
+    expect(saved.reload.builtinCount).toBe(18);
     expect(saved.reload.userCount).toBe(1);
 
     // list_plugins reflects BUILTIN and AI user plugin
@@ -845,7 +841,7 @@ describe("Talaria MCP Server", () => {
   it("supports get_aggregated_context, LIVE vs BACKTEST query_market_data, explicit gap reporting, AI DownloadJobs, and screen_instruments", async () => {
     const { client, gateway, core, dataFoundation, baseTs } = await setupMcpTest();
 
-    // Seed future bar (tsAvailable > cutoffTs), OKX bars/derivatives, and microstructure
+    // Seed future bar (tsAvailable > cutoffTs) and OKX bars/derivatives
     const cutoffTs = baseTs + 150_000;
     await dataFoundation.ingestBar({
       instrumentId: "BTC-USDT-PERP",
@@ -872,17 +868,6 @@ describe("Talaria MCP Server", () => {
       tsEvent: baseTs + 180_000,
       tsAvailable: baseTs + 240_000,
       value: assertDecimalStr("0.0099"),
-    });
-    await dataFoundation.ingestLiquidation({
-      instrumentId: "BTC-USDT-PERP",
-      tsEvent: baseTs + 60_000,
-      tsAvailable: baseTs + 65_000,
-      side: "short",
-      price: assertDecimalStr("50300.0"),
-      qty: assertDecimalStr("2.000"),
-      notional: assertDecimalStr("100600.0"),
-      source: "ws",
-      eventId: "liq-1",
     });
 
     await dataFoundation.ingestBar({
@@ -960,7 +945,7 @@ export const plugin = {
       },
     );
 
-    // 2. get_aggregated_context around wakeupId enforces BACKTEST cutoff and returns 3-source annotations + plugins + derivatives + microstructure
+    // 2. get_aggregated_context around wakeupId enforces BACKTEST cutoff and returns 3-source annotations + plugins + derivatives
     const ctxRes = await client.callTool({
       name: "get_aggregated_context",
       arguments: { wakeupId: wakeup.wakeupId },
@@ -976,7 +961,6 @@ export const plugin = {
         alertsBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
       };
       derivativesSummary: { latestByKind: { funding_rate?: { value: string } } };
-      microstructureSummary: { liquidationsSummary: { count: number; totalShortNotional: string } };
     };
     expect(ctxPayload.analysisMode).toBe("BACKTEST");
     expect(ctxPayload.cutoffTs).toBe(backtestCutoff);
@@ -991,8 +975,6 @@ export const plugin = {
     expect(ctxPayload.annotations.alertsBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
     // In BACKTEST mode, future funding_rate (0.0099 at tsAvailable > cutoffTs) MUST NOT leak
     expect(ctxPayload.derivativesSummary.latestByKind.funding_rate?.value).toBe("0.0005");
-    expect(ctxPayload.microstructureSummary.liquidationsSummary.count).toBe(1);
-    expect(ctxPayload.microstructureSummary.liquidationsSummary.totalShortNotional).toBe("100600");
 
     // Attempting to override a BACKTEST wakeup to LIVE mode is rejected
     const bypassRes = await client.callTool({

@@ -900,8 +900,6 @@ describe("vela-cell-bridge", () => {
       parameterSource: "SNAPSHOT_CONTEXT",
       bars: snapBars,
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       overlays: [
@@ -1103,8 +1101,6 @@ describe("vela-cell-bridge", () => {
       parameterSource: "CURRENT_CONFIG_FALLBACK",
       bars: makeBarRecords("BINANCE:BTC-USDT-PERP", 3),
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {},
       seriesMetaByPlugin: {},
       overlays: [],
@@ -1256,8 +1252,6 @@ describe("vela-cell-bridge", () => {
       parameterSource: "SNAPSHOT_CONTEXT",
       bars: snapBars,
       derivatives: [],
-      liquidations: [],
-      orderBookSummaries: [],
       seriesByPlugin: {
         "classic.ema": [{ tsEvent: snapBars[0]!.tsEvent, values: { ema: assertDecimalStr("48010") } }],
       },
