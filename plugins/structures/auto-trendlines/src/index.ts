@@ -87,11 +87,22 @@ const TWENTY_FIVE = new FinDecimal("25");
 const FORTY = new FinDecimal("40");
 const HUNDRED = new FinDecimal("100");
 const TEN_THOUSAND = new FinDecimal("10000");
+const HALF = new FinDecimal("0.5");
+const THREE_QUARTERS = new FinDecimal("0.75");
+const ONE_POINT_FIVE = new FinDecimal("1.5");
+const EXTRAP_PENALTY = new FinDecimal("0.65");
+const RELEVANCE_ATR_MULT = new FinDecimal("12");
+const RELEVANCE_PCT = new FinDecimal("0.30");
 const CHANNEL_MIN_WIDTH_RATIO = new FinDecimal("0.002");
+const CHANNEL_MAX_WIDTH_RATIO = new FinDecimal("0.25");
 const ENVELOPE_EPS_RATIO = new FinDecimal("0.000000001");
 const LOG_ABS_LIMIT = new FinDecimal("500");
 const ATR_LENGTH = 14;
 const MAX_CANDIDATE_PIVOTS_PER_SIDE = 24;
+const MAX_CHANNELS_EMITTED = 2;
+const TOUCH_COOLDOWN_BARS = 3;
+const MAX_LN_CACHE = 8192;
+const LN_CACHE = new Map<string, FinDec>();
 
 const DEFAULT_ENGINE: AutoTrendlinesEngine = "pivot_clustered";
 const DEFAULT_LOOKBACK_BARS = 120;
@@ -134,7 +145,7 @@ const DEFAULT_CLUSTER_SLOPE_TOL = assertDecimalStr("0.0015");
 const MIN_CLUSTER_SLOPE_TOL = assertDecimalStr("0");
 const MAX_CLUSTER_SLOPE_TOL = assertDecimalStr("0.5");
 
-const DEFAULT_CLUSTER_PRICE_TOL_PCT = assertDecimalStr("0.5");
+const DEFAULT_CLUSTER_PRICE_TOL_PCT = assertDecimalStr("1");
 const MIN_CLUSTER_PRICE_TOL_PCT = assertDecimalStr("0");
 const MAX_CLUSTER_PRICE_TOL_PCT = assertDecimalStr("10");
 
@@ -173,10 +184,18 @@ interface BarFeature {
 interface WindowBarCoord {
   readonly feat: BarFeature;
   readonly tsOffsetDec: FinDec;
+  readonly upperCoord: FinDec | null;
+  readonly lowerCoord: FinDec | null;
+  readonly midCoord: FinDec | null;
+  readonly closeCoord: FinDec | null;
   readonly lowerMinusTolCoord: FinDec | null;
   readonly lowerPlusTolCoord: FinDec | null;
+  readonly lowerPlusTouchCapCoord: FinDec | null;
+  readonly lowerPlusDeepTolCoord: FinDec | null;
   readonly upperMinusTolCoord: FinDec | null;
   readonly upperPlusTolCoord: FinDec | null;
+  readonly upperMinusTouchCapCoord: FinDec | null;
+  readonly upperMinusDeepTolCoord: FinDec | null;
   readonly closeMinusTolCoord: FinDec | null;
   readonly closePlusTolCoord: FinDec | null;
 }
@@ -216,8 +235,11 @@ interface ActiveLineEvaluator {
   readonly engine: "pivot_clustered" | "rolling_envelope";
   readonly role: AutoTrendlineRole;
   readonly startTs: number;
+  readonly anchorEndTs: number;
   readonly startCoord: FinDec;
   readonly slopePerMs: FinDec;
+  readonly normSlope: FinDec;
+  readonly currentVal: FinDec;
   readonly slopePerBarStr: DecimalStr;
   readonly scoreStr: DecimalStr;
   readonly hits: number;
@@ -514,7 +536,23 @@ function toCoord(val: FinDec, scaleMode: AutoTrendlinesPriceScaleMode): FinDec |
   if (val.lte(ZERO)) {
     return null;
   }
-  return val.ln();
+  const key = val.toString();
+  const cached = LN_CACHE.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const computed = val.ln();
+  if (!computed.isFinite() || computed.abs().gt(LOG_ABS_LIMIT)) {
+    return null;
+  }
+  if (LN_CACHE.size >= MAX_LN_CACHE) {
+    const oldest = LN_CACHE.keys().next().value;
+    if (oldest !== undefined) {
+      LN_CACHE.delete(oldest);
+    }
+  }
+  LN_CACHE.set(key, computed);
+  return computed;
 }
 
 function fromCoord(coord: FinDec, scaleMode: AutoTrendlinesPriceScaleMode): FinDec | null {
@@ -665,13 +703,23 @@ function buildWindowCoords(
   const baseTs = win[0]!.tsEvent;
   const coords: WindowBarCoord[] = [];
   for (const feat of win) {
+    const touchCap = feat.tolDec.times(ONE_POINT_FIVE);
+    const deepTol = FinDecimal.max(feat.atrDec, feat.tolDec.times(TWO));
     coords.push({
       feat,
       tsOffsetDec: new FinDecimal(String(feat.tsEvent - baseTs)),
+      upperCoord: toCoord(feat.upperDec, scaleMode),
+      lowerCoord: toCoord(feat.lowerDec, scaleMode),
+      midCoord: toCoord(feat.midDec, scaleMode),
+      closeCoord: toCoord(feat.closeDec, scaleMode),
       lowerMinusTolCoord: toCoord(feat.lowerDec.minus(feat.tolDec), scaleMode),
       lowerPlusTolCoord: toCoord(feat.lowerDec.plus(feat.tolDec), scaleMode),
+      lowerPlusTouchCapCoord: toCoord(feat.lowerDec.plus(touchCap), scaleMode),
+      lowerPlusDeepTolCoord: toCoord(feat.lowerDec.plus(deepTol), scaleMode),
       upperMinusTolCoord: toCoord(feat.upperDec.minus(feat.tolDec), scaleMode),
       upperPlusTolCoord: toCoord(feat.upperDec.plus(feat.tolDec), scaleMode),
+      upperMinusTouchCapCoord: toCoord(feat.upperDec.minus(touchCap), scaleMode),
+      upperMinusDeepTolCoord: toCoord(feat.upperDec.minus(deepTol), scaleMode),
       closeMinusTolCoord: toCoord(feat.closeDec.minus(feat.tolDec), scaleMode),
       closePlusTolCoord: toCoord(feat.closeDec.plus(feat.tolDec), scaleMode),
     });
@@ -716,38 +764,32 @@ function extractWindowPivots(
       }
     }
 
-    if (isSwingHigh) {
-      const coordDec = toCoord(cur.upperDec, resolved.priceScaleMode);
-      if (coordDec !== null) {
-        highs.push({
-          kind: "high",
-          idx,
-          confirmIdx,
-          tsEvent: cur.tsEvent,
-          tsOffsetDec: curWrap.tsOffsetDec,
-          confirmTs: confirmBar.tsAvailable,
-          anchorDec: cur.upperDec,
-          coordDec,
-          islandId: cur.islandId,
-        });
-      }
+    if (isSwingHigh && curWrap.upperCoord !== null) {
+      highs.push({
+        kind: "high",
+        idx,
+        confirmIdx,
+        tsEvent: cur.tsEvent,
+        tsOffsetDec: curWrap.tsOffsetDec,
+        confirmTs: confirmBar.tsAvailable,
+        anchorDec: cur.upperDec,
+        coordDec: curWrap.upperCoord,
+        islandId: cur.islandId,
+      });
     }
 
-    if (isSwingLow) {
-      const coordDec = toCoord(cur.lowerDec, resolved.priceScaleMode);
-      if (coordDec !== null) {
-        lows.push({
-          kind: "low",
-          idx,
-          confirmIdx,
-          tsEvent: cur.tsEvent,
-          tsOffsetDec: curWrap.tsOffsetDec,
-          confirmTs: confirmBar.tsAvailable,
-          anchorDec: cur.lowerDec,
-          coordDec,
-          islandId: cur.islandId,
-        });
-      }
+    if (isSwingLow && curWrap.lowerCoord !== null) {
+      lows.push({
+        kind: "low",
+        idx,
+        confirmIdx,
+        tsEvent: cur.tsEvent,
+        tsOffsetDec: curWrap.tsOffsetDec,
+        confirmTs: confirmBar.tsAvailable,
+        anchorDec: cur.lowerDec,
+        coordDec: curWrap.lowerCoord,
+        islandId: cur.islandId,
+      });
     }
   }
 
@@ -763,17 +805,25 @@ function extractWindowPivots(
   };
 }
 
+interface RelevanceBounds {
+  readonly lastClose: FinDec;
+  readonly maxDeviation: FinDec;
+  readonly lowerWindowFloor: FinDec;
+  readonly upperWindowCeil: FinDec;
+}
+
 function evaluatePivotPair(
   role: "support" | "resistance",
   p1: PivotAnchor,
   p2: PivotAnchor,
   winCoords: readonly WindowBarCoord[],
   avgBarMs: FinDec,
+  relevance: RelevanceBounds,
   instrumentId: string,
   timeframe: Timeframe,
   resolved: ResolvedParams,
 ): PivotLineCandidate | null {
-  const minBarSep = Math.max(2, resolved.swingRight);
+  const minBarSep = Math.max(4, resolved.swingLeft + resolved.swingRight);
   if (p2.idx - p1.idx < minBarSep || p2.tsEvent <= p1.tsEvent) {
     return null;
   }
@@ -839,11 +889,15 @@ function evaluatePivotPair(
       break;
     }
 
-    const isBroken =
+    const closeBreached =
       role === "support"
         ? wc.closePlusTolCoord === null || wc.closePlusTolCoord.lt(lineCoord)
         : wc.closeMinusTolCoord !== null && wc.closeMinusTolCoord.gt(lineCoord);
-    if (isBroken) {
+    const wickBreached =
+      role === "support"
+        ? wc.lowerPlusDeepTolCoord === null || wc.lowerPlusDeepTolCoord.lt(lineCoord)
+        : wc.upperMinusDeepTolCoord !== null && wc.upperMinusDeepTolCoord.gt(lineCoord);
+    if (closeBreached || wickBreached) {
       if (k <= p2.confirmIdx || resolved.onlyActive) {
         return null;
       }
@@ -856,15 +910,28 @@ function evaluatePivotPair(
       const touched =
         role === "support"
           ? (wc.lowerMinusTolCoord === null || wc.lowerMinusTolCoord.lte(lineCoord)) &&
+            wc.lowerPlusTouchCapCoord !== null &&
+            wc.lowerPlusTouchCapCoord.gte(lineCoord) &&
             wc.closePlusTolCoord !== null &&
             wc.closePlusTolCoord.gte(lineCoord)
           : wc.upperPlusTolCoord !== null &&
             wc.upperPlusTolCoord.gte(lineCoord) &&
+            (wc.upperMinusTouchCapCoord === null || wc.upperMinusTouchCapCoord.lte(lineCoord)) &&
             (wc.closeMinusTolCoord === null || wc.closeMinusTolCoord.lte(lineCoord));
       if (touched) {
         hits += 1;
         lastTouchIdx = k;
       }
+    }
+  }
+
+  // Reject active lines projected far outside relevant trading corridor
+  if (brokenIdx === null) {
+    const devFromClose = currentVal.minus(relevance.lastClose).abs();
+    const outOfRange =
+      currentVal.lt(relevance.lowerWindowFloor) || currentVal.gt(relevance.upperWindowCeil);
+    if (devFromClose.gt(relevance.maxDeviation) && outOfRange) {
+      return null;
     }
   }
 
@@ -875,18 +942,26 @@ function evaluatePivotPair(
         ? islandCutIdx
         : lastIdx;
 
-  const relDevs: FinDec[] = [];
+  // Coordinate-space fit deviation (zero inner-loop .exp() calls!)
+  const coordDevs: FinDec[] = [];
   for (let k = p1.idx; k <= validEndIdx; k += 1) {
     const wc = winCoords[k]!;
     const lineCoord = p1.coordDec.plus(
       slopePerMs.times(wc.tsOffsetDec.minus(p1.tsOffsetDec)),
     );
-    const lineVal = fromCoord(lineCoord, scaleMode);
-    if (lineVal !== null && lineVal.gt(ZERO)) {
-      relDevs.push(wc.feat.midDec.minus(lineVal).abs().dividedBy(lineVal));
+    if (scaleMode === "linear") {
+      if (lineCoord.gt(ZERO)) {
+        coordDevs.push(wc.feat.midDec.minus(lineCoord).abs().dividedBy(lineCoord));
+      }
+    } else if (wc.midCoord !== null) {
+      coordDevs.push(wc.midCoord.minus(lineCoord).abs());
     }
   }
-  const dev50 = computeMedianFin(relDevs);
+  const medCoordDev = computeMedianFin(coordDevs);
+  const dev50 =
+    scaleMode === "log" && medCoordDev.gt(ZERO) && medCoordDev.lte(LOG_ABS_LIMIT)
+      ? medCoordDev.exp().minus(ONE)
+      : medCoordDev;
 
   const spanBars = validEndIdx - p1.idx + 1;
   const spanRatio = new FinDecimal(String(spanBars)).dividedBy(
@@ -901,11 +976,17 @@ function evaluatePivotPair(
   const ageFromLastTouch = new FinDecimal(String(Math.max(0, lastIdx - lastTouchIdx)));
   const recencyWeight = ONE.dividedBy(ONE.plus(ageFromLastTouch.dividedBy(recencyScale)));
 
-  const scoreDec = spanRatio
+  let scoreDec = spanRatio
     .times(TWENTY_FIVE)
     .plus(hitsComponent.times(FORTY))
     .plus(fitComponent.times(TWENTY))
     .plus(recencyWeight.times(FIFTEEN));
+
+  // Penalize long 2-touch extrapolations without a 3rd confirming touch
+  const anchorSpan = p2.idx - p1.idx;
+  if (hits === 2 && validEndIdx - p2.idx > anchorSpan * 5) {
+    scoreDec = scoreDec.times(EXTRAP_PENALTY);
+  }
 
   const slopePerBar = slopePerMs.times(avgBarMs);
   const normSlope =
@@ -943,21 +1024,36 @@ function compareCandidates(a: PivotLineCandidate, b: PivotLineCandidate): number
 
 function clusterDeduplicateByRole(
   candidates: readonly PivotLineCandidate[],
+  lastClose: FinDec,
+  lastAtr: FinDec,
   resolved: ResolvedParams,
 ): PivotLineCandidate[] {
   const sorted = candidates.slice().sort(compareCandidates);
   const leaders: PivotLineCandidate[] = [];
-  const priceTolRatio = resolved.clusterPriceTolPct.dividedBy(HUNDRED);
+  const basePriceTol = resolved.clusterPriceTolPct.dividedBy(HUNDRED);
+  const atrPriceTol = lastClose.gt(ZERO)
+    ? lastAtr.times(THREE_QUARTERS).dividedBy(lastClose)
+    : ZERO;
+  const effPriceTol = FinDecimal.max(basePriceTol, atrPriceTol);
 
   for (const cand of sorted) {
     let absorbed = false;
     for (const leader of leaders) {
+      const sharesAnchor =
+        cand.p2.tsEvent === leader.p2.tsEvent || cand.p1.tsEvent === leader.p1.tsEvent;
+      const slopeLimit = sharesAnchor
+        ? resolved.clusterSlopeTol.times(ONE_POINT_FIVE)
+        : resolved.clusterSlopeTol;
+      const priceLimit = sharesAnchor
+        ? effPriceTol.times(ONE_POINT_FIVE)
+        : effPriceTol;
+
       const slopeDiff = cand.normSlope.minus(leader.normSlope).abs();
       const maxCur = FinDecimal.max(cand.currentVal, leader.currentVal);
       const priceDiffRatio = maxCur.gt(ZERO)
         ? cand.currentVal.minus(leader.currentVal).abs().dividedBy(maxCur)
         : ZERO;
-      if (slopeDiff.lte(resolved.clusterSlopeTol) && priceDiffRatio.lte(priceTolRatio)) {
+      if (slopeDiff.lte(slopeLimit) && priceDiffRatio.lte(priceLimit)) {
         absorbed = true;
         break;
       }
@@ -970,8 +1066,30 @@ function clusterDeduplicateByRole(
   return leaders;
 }
 
-function runPivotClusteredEngine(
-  features: readonly BarFeature[],
+function computeRelevanceBounds(winCoords: readonly WindowBarCoord[]): RelevanceBounds {
+  const lastFeat = winCoords[winCoords.length - 1]!.feat;
+  let winMinLow = lastFeat.bar.low ? new FinDecimal(assertDecimalStr(lastFeat.bar.low)) : lastFeat.lowerDec;
+  let winMaxHigh = lastFeat.bar.high ? new FinDecimal(assertDecimalStr(lastFeat.bar.high)) : lastFeat.upperDec;
+  for (const wc of winCoords) {
+    if (wc.feat.lowerDec.lt(winMinLow)) winMinLow = wc.feat.lowerDec;
+    if (wc.feat.upperDec.gt(winMaxHigh)) winMaxHigh = wc.feat.upperDec;
+  }
+  const winRange = winMaxHigh.minus(winMinLow).abs();
+  const halfRange = winRange.times(HALF);
+  const maxDeviation = FinDecimal.max(
+    lastFeat.atrDec.times(RELEVANCE_ATR_MULT),
+    lastFeat.closeDec.abs().times(RELEVANCE_PCT),
+  );
+  return {
+    lastClose: lastFeat.closeDec,
+    maxDeviation,
+    lowerWindowFloor: winMinLow.minus(halfRange),
+    upperWindowCeil: winMaxHigh.plus(halfRange),
+  };
+}
+
+function runPivotClusteredEngineFromCoords(
+  winCoords: readonly WindowBarCoord[],
   instrumentId: string,
   timeframe: Timeframe,
   resolved: ResolvedParams,
@@ -979,16 +1097,20 @@ function runPivotClusteredEngine(
   readonly overlays: AutoTrendlineOverlayPrimitive[];
   readonly activeEvaluators: ActiveLineEvaluator[];
 } {
-  if (features.length < resolved.swingLeft + resolved.swingRight + 3) {
+  if (winCoords.length < resolved.swingLeft + resolved.swingRight + 3) {
     return { overlays: [], activeEvaluators: [] };
   }
 
-  const winStart = Math.max(0, features.length - resolved.lookbackBars);
-  const win = features.slice(winStart);
-  const winCoords = buildWindowCoords(win, resolved.priceScaleMode);
-  const sampleStartTs = win[0]!.tsEvent;
-  const sampleEndTs = win[win.length - 1]!.tsEvent;
-  const avgBarMs = estimateAvgBarMs(win);
+  const firstFeat = winCoords[0]!.feat;
+  const lastFeat = winCoords[winCoords.length - 1]!.feat;
+  const sampleStartTs = firstFeat.tsEvent;
+  const sampleEndTs = lastFeat.tsEvent;
+  const spanMs = sampleEndTs - sampleStartTs;
+  const avgBarMs =
+    winCoords.length >= 2 && spanMs > 0
+      ? new FinDecimal(String(spanMs)).dividedBy(new FinDecimal(String(winCoords.length - 1)))
+      : ONE;
+  const relevance = computeRelevanceBounds(winCoords);
 
   const { highs, lows } = extractWindowPivots(winCoords, resolved);
   const supportCandidates: PivotLineCandidate[] = [];
@@ -1002,6 +1124,7 @@ function runPivotClusteredEngine(
         lows[j]!,
         winCoords,
         avgBarMs,
+        relevance,
         instrumentId,
         timeframe,
         resolved,
@@ -1020,6 +1143,7 @@ function runPivotClusteredEngine(
         highs[j]!,
         winCoords,
         avgBarMs,
+        relevance,
         instrumentId,
         timeframe,
         resolved,
@@ -1030,17 +1154,28 @@ function runPivotClusteredEngine(
     }
   }
 
-  const dedupedSupport = clusterDeduplicateByRole(supportCandidates, resolved);
-  const dedupedResistance = clusterDeduplicateByRole(resistanceCandidates, resolved);
+  const dedupedSupport = clusterDeduplicateByRole(
+    supportCandidates,
+    lastFeat.closeDec,
+    lastFeat.atrDec,
+    resolved,
+  );
+  const dedupedResistance = clusterDeduplicateByRole(
+    resistanceCandidates,
+    lastFeat.closeDec,
+    lastFeat.atrDec,
+    resolved,
+  );
   const merged = [...dedupedSupport, ...dedupedResistance].sort(compareCandidates);
   const selected = merged.slice(0, resolved.maxTrendlines);
 
   const overlays: AutoTrendlineOverlayPrimitive[] = [];
   const activeEvaluators: ActiveLineEvaluator[] = [];
+  let emittedChannels = 0;
 
   for (const item of selected) {
     const isActive = item.brokenIdx === null;
-    const endBar = isActive ? item.p2 : win[item.brokenIdx!]!;
+    const endBar = isActive ? item.p2 : winCoords[item.brokenIdx!]!.feat;
     const endVal = isActive
       ? item.p2.anchorDec
       : evalLineAtTs(
@@ -1054,14 +1189,15 @@ function runPivotClusteredEngine(
     const startStr = formatDec(item.p1.anchorDec);
     const endStr = formatDec(endVal);
     const scoreStr = formatDec(item.scoreDec);
+    const scoreInt = item.scoreDec.toDecimalPlaces(0, FinDecimal.ROUND_HALF_UP).toFixed(0);
     const slopePerBarStr = formatDec(item.slopePerBar);
-    const dirLabel = item.role === "support" ? "Support" : "Resistance";
+    const shortDir = item.role === "support" ? "Sup" : "Res";
     const direction: "bullish" | "bearish" = item.role === "support" ? "bullish" : "bearish";
 
     overlays.push({
       key: item.key,
       kind: "trendline",
-      title: `Auto ${dirLabel} (${item.hits} hits | ${scoreStr})`,
+      title: `TL ${shortDir} · ${item.hits}h · S${scoreInt}`,
       timeframe,
       geometry: {
         kind: "trendline",
@@ -1094,8 +1230,11 @@ function runPivotClusteredEngine(
         engine: "pivot_clustered",
         role: item.role,
         startTs: item.p1.tsEvent,
+        anchorEndTs: item.p2.tsEvent,
         startCoord: item.p1.coordDec,
         slopePerMs: item.slopePerMs,
+        normSlope: item.normSlope,
+        currentVal: item.currentVal,
         slopePerBarStr,
         scoreStr,
         hits: item.hits,
@@ -1105,10 +1244,10 @@ function runPivotClusteredEngine(
       });
     }
 
-    if (resolved.enableChannels) {
+    if (resolved.enableChannels && emittedChannels < MAX_CHANNELS_EMITTED) {
       const channelRail = buildParallelChannelRail(
         item,
-        win,
+        winCoords,
         instrumentId,
         timeframe,
         resolved,
@@ -1116,6 +1255,7 @@ function runPivotClusteredEngine(
         sampleEndTs,
       );
       if (channelRail !== null) {
+        emittedChannels += 1;
         overlays.push(channelRail.overlay);
         if (channelRail.evaluator !== null) {
           activeEvaluators.push(channelRail.evaluator);
@@ -1129,7 +1269,7 @@ function runPivotClusteredEngine(
 
 function buildParallelChannelRail(
   primary: PivotLineCandidate,
-  win: readonly BarFeature[],
+  winCoords: readonly WindowBarCoord[],
   instrumentId: string,
   timeframe: Timeframe,
   resolved: ResolvedParams,
@@ -1148,15 +1288,14 @@ function buildParallelChannelRail(
   let kMaxIdx = -1;
 
   for (let k = primary.p1.idx; k <= primary.validEndIdx; k += 1) {
-    const feat = win[k]!;
-    if (feat.islandId !== primary.p1.islandId) {
+    const wc = winCoords[k]!;
+    if (wc.feat.islandId !== primary.p1.islandId) {
       break;
     }
     const baseCoord = primary.p1.coordDec.plus(
-      primary.slopePerMs.times(new FinDecimal(String(feat.tsEvent - primary.p1.tsEvent))),
+      primary.slopePerMs.times(wc.tsOffsetDec.minus(primary.p1.tsOffsetDec)),
     );
-    const extremeDec = isSupportPrimary ? feat.upperDec : feat.lowerDec;
-    const extremeCoord = toCoord(extremeDec, resolved.priceScaleMode);
+    const extremeCoord = isSupportPrimary ? wc.upperCoord : wc.lowerCoord;
     if (extremeCoord === null) {
       continue;
     }
@@ -1177,7 +1316,8 @@ function buildParallelChannelRail(
     ? primary.p1.coordDec.plus(bestDelta)
     : primary.p1.coordDec.minus(bestDelta);
 
-  const kMaxFeat = win[kMaxIdx]!;
+  const kMaxWrap = winCoords[kMaxIdx]!;
+  const kMaxFeat = kMaxWrap.feat;
   const baseAtKMax = evalLineAtTs(
     primary.p1.tsEvent,
     primary.p1.coordDec,
@@ -1204,49 +1344,62 @@ function buildParallelChannelRail(
   if (minChannelWidth.gt(ZERO) && widthAtKMax.lt(minChannelWidth)) {
     return null;
   }
+  const maxPctWidth = primary.currentVal.times(CHANNEL_MAX_WIDTH_RATIO);
+  const maxChannelWidth = kMaxFeat.atrDec.gt(ZERO)
+    ? FinDecimal.min(kMaxFeat.atrDec.times(TEN), maxPctWidth)
+    : maxPctWidth;
+  if (maxChannelWidth.gt(ZERO) && widthAtKMax.gt(maxChannelWidth)) {
+    return null;
+  }
 
-  // Count debounced touches along the opposite rail (kMaxIdx counts as 1st touch)
+  // Validate non-breach and count debounced opposite-rail touches in coordinate space (zero inner .exp())
   let railHits = 0;
+  let firstRailTouchIdx = -1;
   let lastRailTouchIdx = -resolved.swingRight - 1;
   for (let k = primary.p1.idx; k <= primary.validEndIdx; k += 1) {
-    const feat = win[k]!;
-    if (feat.islandId !== primary.p1.islandId) {
+    const wc = winCoords[k]!;
+    if (wc.feat.islandId !== primary.p1.islandId) {
       break;
     }
-    const railVal = evalLineAtTs(
-      primary.p1.tsEvent,
-      railStartCoord,
-      primary.slopePerMs,
-      feat.tsEvent,
-      resolved.priceScaleMode,
+    const railCoord = railStartCoord.plus(
+      primary.slopePerMs.times(wc.tsOffsetDec.minus(primary.p1.tsOffsetDec)),
     );
-    if (railVal === null || railVal.lte(ZERO)) {
+    if (!isCoordValid(railCoord, resolved.priceScaleMode)) {
       return null;
     }
     const adverseBreach = isSupportPrimary
-      ? feat.upperDec.gt(railVal.plus(feat.tolDec))
-      : feat.lowerDec.lt(railVal.minus(feat.tolDec));
+      ? wc.upperMinusTolCoord !== null && wc.upperMinusTolCoord.gt(railCoord)
+      : wc.lowerPlusTolCoord === null || wc.lowerPlusTolCoord.lt(railCoord);
     if (adverseBreach) {
       return null;
     }
 
     if (k - lastRailTouchIdx >= resolved.swingRight) {
       const touched = isSupportPrimary
-        ? feat.upperDec.gte(railVal.minus(feat.tolDec))
-        : feat.lowerDec.lte(railVal.plus(feat.tolDec));
+        ? wc.upperPlusTolCoord !== null && wc.upperPlusTolCoord.gte(railCoord)
+        : wc.lowerMinusTolCoord === null || wc.lowerMinusTolCoord.lte(railCoord);
       if (touched) {
         railHits += 1;
+        if (firstRailTouchIdx < 0) firstRailTouchIdx = k;
         lastRailTouchIdx = k;
       }
     }
   }
 
-  if (railHits < 2) {
+  const minRailTouchSpan = Math.max(
+    resolved.swingLeft + resolved.swingRight,
+    Math.floor(primary.spanBars / 4),
+  );
+  if (
+    railHits < 2 ||
+    firstRailTouchIdx < 0 ||
+    lastRailTouchIdx - firstRailTouchIdx < minRailTouchSpan
+  ) {
     return null;
   }
 
   const isActive = primary.brokenIdx === null;
-  const endTs = isActive ? primary.p2.tsEvent : win[primary.brokenIdx!]!.tsEvent;
+  const endTs = isActive ? primary.p2.tsEvent : winCoords[primary.brokenIdx!]!.feat.tsEvent;
   const railStartVal = evalLineAtTs(
     primary.p1.tsEvent,
     railStartCoord,
@@ -1265,7 +1418,7 @@ function buildParallelChannelRail(
     primary.p1.tsEvent,
     railStartCoord,
     primary.slopePerMs,
-    win[win.length - 1]!.tsEvent,
+    winCoords[winCoords.length - 1]!.feat.tsEvent,
     resolved.priceScaleMode,
   );
   if (
@@ -1284,8 +1437,8 @@ function buildParallelChannelRail(
   const slopePerBarStr = formatDec(primary.slopePerBar);
   const railTitle =
     channelRole === "channel_upper"
-      ? `Auto Channel Upper Resistance (${railHits} hits | ${scoreStr})`
-      : `Auto Channel Lower Support (${railHits} hits | ${scoreStr})`;
+      ? `Ch Upper · ${railHits}h`
+      : `Ch Lower · ${railHits}h`;
   const direction: "bullish" | "bearish" =
     channelRole === "channel_lower" ? "bullish" : "bearish";
 
@@ -1326,8 +1479,11 @@ function buildParallelChannelRail(
         engine: "pivot_clustered",
         role: channelRole,
         startTs: primary.p1.tsEvent,
+        anchorEndTs: primary.p2.tsEvent,
         startCoord: railStartCoord,
         slopePerMs: primary.slopePerMs,
+        normSlope: primary.normSlope,
+        currentVal: railCurrentVal,
         slopePerBarStr,
         scoreStr,
         hits: railHits,
@@ -1548,13 +1704,17 @@ function runRollingEnvelopeEngine(
     const scoreStr = formatDec(scoreDec);
 
     const key = `auto-tl:envelope:${side.role}:${instrumentId}:${timeframe}:${pivotFeat.tsEvent}:${resolved.priceScaleMode}:${resolved.fitMode}`;
-    const label = side.role === "resistance" ? "Resistance" : "Support";
+    const shortSide = side.role === "resistance" ? "Res" : "Sup";
     const direction: "bullish" | "bearish" = side.role === "support" ? "bullish" : "bearish";
+    const normSlope =
+      resolved.priceScaleMode === "log"
+        ? side.fit.slopePerStep
+        : side.fit.slopePerStep.dividedBy(endVal);
 
     overlays.push({
       key,
       kind: "trendline",
-      title: `Envelope ${label} (${hits} hits)`,
+      title: `Env ${shortSide} · ${hits}h`,
       timeframe,
       geometry: {
         kind: "trendline",
@@ -1585,8 +1745,11 @@ function runRollingEnvelopeEngine(
       engine: "rolling_envelope",
       role: side.role,
       startTs: sampleStartTs,
+      anchorEndTs: sampleStartTs,
       startCoord,
       slopePerMs,
+      normSlope,
+      currentVal: endVal,
       slopePerBarStr,
       scoreStr,
       hits,
@@ -1597,6 +1760,44 @@ function runRollingEnvelopeEngine(
   }
 
   return { overlays, activeEvaluators };
+}
+
+function isEnvelopeRedundantAgainstPivot(
+  envSlope: FinDec,
+  envVal: FinDec,
+  envRole: "support" | "resistance",
+  pivotComparables: ReadonlyArray<{
+    readonly role: AutoTrendlineRole;
+    readonly normSlope: FinDec;
+    readonly currentVal: FinDec;
+  }>,
+  lastClose: FinDec,
+  lastAtr: FinDec,
+  resolved: ResolvedParams,
+): boolean {
+  const slopeLimit = resolved.clusterSlopeTol;
+  const basePriceTol = resolved.clusterPriceTolPct.dividedBy(HUNDRED);
+  const atrPriceTol = lastClose.gt(ZERO)
+    ? lastAtr.times(THREE_QUARTERS).dividedBy(lastClose)
+    : ZERO;
+  const priceLimit = FinDecimal.max(basePriceTol, atrPriceTol);
+
+  for (const piv of pivotComparables) {
+    const matchRole =
+      envRole === "support"
+        ? piv.role === "support" || piv.role === "channel_lower"
+        : piv.role === "resistance" || piv.role === "channel_upper";
+    if (!matchRole) continue;
+    const slopeDiff = envSlope.minus(piv.normSlope).abs();
+    const maxCur = FinDecimal.max(envVal, piv.currentVal);
+    const priceDiffRatio = maxCur.gt(ZERO)
+      ? envVal.minus(piv.currentVal).abs().dividedBy(maxCur)
+      : ZERO;
+    if (slopeDiff.lte(slopeLimit) && priceDiffRatio.lte(priceLimit)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 type TrendlineSignalName =
@@ -1612,12 +1813,35 @@ interface CandidateSignal {
   readonly signal: PluginSignalEmission;
 }
 
+function isBarTouchOnEvaluator(line: ActiveLineEvaluator, feat: BarFeature): boolean {
+  const lineVal = evalLineAtTs(
+    line.startTs,
+    line.startCoord,
+    line.slopePerMs,
+    feat.tsEvent,
+    line.priceScaleMode,
+  );
+  if (lineVal === null || lineVal.lte(ZERO)) return false;
+  if (line.role === "resistance" || line.role === "channel_upper") {
+    return (
+      feat.upperDec.gte(lineVal.minus(feat.tolDec)) &&
+      feat.closeDec.lte(lineVal.plus(feat.tolDec))
+    );
+  }
+  return (
+    feat.lowerDec.lte(lineVal.plus(feat.tolDec)) &&
+    feat.closeDec.gte(lineVal.minus(feat.tolDec))
+  );
+}
+
 function evaluateSignalsOnLatestBar(
   evaluators: readonly ActiveLineEvaluator[],
-  prevFeat: BarFeature,
+  priorFeatures: readonly BarFeature[],
   lastFeat: BarFeature,
 ): PluginSignalEmission[] {
   const bestByBucket = new Map<string, CandidateSignal>();
+  const prevFeat = priorFeatures[priorFeatures.length - 1]!;
+  const cooldownStart = Math.max(0, priorFeatures.length - TOUCH_COOLDOWN_BARS);
 
   for (const line of evaluators) {
     const prevLineVal = evalLineAtTs(
@@ -1668,8 +1892,19 @@ function evaluateSignalsOnLatestBar(
         lastFeat.upperDec.gte(lastTouchFloor) &&
         lastFeat.closeDec.lte(lastUpperBound)
       ) {
-        matchedName = "trendline_touch_resistance";
-        direction = "bearish";
+        let inCooldown = false;
+        for (let k = cooldownStart; k < priorFeatures.length; k += 1) {
+          const recent = priorFeatures[k]!;
+          if (recent.tsEvent <= line.anchorEndTs) continue;
+          if (isBarTouchOnEvaluator(line, recent)) {
+            inCooldown = true;
+            break;
+          }
+        }
+        if (!inCooldown) {
+          matchedName = "trendline_touch_resistance";
+          direction = "bearish";
+        }
       }
     } else {
       const prevLowerBound = prevLineVal.minus(prevFeat.tolDec);
@@ -1691,8 +1926,19 @@ function evaluateSignalsOnLatestBar(
         lastFeat.lowerDec.lte(lastTouchCeil) &&
         lastFeat.closeDec.gte(lastLowerBound)
       ) {
-        matchedName = "trendline_touch_support";
-        direction = "bullish";
+        let inCooldown = false;
+        for (let k = cooldownStart; k < priorFeatures.length; k += 1) {
+          const recent = priorFeatures[k]!;
+          if (recent.tsEvent <= line.anchorEndTs) continue;
+          if (isBarTouchOnEvaluator(line, recent)) {
+            inCooldown = true;
+            break;
+          }
+        }
+        if (!inCooldown) {
+          matchedName = "trendline_touch_support";
+          direction = "bullish";
+        }
       }
     }
 
@@ -1700,7 +1946,8 @@ function evaluateSignalsOnLatestBar(
       continue;
     }
 
-    const bucketKey = `${matchedName}:${line.engine}`;
+    // Deduplicate across engines per signal name on the same bar
+    const bucketKey = matchedName;
     const scoreVal = new FinDecimal(line.scoreStr);
     const existing = bestByBucket.get(bucketKey);
     if (existing !== undefined && existing.scoreVal.gte(scoreVal)) {
@@ -1761,7 +2008,7 @@ export const autoTrendlinesPlugin: TalariaPlugin<
 
     const features = computeBarFeatures(bars, resolved);
     const overlays: AutoTrendlineOverlayPrimitive[] = [];
-    const signals: PluginSignalEmission[] = [];
+    const priorEvaluators: ActiveLineEvaluator[] = [];
 
     const runPivot =
       resolved.engine === "pivot_clustered" || resolved.engine === "both";
@@ -1772,24 +2019,41 @@ export const autoTrendlinesPlugin: TalariaPlugin<
     const prevFeat = priorFeatures[priorFeatures.length - 1]!;
     const lastFeat = features[features.length - 1]!;
 
+    let currentPivotComparables: Array<{
+      readonly role: AutoTrendlineRole;
+      readonly normSlope: FinDec;
+      readonly currentVal: FinDec;
+    }> = [];
+    let priorPivotComparables: readonly ActiveLineEvaluator[] = [];
+
     if (runPivot) {
-      const pivotRes = runPivotClusteredEngine(
-        features,
+      const sliceLen = Math.min(features.length, resolved.lookbackBars + 1);
+      const sharedTail = features.slice(features.length - sliceLen);
+      const sharedCoords = buildWindowCoords(sharedTail, resolved.priceScaleMode);
+
+      const curCoords =
+        sharedCoords.length > resolved.lookbackBars
+          ? sharedCoords.slice(sharedCoords.length - resolved.lookbackBars)
+          : sharedCoords;
+      const priorCoords = sharedCoords.slice(0, -1);
+
+      const pivotRes = runPivotClusteredEngineFromCoords(
+        curCoords,
         ctx.instrument.instrumentId,
         ctx.timeframe,
         resolved,
       );
       overlays.push(...pivotRes.overlays);
+      currentPivotComparables = pivotRes.activeEvaluators;
 
-      const priorPivotRes = runPivotClusteredEngine(
-        priorFeatures,
+      const priorPivotRes = runPivotClusteredEngineFromCoords(
+        priorCoords,
         ctx.instrument.instrumentId,
         ctx.timeframe,
         resolved,
       );
-      signals.push(
-        ...evaluateSignalsOnLatestBar(priorPivotRes.activeEvaluators, prevFeat, lastFeat),
-      );
+      priorPivotComparables = priorPivotRes.activeEvaluators;
+      priorEvaluators.push(...priorPivotRes.activeEvaluators);
     }
 
     if (runEnvelope) {
@@ -1799,7 +2063,26 @@ export const autoTrendlinesPlugin: TalariaPlugin<
         ctx.timeframe,
         resolved,
       );
-      overlays.push(...envRes.overlays);
+      for (const ov of envRes.overlays) {
+        if (runPivot && ov.metadata) {
+          const evMatch = envRes.activeEvaluators.find((e) => e.key === ov.key);
+          if (
+            evMatch &&
+            isEnvelopeRedundantAgainstPivot(
+              evMatch.normSlope,
+              evMatch.currentVal,
+              evMatch.role as "support" | "resistance",
+              currentPivotComparables,
+              lastFeat.closeDec,
+              lastFeat.atrDec,
+              resolved,
+            )
+          ) {
+            continue;
+          }
+        }
+        overlays.push(ov);
+      }
 
       const priorEnvRes = runRollingEnvelopeEngine(
         priorFeatures,
@@ -1807,10 +2090,26 @@ export const autoTrendlinesPlugin: TalariaPlugin<
         ctx.timeframe,
         resolved,
       );
-      signals.push(
-        ...evaluateSignalsOnLatestBar(priorEnvRes.activeEvaluators, prevFeat, lastFeat),
-      );
+      for (const ev of priorEnvRes.activeEvaluators) {
+        if (
+          runPivot &&
+          isEnvelopeRedundantAgainstPivot(
+            ev.normSlope,
+            ev.currentVal,
+            ev.role as "support" | "resistance",
+            priorPivotComparables,
+            prevFeat.closeDec,
+            prevFeat.atrDec,
+            resolved,
+          )
+        ) {
+          continue;
+        }
+        priorEvaluators.push(ev);
+      }
     }
+
+    const signals = evaluateSignalsOnLatestBar(priorEvaluators, priorFeatures, lastFeat);
 
     return { overlays, signals };
   },

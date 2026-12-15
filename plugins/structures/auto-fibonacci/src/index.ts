@@ -62,9 +62,15 @@ const FinDecimal = Decimal.clone({
 type FinDec = InstanceType<typeof FinDecimal>;
 
 const ZERO = new FinDecimal("0");
+const ONE = new FinDecimal("1");
+const QUARTER = new FinDecimal("0.25");
+const INVALIDATED_IMPULSE_WEIGHT = new FinDecimal("0.15");
 const TEN_THOUSAND = new FinDecimal("10000");
 const LOG_ABS_LIMIT = new FinDecimal("500");
 const ATR_LENGTH = 14;
+const GP_COOLDOWN_BARS = 3;
+const MAX_LN_CACHE = 8192;
+const LN_CACHE = new Map<string, FinDec>();
 
 const RETRACEMENT_RATIOS: readonly string[] = [
   "0",
@@ -94,7 +100,7 @@ const DEFAULT_SWING_RIGHT = 3;
 const MIN_SWING = 1;
 const MAX_SWING = 25;
 
-const DEFAULT_MIN_SWING_ATR_MULT = assertDecimalStr("2");
+const DEFAULT_MIN_SWING_ATR_MULT = assertDecimalStr("2.5");
 const MIN_MIN_SWING_ATR_MULT = assertDecimalStr("0");
 const MAX_MIN_SWING_ATR_MULT = assertDecimalStr("20");
 
@@ -140,6 +146,7 @@ interface ConfirmedExtreme {
   readonly confirmIdx: number;
   readonly tsEvent: number;
   readonly confirmTs: number;
+  readonly confirmEventTs: number;
   readonly valDec: FinDec;
 }
 
@@ -381,6 +388,35 @@ function formatDec(dec: FinDec): DecimalStr {
   return assertDecimalStr(rounded.isZero() ? "0" : rounded.toFixed());
 }
 
+function formatDisplayVal(dec: FinDec, displayScale: number): string {
+  const safeDecimals = Math.max(0, Math.min(6, Math.trunc(displayScale)));
+  const rounded = dec.toDecimalPlaces(safeDecimals, FinDecimal.ROUND_HALF_UP);
+  return rounded.isZero() ? "0" : rounded.toFixed(safeDecimals);
+}
+
+function cachedLn(val: FinDec): FinDec | null {
+  if (!val.isFinite() || val.lte(ZERO)) {
+    return null;
+  }
+  const key = val.toString();
+  const cached = LN_CACHE.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const computed = val.ln();
+  if (!computed.isFinite() || computed.abs().gt(LOG_ABS_LIMIT)) {
+    return null;
+  }
+  if (LN_CACHE.size >= MAX_LN_CACHE) {
+    const oldest = LN_CACHE.keys().next().value;
+    if (oldest !== undefined) {
+      LN_CACHE.delete(oldest);
+    }
+  }
+  LN_CACHE.set(key, computed);
+  return computed;
+}
+
 function computeFibFeatures(bars: readonly BarRecord[]): FibBarFeature[] {
   const features: FibBarFeature[] = [];
   const atrLenDec = new FinDecimal(String(ATR_LENGTH));
@@ -468,6 +504,7 @@ function extractConfirmedExtremes(
         confirmIdx,
         tsEvent: cur.tsEvent,
         confirmTs: confirmBar.tsAvailable,
+        confirmEventTs: confirmBar.tsEvent,
         valDec: cur.highDec,
       });
     }
@@ -478,6 +515,7 @@ function extractConfirmedExtremes(
         confirmIdx,
         tsEvent: cur.tsEvent,
         confirmTs: confirmBar.tsAvailable,
+        confirmEventTs: confirmBar.tsEvent,
         valDec: cur.lowDec,
       });
     }
@@ -486,13 +524,62 @@ function extractConfirmedExtremes(
   return out;
 }
 
+interface ScoredImpulse {
+  readonly impulse: DominantImpulse;
+  readonly invalidated: boolean;
+  readonly scoreDec: FinDec;
+}
+
+function scoreImpulseCandidate(
+  win: readonly FibBarFeature[],
+  impulse: DominantImpulse,
+  recencyDenom: FinDec,
+): ScoredImpulse {
+  const lastIdx = win.length - 1;
+  let invalidated = false;
+  for (let k = impulse.endPivot.idx + 1; k <= lastIdx; k += 1) {
+    const feat = win[k]!;
+    const invTol = feat.atrDec.times(QUARTER);
+    if (impulse.direction === "bullish") {
+      if (feat.closeDec.lt(impulse.anchorLowDec.minus(invTol))) {
+        invalidated = true;
+        break;
+      }
+    } else if (feat.closeDec.gt(impulse.anchorHighDec.plus(invTol))) {
+      invalidated = true;
+      break;
+    }
+  }
+
+  const ageBars = new FinDecimal(String(Math.max(0, lastIdx - impulse.endPivot.idx)));
+  const recencyWeight = ONE.dividedBy(ONE.plus(ageBars.dividedBy(recencyDenom)));
+  const activeFactor = invalidated ? INVALIDATED_IMPULSE_WEIGHT : ONE;
+  const scoreDec = impulse.ampDec.times(recencyWeight).times(activeFactor);
+  return { impulse, invalidated, scoreDec };
+}
+
+function pickHigherScoredImpulse(
+  a: ScoredImpulse | null,
+  b: ScoredImpulse | null,
+): ScoredImpulse | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  const cmp = a.scoreDec.comparedTo(b.scoreDec);
+  if (cmp !== 0) return cmp > 0 ? a : b;
+  if (a.impulse.endPivot.idx !== b.impulse.endPivot.idx) {
+    return a.impulse.endPivot.idx > b.impulse.endPivot.idx ? a : b;
+  }
+  return a.impulse.ampDec.gte(b.impulse.ampDec) ? a : b;
+}
+
 function findDominantImpulse(
   win: readonly FibBarFeature[],
   extremes: readonly ConfirmedExtreme[],
   resolved: ResolvedParams,
 ): DominantImpulse | null {
-  let latestBullish: DominantImpulse | null = null;
-  let latestBearish: DominantImpulse | null = null;
+  let bestBullish: ScoredImpulse | null = null;
+  let bestBearish: ScoredImpulse | null = null;
+  const recencyDenom = new FinDecimal(String(Math.max(15, Math.floor(win.length / 3))));
 
   for (let i = 0; i < extremes.length; i += 1) {
     const endPivot = extremes[i]!;
@@ -500,6 +587,7 @@ function findDominantImpulse(
     const minAmp = confirmAtr.times(resolved.minSwingAtrMult);
 
     if (endPivot.kind === "high") {
+      if (resolved.direction === "bearish") continue;
       let bestStart: ConfirmedExtreme | null = null;
       for (let j = i - 1; j >= 0; j -= 1) {
         const cand = extremes[j]!;
@@ -537,19 +625,25 @@ function findDominantImpulse(
             ? ampDec.gte(minAmp)
             : resolved.minSwingAtrMult.isZero() && ampDec.gt(ZERO);
         if (meetsMin) {
-          latestBullish = {
-            direction: "bullish",
-            startPivot: bestStart,
-            endPivot,
-            anchorLowDec: bestStart.valDec,
-            anchorHighDec: endPivot.valDec,
-            anchorLowStr: formatDec(bestStart.valDec),
-            anchorHighStr: formatDec(endPivot.valDec),
-            ampDec,
-          };
+          const scored = scoreImpulseCandidate(
+            win,
+            {
+              direction: "bullish",
+              startPivot: bestStart,
+              endPivot,
+              anchorLowDec: bestStart.valDec,
+              anchorHighDec: endPivot.valDec,
+              anchorLowStr: formatDec(bestStart.valDec),
+              anchorHighStr: formatDec(endPivot.valDec),
+              ampDec,
+            },
+            recencyDenom,
+          );
+          bestBullish = pickHigherScoredImpulse(bestBullish, scored);
         }
       }
     } else {
+      if (resolved.direction === "bullish") continue;
       let bestStart: ConfirmedExtreme | null = null;
       for (let j = i - 1; j >= 0; j -= 1) {
         const cand = extremes[j]!;
@@ -587,38 +681,39 @@ function findDominantImpulse(
             ? ampDec.gte(minAmp)
             : resolved.minSwingAtrMult.isZero() && ampDec.gt(ZERO);
         if (meetsMin) {
-          latestBearish = {
-            direction: "bearish",
-            startPivot: bestStart,
-            endPivot,
-            anchorLowDec: endPivot.valDec,
-            anchorHighDec: bestStart.valDec,
-            anchorLowStr: formatDec(endPivot.valDec),
-            anchorHighStr: formatDec(bestStart.valDec),
-            ampDec,
-          };
+          const scored = scoreImpulseCandidate(
+            win,
+            {
+              direction: "bearish",
+              startPivot: bestStart,
+              endPivot,
+              anchorLowDec: endPivot.valDec,
+              anchorHighDec: bestStart.valDec,
+              anchorLowStr: formatDec(endPivot.valDec),
+              anchorHighStr: formatDec(bestStart.valDec),
+              ampDec,
+            },
+            recencyDenom,
+          );
+          bestBearish = pickHigherScoredImpulse(bestBearish, scored);
         }
       }
     }
   }
 
   if (resolved.direction === "bullish") {
-    return latestBullish;
+    return bestBullish?.impulse ?? null;
   }
   if (resolved.direction === "bearish") {
-    return latestBearish;
+    return bestBearish?.impulse ?? null;
   }
-  if (latestBullish === null) return latestBearish;
-  if (latestBearish === null) return latestBullish;
-  if (latestBullish.endPivot.idx > latestBearish.endPivot.idx) {
-    return latestBullish;
-  }
-  if (latestBearish.endPivot.idx > latestBullish.endPivot.idx) {
-    return latestBearish;
-  }
-  return latestBearish.ampDec.gt(latestBullish.ampDec)
-    ? latestBearish
-    : latestBullish;
+  return pickHigherScoredImpulse(bestBullish, bestBearish)?.impulse ?? null;
+}
+
+interface LogBounds {
+  readonly lnLow: FinDec;
+  readonly lnHigh: FinDec;
+  readonly lnSpan: FinDec;
 }
 
 function projectFibRatioPrice(
@@ -626,6 +721,7 @@ function projectFibRatioPrice(
   ratioStr: string,
   role: "retracement" | "extension",
   scaleMode: AutoFibonacciPriceScaleMode,
+  logBounds: LogBounds | null,
 ): FinDec | null {
   const ratioDec = new FinDecimal(assertDecimalStr(ratioStr));
   if (scaleMode === "linear") {
@@ -648,23 +744,20 @@ function projectFibRatioPrice(
     return val;
   }
 
-  if (impulse.anchorLowDec.lte(ZERO) || impulse.anchorHighDec.lte(ZERO)) {
+  if (logBounds === null) {
     return null;
   }
-  const lnLow = impulse.anchorLowDec.ln();
-  const lnHigh = impulse.anchorHighDec.ln();
-  const lnSpan = lnHigh.minus(lnLow);
   let lnTarget: FinDec;
   if (role === "retracement") {
     lnTarget =
       impulse.direction === "bullish"
-        ? lnHigh.minus(lnSpan.times(ratioDec))
-        : lnLow.plus(lnSpan.times(ratioDec));
+        ? logBounds.lnHigh.minus(logBounds.lnSpan.times(ratioDec))
+        : logBounds.lnLow.plus(logBounds.lnSpan.times(ratioDec));
   } else {
     lnTarget =
       impulse.direction === "bullish"
-        ? lnLow.plus(lnSpan.times(ratioDec))
-        : lnHigh.minus(lnSpan.times(ratioDec));
+        ? logBounds.lnLow.plus(logBounds.lnSpan.times(ratioDec))
+        : logBounds.lnHigh.minus(logBounds.lnSpan.times(ratioDec));
   }
   if (!lnTarget.isFinite() || lnTarget.abs().gt(LOG_ABS_LIMIT)) {
     return null;
@@ -681,6 +774,7 @@ function buildFibPlan(
   instrumentId: string,
   timeframe: Timeframe,
   resolved: ResolvedParams,
+  reusePlan: ComputedFibPlan | null = null,
 ): ComputedFibPlan | null {
   if (features.length < resolved.swingLeft + resolved.swingRight + 2) {
     return null;
@@ -703,15 +797,44 @@ function buildFibPlan(
   const anchorStartTs = impulse.startPivot.tsEvent;
   const anchorEndTs = impulse.endPivot.tsEvent;
 
+  if (
+    reusePlan !== null &&
+    reusePlan.impulse.direction === impulse.direction &&
+    reusePlan.impulse.startPivot.tsEvent === anchorStartTs &&
+    reusePlan.impulse.endPivot.tsEvent === anchorEndTs &&
+    reusePlan.impulse.anchorLowStr === impulse.anchorLowStr &&
+    reusePlan.impulse.anchorHighStr === impulse.anchorHighStr
+  ) {
+    return {
+      ...reusePlan,
+      impulse,
+      sampleStartTs,
+      sampleEndTs,
+    };
+  }
+
+  let logBounds: LogBounds | null = null;
+  if (resolved.priceScaleMode === "log") {
+    const lnLow = cachedLn(impulse.anchorLowDec);
+    const lnHigh = cachedLn(impulse.anchorHighDec);
+    if (lnLow === null || lnHigh === null) {
+      return null;
+    }
+    logBounds = { lnLow, lnHigh, lnSpan: lnHigh.minus(lnLow) };
+  }
+
   const retracements: ComputedFibLevel[] = [];
+  const retByRatio = new Map<string, FinDec>();
   for (const ratio of RETRACEMENT_RATIOS) {
     const valDec = projectFibRatioPrice(
       impulse,
       ratio,
       "retracement",
       resolved.priceScaleMode,
+      logBounds,
     );
     if (valDec === null) continue;
+    retByRatio.set(ratio, valDec);
     retracements.push({
       ratio,
       role: "retracement",
@@ -729,6 +852,7 @@ function buildFibPlan(
         ratio,
         "extension",
         resolved.priceScaleMode,
+        logBounds,
       );
       if (valDec === null) continue;
       extensions.push({
@@ -743,18 +867,24 @@ function buildFibPlan(
 
   const gpUpperRatio =
     resolved.goldenPocketMode === "wide_618_786" ? RATIO_0786 : RATIO_065;
-  const gpEdgeA = projectFibRatioPrice(
-    impulse,
-    RATIO_0618,
-    "retracement",
-    resolved.priceScaleMode,
-  );
-  const gpEdgeB = projectFibRatioPrice(
-    impulse,
-    gpUpperRatio,
-    "retracement",
-    resolved.priceScaleMode,
-  );
+  const gpEdgeA =
+    retByRatio.get(RATIO_0618) ??
+    projectFibRatioPrice(
+      impulse,
+      RATIO_0618,
+      "retracement",
+      resolved.priceScaleMode,
+      logBounds,
+    );
+  const gpEdgeB =
+    retByRatio.get(gpUpperRatio) ??
+    projectFibRatioPrice(
+      impulse,
+      gpUpperRatio,
+      "retracement",
+      resolved.priceScaleMode,
+      logBounds,
+    );
   if (gpEdgeA === null || gpEdgeB === null) {
     return null;
   }
@@ -784,10 +914,12 @@ function buildOverlaysFromPlan(
   plan: ComputedFibPlan,
   timeframe: Timeframe,
   resolved: ResolvedParams,
+  displayScale: number,
 ): AutoFibonacciOverlayPrimitive[] {
   const { impulse, sampleStartTs, sampleEndTs } = plan;
   const anchorStartTs = impulse.startPivot.tsEvent;
   const anchorEndTs = impulse.endPivot.tsEvent;
+  const isBull = impulse.direction === "bullish";
   const overlays: AutoFibonacciOverlayPrimitive[] = [];
 
   const commonMeta = (
@@ -806,12 +938,10 @@ function buildOverlaysFromPlan(
     sampleEndTs,
   });
 
-  const biasHint = impulse.direction === "bullish" ? "Support" : "Resistance";
-
   overlays.push({
     key: plan.gpKey,
     kind: "zone",
-    title: `Fib Golden Pocket (${plan.gpRatioLabel} | ${biasHint} ${plan.gpLowerStr}-${plan.gpUpperStr})`,
+    title: `GP ${plan.gpRatioLabel}`,
     timeframe,
     geometry: {
       kind: "zone",
@@ -823,10 +953,17 @@ function buildOverlaysFromPlan(
   });
 
   for (const level of plan.retracements) {
+    const disp = formatDisplayVal(level.valDec, displayScale);
+    const label =
+      level.ratio === "0"
+        ? `Fib 0 (${isBull ? "High" : "Low"}) · ${disp}`
+        : level.ratio === "1"
+          ? `Fib 1 (${isBull ? "Low" : "High"}) · ${disp}`
+          : `Fib ${level.ratio} · ${disp}`;
     overlays.push({
       key: level.key,
       kind: "key_level",
-      title: `Fib ${level.ratio} (${biasHint} ${level.valStr})`,
+      title: label,
       timeframe,
       geometry: {
         kind: "key_level",
@@ -837,12 +974,12 @@ function buildOverlaysFromPlan(
     });
   }
 
-  const extHint = impulse.direction === "bullish" ? "Bullish Target" : "Bearish Target";
   for (const level of plan.extensions) {
+    const disp = formatDisplayVal(level.valDec, displayScale);
     overlays.push({
       key: level.key,
       kind: "key_level",
-      title: `Fib Ext ${level.ratio} (${extHint} ${level.valStr})`,
+      title: `Ext ${level.ratio} · ${disp}`,
       timeframe,
       geometry: {
         kind: "key_level",
@@ -890,45 +1027,79 @@ function evaluateFibSignalsOnLatestBar(
 
   const hasMotion = lastFeat.highDec.gt(lastFeat.lowDec) || lastFeat.atrDec.gt(ZERO);
 
-  // 1. Golden Pocket touch & hold
+  // 1. Golden Pocket touch & hold (with cooldown window to prevent multi-bar spam)
+  let gpTriggered = false;
   if (hasMotion) {
     const gpLoTol = plan.gpLowerDec.minus(tol);
     const gpHiTol = plan.gpUpperDec.plus(tol);
     const touchesGp = lastFeat.lowDec.lte(gpHiTol) && lastFeat.highDec.gte(gpLoTol);
-    if (touchesGp) {
-      if (isBull && prevFeat.closeDec.gte(gpLoTol) && lastFeat.closeDec.gte(gpLoTol)) {
-        signals.push({
-          signalName: "fib_golden_pocket_touch_bullish",
-          tsEvent: lastFeat.tsEvent,
-          price: formatDec(lastFeat.closeDec),
-          direction: "bullish",
-          metadata: {
-            ...makeMeta("zone", plan.gpKey, plan.gpRatioLabel, plan.gpLowerStr),
-            zoneLower: plan.gpLowerStr,
-            zoneUpper: plan.gpUpperStr,
-          },
-        });
-      } else if (!isBull && prevFeat.closeDec.lte(gpHiTol) && lastFeat.closeDec.lte(gpHiTol)) {
-        signals.push({
-          signalName: "fib_golden_pocket_touch_bearish",
-          tsEvent: lastFeat.tsEvent,
-          price: formatDec(lastFeat.closeDec),
-          direction: "bearish",
-          metadata: {
-            ...makeMeta("zone", plan.gpKey, plan.gpRatioLabel, plan.gpUpperStr),
-            zoneLower: plan.gpLowerStr,
-            zoneUpper: plan.gpUpperStr,
-          },
-        });
+    const holdsGp = isBull
+      ? prevFeat.closeDec.gte(gpLoTol) && lastFeat.closeDec.gte(gpLoTol)
+      : prevFeat.closeDec.lte(gpHiTol) && lastFeat.closeDec.lte(gpHiTol);
+
+    if (touchesGp && holdsGp) {
+      let inGpCooldown = false;
+      const coolStart = Math.max(0, priorFeatures.length - GP_COOLDOWN_BARS);
+      for (let i = coolStart; i < priorFeatures.length; i += 1) {
+        const recent = priorFeatures[i]!;
+        if (recent.tsEvent <= impulse.endPivot.tsEvent) continue;
+        const recentTol = recent.closeDec.abs().times(resolved.touchToleranceBps).dividedBy(TEN_THOUSAND);
+        const recentGpLo = plan.gpLowerDec.minus(recentTol);
+        const recentGpHi = plan.gpUpperDec.plus(recentTol);
+        const recentTouches =
+          recent.lowDec.lte(recentGpHi) && recent.highDec.gte(recentGpLo);
+        const recentHolds = isBull
+          ? recent.closeDec.gte(recentGpLo)
+          : recent.closeDec.lte(recentGpHi);
+        if (recentTouches && recentHolds) {
+          inGpCooldown = true;
+          break;
+        }
+      }
+
+      if (!inGpCooldown) {
+        gpTriggered = true;
+        if (isBull) {
+          signals.push({
+            signalName: "fib_golden_pocket_touch_bullish",
+            tsEvent: lastFeat.tsEvent,
+            price: formatDec(lastFeat.closeDec),
+            direction: "bullish",
+            metadata: {
+              ...makeMeta("zone", plan.gpKey, plan.gpRatioLabel, plan.gpLowerStr),
+              zoneLower: plan.gpLowerStr,
+              zoneUpper: plan.gpUpperStr,
+            },
+          });
+        } else {
+          signals.push({
+            signalName: "fib_golden_pocket_touch_bearish",
+            tsEvent: lastFeat.tsEvent,
+            price: formatDec(lastFeat.closeDec),
+            direction: "bearish",
+            metadata: {
+              ...makeMeta("zone", plan.gpKey, plan.gpRatioLabel, plan.gpUpperStr),
+              zoneLower: plan.gpLowerStr,
+              zoneUpper: plan.gpUpperStr,
+            },
+          });
+        }
       }
     }
   }
 
-  // 2. Retracement bounce (select deepest matched retracement ratio on lastBar)
+  // 2. Retracement bounce (skip redundant 0.618/0.786 inside Golden Pocket on the same bar as GP trigger)
   if (hasMotion) {
     let bestBounce: ComputedFibLevel | null = null;
     for (const level of plan.retracements) {
       if (!BOUNCE_RATIOS.includes(level.ratio)) continue;
+      if (
+        gpTriggered &&
+        (level.ratio === RATIO_0618 ||
+          (resolved.goldenPocketMode === "wide_618_786" && level.ratio === RATIO_0786))
+      ) {
+        continue;
+      }
       const lvlLo = level.valDec.minus(tol);
       const lvlHi = level.valDec.plus(tol);
       const wicksLevel = lastFeat.lowDec.lte(lvlHi) && lastFeat.highDec.gte(lvlLo);
@@ -960,9 +1131,10 @@ function evaluateFibSignalsOnLatestBar(
     }
   }
 
-  // 3. Extension first-time reached since impulse confirmation
+  // 3. Extension first-time reached since impulse end (strictly tsEvent-based; max 1 farthest level/bar)
   if (resolved.enableExtensions) {
-    const confirmTs = impulse.endPivot.confirmTs;
+    const pivotEndEventTs = impulse.endPivot.tsEvent;
+    let farthestExt: ComputedFibLevel | null = null;
     for (const ext of plan.extensions) {
       const targetLo = ext.valDec.minus(tol);
       const targetHi = ext.valDec.plus(tol);
@@ -973,14 +1145,17 @@ function evaluateFibSignalsOnLatestBar(
 
       let reachedPreviously = false;
       for (const prior of priorFeatures) {
-        if (prior.tsAvailable <= confirmTs) continue;
+        if (prior.tsEvent <= pivotEndEventTs) continue;
         if (isBull ? prior.highDec.gte(targetLo) : prior.lowDec.lte(targetHi)) {
           reachedPreviously = true;
           break;
         }
       }
       if (reachedPreviously) continue;
+      farthestExt = ext;
+    }
 
+    if (farthestExt !== null) {
       signals.push({
         signalName: isBull
           ? "fib_extension_reached_bullish"
@@ -988,7 +1163,7 @@ function evaluateFibSignalsOnLatestBar(
         tsEvent: lastFeat.tsEvent,
         price: formatDec(lastFeat.closeDec),
         direction: impulse.direction,
-        metadata: makeMeta("key_level", ext.key, ext.ratio, ext.valStr),
+        metadata: makeMeta("key_level", farthestExt.key, farthestExt.ratio, farthestExt.valStr),
       });
     }
   }
@@ -1022,6 +1197,7 @@ export const autoFibonacciPlugin: TalariaPlugin<
     }
 
     const features = computeFibFeatures(bars);
+    const displayScale = ctx.instrument.priceScale ?? 2;
     const currentPlan = buildFibPlan(
       features,
       ctx.instrument.instrumentId,
@@ -1030,7 +1206,7 @@ export const autoFibonacciPlugin: TalariaPlugin<
     );
     const overlays =
       currentPlan !== null
-        ? buildOverlaysFromPlan(currentPlan, ctx.timeframe, resolved)
+        ? buildOverlaysFromPlan(currentPlan, ctx.timeframe, resolved, displayScale)
         : [];
 
     const priorFeatures = features.slice(0, -1);
@@ -1039,6 +1215,7 @@ export const autoFibonacciPlugin: TalariaPlugin<
       ctx.instrument.instrumentId,
       ctx.timeframe,
       resolved,
+      currentPlan,
     );
     const lastFeat = features[features.length - 1]!;
     const signals =

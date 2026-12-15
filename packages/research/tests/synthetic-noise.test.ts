@@ -626,9 +626,9 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
 
     const fibLinearReport = await runSyntheticNoiseBenchmark({
       mode: "random_walk",
-      seeds: [101, 202, 303],
+      seeds: [101, 202, 303, 404, 505],
       antithetic: true,
-      barCount: 160,
+      barCount: 200,
       warmupBars: 35,
       horizonBars: 8,
       registry,
@@ -646,9 +646,9 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
 
     const fibLogStrictReport = await runSyntheticNoiseBenchmark({
       mode: "random_walk",
-      seeds: [101, 202, 303],
+      seeds: [101, 202, 303, 404, 505],
       antithetic: true,
-      barCount: 160,
+      barCount: 200,
       warmupBars: 35,
       horizonBars: 8,
       registry,
@@ -665,12 +665,12 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
     });
 
     for (const rep of [fibLinearReport, fibLogStrictReport]) {
-      expect(rep.trialCount).toBe(6);
+      expect(rep.trialCount).toBe(10);
       const trialBars = rep.trials.map((t) =>
         generateRandomWalkBars({
           seed: t.seed,
           invertReturns: t.invertReturns,
-          barCount: 160,
+          barCount: 200,
           timeframe: "15m",
         }),
       );

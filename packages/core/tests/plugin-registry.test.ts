@@ -138,12 +138,12 @@ describe("PluginRegistry", () => {
       maxTrendlines: 4,
       enableChannels: true,
       clusterSlopeTol: "0.0015",
-      clusterPriceTolPct: "0.5",
+      clusterPriceTolPct: "1",
     });
     expect(registry.validateParams("structure.auto-fibonacci", {})).toEqual({
       swingLeft: 3,
       swingRight: 3,
-      minSwingAtrMult: "2",
+      minSwingAtrMult: "2.5",
       lookbackBars: 120,
       direction: "auto",
       priceScaleMode: "linear",

@@ -319,7 +319,7 @@ export function overlayToSerializedDrawing(
           overlay.overlayId.includes(":ret:0.5:"));
       return {
         id,
-        type: "hline",
+        type: isAutoFib ? "hray" : "hline",
         paneId: "price",
         anchors: [{ time: normalizeDrawingTimestamp(g.startTs), price }],
         style: {
@@ -364,6 +364,9 @@ export function overlayToSerializedDrawing(
           ...(isChannelRail ? { lineStyle: "dotted" as const, lineWidth: 1.5 } : {}),
           ...(g.extendRight ? { extendRight: true } : {}),
         },
+        ...(g.priceScaleMode !== undefined
+          ? { props: { priceScaleMode: g.priceScaleMode } }
+          : {}),
         ...(opts?.includeLabelText || isAutoTrendline
           ? {
               text: {
@@ -675,7 +678,35 @@ export function serializedDrawingToOverlayGeometry(
   prevGeometry?: ChartOverlayGeometry,
 ): ChartOverlayGeometry | null {
   switch (drawing.type) {
-    case "hline": {
+    case "hline":
+    case "hray": {
+      if (drawing.type === "hray" && prevGeometry?.kind !== "key_level") {
+        // Standalone human Horizontal Ray remains an extended "drawing" rather than collapsing to "key_level".
+        if (!isExtendedDrawingTool(drawing.type) || drawing.anchors.length === 0) {
+          return null;
+        }
+        const anchors: Array<{ ts: number; price: DecimalStr }> = [];
+        for (const anchor of drawing.anchors) {
+          if (!anchor || !Number.isFinite(anchor.price) || !Number.isFinite(anchor.time)) {
+            return null;
+          }
+          anchors.push({
+            ts: normalizeDrawingTimestamp(anchor.time),
+            price: quantizePriceToDecimalStr(anchor.price, spec),
+          });
+        }
+        const style = toDrawingOverlayStyle(drawing.style);
+        const text = toDrawingOverlayText(drawing.text);
+        const props = clonePlainJsonRecord(drawing.props);
+        return {
+          kind: "drawing",
+          drawingType: drawing.type,
+          anchors,
+          ...(text ? { text } : {}),
+          ...(style ? { style } : {}),
+          ...(props ? { props } : {}),
+        };
+      }
       const a = drawing.anchors[0];
       if (!a || !Number.isFinite(a.price) || !Number.isFinite(a.time)) return null;
       const price = quantizePriceToDecimalStr(a.price, spec);
@@ -710,10 +741,16 @@ export function serializedDrawingToOverlayGeometry(
           : prevGeometry?.kind === "trendline"
             ? prevGeometry.extendRight
             : undefined;
+      const propMode =
+        drawing.props?.priceScaleMode === "linear" ||
+        drawing.props?.priceScaleMode === "log"
+          ? drawing.props.priceScaleMode
+          : undefined;
       const priceScaleMode =
-        prevGeometry?.kind === "trendline"
+        propMode ??
+        (prevGeometry?.kind === "trendline"
           ? prevGeometry.priceScaleMode
-          : spec?.priceScaleMode;
+          : spec?.priceScaleMode);
       return {
         kind: "trendline",
         start: {

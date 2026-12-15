@@ -66,6 +66,8 @@ export interface PriceLine {
     title?: string;
     /** {@link title} in the chart's language. Absent ⇒ {@link title}. */
     displayTitle?: MessageLike;
+    /** Include in pane Y-axis autoscale (`true` by default; `false` for distant Fib extensions). */
+    includeInAutoscale?: boolean;
 }
 
 /**

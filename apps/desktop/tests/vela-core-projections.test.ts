@@ -1534,9 +1534,48 @@ describe("vela-core-projections", () => {
     expect(fibOut.priceLines![1]).toMatchObject({
       lineStyle: "dotted",
       width: 1,
+      includeInAutoscale: false,
     });
+    expect(fibOut.labels).toHaveLength(2);
     expect(fibOut.series).toHaveLength(1);
     expect(fibOut.series![0]!.kind).toBe("markers");
+
+    // Multi-signal same-bar aggregation prevents overlapping candle markers
+    const multiSigOut = projectCorePluginOutput({
+      pluginId: "structure.auto-fibonacci",
+      bars,
+      seriesByPlugin: {},
+      overlays: fibOverlays,
+      signals: [
+        {
+          pluginId: "structure.auto-fibonacci",
+          signal: {
+            signalName: "fib_golden_pocket_touch_bullish",
+            tsEvent: bars[2]!.time,
+            price: "50070",
+            direction: "bullish",
+          },
+        },
+        {
+          pluginId: "structure.auto-fibonacci",
+          signal: {
+            signalName: "fib_level_bounce_bullish",
+            tsEvent: bars[2]!.time,
+            price: "50075",
+            direction: "bullish",
+          },
+        },
+      ],
+      includeEditableOverlays: true,
+    });
+    const sigSeries = multiSigOut.series![0]!;
+    expect(sigSeries.kind).toBe("markers");
+    if (sigSeries.kind === "markers") {
+      expect(sigSeries.markers).toHaveLength(1);
+      expect(sigSeries.markers![0]!.text).toBe(
+        "fib_golden_pocket_touch_bullish (+1)",
+      );
+    }
 
     const registeredIds = new Set(BUILTIN_CORE_PLUGINS.map((p) => p.pluginId));
     expect(registeredIds.has("structure.auto-trendlines")).toBe(true);

@@ -8,6 +8,7 @@ import type {
     BoxTextSize,
 } from '../../core/model/drawings';
 import type { VelaTheme } from '../../core/options';
+import { sampleScaledLinePoints } from '../../core/drawings/scale-curve';
 import { dashPattern, extendEndpoints, contrastColor, namedFontSize, autoFontSize } from './drawing-geometry';
 import { wrapTextLines } from './text-wrap';
 
@@ -256,8 +257,20 @@ export class DrawingSceneRenderer {
             if (!extL && !extR && (Math.max(x1, x2) < 0 || Math.min(x1, x2) > W)) continue;
 
             const color = ln.color ?? this.deps.theme.textColor;
-            if (ln.priceScaleMode === 'log' && ln.y1 > 0 && ln.y2 > 0 && Math.abs(x2 - x1) > 1e-6) {
-                this.drawLogLine(ctx, ln, x1, y1, x2, y2, extL, extR, W, yOf, color);
+            const curve = sampleScaledLinePoints({
+                x1,
+                y1,
+                x2,
+                y2,
+                p1: ln.y1,
+                p2: ln.y2,
+                extend: ln.extend,
+                width: W,
+                yOf,
+                priceScaleMode: ln.priceScaleMode,
+            });
+            if (curve !== null) {
+                this.drawCurvedLine(ctx, ln, curve, x1, y1, x2, y2, extL, extR, color);
                 continue;
             }
 
@@ -284,42 +297,18 @@ export class DrawingSceneRenderer {
         }
     }
 
-    private drawLogLine(
+    private drawCurvedLine(
         ctx: CanvasRenderingContext2D,
         ln: DrawingLine,
+        pts: readonly [number, number][],
         x1: number,
         y1: number,
         x2: number,
         y2: number,
         extL: boolean,
         extR: boolean,
-        W: number,
-        yOf: (p: number) => number | null,
         color: string,
     ): void {
-        const ax = extL ? -2 : Math.min(x1, x2);
-        const bx = extR ? W + 2 : Math.max(x1, x2);
-        if (bx < 0 || ax > W) return;
-
-        const startX = Math.max(-2, ax);
-        const endX = Math.min(W + 2, bx);
-        if (endX <= startX) return;
-
-        const ln1 = Math.log(ln.y1);
-        const ln2 = Math.log(ln.y2);
-        const slopeLn = (ln2 - ln1) / (x2 - x1);
-        const steps = Math.max(8, Math.min(256, Math.ceil((endX - startX) / 8)));
-        const pts: Array<[number, number]> = [];
-
-        for (let s = 0; s <= steps; s += 1) {
-            const x = startX + ((endX - startX) * s) / steps;
-            const logP = ln1 + slopeLn * (x - x1);
-            if (!Number.isFinite(logP) || Math.abs(logP) > 700) continue;
-            const py = yOf(Math.exp(logP));
-            if (py === null || !Number.isFinite(py)) continue;
-            pts.push([x, py]);
-        }
-
         if (pts.length < 2) return;
 
         ctx.beginPath();
@@ -574,6 +563,16 @@ export class DrawingSceneRenderer {
 
     // ── labels ───────────────────────────────────────────────────────────────
     private drawLabels(ctx: CanvasRenderingContext2D, W: number, H: number, xOf: (l: number) => number, yOf: (p: number) => number | null): void {
+        interface RightEdgeEntry {
+            readonly lb: DrawingLabel;
+            readonly px: number;
+            readonly rawPy: number;
+            readonly color: string;
+            readonly fontPx: number;
+            placedPy: number;
+        }
+        const rightEdgeEntries: RightEdgeEntry[] = [];
+
         for (const lb of this.set.labels) {
             const px = xOf(this.logicalOf(lb.xloc, lb.x));
             if (px < -50 || px > W + 50) continue;
@@ -596,6 +595,11 @@ export class DrawingSceneRenderer {
             const color = lb.color ?? this.deps.theme.textColor;
             const fontPx = fontSizePx(lb.size);
 
+            if ((lb.style === 'none' || lb.style === 'text_outline') && lb.yloc === 'price' && lb.text && px >= W * 0.72) {
+                rightEdgeEntries.push({ lb, px, rawPy: py, color, fontPx, placedPy: py });
+                continue;
+            }
+
             if (this.isPointShape(lb.style)) {
                 if (!lb.noFill) this.drawLabelShape(ctx, lb.style, px, py, fontPx, color);
                 if (lb.text) this.drawLabelText(ctx, lb, px, py + fontPx, fontPx);
@@ -613,6 +617,66 @@ export class DrawingSceneRenderer {
                 // places the text as if the bubble were there and skips the fill.
                 const r = this.drawBubble(ctx, lb, px, py, fontPx, color);
                 if (lb.tooltip) this.tipRegions.push({ left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h, text: lb.tooltip });
+            }
+        }
+
+        if (rightEdgeEntries.length > 0) {
+            // 1. Suppress redundant Fib 0.618 right-edge label when Golden Pocket sits within < 14px
+            const gpYs = rightEdgeEntries
+                .filter((e) => /^(?:GP|Fib Golden Pocket)\b/i.test(e.lb.text ?? '') && (e.lb.text ?? '').includes('0.618'))
+                .map((e) => e.rawPy);
+            const filtered = rightEdgeEntries.filter((e) => {
+                if (!/^Fib 0\.618\b/.test(e.lb.text ?? '')) return true;
+                return gpYs.every((gpY) => Math.abs(e.rawPy - gpY) >= 14);
+            });
+
+            // 2. Greedy 1D vertical collision relaxation within [12, H - 12]
+            filtered.sort((a, b) => a.rawPy - b.rawPy);
+            for (let i = 1; i < filtered.length; i += 1) {
+                const prev = filtered[i - 1]!;
+                const cur = filtered[i]!;
+                const minGap = Math.max(15, Math.max(prev.fontPx, cur.fontPx) * 1.35);
+                if (cur.placedPy < prev.placedPy + minGap) {
+                    cur.placedPy = prev.placedPy + minGap;
+                }
+            }
+            const maxY = Math.max(12, H - 12);
+            if (filtered.length > 0 && filtered[filtered.length - 1]!.placedPy > maxY) {
+                filtered[filtered.length - 1]!.placedPy = maxY;
+                for (let i = filtered.length - 2; i >= 0; i -= 1) {
+                    const next = filtered[i + 1]!;
+                    const cur = filtered[i]!;
+                    const minGap = Math.max(15, Math.max(next.fontPx, cur.fontPx) * 1.35);
+                    if (cur.placedPy > next.placedPy - minGap) {
+                        cur.placedPy = Math.max(12, next.placedPy - minGap);
+                    }
+                }
+            }
+
+            for (const entry of filtered) {
+                if (Math.abs(entry.placedPy - entry.rawPy) > 3) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.moveTo(entry.px - 6, entry.rawPy);
+                    ctx.lineTo(entry.px - 2, entry.placedPy);
+                    ctx.strokeStyle = entry.color;
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                    ctx.restore();
+                }
+                this.drawLabelText(
+                    ctx,
+                    entry.lb,
+                    entry.px,
+                    entry.placedPy,
+                    entry.fontPx,
+                    entry.lb.style === 'text_outline',
+                );
+                if (entry.lb.tooltip) {
+                    this.tipRegions.push(
+                        this.textRegion(ctx, entry.lb, entry.px, entry.placedPy, entry.fontPx, entry.lb.tooltip),
+                    );
+                }
             }
         }
     }

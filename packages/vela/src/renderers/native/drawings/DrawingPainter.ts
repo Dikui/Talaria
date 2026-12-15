@@ -591,6 +591,34 @@ export class DrawingPainter {
                 const pts = d.handlePoints(proj);
                 if (pts.length < 2) return;
                 const ext = d instanceof TrendLine ? d.extension() : 'none';
+                const curve = d instanceof TrendLine ? d.scaledCurvePoints(proj) : null;
+                if (curve !== null) {
+                    if (curve.length < 2) return;
+                    this.stroke(ctx, d.style, () => {
+                        ctx.moveTo(curve[0]![0], curve[0]![1]);
+                        for (let i = 1; i < curve.length; i += 1) {
+                            ctx.lineTo(curve[i]![0], curve[i]![1]);
+                        }
+                    });
+                    const p2Right = pts[1]![0] >= pts[0]![0];
+                    const extL = ext === 'left' || ext === 'both';
+                    const extR = ext === 'right' || ext === 'both';
+                    const leftPt = curve[0]!;
+                    const leftPrev = curve[1]!;
+                    const rightPt = curve[curve.length - 1]!;
+                    const rightPrev = curve[curve.length - 2]!;
+                    if (d.style.arrowRight) {
+                        const tip = p2Right ? (extR ? rightPt : pts[1]!) : (extL ? leftPt : pts[1]!);
+                        const from = p2Right ? (extR ? rightPrev : curve[Math.max(0, curve.length - 2)]!) : (extL ? leftPrev : curve[Math.min(1, curve.length - 1)]!);
+                        this.paintArrowhead(ctx, from, tip, d.style);
+                    }
+                    if (d.style.arrowLeft) {
+                        const tip = p2Right ? (extL ? leftPt : pts[0]!) : (extR ? rightPt : pts[0]!);
+                        const from = p2Right ? (extL ? leftPrev : curve[Math.min(1, curve.length - 1)]!) : (extR ? rightPrev : curve[Math.max(0, curve.length - 2)]!);
+                        this.paintArrowhead(ctx, from, tip, d.style);
+                    }
+                    break;
+                }
                 const [ex1, ey1, ex2, ey2] = extendEndpoints(pts[0]![0], pts[0]![1], pts[1]![0], pts[1]![1], ext, proj.width, proj.height);
                 this.stroke(ctx, d.style, () => {
                     ctx.moveTo(ex1, ey1);
@@ -2203,7 +2231,18 @@ function labelLayout(d: Drawing, proj: Projector): {
         case 'text':
             return pts[0] ? { x: pts[0][0] + 2, top: pts[0][1] + 2, align: 'left' } : null;
         case 'hline':
-            return pts[0] ? { x: pts[0][0] + 8, top: pts[0][1] - 4 - lh * lines, align: 'left' } : null; // above the line
+        case 'hray': {
+            if (!pts[0]) return null;
+            const top = pts[0][1] - 4 - lh * lines;
+            if (text.hAlign === 'right') {
+                return { x: proj.width - 6, top, align: 'right' };
+            }
+            if (text.hAlign === 'center') {
+                const leftEdge = d.type === 'hray' ? Math.max(0, pts[0][0]) : 0;
+                return { x: (leftEdge + proj.width) / 2, top, align: 'center' };
+            }
+            return { x: pts[0][0] + 8, top, align: 'left' }; // above the line
+        }
         case 'trendline':
         case 'ray':
         case 'extendedline':

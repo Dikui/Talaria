@@ -51,7 +51,9 @@ export function computePaneScale(
             if (s.overlay === true) continue;
             considerSeries(s, i0, i1, off, consider);
         }
-        for (const pl of model.priceLines) consider(pl.price);
+        for (const pl of model.priceLines) {
+            if (pl.includeInAutoscale !== false) consider(pl.price);
+        }
     }
 
     // Visible Pine drawings (boxes/lines/labels/…) also expand the scale.

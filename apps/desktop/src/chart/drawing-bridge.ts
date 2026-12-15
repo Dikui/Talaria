@@ -715,7 +715,11 @@ export class DrawingBridge {
     const kind = velaTypeToOverlayKind(drawing.type);
     if (!kind) return;
 
-    const geometry = serializedDrawingToOverlayGeometry(drawing, this.context);
+    const spec: PriceQuantizationSpec =
+      this.chart?.renderer?.get?.("logScale") === true
+        ? { ...this.context, priceScaleMode: "log" }
+        : this.context;
+    const geometry = serializedDrawingToOverlayGeometry(drawing, spec);
     if (!geometry) {
       if (drawing.type === "text") {
         this.pendingCreatedDrawingIds.add(drawing.id);

@@ -483,4 +483,70 @@ describe("@talaria/plugin-auto-trendlines", () => {
     );
     expect(outPolluted).toEqual(outClean);
   });
+
+  it("invalidates post-p2 deep wick penetration, deduplicates both engines, and cools down repeated touch signals", () => {
+    // Resistance through highs i=3 (100) and i=9 (100), then bar 12 wicks far above (118 >> 100 + ATR)
+    // and closes back at 99 -> must be invalidated instead of rewarded with hits=3!
+    const deepWickCandles: [string, string, string, string][] = [
+      ["94", "96", "92", "95"], // 0
+      ["95", "97", "93", "96"], // 1
+      ["96", "98", "94", "97"], // 2
+      ["97", "100", "95", "98"], // 3: H1 = 100
+      ["98", "99", "94", "95"], // 4
+      ["95", "96", "92", "93"], // 5
+      ["93", "95", "91", "94"], // 6
+      ["94", "97", "92", "96"], // 7
+      ["96", "99", "94", "98"], // 8
+      ["98", "100", "95", "98"], // 9: H2 = 100
+      ["98", "99", "94", "95"], // 10
+      ["95", "97", "93", "96"], // 11: confirms H2
+      ["96", "118", "95", "99"], // 12: deep wick penetration (+18 >> 1 ATR) -> invalidates!
+      ["99", "100", "95", "96"], // 13
+    ];
+    const wickBars = makeBars(deepWickCandles);
+    const wickActive = runPlugin(wickBars, {
+      engine: "pivot_clustered",
+      swingLeft: 2,
+      swingRight: 2,
+      islandAtrMult: assertDecimalStr("0"),
+      enableChannels: false,
+      onlyActive: true,
+    });
+    expect(wickActive.overlays!.filter((o) => o.metadata?.role === "resistance")).toEqual([]);
+
+    // Touch cooldown + cross-engine signal dedup check on steady ascending channel
+    const steadyCandles: [string, string, string, string][] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const base = 100 + i * 2;
+      const isLow = i === 3 || i === 9 || i === 15 || i === 18 || i === 19;
+      const lo = isLow ? base : base + 4;
+      const op = lo + 1.5;
+      const cl = lo + 2.5;
+      const hi = lo + 5;
+      steadyCandles.push([op.toFixed(2), hi.toFixed(2), lo.toFixed(2), cl.toFixed(2)]);
+    }
+    // Bar 18 touches support -> may emit; Bar 19 immediately touches again -> suppressed by 3-bar cooldown!
+    const bars19 = makeBars(steadyCandles.slice(0, 19));
+    const bars20 = makeBars(steadyCandles);
+    const res19 = runPlugin(bars19, {
+      engine: "both",
+      swingLeft: 2,
+      swingRight: 2,
+      envelopeLookbackBars: 14,
+      islandAtrMult: assertDecimalStr("0"),
+    });
+    const res20 = runPlugin(bars20, {
+      engine: "both",
+      swingLeft: 2,
+      swingRight: 2,
+      envelopeLookbackBars: 14,
+      islandAtrMult: assertDecimalStr("0"),
+    });
+    // Cross-engine dedup: never emits duplicate signalName on same bar
+    const names20 = (res20.signals ?? []).map((s) => s.signalName);
+    expect(new Set(names20).size).toBe(names20.length);
+    if (res19.signals?.some((s) => s.signalName === "trendline_touch_support")) {
+      expect(res20.signals?.some((s) => s.signalName === "trendline_touch_support")).toBe(false);
+    }
+  });
 });

@@ -537,8 +537,9 @@ describe("overlay-drawing-codec", () => {
       lineWidth: 1.5,
       extendRight: true,
     });
+    expect(tlDrawing.props).toEqual({ priceScaleMode: "log" });
     expect(tlDrawing.text?.value).toContain("Auto Channel Upper");
-    const tlRoundTrip = serializedDrawingToOverlayGeometry(tlDrawing, spec, tlChannel.geometry)!;
+    const tlRoundTrip = serializedDrawingToOverlayGeometry(tlDrawing, spec)!;
     expect(areOverlayGeometriesEquivalent(tlChannel.geometry, tlRoundTrip)).toBe(true);
 
     const gpDrawing = overlayToSerializedDrawing(fibGp, { fallbackEndTs: 1_700_010_800_000 })!;
@@ -550,7 +551,21 @@ describe("overlay-drawing-codec", () => {
     expect(gpDrawing.text?.hAlign).toBe("right");
 
     const extDrawing = overlayToSerializedDrawing(fibExt, { fallbackEndTs: 1_700_010_800_000 })!;
+    expect(extDrawing.type).toBe("hray");
     expect(extDrawing.style.lineStyle).toBe("dotted");
+    const extRoundTrip = serializedDrawingToOverlayGeometry(extDrawing, spec, fibExt.geometry)!;
+    expect(areOverlayGeometriesEquivalent(fibExt.geometry, extRoundTrip)).toBe(true);
+
+    // Standalone human hray without key_level prevGeometry remains extended drawing
+    const humanHrayGeom = serializedDrawingToOverlayGeometry(
+      {
+        type: "hray",
+        anchors: [{ time: 1_700_000_000_000, price: 69500 }],
+        style: { lineColor: "#f59e0b", lineWidth: 2, lineStyle: "solid" },
+      },
+      spec,
+    )!;
+    expect(humanHrayGeom.kind).toBe("drawing");
 
     const aiDrawing = overlayToSerializedDrawing(aiTrendline)!;
     expect(aiDrawing.style.lineColor).toBe("#a855f7");

@@ -3,12 +3,24 @@ import { Drawing, type AnchorSlot } from '../Drawing';
 import type { Projector } from '../geometry';
 import type { SettingsSchema } from '../schema';
 import { LINE_FIELDS, TEXT_FIELDS } from '../schema';
-import { distToSegment, extendRay, handleAt } from '../hittest';
+import { distToPolyline, distToSegment, extendRay, handleAt } from '../hittest';
+import { sampleScaledLinePoints } from '../scale-curve';
 
 /** A two-point trend line. Both endpoints move freely on time + price; either end can run on
  *  to the chart edge. */
 export class TrendLine extends Drawing {
     readonly type = 'trendline' as const;
+    priceScaleMode?: 'linear' | 'log';
+
+    protected override writeProps(): Record<string, unknown> | undefined {
+        return this.priceScaleMode !== undefined ? { priceScaleMode: this.priceScaleMode } : undefined;
+    }
+
+    protected override readProps(props: Record<string, unknown>): void {
+        if (props.priceScaleMode === 'linear' || props.priceScaleMode === 'log') {
+            this.priceScaleMode = props.priceScaleMode;
+        }
+    }
 
     anchorSchema(): { min: number; max: number; slots: AnchorSlot[] } {
         return { min: 2, max: 2, slots: [{ role: 'p1', free: 'both' }, { role: 'p2', free: 'both' }] };
@@ -30,9 +42,33 @@ export class TrendLine extends Drawing {
         return l && r ? 'both' : l ? 'left' : r ? 'right' : 'none';
     }
 
+    /** Sampled pixel polyline when line and axis scale differ, else `null` (straight line) or `[]` (culled). */
+    scaledCurvePoints(proj: Projector): Array<[number, number]> | null {
+        const a = this.anchors[0];
+        const b = this.anchors[1];
+        const p = this.pixels(proj);
+        if (!a || !b || !p) return null;
+        return sampleScaledLinePoints({
+            x1: p[0],
+            y1: p[1],
+            x2: p[2],
+            y2: p[3],
+            p1: a.price,
+            p2: b.price,
+            extend: this.extension(),
+            width: proj.width,
+            yOf: (price) => proj.yOf(price, this.paneId),
+            priceScaleMode: this.priceScaleMode,
+        });
+    }
+
     hitTest(px: number, py: number, proj: Projector, tol: number): boolean {
         const p = this.pixels(proj);
         if (!p) return false;
+        const curve = this.scaledCurvePoints(proj);
+        if (curve !== null) {
+            return curve.length >= 2 && distToPolyline(px, py, curve) <= tol;
+        }
         const [x1, y1, x2, y2] = extendRay(p[0], p[1], p[2], p[3], this.extension(), proj.width, proj.height);
         return distToSegment(px, py, x1, y1, x2, y2) <= tol;
     }

@@ -256,6 +256,7 @@ describe("@talaria/plugin-auto-fibonacci", () => {
     ];
 
     // Bar 11 dips into Golden Pocket [205, 214.6] and closes bullishly at 220 (>= 214.6)
+    // Redundant 0.618 fib_level_bounce_bullish on the exact same bar is suppressed when GP triggers
     const gpBounceBars = makeBars([
       ...baseBull,
       ["218", "225", "207", "220"],
@@ -270,7 +271,38 @@ describe("@talaria/plugin-auto-fibonacci", () => {
     ).toBe(true);
     expect(
       gpRes.signals?.some((s) => s.signalName === "fib_level_bounce_bullish"),
+    ).toBe(false);
+
+    // Next bar bounces cleanly off 0.5 retracement (250) outside GP -> emits fib_level_bounce_bullish
+    const ret50BounceBars = makeBars([
+      ...baseBull,
+      ["246", "260", "249", "256"],
+    ]);
+    const ret50Res = runPlugin(ret50BounceBars, {
+      swingLeft: 2,
+      swingRight: 2,
+      minSwingAtrMult: assertDecimalStr("1"),
+    });
+    expect(
+      ret50Res.signals?.some(
+        (s) => s.signalName === "fib_level_bounce_bullish" && s.metadata?.ratio === "0.5",
+      ),
     ).toBe(true);
+
+    // GP cooldown suppresses consecutive repeat GP triggers inside 3 bars
+    const gpCooldownBars = makeBars([
+      ...baseBull,
+      ["218", "225", "207", "220"],
+      ["220", "222", "208", "218"],
+    ]);
+    const gpCoolRes = runPlugin(gpCooldownBars, {
+      swingLeft: 2,
+      swingRight: 2,
+      minSwingAtrMult: assertDecimalStr("1"),
+    });
+    expect(
+      gpCoolRes.signals?.some((s) => s.signalName === "fib_golden_pocket_touch_bullish"),
+    ).toBe(false);
 
     // Bar 11 hits 1.272 extension (100 + 300*1.272 = 481.6) for the first time -> emits
     const extHit1Bars = makeBars([
@@ -302,6 +334,70 @@ describe("@talaria/plugin-auto-fibonacci", () => {
         (s) => s.signalName === "fib_extension_reached_bullish" && s.metadata?.ratio === "1.272",
       ),
     ).toBe(false);
+
+    // Regression (P0-2): batch-identical tsAvailable across historical bars must NOT break first-reach dedup
+    const sharedBatchTs = BASE_TS + 100 * STEP_MS;
+    const sharedOverrides: Record<number, { tsAvailable: number }> = {};
+    for (let i = 0; i < 13; i += 1) sharedOverrides[i] = { tsAvailable: sharedBatchTs };
+    const batchBars = makeBars(
+      [...baseBull, ["350", "490", "348", "485"], ["485", "492", "478", "488"]],
+      sharedOverrides,
+    );
+    const batchRes2 = runPlugin(
+      batchBars,
+      { swingLeft: 2, swingRight: 2, minSwingAtrMult: assertDecimalStr("1") },
+      sharedBatchTs,
+    );
+    expect(
+      batchRes2.signals?.some((s) => s.signalName === "fib_extension_reached_bullish"),
+    ).toBe(false);
+
+    // Regression (P0-2): single candle piercing both 1.272 (481.6) and 1.618 (585.4) emits only farthest (1.618)
+    const multiPierceBars = makeBars([...baseBull, ["350", "595", "348", "590"]]);
+    const multiPierceRes = runPlugin(multiPierceBars, {
+      swingLeft: 2,
+      swingRight: 2,
+      minSwingAtrMult: assertDecimalStr("1"),
+    });
+    const extMulti =
+      multiPierceRes.signals?.filter((s) => s.signalName === "fib_extension_reached_bullish") ??
+      [];
+    expect(extMulti).toHaveLength(1);
+    expect(extMulti[0]!.metadata?.ratio).toBe("1.618");
+  });
+
+  it("prioritizes intact dominant impulse over a smaller invalidated trailing swing", () => {
+    // Major bullish leg 100 (bar 2) -> 500 (bar 7), plus small later swing 460 (bar 10) -> 495 (bar 13)
+    // that gets completely invalidated on bar 16 closing at 440 < 460 - 0.25*ATR.
+    const candles: [string, string, string, string][] = [
+      ["110", "114", "105", "108"], // 0
+      ["108", "110", "103", "105"], // 1
+      ["105", "108", "100", "106"], // 2: major low = 100
+      ["106", "190", "105", "185"], // 3
+      ["185", "280", "180", "275"], // 4
+      ["275", "380", "270", "375"], // 5
+      ["375", "455", "370", "450"], // 6
+      ["450", "500", "445", "492"], // 7: major high = 500
+      ["492", "494", "472", "478"], // 8
+      ["478", "480", "465", "470"], // 9
+      ["470", "472", "460", "466"], // 10: small swing low = 460
+      ["466", "480", "464", "478"], // 11
+      ["478", "490", "476", "488"], // 12
+      ["488", "495", "485", "491"], // 13: small swing high = 495
+      ["491", "492", "470", "475"], // 14
+      ["475", "476", "462", "464"], // 15
+      ["464", "466", "430", "432"], // 16: closes way below 460 -> invalidates small leg
+    ];
+    const bars = makeBars(candles);
+    const out = runPlugin(bars, {
+      swingLeft: 2,
+      swingRight: 2,
+      minSwingAtrMult: assertDecimalStr("1"),
+      direction: "bullish",
+    });
+    const gp = out.overlays!.find((o) => o.metadata?.role === "golden_pocket")!;
+    expect(gp.metadata?.anchorLowPrice).toBe("100");
+    expect(gp.metadata?.anchorHighPrice).toBe("500");
   });
 
   it("handles zero-volatility (high == low), short sequences, and unclosed/future PIT bars safely", () => {

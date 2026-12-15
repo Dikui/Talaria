@@ -150,6 +150,7 @@ export { migrate, isValidSerialized, clonePlain, DRAWINGS_DOC_VERSION, type Draw
 export { DrawingStore } from './DrawingStore';
 export { DrawingHistory } from './DrawingHistory';
 export * from './hittest';
+export { sampleScaledLinePoints, type ScaledLineSampleOptions } from './scale-curve';
 export type { DrawingIntent, DrawingMode, IDrawingsRendererPort } from './port';
 export {
     buildToolbar,

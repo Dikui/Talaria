@@ -885,7 +885,7 @@ function projectSignalsToMarkerSeries(
   }
   const minTime = barTimes[0];
   const maxTime = barTimes[barTimes.length - 1];
-  const markers: MarkerPoint[] = [];
+  const buckets = new Map<string, MarkerPoint[]>();
 
   for (const raw of signals) {
     if (raw.pluginId !== pluginId) continue;
@@ -899,18 +899,40 @@ function projectSignalsToMarkerSeries(
       continue;
     }
     const dir = parsed.signal.direction;
-    markers.push({
+    const position: MarkerPoint["position"] =
+      dir === "bullish" ? "belowBar" : "aboveBar";
+    const marker: MarkerPoint = {
       time: parsed.signal.tsEvent,
-      position: dir === "bullish" ? "belowBar" : "aboveBar",
+      position,
       shape: dir === "bullish" ? "arrowup" : dir === "bearish" ? "arrowdown" : "circle",
       color: SIGNAL_COLORS[dir],
       text: parsed.signal.signalName,
       size: "small",
-    });
+    };
+    const bucketKey = `${marker.time}:${position}`;
+    const existing = buckets.get(bucketKey);
+    if (existing) {
+      existing.push(marker);
+    } else {
+      buckets.set(bucketKey, [marker]);
+    }
   }
 
-  if (markers.length === 0) {
+  if (buckets.size === 0) {
     return null;
+  }
+
+  const markers: MarkerPoint[] = [];
+  for (const list of buckets.values()) {
+    const primary = list[0]!;
+    if (list.length === 1) {
+      markers.push(primary);
+    } else {
+      markers.push({
+        ...primary,
+        text: `${primary.text ?? ""} (+${list.length - 1})`.trim(),
+      });
+    }
   }
 
   markers.sort((a, b) => a.time - b.time);
@@ -968,10 +990,11 @@ function projectOverlaysToNativePrimitives(
           isAutoFib &&
           (overlay.overlayId.includes(":ret:0.618:") ||
             overlay.overlayId.includes(":ret:0.5:"));
+        const priceNum = Number(g.price);
         priceLines.push({
           id: overlay.overlayId,
           paneId: "price",
-          price: Number(g.price),
+          price: priceNum,
           color,
           lineStyle: isFibExt
             ? "dotted"
@@ -980,7 +1003,26 @@ function projectOverlaysToNativePrimitives(
               : "dashed",
           width: overlay.source === "HUMAN" ? 2 : isFibKey ? 1.5 : 1,
           title: overlay.title,
+          ...(isFibExt ? { includeInAutoscale: false } : {}),
         });
+        if (isAutoFib && Number.isFinite(priceNum) && overlay.title.trim().length > 0) {
+          labels.push({
+            id: `${overlay.overlayId}:label`,
+            paneId: "price",
+            xloc: "bar_time",
+            x: lastTs,
+            y: priceNum,
+            yloc: "price",
+            text: overlay.title,
+            style: "none",
+            color,
+            textColor: color,
+            size: "tiny",
+            textAlign: "left",
+            fontFamily: "monospace",
+            ...(forceOverlay ? { overlay: true } : {}),
+          });
+        }
         break;
       }
       case "zone":
