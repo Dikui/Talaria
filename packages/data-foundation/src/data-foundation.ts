@@ -439,7 +439,9 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!this.readOnly) {
       this.reconcileLegacyArchivedInstruments();
     }
-    this.duckSession = new DuckDbSession();
+    this.duckSession = new DuckDbSession(
+      this.readOnly ? {} : { tempRootDir: path.join(this.dataDir, "runtime", "duckdb-tmp") },
+    );
     this.coldStore = new ColdStore(this.dataDir, this.duckSession);
     this.snapshotStore = new SnapshotStore(this.dataDir, this.duckSession, {
       readOnly: this.readOnly,

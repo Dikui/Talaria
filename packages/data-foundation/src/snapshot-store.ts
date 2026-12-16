@@ -167,12 +167,16 @@ export class SnapshotStore {
 
   constructor(
     dataDir: string,
-    session: DuckDbSession = new DuckDbSession(),
+    session?: DuckDbSession,
     options: SnapshotStoreOptions = {},
   ) {
     this.dataDir = dataDir;
-    this.session = session;
     this.readOnly = options.readOnly === true;
+    this.session =
+      session ??
+      new DuckDbSession(
+        this.readOnly ? {} : { tempRootDir: path.join(dataDir, "runtime", "duckdb-tmp") },
+      );
     this.snapshotsDir = path.join(dataDir, "snapshots");
     this.dbPath = path.join(dataDir, "snapshots.sqlite");
     if (!this.readOnly) {

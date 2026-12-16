@@ -772,4 +772,112 @@ describe("CoreStateStore", () => {
     ]);
     store.close();
   });
+
+  it("prunes unreferenced obsolete SCRIPT overlays on sync while preserving lineage, alert_rule, and alert_trigger references", () => {
+    const dbPath = makeTempDbPath();
+    const store = new CoreStateStore({ dbPath });
+    const baseTs = 1_700_000_000_000;
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const pluginId = "structure.auto-fibonacci";
+
+    const mkScript = (overlayId: string, price: string, ts: number): ChartOverlay => ({
+      overlayId,
+      instrumentId,
+      timeframe: "1m",
+      kind: "key_level",
+      source: "SCRIPT",
+      title: `Script ${overlayId}`,
+      geometry: { kind: "key_level", price: price as never, startTs: baseTs },
+      lineage: [],
+      pluginId,
+      createdTs: ts,
+      updatedTs: ts,
+      active: true,
+    });
+
+    // Cycle 1: 4 SCRIPT overlays generated
+    store.syncScriptOverlays(
+      instrumentId,
+      "1m",
+      pluginId,
+      [
+        mkScript("ov-lineage", "50000", baseTs),
+        mkScript("ov-rule", "50100", baseTs),
+        mkScript("ov-trigger", "50200", baseTs),
+        mkScript("ov-ephemeral-1", "50300", baseTs),
+      ],
+      baseTs,
+      true,
+    );
+
+    // Protect ov-lineage via HUMAN edit, ov-rule via overlay_touch AlertRule, ov-trigger via AlertTrigger
+    store.editOverlayAsHuman("ov-lineage", {
+      title: "Human Edited",
+      editedBy: "trader",
+      editedTs: baseTs + 1000,
+      newOverlayId: "ov-human-child",
+    });
+    store.upsertAlertRule({
+      alertId: "alert-touch-protected",
+      instrumentId,
+      timeframe: "1m",
+      name: "Touch protected overlay",
+      condition: { kind: "overlay_touch", overlayId: "ov-rule", toleranceTicks: 0 },
+      source: "HUMAN",
+      status: "active",
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: baseTs + 1000,
+      updatedTs: baseTs + 1000,
+    });
+    store.recordAlertTrigger({
+      triggerId: "trig-protected",
+      alertId: "alert-touch-protected",
+      instrumentId,
+      timeframe: "1m",
+      snapshotId: "snap-1",
+      triggerPrice: "50200" as never,
+      tsTriggered: baseTs + 1500,
+      message: "Touched",
+      overlayId: "ov-trigger",
+    });
+
+    // Cycle 2 & 3: rotating ephemeral SCRIPT overlays
+    store.syncScriptOverlays(
+      instrumentId,
+      "1m",
+      pluginId,
+      [mkScript("ov-ephemeral-2", "50400", baseTs + 60_000)],
+      baseTs + 60_000,
+      true,
+    );
+    store.syncScriptOverlays(
+      instrumentId,
+      "1m",
+      pluginId,
+      [mkScript("ov-ephemeral-3", "50500", baseTs + 120_000)],
+      baseTs + 120_000,
+      true,
+    );
+
+    const allRows = store.listOverlays(instrumentId, "1m", { includeInactive: true });
+    const ids = allRows.map((o) => o.overlayId).sort();
+
+    // Ephemeral unreferenced SCRIPT overlays (1 and 2) were pruned; active + protected + HUMAN child remain
+    expect(ids).toEqual([
+      "ov-ephemeral-3",
+      "ov-human-child",
+      "ov-lineage",
+      "ov-rule",
+      "ov-trigger",
+    ]);
+    expect(store.getOverlay("ov-ephemeral-1")).toBeNull();
+    expect(store.getOverlay("ov-ephemeral-2")).toBeNull();
+    expect(store.getOverlay("ov-lineage")?.active).toBe(false);
+    expect(store.getOverlay("ov-rule")?.active).toBe(false);
+    expect(store.getOverlay("ov-trigger")?.active).toBe(false);
+    expect(store.getOverlay("ov-ephemeral-3")?.active).toBe(true);
+
+    store.close();
+  });
 });

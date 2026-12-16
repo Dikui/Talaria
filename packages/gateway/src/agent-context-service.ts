@@ -4,6 +4,7 @@ import {
   ChartOverlayKindSchema,
   ContractTypeSchema,
   DecimalStrSchema,
+  PluginInstanceDescriptorSchema,
   PluginSignalDirectionSchema,
   TimeframeSchema,
   absDec,
@@ -32,6 +33,7 @@ import {
   type MarketBriefing,
   type OutputSource,
   type PluginDescriptor,
+  type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PluginSignalDirection,
   type SnapshotReplayInstance,
@@ -59,6 +61,7 @@ import type { GatewayCallerContext } from "./permission-gateway.js";
 const DEFAULT_QUERY_LIMIT_BARS = 200;
 const MAX_QUERY_LIMIT_BARS = 2_000;
 const DEFAULT_CONTEXT_LIMIT_BARS = 100;
+const MIN_CONTEXT_PLUGIN_WARMUP_BARS = 200;
 const DEFAULT_SCREENER_LOOKBACK_BARS = 100;
 const DEFAULT_SCREENER_SIGNAL_LOOKBACK_BARS = 5;
 const DEFAULT_SCREENER_LIMIT = 20;
@@ -91,6 +94,8 @@ export const GetAggregatedContextInputSchema = z.object({
   beforeBars: z.number().int().positive().max(MAX_QUERY_LIMIT_BARS).optional(),
   afterBars: z.number().int().nonnegative().max(MAX_QUERY_LIMIT_BARS).optional(),
   includePlugins: z.boolean().optional(),
+  pluginIds: z.array(z.string().min(1)).optional(),
+  pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
   includeDerivatives: z.boolean().optional(),
   includeOverlaysAndAlerts: z.boolean().optional(),
 });
@@ -1034,7 +1039,17 @@ export async function getAggregatedContextForGateway(
 
   if (includePlugins) {
     const activePlugins = await host.buildPluginDescriptors();
+    const requestedPluginInstances: readonly PluginInstanceDescriptor[] | undefined =
+      input.pluginInstances && input.pluginInstances.length > 0
+        ? (input.pluginInstances as readonly PluginInstanceDescriptor[])
+        : undefined;
+    const requestedPluginIds =
+      input.pluginIds && input.pluginIds.length > 0 ? input.pluginIds : undefined;
+    const hasExplicitPluginRequest =
+      requestedPluginInstances !== undefined || requestedPluginIds !== undefined;
+
     if (
+      !hasExplicitPluginRequest &&
       initialScope.analysisMode === "BACKTEST" &&
       frozenSnapshot &&
       frozenSnapshot.cutoffTs === initialScope.hardCutoffTs &&
@@ -1063,22 +1078,59 @@ export async function getAggregatedContextForGateway(
         ...(replayed.pluginWarnings ? { warnings: replayed.pluginWarnings } : {}),
       };
     } else {
+      const pluginLimitBars = Math.min(
+        MAX_QUERY_LIMIT_BARS,
+        Math.max(limitBars, MIN_CONTEXT_PLUGIN_WARMUP_BARS),
+      );
       const chartState: ChartStateProjection = await host.core.computeChartState(
         initialScope.instrument.instrumentId,
         initialScope.timeframe,
         initialScope.hardCutoffTs,
         {
-          limitBars,
+          limitBars: pluginLimitBars,
           includeDerivatives,
           persistOverlays: false,
           strictCutoff: initialScope.analysisMode === "BACKTEST",
+          ...(requestedPluginInstances !== undefined
+            ? { instances: requestedPluginInstances }
+            : requestedPluginIds !== undefined
+              ? { pluginIds: requestedPluginIds }
+              : {}),
         },
       );
+      const trimSeries = (points: readonly CoreIndicatorPoint[]) =>
+        points.filter((p) => p.tsEvent <= effectiveEndTs).slice(-limitBars);
+      const trimSeriesRecord = (
+        record: Readonly<Record<string, readonly CoreIndicatorPoint[]>> | undefined,
+      ): Record<string, readonly CoreIndicatorPoint[]> => {
+        const out: Record<string, readonly CoreIndicatorPoint[]> = {};
+        if (!record) return out;
+        for (const [key, points] of Object.entries(record)) {
+          out[key] = trimSeries(points);
+        }
+        return out;
+      };
+      const trimmedInstances = chartState.instances?.map((inst) => ({
+        ...inst,
+        series: trimSeries(inst.series),
+        signals: inst.signals.filter((s) => s.signal.tsEvent <= effectiveEndTs),
+      }));
       pluginsResult = {
         source: "CORE_COMPUTE",
         activePlugins,
-        seriesByPlugin: chartState.seriesByPlugin,
+        seriesByPlugin: trimSeriesRecord(chartState.seriesByPlugin),
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
+        ...(trimmedInstances !== undefined && trimmedInstances.length > 0
+          ? { instances: trimmedInstances }
+          : {}),
+        ...(chartState.seriesByInstance !== undefined &&
+        Object.keys(chartState.seriesByInstance).length > 0
+          ? { seriesByInstance: trimSeriesRecord(chartState.seriesByInstance) }
+          : {}),
+        ...(chartState.seriesMetaByInstance !== undefined &&
+        Object.keys(chartState.seriesMetaByInstance).length > 0
+          ? { seriesMetaByInstance: chartState.seriesMetaByInstance }
+          : {}),
         overlays: chartState.overlays,
         signals: chartState.signals.filter((s) => s.signal.tsEvent <= effectiveEndTs),
       };

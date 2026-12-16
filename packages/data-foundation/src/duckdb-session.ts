@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
@@ -82,20 +82,88 @@ export function mapDuckDerivativeRow(
   });
 }
 
+export interface DuckDbSessionOptions {
+  readonly tempRootDir?: string;
+}
+
+function createResilientTempDir(preferredRoot?: string): string {
+  const candidates: string[] = [];
+  const pushCandidate = (dir?: string) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (!candidates.includes(resolved)) {
+      candidates.push(resolved);
+    }
+  };
+
+  pushCandidate(preferredRoot);
+  pushCandidate(os.tmpdir());
+  if (process.platform !== "win32") {
+    pushCandidate("/tmp");
+  }
+
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    try {
+      mkdirSync(candidate, { recursive: true });
+      return mkdtempSync(path.join(candidate, "talaria-duckdb-"));
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to create DuckDB temporary directory");
+}
+
 /**
  * Shared in-memory DuckDB instance lifecycle manager for ColdStore and SnapshotStore.
  */
 export class DuckDbSession {
+  private readonly tempRootDir?: string;
   private instancePromise: Promise<DuckDBInstance> | null = null;
   private tempDir: string | null = null;
 
+  constructor(options: DuckDbSessionOptions = {}) {
+    if (options.tempRootDir !== undefined) {
+      this.tempRootDir = options.tempRootDir;
+    }
+  }
+
+  getTempDir(): string | null {
+    return this.tempDir;
+  }
+
   private async getInstance(): Promise<DuckDBInstance> {
+    if (this.instancePromise && this.tempDir && !existsSync(this.tempDir)) {
+      try {
+        mkdirSync(this.tempDir, { recursive: true });
+      } catch {
+        const stale = this.instancePromise;
+        this.instancePromise = null;
+        this.tempDir = null;
+        void stale.then((inst) => inst.closeSync()).catch(() => {});
+      }
+    }
+
     if (!this.instancePromise) {
-      this.tempDir = mkdtempSync(path.join(os.tmpdir(), "talaria-duckdb-"));
+      const tempDir = createResilientTempDir(this.tempRootDir);
+      this.tempDir = tempDir;
       this.instancePromise = DuckDBInstance.create(":memory:", {
         memory_limit: "768MB",
         threads: "4",
-        temp_directory: this.tempDir,
+        temp_directory: tempDir,
+      }).catch((err) => {
+        if (this.tempDir === tempDir) {
+          this.tempDir = null;
+        }
+        this.instancePromise = null;
+        try {
+          rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // Ignore temp dir cleanup errors
+        }
+        throw err;
       });
     }
     return this.instancePromise;

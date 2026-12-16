@@ -1479,4 +1479,103 @@ export const plugin = {
     };
     expect(submittedJob.request.indicatorConditions).toHaveLength(1);
   });
+
+  it("computes requested disabled pluginIds with >= 200 warmup bars in get_aggregated_context while trimming series to limitBars and enforcing BACKTEST cutoff", async () => {
+    const { client, core, dataFoundation, baseTs } = await setupMcpTest();
+
+    await core.setPluginConfig({
+      pluginId: "indicator.market-regime",
+      enabled: false,
+      params: {},
+      updatedTs: baseTs,
+    });
+
+    const tfMs = 4 * 60 * 60_000;
+    const start4h = baseTs - 80 * tfMs;
+    for (let i = 0; i < 80; i += 1) {
+      const tsEvent = start4h + i * tfMs;
+      const openVal = 40000 + i * 50;
+      const closeVal = openVal + (i % 3 === 0 ? -20 : 45);
+      await dataFoundation.ingestBar({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "4h",
+        tsEvent,
+        tsAvailable: tsEvent + tfMs,
+        open: assertDecimalStr(openVal.toFixed(1)),
+        high: assertDecimalStr((Math.max(openVal, closeVal) + 30).toFixed(1)),
+        low: assertDecimalStr((Math.min(openVal, closeVal) - 25).toFixed(1)),
+        close: assertDecimalStr(closeVal.toFixed(1)),
+        volume: assertDecimalStr("100.000"),
+        isClosed: true,
+      });
+    }
+
+    // Add a future closed bar beyond a backtest cutoff
+    const backtestCutoff = start4h + 75 * tfMs;
+    const futureTs = start4h + 80 * tfMs;
+    await dataFoundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "4h",
+      tsEvent: futureTs,
+      tsAvailable: futureTs + tfMs,
+      open: assertDecimalStr("45000.0"),
+      high: assertDecimalStr("46000.0"),
+      low: assertDecimalStr("44900.0"),
+      close: assertDecimalStr("45800.0"),
+      volume: assertDecimalStr("120.000"),
+      isClosed: true,
+    });
+
+    const liveRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "4h",
+        limitBars: 1,
+        pluginIds: ["indicator.market-regime"],
+        includeDerivatives: false,
+        includeOverlaysAndAlerts: false,
+      },
+    });
+    expect(liveRes.isError).toBeFalsy();
+    const livePayload = parseTextContent(liveRes as never) as {
+      bars: BarRecord[];
+      plugins: {
+        source: string;
+        seriesByPlugin: Record<string, Array<{ tsEvent: number; values: Record<string, string | null> }>>;
+      };
+    };
+    expect(livePayload.bars).toHaveLength(1);
+    const liveSeries = livePayload.plugins.seriesByPlugin["indicator.market-regime"];
+    expect(liveSeries).toHaveLength(1);
+    expect(liveSeries?.[0]?.values.regimeCode).not.toBeNull();
+    expect(liveSeries?.[0]?.values.volRatio).not.toBeNull();
+
+    const btRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "4h",
+        analysisMode: "BACKTEST",
+        cutoffTs: backtestCutoff,
+        limitBars: 1,
+        pluginIds: ["indicator.market-regime"],
+        includeDerivatives: false,
+        includeOverlaysAndAlerts: false,
+      },
+    });
+    expect(btRes.isError).toBeFalsy();
+    const btPayload = parseTextContent(btRes as never) as {
+      bars: BarRecord[];
+      plugins: {
+        seriesByPlugin: Record<string, Array<{ tsEvent: number; values: Record<string, string | null> }>>;
+      };
+    };
+    expect(btPayload.bars).toHaveLength(1);
+    expect(btPayload.bars[0]!.tsAvailable).toBeLessThanOrEqual(backtestCutoff);
+    const btSeries = btPayload.plugins.seriesByPlugin["indicator.market-regime"];
+    expect(btSeries).toHaveLength(1);
+    expect(btSeries?.[0]?.tsEvent).toBe(btPayload.bars[0]?.tsEvent);
+    expect(btSeries?.[0]?.values.regimeCode).not.toBeNull();
+  });
 });

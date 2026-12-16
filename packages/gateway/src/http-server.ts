@@ -1350,6 +1350,13 @@ export class GatewayServer {
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
         const beforeBars = parseOptionalPositiveInt(url.searchParams.get("beforeBars"), "beforeBars");
         const afterBars = parseOptionalInt(url.searchParams.get("afterBars"), "afterBars");
+        const pluginIdsParam = url.searchParams.get("pluginIds");
+        const pluginIds = pluginIdsParam
+          ? pluginIdsParam
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
         const result = await this.gateway.getAggregatedContext(ctx, {
           ...(wakeupId !== undefined ? { wakeupId } : {}),
           ...(instrumentId !== undefined ? { instrumentId } : {}),
@@ -1360,6 +1367,7 @@ export class GatewayServer {
           ...(limitBars !== undefined ? { limitBars } : {}),
           ...(beforeBars !== undefined ? { beforeBars } : {}),
           ...(afterBars !== undefined ? { afterBars } : {}),
+          ...(pluginIds && pluginIds.length > 0 ? { pluginIds } : {}),
         });
         sendJson(res, 200, result);
         return;

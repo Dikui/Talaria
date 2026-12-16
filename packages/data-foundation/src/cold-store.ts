@@ -297,7 +297,12 @@ export class ColdStore {
   private readonly dataDir: string;
   private readonly session: DuckDbSession;
 
-  constructor(dataDir: string, session: DuckDbSession = new DuckDbSession()) {
+  constructor(
+    dataDir: string,
+    session: DuckDbSession = new DuckDbSession({
+      tempRootDir: path.join(dataDir, "runtime", "duckdb-tmp"),
+    }),
+  ) {
     this.dataDir = dataDir;
     this.session = session;
   }

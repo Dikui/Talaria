@@ -1020,7 +1020,7 @@ export function createMcpServer(
     "get_aggregated_context",
     {
       description:
-        "Single-call aggregated context returning bars, local coverage/gaps, online/snapshot plugin indicator & structure outputs, 3-source (HUMAN/SCRIPT/AI) overlays & alerts, and derivatives summaries around a wakeupId or timestamp/instrument/timeframe.",
+        "Single-call aggregated context returning bars, local coverage/gaps, online/snapshot/on-demand plugin indicator & structure outputs, 3-source (HUMAN/SCRIPT/AI) overlays & alerts, and derivatives summaries around a wakeupId or timestamp/instrument/timeframe.",
       inputSchema: {
         wakeupId: z.string().min(1).optional(),
         instrumentId: z.string().min(1).optional(),
@@ -1033,6 +1033,8 @@ export function createMcpServer(
         beforeBars: z.number().int().positive().max(2_000).optional(),
         afterBars: z.number().int().nonnegative().max(2_000).optional(),
         includePlugins: z.boolean().optional(),
+        pluginIds: z.array(z.string().min(1)).optional(),
+        pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
         includeDerivatives: z.boolean().optional(),
         includeOverlaysAndAlerts: z.boolean().optional(),
       },

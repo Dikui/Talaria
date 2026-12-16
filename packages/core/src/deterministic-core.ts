@@ -2217,6 +2217,65 @@ export class DeterministicCore implements DeterministicCorePort {
           })
         : new Map<string, IndicatorRuleEvaluationMatch>();
 
+    const pluginSignalRulesToEvaluate = tick.isBarClosed
+      ? rules.filter((rule) => {
+          if (rule.condition.kind !== "plugin_signal") return false;
+          const lastTriggered = this.lastTriggerTsByAlert.get(rule.alertId);
+          return lastTriggered === undefined || tick.tsAvailable - lastTriggered >= rule.cooldownMs;
+        })
+      : [];
+    const computedPluginIds = new Set(
+      (projection?.instances ?? []).map((inst) => inst.pluginId),
+    );
+    const missingSignalPluginIds = [
+      ...new Set(
+        pluginSignalRulesToEvaluate
+          .map((rule) => (rule.condition.kind === "plugin_signal" ? rule.condition.pluginId : ""))
+          .filter((pid) => pid.length > 0 && !computedPluginIds.has(pid)),
+      ),
+    ];
+    const extraSignalProjection =
+      missingSignalPluginIds.length > 0
+        ? await this.computeChartStateInternal(
+            tick.instrumentId,
+            tick.timeframe,
+            tick.tsAvailable,
+            {
+              persistOverlays: false,
+              strictCutoff: true,
+              pluginIds: missingSignalPluginIds,
+            },
+          )
+        : null;
+    const combinedSignals: readonly EmittedPluginSignal[] = extraSignalProjection
+      ? [...(projection?.signals ?? []), ...extraSignalProjection.signals]
+      : (projection?.signals ?? []);
+    const extraPluginEntriesById = new Map<string, SnapshotPluginContextEntry[]>();
+    for (const inst of extraSignalProjection?.instances ?? []) {
+      const regPlugin = this.registry.get(inst.pluginId);
+      const isClassic = regPlugin ? isClassicPlugin(regPlugin) : inst.classic === true;
+      const entry: SnapshotPluginContextEntry = {
+        pluginId: inst.pluginId,
+        ...(inst.instanceId !== inst.pluginId ? { instanceId: inst.instanceId } : {}),
+        version: inst.version,
+        enabled: true,
+        params: inst.params,
+        ...(isClassic
+          ? {
+              classic: true,
+              displayName: inst.displayName,
+              source: "SCRIPT" as const,
+            }
+          : {}),
+      };
+      const existingList = extraPluginEntriesById.get(inst.pluginId);
+      if (existingList) {
+        existingList.push(entry);
+      } else {
+        extraPluginEntriesById.set(inst.pluginId, [entry]);
+      }
+    }
+
     const triggered: AlertTriggerEvent[] = [];
 
     for (const rule of rules) {
@@ -2233,7 +2292,7 @@ export class DeterministicCore implements DeterministicCorePort {
         sameBarExtreme,
         overlayById,
         priceTick,
-        projection?.signals ?? [],
+        combinedSignals,
         indicatorMatch,
       );
       if (!match.matched) {
@@ -2241,20 +2300,36 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const basePluginContext = this.collectPluginContext();
-      const pluginContext =
-        indicatorMatch && indicatorMatch.triggeredEntries.length > 0
-          ? sortSnapshotPluginContextEntries([
-              ...basePluginContext,
-              ...indicatorMatch.triggeredEntries.filter(
-                (entry) =>
-                  !basePluginContext.some(
-                    (existing) =>
-                      existing.pluginId === entry.pluginId &&
-                      existing.instanceId === entry.instanceId,
-                  ),
+      const extraSignalEntries =
+        match.pluginId !== undefined ? extraPluginEntriesById.get(match.pluginId) : undefined;
+      let pluginContext: readonly SnapshotPluginContextEntry[] = basePluginContext;
+      if (indicatorMatch && indicatorMatch.triggeredEntries.length > 0) {
+        pluginContext = sortSnapshotPluginContextEntries([
+          ...pluginContext,
+          ...indicatorMatch.triggeredEntries.filter(
+            (entry) =>
+              !pluginContext.some(
+                (existing) =>
+                  existing.pluginId === entry.pluginId &&
+                  existing.instanceId === entry.instanceId,
               ),
-            ])
-          : basePluginContext;
+          ),
+        ]);
+      }
+      if (extraSignalEntries && extraSignalEntries.length > 0 && match.pluginId !== undefined) {
+        const matchedPluginId = match.pluginId;
+        const overriddenInstanceIds = new Set(
+          extraSignalEntries.map((entry) => entry.instanceId),
+        );
+        pluginContext = sortSnapshotPluginContextEntries([
+          ...pluginContext.filter(
+            (existing) =>
+              existing.pluginId !== matchedPluginId ||
+              !overriddenInstanceIds.has(existing.instanceId),
+          ),
+          ...extraSignalEntries,
+        ]);
+      }
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
@@ -2273,7 +2348,7 @@ export class DeterministicCore implements DeterministicCorePort {
         instrumentId: tick.instrumentId,
         timeframe: tick.timeframe,
         snapshotId: snapshot.snapshotId,
-        triggerPrice: assertDecimalStr(tick.bar.close),
+        triggerPrice: match.triggerPrice ?? assertDecimalStr(tick.bar.close),
         tsTriggered: tick.tsAvailable,
         message: match.message,
         triggerBar: tick.bar,
@@ -2304,7 +2379,13 @@ export class DeterministicCore implements DeterministicCorePort {
     priceTick: DecimalStr,
     signals: readonly EmittedPluginSignal[],
     indicatorMatch?: IndicatorRuleEvaluationMatch,
-  ): { matched: boolean; message: string; overlayId?: string; pluginId?: string } {
+  ): {
+    matched: boolean;
+    message: string;
+    triggerPrice?: DecimalStr;
+    overlayId?: string;
+    pluginId?: string;
+  } {
     const barOpen = assertDecimalStr(tick.bar.open);
     const barHigh = assertDecimalStr(tick.bar.high);
     const barLow = assertDecimalStr(tick.bar.low);
@@ -2320,11 +2401,21 @@ export class DeterministicCore implements DeterministicCorePort {
           cmpDec(refPrice, condition.threshold) < 0 &&
           cmpDec(barHigh, condition.threshold) >= 0 &&
           (sameBarExtreme === undefined || cmpDec(sameBarExtreme.high, condition.threshold) < 0);
-        const crossed = crossedByClose || newlyCrossedHigh;
-        return {
-          matched: crossed,
-          message: `Price crossed above ${condition.threshold} (close=${barClose})`,
-        };
+        if (crossedByClose) {
+          return {
+            matched: true,
+            triggerPrice: barClose,
+            message: `Price crossed above ${condition.threshold} (close=${barClose})`,
+          };
+        }
+        if (newlyCrossedHigh) {
+          return {
+            matched: true,
+            triggerPrice: barHigh,
+            message: `Price crossed above ${condition.threshold} (high=${barHigh}, close=${barClose})`,
+          };
+        }
+        return { matched: false, message: "" };
       }
       case "price_cross_below": {
         const crossedByClose =
@@ -2334,11 +2425,21 @@ export class DeterministicCore implements DeterministicCorePort {
           cmpDec(refPrice, condition.threshold) > 0 &&
           cmpDec(barLow, condition.threshold) <= 0 &&
           (sameBarExtreme === undefined || cmpDec(sameBarExtreme.low, condition.threshold) > 0);
-        const crossed = crossedByClose || newlyCrossedLow;
-        return {
-          matched: crossed,
-          message: `Price crossed below ${condition.threshold} (close=${barClose})`,
-        };
+        if (crossedByClose) {
+          return {
+            matched: true,
+            triggerPrice: barClose,
+            message: `Price crossed below ${condition.threshold} (close=${barClose})`,
+          };
+        }
+        if (newlyCrossedLow) {
+          return {
+            matched: true,
+            triggerPrice: barLow,
+            message: `Price crossed below ${condition.threshold} (low=${barLow}, close=${barClose})`,
+          };
+        }
+        return { matched: false, message: "" };
       }
       case "overlay_touch": {
         const overlay = overlayById.get(condition.overlayId);

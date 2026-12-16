@@ -769,18 +769,75 @@ export class CoreStateStore {
       }
 
       if (persist) {
+        const protectedIds = new Set<string>(supersededIds);
+        const allHumanLineageRows = this.db
+          .prepare(
+            "SELECT lineage_json FROM chart_overlays WHERE instrument_id = ? AND source = 'HUMAN' AND lineage_json != '[]'",
+          )
+          .all(instrumentId) as Array<{ lineage_json: string }>;
+        for (const row of allHumanLineageRows) {
+          try {
+            const lineage = JSON.parse(row.lineage_json) as OverlayLineage[];
+            for (const entry of lineage) {
+              protectedIds.add(entry.parentOverlayId);
+            }
+          } catch {
+            // Ignore malformed lineage JSON
+          }
+        }
+        const triggerRows = this.db
+          .prepare(
+            "SELECT DISTINCT overlay_id FROM alert_triggers WHERE instrument_id = ? AND overlay_id IS NOT NULL",
+          )
+          .all(instrumentId) as Array<{ overlay_id: string }>;
+        for (const row of triggerRows) {
+          protectedIds.add(row.overlay_id);
+        }
+        const alertRuleRows = this.db
+          .prepare("SELECT condition_json FROM alert_rules WHERE instrument_id = ?")
+          .all(instrumentId) as Array<{ condition_json: string }>;
+        for (const row of alertRuleRows) {
+          try {
+            const parsedCondition = JSON.parse(row.condition_json) as {
+              readonly kind?: unknown;
+              readonly overlayId?: unknown;
+            };
+            if (
+              parsedCondition?.kind === "overlay_touch" &&
+              typeof parsedCondition.overlayId === "string"
+            ) {
+              protectedIds.add(parsedCondition.overlayId);
+            }
+          } catch {
+            // Ignore malformed condition JSON
+          }
+        }
+
         const existingScriptRows = this.db
           .prepare(
-            `SELECT * FROM chart_overlays
-             WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
+            `SELECT overlay_id, active FROM chart_overlays
+             WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT'`,
           )
-          .all(instrumentId, timeframe, pluginId) as unknown as OverlayRow[];
+          .all(instrumentId, timeframe, pluginId) as Array<{
+          overlay_id: string;
+          active: number;
+        }>;
+
+        const deactivateStmt = this.db.prepare(
+          "UPDATE chart_overlays SET active = 0, updated_ts = ? WHERE overlay_id = ?",
+        );
+        const deleteStmt = this.db.prepare("DELETE FROM chart_overlays WHERE overlay_id = ?");
 
         for (const row of existingScriptRows) {
-          if (!activeIds.has(row.overlay_id)) {
-            this.db
-              .prepare("UPDATE chart_overlays SET active = 0, updated_ts = ? WHERE overlay_id = ?")
-              .run(updatedTs, row.overlay_id);
+          if (activeIds.has(row.overlay_id)) {
+            continue;
+          }
+          if (protectedIds.has(row.overlay_id)) {
+            if (row.active === 1) {
+              deactivateStmt.run(updatedTs, row.overlay_id);
+            }
+          } else {
+            deleteStmt.run(row.overlay_id);
           }
         }
       }

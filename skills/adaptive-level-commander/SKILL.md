@@ -14,8 +14,8 @@ description: >-
 
 1. **按序读取实时或唤醒上下文 + 健康/覆盖度 + 账户状态**：
    - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局 `summary.status` 与目标标的 `instrumentHealth`；
-   - 若由 `WakeupEvent` 唤醒，调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId })`；
-   - 否则调用 `get_aggregated_context({ instrumentId, timeframe })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时使用 `query_market_data`；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时结合 `list_local_datasets`）；
+   - 若由 `WakeupEvent` 唤醒，调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId, pluginIds: ["indicator.market-regime"] })`；
+   - 否则调用 `get_aggregated_context({ instrumentId, timeframe, pluginIds: ["indicator.market-regime"] })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时可对 `1D / 1H` 传入 `pluginIds: ["indicator.market-regime"]`（确保即使图表上隐藏了该指标，仍能按需拿到实时 `regimeCode / bftr / cleanScore / volRatio`）或使用 `query_market_data`；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时结合 `list_local_datasets`）；
    - 进入拟单前先调用 `list_execution_sub_accounts`、`get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查子账户 `mode` 与 `agentAutonomyMode`（`DRAFT_ONLY` vs `PAPER_AUTONOMOUS`）、模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
 2. **严格遵守 `LIVE` vs `BACKTEST` 无未来数据约束**：
    - 在 `BACKTEST` 模式下，所有历史序列与插件读取必须严格限制 `tsAvailable <= cutoffTs`，只认已闭合 K 线（`isClosed: true`），严禁偷看未来任何走势或插件快照。

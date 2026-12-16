@@ -1789,4 +1789,195 @@ describe("DeterministicCore", () => {
     unsub();
     core.close();
   });
+
+  it("evaluates plugin_signal alert rules on demand for disabled plugins without persisting overlays and records enabled=true in snapshot", async () => {
+    const b0 = makeBar(0, "100", "105", "98", "102");
+    const b1 = makeBar(1, "102", "112", "101", "110");
+    const df = new FakeDataFoundation([b0, b1]);
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.disabled-on-chart",
+        version: "0.2.0",
+        kind: "signal",
+        displayName: "Disabled Chart Signal",
+        paramsSchema: {},
+        signalsSchema: {
+          regime_shift: {
+            label: "Regime Shift",
+            direction: "bullish",
+            description: "Fires on bar close",
+          },
+        },
+      },
+      compute(ctx) {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          overlays: [
+            {
+              key: `disabled-${last.tsEvent}`,
+              kind: "key_level",
+              title: "Should not persist",
+              geometry: { kind: "key_level", price: last.close, startTs: last.tsEvent },
+            },
+          ],
+          signals: [
+            {
+              signalName: "regime_shift",
+              tsEvent: last.tsEvent,
+              price: last.close,
+              direction: "bullish",
+            },
+          ],
+        };
+      },
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      now: () => b1.tsAvailable,
+    });
+
+    await core.setPluginConfig({
+      pluginId: "signal.disabled-on-chart",
+      enabled: false,
+      params: {},
+      updatedTs: b0.tsAvailable,
+    });
+    await core.upsertAlertRule({
+      alertId: "alert-disabled-plugin-signal",
+      instrumentId: b1.instrumentId,
+      timeframe: b1.timeframe,
+      name: "Regime Shift",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "signal.disabled-on-chart",
+        signalName: "regime_shift",
+      },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+    });
+
+    const triggers = await core.processMarketTick({
+      instrumentId: b1.instrumentId,
+      timeframe: b1.timeframe,
+      tsEvent: b1.tsEvent,
+      tsAvailable: b1.tsAvailable,
+      bar: b1,
+      isBarClosed: true,
+    });
+
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]?.alertId).toBe("alert-disabled-plugin-signal");
+    expect(triggers[0]?.pluginId).toBe("signal.disabled-on-chart");
+
+    // Disabled plugin overlays must NOT be persisted when evaluating alerts on demand
+    expect(
+      await core.listOverlays(b1.instrumentId, b1.timeframe, { includeInactive: true }),
+    ).toHaveLength(0);
+
+    // Frozen ALERT_TRIGGER snapshot must record the evaluated plugin as enabled: true
+    expect(df.frozenRequests).toHaveLength(1);
+    const frozenEntries = df.frozenRequests[0]?.freezeOptions?.pluginContext ?? [];
+    const matchingEntries = frozenEntries.filter(
+      (entry) => entry.pluginId === "signal.disabled-on-chart",
+    );
+    expect(matchingEntries).toHaveLength(1);
+    expect(matchingEntries[0]?.enabled).toBe(true);
+
+    core.close();
+  });
+
+  it("records wick extreme as triggerPrice and clear wick/close context in price_cross_above/below messages", async () => {
+    const b0 = makeBar(0, "95", "96", "94", "95");
+    const df = new FakeDataFoundation([b0]);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: ":memory:",
+      defaultPluginEnabled: false,
+      now: () => 1_700_005_000_000,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "rule-wick-above",
+      instrumentId: b0.instrumentId,
+      timeframe: "15m",
+      name: "Above 100",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+    });
+    await core.upsertAlertRule({
+      alertId: "rule-wick-below",
+      instrumentId: b0.instrumentId,
+      timeframe: "15m",
+      name: "Below 90",
+      condition: { kind: "price_cross_below", threshold: assertDecimalStr("90") },
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: b0.tsAvailable,
+      updatedTs: b0.tsAvailable,
+    });
+
+    // Establish initial prevClose = 95
+    expect(
+      await core.processMarketTick({
+        instrumentId: b0.instrumentId,
+        timeframe: "15m",
+        tsEvent: b0.tsEvent + 900_000,
+        tsAvailable: b0.tsAvailable + 1000,
+        bar: makeBar(1, "95", "96", "94", "95", false),
+        isBarClosed: false,
+      }),
+    ).toEqual([]);
+
+    // Wick-only cross above 100 (high=102, close=99)
+    const aboveWick = await core.processMarketTick({
+      instrumentId: b0.instrumentId,
+      timeframe: "15m",
+      tsEvent: b0.tsEvent + 900_000,
+      tsAvailable: b0.tsAvailable + 2000,
+      bar: makeBar(1, "95", "102", "94", "99", false),
+      isBarClosed: false,
+    });
+    expect(aboveWick).toHaveLength(1);
+    expect(aboveWick[0]?.triggerPrice).toBe("102");
+    expect(aboveWick[0]?.message).toBe("Price crossed above 100 (high=102, close=99)");
+
+    // Wick-only cross below 90 (low=88, close=92)
+    const belowWick = await core.processMarketTick({
+      instrumentId: b0.instrumentId,
+      timeframe: "15m",
+      tsEvent: b0.tsEvent + 1_800_000,
+      tsAvailable: b0.tsAvailable + 902_000,
+      bar: makeBar(2, "99", "99", "88", "92", false),
+      isBarClosed: false,
+    });
+    expect(belowWick).toHaveLength(1);
+    expect(belowWick[0]?.triggerPrice).toBe("88");
+    expect(belowWick[0]?.message).toBe("Price crossed below 90 (low=88, close=92)");
+
+    // Close-confirmed cross above 100 preserves close as triggerPrice and message
+    const aboveClose = await core.processMarketTick({
+      instrumentId: b0.instrumentId,
+      timeframe: "15m",
+      tsEvent: b0.tsEvent + 2_700_000,
+      tsAvailable: b0.tsAvailable + 1_802_000,
+      bar: makeBar(3, "92", "105", "92", "103", true),
+      isBarClosed: true,
+    });
+    expect(aboveClose).toHaveLength(1);
+    expect(aboveClose[0]?.triggerPrice).toBe("103");
+    expect(aboveClose[0]?.message).toBe("Price crossed above 100 (close=103)");
+
+    core.close();
+  });
 });

@@ -59,7 +59,7 @@ export {
   type DownloadBackfillRunner,
   type DownloadManagerOptions,
 } from "./download-manager.js";
-export { DuckDbSession } from "./duckdb-session.js";
+export { DuckDbSession, type DuckDbSessionOptions } from "./duckdb-session.js";
 export {
   HotStore,
   type HotBarRow,
