@@ -227,7 +227,12 @@ export const SizingDecisionSchema = z.object({
   rUnitPctEffective: DecimalStrSchema,
   volatilityDownshiftFactor: DecimalStrSchema,
   probeRatioApplied: DecimalStrSchema,
+  /** This position's notional / account equity (its contribution to composite leverage). */
   estimatedLeverage: DecimalStrSchema,
+  /** Order (margin) leverage actually applied; only decides locked isolated margin. */
+  appliedLeverage: z.number().int().positive(),
+  /** "auto" when the request omitted leverage and it was derived from the stop distance. */
+  leverageMode: z.enum(["auto", "manual"]),
   estimatedLiquidationPrice: DecimalStrSchema,
   liquidationSafetyDistancePct: DecimalStrSchema,
   grossRR: DecimalStrSchema.optional(),

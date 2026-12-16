@@ -152,6 +152,14 @@ _Avoid_: Raw error log, unhandled exception, silent drop
 在单一守护进程内按 `subAccountId` 逻辑隔离的交易执行与账本单元，独立持有交易模式（回测/模拟盘/实盘）、保证金模式（默认逐仓或全仓）、风控参数、两阶段账本余额与仓位回合状态。
 _Avoid_: Separate daemon per strategy, shared untagged wallet
 
+**Composite Leverage（综合杠杆）**:
+子账户全部持仓名义价值 ÷ 账户权益，代表账户真实风险敞口，受子账户 `maxCompositeLeverage` 红线约束（默认 `3`，高波动时按降档系数收紧）。
+_Avoid_: Order leverage, leverage multiplier shown by exchange
+
+**Order Leverage（下单杠杆）**:
+单笔逐仓仓位的保证金倍数，只决定锁定多少保证金与强平价位置，不改变 `1R` 定仓得出的仓位大小。交易计划省略时为“自动”：按止损距离取强平价仍在止损外并留足 `liqSafetyBufferPct` 的最高整数倍数，再受子账户、标的与交易所分档上限约束。
+_Avoid_: Choosing leverage first and deriving the stop from it
+
 **Trade Plan（交易计划 / `trade_plan`）**:
 包含标的、方向、入场方式与价格带、必填硬止损价、可选分段止盈、可选移动止损与最大持仓时间以及风险定仓模式的强结构化新建/加仓意图；在人工或 AI 提出后作为 `Proposal Draft` 进入网关门禁，确认瞬间须经过期与防漂移（`DRAFT_STALE`）校验后方可进入风控流水线。
 _Avoid_: Unbounded market buy, draft without stop loss

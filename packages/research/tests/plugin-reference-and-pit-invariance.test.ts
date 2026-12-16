@@ -6,6 +6,7 @@
  *
  * Scale: medium | Kind: spec
  */
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -268,6 +269,19 @@ function makeView(data: SyntheticMarketData, cutoffTs: number, injectFutureLeak 
   };
 }
 
+/** Number of plugin packages on disk (plugins/<category>/<name>/package.json); no fixed cap. */
+function countPluginPackages(pluginsDir: string): number {
+  return readdirSync(pluginsDir, { withFileTypes: true })
+    .filter((category) => category.isDirectory())
+    .flatMap((category) =>
+      readdirSync(path.join(pluginsDir, category.name), { withFileTypes: true }).filter(
+        (entry) =>
+          entry.isDirectory() &&
+          existsSync(path.join(pluginsDir, category.name, entry.name, "package.json")),
+      ),
+    ).length;
+}
+
 describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const pluginsDir = path.resolve(here, "../../../plugins");
@@ -279,7 +293,9 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("enforces prefix-truncation & zero future-leak invariance across all discovered plugins", () => {
     const plugins = registry.list();
-    expect(plugins.length).toBe(18);
+    // Every plugin package on disk must load (and then pass PIT invariance); the total is not capped.
+    expect(plugins.length).toBe(countPluginPackages(pluginsDir));
+    expect(plugins.length).toBeGreaterThan(0);
 
     const fullCtx = createPluginReadonlyContext(makeView(data, endCutoffTs));
     const fullResults = new Map<string, PluginComputedResult>();

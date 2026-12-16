@@ -109,4 +109,72 @@ describe("Position Sizer (previewSizing)", () => {
     expect(clamped.clampedByLeverageRedline).toBe(true);
     expect(Number(clamped.notional)).toBeLessThanOrEqual(2000);
   });
+
+  it("auto-derives the highest isolated order leverage that keeps liquidation beyond the stop plus buffer", () => {
+    const inst = makeBtcPerp();
+    const sub = createDefaultSubAccountConfig("paper-default", 1_700_000_000_000, {
+      initialBalance: assertDecimalStr("10000"),
+      maxLeverage: 75,
+      liqSafetyBufferPct: assertDecimalStr("1"),
+    });
+    const base = {
+      instrumentId: inst.instrumentId,
+      direction: "long" as const,
+      entryPrice: assertDecimalStr("50000"),
+      sizingMode: "r_unit" as const,
+    };
+
+    // 2% stop: liq must sit at or below 48500 -> 25x (mmr 0.4% + liq fee 0.5% + 1% buffer)
+    const wide = previewSizing({
+      request: { ...base, stopLossPrice: assertDecimalStr("49000") },
+      instrument: inst,
+      accountEquity: assertDecimalStr("10000"),
+      subAccount: sub,
+    });
+    expect(wide.leverageMode).toBe("auto");
+    expect(wide.appliedLeverage).toBe(25);
+    expect(Number(wide.estimatedLiquidationPrice)).toBeLessThanOrEqual(48500);
+    // Same R-unit exposure regardless of order leverage: ~0.5x composite contribution
+    expect(Number(wide.estimatedLeverage)).toBeLessThan(0.6);
+    expect(Number(wide.initialMargin)).toBeCloseTo(Number(wide.notional) / 25, 6);
+
+    // Tighter 1% stop allows higher order leverage (34x), still bounded by the buffer
+    const tight = previewSizing({
+      request: { ...base, stopLossPrice: assertDecimalStr("49500") },
+      instrument: inst,
+      accountEquity: assertDecimalStr("10000"),
+      subAccount: sub,
+    });
+    expect(tight.appliedLeverage).toBe(34);
+    expect(Number(tight.estimatedLiquidationPrice)).toBeLessThanOrEqual(49000);
+
+    // Short side mirrors the rule
+    const short = previewSizing({
+      request: { ...base, direction: "short", stopLossPrice: assertDecimalStr("51000") },
+      instrument: inst,
+      accountEquity: assertDecimalStr("10000"),
+      subAccount: sub,
+    });
+    expect(short.appliedLeverage).toBeGreaterThan(1);
+    expect(Number(short.estimatedLiquidationPrice)).toBeGreaterThanOrEqual(51500);
+
+    // Sub-account cap still wins over the derived value
+    const capped = previewSizing({
+      request: { ...base, stopLossPrice: assertDecimalStr("49500") },
+      instrument: inst,
+      accountEquity: assertDecimalStr("10000"),
+      subAccount: { ...sub, maxLeverage: 20 },
+    });
+    expect(capped.appliedLeverage).toBe(20);
+
+    // Explicit leverage stays manual (even if unsafe; the risk guard denies it later)
+    const manual = previewSizing({
+      request: { ...base, stopLossPrice: assertDecimalStr("49000"), leverage: 60 },
+      instrument: inst,
+      accountEquity: assertDecimalStr("10000"),
+      subAccount: sub,
+    });
+    expect(manual.leverageMode).toBe("manual");
+    expect(manual.appliedLeverage).toBe(60);
+  });
 });

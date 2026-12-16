@@ -1,5 +1,5 @@
 import type { DecimalStr, LeverageBracket, TradeDirection } from "@talaria/types";
-import { dec, fmtDec, ZERO_DEC } from "./decimal-math.js";
+import { dec, fmtDec, intDec, ZERO_DEC } from "./decimal-math.js";
 
 export function findLeverageBracket(
   brackets: readonly LeverageBracket[],
@@ -82,6 +82,62 @@ export function calculateIsolatedLiquidationPrice(params: {
   const denom = qty.times(dec("1").plus(mmr).plus(liqFee));
   const raw = entry.times(qty).plus(locked).plus(cum).dividedBy(denom);
   return raw.gt("0") ? fmtDec(raw) : ZERO_DEC;
+}
+
+/**
+ * Highest integer isolated-margin order leverage whose estimated liquidation price stays beyond the
+ * stop loss by at least `liqSafetyBufferPct` (percent of the larger of entry / reference mark price).
+ * Order leverage only decides how much margin is locked; account-level exposure is governed separately
+ * by the composite leverage redline and R-unit sizing.
+ */
+export function resolveMaxSafeIsolatedLeverage(params: {
+  readonly direction: TradeDirection;
+  readonly entryPrice: DecimalStr;
+  readonly stopLossPrice: DecimalStr;
+  readonly qty: DecimalStr;
+  readonly brackets: readonly LeverageBracket[];
+  readonly liquidationFeeRate: DecimalStr;
+  readonly leverageCap: number;
+  readonly liqSafetyBufferPct: DecimalStr;
+  readonly referencePrice?: DecimalStr;
+}): number {
+  const cap = Math.max(1, Math.floor(params.leverageCap));
+  const qty = dec(params.qty);
+  if (qty.lte("0")) {
+    return cap;
+  }
+  const entry = dec(params.entryPrice);
+  const stop = dec(params.stopLossPrice);
+  const reference =
+    params.referencePrice !== undefined && dec(params.referencePrice).gt(entry)
+      ? dec(params.referencePrice)
+      : entry;
+  const buffer = dec(params.liqSafetyBufferPct);
+  const notional = entry.times(qty);
+  for (let leverage = cap; leverage >= 1; leverage -= 1) {
+    const liq = dec(
+      calculateIsolatedLiquidationPrice({
+        direction: params.direction,
+        entryPrice: params.entryPrice,
+        qty: params.qty,
+        lockedMargin: fmtDec(notional.dividedBy(intDec(leverage))),
+        brackets: params.brackets,
+        liquidationFeeRate: params.liquidationFeeRate,
+      }),
+    );
+    if (liq.lte("0")) {
+      return leverage;
+    }
+    const stopFirst = params.direction === "long" ? stop.gt(liq) : stop.lt(liq);
+    if (!stopFirst) {
+      continue;
+    }
+    const bufferPct = stop.minus(liq).abs().dividedBy(reference).times(dec("100"));
+    if (bufferPct.gte(buffer)) {
+      return leverage;
+    }
+  }
+  return 1;
 }
 
 export function shouldTriggerIsolatedLiquidation(params: {

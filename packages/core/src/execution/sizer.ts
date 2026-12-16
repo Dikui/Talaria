@@ -16,7 +16,11 @@ import {
   roundDownToStep,
   ZERO_DEC,
 } from "./decimal-math.js";
-import { calculateIsolatedLiquidationPrice } from "./leverage-math.js";
+import {
+  calculateIsolatedLiquidationPrice,
+  findLeverageBracket,
+  resolveMaxSafeIsolatedLeverage,
+} from "./leverage-math.js";
 
 export interface PreviewSizingInput {
   readonly request: SizingPreviewRequest;
@@ -24,6 +28,8 @@ export interface PreviewSizingInput {
   readonly accountEquity: DecimalStr;
   readonly subAccount: SubAccountConfig;
   readonly currentOpenNotional?: DecimalStr;
+  /** Current mark price; auto leverage measures the liquidation buffer against max(entry, mark). */
+  readonly referenceMarkPrice?: DecimalStr;
 }
 
 export function previewSizing(input: PreviewSizingInput): SizingDecision {
@@ -45,12 +51,6 @@ export function previewSizing(input: PreviewSizingInput): SizingDecision {
   }
 
   const spec = resolveExecutionInstrumentSpec(instrument);
-  const requestedLeverage = request.leverage ?? subAccount.maxLeverage;
-  const effectiveLeverage = Math.max(
-    1,
-    Math.min(requestedLeverage, subAccount.maxLeverage, spec.maxLeverage),
-  );
-  const leverageDec = intDec(effectiveLeverage);
 
   let volDownshift = dec("1");
   if (
@@ -123,7 +123,31 @@ export function previewSizing(input: PreviewSizingInput): SizingDecision {
   const qty = rawQty.gt("0") ? roundDownToStep(rawQty, instrument.qtyStep) : ZERO_DEC;
   const qtyDec = dec(qty);
   const notionalDec = qtyDec.times(entry);
-  const initialMarginDec = notionalDec.dividedBy(leverageDec);
+
+  // Order leverage: explicit (manual) or derived from the stop distance (auto). Either way it is
+  // capped by the sub-account, the instrument, and the venue bracket for this notional.
+  const bracketCap = qtyDec.gt("0")
+    ? findLeverageBracket(spec.leverageBrackets, fmtDec(notionalDec)).initialLeverage
+    : spec.maxLeverage;
+  const leverageCap = Math.max(1, Math.min(subAccount.maxLeverage, spec.maxLeverage, bracketCap));
+  const leverageMode: "auto" | "manual" = request.leverage === undefined ? "auto" : "manual";
+  const appliedLeverage =
+    request.leverage !== undefined
+      ? Math.max(1, Math.min(request.leverage, leverageCap))
+      : resolveMaxSafeIsolatedLeverage({
+          direction: request.direction,
+          entryPrice: fmtDec(entry),
+          stopLossPrice: fmtDec(stop),
+          qty,
+          brackets: spec.leverageBrackets,
+          liquidationFeeRate: spec.liquidationFeeRate,
+          leverageCap,
+          liqSafetyBufferPct: subAccount.liqSafetyBufferPct,
+          ...(input.referenceMarkPrice !== undefined
+            ? { referencePrice: input.referenceMarkPrice }
+            : {}),
+        });
+  const initialMarginDec = notionalDec.dividedBy(intDec(appliedLeverage));
   const slippageBufferDec = notionalDec.times(slippageRate).plus(
     qtyDec.times(stop).times(slippageRate),
   );
@@ -189,6 +213,8 @@ export function previewSizing(input: PreviewSizingInput): SizingDecision {
     volatilityDownshiftFactor: fmtDec(volDownshift),
     probeRatioApplied: fmtDec(probeRatio),
     estimatedLeverage: fmtDec(estimatedLevDec),
+    appliedLeverage,
+    leverageMode,
     estimatedLiquidationPrice: estLiqPrice,
     liquidationSafetyDistancePct: fmtDec(liqDistPct),
     ...(grossRR !== undefined ? { grossRR } : {}),

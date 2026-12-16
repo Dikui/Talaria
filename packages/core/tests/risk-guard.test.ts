@@ -321,6 +321,29 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(liqFail.status).toBe("DENY");
     expect(liqFail.code).toBe("LIQUIDATION_BEFORE_STOP_LOSS");
 
+    // 2b. Same plan with leverage omitted -> auto leverage passes the liquidation gate
+    const autoLev = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: "live-1",
+        leverage: undefined,
+        stopLossPrice: assertDecimalStr("49000"),
+      }),
+      instrument: inst,
+      subAccount: liveSub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(autoLev.status).not.toBe("DENY");
+    expect(autoLev.sizing?.leverageMode).toBe("auto");
+    expect(autoLev.approvedPlan?.leverage).toBe(25);
+    if (autoLev.approvedPlan) {
+      ledger.voidPendingReserve(autoLev.approvedPlan.pendingTransferId, 1_700_000_000_000);
+    }
+
     // 3. Insufficient net R:R
     const poorRR = evaluateRiskPipeline({
       plan: makeBasePlan({

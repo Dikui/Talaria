@@ -34,6 +34,9 @@ description: >-
 在构思或提交 `submit_trade_plan_draft` / `execute_paper_trade_plan` 前，先核对账户与系统健康是否满足核心风控红线：
 1. **单向持仓（One-Way）与禁浮亏加仓**：同一 `(subAccountId, instrumentId)` 至多持有一个方向活跃 `PositionRound`；仅当活跃回合处于浮盈或止损已移过入场均价锁零亏损时允许正金字塔递减加仓（`isAddOn: true`，名义数量严格小于前次），**严禁浮亏摊平**。
 2. **综合杠杆硬顶 ≤ `3.0x` 与连亏降档核验**：检查 `get_execution_account_summary` 返回的 `compositeLeverage`、可用保证金及 `lossStreak`；若高波动或已触发 `REDUCING`，主动收缩 `rUnitPct`（例如降至 `0.25%–0.5%`）或退回观望。
+   - **区分两种杠杆**：`≤ 3.0x` 约束的是**综合杠杆**（全部持仓名义价值 ÷ 账户权益），决定账户真实风险；**下单杠杆**只决定逐仓锁定多少保证金。允许高下单杠杆以提高资金利用率，前提是综合杠杆与单笔 `1R` 不变。
+   - **下单杠杆默认不填（自动）**：`preview_position_sizing` / 交易计划省略 `leverage` 时，系统按止损距离推出“强平价仍在止损外并留足 `liqSafetyBufferPct` 缓冲”的最高整数杠杆（返回 `appliedLeverage` 与 `leverageMode: "auto"`），并受子账户、标的与交易所分档上限约束。例如止损 1% 约 34x、2% 约 25x。逐仓下保证金即该笔最大亏损上限（自动杠杆下约 `1.5–2.5R`），可兜住跳空穿止损。
+   - **何时手动压低下单杠杆**：计划持有超过约 1 天（资金费会持续侵蚀逐仓保证金、强平价逐步靠近）、或事件窗口（CPI / FOMC / 美股开盘）跳空风险高时，显式传入更低的 `leverage`。**严禁先定杠杆再倒推止损**：止损只由结构位置决定。
 3. **系统与标的健康/数据完整性硬门禁（`degraded` / 缺口期严禁新开仓）**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 以及 `get_aggregated_context` / `query_market_data` 返回的 `dataHealthNotice` 与 `coverage`（含 `list_local_datasets`）。**一旦全局或目标标的健康处于 `degraded` 或 `unhealthy`（含 `pauseAlerts === true` 或 `degradedNotice` / `dataHealthNotice` 非空），或目标标的当前关键周期（`1m` / `15m` / `1h` / `4h` / `1d` 及当前焦点周期）存在未修复内部缺口/实盘未同步尾部缺口时，一律禁止新开仓或加仓**（网关对 `preview_position_sizing`、`submit_trade_plan_draft` 与 `execute_paper_trade_plan` 均实施硬拦截并写入 `DENY` 审计）。降级/缺口期间**仅允许**：
    - 保持观望并输出分析简报（`publish_briefing`）、图元标绘（`upsert_chart_overlay`）与预警（`upsert_alert`）；
    - 调用 `enqueue_download_job` 触发增量数据补齐；
@@ -122,9 +125,9 @@ description: >-
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
 2. **健康门禁预检 → 风控预演与交易计划提交（`get_system_health` → `preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
    - 提交前先确认 `get_system_health({ status: "active", instrumentId })` 返回全局与目标标的均处于 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口；若处于 `degraded` / `unhealthy` 或存在未补齐缺口，立即中止拟单并改为观望、`enqueue_download_job` 补数或只减风险干预；
-   - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、名义杠杆与强平安全距离；
+   - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、综合杠杆贡献（`estimatedLeverage`）、自动推出的下单杠杆（`appliedLeverage`）与强平安全距离；
    - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下必填规范参数：
-     - `payload`: `{ subAccountId, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage (<=3 综合杠杆约束内), marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
+     - `payload`: `{ subAccountId, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
      - `evidenceRefs`: 至少包含焦点闭合 K 线与 `indicator.market-regime` / 关键位证据索引。
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；

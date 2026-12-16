@@ -448,6 +448,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       accountEquity: equityStr,
       subAccount,
       currentOpenNotional: fmtDec(currentOpenNotional),
+      referenceMarkPrice: markPrice,
     });
   } catch (error) {
     return deny(
@@ -503,7 +504,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
         ...(primaryTpPrice ? { takeProfitPrice: primaryTpPrice } : {}),
         sizingMode: "fixed_qty",
         fixedQty: approvedQty,
-        leverage: plan.leverage ?? subAccount.maxLeverage,
+        ...(plan.leverage ? { leverage: plan.leverage } : {}),
         marginMode: plan.marginMode ?? subAccount.marginMode,
         ...(plan.volatilityPercentile ? { volatilityPercentile: plan.volatilityPercentile } : {}),
         makerEntry,
@@ -513,6 +514,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       accountEquity: equityStr,
       subAccount,
       currentOpenNotional: fmtDec(currentOpenNotional),
+      referenceMarkPrice: markPrice,
     });
     approvedQty = sizing.qty;
     effectiveRiskAmount = dec(sizing.riskAmount);
@@ -721,10 +723,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     );
   }
 
-  const effectiveLeverage = Math.max(
-    1,
-    Math.min(plan.leverage ?? subAccount.maxLeverage, subAccount.maxLeverage, spec.maxLeverage),
-  );
+  const effectiveLeverage = sizing.appliedLeverage;
   const estLiqPrice = calculateIsolatedLiquidationPrice({
     direction: plan.direction,
     entryPrice: refEntryPrice,
@@ -762,7 +761,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     step: 4,
     name: "margin_and_liquidation_safety",
     passed: true,
-    message: `Available reserve ok and SL clears estLiqPrice=${estLiqPrice}`,
+    message: `Available reserve ok and SL clears estLiqPrice=${estLiqPrice} at ${effectiveLeverage}x (${sizing.leverageMode})`,
   });
 
   // Step 5: Full-cost net R:R gate

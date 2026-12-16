@@ -121,6 +121,8 @@ describe("@talaria/types Phase 2 execution & backtest schemas", () => {
       grossRR: "2",
       netRR: "1.9",
       clampedByLeverageRedline: false,
+      appliedLeverage: 10,
+      leverageMode: "manual",
     });
     expect(sizing.qty).toBe("0.095");
 

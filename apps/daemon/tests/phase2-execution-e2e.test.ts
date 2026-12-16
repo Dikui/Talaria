@@ -6,7 +6,7 @@
  *   verifies zero-sum ledger persistence with no double-spend and no duplicate fill replay
  * - Executes asynchronous BacktestJob end-to-end via REST
  */
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -354,7 +354,7 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     // Connect EXTERNAL_AGENT over Streamable HTTP /mcp
     const mcpSessionId = await initMcpHttpSession(mcpUrl, daemon.descriptor.tokens.EXTERNAL_AGENT);
 
-    // 1. list_plugins exposes all 18 built-in non-classic plugins including indicator.market-regime
+    // 1. list_plugins exposes every built-in non-classic plugin on disk (no fixed count) including indicator.market-regime
     const pluginsCall = await callMcpToolJson<Array<{ manifest: { id: string }; classic?: boolean }>>({
       url: mcpUrl,
       bearer: daemon.descriptor.tokens.EXTERNAL_AGENT,
@@ -364,7 +364,16 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     });
     expect(pluginsCall.isError).toBeFalsy();
     const nonClassic = pluginsCall.data.filter((p) => !p.classic);
-    expect(nonClassic).toHaveLength(18);
+    const pluginPackagesOnDisk = readdirSync(WORKSPACE_PLUGINS_DIR, { withFileTypes: true })
+      .filter((category) => category.isDirectory())
+      .flatMap((category) =>
+        readdirSync(path.join(WORKSPACE_PLUGINS_DIR, category.name), { withFileTypes: true }).filter(
+          (entry) =>
+            entry.isDirectory() &&
+            existsSync(path.join(WORKSPACE_PLUGINS_DIR, category.name, entry.name, "package.json")),
+        ),
+      ).length;
+    expect(nonClassic).toHaveLength(pluginPackagesOnDisk);
     expect(nonClassic.some((p) => p.manifest.id === "indicator.market-regime")).toBe(true);
 
     // 2. freeze_or_get_snapshot + upsert_alert for regime signal & key-level touch
