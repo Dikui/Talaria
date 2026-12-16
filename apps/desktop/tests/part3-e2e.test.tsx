@@ -639,6 +639,11 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     });
     expect(harness.cell.timeframe).toBe("15");
 
+    await client.setPluginConfig("indicator.orderflow-cvd", {
+      enabled: true,
+      params: {},
+    });
+
     // -----------------------------------------------------------------------
     // 3. Ingest 3-bar bullish FVG + closed bearish break bar through DeterministicCore to
     //    trigger fvg_break_bearish & freeze an ALERT_TRIGGER EvidenceSnapshot with pluginContext

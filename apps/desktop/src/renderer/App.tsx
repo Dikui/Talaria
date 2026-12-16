@@ -126,6 +126,7 @@ import {
 } from "./lib/format.js";
 import {
   GatewayHttpError,
+  isPluginDescriptorEnabled,
   type HumanOverlayEditInput,
   type PatchWatchlistPayload,
   type PluginDescriptor,
@@ -3757,7 +3758,7 @@ export function App({
     return () => clearInterval(timer);
   }, []);
 
-  const enabledPluginCount = plugins.filter((p) => p.config?.enabled ?? true).length;
+  const enabledPluginCount = plugins.filter(isPluginDescriptorEnabled).length;
   const upstreamHealth = useMemo(
     () =>
       summarizeUpstreamFeedHealth({

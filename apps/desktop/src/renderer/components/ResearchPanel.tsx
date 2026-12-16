@@ -30,6 +30,7 @@ import {
   coercePluginParamDraft,
   getSeriesCapablePlugins,
   isClassicPluginDescriptor,
+  isPluginDescriptorEnabled,
   type PluginDescriptor,
   type PluginParamField,
 } from "../lib/gateway-client.js";
@@ -670,9 +671,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     if (!pluginsInitializedRef.current) {
       pluginsInitializedRef.current = true;
       const enabled = plugins
-        .filter((p) =>
-          isClassicPluginDescriptor(p) ? p.config?.enabled === true : (p.config?.enabled ?? true),
-        )
+        .filter(isPluginDescriptorEnabled)
         .map((p) => p.manifest.id);
       setSelectedPluginIds(enabled.length > 0 ? enabled : [plugins[0]!.manifest.id]);
     }

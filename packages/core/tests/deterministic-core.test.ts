@@ -1187,6 +1187,12 @@ describe("DeterministicCore", () => {
       registry,
       now: () => cutoffBeforeH4SecondClose,
     });
+    await core.setPluginConfig({
+      pluginId: "indicator.mtf-dynamic",
+      enabled: true,
+      params: { htf: "4h" },
+      updatedTs: cutoffBeforeH4SecondClose,
+    });
 
     const state = await core.computeChartState(
       "binance_usdm:BTC/USDT:USDT",
@@ -1575,6 +1581,12 @@ describe("DeterministicCore", () => {
     });
 
     const core = new DeterministicCore({ dataFoundation: df, registry, now: () => b0.tsAvailable });
+    await core.setPluginConfig({
+      pluginId: "indicator.mtf-probe",
+      enabled: true,
+      params: {},
+      updatedTs: b0.tsAvailable,
+    });
     await core.processMarketTick({
       instrumentId: b0.instrumentId,
       timeframe: b0.timeframe,
@@ -1979,5 +1991,224 @@ describe("DeterministicCore", () => {
     expect(aboveClose[0]?.message).toBe("Price crossed above 100 (close=103)");
 
     core.close();
+  });
+
+  it("defaults unconfigured non-classic plugins to disabled until explicitly enabled", async () => {
+    const b0 = makeBar(0, "100", "105", "99", "102");
+    const df = new FakeDataFoundation([b0]);
+    const recordedCalls: PitQueryOptions[] = [];
+    const origQueryPit = df.queryPit.bind(df);
+    df.queryPit = async (options: PitQueryOptions) => {
+      recordedCalls.push(options);
+      return origQueryPit(options);
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "structure.unconfigured-default",
+        version: "1.0.0",
+        kind: "structure",
+        displayName: "Unconfigured Default",
+        paramsSchema: {},
+      },
+      compute: (ctx) => ({
+        overlays: [
+          {
+            key: "lvl-1",
+            kind: "key_level",
+            title: "Auto Level",
+            geometry: {
+              kind: "key_level",
+              price: ctx.bars[0]!.close,
+              startTs: ctx.bars[0]!.tsEvent,
+            },
+          },
+        ],
+      }),
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: ":memory:",
+      now: () => b0.tsAvailable,
+    });
+
+    const defaultState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    expect(defaultState.seriesByPlugin).toEqual({});
+    expect(defaultState.overlays).toEqual([]);
+    expect(recordedCalls).toHaveLength(0);
+    expect(core.collectPluginContext()).toEqual([
+      {
+        pluginId: "structure.unconfigured-default",
+        version: "1.0.0",
+        enabled: false,
+        params: {},
+      },
+    ]);
+
+    await core.setPluginConfig({
+      pluginId: "structure.unconfigured-default",
+      enabled: true,
+      params: {},
+      updatedTs: b0.tsAvailable,
+    });
+
+    const enabledState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
+    expect(enabledState.overlays).toHaveLength(1);
+    expect(recordedCalls).toHaveLength(1);
+    expect(core.collectPluginContext()).toEqual([
+      {
+        pluginId: "structure.unconfigured-default",
+        version: "1.0.0",
+        enabled: true,
+        params: {},
+      },
+    ]);
+
+    core.close();
+  });
+
+  it("soft-deactivates stale persisted SCRIPT overlays on initialize() for unconfigured plugins and on disable across untracked timeframes while preserving HUMAN and AI overlays", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "talaria-default-disabled-"));
+    try {
+      const dbPath = path.join(tempDir, "core_state.sqlite");
+      const b15m = makeBar(0, "100", "105", "99", "102");
+      const b1h: BarRecord = {
+        ...b15m,
+        timeframe: "1h",
+        tsAvailable: b15m.tsEvent + 3_600_000,
+      };
+      const df = new FakeDataFoundation([b15m, b1h]);
+
+      const makeRegistry = () => {
+        const reg = new PluginRegistry();
+        reg.registerPlugin({
+          manifest: {
+            id: "structure.auto-sample",
+            version: "1.0.0",
+            kind: "structure",
+            displayName: "Auto Sample",
+            paramsSchema: {},
+          },
+          compute: (ctx) => ({
+            overlays: [
+              {
+                key: "auto-1",
+                kind: "key_level",
+                title: "Auto Level",
+                geometry: {
+                  kind: "key_level",
+                  price: ctx.bars[0]!.close,
+                  startTs: ctx.bars[0]!.tsEvent,
+                },
+              },
+            ],
+          }),
+        });
+        return reg;
+      };
+
+      const coreLegacy = new DeterministicCore({
+        dataFoundation: df,
+        registry: makeRegistry(),
+        dbPath,
+        defaultPluginEnabled: true,
+        now: () => b1h.tsAvailable,
+      });
+      await coreLegacy.initialize();
+      await coreLegacy.computeChartState(b15m.instrumentId, "15m", b1h.tsAvailable, {
+        persistOverlays: true,
+      });
+      await coreLegacy.computeChartState(b1h.instrumentId, "1h", b1h.tsAvailable, {
+        persistOverlays: true,
+      });
+      await coreLegacy.upsertOverlay({
+        overlayId: "ov-human-keep",
+        instrumentId: b1h.instrumentId,
+        timeframe: "1h",
+        kind: "key_level",
+        source: "HUMAN",
+        title: "Human Keep",
+        geometry: { kind: "key_level", price: assertDecimalStr("101"), startTs: b1h.tsEvent },
+        lineage: [],
+        createdTs: b1h.tsAvailable,
+        updatedTs: b1h.tsAvailable,
+        active: true,
+      });
+      await coreLegacy.upsertOverlay({
+        overlayId: "ov-ai-keep",
+        instrumentId: b1h.instrumentId,
+        timeframe: "1h",
+        kind: "key_level",
+        source: "AI",
+        title: "AI Keep",
+        geometry: { kind: "key_level", price: assertDecimalStr("103"), startTs: b1h.tsEvent },
+        lineage: [],
+        createdTs: b1h.tsAvailable,
+        updatedTs: b1h.tsAvailable,
+        active: true,
+      });
+      expect(await coreLegacy.listOverlays(b15m.instrumentId, "15m", { outputSources: ["SCRIPT"] })).toHaveLength(1);
+      expect(await coreLegacy.listOverlays(b1h.instrumentId, "1h")).toHaveLength(3);
+      coreLegacy.close();
+
+      // Reopen with production default (defaultPluginEnabled=false): initialize() cleans up stale SCRIPT overlays
+      const coreRestarted = new DeterministicCore({
+        dataFoundation: df,
+        registry: makeRegistry(),
+        dbPath,
+        now: () => b1h.tsAvailable + 1_000,
+      });
+      await coreRestarted.initialize();
+
+      expect(await coreRestarted.listOverlays(b15m.instrumentId, "15m", { outputSources: ["SCRIPT"] })).toEqual([]);
+      expect((await coreRestarted.listOverlays(b15m.instrumentId, "15m")).map((o) => o.overlayId).sort()).toEqual([
+        "ov-ai-keep",
+        "ov-human-keep",
+      ]);
+      const remaining1h = await coreRestarted.listOverlays(b1h.instrumentId, "1h");
+      expect(remaining1h.map((o) => o.overlayId).sort()).toEqual(["ov-ai-keep", "ov-human-keep"]);
+      const all15mScript = await coreRestarted.listOverlays(b15m.instrumentId, "15m", {
+        includeInactive: true,
+        outputSources: ["SCRIPT"],
+      });
+      expect(all15mScript).toHaveLength(1);
+      expect(all15mScript[0]?.active).toBe(false);
+      expect(all15mScript[0]?.source).toBe("SCRIPT");
+
+      // Re-enable, persist overlays on both 15m and 1h (neither in trackedViews), then disable -> cleans both
+      await coreRestarted.setPluginConfig({
+        pluginId: "structure.auto-sample",
+        enabled: true,
+        params: {},
+        updatedTs: b1h.tsAvailable + 2_000,
+      });
+      await coreRestarted.computeChartState(b15m.instrumentId, "15m", b1h.tsAvailable + 2_000, {
+        persistOverlays: true,
+      });
+      await coreRestarted.computeChartState(b1h.instrumentId, "1h", b1h.tsAvailable + 2_000, {
+        persistOverlays: true,
+      });
+      expect(await coreRestarted.listOverlays(b15m.instrumentId, "15m", { outputSources: ["SCRIPT"] })).toHaveLength(1);
+      expect(await coreRestarted.listOverlays(b1h.instrumentId, "1h", { outputSources: ["SCRIPT"] })).toHaveLength(1);
+
+      await coreRestarted.setPluginConfig({
+        pluginId: "structure.auto-sample",
+        enabled: false,
+        params: {},
+        updatedTs: b1h.tsAvailable + 3_000,
+      });
+      expect(await coreRestarted.listOverlays(b15m.instrumentId, "15m", { outputSources: ["SCRIPT"] })).toEqual([]);
+      expect((await coreRestarted.listOverlays(b1h.instrumentId, "1h")).map((o) => o.overlayId).sort()).toEqual([
+        "ov-ai-keep",
+        "ov-human-keep",
+      ]);
+
+      coreRestarted.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

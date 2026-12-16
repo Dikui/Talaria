@@ -27,6 +27,7 @@ import type {
 } from "../renderer/context/WorkbenchContext.js";
 import {
   isClassicPluginDescriptor,
+  isPluginDescriptorEnabled,
   type ExternalAgentActivitySummary,
   type PluginDescriptor,
   type PluginParamField,
@@ -1334,7 +1335,7 @@ function createIndicatorsDialogController(
     const pluginsSig = snap.plugins
       .map(
         (p) =>
-          `${p.manifest.id}\0${p.manifest.version}\0${p.manifest.kind}\0${p.manifest.displayName}\0${p.manifest.description ?? ""}\0${p.origin ?? "BUILTIN"}\0${p.removable ? 1 : 0}\0${p.config?.enabled ?? true}\0${JSON.stringify(p.config?.params ?? {})}\0${JSON.stringify(p.manifest.paramsSchema ?? {})}`,
+          `${p.manifest.id}\0${p.manifest.version}\0${p.manifest.kind}\0${p.manifest.displayName}\0${p.manifest.description ?? ""}\0${p.origin ?? "BUILTIN"}\0${p.removable ? 1 : 0}\0${isPluginDescriptorEnabled(p)}\0${JSON.stringify(p.config?.params ?? {})}\0${JSON.stringify(p.manifest.paramsSchema ?? {})}`,
       )
       .join("\x01");
     return [
@@ -1489,7 +1490,7 @@ function createIndicatorsDialogController(
       for (const pluginId of bundle.corePluginIds) {
         const plugin = pluginById.get(pluginId);
         if (!plugin) continue;
-        const isEnabled = plugin.config?.enabled ?? true;
+        const isEnabled = isPluginDescriptorEnabled(plugin);
         const params = plugin.config?.params ?? {};
         if (mode === "enable" && !isEnabled) {
           pluginUpdates.push({ pluginId, enabled: true, params });
@@ -1700,7 +1701,7 @@ function createIndicatorsDialogController(
         }
         for (const pid of bundle.corePluginIds) {
           const plugin = pluginById.get(pid);
-          if (plugin && (plugin.config?.enabled ?? true)) activeCount += 1;
+          if (plugin && isPluginDescriptorEnabled(plugin)) activeCount += 1;
         }
 
         const isPending = controller.pendingBundleId === bundle.id;
@@ -2019,7 +2020,7 @@ function createIndicatorsDialogController(
   ): HTMLElement {
     const isZh = locale === "zh-CN";
     const id = plugin.manifest.id;
-    const enabled = plugin.config?.enabled ?? true;
+    const enabled = isPluginDescriptorEnabled(plugin);
     const currentParams = plugin.config?.params ?? {};
     const displayName = localizePluginDisplayName(locale, id, plugin.manifest.displayName);
     const origin: PluginOrigin = plugin.origin ?? "BUILTIN";

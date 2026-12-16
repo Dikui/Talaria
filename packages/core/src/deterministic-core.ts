@@ -471,7 +471,7 @@ export class DeterministicCore implements DeterministicCorePort {
       });
     }
     this.defaultLimitBars = options.defaultLimitBars ?? 500;
-    this.defaultPluginEnabled = options.defaultPluginEnabled ?? true;
+    this.defaultPluginEnabled = options.defaultPluginEnabled ?? false;
     this.lastTriggerTsByAlert = this.store.getLatestTriggerTsByAlert();
 
     if (this.dataFoundation.onDerivativeTick) {
@@ -633,6 +633,12 @@ export class DeterministicCore implements DeterministicCorePort {
     this.start();
     if (this.registry.getPluginsDir() || this.registry.getUserPluginsDir()) {
       await this.registry.reload();
+    }
+    const initTs = this.now();
+    for (const plugin of this.registry.list()) {
+      if (!this.isPluginEffectivelyEnabled(plugin)) {
+        this.store.deactivateAllOverlaysForPlugin(plugin.manifest.id, initTs);
+      }
     }
     const pinned = this.store.listPinnedCollectors();
     for (const instrumentId of pinned) {
@@ -826,6 +832,21 @@ export class DeterministicCore implements DeterministicCorePort {
     return sortSnapshotPluginContextEntries(entries);
   }
 
+  private isPluginEffectivelyEnabled(
+    plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>,
+  ): boolean {
+    const isClassic = isClassicPlugin(plugin);
+    const instanceConfigs = this.store.listPluginInstanceConfigs(plugin.manifest.id);
+    if (instanceConfigs.some((inst) => inst.enabled)) {
+      return true;
+    }
+    const singleConfig = this.store.getPluginConfig(plugin.manifest.id);
+    if (singleConfig) {
+      return singleConfig.enabled;
+    }
+    return !isClassic && instanceConfigs.length === 0 && this.defaultPluginEnabled;
+  }
+
   async setPluginConfig(config: PluginConfig): Promise<void> {
     const plugin = this.registry.get(config.pluginId);
     const validatedParams = plugin
@@ -835,6 +856,13 @@ export class DeterministicCore implements DeterministicCorePort {
       ...config,
       params: validatedParams,
     });
+    const isEffectivelyEnabled = plugin
+      ? this.isPluginEffectivelyEnabled(plugin)
+      : Boolean(this.store.getPluginConfig(config.pluginId)?.enabled) ||
+        this.store.listPluginInstanceConfigs(config.pluginId).some((inst) => inst.enabled);
+    if (!isEffectivelyEnabled) {
+      this.store.deactivateAllOverlaysForPlugin(config.pluginId, config.updatedTs);
+    }
 
     if (this.trackedViews.size > 0) {
       for (const view of this.trackedViews.values()) {

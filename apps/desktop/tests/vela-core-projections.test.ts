@@ -1428,4 +1428,64 @@ describe("vela-core-projections", () => {
       "Bullish Golden Pocket Touch",
     );
   });
+
+  it("does not mount talaria.core handles or project live updates for unconfigured non-classic plugins (config: null)", async () => {
+    const bars = makeSampleOhlcvBars(4);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const unconfiguredCvd: PluginDescriptor = {
+      ...CVD_PLUGIN_DESCRIPTOR,
+      config: null,
+    };
+    const controller = new VelaCoreProjectionController({
+      instruments: INSTRUMENTS,
+      plugins: [unconfiguredCvd],
+    });
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    controller.setPlugins([unconfiguredCvd]);
+    controller.syncChartState("c1", {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: bars[3]!.time + STEP_MS,
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+      activePlugins: [unconfiguredCvd],
+    });
+    expect(
+      harness.chart
+        .indicators()
+        .some((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd")),
+    ).toBe(false);
+
+    controller.applyPluginEvaluated("c1", {
+      type: "plugin.evaluated",
+      tsUtc: BASE_TS,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      pluginId: "indicator.orderflow-cvd",
+      cutoffTs: bars[3]!.time + STEP_MS,
+      series: [
+        {
+          tsEvent: bars[0]!.time,
+          values: { delta: assertDecimalStr("10"), cvd: assertDecimalStr("10") },
+        },
+      ],
+      overlays: [],
+    });
+    expect(
+      harness.chart
+        .indicators()
+        .some((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd")),
+    ).toBe(false);
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
 });

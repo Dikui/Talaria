@@ -319,6 +319,18 @@ describe("DeterministicCore System Health integration (Ticket 04)", () => {
       now: () => clock,
     });
     cores.push(core);
+    await core.setPluginConfig({
+      pluginId: "indicator.broken",
+      enabled: true,
+      params: {},
+      updatedTs: clock,
+    });
+    await core.setPluginConfig({
+      pluginId: "signal.healthy-sibling",
+      enabled: true,
+      params: {},
+      updatedTs: clock,
+    });
 
     const evaluatedEvents: string[] = [];
     core.eventStream.subscribe((ev) => {
@@ -813,6 +825,12 @@ describe("DeterministicCore System Health integration (Ticket 04)", () => {
     });
     cores.push(core);
     await core.initialize();
+    await core.setPluginConfig({
+      pluginId: "indicator.user-broken",
+      enabled: true,
+      params: {},
+      updatedTs: b0.tsAvailable,
+    });
 
     await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
     expect(health.reported).toHaveLength(1);

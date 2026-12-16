@@ -2250,4 +2250,75 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       expect(markup).toContain('height="1em"');
     }
   });
+
+  it("treats unconfigured non-classic plugins (config: null) as disabled in indicators dialog and bundle counts", async () => {
+    const unconfiguredPlugins: PluginDescriptor[] = [
+      {
+        manifest: {
+          id: "structure.swing-key-level",
+          version: "1.0.0",
+          kind: "structure",
+          displayName: "Swing Key Levels",
+          paramsSchema: {},
+        },
+        config: null,
+        origin: "BUILTIN",
+        removable: false,
+      },
+      {
+        manifest: {
+          id: "structure.auto-fibonacci",
+          version: "0.1.0",
+          kind: "structure",
+          displayName: "Auto Fibonacci Retracement & Extensions",
+          paramsSchema: {},
+        },
+        config: null,
+        origin: "BUILTIN",
+        removable: false,
+      },
+    ];
+    const spy = createChromeIntegratedWorkspace();
+    const client = makeFakeGatewayClient();
+    const togglePlugin = vi.fn(async () => {});
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          locale: "zh-CN",
+          plugins: unconfiguredPlugins,
+          togglePlugin,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const override = topbarActionOverride("indicators")!;
+    await act(async () => {
+      override.run(spy.getContext());
+    });
+
+    const dialog = screen.getByTestId("talaria-indicators-dialog");
+    expect(within(dialog).getByTestId("talaria-bundle-count-pa-swing").textContent).toBe("0/6");
+
+    fireEvent.click(within(dialog).getByTestId("talaria-indicator-tab-structure"));
+    const swingRow = within(dialog).getByTestId("talaria-core-row-structure.swing-key-level");
+    const autoFibRow = within(dialog).getByTestId("talaria-core-row-structure.auto-fibonacci");
+    expect(swingRow.classList.contains("is-disabled")).toBe(true);
+    expect(autoFibRow.classList.contains("is-disabled")).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByTestId("talaria-toggle-core-structure.swing-key-level"));
+    });
+    expect(togglePlugin).toHaveBeenCalledWith("structure.swing-key-level", true, {});
+  });
 });

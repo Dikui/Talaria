@@ -278,6 +278,19 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
     ).toBe(true);
     expect(events.some((e) => e.type === "feed.status")).toBe(true);
 
+    await core.setPluginConfig({
+      pluginId: "indicator.orderflow-cvd",
+      enabled: true,
+      params: {},
+      updatedTs: t0 + 120_000,
+    });
+    await core.setPluginConfig({
+      pluginId: "indicator.perp-derivatives",
+      enabled: true,
+      params: {},
+      updatedTs: t0 + 120_000,
+    });
+
     const state = await core.computeChartState("OKX:BTC-USDT-PERP", "1m", t0 + 120_000);
     expect(state.seriesMetaByPlugin?.["indicator.orderflow-cvd"]?.cvd?.pane).toBe("subpane");
     expect(state.seriesMetaByPlugin?.["indicator.perp-derivatives"]?.basisBps?.pane).toBe("subpane");

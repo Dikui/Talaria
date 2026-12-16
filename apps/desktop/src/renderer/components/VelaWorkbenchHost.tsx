@@ -55,10 +55,11 @@ import {
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import { formatLocalTimestamp, timeframeToMs } from "../lib/format.js";
-import type {
-  ExternalAgentActivitySummary,
-  PluginDescriptor,
-  TalariaGatewayClient,
+import {
+  isPluginDescriptorEnabled,
+  type ExternalAgentActivitySummary,
+  type PluginDescriptor,
+  type TalariaGatewayClient,
 } from "../lib/gateway-client.js";
 import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
@@ -1571,7 +1572,7 @@ export function VelaWorkbenchHost({
     const sig = effectivePlugins
       .map(
         (p) =>
-          `${p.manifest.id}:${p.manifest.version}:${p.origin ?? "BUILTIN"}:${p.removable ? 1 : 0}:${p.config?.enabled !== false}:${JSON.stringify(p.config?.params ?? {})}`,
+          `${p.manifest.id}:${p.manifest.version}:${p.origin ?? "BUILTIN"}:${p.removable ? 1 : 0}:${isPluginDescriptorEnabled(p)}:${JSON.stringify(p.config?.params ?? {})}`,
       )
       .join("|");
     const prevSig = prevPluginSigRef.current;

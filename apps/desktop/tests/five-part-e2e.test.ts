@@ -168,6 +168,13 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     // -----------------------------------------------------------------------
     // Part 2: Deterministic Core (plugins compute EMA/Swing/FVG + alert trigger)
     // -----------------------------------------------------------------------
+    const enableCvdRes = await fetch(`${baseUrl}/api/plugins/indicator.orderflow-cvd`, {
+      method: "PUT",
+      headers: humanHeaders,
+      body: JSON.stringify({ enabled: true, params: {} }),
+    });
+    expect(enableCvdRes.status).toBe(200);
+
     const stateRes = await fetch(
       `${baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}&persistOverlays=true`,
       { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },

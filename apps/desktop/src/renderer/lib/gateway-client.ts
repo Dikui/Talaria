@@ -155,6 +155,10 @@ export function isClassicPluginDescriptor(plugin: PluginDescriptor): boolean {
   );
 }
 
+export function isPluginDescriptorEnabled(plugin: PluginDescriptor): boolean {
+  return plugin.config?.enabled === true;
+}
+
 export function getSeriesCapablePlugins(
   plugins: readonly PluginDescriptor[],
 ): readonly PluginDescriptor[] {

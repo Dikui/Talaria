@@ -1320,6 +1320,13 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // -----------------------------------------------------------------------
     // 4. Single-call multi-instrument screener + watchlist + pinned collector management
     // -----------------------------------------------------------------------
+    await daemon.core.setPluginConfig({
+      pluginId: "structure.fvg",
+      enabled: true,
+      params: {},
+      updatedTs: Date.now(),
+    });
+
     const screener = await mcp.callTool<{
       evaluatedCount: number;
       matchedCount: number;

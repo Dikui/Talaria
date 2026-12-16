@@ -45,6 +45,7 @@ import type {
 } from "@talaria/types";
 import {
   isClassicPluginDescriptor,
+  isPluginDescriptorEnabled,
   type ChartStateResponse,
   type PluginDescriptor,
   type PluginParamField,
@@ -2513,7 +2514,7 @@ export class VelaCoreProjectionController {
       return;
     }
     const desc = projectionRegistry.pluginDescriptors.get(event.pluginId);
-    if (desc?.config?.enabled === false) {
+    if (desc && !isPluginDescriptorEnabled(desc)) {
       return;
     }
 
@@ -2788,7 +2789,7 @@ export class VelaCoreProjectionController {
     if (activePlugins) {
       for (const desc of activePlugins) {
         if (isClassicPluginDescriptor(desc)) continue;
-        if (desc.config?.enabled !== false) {
+        if (isPluginDescriptorEnabled(desc)) {
           desiredPluginIds.add(desc.manifest.id);
         }
       }
@@ -2811,7 +2812,7 @@ export class VelaCoreProjectionController {
 
     for (const pluginId of desiredPluginIds) {
       const desc = projectionRegistry.pluginDescriptors.get(pluginId);
-      if (desc?.config?.enabled === false && !entry.readOnly) {
+      if (desc && !isPluginDescriptorEnabled(desc) && !entry.readOnly) {
         continue;
       }
       this.ensureCoreNativeHandle(entry, pluginId);
@@ -2821,7 +2822,7 @@ export class VelaCoreProjectionController {
     if (activePlugins) {
       const activeIds = new Set(activePlugins.map((d) => d.manifest.id));
       const disabledIds = new Set(
-        activePlugins.filter((d) => d.config?.enabled === false).map((d) => d.manifest.id),
+        activePlugins.filter((d) => !isPluginDescriptorEnabled(d)).map((d) => d.manifest.id),
       );
       for (const handle of entry.chart.indicators()) {
         const pluginId = handle.nativeType ? nativeTypeToCorePlugin(handle.nativeType) : null;
@@ -2879,7 +2880,7 @@ export class VelaCoreProjectionController {
       const pluginId = handle.nativeType ? nativeTypeToCorePlugin(handle.nativeType) : null;
       if (!pluginId) continue;
       const desc = projectionRegistry.pluginDescriptors.get(pluginId);
-      if (!desc || desc.config?.enabled === false) continue;
+      if (!desc || !isPluginDescriptorEnabled(desc)) continue;
       const nextInputs = pluginParamsToDefaultInputs(
         desc.manifest.paramsSchema,
         desc.config?.params,

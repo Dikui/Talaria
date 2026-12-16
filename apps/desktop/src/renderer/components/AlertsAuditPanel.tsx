@@ -25,6 +25,7 @@ import {
   coercePluginParamDraft,
   getSeriesCapablePlugins,
   isClassicPluginDescriptor,
+  isPluginDescriptorEnabled,
   type PluginDescriptor,
 } from "../lib/gateway-client.js";
 import {
@@ -683,7 +684,8 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
     signalSchemaEntries.some(([name]) => name === selectedSignalName)
       ? selectedSignalName
       : "*";
-  const isSelectedPluginDisabled = selectedSignalPlugin?.config?.enabled === false;
+  const isSelectedPluginDisabled =
+    selectedSignalPlugin !== null && !isPluginDescriptorEnabled(selectedSignalPlugin);
 
   const handleCreateAlert = async (event: FormEvent) => {
     event.preventDefault();
@@ -842,7 +844,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                       plugin.manifest.displayName,
                     );
                     const disabledSuffix =
-                      plugin.config?.enabled === false
+                      !isPluginDescriptorEnabled(plugin)
                         ? ` (${t.alertPluginDisabledShort})`
                         : "";
                     return (
@@ -992,7 +994,8 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
               const referencedPlugin = pluginRuleCondition
                 ? pluginById.get(pluginRuleCondition.pluginId)
                 : undefined;
-              const isReferencedPluginDisabled = referencedPlugin?.config?.enabled === false;
+              const isReferencedPluginDisabled =
+                referencedPlugin !== undefined && !isPluginDescriptorEnabled(referencedPlugin);
               const localizedPluginName = pluginRuleCondition
                 ? localizePluginDisplayName(
                     locale,

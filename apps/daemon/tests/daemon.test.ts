@@ -185,6 +185,16 @@ describe("TalariaDaemon", () => {
     expect(report.barsScanned).toBeGreaterThanOrEqual(10);
     expect(typeof report.summary.totalEvents).toBe("number");
 
+    const enableCvdRes = await fetch(`${daemon.descriptor.baseUrl}/api/plugins/indicator.orderflow-cvd`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ enabled: true, params: {} }),
+    });
+    expect(enableCvdRes.status).toBe(200);
+
     // On-demand backfill populates higher timeframes (4h, 1d, 1w, 1M) with 60 closed bars + EMA
     for (const tf of ["4h", "1d", "1w", "1M"] as const) {
       const tfBarsRes = await fetch(
@@ -344,6 +354,30 @@ describe("TalariaDaemon", () => {
       now: () => DEMO_BASE_TS + 30 * 60_000,
     });
     cleanups.push(() => daemon.stop());
+
+    // Unconfigured plugins start disabled by default
+    const defaultStateRes = await fetch(
+      `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,
+      { headers: { authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}` } },
+    );
+    expect(defaultStateRes.status).toBe(200);
+    const defaultState = (await defaultStateRes.json()) as {
+      seriesByPlugin: Record<string, unknown[]>;
+      overlays: unknown[];
+    };
+    expect(defaultState.seriesByPlugin).toEqual({});
+    expect(defaultState.overlays).toEqual([]);
+
+    // Explicitly enable a plugin and verify chart-state computes its series
+    const enableRes = await fetch(`${daemon.descriptor.baseUrl}/api/plugins/indicator.orderflow-cvd`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${daemon.descriptor.tokens.HUMAN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ enabled: true, params: {} }),
+    });
+    expect(enableRes.status).toBe(200);
 
     const stateRes = await fetch(
       `${daemon.descriptor.baseUrl}/api/chart-state?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m&cutoffTs=${daemon.demoCutoffTs}`,

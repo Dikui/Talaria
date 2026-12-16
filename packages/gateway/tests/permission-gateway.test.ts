@@ -1145,6 +1145,13 @@ describe("PermissionGateway", () => {
       await dataFoundation.close();
     });
 
+    await gateway.setPluginConfig(HUMAN_CTX, {
+      pluginId: "test.p21.level",
+      enabled: true,
+      params: {},
+      updatedTs: now(),
+    });
+
     const events: string[] = [];
     const unsubscribe = gateway.eventStream.subscribe((evt) => {
       events.push(evt.type);
