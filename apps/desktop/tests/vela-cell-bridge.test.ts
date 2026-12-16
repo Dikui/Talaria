@@ -1397,6 +1397,59 @@ describe("vela-cell-bridge", () => {
     bridgeHandle.detach();
     c1.cell.chart.destroy();
   });
+
+  it("keeps AI drawings with originating timeframe visible after switching timeframes on the same instrument", async () => {
+    const c1 = createSpyCell("c1", "BINANCE:BTC-USDT-PERP", "15", makeOhlcvBars());
+    await c1.cell.chart.ready();
+
+    const aiOverlay: ChartOverlay = {
+      overlayId: "ov-ai-4h-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "4h",
+      kind: "key_level",
+      source: "AI",
+      title: "AI 4H Key Level",
+      geometry: { kind: "key_level", price: assertDecimalStr("50300.0"), startTs: BASE_TS },
+      lineage: [],
+      snapshotId: "snap-ai-1",
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+      active: true,
+    };
+
+    const listOverlays = vi.fn(async (instrumentId: string, timeframe?: string) =>
+      [aiOverlay].filter(
+        (ov) =>
+          ov.instrumentId === instrumentId &&
+          ov.active &&
+          (ov.timeframe === undefined ||
+            ov.timeframe === timeframe ||
+            ov.source === "HUMAN" ||
+            ov.source === "AI"),
+      ),
+    );
+    const gatewayClient = makeFakeGatewayClient({ listOverlays });
+    const wsHarness = createFakeWorkspace([c1]);
+    const bridgeHandle = attachVelaCoreBridge(wsHarness.ws, {
+      gatewayClient,
+      instruments: INSTRUMENTS,
+    });
+
+    await bridgeHandle.refreshAll();
+    const c1Bridge = bridgeHandle.getDrawingBridge("c1");
+    expect(c1Bridge?.getDrawingIdForOverlay("ov-ai-4h-1")).toBeTruthy();
+    expect(c1.getSyncedDrawings().map((d) => d.text?.value)).toEqual(["AI 4H Key Level"]);
+
+    // Switch cell timeframe 15m -> 1h via setTimeframe (which triggers setMarket + market:changed)
+    c1.cell.setTimeframe!("60");
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(listOverlays).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP", "1h");
+    expect(c1Bridge?.getDrawingIdForOverlay("ov-ai-4h-1")).toBeTruthy();
+    expect(c1.getSyncedDrawings().map((d) => d.text?.value)).toEqual(["AI 4H Key Level"]);
+    bridgeHandle.detach();
+    c1.cell.chart.destroy();
+  });
 });
 
 function detOverlayIdOrThrow(ov: ChartOverlay): string {

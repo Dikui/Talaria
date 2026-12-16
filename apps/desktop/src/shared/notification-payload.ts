@@ -191,7 +191,8 @@ export function buildDesktopNotificationPayload(
     const title = isZh
       ? `AI 新增图表标记 · ${ov.instrumentId}`
       : `New AI Overlay · ${ov.instrumentId}`;
-    const body = `${ov.title} (${ov.timeframe} · ${ov.kind})`;
+    const scopeLabel = ov.timeframe ?? (isZh ? "全周期" : "All TF");
+    const body = `${ov.title} (${scopeLabel} · ${ov.kind})`;
     const anchorTs = extractOverlayAnchorTs(ov);
     return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
@@ -199,7 +200,7 @@ export function buildDesktopNotificationPayload(
       target: {
         kind: "ai_overlay_created",
         instrumentId: ov.instrumentId,
-        timeframe: ov.timeframe,
+        ...(ov.timeframe !== undefined ? { timeframe: ov.timeframe } : {}),
         panel: "overlays",
         eventId: ov.overlayId,
         ...(ov.snapshotId !== undefined ? { snapshotId: ov.snapshotId } : {}),

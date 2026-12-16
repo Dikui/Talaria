@@ -638,7 +638,7 @@ export function createMcpServer(
     "upsert_chart_overlay",
     {
       description:
-        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays).",
+        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays). AI overlays display across all timeframes on the instrument (like HUMAN drawings); optional timeframe records originating analysis context only.",
       inputSchema: {
         overlayId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -1225,7 +1225,7 @@ export function createMcpServer(
     "preview_position_sizing",
     {
       description:
-        "Read-only deterministic Risk Unit position sizing and leverage/liquidation preview. Blocked for EXTERNAL_AGENT when system/instrument health is degraded/unhealthy or key timeframes have unrepaired data gaps.",
+        "Read-only deterministic Risk Unit position sizing and leverage/liquidation preview. Omit `leverage` to auto-derive the highest isolated order leverage whose liquidation stays beyond the stop plus the sub-account buffer (returned as appliedLeverage/leverageMode); account exposure stays bounded by R-unit sizing and the composite leverage redline. Blocked for EXTERNAL_AGENT when system/instrument health is degraded/unhealthy or key timeframes have unrepaired data gaps.",
       inputSchema: {
         subAccountId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),

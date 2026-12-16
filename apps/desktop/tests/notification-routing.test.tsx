@@ -216,6 +216,49 @@ describe("3-domain desktop notification routing", () => {
     });
   });
 
+  it("formats AI overlay notifications cleanly when timeframe is omitted", () => {
+    const dedup = createNotificationDedupState();
+    const eventWithoutTf = (overlayId: string): CoreEvent => ({
+      type: "overlay.updated",
+      tsUtc: 1_700_000_002_000,
+      overlay: {
+        overlayId,
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        source: "AI",
+        kind: "key_level",
+        title: "AI Universal Level",
+        geometry: { kind: "key_level", price: assertDecimalStr("49000.0"), startTs: 1_700_000_002_000 },
+        lineage: [],
+        active: true,
+        snapshotId: "snap-1",
+        createdTs: 1_700_000_002_000,
+        updatedTs: 1_700_000_002_000,
+      },
+    });
+
+    const zhPayload = buildDesktopNotificationPayload(
+      eventWithoutTf("ov-ai-notf-zh"),
+      "zh-CN",
+      dedup,
+    );
+    expect(zhPayload).not.toBeNull();
+    expect(zhPayload?.body).toContain("全周期");
+    expect(zhPayload?.body).not.toContain("undefined");
+    expect(zhPayload?.target.timeframe).toBeUndefined();
+    expect("timeframe" in zhPayload!.target).toBe(false);
+
+    const enPayload = buildDesktopNotificationPayload(
+      eventWithoutTf("ov-ai-notf-en"),
+      "en",
+      dedup,
+    );
+    expect(enPayload).not.toBeNull();
+    expect(enPayload?.body).toContain("All TF");
+    expect(enPayload?.body).not.toContain("undefined");
+    expect(enPayload?.target.timeframe).toBeUndefined();
+    expect("timeframe" in enPayload!.target).toBe(false);
+  });
+
   it("syncs DesktopRuntimeMonitor config from HTTP pollNow and live notification.config_updated events", async () => {
     const shown: Array<{
       readonly domain?: string;

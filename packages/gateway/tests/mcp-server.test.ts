@@ -356,6 +356,17 @@ describe("Talaria MCP Server", () => {
       true,
     );
 
+    const otherTfStateRes = await client.callTool({
+      name: "get_active_overlays_and_alerts",
+      arguments: { instrumentId: "BTC-USDT-PERP", timeframe: "1h" },
+    });
+    const otherTfState = parseTextContent(otherTfStateRes as never) as {
+      overlays: Array<{ overlayId: string; timeframe?: string }>;
+    };
+    expect(
+      otherTfState.overlays.some((o) => o.overlayId === "ov-mcp-ai-1" && o.timeframe === "1m"),
+    ).toBe(true);
+
     const deactOvRes = await client.callTool({
       name: "deactivate_chart_overlay",
       arguments: { overlayId: "ov-mcp-ai-1" },

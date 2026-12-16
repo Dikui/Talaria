@@ -774,7 +774,7 @@ export class NotificationHub {
           eventType: event.type,
           tsUtc: event.tsUtc,
           title: `New AI Overlay · ${ov.instrumentId}`,
-          message: `${ov.title} (${ov.timeframe} · ${ov.kind})`,
+          message: `${ov.title} (${ov.timeframe ?? "ALL"} · ${ov.kind})`,
           data: ov,
         });
       }

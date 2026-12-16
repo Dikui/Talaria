@@ -682,7 +682,7 @@ describe("CoreStateStore", () => {
     store2.close();
   });
 
-  it("returns HUMAN overlays across all timeframes while keeping SCRIPT overlays timeframe-scoped", () => {
+  it("returns HUMAN and AI overlays across all timeframes while keeping SCRIPT overlays timeframe-scoped", () => {
     const dbPath = makeTempDbPath();
     const store = new CoreStateStore({ dbPath });
     const baseTs = 1_700_000_000_000;
@@ -713,6 +713,33 @@ describe("CoreStateStore", () => {
       active: true,
     });
     store.upsertOverlay({
+      overlayId: "ov-ai-with-tf",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      kind: "key_level",
+      source: "AI",
+      title: "AI With 15m Origin",
+      geometry: { kind: "key_level", price: "50500" as never, startTs: baseTs },
+      lineage: [],
+      snapshotId: "snap-ai-1",
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    store.upsertOverlay({
+      overlayId: "ov-ai-universal",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "key_level",
+      source: "AI",
+      title: "AI Universal",
+      geometry: { kind: "key_level", price: "51500" as never, startTs: baseTs },
+      lineage: [],
+      snapshotId: "snap-ai-2",
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    store.upsertOverlay({
       overlayId: "ov-script-15m",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "15m",
@@ -728,10 +755,17 @@ describe("CoreStateStore", () => {
     });
 
     const on1h = store.listOverlays("BINANCE:BTC-USDT-PERP", "1h");
-    expect(on1h.map((o) => o.overlayId)).toEqual(["ov-human-legacy-tf", "ov-human-universal"]);
+    expect(on1h.map((o) => o.overlayId)).toEqual([
+      "ov-ai-universal",
+      "ov-ai-with-tf",
+      "ov-human-legacy-tf",
+      "ov-human-universal",
+    ]);
 
     const on15m = store.listOverlays("BINANCE:BTC-USDT-PERP", "15m");
     expect(on15m.map((o) => o.overlayId)).toEqual([
+      "ov-ai-universal",
+      "ov-ai-with-tf",
       "ov-human-legacy-tf",
       "ov-human-universal",
       "ov-script-15m",
