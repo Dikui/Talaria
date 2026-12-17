@@ -42,6 +42,7 @@ import {
   type WakeupEvent,
 } from "@talaria/types";
 import {
+  barCloseTs,
   deriveCoverageFromBars,
   latestClosedBarEndTs,
   mergeCoverageIntervals,
@@ -66,6 +67,7 @@ const DEFAULT_SCREENER_LOOKBACK_BARS = 100;
 const DEFAULT_SCREENER_SIGNAL_LOOKBACK_BARS = 5;
 const DEFAULT_SCREENER_LIMIT = 20;
 const MAX_SCREENER_CANDIDATES = 100;
+const LIVE_TAIL_SETTLEMENT_GRACE_MS = 3_000;
 
 export const QueryMarketDataInputSchema = z.object({
   instrumentId: z.string().min(1),
@@ -568,6 +570,7 @@ async function resolveLocalCoverage(
 function buildCoverageReport(params: {
   readonly instrument: Instrument;
   readonly timeframe: Timeframe;
+  readonly analysisMode: AnalysisMode;
   readonly localCoverage: LocalTimeframeCoverage;
   readonly returnedBars: readonly BarRecord[];
   readonly explicitStartTs?: number;
@@ -579,6 +582,7 @@ function buildCoverageReport(params: {
   const {
     instrument,
     timeframe,
+    analysisMode,
     localCoverage,
     returnedBars,
     explicitStartTs,
@@ -593,7 +597,16 @@ function buildCoverageReport(params: {
     explicitStartTs ?? stepBarWindowStart(upperBound, timeframe, limitBars);
   const tfMs = timeframeToMs(timeframe);
   const lastReturnedEnd =
-    returnedBars.length > 0 ? returnedBars[returnedBars.length - 1]!.tsEvent + tfMs : undefined;
+    returnedBars.length > 0
+      ? barCloseTs(returnedBars[returnedBars.length - 1]!.tsEvent, timeframe)
+      : undefined;
+  const expectedLiveTailEnd =
+    analysisMode === "LIVE" &&
+    explicitStartTs === undefined &&
+    explicitEndTs === undefined &&
+    effectiveBeforeTs === undefined
+      ? latestClosedBarEndTs(Math.max(0, upperBound - LIVE_TAIL_SETTLEMENT_GRACE_MS), timeframe)
+      : undefined;
 
   let checkEndTs: number;
   if (explicitEndTs !== undefined) {
@@ -601,7 +614,10 @@ function buildCoverageReport(params: {
   } else if (effectiveBeforeTs !== undefined) {
     checkEndTs = effectiveBeforeTs;
   } else if (lastReturnedEnd !== undefined && explicitStartTs === undefined) {
-    checkEndTs = Math.min(upperBound, lastReturnedEnd);
+    checkEndTs =
+      expectedLiveTailEnd !== undefined
+        ? Math.max(lastReturnedEnd, expectedLiveTailEnd)
+        : Math.min(upperBound, lastReturnedEnd);
   } else {
     checkEndTs = Math.max(requestedStartTs + 1, latestClosedBarEndTs(upperBound, timeframe) || upperBound);
   }
@@ -624,9 +640,12 @@ function buildCoverageReport(params: {
       localCoverage.coveredIntervals,
     );
   } else {
-    // No explicit start/end bounds: report any internal gap windows within returned bar span
+    // No explicit start/end bounds: report internal gap windows plus any trailing gap on LIVE queries
     const spanStart = returnedBars[0]!.tsEvent;
-    const spanEnd = returnedBars[returnedBars.length - 1]!.tsEvent + tfMs;
+    const spanEnd =
+      expectedLiveTailEnd !== undefined
+        ? Math.max(lastReturnedEnd!, expectedLiveTailEnd)
+        : lastReturnedEnd!;
     missingRanges = subtractCoverageIntervals(
       { startTs: spanStart, endTs: spanEnd },
       localCoverage.coveredIntervals,
@@ -820,7 +839,11 @@ export async function queryMarketDataForGateway(
     ...(scope.effectiveBeforeTs !== undefined ? { beforeTs: scope.effectiveBeforeTs } : {}),
     maxEventTs: scope.effectiveEndTs,
     includeDerivatives: input.includeDerivatives ?? true,
-    ...(scope.analysisMode === "BACKTEST" ? { strictCutoff: true } : {}),
+    ...(scope.analysisMode === "BACKTEST"
+      ? { strictCutoff: true }
+      : scope.effectiveBeforeTs === undefined
+        ? { awaitTailCatchup: true }
+        : {}),
   });
 
   const filterTs = <T extends { readonly tsEvent: number; readonly tsAvailable: number }>(
@@ -859,6 +882,7 @@ export async function queryMarketDataForGateway(
   const coverage = buildCoverageReport({
     instrument: scope.instrument,
     timeframe: scope.timeframe,
+    analysisMode: scope.analysisMode,
     localCoverage,
     returnedBars: bars,
     explicitStartTs: input.startTs,
@@ -973,7 +997,9 @@ export async function getAggregatedContextForGateway(
     limitBars,
     maxEventTs: effectiveEndTs,
     includeDerivatives,
-    ...(initialScope.analysisMode === "BACKTEST" ? { strictCutoff: true } : {}),
+    ...(initialScope.analysisMode === "BACKTEST"
+      ? { strictCutoff: true }
+      : { awaitTailCatchup: true }),
   });
 
   const filterPit = <T extends { readonly tsEvent: number; readonly tsAvailable: number }>(
@@ -1008,6 +1034,7 @@ export async function getAggregatedContextForGateway(
   const coverage = buildCoverageReport({
     instrument: initialScope.instrument,
     timeframe: initialScope.timeframe,
+    analysisMode: initialScope.analysisMode,
     localCoverage,
     returnedBars: bars,
     effectiveEndTs,
@@ -1453,6 +1480,7 @@ export async function screenInstrumentsForGateway(
     const covReport = buildCoverageReport({
       instrument: inst,
       timeframe,
+      analysisMode,
       localCoverage,
       returnedBars: bars,
       effectiveEndTs: cutoffTs,

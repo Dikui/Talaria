@@ -1773,4 +1773,219 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
 
     await foundation.close();
   });
+
+  it("awaitTailCatchup synchronously catches up archived and viewing-cache tail bars, respects timeout fallback, and catches up exact 1h/1M close boundaries", async () => {
+    const h1Ms = timeframeToMs("1h");
+
+    // 1. Archived dataset: default SWR returns immediately with stale tail; awaitTailCatchup catches up synchronously
+    {
+      const dataDir = makeTempDir();
+      const t0 = Date.UTC(2026, 11, 10, 0, 0, 0);
+      let clockTs = t0 + 2 * h1Ms + 10_000;
+      const archivedId = "BINANCE:BTC-USDT-PERP";
+      const swrId = "BINANCE:ETH-USDT-PERP";
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars(inst, tf, opts) {
+          await new Promise((r) => setTimeout(r, 15));
+          const since = opts?.sinceTs ?? t0;
+          const until = opts?.untilTs ?? clockTs;
+          const out: BarRecord[] = [];
+          for (let ts = t0; ts <= t0 + h1Ms; ts += h1Ms) {
+            if (ts >= since && ts <= until) {
+              out.push(makeBar(inst.instrumentId, tf, ts, clockTs, "93000"));
+            }
+          }
+          return out;
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        now: () => clockTs,
+      });
+
+      await foundation.promoteToArchivedDataset(archivedId, "manual_ingest");
+      await foundation.ingestBar(makeBar(archivedId, "1h", t0, t0 + h1Ms, "91000"));
+      await foundation.promoteToArchivedDataset(swrId, "manual_ingest");
+      await foundation.ingestBar(makeBar(swrId, "1h", t0, t0 + h1Ms, "3100"));
+
+      // Omitting awaitTailCatchup keeps immediate SWR behavior
+      const swrView = await foundation.queryPit({
+        instrumentId: swrId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 200,
+        includeDerivatives: false,
+      });
+      expect(swrView.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+      // awaitTailCatchup=true catches up the single newly closed bar (1h + 10s < 2*1h old threshold) synchronously
+      const syncView = await foundation.queryPit({
+        instrumentId: archivedId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 200,
+        includeDerivatives: false,
+        awaitTailCatchup: true,
+      });
+      expect(syncView.bars.map((b) => b.tsEvent)).toEqual([t0, t0 + h1Ms]);
+
+      await foundation.close();
+    }
+
+    // 2. Non-archived viewing cache dataset: awaitTailCatchup catches up tail bar synchronously
+    {
+      const dataDir = makeTempDir();
+      const t0 = Date.UTC(2026, 11, 10, 4, 0, 0);
+      let clockTs = t0 + h1Ms + 10_000;
+      const viewingId = "BINANCE:SOL-USDT-PERP";
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars(inst, tf, opts) {
+          const since = opts?.sinceTs ?? t0;
+          const until = opts?.untilTs ?? clockTs;
+          const out: BarRecord[] = [];
+          for (let ts = t0; ts <= t0 + h1Ms; ts += h1Ms) {
+            if (ts >= since && ts <= until && ts + h1Ms <= clockTs) {
+              out.push(makeBar(inst.instrumentId, tf, ts, clockTs, "180"));
+            }
+          }
+          return out;
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        now: () => clockTs,
+      });
+
+      const initial = await foundation.queryPit({
+        instrumentId: viewingId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 50,
+        includeDerivatives: false,
+      });
+      expect(initial.bars.map((b) => b.tsEvent)).toEqual([t0]);
+      expect(foundation.isArchivedInstrument(viewingId)).toBe(false);
+
+      clockTs = t0 + 2 * h1Ms + 15_000;
+      const view = await foundation.queryPit({
+        instrumentId: viewingId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 50,
+        includeDerivatives: false,
+        awaitTailCatchup: true,
+      });
+      expect(view.bars.map((b) => b.tsEvent)).toEqual([t0, t0 + h1Ms]);
+      expect(foundation.isArchivedInstrument(viewingId)).toBe(false);
+
+      await foundation.close();
+    }
+
+    // 3. Slow upstream degrades gracefully on awaitTailCatchupTimeoutMs without throwing
+    {
+      const dataDir = makeTempDir();
+      const t0 = Date.UTC(2026, 11, 10, 8, 0, 0);
+      const clockTs = t0 + 2 * h1Ms + 10_000;
+      const slowId = "BINANCE:BTC-USDT-PERP";
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars() {
+          await slowGate;
+          return [];
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        awaitTailCatchupTimeoutMs: 40,
+        now: () => clockTs,
+      });
+
+      await foundation.promoteToArchivedDataset(slowId, "manual_ingest");
+      await foundation.ingestBar(makeBar(slowId, "1h", t0, t0 + h1Ms, "91000"));
+
+      const timedOutView = await foundation.queryPit({
+        instrumentId: slowId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 50,
+        includeDerivatives: false,
+        awaitTailCatchup: true,
+      });
+      expect(timedOutView.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+      releaseSlow();
+      await foundation.close();
+    }
+
+    // 4. Exact 1M close boundary catches up 28-day February bar (where cutoffTs - maxPersisted < 2 * 30d)
+    {
+      const dataDir = makeTempDir();
+      const janTs = Date.UTC(2025, 0, 1);
+      const febTs = Date.UTC(2025, 1, 1);
+      const marClockTs = Date.UTC(2025, 2, 1, 0, 10, 0);
+      const monthlyId = "BINANCE:BTC-USDT-PERP";
+
+      const feed: MarketFeed = {
+        async fetchHistoricalBars(inst, tf, opts) {
+          if (tf === "1M" && (opts?.sinceTs ?? 0) <= febTs && (opts?.untilTs ?? marClockTs) >= febTs) {
+            return [makeBar(inst.instrumentId, "1M", febTs, marClockTs, "84000")];
+          }
+          return [];
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        async *streamBars() {},
+      };
+
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed,
+        autoBackfillOnEmpty: true,
+        now: () => marClockTs,
+      });
+
+      await foundation.promoteToArchivedDataset(monthlyId, "manual_ingest");
+      await foundation.ingestBar(makeBar(monthlyId, "1M", janTs, febTs, "95000"));
+
+      const monthlyView = await foundation.queryPit({
+        instrumentId: monthlyId,
+        timeframe: "1M",
+        cutoffTs: marClockTs,
+        limitBars: 12,
+        includeDerivatives: false,
+        awaitTailCatchup: true,
+      });
+      expect(monthlyView.bars.map((b) => b.tsEvent)).toEqual([janTs, febTs]);
+
+      await foundation.close();
+    }
+  });
 });

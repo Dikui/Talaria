@@ -12,7 +12,11 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertDecimalStr, type AlertRule, type BarRecord } from "@talaria/types";
-import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import {
+  FixtureMarketFeed,
+  TalariaDataFoundation,
+  type MarketFeed,
+} from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { PermissionGateway } from "../src/permission-gateway.js";
 import { createMcpServer, MCP_TOOL_NAMES } from "../src/mcp-server.js";
@@ -1577,5 +1581,160 @@ export const plugin = {
     expect(btSeries).toHaveLength(1);
     expect(btSeries?.[0]?.tsEvent).toBe(btPayload.bars[0]?.tsEvent);
     expect(btSeries?.[0]?.values.regimeCode).not.toBeNull();
+  });
+
+  it("synchronously catches up LIVE tail bars and reports honest PARTIAL tail lag outside the settlement grace window", async () => {
+    const dir = makeTempDir();
+    const h1Ms = 60 * 60_000;
+    const t0 = Date.UTC(2026, 11, 15, 0, 0, 0);
+    let clock = t0 + 2 * h1Ms + 10_000; // 10s past 02:00 close (> 3s grace)
+    let feedReturnsTail = true;
+
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const make1hBar = (tsEvent: number, closeStr: string): BarRecord => ({
+      instrumentId,
+      timeframe: "1h",
+      tsEvent,
+      tsAvailable: tsEvent + h1Ms,
+      open: assertDecimalStr(closeStr),
+      high: assertDecimalStr(closeStr),
+      low: assertDecimalStr(closeStr),
+      close: assertDecimalStr(closeStr),
+      volume: assertDecimalStr("25.000"),
+      isClosed: true,
+    });
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        if (inst.instrumentId !== instrumentId || tf !== "1h") {
+          return [];
+        }
+        if (!feedReturnsTail) {
+          throw new Error("Simulated upstream failure");
+        }
+        const since = opts?.sinceTs ?? t0;
+        const until = opts?.untilTs ?? clock;
+        const candidates = [make1hBar(t0, "50100.0"), make1hBar(t0 + h1Ms, "50200.0"), make1hBar(t0 + 2 * h1Ms, "50300.0")];
+        return candidates.filter((b) => b.tsEvent >= since && b.tsEvent <= until);
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+
+    const dataFoundation = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      autoBackfillOnEmpty: true,
+      now: () => clock,
+    });
+    await dataFoundation.promoteToArchivedDataset(instrumentId, "manual_ingest");
+    await dataFoundation.ingestBar(make1hBar(t0, "50100.0"));
+
+    const core = new DeterministicCore({
+      dataFoundation,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now: () => clock,
+    });
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now: () => clock,
+    });
+    const mcpServer = createMcpServer(gateway, { actorId: "test-tail-agent" });
+    const client = new Client({ name: "tail-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+    await client.connect(clientTransport);
+    cleanups.push(async () => {
+      await client.close();
+      await mcpServer.close();
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    // 1. Working upstream: LIVE query_market_data catches up 01:00 bar synchronously and reports COMPLETE
+    const syncedRes = await client.callTool({
+      name: "query_market_data",
+      arguments: {
+        instrumentId,
+        timeframe: "1h",
+        analysisMode: "LIVE",
+        includeDerivatives: false,
+      },
+    });
+    expect(syncedRes.isError).toBeFalsy();
+    const syncedPayload = parseTextContent(syncedRes as never) as {
+      bars: BarRecord[];
+      coverage: { status: string; missingRanges: Array<{ startTs: number; endTs: number }> };
+    };
+    expect(syncedPayload.bars.map((b) => b.tsEvent)).toEqual([t0, t0 + h1Ms]);
+    expect(syncedPayload.coverage.status).toBe("COMPLETE");
+    expect(syncedPayload.coverage.missingRanges).toEqual([]);
+
+    // 2. Advance past 03:00 while upstream fails:
+    //    2a. Within 3s grace (03:00 + 1s): coverage remains COMPLETE (no false alarm)
+    feedReturnsTail = false;
+    clock = t0 + 3 * h1Ms + 1_000;
+    const graceRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: {
+        instrumentId,
+        timeframe: "1h",
+        analysisMode: "LIVE",
+        includeDerivatives: false,
+        includePlugins: false,
+        includeOverlaysAndAlerts: false,
+      },
+    });
+    expect(graceRes.isError).toBeFalsy();
+    const gracePayload = parseTextContent(graceRes as never) as {
+      bars: BarRecord[];
+      coverage: { status: string; missingRanges: Array<{ startTs: number; endTs: number }> };
+    };
+    expect(gracePayload.bars.map((b) => b.tsEvent)).toEqual([t0, t0 + h1Ms]);
+    expect(gracePayload.coverage.status).toBe("COMPLETE");
+
+    //    2b. Past 3s grace (03:00 + 10s): query_market_data & get_aggregated_context honestly report PARTIAL with missing tail [02:00, 03:00)
+    clock = t0 + 3 * h1Ms + 10_000;
+    const staleMarketRes = await client.callTool({
+      name: "query_market_data",
+      arguments: {
+        instrumentId,
+        timeframe: "1h",
+        analysisMode: "LIVE",
+        includeDerivatives: false,
+      },
+    });
+    const staleMarketPayload = parseTextContent(staleMarketRes as never) as {
+      bars: BarRecord[];
+      coverage: { status: string; missingRanges: Array<{ startTs: number; endTs: number }> };
+    };
+    expect(staleMarketPayload.coverage.status).toBe("PARTIAL");
+    expect(staleMarketPayload.coverage.missingRanges).toEqual([
+      { startTs: t0 + 2 * h1Ms, endTs: t0 + 3 * h1Ms },
+    ]);
+
+    const staleCtxRes = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: {
+        instrumentId,
+        timeframe: "1h",
+        analysisMode: "LIVE",
+        includeDerivatives: false,
+        includePlugins: false,
+        includeOverlaysAndAlerts: false,
+      },
+    });
+    const staleCtxPayload = parseTextContent(staleCtxRes as never) as {
+      coverage: { status: string; missingRanges: Array<{ startTs: number; endTs: number }> };
+    };
+    expect(staleCtxPayload.coverage.status).toBe("PARTIAL");
+    expect(staleCtxPayload.coverage.missingRanges).toEqual([
+      { startTs: t0 + 2 * h1Ms, endTs: t0 + 3 * h1Ms },
+    ]);
   });
 });

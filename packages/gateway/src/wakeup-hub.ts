@@ -530,6 +530,12 @@ export class WakeupHub {
       if (nextStatus !== "COMPLETED") {
         return { changed: false, wakeup: existing };
       }
+      const hadNoConclusion =
+        (!existing.resultSummary && !existing.conclusionId) ||
+        existing.closedWithoutConclusion === true;
+      if (!hadNoConclusion && existing.completedBy === actor && normalizedConclusionId === undefined) {
+        return { changed: false, supplemented: false, wakeup: existing };
+      }
       const isNewSummary =
         trimmedInputSummary !== undefined &&
         trimmedInputSummary !== existing.resultSummary &&
@@ -548,7 +554,6 @@ export class WakeupHub {
           : trimmedInputSummary!
         : existing.resultSummary ?? null;
       const nextConclusionId = normalizedConclusionId ?? existing.conclusionId ?? null;
-      const hadNoConclusion = !existing.resultSummary || existing.closedWithoutConclusion === true;
       const nextCompletedBy = hadNoConclusion ? actor : (existing.completedBy ?? actor);
 
       this.db

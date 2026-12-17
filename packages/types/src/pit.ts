@@ -23,6 +23,8 @@ export const PitQueryOptionsSchema = z.object({
   strictCutoff: z.boolean().optional(),
   /** When true, read strictly from local archives/viewing cache and never trigger exchange backfill. */
   localOnly: z.boolean().optional(),
+  /** When true on a non-strict live query, synchronously await tail catch-up (bounded by timeout) before returning. */
+  awaitTailCatchup: z.boolean().optional(),
 });
 
 export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;

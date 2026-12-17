@@ -3131,7 +3131,7 @@ export class PermissionGateway {
       throw error;
     }
 
-    this.appendInternalConclusion(ctx, {
+    const mirrored = this.appendInternalConclusion(ctx, {
       analysisId: saved.wakeupId ?? saved.briefingId,
       source: saved.source,
       ...(parsed.data.model ? { model: parsed.data.model } : {}),
@@ -3161,7 +3161,10 @@ export class PermissionGateway {
       `Published ${saved.source} market briefing ${saved.briefingId}`,
       snapshot.snapshotId,
     );
-    return saved;
+    return {
+      ...saved,
+      conclusionId: mirrored.conclusion.conclusionId,
+    };
   }
 
   async deactivateBriefing(
@@ -3640,6 +3643,27 @@ export class PermissionGateway {
       const trimmedSummary = parsed.data.resultSummary?.trim();
 
       if (parsed.data.status === "COMPLETED") {
+        const alreadyCompletedWithConclusion =
+          existing.status === "COMPLETED" &&
+          existing.closedWithoutConclusion !== true &&
+          Boolean(existing.conclusionId || existing.resultSummary);
+
+        if (
+          alreadyCompletedWithConclusion &&
+          existing.completedBy === actor &&
+          !parsed.data.conclusionId
+        ) {
+          this.recordAudit(
+            ctx,
+            "overlay.write",
+            resource,
+            "ALLOW",
+            `Idempotent duplicate COMPLETED ignored for wakeup ${existing.wakeupId} by ${actor}`,
+            existing.snapshotId,
+          );
+          return existing;
+        }
+
         let linkedConclusion: AnalysisConclusion | null = null;
         if (effectiveConclusionId) {
           linkedConclusion = this.store.getAnalysisConclusion(effectiveConclusionId);
@@ -3654,7 +3678,17 @@ export class PermissionGateway {
               existing.snapshotId,
             );
           }
+        } else if (!alreadyCompletedWithConclusion) {
+          const priorConclusions = this.store.listAnalysisConclusions({
+            wakeupId: existing.wakeupId,
+            limit: 1,
+          });
+          if (priorConclusions.items.length > 0) {
+            linkedConclusion = priorConclusions.items[0]!;
+            effectiveConclusionId = linkedConclusion.conclusionId;
+          }
         }
+
         if (
           !trimmedSummary &&
           !linkedConclusion &&
@@ -3696,7 +3730,9 @@ export class PermissionGateway {
               wakeupId: existing.wakeupId,
               ...(existing.triggerId ? { triggerId: existing.triggerId } : {}),
             });
-            effectiveConclusionId = appended.conclusion.conclusionId;
+            if (!alreadyCompletedWithConclusion || !existing.conclusionId) {
+              effectiveConclusionId = appended.conclusion.conclusionId;
+            }
           }
         }
       }

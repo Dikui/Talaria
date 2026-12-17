@@ -472,13 +472,29 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     expect(supplemented.resultSummary).toContain("Sweep held cleanly");
     expect(supplemented.conclusionId).toBeTruthy();
 
-    // A second distinct summary is also appended instead of silently dropped
-    const supplemented2 = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+    // Same-actor duplicate COMPLETED (e.g., runner fallback retry) is an idempotent no-op
+    const conclusionsBeforeDuplicate = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup.wakeupId,
+    });
+    const duplicate = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "Truncated runner retry: Sweep held...",
+    });
+    expect(duplicate.resultSummary).toBe(supplemented.resultSummary);
+    expect(duplicate.conclusionId).toBe(supplemented.conclusionId);
+    const conclusionsAfterDuplicate = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup.wakeupId,
+    });
+    expect(conclusionsAfterDuplicate.totalCount).toBe(conclusionsBeforeDuplicate.totalCount);
+
+    // Cross-actor post-completion supplement IS still appended and preserves primary conclusionId
+    const supplemented2 = await gateway.updateWakeupStatus(HUMAN_CTX, wakeup.wakeupId, {
       status: "COMPLETED",
       resultSummary: "Follow-up: invalidation below 49900.",
     });
     expect(supplemented2.resultSummary).toContain("Sweep held cleanly");
     expect(supplemented2.resultSummary).toContain("invalidation below 49900");
+    expect(supplemented2.conclusionId).toBe(supplemented.conclusionId);
 
     const updatedEvents = events.filter(
       (e) => e.type === "wakeup.updated" && e.wakeup.wakeupId === wakeup.wakeupId,
@@ -488,7 +504,98 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     const wakeupConclusions = await gateway.listAnalysisConclusions(HUMAN_CTX, {
       wakeupId: wakeup.wakeupId,
     });
-    expect(wakeupConclusions.items.length).toBeGreaterThanOrEqual(2);
+    expect(wakeupConclusions.items.length).toBe(2);
+  });
+
+  it("reuses publish_briefing conclusion on wakeup completion and ignores same-actor truncated COMPLETED retries", async () => {
+    const env = await setupEnv();
+    const { gateway, baseTs } = env;
+
+    const { wakeup } = await gateway.triggerWakeup(HUMAN_CTX, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "single_bar",
+        startTs: baseTs,
+        endTs: baseTs,
+        label: "Bar 0",
+      },
+      note: "Check bar 0 structure",
+    });
+
+    // 1. Agent publishes briefing linked to wakeup -> returns conclusionId
+    const briefing = await gateway.publishBriefing(AGENT_CTX, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      snapshotId: env.snapshot.snapshotId,
+      wakeupId: wakeup.wakeupId,
+      verdict: "stand_aside",
+      title: "BTC HOLD | Waiting inside supply",
+      summary: "Stand aside pending 50600 confirmation.",
+      keyFindings: ["Supply reaction", "0.84R to resistance"],
+    });
+    expect(briefing.conclusionId).toBeTruthy();
+
+    // 2. Agent completes wakeup WITHOUT passing conclusionId -> reuses briefing's conclusionId without creating a duplicate row
+    const completed = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "HOLD: waiting inside supply, briefing published.",
+    });
+    expect(completed.status).toBe("COMPLETED");
+    expect(completed.conclusionId).toBe(briefing.conclusionId);
+
+    const afterComplete = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup.wakeupId,
+    });
+    expect(afterComplete.totalCount).toBe(1);
+    expect(afterComplete.items[0]!.verdict).toBe("stand_aside");
+
+    // 3. Same-actor truncated runner retry is an idempotent no-op
+    const retried = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "ACTION: HOLD\n- Truncated fallback...",
+    });
+    expect(retried.conclusionId).toBe(briefing.conclusionId);
+    expect(retried.resultSummary).toBe("HOLD: waiting inside supply, briefing published.");
+
+    const afterRetry = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup.wakeupId,
+    });
+    expect(afterRetry.totalCount).toBe(1);
+
+    // 4. Empty summary COMPLETED after publishBriefing auto-links existing briefing conclusion cleanly
+    const { wakeup: wakeup2 } = await gateway.triggerWakeup(HUMAN_CTX, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "single_bar",
+        startTs: baseTs + 60_000,
+        endTs: baseTs + 60_000,
+        label: "Bar 1",
+      },
+      note: "Check bar 1 structure",
+    });
+    const briefing2 = await gateway.publishBriefing(AGENT_CTX, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      snapshotId: env.snapshot.snapshotId,
+      wakeupId: wakeup2.wakeupId,
+      verdict: "stand_aside",
+      title: "BTC HOLD | Bar 1",
+      summary: "No edge at mid-range.",
+      keyFindings: ["Mid-range chop"],
+    });
+    const completed2 = await gateway.updateWakeupStatus(AGENT_CTX, wakeup2.wakeupId, {
+      status: "COMPLETED",
+    });
+    expect(completed2.status).toBe("COMPLETED");
+    expect(completed2.conclusionId).toBe(briefing2.conclusionId);
+    const wakeup2Conclusions = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup2.wakeupId,
+    });
+    expect(wakeup2Conclusions.totalCount).toBe(1);
   });
 
   it("exposes new conclusion & briefing tools on standard MCP (with mcpSessionId) while keeping replay sandbox isolated to 3 tools", async () => {

@@ -183,7 +183,7 @@ export const DEFAULT_GATEWAY_PORT = 47821;
 export const GATEWAY_PORT_ENV_VAR = "TALARIA_GATEWAY_PORT";
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
-const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 30 * 60_000;
+const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 12 * 60 * 60_000;
 const DEFAULT_MCP_SESSION_SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_MAX_MCP_SESSIONS = 64;
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
@@ -218,6 +218,37 @@ function readSingleHeader(value: string | string[] | undefined): string | undefi
     return value.length === 1 ? value[0] : undefined;
   }
   return value;
+}
+
+function describeMcpBodyMethod(body: unknown): string | null {
+  if (Array.isArray(body)) {
+    const methods: string[] = [];
+    for (const item of body) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "method" in item &&
+        typeof (item as { method?: unknown }).method === "string"
+      ) {
+        const trimmed = (item as { method: string }).method.trim();
+        if (trimmed.length > 0 && !methods.includes(trimmed)) {
+          methods.push(trimmed);
+          if (methods.length >= 5) break;
+        }
+      }
+    }
+    return methods.length > 0 ? `batch:[${methods.join(",")}]` : null;
+  }
+  if (
+    body &&
+    typeof body === "object" &&
+    "method" in body &&
+    typeof (body as { method?: unknown }).method === "string"
+  ) {
+    const trimmed = (body as { method: string }).method.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
 }
 
 /** Validates Host header against strict loopback hostnames to block DNS-rebinding probes. */
@@ -1147,15 +1178,6 @@ export class GatewayServer {
       }
 
       if (sessionId) {
-        this.gateway.recordExternalDenial(
-          ctx.principal,
-          ctx.actorId,
-          "mcp.session",
-          "http:POST:/mcp",
-          `MCP session not found: ${sessionId}`,
-          null,
-          ctx.reportedActor,
-        );
         sendJson(res, 404, {
           jsonrpc: "2.0",
           error: { code: -32001, message: "MCP session not found" },
@@ -1164,12 +1186,15 @@ export class GatewayServer {
         return;
       }
 
+      const bodyMethod = describeMcpBodyMethod(parsedBody);
       this.gateway.recordExternalDenial(
         ctx.principal,
         ctx.actorId,
         "mcp.session",
         "http:POST:/mcp",
-        "Bad Request: No valid MCP session ID provided",
+        bodyMethod
+          ? `Bad Request: No valid MCP session ID provided (method=${bodyMethod})`
+          : "Bad Request: No valid MCP session ID provided",
         null,
         ctx.reportedActor,
       );
@@ -1197,15 +1222,6 @@ export class GatewayServer {
       }
       const existing = this.mcpSessions.get(sessionId);
       if (!existing) {
-        this.gateway.recordExternalDenial(
-          ctx.principal,
-          ctx.actorId,
-          "mcp.session",
-          `http:${req.method}:/mcp`,
-          `MCP session not found: ${sessionId}`,
-          null,
-          ctx.reportedActor,
-        );
         sendJson(res, 404, { error: "MCP session not found", code: "NOT_FOUND" });
         return;
       }

@@ -170,6 +170,7 @@ export const MarketBriefingSchema = z.object({
   wakeupId: z.string().min(1).optional(),
   analysisMode: AnalysisModeSchema.optional(),
   cutoffTs: z.number().int().nonnegative().optional(),
+  conclusionId: z.string().min(1).optional(),
   createdBy: z.string().min(1).optional(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),

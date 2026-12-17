@@ -1056,12 +1056,32 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(badJsonRes.status).toBe(400);
 
-    // 3. Invalid/missing-session authenticated MCP requests -> single DENY each
+    // 3. Invalid/missing-session authenticated MCP requests:
+    //    - 400 missing/no-session requests are audited (with JSON-RPC method on POST 400)
+    //    - 404 unknown/expired sessionId requests return 404 cleanly without DENY audit noise
     const mcpGetMissingSession = await fetch(descriptor.mcpUrl, {
       method: "GET",
       headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
     });
     expect(mcpGetMissingSession.status).toBe(400);
+
+    const mcpGetUnknownSession = await fetch(descriptor.mcpUrl, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "mcp-session-id": "non-existent-session",
+      },
+    });
+    expect(mcpGetUnknownSession.status).toBe(404);
+
+    const mcpDeleteUnknownSession = await fetch(descriptor.mcpUrl, {
+      method: "DELETE",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "mcp-session-id": "non-existent-session",
+      },
+    });
+    expect(mcpDeleteUnknownSession.status).toBe(404);
 
     const mcpPostUnknownSession = await fetch(descriptor.mcpUrl, {
       method: "POST",
@@ -1107,10 +1127,16 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     );
     expect(mcpGetDenials).toHaveLength(1);
 
+    const mcpDeleteDenials = audits.filter(
+      (a) => a.action === "mcp.session" && a.resource === "http:DELETE:/mcp",
+    );
+    expect(mcpDeleteDenials).toHaveLength(0);
+
     const mcpPostDenials = audits.filter(
       (a) => a.action === "mcp.session" && a.resource === "http:POST:/mcp",
     );
-    expect(mcpPostDenials).toHaveLength(2);
+    expect(mcpPostDenials).toHaveLength(1);
+    expect(mcpPostDenials[0]?.reason).toContain("(method=tools/list)");
   });
 
   it("supports 3-source overlay & briefing HTTP CRUD, protects SCRIPT, enforces cross-source 403, and supports HUMAN AI cleanup", async () => {
@@ -2549,5 +2575,67 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(server.getExternalAgentActivity().activeMcpClients).toBe(0);
 
     await Promise.allSettled([c1.close(), c2.close(), c3.close()]);
+  });
+
+  it("keeps default MCP sessions alive across a 4h+ wakeup interval and sweeps them after 12h idle TTL", async () => {
+    const dir = makeTempDir();
+    const baseTs = 1_700_000_000_000;
+    let clock = baseTs;
+    const now = () => clock;
+
+    const dataFoundation = new TalariaDataFoundation({
+      dataDir: dir,
+      feed: new FixtureMarketFeed({ bars: [makeBar(baseTs, "49900.0", "50200.0", "50100.0")] }),
+      now,
+    });
+    const core = new DeterministicCore({
+      dataFoundation,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      now,
+    });
+    const gateway = new PermissionGateway({
+      dataFoundation,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now,
+    });
+    const server = new GatewayServer({
+      gateway,
+      dataDir: dir,
+      port: 0,
+      now,
+      mcpSessionSweepIntervalMs: 60_000,
+    });
+    const descriptor = await server.start();
+    cleanups.push(async () => {
+      await server.stop();
+      gateway.close();
+      core.close();
+      await dataFoundation.close();
+    });
+
+    const transport = new StreamableHTTPClientTransport(new URL(descriptor.mcpUrl), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+          "x-talaria-actor": "trader-4h",
+        },
+      },
+    });
+    const client = new Client({ name: "trader-4h", version: "1.0.0" });
+    await client.connect(transport);
+    expect(server.getExternalAgentActivity().activeMcpClients).toBe(1);
+
+    // 4 hours + 5 minutes idle -> session must stay alive
+    clock += 4 * 60 * 60_000 + 5 * 60_000;
+    expect(await server.sweepIdleMcpSessions()).toBe(0);
+    expect(server.getExternalAgentActivity().activeMcpClients).toBe(1);
+
+    // Past 12 hours idle -> session is swept
+    clock += 8 * 60 * 60_000;
+    expect(await server.sweepIdleMcpSessions()).toBe(1);
+    expect(server.getExternalAgentActivity().activeMcpClients).toBe(0);
+
+    await Promise.allSettled([client.close()]);
   });
 });
