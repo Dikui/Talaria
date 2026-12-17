@@ -1,4 +1,5 @@
 import type { AlertRule, AlertTriggerEvent } from "./alert.js";
+import type { AnalysisConclusion } from "./conclusion.js";
 import type { DecimalStr } from "./decimal.js";
 import type {
   ExecutionFill,
@@ -109,6 +110,11 @@ export type CoreEvent =
       readonly type: "briefing.updated";
       readonly tsUtc: number;
       readonly briefing: MarketBriefing;
+    }
+  | {
+      readonly type: "conclusion.recorded";
+      readonly tsUtc: number;
+      readonly conclusion: AnalysisConclusion;
     }
   | {
       readonly type: "alert.triggered";

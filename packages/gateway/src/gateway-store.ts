@@ -2,10 +2,14 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  AnalysisConclusionSchema,
   AuditRecordSchema,
   migrateLegacyOutputSource,
   PRINCIPALS,
   ProposalDraftSchema,
+  type AnalysisConclusion,
+  type AnalysisConclusionListFilter,
+  type AnalysisConclusionPage,
   type AuditDecision,
   type AuditRecord,
   type Principal,
@@ -90,6 +94,77 @@ interface DraftRow {
   readonly review_note: string | null;
 }
 
+interface AnalysisConclusionRow {
+  readonly seq: number;
+  readonly conclusion_id: string;
+  readonly analysis_id: string;
+  readonly idempotency_key: string | null;
+  readonly source: string;
+  readonly principal: string;
+  readonly actor_id: string;
+  readonly reported_actor: string | null;
+  readonly mcp_session_id: string | null;
+  readonly model: string | null;
+  readonly scope_kind: string;
+  readonly verdict: string;
+  readonly analysis_mode: string;
+  readonly cutoff_ts: number | null;
+  readonly primary_instrument_id: string | null;
+  readonly instrument_ids_json: string;
+  readonly timeframes_json: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly key_findings_json: string;
+  readonly rationale: string | null;
+  readonly evidence_refs_json: string;
+  readonly snapshot_ids_json: string;
+  readonly wakeup_id: string | null;
+  readonly briefing_id: string | null;
+  readonly draft_id: string | null;
+  readonly round_id: string | null;
+  readonly replay_session_id: string | null;
+  readonly trigger_id: string | null;
+  readonly created_ts: number;
+}
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function rowToAnalysisConclusion(row: AnalysisConclusionRow): AnalysisConclusion {
+  return AnalysisConclusionSchema.parse({
+    conclusionId: row.conclusion_id,
+    seq: row.seq,
+    analysisId: row.analysis_id,
+    ...(row.idempotency_key !== null ? { idempotencyKey: row.idempotency_key } : {}),
+    source: migrateLegacyOutputSource(row.source),
+    principal: row.principal,
+    actorId: row.actor_id,
+    ...(row.reported_actor !== null ? { reportedActor: row.reported_actor } : {}),
+    ...(row.mcp_session_id !== null ? { mcpSessionId: row.mcp_session_id } : {}),
+    ...(row.model !== null ? { model: row.model } : {}),
+    scopeKind: row.scope_kind,
+    verdict: row.verdict,
+    analysisMode: row.analysis_mode,
+    ...(row.cutoff_ts !== null ? { cutoffTs: row.cutoff_ts } : {}),
+    instrumentIds: JSON.parse(row.instrument_ids_json),
+    timeframes: JSON.parse(row.timeframes_json),
+    title: row.title,
+    summary: row.summary,
+    keyFindings: JSON.parse(row.key_findings_json),
+    ...(row.rationale !== null ? { rationale: row.rationale } : {}),
+    evidenceRefs: JSON.parse(row.evidence_refs_json),
+    snapshotIds: JSON.parse(row.snapshot_ids_json),
+    ...(row.wakeup_id !== null ? { wakeupId: row.wakeup_id } : {}),
+    ...(row.briefing_id !== null ? { briefingId: row.briefing_id } : {}),
+    ...(row.draft_id !== null ? { draftId: row.draft_id } : {}),
+    ...(row.round_id !== null ? { roundId: row.round_id } : {}),
+    ...(row.replay_session_id !== null ? { replaySessionId: row.replay_session_id } : {}),
+    ...(row.trigger_id !== null ? { triggerId: row.trigger_id } : {}),
+    createdTs: row.created_ts,
+  });
+}
+
 function rowToAuditRecord(row: AuditRow): AuditRecord {
   return AuditRecordSchema.parse({
     requestId: row.request_id,
@@ -139,8 +214,9 @@ function rowToProposalDraft(row: DraftRow): ProposalDraft {
 
 /**
  * Persistence store for `gateway.sqlite` (WAL mode).
- * Stores ONLY identity policies, append-only audit records, and proposal drafts.
- * Official overlays and alert rules live exclusively in DeterministicCore's `core_state.sqlite`.
+ * Stores ONLY identity policies, append-only audit records, append-only analysis conclusions,
+ * proposal drafts, and wakeup/notification hubs (shared handle).
+ * Official active overlays and alert rules live exclusively in DeterministicCore's `core_state.sqlite`.
  */
 export class GatewayStore {
   private readonly db: DatabaseSync;
@@ -227,6 +303,67 @@ export class GatewayStore {
 
       CREATE INDEX IF NOT EXISTS idx_proposal_drafts_lookup
         ON proposal_drafts (instrument_id, status, created_ts DESC);
+
+      CREATE TABLE IF NOT EXISTS analysis_conclusions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conclusion_id TEXT NOT NULL UNIQUE,
+        analysis_id TEXT NOT NULL,
+        idempotency_key TEXT,
+        source TEXT NOT NULL,
+        principal TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        reported_actor TEXT,
+        mcp_session_id TEXT,
+        model TEXT,
+        scope_kind TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        analysis_mode TEXT NOT NULL,
+        cutoff_ts INTEGER,
+        primary_instrument_id TEXT,
+        instrument_ids_json TEXT NOT NULL,
+        timeframes_json TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        key_findings_json TEXT NOT NULL,
+        rationale TEXT,
+        evidence_refs_json TEXT NOT NULL,
+        snapshot_ids_json TEXT NOT NULL,
+        wakeup_id TEXT,
+        briefing_id TEXT,
+        draft_id TEXT,
+        round_id TEXT,
+        replay_session_id TEXT,
+        trigger_id TEXT,
+        created_ts INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_analysis_conclusions_seq
+        ON analysis_conclusions (seq DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_analysis_conclusions_created
+        ON analysis_conclusions (created_ts DESC, seq DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_analysis_conclusions_instrument
+        ON analysis_conclusions (primary_instrument_id, seq DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_analysis_conclusions_wakeup
+        ON analysis_conclusions (wakeup_id, seq DESC);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_conclusions_idempotency
+        ON analysis_conclusions (actor_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+
+      CREATE TRIGGER IF NOT EXISTS trg_analysis_conclusions_no_update
+      BEFORE UPDATE ON analysis_conclusions
+      BEGIN
+        SELECT RAISE(ABORT, 'analysis_conclusions is append-only; UPDATE is forbidden');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_analysis_conclusions_no_delete
+      BEFORE DELETE ON analysis_conclusions
+      BEGIN
+        SELECT RAISE(ABORT, 'analysis_conclusions is append-only; DELETE is forbidden');
+      END;
     `);
 
     const cols = this.db.prepare("PRAGMA table_info(proposal_drafts)").all() as Array<{
@@ -461,5 +598,212 @@ export class GatewayStore {
       return this.getDraft(draftId);
     }
     return this.getDraft(draftId);
+  }
+
+  appendAnalysisConclusion(record: AnalysisConclusion): {
+    readonly created: boolean;
+    readonly conclusion: AnalysisConclusion;
+  } {
+    const parsed = AnalysisConclusionSchema.parse(record);
+    if (parsed.idempotencyKey) {
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM analysis_conclusions WHERE actor_id = ? AND idempotency_key = ?",
+        )
+        .get(parsed.actorId, parsed.idempotencyKey) as AnalysisConclusionRow | undefined;
+      if (existing) {
+        return {
+          created: false,
+          conclusion: rowToAnalysisConclusion(existing),
+        };
+      }
+    }
+
+    const primaryInstrumentId = parsed.instrumentIds[0] ?? null;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO analysis_conclusions (
+             conclusion_id, analysis_id, idempotency_key, source, principal, actor_id,
+             reported_actor, mcp_session_id, model, scope_kind, verdict, analysis_mode,
+             cutoff_ts, primary_instrument_id, instrument_ids_json, timeframes_json,
+             title, summary, key_findings_json, rationale, evidence_refs_json, snapshot_ids_json,
+             wakeup_id, briefing_id, draft_id, round_id, replay_session_id, trigger_id, created_ts
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          parsed.conclusionId,
+          parsed.analysisId,
+          parsed.idempotencyKey ?? null,
+          parsed.source,
+          parsed.principal,
+          parsed.actorId,
+          parsed.reportedActor ?? null,
+          parsed.mcpSessionId ?? null,
+          parsed.model ?? null,
+          parsed.scopeKind,
+          parsed.verdict,
+          parsed.analysisMode,
+          parsed.cutoffTs ?? null,
+          primaryInstrumentId,
+          JSON.stringify(parsed.instrumentIds),
+          JSON.stringify(parsed.timeframes),
+          parsed.title,
+          parsed.summary,
+          JSON.stringify(parsed.keyFindings),
+          parsed.rationale ?? null,
+          JSON.stringify(parsed.evidenceRefs),
+          JSON.stringify(parsed.snapshotIds),
+          parsed.wakeupId ?? null,
+          parsed.briefingId ?? null,
+          parsed.draftId ?? null,
+          parsed.roundId ?? null,
+          parsed.replaySessionId ?? null,
+          parsed.triggerId ?? null,
+          parsed.createdTs,
+        );
+    } catch (error) {
+      if (parsed.idempotencyKey) {
+        const existing = this.db
+          .prepare(
+            "SELECT * FROM analysis_conclusions WHERE actor_id = ? AND idempotency_key = ?",
+          )
+          .get(parsed.actorId, parsed.idempotencyKey) as AnalysisConclusionRow | undefined;
+        if (existing) {
+          return {
+            created: false,
+            conclusion: rowToAnalysisConclusion(existing),
+          };
+        }
+      }
+      throw error;
+    }
+
+    const stored = this.getAnalysisConclusion(parsed.conclusionId);
+    if (!stored) {
+      throw new Error(`Failed to load stored AnalysisConclusion ${parsed.conclusionId}`);
+    }
+    return {
+      created: true,
+      conclusion: stored,
+    };
+  }
+
+  getAnalysisConclusion(conclusionId: string): AnalysisConclusion | null {
+    const row = this.db
+      .prepare("SELECT * FROM analysis_conclusions WHERE conclusion_id = ?")
+      .get(conclusionId) as AnalysisConclusionRow | undefined;
+    return row ? rowToAnalysisConclusion(row) : null;
+  }
+
+  listAnalysisConclusions(filter: AnalysisConclusionListFilter = {}): AnalysisConclusionPage {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.instrumentId !== undefined) {
+      conditions.push(
+        "(primary_instrument_id = ? OR EXISTS (SELECT 1 FROM json_each(instrument_ids_json) WHERE value = ?))",
+      );
+      params.push(filter.instrumentId, filter.instrumentId);
+    }
+    if (filter.source !== undefined) {
+      conditions.push("source = ?");
+      params.push(filter.source);
+    }
+    if (filter.principal !== undefined) {
+      conditions.push("principal = ?");
+      params.push(filter.principal);
+    }
+    if (filter.scopeKind !== undefined) {
+      conditions.push("scope_kind = ?");
+      params.push(filter.scopeKind);
+    }
+    if (filter.verdict !== undefined) {
+      conditions.push("verdict = ?");
+      params.push(filter.verdict);
+    }
+    if (filter.analysisMode !== undefined) {
+      conditions.push("analysis_mode = ?");
+      params.push(filter.analysisMode);
+    }
+    if (filter.wakeupId !== undefined) {
+      conditions.push("wakeup_id = ?");
+      params.push(filter.wakeupId);
+    }
+    if (filter.snapshotId !== undefined) {
+      conditions.push("EXISTS (SELECT 1 FROM json_each(snapshot_ids_json) WHERE value = ?)");
+      params.push(filter.snapshotId);
+    }
+    if (filter.draftId !== undefined) {
+      conditions.push("draft_id = ?");
+      params.push(filter.draftId);
+    }
+    if (filter.roundId !== undefined) {
+      conditions.push("round_id = ?");
+      params.push(filter.roundId);
+    }
+    if (filter.replaySessionId !== undefined) {
+      conditions.push("replay_session_id = ?");
+      params.push(filter.replaySessionId);
+    }
+    if (filter.fromTs !== undefined) {
+      conditions.push("created_ts >= ?");
+      params.push(filter.fromTs);
+    }
+    if (filter.toTs !== undefined) {
+      conditions.push("created_ts <= ?");
+      params.push(filter.toTs);
+    }
+    if (filter.maxCutoffTs !== undefined) {
+      conditions.push("created_ts <= ? AND (cutoff_ts IS NULL OR cutoff_ts <= ?)");
+      params.push(filter.maxCutoffTs, filter.maxCutoffTs);
+    }
+    if (filter.search !== undefined && filter.search.trim().length > 0) {
+      const pattern = `%${escapeSqlLikePattern(filter.search.trim().toLowerCase())}%`;
+      conditions.push(
+        "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(rationale, '')) LIKE ? ESCAPE '\\' OR LOWER(instrument_ids_json) LIKE ? ESCAPE '\\')",
+      );
+      params.push(pattern, pattern, pattern, pattern);
+    }
+
+    const rawLimit = filter.limit ?? 50;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1) {
+      throw new RangeError(`Conclusion query limit must be a positive integer, got: ${rawLimit}`);
+    }
+    const limit = Math.min(200, rawLimit);
+
+    if (filter.beforeSeq !== undefined && (!Number.isInteger(filter.beforeSeq) || filter.beforeSeq < 1)) {
+      throw new RangeError(`beforeSeq must be a positive integer, got: ${filter.beforeSeq}`);
+    }
+
+    const countWhere = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM analysis_conclusions ${countWhere}`)
+      .get(...params) as { cnt: number };
+
+    const pageConditions = [...conditions];
+    const pageParams = [...params];
+    if (filter.beforeSeq !== undefined) {
+      pageConditions.push("seq < ?");
+      pageParams.push(filter.beforeSeq);
+    }
+    const pageWhere = pageConditions.length > 0 ? `WHERE ${pageConditions.join(" AND ")}` : "";
+    pageParams.push(limit + 1);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM analysis_conclusions ${pageWhere} ORDER BY seq DESC LIMIT ?`,
+      )
+      .all(...pageParams) as unknown as AnalysisConclusionRow[];
+
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const items = sliced.map(rowToAnalysisConclusion);
+    const nextCursor = hasMore ? (items[items.length - 1]?.seq ?? null) : null;
+
+    return {
+      items,
+      nextCursor,
+      totalCount: countRow.cnt,
+    };
   }
 }

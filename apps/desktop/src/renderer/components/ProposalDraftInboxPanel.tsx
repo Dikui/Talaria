@@ -20,6 +20,8 @@ export function ProposalDraftInboxPanel({
     filteredOverlays,
     activeSources,
     briefings = [],
+    briefingsIncludeArchived,
+    setBriefingsIncludeArchived,
     drafts,
     inspectedSnapshot,
     focusedReplay = null,
@@ -33,7 +35,18 @@ export function ProposalDraftInboxPanel({
   } = useWorkbench();
 
   const [clearingAi, setClearingAi] = useState(false);
+  const [localIncludeArchived, setLocalIncludeArchived] = useState(false);
   const [staleDraftIds, setStaleDraftIds] = useState<Record<string, string>>({});
+
+  const effectiveIncludeArchived = briefingsIncludeArchived ?? localIncludeArchived;
+  const handleToggleArchived = () => {
+    const next = !effectiveIncludeArchived;
+    if (setBriefingsIncludeArchived) {
+      setBriefingsIncludeArchived(next);
+    } else {
+      setLocalIncludeArchived(next);
+    }
+  };
 
   const approveWithConcurrency = async (
     draft: (typeof drafts)[number],
@@ -66,7 +79,7 @@ export function ProposalDraftInboxPanel({
   };
 
   const visibleBriefings = briefings.filter(
-    (brief) => brief.active && activeSources.includes(brief.source),
+    (brief) => (effectiveIncludeArchived || brief.active) && activeSources.includes(brief.source),
   );
   const activeOverlays = overlays.filter((ov) => ov.active);
   const aiOutputCount =
@@ -91,6 +104,17 @@ export function ProposalDraftInboxPanel({
           <h3>{t.briefingsTitle}</h3>
           <div className="section-header-actions">
             <span className="muted-count">{t.briefingsCount(visibleBriefings.length)}</span>
+            <button
+              type="button"
+              className={effectiveIncludeArchived ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+              data-testid="briefings-toggle-archived"
+              aria-pressed={effectiveIncludeArchived}
+              onClick={handleToggleArchived}
+            >
+              {effectiveIncludeArchived
+                ? t.briefingsHideArchivedBtn
+                : t.briefingsShowArchivedBtn}
+            </button>
             {clearAiOutputs && (
               <button
                 type="button"
@@ -143,6 +167,14 @@ export function ProposalDraftInboxPanel({
                       {t.outputSources[brief.source]}
                     </span>
                     {brief.timeframe && <span className="kind-badge">{brief.timeframe}</span>}
+                    {!brief.active && (
+                      <span className="kind-badge is-archived">
+                        {t.briefingArchivedBadge}
+                      </span>
+                    )}
+                    {brief.wakeupId && (
+                      <span className="kind-badge mono-small">{brief.wakeupId}</span>
+                    )}
                   </div>
                   <span className="mono-small">{brief.instrumentId}</span>
                 </div>
@@ -158,6 +190,31 @@ export function ProposalDraftInboxPanel({
                     ))}
                   </ul>
                 )}
+                {brief.rationale && (
+                  <p className="briefing-rationale wrap-anywhere">
+                    <strong>{t.briefingRationaleLabel}:</strong> {brief.rationale}
+                  </p>
+                )}
+                <div className="briefing-meta-row mono-small">
+                  <span>
+                    {t.briefingCreatedAtLabel}: {formatLocalTimestamp(brief.createdTs)}
+                  </span>
+                  {brief.createdBy && (
+                    <span>
+                      {t.briefingAuthorLabel}: {brief.createdBy}
+                    </span>
+                  )}
+                </div>
+                {brief.evidenceRefs.length > 0 && (
+                  <div className="briefing-evidence-list">
+                    <span className="mono-small">{t.briefingEvidenceLabel}:</span>
+                    {brief.evidenceRefs.map((ref, idx) => (
+                      <span className="kind-badge mono-small" key={`${brief.briefingId}-ref-${idx}`}>
+                        {ref}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div className="item-row">
                   <button
@@ -171,7 +228,7 @@ export function ProposalDraftInboxPanel({
                   >
                     {t.snapshotBtn(brief.snapshotId)}
                   </button>
-                  {brief.source !== "SCRIPT" && deactivateBriefing && (
+                  {brief.active && brief.source !== "SCRIPT" && deactivateBriefing && (
                     <button
                       type="button"
                       className="btn-secondary btn-xs"

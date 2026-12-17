@@ -1,18 +1,24 @@
 import { z } from "zod";
 import { DecimalStrSchema, TimeframeSchema } from "./market.js";
 import {
+  ANALYSIS_MODES,
+  AnalysisModeSchema,
   LEGACY_OUTPUT_SOURCE_MAP,
   migrateLegacyOutputSource,
   OUTPUT_SOURCES,
   OutputSourceSchema,
+  type AnalysisMode,
   type OutputSource,
 } from "./output-source.js";
 
 export {
+  ANALYSIS_MODES,
+  AnalysisModeSchema,
   LEGACY_OUTPUT_SOURCE_MAP,
   migrateLegacyOutputSource,
   OUTPUT_SOURCES,
   OutputSourceSchema,
+  type AnalysisMode,
   type OutputSource,
 };
 
@@ -161,9 +167,14 @@ export const MarketBriefingSchema = z.object({
   rationale: z.string().trim().min(1).optional(),
   evidenceRefs: z.array(z.string().trim().min(1)).default([]),
   snapshotId: z.string().min(1),
+  wakeupId: z.string().min(1).optional(),
+  analysisMode: AnalysisModeSchema.optional(),
+  cutoffTs: z.number().int().nonnegative().optional(),
   createdBy: z.string().min(1).optional(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),
+  contentUpdatedTs: z.number().int().nonnegative().optional(),
+  deactivatedTs: z.number().int().nonnegative().optional(),
   active: z.boolean(),
 });
 

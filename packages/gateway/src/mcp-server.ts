@@ -9,6 +9,8 @@ import {
   AgentReplayTriggerModeSchema,
   AlertConditionSchema,
   AlertRuleStatusSchema,
+  AnalysisConclusionScopeKindSchema,
+  AnalysisConclusionVerdictSchema,
   AnalysisModeSchema,
   AnomalyCategorySchema,
   AnomalySeveritySchema,
@@ -33,6 +35,7 @@ import {
   OutputSourceSchema,
   PluginInstanceDescriptorSchema,
   PluginSignalDirectionSchema,
+  PrincipalSchema,
   ResearchScanParameterSetSchema,
   SizingModeSchema,
   SnapshotPluginContextEntrySchema,
@@ -89,6 +92,9 @@ export const MCP_TOOL_NAMES = [
   "deactivate_chart_overlay",
   "publish_briefing",
   "deactivate_briefing",
+  "list_briefings",
+  "record_analysis_conclusion",
+  "list_analysis_conclusions",
   "submit_trade_plan_draft",
   "execute_paper_trade_plan",
   "intervene_paper_position",
@@ -118,6 +124,7 @@ export const AGENT_REPLAY_SANDBOX_TOOL_NAMES = [
 export interface CreateMcpServerOptions {
   readonly actorId?: string;
   readonly reportedActor?: string;
+  readonly mcpSessionId?: string;
   readonly name?: string;
   readonly version?: string;
   readonly replaySandboxSessionId?: string;
@@ -239,6 +246,7 @@ export function createMcpServer(
       principal: "EXTERNAL_AGENT",
       actorId: defaultActorId,
       ...(reported ? { reportedActor: reported } : {}),
+      ...(options.mcpSessionId ? { mcpSessionId: options.mcpSessionId } : {}),
     };
   };
 
@@ -316,6 +324,7 @@ export function createMcpServer(
           confidence: DecimalStrSchema.optional(),
           thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
           actorId: z.string().min(1).optional(),
+          expectedWakeupIndex: z.number().int().positive().optional(),
         },
       },
       async (args) =>
@@ -591,11 +600,13 @@ export function createMcpServer(
     "update_wakeup_status",
     {
       description:
-        "Advance a WakeupEvent lifecycle status to READ_BY_AGENT or COMPLETED with an optional concise result summary.",
+        "Advance a WakeupEvent lifecycle status to READ_BY_AGENT or COMPLETED. Completing requires resultSummary, conclusionId, or explicit closeWithoutConclusion=true; post-completion summary updates are appended rather than ignored.",
       inputSchema: {
         wakeupId: z.string().min(1),
         status: z.enum(["READ_BY_AGENT", "COMPLETED"]),
         resultSummary: z.string().optional(),
+        conclusionId: z.string().min(1).optional(),
+        closeWithoutConclusion: z.boolean().optional(),
         actorId: z.string().min(1).optional(),
       },
     },
@@ -604,6 +615,10 @@ export function createMcpServer(
         gateway.updateWakeupStatus(ctxFor(args.actorId), args.wakeupId, {
           status: args.status,
           ...(args.resultSummary !== undefined ? { resultSummary: args.resultSummary } : {}),
+          ...(args.conclusionId !== undefined ? { conclusionId: args.conclusionId } : {}),
+          ...(args.closeWithoutConclusion !== undefined
+            ? { closeWithoutConclusion: args.closeWithoutConclusion }
+            : {}),
         }),
       ),
   );
@@ -681,7 +696,7 @@ export function createMcpServer(
     "publish_briefing",
     {
       description:
-        "Directly publish or update an AI-sourced MarketBriefing bound to an existing EvidenceSnapshot.",
+        "Directly publish or update an AI-sourced MarketBriefing bound to an existing EvidenceSnapshot (also archived immutably in analysis_conclusions).",
       inputSchema: {
         briefingId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -692,11 +707,17 @@ export function createMcpServer(
         keyFindings: z.array(z.string().min(1)),
         rationale: z.string().min(1).optional(),
         evidenceRefs: z.array(z.string().min(1)).optional(),
+        wakeupId: z.string().min(1).optional(),
+        analysisMode: AnalysisModeSchema.optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        verdict: AnalysisConclusionVerdictSchema.optional(),
+        model: z.string().min(1).optional(),
+        actorId: z.string().min(1).optional(),
       },
     },
     async (args) =>
       runTool(() =>
-        gateway.publishBriefing(ctxFor(), {
+        gateway.publishBriefing(ctxFor(args.actorId), {
           ...(args.briefingId !== undefined ? { briefingId: args.briefingId } : {}),
           instrumentId: args.instrumentId,
           ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
@@ -706,6 +727,11 @@ export function createMcpServer(
           keyFindings: args.keyFindings,
           ...(args.rationale !== undefined ? { rationale: args.rationale } : {}),
           ...(args.evidenceRefs !== undefined ? { evidenceRefs: args.evidenceRefs } : {}),
+          ...(args.wakeupId !== undefined ? { wakeupId: args.wakeupId } : {}),
+          ...(args.analysisMode !== undefined ? { analysisMode: args.analysisMode } : {}),
+          ...(args.cutoffTs !== undefined ? { cutoffTs: args.cutoffTs } : {}),
+          ...(args.verdict !== undefined ? { verdict: args.verdict } : {}),
+          ...(args.model !== undefined ? { model: args.model } : {}),
           source: "AI",
         }),
       ),
@@ -721,6 +747,145 @@ export function createMcpServer(
       },
     },
     async (args) => runTool(() => gateway.deactivateBriefing(ctxFor(), args.briefingId)),
+  );
+
+  server.registerTool(
+    "list_briefings",
+    {
+      description:
+        "List MarketBriefings across HUMAN, SCRIPT, and AI sources, optionally including soft-deactivated historical briefings.",
+      inputSchema: {
+        instrumentId: z.string().min(1).optional(),
+        timeframe: TimeframeSchema.optional(),
+        outputSources: z.array(OutputSourceSchema).optional(),
+        includeInactive: z.boolean().optional(),
+        limit: z.number().int().positive().max(200).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listBriefings(ctxFor(), {
+          ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
+          ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
+          ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
+          ...(args.includeInactive !== undefined
+            ? { includeInactive: args.includeInactive }
+            : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "record_analysis_conclusion",
+    {
+      description:
+        "Append an immutable AI analysis conclusion to the persistent archive (supports single/multi-instrument, market-wide screeners, stand-aside decisions, account/risk reviews, research scans, and snapshot-free analyses).",
+      inputSchema: {
+        analysisId: z.string().min(1).optional(),
+        idempotencyKey: z.string().min(1).optional(),
+        model: z.string().min(1).optional(),
+        scopeKind: AnalysisConclusionScopeKindSchema,
+        verdict: AnalysisConclusionVerdictSchema,
+        analysisMode: AnalysisModeSchema.optional(),
+        cutoffTs: z.number().int().nonnegative().optional(),
+        instrumentIds: z.array(z.string().min(1)).optional(),
+        timeframes: z.array(TimeframeSchema).optional(),
+        title: z.string().min(1),
+        summary: z.string().min(1),
+        keyFindings: z.array(z.string().min(1)).optional(),
+        rationale: z.string().min(1).optional(),
+        evidenceRefs: z.array(z.string().min(1)).optional(),
+        snapshotIds: z.array(z.string().min(1)).optional(),
+        wakeupId: z.string().min(1).optional(),
+        briefingId: z.string().min(1).optional(),
+        draftId: z.string().min(1).optional(),
+        roundId: z.string().min(1).optional(),
+        replaySessionId: z.string().min(1).optional(),
+        triggerId: z.string().min(1).optional(),
+        actorId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.recordAnalysisConclusion(ctxFor(args.actorId), {
+          ...(args.analysisId !== undefined ? { analysisId: args.analysisId } : {}),
+          ...(args.idempotencyKey !== undefined ? { idempotencyKey: args.idempotencyKey } : {}),
+          ...(args.model !== undefined ? { model: args.model } : {}),
+          scopeKind: args.scopeKind,
+          verdict: args.verdict,
+          ...(args.analysisMode !== undefined ? { analysisMode: args.analysisMode } : {}),
+          ...(args.cutoffTs !== undefined ? { cutoffTs: args.cutoffTs } : {}),
+          ...(args.instrumentIds !== undefined ? { instrumentIds: args.instrumentIds } : {}),
+          ...(args.timeframes !== undefined ? { timeframes: args.timeframes } : {}),
+          title: args.title,
+          summary: args.summary,
+          ...(args.keyFindings !== undefined ? { keyFindings: args.keyFindings } : {}),
+          ...(args.rationale !== undefined ? { rationale: args.rationale } : {}),
+          ...(args.evidenceRefs !== undefined ? { evidenceRefs: args.evidenceRefs } : {}),
+          ...(args.snapshotIds !== undefined ? { snapshotIds: args.snapshotIds } : {}),
+          ...(args.wakeupId !== undefined ? { wakeupId: args.wakeupId } : {}),
+          ...(args.briefingId !== undefined ? { briefingId: args.briefingId } : {}),
+          ...(args.draftId !== undefined ? { draftId: args.draftId } : {}),
+          ...(args.roundId !== undefined ? { roundId: args.roundId } : {}),
+          ...(args.replaySessionId !== undefined
+            ? { replaySessionId: args.replaySessionId }
+            : {}),
+          ...(args.triggerId !== undefined ? { triggerId: args.triggerId } : {}),
+          source: "AI",
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_analysis_conclusions",
+    {
+      description:
+        "Query historical immutable analysis conclusions across instruments, verdicts, sources, and time ranges with cursor pagination (supports maxCutoffTs for PIT backtest safety).",
+      inputSchema: {
+        instrumentId: z.string().min(1).optional(),
+        source: OutputSourceSchema.optional(),
+        principal: PrincipalSchema.optional(),
+        scopeKind: AnalysisConclusionScopeKindSchema.optional(),
+        verdict: AnalysisConclusionVerdictSchema.optional(),
+        analysisMode: AnalysisModeSchema.optional(),
+        wakeupId: z.string().min(1).optional(),
+        snapshotId: z.string().min(1).optional(),
+        draftId: z.string().min(1).optional(),
+        roundId: z.string().min(1).optional(),
+        replaySessionId: z.string().min(1).optional(),
+        fromTs: z.number().int().nonnegative().optional(),
+        toTs: z.number().int().nonnegative().optional(),
+        maxCutoffTs: z.number().int().nonnegative().optional(),
+        search: z.string().min(1).optional(),
+        beforeSeq: z.number().int().positive().optional(),
+        limit: z.number().int().positive().max(200).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listAnalysisConclusions(ctxFor(), {
+          ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
+          ...(args.source !== undefined ? { source: args.source } : {}),
+          ...(args.principal !== undefined ? { principal: args.principal } : {}),
+          ...(args.scopeKind !== undefined ? { scopeKind: args.scopeKind } : {}),
+          ...(args.verdict !== undefined ? { verdict: args.verdict } : {}),
+          ...(args.analysisMode !== undefined ? { analysisMode: args.analysisMode } : {}),
+          ...(args.wakeupId !== undefined ? { wakeupId: args.wakeupId } : {}),
+          ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+          ...(args.draftId !== undefined ? { draftId: args.draftId } : {}),
+          ...(args.roundId !== undefined ? { roundId: args.roundId } : {}),
+          ...(args.replaySessionId !== undefined
+            ? { replaySessionId: args.replaySessionId }
+            : {}),
+          ...(args.fromTs !== undefined ? { fromTs: args.fromTs } : {}),
+          ...(args.toTs !== undefined ? { toTs: args.toTs } : {}),
+          ...(args.maxCutoffTs !== undefined ? { maxCutoffTs: args.maxCutoffTs } : {}),
+          ...(args.search !== undefined ? { search: args.search } : {}),
+          ...(args.beforeSeq !== undefined ? { beforeSeq: args.beforeSeq } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
   );
 
   server.registerTool(
@@ -1443,6 +1608,7 @@ export function createMcpServer(
         confidence: DecimalStrSchema.optional(),
         thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
         actorId: z.string().min(1).optional(),
+        expectedWakeupIndex: z.number().int().positive().optional(),
       },
     },
     async (args) => {

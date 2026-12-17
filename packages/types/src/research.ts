@@ -548,6 +548,8 @@ export const AgentReplayDecisionInputSchema = z.object({
   confidence: DecimalStrSchema.optional(),
   thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
   actorId: z.string().min(1).optional(),
+  expectedWakeupIndex: z.number().int().positive().optional(),
+  isFallback: z.boolean().optional(),
 });
 export type AgentReplayDecisionInput = z.infer<typeof AgentReplayDecisionInputSchema>;
 

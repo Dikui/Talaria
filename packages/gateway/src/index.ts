@@ -52,6 +52,7 @@ export {
   type PatchWatchlistInput,
   type PermissionGatewayOptions,
   type PluginDescriptor,
+  type PublishBriefingInput,
   type QueryMarketDataInput,
   type QueryMarketDataResult,
   type ReviewDraftInput,

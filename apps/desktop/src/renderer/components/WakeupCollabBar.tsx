@@ -238,11 +238,17 @@ export function WakeupCollabBar({
 
   const handleMarkCompleted = async (wakeupId: string) => {
     if (onUpdateWakeupStatus) {
-      await onUpdateWakeupStatus(wakeupId, { status: "COMPLETED" });
+      await onUpdateWakeupStatus(wakeupId, {
+        status: "COMPLETED",
+        closeWithoutConclusion: true,
+      });
       return;
     }
     if (gatewayClient.updateWakeupStatus) {
-      const updated = await gatewayClient.updateWakeupStatus(wakeupId, { status: "COMPLETED" });
+      const updated = await gatewayClient.updateWakeupStatus(wakeupId, {
+        status: "COMPLETED",
+        closeWithoutConclusion: true,
+      });
       setLocalWakeups((prev) => prev.map((w) => (w.wakeupId === updated.wakeupId ? updated : w)));
       setLocalFocus((cur) =>
         cur.activeWakeup?.wakeupId === updated.wakeupId
@@ -531,7 +537,7 @@ export function WakeupCollabBar({
             </div>
           ) : (
             <div className="wakeup-history-list">
-              {effectiveWakeups.slice(0, 12).map((item) => (
+              {effectiveWakeups.map((item) => (
                 <div
                   key={item.wakeupId}
                   className={`wakeup-history-item is-${item.status.toLowerCase()}`}
@@ -553,6 +559,32 @@ export function WakeupCollabBar({
                     <span className="wakeup-long-text">{item.anchor.label}</span>
                     {item.note && item.note !== item.anchor.label && (
                       <p className="wakeup-history-note wakeup-long-text">{item.note}</p>
+                    )}
+                    {item.resultSummary && (
+                      <div
+                        className="wakeup-history-summary"
+                        data-testid={`wakeup-summary-${item.wakeupId}`}
+                      >
+                        <strong className="wakeup-history-summary-label">
+                          {t.resultSummaryLabel}:
+                        </strong>{" "}
+                        <span className="wakeup-long-text">{item.resultSummary}</span>
+                      </div>
+                    )}
+                    {(item.closedWithoutConclusion || item.conclusionId) && (
+                      <div className="wakeup-history-item-meta">
+                        {item.closedWithoutConclusion && (
+                          <span
+                            className="kind-badge"
+                            data-testid={`wakeup-no-conclusion-${item.wakeupId}`}
+                          >
+                            {t.closedWithoutConclusionBadge}
+                          </span>
+                        )}
+                        {item.conclusionId && (
+                          <span className="mono-small">#{item.conclusionId}</span>
+                        )}
+                      </div>
                     )}
                   </div>
                   <div className="wakeup-history-item-actions">

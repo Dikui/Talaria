@@ -6,6 +6,10 @@ import {
   AgentReplayDecisionInputSchema,
   AgentReplayRequestSchema,
   AlertRuleSchema,
+  AnalysisConclusionExportFormatSchema,
+  AnalysisConclusionScopeKindSchema,
+  AnalysisConclusionVerdictSchema,
+  AnalysisModeSchema,
   AnomalyListFilterSchema,
   AutonomousInterventionKindSchema,
   BacktestRequestSchema,
@@ -20,7 +24,9 @@ import {
   OutputSourceSchema,
   PitQueryOptionsSchema,
   PluginConfigSchema,
+  PrincipalSchema,
   ProposalDraftKindSchema,
+  RecordAnalysisConclusionInputSchema,
   ResearchScanJobRequestSchema,
   SetWebhookConfigInputSchema,
   SizingPreviewRequestSchema,
@@ -51,6 +57,14 @@ import {
   type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
+  type AnalysisConclusion,
+  type AnalysisConclusionExportFormat,
+  type AnalysisConclusionExportResult,
+  type AnalysisConclusionListFilter,
+  type AnalysisConclusionPage,
+  type AnalysisConclusionScopeKind,
+  type AnalysisConclusionVerdict,
+  type AnalysisMode,
   type AnomalyListFilter,
   type AuditDecision,
   type AuditRecord,
@@ -108,6 +122,7 @@ import {
   type Principal,
   type ProposalDraft,
   type ProposalDraftKind,
+  type RecordAnalysisConclusionInput,
   type ReconciliationReport,
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
@@ -146,6 +161,7 @@ import {
 } from "@talaria/types";
 import {
   BriefingNotFoundError,
+  CrossInstrumentBriefingError,
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
@@ -250,6 +266,7 @@ export interface GatewayCallerContext {
   readonly principal: Principal;
   readonly actorId: string;
   readonly reportedActor?: string;
+  readonly mcpSessionId?: string;
 }
 
 export interface SubmitDraftInput {
@@ -290,6 +307,11 @@ export interface PublishBriefingInput {
   readonly rationale?: string;
   readonly evidenceRefs?: readonly string[];
   readonly source?: OutputSource;
+  readonly wakeupId?: string;
+  readonly analysisMode?: AnalysisMode;
+  readonly cutoffTs?: number;
+  readonly verdict?: AnalysisConclusionVerdict;
+  readonly model?: string;
 }
 
 export interface AiOverlayPatchInput {
@@ -466,6 +488,11 @@ const PublishBriefingInputSchema = z.object({
   rationale: z.string().trim().min(1).optional(),
   evidenceRefs: z.array(z.string().trim().min(1)).optional(),
   source: OutputSourceSchema.optional(),
+  wakeupId: z.string().trim().min(1).optional(),
+  analysisMode: AnalysisModeSchema.optional(),
+  cutoffTs: z.number().int().nonnegative().optional(),
+  verdict: AnalysisConclusionVerdictSchema.optional(),
+  model: z.string().trim().min(1).optional(),
 });
 
 export class GatewayError extends Error {
@@ -2517,6 +2544,444 @@ export class PermissionGateway {
     }
   }
 
+  private appendInternalConclusion(
+    ctx: GatewayCallerContext,
+    params: {
+      readonly analysisId?: string;
+      readonly idempotencyKey?: string;
+      readonly source: OutputSource;
+      readonly reportedActor?: string;
+      readonly mcpSessionId?: string;
+      readonly model?: string;
+      readonly scopeKind: AnalysisConclusionScopeKind;
+      readonly verdict: AnalysisConclusionVerdict;
+      readonly analysisMode?: AnalysisMode;
+      readonly cutoffTs?: number;
+      readonly instrumentIds?: readonly string[];
+      readonly timeframes?: readonly Timeframe[];
+      readonly title: string;
+      readonly summary: string;
+      readonly keyFindings?: readonly string[];
+      readonly rationale?: string;
+      readonly evidenceRefs?: readonly string[];
+      readonly snapshotIds?: readonly string[];
+      readonly wakeupId?: string;
+      readonly briefingId?: string;
+      readonly draftId?: string;
+      readonly roundId?: string;
+      readonly replaySessionId?: string;
+      readonly triggerId?: string;
+      readonly createdTs?: number;
+    },
+  ): { readonly created: boolean; readonly conclusion: AnalysisConclusion } {
+    const conclusionId = `conc-${randomUUID()}`;
+    const createdTs = params.createdTs ?? this.now();
+    const analysisId =
+      params.analysisId?.trim() ||
+      params.wakeupId ||
+      params.briefingId ||
+      params.draftId ||
+      params.roundId ||
+      params.replaySessionId ||
+      conclusionId;
+    const resolvedReportedActor = params.reportedActor ?? ctx.reportedActor;
+    const resolvedMcpSessionId = params.mcpSessionId ?? ctx.mcpSessionId;
+    const res = this.store.appendAnalysisConclusion({
+      conclusionId,
+      analysisId,
+      ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+      source: params.source,
+      principal: ctx.principal,
+      actorId: ctx.actorId || "anonymous",
+      ...(resolvedReportedActor ? { reportedActor: resolvedReportedActor } : {}),
+      ...(resolvedMcpSessionId ? { mcpSessionId: resolvedMcpSessionId } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      scopeKind: params.scopeKind,
+      verdict: params.verdict,
+      analysisMode: params.analysisMode ?? "LIVE",
+      ...(params.cutoffTs !== undefined ? { cutoffTs: params.cutoffTs } : {}),
+      instrumentIds: [...(params.instrumentIds ?? [])],
+      timeframes: [...(params.timeframes ?? [])],
+      title: params.title,
+      summary: params.summary,
+      keyFindings: [...(params.keyFindings ?? [])],
+      ...(params.rationale ? { rationale: params.rationale } : {}),
+      evidenceRefs: [...(params.evidenceRefs ?? [])],
+      snapshotIds: [...(params.snapshotIds ?? [])],
+      ...(params.wakeupId ? { wakeupId: params.wakeupId } : {}),
+      ...(params.briefingId ? { briefingId: params.briefingId } : {}),
+      ...(params.draftId ? { draftId: params.draftId } : {}),
+      ...(params.roundId ? { roundId: params.roundId } : {}),
+      ...(params.replaySessionId ? { replaySessionId: params.replaySessionId } : {}),
+      ...(params.triggerId ? { triggerId: params.triggerId } : {}),
+      createdTs,
+    });
+    if (res.created) {
+      this.gatewayEventStream.emit({
+        type: "conclusion.recorded",
+        tsUtc: res.conclusion.createdTs,
+        conclusion: res.conclusion,
+      });
+    }
+    return res;
+  }
+
+  private async validateSnapshotExists(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    snapshotId: string,
+  ): Promise<EvidenceSnapshot> {
+    let snapshot: EvidenceSnapshot | null = null;
+    try {
+      snapshot = await this.dataFoundation.getEvidenceSnapshot(snapshotId);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_INVALID",
+        400,
+        `Failed to load EvidenceSnapshot ${snapshotId}: ${msg}`,
+        snapshotId,
+      );
+    }
+    if (!snapshot) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_NOT_FOUND",
+        400,
+        `Referenced EvidenceSnapshot not found: ${snapshotId}`,
+        snapshotId,
+      );
+    }
+    return snapshot;
+  }
+
+  async recordAnalysisConclusion(
+    ctx: GatewayCallerContext,
+    input: RecordAnalysisConclusionInput,
+  ): Promise<AnalysisConclusion> {
+    const raw = (input && typeof input === "object" && !Array.isArray(input)
+      ? input
+      : {}) as Partial<RecordAnalysisConclusionInput>;
+    const firstSnap =
+      Array.isArray(raw.snapshotIds) &&
+      typeof raw.snapshotIds[0] === "string" &&
+      raw.snapshotIds[0].trim().length > 0
+        ? raw.snapshotIds[0].trim()
+        : null;
+    const resource = `conclusion:${raw.analysisId?.trim() || raw.scopeKind || "new"}`;
+    this.authorizeOrThrow(ctx, "overlay.write", resource, firstSnap, true);
+
+    const parsed = RecordAnalysisConclusionInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, firstSnap);
+    }
+
+    const resolvedSource: OutputSource =
+      parsed.data.source ?? (ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN");
+    if (ctx.principal === "EXTERNAL_AGENT" && resolvedSource !== "AI") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `EXTERNAL_AGENT cannot record conclusion with source '${resolvedSource}'; must be AI`,
+        firstSnap,
+      );
+    }
+    if (ctx.principal === "HUMAN" && resolvedSource !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "FORBIDDEN_SOURCE",
+        403,
+        `HUMAN cannot record conclusion with source '${resolvedSource}'; must be HUMAN`,
+        firstSnap,
+      );
+    }
+
+    const instrumentIds = Array.from(new Set(parsed.data.instrumentIds ?? []));
+    for (const instId of instrumentIds) {
+      if (!this.dataFoundation.instruments.get(instId)) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "UNKNOWN_INSTRUMENT",
+          404,
+          `Unknown instrumentId: ${instId}`,
+          firstSnap,
+        );
+      }
+    }
+
+    const snapshotIds = Array.from(new Set(parsed.data.snapshotIds ?? []));
+    for (const snapId of snapshotIds) {
+      await this.validateSnapshotExists(ctx, "overlay.write", resource, snapId);
+    }
+
+    let linkedWakeup: WakeupEvent | null = null;
+    if (parsed.data.wakeupId) {
+      linkedWakeup = this.wakeupHub.getWakeup(parsed.data.wakeupId);
+      if (!linkedWakeup) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "NOT_FOUND",
+          404,
+          `WakeupEvent not found: ${parsed.data.wakeupId}`,
+          firstSnap,
+        );
+      }
+    }
+
+    const { created, conclusion } = this.appendInternalConclusion(ctx, {
+      ...(parsed.data.analysisId !== undefined ? { analysisId: parsed.data.analysisId } : {}),
+      ...(parsed.data.idempotencyKey !== undefined
+        ? { idempotencyKey: parsed.data.idempotencyKey }
+        : {}),
+      source: resolvedSource,
+      ...(parsed.data.reportedActor !== undefined ? { reportedActor: parsed.data.reportedActor } : {}),
+      ...(parsed.data.mcpSessionId !== undefined ? { mcpSessionId: parsed.data.mcpSessionId } : {}),
+      ...(parsed.data.model !== undefined ? { model: parsed.data.model } : {}),
+      scopeKind: parsed.data.scopeKind,
+      verdict: parsed.data.verdict,
+      analysisMode: parsed.data.analysisMode ?? linkedWakeup?.analysisMode ?? "LIVE",
+      ...(parsed.data.cutoffTs !== undefined
+        ? { cutoffTs: parsed.data.cutoffTs }
+        : linkedWakeup?.cutoffTs !== undefined
+          ? { cutoffTs: linkedWakeup.cutoffTs }
+          : {}),
+      instrumentIds,
+      timeframes: parsed.data.timeframes ?? [],
+      title: parsed.data.title,
+      summary: parsed.data.summary,
+      keyFindings: parsed.data.keyFindings ?? [],
+      ...(parsed.data.rationale !== undefined ? { rationale: parsed.data.rationale } : {}),
+      evidenceRefs:
+        parsed.data.evidenceRefs ??
+        snapshotIds.map((snapId) => `snapshot:${snapId}`),
+      snapshotIds,
+      ...(parsed.data.wakeupId !== undefined ? { wakeupId: parsed.data.wakeupId } : {}),
+      ...(parsed.data.briefingId !== undefined ? { briefingId: parsed.data.briefingId } : {}),
+      ...(parsed.data.draftId !== undefined ? { draftId: parsed.data.draftId } : {}),
+      ...(parsed.data.roundId !== undefined ? { roundId: parsed.data.roundId } : {}),
+      ...(parsed.data.replaySessionId !== undefined
+        ? { replaySessionId: parsed.data.replaySessionId }
+        : {}),
+      ...(parsed.data.triggerId !== undefined
+        ? { triggerId: parsed.data.triggerId }
+        : linkedWakeup?.triggerId
+          ? { triggerId: linkedWakeup.triggerId }
+          : {}),
+    });
+
+    this.recordAudit(
+      ctx,
+      "overlay.write",
+      `conclusion:${conclusion.conclusionId}`,
+      "ALLOW",
+      `${created ? "Recorded" : "Idempotent replay of"} ${conclusion.source} conclusion ${conclusion.conclusionId} (${conclusion.scopeKind}/${conclusion.verdict})`,
+      conclusion.snapshotIds[0] ?? null,
+    );
+    return conclusion;
+  }
+
+  async getAnalysisConclusion(
+    ctx: GatewayCallerContext,
+    conclusionId: string,
+  ): Promise<AnalysisConclusion> {
+    const normalizedId = typeof conclusionId === "string" ? conclusionId.trim() : "";
+    const resource = `conclusion:${normalizedId || "unknown"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, ctx.principal === "HUMAN");
+    if (!normalizedId) {
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, "conclusionId is required");
+    }
+    const found = this.store.getAnalysisConclusion(normalizedId);
+    if (!found) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "NOT_FOUND",
+        404,
+        `AnalysisConclusion not found: ${normalizedId}`,
+      );
+    }
+    return found;
+  }
+
+  async listAnalysisConclusions(
+    ctx: GatewayCallerContext,
+    filter: AnalysisConclusionListFilter = {},
+  ): Promise<AnalysisConclusionPage> {
+    const resource = `conclusions:${filter.instrumentId ?? "*"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource);
+    if (
+      filter.limit !== undefined &&
+      (!Number.isInteger(filter.limit) || filter.limit < 1 || filter.limit > 200)
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "limit must be an integer between 1 and 200",
+      );
+    }
+    if (
+      filter.beforeSeq !== undefined &&
+      (!Number.isInteger(filter.beforeSeq) || filter.beforeSeq < 1)
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "beforeSeq must be a positive integer",
+      );
+    }
+    if (
+      (filter.fromTs !== undefined && (!Number.isInteger(filter.fromTs) || filter.fromTs < 0)) ||
+      (filter.toTs !== undefined && (!Number.isInteger(filter.toTs) || filter.toTs < 0)) ||
+      (filter.maxCutoffTs !== undefined &&
+        (!Number.isInteger(filter.maxCutoffTs) || filter.maxCutoffTs < 0))
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Timestamp filters must be non-negative integers",
+      );
+    }
+    return this.store.listAnalysisConclusions(filter);
+  }
+
+  async exportAnalysisConclusions(
+    ctx: GatewayCallerContext,
+    filter: AnalysisConclusionListFilter = {},
+    format: AnalysisConclusionExportFormat = "markdown",
+  ): Promise<AnalysisConclusionExportResult> {
+    const resource = `conclusions:export:${filter.instrumentId ?? "*"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource);
+    const parsedFormat = AnalysisConclusionExportFormatSchema.safeParse(format);
+    if (!parsedFormat.success) {
+      this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, parsedFormat.error.message);
+    }
+
+    const allItems: AnalysisConclusion[] = [];
+    let cursor: number | undefined = filter.beforeSeq;
+    const maxExportItems = 2000;
+    while (allItems.length < maxExportItems) {
+      const page = this.store.listAnalysisConclusions({
+        ...filter,
+        beforeSeq: cursor,
+        limit: 200,
+      });
+      allItems.push(...page.items);
+      if (page.nextCursor === null || page.items.length === 0) {
+        break;
+      }
+      cursor = page.nextCursor;
+    }
+    const items = allItems.slice(0, maxExportItems);
+    const dateSlug = new Date(this.now()).toISOString().slice(0, 10);
+
+    if (parsedFormat.data === "json") {
+      return {
+        format: "json",
+        filename: `talaria-conclusions-${dateSlug}.json`,
+        mimeType: "application/json; charset=utf-8",
+        content: JSON.stringify(
+          {
+            exportedTs: this.now(),
+            count: items.length,
+            items,
+          },
+          null,
+          2,
+        ),
+        count: items.length,
+      };
+    }
+
+    const lines: string[] = [
+      `# Talaria Analysis Conclusions (${dateSlug})`,
+      "",
+      `- Total exported: ${items.length}`,
+      "",
+    ];
+    for (const item of items) {
+      lines.push(`## ${item.title}`);
+      lines.push("");
+      lines.push(`- **Conclusion ID**: \`${item.conclusionId}\` (seq: ${item.seq ?? "—"}, analysisId: \`${item.analysisId}\`)`);
+      lines.push(`- **Created (UTC)**: ${new Date(item.createdTs).toISOString()}`);
+      lines.push(
+        `- **Actor**: ${item.source} · ${item.principal} · \`${item.actorId}\`${item.reportedActor ? ` (reported: ${item.reportedActor})` : ""}${item.model ? ` · model: ${item.model}` : ""}${item.mcpSessionId ? ` · mcpSession: \`${item.mcpSessionId}\`` : ""}`,
+      );
+      lines.push(
+        `- **Scope & Verdict**: ${item.scopeKind} · **${item.verdict}** · ${item.analysisMode}${item.cutoffTs !== undefined ? ` (cutoff: ${new Date(item.cutoffTs).toISOString()})` : ""}`,
+      );
+      lines.push(
+        `- **Markets**: ${item.instrumentIds.length > 0 ? item.instrumentIds.join(", ") : "Market-wide / Account"}${item.timeframes.length > 0 ? ` (${item.timeframes.join(", ")})` : ""}`,
+      );
+      const links = [
+        item.wakeupId ? `wakeup=\`${item.wakeupId}\`` : null,
+        item.briefingId ? `briefing=\`${item.briefingId}\`` : null,
+        item.draftId ? `draft=\`${item.draftId}\`` : null,
+        item.roundId ? `round=\`${item.roundId}\`` : null,
+        item.replaySessionId ? `replay=\`${item.replaySessionId}\`` : null,
+        item.triggerId ? `trigger=\`${item.triggerId}\`` : null,
+      ].filter(Boolean);
+      if (links.length > 0) {
+        lines.push(`- **Links**: ${links.join(", ")}`);
+      }
+      if (item.snapshotIds.length > 0) {
+        lines.push(`- **Snapshots**: ${item.snapshotIds.map((s) => `\`${s}\``).join(", ")}`);
+      }
+      lines.push("");
+      lines.push(`**Summary**: ${item.summary}`);
+      if (item.keyFindings.length > 0) {
+        lines.push("");
+        lines.push("**Key Findings**:");
+        for (const f of item.keyFindings) {
+          lines.push(`- ${f}`);
+        }
+      }
+      if (item.rationale) {
+        lines.push("");
+        lines.push(`**Rationale**: ${item.rationale}`);
+      }
+      if (item.evidenceRefs.length > 0) {
+        lines.push("");
+        lines.push(`**Evidence Refs**: ${item.evidenceRefs.join(", ")}`);
+      }
+      lines.push("");
+      lines.push("---");
+      lines.push("");
+    }
+
+    return {
+      format: "markdown",
+      filename: `talaria-conclusions-${dateSlug}.md`,
+      mimeType: "text/markdown; charset=utf-8",
+      content: lines.join("\n"),
+      count: items.length,
+    };
+  }
+
   async listBriefings(
     ctx: GatewayCallerContext,
     filter?: BriefingListFilter,
@@ -2595,6 +3060,36 @@ export class PermissionGateway {
         snapshot.snapshotId,
       );
     }
+    if (existing && existing.instrumentId !== parsed.data.instrumentId) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `briefing:${briefingId}`,
+        "CONFLICT",
+        409,
+        `Cannot reassign briefing ${briefingId} from ${existing.instrumentId} to ${parsed.data.instrumentId}`,
+        snapshot.snapshotId,
+      );
+    }
+
+    let linkedWakeup: WakeupEvent | null = null;
+    if (parsed.data.wakeupId) {
+      linkedWakeup = this.wakeupHub.getWakeup(parsed.data.wakeupId);
+      if (!linkedWakeup) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          `briefing:${briefingId}`,
+          "NOT_FOUND",
+          404,
+          `WakeupEvent not found: ${parsed.data.wakeupId}`,
+          snapshot.snapshotId,
+        );
+      }
+    }
+
+    const analysisMode = parsed.data.analysisMode ?? linkedWakeup?.analysisMode ?? "LIVE";
+    const cutoffTs = parsed.data.cutoffTs ?? linkedWakeup?.cutoffTs ?? snapshot.cutoffTs;
 
     const nowTs = this.now();
     const briefing: MarketBriefing = MarketBriefingSchema.parse({
@@ -2608,13 +3103,56 @@ export class PermissionGateway {
       ...(parsed.data.rationale !== undefined ? { rationale: parsed.data.rationale } : {}),
       evidenceRefs: parsed.data.evidenceRefs ?? [`snapshot:${snapshot.snapshotId}`],
       snapshotId: snapshot.snapshotId,
+      ...(parsed.data.wakeupId !== undefined ? { wakeupId: parsed.data.wakeupId } : {}),
+      analysisMode,
+      cutoffTs,
       createdBy: ctx.actorId,
       createdTs: existing?.createdTs ?? nowTs,
       updatedTs: nowTs,
+      contentUpdatedTs: nowTs,
       active: true,
     });
 
-    const saved = await this.core.upsertBriefing(briefing);
+    let saved: MarketBriefing;
+    try {
+      saved = await this.core.upsertBriefing(briefing);
+    } catch (error) {
+      if (error instanceof CrossInstrumentBriefingError) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          `briefing:${briefingId}`,
+          "CONFLICT",
+          409,
+          error.message,
+          snapshot.snapshotId,
+        );
+      }
+      throw error;
+    }
+
+    this.appendInternalConclusion(ctx, {
+      analysisId: saved.wakeupId ?? saved.briefingId,
+      source: saved.source,
+      ...(parsed.data.model ? { model: parsed.data.model } : {}),
+      scopeKind: "single_instrument",
+      verdict: parsed.data.verdict ?? "review",
+      analysisMode,
+      cutoffTs,
+      instrumentIds: [saved.instrumentId],
+      timeframes: saved.timeframe ? [saved.timeframe] : [],
+      title: saved.title,
+      summary: saved.summary,
+      keyFindings: saved.keyFindings,
+      ...(saved.rationale ? { rationale: saved.rationale } : {}),
+      evidenceRefs: saved.evidenceRefs,
+      snapshotIds: [saved.snapshotId],
+      ...(saved.wakeupId ? { wakeupId: saved.wakeupId } : {}),
+      briefingId: saved.briefingId,
+      ...(linkedWakeup?.triggerId ? { triggerId: linkedWakeup.triggerId } : {}),
+      createdTs: nowTs,
+    });
+
     this.recordAudit(
       ctx,
       "overlay.write",
@@ -3085,12 +3623,95 @@ export class PermissionGateway {
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     try {
+      const existing = this.wakeupHub.getWakeup(wakeupId);
+      if (!existing) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          resource,
+          "NOT_FOUND",
+          404,
+          `WakeupEvent not found: ${wakeupId}`,
+        );
+      }
+
       const actor = ctx.reportedActor ?? ctx.actorId;
+      let effectiveConclusionId = parsed.data.conclusionId;
+      const trimmedSummary = parsed.data.resultSummary?.trim();
+
+      if (parsed.data.status === "COMPLETED") {
+        let linkedConclusion: AnalysisConclusion | null = null;
+        if (effectiveConclusionId) {
+          linkedConclusion = this.store.getAnalysisConclusion(effectiveConclusionId);
+          if (!linkedConclusion) {
+            this.denyGate(
+              ctx,
+              "overlay.write",
+              resource,
+              "NOT_FOUND",
+              404,
+              `AnalysisConclusion not found: ${effectiveConclusionId}`,
+              existing.snapshotId,
+            );
+          }
+        }
+        if (
+          !trimmedSummary &&
+          !linkedConclusion &&
+          parsed.data.closeWithoutConclusion !== true &&
+          !existing.resultSummary &&
+          !existing.conclusionId
+        ) {
+          this.denyGate(
+            ctx,
+            "overlay.write",
+            resource,
+            "BAD_REQUEST",
+            400,
+            "Completing a WakeupEvent requires resultSummary, a valid conclusionId, or closeWithoutConclusion=true",
+            existing.snapshotId,
+          );
+        }
+
+        if (trimmedSummary && !linkedConclusion) {
+          const alreadyHasSummary =
+            existing.status === "COMPLETED" &&
+            typeof existing.resultSummary === "string" &&
+            (existing.resultSummary === trimmedSummary ||
+              existing.resultSummary.includes(trimmedSummary));
+          if (!alreadyHasSummary) {
+            const appended = this.appendInternalConclusion(ctx, {
+              analysisId: existing.wakeupId,
+              source: ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN",
+              scopeKind: "single_instrument",
+              verdict: "review",
+              analysisMode: existing.analysisMode,
+              cutoffTs: existing.cutoffTs,
+              instrumentIds: [existing.instrumentId],
+              timeframes: [existing.timeframe],
+              title: `Wakeup conclusion: ${existing.anchor.label}`,
+              summary: trimmedSummary,
+              evidenceRefs: [`snapshot:${existing.snapshotId}`, `wakeup:${existing.wakeupId}`],
+              snapshotIds: [existing.snapshotId],
+              wakeupId: existing.wakeupId,
+              ...(existing.triggerId ? { triggerId: existing.triggerId } : {}),
+            });
+            effectiveConclusionId = appended.conclusion.conclusionId;
+          }
+        }
+      }
+
       const { wakeup } = this.wakeupHub.updateWakeupStatus(
         wakeupId,
         parsed.data.status,
         actor,
         parsed.data.resultSummary,
+        {
+          ...(effectiveConclusionId ? { conclusionId: effectiveConclusionId } : {}),
+          ...(parsed.data.closeWithoutConclusion !== undefined
+            ? { closeWithoutConclusion: parsed.data.closeWithoutConclusion }
+            : {}),
+        },
       );
       this.recordAudit(
         ctx,
@@ -3680,6 +4301,25 @@ export class PermissionGateway {
     };
 
     const saved = this.store.insertDraft(draft);
+    if (saved.kind === "trade_plan" || saved.kind === "market_brief") {
+      this.appendInternalConclusion(ctx, {
+        analysisId: saved.draftId,
+        source: saved.source,
+        scopeKind: "single_instrument",
+        verdict: saved.kind === "trade_plan" ? "action_proposed" : "review",
+        analysisMode: "LIVE",
+        cutoffTs: snapshot.cutoffTs,
+        instrumentIds: [saved.instrumentId],
+        timeframes: [snapshot.timeframe],
+        title: saved.title,
+        summary: saved.rationale,
+        rationale: saved.rationale,
+        evidenceRefs: saved.evidenceRefs,
+        snapshotIds: [saved.snapshotId],
+        draftId: saved.draftId,
+        createdTs: saved.createdTs,
+      });
+    }
     this.recordAudit(
       ctx,
       "draft.submit",
@@ -4531,6 +5171,24 @@ export class PermissionGateway {
       `Autonomous paper execution ${savedDraft.draftId} -> plan ${riskVerdict.approvedPlan.planId} round ${riskVerdict.approvedPlan.roundId}`,
       snapshot.snapshotId,
     );
+
+    this.appendInternalConclusion(ctx, {
+      analysisId: updatedDraft.draftId,
+      source: resolvedSource,
+      scopeKind: "single_instrument",
+      verdict: "action_executed",
+      analysisMode: "LIVE",
+      cutoffTs: snapshot.cutoffTs,
+      instrumentIds: [updatedDraft.instrumentId],
+      timeframes: [snapshot.timeframe],
+      title: updatedDraft.title,
+      summary: `Autonomous paper execution (${riskVerdict.approvedPlan.direction} ${riskVerdict.approvedPlan.qty}) -> round ${riskVerdict.approvedPlan.roundId}`,
+      rationale: updatedDraft.rationale,
+      evidenceRefs: updatedDraft.evidenceRefs,
+      snapshotIds: [snapshot.snapshotId],
+      draftId: updatedDraft.draftId,
+      roundId: riskVerdict.approvedPlan.roundId,
+    });
 
     return {
       draft: updatedDraft,
@@ -5713,6 +6371,21 @@ export class PermissionGateway {
       "ALLOW",
       `Autonomous paper intervention ${parsed.data.kind} (${parsed.data.commandId}) -> ${receipt.status}`,
     );
+    this.appendInternalConclusion(ctx, {
+      analysisId: round.roundId,
+      source: ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN",
+      scopeKind: "single_instrument",
+      verdict: "action_executed",
+      analysisMode: "LIVE",
+      instrumentIds: [round.instrumentId],
+      title: `Position intervention: ${parsed.data.kind}`,
+      summary:
+        parsed.data.reason?.trim() ||
+        `Autonomous paper intervention ${parsed.data.kind} -> ${receipt.status}: ${receipt.message}`,
+      ...(parsed.data.reason?.trim() ? { rationale: parsed.data.reason.trim() } : {}),
+      evidenceRefs: [`round:${round.roundId}`, `command:${parsed.data.commandId}`],
+      roundId: round.roundId,
+    });
     return receipt;
   }
 

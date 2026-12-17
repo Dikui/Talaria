@@ -14,6 +14,7 @@ export const MCP_RESOURCE_URIS = [
   "talaria://system/health",
   "talaria://focus/active",
   "talaria://wakeups/recent",
+  "talaria://conclusions/recent",
   "talaria://instruments",
   "talaria://venues/capabilities",
   "talaria://snapshots",
@@ -30,6 +31,7 @@ export const MCP_RESOURCE_TEMPLATES = [
   "talaria://snapshots/{snapshotId}",
   "talaria://downloads/{jobId}",
   "talaria://wakeups/{wakeupId}",
+  "talaria://conclusions/{conclusionId}",
 ] as const;
 
 export const MCP_PROMPT_NAMES = [
@@ -110,6 +112,11 @@ function affectedResourceUrisForEvent(event: CoreEvent): readonly string[] {
     case "system.anomaly":
     case "system.health":
       return ["talaria://system/health"];
+    case "conclusion.recorded":
+      return [
+        "talaria://conclusions/recent",
+        `talaria://conclusions/${event.conclusion.conclusionId}`,
+      ];
     default:
       return [];
   }
@@ -168,6 +175,18 @@ export function registerMcpResourcesAndPrompts(
       mimeType: "application/json",
     },
     async (uri) => jsonResource(uri, await gateway.listWakeupEvents(ctxFor(), { limit: 50 })),
+  );
+
+  server.registerResource(
+    "recent-conclusions",
+    "talaria://conclusions/recent",
+    {
+      title: "Recent Analysis Conclusions",
+      description: "Append-only archive of recent AI, HUMAN, and SCRIPT analysis conclusions.",
+      mimeType: "application/json",
+    },
+    async (uri) =>
+      jsonResource(uri, await gateway.listAnalysisConclusions(ctxFor(), { limit: 50 })),
   );
 
   server.registerResource(
@@ -429,6 +448,40 @@ export function registerMcpResourcesAndPrompts(
     },
   );
 
+  server.registerResource(
+    "conclusion-detail",
+    new ResourceTemplate("talaria://conclusions/{conclusionId}", {
+      list: async () => {
+        const page = await gateway.listAnalysisConclusions(ctxFor(), { limit: 20 });
+        return {
+          resources: page.items.map((item) => ({
+            uri: `talaria://conclusions/${item.conclusionId}`,
+            name: `Conclusion ${item.conclusionId}`,
+            description: `${item.source} [${item.scopeKind}/${item.verdict}] ${item.title}`,
+            mimeType: "application/json",
+          })),
+        };
+      },
+    }),
+    {
+      title: "Analysis Conclusion Detail",
+      description: "Immutable AnalysisConclusion record by conclusionId.",
+      mimeType: "application/json",
+    },
+    async (uri, variables) => {
+      const conclusionId = decodeVar(variables.conclusionId);
+      try {
+        const found = await gateway.getAnalysisConclusion(ctxFor(), conclusionId);
+        return jsonResource(uri, found);
+      } catch (err) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          err instanceof Error ? err.message : `AnalysisConclusion not found: ${conclusionId}`,
+        );
+      }
+    },
+  );
+
   // 3. Resource subscriptions (resources/subscribe & resources/unsubscribe)
   server.server.setRequestHandler(SubscribeRequestSchema, async (request) => {
     const uri = request.params.uri;
@@ -495,8 +548,8 @@ export function registerMcpResourcesAndPrompts(
                 "Rules:",
                 "1. Respect analysisMode: in BACKTEST mode, never attempt to read past wakeup.cutoffTs (historical lookback prior to cutoffTs is always permitted).",
                 "2. If coverage.status is MISSING or PARTIAL and you need deeper history, inspect coverage.missingRanges / list_venue_capabilities and call enqueue_download_job if needed.",
-                "3. Anchor any AI findings with upsert_chart_overlay, publish_briefing, or upsert_alert bound to the wakeup snapshotId (source='AI'). Never mutate HUMAN or SCRIPT items.",
-                "4. Finish by calling update_wakeup_status({ wakeupId, status: 'COMPLETED', resultSummary }).",
+                "3. Anchor any AI findings with upsert_chart_overlay, publish_briefing (single instrument + snapshotId), or record_analysis_conclusion (including stand_aside or multi-instrument conclusions) with source='AI'. Never mutate HUMAN or SCRIPT items.",
+                "4. Finish by calling update_wakeup_status({ wakeupId, status: 'COMPLETED', resultSummary, conclusionId }) — resultSummary or conclusionId is required so conclusions are never lost.",
               ].join("\n"),
             },
           },
@@ -537,7 +590,7 @@ export function registerMcpResourcesAndPrompts(
                 "Steps:",
                 "1. Fetch get_aggregated_context (by wakeupId or instrumentId/timeframe) and inspect recentAlertTriggers, plugin signals, and derivativesSummary.",
                 "2. Check list_alerts across HUMAN/SCRIPT/AI sources to verify whether the condition aligns with active key levels or structures.",
-                "3. Publish an AI MarketBriefing (publish_briefing) or follow-up AI AlertRule (upsert_alert) referencing the EvidenceSnapshot if warranted, then mark the wakeup COMPLETED.",
+                "3. Record your verification conclusion via publish_briefing or record_analysis_conclusion (even if standing aside) and optionally create a follow-up AI AlertRule (upsert_alert), then mark the wakeup COMPLETED with a non-empty resultSummary or conclusionId.",
               ].join("\n"),
             },
           },
@@ -573,6 +626,7 @@ export function registerMcpResourcesAndPrompts(
                 "1. Call screen_instruments with the target pool, timeframe, and plugin signal/structure/derivative filters.",
                 "2. Note any coverageGaps reported for instruments lacking local bars.",
                 "3. For top ranked matches, call get_aggregated_context to verify structure confluence and optionally sync candidates into an AI watchlist via update_watchlist.",
+                "4. Record the cross-market screening conclusion via record_analysis_conclusion({ scopeKind: 'market_wide' | 'multi_instrument', verdict, instrumentIds, title, summary, keyFindings }) so the screening result is preserved even when no trade is proposed.",
               ]
                 .filter(Boolean)
                 .join("\n"),
@@ -609,6 +663,7 @@ export function registerMcpResourcesAndPrompts(
                 "1. Call list_venue_capabilities for the instrument's venue to confirm supported timeframes, derivative granularities, and lookback bounds.",
                 "2. Call list_local_datasets and query_market_data to inspect local coverage and explicit missingRanges.",
                 "3. If history is missing within venue capability bounds, call enqueue_download_job (AI-initiated, user-cancelable in DataDownloadsModal) and monitor via list_download_jobs / get_download_job or talaria://downloads.",
+                "4. Record your coverage audit conclusion via record_analysis_conclusion({ scopeKind: 'research' | 'single_instrument', verdict: 'review', instrumentIds: [instrumentId], title, summary, keyFindings }).",
               ].join("\n"),
             },
           },

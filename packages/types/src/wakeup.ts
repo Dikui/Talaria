@@ -7,13 +7,17 @@ import {
   SnapshotPluginContextEntrySchema,
 } from "./pit.js";
 
+import {
+  ANALYSIS_MODES,
+  AnalysisModeSchema,
+  type AnalysisMode,
+} from "./output-source.js";
+
+export { ANALYSIS_MODES, AnalysisModeSchema, type AnalysisMode };
+
 export const WAKEUP_SOURCES = ["HUMAN", "SCRIPT"] as const;
 export const WakeupSourceSchema = z.enum(WAKEUP_SOURCES);
 export type WakeupSource = z.infer<typeof WakeupSourceSchema>;
-
-export const ANALYSIS_MODES = ["LIVE", "BACKTEST"] as const;
-export const AnalysisModeSchema = z.enum(ANALYSIS_MODES);
-export type AnalysisMode = z.infer<typeof AnalysisModeSchema>;
 
 export const WAKEUP_STATUSES = [
   "WAITING_AGENT",
@@ -79,6 +83,8 @@ export const WakeupEventSchema = z.object({
   readBy: z.string().min(1).optional(),
   completedBy: z.string().min(1).optional(),
   resultSummary: z.string().optional(),
+  conclusionId: z.string().min(1).optional(),
+  closedWithoutConclusion: z.boolean().optional(),
 });
 
 export type WakeupEvent = z.infer<typeof WakeupEventSchema>;
@@ -116,6 +122,8 @@ export interface TriggerWakeupResult {
 export const UpdateWakeupStatusInputSchema = z.object({
   status: z.enum(["READ_BY_AGENT", "COMPLETED"]),
   resultSummary: z.string().optional(),
+  conclusionId: z.string().trim().min(1).optional(),
+  closeWithoutConclusion: z.boolean().optional(),
 });
 
 export type UpdateWakeupStatusInput = z.infer<typeof UpdateWakeupStatusInputSchema>;

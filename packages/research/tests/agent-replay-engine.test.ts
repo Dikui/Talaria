@@ -14,6 +14,7 @@ import {
 } from "@talaria/types";
 import { PluginRegistry } from "@talaria/core";
 import {
+  AgentReplayConflictError,
   AgentReplayManager,
   BacktestEngine,
   aggregateSyntheticBars,
@@ -500,8 +501,10 @@ describe("Agent Historical Replay Engine", () => {
       const done = await waitForTerminalSession(manager, created.sessionId);
       expect(done.status).toBe("completed");
       expect(done.runs[0]!.traces[0]!.decision.action).toBe("OPEN_PLAN");
-      // Malformed JSON fell back gracefully to HOLD
+      expect(done.runs[0]!.traces[0]!.decision.isFallback).toBeUndefined();
+      // Malformed JSON fell back gracefully to HOLD with explicit isFallback flag
       expect(done.runs[0]!.traces[1]!.decision.action).toBe("HOLD");
+      expect(done.runs[0]!.traces[1]!.decision.isFallback).toBe(true);
       expect(done.runs[0]!.traces[1]!.decision.rationale).toContain("fallback HOLD");
       expect(done.runs[0]!.report.waterfall.identityResidual).toBe("0");
     } finally {
@@ -797,5 +800,148 @@ describe("Agent Historical Replay Engine", () => {
     expect(report.validation?.lookAheadAuditPassed).toBe(true);
     expect(report.waterfall.identityResidual).toBe("0");
     expect(report.trades.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("retains sessions in SQLite beyond maxSessions hot-memory limit and reloads them on restart", async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "agent_replays.sqlite");
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m = generateRandomWalkBars({
+      seed: 77,
+      barCount: 25,
+      instrumentId: instrument.instrumentId,
+      timeframe: "1m",
+      startTs,
+      initialPrice: 50_000,
+      volatilityPerBar: 0.002,
+      priceDecimals: 1,
+    });
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+
+    const manager1 = new AgentReplayManager({
+      backtestEngine,
+      dbPath,
+      maxSessions: 2,
+    });
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const sess = await manager1.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: bars1m[bars1m.length - 1]!.tsEvent,
+        warmupBars: 4,
+        driverMode: "built_in_stochastic",
+        triggerMode: "bar_close",
+        decisionStrideBars: 5,
+        runs: 1,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      });
+      createdIds.push(sess.sessionId);
+      const done = await waitForTerminalSession(manager1, sess.sessionId);
+      expect(done.status).toBe("completed");
+    }
+
+    // Even with maxSessions=2, session #0 must NOT be physically deleted from SQLite
+    const list1 = manager1.listSessions(50);
+    expect(list1.map((s) => s.sessionId)).toEqual(expect.arrayContaining(createdIds));
+    const oldestFetched = manager1.getSession(createdIds[0]!);
+    expect(oldestFetched.sessionId).toBe(createdIds[0]);
+    expect(oldestFetched.status).toBe("completed");
+    await manager1.dispose();
+
+    const manager2 = new AgentReplayManager({ backtestEngine, dbPath, maxSessions: 2 });
+    try {
+      const list2 = manager2.listSessions(50);
+      expect(list2).toHaveLength(3);
+      expect(list2.map((s) => s.sessionId)).toEqual(expect.arrayContaining(createdIds));
+      expect(manager2.getSession(createdIds[0]!).runs).toHaveLength(1);
+    } finally {
+      await manager2.dispose();
+    }
+  });
+
+  it("enforces expectedWakeupIndex optimistic guard against duplicate decision retries", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m = generateRandomWalkBars({
+      seed: 88,
+      barCount: 25,
+      instrumentId: instrument.instrumentId,
+      timeframe: "1m",
+      startTs,
+      initialPrice: 50_000,
+      volatilityPerBar: 0.002,
+      priceDecimals: 1,
+    });
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: bars1m[bars1m.length - 1]!.tsEvent,
+        warmupBars: 4,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 4,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      });
+      expect(cur.pendingWakeup?.wakeupIndex).toBe(1);
+
+      // Mismatched expectedWakeupIndex throws conflict without advancing wakeupIndex
+      expect(() =>
+        manager.submitDecision(cur.sessionId, {
+          action: "HOLD",
+          expectedWakeupIndex: 2,
+          rationale: "Wrong index retry",
+        }),
+      ).toThrow(AgentReplayConflictError);
+      expect(manager.getSession(cur.sessionId).pendingWakeup?.wakeupIndex).toBe(1);
+
+      // Matching expectedWakeupIndex advances cleanly
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        expectedWakeupIndex: 1,
+        rationale: "Exact step match",
+      });
+      if (cur.status === "awaiting_decision") {
+        expect(cur.pendingWakeup?.wakeupIndex).toBe(2);
+      }
+
+      // Replaying stale expectedWakeupIndex=1 against wakeupIndex=2 fails safely
+      if (cur.status === "awaiting_decision") {
+        expect(() =>
+          manager.submitDecision(cur.sessionId, {
+            action: "OPEN_PLAN",
+            direction: "long",
+            expectedWakeupIndex: 1,
+            rationale: "Duplicate stale retry must be rejected",
+          }),
+        ).toThrow(AgentReplayConflictError);
+      }
+    } finally {
+      await manager.dispose();
+    }
   });
 });

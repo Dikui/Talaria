@@ -6,6 +6,10 @@ import type {
   AgentReplaySessionSummary,
   AlertRule,
   AlertTriggerEvent,
+  AnalysisConclusion,
+  AnalysisConclusionExportFormat,
+  AnalysisConclusionExportResult,
+  AnalysisConclusionListFilter,
   AuditRecord,
   BacktestJobRecord,
   BacktestJobSummary,
@@ -204,6 +208,11 @@ export interface WorkbenchContextValue {
   readonly activeKindGroups: readonly OverlayKindFilterGroup[];
   readonly plugins: readonly PluginDescriptor[];
   readonly briefings?: readonly MarketBriefing[];
+  readonly briefingsIncludeArchived?: boolean;
+  readonly conclusions?: readonly AnalysisConclusion[];
+  readonly conclusionsTotalCount?: number;
+  readonly conclusionsNextCursor?: number | null;
+  readonly conclusionsLoading?: boolean;
   readonly drafts: readonly ProposalDraft[];
   readonly alerts: readonly AlertRule[];
   readonly triggers: readonly AlertTriggerEvent[];
@@ -259,6 +268,13 @@ export interface WorkbenchContextValue {
   ): Promise<void>;
   deactivateOverlay?(overlayId: string): Promise<void>;
   deactivateBriefing?(briefingId: string): Promise<void>;
+  setBriefingsIncludeArchived?(include: boolean): void;
+  refreshConclusions?(filter?: AnalysisConclusionListFilter): Promise<void>;
+  loadMoreConclusions?(): Promise<void>;
+  exportConclusions?(
+    filter?: AnalysisConclusionListFilter,
+    format?: AnalysisConclusionExportFormat,
+  ): Promise<AnalysisConclusionExportResult | null>;
   clearAiOutputs?(): Promise<void>;
   reviewDraft(
     draftId: string,

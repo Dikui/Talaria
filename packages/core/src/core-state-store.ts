@@ -88,9 +88,14 @@ interface BriefingRow {
   readonly rationale: string | null;
   readonly evidence_refs_json: string;
   readonly snapshot_id: string;
+  readonly wakeup_id: string | null;
+  readonly analysis_mode: string | null;
+  readonly cutoff_ts: number | null;
   readonly created_by: string | null;
   readonly created_ts: number;
   readonly updated_ts: number;
+  readonly content_updated_ts: number | null;
+  readonly deactivated_ts: number | null;
   readonly active: number;
 }
 
@@ -176,9 +181,20 @@ function rowToBriefing(row: BriefingRow): MarketBriefing {
     ...(row.rationale !== null ? { rationale: row.rationale } : {}),
     evidenceRefs: JSON.parse(row.evidence_refs_json),
     snapshotId: row.snapshot_id,
+    ...(row.wakeup_id !== null && row.wakeup_id !== undefined ? { wakeupId: row.wakeup_id } : {}),
+    ...(row.analysis_mode !== null && row.analysis_mode !== undefined
+      ? { analysisMode: row.analysis_mode }
+      : {}),
+    ...(row.cutoff_ts !== null && row.cutoff_ts !== undefined ? { cutoffTs: row.cutoff_ts } : {}),
     ...(row.created_by !== null ? { createdBy: row.created_by } : {}),
     createdTs: row.created_ts,
     updatedTs: row.updated_ts,
+    ...(row.content_updated_ts !== null && row.content_updated_ts !== undefined
+      ? { contentUpdatedTs: row.content_updated_ts }
+      : {}),
+    ...(row.deactivated_ts !== null && row.deactivated_ts !== undefined
+      ? { deactivatedTs: row.deactivated_ts }
+      : {}),
     active: row.active === 1,
   });
 }
@@ -200,6 +216,22 @@ export class BriefingNotFoundError extends Error {
     super(`Market briefing not found: ${briefingId}`);
     this.name = "BriefingNotFoundError";
     this.briefingId = briefingId;
+  }
+}
+
+export class CrossInstrumentBriefingError extends Error {
+  readonly briefingId: string;
+  readonly existingInstrumentId: string;
+  readonly attemptedInstrumentId: string;
+
+  constructor(briefingId: string, existingInstrumentId: string, attemptedInstrumentId: string) {
+    super(
+      `Cannot reassign market briefing '${briefingId}' from '${existingInstrumentId}' to '${attemptedInstrumentId}'`,
+    );
+    this.name = "CrossInstrumentBriefingError";
+    this.briefingId = briefingId;
+    this.existingInstrumentId = existingInstrumentId;
+    this.attemptedInstrumentId = attemptedInstrumentId;
   }
 }
 
@@ -367,9 +399,14 @@ export class CoreStateStore {
         rationale TEXT,
         evidence_refs_json TEXT NOT NULL,
         snapshot_id TEXT NOT NULL,
+        wakeup_id TEXT,
+        analysis_mode TEXT,
+        cutoff_ts INTEGER,
         created_by TEXT,
         created_ts INTEGER NOT NULL,
         updated_ts INTEGER NOT NULL,
+        content_updated_ts INTEGER,
+        deactivated_ts INTEGER,
         active INTEGER NOT NULL
       );
 
@@ -385,7 +422,36 @@ export class CoreStateStore {
 
     this.ensureAlertRulesColumns();
     this.ensureAlertTriggersColumns();
+    this.ensureMarketBriefingsColumns();
     this.migrateLegacyOutputSources();
+  }
+
+  private ensureMarketBriefingsColumns(): void {
+    const cols = this.db.prepare("PRAGMA table_info(market_briefings)").all() as Array<{
+      name: string;
+    }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("wakeup_id")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN wakeup_id TEXT;");
+    }
+    if (!colNames.has("analysis_mode")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN analysis_mode TEXT;");
+    }
+    if (!colNames.has("cutoff_ts")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN cutoff_ts INTEGER;");
+    }
+    if (!colNames.has("content_updated_ts")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN content_updated_ts INTEGER;");
+    }
+    if (!colNames.has("deactivated_ts")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN deactivated_ts INTEGER;");
+    }
+    this.db.exec(
+      "UPDATE market_briefings SET content_updated_ts = updated_ts WHERE content_updated_ts IS NULL;",
+    );
+    this.db.exec(
+      "UPDATE market_briefings SET deactivated_ts = updated_ts WHERE active = 0 AND deactivated_ts IS NULL;",
+    );
   }
 
   private ensureAlertRulesColumns(): void {
@@ -1020,7 +1086,7 @@ export class CoreStateStore {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const sql = `SELECT * FROM market_briefings ${where} ORDER BY updated_ts DESC, briefing_id DESC LIMIT ?`;
+    const sql = `SELECT * FROM market_briefings ${where} ORDER BY created_ts DESC, briefing_id DESC LIMIT ?`;
     params.push(limit);
     const rows = this.db.prepare(sql).all(...params) as unknown as BriefingRow[];
     return rows.map(rowToBriefing);
@@ -1032,8 +1098,9 @@ export class CoreStateStore {
         `INSERT INTO market_briefings (
            briefing_id, instrument_id, timeframe, source, title, summary,
            key_findings_json, rationale, evidence_refs_json, snapshot_id,
-           created_by, created_ts, updated_ts, active
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           wakeup_id, analysis_mode, cutoff_ts,
+           created_by, created_ts, updated_ts, content_updated_ts, deactivated_ts, active
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(briefing_id) DO UPDATE SET
            instrument_id = excluded.instrument_id,
            timeframe = excluded.timeframe,
@@ -1044,8 +1111,13 @@ export class CoreStateStore {
            rationale = excluded.rationale,
            evidence_refs_json = excluded.evidence_refs_json,
            snapshot_id = excluded.snapshot_id,
+           wakeup_id = excluded.wakeup_id,
+           analysis_mode = excluded.analysis_mode,
+           cutoff_ts = excluded.cutoff_ts,
            created_by = excluded.created_by,
            updated_ts = excluded.updated_ts,
+           content_updated_ts = excluded.content_updated_ts,
+           deactivated_ts = excluded.deactivated_ts,
            active = excluded.active`,
       )
       .run(
@@ -1059,9 +1131,14 @@ export class CoreStateStore {
         briefing.rationale ?? null,
         JSON.stringify(briefing.evidenceRefs),
         briefing.snapshotId,
+        briefing.wakeupId ?? null,
+        briefing.analysisMode ?? null,
+        briefing.cutoffTs ?? null,
         briefing.createdBy ?? null,
         briefing.createdTs,
         briefing.updatedTs,
+        briefing.contentUpdatedTs ?? briefing.updatedTs,
+        briefing.deactivatedTs ?? null,
         briefing.active ? 1 : 0,
       );
   }
@@ -1073,12 +1150,23 @@ export class CoreStateStore {
       if (existing && existing.source !== parsed.source) {
         throw new CrossSourceMutationError(parsed.briefingId, existing.source, parsed.source);
       }
-      const toWrite = existing
-        ? MarketBriefingSchema.parse({
-            ...parsed,
-            createdTs: existing.createdTs,
-          })
-        : parsed;
+      if (existing && existing.instrumentId !== parsed.instrumentId) {
+        throw new CrossInstrumentBriefingError(
+          parsed.briefingId,
+          existing.instrumentId,
+          parsed.instrumentId,
+        );
+      }
+      const { deactivatedTs: _dropDeactivatedTs, ...parsedRest } = parsed;
+      const contentUpdatedTs = parsed.contentUpdatedTs ?? parsed.updatedTs;
+      const toWrite = MarketBriefingSchema.parse({
+        ...parsedRest,
+        createdTs: existing ? existing.createdTs : parsed.createdTs,
+        contentUpdatedTs,
+        ...(parsed.active
+          ? {}
+          : { deactivatedTs: parsed.deactivatedTs ?? parsed.updatedTs }),
+      });
       this.writeBriefingRow(toWrite);
       return toWrite;
     });
@@ -1109,7 +1197,9 @@ export class CoreStateStore {
       }
       const deactivated = MarketBriefingSchema.parse({
         ...existing,
+        contentUpdatedTs: existing.contentUpdatedTs ?? existing.updatedTs,
         updatedTs,
+        deactivatedTs: updatedTs,
         active: false,
       });
       this.writeBriefingRow(deactivated);
@@ -1162,8 +1252,10 @@ export class CoreStateStore {
         const parsed = rowToBriefing(row);
         const next = MarketBriefingSchema.parse({
           ...parsed,
+          contentUpdatedTs: parsed.contentUpdatedTs ?? parsed.updatedTs,
           active: false,
           updatedTs,
+          deactivatedTs: updatedTs,
         });
         this.writeBriefingRow(next);
         return next;

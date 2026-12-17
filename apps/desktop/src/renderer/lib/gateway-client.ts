@@ -8,6 +8,11 @@ import type {
   AlertRule,
   AlertRuleStatus,
   AlertTriggerEvent,
+  AnalysisConclusion,
+  AnalysisConclusionExportFormat,
+  AnalysisConclusionExportResult,
+  AnalysisConclusionListFilter,
+  AnalysisConclusionPage,
   AnomalyListFilter,
   AuditDecision,
   AuditRecord,
@@ -55,6 +60,7 @@ import type {
   Principal,
   ProposalDraft,
   ProposalDraftKind,
+  RecordAnalysisConclusionInput,
   ReconciliationReport,
   ResearchScanJobRecord,
   ResearchScanJobRequest,
@@ -488,6 +494,12 @@ export interface TalariaGatewayClient {
   deactivateOverlay?(overlayId: string): Promise<ChartOverlay>;
   listBriefings?(filter?: BriefingFilterInput): Promise<readonly MarketBriefing[]>;
   deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
+  listConclusions?(filter?: AnalysisConclusionListFilter): Promise<AnalysisConclusionPage>;
+  recordConclusion?(input: RecordAnalysisConclusionInput): Promise<AnalysisConclusion>;
+  exportConclusions?(
+    filter: AnalysisConclusionListFilter,
+    format: AnalysisConclusionExportFormat,
+  ): Promise<AnalysisConclusionExportResult>;
   clearAiOutputs?(instrumentId?: string): Promise<CleanupAiOutputsResponse>;
   listDrafts(instrumentId?: string, status?: string): Promise<readonly ProposalDraft[]>;
   submitDraft?(input: SubmitDraftClientInput): Promise<ProposalDraft>;
@@ -899,6 +911,80 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/briefings/${encodeURIComponent(briefingId)}`, {
       method: "DELETE",
     });
+  }
+
+  private buildConclusionsQueryParams(filter?: AnalysisConclusionListFilter): URLSearchParams {
+    const params = new URLSearchParams();
+    if (filter?.instrumentId) params.set("instrumentId", filter.instrumentId);
+    if (filter?.source) params.set("source", filter.source);
+    if (filter?.principal) params.set("principal", filter.principal);
+    if (filter?.scopeKind) params.set("scopeKind", filter.scopeKind);
+    if (filter?.verdict) params.set("verdict", filter.verdict);
+    if (filter?.analysisMode) params.set("analysisMode", filter.analysisMode);
+    if (filter?.wakeupId) params.set("wakeupId", filter.wakeupId);
+    if (filter?.snapshotId) params.set("snapshotId", filter.snapshotId);
+    if (filter?.draftId) params.set("draftId", filter.draftId);
+    if (filter?.roundId) params.set("roundId", filter.roundId);
+    if (filter?.replaySessionId) params.set("replaySessionId", filter.replaySessionId);
+    if (filter?.fromTs !== undefined) params.set("fromTs", String(filter.fromTs));
+    if (filter?.toTs !== undefined) params.set("toTs", String(filter.toTs));
+    if (filter?.maxCutoffTs !== undefined) params.set("maxCutoffTs", String(filter.maxCutoffTs));
+    if (filter?.search?.trim()) params.set("search", filter.search.trim());
+    if (filter?.beforeSeq !== undefined) params.set("beforeSeq", String(filter.beforeSeq));
+    if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+    return params;
+  }
+
+  listConclusions(filter?: AnalysisConclusionListFilter): Promise<AnalysisConclusionPage> {
+    const qs = this.buildConclusionsQueryParams(filter).toString();
+    return this.requestJson(`/api/conclusions${qs ? `?${qs}` : ""}`);
+  }
+
+  recordConclusion(input: RecordAnalysisConclusionInput): Promise<AnalysisConclusion> {
+    return this.requestJson("/api/conclusions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async exportConclusions(
+    filter: AnalysisConclusionListFilter,
+    format: AnalysisConclusionExportFormat,
+  ): Promise<AnalysisConclusionExportResult> {
+    const params = this.buildConclusionsQueryParams(filter);
+    params.set("format", format);
+    const headers = new Headers();
+    headers.set("authorization", `Bearer ${this.config.humanToken}`);
+    const res = await fetch(`${this.config.baseUrl}/api/conclusions/export?${params.toString()}`, {
+      headers,
+    });
+    if (!res.ok) {
+      let code = "HTTP_ERROR";
+      let message = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string; code?: string };
+        if (body.code) code = body.code;
+        if (body.error) message = body.error;
+      } catch {
+        // Keep status fallback
+      }
+      throw new GatewayHttpError(res.status, code, message);
+    }
+    const content = await res.text();
+    const disposition = res.headers.get("content-disposition") ?? "";
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const ext = format === "json" ? "json" : "md";
+    const filename = match?.[1] ?? `talaria-conclusions.${ext}`;
+    const mimeType =
+      res.headers.get("content-type") ??
+      (format === "json" ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8");
+    return {
+      format,
+      filename,
+      mimeType,
+      content,
+      count: 0,
+    };
   }
 
   clearAiOutputs(instrumentId?: string): Promise<CleanupAiOutputsResponse> {

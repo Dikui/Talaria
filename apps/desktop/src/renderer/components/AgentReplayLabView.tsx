@@ -26,6 +26,7 @@ import {
   timeframeToMs,
 } from "../lib/format.js";
 import { localizePluginDisplayName } from "../lib/i18n.js";
+import { triggerBrowserDownload } from "../lib/download.js";
 import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 
 const DAY_MS = 86_400_000;
@@ -212,7 +213,7 @@ export function AgentReplayLabView() {
   useEffect(() => {
     if (!listAgentReplaySessions || !getAgentReplaySession) return;
     let alive = true;
-    void listAgentReplaySessions(10)
+    void listAgentReplaySessions(50)
       .then(async (list) => {
         if (!alive) return;
         setSessions(list);
@@ -239,7 +240,7 @@ export function AgentReplayLabView() {
           if (!cancelled) {
             setActiveSession(next);
             if (listAgentReplaySessions) {
-              void listAgentReplaySessions(10).then((l) => {
+              void listAgentReplaySessions(50).then((l) => {
                 if (!cancelled) setSessions(l);
               });
             }
@@ -368,7 +369,7 @@ export function AgentReplayLabView() {
       setActiveSession(created);
       setSelectedRunIndex(0);
       if (listAgentReplaySessions) {
-        void listAgentReplaySessions(10).then(setSessions).catch(() => {});
+        void listAgentReplaySessions(50).then(setSessions).catch(() => {});
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -1328,8 +1329,67 @@ export function AgentReplayLabView() {
               {analyticsTab === "traces" && (
                 <div className="item-card" style={{ overflowX: "auto" }}>
                   <div className="section-header">
-                    <h3>{ar.tracesTitle}</h3>
-                    <span className="muted-count">{activeTraces.length}</span>
+                    <div>
+                      <h3>{ar.tracesTitle}</h3>
+                      <span className="muted-count">{activeTraces.length}</span>
+                    </div>
+                    <div className="audit-filter-row">
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        data-testid="agent-export-traces-md"
+                        onClick={() => {
+                          const lines = [
+                            `# Agent Replay Traces: ${activeSession.sessionId}`,
+                            `- Instrument: ${activeSession.instrumentId} (${activeSession.timeframe})`,
+                            `- Driver: ${activeSession.driverMode} · Status: ${activeSession.status}`,
+                            ...(activeSession.monteCarlo
+                              ? [
+                                  `- Median Return: ${activeSession.monteCarlo.medianReturnPct}% · Median MaxDD: ${activeSession.monteCarlo.medianMaxDrawdownPct}%`,
+                                ]
+                              : []),
+                            "",
+                            ...activeTraces.map(
+                              (tr) =>
+                                `### #${tr.wakeupIndex} ${tr.decision.action}${tr.decision.direction ? ` (${tr.decision.direction})` : ""}${tr.decision.isFallback ? " [FALLBACK]" : ""}\n- Trigger: ${tr.triggerReason}\n- Outcome: ${tr.executionOutcome}\n- Rationale: ${tr.decision.rationale}\n`,
+                            ),
+                          ];
+                          triggerBrowserDownload(
+                            `talaria-replay-${activeSession.sessionId}.md`,
+                            lines.join("\n"),
+                            "text/markdown; charset=utf-8",
+                          );
+                        }}
+                      >
+                        {ar.exportMarkdownBtn}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        data-testid="agent-export-traces-json"
+                        onClick={() => {
+                          triggerBrowserDownload(
+                            `talaria-replay-${activeSession.sessionId}.json`,
+                            JSON.stringify(
+                              {
+                                sessionId: activeSession.sessionId,
+                                instrumentId: activeSession.instrumentId,
+                                timeframe: activeSession.timeframe,
+                                driverMode: activeSession.driverMode,
+                                status: activeSession.status,
+                                monteCarlo: activeSession.monteCarlo,
+                                traces: activeTraces,
+                              },
+                              null,
+                              2,
+                            ),
+                            "application/json; charset=utf-8",
+                          );
+                        }}
+                      >
+                        {ar.exportJsonBtn}
+                      </button>
+                    </div>
                   </div>
                   <table className="terminal-table mono-small" data-testid="agent-traces-table">
                     <thead>
@@ -1354,6 +1414,15 @@ export function AgentReplayLabView() {
                           <td>
                             <strong>{tr.decision.action}</strong>
                             {tr.decision.direction ? ` (${tr.decision.direction.toUpperCase()})` : ""}
+                            {tr.decision.isFallback && (
+                              <span
+                                className="kind-badge is-down"
+                                data-testid={`agent-trace-fallback-${idx}`}
+                                style={{ marginLeft: 4 }}
+                              >
+                                {ar.fallbackBadge}
+                              </span>
+                            )}
                           </td>
                           <td>
                             {tr.decision.confidence

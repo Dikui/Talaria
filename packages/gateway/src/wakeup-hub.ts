@@ -52,6 +52,8 @@ interface WakeupRow {
   readonly read_by: string | null;
   readonly completed_by: string | null;
   readonly result_summary: string | null;
+  readonly conclusion_id: string | null;
+  readonly closed_without_conclusion: number | null;
 }
 
 interface WebhookDeliveryRow {
@@ -128,6 +130,10 @@ function rowToWakeupEvent(row: WakeupRow): WakeupEvent {
     ...(row.read_by !== null ? { readBy: row.read_by } : {}),
     ...(row.completed_by !== null ? { completedBy: row.completed_by } : {}),
     ...(row.result_summary !== null ? { resultSummary: row.result_summary } : {}),
+    ...(row.conclusion_id !== null && row.conclusion_id !== undefined
+      ? { conclusionId: row.conclusion_id }
+      : {}),
+    ...(row.closed_without_conclusion === 1 ? { closedWithoutConclusion: true } : {}),
   });
 }
 
@@ -204,7 +210,9 @@ export function initWakeupSchema(db: DatabaseSync): void {
       completed_ts INTEGER,
       read_by TEXT,
       completed_by TEXT,
-      result_summary TEXT
+      result_summary TEXT,
+      conclusion_id TEXT,
+      closed_without_conclusion INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_wakeup_events_created
@@ -234,6 +242,17 @@ export function initWakeupSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_ts
       ON webhook_deliveries (attempted_ts DESC, seq DESC);
   `);
+
+  const wakeupCols = db.prepare("PRAGMA table_info(wakeup_events)").all() as Array<{ name: string }>;
+  const colNames = new Set(wakeupCols.map((c) => c.name));
+  if (!colNames.has("conclusion_id")) {
+    db.exec("ALTER TABLE wakeup_events ADD COLUMN conclusion_id TEXT;");
+  }
+  if (!colNames.has("closed_without_conclusion")) {
+    db.exec(
+      "ALTER TABLE wakeup_events ADD COLUMN closed_without_conclusion INTEGER NOT NULL DEFAULT 0;",
+    );
+  }
 }
 
 /**
@@ -351,7 +370,9 @@ export class WakeupHub {
     const activeId = this.getActiveWakeupId();
     const active = activeId ? this.getWakeup(activeId) : null;
     const preserveHumanFocus =
-      active !== null && active.source === "HUMAN" && active.status === "WAITING_AGENT";
+      active !== null &&
+      active.source === "HUMAN" &&
+      (active.status === "WAITING_AGENT" || active.status === "READ_BY_AGENT");
 
     const barTs = trigger.triggerBar?.tsEvent ?? trigger.tsTriggered;
     const { wakeup } = this.createWakeup(
@@ -391,7 +412,9 @@ export class WakeupHub {
     const activeId = this.getActiveWakeupId();
     const active = activeId ? this.getWakeup(activeId) : null;
     const preserveHumanFocus =
-      active !== null && active.source === "HUMAN" && active.status === "WAITING_AGENT";
+      active !== null &&
+      active.source === "HUMAN" &&
+      (active.status === "WAITING_AGENT" || active.status === "READ_BY_AGENT");
 
     const { wakeup } = this.createWakeup(
       {
@@ -476,7 +499,15 @@ export class WakeupHub {
     nextStatus: "READ_BY_AGENT" | "COMPLETED",
     actor: string,
     resultSummary?: string,
-  ): { readonly changed: boolean; readonly wakeup: WakeupEvent } {
+    options?: {
+      readonly conclusionId?: string;
+      readonly closeWithoutConclusion?: boolean;
+    },
+  ): {
+    readonly changed: boolean;
+    readonly supplemented?: boolean;
+    readonly wakeup: WakeupEvent;
+  } {
     const existing = this.getWakeup(wakeupId);
     if (!existing) {
       throw new WakeupNotFoundError(wakeupId);
@@ -485,15 +516,64 @@ export class WakeupHub {
     if (existing.status === "COMPLETED" && nextStatus === "READ_BY_AGENT") {
       throw new WakeupTransitionConflictError(wakeupId, existing.status, nextStatus);
     }
+
+    const trimmedInputSummary =
+      resultSummary !== undefined && resultSummary.trim().length > 0
+        ? resultSummary.trim()
+        : undefined;
+    const normalizedConclusionId =
+      options?.conclusionId !== undefined && options.conclusionId.trim().length > 0
+        ? options.conclusionId.trim()
+        : undefined;
+
     if (existing.status === nextStatus) {
-      return { changed: false, wakeup: existing };
+      if (nextStatus !== "COMPLETED") {
+        return { changed: false, wakeup: existing };
+      }
+      const isNewSummary =
+        trimmedInputSummary !== undefined &&
+        trimmedInputSummary !== existing.resultSummary &&
+        !(existing.resultSummary?.includes(trimmedInputSummary) ?? false);
+      const isNewConclusionId =
+        normalizedConclusionId !== undefined && normalizedConclusionId !== existing.conclusionId;
+
+      if (!isNewSummary && !isNewConclusionId) {
+        return { changed: false, supplemented: false, wakeup: existing };
+      }
+
+      const ts = this.now();
+      const nextSummary = isNewSummary
+        ? existing.resultSummary && existing.resultSummary.trim().length > 0
+          ? `${existing.resultSummary}\n---\n[${actor}] ${trimmedInputSummary}`
+          : trimmedInputSummary!
+        : existing.resultSummary ?? null;
+      const nextConclusionId = normalizedConclusionId ?? existing.conclusionId ?? null;
+      const hadNoConclusion = !existing.resultSummary || existing.closedWithoutConclusion === true;
+      const nextCompletedBy = hadNoConclusion ? actor : (existing.completedBy ?? actor);
+
+      this.db
+        .prepare(
+          `UPDATE wakeup_events
+           SET result_summary = ?,
+               conclusion_id = ?,
+               closed_without_conclusion = 0,
+               completed_by = ?,
+               updated_ts = ?
+           WHERE wakeup_id = ?`,
+        )
+        .run(nextSummary ?? null, nextConclusionId, nextCompletedBy, ts, wakeupId);
+
+      const updated = this.getWakeup(wakeupId)!;
+      this.emitEvent?.({
+        type: "wakeup.updated",
+        tsUtc: ts,
+        wakeup: updated,
+      });
+      return { changed: true, supplemented: true, wakeup: updated };
     }
 
     const ts = this.now();
-    const trimmedSummary =
-      resultSummary !== undefined && resultSummary.trim().length > 0
-        ? resultSummary.trim()
-        : existing.resultSummary;
+    const trimmedSummary = trimmedInputSummary ?? existing.resultSummary;
 
     if (nextStatus === "READ_BY_AGENT") {
       this.db
@@ -507,6 +587,9 @@ export class WakeupHub {
         )
         .run(ts, actor, ts, wakeupId);
     } else {
+      const nextConclusionId = normalizedConclusionId ?? existing.conclusionId ?? null;
+      const closedWithoutConclusion =
+        !trimmedSummary && !nextConclusionId && options?.closeWithoutConclusion === true ? 1 : 0;
       this.db
         .prepare(
           `UPDATE wakeup_events
@@ -516,10 +599,22 @@ export class WakeupHub {
                completed_ts = ?,
                completed_by = ?,
                result_summary = ?,
+               conclusion_id = ?,
+               closed_without_conclusion = ?,
                updated_ts = ?
            WHERE wakeup_id = ?`,
         )
-        .run(ts, actor, ts, actor, trimmedSummary ?? null, ts, wakeupId);
+        .run(
+          ts,
+          actor,
+          ts,
+          actor,
+          trimmedSummary ?? null,
+          nextConclusionId,
+          closedWithoutConclusion,
+          ts,
+          wakeupId,
+        );
     }
 
     const updated = this.getWakeup(wakeupId)!;

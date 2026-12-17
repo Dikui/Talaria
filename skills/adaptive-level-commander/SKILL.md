@@ -24,7 +24,7 @@ description: >-
    - **默认 `DRAFT_ONLY` 与全部 `live` 实盘账户**：AI（`EXTERNAL_AGENT`）允许读取账户与交易日志、调用 `preview_position_sizing` 校验风控仓位、并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 与 `evidenceRefs` 的可执行 `trade_plan` 草稿（或写入 `source: "AI"` 图元/预警/简报）；**严禁**直接下单成交、自批草稿、直接平仓/改止损、修改交易模式或解除 `Latching Stop`；
    - **显式开启的模拟盘全接管子账户（`mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`）**：仅在该隔离模拟子账户上，AI 可在 `preview_position_sizing` 后通过 `execute_paper_trade_plan` 经同源 `DRAFT_STALE` 校验与七步风控（含每小时/每日开仓上限与可选标的允许列表）自动执行模拟开平/加仓，并通过 `intervene_paper_position` 执行**单调不增风险**的在途保护调整（仅限 `TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`，严禁 `WIDEN_STOP`）；**系统模式切换、`releaseLatchingStop` 与 `live` 账户仍然 100% 禁止 AI 越界**；
    - **响应执行生命周期反向唤醒**：当收到 `[EXECUTION_ROUND_FILLED]`、`[EXECUTION_ROUND_REDUCED]`、`[EXECUTION_ROUND_CLOSED]`、`[EXECUTION_ROUND_LIQUIDATED]`、`[EXECUTION_ROUND_CANCELLED]` 或 `[SYSTEM_MODE_REDUCING]` / `[SYSTEM_MODE_LATCHED_STOP]` 唤醒时，优先读取持仓与账本状态、更新下一组位置/气候预警、总结复盘简报后再结束唤醒；
-   - 若本次由唤醒触发，完成前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
+   - **全场景结论强制留存与非空唤醒闭环**：每次分析调用结束后（包括单标的、跨标的对比、全市场扫描、账户/风控复盘、观望停手或无 `snapshotId` 场景），**必须**通过 `publish_briefing`（单标的且具备快照时）或通用追加归档工具 `record_analysis_conclusion`（支持多标的/全市场/观望/无快照场景）持久化最终分析结论（严禁尝试记录内部思考过程）；若本次由 `WakeupEvent` 唤醒，完成时必须调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary, conclusionId? })` 并提供非空 `resultSummary` 或有效 `conclusionId`（空完成会被网关 `400` 拦截，除非显式传 `closeWithoutConclusion: true`；事后或并发补交 `resultSummary`/`conclusionId` 仍会追加更新而不被吞掉）。
 4. **反过拟合两大铁律（实证得出）**：
    - **铁律 A · 严禁“近期赚钱策略轮动”（滚动 PnL 追涨）**：市场状态切换速度快于近 90 天收益统计；盲测显示“哪套最近赚就重仓哪套”会在震荡转折期反复挨打（2025 年单年回撤超 14%、收益被大幅打穿）。**AI 切换依据永远只认当期盘面物理特征与突破延续率，绝不看最近哪套赚钱去追仓。**
    - **铁律 B · 严禁离散状态阈值滞后一刀切拒单**：大行情往往从低效率的宽幅箱体（`0`）或波动率压缩（`-1`）边界突破起步；若等到趋势信号确认满 3 根才允许突破单入场，反而会踏空最优起点。**气候状态用于调整武器权重与减仓阈值，不粗暴封杀边界刚突破的起爆点。**
@@ -138,6 +138,8 @@ description: >-
    - **③ 动态激活策略、账本核查与 K 线反应结论**：当前启用/降权战术、账户杠杆/持仓现状、已闭合焦点 K 线量化表现；
    - **④ `1R` 预演定仓、下一关键位反馈 `T1/T2`、移动追踪与分步/干预建议**；
    - **⑤ 已落地 `AI` 标绘、`trade_plan` 草稿编号、预警编号与无条件收盘证伪红线**。
+5. **通用不可变结论归档与历史回看（`record_analysis_conclusion` / `list_analysis_conclusions` / `list_briefings`）**：
+   - 当无单一标的/无 `snapshotId`（如跨标的筛选对比、全市场扫描、纯观望停手、账户或风控复盘）时，直接调用 `record_analysis_conclusion` 写入只追加的不可变结论归档（单标的 `publish_briefing`、唤醒总结与执行干预也会自动镜像入库，与前端清除 AI 图层解耦）；需要追溯历史判断时，可调用 `list_analysis_conclusions`（支持按标的和时间截止点过滤）或 `list_briefings({ includeInactive: true })` 查询。
 
 ---
 

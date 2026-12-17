@@ -7,6 +7,9 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   AlertRuleStatusSchema,
+  AnalysisConclusionExportFormatSchema,
+  AnalysisConclusionScopeKindSchema,
+  AnalysisConclusionVerdictSchema,
   AnalysisModeSchema,
   AnomalyCategorySchema,
   AnomalySeveritySchema,
@@ -25,6 +28,10 @@ import {
   type AlertRuleStatus,
   type AgentReplayDecisionInput,
   type AgentReplayRequest,
+  type AnalysisConclusionExportFormat,
+  type AnalysisConclusionListFilter,
+  type AnalysisConclusionScopeKind,
+  type AnalysisConclusionVerdict,
   type AnalysisMode,
   type AnomalyCategory,
   type AnomalySeverity,
@@ -42,6 +49,7 @@ import {
   type PluginInstanceDescriptor,
   type Principal,
   type ProposalDraftStatus,
+  type RecordAnalysisConclusionInput,
   type ResearchScanJobRequest,
   type SetWebhookConfigInput,
   type SizingPreviewRequest,
@@ -408,6 +416,66 @@ function parseOptionalEnum<T extends string>(
 
 function parseOptionalTimeframe(raw: string | null): Timeframe | undefined {
   return parseOptionalEnum(raw, "timeframe", TimeframeSchema);
+}
+
+function parseConclusionsFilterFromUrl(url: URL): AnalysisConclusionListFilter {
+  const instrumentId = parseOptionalNonEmptyString(url.searchParams.get("instrumentId"));
+  const source = parseOptionalEnum<OutputSource>(
+    url.searchParams.get("source"),
+    "source",
+    OutputSourceSchema,
+  );
+  const principal = parseOptionalEnum<Principal>(
+    url.searchParams.get("principal"),
+    "principal",
+    PrincipalSchema,
+  );
+  const scopeKind = parseOptionalEnum<AnalysisConclusionScopeKind>(
+    url.searchParams.get("scopeKind"),
+    "scopeKind",
+    AnalysisConclusionScopeKindSchema,
+  );
+  const verdict = parseOptionalEnum<AnalysisConclusionVerdict>(
+    url.searchParams.get("verdict"),
+    "verdict",
+    AnalysisConclusionVerdictSchema,
+  );
+  const analysisMode = parseOptionalEnum<AnalysisMode>(
+    url.searchParams.get("analysisMode"),
+    "analysisMode",
+    AnalysisModeSchema,
+  );
+  const wakeupId = parseOptionalNonEmptyString(url.searchParams.get("wakeupId"));
+  const snapshotId = parseOptionalNonEmptyString(url.searchParams.get("snapshotId"));
+  const draftId = parseOptionalNonEmptyString(url.searchParams.get("draftId"));
+  const roundId = parseOptionalNonEmptyString(url.searchParams.get("roundId"));
+  const replaySessionId = parseOptionalNonEmptyString(url.searchParams.get("replaySessionId"));
+  const fromTs = parseOptionalInt(url.searchParams.get("fromTs"), "fromTs");
+  const toTs = parseOptionalInt(url.searchParams.get("toTs"), "toTs");
+  const maxCutoffTs = parseOptionalInt(url.searchParams.get("maxCutoffTs"), "maxCutoffTs");
+  const search = parseOptionalNonEmptyString(url.searchParams.get("search"));
+  const beforeSeq = parseOptionalPositiveInt(url.searchParams.get("beforeSeq"), "beforeSeq");
+  const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+
+  return {
+    ...(instrumentId !== undefined ? { instrumentId } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(principal !== undefined ? { principal } : {}),
+    ...(scopeKind !== undefined ? { scopeKind } : {}),
+    ...(verdict !== undefined ? { verdict } : {}),
+    ...(analysisMode !== undefined ? { analysisMode } : {}),
+    ...(wakeupId !== undefined ? { wakeupId } : {}),
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
+    ...(draftId !== undefined ? { draftId } : {}),
+    ...(roundId !== undefined ? { roundId } : {}),
+    ...(replaySessionId !== undefined ? { replaySessionId } : {}),
+    ...(fromTs !== undefined ? { fromTs } : {}),
+    ...(toTs !== undefined ? { toTs } : {}),
+    ...(maxCutoffTs !== undefined ? { maxCutoffTs } : {}),
+    ...(search !== undefined ? { search } : {}),
+    ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
 }
 
 function parseRequiredTimeframe(raw: string | null): Timeframe {
@@ -1026,13 +1094,15 @@ export class GatewayServer {
             : undefined;
         const resolvedReportedActor =
           ctx.reportedActor ?? (clientInfoName && clientInfoName.length > 0 ? clientInfoName : undefined);
+        const generatedSessionId = randomUUID();
         const mcpServer = createMcpServer(this.gateway, {
           actorId: ctx.actorId,
+          mcpSessionId: generatedSessionId,
           ...(resolvedReportedActor !== undefined ? { reportedActor: resolvedReportedActor } : {}),
           ...(replaySandboxSessionId ? { replaySandboxSessionId } : {}),
         });
         const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
+          sessionIdGenerator: () => generatedSessionId,
           onsessioninitialized: (sid) => {
             const ts = this.now();
             if (this.mcpSessions.size >= this.maxMcpSessions) {
@@ -1832,6 +1902,47 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/conclusions/export") {
+        const filter = parseConclusionsFilterFromUrl(url);
+        const format =
+          parseOptionalEnum<AnalysisConclusionExportFormat>(
+            url.searchParams.get("format"),
+            "format",
+            AnalysisConclusionExportFormatSchema,
+          ) ?? "markdown";
+        const exported = await this.gateway.exportAnalysisConclusions(ctx, filter, format);
+        res.statusCode = 200;
+        res.setHeader("content-type", exported.mimeType);
+        res.setHeader("content-disposition", `attachment; filename="${exported.filename}"`);
+        res.setHeader("cache-control", "no-store");
+        res.end(exported.content);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/conclusions") {
+        const filter = parseConclusionsFilterFromUrl(url);
+        const page = await this.gateway.listAnalysisConclusions(ctx, filter);
+        sendJson(res, 200, page);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/conclusions") {
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as RecordAnalysisConclusionInput;
+        const saved = await this.gateway.recordAnalysisConclusion(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      if (method === "GET" && pathname.startsWith("/api/conclusions/")) {
+        const conclusionId = decodePathParam(pathname.slice("/api/conclusions/".length));
+        const found = await this.gateway.getAnalysisConclusion(ctx, conclusionId);
+        sendJson(res, 200, found);
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/ai/cleanup") {
         const body = await readJsonObject(req, this.maxBodyBytes);
         const instrumentId = typeof body.instrumentId === "string" ? body.instrumentId : undefined;
@@ -2186,7 +2297,7 @@ export class GatewayServer {
       }
 
       if (method === "GET" && pathname === "/api/research/agent-replays") {
-        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 50;
         const sessions = await this.gateway.listAgentReplaySessions(ctx, limit);
         sendJson(res, 200, sessions);
         return;

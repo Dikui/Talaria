@@ -13,6 +13,10 @@ import {
   type AgentReplaySessionSummary,
   type AlertRule,
   type AlertTriggerEvent,
+  type AnalysisConclusion,
+  type AnalysisConclusionExportFormat,
+  type AnalysisConclusionExportResult,
+  type AnalysisConclusionListFilter,
   type AuditRecord,
   type BacktestJobRecord,
   type BacktestJobSummary,
@@ -599,6 +603,14 @@ export function App({
   ]);
   const [plugins, setPlugins] = useState<readonly PluginDescriptor[]>([]);
   const [briefings, setBriefings] = useState<readonly MarketBriefing[]>([]);
+  const [briefingsIncludeArchived, setBriefingsIncludeArchived] = useState<boolean>(false);
+  const briefingsIncludeArchivedRef = useRef<boolean>(false);
+  briefingsIncludeArchivedRef.current = briefingsIncludeArchived;
+  const [conclusions, setConclusions] = useState<readonly AnalysisConclusion[]>([]);
+  const [conclusionsTotalCount, setConclusionsTotalCount] = useState<number>(0);
+  const [conclusionsNextCursor, setConclusionsNextCursor] = useState<number | null>(null);
+  const [conclusionsLoading, setConclusionsLoading] = useState<boolean>(false);
+  const activeConclusionsFilterRef = useRef<AnalysisConclusionListFilter>({});
   const [drafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
   const [alerts, setAlerts] = useState<readonly AlertRule[]>([]);
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
@@ -1257,6 +1269,7 @@ export function App({
         sysHealthRes,
         sysAnomalyList,
         notifRoutingStateRes,
+        conclusionPageRes,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1267,7 +1280,11 @@ export function App({
         gatewayClient.listOverlays(targetInstrumentId, targetTimeframe),
         gatewayClient.listBriefings
           ? gatewayClient
-              .listBriefings({ instrumentId: targetInstrumentId, timeframe: targetTimeframe })
+              .listBriefings({
+                instrumentId: targetInstrumentId,
+                timeframe: targetTimeframe,
+                ...(briefingsIncludeArchivedRef.current ? { includeInactive: true } : {}),
+              })
               .catch(() => [])
           : Promise.resolve([] as readonly MarketBriefing[]),
         gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
@@ -1308,7 +1325,7 @@ export function App({
               waitingCount: 0,
             }),
         gatewayClient.listWakeupEvents
-          ? gatewayClient.listWakeupEvents({ limit: 30 }).catch(() => [] as readonly WakeupEvent[])
+          ? gatewayClient.listWakeupEvents({ limit: 100 }).catch(() => [] as readonly WakeupEvent[])
           : Promise.resolve([] as readonly WakeupEvent[]),
         gatewayClient.getWebhookState
           ? gatewayClient.getWebhookState(20).catch(() => null)
@@ -1321,6 +1338,11 @@ export function App({
           : Promise.resolve(null as readonly SystemAnomalyRecord[] | null),
         gatewayClient.getNotificationConfig
           ? gatewayClient.getNotificationConfig(1).catch(() => null)
+          : Promise.resolve(null),
+        gatewayClient.listConclusions
+          ? gatewayClient
+              .listConclusions({ ...activeConclusionsFilterRef.current, limit: 50 })
+              .catch(() => null)
           : Promise.resolve(null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
@@ -1343,6 +1365,11 @@ export function App({
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
       setPlugins(pluginList);
       setBriefings(briefingList);
+      if (conclusionPageRes) {
+        setConclusions(conclusionPageRes.items);
+        setConclusionsTotalCount(conclusionPageRes.totalCount);
+        setConclusionsNextCursor(conclusionPageRes.nextCursor);
+      }
       setDrafts(draftList);
       setAlerts(alertList);
       setTriggers(triggerList);
@@ -1720,12 +1747,30 @@ export function App({
               .catch(() => {});
           }
         } else if (event.type === "briefing.updated") {
-          if (event.briefing.instrumentId === market.instrumentId) {
+          if (!replaying) {
+            const brief = event.briefing;
+            const matchesMarket =
+              brief.instrumentId === market.instrumentId &&
+              (!brief.timeframe || brief.timeframe === market.timeframe);
             setBriefings((prev) => {
-              const filtered = prev.filter((b) => b.briefingId !== event.briefing.briefingId);
-              return event.briefing.active ? [event.briefing, ...filtered] : filtered;
+              const filtered = prev.filter((b) => b.briefingId !== brief.briefingId);
+              if (!matchesMarket) {
+                return filtered;
+              }
+              if (brief.active || briefingsIncludeArchivedRef.current) {
+                return [brief, ...filtered];
+              }
+              return filtered;
             });
           }
+        } else if (event.type === "conclusion.recorded") {
+          setConclusions((prev) => {
+            if (prev.some((c) => c.conclusionId === event.conclusion.conclusionId)) {
+              return prev;
+            }
+            setConclusionsTotalCount((count) => Math.max(count + 1, prev.length + 1));
+            return [event.conclusion, ...prev];
+          });
         } else if (event.type === "alert.triggered") {
           setTriggers((prev) => [event.trigger, ...prev].slice(0, 50));
           if (gatewayClient.listSnapshots) {
@@ -1735,12 +1780,13 @@ export function App({
           setRecentWakeups((prev) => {
             const next = [event.wakeup, ...prev.filter((w) => w.wakeupId !== event.wakeup.wakeupId)].slice(
               0,
-              50,
+              100,
             );
             setWakeupFocus((cur) => {
               const preserveHumanFocus =
                 cur.activeWakeup?.source === "HUMAN" &&
-                cur.activeWakeup?.status === "WAITING_AGENT" &&
+                (cur.activeWakeup?.status === "WAITING_AGENT" ||
+                  cur.activeWakeup?.status === "READ_BY_AGENT") &&
                 event.wakeup.source === "SCRIPT";
               return {
                 status: preserveHumanFocus ? cur.status : event.wakeup.status,
@@ -1761,7 +1807,7 @@ export function App({
             const exists = prev.some((w) => w.wakeupId === event.wakeup.wakeupId);
             const next = exists
               ? prev.map((w) => (w.wakeupId === event.wakeup.wakeupId ? event.wakeup : w))
-              : [event.wakeup, ...prev].slice(0, 50);
+              : [event.wakeup, ...prev].slice(0, 100);
             setWakeupFocus((cur) => {
               const nextActive =
                 cur.activeWakeup?.wakeupId === event.wakeup.wakeupId
@@ -2147,11 +2193,34 @@ export function App({
       if (!gatewayClient.deactivateBriefing) return;
       await runMutation(async () => {
         const deactivated = await gatewayClient.deactivateBriefing!(briefingId);
-        setBriefings((prev) => prev.filter((b) => b.briefingId !== deactivated.briefingId));
+        setBriefings((prev) =>
+          briefingsIncludeArchivedRef.current
+            ? prev.map((b) => (b.briefingId === deactivated.briefingId ? deactivated : b))
+            : prev.filter((b) => b.briefingId !== deactivated.briefingId),
+        );
         setAudits(await gatewayClient.listAuditRecords(20));
       });
     },
     [gatewayClient, runMutation],
+  );
+
+  const setBriefingsIncludeArchivedAction = useCallback(
+    (include: boolean) => {
+      briefingsIncludeArchivedRef.current = include;
+      setBriefingsIncludeArchived(include);
+      if (gatewayClient.listBriefings) {
+        const market = activeMarketRef.current;
+        void gatewayClient
+          .listBriefings({
+            instrumentId: market.instrumentId,
+            timeframe: market.timeframe,
+            ...(include ? { includeInactive: true } : {}),
+          })
+          .then(setBriefings)
+          .catch(() => {});
+      }
+    },
+    [gatewayClient],
   );
 
   const clearAiOutputs = useCallback(async () => {
@@ -2172,7 +2241,11 @@ export function App({
         gatewayClient.listOverlays(market.instrumentId, market.timeframe),
         gatewayClient.listBriefings
           ? gatewayClient
-              .listBriefings({ instrumentId: market.instrumentId, timeframe: market.timeframe })
+              .listBriefings({
+                instrumentId: market.instrumentId,
+                timeframe: market.timeframe,
+                ...(briefingsIncludeArchivedRef.current ? { includeInactive: true } : {}),
+              })
               .catch(() => [])
           : Promise.resolve([] as readonly MarketBriefing[]),
         gatewayClient.listAuditRecords(20),
@@ -2525,6 +2598,64 @@ export function App({
   const clearInspectedSnapshot = useCallback(() => {
     setInspectedSnapshot(null);
   }, []);
+
+  const refreshConclusions = useCallback(
+    async (filter?: AnalysisConclusionListFilter) => {
+      const nextFilter = filter ?? activeConclusionsFilterRef.current;
+      activeConclusionsFilterRef.current = nextFilter;
+      if (!gatewayClient.listConclusions) return;
+      setConclusionsLoading(true);
+      try {
+        const page = await gatewayClient.listConclusions({
+          ...nextFilter,
+          limit: nextFilter.limit ?? 50,
+        });
+        setConclusions(page.items);
+        setConclusionsTotalCount(page.totalCount);
+        setConclusionsNextCursor(page.nextCursor);
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+      } finally {
+        setConclusionsLoading(false);
+      }
+    },
+    [gatewayClient],
+  );
+
+  const loadMoreConclusions = useCallback(async () => {
+    if (!gatewayClient.listConclusions || conclusionsNextCursor === null || conclusionsLoading) {
+      return;
+    }
+    setConclusionsLoading(true);
+    try {
+      const page = await gatewayClient.listConclusions({
+        ...activeConclusionsFilterRef.current,
+        beforeSeq: conclusionsNextCursor,
+        limit: activeConclusionsFilterRef.current.limit ?? 50,
+      });
+      setConclusions((prev) => {
+        const seen = new Set(prev.map((item) => item.conclusionId));
+        return [...prev, ...page.items.filter((item) => !seen.has(item.conclusionId))];
+      });
+      setConclusionsTotalCount(page.totalCount);
+      setConclusionsNextCursor(page.nextCursor);
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : String(error));
+    } finally {
+      setConclusionsLoading(false);
+    }
+  }, [conclusionsLoading, conclusionsNextCursor, gatewayClient]);
+
+  const exportConclusions = useCallback(
+    async (
+      filter?: AnalysisConclusionListFilter,
+      format: AnalysisConclusionExportFormat = "markdown",
+    ): Promise<AnalysisConclusionExportResult | null> => {
+      if (!gatewayClient.exportConclusions) return null;
+      return gatewayClient.exportConclusions(filter ?? activeConclusionsFilterRef.current, format);
+    },
+    [gatewayClient],
+  );
 
   const freezeCurrentSnapshot = useCallback(async (): Promise<EvidenceSnapshot | null> => {
     if (!gatewayClient.freezeSnapshot || focusedReplayRef.current) {
@@ -3660,6 +3791,11 @@ export function App({
     activeKindGroups,
     plugins,
     briefings,
+    briefingsIncludeArchived,
+    conclusions,
+    conclusionsTotalCount,
+    conclusionsNextCursor,
+    conclusionsLoading,
     drafts,
     alerts,
     triggers,
@@ -3691,6 +3827,10 @@ export function App({
     editOverlayAsHuman,
     deactivateOverlay,
     deactivateBriefing,
+    setBriefingsIncludeArchived: setBriefingsIncludeArchivedAction,
+    refreshConclusions,
+    loadMoreConclusions,
+    exportConclusions,
     clearAiOutputs,
     reviewDraft,
     createAlertRule,

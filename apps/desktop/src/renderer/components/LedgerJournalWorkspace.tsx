@@ -1,18 +1,65 @@
 import { useMemo, useState } from "react";
-import { ShieldAlert, ShieldCheck } from "lucide-react";
-import type { AuditDecision, LedgerTransferStatus, Principal } from "@talaria/types";
+import { Download, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import {
+  ANALYSIS_CONCLUSION_VERDICTS,
+  type AnalysisConclusion,
+  type AnalysisConclusionExportFormat,
+  type AnalysisConclusionListFilter,
+  type AnalysisConclusionVerdict,
+  type AnalysisMode,
+  type AuditDecision,
+  type LedgerTransferStatus,
+  type OutputSource,
+  type Principal,
+} from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
+import { triggerBrowserDownload } from "../lib/download.js";
 import {
   formatLocalTimestamp,
   formatReadableDecimal,
   formatSignedReadableDecimal,
 } from "../lib/format.js";
 
-type AuditSubTab = "journal" | "ledger" | "security";
+type AuditSubTab = "journal" | "ledger" | "security" | "conclusions";
 type JournalComplianceFilter = "all" | "violation" | "compliant";
 type LedgerStatusFilter = "ALL" | LedgerTransferStatus;
 type SecurityDecisionFilter = "DENY" | "ALL" | AuditDecision;
 type SecurityPrincipalFilter = "ALL" | Principal;
+type ConclusionSourceFilter = "ALL" | OutputSource;
+type ConclusionVerdictFilter = "ALL" | AnalysisConclusionVerdict;
+type ConclusionModeFilter = "ALL" | AnalysisMode;
+
+function formatConclusionsFallbackExport(
+  items: readonly AnalysisConclusion[],
+  format: AnalysisConclusionExportFormat,
+): { readonly filename: string; readonly mimeType: string; readonly content: string } {
+  const dateSlug = new Date().toISOString().slice(0, 10);
+  if (format === "json") {
+    return {
+      filename: `talaria-conclusions-${dateSlug}.json`,
+      mimeType: "application/json; charset=utf-8",
+      content: JSON.stringify({ count: items.length, items }, null, 2),
+    };
+  }
+  const lines: string[] = [`# Talaria Analysis Conclusions (${dateSlug})`, ""];
+  for (const item of items) {
+    lines.push(`## ${item.title}`);
+    lines.push(`- ID: \`${item.conclusionId}\` | ${item.source} | ${item.scopeKind} | ${item.verdict}`);
+    lines.push(`- Markets: ${item.instrumentIds.join(", ") || "Market-wide / Account"}`);
+    lines.push("");
+    lines.push(item.summary);
+    if (item.rationale) {
+      lines.push("");
+      lines.push(`Rationale: ${item.rationale}`);
+    }
+    lines.push("");
+  }
+  return {
+    filename: `talaria-conclusions-${dateSlug}.md`,
+    mimeType: "text/markdown; charset=utf-8",
+    content: lines.join("\n"),
+  };
+}
 
 function areAmountsZeroSum(amounts: readonly string[]): boolean {
   let maxScale = 0;
@@ -56,6 +103,15 @@ export function LedgerJournalWorkspace() {
     tradeJournalSummary = null,
     reconciliationReports = [],
     audits = [],
+    conclusions = [],
+    conclusionsTotalCount,
+    conclusionsNextCursor = null,
+    conclusionsLoading = false,
+    refreshConclusions,
+    loadMoreConclusions,
+    exportConclusions,
+    inspectSnapshot,
+    setActiveWorkspaceMode,
     reconcileExecutionVenue,
   } = useWorkbench();
 
@@ -67,6 +123,13 @@ export function LedgerJournalWorkspace() {
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState<LedgerStatusFilter>("ALL");
   const [decisionFilter, setDecisionFilter] = useState<SecurityDecisionFilter>("DENY");
   const [principalFilter, setPrincipalFilter] = useState<SecurityPrincipalFilter>("ALL");
+  const [conclusionSourceFilter, setConclusionSourceFilter] =
+    useState<ConclusionSourceFilter>("ALL");
+  const [conclusionVerdictFilter, setConclusionVerdictFilter] =
+    useState<ConclusionVerdictFilter>("ALL");
+  const [conclusionModeFilter, setConclusionModeFilter] =
+    useState<ConclusionModeFilter>("ALL");
+  const [conclusionSearch, setConclusionSearch] = useState<string>("");
   const [reconciling, setReconciling] = useState(false);
 
   const conservationSummary = useMemo(() => {
@@ -114,6 +177,87 @@ export function LedgerJournalWorkspace() {
   }, [audits, decisionFilter, principalFilter]);
 
   const latestReconcile = reconciliationReports[0] ?? null;
+
+  const activeConclusionsFilter = useMemo<AnalysisConclusionListFilter>(
+    () => ({
+      ...(conclusionSourceFilter !== "ALL" ? { source: conclusionSourceFilter } : {}),
+      ...(conclusionVerdictFilter !== "ALL" ? { verdict: conclusionVerdictFilter } : {}),
+      ...(conclusionModeFilter !== "ALL" ? { analysisMode: conclusionModeFilter } : {}),
+      ...(conclusionSearch.trim() ? { search: conclusionSearch.trim() } : {}),
+    }),
+    [conclusionModeFilter, conclusionSearch, conclusionSourceFilter, conclusionVerdictFilter],
+  );
+
+  const filteredConclusions = useMemo(() => {
+    const q = conclusionSearch.trim().toLowerCase();
+    return conclusions.filter((item) => {
+      if (conclusionSourceFilter !== "ALL" && item.source !== conclusionSourceFilter) {
+        return false;
+      }
+      if (conclusionVerdictFilter !== "ALL" && item.verdict !== conclusionVerdictFilter) {
+        return false;
+      }
+      if (conclusionModeFilter !== "ALL" && item.analysisMode !== conclusionModeFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          item.title,
+          item.summary,
+          item.rationale ?? "",
+          item.instrumentIds.join(" "),
+          item.actorId,
+          item.reportedActor ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    conclusionModeFilter,
+    conclusionSearch,
+    conclusionSourceFilter,
+    conclusionVerdictFilter,
+    conclusions,
+  ]);
+
+  const handleApplyConclusionsFilter = (next: {
+    source?: ConclusionSourceFilter;
+    verdict?: ConclusionVerdictFilter;
+    mode?: ConclusionModeFilter;
+    search?: string;
+  }) => {
+    const nextSource = next.source ?? conclusionSourceFilter;
+    const nextVerdict = next.verdict ?? conclusionVerdictFilter;
+    const nextMode = next.mode ?? conclusionModeFilter;
+    const nextSearch = next.search ?? conclusionSearch;
+    if (next.source !== undefined) setConclusionSourceFilter(nextSource);
+    if (next.verdict !== undefined) setConclusionVerdictFilter(nextVerdict);
+    if (next.mode !== undefined) setConclusionModeFilter(nextMode);
+    if (next.search !== undefined) setConclusionSearch(nextSearch);
+    if (refreshConclusions) {
+      void refreshConclusions({
+        ...(nextSource !== "ALL" ? { source: nextSource } : {}),
+        ...(nextVerdict !== "ALL" ? { verdict: nextVerdict } : {}),
+        ...(nextMode !== "ALL" ? { analysisMode: nextMode } : {}),
+        ...(nextSearch.trim() ? { search: nextSearch.trim() } : {}),
+      });
+    }
+  };
+
+  const handleExportConclusions = async (format: AnalysisConclusionExportFormat) => {
+    if (exportConclusions) {
+      const result = await exportConclusions(activeConclusionsFilter, format);
+      if (result) {
+        triggerBrowserDownload(result.filename, result.content, result.mimeType);
+        return;
+      }
+    }
+    const fallback = formatConclusionsFallbackExport(filteredConclusions, format);
+    triggerBrowserDownload(fallback.filename, fallback.content, fallback.mimeType);
+  };
 
   const handleReconcile = async () => {
     if (!reconcileExecutionVenue || reconciling) return;
@@ -228,6 +372,20 @@ export function LedgerJournalWorkspace() {
           <span>{bu.audit.securityTab}</span>
           <span className={`audit-tab-badge ${deniedAudits.length > 0 ? "is-down" : ""}`}>
             DENY {deniedAudits.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "conclusions"}
+          data-testid="audit-subtab-conclusions"
+          className={`audit-subtab-btn ${activeTab === "conclusions" ? "is-active" : ""}`}
+          onClick={() => setActiveTab("conclusions")}
+        >
+          <span>{bu.audit.conclusionsTab}</span>
+          <span className="audit-tab-badge" data-testid="conclusions-tab-count">
+            {conclusionsTotalCount ?? conclusions.length}
           </span>
         </button>
       </div>
@@ -552,6 +710,217 @@ export function LedgerJournalWorkspace() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {activeTab === "conclusions" && (
+        <div className="item-card audit-section-card" data-testid="audit-conclusions-section">
+          <div className="section-header">
+            <div>
+              <h3>{bu.audit.conclusionsSectionTitle}</h3>
+              <span className="muted-count">
+                {bu.audit.conclusionsCountLabel(
+                  filteredConclusions.length,
+                  conclusionsTotalCount ?? conclusions.length,
+                )}
+              </span>
+            </div>
+            <div className="audit-filter-row">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="conclusions-refresh-btn"
+                disabled={conclusionsLoading}
+                onClick={() => void refreshConclusions?.(activeConclusionsFilter)}
+              >
+                <RefreshCw size={12} aria-hidden="true" />{" "}
+                {conclusionsLoading ? bu.audit.conclusionsLoading : bu.audit.conclusionsRefreshBtn}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="conclusions-export-md"
+                onClick={() => void handleExportConclusions("markdown")}
+              >
+                <Download size={12} aria-hidden="true" /> {bu.audit.conclusionsExportMdBtn}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="conclusions-export-json"
+                onClick={() => void handleExportConclusions("json")}
+              >
+                <Download size={12} aria-hidden="true" /> {bu.audit.conclusionsExportJsonBtn}
+              </button>
+            </div>
+          </div>
+
+          <div className="conclusions-toolbar">
+            <div className="badge-row">
+              {(["ALL", "AI", "HUMAN", "SCRIPT"] as const).map((src) => (
+                <button
+                  key={src}
+                  type="button"
+                  data-testid={`conclusions-filter-source-${src}`}
+                  className={
+                    conclusionSourceFilter === src ? "btn-primary btn-xs" : "btn-secondary btn-xs"
+                  }
+                  onClick={() => handleApplyConclusionsFilter({ source: src })}
+                >
+                  {src === "ALL" ? bu.audit.filterAll : t.outputSources[src]}
+                </button>
+              ))}
+            </div>
+            <select
+              className="compact-input audit-principal-select"
+              data-testid="conclusions-filter-verdict"
+              value={conclusionVerdictFilter}
+              onChange={(e) =>
+                handleApplyConclusionsFilter({
+                  verdict: e.target.value as ConclusionVerdictFilter,
+                })
+              }
+            >
+              <option value="ALL">{bu.audit.conclusionsVerdictAll}</option>
+              {ANALYSIS_CONCLUSION_VERDICTS.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+            <select
+              className="compact-input audit-principal-select"
+              data-testid="conclusions-filter-mode"
+              value={conclusionModeFilter}
+              onChange={(e) =>
+                handleApplyConclusionsFilter({
+                  mode: e.target.value as ConclusionModeFilter,
+                })
+              }
+            >
+              <option value="ALL">{bu.audit.conclusionsModeAll}</option>
+              <option value="LIVE">LIVE</option>
+              <option value="BACKTEST">BACKTEST</option>
+            </select>
+            <input
+              type="search"
+              className="compact-input conclusions-search-input"
+              data-testid="conclusions-search-input"
+              placeholder={bu.audit.conclusionsSearchPlaceholder}
+              value={conclusionSearch}
+              onChange={(e) => handleApplyConclusionsFilter({ search: e.target.value })}
+            />
+          </div>
+
+          {filteredConclusions.length === 0 ? (
+            <div className="terminal-empty mono-small" data-testid="conclusions-empty">
+              {bu.audit.emptyConclusions}
+            </div>
+          ) : (
+            <div className="conclusions-list" data-testid="conclusions-list">
+              {filteredConclusions.map((item) => (
+                <article
+                  key={item.conclusionId}
+                  className="item-card conclusion-card"
+                  data-testid={`conclusion-card-${item.conclusionId}`}
+                >
+                  <div className="item-row">
+                    <div className="badge-row">
+                      <span className={`source-badge source-${item.source.toLowerCase()}`}>
+                        {t.outputSources[item.source]}
+                      </span>
+                      <span className="kind-badge">{item.scopeKind}</span>
+                      <span className="kind-badge">{item.verdict}</span>
+                      <span className="kind-badge">{item.analysisMode}</span>
+                    </div>
+                    <span className="mono-small">{formatLocalTimestamp(item.createdTs)}</span>
+                  </div>
+
+                  <div className="conclusion-meta-row mono-small">
+                    <span>
+                      {item.instrumentIds.length > 0
+                        ? item.instrumentIds.join(", ")
+                        : "Market-wide / Account"}
+                      {item.timeframes.length > 0 ? ` (${item.timeframes.join(", ")})` : ""}
+                    </span>
+                    <span>
+                      {item.principal} · {item.actorId}
+                      {item.reportedActor ? ` (${item.reportedActor})` : ""}
+                      {item.model ? ` · ${item.model}` : ""}
+                      {item.mcpSessionId ? ` · mcp:${item.mcpSessionId.slice(0, 8)}` : ""}
+                    </span>
+                  </div>
+
+                  <h4 className="item-title wrap-anywhere">{item.title}</h4>
+                  <p className="draft-rationale wrap-anywhere">{item.summary}</p>
+
+                  {item.keyFindings.length > 0 && (
+                    <ul className="briefing-findings">
+                      {item.keyFindings.map((finding, idx) => (
+                        <li className="wrap-anywhere" key={`${item.conclusionId}-f-${idx}`}>
+                          {finding}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {item.rationale && (
+                    <p className="briefing-rationale wrap-anywhere">
+                      <strong>{t.briefingRationaleLabel}:</strong> {item.rationale}
+                    </p>
+                  )}
+
+                  <div className="conclusion-links-row">
+                    {item.snapshotIds.map((snapId) => (
+                      <button
+                        key={`${item.conclusionId}-${snapId}`}
+                        type="button"
+                        className="snapshot-link-btn"
+                        data-testid={`conclusion-snapshot-${snapId}`}
+                        onClick={() => {
+                          setActiveWorkspaceMode?.("trade");
+                          void inspectSnapshot(snapId, { triggerLabel: item.title });
+                        }}
+                      >
+                        {t.snapshotBtn(snapId)}
+                      </button>
+                    ))}
+                    {item.wakeupId && (
+                      <span className="kind-badge mono-small">wakeup:{item.wakeupId}</span>
+                    )}
+                    {item.briefingId && (
+                      <span className="kind-badge mono-small">briefing:{item.briefingId}</span>
+                    )}
+                    {item.draftId && (
+                      <span className="kind-badge mono-small">draft:{item.draftId}</span>
+                    )}
+                    {item.roundId && (
+                      <span className="kind-badge mono-small">round:{item.roundId}</span>
+                    )}
+                    {item.replaySessionId && (
+                      <span className="kind-badge mono-small">replay:{item.replaySessionId}</span>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {conclusionsNextCursor !== null && loadMoreConclusions && (
+            <div className="conclusions-footer">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="conclusions-load-more"
+                disabled={conclusionsLoading}
+                onClick={() => void loadMoreConclusions()}
+              >
+                {conclusionsLoading
+                  ? bu.audit.conclusionsLoading
+                  : bu.audit.conclusionsLoadMoreBtn}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

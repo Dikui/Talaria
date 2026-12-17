@@ -367,6 +367,13 @@ export interface WorkbenchMessages {
   readonly editAsHumanBtn: string;
   readonly briefingsTitle: string;
   briefingsCount(count: number): string;
+  readonly briefingsShowArchivedBtn: string;
+  readonly briefingsHideArchivedBtn: string;
+  readonly briefingArchivedBadge: string;
+  readonly briefingRationaleLabel: string;
+  readonly briefingCreatedAtLabel: string;
+  readonly briefingAuthorLabel: string;
+  readonly briefingEvidenceLabel: string;
   readonly emptyBriefings: string;
   readonly clearAiOutputsBtn: string;
   readonly clearingAiOutputsBtn: string;
@@ -689,6 +696,8 @@ export interface WorkbenchMessages {
     readonly webhookNoDeliveries: string;
     readonly historyToggle: (count: number) => string;
     readonly historyTitle: string;
+    readonly resultSummaryLabel: string;
+    readonly closedWithoutConclusionBadge: string;
     readonly emptyWakeups: string;
     readonly clearFocusBtn: string;
     readonly markCompletedBtn: string;
@@ -976,6 +985,9 @@ export interface WorkbenchMessages {
       readonly distributionTitle: string;
       readonly runsTableTitle: string;
       readonly tracesTitle: string;
+      readonly exportMarkdownBtn: string;
+      readonly exportJsonBtn: string;
+      readonly fallbackBadge: string;
       readonly jumpToChartBtn: string;
       readonly selectRunLabel: string;
     };
@@ -984,6 +996,7 @@ export interface WorkbenchMessages {
       readonly journalTab: string;
       readonly ledgerTab: string;
       readonly securityTab: string;
+      readonly conclusionsTab: string;
       readonly filterAll: string;
       readonly filterViolation: string;
       readonly filterCompliant: string;
@@ -993,6 +1006,17 @@ export interface WorkbenchMessages {
       readonly ledgerSectionTitle: string;
       readonly journalSectionTitle: string;
       readonly auditSectionTitle: string;
+      readonly conclusionsSectionTitle: string;
+      readonly conclusionsCountLabel: (shown: number, total: number) => string;
+      readonly conclusionsSearchPlaceholder: string;
+      readonly conclusionsModeAll: string;
+      readonly conclusionsVerdictAll: string;
+      readonly conclusionsRefreshBtn: string;
+      readonly conclusionsExportMdBtn: string;
+      readonly conclusionsExportJsonBtn: string;
+      readonly conclusionsLoadMoreBtn: string;
+      readonly conclusionsLoading: string;
+      readonly emptyConclusions: string;
       readonly reconcileSectionTitle: string;
       readonly emptyReconcile: string;
       readonly emptyDenyHint: string;
@@ -1517,6 +1541,13 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   editAsHumanBtn: "作为人工版本编辑",
   briefingsTitle: "市场简报",
   briefingsCount: (count) => `${count} 条简报`,
+  briefingsShowArchivedBtn: "显示归档",
+  briefingsHideArchivedBtn: "仅看有效",
+  briefingArchivedBadge: "已归档",
+  briefingRationaleLabel: "判断依据",
+  briefingCreatedAtLabel: "创建时间",
+  briefingAuthorLabel: "作者",
+  briefingEvidenceLabel: "证据引用",
   emptyBriefings: "当前筛选条件下暂无市场简报。外部 AI 或人工绑定证据快照发布的解读将显示于此。",
   clearAiOutputsBtn: "清理 AI",
   clearingAiOutputsBtn: "清理中...",
@@ -1966,6 +1997,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     webhookNoDeliveries: "暂无 Webhook 投递记录",
     historyToggle: (count) => `唤醒记录 (${count})`,
     historyTitle: "近期唤醒事件",
+    resultSummaryLabel: "分析结论摘要",
+    closedWithoutConclusionBadge: "无结论关闭",
     emptyWakeups: "暂无唤醒事件记录。在图表选择 K 线/区间/画线后点击“唤醒 AI”，或等待脚本预警触发。",
     clearFocusBtn: "清空焦点",
     markCompletedBtn: "标记完成",
@@ -2325,6 +2358,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       distributionTitle: "多轮收益区间分布 (Worst / P10 / Median / P90 / Best)",
       runsTableTitle: "各随机种子运行明细",
       tracesTitle: "逐唤醒点决策轨迹与风控裁决",
+      exportMarkdownBtn: "导出 Markdown",
+      exportJsonBtn: "导出 JSON",
+      fallbackBadge: "降级兜底",
       jumpToChartBtn: "跳主图",
       selectRunLabel: "查看轮次",
     },
@@ -2333,6 +2369,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       journalTab: "交易复盘 (Trade Journal)",
       ledgerTab: "资金账本 (复式流水)",
       securityTab: "安全审计与对账",
+      conclusionsTab: "分析结论档案",
       filterAll: "全部",
       filterViolation: "仅违规漏损",
       filterCompliant: "仅守规",
@@ -2342,6 +2379,17 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       ledgerSectionTitle: "execution_ledger.sqlite 两阶段复式流水",
       journalSectionTitle: "Trade Journal：守规执行 vs 违规越权拆账归因",
       auditSectionTitle: "PermissionGateway 安全审计日志",
+      conclusionsSectionTitle: "gateway.sqlite 不可变分析结论档案（跨标的 · 无快照 · 可导出）",
+      conclusionsCountLabel: (shown, total) => `已加载 ${shown} / 共 ${total} 条`,
+      conclusionsSearchPlaceholder: "搜索标的、标题、摘要或依据...",
+      conclusionsModeAll: "全部模式",
+      conclusionsVerdictAll: "全部判定",
+      conclusionsRefreshBtn: "刷新",
+      conclusionsExportMdBtn: "导出 Markdown",
+      conclusionsExportJsonBtn: "导出 JSON",
+      conclusionsLoadMoreBtn: "加载更早结论",
+      conclusionsLoading: "加载中...",
+      emptyConclusions: "暂无符合筛选条件的分析结论记录。",
       reconcileSectionTitle: "场外交易所对账报告 (Fail-Closed)",
       emptyReconcile: "暂无场外对账报告，可点击右上角「执行场外对账」。",
       emptyDenyHint: "当前暂无 DENY 越权拦截记录。",
@@ -2873,6 +2921,13 @@ const EN_MESSAGES: WorkbenchMessages = {
   editAsHumanBtn: "Edit as Human",
   briefingsTitle: "Market Briefings",
   briefingsCount: (count) => `${count} briefings`,
+  briefingsShowArchivedBtn: "Show Archived",
+  briefingsHideArchivedBtn: "Active Only",
+  briefingArchivedBadge: "Archived",
+  briefingRationaleLabel: "Rationale",
+  briefingCreatedAtLabel: "Created",
+  briefingAuthorLabel: "Author",
+  briefingEvidenceLabel: "Evidence",
   emptyBriefings:
     "No market briefings match the current filters. Briefings published by AI or analysts bound to an EvidenceSnapshot will appear here.",
   clearAiOutputsBtn: "Clear AI",
@@ -3311,6 +3366,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     webhookNoDeliveries: "No webhook deliveries yet",
     historyToggle: (count) => `Wakeups (${count})`,
     historyTitle: "Recent Wakeup Events",
+    resultSummaryLabel: "Conclusion Summary",
+    closedWithoutConclusionBadge: "Closed w/o Conclusion",
     emptyWakeups: "No wakeup events yet. Select a bar, range, or overlay and click Wake AI, or wait for a SCRIPT alert.",
     clearFocusBtn: "Clear Focus",
     markCompletedBtn: "Complete",
@@ -3669,6 +3726,9 @@ const EN_MESSAGES: WorkbenchMessages = {
       distributionTitle: "Monte Carlo Return Spread (Worst / P10 / Median / P90 / Best)",
       runsTableTitle: "Individual Seed Runs",
       tracesTitle: "Agent Wakeup Decision Traces & Risk Outcomes",
+      exportMarkdownBtn: "Export Markdown",
+      exportJsonBtn: "Export JSON",
+      fallbackBadge: "FALLBACK",
       jumpToChartBtn: "Chart",
       selectRunLabel: "Inspect Run",
     },
@@ -3677,6 +3737,7 @@ const EN_MESSAGES: WorkbenchMessages = {
       journalTab: "Trade Journal",
       ledgerTab: "Double-Entry Ledger",
       securityTab: "Security Audit & Reconcile",
+      conclusionsTab: "Analysis Conclusions",
       filterAll: "All",
       filterViolation: "Violations Only",
       filterCompliant: "Compliant Only",
@@ -3686,6 +3747,17 @@ const EN_MESSAGES: WorkbenchMessages = {
       ledgerSectionTitle: "execution_ledger.sqlite Two-Phase Ledger Transfers",
       journalSectionTitle: "Trade Journal: Compliant vs Violation R-Leakage",
       auditSectionTitle: "PermissionGateway Security Audit Log",
+      conclusionsSectionTitle: "gateway.sqlite Immutable Analysis Conclusions Archive",
+      conclusionsCountLabel: (shown, total) => `${shown} of ${total} loaded`,
+      conclusionsSearchPlaceholder: "Search symbol, title, summary, or rationale...",
+      conclusionsModeAll: "All Modes",
+      conclusionsVerdictAll: "All Verdicts",
+      conclusionsRefreshBtn: "Refresh",
+      conclusionsExportMdBtn: "Export Markdown",
+      conclusionsExportJsonBtn: "Export JSON",
+      conclusionsLoadMoreBtn: "Load Older Conclusions",
+      conclusionsLoading: "Loading...",
+      emptyConclusions: "No analysis conclusions match the current filters.",
       reconcileSectionTitle: "Venue Reconciliation Reports (Fail-Closed)",
       emptyReconcile: "No venue reconciliation reports yet. Click 'Reconcile Venue' above.",
       emptyDenyHint: "No DENY blocks recorded yet.",

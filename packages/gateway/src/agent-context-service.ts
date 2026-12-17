@@ -1157,7 +1157,9 @@ export async function getAggregatedContextForGateway(
   if (includeOverlaysAndAlerts) {
     const [allOverlays, allBriefings, allAlerts, allTriggers] = await Promise.all([
       host.core.listOverlays(initialScope.instrument.instrumentId, initialScope.timeframe),
-      host.core.listBriefings(initialScope.instrument.instrumentId, initialScope.timeframe),
+      host.core.listBriefings(initialScope.instrument.instrumentId, initialScope.timeframe, {
+        includeInactive: initialScope.analysisMode === "BACKTEST",
+      }),
       host.core.listAlertRules(initialScope.instrument.instrumentId),
       host.core.listAlertTriggers(50),
     ]);
@@ -1168,7 +1170,18 @@ export async function getAggregatedContextForGateway(
         : allOverlays;
     const visibleBriefings =
       initialScope.analysisMode === "BACKTEST"
-        ? allBriefings.filter((b) => b.createdTs <= initialScope.hardCutoffTs)
+        ? allBriefings.filter((b) => {
+            const contentTs = b.contentUpdatedTs ?? b.updatedTs;
+            const notCreatedAfter = b.createdTs <= initialScope.hardCutoffTs;
+            const notMutatedAfter = contentTs <= initialScope.hardCutoffTs;
+            const cutoffWithinBound =
+              b.cutoffTs === undefined || b.cutoffTs <= initialScope.hardCutoffTs;
+            const activeAtCutoff =
+              b.deactivatedTs !== undefined
+                ? b.deactivatedTs > initialScope.hardCutoffTs
+                : b.active;
+            return notCreatedAfter && notMutatedAfter && cutoffWithinBound && activeAtCutoff;
+          })
         : allBriefings;
     const visibleAlerts =
       initialScope.analysisMode === "BACKTEST"

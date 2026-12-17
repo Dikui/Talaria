@@ -136,6 +136,10 @@ _Avoid_: Direct agent write, auto-executed order
 权限与接口层对每一次访问请求自动追加记录的不可变留痕，包含调用方身份、动作、目标资源、关联证据快照、判定结果与时间戳。
 _Avoid_: Debug log
 
+**Analysis Conclusion（分析结论）**:
+持久化于 `gateway.sqlite`（`analysis_conclusions`）的不可变只追加结构化结论记录，同一领域概念跨人工（`HUMAN`）、脚本（`SCRIPT`）与 AI（`AI`）统一以 `Output Source` 区分归属；用于留存单标的、跨标的、全市场、账户复盘、观望停手、唤醒总结及执行/干预的最终研判结果与可空 `snapshotIds`、`cutoffTs`、`analysisMode`、会话身份和关联产物 ID（`briefingId` / `wakeupId` / `draftId` / `roundId` / `replaySessionId`），与主图 AI 图元清除解耦且绝不采集模型内部思考链。
+_Avoid_: AI thought log, CoT dump, mutable briefing-only note
+
 ## 运行健康与异常监控
 
 **System Health Monitor（系统健康监控）**:

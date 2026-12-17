@@ -20,7 +20,7 @@ description: >-
    - 在 `BACKTEST` 模式下，所有 `query_market_data` 必须遵守 `tsAvailable <= cutoffTs`，绝对禁止读取或推演 `cutoffTs` 之后的任何未来 K 线；只依据已闭合 K 线（`isClosed: true`）与当期插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source = "AI"`）**：
    - 对 `HUMAN` 与 `SCRIPT` 图层/预警严格只读；任何 AI 新建标绘、市场简报与条件预警统一走 AI 写入接口（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆写、删除或干扰 `HUMAN` / `SCRIPT` 内容。
-   - 若本次研判由 `WakeupEvent` 唤醒，结束前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
+   - **全场景结论留存与唤醒非空闭环**：每次分析调用结束后（含单标的、多标的、全市场、观望停手或无 `snapshotId` 场景），必须通过 `publish_briefing`（单标的+快照）或 `record_analysis_conclusion`（通用只追加结论归档）留存最终结论；若由 `WakeupEvent` 唤醒，结束前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary, conclusionId? })` 并传入非空 `resultSummary` 或有效 `conclusionId`（空完成将被网关拒绝，除非显式 `closeWithoutConclusion: true`）。
 4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
    - AI 可通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 读取模拟盘（`paper`）或实盘账户/持仓/合规日志，在系统与标的健康且无缺口时通过 `preview_position_sizing` 做确定性 `1R` 定仓预演，并通过 `submit_trade_plan_draft` 提交带 `snapshotId` 与 `evidenceRefs` 的 `trade_plan` 草稿供人工一键审阅批准（离线评估可调用 `submit_backtest_job` / `create_agent_replay_session`）；
    - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓；
@@ -168,6 +168,8 @@ description: >-
 - **LWP / 证伪触达**：`kind: "overlay_touch"` 关联上述 AI 证伪位或 LWP 线，或 `price_cross_above` / `price_cross_below`。
 
 ### 5.3 `publish_briefing` 五段式标准简报模板
+
+> 单标的具备 `snapshotId` 时用 `publish_briefing` 发布解读简报（网关自动同步写入只追加不可变 `Analysis Conclusion` 归档）；若为跨标的对比、全市场扫描、观望停手或无快照场景，改为调用 `record_analysis_conclusion` 落库。即使后续清空或停用图上 AI 标记与简报，历史结论仍可通过 `list_analysis_conclusions` 与 `list_briefings({ includeInactive: true })` 完整查询。
 
 ```markdown
 ### 1. 三周期宏观与结构定锚（1D → 4H → 1H）

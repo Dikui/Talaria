@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 describe("GatewayStore", () => {
-  it("initializes WAL mode with only identity_policies, audit_records, and proposal_drafts tables", () => {
+  it("initializes WAL mode with identity_policies, audit_records, proposal_drafts, and analysis_conclusions tables", () => {
     const dir = makeTempDir();
     const dbPath = path.join(dir, "gateway.sqlite");
     const store = new GatewayStore({ dbPath });
@@ -44,6 +44,7 @@ describe("GatewayStore", () => {
     rawDb.close();
 
     expect(tables.map((t) => t.name)).toEqual([
+      "analysis_conclusions",
       "audit_records",
       "identity_policies",
       "proposal_drafts",

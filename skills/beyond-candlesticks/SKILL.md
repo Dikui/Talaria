@@ -20,7 +20,7 @@ description: >-
    - 在 `BACKTEST` 模式下，绝对不读取或推断 `cutoffTs` 之后的任何未来 K 线；只基于截断前已闭合数据与插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source`）**：
    - 只读 `HUMAN` 与 `SCRIPT` 图层/预警；任何新建标绘、简报与跟踪预警统一走 `source: "AI"`（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆盖或删除 `HUMAN` / `SCRIPT` 内容。
-   - 若基于 `WakeupEvent` 完成分析，结尾调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary })`。
+   - **全场景结论留存与唤醒非空闭环**：每次分析结束均需持久化最终分析结论——单标的且具快照时调用 `publish_briefing`（自动镜像进入不可变结论库），跨标的、全市场、观望停手或无快照场景调用 `record_analysis_conclusion`；若基于 `WakeupEvent` 完成分析，结尾调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary, conclusionId? })` 并提供非空 `resultSummary` 或有效 `conclusionId`（空完成默认被拒绝，除非显式 `closeWithoutConclusion: true`）。
 4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
    - 如需对接模拟盘或实盘账户，可先通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 核查账本与持仓，在系统与标的健康且无缺口时通过 `preview_position_sizing` 校验 `1R` 仓位，并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 的 `trade_plan` 草稿等待 `HUMAN` 审阅批准；亦可调用 `submit_backtest_job` / `create_agent_replay_session` 执行全成本或沙箱回测。
    - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓。
@@ -112,6 +112,8 @@ description: >-
 - 必要时通过 `upsert_alert` 挂出 1 条跟踪预警（例如等待次根收盘确认，或触及证伪价格提醒）。
 
 ### 4.2 `publish_briefing` 简报标准模板
+
+> 单标的具备 `snapshotId` 的分析优先使用 `publish_briefing`（网关会自动同步镜像一条只追加 `Analysis Conclusion` 到不可变历史归档，不受后续清除 AI 图元影响）；若为纯观望停手、多标的横向对比或无快照场景，改为调用 `record_analysis_conclusion`。历史研判可通过 `list_analysis_conclusions` 或 `list_briefings({ includeInactive: true })` 回看。
 
 ```markdown
 ### 1. 宏观格局（见林）

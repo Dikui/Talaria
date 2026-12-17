@@ -18,6 +18,7 @@ import {
 import {
   AlertRuleDeactivatedError,
   CoreStateStore,
+  CrossInstrumentBriefingError,
   CrossSourceMutationError,
   OverlayNotFoundError,
   ScriptOverlayProtectedError,
@@ -878,6 +879,121 @@ describe("CoreStateStore", () => {
     expect(store.getOverlay("ov-trigger")?.active).toBe(false);
     expect(store.getOverlay("ov-ephemeral-3")?.active).toBe(true);
 
+    store.close();
+  });
+
+  it("migrates legacy market_briefings columns, blocks cross-instrument ID reuse, and preserves createdTs DESC order + contentUpdatedTs on deactivation", () => {
+    const dbPath = makeTempDbPath();
+    const baseTs = 1_700_000_000_000;
+
+    // Seed legacy market_briefings schema without wakeup_id, analysis_mode, cutoff_ts, content_updated_ts, deactivated_ts
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE market_briefings (
+        briefing_id TEXT PRIMARY KEY,
+        instrument_id TEXT NOT NULL,
+        timeframe TEXT,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        key_findings_json TEXT NOT NULL,
+        rationale TEXT,
+        evidence_refs_json TEXT NOT NULL,
+        snapshot_id TEXT NOT NULL,
+        created_by TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        active INTEGER NOT NULL
+      );
+      INSERT INTO market_briefings VALUES (
+        'brief-legacy-1', 'BINANCE:BTC-USDT-PERP', '1h', 'AI',
+        'Legacy Brief', 'Legacy summary', '["f1"]', 'Legacy rationale', '["snap-0"]',
+        'snap-0', 'claude-mcp', ${baseTs - 10_000}, ${baseTs - 5_000}, 0
+      );
+    `);
+    legacyDb.close();
+
+    const store = new CoreStateStore({ dbPath });
+    const migrated = store.getBriefing("brief-legacy-1");
+    expect(migrated).not.toBeNull();
+    expect(migrated?.active).toBe(false);
+    expect(migrated?.contentUpdatedTs).toBe(baseTs - 5_000);
+    expect(migrated?.deactivatedTs).toBe(baseTs - 5_000);
+
+    // Insert 3 active AI briefings in chronological creation order
+    store.upsertBriefing({
+      briefingId: "b-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      source: "AI",
+      title: "First Brief",
+      summary: "V1",
+      keyFindings: ["k1"],
+      evidenceRefs: ["snap-1"],
+      snapshotId: "snap-1",
+      wakeupId: "wk-1",
+      analysisMode: "BACKTEST",
+      cutoffTs: baseTs + 1000,
+      createdBy: "claude-mcp",
+      createdTs: baseTs + 1000,
+      updatedTs: baseTs + 1000,
+      active: true,
+    });
+    store.upsertBriefing({
+      briefingId: "b-2",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      source: "AI",
+      title: "Second Brief",
+      summary: "V1",
+      keyFindings: ["k2"],
+      evidenceRefs: ["snap-2"],
+      snapshotId: "snap-2",
+      createdBy: "claude-mcp",
+      createdTs: baseTs + 2000,
+      updatedTs: baseTs + 2000,
+      active: true,
+    });
+
+    // Cross-instrument reuse of the same briefingId is rejected
+    expect(() =>
+      store.upsertBriefing({
+        briefingId: "b-1",
+        instrumentId: "BINANCE:ETH-USDT-PERP",
+        timeframe: "15m",
+        source: "AI",
+        title: "Cross instrument spoof",
+        summary: "V1",
+        keyFindings: ["k"],
+        evidenceRefs: ["snap-1"],
+        snapshotId: "snap-1",
+        createdBy: "claude-mcp",
+        createdTs: baseTs + 3000,
+        updatedTs: baseTs + 3000,
+        active: true,
+      }),
+    ).toThrow(CrossInstrumentBriefingError);
+
+    // Deactivating b-1 must preserve its contentUpdatedTs while recording deactivatedTs,
+    // and listBriefings({ includeInactive: true }) keeps created_ts DESC order (b-2 before b-1).
+    const deactB1 = store.deactivateBriefing("b-1", baseTs + 50_000, ["AI"]);
+    expect(deactB1.active).toBe(false);
+    expect(deactB1.contentUpdatedTs).toBe(baseTs + 1000);
+    expect(deactB1.deactivatedTs).toBe(baseTs + 50_000);
+    expect(deactB1.wakeupId).toBe("wk-1");
+    expect(deactB1.analysisMode).toBe("BACKTEST");
+    expect(deactB1.cutoffTs).toBe(baseTs + 1000);
+
+    const cleaned = store.deactivateAiOutputs(baseTs + 60_000, "BINANCE:BTC-USDT-PERP");
+    expect(cleaned.briefings.map((b) => b.briefingId)).toEqual(["b-2"]);
+    expect(store.getBriefing("b-2")?.contentUpdatedTs).toBe(baseTs + 2000);
+    expect(store.getBriefing("b-2")?.deactivatedTs).toBe(baseTs + 60_000);
+
+    const allDesc = store.listBriefings({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      includeInactive: true,
+    });
+    expect(allDesc.map((b) => b.briefingId)).toEqual(["b-2", "b-1", "brief-legacy-1"]);
     store.close();
   });
 });

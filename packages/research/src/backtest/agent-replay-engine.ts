@@ -6,6 +6,7 @@ import {
   AgentReplayDecisionInputSchema,
   AgentReplayRequestSchema,
   AgentReplaySessionRecordSchema,
+  AgentReplaySessionSummarySchema,
   NOOP_HEALTH_READER,
   assertDecimalStr,
   type AgentReplayActionType,
@@ -2397,6 +2398,7 @@ export async function decideViaLlmEndpoint(params: {
       rationale: `LLM fallback HOLD: ${err instanceof Error ? err.message : String(err)}`,
       thinkingLatencyMs: elapsedMs,
       actorId: cfg.model,
+      isFallback: true,
     };
   }
 
@@ -2410,6 +2412,7 @@ export async function decideViaLlmEndpoint(params: {
       rationale: `LLM HTTP ${res.status} fallback HOLD`,
       thinkingLatencyMs: elapsedMs,
       actorId: cfg.model,
+      isFallback: true,
     };
   }
 
@@ -2432,6 +2435,7 @@ export async function decideViaLlmEndpoint(params: {
         rationale: "LLM empty content fallback HOLD",
         thinkingLatencyMs: elapsedMs,
         actorId: cfg.model,
+        isFallback: true,
       };
     }
     const parsedJson = JSON.parse(stripJsonCodeFence(rawContent)) as unknown;
@@ -2442,6 +2446,7 @@ export async function decideViaLlmEndpoint(params: {
         rationale: `LLM schema fallback HOLD: ${validated.error.issues[0]?.message ?? "invalid JSON"}`,
         thinkingLatencyMs: elapsedMs,
         actorId: cfg.model,
+        isFallback: true,
       };
     }
     return {
@@ -2455,6 +2460,7 @@ export async function decideViaLlmEndpoint(params: {
       rationale: `LLM parse fallback HOLD: ${err instanceof Error ? err.message : String(err)}`,
       thinkingLatencyMs: elapsedMs,
       actorId: cfg.model,
+      isFallback: true,
     };
   }
 }
@@ -2647,6 +2653,21 @@ class AgentReplaySqliteStore {
       );
   }
 
+  private parseStoredRecord(payloadJson: string): AgentReplaySessionRecord | null {
+    try {
+      const rawObj = JSON.parse(payloadJson) as {
+        request?: { slippageModel?: { mode?: unknown } };
+      };
+      if (rawObj?.request?.slippageModel?.mode === "orderbook_enhanced") {
+        rawObj.request.slippageModel.mode = "fixed_bps";
+      }
+      const parsed = AgentReplaySessionRecordSchema.safeParse(rawObj);
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
   loadRecent(limit: number): AgentReplaySessionRecord[] {
     if (this.closed) return [];
     const rows = this.db
@@ -2656,27 +2677,73 @@ class AgentReplaySqliteStore {
       .all(limit) as Array<{ payload_json: string }>;
     const restored: AgentReplaySessionRecord[] = [];
     for (const row of rows) {
-      try {
-        const rawObj = JSON.parse(row.payload_json) as {
-          request?: { slippageModel?: { mode?: unknown } };
-        };
-        if (rawObj?.request?.slippageModel?.mode === "orderbook_enhanced") {
-          rawObj.request.slippageModel.mode = "fixed_bps";
-        }
-        const parsed = AgentReplaySessionRecordSchema.safeParse(rawObj);
-        if (parsed.success) {
-          restored.push(parsed.data);
-        }
-      } catch {
-        // Ignore corrupt JSON rows
+      const parsed = this.parseStoredRecord(row.payload_json);
+      if (parsed) {
+        restored.push(parsed);
       }
     }
     return restored.reverse();
   }
 
-  delete(sessionId: string): void {
-    if (this.closed) return;
-    this.db.prepare("DELETE FROM agent_replay_sessions WHERE session_id = ?").run(sessionId);
+  loadUnfinished(): AgentReplaySessionRecord[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT payload_json FROM agent_replay_sessions WHERE status IN ('queued', 'running', 'awaiting_decision') ORDER BY created_ts DESC",
+      )
+      .all() as Array<{ payload_json: string }>;
+    const unfinished: AgentReplaySessionRecord[] = [];
+    for (const row of rows) {
+      const parsed = this.parseStoredRecord(row.payload_json);
+      if (parsed) {
+        unfinished.push(parsed);
+      }
+    }
+    return unfinished;
+  }
+
+  getById(sessionId: string): AgentReplaySessionRecord | null {
+    if (this.closed) return null;
+    const row = this.db
+      .prepare("SELECT payload_json FROM agent_replay_sessions WHERE session_id = ?")
+      .get(sessionId) as { payload_json: string } | undefined;
+    return row ? this.parseStoredRecord(row.payload_json) : null;
+  }
+
+  listSummaries(limit: number, beforeCreatedTs?: number): AgentReplaySessionSummary[] {
+    if (this.closed) return [];
+    const rows = (
+      beforeCreatedTs !== undefined
+        ? this.db
+            .prepare(
+              "SELECT payload_json FROM agent_replay_sessions WHERE created_ts < ? ORDER BY created_ts DESC LIMIT ?",
+            )
+            .all(beforeCreatedTs, limit)
+        : this.db
+            .prepare(
+              "SELECT payload_json FROM agent_replay_sessions ORDER BY created_ts DESC LIMIT ?",
+            )
+            .all(limit)
+    ) as Array<{ payload_json: string }>;
+    const summaries: AgentReplaySessionSummary[] = [];
+    for (const row of rows) {
+      const parsed = this.parseStoredRecord(row.payload_json);
+      if (parsed) {
+        const summary = AgentReplaySessionSummarySchema.safeParse(parsed);
+        if (summary.success) {
+          summaries.push(summary.data);
+        }
+      }
+    }
+    return summaries;
+  }
+
+  count(): number {
+    if (this.closed) return 0;
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM agent_replay_sessions").get() as {
+      cnt: number;
+    };
+    return row.cnt;
   }
 
   close(): void {
@@ -2743,8 +2810,18 @@ export class AgentReplayManager {
     this.llmFetch = options.llmFetch ?? ((input, init) => fetch(input, init));
 
     if (this.store) {
+      const unfinished = this.store.loadUnfinished();
       const restored = this.store.loadRecent(this.maxSessions);
+      const mergedMap = new Map<string, AgentReplaySessionRecord>();
       for (const rec of restored) {
+        mergedMap.set(rec.sessionId, rec);
+      }
+      for (const rec of unfinished) {
+        if (!mergedMap.has(rec.sessionId)) {
+          mergedMap.set(rec.sessionId, rec);
+        }
+      }
+      for (const rec of mergedMap.values()) {
         let status = rec.status;
         let error = rec.error;
         let completedTs = rec.completedTs;
@@ -2782,11 +2859,14 @@ export class AgentReplayManager {
           abortController: new AbortController(),
           cancelRequested: false,
         };
-        this.sessions.set(entry.sessionId, entry);
+        if (this.sessions.size < this.maxSessions || mutated) {
+          this.sessions.set(entry.sessionId, entry);
+        }
         if (mutated) {
           this.persistSession(entry);
         }
       }
+      this.pruneHistory();
     }
   }
 
@@ -2802,7 +2882,7 @@ export class AgentReplayManager {
       if (s.status === "completed" || s.status === "cancelled" || s.status === "failed") {
         s.stepper?.dispose();
         this.sessions.delete(id);
-        this.store?.delete(id);
+        // Never physically delete persisted replay sessions from SQLite.
       }
     }
   }
@@ -2987,6 +3067,9 @@ export class AgentReplayManager {
         });
 
         try {
+          if (runIdx > 0) {
+            entry.activeRunTraces = [];
+          }
           while (true) {
             if (entry.cancelRequested || entry.abortController.signal.aborted || this.disposed) {
               throw new AgentReplayCancelledError();
@@ -3028,9 +3111,7 @@ export class AgentReplayManager {
                   });
 
             const trace = stepper.applyDecision(decision);
-            if (runIdx === 0) {
-              entry.activeRunTraces = [...entry.activeRunTraces, trace];
-            }
+            entry.activeRunTraces = [...entry.activeRunTraces, trace];
             const barFrac = prog.totalBars > 0 ? prog.barsProcessed / prog.totalBars : 0;
             entry.progress = {
               currentRunIndex: runIdx,
@@ -3040,6 +3121,9 @@ export class AgentReplayManager {
               totalBars: prog.totalBars,
               percent: Math.min(99, Math.round(((runIdx + barFrac) / plannedRuns) * 100)),
             };
+            if (runtimeRequest.driverMode === "llm_endpoint") {
+              this.persistSession(entry);
+            }
             if (prog.wakeupsProcessed % 4 === 0) {
               await new Promise<void>((resolve) => setImmediate(resolve));
             }
@@ -3085,6 +3169,14 @@ export class AgentReplayManager {
     if (entry.status !== "awaiting_decision" || !entry.stepper || !entry.pendingWakeup) {
       throw new AgentReplayConflictError(
         `Session ${sessionId} is ${entry.status}, not awaiting_decision`,
+      );
+    }
+    if (
+      rawDecision.expectedWakeupIndex !== undefined &&
+      rawDecision.expectedWakeupIndex !== entry.pendingWakeup.wakeupIndex
+    ) {
+      throw new AgentReplayConflictError(
+        `Wakeup index mismatch for session ${sessionId}: expected ${rawDecision.expectedWakeupIndex}, pending ${entry.pendingWakeup.wakeupIndex}`,
       );
     }
 
@@ -3133,25 +3225,44 @@ export class AgentReplayManager {
     return toSessionRecord(entry);
   }
 
-  listSessions(limit = 20): readonly AgentReplaySessionSummary[] {
-    const safeLimit = Math.max(1, Math.min(100, limit));
-    return Array.from(this.sessions.values())
+  listSessions(limit = 50, beforeCreatedTs?: number): readonly AgentReplaySessionSummary[] {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const merged = new Map<string, AgentReplaySessionSummary>();
+    if (this.store) {
+      for (const summary of this.store.listSummaries(safeLimit, beforeCreatedTs)) {
+        merged.set(summary.sessionId, summary);
+      }
+    }
+    for (const s of this.sessions.values()) {
+      if (beforeCreatedTs !== undefined && s.createdTs >= beforeCreatedTs) {
+        continue;
+      }
+      merged.set(s.sessionId, toSessionSummary(s));
+    }
+    return Array.from(merged.values())
       .sort((a, b) => b.createdTs - a.createdTs)
-      .slice(0, safeLimit)
-      .map(toSessionSummary);
+      .slice(0, safeLimit);
   }
 
   getSession(sessionId: string): AgentReplaySessionRecord {
     const entry = this.sessions.get(sessionId);
-    if (!entry) {
-      throw new AgentReplayNotFoundError(sessionId);
+    if (entry) {
+      return toSessionRecord(entry);
     }
-    return toSessionRecord(entry);
+    const stored = this.store?.getById(sessionId);
+    if (stored) {
+      return stored;
+    }
+    throw new AgentReplayNotFoundError(sessionId);
   }
 
   cancelSession(sessionId: string): AgentReplaySessionRecord {
     const entry = this.sessions.get(sessionId);
     if (!entry) {
+      const stored = this.store?.getById(sessionId);
+      if (stored) {
+        return stored;
+      }
       throw new AgentReplayNotFoundError(sessionId);
     }
     if (
