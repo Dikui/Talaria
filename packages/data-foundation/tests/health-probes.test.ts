@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
   buildAnomalyFingerprint,
+  isFundingSettlementRecord,
   NOOP_HEALTH_READER,
   type AnomalyListFilter,
   type AnomalyReportInput,
@@ -1153,6 +1154,9 @@ describe("Ticket 02 — Data Foundation health probes", () => {
       ["premium_index", "0.002", 1_700_000_005_000, undefined],
       ["funding_rate", "0.000125", 1_700_000_005_000, 1_700_028_800_000],
     ]);
+    const fundingRecord = collected.find((r) => r.kind === "funding_rate")!;
+    expect(fundingRecord.granularity).toBe("predicted");
+    expect(isFundingSettlementRecord(fundingRecord)).toBe(false);
 
     await feed.close();
   });

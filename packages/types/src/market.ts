@@ -186,6 +186,28 @@ export const DerivativeRecordSchema = z.object({
 
 export type DerivativeRecord = z.infer<typeof DerivativeRecordSchema>;
 
+/**
+ * Returns true when a derivative record represents a settled funding rate event
+ * rather than a live/predicted funding rate quote.
+ */
+export function isFundingSettlementRecord(
+  record: Pick<DerivativeRecord, "kind" | "granularity" | "tsEvent" | "nextFundingTs">,
+): boolean {
+  if (record.kind !== "funding_rate") {
+    return false;
+  }
+  if (record.granularity === "predicted" || record.granularity === "live") {
+    return false;
+  }
+  if (record.granularity === "settlement") {
+    return true;
+  }
+  if (record.nextFundingTs !== undefined && record.tsEvent < record.nextFundingTs) {
+    return false;
+  }
+  return true;
+}
+
 export interface MarketTickEvent {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -480,6 +502,7 @@ export const HistoricalRangeQueryOptionsSchema = z
     cutoffTs: z.number().int().nonnegative(),
     includeExecutionBars1m: z.boolean().optional(),
     includeDerivatives: z.boolean().optional(),
+    includeAllBarRevisions: z.boolean().optional(),
     derivativeKinds: z.array(DerivativeKindSchema).min(1).optional(),
     localOnly: z.boolean().optional(),
   })
@@ -496,6 +519,7 @@ export interface HistoricalRangeDataset {
   readonly endTs: number;
   readonly cutoffTs: number;
   readonly bars: readonly BarRecord[];
+  readonly barRevisions?: readonly BarRecord[];
   readonly executionBars1m: readonly BarRecord[];
   readonly fundingRates: readonly DerivativeRecord[];
   readonly markPrices: readonly DerivativeRecord[];

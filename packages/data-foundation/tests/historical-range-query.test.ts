@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertDecimalStr } from "@talaria/types";
-import { TalariaDataFoundation } from "../src/index.js";
+import { assertDecimalStr, type BarRecord } from "@talaria/types";
+import { ColdStore, HotStore, TalariaDataFoundation } from "../src/index.js";
 
 const tempDirs: string[] = [];
 const foundations: TalariaDataFoundation[] = [];
@@ -133,5 +133,275 @@ describe("TalariaDataFoundation.queryHistoricalRange", () => {
     expect(range.fundingRates).toHaveLength(1);
     expect(range.fundingRates[0]?.value).toBe("0.0001");
     expect(range.markPrices).toHaveLength(2);
+    expect(range.barRevisions).toBeUndefined();
+  });
+
+  it("exposes all bitemporal bar revisions ordered by tsAvailable ASC when includeAllBarRevisions is true", async () => {
+    const dataDir = makeTempDir();
+    const df = new TalariaDataFoundation({ dataDir });
+    foundations.push(df);
+
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    await df.promoteToArchivedDataset(instrumentId, "download_job");
+
+    const t0 = 1_700_000_400_000;
+    const t1 = t0 + 300_000;
+    const t2 = t0 + 900_000;
+    const t3 = t0 + 1_200_000;
+
+    // Bar at t0 has rev 1 (tsAvailable = t1, close = 50000) and rev 2 (tsAvailable = t2, close = 50555)
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t1,
+      open: assertDecimalStr("50000.0"),
+      high: assertDecimalStr("50200.0"),
+      low: assertDecimalStr("49900.0"),
+      close: assertDecimalStr("50000.0"),
+      volume: assertDecimalStr("100.000"),
+      isClosed: true,
+      revision: 1,
+    });
+    // Flush rev 1 to cold Parquet, keep rev 2 in hot SQLite to verify cold+hot union
+    await df.flushColdStore();
+
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t2,
+      open: assertDecimalStr("50000.0"),
+      high: assertDecimalStr("50600.0"),
+      low: assertDecimalStr("49900.0"),
+      close: assertDecimalStr("50555.0"),
+      volume: assertDecimalStr("120.000"),
+      isClosed: true,
+      revision: 2,
+    });
+    // Future revision beyond T2 (must not leak at cutoffTs = T2)
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t3,
+      open: assertDecimalStr("50000.0"),
+      high: assertDecimalStr("51000.0"),
+      low: assertDecimalStr("49900.0"),
+      close: assertDecimalStr("50999.0"),
+      volume: assertDecimalStr("150.000"),
+      isClosed: true,
+      revision: 3,
+    });
+    // Out-of-range bar before startTs (must be excluded)
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0 - 900_000,
+      tsAvailable: t1,
+      open: assertDecimalStr("49000.0"),
+      high: assertDecimalStr("49100.0"),
+      low: assertDecimalStr("48900.0"),
+      close: assertDecimalStr("49050.0"),
+      volume: assertDecimalStr("50.000"),
+      isClosed: true,
+      revision: 1,
+    });
+
+    // At cutoffTs = t1, only rev 1 is visible
+    const atT1 = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t2,
+      cutoffTs: t1,
+      includeAllBarRevisions: true,
+    });
+    expect(atT1.bars).toHaveLength(1);
+    expect(atT1.bars[0]?.close).toBe("50000");
+    expect(atT1.barRevisions?.map((b) => [b.tsEvent, b.tsAvailable, b.revision, b.close])).toEqual([
+      [t0, t1, 1, "50000"],
+    ]);
+
+    // At cutoffTs = t2, both rev 1 (50000) and rev 2 (50555) are returned ordered by tsAvailable ASC,
+    // while bars contains only the latest revision (50555)
+    const atT2 = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t2,
+      cutoffTs: t2,
+      includeAllBarRevisions: true,
+    });
+    expect(atT2.bars).toHaveLength(1);
+    expect(atT2.bars[0]?.close).toBe("50555");
+    expect(atT2.bars[0]?.revision).toBe(2);
+    expect(atT2.barRevisions?.map((b) => [b.tsEvent, b.tsAvailable, b.revision, b.close])).toEqual([
+      [t0, t1, 1, "50000"],
+      [t0, t2, 2, "50555"],
+    ]);
+
+    // Flushing rev 2 to cold Parquet keeps identical results
+    await df.flushColdStore();
+    const afterFlush = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t2,
+      cutoffTs: t2,
+      includeAllBarRevisions: true,
+    });
+    expect(afterFlush.bars.map((b) => [b.tsEvent, b.close])).toEqual([[t0, "50555"]]);
+    expect(afterFlush.barRevisions?.map((b) => [b.tsEvent, b.tsAvailable, b.revision, b.close])).toEqual([
+      [t0, t1, 1, "50000"],
+      [t0, t2, 2, "50555"],
+    ]);
+
+    // Empty window with includeAllBarRevisions: true returns []
+    const emptyRange = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t3 + 900_000,
+      endTs: t3 + 1_800_000,
+      cutoffTs: t3 + 1_800_000,
+      includeAllBarRevisions: true,
+    });
+    expect(emptyRange.bars).toEqual([]);
+    expect(emptyRange.barRevisions).toEqual([]);
+  });
+
+  it("supports includeAllBarRevisions on non-archived viewingCache path and deduplicates identical cold+hot revisions preferring hot", async () => {
+    // 1) Non-archived viewingCache path
+    const viewDir = makeTempDir();
+    const dfView = new TalariaDataFoundation({ dataDir: viewDir });
+    foundations.push(dfView);
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const instrument = dfView.instruments.get(instrumentId)!;
+    const t0 = 1_700_000_400_000;
+    const t1 = t0 + 300_000;
+    const t2 = t0 + 900_000;
+
+    const viewingCache = (
+      dfView as unknown as {
+        viewingCache: { appendBar: (bar: BarRecord) => number };
+      }
+    ).viewingCache;
+
+    viewingCache.appendBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t1,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50200"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50000"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+      revision: 1,
+    });
+    viewingCache.appendBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t2,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50600"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50555"),
+      volume: assertDecimalStr("12"),
+      isClosed: true,
+      revision: 2,
+    });
+
+    const viewRange = await dfView.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t2,
+      cutoffTs: t2,
+      includeAllBarRevisions: true,
+    });
+    expect(viewRange.bars).toHaveLength(1);
+    expect(viewRange.bars[0]?.close).toBe("50555");
+    expect(viewRange.barRevisions?.map((b) => [b.tsAvailable, b.revision, b.close])).toEqual([
+      [t1, 1, "50000"],
+      [t2, 2, "50555"],
+    ]);
+
+    // 2) ColdStore.queryRange deduplicates identical (tsEvent, tsAvailable, revision) preferring hot over cold
+    const storeDir = makeTempDir();
+    const hotStore = new HotStore(storeDir);
+    const coldStore = new ColdStore(storeDir);
+    try {
+      const coldBar: BarRecord = {
+        instrumentId,
+        timeframe: "15m",
+        tsEvent: t0,
+        tsAvailable: t1,
+        open: assertDecimalStr("50000"),
+        high: assertDecimalStr("50100"),
+        low: assertDecimalStr("49900"),
+        close: assertDecimalStr("50000"),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+        revision: 1,
+      };
+      hotStore.appendBar(coldBar);
+      const coldPart = await coldStore.exportBarsPartition(
+        instrument,
+        "15m",
+        "2023-11",
+        hotStore.readAllBarsForFlush(),
+        t1,
+      );
+      const hotOverride = {
+        rowId: 0,
+        revision: 1,
+        bar: {
+          ...coldBar,
+          close: assertDecimalStr("50123"),
+        },
+      };
+      const hotRev2 = {
+        rowId: 1,
+        revision: 2,
+        bar: {
+          ...coldBar,
+          tsAvailable: t2,
+          close: assertDecimalStr("50555"),
+          revision: 2,
+        },
+      };
+      const res = await coldStore.queryRange(
+        {
+          instrumentId,
+          timeframe: "15m",
+          startTs: t0,
+          endTs: t2,
+          cutoffTs: t2,
+          includeExecutionBars1m: false,
+          includeDerivatives: false,
+          includeAllBarRevisions: true,
+        },
+        instrument,
+        {
+          primaryBarPartitions: [coldPart],
+          execution1mPartitions: [],
+          derivPartitions: [],
+          hotPrimaryBars: [hotOverride, hotRev2],
+          hot1mBars: [],
+          hotDerivatives: [],
+        },
+      );
+      expect(res.bars.map((b) => b.close)).toEqual(["50555"]);
+      expect(res.barRevisions?.map((b) => [b.tsAvailable, b.revision, b.close])).toEqual([
+        [t1, 1, "50123"],
+        [t2, 2, "50555"],
+      ]);
+    } finally {
+      coldStore.close();
+      hotStore.close();
+    }
   });
 });

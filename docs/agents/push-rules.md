@@ -41,4 +41,5 @@ packages/gateway/tests/agent-replay-gateway.test.ts  (humanToken: started\.token
 packages/research/src/backtest/agent-replay-engine.ts  const \{ apiKey: _strippedKey, \.\.\.safeEndpoint \} = request\.llmEndpoint;$
 packages/research/tests/agent-replay-engine.test.ts  (apiKey: "sk-(super-secret-do-not-leak|persist-secret)",|expect\(JSON\.stringify\(created\)\)\.not\.toContain\("sk-super-secret-do-not-leak"\);)$
 packages/types/src/research.ts  apiKey: z\.string\(\)\.optional\(\),$
+apps/desktop/tests/subaccount-switch-race.test.tsx  humanToken: "test-token",$
 ```

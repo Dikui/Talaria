@@ -81,6 +81,24 @@ const FinDecimal = Decimal.clone({
   rounding: Decimal.ROUND_HALF_UP,
 });
 
+const TIMEFRAME_DURATION_MS: Record<Timeframe, number> = {
+  "1m": 60_000,
+  "3m": 3 * 60_000,
+  "5m": 5 * 60_000,
+  "15m": 15 * 60_000,
+  "30m": 30 * 60_000,
+  "1h": 3_600_000,
+  "2h": 2 * 3_600_000,
+  "4h": 4 * 3_600_000,
+  "6h": 6 * 3_600_000,
+  "8h": 8 * 3_600_000,
+  "12h": 12 * 3_600_000,
+  "1d": 86_400_000,
+  "3d": 3 * 86_400_000,
+  "1w": 7 * 86_400_000,
+  "1M": 30 * 86_400_000,
+};
+
 export { MAX_PINNED_COLLECTORS };
 
 export interface DeterministicCoreExecutionOptions {
@@ -385,6 +403,7 @@ export class DeterministicCore implements DeterministicCorePort {
     { readonly tsEvent: number; readonly high: DecimalStr; readonly low: DecimalStr }
   >();
   private readonly lastTriggerTsByAlert: Map<string, number>;
+  private readonly executionTickTimeframeByInstrument = new Map<string, Timeframe>();
   private readonly trackedViews = new Map<
     string,
     { readonly instrumentId: string; readonly timeframe: Timeframe; readonly cutoffTs: number }
@@ -2143,7 +2162,19 @@ export class DeterministicCore implements DeterministicCorePort {
 
       const triggered = await this.evaluateAlertsForTick(tick, projection);
       if (this.executionEngine) {
-        await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+        const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
+        if (
+          currentFinest === undefined ||
+          TIMEFRAME_DURATION_MS[tick.timeframe] <= TIMEFRAME_DURATION_MS[currentFinest]
+        ) {
+          if (
+            currentFinest === undefined ||
+            TIMEFRAME_DURATION_MS[tick.timeframe] < TIMEFRAME_DURATION_MS[currentFinest]
+          ) {
+            this.executionTickTimeframeByInstrument.set(tick.instrumentId, tick.timeframe);
+          }
+          await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+        }
       }
       const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
       const barClose = assertDecimalStr(tick.bar.close);

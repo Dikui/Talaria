@@ -64,9 +64,10 @@ import { createPluginReadonlyContext, findConfirmedSwingPivots } from "@talaria/
 import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
-import { BacktestEngine, computeAtrDecimal } from "./backtest-engine.js";
+import { BacktestEngine, applyFundingSettlementWindow, computeAtrDecimal } from "./backtest-engine.js";
 import { BacktestMatchingAdapter } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
+import { PitBarTimeline } from "./pit-timeline.js";
 
 const DEFAULT_MAX_REPLAY_SESSIONS = 50;
 const ANONYMIZED_EPOCH_START_MS = 946_684_800_000; // 2000-01-01T00:00:00.000Z
@@ -594,6 +595,7 @@ export class AgentReplayRunStepper {
   private planSeq = 0;
   private wakeupCount = 0;
   private pendingBarIndex: number | null = null;
+  private pendingVisibleBars: readonly BarRecord[] | null = null;
   private pendingWakeup: AgentReplayWakeupPacket | null = null;
   private pendingTriggerReason = "";
   private finalizedResult: AgentReplayRunResult | null = null;
@@ -616,6 +618,8 @@ export class AgentReplayRunStepper {
   private turnoverNotional = dec("0");
   private peakEq: ReturnType<typeof dec>;
   private readonly firstClose: DecimalStr;
+  private readonly pitTimeline: PitBarTimeline;
+  private readonly hasDelayedBarRevisions: boolean;
   private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
   private readonly htfTf: Timeframe | null;
   private readonly htfBars: readonly BarRecord[];
@@ -684,29 +688,49 @@ export class AgentReplayRunStepper {
     this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
     this.orderLatencyMs = params.request.orderLatencyMs ?? 1000;
 
-    this.baseRegimeByTs = computeCausalRegimeMap(
-      this.registry,
-      this.dataset.bars,
-      this.dataset.instrument,
-      this.request.timeframe,
-    );
+    this.pitTimeline = new PitBarTimeline(this.dataset.bars, this.dataset.barRevisions);
+    this.hasDelayedBarRevisions = this.pitTimeline.hasDelayedRevisions(this.request.timeframe);
     this.htfTf = resolveHigherTimeframe(this.request.timeframe);
-    this.htfBars = this.htfTf
-      ? aggregateClosedHigherTfBars(
-          this.dataset.bars,
-          this.request.timeframe,
-          this.htfTf,
-        )
-      : [];
-    this.htfRegimeByTs =
-      this.htfTf && this.htfBars.length > 0
-        ? computeCausalRegimeMap(
-            this.registry,
-            this.htfBars,
-            this.dataset.instrument,
+    if (!this.hasDelayedBarRevisions) {
+      this.baseRegimeByTs = computeCausalRegimeMap(
+        this.registry,
+        this.dataset.bars,
+        this.dataset.instrument,
+        this.request.timeframe,
+      );
+      this.htfBars = this.htfTf
+        ? aggregateClosedHigherTfBars(
+            this.dataset.bars,
+            this.request.timeframe,
             this.htfTf,
           )
-        : new Map<number, AgentReplayRegimeContext>();
+        : [];
+      this.htfRegimeByTs =
+        this.htfTf && this.htfBars.length > 0
+          ? computeCausalRegimeMap(
+              this.registry,
+              this.htfBars,
+              this.dataset.instrument,
+              this.htfTf,
+            )
+          : new Map<number, AgentReplayRegimeContext>();
+    } else {
+      this.baseRegimeByTs = new Map<number, AgentReplayRegimeContext>();
+      this.htfBars = [];
+      this.htfRegimeByTs = new Map<number, AgentReplayRegimeContext>();
+    }
+  }
+
+  private resolveVisibleBarsAt(barIndex: number, barEndTs: number): readonly BarRecord[] {
+    const curBar = this.dataset.bars[barIndex]!;
+    if (this.hasDelayedBarRevisions) {
+      return this.pitTimeline
+        .getVisibleBarsUpTo(barEndTs, curBar.tsEvent)
+        .filter((b) => b.tsAvailable <= barEndTs);
+    }
+    return this.dataset.bars
+      .slice(0, barIndex + 1)
+      .filter((b) => b.tsAvailable <= barEndTs);
   }
 
   private nextCid(prefix: string): string {
@@ -761,42 +785,21 @@ export class AgentReplayRunStepper {
   }
 
   private applyFundingWindow(maxTs: number, settleTs: number): void {
-    const fundingRates = this.dataset.fundingRates;
-    while (
-      this.fundingIdx < fundingRates.length &&
-      fundingRates[this.fundingIdx]!.tsEvent <= maxTs
-    ) {
-      const fr = fundingRates[this.fundingIdx]!;
-      this.fundingIdx += 1;
-      this.latestFundingRate = fr.value;
-      for (const round of this.ledger.listRounds({
-        subAccountId: this.subAccount.subAccountId,
-        activeOnly: true,
-      })) {
-        if (dec(round.currentQty).lte("0")) continue;
-        const notional = dec(round.currentQty).times(dec(this.latestMarkPrice));
-        const rawPayment = notional.times(dec(fr.value));
-        const signedCashflow =
-          round.direction === "long" ? rawPayment.negated() : rawPayment;
-        this.ledger.bookFunding({
-          transferId: `arfund-${round.roundId}-${fr.tsEvent}`,
-          subAccountId: this.subAccount.subAccountId,
-          venue: this.subAccount.venue,
-          asset: this.subAccount.quoteAsset,
-          roundId: round.roundId,
-          amount: fmtDec(signedCashflow),
-          tsUtc: settleTs,
-        });
-        this.ledger.saveRound(
-          {
-            ...round,
-            netFunding: fmtDec(dec(round.netFunding).plus(signedCashflow)),
-          },
-          settleTs,
-        );
-        this.totalNetFunding = this.totalNetFunding.plus(signedCashflow);
-      }
-    }
+    const res = applyFundingSettlementWindow({
+      ledger: this.ledger,
+      subAccount: this.subAccount,
+      fundingRates: this.dataset.fundingRates,
+      fundingIdx: this.fundingIdx,
+      maxTs,
+      settleTs,
+      latestMarkPrice: this.latestMarkPrice,
+      transferIdPrefix: "arfund",
+      onRecordSeen: (fr) => {
+        this.latestFundingRate = fr.value;
+      },
+    });
+    this.fundingIdx = res.nextFundingIdx;
+    this.totalNetFunding = this.totalNetFunding.plus(res.netFundingDelta);
   }
 
   private submitProtectiveOrders(round: PositionRound, eligibleTs: number): void {
@@ -1236,23 +1239,29 @@ export class AgentReplayRunStepper {
     this.applyFundingWindow(execCloseTs, execCloseTs);
   }
 
-  private collectPluginSignalsAtBar(barIndex: number): readonly {
+  private collectPluginSignalsAtBar(
+    visibleBars: readonly BarRecord[],
+    cutoffTs: number,
+  ): readonly {
     readonly pluginId: string;
     readonly direction: TradeDirection;
     readonly title: string;
   }[] {
-    const bar = this.dataset.bars[barIndex]!;
+    if (visibleBars.length === 0) {
+      return [];
+    }
     const out: Array<{
       readonly pluginId: string;
       readonly direction: TradeDirection;
       readonly title: string;
     }> = [];
     const sig = this.backtestEngine.evaluateBarSignalAt({
-      bars: this.dataset.bars,
-      barIndex,
+      bars: visibleBars,
+      barIndex: visibleBars.length - 1,
       instrument: this.dataset.instrument,
       strategy: this.request.strategy,
       conditionPlan: this.conditionPlan,
+      cutoffTs,
     });
     if (sig) {
       out.push({
@@ -1263,7 +1272,6 @@ export class AgentReplayRunStepper {
     } else if (this.request.strategy.pluginId) {
       // No signal on this bar
     }
-    void bar;
     return out;
   }
 
@@ -1276,8 +1284,8 @@ export class AgentReplayRunStepper {
   }
 
   private buildWakeupPacket(params: {
-    readonly barIndex: number;
     readonly barEndTs: number;
+    readonly visibleBars: readonly BarRecord[];
     readonly triggerReason: string;
     readonly pluginSignals: readonly {
       readonly pluginId: string;
@@ -1285,10 +1293,10 @@ export class AgentReplayRunStepper {
       readonly title: string;
     }[];
   }): AgentReplayWakeupPacket {
-    const { barIndex, barEndTs, triggerReason, pluginSignals } = params;
-    const allBars = this.dataset.bars;
-    const curBar = allBars[barIndex]!;
-    const recentSlice = allBars.slice(Math.max(0, barIndex - 19), barIndex + 1);
+    const { barEndTs, visibleBars, triggerReason, pluginSignals } = params;
+    const visibleBarIndex = visibleBars.length - 1;
+    const curBar = visibleBars[visibleBarIndex]!;
+    const recentSlice = visibleBars.slice(Math.max(0, visibleBars.length - 20));
     const recentBars: AgentReplayWakeupBar[] = recentSlice.map((b) => ({
       displayTs: this.transform.toDisplayTs(barCloseTs(b.tsEvent, this.request.timeframe)),
       open: this.transform.toDisplayPrice(b.open),
@@ -1298,7 +1306,7 @@ export class AgentReplayRunStepper {
       volume: b.volume,
     }));
 
-    const atr14Real = computeAtrDecimal(allBars, barIndex, 14);
+    const atr14Real = computeAtrDecimal(visibleBars, visibleBarIndex, 14);
     const displayCurrentPrice = this.transform.toDisplayPrice(curBar.close);
     const displayMarkPrice = this.transform.toDisplayPrice(this.latestMarkPrice);
     const displayAtr14 = this.transform.toDisplayPrice(atr14Real);
@@ -1340,27 +1348,62 @@ export class AgentReplayRunStepper {
       };
     }
 
-    const marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
+    let marketRegime: AgentReplayRegimeContext | undefined;
     let higherTfRegime: AgentReplayRegimeContext | undefined;
-    if (this.htfTf !== null && this.htfBars.length > 0 && this.htfRegimeByTs.size > 0) {
-      let latestClosedHtf: BarRecord | null = null;
-      for (const hb of this.htfBars) {
-        if (barCloseTs(hb.tsEvent, this.htfTf) <= barEndTs && hb.tsAvailable <= barEndTs) {
-          latestClosedHtf = hb;
-        } else if (hb.tsEvent > barEndTs) {
-          break;
+    let htfBarsForLevels: readonly BarRecord[] = this.htfBars;
+
+    if (!this.hasDelayedBarRevisions) {
+      marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
+      if (this.htfTf !== null && this.htfBars.length > 0 && this.htfRegimeByTs.size > 0) {
+        let latestClosedHtf: BarRecord | null = null;
+        for (const hb of this.htfBars) {
+          if (barCloseTs(hb.tsEvent, this.htfTf) <= barEndTs && hb.tsAvailable <= barEndTs) {
+            latestClosedHtf = hb;
+          } else if (hb.tsEvent > barEndTs) {
+            break;
+          }
+        }
+        if (latestClosedHtf) {
+          higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
         }
       }
-      if (latestClosedHtf) {
-        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
+    } else {
+      const causalBaseRegime = computeCausalRegimeMap(
+        this.registry,
+        visibleBars,
+        this.dataset.instrument,
+        this.request.timeframe,
+      );
+      marketRegime = causalBaseRegime.get(curBar.tsEvent);
+      if (this.htfTf !== null) {
+        const causalHtfBars = aggregateClosedHigherTfBars(
+          visibleBars,
+          this.request.timeframe,
+          this.htfTf,
+        ).filter(
+          (hb) => barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs && hb.tsAvailable <= barEndTs,
+        );
+        htfBarsForLevels = causalHtfBars;
+        if (causalHtfBars.length > 0) {
+          const causalHtfRegime = computeCausalRegimeMap(
+            this.registry,
+            causalHtfBars,
+            this.dataset.instrument,
+            this.htfTf,
+          );
+          const latestClosedHtf = causalHtfBars[causalHtfBars.length - 1]!;
+          higherTfRegime = causalHtfRegime.get(latestClosedHtf.tsEvent);
+        }
+      } else {
+        htfBarsForLevels = [];
       }
     }
 
     const keyLevels = extractCausalKeyLevels({
-      baseBars: allBars,
-      barIndex,
+      baseBars: visibleBars,
+      barIndex: visibleBarIndex,
       baseTf: this.request.timeframe,
-      htfBars: this.htfBars,
+      htfBars: htfBarsForLevels,
       htfTf: this.htfTf,
       barEndTs,
       curPrice: curBar.close,
@@ -1657,6 +1700,26 @@ export class AgentReplayRunStepper {
       const i = this.currentBarIndex;
       const bar = allBars[i]!;
       const barEndTs = barCloseTs(bar.tsEvent, this.request.timeframe);
+      const canWakeHere =
+        this.wakeupCount < this.maxWakeups &&
+        i >= this.warmupBars &&
+        i < allBars.length - 1;
+      const visibleBarsForBar =
+        this.hasDelayedBarRevisions || canWakeHere
+          ? this.resolveVisibleBarsAt(i, barEndTs)
+          : [];
+      const lastVisibleBar =
+        visibleBarsForBar.length > 0
+          ? visibleBarsForBar[visibleBarsForBar.length - 1]
+          : undefined;
+      const decisionBar =
+        lastVisibleBar &&
+        lastVisibleBar.tsEvent === bar.tsEvent &&
+        lastVisibleBar.isClosed &&
+        lastVisibleBar.tsAvailable <= barEndTs
+          ? lastVisibleBar
+          : undefined;
+      const settlementBar = decisionBar ?? bar;
 
       let processed1m = 0;
       while (
@@ -1673,7 +1736,7 @@ export class AgentReplayRunStepper {
         processed1m += 1;
       }
       if (processed1m === 0) {
-        this.processSettlementOnSubBar(bar, barEndTs);
+        this.processSettlementOnSubBar(settlementBar, barEndTs);
       }
 
       const curEq = this.getCurrentEquity(this.latestMarkPrice);
@@ -1683,7 +1746,7 @@ export class AgentReplayRunStepper {
         ? dd.dividedBy(this.peakEq).times(dec("100"))
         : dec("0");
       const benchEq = dec(this.initialCapital).times(
-        dec(bar.close).dividedBy(dec(this.firstClose)),
+        dec(settlementBar.close).dividedBy(dec(this.firstClose)),
       );
       this.equityCurve.push({
         tsEvent: barEndTs,
@@ -1693,15 +1756,10 @@ export class AgentReplayRunStepper {
         benchmarkEquity: fmtDec(benchEq),
       });
 
-      const eligibleForDecision =
-        this.wakeupCount < this.maxWakeups &&
-        i >= this.warmupBars &&
-        i < allBars.length - 1 &&
-        bar.isClosed &&
-        bar.tsAvailable <= barEndTs;
+      const eligibleForDecision = canWakeHere && decisionBar !== undefined;
 
       if (eligibleForDecision) {
-        const pluginSignals = this.collectPluginSignalsAtBar(i);
+        const pluginSignals = this.collectPluginSignalsAtBar(visibleBarsForBar, barEndTs);
         const isStrideBar = (i - this.warmupBars) % this.decisionStrideBars === 0;
         const hasPluginSignal = pluginSignals.length > 0;
         const shouldWake =
@@ -1720,12 +1778,13 @@ export class AgentReplayRunStepper {
               ? `POSITION_CHECKPOINT (stride=${this.decisionStrideBars})`
               : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
           const packet = this.buildWakeupPacket({
-            barIndex: i,
             barEndTs,
+            visibleBars: visibleBarsForBar,
             triggerReason,
             pluginSignals,
           });
           this.pendingBarIndex = i;
+          this.pendingVisibleBars = visibleBarsForBar;
           this.pendingWakeup = packet;
           this.pendingTriggerReason = triggerReason;
           return { done: false, wakeup: packet };
@@ -1751,8 +1810,11 @@ export class AgentReplayRunStepper {
     const decision = AgentReplayDecisionInputSchema.parse(rawDecision);
     const barIndex = this.pendingBarIndex;
     const wakeup = this.pendingWakeup;
-    const bar = this.dataset.bars[barIndex]!;
-    const barEndTs = barCloseTs(bar.tsEvent, this.request.timeframe);
+    const rawBar = this.dataset.bars[barIndex]!;
+    const barEndTs = barCloseTs(rawBar.tsEvent, this.request.timeframe);
+    const visibleBars = this.pendingVisibleBars ?? this.resolveVisibleBarsAt(barIndex, barEndTs);
+    const bar = visibleBars[visibleBars.length - 1] ?? rawBar;
+    const visibleBarIndex = Math.max(0, visibleBars.length - 1);
 
     const thinkingMs = decision.thinkingLatencyMs ?? this.baseThinkingLatencyMs;
     const effectiveLatencyMs = thinkingMs + this.orderLatencyMs;
@@ -1788,8 +1850,8 @@ export class AgentReplayRunStepper {
         const defaultStops = this.backtestEngine.resolveStopsAndTargets({
           direction,
           refPrice: entryPrice,
-          bars: this.dataset.bars,
-          barIndex,
+          bars: visibleBars,
+          barIndex: visibleBarIndex,
           instrument: this.dataset.instrument,
           strategy: this.request.strategy,
           signal: { direction },
@@ -2103,6 +2165,7 @@ export class AgentReplayRunStepper {
     };
     this.traces.push(trace);
     this.pendingBarIndex = null;
+    this.pendingVisibleBars = null;
     this.pendingWakeup = null;
     this.pendingTriggerReason = "";
     this.currentBarIndex += 1;

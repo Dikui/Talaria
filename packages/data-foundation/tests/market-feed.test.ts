@@ -9,7 +9,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertDecimalStr, type DerivativeRecord, type MarketTickEvent } from "@talaria/types";
+import {
+  assertDecimalStr,
+  isFundingSettlementRecord,
+  type DerivativeRecord,
+  type MarketTickEvent,
+} from "@talaria/types";
 import {
   CcxtBinanceUsdmFeed,
   FileInstrumentCatalog,
@@ -300,6 +305,9 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       ["mark_price", "50055.25"],
       ["funding_rate", "0.00015"],
     ]);
+    const liveFunding = collected.find((r) => r.kind === "funding_rate")!;
+    expect(liveFunding.granularity).toBe("predicted");
+    expect(isFundingSettlementRecord(liveFunding)).toBe(false);
     expect(foundation.getHotStats().hotDerivativeCount).toBe(0);
     expect(foundation.getViewingCacheStats().derivativeCount).toBe(2);
 
@@ -890,5 +898,102 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       `open_interest_value:${baseBucket + bucketMs}`,
       `top_long_short_position_ratio:${baseBucket + bucketMs}`,
     ]);
+  });
+
+  it("distinguishes predicted vs settlement funding_rate records via isFundingSettlementRecord", async () => {
+    // 1) Direct predicate coverage including Binance historical settlement with nextFundingTs > tsEvent
+    expect(
+      isFundingSettlementRecord({
+        kind: "mark_price",
+        granularity: "settlement",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: "predicted",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: 1_700_000_000_000,
+      }),
+    ).toBe(false);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: "live",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: "settlement",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: 1_700_028_800_000,
+      }),
+    ).toBe(true);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: "8h",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: 1_700_028_800_000,
+      }),
+    ).toBe(false);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: "8h",
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      isFundingSettlementRecord({
+        kind: "funding_rate",
+        granularity: undefined,
+        tsEvent: 1_700_000_000_000,
+        nextFundingTs: 1_700_000_000_000,
+      }),
+    ).toBe(true);
+
+    // 2) Historical Binance /fapi/v1/fundingRate attaches latestNextFundingTs > tsEvent but granularity = "settlement"
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const settledTs = 1_700_000_000_000;
+    const latestNextTs = 1_700_057_600_000;
+
+    const httpFeed = new CcxtBinanceUsdmFeed({
+      now: () => 1_700_028_900_000,
+      fetchFn: async (url) => ({
+        ok: true,
+        status: 200,
+        async json() {
+          if (url.includes("/fapi/v1/premiumIndex")) {
+            return { nextFundingTime: latestNextTs };
+          }
+          if (url.includes("/fapi/v1/fundingRate")) {
+            return [{ fundingTime: settledTs, fundingRate: "0.00025" }];
+          }
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+    });
+
+    const histDerivs = await httpFeed.fetchHistoricalDerivatives(btc, ["funding_rate"], {
+      sinceTs: settledTs - 1_000,
+      untilTs: settledTs + 1_000,
+    });
+    expect(histDerivs).toHaveLength(1);
+    expect(histDerivs[0]?.granularity).toBe("settlement");
+    expect(histDerivs[0]?.nextFundingTs).toBe(latestNextTs);
+    expect(isFundingSettlementRecord(histDerivs[0]!)).toBe(true);
+    await httpFeed.close();
   });
 });

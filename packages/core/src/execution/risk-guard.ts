@@ -41,6 +41,9 @@ export interface EvaluateRiskInput {
   readonly principal: Principal;
   readonly marketPrice: DecimalStr;
   readonly markPrice?: DecimalStr;
+  readonly markPricesByInstrument?:
+    | ReadonlyMap<string, DecimalStr>
+    | Readonly<Record<string, DecimalStr>>;
   readonly nowTs: number;
   readonly ledger: TwoPhaseLedger;
   readonly healthReader: HealthReader;
@@ -194,6 +197,25 @@ function computeRoundOpenRiskR(
   return riskAmt.dividedBy(oneR);
 }
 
+function lookupMarkPrice(
+  markPricesByInstrument:
+    | ReadonlyMap<string, DecimalStr>
+    | Readonly<Record<string, DecimalStr>>
+    | undefined,
+  instrumentId: string,
+): DecimalStr | undefined {
+  if (!markPricesByInstrument) {
+    return undefined;
+  }
+  if (typeof (markPricesByInstrument as ReadonlyMap<string, DecimalStr>).get === "function") {
+    return (markPricesByInstrument as ReadonlyMap<string, DecimalStr>).get(instrumentId);
+  }
+  const record = markPricesByInstrument as Readonly<Record<string, DecimalStr>>;
+  return Object.prototype.hasOwnProperty.call(record, instrumentId)
+    ? record[instrumentId]
+    : undefined;
+}
+
 export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   const {
     plan,
@@ -292,7 +314,10 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   for (const r of activeRounds) {
     const qty = dec(r.currentQty);
     if (qty.gt("0")) {
-      const refPx = r.instrumentId === instrument.instrumentId ? markPrice : r.entryAvgPrice;
+      const refPx =
+        r.instrumentId === instrument.instrumentId
+          ? markPrice
+          : (lookupMarkPrice(input.markPricesByInstrument, r.instrumentId) ?? r.entryAvgPrice);
       totalUnrealized = totalUnrealized.plus(
         dec(
           calculateUnrealizedPnl({
@@ -312,7 +337,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   }
   const equityStr = fmtDec(equityDec);
 
-  const stats = ledger.getSubAccountRiskStats(subAccount.subAccountId);
+  const stats = ledger.getSubAccountRiskStats(subAccount.subAccountId, nowTs);
   if (stats.consecutiveLosses >= subAccount.maxConsecutiveLosses) {
     return deny(
       1,

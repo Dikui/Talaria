@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import {
   SYSTEM_TRADING_MODES,
@@ -84,10 +84,36 @@ export function ExecutionAccountPanel({
   const [ticketBusy, setTicketBusy] = useState(false);
   const [ticketStatus, setTicketStatus] = useState<string | null>(null);
 
-  const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
+  const activeSubAccountIdRef = useRef(activeSubAccountId);
+  activeSubAccountIdRef.current = activeSubAccountId;
+  const prevSubAccountIdRef = useRef(activeSubAccountId);
+  useEffect(() => {
+    if (prevSubAccountIdRef.current !== activeSubAccountId) {
+      prevSubAccountIdRef.current = activeSubAccountId;
+      setPendingWiden(null);
+      setStopInputs({});
+      setTicketSizing(null);
+      setTicketStatus(null);
+      setInterventionError(null);
+    }
+  }, [activeSubAccountId]);
+
+  const scopedExecutionRounds = executionRounds.filter((r) => r.subAccountId === activeSubAccountId);
+  const scopedSummary =
+    accountSummary?.config.subAccountId === activeSubAccountId ? accountSummary : null;
+  const scopedLedgerTransfers = ledgerTransfers.filter(
+    (tr) => tr.subAccountId === activeSubAccountId,
+  );
+  const scopedTradeJournalEntries = tradeJournalEntries.filter(
+    (entry) => entry.subAccountId === activeSubAccountId,
+  );
+  const scopedTradeJournalSummary =
+    tradeJournalSummary?.subAccountId === activeSubAccountId ? tradeJournalSummary : null;
+
+  const ledgerSeq = scopedSummary?.ledgerSeq ?? 0;
   const selectedSubAccount =
     subAccounts.find((sa) => sa.subAccountId === activeSubAccountId) ??
-    accountSummary?.config ??
+    scopedSummary?.config ??
     null;
   const autonomyMode = selectedSubAccount
     ? resolveSubAccountAutonomyMode(selectedSubAccount)
@@ -135,6 +161,7 @@ export function ExecutionAccountPanel({
     },
   ) => {
     if (!interveneExecution) return;
+    if (round.subAccountId !== activeSubAccountId) return;
     setInterventionError(null);
     try {
       await interveneExecution({
@@ -189,12 +216,13 @@ export function ExecutionAccountPanel({
 
   const handlePreviewTicket = async () => {
     if (!previewPositionSizing || ticketBusy) return;
+    const targetSub = activeSubAccountId;
     setTicketBusy(true);
     setTicketStatus(null);
     setInterventionError(null);
     try {
       const decision = await previewPositionSizing({
-        subAccountId: activeSubAccountId,
+        subAccountId: targetSub,
         instrumentId,
         direction: ticketDir,
         entryPrice: assertDecimalStr(ticketEntry.trim() || defaultClose),
@@ -203,10 +231,12 @@ export function ExecutionAccountPanel({
         sizingMode: "r_unit",
         rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
         leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
-        marginMode: accountSummary?.config.marginMode ?? "isolated",
+        marginMode: scopedSummary?.config.marginMode ?? selectedSubAccount?.marginMode ?? "isolated",
       });
+      if (activeSubAccountIdRef.current !== targetSub) return;
       setTicketSizing(decision);
     } catch (error) {
+      if (activeSubAccountIdRef.current !== targetSub) return;
       setInterventionError(error instanceof Error ? error.message : String(error));
     } finally {
       setTicketBusy(false);
@@ -215,6 +245,7 @@ export function ExecutionAccountPanel({
 
   const handleCreateTicketDraft = async () => {
     if (!submitTradePlanDraft || ticketBusy) return;
+    const targetSub = activeSubAccountId;
     setTicketBusy(true);
     setTicketStatus(null);
     setInterventionError(null);
@@ -227,7 +258,7 @@ export function ExecutionAccountPanel({
         title: `${ticketDir.toUpperCase()} ${instrumentId} (${ticketRUnit}% R)`,
         rationale: "Created from Execution Sizing Ticket",
         payload: {
-          subAccountId: activeSubAccountId,
+          subAccountId: targetSub,
           instrumentId,
           direction: ticketDir,
           entryType: "MARKET",
@@ -237,12 +268,14 @@ export function ExecutionAccountPanel({
           sizingMode: "r_unit",
           rUnitPct: assertDecimalStr(ticketRUnit.trim() || "1"),
           leverage: Math.max(1, Number.parseInt(ticketLeverage, 10) || 10),
-          marginMode: accountSummary?.config.marginMode ?? "isolated",
+          marginMode: scopedSummary?.config.marginMode ?? selectedSubAccount?.marginMode ?? "isolated",
           validUntilTs: Date.now() + 30 * 60_000,
         },
       });
+      if (activeSubAccountIdRef.current !== targetSub) return;
       setTicketStatus(bu.ticket.draftCreatedMsg);
     } catch (error) {
+      if (activeSubAccountIdRef.current !== targetSub) return;
       setInterventionError(error instanceof Error ? error.message : String(error));
     } finally {
       setTicketBusy(false);
@@ -353,7 +386,7 @@ export function ExecutionAccountPanel({
           </div>
         )}
 
-        {accountSummary && (
+        {scopedSummary && (
           <div
             className="item-card mono-small"
             data-testid="execution-account-summary"
@@ -364,35 +397,35 @@ export function ExecutionAccountPanel({
               gap: "4px 10px",
             }}
           >
-            <div title={accountSummary.equity}>
+            <div title={scopedSummary.equity}>
               {ep.equityLabel}:{" "}
-              <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
-              {accountSummary.config.quoteAsset}
+              <strong>{formatReadableDecimal(scopedSummary.equity, 2)}</strong>{" "}
+              {scopedSummary.config.quoteAsset}
             </div>
-            <div title={accountSummary.balances.ASSET_AVAILABLE ?? "0"}>
+            <div title={scopedSummary.balances.ASSET_AVAILABLE ?? "0"}>
               {ep.availableLabel}:{" "}
               <strong>
-                {formatReadableDecimal(accountSummary.balances.ASSET_AVAILABLE ?? "0", 2)}
+                {formatReadableDecimal(scopedSummary.balances.ASSET_AVAILABLE ?? "0", 2)}
               </strong>
             </div>
-            <div title={accountSummary.balances.ASSET_PENDING_RESERVE ?? "0"}>
+            <div title={scopedSummary.balances.ASSET_PENDING_RESERVE ?? "0"}>
               {ep.pendingReserveLabel}:{" "}
               <strong>
-                {formatReadableDecimal(accountSummary.balances.ASSET_PENDING_RESERVE ?? "0", 2)}
+                {formatReadableDecimal(scopedSummary.balances.ASSET_PENDING_RESERVE ?? "0", 2)}
               </strong>
             </div>
-            <div title={accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0"}>
+            <div title={scopedSummary.balances.ASSET_MARGIN_LOCKED ?? "0"}>
               {ep.lockedMarginLabel}:{" "}
               <strong>
-                {formatReadableDecimal(accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0", 2)}
+                {formatReadableDecimal(scopedSummary.balances.ASSET_MARGIN_LOCKED ?? "0", 2)}
               </strong>
             </div>
-            <div title={`${accountSummary.compositeLeverage}x`}>
+            <div title={`${scopedSummary.compositeLeverage}x`}>
               {ep.compositeLeverageLabel}:{" "}
-              <strong>{formatReadableDecimal(accountSummary.compositeLeverage, 2)}x</strong>
+              <strong>{formatReadableDecimal(scopedSummary.compositeLeverage, 2)}x</strong>
             </div>
             <div>
-              {ep.lossStreakLabel}: <strong>{accountSummary.consecutiveLosses}</strong>
+              {ep.lossStreakLabel}: <strong>{scopedSummary.consecutiveLosses}</strong>
             </div>
           </div>
         )}
@@ -430,16 +463,16 @@ export function ExecutionAccountPanel({
         <section className="panel-section" data-testid="execution-rounds-section">
           <div className="section-header">
             <h3>{ep.activeRoundsTitle}</h3>
-            <span className="muted-count">{executionRounds.length}</span>
+            <span className="muted-count">{scopedExecutionRounds.length}</span>
           </div>
 
-          {executionRounds.length === 0 ? (
+          {scopedExecutionRounds.length === 0 ? (
             <div className="empty-state empty-state-compact" data-testid="execution-empty-rounds">
               <span>{ep.emptyRounds}</span>
             </div>
           ) : (
             <div className="card-stack">
-              {executionRounds.map((round) => {
+              {scopedExecutionRounds.map((round) => {
                 const isClosed =
                   round.status === "CLOSED" ||
                   round.status === "CANCELLED" ||
@@ -596,15 +629,15 @@ export function ExecutionAccountPanel({
         <section className="panel-section" data-testid="execution-ledger-list">
           <div className="section-header">
             <h3>{ep.ledgerTransfersTitle}</h3>
-            <span className="muted-count">{ledgerTransfers.length}</span>
+            <span className="muted-count">{scopedLedgerTransfers.length}</span>
           </div>
-          {ledgerTransfers.length === 0 ? (
+          {scopedLedgerTransfers.length === 0 ? (
             <div className="empty-state empty-state-compact">
               <span>{ep.emptyLedger}</span>
             </div>
           ) : (
             <div className="card-stack">
-              {ledgerTransfers.map((tr) => (
+              {scopedLedgerTransfers.map((tr) => (
                 <article
                   key={tr.transferId}
                   className="item-card mono-small"
@@ -630,7 +663,7 @@ export function ExecutionAccountPanel({
           <div className="section-header">
             <h3>{ep.journalSummaryTitle}</h3>
           </div>
-          {tradeJournalSummary && (
+          {scopedTradeJournalSummary && (
             <div
               className="item-card mono-small"
               data-testid="execution-journal-summary"
@@ -639,39 +672,39 @@ export function ExecutionAccountPanel({
               <div className="item-row">
                 <span>
                   <ShieldCheck size={12} aria-hidden="true" /> {ep.compliantLabel}:{" "}
-                  <strong>{tradeJournalSummary.compliantTrades}</strong> / {tradeJournalSummary.totalTrades}
+                  <strong>{scopedTradeJournalSummary.compliantTrades}</strong> / {scopedTradeJournalSummary.totalTrades}
                 </span>
                 <span
                   className="is-up"
-                  title={`${tradeJournalSummary.compliantPnl} (${tradeJournalSummary.compliantTotalR}R)`}
+                  title={`${scopedTradeJournalSummary.compliantPnl} (${scopedTradeJournalSummary.compliantTotalR}R)`}
                 >
-                  {ep.compliantPnlLabel}: {formatReadableDecimal(tradeJournalSummary.compliantPnl, 2)} (
-                  {formatReadableDecimal(tradeJournalSummary.compliantTotalR, 2)}R)
+                  {ep.compliantPnlLabel}: {formatReadableDecimal(scopedTradeJournalSummary.compliantPnl, 2)} (
+                  {formatReadableDecimal(scopedTradeJournalSummary.compliantTotalR, 2)}R)
                 </span>
               </div>
               <div className="item-row" style={{ marginTop: 4 }}>
                 <span>
                   <ShieldAlert size={12} aria-hidden="true" /> {ep.violationLabel}:{" "}
-                  <strong>{tradeJournalSummary.violationTrades}</strong>
+                  <strong>{scopedTradeJournalSummary.violationTrades}</strong>
                 </span>
                 <span
                   className="is-down"
-                  title={`${tradeJournalSummary.violationPnl} / ${tradeJournalSummary.totalComplianceLeakageR}R`}
+                  title={`${scopedTradeJournalSummary.violationPnl} / ${scopedTradeJournalSummary.totalComplianceLeakageR}R`}
                 >
-                  {ep.violationPnlLabel}: {formatReadableDecimal(tradeJournalSummary.violationPnl, 2)} ·{" "}
+                  {ep.violationPnlLabel}: {formatReadableDecimal(scopedTradeJournalSummary.violationPnl, 2)} ·{" "}
                   {ep.rLeakageLabel}:{" "}
-                  {formatReadableDecimal(tradeJournalSummary.totalComplianceLeakageR, 2)}R
+                  {formatReadableDecimal(scopedTradeJournalSummary.totalComplianceLeakageR, 2)}R
                 </span>
               </div>
             </div>
           )}
-          {tradeJournalEntries.length === 0 ? (
+          {scopedTradeJournalEntries.length === 0 ? (
             <div className="empty-state empty-state-compact">
               <span>{ep.emptyJournal}</span>
             </div>
           ) : (
             <div className="card-stack">
-              {tradeJournalEntries.map((entry) => (
+              {scopedTradeJournalEntries.map((entry) => (
                 <article
                   key={entry.journalId}
                   className="item-card mono-small"

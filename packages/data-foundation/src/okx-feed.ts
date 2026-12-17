@@ -1080,6 +1080,7 @@ export class CcxtOkxFeed implements MarketFeed {
             DerivativeRecordSchema.parse({
               instrumentId: instrument.instrumentId,
               kind: "funding_rate",
+              granularity: "settlement",
               tsEvent: item.timestamp,
               tsAvailable: fetchTs,
               value: normalizeExchangeDecimal(item.fundingRate),
@@ -1873,6 +1874,7 @@ export class CcxtOkxFeed implements MarketFeed {
                   DerivativeRecordSchema.parse({
                     instrumentId: instrument.instrumentId,
                     kind: "funding_rate",
+                    granularity: "predicted",
                     tsEvent,
                     tsAvailable,
                     value: normalizeExchangeDecimal(update.fundingRate),
@@ -1978,6 +1980,7 @@ export class CcxtOkxFeed implements MarketFeed {
                           DerivativeRecordSchema.parse({
                             instrumentId: instrument.instrumentId,
                             kind: "funding_rate",
+                            granularity: "predicted",
                             tsEvent,
                             tsAvailable,
                             value: normalizeExchangeDecimal(row.fundingRate),

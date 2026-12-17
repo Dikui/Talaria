@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import type { DerivativeRecord, MarketTickEvent } from "@talaria/types";
+import {
+  isFundingSettlementRecord,
+  type DerivativeRecord,
+  type MarketTickEvent,
+} from "@talaria/types";
 import {
   CcxtBinanceUsdmFeed,
   CcxtOkxFeed,
@@ -266,6 +270,10 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
 
     expect(byKind.get("funding_rate")?.some((d) => d.value === "0.00018")).toBe(true);
     expect(byKind.get("funding_rate")?.some((d) => d.fundingIntervalHours === 8)).toBe(true);
+    for (const funding of byKind.get("funding_rate") ?? []) {
+      expect(funding.granularity).toBe("settlement");
+      expect(isFundingSettlementRecord(funding)).toBe(true);
+    }
     expect(byKind.get("mark_price")?.[0]?.value).toBe("90090");
     expect(byKind.get("index_price")?.[0]?.value).toBe("90000");
     expect(byKind.get("premium_index")?.[0]?.value).toBe("0.001");
@@ -1075,6 +1083,8 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(fundingRec!.tsEvent).toBeLessThanOrEqual(fundingRec!.tsAvailable);
     expect(fundingRec!.nextFundingTs).toBe(fundingTime);
     expect(fundingRec!.fundingIntervalHours).toBe(8);
+    expect(fundingRec!.granularity).toBe("predicted");
+    expect(isFundingSettlementRecord(fundingRec!)).toBe(false);
   });
 
   it("aborts hanging watchOHLCV promptly and closes wsClient only on STALE_STREAM_ABORT_REASON", async () => {
@@ -1250,5 +1260,65 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
       `top_long_short_position_ratio:${baseBucket + bucketMs}`,
     ]);
     await feed.close();
+  });
+
+  it("tags OKX live WS funding_rate as predicted and injected REST historical funding_rate as settlement", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const nowTs = 1_760_000_000_000;
+
+    const wsFeed = new CcxtOkxFeed({
+      now: () => nowTs,
+      wsClient: {
+        async watchOHLCV() {
+          return [];
+        },
+        async watchMarkPrice() {
+          return {
+            symbol: okxBtc.symbol,
+            markPrice: 90000,
+            indexPrice: 89990,
+            fundingRate: 0.00012,
+            timestamp: nowTs - 1_000,
+            nextFundingTimestamp: nowTs + 7_200_000,
+          };
+        },
+      },
+    });
+    const ac = new AbortController();
+    let wsFunding: DerivativeRecord | undefined;
+    for await (const rec of wsFeed.streamDerivatives(okxBtc, ["funding_rate"], ac.signal)) {
+      wsFunding = rec;
+      ac.abort();
+      break;
+    }
+    await wsFeed.close();
+    expect(wsFunding?.granularity).toBe("predicted");
+    expect(isFundingSettlementRecord(wsFunding!)).toBe(false);
+
+    const restFeed = new CcxtOkxFeed({
+      now: () => nowTs,
+      restClient: {
+        async fetchOHLCV() {
+          return [];
+        },
+        async fetchFundingRateHistory() {
+          return [
+            {
+              symbol: okxBtc.symbol,
+              fundingRate: 0.00018,
+              timestamp: nowTs - 28_800_000,
+              nextFundingTimestamp: nowTs,
+            },
+          ];
+        },
+      },
+    });
+    const hist = await restFeed.fetchHistoricalDerivatives(okxBtc, ["funding_rate"]);
+    expect(hist).toHaveLength(1);
+    expect(hist[0]?.granularity).toBe("settlement");
+    expect(isFundingSettlementRecord(hist[0]!)).toBe(true);
+    await restFeed.close();
   });
 });

@@ -83,6 +83,10 @@ export interface BookFundingInput {
   readonly tsUtc: number;
 }
 
+export function utcDayStartTs(tsUtc: number): number {
+  return Math.floor(tsUtc / 86_400_000) * 86_400_000;
+}
+
 function createZeroBalances(): Record<LedgerAccountCode, DecimalStr> {
   const balances = {} as Record<LedgerAccountCode, DecimalStr>;
   for (const code of LEDGER_ACCOUNT_CODES) {
@@ -233,6 +237,9 @@ export class TwoPhaseLedger {
       );
       CREATE INDEX IF NOT EXISTS idx_execution_rounds_sub
         ON execution_rounds(sub_account_id, status, updated_ts DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_rounds_one_active
+        ON execution_rounds(sub_account_id, instrument_id)
+        WHERE status NOT IN ('CLOSED', 'CANCELLED', 'LIQUIDATED');
 
       CREATE TABLE IF NOT EXISTS execution_orders (
         order_id TEXT PRIMARY KEY,
@@ -482,7 +489,10 @@ export class TwoPhaseLedger {
     return rows.map((r) => SubAccountConfigSchema.parse(JSON.parse(r.config_json)));
   }
 
-  getSubAccountRiskStats(subAccountId: string): {
+  getSubAccountRiskStats(
+    subAccountId: string,
+    nowTs?: number,
+  ): {
     readonly peakEquity: DecimalStr;
     readonly dailyPnl: DecimalStr;
     readonly dailyResetTs: number;
@@ -504,8 +514,16 @@ export class TwoPhaseLedger {
       return {
         peakEquity: ZERO_DEC,
         dailyPnl: ZERO_DEC,
-        dailyResetTs: 0,
+        dailyResetTs: nowTs !== undefined ? utcDayStartTs(nowTs) : 0,
         consecutiveLosses: 0,
+      };
+    }
+    if (nowTs !== undefined && utcDayStartTs(nowTs) > utcDayStartTs(row.daily_reset_ts)) {
+      return {
+        peakEquity: assertDecimalStr(row.peak_equity),
+        dailyPnl: ZERO_DEC,
+        dailyResetTs: utcDayStartTs(nowTs),
+        consecutiveLosses: row.consecutive_losses,
       };
     }
     return {
@@ -867,6 +885,22 @@ export class TwoPhaseLedger {
       ]);
       return this.getTransfer(transferId)!;
     });
+  }
+
+  listExpiredPendingTransfers(nowTs: number): readonly LedgerTransfer[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT transfer_id
+        FROM ledger_transfers
+        WHERE status = 'pending' AND expires_at_ts IS NOT NULL AND expires_at_ts <= ?
+        ORDER BY created_ts ASC, seq ASC
+      `,
+      )
+      .all(nowTs) as { transfer_id: string }[];
+    return rows
+      .map((row) => this.getTransfer(row.transfer_id))
+      .filter((tx): tx is LedgerTransfer => tx !== null);
   }
 
   expireStalePendingTransfers(nowTs: number): readonly LedgerTransfer[] {

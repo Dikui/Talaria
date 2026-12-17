@@ -180,6 +180,7 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
   private readonly openOrders = new Map<string, PaperPendingOrder>();
   private readonly latestPriceByInstrument = new Map<string, DecimalStr>();
   private readonly latestMarkByInstrument = new Map<string, DecimalStr>();
+  private readonly positionQtyByRound = new Map<string, ReturnType<typeof dec>>();
   private readonly slippageBps: DecimalStr;
 
   constructor(venue = "paper", slippageBps: DecimalStr = assertDecimalStr("5")) {
@@ -189,12 +190,16 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
 
   hydrateOpenOrders(orders: readonly VenueSubmitOrderRequest[]): void {
     this.openOrders.clear();
+    this.positionQtyByRound.clear();
     for (const req of orders) {
       if (dec(req.qty).gt("0")) {
         this.openOrders.set(req.clientOrderId, {
           request: req,
           remainingQty: req.qty,
         });
+        if (req.purpose === "HARD_STOP" || req.purpose === "TRAILING_STOP") {
+          this.positionQtyByRound.set(req.roundId, dec(req.qty));
+        }
       }
     }
   }
@@ -256,6 +261,20 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
       const notional = qtyDec.times(dec(fillPrice));
       const fee = fmtDec(notional.times(dec(spec.defaultTakerFeeRate)));
       const slipCost = fmtDec(dec(fillPrice).minus(dec(refPx)).abs().times(qtyDec));
+      if (!request.reduceOnly) {
+        const prev = this.positionQtyByRound.get(request.roundId) ?? dec("0");
+        this.positionQtyByRound.set(request.roundId, prev.plus(qtyDec));
+      } else {
+        const prev = this.positionQtyByRound.get(request.roundId);
+        if (prev) {
+          const next = prev.minus(qtyDec);
+          if (next.lte("0")) {
+            this.positionQtyByRound.delete(request.roundId);
+          } else {
+            this.positionQtyByRound.set(request.roundId, next);
+          }
+        }
+      }
       return {
         clientOrderId: request.clientOrderId,
         exchangeOrderId: `paper-ord-${randomUUID()}`,
@@ -355,6 +374,14 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
     this.latestPriceByInstrument.set(bar.instrumentId, bar.close);
     const mark = this.latestMarkByInstrument.get(bar.instrumentId) ?? bar.close;
     const fills: PaperFillEvent[] = [];
+    const closedRoundsThisBar = new Set<string>();
+    const remainingQtyByRound = new Map<string, ReturnType<typeof dec>>();
+
+    for (const [roundId, posQty] of this.positionQtyByRound.entries()) {
+      if (posQty.gt("0")) {
+        remainingQtyByRound.set(roundId, posQty);
+      }
+    }
 
     // Process protective stops BEFORE take profits / limit entries on same tick (pessimistic order)
     const entries = Array.from(this.openOrders.entries()).sort(([, a], [, b]) => {
@@ -363,15 +390,81 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
       return rank(a.request.purpose) - rank(b.request.purpose);
     });
 
+    for (const [, item] of entries) {
+      const req = item.request;
+      if (
+        req.instrument.instrumentId === bar.instrumentId &&
+        (req.purpose === "HARD_STOP" || req.purpose === "TRAILING_STOP")
+      ) {
+        const stopQty = dec(item.remainingQty);
+        if (stopQty.gt("0")) {
+          remainingQtyByRound.set(req.roundId, stopQty);
+        }
+      }
+    }
+
+    const closeRoundOnBar = (roundId: string): void => {
+      closedRoundsThisBar.add(roundId);
+      this.positionQtyByRound.delete(roundId);
+      remainingQtyByRound.delete(roundId);
+      for (const [otherCid, otherItem] of this.openOrders.entries()) {
+        if (otherItem.request.roundId === roundId && otherItem.request.reduceOnly) {
+          this.openOrders.delete(otherCid);
+        }
+      }
+    };
+
+    const consumeReduceOnlyQty = (
+      roundId: string,
+      requestedQtyStr: DecimalStr,
+      clientOrderId: string,
+    ): DecimalStr | null => {
+      const requestedQty = dec(requestedQtyStr);
+      const rem = remainingQtyByRound.get(roundId);
+      if (rem === undefined) {
+        return requestedQtyStr;
+      }
+      if (rem.lte("0")) {
+        this.openOrders.delete(clientOrderId);
+        return null;
+      }
+      const actualQty = requestedQty.gt(rem) ? rem : requestedQty;
+      const nextRem = rem.minus(actualQty);
+      remainingQtyByRound.set(roundId, nextRem);
+      if (this.positionQtyByRound.has(roundId)) {
+        if (nextRem.lte("0")) {
+          this.positionQtyByRound.delete(roundId);
+        } else {
+          this.positionQtyByRound.set(roundId, nextRem);
+        }
+      }
+      if (nextRem.lte("0")) {
+        closeRoundOnBar(roundId);
+      }
+      return fmtDec(actualQty);
+    };
+
     for (const [clientOrderId, item] of entries) {
+      if (!this.openOrders.has(clientOrderId)) {
+        continue;
+      }
       const req = item.request;
       if (req.instrument.instrumentId !== bar.instrumentId) {
         continue;
       }
+      if (tsUtc < req.tsUtc) {
+        continue;
+      }
+      if (req.reduceOnly && closedRoundsThisBar.has(req.roundId)) {
+        continue;
+      }
+
       const spec = resolveExecutionInstrumentSpec(req.instrument);
-      const barHigh = dec(bar.high);
-      const barLow = dec(bar.low);
-      const barOpen = dec(bar.open);
+      const startedBeforeOrder = bar.tsEvent < req.tsUtc;
+      const effOpenStr = startedBeforeOrder ? bar.close : bar.open;
+      const barHigh = dec(startedBeforeOrder ? bar.close : bar.high);
+      const barLow = dec(startedBeforeOrder ? bar.close : bar.low);
+      const barOpen = dec(effOpenStr);
       const markDec = dec(mark);
 
       if (req.type === "STOP_MARKET" && req.stopPrice) {
@@ -382,10 +475,11 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
             : barHigh.gte(stopPx) || markDec.gte(stopPx);
         if (triggered) {
           this.openOrders.delete(clientOrderId);
-          // Gap-through handling: if bar opens past stop, settle at barOpen + slippage
+          closeRoundOnBar(req.roundId);
+          // Gap-through handling: if bar opens past stop, settle at effOpen + slippage
           const gapThrough =
             req.side === "SELL" ? barOpen.lt(stopPx) : barOpen.gt(stopPx);
-          const refBase = gapThrough ? bar.open : req.stopPrice;
+          const refBase = gapThrough ? effOpenStr : req.stopPrice;
           const { fillPrice } = this.applySlippage(refBase, req.side, req.instrument);
           const qtyDec = dec(item.remainingQty);
           const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(dec(spec.defaultTakerFeeRate)));
@@ -412,8 +506,14 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
           req.side === "SELL" ? barHigh.gte(tpPx) : barLow.lte(tpPx);
         if (triggered) {
           this.openOrders.delete(clientOrderId);
+          const fillQtyStr = req.reduceOnly
+            ? consumeReduceOnlyQty(req.roundId, item.remainingQty, clientOrderId)
+            : item.remainingQty;
+          if (!fillQtyStr) {
+            continue;
+          }
           const { fillPrice } = this.applySlippage(req.stopPrice, req.side, req.instrument);
-          const qtyDec = dec(item.remainingQty);
+          const qtyDec = dec(fillQtyStr);
           const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(dec(spec.defaultTakerFeeRate)));
           const slipCost = fmtDec(dec(fillPrice).minus(tpPx).abs().times(qtyDec));
           fills.push({
@@ -424,7 +524,7 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
             side: req.side,
             purpose: req.purpose,
             fillPrice,
-            fillQty: item.remainingQty,
+            fillQty: fillQtyStr,
             fee,
             feeAsset: req.instrument.quoteAsset,
             isMaker: false,
@@ -439,10 +539,20 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
           req.side === "BUY" ? barLow.lt(limitPx) : barHigh.gt(limitPx);
         if (crossed) {
           this.openOrders.delete(clientOrderId);
+          const fillQtyStr = req.reduceOnly
+            ? consumeReduceOnlyQty(req.roundId, item.remainingQty, clientOrderId)
+            : item.remainingQty;
+          if (!fillQtyStr) {
+            continue;
+          }
           const gapFavor =
             req.side === "BUY" ? barOpen.lt(limitPx) : barOpen.gt(limitPx);
-          const fillPrice = gapFavor ? bar.open : req.price;
-          const qtyDec = dec(item.remainingQty);
+          const fillPrice = gapFavor ? effOpenStr : req.price;
+          const qtyDec = dec(fillQtyStr);
+          if (!req.reduceOnly) {
+            const prev = this.positionQtyByRound.get(req.roundId) ?? dec("0");
+            this.positionQtyByRound.set(req.roundId, prev.plus(qtyDec));
+          }
           const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(dec(spec.defaultMakerFeeRate)));
           fills.push({
             clientOrderId,
@@ -452,7 +562,7 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
             side: req.side,
             purpose: req.purpose,
             fillPrice,
-            fillQty: item.remainingQty,
+            fillQty: fillQtyStr,
             fee,
             feeAsset: req.instrument.quoteAsset,
             isMaker: true,

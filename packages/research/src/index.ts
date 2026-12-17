@@ -53,6 +53,7 @@ export {
   BacktestEngine,
   BacktestMatchingAdapter,
   BacktestPreFlightAuditError,
+  PitBarTimeline,
   computeAtrDecimal,
   computeBacktestMetrics,
   computeMonteCarloSummary,

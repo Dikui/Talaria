@@ -394,7 +394,7 @@ export class ColdStore {
         appender.appendBoolean(b.isClosed);
         appender.appendInteger(item.revision);
         if (includeSourceRank) {
-          appender.appendInteger(item.rowId);
+          appender.appendInteger(item.rowId >= 0 ? item.rowId + 1 : 1);
         }
         appender.endRow();
       }
@@ -760,14 +760,18 @@ export class ColdStore {
     );
   }
 
-  private async loadPitBarsFromPartitions(
+  private async loadPitBarsAndOptionalRevisions(
     conn: DuckDBConnection,
     options: Omit<PitQueryOptions, "limitBars"> & { readonly limitBars?: number },
     instrument: Instrument,
     selectedPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
     minTsEventFloor?: number,
-  ): Promise<readonly BarRecord[]> {
+    collectAllRevisions = false,
+  ): Promise<{
+    readonly bars: readonly BarRecord[];
+    readonly barRevisions?: readonly BarRecord[];
+  }> {
     const barSources: string[] = [];
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
@@ -776,6 +780,8 @@ export class ColdStore {
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
     const minEventClause =
       minTsEventFloor !== undefined ? `AND ts_event >= ${minTsEventFloor}` : "";
+    const instLiteral = sqlStringLiteral(instrument.instrumentId);
+    const tfLiteral = sqlStringLiteral(options.timeframe);
 
     if (selectedPartitions.length > 0) {
       const parquetFilesSql = selectedPartitions
@@ -802,8 +808,8 @@ export class ColdStore {
         INSERT INTO stage_cold_bars BY NAME
         SELECT *, 0 AS source_rank
         FROM read_parquet([${parquetFilesSql}], union_by_name = true)
-        WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-          AND timeframe = ${sqlStringLiteral(options.timeframe)}
+        WHERE instrument_id = ${instLiteral}
+          AND timeframe = ${tfLiteral}
           AND ts_available <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
           ${minEventClause}
@@ -830,7 +836,9 @@ export class ColdStore {
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
         FROM stage_hot_bars
-        WHERE ts_available <= ${options.cutoffTs}
+        WHERE instrument_id = ${instLiteral}
+          AND timeframe = ${tfLiteral}
+          AND ts_available <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
           ${minEventClause}
           ${maxEventClause}
@@ -856,13 +864,31 @@ export class ColdStore {
           revision INTEGER
         );
       `);
-      return [];
+      return {
+        bars: [],
+        ...(collectAllRevisions ? { barRevisions: [] } : {}),
+      };
     }
+
+    const unionSql = barSources.join("\nUNION ALL\n");
+    const castColumnsSql = `
+      instrument_id, timeframe, ts_event, ts_available,
+      CAST(open AS VARCHAR) AS open,
+      CAST(high AS VARCHAR) AS high,
+      CAST(low AS VARCHAR) AS low,
+      CAST(close AS VARCHAR) AS close,
+      CAST(volume AS VARCHAR) AS volume,
+      CAST(quote_volume AS VARCHAR) AS quote_volume,
+      CAST(taker_buy_volume AS VARCHAR) AS taker_buy_volume,
+      CAST(taker_buy_quote_volume AS VARCHAR) AS taker_buy_quote_volume,
+      is_closed,
+      revision
+    `;
 
     await conn.run(`
       CREATE TEMP TABLE pit_bars AS
       WITH combined AS (
-        ${barSources.join("\nUNION ALL\n")}
+        ${unionSql}
       ),
       latest_rev AS (
         SELECT
@@ -883,26 +909,66 @@ export class ColdStore {
           : "ORDER BY ts_event ASC"
       }
     `);
+
+    let barRevisions: readonly BarRecord[] | undefined;
+    if (collectAllRevisions) {
+      const revRes = await conn.run(`
+        WITH combined AS (
+          ${unionSql}
+        ),
+        dedup_revisions AS (
+          SELECT
+            instrument_id, timeframe, ts_event, ts_available,
+            open, high, low, close, volume, quote_volume,
+            taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+          FROM combined
+          QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY ts_event, ts_available, revision
+            ORDER BY source_rank DESC
+          ) = 1
+        )
+        SELECT
+          ${castColumnsSql}
+        FROM dedup_revisions
+        ORDER BY ts_available ASC, ts_event ASC, revision ASC
+      `);
+      const rawRevRows = await revRes.getRowObjectsJS();
+      barRevisions = rawRevRows.map((row) => mapDuckBarRow(row, "barRevision"));
+    }
+
     await conn.run("DROP TABLE IF EXISTS stage_cold_bars; DROP TABLE IF EXISTS stage_hot_bars;");
 
     const barsRes = await conn.run(`
       SELECT
-        instrument_id, timeframe, ts_event, ts_available,
-        CAST(open AS VARCHAR) AS open,
-        CAST(high AS VARCHAR) AS high,
-        CAST(low AS VARCHAR) AS low,
-        CAST(close AS VARCHAR) AS close,
-        CAST(volume AS VARCHAR) AS volume,
-        CAST(quote_volume AS VARCHAR) AS quote_volume,
-        CAST(taker_buy_volume AS VARCHAR) AS taker_buy_volume,
-        CAST(taker_buy_quote_volume AS VARCHAR) AS taker_buy_quote_volume,
-        is_closed,
-        revision
+        ${castColumnsSql}
       FROM pit_bars
       ORDER BY ts_event ASC
     `);
     const rawBarRows = await barsRes.getRowObjectsJS();
-    return rawBarRows.map((row) => mapDuckBarRow(row, "bar"));
+    return {
+      bars: rawBarRows.map((row) => mapDuckBarRow(row, "bar")),
+      ...(barRevisions !== undefined ? { barRevisions } : {}),
+    };
+  }
+
+  private async loadPitBarsFromPartitions(
+    conn: DuckDBConnection,
+    options: Omit<PitQueryOptions, "limitBars"> & { readonly limitBars?: number },
+    instrument: Instrument,
+    selectedPartitions: readonly ColdPartitionEntry[],
+    hotBars: readonly HotBarRow[],
+    minTsEventFloor?: number,
+  ): Promise<readonly BarRecord[]> {
+    const res = await this.loadPitBarsAndOptionalRevisions(
+      conn,
+      options,
+      instrument,
+      selectedPartitions,
+      hotBars,
+      minTsEventFloor,
+      false,
+    );
+    return res.bars;
   }
 
   private async queryPitBars(
@@ -1502,6 +1568,7 @@ export class ColdStore {
   ): Promise<HistoricalRangeDataset> {
     const wantDerivatives = options.includeDerivatives ?? true;
     const want1m = options.includeExecutionBars1m ?? true;
+    const wantAllBarRevisions = options.includeAllBarRevisions === true;
     const requestedKinds: readonly DerivativeKind[] = options.derivativeKinds ?? [
       "funding_rate",
       "mark_price",
@@ -1521,6 +1588,7 @@ export class ColdStore {
         endTs: options.endTs,
         cutoffTs: options.cutoffTs,
         bars: [],
+        ...(wantAllBarRevisions ? { barRevisions: [] } : {}),
         executionBars1m: [],
         fundingRates: [],
         markPrices: [],
@@ -1532,8 +1600,8 @@ export class ColdStore {
       const primaryCandidates = inputs.primaryBarPartitions.filter(
         (p) => p.maxTsEvent >= options.startTs && p.minTsEvent <= options.endTs,
       );
-      const bars = hasPrimary
-        ? await this.loadPitBarsFromPartitions(
+      const primaryResult = hasPrimary
+        ? await this.loadPitBarsAndOptionalRevisions(
             conn,
             {
               instrumentId: options.instrumentId,
@@ -1546,8 +1614,14 @@ export class ColdStore {
             primaryCandidates,
             inputs.hotPrimaryBars,
             options.startTs,
+            wantAllBarRevisions,
           )
-        : [];
+        : {
+            bars: [] as readonly BarRecord[],
+            ...(wantAllBarRevisions ? { barRevisions: [] as readonly BarRecord[] } : {}),
+          };
+      const bars = primaryResult.bars;
+      const barRevisions = primaryResult.barRevisions;
 
       let executionBars1m: readonly BarRecord[] = [];
       let activePitTimeframe: Timeframe = options.timeframe;
@@ -1629,6 +1703,7 @@ export class ColdStore {
         endTs: options.endTs,
         cutoffTs: options.cutoffTs,
         bars,
+        ...(barRevisions !== undefined ? { barRevisions } : {}),
         executionBars1m,
         fundingRates: derivatives.filter((d) => d.kind === "funding_rate"),
         markPrices: derivatives.filter((d) => d.kind === "mark_price"),

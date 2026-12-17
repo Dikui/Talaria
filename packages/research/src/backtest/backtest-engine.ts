@@ -5,6 +5,7 @@ import {
   BacktestRequestSchema,
   NOOP_HEALTH_READER,
   assertDecimalStr,
+  isFundingSettlementRecord,
   type BacktestEquityPoint,
   type BacktestNeighborhoodPoint,
   type BacktestReport,
@@ -23,6 +24,7 @@ import {
   type Instrument,
   type PositionRound,
   type ResearchCoverageWarning,
+  type SubAccountConfig,
   type TradeDirection,
   type TradePlanPayload,
 } from "@talaria/types";
@@ -54,6 +56,7 @@ import {
 } from "../indicator-condition.js";
 import { BacktestMatchingAdapter } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
+import { PitBarTimeline } from "./pit-timeline.js";
 
 export interface BacktestSignal {
   readonly direction: TradeDirection;
@@ -143,6 +146,79 @@ function stableDigest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+/**
+ * Advances through funding rate records up to `maxTs`, skipping non-settlement
+ * (predicted/live) quotes and settling each round idempotently per settlement timestamp.
+ */
+export function applyFundingSettlementWindow(params: {
+  readonly ledger: TwoPhaseLedger;
+  readonly subAccount: SubAccountConfig;
+  readonly fundingRates: readonly DerivativeRecord[];
+  readonly fundingIdx: number;
+  readonly maxTs: number;
+  readonly settleTs: number;
+  readonly latestMarkPrice: DecimalStr;
+  readonly transferIdPrefix: "btfund" | "arfund";
+  readonly onRecordSeen?: (record: DerivativeRecord) => void;
+}): {
+  readonly nextFundingIdx: number;
+  readonly netFundingDelta: ReturnType<typeof dec>;
+} {
+  const {
+    ledger,
+    subAccount,
+    fundingRates,
+    maxTs,
+    settleTs,
+    latestMarkPrice,
+    transferIdPrefix,
+    onRecordSeen,
+  } = params;
+  let idx = params.fundingIdx;
+  let netFundingDelta = dec("0");
+
+  while (idx < fundingRates.length && fundingRates[idx]!.tsEvent <= maxTs) {
+    const fr = fundingRates[idx]!;
+    idx += 1;
+    onRecordSeen?.(fr);
+    if (!isFundingSettlementRecord(fr)) {
+      continue;
+    }
+    for (const round of ledger.listRounds({
+      subAccountId: subAccount.subAccountId,
+      activeOnly: true,
+    })) {
+      if (dec(round.currentQty).lte("0")) continue;
+      if ((round.firstFillTs ?? round.openedTs) > fr.tsEvent) continue;
+      const transferId = `${transferIdPrefix}-${round.roundId}-${fr.tsEvent}`;
+      if (ledger.getTransfer(transferId)) continue;
+      const notional = dec(round.currentQty).times(dec(latestMarkPrice));
+      const rawPayment = notional.times(dec(fr.value));
+      const signedCashflow =
+        round.direction === "long" ? rawPayment.negated() : rawPayment;
+      ledger.bookFunding({
+        transferId,
+        subAccountId: subAccount.subAccountId,
+        venue: subAccount.venue,
+        asset: subAccount.quoteAsset,
+        roundId: round.roundId,
+        amount: fmtDec(signedCashflow),
+        tsUtc: settleTs,
+      });
+      ledger.saveRound(
+        {
+          ...round,
+          netFunding: fmtDec(dec(round.netFunding).plus(signedCashflow)),
+        },
+        settleTs,
+      );
+      netFundingDelta = netFundingDelta.plus(signedCashflow);
+    }
+  }
+
+  return { nextFundingIdx: idx, netFundingDelta };
+}
+
 export class BacktestEngine {
   private readonly dataFoundation: DataFoundationPort;
   readonly registry: PluginRegistry;
@@ -160,7 +236,8 @@ export class BacktestEngine {
   }
 
   async loadHistoricalDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
-    return this.loadDataset(request);
+    const dataset = await this.loadDataset(request);
+    return this.hydrateBarRevisionsIfNeeded(request, dataset);
   }
 
   evaluateBarSignalAt(params: {
@@ -170,6 +247,7 @@ export class BacktestEngine {
     readonly strategy: BacktestStrategyConfig;
     readonly signalGenerator?: BacktestSignalGenerator;
     readonly conditionPlan: ReturnType<typeof resolveIndicatorConditionsPlan> | null;
+    readonly cutoffTs?: number;
   }): BacktestSignal | null {
     return this.evaluateBarSignal(params);
   }
@@ -199,6 +277,7 @@ export class BacktestEngine {
         cutoffTs: request.endTs,
         includeExecutionBars1m: true,
         includeDerivatives: true,
+        includeAllBarRevisions: true,
         derivativeKinds: ["funding_rate", "mark_price", "index_price"],
         localOnly: true,
       });
@@ -238,6 +317,83 @@ export class BacktestEngine {
       fundingRates: primary.derivatives.filter((d) => d.kind === "funding_rate"),
       markPrices: primary.derivatives.filter((d) => d.kind === "mark_price"),
       indexPrices: primary.derivatives.filter((d) => d.kind === "index_price"),
+    };
+  }
+
+  /**
+   * When a DataFoundation double omits `barRevisions` (e.g. `queryPit`-only mocks)
+   * and any bar has `tsAvailable > barCloseTs`, reconstruct earlier revisions via
+   * PIT queries so synchronous consumers (such as AgentReplayRunStepper) see true
+   * bitemporal bar states at each bar close.
+   */
+  private async hydrateBarRevisionsIfNeeded(
+    request: BacktestRequest,
+    dataset: HistoricalRangeDataset,
+  ): Promise<HistoricalRangeDataset> {
+    if (
+      dataset.barRevisions !== undefined ||
+      !this.dataFoundation.queryPit ||
+      dataset.bars.length === 0
+    ) {
+      return dataset;
+    }
+    const hasDelayed = dataset.bars.some(
+      (b) => b.tsAvailable > barCloseTs(b.tsEvent, request.timeframe),
+    );
+    if (!hasDelayed) {
+      return dataset;
+    }
+
+    const revByKey = new Map<string, BarRecord>();
+    const addBar = (b: BarRecord) => {
+      const key = `${b.tsEvent}:${b.tsAvailable}:${b.revision ?? 1}`;
+      if (!revByKey.has(key)) {
+        revByKey.set(key, b);
+      }
+    };
+    for (const b of dataset.bars) {
+      addBar(b);
+    }
+
+    let maxSeenAvailable = 0;
+    for (let k = 0; k < dataset.bars.length; k += 1) {
+      const bar = dataset.bars[k]!;
+      if (bar.tsAvailable > maxSeenAvailable) {
+        maxSeenAvailable = bar.tsAvailable;
+      }
+      const decisionCutoffTs = barCloseTs(bar.tsEvent, request.timeframe);
+      if (maxSeenAvailable <= decisionCutoffTs) {
+        continue;
+      }
+      const pitView = await this.dataFoundation.queryPit({
+        instrumentId: request.instrumentId,
+        timeframe: request.timeframe,
+        cutoffTs: decisionCutoffTs,
+        limitBars: k + 1,
+        maxEventTs: bar.tsEvent,
+        includeDerivatives: false,
+        localOnly: true,
+      });
+      for (const pb of pitView.bars) {
+        if (
+          pb.tsAvailable <= decisionCutoffTs &&
+          pb.tsEvent >= request.startTs &&
+          pb.tsEvent <= bar.tsEvent
+        ) {
+          addBar(pb);
+        }
+      }
+    }
+
+    const barRevisions = Array.from(revByKey.values()).sort(
+      (a, b) =>
+        a.tsAvailable - b.tsAvailable ||
+        (a.revision ?? 1) - (b.revision ?? 1) ||
+        a.tsEvent - b.tsEvent,
+    );
+    return {
+      ...dataset,
+      barRevisions,
     };
   }
 
@@ -356,9 +512,12 @@ export class BacktestEngine {
     readonly strategy: BacktestStrategyConfig;
     readonly signalGenerator?: BacktestSignalGenerator;
     readonly conditionPlan: ReturnType<typeof resolveIndicatorConditionsPlan> | null;
+    readonly cutoffTs?: number;
   }): BacktestSignal | null {
-    const { bars, barIndex, instrument, strategy, signalGenerator, conditionPlan } = params;
+    const { bars, barIndex, instrument, strategy, signalGenerator, conditionPlan, cutoffTs } =
+      params;
     const bar = bars[barIndex]!;
+    const effectiveCutoffTs = cutoffTs ?? bar.tsAvailable;
 
     if (signalGenerator) {
       const sig = signalGenerator({
@@ -384,7 +543,7 @@ export class BacktestEngine {
       const ctx = createPluginReadonlyContext({
         instrument,
         timeframe: bar.timeframe,
-        cutoffTs: bar.tsAvailable,
+        cutoffTs: effectiveCutoffTs,
         bars: bars.slice(0, barIndex + 1),
         derivatives: [],
       });
@@ -421,7 +580,7 @@ export class BacktestEngine {
         const ctx = createPluginReadonlyContext({
           instrument,
           timeframe: bar.timeframe,
-          cutoffTs: bar.tsAvailable,
+          cutoffTs: effectiveCutoffTs,
           bars: bars.slice(0, barIndex + 1),
           derivatives: [],
         });
@@ -533,6 +692,13 @@ export class BacktestEngine {
       timeframe: request.timeframe,
       startTs: request.startTs,
       endTs: request.endTs,
+      initialCapital,
+      warmupBars: request.warmupBars ?? 0,
+      orderLatencyMs: request.orderLatencyMs ?? 1000,
+      makerFeeRate: request.makerFeeRate ?? null,
+      takerFeeRate: request.takerFeeRate ?? null,
+      liquidationFeeRate: request.liquidationFeeRate ?? null,
+      slippageModel: request.slippageModel ?? null,
       strategy: request.strategy,
       seed: runSeed,
     }).slice(0, 12);
@@ -678,37 +844,18 @@ export class BacktestEngine {
       };
 
       const applyFundingWindow = (maxTs: number, settleTs: number) => {
-        while (
-          fundingIdx < fundingRates.length &&
-          fundingRates[fundingIdx]!.tsEvent <= maxTs
-        ) {
-          const fr = fundingRates[fundingIdx]!;
-          fundingIdx += 1;
-          for (const round of ledger.listRounds({ subAccountId, activeOnly: true })) {
-            if (dec(round.currentQty).lte("0")) continue;
-            const notional = dec(round.currentQty).times(dec(latestMarkPrice));
-            const rawPayment = notional.times(dec(fr.value));
-            const signedCashflow =
-              round.direction === "long" ? rawPayment.negated() : rawPayment;
-            ledger.bookFunding({
-              transferId: `btfund-${round.roundId}-${fr.tsEvent}`,
-              subAccountId,
-              venue: subAccount.venue,
-              asset: subAccount.quoteAsset,
-              roundId: round.roundId,
-              amount: fmtDec(signedCashflow),
-              tsUtc: settleTs,
-            });
-            ledger.saveRound(
-              {
-                ...round,
-                netFunding: fmtDec(dec(round.netFunding).plus(signedCashflow)),
-              },
-              settleTs,
-            );
-            totalNetFunding = totalNetFunding.plus(signedCashflow);
-          }
-        }
+        const res = applyFundingSettlementWindow({
+          ledger,
+          subAccount,
+          fundingRates,
+          fundingIdx,
+          maxTs,
+          settleTs,
+          latestMarkPrice,
+          transferIdPrefix: "btfund",
+        });
+        fundingIdx = res.nextFundingIdx;
+        totalNetFunding = totalNetFunding.plus(res.netFundingDelta);
       };
 
       const processSettlementOnSubBar = (execBar: BarRecord, execCloseTs: number) => {
@@ -1077,12 +1224,62 @@ export class BacktestEngine {
         });
       };
 
+      const hasBarRevisions = Boolean(dataset.barRevisions && dataset.barRevisions.length > 0);
+      const pitTimeline = new PitBarTimeline(allBars, dataset.barRevisions);
+      const hasDelayedRevisions = pitTimeline.hasDelayedRevisions(request.timeframe);
+      let maxSeenBarAvailable = 0;
+
       for (let i = 0; i < allBars.length; i += 1) {
         if (options.signal?.aborted) {
           throw new BacktestCancelledError("Backtest cancelled");
         }
         const bar = allBars[i]!;
         const barEndTs = barCloseTs(bar.tsEvent, request.timeframe);
+        const decisionCutoffTs = barEndTs;
+        if (bar.tsAvailable > maxSeenBarAvailable) {
+          maxSeenBarAvailable = bar.tsAvailable;
+        }
+
+        const shouldResolvePit =
+          (i >= warmupBars && i < allBars.length - 1) ||
+          (i < allBars.length - 1 && (hasDelayedRevisions || maxSeenBarAvailable > decisionCutoffTs));
+        let visibleBars: readonly BarRecord[] = [];
+        if (shouldResolvePit) {
+          if (hasBarRevisions) {
+            visibleBars = pitTimeline.getVisibleBarsUpTo(decisionCutoffTs, bar.tsEvent);
+          } else if (maxSeenBarAvailable > decisionCutoffTs && this.dataFoundation.queryPit) {
+            const pitView = await this.dataFoundation.queryPit({
+              instrumentId: request.instrumentId,
+              timeframe: request.timeframe,
+              cutoffTs: decisionCutoffTs,
+              limitBars: i + 1,
+              maxEventTs: bar.tsEvent,
+              includeDerivatives: false,
+              localOnly: true,
+            });
+            visibleBars = pitView.bars
+              .filter(
+                (b) =>
+                  b.tsAvailable <= decisionCutoffTs &&
+                  b.tsEvent >= request.startTs &&
+                  b.tsEvent <= bar.tsEvent,
+              )
+              .slice()
+              .sort((a, b) => a.tsEvent - b.tsEvent);
+          } else {
+            visibleBars = allBars.slice(0, i + 1).filter((b) => b.tsAvailable <= decisionCutoffTs);
+          }
+        }
+        const lastVisibleBar =
+          visibleBars.length > 0 ? visibleBars[visibleBars.length - 1] : undefined;
+        const decisionBar =
+          lastVisibleBar &&
+          lastVisibleBar.tsEvent === bar.tsEvent &&
+          lastVisibleBar.isClosed &&
+          lastVisibleBar.tsAvailable <= decisionCutoffTs
+            ? lastVisibleBar
+            : undefined;
+        const settlementBar = decisionBar ?? bar;
 
         // 1. Run fine-grained 1m execution clock across this primary bar window
         let processed1m = 0;
@@ -1097,7 +1294,7 @@ export class BacktestEngine {
           processed1m += 1;
         }
         if (processed1m === 0) {
-          processSettlementOnSubBar(bar, barEndTs);
+          processSettlementOnSubBar(settlementBar, barEndTs);
         }
 
         // Record equity curve point at primary bar close
@@ -1105,7 +1302,7 @@ export class BacktestEngine {
         if (curEq.gt(peakEq)) peakEq = curEq;
         const dd = peakEq.gt(curEq) ? peakEq.minus(curEq) : dec("0");
         const ddPct = peakEq.gt("0") ? dd.dividedBy(peakEq).times(dec("100")) : dec("0");
-        const benchEq = dec(initialCapital).times(dec(bar.close).dividedBy(dec(firstClose)));
+        const benchEq = dec(initialCapital).times(dec(settlementBar.close).dividedBy(dec(firstClose)));
         equityCurve.push({
           tsEvent: barEndTs,
           equity: fmtDec(curEq),
@@ -1114,34 +1311,36 @@ export class BacktestEngine {
           benchmarkEquity: fmtDec(benchEq),
         });
 
-        // 2. Evaluate strategy signal strictly on closed bar (after warmup)
-        if (i >= warmupBars && i < allBars.length - 1 && bar.isClosed && bar.tsAvailable <= barEndTs) {
+        // 2. Evaluate strategy signal strictly on closed PIT-visible bar (after warmup)
+        if (i >= warmupBars && i < allBars.length - 1 && decisionBar) {
+          const visibleBarIndex = visibleBars.length - 1;
           const signal = this.evaluateBarSignal({
-            bars: allBars,
-            barIndex: i,
+            bars: visibleBars,
+            barIndex: visibleBarIndex,
             instrument: dataset.instrument,
             strategy: request.strategy,
             signalGenerator: options.signalGenerator,
             conditionPlan,
+            cutoffTs: decisionCutoffTs,
           });
           if (signal) {
             const { stopLossPrice, takeProfitTargets } = this.resolveTradeStopsAndTargets({
               direction: signal.direction,
-              refPrice: bar.close,
-              bars: allBars,
-              barIndex: i,
+              refPrice: decisionBar.close,
+              bars: visibleBars,
+              barIndex: visibleBarIndex,
               instrument: dataset.instrument,
               strategy: request.strategy,
               signal,
             });
             const entryType = request.strategy.entryType ?? "MARKET";
-            let entryPrice = bar.close;
+            let entryPrice = decisionBar.close;
             if ((entryType === "LIMIT" || entryType === "POST_ONLY") && request.strategy.limitOffsetBps) {
               const offsetRate = bpsToRate(request.strategy.limitOffsetBps);
               const rawLim =
                 signal.direction === "long"
-                  ? dec(bar.close).times(dec("1").minus(offsetRate))
-                  : dec(bar.close).times(dec("1").plus(offsetRate));
+                  ? dec(decisionBar.close).times(dec("1").minus(offsetRate))
+                  : dec(decisionBar.close).times(dec("1").plus(offsetRate));
               entryPrice = roundPriceToTick(
                 rawLim,
                 dataset.instrument.priceTick,
@@ -1183,9 +1382,9 @@ export class BacktestEngine {
               subAccount,
               systemMode: "ACTIVE",
               principal: "RESEARCH_SCRIPT",
-              marketPrice: bar.close,
+              marketPrice: decisionBar.close,
               markPrice: latestMarkPrice,
-              nowTs: barEndTs,
+              nowTs: decisionCutoffTs,
               ledger,
               healthReader: NOOP_HEALTH_READER,
               planIdOverride: `bt-plan-${planSeq}`,
@@ -1223,7 +1422,7 @@ export class BacktestEngine {
               // Dual Latency Wall: order cannot execute inside this bar, only at barEndTs + orderLatencyMs!
               matcher.submitOrder({
                 order: entryOrder,
-                eligibleTs: Math.max(barEndTs, bar.tsAvailable) + orderLatencyMs,
+                eligibleTs: Math.max(decisionCutoffTs, decisionBar.tsAvailable) + orderLatencyMs,
                 signalRefPrice: entryPrice,
                 pendingTransferId: plan.pendingTransferId,
               });
@@ -1381,6 +1580,13 @@ export class BacktestEngine {
       endTs,
       cutoffTs: endTs,
       bars: dataset.bars.filter((b) => b.tsEvent >= startTs && b.tsEvent <= endTs),
+      ...(dataset.barRevisions !== undefined
+        ? {
+            barRevisions: dataset.barRevisions.filter(
+              (b) => b.tsEvent >= startTs && b.tsEvent <= endTs && b.tsAvailable <= endTs,
+            ),
+          }
+        : {}),
       executionBars1m: dataset.executionBars1m.filter(
         (b) => b.tsEvent >= startTs && b.tsEvent <= endTs,
       ),

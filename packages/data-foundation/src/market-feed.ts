@@ -2812,6 +2812,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           DerivativeRecordSchema.parse({
             instrumentId: instrument.instrumentId,
             kind: "funding_rate",
+            granularity: "predicted",
             tsEvent,
             tsAvailable,
             value: normalizeExchangeDecimal(fundingRaw),

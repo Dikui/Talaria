@@ -452,6 +452,7 @@ export function App({
   const [activeSubAccountId, setActiveSubAccountId] = useState<string>("paper-default");
   const activeSubAccountIdRef = useRef<string>(activeSubAccountId);
   activeSubAccountIdRef.current = activeSubAccountId;
+  const executionRefreshSeqRef = useRef(0);
   const [accountSummary, setAccountSummary] = useState<SubAccountSummary | null>(null);
   const [executionRounds, setExecutionRounds] = useState<readonly PositionRound[]>([]);
   const [ledgerTransfers, setLedgerTransfers] = useState<readonly LedgerTransfer[]>([]);
@@ -2187,6 +2188,7 @@ export function App({
 
   const refreshExecutionState = useCallback(
     async (subIdOverride?: string) => {
+      const reqSeq = ++executionRefreshSeqRef.current;
       const targetSub = subIdOverride ?? activeSubAccountIdRef.current ?? "paper-default";
       try {
         const [
@@ -2222,6 +2224,12 @@ export function App({
           gatewayClient.getSystemState().catch(() => null),
           fetchMergedAudits().catch(() => null),
         ]);
+        if (
+          reqSeq !== executionRefreshSeqRef.current ||
+          targetSub !== activeSubAccountIdRef.current
+        ) {
+          return;
+        }
         setSubAccounts(accounts);
         setAccountSummary(summary);
         setExecutionRounds(rounds);
@@ -2240,6 +2248,21 @@ export function App({
       }
     },
     [fetchMergedAudits, gatewayClient],
+  );
+
+  const selectSubAccount = useCallback(
+    (nextId: string) => {
+      activeSubAccountIdRef.current = nextId;
+      setActiveSubAccountId(nextId);
+      setAccountSummary(null);
+      setExecutionRounds([]);
+      setLedgerTransfers([]);
+      setTradeJournalEntries([]);
+      setTradeJournalSummary(null);
+      setReconciliationReports([]);
+      void refreshExecutionState(nextId);
+    },
+    [refreshExecutionState],
   );
 
   const reviewDraft = useCallback(
@@ -3717,10 +3740,7 @@ export function App({
     clearAiUnreadCount,
     subAccounts,
     activeSubAccountId,
-    setActiveSubAccountId: (subId: string) => {
-      setActiveSubAccountId(subId);
-      void refreshExecutionState(subId);
-    },
+    setActiveSubAccountId: selectSubAccount,
     accountSummary,
     executionRounds,
     ledgerTransfers,
@@ -3891,7 +3911,11 @@ export function App({
   ]);
 
   const activeOpenRoundCount = executionRounds.filter(
-    (r) => r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
+    (r) =>
+      r.subAccountId === activeSubAccountId &&
+      r.status !== "CLOSED" &&
+      r.status !== "CANCELLED" &&
+      r.status !== "LIQUIDATED",
   ).length;
   const pendingDraftBadgeCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
   const latestTickerClose =
@@ -3967,7 +3991,7 @@ export function App({
             {latestFundingValue && (
               <span className="ticker-meta">FR {formatFundingPct(latestFundingValue)}</span>
             )}
-            {accountSummary && (
+            {accountSummary && accountSummary.config.subAccountId === activeSubAccountId && (
               <span className="ticker-meta" title={accountSummary.equity}>
                 {messages.executionPanel.equityLabel}{" "}
                 <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
@@ -3983,11 +4007,7 @@ export function App({
                 data-testid="header-subaccount-select"
                 aria-label={messages.executionPanel.subAccountLabel}
                 value={activeSubAccountId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setActiveSubAccountId(nextId);
-                  void refreshExecutionState(nextId);
-                }}
+                onChange={(e) => selectSubAccount(e.target.value)}
               >
                 {subAccounts.map((sa) => (
                   <option key={sa.subAccountId} value={sa.subAccountId}>

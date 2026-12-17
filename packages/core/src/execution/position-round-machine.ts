@@ -23,7 +23,7 @@ import {
 } from "./decimal-math.js";
 import { calculateUnrealizedPnl } from "./leverage-math.js";
 import { evaluateStopWideningRisk } from "./risk-guard.js";
-import type { TwoPhaseLedger } from "./two-phase-ledger.js";
+import { utcDayStartTs, type TwoPhaseLedger } from "./two-phase-ledger.js";
 
 export interface CreateRoundFromPlanInput {
   readonly plan: ApprovedExecutionPlan;
@@ -62,6 +62,33 @@ export class PositionRoundMachine {
     const { plan } = input;
     return this.ledger.runInTransaction(() => {
       const existing = this.ledger.getRound(plan.roundId);
+      const activeOnInst = this.ledger.listRounds({
+        subAccountId: plan.subAccountId,
+        instrumentId: plan.instrumentId,
+        activeOnly: true,
+      });
+      if (!plan.isAddOn) {
+        if (activeOnInst.length > 0) {
+          throw new Error(
+            `ACTIVE_ROUND_EXISTS: active round ${activeOnInst[0]!.roundId} already exists for ${plan.subAccountId}/${plan.instrumentId}`,
+          );
+        }
+      } else {
+        if (activeOnInst.length === 0) {
+          throw new Error(
+            `ACTIVE_ROUND_REQUIRED: add-on plan ${plan.planId} requires an active round on ${plan.subAccountId}/${plan.instrumentId}`,
+          );
+        }
+        if (
+          !existing ||
+          !activeOnInst.some((r) => r.roundId === plan.roundId) ||
+          existing.direction !== plan.direction
+        ) {
+          throw new Error(
+            `TARGET_ROUND_MISMATCH: add-on plan ${plan.planId} target round ${plan.roundId} (${plan.direction}) does not match active round ${activeOnInst[0]!.roundId} (${activeOnInst[0]!.direction})`,
+          );
+        }
+      }
       const isAddOn = existing !== null && plan.isAddOn;
       const round: PositionRound = isAddOn
         ? {
@@ -161,6 +188,19 @@ export class PositionRoundMachine {
         throw new Error(`Missing round (${input.roundId}) or order (${input.orderId})`);
       }
 
+      const isEntryOrder = order.purpose === "ENTRY" || order.purpose === "ADD_ON";
+      if (
+        !isEntryOrder &&
+        (round.status === "CLOSED" ||
+          round.status === "CANCELLED" ||
+          round.status === "LIQUIDATED" ||
+          dec(round.currentQty).lte("0"))
+      ) {
+        throw new Error(
+          `ROUND_ALREADY_CLOSED: cannot record exit fill on round ${round.roundId} (${round.status})`,
+        );
+      }
+
       const fillQtyDec = dec(input.fillQty);
       const fillPriceDec = dec(input.fillPrice);
       const feeDec = dec(input.fee);
@@ -184,7 +224,6 @@ export class PositionRoundMachine {
       };
       this.ledger.saveOrder(updatedOrder);
 
-      const isEntryOrder = order.purpose === "ENTRY" || order.purpose === "ADD_ON";
       let realizedSlicePnl = dec("0");
       let updatedRound: PositionRound;
       let journalEntry: TradeJournalEntry | undefined;
@@ -326,7 +365,7 @@ export class PositionRoundMachine {
             .minus(totalLiqPenalty);
 
           // Update sub-account risk stats (consecutive losses, daily PnL, peak equity)
-          const stats = this.ledger.getSubAccountRiskStats(round.subAccountId);
+          const stats = this.ledger.getSubAccountRiskStats(round.subAccountId, input.tsUtc);
           const nextConsecutive = netPnl.lt("0") ? stats.consecutiveLosses + 1 : 0;
           const walletTotal = dec(
             this.ledger.getAccountWalletTotal(
@@ -343,6 +382,7 @@ export class PositionRoundMachine {
             consecutiveLosses: nextConsecutive,
             peakEquity: nextPeak,
             dailyPnl: nextDailyPnl,
+            dailyResetTs: utcDayStartTs(input.tsUtc),
             updatedTs: input.tsUtc,
           });
 

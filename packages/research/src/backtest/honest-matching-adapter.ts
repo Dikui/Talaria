@@ -214,7 +214,7 @@ export class BacktestMatchingAdapter {
           latencyDriftCost: fmtDec(latencyDrift),
           ...(order.purpose === "TIME_STOP" ? { refExitPrice: arrivalBeforeSlip } : {}),
           ...(isInterventionExit ? { refExitPrice: item.signalRefPrice } : {}),
-          tsUtc: barCloseTs,
+          tsUtc: isEntryOrder ? Math.max(bar.tsEvent, item.eligibleTs) : barCloseTs,
         });
         if (order.reduceOnly) {
           closedRoundsThisBar.add(order.roundId);
