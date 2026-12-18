@@ -55,6 +55,7 @@ export {
   utcMonthKey,
 } from "./decimal-normalize.js";
 export {
+  DOWNLOAD_FLUSH_ROW_THRESHOLD,
   DownloadManager,
   type DownloadBackfillRunner,
   type DownloadManagerOptions,

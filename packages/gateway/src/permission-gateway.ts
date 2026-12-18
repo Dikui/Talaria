@@ -5959,6 +5959,11 @@ export class PermissionGateway {
     return this.healthReader.getInstrumentHealth(instrumentId);
   }
 
+  /** Reads current SystemTradingMode snapshot (used internally by MCP health tools/resources after authz). */
+  getTradingModeSnapshot(): SystemTradingMode {
+    return this.core.executionSeam.mode;
+  }
+
   async getSystemHealth(ctx: GatewayCallerContext): Promise<SystemHealthSummary> {
     this.authorizeOrThrow(ctx, "core.read", "system:health");
     return this.healthReader.getSummary();

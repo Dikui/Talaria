@@ -859,6 +859,156 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     await foundation.close();
   });
 
+  it("uses downloadHotBacklogThreshold during active downloads and tightens back on flush failure", async () => {
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const makeBars = (count: number): BarRecord[] =>
+      Array.from({ length: count }, (_, i) =>
+        makeBar("BINANCE:BTC-USDT-PERP", "1m", t0 + i * 60_000, t0 + (i + 1) * 60_000),
+      );
+
+    // 1) Normal download buffering > hotBacklogThreshold (2) but < downloadHotBacklogThreshold (10) -> no false alarm
+    {
+      const dataDir = makeTempDir();
+      const spy = new SpyHealthReporter();
+      const bars = makeBars(5);
+      const clock = t0 + 10 * 60_000;
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed: {
+          async fetchHistoricalBars() {
+            return bars;
+          },
+          async fetchHistoricalDerivatives() {
+            return [];
+          },
+          async *streamBars() {},
+        },
+        health: spy,
+        now: () => clock,
+        flushThreshold: 0,
+        hotBacklogThreshold: 2,
+        downloadHotBacklogThreshold: 10,
+      });
+
+      const job = await foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        rangePreset: "incremental",
+        startTs: t0,
+        endTs: t0 + 4 * 60_000,
+        includeDerivatives: false,
+      });
+      await foundation.waitForDownloadsIdle();
+
+      const finished = foundation.listDownloadJobs().find((j) => j.jobId === job.jobId);
+      expect(finished?.state).toBe("COMPLETED");
+      expect(finished?.barsDownloaded).toBe(5);
+      expect(spy.reports.some((r) => r.code === "STORAGE_HOT_BACKLOG")).toBe(false);
+      await foundation.close();
+    }
+
+    // 2) Exceeding downloadHotBacklogThreshold (4) during download -> reports STORAGE_HOT_BACKLOG and resolves on flush
+    {
+      const dataDir = makeTempDir();
+      const spy = new SpyHealthReporter();
+      const bars = makeBars(6);
+      const clock = t0 + 10 * 60_000;
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed: {
+          async fetchHistoricalBars() {
+            return bars;
+          },
+          async fetchHistoricalDerivatives() {
+            return [];
+          },
+          async *streamBars() {},
+        },
+        health: spy,
+        now: () => clock,
+        flushThreshold: 0,
+        hotBacklogThreshold: 2,
+        downloadHotBacklogThreshold: 4,
+      });
+
+      await foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        rangePreset: "incremental",
+        startTs: t0,
+        endTs: t0 + 5 * 60_000,
+        includeDerivatives: false,
+      });
+      await foundation.waitForDownloadsIdle();
+
+      const backlogReport = spy.reports.find((r) => r.code === "STORAGE_HOT_BACKLOG");
+      expect(backlogReport).toBeDefined();
+      expect(backlogReport?.metadata?.threshold).toBe(4);
+      expect(spy.resolves.some((r) => r.code === "STORAGE_HOT_BACKLOG")).toBe(true);
+      await foundation.close();
+    }
+
+    // 3) Flush failure during download -> tightens threshold back to hotBacklogThreshold (2) immediately
+    {
+      const dataDir = makeTempDir();
+      const spy = new SpyHealthReporter();
+      const bars = makeBars(5);
+      const clock = t0 + 10 * 60_000;
+      const foundation = new TalariaDataFoundation({
+        dataDir,
+        feed: {
+          async fetchHistoricalBars() {
+            return bars;
+          },
+          async fetchHistoricalDerivatives() {
+            return [];
+          },
+          async *streamBars() {},
+        },
+        health: spy,
+        now: () => clock,
+        flushThreshold: 0,
+        hotBacklogThreshold: 2,
+        downloadHotBacklogThreshold: 10,
+      });
+
+      const coldStore = (foundation as unknown as {
+        coldStore: { exportBarsPartition: (...args: unknown[]) => Promise<unknown> };
+      }).coldStore;
+      const origExport = coldStore.exportBarsPartition.bind(coldStore);
+      let failFlush = true;
+      coldStore.exportBarsPartition = async (...args: unknown[]) => {
+        if (failFlush) {
+          throw new Error("Simulated download disk full");
+        }
+        return origExport(...args);
+      };
+
+      const job = await foundation.enqueueDownloadJob({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframes: ["1m"],
+        rangePreset: "incremental",
+        startTs: t0,
+        endTs: t0 + 4 * 60_000,
+        includeDerivatives: false,
+      });
+      await foundation.waitForDownloadsIdle();
+
+      const failed = foundation.listDownloadJobs().find((j) => j.jobId === job.jobId);
+      expect(failed?.state).toBe("FAILED");
+      expect(spy.reports.some((r) => r.code === "STORAGE_FLUSH_FAILED")).toBe(true);
+      const tightenedReport = spy.reports.find((r) => r.code === "STORAGE_HOT_BACKLOG");
+      expect(tightenedReport).toBeDefined();
+      expect(tightenedReport?.metadata?.threshold).toBe(2);
+
+      failFlush = false;
+      await foundation.flushColdStore();
+      expect(spy.resolves.some((r) => r.code === "STORAGE_FLUSH_FAILED")).toBe(true);
+      expect(spy.resolves.some((r) => r.code === "STORAGE_HOT_BACKLOG")).toBe(true);
+      await foundation.close();
+    }
+  });
+
   it("resolves both RATE_LIMIT_EXCEEDED and RATE_LIMIT_IP_BANNED when Binance transitions 429 -> 418 -> 200", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);

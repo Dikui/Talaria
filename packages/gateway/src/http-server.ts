@@ -220,6 +220,8 @@ function readSingleHeader(value: string | string[] | undefined): string | undefi
   return value;
 }
 
+const BENIGN_STATELESS_MCP_PROBE_METHODS = new Set<string>(["server/discover"]);
+
 function describeMcpBodyMethod(body: unknown): string | null {
   if (Array.isArray(body)) {
     const methods: string[] = [];
@@ -1187,17 +1189,19 @@ export class GatewayServer {
       }
 
       const bodyMethod = describeMcpBodyMethod(parsedBody);
-      this.gateway.recordExternalDenial(
-        ctx.principal,
-        ctx.actorId,
-        "mcp.session",
-        "http:POST:/mcp",
-        bodyMethod
-          ? `Bad Request: No valid MCP session ID provided (method=${bodyMethod})`
-          : "Bad Request: No valid MCP session ID provided",
-        null,
-        ctx.reportedActor,
-      );
+      if (!bodyMethod || !BENIGN_STATELESS_MCP_PROBE_METHODS.has(bodyMethod)) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "mcp.session",
+          "http:POST:/mcp",
+          bodyMethod
+            ? `Bad Request: No valid MCP session ID provided (method=${bodyMethod})`
+            : "Bad Request: No valid MCP session ID provided",
+          null,
+          ctx.reportedActor,
+        );
+      }
       sendJson(res, 400, {
         jsonrpc: "2.0",
         error: { code: -32000, message: "Bad Request: No valid MCP session ID provided" },

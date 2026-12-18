@@ -365,7 +365,7 @@ export function createMcpServer(
     "get_system_health",
     {
       description:
-        "Inspect tri-state system health summary (healthy/degraded/unhealthy), component checks, and filtered SystemAnomalies.",
+        "Inspect live SystemTradingMode, tri-state system health summary (healthy/degraded/unhealthy), component checks, and filtered SystemAnomalies.",
       inputSchema: {
         status: AnomalyStatusSchema.optional(),
         category: AnomalyCategorySchema.optional(),
@@ -397,6 +397,7 @@ export function createMcpServer(
           ? gateway.getInstrumentHealthSnapshot(args.instrumentId)
           : undefined;
         return {
+          tradingMode: gateway.getTradingModeSnapshot(),
           summary,
           anomalies,
           ...(instrumentHealth !== undefined ? { instrumentHealth } : {}),

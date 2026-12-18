@@ -1104,6 +1104,17 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(mcpPostNoSessionNonInit.status).toBe(400);
 
+    // Benign stateless discovery probe still returns 400 without creating DENY audit noise
+    const mcpPostServerDiscover = await fetch(descriptor.mcpUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "server/discover" }),
+    });
+    expect(mcpPostServerDiscover.status).toBe(400);
+
     const audits = await gateway.listAuditRecords(
       { principal: "HUMAN", actorId: "auditor" },
       { decision: "DENY", limit: 50 },

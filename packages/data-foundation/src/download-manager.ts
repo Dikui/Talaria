@@ -33,7 +33,7 @@ const DEFAULT_ALL_PERP_START_TS = Date.UTC(2019, 8, 1); // 2019-09-01T00:00:00Z
 const DEFAULT_ALL_SPOT_START_TS = Date.UTC(2017, 7, 1); // 2017-08-01T00:00:00Z
 const DERIVATIVE_CHUNK_MS = 15 * DAY_MS;
 const MAX_CHUNKS_PER_TIMEFRAME = 240;
-const FLUSH_ROW_THRESHOLD = 100_000;
+export const DOWNLOAD_FLUSH_ROW_THRESHOLD = 100_000;
 const FLUSH_CHUNK_THRESHOLD = 20;
 
 function resolveDerivativeChunkSpanMs(granularity: string): number {
@@ -91,6 +91,7 @@ export interface DownloadManagerOptions {
   readonly now?: () => number;
   readonly readOnly?: boolean;
   readonly health?: HealthReporter;
+  readonly onIdle?: () => void;
 }
 
 function resolveRangeBounds(
@@ -164,6 +165,7 @@ export class DownloadManager {
   private readonly manifestStore: ManifestStore;
   private readonly runner: DownloadBackfillRunner;
   private readonly now: () => number;
+  private readonly onIdle: (() => void) | undefined;
   private readonly listeners = new Set<(job: DownloadJob) => void>();
 
   private activeWorker: Promise<void> | null = null;
@@ -178,6 +180,7 @@ export class DownloadManager {
     this.manifestStore = options.manifestStore;
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
+    this.onIdle = options.onIdle;
     if (!this.readOnly) {
       mkdirSync(this.dataDir, { recursive: true });
       this.db = new DatabaseSync(this.dbPath);
@@ -702,12 +705,19 @@ export class DownloadManager {
     return updated;
   }
 
+  isActive(): boolean {
+    return this.activeWorker !== null;
+  }
+
   private ensureWorker(): void {
     if (this.readOnly || this.activeWorker || this.closed) {
       return;
     }
     this.activeWorker = this.runQueueLoop().finally(() => {
       this.activeWorker = null;
+      if (!this.closed) {
+        this.onIdle?.();
+      }
     });
   }
 
@@ -927,7 +937,7 @@ export class DownloadManager {
           if (isLastTask) {
             await triggerFlush(true);
           } else if (
-            pendingFlushRows >= FLUSH_ROW_THRESHOLD ||
+            pendingFlushRows >= DOWNLOAD_FLUSH_ROW_THRESHOLD ||
             pendingFlushChunks >= FLUSH_CHUNK_THRESHOLD ||
             groupBoundary
           ) {

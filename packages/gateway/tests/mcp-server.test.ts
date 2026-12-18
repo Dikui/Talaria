@@ -1737,4 +1737,47 @@ export const plugin = {
       { startTs: t0 + 2 * h1Ms, endTs: t0 + 3 * h1Ms },
     ]);
   });
+
+  it("includes live tradingMode in get_system_health tool and talaria://system/health resource across mode transitions", async () => {
+    const { client, gateway } = await setupMcpTest();
+    const humanCtx = { principal: "HUMAN" as const, actorId: "human-1" };
+
+    const readHealth = async () => {
+      const toolRes = await client.callTool({ name: "get_system_health", arguments: {} });
+      expect(toolRes.isError).toBeFalsy();
+      const toolPayload = parseTextContent(toolRes as never) as {
+        tradingMode: string;
+        summary: { status: string };
+        anomalies: unknown[];
+      };
+
+      const resourceRes = await client.readResource({ uri: "talaria://system/health" });
+      const resourceText = (resourceRes.contents[0] as { text: string }).text;
+      const resourcePayload = JSON.parse(resourceText) as {
+        tradingMode: string;
+        summary: { status: string };
+        activeAnomalies: unknown[];
+      };
+      return { toolPayload, resourcePayload };
+    };
+
+    const initial = await readHealth();
+    expect(initial.toolPayload.tradingMode).toBe("ANALYSIS_ONLY");
+    expect(initial.resourcePayload.tradingMode).toBe("ANALYSIS_ONLY");
+
+    await gateway.setTradingMode(humanCtx, "ACTIVE", "Enable live mode");
+    const active = await readHealth();
+    expect(active.toolPayload.tradingMode).toBe("ACTIVE");
+    expect(active.resourcePayload.tradingMode).toBe("ACTIVE");
+
+    await gateway.triggerLatchingStop(humanCtx, "Test manual stop");
+    const latched = await readHealth();
+    expect(latched.toolPayload.tradingMode).toBe("LATCHED_STOP");
+    expect(latched.resourcePayload.tradingMode).toBe("LATCHED_STOP");
+
+    await gateway.releaseLatchingStop(humanCtx);
+    const released = await readHealth();
+    expect(released.toolPayload.tradingMode).toBe("ANALYSIS_ONLY");
+    expect(released.resourcePayload.tradingMode).toBe("ANALYSIS_ONLY");
+  });
 });

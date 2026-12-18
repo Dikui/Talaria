@@ -79,7 +79,7 @@ import {
   type DataIntegrityThresholds,
 } from "./data-integrity.js";
 import { barCloseTs, timeframeToMs, utcMonthKey } from "./decimal-normalize.js";
-import { DownloadManager } from "./download-manager.js";
+import { DOWNLOAD_FLUSH_ROW_THRESHOLD, DownloadManager } from "./download-manager.js";
 import { DuckDbSession } from "./duckdb-session.js";
 import {
   STALE_STREAM_ABORT_REASON,
@@ -127,6 +127,7 @@ export interface TalariaDataFoundationOptions {
   readonly initialInstruments?: readonly InstrumentInput[];
   readonly health?: HealthReporter;
   readonly hotBacklogThreshold?: number;
+  readonly downloadHotBacklogThreshold?: number;
   readonly derivStaleTimeoutMs?: number;
   readonly auxStreamWatchdogIntervalMs?: number;
   readonly integrityThresholds?: DataIntegrityThresholds;
@@ -290,6 +291,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly barStreamMaxSilenceMs: number;
   private readonly health: HealthReporter;
   private readonly hotBacklogThreshold: number;
+  private readonly downloadHotBacklogThreshold: number;
   private readonly derivStaleTimeoutMs: number;
   private readonly auxStreamWatchdogIntervalMs: number;
   private readonly integrityGuard: DataIntegrityGuard;
@@ -381,6 +383,12 @@ export class TalariaDataFoundation implements DataFoundation {
         : this.flushThreshold > 0
           ? Math.max(this.flushThreshold * 4, 2_000)
           : DEFAULT_HOT_BACKLOG_THRESHOLD;
+    this.downloadHotBacklogThreshold =
+      options.downloadHotBacklogThreshold !== undefined
+        ? Math.max(0, options.downloadHotBacklogThreshold)
+        : this.hotBacklogThreshold > 0
+          ? Math.max(this.hotBacklogThreshold, DOWNLOAD_FLUSH_ROW_THRESHOLD * 2)
+          : 0;
     this.autoBackfillOnEmpty = this.readOnly ? false : (options.autoBackfillOnEmpty ?? false);
     this.feedMode =
       options.feedMode ?? (this.feed instanceof FixtureMarketFeed ? "DEMO" : "LIVE");
@@ -460,6 +468,9 @@ export class TalariaDataFoundation implements DataFoundation {
       now: this.now,
       readOnly: this.readOnly,
       health: this.health,
+      onIdle: () => {
+        this.checkHotBacklog();
+      },
       runner: {
         resolveInstrument: (instrumentId) => this.resolveOrDiscoverInstrument(instrumentId),
         backfillChunk: async ({ instrument, timeframe, sinceTs, untilTs }) => {
@@ -1357,12 +1368,17 @@ export class TalariaDataFoundation implements DataFoundation {
   }
 
   private checkHotBacklog(): void {
-    if (this.hotBacklogThreshold <= 0 || this.closed) {
+    const downloadActive = this.downloadManager.isActive();
+    const effectiveThreshold =
+      downloadActive && !this.storageFlushFailedActive
+        ? this.downloadHotBacklogThreshold
+        : this.hotBacklogThreshold;
+    if (effectiveThreshold <= 0 || this.closed) {
       return;
     }
     const stats = this.hotStore.getStats();
     const nowTs = this.now();
-    if (stats.totalHotCount >= this.hotBacklogThreshold) {
+    if (stats.totalHotCount >= effectiveThreshold) {
       this.storageHotBacklogActive = true;
       this.health.reportAnomaly({
         code: "STORAGE_HOT_BACKLOG",
@@ -1371,11 +1387,11 @@ export class TalariaDataFoundation implements DataFoundation {
         sourceLayer: "data-foundation",
         streamKey: "hot_store",
         ts: nowTs,
-        message: `Hot-store backlog ${stats.totalHotCount} rows exceeded safety threshold ${this.hotBacklogThreshold}`,
+        message: `Hot-store backlog ${stats.totalHotCount} rows exceeded safety threshold ${effectiveThreshold}`,
         metadata: {
           componentId: "storage:hot_store",
           totalHotCount: stats.totalHotCount,
-          threshold: this.hotBacklogThreshold,
+          threshold: effectiveThreshold,
         },
       });
       this.health.recordComponentCheck({
@@ -1384,10 +1400,10 @@ export class TalariaDataFoundation implements DataFoundation {
         status: "fail",
         streamKey: "hot_store",
         checkedTs: nowTs,
-        message: `Hot backlog ${stats.totalHotCount}/${this.hotBacklogThreshold}`,
+        message: `Hot backlog ${stats.totalHotCount}/${effectiveThreshold}`,
         details: {
           totalHotCount: stats.totalHotCount,
-          threshold: this.hotBacklogThreshold,
+          threshold: effectiveThreshold,
         },
       });
     } else if (this.storageHotBacklogActive) {
@@ -1406,7 +1422,7 @@ export class TalariaDataFoundation implements DataFoundation {
         checkedTs: nowTs,
         details: {
           totalHotCount: stats.totalHotCount,
-          threshold: this.hotBacklogThreshold,
+          threshold: effectiveThreshold,
         },
       });
     }
@@ -4429,6 +4445,7 @@ export class TalariaDataFoundation implements DataFoundation {
           checkedTs: nowTs,
           message: `Cold-store flush failed: ${message}`,
         });
+        this.checkHotBacklog();
         throw error;
       }
     });

@@ -140,7 +140,7 @@ export function registerMcpResourcesAndPrompts(
     {
       title: "System Health Summary & Active Anomalies",
       description:
-        "Tri-state system health summary (healthy, degraded, unhealthy), component checks, and active SystemAnomalies.",
+        "Live SystemTradingMode, tri-state system health summary (healthy, degraded, unhealthy), component checks, and active SystemAnomalies.",
       mimeType: "application/json",
     },
     async (uri) => {
@@ -149,7 +149,11 @@ export function registerMcpResourcesAndPrompts(
         gateway.getSystemHealth(ctx),
         gateway.listSystemAnomalies(ctx, { status: "active", limit: 100 }),
       ]);
-      return jsonResource(uri, { summary, activeAnomalies });
+      return jsonResource(uri, {
+        tradingMode: gateway.getTradingModeSnapshot(),
+        summary,
+        activeAnomalies,
+      });
     },
   );
 
