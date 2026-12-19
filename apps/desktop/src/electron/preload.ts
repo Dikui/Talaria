@@ -6,6 +6,7 @@ import {
   type DesktopLocale,
   type DesktopNotificationResult,
   type DesktopNotificationTarget,
+  type DesktopTheme,
   type EncryptedCredentialSlotSummary,
   type SaveEncryptedCredentialInput,
   type TalariaBridge,
@@ -26,6 +27,7 @@ function subscribeIpcEvent<T>(
 }
 
 const bridge: TalariaBridge = {
+  macosTitleBarInset: process.platform === "darwin",
   getConnectionConfig(): Promise<TalariaConnectionConfig> {
     return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.GET_CONNECTION_CONFIG) as Promise<
       TalariaConnectionConfig
@@ -39,6 +41,12 @@ const bridge: TalariaBridge = {
   },
   setLocale(locale: DesktopLocale): Promise<void> {
     return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.SET_LOCALE, locale) as Promise<void>;
+  },
+  setTheme(theme: DesktopTheme): Promise<void> {
+    return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.SET_THEME, theme) as Promise<void>;
+  },
+  isFullScreen(): Promise<boolean> {
+    return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.GET_FULL_SCREEN) as Promise<boolean>;
   },
   setUnreadAlertCount(count: number): Promise<void> {
     return ipcRenderer.invoke(TALARIA_IPC_CHANNELS.SET_UNREAD_ALERT_COUNT, count) as Promise<void>;
@@ -85,6 +93,9 @@ const bridge: TalariaBridge = {
   },
   onKeepDaemonOnCloseChanged(listener: (keep: boolean) => void): () => void {
     return subscribeIpcEvent(TALARIA_IPC_CHANNELS.KEEP_DAEMON_ON_CLOSE_CHANGED, listener);
+  },
+  onFullScreenChanged(listener: (isFullScreen: boolean) => void): () => void {
+    return subscribeIpcEvent(TALARIA_IPC_CHANNELS.FULL_SCREEN_CHANGED, listener);
   },
   onNotificationNavigate(listener: (target: DesktopNotificationTarget) => void): () => void {
     return subscribeIpcEvent(TALARIA_IPC_CHANNELS.NOTIFICATION_NAVIGATE, listener);

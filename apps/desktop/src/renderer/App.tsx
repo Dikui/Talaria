@@ -446,6 +446,9 @@ export function App({
     null,
   );
   const [theme, setTheme] = useState<WorkbenchTheme>("dark");
+  const hasMacosTitleBarInset =
+    typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
+  const [isWindowFullScreen, setIsWindowFullScreen] = useState<boolean>(false);
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
     resolveInitialLocale(initialLocale),
   );
@@ -1930,6 +1933,16 @@ export function App({
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.workbenchTheme = theme;
+      document.documentElement.style.colorScheme = theme;
+    }
+    if (typeof window !== "undefined") {
+      void window.talariaBridge?.setTheme?.(theme)?.catch(() => {});
+    }
+  }, [theme]);
 
   const toggleKeepDaemonOnClose = useCallback(async () => {
     const next = !keepDaemonOnClose;
@@ -3522,6 +3535,21 @@ export function App({
         }),
       );
     }
+    if (bridge.onFullScreenChanged) {
+      unsubs.push(
+        bridge.onFullScreenChanged((full) => {
+          setIsWindowFullScreen(full);
+        }),
+      );
+    }
+    if (bridge.isFullScreen) {
+      void bridge
+        .isFullScreen()
+        .then((full) => {
+          setIsWindowFullScreen(Boolean(full));
+        })
+        .catch(() => {});
+    }
     if (bridge.onDaemonStatusChanged) {
       unsubs.push(
         bridge.onDaemonStatusChanged((nextStatus) => {
@@ -4067,7 +4095,7 @@ export function App({
   return (
     <WorkbenchContext.Provider value={contextValue}>
       <div
-        className={`workbench-shell theme-${theme}`}
+        className={`workbench-shell theme-${theme}${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}${isWindowFullScreen ? " is-window-fullscreen" : ""}`}
         data-workbench-theme={theme}
         data-workbench-locale={locale}
         data-workspace-mode={activeWorkspaceMode}

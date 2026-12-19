@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   safeStorage,
   session,
@@ -22,6 +23,7 @@ import {
   type DesktopLocale,
   type DesktopNotificationResult,
   type DesktopNotificationTarget,
+  type DesktopTheme,
   type EncryptedCredentialSlotSummary,
   type SaveEncryptedCredentialInput,
   type TalariaConnectionConfig,
@@ -141,9 +143,37 @@ export function createTalariaTrayNativeImage(): Electron.NativeImage {
   return image;
 }
 
+export const WORKBENCH_WINDOW_BACKGROUND_COLORS: Readonly<Record<DesktopTheme, string>> = {
+  dark: "#0d1118",
+  light: "#f8fafc",
+};
+
+export const MACOS_TRAFFIC_LIGHT_POSITION = { x: 14, y: 13 } as const;
+
+export function resolveWorkbenchWindowBackgroundColor(theme: DesktopTheme = "dark"): string {
+  return WORKBENCH_WINDOW_BACKGROUND_COLORS[theme];
+}
+
+export function applyWorkbenchWindowTheme(
+  theme: DesktopTheme,
+  targets: {
+    readonly nativeTheme?: { themeSource: "system" | "light" | "dark" };
+    readonly mainWindow?: { isDestroyed?(): boolean; setBackgroundColor(color: string): void } | null;
+  },
+): void {
+  if (targets.nativeTheme) {
+    targets.nativeTheme.themeSource = theme;
+  }
+  if (targets.mainWindow && !targets.mainWindow.isDestroyed?.()) {
+    targets.mainWindow.setBackgroundColor(resolveWorkbenchWindowBackgroundColor(theme));
+  }
+}
+
 export function createWorkbenchWindowOptions(
   preloadPath: string,
   iconPath?: string | null,
+  platform: NodeJS.Platform = process.platform,
+  theme: DesktopTheme = "dark",
 ): BrowserWindowConstructorOptions {
   return {
     width: 1440,
@@ -151,6 +181,13 @@ export function createWorkbenchWindowOptions(
     minWidth: 390,
     minHeight: 640,
     title: "",
+    backgroundColor: resolveWorkbenchWindowBackgroundColor(theme),
+    ...(platform === "darwin"
+      ? {
+          titleBarStyle: "hidden" as const,
+          trafficLightPosition: { ...MACOS_TRAFFIC_LIGHT_POSITION },
+        }
+      : {}),
     ...(iconPath ? { icon: iconPath } : {}),
     webPreferences: {
       contextIsolation: true,
@@ -234,6 +271,8 @@ export function registerWorkbenchIpcHandlers(
     readonly setKeepDaemonOnClose: (keep: boolean) => void;
     readonly getLocale?: () => DesktopLocale;
     readonly setLocale?: (locale: DesktopLocale) => void;
+    readonly setTheme?: (theme: DesktopTheme) => void;
+    readonly isFullScreen?: () => boolean;
     readonly setUnreadAlertCount?: (count: number) => void;
     readonly getDaemonStatus?: () => DesktopDaemonStatus;
     readonly recoverDaemon?: () => Promise<TalariaConnectionConfig>;
@@ -277,6 +316,18 @@ export function registerWorkbenchIpcHandlers(
     if (locale === "zh-CN" || locale === "en") {
       deps.setLocale?.(locale);
     }
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.SET_THEME, (event, theme: unknown) => {
+    assertTrusted(event);
+    if (theme === "dark" || theme === "light") {
+      deps.setTheme?.(theme);
+    }
+  });
+
+  ipc.handle(TALARIA_IPC_CHANNELS.GET_FULL_SCREEN, (event) => {
+    assertTrusted(event);
+    return Boolean(deps.isFullScreen?.());
   });
 
   ipc.handle(TALARIA_IPC_CHANNELS.SET_UNREAD_ALERT_COUNT, (event, count: unknown) => {
@@ -605,6 +656,8 @@ export async function startElectronWorkbench(
 
   let currentConnection = await manager.ensureDaemon();
   let currentLocale: DesktopLocale = resolveInitialDesktopLocale(app.getLocale());
+  let currentTheme: DesktopTheme = "dark";
+  applyWorkbenchWindowTheme(currentTheme, { nativeTheme });
   let daemonStatus: DesktopDaemonStatus = {
     state: "running",
     restartAttempts: 0,
@@ -894,6 +947,11 @@ export async function startElectronWorkbench(
       currentLocale = locale;
       trayController.updateState({ locale });
     },
+    setTheme: (theme) => {
+      currentTheme = theme;
+      applyWorkbenchWindowTheme(theme, { nativeTheme, mainWindow });
+    },
+    isFullScreen: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()),
     setUnreadAlertCount: (count) => {
       monitor.setUnreadAlertCount(count);
     },
@@ -920,7 +978,9 @@ export async function startElectronWorkbench(
       return;
     }
 
-    const win = new BrowserWindow(createWorkbenchWindowOptions(preloadPath, appIconPath));
+    const win = new BrowserWindow(
+      createWorkbenchWindowOptions(preloadPath, appIconPath, process.platform, currentTheme),
+    );
     windowLoaded = false;
     suppressNativeWindowTitle(win);
     attachWindowSecurityGuards(win, { rendererHtml, devUrl });
@@ -946,7 +1006,16 @@ export async function startElectronWorkbench(
     win.webContents.on("did-finish-load", () => {
       if (mainWindow === win) {
         windowLoaded = true;
+        if (win.isFullScreen()) {
+          sendToRenderer(TALARIA_IPC_CHANNELS.FULL_SCREEN_CHANGED, true);
+        }
       }
+    });
+    win.on("enter-full-screen", () => {
+      sendToRenderer(TALARIA_IPC_CHANNELS.FULL_SCREEN_CHANGED, true);
+    });
+    win.on("leave-full-screen", () => {
+      sendToRenderer(TALARIA_IPC_CHANNELS.FULL_SCREEN_CHANGED, false);
     });
     win.on("show", () => {
       trayController.updateState({ windowVisible: true });

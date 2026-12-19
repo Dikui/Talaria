@@ -104,6 +104,8 @@ describe("P1-13 Electron hardening", () => {
 
     const handlers = new Map<string, (event: { sender?: unknown; senderFrame?: unknown }, ...args: unknown[]) => unknown>();
     let keepDaemon = false;
+    let currentTheme: string | undefined;
+    let fullScreen = false;
     registerWorkbenchIpcHandlers(
       {
         handle: (channel, listener) => {
@@ -121,6 +123,10 @@ describe("P1-13 Electron hardening", () => {
         setKeepDaemonOnClose: (keep) => {
           keepDaemon = keep;
         },
+        setTheme: (theme) => {
+          currentTheme = theme;
+        },
+        isFullScreen: () => fullScreen,
       },
     );
 
@@ -133,6 +139,8 @@ describe("P1-13 Electron hardening", () => {
       TALARIA_IPC_CHANNELS.SET_KEEP_DAEMON_ON_CLOSE,
       TALARIA_IPC_CHANNELS.GET_KEEP_DAEMON_ON_CLOSE,
       TALARIA_IPC_CHANNELS.SET_LOCALE,
+      TALARIA_IPC_CHANNELS.SET_THEME,
+      TALARIA_IPC_CHANNELS.GET_FULL_SCREEN,
       TALARIA_IPC_CHANNELS.SET_UNREAD_ALERT_COUNT,
       TALARIA_IPC_CHANNELS.GET_DAEMON_STATUS,
       TALARIA_IPC_CHANNELS.RECOVER_DAEMON,
@@ -152,6 +160,17 @@ describe("P1-13 Electron hardening", () => {
     });
     handlers.get(TALARIA_IPC_CHANNELS.SET_KEEP_DAEMON_ON_CLOSE)!(trustedEvent, true);
     expect(handlers.get(TALARIA_IPC_CHANNELS.GET_KEEP_DAEMON_ON_CLOSE)!(trustedEvent)).toBe(true);
+
+    handlers.get(TALARIA_IPC_CHANNELS.SET_THEME)!(trustedEvent, "dark");
+    expect(currentTheme).toBe("dark");
+    handlers.get(TALARIA_IPC_CHANNELS.SET_THEME)!(trustedEvent, "light");
+    expect(currentTheme).toBe("light");
+    handlers.get(TALARIA_IPC_CHANNELS.SET_THEME)!(trustedEvent, "solarized");
+    expect(currentTheme).toBe("light");
+
+    expect(handlers.get(TALARIA_IPC_CHANNELS.GET_FULL_SCREEN)!(trustedEvent)).toBe(false);
+    fullScreen = true;
+    expect(handlers.get(TALARIA_IPC_CHANNELS.GET_FULL_SCREEN)!(trustedEvent)).toBe(true);
 
     currentWindow = null;
     expect(() => handlers.get(TALARIA_IPC_CHANNELS.GET_CONNECTION_CONFIG)!(trustedEvent)).toThrow(

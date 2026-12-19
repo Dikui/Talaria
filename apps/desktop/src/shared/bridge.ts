@@ -2,6 +2,8 @@ import type { NotificationDomain, Timeframe } from "@talaria/types";
 
 export type DesktopLocale = "zh-CN" | "en";
 
+export type DesktopTheme = "dark" | "light";
+
 export type DesktopDaemonState = "running" | "recovering" | "stopped";
 
 export interface DesktopDaemonStatus {
@@ -69,10 +71,13 @@ export interface SaveEncryptedCredentialInput {
 }
 
 export interface TalariaBridge {
+  readonly macosTitleBarInset?: boolean;
   getConnectionConfig(): Promise<TalariaConnectionConfig>;
   setKeepDaemonOnClose(keep: boolean): Promise<void>;
   getKeepDaemonOnClose?: () => Promise<boolean>;
   setLocale?: (locale: DesktopLocale) => Promise<void>;
+  setTheme?: (theme: DesktopTheme) => Promise<void>;
+  isFullScreen?: () => Promise<boolean>;
   setUnreadAlertCount?: (count: number) => Promise<void>;
   getDaemonStatus?: () => Promise<DesktopDaemonStatus>;
   recoverDaemon?: () => Promise<TalariaConnectionConfig>;
@@ -84,6 +89,7 @@ export interface TalariaBridge {
   ) => Promise<EncryptedCredentialSlotSummary>;
   deleteCredentialSlot?: (slotId: string) => Promise<boolean>;
   onKeepDaemonOnCloseChanged?: (listener: (keep: boolean) => void) => () => void;
+  onFullScreenChanged?: (listener: (isFullScreen: boolean) => void) => () => void;
   onNotificationNavigate?: (listener: (target: DesktopNotificationTarget) => void) => () => void;
   onDaemonStatusChanged?: (listener: (status: DesktopDaemonStatus) => void) => () => void;
   onConnectionUpdated?: (listener: (config: TalariaConnectionConfig) => void) => () => void;
@@ -94,6 +100,8 @@ export const TALARIA_IPC_CHANNELS = {
   SET_KEEP_DAEMON_ON_CLOSE: "talaria:setKeepDaemonOnClose",
   GET_KEEP_DAEMON_ON_CLOSE: "talaria:getKeepDaemonOnClose",
   SET_LOCALE: "talaria:setLocale",
+  SET_THEME: "talaria:setTheme",
+  GET_FULL_SCREEN: "talaria:getFullScreen",
   SET_UNREAD_ALERT_COUNT: "talaria:setUnreadAlertCount",
   GET_DAEMON_STATUS: "talaria:getDaemonStatus",
   RECOVER_DAEMON: "talaria:recoverDaemon",
@@ -103,6 +111,7 @@ export const TALARIA_IPC_CHANNELS = {
   CREDENTIAL_SET: "talaria:credential:set",
   CREDENTIAL_DELETE: "talaria:credential:delete",
   KEEP_DAEMON_ON_CLOSE_CHANGED: "talaria:keepDaemonOnCloseChanged",
+  FULL_SCREEN_CHANGED: "talaria:fullScreenChanged",
   NOTIFICATION_NAVIGATE: "talaria:notificationNavigate",
   DAEMON_STATUS_CHANGED: "talaria:daemonStatusChanged",
   CONNECTION_UPDATED: "talaria:connectionUpdated",

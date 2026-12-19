@@ -10,6 +10,8 @@ function BootstrapRoot() {
   const [client, setClient] = useState<TalariaGatewayClient | null>(null);
   const [keepDaemon, setKeepDaemon] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const hasMacosTitleBarInset =
+    typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
   const t = getWorkbenchMessages(resolveInitialLocale());
 
   useEffect(() => {
@@ -32,7 +34,10 @@ function BootstrapRoot() {
 
   if (error) {
     return (
-      <div className="workbench-shell theme-dark" style={{ padding: 24 }}>
+      <div
+        className={`workbench-shell theme-dark${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
+        style={{ padding: hasMacosTitleBarInset ? "44px 24px 24px" : "24px" }}
+      >
         <h2>{t.unableToConnectTitle}</h2>
         <p>{error}</p>
       </div>
@@ -41,7 +46,10 @@ function BootstrapRoot() {
 
   if (!client) {
     return (
-      <div className="workbench-shell theme-dark" style={{ padding: 24 }}>
+      <div
+        className={`workbench-shell theme-dark${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
+        style={{ padding: hasMacosTitleBarInset ? "44px 24px 24px" : "24px" }}
+      >
         <p>{t.connectingDaemon}</p>
       </div>
     );

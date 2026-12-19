@@ -10,6 +10,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonManager } from "../src/electron/daemon-manager.js";
 import {
+  MACOS_TRAFFIC_LIGHT_POSITION,
+  WORKBENCH_WINDOW_BACKGROUND_COLORS,
+  applyWorkbenchWindowTheme,
   createWorkbenchWindowOptions,
   parseDesktopCliArgs,
   resolveElectronSystemProxy,
@@ -808,5 +811,59 @@ describe("workbench window title", () => {
     const preventDefault = vi.fn();
     pageTitleHandler?.({ preventDefault });
     expect(preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it("configures frameless macOS title bar, traffic lights, and theme-matched background", () => {
+    const darwinDark = createWorkbenchWindowOptions("/path/to/preload.js", null, "darwin");
+    expect(darwinDark.titleBarStyle).toBe("hidden");
+    expect(darwinDark.trafficLightPosition).toEqual(MACOS_TRAFFIC_LIGHT_POSITION);
+    expect(darwinDark.backgroundColor).toBe(WORKBENCH_WINDOW_BACKGROUND_COLORS.dark);
+
+    const darwinLight = createWorkbenchWindowOptions(
+      "/path/to/preload.js",
+      null,
+      "darwin",
+      "light",
+    );
+    expect(darwinLight.titleBarStyle).toBe("hidden");
+    expect(darwinLight.trafficLightPosition).toEqual(MACOS_TRAFFIC_LIGHT_POSITION);
+    expect(darwinLight.backgroundColor).toBe(WORKBENCH_WINDOW_BACKGROUND_COLORS.light);
+
+    const win32Dark = createWorkbenchWindowOptions("/path/to/preload.js", null, "win32");
+    expect(win32Dark.titleBarStyle).toBeUndefined();
+    expect(win32Dark.trafficLightPosition).toBeUndefined();
+    expect(win32Dark.backgroundColor).toBe(WORKBENCH_WINDOW_BACKGROUND_COLORS.dark);
+
+    const fakeNativeTheme: { themeSource: "system" | "light" | "dark" } = {
+      themeSource: "system",
+    };
+    const setBackgroundColor = vi.fn();
+    applyWorkbenchWindowTheme("dark", {
+      nativeTheme: fakeNativeTheme,
+      mainWindow: { isDestroyed: () => false, setBackgroundColor },
+    });
+    expect(fakeNativeTheme.themeSource).toBe("dark");
+    expect(setBackgroundColor).toHaveBeenLastCalledWith("#0d1118");
+
+    applyWorkbenchWindowTheme("light", {
+      nativeTheme: fakeNativeTheme,
+      mainWindow: { isDestroyed: () => false, setBackgroundColor },
+    });
+    expect(fakeNativeTheme.themeSource).toBe("light");
+    expect(setBackgroundColor).toHaveBeenLastCalledWith("#f8fafc");
+
+    setBackgroundColor.mockClear();
+    applyWorkbenchWindowTheme("dark", {
+      nativeTheme: fakeNativeTheme,
+      mainWindow: { isDestroyed: () => true, setBackgroundColor },
+    });
+    expect(setBackgroundColor).not.toHaveBeenCalled();
+
+    applyWorkbenchWindowTheme("light", {
+      nativeTheme: fakeNativeTheme,
+      mainWindow: null,
+    });
+    expect(fakeNativeTheme.themeSource).toBe("light");
+    expect(setBackgroundColor).not.toHaveBeenCalled();
   });
 });
