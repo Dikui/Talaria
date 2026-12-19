@@ -19,7 +19,7 @@ import {
 } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { PermissionGateway } from "../src/permission-gateway.js";
-import { createMcpServer, MCP_TOOL_NAMES } from "../src/mcp-server.js";
+import { createMcpServer, MCP_MAIN_SERVER_INSTRUCTIONS, MCP_TOOL_NAMES } from "../src/mcp-server.js";
 import { MCP_PROMPT_NAMES, MCP_RESOURCE_URIS } from "../src/mcp-resources-prompts.js";
 
 const tempDirs: string[] = [];
@@ -168,6 +168,30 @@ describe("Talaria MCP Server", () => {
 
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
     expect(names).toHaveLength(MCP_TOOL_NAMES.length);
+  });
+
+  it("emits concise main-session instructions and omits instructions/resources/prompts in replay sandbox", async () => {
+    const { client, gateway } = await setupMcpTest();
+    expect(client.getInstructions()).toBe(MCP_MAIN_SERVER_INSTRUCTIONS);
+    expect(MCP_MAIN_SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(512);
+
+    const sandboxServer = createMcpServer(gateway, { replaySandboxSessionId: "ar-unit" });
+    const sandboxClient = new Client({ name: "sandbox-unit", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await sandboxServer.connect(serverTransport);
+    await sandboxClient.connect(clientTransport);
+    cleanups.push(async () => {
+      await sandboxClient.close();
+      await sandboxServer.close();
+    });
+
+    expect(sandboxClient.getInstructions()).toBeUndefined();
+    const listed = await sandboxClient.listTools();
+    expect(listed.tools.map((t) => t.name).sort()).toEqual([
+      "cancel_agent_replay_session",
+      "get_agent_replay_session",
+      "submit_agent_replay_decision",
+    ]);
   });
 
   it("executes all 11 controlled tools through PermissionGateway as EXTERNAL_AGENT with full audit trail", async () => {

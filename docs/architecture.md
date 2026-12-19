@@ -85,6 +85,7 @@ Talaria/
 │   ├── indicators/
 │   ├── structures/
 │   └── signals/
+├── skills/                             # 自包含外部 Agent 交易技能资产（唯一事实源，参见 ADR-0014）
 └── apps/
     ├── daemon/                         # 后台常驻服务进程（装配根：托管 DataFoundation + Core + Gateway，并实例化注入唯一 SystemHealthMonitor）
     └── desktop/                        # Electron 桌面工作台（管理 daemon 启停 + VelaWorkspace 主壳 + TalariaGatewayProvider + React Portal 业务面板）
@@ -258,3 +259,4 @@ export interface ExecutionSeam {
 2. **数值精度检查**：静态规则校验分层精度边界——`data-foundation`、`core`、`plugin-sdk`、`types`、`health` 与 `plugins/` 严格强制 `noRawFloat: true`（零裸浮点），序列化跨界与冷库往返误差严格为 `0`；仅 L0 统计纯函数包 `@talaria/classic-indicators` 允许内部使用 `number` 并通过 9 位小数比较舍入消抖。
 3. **防前视一致性检查**：在真实币安历史切片上随机抽取截止时刻 `cutoffTs`，断言 `queryPit(cutoffTs)` 与未来数据追加后重查同一 `cutoffTs` 的结果逐字节完全一致。
 4. **权限与审计门禁测试**：以 `EXTERNAL_AGENT` 身份向 `Permission Gateway` 发起越权请求（写正式标注、确认草稿、解锁停止态、无证据快照提议、篡改冷库），100% 返回明确拒绝并产生对应 `DENY` 审计记录。
+5. **Skills 防漂移与回放沙箱门禁（[ADR-0014](./adr/0014-skills-asset-governance-and-anti-drift.md)）**：A 档无构建静态脚本 `scripts/check-skills.mjs`（`pnpm check:skills`）无条件挂入 `.githooks/pre-push` 按推送提交 Git 对象校验自包含资产、插件/经典指标（剔除 `EXCLUDED_CLASSIC_SPEC_TYPES`）、MCP 工具与退场清单；主会话 MCP Server 注入精简 `instructions`，`AgentReplay` 沙箱构造器彻底隔离并在 HTTP 层绑定 `replaySandboxSessionId` 作用域。

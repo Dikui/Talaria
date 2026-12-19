@@ -156,6 +156,7 @@ interface McpHttpSession {
   readonly sessionId: string;
   readonly actorId: string;
   readonly reportedActor?: string;
+  readonly replaySandboxSessionId?: string;
   readonly connectedTs: number;
   lastActiveTs: number;
   readonly transport: StreamableHTTPServerTransport;
@@ -1094,17 +1095,65 @@ export class GatewayServer {
     const sessionIdHeader = req.headers["mcp-session-id"];
     const sessionId = typeof sessionIdHeader === "string" ? sessionIdHeader : undefined;
     const mcpUrlObj = new URL(req.url ?? "/mcp", "http://127.0.0.1");
+    const rawQueryValues = mcpUrlObj.searchParams.getAll("replaySessionId");
     const rawSandboxHeader = req.headers["x-talaria-replay-session"];
-    const sandboxParam =
-      mcpUrlObj.searchParams.get("replaySessionId") ??
-      (typeof rawSandboxHeader === "string" ? rawSandboxHeader : null);
-    const replaySandboxSessionId =
-      sandboxParam && sandboxParam.trim().length > 0 ? sandboxParam.trim() : undefined;
+    const rawHeaderValues = Array.isArray(rawSandboxHeader)
+      ? rawSandboxHeader
+      : typeof rawSandboxHeader === "string"
+        ? [rawSandboxHeader]
+        : [];
+    const normalizedScopeValues = new Set<string>();
+    for (const rawValue of [...rawQueryValues, ...rawHeaderValues]) {
+      const trimmed = rawValue.trim();
+      if (trimmed.length > 0) {
+        normalizedScopeValues.add(trimmed);
+      }
+    }
+    if (normalizedScopeValues.size > 1) {
+      this.gateway.recordExternalDenial(
+        ctx.principal,
+        ctx.actorId,
+        "mcp.session",
+        `http:${req.method ?? "UNKNOWN"}:/mcp`,
+        "Conflicting replaySessionId query and x-talaria-replay-session header values",
+        null,
+        ctx.reportedActor,
+      );
+      sendJson(res, 403, {
+        error: "Conflicting replaySessionId query and x-talaria-replay-session header",
+        code: "SANDBOX_SCOPE_MISMATCH",
+      });
+      return;
+    }
+    const replaySandboxSessionId = [...normalizedScopeValues][0];
+
+    const assertHttpSandboxScope = (existing: McpHttpSession): boolean => {
+      if (existing.replaySandboxSessionId !== replaySandboxSessionId) {
+        this.gateway.recordExternalDenial(
+          ctx.principal,
+          ctx.actorId,
+          "mcp.session",
+          `http:${req.method ?? "UNKNOWN"}:/mcp`,
+          `MCP session ${existing.sessionId} sandbox scope mismatch (bound=${existing.replaySandboxSessionId ?? "main"}, requested=${replaySandboxSessionId ?? "main"})`,
+          null,
+          existing.reportedActor ?? ctx.reportedActor,
+        );
+        sendJson(res, 403, {
+          error: "MCP session sandbox scope mismatch",
+          code: "SANDBOX_SCOPE_MISMATCH",
+        });
+        return false;
+      }
+      return true;
+    };
 
     if (req.method === "POST") {
       const parsedBody = await readJsonBody(req, this.maxBodyBytes);
       const existing = sessionId ? this.mcpSessions.get(sessionId) : undefined;
       if (existing) {
+        if (!assertHttpSandboxScope(existing)) {
+          return;
+        }
         const ts = this.now();
         existing.lastActiveTs = ts;
         this.recordExternalActivity(existing.reportedActor ?? existing.actorId, ts);
@@ -1154,6 +1203,7 @@ export class GatewayServer {
               sessionId: sid,
               actorId: ctx.actorId,
               ...(resolvedReportedActor !== undefined ? { reportedActor: resolvedReportedActor } : {}),
+              ...(replaySandboxSessionId !== undefined ? { replaySandboxSessionId } : {}),
               connectedTs: ts,
               lastActiveTs: ts,
               transport,
@@ -1227,6 +1277,9 @@ export class GatewayServer {
       const existing = this.mcpSessions.get(sessionId);
       if (!existing) {
         sendJson(res, 404, { error: "MCP session not found", code: "NOT_FOUND" });
+        return;
+      }
+      if (!assertHttpSandboxScope(existing)) {
         return;
       }
       const ts = this.now();

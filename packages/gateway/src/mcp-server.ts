@@ -121,6 +121,15 @@ export const AGENT_REPLAY_SANDBOX_TOOL_NAMES = [
   "cancel_agent_replay_session",
 ] as const;
 
+export const MCP_MAIN_SERVER_INSTRUCTIONS = [
+  "Talaria MCP rules:",
+  "1) Call get_system_health first (unknown wakeup: get_active_wakeup_focus first); no new entries if degraded/unhealthy/gaps.",
+  "2) BACKTEST: pass analysisMode:'BACKTEST'+cutoffTs; omit pluginIds/pluginInstances first for SNAPSHOT_REPLAY.",
+  "3) Plugins off by default: pass pluginIds or full pluginInstances when needed.",
+  "4) AI source only (HUMAN/SCRIPT read-only); never execute on live or DRAFT_ONLY.",
+  "5) End with publish_briefing or record_analysis_conclusion.",
+].join("\n");
+
 export interface CreateMcpServerOptions {
   readonly actorId?: string;
   readonly reportedActor?: string;
@@ -256,15 +265,18 @@ export function createMcpServer(
       name: options.name ?? "talaria-gateway-mcp",
       version: options.version ?? "0.1.0",
     },
-    {
-      capabilities: sandboxSessionId
-        ? { tools: { listChanged: true } }
-        : {
+    sandboxSessionId
+      ? {
+          capabilities: { tools: { listChanged: true } },
+        }
+      : {
+          capabilities: {
             tools: { listChanged: true },
             resources: { subscribe: true, listChanged: true },
             prompts: { listChanged: true },
           },
-    },
+          instructions: MCP_MAIN_SERVER_INSTRUCTIONS,
+        },
   );
 
   if (sandboxSessionId) {

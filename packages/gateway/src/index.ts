@@ -34,6 +34,8 @@ export {
   MCP_RESOURCE_URIS,
 } from "./mcp-resources-prompts.js";
 export {
+  AGENT_REPLAY_SANDBOX_TOOL_NAMES,
+  MCP_MAIN_SERVER_INSTRUCTIONS,
   MCP_TOOL_NAMES,
   createMcpServer,
   type CreateMcpServerOptions,

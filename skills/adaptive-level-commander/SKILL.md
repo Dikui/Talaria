@@ -1,7 +1,7 @@
 ---
 name: adaptive-level-commander
 description: >-
-  加密永续合约「多周期关键位 + 状态自适应总控（AI Commander）」核心技能。当用户希望根据不同时期的 K 线物理特征（单边顺风、宽幅箱体、压缩蓄力、铁丝网锯齿与突破延续率 BFTR），在 1D / 4H / 1H 多周期之间动态切换适用策略、控制仓位、结合“关键位反应入场 → 固定止损 → 下一级关键位反馈与分步出场”完成 AI 实时跟盘与闭环预警时使用；若仅做单一静态 PA 读盘或纯 Nison 蜡烛图细节拆解，也可配合 price-action-pa 或 beyond-candlesticks 联合调用。
+  加密永续合约「多周期关键位 + 状态自适应总控（AI Commander）」核心技能。当用户希望根据不同时期的 K 线物理特征（单边顺风、宽幅箱体、压缩蓄力、铁丝网锯齿与突破延续率 BFTR），在 1D / 4H / 1H 多周期之间动态切换适用策略、控制仓位、结合“关键位反应入场 → 固定止损 → 下一级关键位反馈与分步出场”完成 AI 实时跟盘与闭环预警时使用；若仅做单一静态 PA 读盘或纯 Nison 蜡烛图细节拆解，也可（可选协作）配合 price-action-pa 或 beyond-candlesticks 联合调用。
 ---
 
 # 多周期状态自适应总控 · Talaria AI 实时指挥体系
@@ -10,15 +10,19 @@ description: >-
 
 ---
 
-## 0. 数据边界、Phase 2 权限红线与防过拟合铁律
+## 0. 回放沙箱早退分支、数据边界、Phase 2 权限红线与防过拟合铁律
 
-1. **按序读取实时或唤醒上下文 + 健康/覆盖度 + 账户状态**：
-   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局 `summary.status` 与目标标的 `instrumentHealth`；
-   - 若由 `WakeupEvent` 唤醒，调用 `get_active_wakeup_focus({ markRead: true })` 与 `get_aggregated_context({ wakeupId, pluginIds: ["indicator.market-regime"] })`；
-   - 否则调用 `get_aggregated_context({ instrumentId, timeframe, pluginIds: ["indicator.market-regime"] })`、`get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨 `1D / 4H / 1H / 15m` 对齐时可对 `1D / 1H` 传入 `pluginIds: ["indicator.market-regime"]`（确保即使图表上隐藏了该指标，仍能按需拿到实时 `regimeCode / bftr / cleanScore / volRatio`）或使用 `query_market_data`；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时结合 `list_local_datasets`）；
-   - 进入拟单前先调用 `list_execution_sub_accounts`、`get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查子账户 `mode` 与 `agentAutonomyMode`（`DRAFT_ONLY` vs `PAPER_AUTONOMOUS`）、模拟盘/实盘余额、活跃 `PositionRound` 方向、综合杠杆及是否处于连亏降档（`REDUCING`）或近期合规漏损。
+> **匿名回放沙箱优先退出（必看）**：若当前 MCP 会话连接在匿名防作弊沙箱（`/mcp?replaySessionId=<id>` 或请求头 `x-talaria-replay-session`，工具列表**仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具**），请**立即跳至第 6 节并彻底退出下列通用主会话流程**。沙箱内严禁尝试调用 `get_system_health`、`get_aggregated_context`、`record_analysis_conclusion`、`publish_briefing`、`submit_backtest_job` 或任何账户/行情工具。
+
+1. **按运行模式与唤醒状态分流读取上下文（禁止无条件必传 `pluginIds`）**：
+   - **未知标的唤醒**：先调用 `get_active_wakeup_focus({ markRead: true })` 获取 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`，**再**调用 `get_system_health({ status: "active", instrumentId })` 核验全局 `summary.status` 与目标标的 `instrumentHealth`；已知标的则先调用 `get_system_health({ status: "active", instrumentId })`。
+   - **普通分析 / 实盘（`LIVE`）**：未配置插件默认关闭。按默认参数补算 `indicator.market-regime` 时传 `pluginIds: ["indicator.market-regime"]`；若需指定非默认参数（如 `structure.bos-choch` 的 `confirmBars: 5`、`structure.trading-range` 的 `tolerancePct: "1.2"`、`indicator.kagi-state` 的 `reversalMode: "percent", reversalPct: "3"`、`indicator.renko-state` 的 `brickMode: "atr", atrLength: 14, atrMult: "2.0"` 等），必须传完整 `pluginInstances`（`[{ pluginId, instanceId?, params }]`）；两者同传时 `pluginInstances` 优先。`query_market_data` 仅返回 K 线与衍生品，不算插件计算。返回后须核对 `plugins.instances` / `plugins.seriesByPlugin` / `plugins.seriesByInstance` / `plugins.signals` / `plugins.warnings`，缺失或异常须如实报告不可用。
+   - **历史快照复现 / 严格回测（`BACKTEST`）**：复现已有冻结快照（如唤醒携带 `snapshotId`）时**先不传 `pluginIds` / `pluginInstances`**，核对返回 `plugins.source === "SNAPSHOT_REPLAY"` 与 `plugins.parameterSource`（`SNAPSHOT_CONTEXT` vs `CURRENT_CONFIG_FALLBACK`）；若后续另行传参补算（触发 `CORE_COMPUTE`），必须单列说明为二次补算，不可声称复现了原快照参数。
+   - **覆盖度与周期参数口径**：所有工具调用中的 `timeframe` 参数必须使用**小写**（`"1d"` / `"4h"` / `"1h"` / `"15m"` / `"1m"`）；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`coverage.localCoverage.gapWindows` 与 `coverage.missingRanges`，必要时结合 `list_local_datasets`）。普通 `get_aggregated_context` 不自动冻结快照，落图或发简报前需先调 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs })` 获取 `snapshotId`（无快照改用 `record_analysis_conclusion`）。
+   - **仅在 `LIVE` 拟单前核查账户**：调用 `list_execution_sub_accounts`、`get_execution_account_summary({ subAccountId })`、`list_execution_rounds({ subAccountId, activeOnly: true })` 与 `list_trade_journal({ subAccountId, limit: 20 })`，核查子账户 `mode` 与 `agentAutonomyMode`（`DRAFT_ONLY` vs `PAPER_AUTONOMOUS`）、余额、活跃 `PositionRound` 方向、综合杠杆及 `consecutiveLosses` / 近期合规漏损。
 2. **严格遵守 `LIVE` vs `BACKTEST` 无未来数据约束**：
-   - 在 `BACKTEST` 模式下，所有历史序列与插件读取必须严格限制 `tsAvailable <= cutoffTs`，只认已闭合 K 线（`isClosed: true`），严禁偷看未来任何走势或插件快照。
+   - 无 `wakeupId` 且省略 `analysisMode` 时网关默认按 `LIVE` 执行（**即使传入了历史 `cutoffTs`**）。跨周期对齐（`get_aggregated_context` / `query_market_data`）必须始终显式携带 `analysisMode: "BACKTEST"` 与原 `cutoffTs`（或沿用受限 `BACKTEST` `wakeupId`）；
+   - 在 `BACKTEST` 模式下，严格遵守 `tsAvailable <= cutoffTs`，传 `includeOverlaysAndAlerts: false`，严禁补调无时间截断参数的 `get_active_overlays_and_alerts` 或当前账户状态（`get_execution_account_summary`、`list_execution_rounds`）作为历史证据；只认已闭合 K 线（`isClosed: true`），严禁偷看未来走势或快照。
 3. **三来源隔离与 ADR-0012 Phase 2 权限红线（`Output Source = "AI"`）**：
    - `HUMAN`（人工手绘）与 `SCRIPT`（脚本预警）严格只读，绝不删改；
    - **默认 `DRAFT_ONLY` 与全部 `live` 实盘账户**：AI（`EXTERNAL_AGENT`）允许读取账户与交易日志、调用 `preview_position_sizing` 校验风控仓位、并通过 `submit_trade_plan_draft` 提交绑定 `snapshotId` 与 `evidenceRefs` 的可执行 `trade_plan` 草稿（或写入 `source: "AI"` 图元/预警/简报）；**严禁**直接下单成交、自批草稿、直接平仓/改止损、修改交易模式或解除 `Latching Stop`；
@@ -33,7 +37,7 @@ description: >-
 
 在构思或提交 `submit_trade_plan_draft` / `execute_paper_trade_plan` 前，先核对账户与系统健康是否满足核心风控红线：
 1. **单向持仓（One-Way）与禁浮亏加仓**：同一 `(subAccountId, instrumentId)` 至多持有一个方向活跃 `PositionRound`；仅当活跃回合处于浮盈或止损已移过入场均价锁零亏损时允许正金字塔递减加仓（`isAddOn: true`，名义数量严格小于前次），**严禁浮亏摊平**。
-2. **综合杠杆硬顶 ≤ `3.0x` 与连亏降档核验**：检查 `get_execution_account_summary` 返回的 `compositeLeverage`、可用保证金及 `lossStreak`；若高波动或已触发 `REDUCING`，主动收缩 `rUnitPct`（例如降至 `0.25%–0.5%`）或退回观望。
+2. **综合杠杆默认上限 `≤ 3.0x`（须与账户限额取严）与连亏降档核验**：检查 `get_execution_account_summary` 返回的 `compositeLeverage`、可用保证金、子账户配置 `config.maxCompositeLeverage`（默认 `"3"`，属可配置默认上限，须与账户实际限额取严）及 `consecutiveLosses`；若高波动或已触发 `REDUCING`，主动收缩 `rUnitPct`（例如降至 `0.25%–0.5%`）或退回观望。
    - **区分两种杠杆**：`≤ 3.0x` 约束的是**综合杠杆**（全部持仓名义价值 ÷ 账户权益），决定账户真实风险；**下单杠杆**只决定逐仓锁定多少保证金。允许高下单杠杆以提高资金利用率，前提是综合杠杆与单笔 `1R` 不变。
    - **下单杠杆默认不填（自动）**：`preview_position_sizing` / 交易计划省略 `leverage` 时，系统按止损距离推出“强平价仍在止损外并留足 `liqSafetyBufferPct` 缓冲”的最高整数杠杆（返回 `appliedLeverage` 与 `leverageMode: "auto"`），并受子账户、标的与交易所分档上限约束。例如止损 1% 约 34x、2% 约 25x。逐仓下保证金即该笔最大亏损上限（自动杠杆下约 `1.5–2.5R`），可兜住跳空穿止损。
    - **何时手动压低下单杠杆**：计划持有超过约 1 天（资金费会持续侵蚀逐仓保证金、强平价逐步靠近）、或事件窗口（CPI / FOMC / 美股开盘）跳空风险高时，显式传入更低的 `leverage`。**严禁先定杠杆再倒推止损**：止损只由结构位置决定。
@@ -68,16 +72,16 @@ description: >-
 
 在确认气候后，按大带小原则标出各周期核心位置，绝不小周期倒推大周期：
 
-1. **`1D` 定方向与强墙壁（宏观天花板 / 地板）**：
-   - 消费 `1D` `structure.swing-key-level`、`structure.trading-range`（永续建议容差 `1.0%–1.5%`）、`structure.bos-choch(confirmBars: 3)` 与 `indicator.kagi-state(percent: 3%)`。
+1. **`1D`（工具传参 `"1d"`）定方向与强墙壁（宏观天花板 / 地板）**：
+   - 消费 `1D` `structure.swing-key-level`、`structure.trading-range`（永续建议 `tolerancePct: "1.0"`–`"1.5"`，十进制字符串）、`structure.bos-choch`（`confirmBars: 3`）与 `indicator.kagi-state`（`reversalMode: "percent", reversalPct: "3"`，十进制字符串）。
    - 明确标出上方第一道 `1D` 强压墙、下方第一道 `1D` 强支撑墙与多空基准状态。
-2. **`4H` 主战场核心位与结构变化**：
-   - 消费 `4H` `structure.bos-choch(confirmBars: 5)`、`structure.nison-zones`（尚未穿破的长白/长黑 50% 关键区）、`structure.trading-range` 与关键前高前低回踩带。
-3. **`1H` 仅做两件事（拆路径验真 + 高滤噪趋势跟随）**：
+2. **`4H`（工具传参 `"4h"`）主战场核心位与结构变化**：
+   - 消费 `4H` `structure.bos-choch`（`confirmBars: 5`）、`structure.nison-zones`（尚未穿破的长白/长黑 50% 关键区）、`structure.trading-range` 与关键前高前低回踩带。
+3. **`1H`（工具传参 `"1h"`）仅做两件事（拆路径验真 + 高滤噪趋势跟随）**：
    - 用来拆解 `4H / 1D` 焦点 K 线内部先涨还是先跌（`1D→6×4H` / `4H→4×1H`）；
-   - 若要直接在 `1H` 级别执行趋势跟随，**仅允许使用高滤噪新价图 `indicator.renko-state(atrLength: 14, atrMult: 2.0)`（盲测证明裸 `1H` 回踩期望为负，而高门槛 `1H Renko 2×ATR` 稳健盈利）**。
-4. **`15m` 严格禁止独立开单**：
-   - 仅用于盘口微结构、插针真实度与进场精细化验真，绝不拿 `15m` 信号逆势对抗 `4H / 1D` 位置。
+   - 若要直接在 `1H` 级别执行趋势跟随，**仅允许使用高滤噪新价图 `indicator.renko-state`（默认 `brickMode` 为 `"percent"`，ATR 模式必须显式传 `brickMode: "atr", atrLength: 14, atrMult: "2.0"`，且 `atrMult` 为十进制字符串 `"2.0"` 而非数值 `2.0`）**（盲测证明裸 `1H` 回踩期望为负，而高门槛 `1H Renko 2×ATR` 稳健盈利）。
+4. **`15m`（工具传参 `"15m"`）严格禁止独立开单**：
+   - 仅用于短周期路径验真、对比 `Last`/`Mark`/`Index` 与 `indicator.perp-derivatives` 的插针偏离及进场精细化核验（按 ADR-0013 已退场单所盘口深度/实时强平流，禁止要求查看盘口深度或从 OHLCV 归因真实爆仓/盘口薄厚），绝不拿 `15m` 信号逆势对抗 `4H / 1D` 位置。
 
 ---
 
@@ -121,17 +125,18 @@ description: >-
 每次分析结束后，AI 必须向主图、草稿收件箱与告警系统交付完整闭环（统一 `source: "AI"`）：
 
 1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
+   - 普通 `get_aggregated_context` 不自动冻结快照；落图或发简报前若无可用快照，须先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs })` 获取 `snapshotId`（无快照场景改为 `record_analysis_conclusion`）；
    - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
 2. **健康门禁预检 → 风控预演与交易计划提交（`get_system_health` → `preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
    - 提交前先确认 `get_system_health({ status: "active", instrumentId })` 返回全局与目标标的均处于 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口；若处于 `degraded` / `unhealthy` 或存在未补齐缺口，立即中止拟单并改为观望、`enqueue_download_job` 补数或只减风险干预；
    - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、综合杠杆贡献（`estimatedLeverage`）、自动推出的下单杠杆（`appliedLeverage`）与强平安全距离；
-   - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下必填规范参数：
-     - `payload`: `{ subAccountId, instrumentId, snapshotId, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode: "isolated", validUntilTs, maxPriceDriftBps, source: "AI" }`
-     - `evidenceRefs`: 至少包含焦点闭合 K 线与 `indicator.market-regime` / 关键位证据索引。
+   - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下**顶层必填参数**与 `payload`：
+     - 顶层必填：`{ instrumentId, snapshotId, title, rationale, evidenceRefs（非空数组，至少包含焦点闭合 K 线与 indicator.market-regime / 关键位证据索引）, payload }`（可选 `actorId`）
+     - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；
-   - **气候变化唤醒预警**（`kind: "plugin_signal"` 监听 `indicator.market-regime` 的 `regime_trend_expansion`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy`，`evaluationMode: "on_bar_close"`）：即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，立即唤醒 AI 调整全盘权重与止盈松紧。
+   - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，立即唤醒 AI 调整全盘权重与止盈松紧。
 4. **`publish_briefing` 五段式实时决策简报模板**：
    - **① 三周期气候雷达（`indicator.market-regime`）**：`1D / 4H / 1H` 的 `regimeCode`、`bftr`、`cleanScore`、`volRatio` 及当前主战气候定性；
    - **② 关键位置图谱（`1D` 墙壁 + `4H` 战场 + `1H` 拆路径）**：各关键价位坐标与所处箱体位置；
@@ -145,18 +150,18 @@ description: >-
 
 ## 6. 第六步：Agent 历史盯盘回放（`AgentReplay`）与匿名防作弊沙箱协议
 
-当使用 Talaria Phase 2 的历史盯盘回放评估本方法论时（主会话可通过 `create_agent_replay_session` 发起；**隔离防作弊沙箱 `/mcp?replaySessionId=<id>` 仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具**）：
+当使用 Talaria Phase 2 的历史盯盘回放评估本方法论时：**创建会话（`create_agent_replay_session`）、跑确定性基线（`submit_backtest_job`）与最终归档（`record_analysis_conclusion`）全部留在主会话执行**；匿名隔离防作弊沙箱（`/mcp?replaySessionId=<id>` 或 `x-talaria-replay-session`）**仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具**（且无主会话 `instructions`、Resources 或 Prompts）：
 
 1. **严格只消费 `pendingWakeup` 点时信息**：
-   - 若启用 `anonymize: true`，`displaySymbol`（如 `ASSET-A`）、`displayCutoffTs`、`recentBars`、`currentPrice`、`atr14` 与 `keyLevels[i].price` 均已同步做时间平移与价格归一化，严禁尝试猜真实年份或真实标的。
-   - 重点读取唤醒包自带的无未来泄漏结构与气候上下文：
-     - **`marketRegime`**（当前周期 `regimeCode`、`regimeLabel`、`bftr`、`cleanScore`、`volRatio`）；
-     - **`higherTfRegime`**（已严格闭合的上位大周期天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
-     - **`keyLevels`**（因果确认的上下方支撑/阻力/枢轴 `price` 与相对 `distancePct`）。
-2. **六个回放决策动作的映射准则**：
+   - 启用脱敏须传 **`anonymize: { enabled: true }`**（可选 `aliasSymbol`、`timeOffsetMs`、`normalizePriceBase`；非布尔 `anonymize: true`）。启用后 `displaySymbol`（如 `ASSET-A`）、`displayCutoffTs`、`recentBars`、`currentPrice`、`atr14` 与 `keyLevels[i].price` 均已同步做时间平移与价格归一化，严禁尝试猜真实年份或真实标的。
+   - 唤醒包包含以下**可选**无未来泄漏结构与气候上下文（可能因预热不足或配置而缺省，缺省时平滑退回 `recentBars`、`atr14` 与 `pluginSignals`）：
+     - **`marketRegime`**（可选，当前周期 `regimeCode`、`regimeLabel`、`bftr`、`cleanScore`、`volRatio`）；
+     - **`higherTfRegime`**（可选，已严格闭合的上位大周期天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
+     - **`keyLevels`**（可选，因果确认的上下方支撑/阻力/枢轴 `price` 与相对 `distancePct`）。
+2. **六个回放决策动作的映射准则（每次 `submit_agent_replay_decision` 必须携带非空 `rationale`）**：
    - **`OPEN_PLAN`**：仅在空仓（`activePosition === null`）、`marketRegime` 非 `-2` 铁丝网（或极端收敛边界突破）、`higherTfRegime` 不逆强单边、收盘突破或回踩 `keyLevels` 站稳且留足 `1.2×–1.8×ATR14` 止损缓冲时提交；`rUnitPct` 随 `cleanScore` 与 `bftr` 平滑缩放（`0.35`–`0.75`）。
    - **`REDUCE_POSITION` (`reduceRatioPct: "50"`)**：已有盈利持仓且价格触达上位 `keyLevels` 强阻挡（`|distancePct| <= 0.35%`）同时 `bftr < 0.38` 或 `marketRegime.regimeCode === -2` 出现滞涨信号时减半锁利。
    - **`MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`**：完成减半或浮盈稳固突破 `keyLevels` 后，将止损推进至保本价或新确认结构支撑/阻力外缘（遵守单调收紧，不放大风险）。
    - **`CLOSE_POSITION`**：上位 `higherTfRegime` 与本地结构同时破坏反转，或贴墙彻底放量拒绝时全平。
    - **`HOLD`**：铁丝网绞肉（`regimeCode === -2`）、位置不明确、或趋势顺畅持仓中继续让利润奔跑时默认持稳不动。
-3. **离线全成本批量回测对比**：若需先跑确定性对照基线再在同区间对比 Agent 分布，可配合 `submit_backtest_job`（含六维成本瀑布与防前视预检）验证基础参数稳定性。
+3. **离线全成本批量回测对比与归档（主会话执行）**：若需先跑确定性对照基线再在同区间对比 Agent 分布，在主会话调用 `submit_backtest_job`（含六维成本瀑布与防前视预检），并在回放结束后于主会话调用 `record_analysis_conclusion` 留存复盘结论。

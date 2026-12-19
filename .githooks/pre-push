@@ -32,6 +32,31 @@ else
   esac
 fi
 
+# 先读取并保存 stdin 中的待推送 ref 列表，供 skills 门禁和后续版本测试循环共用。
+push_refs=$(cat)
+
+# A 档 skills 防漂移门禁：在 DEFAULT_BRANCH 与 VERSION 过滤之前，对每个去重非删除 local_sha 无条件校验 Git 对象。
+if [ -n "$push_refs" ] && [ -f scripts/check-skills.mjs ]; then
+  seen_local_shas=''
+  printf '%s\n' "$push_refs" | while read -r _ local_sha _ remote_sha; do
+    [ -n "${local_sha:-}" ] || continue
+    [ "$local_sha" = "$zero" ] && continue
+    case " $seen_local_shas " in
+      *" $local_sha "*) continue ;;
+    esac
+    seen_local_shas="$seen_local_shas $local_sha"
+    if ! node scripts/check-skills.mjs --git-ref "$local_sha"; then
+      echo "pre-push：check:skills 校验未通过（提交 $local_sha），已拒绝推送" >&2
+      exit 1
+    fi
+    if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+      node scripts/check-skills.mjs --remind-range "${remote_sha}..${local_sha}" || true
+    else
+      node scripts/check-skills.mjs --remind-commit "$local_sha" || true
+    fi
+  done
+fi
+
 # <提交> → x.y.z；VERSION 文件取全文，其他文件取第一处 version 键。读不到时为空。
 version_at() {
   git show "$1:$VERSION_FILE" 2>/dev/null | {
@@ -39,22 +64,25 @@ version_at() {
   } | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true
 }
 
-while read -r _ local_sha remote_ref remote_sha; do
-  [ "$remote_ref" = "refs/heads/$DEFAULT_BRANCH" ] || continue
-  [ "$local_sha" = "$zero" ] && continue
-  # 远端有本地没有的提交时推送反正会被拒；先停下，免得白跑全量。
-  if [ "$remote_sha" != "$zero" ] && ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-    echo "pre-push：远端 $DEFAULT_BRANCH 有本地没有的提交，先拉取合并再推送" >&2
-    exit 1
-  fi
-  new=$(version_at "$local_sha")
-  old=''
-  [ "$remote_sha" = "$zero" ] || old=$(version_at "$remote_sha")
-  [ -n "$new" ] && [ "${new%.*}" = "${old%.*}" ] && continue
-  echo "pre-push：版本 ${old:-无} → ${new:-无}，前两位变化，运行全量测试：$FULL_TEST" >&2
-  if [ "$local_sha" != "$(git rev-parse HEAD)" ]; then
-    echo "pre-push：推送的提交不是当前 HEAD，检出它后再推送，全量测试才测得到这份代码" >&2
-    exit 1
-  fi
-  sh -c "$FULL_TEST"
-done
+if [ -n "$push_refs" ]; then
+  printf '%s\n' "$push_refs" | while read -r _ local_sha remote_ref remote_sha; do
+    [ -n "${local_sha:-}" ] || continue
+    [ "$remote_ref" = "refs/heads/$DEFAULT_BRANCH" ] || continue
+    [ "$local_sha" = "$zero" ] && continue
+    # 远端有本地没有的提交时推送反正会被拒；先停下，免得白跑全量。
+    if [ "$remote_sha" != "$zero" ] && ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+      echo "pre-push：远端 $DEFAULT_BRANCH 有本地没有的提交，先拉取合并再推送" >&2
+      exit 1
+    fi
+    new=$(version_at "$local_sha")
+    old=''
+    [ "$remote_sha" = "$zero" ] || old=$(version_at "$remote_sha")
+    [ -n "$new" ] && [ "${new%.*}" = "${old%.*}" ] && continue
+    echo "pre-push：版本 ${old:-无} → ${new:-无}，前两位变化，运行全量测试：$FULL_TEST" >&2
+    if [ "$local_sha" != "$(git rev-parse HEAD)" ]; then
+      echo "pre-push：推送的提交不是当前 HEAD，检出它后再推送，全量测试才测得到这份代码" >&2
+      exit 1
+    fi
+    sh -c "$FULL_TEST"
+  done
+fi

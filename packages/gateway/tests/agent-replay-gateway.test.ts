@@ -15,7 +15,7 @@ import {
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { GatewayServer } from "../src/http-server.js";
-import { AGENT_REPLAY_SANDBOX_TOOL_NAMES } from "../src/mcp-server.js";
+import { MCP_MAIN_SERVER_INSTRUCTIONS } from "../src/mcp-server.js";
 import { PermissionGateway } from "../src/permission-gateway.js";
 
 const tempDirs: string[] = [];
@@ -235,6 +235,16 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
       await transport.close();
     });
 
+    const instructions = client.getInstructions();
+    expect(instructions).toBe(MCP_MAIN_SERVER_INSTRUCTIONS);
+    expect(instructions).toBeTruthy();
+    expect(instructions!.length).toBeLessThanOrEqual(512);
+    expect(instructions).toContain("get_system_health");
+    expect(instructions).toContain("BACKTEST");
+    expect(instructions).toContain("SNAPSHOT_REPLAY");
+    expect(instructions).toContain("DRAFT_ONLY");
+    expect(instructions).toContain("record_analysis_conclusion");
+
     const createOut = await client.callTool({
       name: "create_agent_replay_session",
       arguments: {
@@ -346,9 +356,19 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
     });
 
     const listed = await client.listTools();
-    expect(listed.tools.map((t) => t.name).sort()).toEqual(
-      [...AGENT_REPLAY_SANDBOX_TOOL_NAMES].sort(),
-    );
+    expect(listed.tools.map((t) => t.name).sort()).toEqual([
+      "cancel_agent_replay_session",
+      "get_agent_replay_session",
+      "submit_agent_replay_decision",
+    ]);
+    expect(client.getInstructions()).toBeUndefined();
+    await expect(client.listResources()).rejects.toThrow();
+    await expect(client.listResourceTemplates()).rejects.toThrow();
+    await expect(client.listPrompts()).rejects.toThrow();
+    const healthRes = await client
+      .callTool({ name: "get_system_health", arguments: {} })
+      .catch((err) => ({ isError: true, error: err }));
+    expect(healthRes.isError).toBe(true);
 
     const getRes = await client.callTool({
       name: "get_agent_replay_session",
@@ -384,10 +404,198 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
     const steppedText = (stepRes as { content: Array<{ text: string }> }).content[0]!.text;
     expect(steppedText).not.toContain("BTC");
 
+    // Header-based sandbox connection enforces identical isolation
+    const headerTransport = new StreamableHTTPClientTransport(new URL(env.mcpUrl), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${env.agentToken}`,
+          "x-talaria-replay-session": created.sessionId,
+        },
+      },
+    });
+    const headerClient = new Client({ name: "sandbox-header-test", version: "1.0.0" });
+    await headerClient.connect(headerTransport);
+    cleanups.push(async () => {
+      await headerClient.close();
+      await headerTransport.close();
+    });
+    expect(headerClient.getInstructions()).toBeUndefined();
+    const headerListed = await headerClient.listTools();
+    expect(headerListed.tools.map((t) => t.name).sort()).toEqual([
+      "cancel_agent_replay_session",
+      "get_agent_replay_session",
+      "submit_agent_replay_decision",
+    ]);
+    await expect(headerClient.listResources()).rejects.toThrow();
+    await expect(headerClient.listResourceTemplates()).rejects.toThrow();
+    await expect(headerClient.listPrompts()).rejects.toThrow();
+    const headerHealthRes = await headerClient
+      .callTool({ name: "get_system_health", arguments: {} })
+      .catch((err) => ({ isError: true, error: err }));
+    expect(headerHealthRes.isError).toBe(true);
+
     const audits = await env.gateway.listAuditRecords(
       { principal: "HUMAN", actorId: "test" },
       { decision: "DENY", limit: 20 },
     );
     expect(audits.some((a) => a.resource === "research:agent-replay:ar-other-session")).toBe(true);
+  });
+
+  it("binds replaySandboxSessionId at HTTP initialization and rejects cross-scope session reuse", async () => {
+    const env = await setupAgentReplayGateway();
+    const humanHeaders = {
+      authorization: `Bearer ${env.humanToken}`,
+      "content-type": "application/json",
+    };
+
+    const createRes = await fetch(`${env.baseUrl}/api/research/agent-replays`, {
+      method: "POST",
+      headers: humanHeaders,
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: env.startTs,
+        endTs: env.endTs,
+        warmupBars: 5,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 4,
+        anonymize: { enabled: true, aliasSymbol: "ANON-HTTP-LOCK" },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      }),
+    });
+    expect(createRes.status).toBe(202);
+    const created = (await createRes.json()) as AgentReplaySessionRecord;
+
+    const sandboxUrl = new URL(env.mcpUrl);
+    sandboxUrl.searchParams.set("replaySessionId", created.sessionId);
+    const sandboxTransport = new StreamableHTTPClientTransport(sandboxUrl, {
+      requestInit: {
+        headers: { authorization: `Bearer ${env.agentToken}` },
+      },
+    });
+    const sandboxClient = new Client({ name: "sandbox-bind-test", version: "1.0.0" });
+    await sandboxClient.connect(sandboxTransport);
+
+    const mainTransport = new StreamableHTTPClientTransport(new URL(env.mcpUrl), {
+      requestInit: {
+        headers: { authorization: `Bearer ${env.agentToken}` },
+      },
+    });
+    const mainClient = new Client({ name: "main-bind-test", version: "1.0.0" });
+    await mainClient.connect(mainTransport);
+
+    cleanups.push(async () => {
+      await sandboxClient.close();
+      await sandboxTransport.close();
+      await mainClient.close();
+      await mainTransport.close();
+    });
+
+    const sandboxSid = sandboxTransport.sessionId!;
+    const mainSid = mainTransport.sessionId!;
+    expect(sandboxSid).toBeTruthy();
+    expect(mainSid).toBeTruthy();
+
+    const baseAgentHeaders = {
+      authorization: `Bearer ${env.agentToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    const rpcBody = JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} });
+
+    const assertMismatch = async (res: Response) => {
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { code?: string };
+      expect(body.code).toBe("SANDBOX_SCOPE_MISMATCH");
+    };
+
+    // Sandbox session reused without replaySessionId (POST, GET, DELETE)
+    await assertMismatch(
+      await fetch(env.mcpUrl, {
+        method: "POST",
+        headers: { ...baseAgentHeaders, "mcp-session-id": sandboxSid },
+        body: rpcBody,
+      }),
+    );
+    await assertMismatch(
+      await fetch(env.mcpUrl, {
+        method: "GET",
+        headers: { authorization: `Bearer ${env.agentToken}`, "mcp-session-id": sandboxSid },
+      }),
+    );
+    await assertMismatch(
+      await fetch(env.mcpUrl, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${env.agentToken}`, "mcp-session-id": sandboxSid },
+      }),
+    );
+
+    // Sandbox session reused with a different replaySessionId (query and header)
+    const otherSandboxUrl = new URL(env.mcpUrl);
+    otherSandboxUrl.searchParams.set("replaySessionId", "ar-forged-other");
+    await assertMismatch(
+      await fetch(otherSandboxUrl, {
+        method: "POST",
+        headers: { ...baseAgentHeaders, "mcp-session-id": sandboxSid },
+        body: rpcBody,
+      }),
+    );
+    await assertMismatch(
+      await fetch(env.mcpUrl, {
+        method: "POST",
+        headers: {
+          ...baseAgentHeaders,
+          "mcp-session-id": sandboxSid,
+          "x-talaria-replay-session": "ar-forged-header",
+        },
+        body: rpcBody,
+      }),
+    );
+
+    // Main session reused with replaySessionId attached (query and header)
+    await assertMismatch(
+      await fetch(sandboxUrl, {
+        method: "POST",
+        headers: { ...baseAgentHeaders, "mcp-session-id": mainSid },
+        body: rpcBody,
+      }),
+    );
+    await assertMismatch(
+      await fetch(env.mcpUrl, {
+        method: "POST",
+        headers: {
+          ...baseAgentHeaders,
+          "mcp-session-id": mainSid,
+          "x-talaria-replay-session": created.sessionId,
+        },
+        body: rpcBody,
+      }),
+    );
+
+    // Conflicting query + header on the same request
+    await assertMismatch(
+      await fetch(sandboxUrl, {
+        method: "POST",
+        headers: {
+          ...baseAgentHeaders,
+          "mcp-session-id": sandboxSid,
+          "x-talaria-replay-session": "ar-conflicting-header",
+        },
+        body: rpcBody,
+      }),
+    );
+
+    const audits = await env.gateway.listAuditRecords(
+      { principal: "HUMAN", actorId: "test" },
+      { decision: "DENY", limit: 30 },
+    );
+    expect(audits.filter((a) => a.action === "mcp.session").length).toBeGreaterThanOrEqual(8);
   });
 });

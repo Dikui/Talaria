@@ -6,25 +6,27 @@ description: >-
 
 # 裸 K 与价格行为（PA）· Talaria 波段研判技能
 
-本技能沉淀 **Method 1：裸 K 与价格行为（PA）** 通过 Talaria MCP 协作的完整波段研判标准：**三周期分层（不投票）→ 盘面“天气”停手门禁 → 四步量化读 K 与拆小周期验路径 → 道氏 1-2-3 / 2B 扫损与永续插针核验 → LWP ≥2R 拍板门禁 → “有图有解释”成对落图**。（如需按实时市场状态与 `BFTR` 在多周期与 PA/Nison 策略间自适应调度权重与分步出场，请协同调用 `adaptive-level-commander` 技能。）
+本技能沉淀 **Method 1：裸 K 与价格行为（PA）** 通过 Talaria MCP 协作的完整波段研判标准：**三周期分层（不投票）→ 盘面“天气”停手门禁 → 四步量化读 K 与拆小周期验路径 → 道氏 1-2-3 / 2B 扫损与永续插针核验 → LWP ≥2R 拍板门禁 → “有图有解释”成对落图**。（**可选协作**：若同时安装并需要按实时市场状态与 `BFTR` 在多周期与 PA/Nison 策略间自适应调度权重与分步出场，可协同参考 `adaptive-level-commander` 技能；本技能单装可独立完整使用。）
 
 ---
 
 ## 0. 数据边界、三来源隔离与 ADR-0012 Phase 2 协同边界
 
-1. **按序读取上下文与健康/覆盖度状态**：
-   - 先调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；
-   - 若由唤醒事件触发，先调用 `get_active_wakeup_focus({ markRead: true })` 获取当前聚焦 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`，再调用 `get_aggregated_context({ wakeupId })`；
-   - 否则先调用 `get_aggregated_context({ instrumentId, timeframe })` 与 `get_active_overlays_and_alerts({ instrumentId, timeframe })`，跨周期补充更长样本时调用 `query_market_data`；同时核验响应中的 `dataHealthNotice` 与 `coverage`（`missingRanges` / `gapWindows`，必要时核对 `list_local_datasets`）。
+1. **按运行模式与唤醒状态分流读取上下文（严禁无条件必传 `pluginIds`）**：
+   - **未知标的唤醒**：先调用 `get_active_wakeup_focus({ markRead: true })` 获取当前聚焦 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`，**再**调用 `get_system_health({ status: "active", instrumentId })` 核验全局与目标标的健康状态；已知标的则先调用 `get_system_health({ status: "active", instrumentId })`。
+   - **普通分析 / 实盘（`LIVE`）**：未配置插件默认关闭。按默认参数补算时传入 `pluginIds`；需要指定非默认参数（如 `structure.bos-choch` 的 `confirmBars: 5`、`signal.liquidity-sweep` 的 `requireChochOnly: true`、`structure.trading-range` 的 `tolerancePct: "1.2"`、`indicator.kagi-state` 的 `reversalMode: "percent", reversalPct: "3"`、`indicator.renko-state` 的 `brickMode: "atr", atrLength: 14, atrMult: "2.0"` 等）必须传入完整 `pluginInstances`（`[{ pluginId, instanceId?, params }]`）；两者同传时 `pluginInstances` 优先。`query_market_data` 仅返回 K 线与衍生品，不算插件计算。返回后须核对 `plugins.instances` / `plugins.seriesByPlugin` / `plugins.seriesByInstance` / `plugins.signals` / `plugins.warnings`，缺失或异常须如实报告不可用。
+   - **历史快照复现 / 严格回测（`BACKTEST`）**：复现已有冻结快照（如唤醒携带 `snapshotId`）时**先不传 `pluginIds` / `pluginInstances`**，核对返回 `plugins.source === "SNAPSHOT_REPLAY"` 与 `plugins.parameterSource`（`SNAPSHOT_CONTEXT` vs `CURRENT_CONFIG_FALLBACK`）；若后续另行传参补算（触发 `CORE_COMPUTE`），必须单列说明为二次补算，不可声称复现了原快照参数。
+   - **覆盖度与周期参数口径**：所有工具调用中的 `timeframe` 参数必须使用**小写**（`"1d"` / `"4h"` / `"1h"` / `"15m"` / `"1m"`）；同步核验响应中的 `dataHealthNotice` 与 `coverage`（`coverage.localCoverage.gapWindows` 与 `coverage.missingRanges`，必要时核对 `list_local_datasets`）。普通 `get_aggregated_context`（无唤醒冻结快照时）不会自动冻结快照，画图/发简报前需先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs })` 获取 `snapshotId`（无快照场景改用 `record_analysis_conclusion`）。
 2. **严格区分 `LIVE` vs `BACKTEST` 口径**：
-   - 在 `BACKTEST` 模式下，所有 `query_market_data` 必须遵守 `tsAvailable <= cutoffTs`，绝对禁止读取或推演 `cutoffTs` 之后的任何未来 K 线；只依据已闭合 K 线（`isClosed: true`）与当期插件快照输出结论。
+   - 无 `wakeupId` 且省略 `analysisMode` 时网关会默认按 `LIVE` 执行（**即使传入了历史 `cutoffTs`**）。跨周期调用 `get_aggregated_context` 或 `query_market_data` 时，必须始终显式携带 `analysisMode: "BACKTEST"` 与原 `cutoffTs`（或沿用受限的 `BACKTEST` `wakeupId`）；
+   - 在 `BACKTEST` 模式下，所有读取必须遵守 `tsAvailable <= cutoffTs`，严格传 `includeOverlaysAndAlerts: false`，严禁补调无时间截断参数的 `get_active_overlays_and_alerts` 或当前账户状态作为历史证据；只依据已闭合 K 线（`isClosed: true`）与当期插件快照输出结论。
 3. **严格遵守三来源隔离（`Output Source = "AI"`）**：
    - 对 `HUMAN` 与 `SCRIPT` 图层/预警严格只读；任何 AI 新建标绘、市场简报与条件预警统一走 AI 写入接口（`upsert_chart_overlay`、`publish_briefing`、`upsert_alert`），绝不覆写、删除或干扰 `HUMAN` / `SCRIPT` 内容。
    - **全场景结论留存与唤醒非空闭环**：每次分析调用结束后（含单标的、多标的、全市场、观望停手或无 `snapshotId` 场景），必须通过 `publish_briefing`（单标的+快照）或 `record_analysis_conclusion`（通用只追加结论归档）留存最终结论；若由 `WakeupEvent` 唤醒，结束前调用 `update_wakeup_status({ wakeupId, status: "COMPLETED", resultSummary, conclusionId? })` 并传入非空 `resultSummary` 或有效 `conclusionId`（空完成将被网关拒绝，除非显式 `closeWithoutConclusion: true`）。
 4. **ADR-0012 Phase 2 协同执行、健康降级门禁与风控红线**：
    - AI 可通过 `get_execution_account_summary`、`list_execution_rounds`、`list_trade_journal` 读取模拟盘（`paper`）或实盘账户/持仓/合规日志，在系统与标的健康且无缺口时通过 `preview_position_sizing` 做确定性 `1R` 定仓预演，并通过 `submit_trade_plan_draft` 提交带 `snapshotId` 与 `evidenceRefs` 的 `trade_plan` 草稿供人工一键审阅批准（离线评估可调用 `submit_backtest_job` / `create_agent_replay_session`）；
    - **网络/健康降级与缺口期禁新开仓硬门禁**：拟单或自主开仓前必须核验 `get_system_health({ status: "active", instrumentId })` 及 `dataHealthNotice` / `coverage`。一旦处于 `degraded` 或 `unhealthy`（或 `pauseAlerts === true` / `degradedNotice` 非空），或关键周期存在未修复缺口/实盘未同步尾部缺口，**一律禁止新开仓/加仓**（`preview_position_sizing`、`submit_trade_plan_draft`、`execute_paper_trade_plan` 均被硬拦截并记入 `DENY` 审计），仅允许观望（发简报/标绘/预警）、触发 `enqueue_download_job` 增量补齐，或在受控 `PAPER_AUTONOMOUS` 模拟子账户执行只减风险干预（`intervene_paper_position`：`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` / `CANCEL_ENTRY` / `REDUCE_RATIO` / `CLOSE_ALL`）及单向急停 `trigger_latching_stop`；待恢复 `healthy` 且缺口补齐后再恢复开仓；
-   - **绝对红线不变**：无论模拟盘还是实盘，AI（`EXTERNAL_AGENT`）**严禁在 `live` 或 `DRAFT_ONLY` 账户直接下单、自批草稿、调用人工 `execution.intervene`、`WIDEN_STOP` 或解除 `Latching Stop`**；如需按盘面气候在多策略间动态调度或走沙箱盯盘回放协议，请联合调用 `adaptive-level-commander`。
+   - **绝对红线不变**：无论模拟盘还是实盘，AI（`EXTERNAL_AGENT`）**严禁在 `live` 或 `DRAFT_ONLY` 账户直接下单、自批草稿、调用人工 `execution.intervene`、`WIDEN_STOP` 或解除 `Latching Stop`**。（**可选协作**：如需按盘面气候在多策略间动态调度或走沙箱盯盘回放协议，可协同参考 `adaptive-level-commander`。）
 
 ---
 
@@ -36,14 +38,14 @@ description: >-
 
 按“自上而下分工、各司其职”执行，禁止把大/中/小周期指标当同权投票计数器：
 
-1. **`1D`（定外部结构、方向与墙）**：
-   - 用 `structure.swing-key-level`、`structure.trading-range`（永续推荐 `tolerancePct: 1.0%–1.5%`）、`structure.bos-choch`（推荐 `confirmBars: 3`）及 `indicator.kagi-state`（3% `yang/yin`）标出宏观波段高低点、大周期箱体边界与顺逆大势方向。
+1. **`1D`（工具传参 `"1d"`，定外部结构、方向与墙）**：
+   - 用 `structure.swing-key-level`、`structure.trading-range`（永续推荐 `tolerancePct: "1.0"`–`"1.5"`，十进制字符串）、`structure.bos-choch`（推荐 `confirmBars: 3`）及 `indicator.kagi-state`（`reversalMode: "percent", reversalPct: "3"`，十进制字符串，看 `yang`/`yin` 状态）标出宏观波段高低点、大周期箱体边界与顺逆大势方向。
    - 画大周期斜向趋势线（`upsert_chart_overlay` 的 `trendline`）时，长跨度大级别波段优先使用对数坐标（`priceScaleMode: "log"`）。
-2. **`4H`（主执行与核心 PA 评估周期）**：
-   - 作为通用裸 K 与 PA 策略的**主执行周期**：结合 K 线重叠度、推进效率与 `chop` 评估盘面“天气”；识别核心突破、`bos-choch`（结构跟随推荐 `confirmBars: 5`）、箱体边界测试与严格 CHoCH 扫损反转（`1H/1D` 独立跑通用扫损/破位稳健性显著低于 `4H`）。
-3. **`1H / 15m`（以拆路径验真为主，慎做独立开单周期）**：
-   - **`1H`**：优先用于拆分 `4H` 关键 K 线内部路径；受手续费与噪音拖累，**`1H` 禁止直接跑通用裸 K/扫损突破开单**（仅高滤噪新价图如 `indicator.renko-state` `2.0×ATR` 具备独立稳健性）。
-   - **`15m`**：**严格仅作路径验真与微结构观察，禁止作为独立裸 K 或趋势策略信号周期开单**；且所有操作禁止小周期倒推或推翻日线结构，也不在顶着 `1D` 强阻力处追高。
+2. **`4H`（工具传参 `"4h"`，主执行与核心 PA 评估周期）**：
+   - 作为通用裸 K 与 PA 策略的**主执行周期**：结合 K 线重叠度、推进效率与 `chop` 评估盘面“天气”；识别核心突破、`structure.bos-choch`（结构跟随推荐 `confirmBars: 5`）、箱体边界测试与严格 CHoCH 扫损反转（`1H/1D` 独立跑通用扫损/破位稳健性显著低于 `4H`）。
+3. **`1H / 15m`（工具传参 `"1h"` / `"15m"`，以拆路径验真为主，慎做独立开单周期）**：
+   - **`1H`**：优先用于拆分 `4H` 关键 K 线内部路径；受手续费与噪音拖累，**`1H` 禁止直接跑通用裸 K/扫损突破开单**（仅高滤噪新价图如 `indicator.renko-state` 显式传 `brickMode: "atr", atrLength: 14, atrMult: "2.0"`——注意默认 `brickMode` 为 `"percent"` 且 `atrMult` 为十进制字符串 `"2.0"` 而非数值 `2.0`——具备独立稳健性）。
+   - **`15m`**：**严格仅作路径验真与短周期插针/衍生品偏离观察，禁止作为独立裸 K 或趋势策略信号周期开单**；且所有操作禁止小周期倒推或推翻日线结构，也不在顶着 `1D` 强阻力处追高。
 
 ### 1.2 盘面“天气”与停手红线（输出前先过天气门禁）
 
@@ -98,8 +100,8 @@ description: >-
 严格区分 `signal.liquidity-sweep` 的两档输出语义，忠实遵循“扫损只是动作痕迹，不是无条件开单信号”：
 
 1. **前置唤醒观察（`sweep_reclaim`，`direction: "neutral"`）**：
-   - 表示影线（或 ≤`0.5 ATR` 的微幅越线）刺穿已确认摆动高/低点后，在 `maxReclaimBars`（默认 `1–3` 根）内收盘缩回关键位内；
-   - **用途与硬性禁令**：检查 `metadata.sweptSide`、`sweepExtremePrice`、`reclaimBars`，作为进入重点观察区、检查下级周期走法与盘口微结构的**唤醒信号**。**严禁仅凭 `sweep_reclaim` 直接开仓**（即使叠加 `1D` 趋势过滤，样本外实证仍呈持续负期望），必须等待后续结构破位确认。
+   - 表示影线（或 ≤`0.5 ATR` 的微幅越线）刺穿已确认摆动高/低点后，在 `maxReclaimBars`（默认 `3` 根，可配 `1–10` 根）内收盘缩回关键位内；
+   - **用途与硬性禁令**：检查 `metadata.sweptSide`、`sweepExtremePrice`、`reclaimBars`，作为进入重点观察区、检查下级周期走法与可观察衍生品状态（`Last`/`Mark`/`Index` 与 `indicator.perp-derivatives`）的**唤醒信号**。**严禁仅凭 `sweep_reclaim` 直接开仓**（即使叠加 `1D` 趋势过滤，样本外实证仍呈持续负期望），必须等待后续结构破位确认。
 2. **结构反转确认（`sweep_choch_bullish` / `sweep_choch_bearish`）**：
    - 表示在扫损收回后的 `chochWindowBars`（默认 `6` 根）内，进一步收出反方向结构破位；推荐开启 `requireChochOnly: true`（仅放行严格逆势 CHoCH 反转），并搭配 **`4H` 推进效率确认（`efficiency >= 0.14`）** 与较低重叠度约束；
    - **用途**：限定在 **`4H` 主执行周期** 内构成正式交易评估与 7×24 `Alert` 的方向性确认条件（`1H/1D` 单独采用扫损策略稳健性不足）。
@@ -107,11 +109,12 @@ description: >-
    - 长期单边急跌后在整数关口/关键位频出长上影（或久涨后频出长下影）可作为**原趋势动能衰竭的辅助语境**；
    - **明确排除极窄止损做法**：绝不采用“针尖外 `0.3%` 机械超紧止损 + 见针盲目抄底”，**所有止损必须置于结构极值外并叠加 `0.5–1 ATR`（读取 `classic.average-true-range` `atr`）缓冲**，单笔最大计划亏损锁定在逐仓 `1R` 以内。
 
-### 3.3 加密永续合约专属微结构与插针核验
+### 3.3 加密永续合约专属插针核验与衍生品排雷（遵循 ADR-0013 可观察边界）
 
-在做合约波段研判时，结合已有上下文与衍生品指标同步排雷：
-- **三价区分防误判**：区分**最新成交价（Last）**、**指数价（Index）**与**标记价（Mark）**；若某根极限影线主要由薄盘口合约单点爆仓甩针产生、而同刻现货指数并未有效打穿结构，不将该单点孤立尖刺视为有效趋势破坏，但须提醒小市值/低深度合约面临的标记价保护偏弱与滑点边界。
-- **量价与衍生品排雷**：结合 `indicator.perp-derivatives`（OI 持仓量与费率）与 `structure.liquidation-clusters`，确认突破或 `2B` 扫损是否伴随真实资金跟进，还是纯粹扫完密集清算区后的反抽衰竭；若 `1H/4H` OI 极度拥挤且价格滞涨（或横盘临近时间耗尽），标注高波动双向洗盘风险。
+在做合约波段研判时，严格区分**可观察事实**与**主观推断**：
+- **可观察数据范围**：已闭合 OHLCV、`Last`/`Mark`/`Index` 三价与价差、`indicator.perp-derivatives`（OI 持仓量、资金费率、溢价与多空比），以及基于 OI 与 OHLCV 确定性推算的 `structure.liquidation-clusters`（**估算**清算密集区，非真实强平流水）。
+- **ADR-0013 禁止项**：系统已退场单所盘口深度、挂单墙与实时强平流。**禁止要求查看盘口深度/挂单墙/实时强平流水，严禁仅凭 OHLCV 长影线直接归因“真实爆仓扫损”或“盘口薄厚”**。
+- **三价区分与衍生品排雷**：若某根极限影线的 `Last` 显著偏离 `Mark`/`Index` 且现货指数并未有效打穿结构，不将该孤立尖刺视为有效趋势破坏，但须提示高波动合约的滑点与标记价保护边界；结合 `indicator.perp-derivatives` 与 `structure.liquidation-clusters` 估算带，若 `1H/4H` OI 极度拥挤且价格滞涨，标注高波动双向洗盘风险。
 
 ---
 
@@ -149,7 +152,7 @@ description: >-
 
 ## 5. 第五步：标准输出与“有图有解释”成对落图
 
-文字分析、主图 AI 标绘（`upsert_chart_overlay`）与条件预警（`upsert_alert`）**必须成对出现**，且所有写入绑定当前 `instrumentId`、`snapshotId` 与 `timeframe`：
+文字分析、主图 AI 标绘（`upsert_chart_overlay`）与条件预警（`upsert_alert`）**必须成对出现**，且所有写入绑定当前 `instrumentId`、`snapshotId` 与小写 `timeframe`（`"1d"` / `"4h"` / `"1h"` / `"15m"`）。注意：普通 `get_aggregated_context` 不会自动冻结快照，落图或发布 `publish_briefing` 前若无可用快照，须先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs })` 获取 `snapshotId`（无快照场景改为调用 `record_analysis_conclusion`）：
 
 ### 5.1 必须配套落图的 `AI` 标绘（`upsert_chart_overlay`）
 
@@ -163,7 +166,7 @@ description: >-
 ### 5.2 收盘跟踪预警（推荐，`upsert_alert`）
 
 对尚未走完确认的候选机会，挂出 1 条 AI 跟踪预警避免盯盘拍脑袋：
-- **扫损确认**：`kind: "plugin_signal"` 监听 `signal.liquidity-sweep`（推荐配置 `requireChochOnly: true`）的 `sweep_choch_bullish` / `sweep_choch_bearish`，避免直接用 `sweep_reclaim` 自动触发开仓；
+- **扫损确认**：`kind: "plugin_signal"` 每条规则只接受 `{ kind: "plugin_signal", pluginId: "signal.liquidity-sweep", signalName: "sweep_choch_bullish" }`（或 `"sweep_choch_bearish"`，单一 `signalName`），**不附 `evaluationMode`**（仅属 `indicator_condition`），**不把插件参数 `requireChochOnly` 写进预警条件**；避免直接用 `sweep_reclaim` 自动触发开仓；
 - **天气转晴解锁**：`kind: "indicator_condition"`（严格 `evaluationMode: "on_bar_close"`）监听 `classic.bar-overlap-efficiency` 的 `overlap` 下穿 `0.55`；
 - **LWP / 证伪触达**：`kind: "overlay_touch"` 关联上述 AI 证伪位或 LWP 线，或 `price_cross_above` / `price_cross_below`。
 
@@ -179,7 +182,7 @@ description: >-
 ### 2. 盘面“天气”门禁与裸 K / 拆路径读盘
 - **天气体检**：[`bar-overlap-efficiency` (`overlap` / `efficiency`) + `chop` + 是否位于箱体 50% 中轴；判定：晴朗单边 / 弱通道 / 箱体边界 / 铁丝网停手]
 - **焦点 K 线四步尺**：[收盘三分位 → 实体占比(%) → 影线/拒绝K/大K判定 → 颜色与位置]
-- **下级周期拆路径验真（1D→6×4H / 4H→4×1H）**：[内部先涨后跌或先扫后收走法 + 永续 Last/Index/Mark 插针与 OI/清算核查]
+- **下级周期拆路径验真（1D→6×4H / 4H→4×1H）**：[内部先涨后跌或先扫后收走法 + 永续 Last/Index/Mark 偏离与 `indicator.perp-derivatives` / `structure.liquidation-clusters` 估算密集区核查，不归因真实爆仓或盘口薄厚]
 
 ### 3. 交易拍板、LWP 测算与门禁校验
 - **结论定性**：[观望停手 / 等回踩至 LWP 内 / 轻仓顺破观察 / 2B 扫损待 CHoCH 确认]
@@ -194,8 +197,8 @@ description: >-
 - **AI 预警（`upsert_alert`）**：[条件类型与关闭/触发语义，标注 `on_bar_close` 或确认信号]
 
 ### 5. 交易纪律自检与收盘证伪清单
-- [x] 已核验 `get_system_health({ status: "active" })` 为 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口（否则仅观望、补数或只减风险干预）
-- [x] 已仅基于已闭合 K 线与 `LIVE/BACKTEST` 允许范围内的真实数据进行研判
-- [x] 严格区分 `sweep_reclaim`（`neutral` 唤醒）与 `sweep_choch_*`（方向确认），未使用 0.3% 极窄止损
-- [x] **收盘证伪红线**：**`[精确价格]`**（已在主图用 AI 线标出；**收盘价**穿透该位即无条件作废原计划）
+- [ ] 已核验 `get_system_health({ status: "active" })` 为 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口（否则仅观望、补数或只减风险干预）
+- [ ] 已仅基于已闭合 K 线与 `LIVE/BACKTEST` 允许范围内的真实数据进行研判
+- [ ] 严格区分 `sweep_reclaim`（`neutral` 唤醒）与 `sweep_choch_*`（方向确认），未使用 0.3% 极窄止损
+- [ ] **收盘证伪红线**：**`[精确价格]`**（已在主图用 AI 线标出；**收盘价**穿透该位即无条件作废原计划）
 ```
